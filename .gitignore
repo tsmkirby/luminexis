@@ -33,3 +33,5 @@ spikes/s5_greycard/gh/
 docs/tasks/*.log
 docs/tasks/_*
 docs/tasks/p307-greycard-develop.png
+bench/__pycache__/
+bench/bridge_bench/target/

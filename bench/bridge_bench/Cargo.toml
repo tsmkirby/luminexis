@@ -1,0 +1,12 @@
+[package]
+name = "bridge-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "bridge-bench"
+path = "src/main.rs"
+
+[dependencies]
+lx-dtbridge = { path = "../../luminexis/crates/lx-dtbridge" }
