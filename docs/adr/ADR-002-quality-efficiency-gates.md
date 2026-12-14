@@ -6,7 +6,9 @@ differ.
 ## Direction (owner, verbatim intent)
 - **Native and fast.** Everything is native Rust as far as possible, multithreaded where possible, and GPU-accelerated
   wherever possible.
-- **Efficiency drives priority, in this order: UI > Core > Modules.**
+- **Total efficiency** (clarified by the owner, 2026-12-14): the UI **and** the processing, together. The earlier
+  "UI > Core > Modules" wording names the layers, not a ranking: no layer is traded for another, and no layer waits
+  for another.
 - **Module evaluation.** Every darktable and GreyCard module is evaluated independently on:
   1. **image quality**;
   2. **artistic output**;
@@ -48,20 +50,26 @@ One references" below, read **darktable + GreyCard** for the build phase.
 4. **A module counts as "done" only when** it is native Rust, multithreaded, has a GPU path where the algorithm allows,
    and is at least as fast as darktable's best implementation of it at equal quality.
 
-## Efficiency priority: what it means concretely
-| Order | Area | Targets (all measured; this ADR sets no numbers) |
+## Total efficiency: what it covers (all layers at once, none deferred)
+| Layer | Area | Targets (all measured; this ADR sets no numbers) |
 |---|---|---|
-| 1 | **UI** | Input → visible frame on a slider/gesture; never block the UI thread; zoom and pan on the GPU without re-rendering; display transform on the GPU (today it is a single-threaded CPU loop in `lx-app/src/display.rs`); cold start → first frame; memory |
-| 2 | **Core** | Pipeline scheduling and caching; cached prefix (raw → working space computed once per image); memory budget (today's preview cache is about 1.2 GB); tiling; CPU thread use; CPU ↔ GPU transfers |
-| 3 | **Modules** | Per-module time at fit and full resolution, CPU multithreaded and GPU, against darktable's OpenCL and CPU times for the same module |
+| UI | **UI** | Input → visible frame on a slider/gesture; never block the UI thread; zoom and pan on the GPU without re-rendering; display transform on the GPU (today it is a single-threaded CPU loop in `lx-app/src/display.rs`); cold start → first frame; memory |
+| Core | **Core** | Pipeline scheduling and caching; cached prefix (raw → working space computed once per image); memory budget (today's preview cache is about 1.2 GB); tiling; CPU thread use; CPU ↔ GPU transfers |
+| Modules | **Modules** | Per-module time at fit and full resolution, CPU multithreaded and GPU, against darktable's OpenCL and CPU times for the same module |
 
 **Proposed core architecture (to confirm after the baseline):** a **split pipe**.
 - darktable, via the bridge, computes raw → linear Rec.2020 working space (rawprepare, temperature, highlights,
   demosaic, colorin) **once per image**, and that result is cached.
 - A **native Rust/wgpu pipeline** runs every editing module after it, then the display transform, straight into a GPU
   canvas texture. In darktable's pipe order the editing modules are contiguous after colorin, so the split is clean.
-- The RAW-side stages move native later, under the same gates. This is where the efficiency gate is won: a slider only
-  re-runs GPU stages on a cached working-space image.
+- This is where slider efficiency is won: a slider only re-runs GPU stages on a cached working-space image.
+- **The RAW side goes native in parallel, not later.** Total efficiency includes opening and switching photos and full
+  export, and those are set by the RAW side. The work runs as a **second track alongside the editing pipeline**:
+  - decode: upstream `rawler`, gated per format, with darktable's decoder as the fallback;
+  - rawprepare, temperature, highlights, demosaic (RCD first) and colorin, ported from darktable, with GreyCard's WGSL
+    as the GPU guide (`docs/SOURCING.md`; `docs/tasks/P3-07b-result.md`).
+
+  The bridge then becomes a test-only oracle.
 
 ## The module evaluation (each module, darktable and GreyCard independently)
 | Axis | How it is judged | By |
