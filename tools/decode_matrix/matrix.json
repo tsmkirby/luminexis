@@ -1,0 +1,696 @@
+[
+ {
+  "file": "canon_r6.cr3",
+  "rawler": {
+   "w": 5568,
+   "h": 3708,
+   "crop": [
+    84,
+    50,
+    5472,
+    3648
+   ],
+   "active": [
+    72,
+    38,
+    5494,
+    3662
+   ],
+   "black": 512.0,
+   "white": 14008.0,
+   "wb": [
+    1.80273,
+    1.0,
+    1.64062
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 2.78,
+  "dt_shape_wh": [
+   5496,
+   3670
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    72,
+    38,
+    0,
+    0
+   ],
+   "black": [
+    512,
+    512,
+    512,
+    512
+   ],
+   "white": 14008,
+   "wb": [
+    1.80273,
+    1.0,
+    1.64062
+   ],
+   "wb_raw": [
+    1.80273,
+    1.0,
+    1.64062,
+    1.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   -72,
+   -38
+  ],
+  "dt_dims_vs_rawler_crop": [
+   24,
+   22
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "leica_m10.dng",
+  "rawler": {
+   "w": 5984,
+   "h": 3992,
+   "crop": [
+    4,
+    4,
+    5976,
+    3984
+   ],
+   "active": null,
+   "black": 0.0,
+   "white": 15000.0,
+   "wb": [
+    2.0625,
+    1.0,
+    1.24219
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.28,
+  "dt_shape_wh": [
+   5976,
+   3984
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    4,
+    4,
+    4,
+    4
+   ],
+   "black": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "white": 15000,
+   "wb": [
+    2.0625,
+    1.0,
+    1.24219
+   ],
+   "wb_raw": [
+    2.0625,
+    1.0,
+    1.24219,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   -8,
+   -8
+  ],
+  "dt_dims_vs_rawler_crop": [
+   0,
+   0
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+  "rawler": {
+   "w": 6032,
+   "h": 4032,
+   "crop": [
+    8,
+    8,
+    6016,
+    4016
+   ],
+   "active": [
+    0,
+    0,
+    6032,
+    4032
+   ],
+   "black": 600.0,
+   "white": 15520.0,
+   "wb": [
+    2.07812,
+    1.0,
+    1.20703
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.27,
+  "dt_shape_wh": [
+   6032,
+   4032
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    600,
+    600,
+    600,
+    600
+   ],
+   "white": 15520,
+   "wb": [
+    2.07812,
+    1.0,
+    1.20703
+   ],
+   "wb_raw": [
+    2.07812,
+    1.0,
+    1.20703,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   16,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_D780_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+  "rawler": {
+   "w": 6064,
+   "h": 4040,
+   "crop": [
+    8,
+    8,
+    6048,
+    4024
+   ],
+   "active": [
+    0,
+    0,
+    6064,
+    4040
+   ],
+   "black": 1008.0,
+   "white": 15520.0,
+   "wb": [
+    1.625,
+    1.0,
+    1.55078
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.28,
+  "dt_shape_wh": [
+   6064,
+   4040
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    1008,
+    1008,
+    1008,
+    1008
+   ],
+   "white": 15520,
+   "wb": [
+    1.625,
+    1.0,
+    1.55078
+   ],
+   "wb_raw": [
+    1.625,
+    1.0,
+    1.55078,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   16,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+  "rawler": {
+   "w": 8288,
+   "h": 5520,
+   "crop": [
+    16,
+    8,
+    8256,
+    5504
+   ],
+   "active": [
+    0,
+    0,
+    8288,
+    5520
+   ],
+   "black": 400.0,
+   "white": 15520.0,
+   "wb": [
+    1.90039,
+    1.0,
+    1.37549
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 6.96,
+  "dt_shape_wh": [
+   8288,
+   5520
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    400,
+    400,
+    400,
+    400
+   ],
+   "white": 15520,
+   "wb": [
+    1.90039,
+    1.0,
+    1.37549
+   ],
+   "wb_raw": [
+    1.90039,
+    1.0,
+    1.37549,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   32,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_Z_5_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+  "rawler": {
+   "w": 6040,
+   "h": 4032,
+   "crop": [
+    12,
+    8,
+    6016,
+    4016
+   ],
+   "active": [
+    0,
+    0,
+    6040,
+    4032
+   ],
+   "black": 1008.0,
+   "white": 15520.0,
+   "wb": [
+    1.65039,
+    1.0,
+    1.61328
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.22,
+  "dt_shape_wh": [
+   6040,
+   4032
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    1008,
+    1008,
+    1008,
+    1008
+   ],
+   "white": 15520,
+   "wb": [
+    1.65039,
+    1.0,
+    1.61328
+   ],
+   "wb_raw": [
+    1.65039,
+    1.0,
+    1.61328,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   24,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_Z_6_2_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+  "rawler": {
+   "w": 6064,
+   "h": 4040,
+   "crop": [
+    8,
+    8,
+    6048,
+    4024
+   ],
+   "active": [
+    0,
+    0,
+    6064,
+    4040
+   ],
+   "black": 1008.0,
+   "white": 15520.0,
+   "wb": [
+    1.72656,
+    1.0,
+    1.33594
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.32,
+  "dt_shape_wh": [
+   6064,
+   4040
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    1008,
+    1008,
+    1008,
+    1008
+   ],
+   "white": 15520,
+   "wb": [
+    1.72656,
+    1.0,
+    1.33594
+   ],
+   "wb_raw": [
+    1.72656,
+    1.0,
+    1.33594,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   16,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_Z_8_-_8bit_8bit_compressed_(3x2).NEF",
+  "rawler": null,
+  "dt_ok": false,
+  "dt_secs": 1.27
+ },
+ {
+  "file": "Nikon_-_Z_9_-_8bit_8bit_compressed_(3x2).NEF",
+  "rawler": {
+   "w": 8280,
+   "h": 5520,
+   "crop": [
+    12,
+    8,
+    8256,
+    5504
+   ],
+   "active": [
+    0,
+    0,
+    8280,
+    5520
+   ],
+   "black": 1008.0,
+   "white": 15520.0,
+   "wb": [
+    1.71094,
+    1.0,
+    1.54297
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 6.37,
+  "dt_shape_wh": [
+   8268,
+   5520
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    12,
+    0
+   ],
+   "black": [
+    1008,
+    1008,
+    1008,
+    1008
+   ],
+   "white": 15892,
+   "wb": [
+    1.71094,
+    1.0,
+    1.54297
+   ],
+   "wb_raw": [
+    1.71094,
+    1.0,
+    1.54297,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   -12,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   12,
+   16
+  ],
+  "wb_maxdiff": 0.0
+ },
+ {
+  "file": "Nikon_-_Z_f_-_14bit_14bit_compressed_(3x2).NEF",
+  "rawler": {
+   "w": 6064,
+   "h": 4040,
+   "crop": [
+    8,
+    4,
+    6048,
+    4032
+   ],
+   "active": [
+    0,
+    0,
+    6064,
+    4040
+   ],
+   "black": 1008.0,
+   "white": 15892.0,
+   "wb": [
+    1.86523,
+    1.0,
+    1.20508
+   ]
+  },
+  "dt_ok": true,
+  "dt_secs": 3.27,
+  "dt_shape_wh": [
+   6064,
+   4040
+  ],
+  "dt": {
+   "rawprepare_crop_LTRB": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "black": [
+    1008,
+    1008,
+    1008,
+    1008
+   ],
+   "white": 15892,
+   "wb": [
+    1.86523,
+    1.0,
+    1.20508
+   ],
+   "wb_raw": [
+    1.86523,
+    1.0,
+    1.20508,
+    0.0
+   ],
+   "exposure": [
+    0,
+    -0.000244140625,
+    0.699999988079071,
+    50.0,
+    -4.0,
+    1,
+    1
+   ]
+  },
+  "dim_match_crop": null,
+  "dt_dims_vs_rawler_full": [
+   0,
+   0
+  ],
+  "dt_dims_vs_rawler_crop": [
+   16,
+   8
+  ],
+  "wb_maxdiff": 0.0
+ }
+]

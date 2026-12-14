@@ -1,0 +1,23 @@
+Cloning into 'src'...
+warning: refs/tags/release-5.6.2 908607e556359a4167a63515a3ee7a8393ba7284 is not a commit!
+Note: switching to '20891f6c6fa7be995e5bf9dff9d1ee5062051773'.
+
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+
+
+real	0m4.058s
+user	0m0.015s
+sys	0m0.000s

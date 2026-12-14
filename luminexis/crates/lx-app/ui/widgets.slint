@@ -1,0 +1,255 @@
+import { Tokens } from "tokens.slint";
+
+export component Tab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    width: l.preferred-width + 24px;
+    background: active ? Tokens.bg-raised : transparent;
+    border-radius: 3px;
+    l := Text {
+        text: root.label;
+        color: root.active ? Tokens.text : Tokens.text-dim;
+        font-size: Tokens.fs-lg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.active: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Tokens.focus;
+    }
+}
+
+export component SectionHeader inherits Rectangle {
+    in property <string> label;
+    in property <bool> open: false;
+    in property <string> note;
+    height: Tokens.row-h + 2px;
+    background: Tokens.bg-raised;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text { text: root.open ? "v" : ">"; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; width: 10px; }
+        Text { text: root.label; color: Tokens.text; font-size: Tokens.fs-lg; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: root.note; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
+    }
+}
+
+export component ToggleButton inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> on;
+    in property <bool> placeholder: true;
+    callback toggled(bool);
+    height: 24px;
+    width: t.preferred-width + 20px;
+    background: on ? Tokens.bg-raised : transparent;
+    border-width: 1px;
+    border-color: on ? Tokens.focus : Tokens.border;
+    border-radius: 3px;
+    t := Text {
+        text: root.label + (root.on ? ": on" : ": off");
+        color: root.on ? Tokens.text : Tokens.text-dim;
+        font-size: Tokens.fs;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea { clicked => { if (root.placeholder) { root.on = !root.on; root.toggled(root.on); } else { root.toggled(!root.on); } } }
+}
+
+// Slider track. Drag is relative to the press point (a plain click does not
+// move the value, so a double-click reset stays clean). Alt = fine steps (x0.1).
+export component ParamSlider inherits Rectangle {
+    in property <float> minimum: -4;
+    in property <float> maximum: 4;
+    in property <float> value;
+    in property <float> neutral: 0;
+    in property <bool> enabled: true;
+    in property <float> step: 0.05;   // arrow-key / wheel step; Shift x10, Alt x0.1
+    out property <bool> dragging;
+    out property <bool> focused: fs.has-focus;
+    out property <length> ax: root.absolute-position.x;
+    out property <length> ay: root.absolute-position.y;
+    callback live(float);       // every pointer move (preview)
+    callback committed(float);  // pointer release (history entry)
+    callback reset();
+    callback variations();
+    property <float> drag-value;
+    public function focus-slider() { fs.focus(); }
+    property <bool> moved;   // a plain click must not commit (it would undo a double-click reset)
+    property <length> last-x;
+    property <float> shown: dragging ? drag-value : value;
+    property <float> frac: max(0, min(1, (shown - minimum) / (maximum - minimum)));
+    property <float> nfrac: max(0, min(1, (neutral - minimum) / (maximum - minimum)));
+    height: Tokens.row-h;
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? Tokens.bg-input : #202020;
+    }
+    // neutral tick
+    Rectangle {
+        x: root.nfrac * (root.width - 12px) + 5px;
+        y: (parent.height - 12px) / 2;
+        width: 2px;
+        height: 12px;
+        background: root.enabled ? Tokens.text-dim : Tokens.text-disabled;
+    }
+    // thumb
+    Rectangle {
+        x: root.frac * (root.width - 12px);
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: !root.enabled ? Tokens.text-disabled : (root.dragging ? Tokens.focus : Tokens.text);
+    }
+    // keyboard focus ring (shape, not colour only: a 2px underline)
+    if root.focused: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Tokens.focus;
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (!e.modifiers.control && (e.text == "v" || e.text == "V")) { root.variations(); return accept; }
+            if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                root.live(max(root.minimum, min(root.maximum,
+                    root.value + (e.text == Key.RightArrow ? 1.0 : -1.0) * root.step
+                    * (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0)))));
+                return accept;
+            }
+            reject
+        }
+        key-released(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                root.committed(root.value);
+                return accept;
+            }
+            reject
+        }
+    }
+    if root.enabled: TouchArea {
+        scroll-event(e) => {
+            // Wheel adjusts only when the slider has keyboard focus.
+            if (!fs.has-focus || e.delta-y == 0) { return reject; }
+            root.committed(max(root.minimum, min(root.maximum,
+                root.value + (e.delta-y > 0 ? 1.0 : -1.0) * root.step
+                * (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0)))));
+            accept
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                fs.focus();
+                root.dragging = true;
+                root.moved = false;
+                root.drag-value = root.value;
+                root.last-x = self.mouse-x;
+            } else if (e.kind == PointerEventKind.move && root.dragging) {
+                root.drag-value = max(root.minimum, min(root.maximum,
+                    root.drag-value + (self.mouse-x - root.last-x) / (root.width - 12px)
+                    * (root.maximum - root.minimum) * (e.modifiers.alt ? 0.1 : 1.0)));
+                root.last-x = self.mouse-x;
+                root.moved = true;
+                root.live(root.drag-value);
+            } else if ((e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) && root.dragging) {
+                root.dragging = false;
+                if (root.moved) { root.committed(root.drag-value); }
+            }
+        }
+        double-clicked => { root.reset(); }
+    }
+}
+
+// One control row: label, slider, numeric field, changed-dot. Disabled rows
+// are marked "not yet bound".
+export component ParamRow inherits Rectangle {
+    in property <string> label;
+    in property <float> minimum: -4;
+    in property <float> maximum: 4;
+    in property <float> value;
+    in property <float> neutral: 0;
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> changed;
+    in property <float> step: 0.05;
+    out property <length> slider-x: sl.ax;
+    out property <length> slider-y: sl.ay;
+    out property <length> slider-w: sl.width;
+    callback live(float);
+    callback committed(float);
+    callback reset();
+    callback variations();
+    callback typed(string);
+    height: Tokens.row-h;
+    public function focus-slider() { sl.focus-slider(); }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        // changed-dot (dot + the label turns bright; never colour only)
+        Rectangle {
+            width: 8px;
+            Rectangle {
+                width: 6px; height: 6px; border-radius: 3px;
+                background: Tokens.focus;
+                visible: root.changed;
+            }
+        }
+        Text {
+            text: root.label;
+            width: 74px;
+            color: !root.enabled ? Tokens.text-disabled : (root.changed ? Tokens.text : Tokens.text-dim);
+            font-size: Tokens.fs;
+            vertical-alignment: center;
+        }
+        sl := ParamSlider {
+            horizontal-stretch: 1;
+            step: root.step;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            value: root.value;
+            neutral: root.neutral;
+            enabled: root.enabled;
+            live(v) => { root.live(v); }
+            committed(v) => { root.committed(v); }
+            reset => { root.reset(); }
+            variations => { root.variations(); }
+        }
+        if root.enabled: Rectangle {
+            width: 56px;
+            background: Tokens.bg-input;
+            border-radius: 2px;
+            border-width: 1px;
+            border-color: ti.has-focus ? Tokens.focus : Tokens.border;
+            property <string> shown: root.text;
+            // typing breaks the TextInput's text binding; re-sync when the controller sets a new text
+            changed shown => { ti.text = self.shown; }
+            ti := TextInput {
+                x: 4px;
+                width: parent.width - 8px;
+                text: root.text;
+                color: Tokens.text;
+                font-size: Tokens.fs-lg;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => { root.typed(self.text); }
+                key-pressed(e) => {
+                    if (!e.modifiers.control && (e.text == "v" || e.text == "V")) { root.variations(); return accept; }
+                    reject
+                }
+            }
+        }
+        if !root.enabled: Text {
+            text: "not yet bound";
+            width: 78px;
+            color: Tokens.text-disabled;
+            font-size: 10px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}

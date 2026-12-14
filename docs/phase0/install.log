@@ -1,0 +1,25 @@
+﻿== rustup
+Found Rustup: the Rust toolchain installer [Rustlang.Rustup] Version 1.29.3
+This application is licensed to you by its owner.
+Microsoft is not responsible for, nor does it grant any licenses to, third-party packages.
+Downloading https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe
+Successfully verified installer hash
+Starting package install...
+Successfully installed
+== darktable
+Found darktable [darktable.darktable] Version 5.6.2
+This application is licensed to you by its owner.
+Microsoft is not responsible for, nor does it grant any licenses to, third-party packages.
+Downloading https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-win64.exe
+Successfully verified installer hash
+Starting package install...
+Successfully installed
+== msys2
+Found MSYS2 Installer [MSYS2.MSYS2] Version 20260927
+This application is licensed to you by its owner.
+Microsoft is not responsible for, nor does it grant any licenses to, third-party packages.
+Downloading https://github.com/msys2/msys2-installer/releases/download/2026-09-27/msys2-x86_64-20260927.exe
+Successfully verified installer hash
+Starting package install...
+Successfully installed
+== done

@@ -1,0 +1,548 @@
+<title>Luminexis Library Space</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: full-bleed 3D stage (the library is the space), a slim control bar on top, an inspector on the right that folds under the stage on phones. Dark by design: a photo app's neutral darkroom. */
+:root {
+  --ground: #0d0f12;      /* darkroom, faintly cool */
+  --panel: #15181d;
+  --line: #262b33;
+  --ink: #e8e6e1;          /* warm paper white, keeps photos honest */
+  --ink-dim: #9ea3ab;
+  --accent: #e0b25c;       /* safelight amber */
+  --pick: #7fd1a8;
+  --reject: #e07a6a;
+  --display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body { background: var(--ground); color: var(--ink); font-family: var(--body); margin: 0; overflow: hidden; }
+.app { display: grid; grid-template-rows: auto 1fr; grid-template-columns: 1fr 300px; height: 100%; }
+header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+  padding-block: 10px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  border-bottom: 1px solid var(--line); background: var(--panel); }
+.brand { font-family: var(--display); font-weight: 700; font-size: 18px; letter-spacing: 0.02em; }
+.brand small { font-family: var(--mono); font-weight: 400; font-size: 11px; color: var(--ink-dim); margin-left: 8px; letter-spacing: 0.08em; text-transform: uppercase; }
+.modes { display: flex; gap: 4px; background: var(--ground); padding: 3px; border-radius: 8px; border: 1px solid var(--line); flex-wrap: wrap; }
+.modes button { font: 500 13px var(--body); color: var(--ink-dim); background: transparent; border: 0; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+.modes button[aria-pressed="true"] { background: var(--line); color: var(--ink); }
+.modes button:focus-visible, .opts button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.modes kbd, .keys kbd { font-family: var(--mono); font-size: 10px; color: var(--ink-dim); margin-left: 6px; }
+.progress { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--ink-dim); font-variant-numeric: tabular-nums; }
+.progress b { color: var(--ink); font-weight: 500; }
+.stage { position: relative; min-width: 0; min-height: 0; }
+canvas#space { display: block; width: 100%; height: 100%; cursor: grab; }
+.axes { position: absolute; left: max(16px, env(safe-area-inset-left, 0px)); bottom: 14px; font-family: var(--mono); font-size: 11px; color: var(--ink-dim); line-height: 1.6; pointer-events: none; max-width: 60%; }
+.axes b { color: var(--accent); font-weight: 500; }
+.axes { bottom: 64px; }
+.scrub { position: absolute; left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); bottom: 12px; height: 40px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); overflow: hidden; cursor: ew-resize; touch-action: none; }
+.scrub:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scrub canvas { display: block; width: 100%; height: 100%; }
+.scrub-win { position: absolute; top: 0; bottom: 0; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); pointer-events: none; }
+.scrub-label { position: absolute; left: 8px; top: 3px; font-family: var(--mono); font-size: 11px; color: var(--ink); text-shadow: 0 1px 3px var(--ground), 0 0 2px var(--ground); pointer-events: none; }
+.toast { position: absolute; right: 14px; bottom: 64px; font-family: var(--mono); font-size: 12px; background: var(--panel); border: 1px solid var(--line); padding: 6px 10px; border-radius: 6px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+.toast.on { opacity: 1; }
+aside { border-left: 1px solid var(--line); background: var(--panel); padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow-y: auto; min-width: 0; }
+aside h2 { font-family: var(--display); font-weight: 500; font-size: 15px; margin: 0; text-wrap: balance; }
+.preview { width: 100%; aspect-ratio: 3 / 2; border-radius: 4px; background: var(--ground); display: block; }
+.meta { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12px; }
+.meta dt { color: var(--ink-dim); font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+.meta dd { margin: 0; font-variant-numeric: tabular-nums; }
+.stars { letter-spacing: 2px; color: var(--accent); }
+.flag-pick { color: var(--pick); } .flag-reject { color: var(--reject); }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -2px; margin-right: 6px; border: 1px solid var(--line); }
+.keys { font-size: 12px; color: var(--ink-dim); display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; }
+.keys kbd { margin: 0; color: var(--ink); background: var(--ground); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.note { font-size: 11px; color: var(--ink-dim); line-height: 1.5; }
+.opts { display: flex; gap: 6px; flex-wrap: wrap; }
+.opts button { font: 12px var(--body); color: var(--ink); background: var(--ground); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; cursor: pointer; }
+@media (max-width: 820px) {
+  body { overflow: auto; }
+  .app { grid-template-columns: 1fr; grid-template-rows: auto 60vh auto; height: auto; }
+  aside { border-left: 0; border-top: 1px solid var(--line); padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+  .progress { margin-left: 0; }
+}
+</style>
+
+<div class="app">
+  <header>
+    <div class="brand">Library Space<small>LUMINEXIS prototype</small></div>
+    <div class="modes" role="group" aria-label="Library layout">
+      <button id="m-river" data-mode="river" aria-pressed="true">Time river<kbd>R</kbd></button>
+      <button id="m-colour" data-mode="colour" aria-pressed="false">Colour constellation<kbd>C</kbd></button>
+      <button id="m-lanes" data-mode="lanes" aria-pressed="false">Decision lanes<kbd>L</kbd></button>
+      <button id="m-grid" data-mode="grid" aria-pressed="false">Grid<kbd>G</kbd></button>
+    </div>
+    <div class="progress" id="progress"></div>
+  </header>
+  <div class="stage">
+    <canvas id="space" aria-label="3D library of photos. Use the arrow keys to move between photos."></canvas>
+    <div class="axes" id="axes"></div>
+    <div class="toast" id="toast"></div>
+    <div class="scrub" id="scrub" tabindex="0" role="slider" aria-label="Timeline: drag to move through time" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <canvas id="scrub-c"></canvas>
+      <div class="scrub-win" id="scrub-win"></div>
+      <div class="scrub-label" id="scrub-label"></div>
+    </div>
+  </div>
+  <aside>
+    <canvas class="preview" id="preview" width="384" height="256"></canvas>
+    <h2 id="p-title">—</h2>
+    <dl class="meta" id="p-meta"></dl>
+    <div class="opts">
+      <button id="b-expand">Open burst</button>
+      <button id="b-similar">Find similar colour</button>
+      <button id="b-motion" aria-pressed="false">Reduce motion</button>
+    </div>
+    <div class="keys">
+      <kbd>← →</kbd><span>Previous / next photo in time</span>
+      <kbd>1–5</kbd><span>Rate (0 clears)</span>
+      <kbd>P / X / U</kbd><span>Pick / reject / unflag</span>
+      <kbd>Space</kbd><span>Open or close the burst deck</span>
+      <kbd>Wheel · pinch</kbd><span>Zoom in and out of time at the pointer</span>
+      <kbd>Drag · swipe</kbd><span>Move through time (Shift+wheel too)</span>
+      <kbd>+ / − · Z</kbd><span>Zoom time · show the whole library</span>
+      <kbd>Right-drag</kbd><span>Orbit the river (or Shift+drag)</span>
+      <kbd>PgUp / PgDn</kbd><span>Previous / next shoot · Home / End</span>
+      <kbd>F</kbd><span>Frame the selection</span>
+    </div>
+    <p class="note">Sample library: 640 generated photos in 18 shoots, with bursts. Nothing here is a real photograph. Positions are computed from each photo's time, colour (OKLab mean) and your decisions, so the space reorganises as you cull.</p>
+  </aside>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  const reduceQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let reduceMotion = reduceQuery.matches;
+
+  // ---------- deterministic sample library ----------
+  let seed = 20261213;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const TW = 96, TH = 64, COLS = 21;
+  const N_SHOOTS = 18;
+  const shootNames = ["Harbour dawn", "Desert road", "Rainforest", "Night market", "Snow ridge", "Studio portraits",
+    "Wedding, ceremony", "Wedding, dinner", "Coastal storm", "Autumn park", "City rooftops", "Lavender field",
+    "Train journey", "Blue hour pier", "Canyon light", "Street football", "Botanic glasshouse", "Late summer lake"];
+  const photos = [];
+  let t = Date.UTC(2026, 2, 1, 6, 0, 0);
+  for (let s = 0; s < N_SHOOTS; s++) {
+    const hue = (s * 47 + rnd() * 40) % 360;
+    const count = 24 + Math.floor(rnd() * 22);
+    let i = 0;
+    while (i < count) {
+      const burst = rnd() < 0.35 ? 3 + Math.floor(rnd() * 6) : 1;
+      const base = { sky: (hue + 180 + rnd() * 60) % 360, land: (hue + rnd() * 30) % 360, subj: (hue + 120 + rnd() * 120) % 360,
+                     sx: 0.2 + rnd() * 0.6, sy: 0.35 + rnd() * 0.4, sr: 0.08 + rnd() * 0.12, light: 0.35 + rnd() * 0.45 };
+      const burstId = photos.length;
+      for (let b = 0; b < burst && i < count; b++, i++) {
+        t += burst > 1 ? 400 : 60000 + rnd() * 600000;
+        photos.push({ id: photos.length, shoot: s, burst: burstId, burstSize: burst, burstIndex: b, time: t,
+          look: { ...base, sx: base.sx + b * 0.012, light: base.light + (rnd() - 0.5) * 0.04 },
+          rating: 0, flag: 0 });
+      }
+    }
+    t += 86400000 * (1 + Math.floor(rnd() * 6));
+  }
+  const N = photos.length;
+  for (const p of photos) p.burstSize = photos.filter(q => q.burst === p.burst).length;
+
+  // ---------- draw thumbnails into one atlas ----------
+  const ROWS = Math.ceil(N / COLS);
+  const atlas = document.createElement("canvas");
+  atlas.width = COLS * TW; atlas.height = ROWS * TH;
+  const ax = atlas.getContext("2d");
+  const hsl = (h, s, l) => `hsl(${h} ${s}% ${l}%)`;
+  photos.forEach((p, k) => {
+    const x0 = (k % COLS) * TW, y0 = Math.floor(k / COLS) * TH, L = p.look;
+    const g = ax.createLinearGradient(0, y0, 0, y0 + TH);
+    g.addColorStop(0, hsl(L.sky, 55, 35 + L.light * 40)); g.addColorStop(0.55, hsl(L.sky + 20, 45, 25 + L.light * 45));
+    g.addColorStop(0.56, hsl(L.land, 50, 18 + L.light * 30)); g.addColorStop(1, hsl(L.land + 15, 45, 10 + L.light * 22));
+    ax.fillStyle = g; ax.fillRect(x0, y0, TW, TH);
+    ax.fillStyle = hsl(L.subj, 65, 30 + L.light * 45);
+    ax.beginPath(); ax.arc(x0 + L.sx * TW, y0 + L.sy * TH, L.sr * TH, 0, Math.PI * 2); ax.fill();
+    ax.fillStyle = "rgba(0,0,0,0.18)"; ax.fillRect(x0, y0 + TH - 3, TW, 3);
+  });
+  // mean colour → OKLab (for the colour constellation)
+  const img = ax.getImageData(0, 0, atlas.width, atlas.height).data;
+  const dec = v => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  for (const p of photos) {
+    const x0 = (p.id % COLS) * TW, y0 = Math.floor(p.id / COLS) * TH;
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = y0; y < y0 + TH; y += 4) for (let x = x0; x < x0 + TW; x += 4) {
+      const o = (y * atlas.width + x) * 4; r += dec(img[o] / 255); g += dec(img[o + 1] / 255); b += dec(img[o + 2] / 255); n++;
+    }
+    r /= n; g /= n; b /= n;
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s2 = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    p.lab = [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s2,
+             1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s2,
+             0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s2];
+    p.mean = `rgb(${Math.round(Math.pow(r, 1 / 2.2) * 255)} ${Math.round(Math.pow(g, 1 / 2.2) * 255)} ${Math.round(Math.pow(b, 1 / 2.2) * 255)})`;
+  }
+
+  // ---------- three.js scene ----------
+  const canvas = document.getElementById("space");
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0d0f12);
+  scene.fog = new THREE.Fog(0x0d0f12, 60, 160);
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 400);
+  const tex = new THREE.CanvasTexture(atlas);
+  tex.minFilter = THREE.LinearMipMapLinearFilter; tex.anisotropy = 4;
+
+  const geo = new THREE.PlaneGeometry(1.5, 1.0);
+  const uvOff = new Float32Array(N * 2), state = new Float32Array(N);
+  photos.forEach((p, k) => { uvOff[2 * k] = (k % COLS) / COLS; uvOff[2 * k + 1] = 1 - (Math.floor(k / COLS) + 1) / ROWS; });
+  geo.setAttribute("uvOff", new THREE.InstancedBufferAttribute(uvOff, 2));
+  geo.setAttribute("state", new THREE.InstancedBufferAttribute(state, 1));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { atlas: { value: tex }, cell: { value: new THREE.Vector2(1 / COLS, 1 / ROWS) } },
+    vertexShader: `
+      attribute vec2 uvOff; attribute float state; varying vec2 vUv; varying float vState;
+      uniform vec2 cell;
+      void main(){ vUv = uvOff + uv * cell; vState = state;
+        gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `
+      uniform sampler2D atlas; varying vec2 vUv; varying float vState;
+      void main(){ vec3 c = texture2D(atlas, vUv).rgb;
+        // state: 0 normal, 1 dimmed, 2 selected, 3 rejected, 4 picked
+        if (vState > 0.5 && vState < 1.5) c *= 0.28;
+        if (vState > 2.5 && vState < 3.5) c = mix(c, vec3(dot(c, vec3(.3,.59,.11))), .85) * .45;
+        gl_FragColor = vec4(c, 1.0); }`,
+    side: THREE.DoubleSide
+  });
+  const mesh = new THREE.InstancedMesh(geo, mat, N);
+  scene.add(mesh);
+
+  // selection frame
+  const frame = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(1.62, 1.12)),
+    new THREE.LineBasicMaterial({ color: 0xe0b25c }));
+  scene.add(frame);
+
+  // guides (one group per layout)
+  const guides = { river: new THREE.Group(), colour: new THREE.Group(), lanes: new THREE.Group(), grid: new THREE.Group() };
+  Object.values(guides).forEach(g => scene.add(g));
+  const lineMat = new THREE.LineBasicMaterial({ color: 0x262b33 });
+  const addLine = (g, pts) => g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts.map(a => new THREE.Vector3(...a))), lineMat));
+
+  // ---------- layouts: computed targets ----------
+  const cur = photos.map(() => ({ p: new THREE.Vector3(), q: new THREE.Quaternion(), s: 1 }));
+  const tgt = photos.map(() => ({ p: new THREE.Vector3(), q: new THREE.Quaternion(), s: 1 }));
+  let mode = "river", openBurst = -1, sel = 0, similarTo = -1, riverMin = 0, riverMax = 1;
+  const t0 = photos[0].time, t1 = photos[N - 1].time;
+
+  function layout() {
+    const tilt = new THREE.Quaternion();
+    if (mode === "river") {
+      // time flows along x (compressed gaps between shoots), shoots alternate banks; bursts are decks (depth);
+      // rating lifts a photo above the water.
+      let x = 0, lastShoot = -1, lastBurst = -1;
+      for (const p of photos) {
+        if (p.shoot !== lastShoot) { x += lastShoot < 0 ? 0 : 4; lastShoot = p.shoot; }
+        const open = p.burst === openBurst;
+        if (p.burst !== lastBurst || open) { if (p.burst !== lastBurst || p.burstIndex > 0) x += open && p.burstIndex > 0 ? 1.65 : (p.burst !== lastBurst ? 1.7 : 0); lastBurst = p.burst; }
+        const bank = (p.shoot % 2 ? 1 : -1) * 1.2;
+        const deck = open ? 0 : p.burstIndex * 0.16;
+        const y = 0.9 + p.rating * 0.55 + (p.flag === 1 ? 0.6 : 0) - (p.flag === 2 ? 0.9 : 0);
+        tgt[p.id].p.set(x, y + deck * 0.4, bank - deck);
+        tgt[p.id].q.setFromEuler(new THREE.Euler(-0.18, 0, 0));
+        tgt[p.id].s = p.flag === 2 ? 0.8 : 1;
+      }
+      riverMax = x;
+    } else if (mode === "colour") {
+      for (const p of photos) {
+        const [L, a, b] = p.lab;
+        tgt[p.id].p.set(a * 160, (L - 0.45) * 36, b * 160);
+        tgt[p.id].q.copy(camera.quaternion);    // billboards; refreshed every frame
+        tgt[p.id].s = 0.75 + p.rating * 0.12;
+      }
+    } else if (mode === "lanes") {
+      // three lanes by decision; inside a lane, time order in rows; rating rises
+      const lanes = [[], [], []];   // unreviewed, picked, rejected
+      for (const p of photos) lanes[p.flag === 1 ? 1 : p.flag === 2 ? 2 : (p.rating > 0 ? 1 : 0)].push(p);
+      lanes.forEach((arr, li) => arr.forEach((p, k) => {
+        const per = 14, row = Math.floor(k / per), col = k % per;
+        tgt[p.id].p.set((li - 1) * 26 + (col - per / 2) * 1.65, 0.5 + row * 1.15 + p.rating * 0.15, -row * 0.05);
+        tgt[p.id].q.identity(); tgt[p.id].s = li === 2 ? 0.8 : 1;
+      }));
+    } else {
+      const per = 24;
+      photos.forEach((p, k) => {
+        const row = Math.floor(k / per), col = k % per;
+        tgt[p.id].p.set((col - per / 2) * 1.62, 14 - row * 1.12, 0);
+        tgt[p.id].q.identity(); tgt[p.id].s = 1;
+      });
+    }
+    Object.entries(guides).forEach(([k, g]) => (g.visible = k === mode));
+    const sc = document.getElementById("scrub");
+    if (sc) { sc.hidden = mode !== "river"; if (mode === "river" && typeof drawScrub === "function") requestAnimationFrame(drawScrub); }
+    if (reduceMotion) for (let k = 0; k < N; k++) { cur[k].p.copy(tgt[k].p); cur[k].q.copy(tgt[k].q); cur[k].s = tgt[k].s; }
+  }
+
+  // guide geometry
+  (function buildGuides() {
+    addLine(guides.river, [[-4, 0, 0], [420, 0, 0]]);
+    for (let a = 0; a < 6; a++) {
+      const th = a * Math.PI / 3, pts = [];
+      for (let k = 0; k <= 48; k++) { const u = k / 48 * Math.PI * 2; pts.push([Math.cos(u) * 24, -16, Math.sin(u) * 24]); }
+      if (a === 0) addLine(guides.colour, pts);
+      addLine(guides.colour, [[0, -16, 0], [Math.cos(th) * 24, -16, Math.sin(th) * 24]]);
+    }
+    addLine(guides.colour, [[0, -16, 0], [0, 16, 0]]);
+    for (const x of [-13, 13]) addLine(guides.lanes, [[x, 0, 0], [x, 30, 0]]);
+  })();
+
+  // ---------- camera rig ----------
+  const rig = { yaw: 0, pitch: 0.28, dist: 30, target: new THREE.Vector3() };
+  const want = { yaw: 0, pitch: 0.28, dist: 30, target: new THREE.Vector3() };
+  function frameSelection(instant) {
+    const p = tgt[sel].p;
+    want.target.copy(p);
+    if (mode === "river") { want.dist = 14; want.pitch = 0.32; want.yaw = -0.15; }
+    if (mode === "colour") { want.target.set(0, 0, 0); want.dist = 70; }
+    if (mode === "lanes") { want.target.set(0, 8, 0); want.dist = 62; want.yaw = 0; want.pitch = 0.05; }
+    if (mode === "grid") { want.target.set(0, 0, 0); want.dist = 52; want.yaw = 0; want.pitch = 0; }
+    if (instant || reduceMotion) Object.assign(rig, { yaw: want.yaw, pitch: want.pitch, dist: want.dist }), rig.target.copy(want.target);
+  }
+
+  // ---------- picking and input ----------
+  const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+  let drag = null;
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("pointerdown", e => {
+    drag = { x: e.clientX, y: e.clientY, moved: false, orbit: mode !== "river" || e.button === 2 || e.shiftKey };
+    canvas.setPointerCapture(e.pointerId); canvas.style.cursor = "grabbing";
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (drag.orbit) { want.yaw -= dx * 0.005; want.pitch = Math.max(-1.2, Math.min(1.3, want.pitch + dy * 0.004)); }
+    else panTime(-dx * worldPerPx());   // grab the river and pull time past you
+    drag.x = e.clientX; drag.y = e.clientY;
+  });
+  canvas.addEventListener("pointerup", e => {
+    canvas.style.cursor = "grab";
+    if (drag && !drag.moved) {
+      const r = canvas.getBoundingClientRect();
+      mouse.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(mouse, camera);
+      const hit = ray.intersectObject(mesh)[0];
+      if (hit) select(hit.instanceId, true);
+    }
+    drag = null;
+  });
+  // River: the wheel (or a two-finger swipe) scrolls through time; Ctrl+wheel or a pinch zooms. Other spaces: wheel zooms.
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    if (mode !== "river") {
+      want.dist = Math.max(4, Math.min(140, want.dist * Math.exp(e.deltaY * unit * 0.0015)));
+      return;
+    }
+    // River, map-style: vertical wheel or pinch zooms time around the pointer; a sideways swipe or Shift+wheel pans.
+    const sideways = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    if (sideways) { panTime((e.shiftKey ? e.deltaY : e.deltaX) * unit * worldPerPx(want.dist) * 1.4); return; }
+    zoomTimeAt(e.clientX, Math.exp(e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0015)));
+  }, { passive: false });
+  function worldPerPx(dist = rig.dist) { return 2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / Math.max(1, canvas.clientHeight); }
+  // Zoom from one burst up to the whole library, keeping the moment under the pointer fixed.
+  function fullSpanDist() { return (riverMax - riverMin) * 1.08 / (worldPerPx(1) * Math.max(1, canvas.clientWidth)); }
+  function zoomTimeAt(clientX, factor) {
+    const r = canvas.getBoundingClientRect(), off = clientX - r.left - r.width / 2;
+    const pointX = want.target.x + off * worldPerPx(want.dist);
+    want.dist = Math.max(4, Math.min(Math.max(140, fullSpanDist()), want.dist * factor));
+    setTimeX(pointX - off * worldPerPx(want.dist));
+  }
+  let settleT;
+  function panTime(dx) { setTimeX(want.target.x + dx); }
+  function setTimeX(x) {
+    want.target.x = Math.max(riverMin, Math.min(riverMax, x));
+    clearTimeout(settleT);   // when scrolling pauses, the photo at the centre becomes the selection
+    settleT = setTimeout(() => { const id = nearestAtX(want.target.x); if (id !== sel) { sel = id; updateUI(); } }, 160);
+  }
+  function nearestAtX(x) {
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < N; i++) { const d = Math.abs(tgt[i].p.x - x); if (d < bd) { bd = d; best = i; } }
+    return best;
+  }
+
+  // ---------- timeline scrubber: every photo is one sliver of its mean colour ----------
+  const scrub = document.getElementById("scrub"), scrubC = document.getElementById("scrub-c"), scrubCtx = scrubC.getContext("2d");
+  const scrubWin = document.getElementById("scrub-win"), scrubLabel = document.getElementById("scrub-label");
+  const dayFmt = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+  const xToFrac = x => (x - riverMin) / Math.max(1e-6, riverMax - riverMin);
+  function drawScrub() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1), W = scrub.clientWidth, H = scrub.clientHeight;
+    if (!W) return;
+    scrubC.width = Math.round(W * dpr); scrubC.height = Math.round(H * dpr);
+    scrubCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    scrubCtx.clearRect(0, 0, W, H);
+    for (const p of photos) {
+      const x = xToFrac(tgt[p.id].p.x) * W;
+      scrubCtx.globalAlpha = p.flag === 2 ? 0.25 : 1;
+      scrubCtx.fillStyle = p.mean; scrubCtx.fillRect(x - 1, 18, 2.5, H - 26);
+      if (p.flag === 1 || p.rating) { scrubCtx.fillStyle = p.flag === 1 ? "#7fd1a8" : "#e0b25c"; scrubCtx.fillRect(x - 1, H - 6, 2.5, 4); }
+    }
+    scrubCtx.globalAlpha = 1;
+  }
+  function scrubTo(clientX) {
+    const r = scrub.getBoundingClientRect();
+    setTimeX(riverMin + Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * (riverMax - riverMin));
+  }
+  let scrubbing = false;
+  scrub.addEventListener("pointerdown", e => { scrubbing = true; scrub.setPointerCapture(e.pointerId); scrubTo(e.clientX); });
+  scrub.addEventListener("pointermove", e => { if (scrubbing) scrubTo(e.clientX); });
+  scrub.addEventListener("pointerup", () => { scrubbing = false; });
+  scrub.addEventListener("wheel", e => {
+    e.preventDefault();
+    if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { panTime((e.shiftKey ? e.deltaY : e.deltaX) * 0.0005 * (riverMax - riverMin)); return; }
+    const r = scrub.getBoundingClientRect(), at = riverMin + (e.clientX - r.left) / r.width * (riverMax - riverMin);
+    const cr = canvas.getBoundingClientRect();
+    zoomTimeAt(cr.left + cr.width / 2 + (at - want.target.x) / worldPerPx(want.dist), Math.exp(e.deltaY * 0.0015));
+  }, { passive: false });
+  function updateScrubWin() {
+    const hw = worldPerPx() * canvas.clientWidth / 2;
+    const a = xToFrac(rig.target.x - hw), b = xToFrac(rig.target.x + hw);
+    scrubWin.style.left = `${Math.max(0, a) * 100}%`; scrubWin.style.width = `${Math.max(0.5, (Math.min(1, b) - Math.max(0, a)) * 100)}%`;
+    const p = photos[nearestAtX(rig.target.x)];
+    const txt = `${shootNames[p.shoot]} · ${dayFmt.format(p.time)}`;
+    if (scrubLabel.textContent !== txt) { scrubLabel.textContent = txt; scrub.setAttribute("aria-valuetext", txt); }
+    scrub.setAttribute("aria-valuenow", String(Math.round(xToFrac(rig.target.x) * 100)));
+  }
+
+  const timeOrder = photos.map(p => p.id);
+  function select(id, keepCam) { sel = id; if (!keepCam && mode === "river") frameSelection(); updateUI(); }
+  function setMode(m) {
+    mode = m; similarTo = -1;
+    document.querySelectorAll(".modes button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.mode === m)));
+    layout(); frameSelection(); updateUI(); toast(document.querySelector(`[data-mode="${m}"]`).firstChild.textContent);
+  }
+  document.querySelectorAll(".modes button").forEach(b => b.addEventListener("click", () => setMode(b.dataset.mode)));
+
+  window.addEventListener("keydown", e => {
+    if (e.target.closest && e.target.closest("input, textarea")) return;
+    const k = e.key.toLowerCase(), p = photos[sel];
+    if (k === "arrowright" || k === "arrowleft") {
+      e.preventDefault();
+      const i = timeOrder.indexOf(sel) + (k === "arrowright" ? 1 : -1);
+      if (i >= 0 && i < N) select(timeOrder[i]);
+    } else if (k === "home" || k === "end") { e.preventDefault(); select(k === "home" ? 0 : N - 1); }
+    else if (k === "pagedown" || k === "pageup") {
+      e.preventDefault();
+      const s = photos[sel].shoot + (k === "pagedown" ? 1 : -1), q = photos.find(p => p.shoot === s);
+      if (q) select(q.id);
+    } else if (/^[0-5]$/.test(k)) { p.rating = +k; changed(`Rated ${"★".repeat(p.rating) || "0"}`); }
+    else if (k === "p") { p.flag = 1; changed("Picked"); }
+    else if (k === "x") { p.flag = 2; changed("Rejected"); select(Math.min(N - 1, timeOrder.indexOf(sel) + 1)); }
+    else if (k === "u") { p.flag = 0; changed("Unflagged"); }
+    else if (k === " ") { e.preventDefault(); toggleBurst(); }
+    else if (k === "f") frameSelection();
+    else if ((k === "+" || k === "=" || k === "-") && mode === "river") { const r = canvas.getBoundingClientRect(); zoomTimeAt(r.left + r.width / 2, k === "-" ? 1.4 : 1 / 1.4); }
+    else if (k === "z" && mode === "river") { want.dist = fullSpanDist(); setTimeX((riverMin + riverMax) / 2); }
+    else if (k === "r") setMode("river"); else if (k === "c") setMode("colour");
+    else if (k === "l") setMode("lanes"); else if (k === "g") setMode("grid");
+    else if (k === "escape") { similarTo = -1; openBurst = -1; layout(); updateUI(); }
+  });
+  function changed(msg) { layout(); updateUI(); toast(msg); }
+  function toggleBurst() {
+    const p = photos[sel];
+    if (p.burstSize < 2) { toast("Single frame, no burst"); return; }
+    openBurst = openBurst === p.burst ? -1 : p.burst;
+    if (mode !== "river") setMode("river"); else { layout(); frameSelection(); }
+    updateUI(); toast(openBurst >= 0 ? `Burst of ${p.burstSize} fanned out` : "Burst closed into a deck");
+  }
+  document.getElementById("b-expand").addEventListener("click", toggleBurst);
+  document.getElementById("b-similar").addEventListener("click", () => {
+    similarTo = similarTo === sel ? -1 : sel; if (similarTo >= 0 && mode !== "colour") setMode("colour");
+    if (similarTo >= 0) similarTo = sel; updateUI(); toast(similarTo >= 0 ? "Showing the 30 nearest colours" : "All photos shown");
+  });
+  const motionBtn = document.getElementById("b-motion");
+  const syncMotion = () => { motionBtn.setAttribute("aria-pressed", String(reduceMotion)); motionBtn.textContent = reduceMotion ? "Motion: reduced" : "Reduce motion"; };
+  motionBtn.addEventListener("click", () => { reduceMotion = !reduceMotion; syncMotion(); });
+  syncMotion();
+
+  // ---------- UI ----------
+  const toastEl = document.getElementById("toast"); let toastT;
+  function toast(msg) { toastEl.textContent = msg; toastEl.classList.add("on"); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove("on"), 1400); }
+  const prev = document.getElementById("preview").getContext("2d");
+  const fmt = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
+  const axesText = {
+    river: "Wheel to zoom <b>time</b> from a single burst to the whole year, drag or swipe to move through it, or drag the timeline below · <b>Time</b> flows left to right · shoots alternate banks · <b>bursts</b> are decks (Space opens one) · <b>rating</b> lifts a photo, rejects sink",
+    colour: "Each photo sits at its mean colour in <b>OKLab</b>: hue around the ring, colourfulness outwards, <b>lightness</b> up the axis · rating grows it",
+    lanes: "<b>Unreviewed</b> · <b>keepers</b> (picked or rated) · <b>rejected</b> — photos move lanes as you decide",
+    grid: "Plain grid fallback: same keys, fastest for pure culling"
+  };
+  function nearestColour(id, k) {
+    const a = photos[id].lab;
+    return photos.map(p => [p.id, Math.hypot(p.lab[0] - a[0], p.lab[1] - a[1], p.lab[2] - a[2])]).sort((x, y) => x[1] - y[1]).slice(0, k).map(x => x[0]);
+  }
+  function updateUI() {
+    const p = photos[sel];
+    prev.drawImage(atlas, (p.id % COLS) * TW, Math.floor(p.id / COLS) * TH, TW, TH, 0, 0, 384, 256);
+    document.getElementById("p-title").textContent = `${shootNames[p.shoot]} · frame ${String(p.id + 1).padStart(4, "0")}`;
+    const flag = p.flag === 1 ? '<span class="flag-pick">Picked</span>' : p.flag === 2 ? '<span class="flag-reject">Rejected</span>' : "—";
+    document.getElementById("p-meta").innerHTML =
+      `<dt>Taken</dt><dd>${fmt.format(p.time)}</dd>` +
+      `<dt>Burst</dt><dd>${p.burstSize > 1 ? `${p.burstIndex + 1} of ${p.burstSize}` : "single"}</dd>` +
+      `<dt>Rating</dt><dd class="stars">${"★".repeat(p.rating)}${"☆".repeat(5 - p.rating)}</dd>` +
+      `<dt>Flag</dt><dd>${flag}</dd>` +
+      `<dt>Colour</dt><dd><span class="swatch" style="background:${p.mean}"></span>L ${p.lab[0].toFixed(2)} · a ${p.lab[1].toFixed(3)} · b ${p.lab[2].toFixed(3)}</dd>`;
+    const reviewed = photos.filter(q => q.flag || q.rating).length, picks = photos.filter(q => q.flag === 1 || q.rating >= 3).length;
+    document.getElementById("progress").innerHTML = `<b>${reviewed}</b> of ${N} reviewed · <b>${picks}</b> keepers · <b>${photos.filter(q => q.flag === 2).length}</b> rejected`;
+    document.getElementById("axes").innerHTML = axesText[mode];
+    document.getElementById("b-expand").textContent = openBurst === p.burst ? "Close burst" : "Open burst";
+    const near = similarTo >= 0 ? new Set(nearestColour(similarTo, 30)) : null;
+    for (const q of photos) {
+      state[q.id] = q.id === sel ? 2 : near && !near.has(q.id) ? 1 : q.flag === 2 ? 3 : 0;
+    }
+    geo.attributes.state.needsUpdate = true;
+    if (mode === "river") drawScrub();
+  }
+
+  // ---------- frame loop ----------
+  const m4 = new THREE.Matrix4(), vs = new THREE.Vector3();
+  function resize() {
+    const r = canvas.getBoundingClientRect();
+    renderer.setSize(r.width, r.height, false); camera.aspect = r.width / Math.max(1, r.height); camera.updateProjectionMatrix();
+  }
+  window.addEventListener("resize", () => { resize(); if (mode === "river") drawScrub(); });
+  function tick() {
+    const k = reduceMotion ? 1 : 0.14;
+    // fog and clipping follow the zoom, so the whole river stays visible when zoomed out
+    scene.fog.near = rig.dist * 2; scene.fog.far = rig.dist * 5.5;
+    const far = Math.max(400, rig.dist * 8); if (camera.far !== far) { camera.far = far; camera.updateProjectionMatrix(); }
+    rig.yaw += (want.yaw - rig.yaw) * k; rig.pitch += (want.pitch - rig.pitch) * k; rig.dist += (want.dist - rig.dist) * k;
+    rig.target.lerp(want.target, k);
+    camera.position.set(rig.target.x + rig.dist * Math.sin(rig.yaw) * Math.cos(rig.pitch), rig.target.y + rig.dist * Math.sin(rig.pitch),
+                        rig.target.z + rig.dist * Math.cos(rig.yaw) * Math.cos(rig.pitch));
+    camera.lookAt(rig.target);
+    const ease = reduceMotion ? 1 : 0.12;
+    for (let i = 0; i < N; i++) {
+      if (mode === "colour") tgt[i].q.copy(camera.quaternion);
+      cur[i].p.lerp(tgt[i].p, ease); cur[i].q.slerp(tgt[i].q, ease); cur[i].s += (tgt[i].s - cur[i].s) * ease;
+      m4.compose(cur[i].p, cur[i].q, vs.set(cur[i].s, cur[i].s, cur[i].s)); mesh.setMatrixAt(i, m4);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    frame.position.copy(cur[sel].p); frame.quaternion.copy(cur[sel].q); frame.scale.setScalar(cur[sel].s);
+    frame.position.addScaledVector(new THREE.Vector3(0, 0, 1).applyQuaternion(cur[sel].q), 0.01);
+    if (mode === "river") updateScrubWin();
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+
+  // start: a realistic mid-cull state so every space has something to show
+  photos.forEach(p => { if (p.id < 140) { const r = rnd(); if (r < 0.18) p.flag = 2; else if (r < 0.4) p.rating = 1 + Math.floor(rnd() * 5); else if (r < 0.5) p.flag = 1; } });
+  sel = 140;
+  resize(); layout(); frameSelection(true);
+  for (let i = 0; i < N; i++) { cur[i].p.copy(tgt[i].p); cur[i].q.copy(tgt[i].q); cur[i].s = tgt[i].s; }
+  updateUI(); tick();
+})();
+</script>

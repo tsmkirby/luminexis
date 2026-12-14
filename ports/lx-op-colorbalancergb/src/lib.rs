@@ -1,0 +1,426 @@
+//! CPU port of darktable 5.6.2 `iop/colorbalancergb.c` (`opacity_masks`, `process`,
+//! `commit_params`) and the helpers that path calls: Filmlight Yrg/Ych, JzAzBz,
+//! darktable UCS 22, `gamut_check_Yrg`, `lookup_gamut`, `soft_clip`.
+//! OpenCL, the GTK interface, mask preview and the colour picker are not included.
+//!
+//! darktable is GPL-3.0-or-later. This port keeps the C f32 operations, including
+//! `dt_vector_powf`'s polynomial `log2`/`exp2` (used for the mid-tone power) and
+//! libm `hypotf` (`__FAST_MATH__` is off in that Release build).
+
+mod color;
+mod math;
+
+use color::*;
+use math::*;
+
+pub const MODULE_VERSION: u32 = 5;
+
+/// `dt_iop_colorbalancrgb_saturation_t`. Introspection default is 1 (darktable UCS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SaturationFormula {
+    JzAzBz = 0,
+    DtUcs = 1,
+}
+
+/// `dt_iop_colorbalancergb_params_t`, module version 5.
+/// `Params::default` matches the introspection defaults (not the "basic colorfulness" presets).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(non_snake_case)]
+pub struct Params {
+    pub shadows_Y: f32,
+    pub shadows_C: f32,
+    pub shadows_H: f32,
+    pub midtones_Y: f32,
+    pub midtones_C: f32,
+    pub midtones_H: f32,
+    pub highlights_Y: f32,
+    pub highlights_C: f32,
+    pub highlights_H: f32,
+    pub global_Y: f32,
+    pub global_C: f32,
+    pub global_H: f32,
+    pub shadows_weight: f32,
+    pub white_fulcrum: f32,
+    pub highlights_weight: f32,
+    pub chroma_shadows: f32,
+    pub chroma_highlights: f32,
+    pub chroma_global: f32,
+    pub chroma_midtones: f32,
+    pub saturation_global: f32,
+    pub saturation_highlights: f32,
+    pub saturation_midtones: f32,
+    pub saturation_shadows: f32,
+    pub hue_angle: f32,
+    pub brilliance_global: f32,
+    pub brilliance_highlights: f32,
+    pub brilliance_midtones: f32,
+    pub brilliance_shadows: f32,
+    pub mask_grey_fulcrum: f32,
+    pub vibrance: f32,
+    pub grey_fulcrum: f32,
+    pub contrast: f32,
+    pub saturation_formula: SaturationFormula,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            shadows_Y: 0.0,
+            shadows_C: 0.0,
+            shadows_H: 0.0,
+            midtones_Y: 0.0,
+            midtones_C: 0.0,
+            midtones_H: 0.0,
+            highlights_Y: 0.0,
+            highlights_C: 0.0,
+            highlights_H: 0.0,
+            global_Y: 0.0,
+            global_C: 0.0,
+            global_H: 0.0,
+            shadows_weight: 1.0,
+            white_fulcrum: 0.0,
+            highlights_weight: 1.0,
+            chroma_shadows: 0.0,
+            chroma_highlights: 0.0,
+            chroma_global: 0.0,
+            chroma_midtones: 0.0,
+            saturation_global: 0.0,
+            saturation_highlights: 0.0,
+            saturation_midtones: 0.0,
+            saturation_shadows: 0.0,
+            hue_angle: 0.0,
+            brilliance_global: 0.0,
+            brilliance_highlights: 0.0,
+            brilliance_midtones: 0.0,
+            brilliance_shadows: 0.0,
+            mask_grey_fulcrum: 0.1845,
+            vibrance: 0.0,
+            grey_fulcrum: 0.1845,
+            contrast: 0.0,
+            saturation_formula: SaturationFormula::DtUcs,
+        }
+    }
+}
+
+/// Row-major 3×3 RGB↔XYZ D50 matrices, as stored in darktable's pipe profile
+/// (`matrix_in` is RGB→XYZ, `matrix_out` is XYZ→RGB).
+#[derive(Clone, Copy, Debug)]
+pub struct WorkProfile {
+    pub matrix_in: [[f32; 3]; 3],
+    pub matrix_out: [[f32; 3]; 3],
+}
+
+impl WorkProfile {
+    /// Linear Rec.2020 as darktable's working profile.
+    ///
+    /// `matrix_in` is the Little CMS colorant tag of
+    /// `_colorspaces_create_linear_rec2020_rgb_profile` (D65 primaries adapted
+    /// to D50 and stored as f32). `matrix_out` is `mat3SSEinv` of that matrix.
+    pub fn linear_rec2020() -> Self {
+        const fn b(u: u32) -> f32 {
+            f32::from_bits(u)
+        }
+        Self {
+            matrix_in: [
+                [b(0x3f2c68d8), b(0x3e29a6d4), b(0x3e000d09)],
+                [b(0x3e8ede67), b(0x3f2ce390), b(0x3d3ad3c1)],
+                [b(0xbafd52fa), b(0x3cf59ba4), b(0x3f4bfe72)],
+            ],
+            matrix_out: [
+                [b(0x3fd2d919), b(0xbec98954), b(0xbe71a27b)],
+                [b(0xbf2ebff7), b(0x3fd2e4df), b(0x3c51edd2)],
+                [b(0x3cf320b1), b(0xbd80e9c0), b(0x3fa07f4d)],
+            ],
+        }
+    }
+}
+
+/// Precomputed module data from `commit_params` (GUI checkerboard fields omitted).
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub global: Pix,
+    pub shadows: Pix,
+    pub highlights: Pix,
+    pub midtones: Pix,
+    pub midtones_y: f32,
+    pub chroma_global: f32,
+    pub chroma: Pix,
+    pub vibrance: f32,
+    pub contrast: f32,
+    pub saturation_global: f32,
+    pub saturation: Pix,
+    pub brilliance_global: f32,
+    pub brilliance: Pix,
+    pub hue_angle: f32,
+    pub shadows_weight: f32,
+    pub highlights_weight: f32,
+    pub midtones_weight: f32,
+    pub mask_grey_fulcrum: f32,
+    pub white_fulcrum: f32,
+    pub grey_fulcrum: f32,
+    pub saturation_formula: SaturationFormula,
+    pub gamut_lut: Vec<f32>,
+}
+
+const ANGLE_SHIFT: f32 = -30.0;
+/// Middle-grey centering exponent used by the mask and by `mask_grey_fulcrum`.
+const MASK_GAMMA: f32 = 0.4101205819200422;
+
+/// `opacity_masks`. Returns `(output, output_comp)`.
+pub fn opacity_masks(
+    x: f32,
+    shadows_weight: f32,
+    highlights_weight: f32,
+    midtones_weight: f32,
+    mask_grey_fulcrum: f32,
+) -> (Pix, Pix) {
+    let x_offset = x - mask_grey_fulcrum;
+    let x_offset_norm = x_offset / mask_grey_fulcrum;
+    let alpha = 1.0 / (1.0 + (x_offset_norm * shadows_weight).exp());
+    let beta = 1.0 / (1.0 + (-x_offset_norm * highlights_weight).exp());
+    let alpha_comp = 1.0 - alpha;
+    let beta_comp = 1.0 - beta;
+    let gamma = (-sqf(x_offset) * midtones_weight / 4.0).exp() * sqf(alpha_comp) * sqf(beta_comp) * 8.0;
+    let gamma_comp = 1.0 - gamma;
+    ([alpha, gamma, beta, 0.0], [alpha_comp, gamma_comp, beta_comp, 0.0])
+}
+
+fn grading_from_ych(y_slider: f32, chroma: f32, hue_deg: f32, rgb_norm: Pix, kind: u8) -> Pix {
+    let ych = make_ych(1.0, chroma, deg2radf(hue_deg + ANGLE_SHIFT));
+    let rgb = ych_to_grading_rgb(ych);
+    let mut out = [0.0; 4];
+    for c in 0..4 {
+        let delta = rgb[c] - rgb_norm[c];
+        out[c] = match kind {
+            0 => delta + rgb_norm[c] * y_slider,
+            1 => 1.0 + delta + y_slider,
+            _ => 1.0 / (1.0 + delta),
+        };
+    }
+    out
+}
+
+/// Numeric part of `commit_params`, including the profile-dependent gamut LUT.
+/// Checkerboard colours and the GUI config keys are not read.
+pub fn commit_params(p: &Params, profile: &WorkProfile) -> Committed {
+    let rgb_norm = ych_to_grading_rgb([1.0, 0.0, 1.0, 0.0]);
+    let global = grading_from_ych(p.global_Y, p.global_C, p.global_H, rgb_norm, 0);
+    let shadows = grading_from_ych(p.shadows_Y, p.shadows_C, p.shadows_H, rgb_norm, 1);
+    let highlights = grading_from_ych(p.highlights_Y, p.highlights_C, p.highlights_H, rgb_norm, 1);
+    let midtones = grading_from_ych(p.midtones_Y, p.midtones_C, p.midtones_H, rgb_norm, 2);
+    let shadows_weight = 2.0 + p.shadows_weight * 2.0;
+    let highlights_weight = 2.0 + p.highlights_weight * 2.0;
+    let midtones_weight = sqf(shadows_weight) * sqf(highlights_weight)
+        / (sqf(shadows_weight) + sqf(highlights_weight));
+    let input_matrix = gamut_input_matrix(profile.matrix_in);
+    let gamut_lut = match p.saturation_formula {
+        SaturationFormula::JzAzBz => jzazbz_build_gamut_lut(input_matrix),
+        SaturationFormula::DtUcs => ucs_22_build_gamut_lut(input_matrix),
+    };
+    Committed {
+        global,
+        shadows,
+        highlights,
+        midtones,
+        midtones_y: 1.0 / (1.0 + p.midtones_Y),
+        chroma_global: p.chroma_global,
+        chroma: [p.chroma_shadows, p.chroma_midtones, p.chroma_highlights, 0.0],
+        vibrance: p.vibrance,
+        contrast: 1.0 + p.contrast,
+        saturation_global: p.saturation_global,
+        saturation: [p.saturation_shadows, p.saturation_midtones, p.saturation_highlights, 0.0],
+        brilliance_global: p.brilliance_global,
+        brilliance: [p.brilliance_shadows, p.brilliance_midtones, p.brilliance_highlights, 0.0],
+        hue_angle: deg2radf(p.hue_angle),
+        shadows_weight,
+        highlights_weight,
+        midtones_weight,
+        mask_grey_fulcrum: p.mask_grey_fulcrum.powf(MASK_GAMMA),
+        white_fulcrum: p.white_fulcrum.exp2(),
+        grey_fulcrum: p.grey_fulcrum,
+        saturation_formula: p.saturation_formula,
+        gamut_lut,
+    }
+}
+
+struct Pipe<'a> {
+    d: &'a Committed,
+    input_t: Mat,
+    output_t: Mat,
+    hue_r00: f32,
+    hue_r01: f32,
+    hue_r10: f32,
+    hue_r11: f32,
+    l_white: f32,
+}
+
+fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
+    let d = pipe.d;
+    let mut rgb = [px[0], px[1], px[2], px[3]];
+    clipneg(&mut rgb);
+
+    let mut lms = apply_transposed(rgb, pipe.input_t);
+    let mut yrg = lms_to_yrg(lms);
+    let mut ych = yrg_to_ych(yrg);
+    ych[0] = maxf(ych[0], 0.0);
+
+    let (opacities, opacities_comp) = opacity_masks(
+        ych[0].powf(MASK_GAMMA),
+        d.shadows_weight,
+        d.highlights_weight,
+        d.midtones_weight,
+        d.mask_grey_fulcrum,
+    );
+
+    let cos_h = ych[2];
+    let sin_h = ych[3];
+    ych[2] = pipe.hue_r00 * cos_h + pipe.hue_r01 * sin_h;
+    ych[3] = pipe.hue_r10 * cos_h + pipe.hue_r11 * sin_h;
+
+    let chroma_boost = d.chroma_global + scalar_product(opacities, d.chroma);
+    let vibrance = d.vibrance * (1.0 - ych[1].powf(d.vibrance.abs()));
+    let chroma_factor = maxf(1.0 + chroma_boost + vibrance, 0.0);
+    ych[1] *= chroma_factor;
+    gamut_check_yrg(&mut ych);
+
+    yrg = ych_to_yrg(ych);
+    lms = yrg_to_lms(yrg);
+    rgb = lms_to_grading_rgb(lms);
+
+    for c in 0..4 {
+        rgb[c] += d.global[c];
+    }
+    for c in 0..4 {
+        rgb[c] *= opacities_comp[2] * (opacities_comp[0] + opacities[0] * d.shadows[c])
+            + opacities[2] * d.highlights[c];
+    }
+    let mut sign = [0.0; 4];
+    let mut abs_rgb = [0.0; 4];
+    let mut scaled = [0.0; 4];
+    for c in 0..4 {
+        sign[c] = if rgb[c] < 0.0 { -1.0 } else { 1.0 };
+        abs_rgb[c] = rgb[c].abs();
+        scaled[c] = abs_rgb[c] / d.white_fulcrum;
+    }
+    rgb = vector_powf(scaled, d.midtones);
+    for c in 0..4 {
+        rgb[c] = rgb[c] * sign[c] * d.white_fulcrum;
+    }
+
+    lms = grading_rgb_to_lms(rgb);
+    yrg = lms_to_yrg(lms);
+    yrg[0] = maxf(yrg[0] / d.white_fulcrum, 0.0).powf(d.midtones_y) * d.white_fulcrum;
+    yrg[0] = d.grey_fulcrum * (yrg[0] / d.grey_fulcrum).powf(d.contrast);
+    lms = yrg_to_lms(yrg);
+    let mut xyz_d65 = lms_to_xyz(lms);
+
+    if d.saturation_formula == SaturationFormula::JzAzBz {
+        let jab = xyz_to_jzazbz(xyz_d65);
+        let mut jc = [jab[0], fast_hypot(jab[1], jab[2])];
+        let h = jab[2].atan2(jab[1]);
+        let t = jc[1].atan2(jc[0]);
+        let sin_t = t.sin();
+        let cos_t = t.cos();
+        let boosts = [
+            1.0 + d.brilliance_global + scalar_product(opacities, d.brilliance),
+            d.saturation_global + scalar_product(opacities, d.saturation),
+        ];
+        let mut so0 = jc[0] * cos_t + jc[1] * sin_t;
+        let so1 = so0 * minf(maxf(t * boosts[1], -t), M_PI_2_F - t);
+        so0 = maxf(so0 * boosts[0], 0.0);
+        jc[0] = maxf(so0 * cos_t + so1 * (-sin_t), 0.0);
+        jc[1] = maxf(so0 * sin_t + so1 * cos_t, 0.0);
+
+        let out_max_sat_h = lookup_gamut(&d.gamut_lut, h);
+        let sat = if jc[0] > 0.0 {
+            soft_clip(jc[1] / jc[0], 0.8 * out_max_sat_h, out_max_sat_h)
+        } else {
+            out_max_sat_h
+        };
+        let max_c_at_sat = jc[0] * sat;
+        let max_j_at_sat = if sat > 0.0 { jc[1] / sat } else { jc[0] };
+        jc[0] = (jc[0] + max_j_at_sat) / 2.0;
+        jc[1] = (jc[1] + max_c_at_sat) / 2.0;
+
+        let cos_hh = h.cos();
+        let sin_hh = h.sin();
+        // Same constants as `dt_JzAzBz_2_XYZ` (`d0`, `d = -0.56`).
+        const D0: f32 = 1.6295499532821566e-11;
+        const DD: f32 = -0.56;
+        let mut iz = jc[0] + D0;
+        iz /= 1.0 + DD - DD * iz;
+        iz = maxf(iz, 0.0);
+        let izazbz = [iz, jc[1] * cos_hh, jc[1] * sin_hh, 0.0];
+        let lms_test = apply_transposed(izazbz, JZ_AI_TRANS);
+        let mut max_c = jc[1];
+        if lms_test[0] < 0.0 {
+            max_c = minf(-iz / (JZ_AI_TRANS[1][0] * cos_hh + JZ_AI_TRANS[2][0] * sin_hh), max_c);
+        }
+        if lms_test[1] < 0.0 {
+            max_c = minf(-iz / (JZ_AI_TRANS[1][1] * cos_hh + JZ_AI_TRANS[2][1] * sin_hh), max_c);
+        }
+        if lms_test[2] < 0.0 {
+            max_c = minf(-iz / (JZ_AI_TRANS[1][2] * cos_hh + JZ_AI_TRANS[2][2] * sin_hh), max_c);
+        }
+        let jab_out = [jc[0], max_c * cos_hh, max_c * sin_hh, 0.0];
+        xyz_d65 = jzazbz_to_xyz(jab_out);
+    } else {
+        let xyy = d65_xyz_to_xyy(xyz_d65);
+        let mut jch = xyy_to_dt_ucs_jch(xyy, pipe.l_white);
+        let mut hcb = dt_ucs_jch_to_hcb(jch);
+        let radius = fast_hypot(hcb[1], hcb[2]);
+        let sin_t = if radius > 0.0 { hcb[1] / radius } else { 0.0 };
+        let cos_t = if radius > 0.0 { hcb[2] / radius } else { 0.0 };
+        let p = maxf(FLT_MIN, hcb[1]);
+        let w = sin_t * hcb[1] + cos_t * hcb[2];
+        let mut a = maxf(1.0 + d.saturation_global + scalar_product(opacities, d.saturation), 0.0);
+        let b = maxf(1.0 + d.brilliance_global + scalar_product(opacities, d.brilliance), 0.0);
+        let max_a = fast_hypot(p, w) / p;
+        a = soft_clip(a, 0.5 * max_a, max_a);
+        let p_prime = (a - 1.0) * p;
+        let w_prime = (sqf(p) * (1.0 - sqf(a)) + sqf(w)).sqrt() * b;
+        hcb[1] = maxf(cos_t * p_prime + sin_t * w_prime, 0.0);
+        hcb[2] = maxf((-sin_t) * p_prime + cos_t * w_prime, 0.0);
+        jch = dt_ucs_hcb_to_jch(hcb);
+
+        let max_colorfulness = lookup_gamut(&d.gamut_lut, jch[2]);
+        let max_chroma = 15.932993652962535
+            * (jch[0] * pipe.l_white).powf(0.6523997524738018)
+            * max_colorfulness.powf(0.6007557017508491)
+            / pipe.l_white;
+        let boundary = dt_ucs_jch_to_hsb([jch[0], max_chroma, jch[2], 0.0]);
+        let mut hsb = [hcb[0], if hcb[2] > 0.0 { hcb[1] / hcb[2] } else { 0.0 }, hcb[2], 0.0];
+        hsb[1] = soft_clip(hsb[1], 0.8 * boundary[1], boundary[1]);
+        jch = dt_ucs_hsb_to_jch(hsb);
+        let xyy_out = dt_ucs_jch_to_xyy(jch, pipe.l_white);
+        xyz_d65 = xyy_to_xyz(xyy_out);
+    }
+
+    let mut pix_out = apply_transposed(xyz_d65, pipe.output_t);
+    clipneg(&mut pix_out);
+    pix_out
+}
+
+/// Per-pixel CPU `process`. `input` is tightly packed RGBA f32, length `w * h * 4`.
+/// Mask preview is off, matching a pipeline render with no GUI attached.
+pub fn process(input: &[f32], w: usize, h: usize, params: &Params, profile: &WorkProfile) -> Vec<f32> {
+    assert_eq!(input.len(), w * h * 4, "RGBA buffer length must equal w*h*4");
+    let committed = commit_params(params, profile);
+    let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
+    let pipe = Pipe {
+        d: &committed,
+        input_t,
+        output_t,
+        hue_r00: committed.hue_angle.cos(),
+        hue_r01: -committed.hue_angle.sin(),
+        hue_r10: committed.hue_angle.sin(),
+        hue_r11: committed.hue_angle.cos(),
+        l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
+    };
+    let mut out = Vec::with_capacity(input.len());
+    for px in input.chunks_exact(4) {
+        out.extend_from_slice(&process_pixel(px, &pipe));
+    }
+    out
+}

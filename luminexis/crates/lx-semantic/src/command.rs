@@ -1,0 +1,124 @@
+//! Deterministic command-bar parser. No fuzzy matching, no network, no model.
+//! Grammar (case-insensitive): `<control> <number>`; a number with an explicit `+`/`-` sign is relative,
+//! an unsigned number or one written `=n` / `to n` is absolute. `warmer`/`cooler`/`brighter`/`darker`
+//! (+ optional amount), `more|less <control>`, `reset [control|all|wb]`, WB preset names, else `Search`.
+
+use crate::wb::{PRESETS, WbPreset};
+use crate::{ControlId, SPECS, spec};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Absolute(f64),
+    Relative(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Set { control: ControlId, value: Value },
+    Preset(WbPreset),
+    Reset(ControlId),
+    ResetWb,
+    ResetAll,
+    /// Unrecognised text; the caller treats it as a search over controls and help.
+    Search(String),
+}
+
+fn control_by_word(w: &str) -> Option<ControlId> {
+    let w = w.trim_start_matches("basic.");
+    SPECS.iter().find(|s| s.label.eq_ignore_ascii_case(w)).map(|s| s.id).or(match w {
+        "temperature" | "temp" | "kelvin" => Some(ControlId::Temp),
+        "exp" | "ev" => Some(ControlId::Exposure),
+        "highlight" | "hilights" => Some(ControlId::Highlights),
+        "shadow" => Some(ControlId::Shadows),
+        "white" => Some(ControlId::Whites),
+        "black" => Some(ControlId::Blacks),
+        "sat" | "saturate" => Some(ControlId::Saturation),
+        "vib" => Some(ControlId::Vibrance),
+        _ => None,
+    })
+}
+
+fn preset_by_words(s: &str) -> Option<WbPreset> {
+    let s = s.trim_start_matches("wb ").trim_start_matches("white balance ").trim();
+    match s {
+        "as shot" | "as-shot" | "asshot" | "camera" => return Some(WbPreset::AsShot),
+        "auto" | "auto wb" => return Some(WbPreset::Auto),
+        "daylight" => return Some(WbPreset::D65),
+        "tungsten" | "incandescent" => return Some(WbPreset::A),
+        "fluorescent" => return Some(WbPreset::F2),
+        _ => {}
+    }
+    PRESETS.iter().copied().find(|p| {
+        let l = p.label().to_ascii_lowercase();
+        l == s || l.split(' ').next() == Some(s) && s.len() >= 2 && p != &WbPreset::AsShot && p != &WbPreset::Auto
+    })
+}
+
+fn parse_number(tok: &str) -> Option<Value> {
+    let t = tok.trim_end_matches(['%', 'k']);
+    if let Some(rest) = t.strip_prefix('=') {
+        return rest.parse().ok().map(Value::Absolute);
+    }
+    let v: f64 = t.parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    if t.starts_with('+') || t.starts_with('-') { Some(Value::Relative(v)) } else { Some(Value::Absolute(v)) }
+}
+
+pub fn parse_command(input: &str) -> Command {
+    let lower = input.trim().to_ascii_lowercase();
+    let search = || Command::Search(input.trim().to_string());
+    if lower.is_empty() {
+        return search();
+    }
+    let toks: Vec<&str> = lower.split_whitespace().collect();
+
+    if toks[0] == "reset" {
+        return match toks.get(1).copied() {
+            None | Some("all") => Command::ResetAll,
+            Some("wb") | Some("white") => Command::ResetWb,
+            Some(w) => control_by_word(w).map(Command::Reset).unwrap_or_else(search),
+        };
+    }
+    if let Some(p) = preset_by_words(&lower) {
+        return Command::Preset(p);
+    }
+    let amount = |i: usize| match toks.get(i) {
+        None => Some(None),
+        Some(t) => t.trim_start_matches(['+', '-']).trim_end_matches('%').parse::<f64>().ok().filter(|v| v.is_finite()).map(Some),
+    };
+    let alias = |c: ControlId, sign: f64| match amount(1) {
+        Some(a) if toks.len() <= 2 => Command::Set {
+            control: c,
+            value: Value::Relative(sign * a.unwrap_or(spec(c).strip_step * if c == ControlId::Exposure { 0.6 } else { 1.0 })),
+        },
+        _ => search(),
+    };
+    match toks[0] {
+        "warmer" => return alias(ControlId::Temp, 1.0),
+        "cooler" | "colder" => return alias(ControlId::Temp, -1.0),
+        "brighter" | "lighter" => return alias(ControlId::Exposure, 1.0),
+        "darker" => return alias(ControlId::Exposure, -1.0),
+        "more" | "less" if toks.len() == 2 => {
+            return match control_by_word(toks[1]) {
+                Some(c) => Command::Set {
+                    control: c,
+                    value: Value::Relative(if toks[0] == "more" { 1.0 } else { -1.0 } * spec(c).strip_step),
+                },
+                None => search(),
+            };
+        }
+        _ => {}
+    }
+    // "<control> [to|=] <number>"
+    let (name, rest) = match toks.as_slice() {
+        [n, "to", v] | [n, "=", v] => (*n, Some(format!("={v}"))),
+        [n, v] => (*n, Some(v.to_string())),
+        _ => return search(),
+    };
+    match (control_by_word(name), rest.as_deref().and_then(parse_number)) {
+        (Some(control), Some(value)) => Command::Set { control, value },
+        _ => search(),
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "lx-op-colorbalancergb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lx_op_colorbalancergb"
+path = "src/lib.rs"

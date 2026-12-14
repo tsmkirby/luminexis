@@ -1,0 +1,893 @@
+//! One thread owns the darktable singleton. `Engine` is `Send + Sync`.
+
+use crate::ffi::{self, Bridge, CRoi, FfiError};
+use lx_core::ImageF32;
+use std::collections::HashMap;
+use std::ffi::{c_void, OsString};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+
+/// Upper bound for a first full-resolution attempt (about 30 MP RGBA).
+const FULL_FLOATS: usize = 120_000_000;
+
+/// Image handle returned by [`Engine::load`]. Valid for this process only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageId(pub i32);
+
+/// One darktable ROI (`dt_iop_roi_t`): origin, size, and the pipe scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roi {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f32,
+}
+
+/// Arguments for a swapped CPU process. Slices are packed
+/// `width * height * channels` floats. `data` is the module's committed
+/// `piece->data`; its length is the allocator block size, which may be
+/// larger than the struct.
+///
+/// The callback runs inside darktable's process call. It must not call
+/// back into [`Engine`]: that thread is blocked in the pipe, and the swap
+/// lock is held for the duration.
+pub struct ProcessArgs<'a> {
+    pub input: &'a [f32],
+    pub output: &'a mut [f32],
+    pub roi_in: Roi,
+    pub roi_out: Roi,
+    pub iscale: f32,
+    pub channels: i32,
+    pub data: &'a [u8],
+}
+
+/// Full resolution uses darktable's high-quality export. `Fit` is the early
+/// downscale preview path (both axes are maximums).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderSize {
+    Full,
+    Fit(u32, u32),
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Message(String),
+    Io(io::Error),
+    Stopped,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Message(m) => f.write_str(m),
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Stopped => f.write_str("darktable engine stopped"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(value: io::Error) -> Self {
+        Error::Io(value)
+    }
+}
+
+impl From<FfiError> for Error {
+    fn from(value: FfiError) -> Self {
+        Error::Message(value.to_string())
+    }
+}
+
+enum Req {
+    Load {
+        path: PathBuf,
+        reply: Sender<Result<ImageId, Error>>,
+    },
+    ApplyXmp {
+        id: ImageId,
+        path: PathBuf,
+        reply: Sender<Result<(), Error>>,
+    },
+    SetParam {
+        id: ImageId,
+        module: String,
+        field: String,
+        value: f64,
+        reply: Sender<Result<(), Error>>,
+    },
+    GetParam {
+        id: ImageId,
+        module: String,
+        field: String,
+        reply: Sender<Result<f64, Error>>,
+    },
+    SetEnabled {
+        id: ImageId,
+        module: String,
+        enabled: bool,
+        reply: Sender<Result<(), Error>>,
+    },
+    AddModule {
+        id: ImageId,
+        module: String,
+        reply: Sender<Result<(), Error>>,
+    },
+    History {
+        id: ImageId,
+        reply: Sender<Result<String, Error>>,
+    },
+    Render {
+        id: ImageId,
+        size: RenderSize,
+        filter: Option<String>,
+        reply: Sender<Result<ImageF32, Error>>,
+    },
+    PreviewOpen {
+        id: ImageId,
+        w: u32,
+        h: u32,
+        reply: Sender<Result<(), Error>>,
+    },
+    PreviewRender {
+        id: ImageId,
+        size: RenderSize,
+        reply: Sender<Result<ImageF32, Error>>,
+    },
+    PreviewClose {
+        id: ImageId,
+        reply: Sender<Result<(), Error>>,
+    },
+    PreviewStats {
+        id: ImageId,
+        reply: Sender<Result<PreviewStats, Error>>,
+    },
+    PreviewTrace {
+        on: bool,
+        reply: Sender<Result<(), Error>>,
+    },
+    Swap {
+        op: String,
+        func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+        reply: Sender<Result<(), Error>>,
+    },
+    Unswap {
+        op: String,
+        reply: Sender<Result<(), Error>>,
+    },
+    Shutdown,
+}
+
+/// Pipe-cache counters of the persistent preview (cumulative since open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewStats {
+    /// Cache lines reused (module outputs not recomputed).
+    pub hits: u64,
+    /// Cache lookups.
+    pub tests: u64,
+    /// `preview_render` runs.
+    pub runs: u64,
+    /// Revision tag of the last completed render.
+    pub revision: u64,
+}
+
+struct State {
+    bridge: Bridge,
+    cache: PathBuf,
+    imports: u64,
+    buf: Vec<f32>,
+    preview: Option<(i32, u32, u32)>,
+    revision: u64,
+    /// Stable allocations. The C user pointer is the Hook; it stays put
+    /// until unswap, which the shim will not overlap with a callback.
+    hooks: HashMap<String, Box<Hook>>,
+}
+
+struct Hook {
+    func: RwLock<Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>>,
+}
+
+struct Inner {
+    tx: Sender<Req>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Req::Shutdown);
+        if let Ok(mut slot) = self.join.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// The darktable pipeline. Clone shares the same engine thread.
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+impl Engine {
+    /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
+    /// Imports are copied under `cache_dir` before darktable sees them.
+    pub fn start(
+        runtime_dir: impl AsRef<Path>,
+        config_dir: impl AsRef<Path>,
+        cache_dir: impl AsRef<Path>,
+    ) -> Result<Self, Error> {
+        let runtime = abs_path(runtime_dir.as_ref());
+        let config = abs_path(config_dir.as_ref());
+        let cache = abs_path(cache_dir.as_ref());
+        let bin = runtime.join("bin");
+        let dll = bin.join("dtbridge.dll");
+        let lib = bin.join("libdarktable.dll");
+        let datadir = runtime.join("share").join("darktable");
+        let modules = runtime.join("lib").join("darktable");
+        for (label, path) in [
+            ("dtbridge.dll", dll.as_path()),
+            ("libdarktable.dll", lib.as_path()),
+        ] {
+            if !path.is_file() {
+                return Err(Error::Message(format!(
+                    "{label} is missing at {} — run stage_runtime.ps1",
+                    path.display()
+                )));
+            }
+        }
+        if !datadir.is_dir() {
+            return Err(Error::Message(format!(
+                "darktable datadir is missing at {}",
+                datadir.display()
+            )));
+        }
+        if !modules.is_dir() {
+            return Err(Error::Message(format!(
+                "darktable moduledir is missing at {}",
+                modules.display()
+            )));
+        }
+        fs::create_dir_all(&config)?;
+        fs::create_dir_all(cache.join("lx-imports"))?;
+        ffi::prepare_dll_search(&bin)?;
+
+        let datadir_s = path_str(&datadir)?;
+        let config_s = path_str(&config)?;
+        let cache_s = path_str(&cache)?;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("lx-dtbridge".into())
+            .spawn(move || engine_main(dll, datadir_s, config_s, cache_s, cache, rx, ready_tx))
+            .map_err(|e| Error::Message(format!("failed to spawn the engine thread: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                inner: Arc::new(Inner {
+                    tx,
+                    join: Mutex::new(Some(join)),
+                }),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(Error::Stopped)
+            }
+        }
+    }
+
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<ImageId, Error> {
+        let path = path.as_ref().to_path_buf();
+        self.call(|reply| Req::Load { path, reply })
+    }
+
+    pub fn apply_xmp(&self, id: ImageId, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref().to_path_buf();
+        self.call(|reply| Req::ApplyXmp { id, path, reply })
+    }
+
+    pub fn set_param(&self, id: ImageId, module: &str, field: &str, value: f64) -> Result<(), Error> {
+        let module = module.to_string();
+        let field = field.to_string();
+        self.call(|reply| Req::SetParam {
+            id,
+            module,
+            field,
+            value,
+            reply,
+        })
+    }
+
+    pub fn get_param(&self, id: ImageId, module: &str, field: &str) -> Result<f64, Error> {
+        let module = module.to_string();
+        let field = field.to_string();
+        self.call(|reply| Req::GetParam {
+            id,
+            module,
+            field,
+            reply,
+        })
+    }
+
+    pub fn set_enabled(&self, id: ImageId, module: &str, enabled: bool) -> Result<(), Error> {
+        let module = module.to_string();
+        self.call(|reply| Req::SetEnabled {
+            id,
+            module,
+            enabled,
+            reply,
+        })
+    }
+
+    /// Append `module` to the image history with its default params, enabled,
+    /// at darktable's iop_order position. No-op if it is already in the history.
+    pub fn add_module(&self, id: ImageId, module: &str) -> Result<(), Error> {
+        let module = module.to_string();
+        self.call(|reply| Req::AddModule { id, module, reply })
+    }
+
+    /// Keep a persistent pipe with a module cache for `id`, rendering at most
+    /// `max_w` x `max_h`. Only one image holds a preview at a time.
+    pub fn preview_open(&self, id: ImageId, max_w: u32, max_h: u32) -> Result<(), Error> {
+        self.call(|reply| Req::PreviewOpen { id, w: max_w, h: max_h, reply })
+    }
+
+    /// Linear Rec.2020 RGBA like [`Engine::render`] at the same `Fit` size,
+    /// through the persistent pipe: edits since the last call re-run only the
+    /// changed module and what follows it. Opens (or reopens, if the size
+    /// differs) the preview on demand. `Full` is not supported.
+    pub fn preview_render(&self, id: ImageId, size: RenderSize) -> Result<ImageF32, Error> {
+        self.call(|reply| Req::PreviewRender { id, size, reply })
+    }
+
+    pub fn preview_close(&self, id: ImageId) -> Result<(), Error> {
+        self.call(|reply| Req::PreviewClose { id, reply })
+    }
+
+    pub fn preview_stats(&self, id: ImageId) -> Result<PreviewStats, Error> {
+        self.call(|reply| Req::PreviewStats { id, reply })
+    }
+
+    /// Print darktable's per-module pipe trace (stderr). Debug aid.
+    pub fn preview_trace(&self, on: bool) -> Result<(), Error> {
+        self.call(|reply| Req::PreviewTrace { on, reply })
+    }
+
+    /// Replace `op`'s CPU `process_plain` with `process`.
+    ///
+    /// The callback runs on the thread darktable uses for that piece, with
+    /// the swap table's reader lock held. It must not call back into this
+    /// engine. A second call for the same op replaces the callback. The
+    /// module is kept off OpenCL, and the preview cache is flushed.
+    pub fn swap_process(
+        &self,
+        op: &str,
+        process: Box<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+    ) -> Result<(), Error> {
+        let op = op.to_string();
+        let func = Arc::from(process);
+        self.call(|reply| Req::Swap { op, func, reply })
+    }
+
+    /// Restore `op`'s CPU process. Does nothing if `op` is not swapped.
+    /// After it returns, the callback will not run again.
+    pub fn unswap_process(&self, op: &str) -> Result<(), Error> {
+        let op = op.to_string();
+        self.call(|reply| Req::Unswap { op, reply })
+    }
+
+    pub fn history(&self, id: ImageId) -> Result<String, Error> {
+        self.call(|reply| Req::History { id, reply })
+    }
+
+    /// Linear Rec.2020 RGBA, alpha 0. `Full` is the high-quality export.
+    pub fn render(&self, id: ImageId, size: RenderSize) -> Result<ImageF32, Error> {
+        self.call(|reply| Req::Render {
+            id,
+            size,
+            filter: None,
+            reply,
+        })
+    }
+
+    /// Pipe tap. `until` is darktable's export filter, for example `pre:exposure`
+    /// (modules after that op are disabled; the op itself still runs if enabled).
+    pub fn render_until(&self, id: ImageId, until: &str, size: RenderSize) -> Result<ImageF32, Error> {
+        let filter = until.to_string();
+        self.call(|reply| Req::Render {
+            id,
+            size,
+            filter: Some(filter),
+            reply,
+        })
+    }
+
+    fn call<T>(&self, make: impl FnOnce(Sender<Result<T, Error>>) -> Req) -> Result<T, Error> {
+        let (tx, rx) = mpsc::channel();
+        self.inner.tx.send(make(tx)).map_err(|_| Error::Stopped)?;
+        rx.recv().map_err(|_| Error::Stopped)?
+    }
+}
+
+fn engine_main(
+    dll: PathBuf,
+    datadir: String,
+    config: String,
+    cache_s: String,
+    cache: PathBuf,
+    rx: Receiver<Req>,
+    ready: Sender<Result<(), Error>>,
+) {
+    let mut bridge = match Bridge::open(&dll) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = ready.send(Err(e.into()));
+            return;
+        }
+    };
+    if let Err(e) = bridge.init(&datadir, &config, &cache_s) {
+        let _ = ready.send(Err(e.into()));
+        return;
+    }
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    let mut state = State {
+        bridge,
+        cache,
+        imports: 0,
+        buf: Vec::new(),
+        preview: None,
+        revision: 0,
+        hooks: HashMap::new(),
+    };
+    while let Ok(req) = rx.recv() {
+        if matches!(req, Req::Shutdown) {
+            break;
+        }
+        dispatch(&mut state, req);
+    }
+    release_swaps(&mut state);
+}
+
+fn dispatch(state: &mut State, req: Req) {
+    match req {
+        Req::Load { path, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| import_and_load(state, &path)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::ApplyXmp { id, path, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let text = path_str(&path)?;
+                state.bridge.apply_xmp(id.0, &text)?;
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::SetParam {
+            id,
+            module,
+            field,
+            value,
+            reply,
+        } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.bridge.set_param(id.0, &module, &field, value)?;
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::GetParam {
+            id,
+            module,
+            field,
+            reply,
+        } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| state.bridge.get_param(id.0, &module, &field).map_err(Error::from)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::SetEnabled {
+            id,
+            module,
+            enabled,
+            reply,
+        } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.bridge.set_enabled(id.0, &module, enabled)?;
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::AddModule { id, module, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.bridge.add_module(id.0, &module)?;
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::History { id, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| state.bridge.history(id.0).map_err(Error::from)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::Render {
+            id,
+            size,
+            filter,
+            reply,
+        } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                render_image(state, id.0, size, filter.as_deref())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::PreviewOpen { id, w, h, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| preview_open(state, id.0, w, h)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::PreviewRender { id, size, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| preview_render(state, id.0, size)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::PreviewClose { id, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.bridge.preview_close(id.0)?;
+                if state.preview.map(|p| p.0) == Some(id.0) {
+                    state.preview = None;
+                }
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::PreviewStats { id, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let (hits, tests, runs, revision) = state.bridge.preview_stats(id.0)?;
+                Ok(PreviewStats {
+                    hits: hits.max(0) as u64,
+                    tests: tests.max(0) as u64,
+                    runs: runs.max(0) as u64,
+                    revision: revision.max(0) as u64,
+                })
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::PreviewTrace { on, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.bridge.trace_pipe(on);
+                Ok(())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::Swap { op, func, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| install_swap(state, &op, func)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::Unswap { op, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| remove_swap(state, &op)));
+            let _ = reply.send(flatten(result));
+        }
+        Req::Shutdown => {}
+    }
+}
+
+fn install_swap(
+    state: &mut State,
+    op: &str,
+    func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+) -> Result<(), Error> {
+    if let Some(hook) = state.hooks.get(op) {
+        *hook.func.write().unwrap_or_else(|err| err.into_inner()) = func;
+        let hook_ref: &Hook = hook;
+        let user = (hook_ref as *const Hook) as *mut c_void;
+        state.bridge.swap_process(op, process_trampoline, user)?;
+        return Ok(());
+    }
+    let hook = Box::new(Hook {
+        func: RwLock::new(func),
+    });
+    let user = (&*hook as *const Hook) as *mut c_void;
+    state.bridge.swap_process(op, process_trampoline, user)?;
+    state.hooks.insert(op.to_string(), hook);
+    Ok(())
+}
+
+fn remove_swap(state: &mut State, op: &str) -> Result<(), Error> {
+    if !state.hooks.contains_key(op) {
+        return Ok(());
+    }
+    state.bridge.unswap_process(op)?;
+    state.hooks.remove(op);
+    Ok(())
+}
+
+fn release_swaps(state: &mut State) {
+    let ops: Vec<String> = state.hooks.keys().cloned().collect();
+    for op in ops {
+        if let Err(err) = state.bridge.unswap_process(&op) {
+            eprintln!("[lx-dtbridge] unswap {op} during shutdown: {err}");
+        }
+        state.hooks.remove(&op);
+    }
+}
+
+fn roi_from(roi: &CRoi) -> Roi {
+    Roi {
+        x: roi.x,
+        y: roi.y,
+        width: roi.width,
+        height: roi.height,
+        scale: roi.scale,
+    }
+}
+
+fn plane_len(width: i32, height: i32, channels: i32) -> Option<usize> {
+    if width < 0 || height < 0 || channels < 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels as usize)
+}
+
+/// Safety: `user` is a `Hook` kept alive by the shim's reader lock, which is
+/// held for this whole call. `in_ptr` / `out_ptr` cover `roi * channels` floats
+/// when the counts are non-zero. `data` covers `data_size` bytes.
+unsafe extern "C" fn process_trampoline(
+    in_ptr: *const f32,
+    out_ptr: *mut f32,
+    roi_in: *const CRoi,
+    roi_out: *const CRoi,
+    iscale: f32,
+    channels: i32,
+    data: *const c_void,
+    data_size: usize,
+    user: *mut c_void,
+) {
+    if user.is_null() || roi_in.is_null() || roi_out.is_null() {
+        return;
+    }
+    let hook = unsafe { &*(user as *const Hook) };
+    let ri = unsafe { &*roi_in };
+    let ro = unsafe { &*roi_out };
+    let Some(in_n) = plane_len(ri.width, ri.height, channels) else {
+        return;
+    };
+    let Some(out_n) = plane_len(ro.width, ro.height, channels) else {
+        return;
+    };
+    if (in_n > 0 && in_ptr.is_null()) || (out_n > 0 && out_ptr.is_null()) {
+        return;
+    }
+    let input = if in_n == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(in_ptr, in_n) }
+    };
+    let output = if out_n == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_ptr, out_n) }
+    };
+    let bytes = if data.is_null() || data_size == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data as *const u8, data_size) }
+    };
+    let func = {
+        let guard = hook.func.read().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
+    };
+    let run = || {
+        func(ProcessArgs {
+            input,
+            output,
+            roi_in: roi_from(ri),
+            roi_out: roi_from(ro),
+            iscale,
+            channels,
+            data: bytes,
+        });
+    };
+    if panic::catch_unwind(AssertUnwindSafe(run)).is_err() {
+        eprintln!("[lx-dtbridge] swapped process panicked; copying the input through");
+        let n = input.len().min(output.len());
+        output[..n].copy_from_slice(&input[..n]);
+    }
+}
+
+fn preview_open(state: &mut State, id: i32, w: u32, h: u32) -> Result<(), Error> {
+    state.bridge.preview_open(id, dim_i32(w)?, dim_i32(h)?)?;
+    state.preview = Some((id, w, h));
+    Ok(())
+}
+
+fn preview_render(state: &mut State, id: i32, size: RenderSize) -> Result<ImageF32, Error> {
+    let (w, h) = match size {
+        RenderSize::Fit(w, h) if w > 0 && h > 0 => (w, h),
+        _ => return Err(Error::Message("preview_render needs a Fit size with both axes > 0".into())),
+    };
+    if state.preview != Some((id, w, h)) {
+        preview_open(state, id, w, h)?;
+    }
+    ensure_buf(&mut state.buf, size)?;
+    state.revision += 1;
+    let rev = state.revision as i64;
+    let (ow, oh) = match state.bridge.preview_render(id, &mut state.buf, rev) {
+        Ok(wh) => wh,
+        Err(FfiError::TooSmall { floats, .. }) => {
+            if floats <= state.buf.len() {
+                return Err(Error::Message("preview buffer was large enough but the shim rejected it".into()));
+            }
+            state.buf.resize(floats, 0.0);
+            state.bridge.preview_render(id, &mut state.buf, rev)?
+        }
+        Err(other) => return Err(other.into()),
+    };
+    if ow <= 0 || oh <= 0 {
+        return Err(Error::Message(format!("preview returned non-positive size {ow}x{oh}")));
+    }
+    let n = (ow as usize) * (oh as usize) * 4;
+    if n > state.buf.len() {
+        return Err(Error::Message("preview size exceeds the buffer".into()));
+    }
+    ImageF32::new(ow as u32, oh as u32, 4, state.buf[..n].to_vec()).map_err(|e| Error::Message(e.to_string()))
+}
+
+fn flatten<T>(result: thread::Result<Result<T, Error>>) -> Result<T, Error> {
+    match result {
+        Ok(value) => value,
+        Err(_) => Err(Error::Message(
+            "engine thread panicked; the darktable call was aborted".into(),
+        )),
+    }
+}
+
+fn import_and_load(state: &mut State, src: &Path) -> Result<ImageId, Error> {
+    let dst = copy_into_cache(state, src)?;
+    let text = path_str(&dst)?;
+    let id = state.bridge.load_image(&text)?;
+    Ok(ImageId(id))
+}
+
+/// Copy `src` under the cache. Darktable only ever opens this copy.
+fn copy_into_cache(state: &mut State, src: &Path) -> Result<PathBuf, Error> {
+    let name = src.file_name().ok_or_else(|| {
+        Error::Message(format!("path has no file name: {}", src.display()))
+    })?;
+    state.imports += 1;
+    let dir = state.cache.join("lx-imports").join(state.imports.to_string());
+    fs::create_dir_all(&dir)?;
+    let dst = dir.join(name);
+    let n = fs::copy(src, &dst)?;
+    if n == 0 {
+        return Err(Error::Message(format!(
+            "refusing to import an empty file: {}",
+            src.display()
+        )));
+    }
+    let src_len = fs::metadata(src)?.len();
+    if n != src_len {
+        return Err(Error::Message(format!(
+            "copy of {} was {n} bytes, source is {src_len}",
+            src.display()
+        )));
+    }
+    remove_sidecar(&dst);
+    Ok(dst)
+}
+
+fn remove_sidecar(raw: &Path) {
+    let mut xmp = OsString::from(raw.as_os_str());
+    xmp.push(".xmp");
+    let _ = fs::remove_file(PathBuf::from(xmp));
+}
+
+fn render_image(
+    state: &mut State,
+    id: i32,
+    size: RenderSize,
+    filter: Option<&str>,
+) -> Result<ImageF32, Error> {
+    let (max_w, max_h) = match size {
+        RenderSize::Full => (0, 0),
+        RenderSize::Fit(w, h) => (dim_i32(w)?, dim_i32(h)?),
+    };
+    ensure_buf(&mut state.buf, size)?;
+    let rendered = match state.bridge.render_filter(id, max_w, max_h, filter, &mut state.buf) {
+        Ok(wh) => wh,
+        Err(FfiError::TooSmall { floats, .. }) => {
+            if floats <= state.buf.len() {
+                return Err(Error::Message(
+                    "render buffer was large enough but the shim still rejected it".into(),
+                ));
+            }
+            state.buf.resize(floats, 0.0);
+            state
+                .bridge
+                .render_filter(id, max_w, max_h, filter, &mut state.buf)?
+        }
+        Err(other) => return Err(other.into()),
+    };
+    let (w, h) = rendered;
+    if w <= 0 || h <= 0 {
+        return Err(Error::Message(format!("render returned non-positive size {w}x{h}")));
+    }
+    let n = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| Error::Message("render size overflow".into()))?;
+    if n > state.buf.len() {
+        return Err(Error::Message("render size exceeds the buffer".into()));
+    }
+    ImageF32::new(w as u32, h as u32, 4, state.buf[..n].to_vec())
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
+fn ensure_buf(buf: &mut Vec<f32>, size: RenderSize) -> Result<(), Error> {
+    let need = match size {
+        RenderSize::Full => FULL_FLOATS,
+        RenderSize::Fit(w, h) => {
+            if w == 0 || h == 0 {
+                let edge = (w.max(h).max(1) as usize).saturating_mul(2);
+                edge.saturating_mul(edge).saturating_mul(4).max(4)
+            } else {
+                (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| Error::Message("render size overflow".into()))?
+            }
+        }
+    };
+    if buf.len() < need {
+        buf.resize(need, 0.0);
+    }
+    Ok(())
+}
+
+fn dim_i32(v: u32) -> Result<i32, Error> {
+    i32::try_from(v).map_err(|_| Error::Message(format!("render dimension {v} does not fit in i32")))
+}
+
+fn abs_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_str(path: &Path) -> Result<String, Error> {
+    path.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| Error::Message(format!("path is not utf-8: {}", path.display())))
+}

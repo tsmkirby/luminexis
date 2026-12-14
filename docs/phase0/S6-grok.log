@@ -1,0 +1,22 @@
+﻿A Rust process can drive darktable 5.6.2 in-process and get back linear Rec.2020 RGBA that is bit-identical to the S3 `darktable-cli` oracle. The code is in `spikes/s6_dt_bridge`; measurements are in `docs/phase0/S6-result.md`.
+
+`dtbridge.dll` is a small C shim over the S4 build. The Rust crate loads it with `LoadLibraryExW` and does not link GTK. `dtb_init` calls `dt_init` with the GUI off, OpenCL off, an in-memory library, and absolute `--datadir` / `--moduledir`, so the executable does not have to sit next to `libdarktable.dll`. Fixture hashes were unchanged. No GUI was opened.
+
+**Oracle** (max abs 0, alpha 0 on all six cases):
+
+| case | bridge | darktable-cli |
+|---|---:|---:|
+| leica stock, 5976×3984 | 0.685 s | 6.722 s |
+| leica exposure +1 EV | 0.616 s | 7.192 s |
+| leica color balance rgb sat +25% | 1.148 s | 7.930 s |
+| canon stock, 5496×3670 | 0.501 s | 5.803 s |
+| canon exposure +1 EV | 0.452 s | 5.629 s |
+| canon color balance rgb sat +25% | 0.902 s | 5.702 s |
+
+Init is 0.447 s. Writing all seven exposure fields through introspection matches the exposure XMP with max abs 0. Setting sigmoid `contrast` to 3 reads back 3 and changes the 1600 px preview by about 0.30 max abs.
+
+**Slider** at 1600 px wide, 50 exposure edits: render p50 / p95 is 0.233 / 0.241 s on the Leica and 0.173 / 0.183 s on the Canon. After the first develop load, `dtb_set_param` is about 0.6 ms. Canon lands at 1599 px because the pipe scale is floored.
+
+**Module seam.** Scaling the final Rec.2020 export does not reproduce exposure (Leica max abs 0.540, Canon 0.150): exposure runs in scene-linear RGB before sigmoid and colorout, and with the stock compensations its effective EV is not the field alone. Tapping the pipe at `pre:exposure` with a pure ×2 (`exposure = 1`, black 0, compensations off) matches a Rust multiply on all four channels with max abs 0. A module can be swapped for Rust only at its place in the pipe.
+
+The ABI is the struct layouts of darktable commit `20891f6`. An upgrade means a rebuild and another oracle diff, not a drop-in DLL swap.

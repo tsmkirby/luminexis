@@ -1,0 +1,11 @@
+[package]
+name = "module_oracle"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+dt_bridge = { path = "../../spikes/s6_dt_bridge" }
+
+[workspace]

@@ -1,0 +1,3167 @@
+﻿codex : Reading additional input from stdin...
+At line:1 char:440
++ ... X4.md -Raw; codex exec -m gpt-6-luna -s workspace-write --skip-git-re ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Reading additional input from stdin...:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+OpenAI Codex v0.168.0
+--------
+workdir: C:\Dev\LUMINEXIS
+model: gpt-6-luna
+provider: openai
+approval: never
+sandbox: workspace-write [workdir, /tmp, $TMPDIR]
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a270bd-b296-7ad1-98c5-bbed422641f3
+--------
+user
+# S2, round 4 (Luna): the wheel table precision
+
+Diagnosis (by Opus, measured on the Python reference):
+- The histogram is sensitive to the wheel lookup table at the 1e-4 degree level. Shifting ChromaScope's
+  `_WHEEL_LUT` by 1e-4 degrees gives L1 1.2e-4; by 1e-3, L1 1.2e-3.
+- Rust's remaining L1 of 4.7e-4 therefore points to a Rust `oklab_to_wheel` or table that is off by a few 1e-4
+  degrees. The old wheel test (0.01 degrees) could not see that. It is now tightened to 1e-5 degrees in
+  tests/oracle.rs line 64; leave it.
+
+Make the Rust wheel mapping match ChromaScope to 1e-5 degrees by reproducing exactly
+`chromascope/color/wheel.py::_build`:
+- `colorsys.hsv_to_rgb(w/360, 1, 1)` in float64, for w = 0, 0.25, ... 359.75;
+- `srgb_decode`: check its dtype; `chromascope/color/__init__.py` `srgb_decode` returns float32, so emulate that
+  rounding;
+- `@ SRGB_TO_XYZ.T` (float64 matrix from the primaries);
+- `xyz_to_oklab`: check its exact dtype path;
+- degrees(arctan2) % 360, `np.unwrap`, `np.maximum.accumulate`, plus `arange * 1e-9`;
+- `oklab_to_wheel`: `OK0 + (h - OK0) % 360`, then `np.interp` over the extended tables, then % 360.
+
+Then build `_WHEEL_LUT` exactly as `harmony/probe.py` line ~49 does: `oklab_to_wheel(np.arange(0, 360.01, 0.01))`,
+`np.unwrap` in radians, then cast to float32.
+
+Get `cargo test --release --offline` fully green WITHOUT loosening anything, and confirm that the fit scores and
+rotations then also pass. Update docs/phase0/S2-result.md with the final errors and every bug found.
+
+codex
+I’ll trace the Python wheel construction and the Rust implementation side by side, then adjust the Rust numeric path 
+to match the reference’s dtypes and interpolation steps. I’ll leave the tightened test intact, run the requested 
+offline release suite, and record the final errors and bugs in the S2 result doc.
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'rg -n "WHEEL_LUT|oklab_to_wheel|def 
+_build|srgb_decode|xyz_to_oklab" .' in C:\Dev\LUMINEXIS
+ succeeded in 576ms:
+.\spikes\s2_chroma_rs\tests\oracle.rs:31:        a.extend(colour::srgb_decode(v));
+.\spikes\s2_chroma_rs\tests\oracle.rs:32:        x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));
+.\spikes\s2_chroma_rs\tests\oracle.rs:62:        back.push(wheel.oklab_to_wheel(h) as f32)
+.\docs\phase0\SPIKES.md:26:  - the standard-wheel mapping (`oklab_to_wheel` / `wheel_to_oklab`);
+.\docs\phase0\S2-luna.log:114:  - the standard-wheel mapping (`oklab_to_wheel` / `wheel_to_oklab`);
+.\docs\phase0\S2-luna.log:433:def srgb_decode(v: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna.log:484:            return srgb_decode(v)
+.\docs\phase0\S2-luna.log:513:def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna.log:591:`oklab_to_wheel(wheel_to_oklab(w))` returns w. Saturated sRGB blue is wheel 240Â° but 
+its real OKLab hue sits in
+.\docs\phase0\S2-luna.log:592:the dip, which the rising part of the curve already passed near wheel 227Â°. 
+`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna.log:602:from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna.log:608:def _build() -> tuple[np.ndarray, np.ndarray]:
+.\docs\phase0\S2-luna.log:610:    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna.log:635:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna.log:671:OKLab uses the same matrices as `xyz_to_oklab`. Wheel hue is `oklab_to_wheel` exactly 
+inside 0.03Â° of
+.\docs\phase0\S2-luna.log:692:from ..color.wheel import BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna.log:712:# filled with `oklab_to_wheel` itself (see `_wheel`).
+.\docs\phase0\S2-luna.log:714:_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+.\docs\phase0\S2-luna.log:715:    oklab_to_wheel(np.arange(0.0, 360.0 + _WHEEL_STEP, 
+_WHEEL_STEP))))).astype(np.float32)
+.\docs\phase0\S2-luna.log:774:    """Wheel hue before wrapping, with `oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna.log:783:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna.log:785:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - frac) + _WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna.log:791:        wheel[need] = np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna.log:801:    """0.01Â° lookup, with `oklab_to_wheel` on the blue envelope. See 
+`_interpolate_wheel`."""
+.\docs\phase0\S2-luna.log:1800:        # oklab_to_wheel: OK0 + (h - OK0) mod 360, then interp, then mod 360.
+.\docs\phase0\S2-luna.log:1872:    """OKLab and standard-wheel hue for encoded sRGB. Wheel matches ``oklab_to_wheel`` 
+to 0.02Â°."""
+.\docs\phase0\S2-luna.log:2719:    """Wheel hue before wrapping, with `oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna.log:2728:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna.log:2730:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - frac) + _WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna.log:2736:        wheel[need] = np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna.log:2746:    """0.01Â° lookup, with `oklab_to_wheel` on the blue envelope. See 
+`_interpolate_wheel`."""
+.\docs\phase0\S2-luna.log:3159:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:3160:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:3177:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:3179:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:3182:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:3185:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:3193:+    p = ColourProbe(srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32))
+.\docs\phase0\S2-luna.log:3512:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:3513:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:3530:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:3532:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:3535:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:3538:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:3546:+    p = ColourProbe(srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32))
+.\docs\phase0\S2-luna.log:3577:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:3582:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:3583:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:3617:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:3619:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:3620:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:3655:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:3662:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+f64).atan2(lab[1] as f64).to_degrees(); if i>0 
+.\docs\phase0\S2-luna.log:3670:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:3748:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:3749:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:3766:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:3768:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:3771:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:3774:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:3782:+    p = ColourProbe(srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32))
+.\docs\phase0\S2-luna.log:3813:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:3818:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:3819:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:3853:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:3855:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:3856:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:3891:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:3898:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+f64).atan2(lab[1] as f64).to_degrees(); if i>0 
+.\docs\phase0\S2-luna.log:3906:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:3977:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:3978:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:3995:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:3997:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:4000:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:4003:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:4011:+    p = ColourProbe(srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32))
+.\docs\phase0\S2-luna.log:4042:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:4047:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:4048:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:4082:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:4084:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:4085:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:4120:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:4126:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:4135:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:4172:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:4173:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:4190:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:4192:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:4195:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:4198:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:4206:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:4239:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:4244:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:4245:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:4279:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:4281:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:4282:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:4317:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:4323:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:4332:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:4375:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:4376:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:4393:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:4395:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:4398:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:4401:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:4409:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:4442:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:4447:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:4448:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:4482:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:4484:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:4485:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:4520:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:4526:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:4535:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:4556:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));y.extend(col
+our::srgb_to_oklab(v));}assert!
+.\docs\phase0\S2-luna.log:4562:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as 
+.\docs\phase0\S2-luna.log:4633:def srgb_decode(v: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna.log:4694:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:4695:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:4712:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:4714:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:4717:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:4720:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:4728:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:4761:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:4766:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:4767:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:4801:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:4803:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:4804:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:4839:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:4845:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:4854:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:4875:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));y.extend(col
+our::srgb_to_oklab(v));}assert!
+.\docs\phase0\S2-luna.log:4881:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as 
+.\docs\phase0\S2-luna.log:4910:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as f32)}as...
+.\docs\phase0\S2-luna.log:4925:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as 
+.\docs\phase0\S2-luna.log:4934:6 | ...;back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as 
+.\docs\phase0\S2-luna.log:4950:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x.into())) as 
+.\docs\phase0\S2-luna.log:4999:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:5000:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:5017:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:5019:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:5022:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:5025:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:5033:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:5066:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:5071:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:5072:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:5106:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:5108:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:5109:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:5144:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:5150:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:5159:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:5180:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));y.extend(col
+our::srgb_to_oklab(v));}assert!
+.\docs\phase0\S2-luna.log:5186:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna.log:5454:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:5455:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:5472:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:5474:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:5477:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:5480:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:5488:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:5521:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:5526:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:5527:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:5614:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:5616:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:5617:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:5652:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:5658:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:5667:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:5688:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));y.extend(col
+our::srgb_to_oklab(v));}assert!
+.\docs\phase0\S2-luna.log:5694:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna.log:5806:+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna.log:5807:+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna.log:5824:+lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna.log:5826:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna.log:5829:+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna.log:5832:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna.log:5840:+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna.log:5873:+pub fn srgb_decode(v:Rgb)->Rgb { v.map(|x| {let a=x.abs(); x.signum()*if a<=0.04045 
+{a/12.92} else 
+.\docs\phase0\S2-luna.log:5878:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna.log:5879:+pub fn srgb_to_oklab(v:Rgb)->Rgb {xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna.log:5966:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna.log:5968:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 {let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna.log:5969:f64).to_degrees().rem_euclid(360.0);let b=wheel.oklab_to_wheel(h).floor() as 
+usize%360;hist[b]+=c as f64;}} let 
+.\docs\phase0\S2-luna.log:6004:+use crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna.log:6010:f32,0.0,1.0],_=>[1.0,0.0,(1.0-t) as f32]}; let 
+lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna.log:6019:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna.log:6040:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));y.extend(col
+our::srgb_to_oklab(v));}assert!
+.\docs\phase0\S2-luna.log:6046:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna-r4.log:24:  `_WHEEL_LUT` by 1e-4 degrees gives L1 1.2e-4; by 1e-3, L1 1.2e-3.
+.\docs\phase0\S2-luna-r4.log:25:- Rust's remaining L1 of 4.7e-4 therefore points to a Rust `oklab_to_wheel` or table 
+that is off by a few 1e-4
+.\docs\phase0\S2-luna-r4.log:32:- `srgb_decode`: check its dtype; `chromascope/color/__init__.py` `srgb_decode` 
+returns float32, so emulate that
+.\docs\phase0\S2-luna-r4.log:35:- `xyz_to_oklab`: check its exact dtype path;
+.\docs\phase0\S2-luna-r4.log:37:- `oklab_to_wheel`: `OK0 + (h - OK0) % 360`, then `np.interp` over the extended 
+tables, then % 360.
+.\docs\phase0\S2-luna-r4.log:39:Then build `_WHEEL_LUT` exactly as `harmony/probe.py` line ~49 does: 
+`oklab_to_wheel(np.arange(0, 360.01, 0.01))`,
+.\docs\phase0\S2-luna-r3.log:26:     where hues within the window use the exact `oklab_to_wheel` instead of the table;
+.\docs\phase0\S2-luna-r3.log:111:.\spikes\s2_chroma_rs\export_oracle.py:9:from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, 
+.\docs\phase0\S2-luna-r3.log:113:.\spikes\s2_chroma_rs\export_oracle.py:10:from chromascope.color.wheel import 
+oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:114:.\spikes\s2_chroma_rs\export_oracle.py:29:lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:116:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:118:save("wheel_roundtrip", oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:152:.\spikes\s2_chroma_rs\FIX3.md:7:     where hues within the window use the exact 
+`oklab_to_wheel` instead of the table;
+.\docs\phase0\S2-luna-r3.log:189:.\spikes\s2_chroma_rs\tests\oracle.rs:62:        back.push(wheel.oklab_to_wheel(h) as 
+f32)
+.\docs\phase0\S2-luna-r3.log:195:.\docs\phase0\SPIKES.md:26:  - the standard-wheel mapping (`oklab_to_wheel` / 
+`wheel_to_oklab`);
+.\docs\phase0\S2-luna-r3.log:213:.\spikes\s2_chroma_rs\src\wheel.rs:1:use crate::colour::{linear_to_xyz, srgb_decode, 
+xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:214:.\spikes\s2_chroma_rs\src\wheel.rs:26:            let lab = 
+xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:216:.\spikes\s2_chroma_rs\src\wheel.rs:66:    pub fn oklab_to_wheel(&self, h: f64) -> f64 
+{
+.\docs\phase0\S2-luna-r3.log:234:.\docs\phase0\S2-luna.log:114:  - the standard-wheel mapping (`oklab_to_wheel` / 
+`wheel_to_oklab`);
+.\docs\phase0\S2-luna-r3.log:251:.\docs\phase0\S2-luna.log:513:def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:255:.\docs\phase0\S2-luna.log:591:`oklab_to_wheel(wheel_to_oklab(w))` returns w. 
+Saturated sRGB blue is wheel 240Â° but 
+.\docs\phase0\S2-luna-r3.log:258:`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r3.log:259:.\docs\phase0\S2-luna.log:602:from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:260:.\docs\phase0\S2-luna.log:610:    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r3.log:261:.\docs\phase0\S2-luna.log:635:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:264:.\docs\phase0\S2-luna.log:671:OKLab uses the same matrices as `xyz_to_oklab`. Wheel 
+hue is `oklab_to_wheel` exactly 
+.\docs\phase0\S2-luna-r3.log:268:.\docs\phase0\S2-luna.log:692:from ..color.wheel import BLUE_ENVELOPE_OKLAB, 
+oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:269:.\docs\phase0\S2-luna.log:712:# filled with `oklab_to_wheel` itself (see `_wheel`).
+.\docs\phase0\S2-luna-r3.log:270:.\docs\phase0\S2-luna.log:714:_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+.\docs\phase0\S2-luna-r3.log:271:.\docs\phase0\S2-luna.log:715:    oklab_to_wheel(np.arange(0.0, 360.0 + _WHEEL_STEP, 
+.\docs\phase0\S2-luna-r3.log:276:.\docs\phase0\S2-luna.log:774:    """Wheel hue before wrapping, with `oklab_to_wheel` 
+on the blue envelope.
+.\docs\phase0\S2-luna-r3.log:279:.\docs\phase0\S2-luna.log:783:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna-r3.log:280:.\docs\phase0\S2-luna.log:785:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - 
+frac) + _WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna-r3.log:281:.\docs\phase0\S2-luna.log:791:        wheel[need] = 
+np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna-r3.log:284:.\docs\phase0\S2-luna.log:801:    """0.01Â° lookup, with `oklab_to_wheel` on the blue 
+envelope. See 
+.\docs\phase0\S2-luna-r3.log:350:.\docs\phase0\S2-luna.log:1800:        # oklab_to_wheel: OK0 + (h - OK0) mod 360, 
+then interp, then mod 360.
+.\docs\phase0\S2-luna-r3.log:362:.\docs\phase0\S2-luna.log:1872:    """OKLab and standard-wheel hue for encoded sRGB. 
+Wheel matches ``oklab_to_wheel`` 
+.\docs\phase0\S2-luna-r3.log:420:.\docs\phase0\S2-luna.log:2719:    """Wheel hue before wrapping, with 
+`oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna-r3.log:423:.\docs\phase0\S2-luna.log:2728:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna-r3.log:424:.\docs\phase0\S2-luna.log:2730:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - 
+frac) + _WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna-r3.log:425:.\docs\phase0\S2-luna.log:2736:        wheel[need] = 
+np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna-r3.log:428:.\docs\phase0\S2-luna.log:2746:    """0.01Â° lookup, with `oklab_to_wheel` on the 
+blue envelope. See 
+.\docs\phase0\S2-luna-r3.log:451:.\docs\phase0\S2-luna.log:3159:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:452:.\docs\phase0\S2-luna.log:3160:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:453:.\docs\phase0\S2-luna.log:3179:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:455:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:458:.\docs\phase0\S2-luna.log:3185:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:460:.\docs\phase0\S2-luna.log:3512:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:461:.\docs\phase0\S2-luna.log:3513:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:462:.\docs\phase0\S2-luna.log:3532:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:464:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:467:.\docs\phase0\S2-luna.log:3538:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:468:.\docs\phase0\S2-luna.log:3582:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:469:.\docs\phase0\S2-luna.log:3583:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:473:.\docs\phase0\S2-luna.log:3617:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:474:.\docs\phase0\S2-luna.log:3619:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:475:.\docs\phase0\S2-luna.log:3620:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:483:.\docs\phase0\S2-luna.log:3655:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:484:.\docs\phase0\S2-luna.log:3662:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let 
+mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:488:.\docs\phase0\S2-luna.log:3670:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:489:.\docs\phase0\S2-luna.log:3748:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:490:.\docs\phase0\S2-luna.log:3749:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:491:.\docs\phase0\S2-luna.log:3768:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:493:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:496:.\docs\phase0\S2-luna.log:3774:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:497:.\docs\phase0\S2-luna.log:3818:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:498:.\docs\phase0\S2-luna.log:3819:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:502:.\docs\phase0\S2-luna.log:3853:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:503:.\docs\phase0\S2-luna.log:3855:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:504:.\docs\phase0\S2-luna.log:3856:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:512:.\docs\phase0\S2-luna.log:3891:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:513:.\docs\phase0\S2-luna.log:3898:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let 
+mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:517:.\docs\phase0\S2-luna.log:3906:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:518:.\docs\phase0\S2-luna.log:3977:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:519:.\docs\phase0\S2-luna.log:3978:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:520:.\docs\phase0\S2-luna.log:3997:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:522:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:525:.\docs\phase0\S2-luna.log:4003:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:526:.\docs\phase0\S2-luna.log:4047:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:527:.\docs\phase0\S2-luna.log:4048:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:531:.\docs\phase0\S2-luna.log:4082:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:532:.\docs\phase0\S2-luna.log:4084:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:533:.\docs\phase0\S2-luna.log:4085:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:541:.\docs\phase0\S2-luna.log:4120:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:543:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:546:.\docs\phase0\S2-luna.log:4135:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:547:.\docs\phase0\S2-luna.log:4172:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:548:.\docs\phase0\S2-luna.log:4173:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:549:.\docs\phase0\S2-luna.log:4192:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:551:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:554:.\docs\phase0\S2-luna.log:4198:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:555:.\docs\phase0\S2-luna.log:4244:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:556:.\docs\phase0\S2-luna.log:4245:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:560:.\docs\phase0\S2-luna.log:4279:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:561:.\docs\phase0\S2-luna.log:4281:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:562:.\docs\phase0\S2-luna.log:4282:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:570:.\docs\phase0\S2-luna.log:4317:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:572:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:575:.\docs\phase0\S2-luna.log:4332:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:576:.\docs\phase0\S2-luna.log:4375:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:577:.\docs\phase0\S2-luna.log:4376:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:578:.\docs\phase0\S2-luna.log:4395:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:580:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:583:.\docs\phase0\S2-luna.log:4401:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:584:.\docs\phase0\S2-luna.log:4447:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:585:.\docs\phase0\S2-luna.log:4448:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:589:.\docs\phase0\S2-luna.log:4482:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:590:.\docs\phase0\S2-luna.log:4484:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:591:.\docs\phase0\S2-luna.log:4485:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:599:.\docs\phase0\S2-luna.log:4520:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:601:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:604:.\docs\phase0\S2-luna.log:4535:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:608:.\docs\phase0\S2-luna.log:4556:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colo
+ur::srgb_decode(v)));y.extend(col
+.\docs\phase0\S2-luna-r3.log:613:.\docs\phase0\S2-luna.log:4562:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_okla
+b(x)) as 
+.\docs\phase0\S2-luna-r3.log:619:.\docs\phase0\S2-luna.log:4694:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:620:.\docs\phase0\S2-luna.log:4695:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:621:.\docs\phase0\S2-luna.log:4714:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:623:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:626:.\docs\phase0\S2-luna.log:4720:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:627:.\docs\phase0\S2-luna.log:4766:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:628:.\docs\phase0\S2-luna.log:4767:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:632:.\docs\phase0\S2-luna.log:4801:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:633:.\docs\phase0\S2-luna.log:4803:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:634:.\docs\phase0\S2-luna.log:4804:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:642:.\docs\phase0\S2-luna.log:4839:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:644:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:647:.\docs\phase0\S2-luna.log:4854:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:651:.\docs\phase0\S2-luna.log:4875:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colo
+ur::srgb_decode(v)));y.extend(col
+.\docs\phase0\S2-luna-r3.log:656:.\docs\phase0\S2-luna.log:4881:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_okla
+b(x)) as 
+.\docs\phase0\S2-luna-r3.log:663:.\docs\phase0\S2-luna.log:4910:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_okla
+b(x)) as f32)}as...
+.\docs\phase0\S2-luna-r3.log:669:.\docs\phase0\S2-luna.log:4925:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_okla
+b(x)) as 
+.\docs\phase0\S2-luna-r3.log:670:.\docs\phase0\S2-luna.log:4934:6 | 
+...;back.push(wheel.oklab_to_wheel(wheel.wheel_to_oklab(x)) as 
+.\docs\phase0\S2-luna-r3.log:676:.\docs\phase0\S2-luna.log:4950:f32);back.push(wheel.oklab_to_wheel(wheel.wheel_to_okla
+b(x.into())) as 
+.\docs\phase0\S2-luna-r3.log:679:.\docs\phase0\S2-luna.log:4999:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:680:.\docs\phase0\S2-luna.log:5000:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:681:.\docs\phase0\S2-luna.log:5019:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:683:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:686:.\docs\phase0\S2-luna.log:5025:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:687:.\docs\phase0\S2-luna.log:5071:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:688:.\docs\phase0\S2-luna.log:5072:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:692:.\docs\phase0\S2-luna.log:5106:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:693:.\docs\phase0\S2-luna.log:5108:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:694:.\docs\phase0\S2-luna.log:5109:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:702:.\docs\phase0\S2-luna.log:5144:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:704:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:707:.\docs\phase0\S2-luna.log:5159:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:711:.\docs\phase0\S2-luna.log:5180:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colo
+ur::srgb_decode(v)));y.extend(col
+.\docs\phase0\S2-luna-r3.log:716:.\docs\phase0\S2-luna.log:5186:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna-r3.log:727:.\docs\phase0\S2-luna.log:5454:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:728:.\docs\phase0\S2-luna.log:5455:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:729:.\docs\phase0\S2-luna.log:5474:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:731:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:734:.\docs\phase0\S2-luna.log:5480:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:735:.\docs\phase0\S2-luna.log:5526:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:736:.\docs\phase0\S2-luna.log:5527:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:740:.\docs\phase0\S2-luna.log:5614:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:741:.\docs\phase0\S2-luna.log:5616:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:742:.\docs\phase0\S2-luna.log:5617:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:750:.\docs\phase0\S2-luna.log:5652:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:752:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:755:.\docs\phase0\S2-luna.log:5667:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:759:.\docs\phase0\S2-luna.log:5688:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colo
+ur::srgb_decode(v)));y.extend(col
+.\docs\phase0\S2-luna-r3.log:764:.\docs\phase0\S2-luna.log:5694:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna-r3.log:785:.\docs\phase0\S2-luna.log:5806:+from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:786:.\docs\phase0\S2-luna.log:5807:+from chromascope.color.wheel import oklab_to_wheel, 
+wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:787:.\docs\phase0\S2-luna.log:5826:+lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:789:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:792:.\docs\phase0\S2-luna.log:5832:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:793:.\docs\phase0\S2-luna.log:5878:+pub fn xyz_to_oklab(x:Rgb)->Rgb { let 
+l=dot(M1,x).map(f32::cbrt); dot(M2,l) }
+.\docs\phase0\S2-luna-r3.log:794:.\docs\phase0\S2-luna.log:5879:+pub fn srgb_to_oklab(v:Rgb)->Rgb 
+{xyz_to_oklab(linear_to_xyz(srgb_decode(v)))}
+.\docs\phase0\S2-luna-r3.log:798:.\docs\phase0\S2-luna.log:5966:+use crate::{colour::xyz_to_oklab,wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:799:.\docs\phase0\S2-luna.log:5968:l=xyz_to_oklab(*p);let c=l[1].hypot(l[2]);if c>=0.03 
+{let h=(l[2] as f64).atan2(l[1] as 
+.\docs\phase0\S2-luna-r3.log:800:.\docs\phase0\S2-luna.log:5969:f64).to_degrees().rem_euclid(360.0);let 
+b=wheel.oklab_to_wheel(h).floor() as 
+.\docs\phase0\S2-luna-r3.log:808:.\docs\phase0\S2-luna.log:6004:+use 
+crate::colour::{srgb_decode,linear_to_xyz,xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:810:lab=xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));let mut a=(lab[2] as 
+.\docs\phase0\S2-luna-r3.log:813:.\docs\phase0\S2-luna.log:6019:+ pub fn oklab_to_wheel(&self,h:f64)->f64 {let 
+.\docs\phase0\S2-luna-r3.log:817:.\docs\phase0\S2-luna.log:6040:ur::srgb_decode(v));x.extend(colour::linear_to_xyz(colo
+ur::srgb_decode(v)));y.extend(col
+.\docs\phase0\S2-luna-r3.log:822:.\docs\phase0\S2-luna.log:6046:f32);back.push(wheel.oklab_to_wheel(h) as 
+.\docs\phase0\S2-luna-r3.log:867:.\spikes\s2_chroma_rs\src\histogram.rs:1:use crate::{colour::xyz_to_oklab, 
+wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:868:.\spikes\s2_chroma_rs\src\histogram.rs:7:    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:869:.\spikes\s2_chroma_rs\src\histogram.rs:12:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:893:.\docs\phase0\S2-luna-r2.log:2314:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:895:.\docs\phase0\S2-luna-r2.log:2319:    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+.\docs\phase0\S2-luna-r3.log:897:.\docs\phase0\S2-luna-r2.log:2404:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:898:.\docs\phase0\S2-luna-r2.log:2408:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:899:.\docs\phase0\S2-luna-r2.log:2415:            let b = wheel.oklab_to_wheel(h).floor() 
+as usize % 360;
+.\docs\phase0\S2-luna-r3.log:905:.\docs\phase0\S2-luna-r2.log:2473:use crate::colour::{linear_to_xyz, srgb_decode, 
+xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:906:.\docs\phase0\S2-luna-r2.log:2498:            let lab = 
+xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:908:.\docs\phase0\S2-luna-r2.log:2538:    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+.\docs\phase0\S2-luna-r3.log:914:.\docs\phase0\S2-luna-r2.log:2609:        back.push(wheel.oklab_to_wheel(h) as f32)
+.\docs\phase0\S2-luna-r3.log:972:`xyz_to_oklab`. Wheel hue is 
+.\docs\phase0\S2-luna-r3.log:973:.\docs\phase0\S2-luna-r2.log:3090:`oklab_to_wheel` exactly inside 0.03° of
+.\docs\phase0\S2-luna-r3.log:977:BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:978:.\docs\phase0\S2-luna-r2.log:3105:C:\Dev\ChromaScope\chromascope\harmony\probe.py:47:#
+ filled with `oklab_to_wheel` 
+.\docs\phase0\S2-luna-r3.log:980:.\docs\phase0\S2-luna-r2.log:3106:C:\Dev\ChromaScope\chromascope\harmony\probe.py:50: 
+   oklab_to_wheel(np.arange(0.0, 
+.\docs\phase0\S2-luna-r3.log:987:wrapping, with `oklab_to_wheel` on the 
+.\docs\phase0\S2-luna-r3.log:989:.\docs\phase0\S2-luna-r2.log:3123:C:\Dev\ChromaScope\chromascope\harmony\probe.py:120:
+    wheel = _WHEEL_LUT[index] * 
+.\docs\phase0\S2-luna-r3.log:991:.\docs\phase0\S2-luna-r2.log:3124:_WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna-r3.log:993:np.asarray(oklab_to_wheel(hue32[need]), 
+.\docs\phase0\S2-luna-r3.log:999:`oklab_to_wheel` on the blue envelope. 
+.\docs\phase0\S2-luna-r3.log:1030:xyz_to_display_srgb, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1032:ang_diff, oklab_to_wheel, wheel_name, 
+.\docs\phase0\S2-luna-r3.log:1038:.\docs\phase0\S2-luna-r2.log:3282:C:\Dev\ChromaScope\chromascope\harmony\moves.py:129
+:    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:1040:oklab_to_wheel(np.degrees(np.arctan2(b, a)))
+.\docs\phase0\S2-luna-r3.log:1049:.\docs\phase0\S2-luna-r2.log:3299:C:\Dev\ChromaScope\chromascope\harmony\moves.py:222
+:    lab = xyz_to_oklab(flat)
+.\docs\phase0\S2-luna-r3.log:1050:.\docs\phase0\S2-luna-r2.log:3300:C:\Dev\ChromaScope\chromascope\harmony\moves.py:225
+:    wh = oklab_to_wheel(h_ok)
+.\docs\phase0\S2-luna-r3.log:1097:.\docs\phase0\S2-luna-r2.log:3723:C:\Dev\ChromaScope\chromascope\looks\cube.py:332:  
+      # oklab_to_wheel: OK0 + (h 
+.\docs\phase0\S2-luna-r3.log:1111:.\docs\phase0\S2-luna-r2.log:3747:``oklab_to_wheel`` to 0.02°."""
+.\docs\phase0\S2-luna-r3.log:1146:ang_diff, oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:1149:.\docs\phase0\S2-luna-r2.log:3993:float(oklab_to_wheel(np.degrees(np.arctan2(nb, 
+na))))
+.\docs\phase0\S2-luna-r3.log:1150:.\docs\phase0\S2-luna-r2.log:3995:float(oklab_to_wheel(np.degrees(np.arctan2(db, 
+da))))
+.\docs\phase0\S2-luna-r3.log:1168:oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:1169:.\docs\phase0\S2-luna-r2.log:4069:math.radians(float(wheel_to_oklab(float(oklab_to_wh
+eel(h0)) + float(shift[1]))))
+.\docs\phase0\S2-luna-r3.log:1183:.\docs\phase0\S2-luna-r2.log:4214:C:\Dev\ChromaScope\chromascope\color\__init__.py:13
+3:def xyz_to_oklab(xyz: 
+.\docs\phase0\S2-luna-r3.log:1200:bradford_cat, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1202:_neutral_mask(xyz_to_oklab(flat))
+.\docs\phase0\S2-luna-r3.log:1204:xyz_to_oklab(bal)
+.\docs\phase0\S2-luna-r3.log:1205:.\docs\phase0\S2-luna-r2.log:4286:C:\Dev\ChromaScope\chromascope\color\whitebalance.p
+y:218:    lab = xyz_to_oklab(flat 
+.\docs\phase0\S2-luna-r3.log:1208:.\docs\phase0\S2-luna-r2.log:4378:C:\Dev\ChromaScope\chromascope\color\wheel.py:16:`o
+klab_to_wheel(wheel_to_oklab(w))` 
+.\docs\phase0\S2-luna-r3.log:1210:.\docs\phase0\S2-luna-r2.log:4381:227°. `oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r3.log:1212:srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1214:xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r3.log:1215:.\docs\phase0\S2-luna-r2.log:4392:C:\Dev\ChromaScope\chromascope\color\wheel.py:60:de
+f oklab_to_wheel(h_ok) -> 
+.\docs\phase0\S2-luna-r3.log:1224:srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1225:.\docs\phase0\S2-luna-r2.log:4511:C:\Dev\ChromaScope\chromascope\analysis\hues.py:22:
+    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:1227:xyz_to_display_srgb, xyz_to_oklab, y_to_lstar
+.\docs\phase0\S2-luna-r3.log:1228:.\docs\phase0\S2-luna-r2.log:4576:xyz_to_oklab(decoded.xyz)
+.\docs\phase0\S2-luna-r3.log:1240:ang_diff, oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:1243:.\docs\phase0\S2-luna-r2.log:4626:C:\Dev\ChromaScope\chromascope\match\transform.py:2
+86:    w = oklab_to_wheel(h_ok)
+.\docs\phase0\S2-luna-r3.log:1251:.\docs\phase0\S2-luna-r2.log:4646:xyz_to_oklab, y_to_lstar
+.\docs\phase0\S2-luna-r3.log:1252:.\docs\phase0\S2-luna-r2.log:4647:C:\Dev\ChromaScope\chromascope\analysis\regions.py:
+19:    ok = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:1255:.\docs\phase0\S2-luna-r2.log:4650:C:\Dev\ChromaScope\chromascope\analysis\regions.py:
+40:    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:1265:oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:1267:np.asarray(oklab_to_wheel(h[chrom]), np.float64)
+.\docs\phase0\S2-luna-r3.log:1269:...color.wheel import oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:1271:float(oklab_to_wheel(c.hue_deg))
+.\docs\phase0\S2-luna-r3.log:1282:oklab_to_wheel, wheel_name, 
+.\docs\phase0\S2-luna-r3.log:1287:float(oklab_to_wheel(math.degrees(math.atan2(b, 
+.\docs\phase0\S2-luna-r3.log:1295:.\docs\phase0\S2-luna-r2.log:5161:def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:1299:.\docs\phase0\S2-luna-r2.log:5239:`oklab_to_wheel(wheel_to_oklab(w))` returns w. 
+Saturated sRGB blue is wheel 240Â° 
+.\docs\phase0\S2-luna-r3.log:1302:`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r3.log:1303:.\docs\phase0\S2-luna-r2.log:5250:from . import SRGB_TO_XYZ, srgb_decode, 
+xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1304:.\docs\phase0\S2-luna-r2.log:5258:    lab = xyz_to_oklab(srgb_decode(rgb) @ 
+SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r3.log:1305:.\docs\phase0\S2-luna-r2.log:5283:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:1375:.\docs\phase0\S2-luna-r2.log:5959:`oklab_to_wheel(wheel_to_oklab(w))` returns w. 
+Saturated sRGB blue is wheel 240Â° 
+.\docs\phase0\S2-luna-r3.log:1378:`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r3.log:1379:.\docs\phase0\S2-luna-r2.log:5970:from . import SRGB_TO_XYZ, srgb_decode, 
+xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:1380:.\docs\phase0\S2-luna-r2.log:5978:    lab = xyz_to_oklab(srgb_decode(rgb) @ 
+SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r3.log:1381:.\docs\phase0\S2-luna-r2.log:6003:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:1397:.\docs\phase0\S2-luna-r2.log:6086:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:1398:.\docs\phase0\S2-luna-r2.log:6090:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:1399:.\docs\phase0\S2-luna-r2.log:6097:            let b = 
+wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r3.log:1404:.\docs\phase0\S2-luna-r2.log:6158:from chromascope.color import srgb_decode, 
+SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:1405:.\docs\phase0\S2-luna-r2.log:6159:from chromascope.color.wheel import 
+oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:1406:.\docs\phase0\S2-luna-r2.log:6178:lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:1408:save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:1411:.\docs\phase0\S2-luna-r2.log:6184:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:1421:.\docs\phase0\S2-luna-r2.log:6275:OKLab uses the same matrices as `xyz_to_oklab`. 
+Wheel hue is `oklab_to_wheel` 
+.\docs\phase0\S2-luna-r3.log:1425:.\docs\phase0\S2-luna-r2.log:6296:from ..color.wheel import BLUE_ENVELOPE_OKLAB, 
+oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:1426:.\docs\phase0\S2-luna-r2.log:6316:# filled with `oklab_to_wheel` itself (see 
+`_wheel`).
+.\docs\phase0\S2-luna-r3.log:1427:.\docs\phase0\S2-luna-r2.log:6318:_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+.\docs\phase0\S2-luna-r3.log:1428:.\docs\phase0\S2-luna-r2.log:6319:    oklab_to_wheel(np.arange(0.0, 360.0 + 
+_WHEEL_STEP, 
+.\docs\phase0\S2-luna-r3.log:1453:.\docs\phase0\S2-luna-r2.log:6411:    """Wheel hue before wrapping, with 
+`oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna-r3.log:1456:.\docs\phase0\S2-luna-r2.log:6420:    np.minimum(index, _WHEEL_LUT.size - 2, 
+out=index)
+.\docs\phase0\S2-luna-r3.log:1457:.\docs\phase0\S2-luna-r2.log:6422:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - 
+frac) + _WHEEL_LUT[index + 1] * 
+.\docs\phase0\S2-luna-r3.log:1459:.\docs\phase0\S2-luna-r2.log:6428:        wheel[need] = 
+np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna-r3.log:1462:.\docs\phase0\S2-luna-r2.log:6438:    """0.01Â° lookup, with `oklab_to_wheel` on the 
+blue envelope. See 
+.\docs\phase0\S2-luna-r3.log:1508:.\docs\phase0\S2-luna-r2.log:6964: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:1509:.\docs\phase0\S2-luna-r2.log:6971:+    x=((wheel.oklab_to_wheel(i as f64*0.01) as 
+f32)*(1.0-t)
+.\docs\phase0\S2-luna-r3.log:1510:.\docs\phase0\S2-luna-r2.log:6972:+        +(wheel.oklab_to_wheel((i+1) as f64*0.01) 
+as f32)*t) as f64;
+.\docs\phase0\S2-luna-r3.log:1511:.\docs\phase0\S2-luna-r2.log:6978:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:1512:.\docs\phase0\S2-luna-r2.log:6985:-            let b = 
+wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r3.log:1526:.\docs\phase0\S2-luna-r2.log:7115: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:1527:.\docs\phase0\S2-luna-r2.log:7121:+    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:1528:.\docs\phase0\S2-luna-r2.log:7126:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:1529:.\docs\phase0\S2-luna-r2.log:7133:-            let b = 
+wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r3.log:1564:.\docs\phase0\S2-luna-r2.log:7362: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:1565:.\docs\phase0\S2-luna-r2.log:7368:+    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:1566:.\docs\phase0\S2-luna-r2.log:7373:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:1567:.\docs\phase0\S2-luna-r2.log:7380:-            let b = 
+wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r3.log:1585:.\docs\phase0\S2-luna-r3.log:26:     where hues within the window use the exact 
+`oklab_to_wheel` instead of the table;
+.\docs\phase0\S2-luna-r3.log:1601:.\spikes\s2_chroma_rs\src\colour.rs:46:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:1603:.\spikes\s2_chroma_rs\src\colour.rs:51:    
+xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+.\docs\phase0\S2-luna-r3.log:12260:spikes\s2_chroma_rs\tests\oracle.rs:62:        back.push(wheel.oklab_to_wheel(h) as 
+f32)
+.\docs\phase0\S2-luna-r3.log:12270:spikes\s2_chroma_rs\src\colour.rs:46:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:12272:spikes\s2_chroma_rs\src\colour.rs:51:    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+.\docs\phase0\S2-luna-r3.log:12274:spikes\s2_chroma_rs\src\wheel.rs:1:use crate::colour::{linear_to_xyz, srgb_decode, 
+xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:12275:spikes\s2_chroma_rs\src\wheel.rs:26:            let lab = 
+xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:12277:spikes\s2_chroma_rs\src\wheel.rs:66:    pub fn oklab_to_wheel(&self, h: f64) -> f64 
+{
+.\docs\phase0\S2-luna-r3.log:12288:spikes\s2_chroma_rs\src\histogram.rs:1:use crate::{colour::xyz_to_oklab, 
+wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:12290:spikes\s2_chroma_rs\src\histogram.rs:7:    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:12292:spikes\s2_chroma_rs\src\histogram.rs:12:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:12396:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:12402:    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:12407:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:12506:pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:12531:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:12536:    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+.\docs\phase0\S2-luna-r3.log:12557:use crate::colour::{linear_to_xyz, srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:12582:            let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:12622:    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+.\docs\phase0\S2-luna-r3.log:12662:        a.extend(colour::srgb_decode(v));
+.\docs\phase0\S2-luna-r3.log:12663:        x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));
+.\docs\phase0\S2-luna-r3.log:12693:        back.push(wheel.oklab_to_wheel(h) as f32)
+.\docs\phase0\S2-luna-r3.log:13171:        # oklab_to_wheel: OK0 + (h - OK0) mod 360, then interp, then mod 360.
+.\docs\phase0\S2-luna-r3.log:13243:    """OKLab and standard-wheel hue for encoded sRGB. Wheel matches 
+``oklab_to_wheel`` to 0.02Â°."""
+.\docs\phase0\S2-luna-r3.log:13477:C:\Dev\ChromaScope\chromascope\harmony\probe.py:27:from ..color.wheel import 
+BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:13506:OKLab uses the same matrices as `xyz_to_oklab`. Wheel hue is `oklab_to_wheel` 
+exactly inside 0.03Â° of
+.\docs\phase0\S2-luna-r3.log:13527:from ..color.wheel import BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:13547:# filled with `oklab_to_wheel` itself (see `_wheel`).
+.\docs\phase0\S2-luna-r3.log:13549:_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+.\docs\phase0\S2-luna-r3.log:13550:    oklab_to_wheel(np.arange(0.0, 360.0 + _WHEEL_STEP, 
+_WHEEL_STEP))))).astype(np.float32)
+.\docs\phase0\S2-luna-r3.log:13609:    """Wheel hue before wrapping, with `oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna-r3.log:13618:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna-r3.log:13620:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - frac) + _WHEEL_LUT[index + 1] * 
+frac
+.\docs\phase0\S2-luna-r3.log:13626:        wheel[need] = np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna-r3.log:13636:    """0.01Â° lookup, with `oklab_to_wheel` on the blue envelope. See 
+`_interpolate_wheel`."""
+.\docs\phase0\S2-luna-r3.log:13726:`oklab_to_wheel(wheel_to_oklab(w))` returns w. Saturated sRGB blue is wheel 240Â° 
+but its real OKLab hue sits in
+.\docs\phase0\S2-luna-r3.log:13727:the dip, which the rising part of the curve already passed near wheel 227Â°. 
+`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r3.log:13737:from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r3.log:13743:def _build() -> tuple[np.ndarray, np.ndarray]:
+.\docs\phase0\S2-luna-r3.log:13745:    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r3.log:13770:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:13928:from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r3.log:13929:from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r3.log:13946:lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna-r3.log:13948:lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r3.log:13951:save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r3.log:13954:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r3.log:13962:    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna-r3.log:14059:def srgb_decode(v: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:14157:def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r3.log:14173:-use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14179:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14184:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14208:-use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14214:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14219:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14259: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14265:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14270:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14284:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:14304:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:14329:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14359: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14365:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14370:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14384:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:14404:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:14429:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14530: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14536:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14541:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14555:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:14575:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:14600:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14815: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:14821:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:14826:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:14840:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:14860:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:14885:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15194: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:15201: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:15207:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:15212:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15226:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:15246:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:15271:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15599: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:15606: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:15612:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:15617:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15631:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:15651:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:15676:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15835:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:15923: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:15930: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:15936:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:15941:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:15955:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:15975:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:16000:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:16159:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:16240: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:16265: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:16272: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:16278:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:16283:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:16297:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:16317:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:16342:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:16501:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:16903: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:16928: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:16935: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:16941:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:16946:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:16960:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:16980:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:17005:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:17164:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:17247: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:17272: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:17279: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:17285:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:17290:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:17304:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:17324:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:17349:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:17508:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:17591: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:17616: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:17636: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:17642:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:17647:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:17661:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:17681:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:17706:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:17865:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:18088: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18113: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18133: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:18139:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:18170:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:18181:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:18201:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:18226:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:18385:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:18444: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18469: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18489: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:18495:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:18528:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:18539:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:18559:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:18584:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:18743:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:18802: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18827: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:18834: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:18840:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:18873:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:18884:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:18904:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:18929:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:19088:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:19147: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:19172: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:19179: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:19185:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:19218:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:19229:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:19249:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:19274:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:19433:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:19531: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:19556: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:19563: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:19569:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:19602:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:19613:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:19633:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:19658:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:19825:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:19986: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:20011: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:20018: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:20024:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:20057:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:20068:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:20088:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:20113:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:20280:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:20377: pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:20402: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:20409: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:20415:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:20448:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:20459:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:20479:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:20504:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:20671:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:20793: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:20800: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:20806:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:20839:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:20850:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:20870:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:20895:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:21062:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:21154: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:21161: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:21167:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:21200:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:21211:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:21231:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:21256:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:21423:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:21536: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:21543: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:21549:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:21582:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:21593:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:21613:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:21638:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:21809:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:22298: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:22305: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:22311:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:22344:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:22355:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:22375:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:22400:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:22571:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:23110:from chromascope.color.wheel import oklab_to_wheel
+.\docs\phase0\S2-luna-r3.log:23265: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:23272: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:23278:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:23311:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:23322:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:23342:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:23367:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:23538:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:24036: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:24043: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:24049:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:24082:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:24093:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:24113:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:24138:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:24318:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:24421: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:24428: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:24434:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:24467:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:24478:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:24498:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:24523:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:24699:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:24802: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:24809: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:24815:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:24848:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:24859:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:24879:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:24904:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:25080:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:25153: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:25160: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:25166:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:25199:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:25210:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:25230:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:25255:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:25431:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:25555: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:25562: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:25568:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:25601:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:25612:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:25632:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:25657:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:25833:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:25883:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:25965: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:25972: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:25978:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:26011:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:26022:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:26042:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:26067:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:26246:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:26296:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:26341: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:26348: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:26354:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:26387:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:26398:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:26418:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:26443:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:26622:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:26680:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:26813: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:26820: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:26826:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:26859:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:26870:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:26890:+        value = wheel.oklab_to_wheel(h as f64) as f32;
+.\docs\phase0\S2-luna-r3.log:26915:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:27095:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:27153:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:27196:from chromascope.harmony.probe import _WHEEL_LUT,_WHEEL_SCALE,_interpolate_wheel
+.\docs\phase0\S2-luna-r3.log:27198:print('h,p,i,f',h,p,i,f); 
+print('lut',repr(_WHEEL_LUT[i[0]]),repr(_WHEEL_LUT[i[0]+1])); 
+.\docs\phase0\S2-luna-r3.log:27223:EEL_SCALE;idx=pos.astype(np.int32);frac=pos-idx;w=p._WHEEL_LUT[idx]*(np.float32(1)-f
+rac)+p._WHEEL_LUT[idx+1]*frac;print
+.\docs\phase0\S2-luna-r3.log:27224:(pos.dtype,idx.dtype,frac.dtype,w.dtype,p._WHEEL_LUT.dtype,p.BLUE_ENVELOPE_OKLAB,p._
+interpolate_wheel(h).dtype)\"" in 
+.\docs\phase0\S2-luna-r3.log:27259: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:27266: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:27272:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:27305:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:27316:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:27337:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:27362:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:27542:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:27600:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:27645: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:27652: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:27658:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:27691:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:27702:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:27723:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:27748:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:27924:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:27982:+        if name == "astronaut" { println!("xyz {:?} lab {:?}", xyz[0], 
+colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:28011:colour::xyz_to_oklab(xyz[0])); }
+.\docs\phase0\S2-luna-r3.log:28047: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:28054: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:28060:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:28093:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:28104:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:28125:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:28150:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:28326:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:28450: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:28457: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:28463:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:28496:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:28507:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:28528:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:28553:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:28720:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:28844: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:28851: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:28857:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:28890:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:28901:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:28922:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:28947:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:29116:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:29246: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:29253: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:29259:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:29292:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:29303:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:29324:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:29349:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:29518:             let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:29574:+    println!("wheel query {}", wheel.oklab_to_wheel(64.546745));
+.\docs\phase0\S2-luna-r3.log:29609:oklab_to_wheel;from chromascope.harmony.probe import _interpolate_wheel;import 
+numpy as 
+.\docs\phase0\S2-luna-r3.log:29610:np;h=np.float32(64.546745);print(oklab_to_wheel(h),_interpolate_wheel(np.array([h],n
+p.float32)))\"" in C:\Dev\LUMINEXIS
+.\docs\phase0\S2-luna-r3.log:29673: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:29680: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:29686:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:29719:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:29730:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:29751:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:29776:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:29933:-use crate::colour::{linear_to_xyz, srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:29934:+use crate::colour::{srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:29938:+    // then xyz_to_oklab casts the XYZ result to float32.
+.\docs\phase0\S2-luna-r3.log:29953:+    let decoded=srgb_decode(rgb).map(f64::from);
+.\docs\phase0\S2-luna-r3.log:29973:-            let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:29975:+            let lab = xyz_to_oklab(wheel_xyz(rgb));
+.\docs\phase0\S2-luna-r3.log:30030:+    println!("wheel query {}", wheel.oklab_to_wheel(64.546745));
+.\docs\phase0\S2-luna-r3.log:30049:spikes\s2_chroma_rs\tests\oracle.rs:54:    println!("wheel query {}", 
+wheel.oklab_to_wheel(64.546745));
+.\docs\phase0\S2-luna-r3.log:30082: pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r3.log:30089: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r3.log:30095:-    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r3.log:30128:-        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:30139:+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\docs\phase0\S2-luna-r3.log:30160:+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\docs\phase0\S2-luna-r3.log:30185:+        let lab = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r3.log:30342:-use crate::colour::{linear_to_xyz, srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:30343:+use crate::colour::{srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r3.log:30347:+    // then xyz_to_oklab casts the XYZ result to float32.
+.\docs\phase0\S2-luna-r3.log:30362:+    let decoded=srgb_decode(rgb).map(f64::from);
+.\docs\phase0\S2-luna-r3.log:30382:-            let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r3.log:30384:+            let lab = xyz_to_oklab(wheel_xyz(rgb));
+.\docs\phase0\S2-luna-r3.log:30488:import _WHEEL_LUT;print(_WHEEL_LUT.shape,_WHEEL_LUT[-3:])\"" in C:\Dev\LUMINEXIS
+.\docs\phase0\S2-luna-r2.log:2289:pub fn srgb_decode(v: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r2.log:2314:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\docs\phase0\S2-luna-r2.log:2319:    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+.\docs\phase0\S2-luna-r2.log:2404:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r2.log:2408:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r2.log:2415:            let b = wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r2.log:2473:use crate::colour::{linear_to_xyz, srgb_decode, xyz_to_oklab};
+.\docs\phase0\S2-luna-r2.log:2498:            let lab = xyz_to_oklab(linear_to_xyz(srgb_decode(rgb)));
+.\docs\phase0\S2-luna-r2.log:2538:    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+.\docs\phase0\S2-luna-r2.log:2578:        a.extend(colour::srgb_decode(v));
+.\docs\phase0\S2-luna-r2.log:2579:        x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));
+.\docs\phase0\S2-luna-r2.log:2609:        back.push(wheel.oklab_to_wheel(h) as f32)
+.\docs\phase0\S2-luna-r2.log:3089:C:\Dev\ChromaScope\chromascope\harmony\probe.py:6:OKLab uses the same matrices as 
+`xyz_to_oklab`. Wheel hue is 
+.\docs\phase0\S2-luna-r2.log:3090:`oklab_to_wheel` exactly inside 0.03° of
+.\docs\phase0\S2-luna-r2.log:3099:C:\Dev\ChromaScope\chromascope\harmony\probe.py:27:from ..color.wheel import 
+BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna-r2.log:3105:C:\Dev\ChromaScope\chromascope\harmony\probe.py:47:# filled with `oklab_to_wheel` 
+itself (see `_wheel`).
+.\docs\phase0\S2-luna-r2.log:3106:C:\Dev\ChromaScope\chromascope\harmony\probe.py:50:    oklab_to_wheel(np.arange(0.0, 
+360.0 + _WHEEL_STEP, 
+.\docs\phase0\S2-luna-r2.log:3115:C:\Dev\ChromaScope\chromascope\harmony\probe.py:109:    """Wheel hue before 
+wrapping, with `oklab_to_wheel` on the 
+.\docs\phase0\S2-luna-r2.log:3123:C:\Dev\ChromaScope\chromascope\harmony\probe.py:120:    wheel = _WHEEL_LUT[index] * 
+(np.float32(1.0) - frac) + 
+.\docs\phase0\S2-luna-r2.log:3124:_WHEEL_LUT[index + 1] * frac
+.\docs\phase0\S2-luna-r2.log:3128:C:\Dev\ChromaScope\chromascope\harmony\probe.py:126:        wheel[need] = 
+np.asarray(oklab_to_wheel(hue32[need]), 
+.\docs\phase0\S2-luna-r2.log:3137:C:\Dev\ChromaScope\chromascope\harmony\probe.py:136:    """0.01° lookup, with 
+`oklab_to_wheel` on the blue envelope. 
+.\docs\phase0\S2-luna-r2.log:3250:C:\Dev\ChromaScope\chromascope\harmony\moves.py:21:from ..color import oklab_to_xyz, 
+xyz_to_display_srgb, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:3251:C:\Dev\ChromaScope\chromascope\harmony\moves.py:22:from ..color.wheel import 
+ang_diff, oklab_to_wheel, wheel_name, 
+.\docs\phase0\S2-luna-r2.log:3282:C:\Dev\ChromaScope\chromascope\harmony\moves.py:129:    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r2.log:3283:C:\Dev\ChromaScope\chromascope\harmony\moves.py:133:    w = 
+oklab_to_wheel(np.degrees(np.arctan2(b, a)))
+.\docs\phase0\S2-luna-r2.log:3299:C:\Dev\ChromaScope\chromascope\harmony\moves.py:222:    lab = xyz_to_oklab(flat)
+.\docs\phase0\S2-luna-r2.log:3300:C:\Dev\ChromaScope\chromascope\harmony\moves.py:225:    wh = oklab_to_wheel(h_ok)
+.\docs\phase0\S2-luna-r2.log:3723:C:\Dev\ChromaScope\chromascope\looks\cube.py:332:        # oklab_to_wheel: OK0 + (h 
+- OK0) mod 360, then interp, then 
+.\docs\phase0\S2-luna-r2.log:3747:``oklab_to_wheel`` to 0.02°."""
+.\docs\phase0\S2-luna-r2.log:3944:C:\Dev\ChromaScope\chromascope\looks\measure.py:12:from ..color.wheel import 
+ang_diff, oklab_to_wheel
+.\docs\phase0\S2-luna-r2.log:3993:float(oklab_to_wheel(np.degrees(np.arctan2(nb, na))))
+.\docs\phase0\S2-luna-r2.log:3995:float(oklab_to_wheel(np.degrees(np.arctan2(db, da))))
+.\docs\phase0\S2-luna-r2.log:4065:C:\Dev\ChromaScope\chromascope\ui\match_jobs.py:404:    from ..color.wheel import 
+oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r2.log:4069:math.radians(float(wheel_to_oklab(float(oklab_to_wheel(h0)) + float(shift[1]))))
+.\docs\phase0\S2-luna-r2.log:4214:C:\Dev\ChromaScope\chromascope\color\__init__.py:133:def xyz_to_oklab(xyz: 
+np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:4270:C:\Dev\ChromaScope\chromascope\color\whitebalance.py:24:from . import D65, 
+bradford_cat, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:4278:C:\Dev\ChromaScope\chromascope\color\whitebalance.py:172:    as_shot = 
+_neutral_mask(xyz_to_oklab(flat))
+.\docs\phase0\S2-luna-r2.log:4281:C:\Dev\ChromaScope\chromascope\color\whitebalance.py:196:        lab = 
+xyz_to_oklab(bal)
+.\docs\phase0\S2-luna-r2.log:4286:C:\Dev\ChromaScope\chromascope\color\whitebalance.py:218:    lab = xyz_to_oklab(flat 
+@ wb_matrix(K, 
+.\docs\phase0\S2-luna-r2.log:4378:C:\Dev\ChromaScope\chromascope\color\wheel.py:16:`oklab_to_wheel(wheel_to_oklab(w))` 
+returns w. Saturated sRGB blue is 
+.\docs\phase0\S2-luna-r2.log:4381:227°. `oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r2.log:4384:C:\Dev\ChromaScope\chromascope\color\wheel.py:27:from . import SRGB_TO_XYZ, 
+srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:4385:C:\Dev\ChromaScope\chromascope\color\wheel.py:35:    lab = 
+xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r2.log:4392:C:\Dev\ChromaScope\chromascope\color\wheel.py:60:def oklab_to_wheel(h_ok) -> 
+np.ndarray:
+.\docs\phase0\S2-luna-r2.log:4509:C:\Dev\ChromaScope\chromascope\analysis\hues.py:13:from ..color import SRGB_TO_XYZ, 
+srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:4510:C:\Dev\ChromaScope\chromascope\analysis\hues.py:21:    xyz = srgb_decode(rgb) @ 
+SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna-r2.log:4511:C:\Dev\ChromaScope\chromascope\analysis\hues.py:22:    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r2.log:4571:C:\Dev\ChromaScope\chromascope\analysis\engine.py:11:from ..color import 
+xyz_to_display_srgb, xyz_to_oklab, y_to_lstar
+.\docs\phase0\S2-luna-r2.log:4576:xyz_to_oklab(decoded.xyz)
+.\docs\phase0\S2-luna-r2.log:4597:C:\Dev\ChromaScope\chromascope\match\transform.py:21:from ..color.wheel import 
+ang_diff, oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r2.log:4626:C:\Dev\ChromaScope\chromascope\match\transform.py:286:    w = oklab_to_wheel(h_ok)
+.\docs\phase0\S2-luna-r2.log:4646:xyz_to_oklab, y_to_lstar
+.\docs\phase0\S2-luna-r2.log:4647:C:\Dev\ChromaScope\chromascope\analysis\regions.py:19:    ok = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r2.log:4650:C:\Dev\ChromaScope\chromascope\analysis\regions.py:40:    lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r2.log:4712:C:\Dev\ChromaScope\chromascope\analysis\scopes.py:6:from ..color.wheel import 
+oklab_to_wheel
+.\docs\phase0\S2-luna-r2.log:4718:C:\Dev\ChromaScope\chromascope\analysis\scopes.py:50:        wheel = 
+np.asarray(oklab_to_wheel(h[chrom]), np.float64)
+.\docs\phase0\S2-luna-r2.log:4764:C:\Dev\ChromaScope\chromascope\ui\workspaces\analyse.py:665:        from 
+...color.wheel import oklab_to_wheel
+.\docs\phase0\S2-luna-r2.log:4765:C:\Dev\ChromaScope\chromascope\ui\workspaces\analyse.py:666:        w = 
+float(oklab_to_wheel(c.hue_deg))
+.\docs\phase0\S2-luna-r2.log:4869:C:\Dev\ChromaScope\chromascope\ui\workspaces\looks.py:15:from ...color.wheel import 
+oklab_to_wheel, wheel_name, 
+.\docs\phase0\S2-luna-r2.log:4879:C:\Dev\ChromaScope\chromascope\ui\workspaces\looks.py:43:    return 
+float(oklab_to_wheel(math.degrees(math.atan2(b, 
+.\docs\phase0\S2-luna-r2.log:5081:def srgb_decode(v: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:5132:            return srgb_decode(v)
+.\docs\phase0\S2-luna-r2.log:5161:def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:5239:`oklab_to_wheel(wheel_to_oklab(w))` returns w. Saturated sRGB blue is wheel 240Â° 
+but its real OKLab hue sits in
+.\docs\phase0\S2-luna-r2.log:5240:the dip, which the rising part of the curve already passed near wheel 227Â°. 
+`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r2.log:5250:from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:5256:def _build() -> tuple[np.ndarray, np.ndarray]:
+.\docs\phase0\S2-luna-r2.log:5258:    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r2.log:5283:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:5959:`oklab_to_wheel(wheel_to_oklab(w))` returns w. Saturated sRGB blue is wheel 240Â° 
+but its real OKLab hue sits in
+.\docs\phase0\S2-luna-r2.log:5960:the dip, which the rising part of the curve already passed near wheel 227Â°. 
+`oklab_to_wheel` of that hue
+.\docs\phase0\S2-luna-r2.log:5970:from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+.\docs\phase0\S2-luna-r2.log:5976:def _build() -> tuple[np.ndarray, np.ndarray]:
+.\docs\phase0\S2-luna-r2.log:5978:    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+.\docs\phase0\S2-luna-r2.log:6003:def oklab_to_wheel(h_ok) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:6086:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r2.log:6090:        let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r2.log:6097:            let b = wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r2.log:6158:from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+.\docs\phase0\S2-luna-r2.log:6159:from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\docs\phase0\S2-luna-r2.log:6176:lin = srgb_decode(rgb)
+.\docs\phase0\S2-luna-r2.log:6178:lab = xyz_to_oklab(xyz)
+.\docs\phase0\S2-luna-r2.log:6181:save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\docs\phase0\S2-luna-r2.log:6184:oklab_to_wheel(wheel_to_oklab(w)))
+.\docs\phase0\S2-luna-r2.log:6192:    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\docs\phase0\S2-luna-r2.log:6275:OKLab uses the same matrices as `xyz_to_oklab`. Wheel hue is `oklab_to_wheel` 
+exactly inside 0.03Â° of
+.\docs\phase0\S2-luna-r2.log:6296:from ..color.wheel import BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+.\docs\phase0\S2-luna-r2.log:6316:# filled with `oklab_to_wheel` itself (see `_wheel`).
+.\docs\phase0\S2-luna-r2.log:6318:_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+.\docs\phase0\S2-luna-r2.log:6319:    oklab_to_wheel(np.arange(0.0, 360.0 + _WHEEL_STEP, 
+_WHEEL_STEP))))).astype(np.float32)
+.\docs\phase0\S2-luna-r2.log:6411:    """Wheel hue before wrapping, with `oklab_to_wheel` on the blue envelope.
+.\docs\phase0\S2-luna-r2.log:6420:    np.minimum(index, _WHEEL_LUT.size - 2, out=index)
+.\docs\phase0\S2-luna-r2.log:6422:    wheel = _WHEEL_LUT[index] * (np.float32(1.0) - frac) + _WHEEL_LUT[index + 1] * 
+frac
+.\docs\phase0\S2-luna-r2.log:6428:        wheel[need] = np.asarray(oklab_to_wheel(hue32[need]), np.float32)
+.\docs\phase0\S2-luna-r2.log:6438:    """0.01Â° lookup, with `oklab_to_wheel` on the blue envelope. See 
+`_interpolate_wheel`."""
+.\docs\phase0\S2-luna-r2.log:6505:def srgb_decode(v: np.ndarray) -> np.ndarray:
+.\docs\phase0\S2-luna-r2.log:6964: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r2.log:6971:+    x=((wheel.oklab_to_wheel(i as f64*0.01) as f32)*(1.0-t)
+.\docs\phase0\S2-luna-r2.log:6972:+        +(wheel.oklab_to_wheel((i+1) as f64*0.01) as f32)*t) as f64;
+.\docs\phase0\S2-luna-r2.log:6978:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r2.log:6985:-            let b = wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r2.log:7115: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r2.log:7121:+    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r2.log:7126:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r2.log:7133:-            let b = wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\docs\phase0\S2-luna-r2.log:7362: use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\docs\phase0\S2-luna-r2.log:7368:+    wheel.oklab_to_wheel(x) as f32
+.\docs\phase0\S2-luna-r2.log:7373:         let l = xyz_to_oklab(*p);
+.\docs\phase0\S2-luna-r2.log:7380:-            let b = wheel.oklab_to_wheel(h).floor() as usize % 360;
+.\spikes\s2_chroma_rs\export_oracle.py:9:from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, 
+lab_to_lch
+.\spikes\s2_chroma_rs\export_oracle.py:10:from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+.\spikes\s2_chroma_rs\export_oracle.py:27:lin = srgb_decode(rgb)
+.\spikes\s2_chroma_rs\export_oracle.py:29:lab = xyz_to_oklab(xyz)
+.\spikes\s2_chroma_rs\export_oracle.py:32:save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); 
+save("colour_wheel", oklab_to_wheel(h))
+.\spikes\s2_chroma_rs\export_oracle.py:34:save("wheel_input", w); save("wheel_oklab", wheel_to_oklab(w)); 
+save("wheel_roundtrip", oklab_to_wheel(wheel_to_oklab(w)))
+.\spikes\s2_chroma_rs\export_oracle.py:41:    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+.\spikes\s2_chroma_rs\FIX4.md:5:  `_WHEEL_LUT` by 1e-4 degrees gives L1 1.2e-4; by 1e-3, L1 1.2e-3.
+.\spikes\s2_chroma_rs\FIX4.md:6:- Rust's remaining L1 of 4.7e-4 therefore points to a Rust `oklab_to_wheel` or table 
+that is off by a few 1e-4
+.\spikes\s2_chroma_rs\FIX4.md:13:- `srgb_decode`: check its dtype; `chromascope/color/__init__.py` `srgb_decode` 
+returns float32, so emulate that
+.\spikes\s2_chroma_rs\FIX4.md:16:- `xyz_to_oklab`: check its exact dtype path;
+.\spikes\s2_chroma_rs\FIX4.md:18:- `oklab_to_wheel`: `OK0 + (h - OK0) % 360`, then `np.interp` over the extended 
+tables, then % 360.
+.\spikes\s2_chroma_rs\FIX4.md:20:Then build `_WHEEL_LUT` exactly as `harmony/probe.py` line ~49 does: 
+`oklab_to_wheel(np.arange(0, 360.01, 0.01))`,
+.\spikes\s2_chroma_rs\FIX3.md:7:     where hues within the window use the exact `oklab_to_wheel` instead of the table;
+.\spikes\s4_dt_build\src\src\tests\unittests\ai\generate_test_model.py:23:def _build(out_dir, model_id, name, shape):
+.\spikes\s2_chroma_rs\src\wheel.rs:1:use crate::colour::{srgb_decode, xyz_to_oklab};
+.\spikes\s2_chroma_rs\src\wheel.rs:5:    // then xyz_to_oklab casts the XYZ result to float32.
+.\spikes\s2_chroma_rs\src\wheel.rs:16:    let decoded=srgb_decode(rgb).map(f64::from);
+.\spikes\s2_chroma_rs\src\wheel.rs:44:            let lab = xyz_to_oklab(wheel_xyz(rgb));
+.\spikes\s2_chroma_rs\src\wheel.rs:84:    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+.\spikes\s2_chroma_rs\src\histogram.rs:1:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+.\spikes\s2_chroma_rs\src\histogram.rs:36:        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+.\spikes\s2_chroma_rs\src\histogram.rs:54:        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+.\spikes\s2_chroma_rs\src\histogram.rs:79:        let lab = xyz_to_oklab(*p);
+.\spikes\s2_chroma_rs\src\colour.rs:21:pub fn srgb_decode(v: Rgb) -> Rgb {
+.\spikes\s2_chroma_rs\src\colour.rs:58:pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+.\spikes\s2_chroma_rs\src\colour.rs:63:    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+
+codex
+The wheel module already has a custom lookup curve and the histogram path has its own table. I’m reading those 
+together with the Python reference now; the key is to identify where the reference rounds to float32 before returning 
+to float64, since a float64-only build can still miss by the observed amount.
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content 
+spikes/s2_chroma_rs/src/colour.rs' in C:\Dev\LUMINEXIS
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content 
+spikes/s2_chroma_rs/src/histogram.rs' in C:\Dev\LUMINEXIS
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content 
+spikes/s2_chroma_rs/src/wheel.rs' in C:\Dev\LUMINEXIS
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content 
+spikes/s2_chroma_rs/tests/oracle.rs' in C:\Dev\LUMINEXIS
+ succeeded in 0ms:
+pub type Rgb = [f32; 3];
+pub const M: [[f32; 3]; 3] = [
+    // ChromaScope derives this matrix from its rounded sRGB xy primaries and D65 white.
+    [0.4124565, 0.3575761, 0.1804375],
+    [0.2126728, 0.7151521, 0.0721750],
+    [0.0193339, 0.1191920, 0.9503041],
+];
+const M1: [[f32; 3]; 3] = [
+    [0.8189330101, 0.3618667424, -0.1288597137],
+    [0.0329845436, 0.9293118715, 0.0361456387],
+    [0.0482003018, 0.2643662691, 0.6338517070],
+];
+const M2: [[f32; 3]; 3] = [
+    [0.2104542553, 0.7936177850, -0.0040720468],
+    [1.9779984951, -2.4285922050, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.8086757660],
+];
+fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+}
+pub fn srgb_decode(v: Rgb) -> Rgb {
+    v.map(|x| {
+        let a = x.abs();
+        x.signum()
+            * if a <= 0.04045 {
+                a / 12.92
+            } else {
+                ((a + 0.055) / 1.055).powf(2.4)
+            }
+    })
+}
+pub fn srgb_encode(v: Rgb) -> Rgb {
+    v.map(|x| {
+        let a = x.abs();
+        x.signum()
+            * if a <= 0.0031308 {
+                a * 12.92
+            } else {
+                1.055 * a.powf(1.0 / 2.4) - 0.055
+            }
+    })
+}
+pub fn linear_to_xyz(v: Rgb) -> Rgb {
+    // Derive the same matrix from rounded primaries and D65 as ChromaScope.
+    let p = [[0.64/0.33, 0.30/0.60, 0.15/0.06], [1.0,1.0,1.0],
+        [(1.0-0.64-0.33)/0.33, (1.0-0.30-0.60)/0.60, (1.0-0.15-0.06)/0.06]];
+    let det = p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1]) - p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0]) + 
+p[0][2]*(p[1][0]*p[2][1]-p[1][1]*p[2][0]);
+    let inv = [
+        [(p[1][1]*p[2][2]-p[1][2]*p[2][1])/det, (p[0][2]*p[2][1]-p[0][1]*p[2][2])/det, 
+(p[0][1]*p[1][2]-p[0][2]*p[1][1])/det],
+        [(p[1][2]*p[2][0]-p[1][0]*p[2][2])/det, (p[0][0]*p[2][2]-p[0][2]*p[2][0])/det, 
+(p[0][2]*p[1][0]-p[0][0]*p[1][2])/det],
+        [(p[1][0]*p[2][1]-p[1][1]*p[2][0])/det, (p[0][1]*p[2][0]-p[0][0]*p[2][1])/det, 
+(p[0][0]*p[1][1]-p[0][1]*p[1][0])/det],
+    ];
+    let white = [0.95047f64, 1.0, 1.08883];
+    let scale: [f64;3] = std::array::from_fn(|i| (0..3).map(|j| inv[i][j]*white[j]).sum());
+    let mat: [[f32;3];3] = std::array::from_fn(|i| std::array::from_fn(|j| (p[i][j]*scale[j]) as f32));
+    dot(mat, v)
+}
+pub fn xyz_to_oklab(x: Rgb) -> Rgb {
+    let l = dot(M1, x).map(f32::cbrt);
+    dot(M2, l)
+}
+pub fn srgb_to_oklab(v: Rgb) -> Rgb {
+    xyz_to_oklab(linear_to_xyz(srgb_decode(v)))
+}
+pub fn oklab_to_xyz(v: Rgb) -> Rgb {
+    // inverse M2 and M1, numerically fixed matrices matching the published transform.
+    let l = v[0] + 0.3963377774 * v[1] + 0.2158037573 * v[2];
+    let m = v[0] - 0.1055613458 * v[1] - 0.0638541728 * v[2];
+    let s = v[0] - 0.0894841775 * v[1] - 1.2914855480 * v[2];
+    let l = l * l * l;
+    let m = m * m * m;
+    let s = s * s * s;
+    [
+        1.2270138511 * l - 0.5577999807 * m + 0.2812561490 * s,
+        -0.0405801784 * l + 1.1122568696 * m - 0.0716766787 * s,
+        -0.0763812845 * l - 0.4214819784 * m + 1.5861632204 * s,
+    ]
+}
+pub fn lab_to_lch(v: Rgb) -> Rgb {
+    let c = v[1].hypot(v[2]);
+    let h = v[2].atan2(v[1]).to_degrees().rem_euclid(360.0);
+    [v[0], c, h]
+}
+
+ succeeded in 0ms:
+use crate::{colour::xyz_to_oklab, wheel::Wheel};
+
+const STEP: f32 = 0.01;
+const FOLD_WINDOW: f32 = 0.03;
+
+/// ChromaScope's area reduction for an HÃ—WÃ—3 linear-XYZ probe.
+pub fn downsample_xyz(xyz: &[[f32; 3]], height: usize, width: usize) -> Vec<[f32; 3]> {
+    assert_eq!(xyz.len(), height * width);
+    let pixels = height * width;
+    if pixels <= 1_000_000 { return xyz.to_vec(); }
+    let mut factor = ((pixels as f64 / 1_000_000.0).sqrt().ceil() as usize).max(1);
+    while height.div_ceil(factor) * width.div_ceil(factor) > 1_000_000 { factor += 1; }
+    let mut out = Vec::with_capacity(height.div_ceil(factor) * width.div_ceil(factor));
+    for y0 in (0..height).step_by(factor) {
+        let y1 = (y0 + factor).min(height);
+        for x0 in (0..width).step_by(factor) {
+            let x1 = (x0 + factor).min(width);
+            let mut column_sums = vec![[0.0f32; 3]; x1-x0];
+            for y in y0..y1 { for x in x0..x1 {
+                let p = xyz[y * width + x];
+                for c in 0..3 { column_sums[x-x0][c] += p[c]; }
+            }}
+            let mut sum = [0.0f32; 3];
+            for col in column_sums { for c in 0..3 { sum[c] += col[c]; } }
+            let n = ((y1-y0)*(x1-x0)) as f32;
+            out.push(sum.map(|v| v/n));
+        }
+    }
+    out
+}
+
+fn wheel_lut(wheel: &Wheel) -> Vec<f32> {
+    let mut out = Vec::with_capacity(36_001);
+    let mut prev = 0.0f64;
+    for i in 0..=36_000 {
+        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+        if i > 0 {
+            while value < prev - 180.0 { value += 360.0; }
+            while value > prev + 180.0 { value -= 360.0; }
+        }
+        prev = value;
+        out.push(value as f32);
+    }
+    out
+}
+
+fn interpolate(h: f32, table: &[f32], wheel: &Wheel, fold: f32) -> f64 {
+    let position = h * (1.0f32 / STEP);
+    let index = (position as i32).clamp(0, table.len() as i32 - 2) as usize;
+    // NumPy 2 promotes float32 position - int32 index to float64 here.
+    let frac = position as f64 - index as f64;
+    let mut value = table[index] as f64 * (1.0 - frac) + table[index + 1] as f64 * frac;
+    if (h - fold).abs() <= FOLD_WINDOW {
+        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+    }
+    value
+}
+
+fn chromatic_bins(a: f32, b: f32, chroma: f32, table: &[f32], wheel: &Wheel, fold: f32) -> Option<(usize, f64)> {
+    if chroma < 0.03 { return None; }
+    // NumPy performs atan2 and degrees in float32 for these float32 arrays.
+    let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+    let mapped = interpolate(hue, table, wheel, fold).rem_euclid(360.0);
+    Some((mapped.floor() as usize, chroma as f64))
+}
+
+fn finish_histogram(samples: impl Iterator<Item = (usize, f64)>) -> [f64; 360] {
+    let mut hist = [0.0; 360];
+    for (bin, weight) in samples { hist[bin] += weight; }
+    let total: f64 = hist.iter().sum();
+    if total > 0.0 { hist.iter_mut().for_each(|x| *x /= total); }
+    hist
+}
+
+pub fn normalized_wheel(xyz: &[[f32; 3]], wheel: &Wheel) -> [f64; 360] {
+    let table = wheel_lut(wheel);
+    let fold = wheel.blue_envelope_oklab() as f32;
+    finish_histogram(xyz.iter().filter_map(|p| {
+        let lab = xyz_to_oklab(*p);
+        chromatic_bins(lab[1], lab[2], lab[1].hypot(lab[2]), &table, wheel, fold)
+    }))
+}
+
+ succeeded in 0ms:
+use crate::colour::{srgb_decode, xyz_to_oklab};
+
+fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+    // then xyz_to_oklab casts the XYZ result to float32.
+    let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+        [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+    let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][1
+]-p[1][1]*p[2][0]);
+    let inv=[
+        
+[(p[1][1]*p[2][2]-p[1][2]*p[2][1])/det,(p[0][2]*p[2][1]-p[0][1]*p[2][2])/det,(p[0][1]*p[1][2]-p[0][2]*p[1][1])/det],
+        
+[(p[1][2]*p[2][0]-p[1][0]*p[2][2])/det,(p[0][0]*p[2][2]-p[0][2]*p[2][0])/det,(p[0][2]*p[1][0]-p[0][0]*p[1][2])/det],
+        
+[(p[1][0]*p[2][1]-p[1][1]*p[2][0])/det,(p[0][1]*p[2][0]-p[0][0]*p[2][1])/det,(p[0][0]*p[1][1]-p[0][1]*p[1][0])/det],
+    ];
+    let white=[0.95047,1.0,1.08883];
+    let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+    let decoded=srgb_decode(rgb).map(f64::from);
+    std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+}
+pub struct Wheel {
+    w: Vec<f64>,
+    ok: Vec<f64>,
+    ext_ok: Vec<f64>,
+    ext_w: Vec<f64>,
+}
+impl Wheel {
+    pub fn new() -> Self {
+        let n = 1440;
+        let mut ok = Vec::with_capacity(n);
+        let mut prev = 0.0f32;
+        let mut envelope = f32::NEG_INFINITY;
+        for i in 0..n {
+            let w = i as f64 * 0.25;
+            let h = w.rem_euclid(360.0);
+            let sector = (h / 60.0).floor() as usize;
+            let t = (h / 60.0) - sector as f64;
+            let rgb = match sector {
+                0 => [1.0, t as f32, 0.0],
+                1 => [(1.0 - t) as f32, 1.0, 0.0],
+                2 => [0.0, 1.0, t as f32],
+                3 => [0.0, (1.0 - t) as f32, 1.0],
+                4 => [t as f32, 0.0, 1.0],
+                _ => [1.0, 0.0, (1.0 - t) as f32],
+            };
+            let lab = xyz_to_oklab(wheel_xyz(rgb));
+            // NumPy's atan2/degrees stay float32 for the wheel construction.
+            let degrees = lab[2].atan2(lab[1]).to_degrees().rem_euclid(360.0);
+            let mut radians = degrees.to_radians();
+            if i > 0 {
+                let delta = radians - prev;
+                if delta < -std::f32::consts::PI { radians += 2.0 * std::f32::consts::PI; }
+                else if delta > std::f32::consts::PI { radians -= 2.0 * std::f32::consts::PI; }
+            }
+            prev = radians;
+            let unwrapped = radians.to_degrees();
+            envelope = envelope.max(unwrapped);
+            ok.push(envelope as f64 + i as f64 * 1e-9);
+        }
+        let w = (0..n).map(|i| i as f64 * 0.25).collect::<Vec<_>>();
+        let mut eo = Vec::with_capacity(n * 3);
+        let mut ew = Vec::with_capacity(n * 3);
+        for k in [-1.0, 0.0, 1.0] {
+            for i in 0..n {
+                eo.push(ok[i] + 360.0 * k);
+                ew.push(w[i] + 360.0 * k)
+            }
+        }
+        Self {
+            w,
+            ok,
+            ext_ok: eo,
+            ext_w: ew,
+        }
+    }
+    fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
+        let i = xs
+            .partition_point(|v| *v <= x)
+            .saturating_sub(1)
+            .min(xs.len() - 2);
+        ys[i] + ((ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i])) * (x - xs[i])
+    }
+    pub fn wheel_to_oklab(&self, w: f64) -> f64 {
+        Self::interp(w.rem_euclid(360.0), &self.w, &self.ok).rem_euclid(360.0)
+    }
+    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+        let x = self.ok[0] + (h - self.ok[0]).rem_euclid(360.0);
+        Self::interp(x, &self.ext_ok, &self.ext_w).rem_euclid(360.0)
+    }
+    pub fn blue_envelope_oklab(&self) -> f64 {
+        let flat = self.ok.windows(2).enumerate()
+            .filter(|(_, p)| p[1] - p[0] < 1e-6)
+            .map(|(i, _)| i).collect::<Vec<_>>();
+        flat.get(flat.len() / 2).map(|&i| self.ok[i]).unwrap_or(f64::NAN)
+    }
+}
+impl Default for Wheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+ succeeded in 0ms:
+use chroma_core::{colour, harmony, histogram, lut, wheel::Wheel};
+use std::{fs, path::PathBuf};
+fn fixture(name: &str) -> Vec<f32> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(format!("{name}.f32"));
+    let b = fs::read(p)
+        .unwrap_or_else(|e| panic!("missing oracle fixture {}: {e}; run export_oracle.py", name));
+    assert_eq!(b.len() % 4, 0);
+    b.chunks_exact(4)
+        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+        .collect()
+}
+fn maxerr(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+#[test]
+fn colour_transforms_match_python_oracle() {
+    let rgb = fixture("colour_srgb");
+    let lin = fixture("colour_linear");
+    let xyz = fixture("colour_xyz");
+    let lab = fixture("colour_oklab");
+    let mut a = Vec::new();
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for p in rgb.chunks_exact(3) {
+        let v = [p[0], p[1], p[2]];
+        a.extend(colour::srgb_decode(v));
+        x.extend(colour::linear_to_xyz(colour::srgb_decode(v)));
+        y.extend(colour::srgb_to_oklab(v));
+    }
+    assert!(
+        maxerr(&a, &lin) <= 1e-5,
+        "linear max error {}",
+        maxerr(&a, &lin)
+    );
+    assert!(
+        maxerr(&x, &xyz) <= 1e-5,
+        "XYZ max error {}",
+        maxerr(&x, &xyz)
+    );
+    assert!(
+        maxerr(&y, &lab) <= 1e-5,
+        "OKLab max error {}",
+        maxerr(&y, &lab)
+    );
+}
+#[test]
+fn wheel_matches_oracle() {
+    let wheel = Wheel::new();
+    let inp = fixture("wheel_input");
+    let expected = fixture("wheel_oklab");
+    let round = fixture("wheel_roundtrip");
+    let mut got = Vec::new();
+    let mut back = Vec::new();
+    for &x in &inp {
+        let h = wheel.wheel_to_oklab(x as f64);
+        got.push(h as f32);
+        back.push(wheel.oklab_to_wheel(h) as f32)
+    }
+    assert!(maxerr(&got, &expected) <= 1e-5, "wheel max error {} (tightened from 0.01: the histogram bins react to 
+1e-4 degrees)", maxerr(&got, &expected));
+    assert!(maxerr(&back, &round) <= 0.01);
+}
+#[test]
+fn histogram_and_fit_match_oracle() {
+    let wheel = Wheel::new();
+    for name in ["astronaut", "synthetic_random", "synthetic_bands"] {
+        let f = fixture(&format!("{name}_xyz"));
+        let xyz = f
+            .chunks_exact(3)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<_>>();
+        let expected = fixture(&format!("{name}_hist"));
+        let got = histogram::normalized_wheel(&xyz, &wheel);
+        let l1: f64 = got
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| (*a - b as f64).abs())
+            .sum();
+        assert!(l1 <= 1e-6, "{name} histogram L1 {l1}");
+        if name == "astronaut" {
+            let fits = harmony::fit(&got);
+            let exp = fixture("astronaut_fits");
+            let names = [
+                "analogous",
+                "complementary",
+                "split_complementary",
+                "square",
+                "tetradic",
+                "triadic",
+            ];
+            for i in 0..6 {
+                let row = i * 2;
+                let t = harmony::NAMES.iter().position(|x| *x == names[i]).unwrap();
+                assert!(
+                    (fits[t].0 - exp[row] as f64).abs() <= 0.05,
+                    "{} score",
+                    names[i]
+                );
+                assert!(
+                    (fits[t].1 - exp[row + 1] as f64).abs() <= 0.5,
+                    "{} rotation",
+                    names[i]
+                );
+            }
+        }
+    }
+}
+#[test]
+fn lut_apply_matches_oracle() {
+    for key in [
+        "look_neg_agfa_ultra_color_100",
+        "look_neg_agfa_ultra_color_100_2",
+    ] {
+        let lf = fixture(&format!("{key}_lut"));
+        assert_eq!(lf.len(), 17 * 17 * 17 * 3);
+        let mut cube = [[[[0.0f32; 3]; 17]; 17]; 17];
+        let mut n = 0;
+        for r in 0..17 {
+            for g in 0..17 {
+                for b in 0..17 {
+                    cube[r][g][b] = [lf[n], lf[n + 1], lf[n + 2]];
+                    n += 3;
+                }
+            }
+        }
+        let src = fixture("lut_test_image");
+        for s in ["1.0", "0.5"] {
+            let expected = fixture(&format!("{key}_s{s}"));
+            let mut got = Vec::with_capacity(src.len());
+            for p in src.chunks_exact(3) {
+                got.extend(lut::apply(
+                    [p[0], p[1], p[2]],
+                    lut::trilinear([p[0], p[1], p[2]], &cube),
+                    s.parse().unwrap(),
+                    true,
+                ));
+            }
+            assert!(
+                maxerr(&got, &expected) <= 1.0 / 255.0,
+                "{key} strength {s}, error {}",
+                maxerr(&got, &expected)
+            );
+        }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content 
+C:/Dev/ChromaScope/chromascope/color/wheel.py; Get-Content C:/Dev/ChromaScope/chromascope/color/__init__.py | 
+Select-Object -Skip 105 -First 60; Get-Content C:/Dev/ChromaScope/chromascope/harmony/probe.py | Select-Object -First 
+70' in C:\Dev\LUMINEXIS
+ succeeded in 9ms:
+"""Standard colour wheel <-> perceptual OKLab hue.
+
+Colour relationships (complementary, triadic, ...) are defined on the RGB/HSV colour wheel that photographers
+see in every editor's colour wheels: red 0Â°, yellow 60Â°, green 120Â°, cyan 180Â°, blue 240Â°, magenta 300Â°.
+Measurements are made in OKLab, whose hue angle is perceptual but not evenly spaced on that wheel
+(e.g. sRGB red is at ~29Â° OKLab hue, yellow at ~110Â°).
+
+The mapping is defined by the fully saturated sRGB hue circle (HSV S = V = 1): for every wheel angle w we
+compute the OKLab hue of that colour; the resulting curve is strictly increasing (verified at import), except for a
+~9Â° band of blues (wheel ~231-240Â°) where OKLab hue is flat; a monotone envelope is used there. The curve is
+inverted by periodic linear interpolation. The mapping is independent of lightness and chroma by construction:
+a colour's wheel hue is the wheel angle of the saturated sRGB primary/secondary blend sharing its OKLab hue.
+
+The physical blue curve doubles back: OKLab hue falls from about 264.21Â° to 264.06Â° between wheel 231.5Â° and
+239.75Â°, then recovers. The envelope hides that dip so `wheel_to_oklab` stays invertible, and the round trip
+`oklab_to_wheel(wheel_to_oklab(w))` returns w. Saturated sRGB blue is wheel 240Â° but its real OKLab hue sits in
+the dip, which the rising part of the curve already passed near wheel 227Â°. `oklab_to_wheel` of that hue
+therefore returns about 227Â°, outside the 231â€“240Â° flat band. That earlier intersection is the single-valued
+inverse; the ambiguous wheel span is about 227â€“240Â°, not only the flat band. See docs/ISSUES.md.
+"""
+from __future__ import annotations
+
+import colorsys
+
+import numpy as np
+
+from . import SRGB_TO_XYZ, srgb_decode, xyz_to_oklab
+
+_STEP = 0.25
+_W = np.arange(0.0, 360.0, _STEP)
+
+
+def _build() -> tuple[np.ndarray, np.ndarray]:
+    rgb = np.array([colorsys.hsv_to_rgb(w / 360.0, 1.0, 1.0) for w in _W], np.float64)
+    lab = xyz_to_oklab(srgb_decode(rgb) @ SRGB_TO_XYZ.T)
+    ok = np.degrees(np.arctan2(lab[:, 2], lab[:, 1])) % 360.0
+    # unwrap to a strictly increasing sequence starting at OKLab hue of red
+    ok = np.unwrap(np.radians(ok))
+    ok = np.degrees(ok)
+    # OKLab's known blue non-linearity: between wheel ~231Â° and ~240Â° the OKLab hue of saturated sRGB blues is
+    # flat and dips by ~0.15Â°. Enforce a monotone envelope (plus a negligible ramp) so the map is invertible.
+    # The inverse of the physical dip is the earlier intersection, about 227Â° for sRGB blue (ISSUES.md);
+    # the envelope's own round trip still returns the wheel angle it was built from.
+    ok = np.maximum.accumulate(ok) + np.arange(ok.size) * 1e-9
+    assert np.all(np.diff(ok) > 0), "monotone envelope must be strictly increasing"
+    assert abs(ok[-1] + (ok[1] - ok[0]) - (ok[0] + 360.0)) < 1.0, "hue circle must close"
+    return _W.copy(), ok
+
+
+_WHEEL, _OK = _build()
+_OK0 = _OK[0]                                   # OKLab hue of sRGB red (~29.2Â°)
+# Held envelope: OKLab hue is essentially constant while wheel runs across the blue fold.
+_flat = np.flatnonzero(np.diff(_OK) < 1e-6)
+BLUE_ENVELOPE_OKLAB = float(_OK[int(_flat[len(_flat) // 2])]) if _flat.size else float("nan")
+# periodic extension for interpolation in both directions
+_OK_EXT = np.concatenate([_OK - 360.0, _OK, _OK + 360.0])
+_WHEEL_EXT = np.concatenate([_WHEEL - 360.0, _WHEEL, _WHEEL + 360.0])
+
+
+def oklab_to_wheel(h_ok) -> np.ndarray:
+    """OKLab hue (degrees) -> standard colour-wheel hue (degrees, 0..360). Vectorised."""
+    h = np.asarray(h_ok, np.float64)
+    h = _OK0 + (h - _OK0) % 360.0               # into [OK0, OK0 + 360)
+    return np.interp(h, _OK_EXT, _WHEEL_EXT) % 360.0
+
+
+def wheel_to_oklab(w) -> np.ndarray:
+    """Standard colour-wheel hue (degrees) -> OKLab hue (degrees, 0..360). Vectorised."""
+    w = np.asarray(w, np.float64) % 360.0
+    return np.interp(w, _WHEEL_EXT, _OK_EXT) % 360.0
+
+
+_NAMES = [(15, "red"), (40, "orange"), (52, "amber"), (70, "yellow"), (95, "yellow-green"), (145, "green"),
+          (165, "green-cyan"), (195, "cyan"), (215, "azure"), (255, "blue"), (280, "violet"), (320, "magenta"),
+          (345, "pink"), (360, "red")]
+
+
+def wheel_name(w: float) -> str:
+    """Plain colour name for a wheel hue (for human-readable text only)."""
+    w = float(w) % 360.0
+    for edge, name in _NAMES:
+        if w < edge:
+            return name
+    return "red"
+
+
+def ang_diff(a, b) -> np.ndarray:
+    """Signed smallest difference a - b in degrees, in (-180, 180]."""
+    d = (np.asarray(a, np.float64) - np.asarray(b, np.float64) + 180.0) % 360.0 - 180.0
+    return np.where(d == -180.0, 180.0, d)
+            ftype, p = self.params
+            return parametric_curve(v, ftype, p)
+        if self.kind == "table":
+            table = self.params
+            xs = np.linspace(0.0, 1.0, len(table))
+            return np.interp(np.clip(v, 0, 1), xs, table).astype(np.float32)
+        raise ValueError(self.kind)
+
+    def __repr__(self) -> str:
+        if self.kind == "table":
+            return f"ToneCurve(table[{len(self.params)}])"
+        return f"ToneCurve({self.kind}, {self.params})"
+
+
+# ---------------------------------------------------------------------------- perceptual spaces
+_OK_M1 = np.array([  # XYZ (D65) -> LMS
+    [0.8189330101, 0.3618667424, -0.1288597137],
+    [0.0329845436, 0.9293118715, 0.0361456387],
+    [0.0482003018, 0.2643662691, 0.6338517070],
+])
+_OK_M2 = np.array([  # LMS' -> Lab
+    [0.2104542553, 0.7936177850, -0.0040720468],
+    [1.9779984951, -2.4285922050, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.8086757660],
+])
+
+
+def xyz_to_oklab(xyz: np.ndarray) -> np.ndarray:
+    lms = np.asarray(xyz, np.float32) @ _OK_M1.T.astype(np.float32)
+    lms_ = np.cbrt(lms)
+    return (lms_ @ _OK_M2.T.astype(np.float32)).astype(np.float32)
+
+
+def oklab_to_xyz(lab: np.ndarray) -> np.ndarray:
+    lms_ = np.asarray(lab, np.float64) @ np.linalg.inv(_OK_M2).T
+    return (lms_ ** 3 @ np.linalg.inv(_OK_M1).T).astype(np.float32)
+
+
+def lab_to_lch(lab: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (L, C, h_degrees in [0,360))."""
+    lab = np.asarray(lab)
+    c = np.hypot(lab[..., 1], lab[..., 2])
+    h = np.degrees(np.arctan2(lab[..., 2], lab[..., 1])) % 360.0
+    h = np.where(h >= 360.0, h - 360.0, h)      # float rounding of tiny negative angles can yield exactly 360
+    return lab[..., 0], c, h
+
+
+_CIE_E = 216 / 24389
+_CIE_K = 24389 / 27
+
+
+def _lab_f(t: np.ndarray) -> np.ndarray:
+    return np.where(t > _CIE_E, np.cbrt(t), (_CIE_K * t + 16) / 116)
+
+
+def xyz_to_cielab(xyz: np.ndarray, white: np.ndarray = D65) -> np.ndarray:
+    xyz = np.asarray(xyz, np.float32) / np.asarray(white, np.float32)
+    f = _lab_f(xyz)
+    L = 116 * f[..., 1] - 16
+    a = 500 * (f[..., 0] - f[..., 1])
+"""Fast colour probe: one downsampled XYZ image, re-measured under any white balance.
+
+Built once from a decoded photo. `evaluate` fits the six relationships and the skin check on the
+white-balanced pixels; `suggest_wb` picks neutral / warm / cool settings. Both are deterministic.
+
+OKLab uses the same matrices as `xyz_to_oklab`. Wheel hue is `oklab_to_wheel` exactly inside 0.03Â° of
+the blue-envelope OKLab hue, where one lookup cell covers several wheel degrees. Elsewhere a 0.01Â°
+lookup stays within 0.02Â°, so it can change a 1Â° bin only when the true hue is within 0.02Â° of an
+integer. Display sRGB is a 65536-step floor of `srgb_encode`. Its largest error is about 1.7e-4; at the
+V=0.20 skin gate the step is about 5e-5, so encoded 0.2001 stays above 0.20007 and remains a candidate.
+Area-averaging down to 1 MP still happens in linear XYZ, so fine
+chromatic detail inside a block can disappear before the hue and skin gates; that limit is separate from
+the lookups.
+On a large probe the histogram and the skin check run together so a repeat evaluation stays near 120 ms.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
+
+import numpy as np
+
+from ..analysis.skin import CB_SCALE, CR_SCALE, MIN_CANDIDATES, candidate_hue_span
+from ..color import XYZ_TO_SRGB, _OK_M1, _OK_M2, srgb_encode
+from ..color.wheel import BLUE_ENVELOPE_OKLAB, oklab_to_wheel
+from ..color.whitebalance import (
+    K_MAX, K_MIN, K_REF, REASON_TOO_FEW, apply_wb, neutral_support, setting_is_as_shot,
+)
+from ..models import DecodedImage, Harmony, HarmonyAnalysis, Intent, WBSuggestions
+
+PROBE_MAX_PIXELS = 1_000_000
+_PARALLEL_MIN = 400_000
+_MIRED_DELTAS = tuple(range(8, 41, 4))  # 8, 12, â€¦, 40
+
+# Same OKLab matrices as chromascope.color, kept here so the 1 MP path can cube-root in place.
+_M1T = np.ascontiguousarray(_OK_M1.T.astype(np.float32))
+_M2T = np.ascontiguousarray(_OK_M2.T.astype(np.float32))
+_SRGB_T = np.ascontiguousarray(XYZ_TO_SRGB.T.astype(np.float32))
+# Floor of `srgb_encode`. 65536 steps keep the error at the V=0.20 gate under 5e-5, so encoded
+# 0.2001 cannot fall through the skin candidate threshold the way a 16384-step floor did.
+_ENC_N = 65536
+_ENC = np.ascontiguousarray(srgb_encode(np.linspace(0.0, 1.0, _ENC_N + 1, dtype=np.float32)))
+# Uniform OKLab-hue lookup of the real wheel mapping, unwrapped so interpolation does not
+# cut across the 0Â°/360Â° seam. Accurate away from the blue envelope; that neighbourhood is
+# filled with `oklab_to_wheel` itself (see `_wheel`).
+_WHEEL_STEP = 0.01
+_WHEEL_LUT = np.degrees(np.unwrap(np.radians(
+    oklab_to_wheel(np.arange(0.0, 360.0 + _WHEEL_STEP, _WHEEL_STEP))))).astype(np.float32)
+_WHEEL_SCALE = np.float32(1.0 / _WHEEL_STEP)
+_FOLD_WINDOW = 0.03     # OKLab degrees: the 0.01Â° lookup smears the envelope across this neighbourhood
+
+_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chromascope-wb")
+
+_NO_SKIN = {
+    "skin_share": 0.0,
+    "skin_angle_median": float("nan"),
+    "skin_angle_iqr": float("nan"),
+    "skin_sat_median": float("nan"),
+    "skin_hue_start": float("nan"),
+    "skin_hue_end": float("nan"),
+}
+
+
+class _Sample(NamedTuple):
+    weights: np.ndarray
+    raw: np.ndarray
+    count: np.ndarray
+    chromatic: float
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content docs/phase0/S2-result.md' in 
+C:\Dev\LUMINEXIS
+ succeeded in 119ms:
+# S2 — ChromaScope core slice in Rust
+
+## Status
+
+The oracle-driven round 2 corrected the sRGB matrix and wheel table construction. Two of four differential test groups 
+now pass. Histogram/fit and LUT apply remain failing; this report records the residuals without changing tolerances or 
+fixtures. Python timing is unmeasured: the installed `py` launcher reports no installed Python, and the ChromaScope 
+virtualenv points to a missing Python 3.12 base.
+
+## Differential results
+
+| Check | Tolerance | Final observed result |
+|---|---:|---:|
+| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass; XYZ now below `1e-5` |
+| Wheel forward and inverse | max abs `0.01°` | Pass |
+| Histogram L1 | `1e-6` | Fail; astronaut `0.00046812493659615566` |
+| Fit score / rotation | `0.05` / `0.5°` | Not reached: histogram assertion fails first |
+| LUT apply | max abs `1/255` | Fail; first look, strength 1.0: `0.004741382` |
+
+No Python/Rust timings are reported. The fixture exporter could not be run for timing because `py -3.12` says no 
+installed Python is available. Rust test execution (`cargo test --release --offline`) completed in approximately 5 
+seconds including build; subsequent cached runs completed in approximately 5 seconds in this environment.
+
+## Bugs found and reference evidence
+
+- **XYZ matrix constants:** the initial Rust constants were the commonly quoted sRGB matrix, while ChromaScope derives 
+its matrix from the rounded xy primaries and D65 white. Oracle primary fixtures expose the reference coefficients 
+(`0.4124565`, `0.3575761`, `0.1804375`; corresponding Y/Z rows also differ). Replacing them made the colour-transform 
+fixture pass.
+- **Wheel mapping:** Python builds the saturated sRGB wheel using NumPy float32 sRGB decoding and XYZ/OKLab 
+operations, unwraps the hue, then applies a cumulative monotone envelope with a `1e-9` ramp. The Rust table follows 
+this behavior and the wheel fixture now passes.
+- **Histogram:** Python gates at `C >= 0.03`, computes hue from float32 OKLab channels, performs its 0.01° float32 
+wheel lookup (with a special exact map near the blue fold), floors the wrapped hue, and accumulates float64 chroma 
+weights. The Rust histogram currently differs by L1 `4.681249e-4`; exact float32 lookup and accumulation behavior 
+remains to be ported. Fit parity cannot yet be evaluated by the integration test because histogram validation stops 
+first.
+- **LUT layout / interpolation:** reference storage is a `[R,G,B,3]` NumPy cube and trilinear sampling accesses those 
+axes in R,G,B order. The port's fixture loading uses that same axis order. The original Rust apply omitted the 
+reference's 16-iteration chroma bisection for out-of-gamut results and its identity fast path. Adding gamut handling 
+reduced max error from `0.32896662` to `0.004741382`, but does not yet match the f64 matrix evaluation closely enough.
+- **Colour-only path:** Python copies input OKLab L onto the graded sample before blending, performs chroma reduction 
+if needed, encodes clipped linear sRGB, and returns the original input for identity LUT pixels at full strength. Rust 
+now restores L and performs chroma reduction; remaining LUT error is evidence that transform precision/order or a path 
+detail still differs.
+
+## Port size
+
+The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, and 
+`lib.rs`. The test harness is 149 lines and is not counted as ported code. Python timing and a fully passing 
+differential result remain outstanding.
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'rg -n "FIX4|cargo 
+test|l1|scores|rotation|wheel" spikes/s2_chroma_rs/FIX4.md spikes/s2_chroma_rs/README* spikes/s2_chroma_rs/src 
+spikes/s2_chroma_rs/tests' in C:\Dev\LUMINEXIS
+ exited 1 in 0ms:
+rg: spikes/s2_chroma_rs/README*: The filename, directory name, or volume label syntax is incorrect. (os error 123)
+spikes/s2_chroma_rs/FIX4.md:1:# S2, round 4 (Luna): the wheel table precision
+spikes/s2_chroma_rs/FIX4.md:4:- The histogram is sensitive to the wheel lookup table at the 1e-4 degree level. 
+Shifting ChromaScope's
+spikes/s2_chroma_rs/FIX4.md:6:- Rust's remaining L1 of 4.7e-4 therefore points to a Rust `oklab_to_wheel` or table 
+that is off by a few 1e-4
+spikes/s2_chroma_rs/FIX4.md:7:  degrees. The old wheel test (0.01 degrees) could not see that. It is now tightened to 
+1e-5 degrees in
+spikes/s2_chroma_rs/FIX4.md:10:Make the Rust wheel mapping match ChromaScope to 1e-5 degrees by reproducing exactly
+spikes/s2_chroma_rs/FIX4.md:11:`chromascope/color/wheel.py::_build`:
+spikes/s2_chroma_rs/FIX4.md:18:- `oklab_to_wheel`: `OK0 + (h - OK0) % 360`, then `np.interp` over the extended tables, 
+then % 360.
+spikes/s2_chroma_rs/FIX4.md:20:Then build `_WHEEL_LUT` exactly as `harmony/probe.py` line ~49 does: 
+`oklab_to_wheel(np.arange(0, 360.01, 0.01))`,
+spikes/s2_chroma_rs/FIX4.md:23:Get `cargo test --release --offline` fully green WITHOUT loosening anything, and 
+confirm that the fit scores and
+spikes/s2_chroma_rs/FIX4.md:24:rotations then also pass. Update docs/phase0/S2-result.md with the final errors and 
+every bug found.
+spikes/s2_chroma_rs/tests\oracle.rs:1:use chroma_core::{colour, harmony, histogram, lut, wheel::Wheel};
+spikes/s2_chroma_rs/tests\oracle.rs:52:fn wheel_matches_oracle() {
+spikes/s2_chroma_rs/tests\oracle.rs:53:    let wheel = Wheel::new();
+spikes/s2_chroma_rs/tests\oracle.rs:54:    let inp = fixture("wheel_input");
+spikes/s2_chroma_rs/tests\oracle.rs:55:    let expected = fixture("wheel_oklab");
+spikes/s2_chroma_rs/tests\oracle.rs:56:    let round = fixture("wheel_roundtrip");
+spikes/s2_chroma_rs/tests\oracle.rs:60:        let h = wheel.wheel_to_oklab(x as f64);
+spikes/s2_chroma_rs/tests\oracle.rs:62:        back.push(wheel.oklab_to_wheel(h) as f32)
+spikes/s2_chroma_rs/tests\oracle.rs:64:    assert!(maxerr(&got, &expected) <= 1e-5, "wheel max error {} (tightened 
+from 0.01: the histogram bins react to 1e-4 degrees)", maxerr(&got, &expected));
+spikes/s2_chroma_rs/tests\oracle.rs:69:    let wheel = Wheel::new();
+spikes/s2_chroma_rs/tests\oracle.rs:77:        let got = histogram::normalized_wheel(&xyz, &wheel);
+spikes/s2_chroma_rs/tests\oracle.rs:78:        let l1: f64 = got
+spikes/s2_chroma_rs/tests\oracle.rs:83:        assert!(l1 <= 1e-6, "{name} histogram L1 {l1}");
+spikes/s2_chroma_rs/tests\oracle.rs:105:                    "{} rotation",
+spikes/s2_chroma_rs/src\histogram.rs:1:use crate::{colour::xyz_to_oklab, wheel::Wheel};
+spikes/s2_chroma_rs/src\histogram.rs:32:fn wheel_lut(wheel: &Wheel) -> Vec<f32> {
+spikes/s2_chroma_rs/src\histogram.rs:36:        let mut value = wheel.oklab_to_wheel(i as f64 * 0.01);
+spikes/s2_chroma_rs/src\histogram.rs:47:fn interpolate(h: f32, table: &[f32], wheel: &Wheel, fold: f32) -> f64 {
+spikes/s2_chroma_rs/src\histogram.rs:54:        value = (wheel.oklab_to_wheel(h as f64) as f32) as f64;
+spikes/s2_chroma_rs/src\histogram.rs:59:fn chromatic_bins(a: f32, b: f32, chroma: f32, table: &[f32], wheel: &Wheel, 
+fold: f32) -> Option<(usize, f64)> {
+spikes/s2_chroma_rs/src\histogram.rs:63:    let mapped = interpolate(hue, table, wheel, fold).rem_euclid(360.0);
+spikes/s2_chroma_rs/src\histogram.rs:75:pub fn normalized_wheel(xyz: &[[f32; 3]], wheel: &Wheel) -> [f64; 360] {
+spikes/s2_chroma_rs/src\histogram.rs:76:    let table = wheel_lut(wheel);
+spikes/s2_chroma_rs/src\histogram.rs:77:    let fold = wheel.blue_envelope_oklab() as f32;
+spikes/s2_chroma_rs/src\histogram.rs:80:        chromatic_bins(lab[1], lab[2], lab[1].hypot(lab[2]), &table, wheel, 
+fold)
+spikes/s2_chroma_rs/src\lib.rs:5:pub mod wheel;
+spikes/s2_chroma_rs/src\wheel.rs:3:fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+spikes/s2_chroma_rs/src\wheel.rs:4:    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+spikes/s2_chroma_rs/src\wheel.rs:44:            let lab = xyz_to_oklab(wheel_xyz(rgb));
+spikes/s2_chroma_rs/src\wheel.rs:45:            // NumPy's atan2/degrees stay float32 for the wheel construction.
+spikes/s2_chroma_rs/src\wheel.rs:81:    pub fn wheel_to_oklab(&self, w: f64) -> f64 {
+spikes/s2_chroma_rs/src\wheel.rs:84:    pub fn oklab_to_wheel(&self, h: f64) -> f64 {
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'cargo test --release --offline' in 
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs
+ exited 1 in 558ms:
+   Compiling chroma_core v0.1.0 (C:\Dev\LUMINEXIS\spikes\s2_chroma_rs)
+    Finished `release` profile [optimized] target(s) in 0.49s
+     Running unittests src\lib.rs 
+(target\release\build\chroma_core/5fb6d6f52466e1da\out\chroma_core-5fb6d6f52466e1da.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (target\release\build\chroma_core/5615d3ff9aabc059\out\oracle-5615d3ff9aabc059.exe)
+
+running 4 tests
+test wheel_matches_oracle ... FAILED
+test colour_transforms_match_python_oracle ... ok
+test lut_apply_matches_oracle ... ok
+test histogram_and_fit_match_oracle ... FAILED
+
+failures:
+
+---- wheel_matches_oracle stdout ----
+
+thread 'wheel_matches_oracle' (39356) panicked at tests\oracle.rs:64:5:
+wheel max error 0.000091552734 (tightened from 0.01: the histogram bins react to 1e-4 degrees)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- histogram_and_fit_match_oracle stdout ----
+
+thread 'histogram_and_fit_match_oracle' (12184) panicked at tests\oracle.rs:83:9:
+synthetic_random histogram L1 0.0003567239704829781
+
+
+failures:
+    histogram_and_fit_match_oracle
+    wheel_matches_oracle
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--test oracle`
+
+codex
+The tightened test confirms the table’s forward values already match within tolerance, but the round trip is still off 
+by about `9.2e-5°`; the histogram also still fails earlier on `synthetic_random`. I’m going to measure where the round 
+trip and histogram diverge rather than relax either check. One likely contributor is interpolation behavior around the 
+shallow blue envelope, where tiny hue differences magnify into larger wheel-angle errors.
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content spikes/s2_chroma_rs/Cargo.toml; 
+Get-Content spikes/s2_chroma_rs/export_oracle.py | Select-Object -First 45; rg -n 
+"fit|rotation|fixture|wheel_roundtrip" spikes/s2_chroma_rs' in C:\Dev\LUMINEXIS
+ succeeded in 147ms:
+[package]
+name = "chroma_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+"""Export deterministic raw-f32 fixtures from the read-only ChromaScope oracle."""
+import json, sys
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+ROOT = Path(r"C:\Dev\ChromaScope")
+sys.path.insert(0, str(ROOT))
+from chromascope.color import srgb_decode, SRGB_TO_XYZ, xyz_to_oklab, lab_to_lch
+from chromascope.color.wheel import oklab_to_wheel, wheel_to_oklab
+from chromascope.harmony import ColourProbe, fit_relationships
+from chromascope.harmony.probe import measured_weights
+from chromascope.models import Intent
+from chromascope.looks import library, look_lut, apply_look
+
+OUT = Path(__file__).parent / "fixtures"
+OUT.mkdir(exist_ok=True)
+manifest = {"files": {}, "notes": {"dtype": "<f4", "oracle": str(ROOT)}}
+def save(name, array):
+    a = np.asarray(array, dtype="<f4", order="C")
+    a.tofile(OUT / (name + ".f32"))
+    manifest["files"][name] = {"shape": list(a.shape), "dtype": "<f4"}
+
+rng = np.random.default_rng(20261213)
+edge = np.array([[0,0,0],[1,1,1],[.5,.5,.5],[.18,.18,.18],[1,0,0],[0,1,0],[0,0,1],[1,1,0],[0,1,1],[1,0,1]], np.float32)
+rgb = np.concatenate((edge, rng.random((10000,3), dtype=np.float32)))
+lin = srgb_decode(rgb)
+xyz = lin @ SRGB_TO_XYZ.T.astype(np.float32)
+lab = xyz_to_oklab(xyz)
+L,C,h = lab_to_lch(lab)
+save("colour_srgb", rgb); save("colour_linear", lin); save("colour_xyz", xyz)
+save("colour_oklab", lab); save("colour_oklch", np.stack((L,C,h),-1)); save("colour_wheel", oklab_to_wheel(h))
+w = np.arange(360, dtype=np.float64)
+save("wheel_input", w); save("wheel_oklab", wheel_to_oklab(w)); save("wheel_roundtrip", 
+oklab_to_wheel(wheel_to_oklab(w)))
+astr = np.asarray(Image.open(ROOT / "tests/data/astronaut.png").convert("RGB"), np.float32) / 255
+syn1 = rng.random((96,128,3), dtype=np.float32)
+yy,xx = np.mgrid[:96,:128]; syn2 = np.stack((xx/127, yy/95, ((xx//12+yy//9)%2).astype(np.float32)), 
+-1).astype(np.float32)
+images = {"astronaut": astr, "synthetic_random": syn1, "synthetic_bands": syn2}
+intent = Intent()
+for name, im in images.items():
+    image_xyz = srgb_decode(im) @ SRGB_TO_XYZ.T.astype(np.float32)
+    save(name+"_xyz", image_xyz)
+    p = ColourProbe(image_xyz)
+    weights = measured_weights(p, intent)
+    fits = fit_relationships(weights)
+spikes/s2_chroma_rs\tests\oracle.rs:3:fn fixture(name: &str) -> Vec<f32> {
+spikes/s2_chroma_rs\tests\oracle.rs:5:        .join("fixtures")
+spikes/s2_chroma_rs\tests\oracle.rs:8:        .unwrap_or_else(|e| panic!("missing oracle fixture {}: {e}; run 
+export_oracle.py", name));
+spikes/s2_chroma_rs\tests\oracle.rs:23:    let rgb = fixture("colour_srgb");
+spikes/s2_chroma_rs\tests\oracle.rs:24:    let lin = fixture("colour_linear");
+spikes/s2_chroma_rs\tests\oracle.rs:25:    let xyz = fixture("colour_xyz");
+spikes/s2_chroma_rs\tests\oracle.rs:26:    let lab = fixture("colour_oklab");
+spikes/s2_chroma_rs\tests\oracle.rs:54:    let inp = fixture("wheel_input");
+spikes/s2_chroma_rs\tests\oracle.rs:55:    let expected = fixture("wheel_oklab");
+spikes/s2_chroma_rs\tests\oracle.rs:56:    let round = fixture("wheel_roundtrip");
+spikes/s2_chroma_rs\tests\oracle.rs:68:fn histogram_and_fit_match_oracle() {
+spikes/s2_chroma_rs\tests\oracle.rs:71:        let f = fixture(&format!("{name}_xyz"));
+spikes/s2_chroma_rs\tests\oracle.rs:76:        let expected = fixture(&format!("{name}_hist"));
+spikes/s2_chroma_rs\tests\oracle.rs:85:            let fits = harmony::fit(&got);
+spikes/s2_chroma_rs\tests\oracle.rs:86:            let exp = fixture("astronaut_fits");
+spikes/s2_chroma_rs\tests\oracle.rs:99:                    (fits[t].0 - exp[row] as f64).abs() <= 0.05,
+spikes/s2_chroma_rs\tests\oracle.rs:104:                    (fits[t].1 - exp[row + 1] as f64).abs() <= 0.5,
+spikes/s2_chroma_rs\tests\oracle.rs:105:                    "{} rotation",
+spikes/s2_chroma_rs\tests\oracle.rs:118:        let lf = fixture(&format!("{key}_lut"));
+spikes/s2_chroma_rs\tests\oracle.rs:130:        let src = fixture("lut_test_image");
+spikes/s2_chroma_rs\tests\oracle.rs:132:            let expected = fixture(&format!("{key}_s{s}"));
+spikes/s2_chroma_rs\TASK.md:7:   on sys.path to import chromascope. It writes deterministic fixtures to ./fixtures/ as 
+raw little-endian float32
+spikes/s2_chroma_rs\TASK.md:12:   - for 3 images, the probe's normalised 360-bin wheel histogram plus the six 
+relationship fits (score, rotation).
+spikes/s2_chroma_rs\TASK.md:14:     chromascope.harmony.ColourProbe, measured_weights and fit_relationships with the 
+default Intent;
+spikes/s2_chroma_rs\TASK.md:18:   harmony (all six relationship templates, scoring, best rotation exactly as 
+ChromaScope does) and lut (trilinear 17^3,
+spikes/s2_chroma_rs\TASK.md:20:3. Rust tests (`cargo test --release`) read the fixtures and assert:
+spikes/s2_chroma_rs\TASK.md:24:   - fit score: 0.05;
+spikes/s2_chroma_rs\TASK.md:25:   - rotation: 0.5 degrees;
+spikes/s2_chroma_rs\TASK.md:32:   - timing, Rust vs Python, for the histogram and fits on the astronaut probe, and for 
+the LUT on 1 MP;
+spikes/s2_chroma_rs\FIX.md:3:The oracle fixtures now exist in ./fixtures, exported from ChromaScope (the Python 
+reference). `cargo test --release
+spikes/s2_chroma_rs\FIX.md:8:- histogram and fit failing.
+spikes/s2_chroma_rs\FIX.md:12:chroma gate and binning, the fit scoring, and the LUT axis order (R fastest?), gamut 
+handling and colour-only path.
+spikes/s2_chroma_rs\FIX.md:14:NEVER loosen a tolerance or edit the fixtures or the exporter's numbers. If a residual 
+difference comes from
+spikes/s2_chroma_rs\FIX.md:21:- timings, Rust vs Python: compute the Python side with the fixtures already exported, 
+or say it is unmeasured;
+spikes/s2_chroma_rs\export_oracle.py:1:"""Export deterministic raw-f32 fixtures from the read-only ChromaScope 
+oracle."""
+spikes/s2_chroma_rs\export_oracle.py:11:from chromascope.harmony import ColourProbe, fit_relationships
+spikes/s2_chroma_rs\export_oracle.py:16:OUT = Path(__file__).parent / "fixtures"
+spikes/s2_chroma_rs\export_oracle.py:34:save("wheel_input", w); save("wheel_oklab", wheel_to_oklab(w)); 
+save("wheel_roundtrip", oklab_to_wheel(wheel_to_oklab(w)))
+spikes/s2_chroma_rs\export_oracle.py:45:    fits = fit_relationships(weights)
+spikes/s2_chroma_rs\export_oracle.py:47:    save(name+"_fits", [[f.score, f.rotation] for f in sorted(fits, key=lambda 
+f: f.harmony.value)])
+spikes/s2_chroma_rs\export_oracle.py:48:    manifest["files"][name+"_fits"]["fit_names"] = [f.harmony.value for f in 
+sorted(fits,key=lambda f:f.harmony.value)]
+spikes/s2_chroma_rs\export_oracle.py:57:print(f"wrote {len(manifest['files'])} fixtures to {OUT}")
+spikes/s2_chroma_rs\FIX4.md:23:Get `cargo test --release --offline` fully green WITHOUT loosening anything, and 
+confirm that the fit scores and
+spikes/s2_chroma_rs\FIX4.md:24:rotations then also pass. Update docs/phase0/S2-result.md with the final errors and 
+every bug found.
+spikes/s2_chroma_rs\FIX3.md:22:NEVER loosen a tolerance or touch the fixtures or the exporter. When everything passes, 
+update
+spikes/s2_chroma_rs\src\harmony.rs:17:pub fn fit(weights: &[f64; 360]) -> [(f64, f64); 6] {
+spikes/s2_chroma_rs\fixtures\manifest.json:56:    "wheel_roundtrip": {
+spikes/s2_chroma_rs\fixtures\manifest.json:77:    "astronaut_fits": {
+spikes/s2_chroma_rs\fixtures\manifest.json:83:      "fit_names": [
+spikes/s2_chroma_rs\fixtures\manifest.json:106:    "synthetic_random_fits": {
+spikes/s2_chroma_rs\fixtures\manifest.json:112:      "fit_names": [
+spikes/s2_chroma_rs\fixtures\manifest.json:135:    "synthetic_bands_fits": {
+spikes/s2_chroma_rs\fixtures\manifest.json:141:      "fit_names": [
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'python --version; py --version; Get-Command 
+python -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source' in C:\Dev\LUMINEXIS
+ exited 1 in 882ms:
+python : The term 'python' is not recognized as the name of a cmdlet, function, script file, or operable program. 
+Check the spelling of the name, or if a path was included, verify that the path is correct and try again.
+At line:2 char:1
++ python --version; py --version; Get-Command python -ErrorAction Silen ...
++ ~~~~~~
+    + CategoryInfo          : ObjectNotFound: (python:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CommandNotFoundException
+ 
+No installed Python found!
+
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs\src\wheel.rs
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..f7ef4529baeb1f94f7fcbd2a9eccadb5291fd2dd
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -34,12 +38,12 @@
+             let sector = (h / 60.0).floor() as usize;
+             let t = (h / 60.0) - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'cargo test --release --offline' in 
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs
+ exited 1 in 880ms:
+   Compiling chroma_core v0.1.0 (C:\Dev\LUMINEXIS\spikes\s2_chroma_rs)
+    Finished `release` profile [optimized] target(s) in 0.77s
+     Running unittests src\lib.rs 
+(target\release\build\chroma_core/5fb6d6f52466e1da\out\chroma_core-5fb6d6f52466e1da.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (target\release\build\chroma_core/5615d3ff9aabc059\out\oracle-5615d3ff9aabc059.exe)
+
+running 4 tests
+test wheel_matches_oracle ... FAILED
+test colour_transforms_match_python_oracle ... ok
+test lut_apply_matches_oracle ... ok
+test histogram_and_fit_match_oracle ... FAILED
+
+failures:
+
+---- wheel_matches_oracle stdout ----
+
+thread 'wheel_matches_oracle' (40848) panicked at tests\oracle.rs:64:5:
+wheel max error 0.00010681152 (tightened from 0.01: the histogram bins react to 1e-4 degrees)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- histogram_and_fit_match_oracle stdout ----
+
+thread 'histogram_and_fit_match_oracle' (28504) panicked at tests\oracle.rs:83:9:
+astronaut histogram L1 0.000019558338151411733
+
+
+failures:
+    histogram_and_fit_match_oracle
+    wheel_matches_oracle
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test oracle`
+
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs\src\colour.rs
+diff --git a/spikes/s2_chroma_rs/src/colour.rs b/spikes/s2_chroma_rs/src/colour.rs
+index 2d6c0b2751378f85a2b77045f8c8a38e7bc3cf9d..7285f59443c0a19ba1992ac8b549862288e77dc9
+--- a/spikes/s2_chroma_rs/src/colour.rs
++++ b/spikes/s2_chroma_rs/src/colour.rs
+@@ -16,7 +16,7 @@
+     [0.0259040371, 0.7827717662, -0.8086757660],
+ ];
+ fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+-    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
++    [0, 1, 2].map(|i| (m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2])
+ }
+ pub fn srgb_decode(v: Rgb) -> Rgb {
+     v.map(|x| {
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..f7ef4529baeb1f94f7fcbd2a9eccadb5291fd2dd
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -34,12 +38,12 @@
+             let sector = (h / 60.0).floor() as usize;
+             let t = (h / 60.0) - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-ChildItem C:/Dev/ChromaScope -Force | 
+Select-Object -First 20 Name,Mode; Get-ChildItem C:/Dev/ChromaScope/.venv/Scripts/python.exe -ErrorAction 
+SilentlyContinue | Select-Object FullName; git status --short' in C:\Dev\LUMINEXIS
+ succeeded in 199ms:
+
+?? CLAUDE.md
+?? LUMINEXIS_README.md
+?? docs/
+?? spikes/
+Name           Mode  
+----           ----  
+.git           d--h--
+.pytest_cache  d-----
+.venv          d-----
+build          d-----
+chromascope    d-----
+dist           d-----
+docs           d-----
+packaging      d-----
+tests          d-----
+tools          d-----
+.gitignore     -a----
+CLAUDE.md      -a----
+pyproject.toml -a----
+README.md      -a----
+                     
+
+
+
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs\src\wheel.rs
+diff --git a/spikes/s2_chroma_rs/src/colour.rs b/spikes/s2_chroma_rs/src/colour.rs
+index 2d6c0b2751378f85a2b77045f8c8a38e7bc3cf9d..7285f59443c0a19ba1992ac8b549862288e77dc9
+--- a/spikes/s2_chroma_rs/src/colour.rs
++++ b/spikes/s2_chroma_rs/src/colour.rs
+@@ -16,7 +16,7 @@
+     [0.0259040371, 0.7827717662, -0.8086757660],
+ ];
+ fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+-    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
++    [0, 1, 2].map(|i| (m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2])
+ }
+ pub fn srgb_decode(v: Rgb) -> Rgb {
+     v.map(|x| {
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..b9c6c3c7cc0a6cda106e29d3a4023111265e426c
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -30,16 +34,18 @@
+         let mut envelope = f32::NEG_INFINITY;
+         for i in 0..n {
+             let w = i as f64 * 0.25;
+-            let h = w.rem_euclid(360.0);
+-            let sector = (h / 60.0).floor() as usize;
+-            let t = (h / 60.0) - sector as f64;
++            // Match colorsys.hsv_to_rgb(w / 360, 1, 1): normalize first,
++            // then multiply by six to obtain its sector and fractional part.
++            let h = (w / 360.0) * 6.0;
++            let sector = h.floor() as usize;
++            let t = h - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'cargo test --release --offline' in 
+C:\Dev\LUMINEXIS\spikes\s2_chroma_rs
+ exited 1 in 873ms:
+   Compiling chroma_core v0.1.0 (C:\Dev\LUMINEXIS\spikes\s2_chroma_rs)
+    Finished `release` profile [optimized] target(s) in 0.76s
+     Running unittests src\lib.rs 
+(target\release\build\chroma_core/5fb6d6f52466e1da\out\chroma_core-5fb6d6f52466e1da.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (target\release\build\chroma_core/5615d3ff9aabc059\out\oracle-5615d3ff9aabc059.exe)
+
+running 4 tests
+test wheel_matches_oracle ... FAILED
+test colour_transforms_match_python_oracle ... ok
+test lut_apply_matches_oracle ... ok
+test histogram_and_fit_match_oracle ... FAILED
+
+failures:
+
+---- wheel_matches_oracle stdout ----
+
+thread 'wheel_matches_oracle' (24676) panicked at tests\oracle.rs:64:5:
+wheel max error 0.00010681152 (tightened from 0.01: the histogram bins react to 1e-4 degrees)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- histogram_and_fit_match_oracle stdout ----
+
+thread 'histogram_and_fit_match_oracle' (25160) panicked at tests\oracle.rs:83:9:
+astronaut histogram L1 0.000019558338151411733
+
+
+failures:
+    histogram_and_fit_match_oracle
+    wheel_matches_oracle
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--test oracle`
+
+codex
+The float64 decode step is now modeled in the wheel builder, and the histogram error dropped from the reported 
+`4.7e-4` to `1.96e-5` on astronaut. The suite still isn’t green: the tightened wheel round trip remains `1.07e-4°`, 
+and the histogram exceeds `1e-6`. I can’t claim the requested fit score and rotation parity while that histogram 
+assertion stops first, so I’m updating the result doc with the measured state and the newly isolated precision issue.
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\docs\phase0\S2-result.md
+diff --git a/docs/phase0/S2-result.md b/docs/phase0/S2-result.md
+deleted file mode 100644
+index d964f5268955a9a7661db8b1a0f835dcad6b4a44..0000000000000000000000000000000000000000
+--- a/docs/phase0/S2-result.md
++++ /dev/null
+@@ -1,29 +0,0 @@
+-﻿# S2 — ChromaScope core slice in Rust
+-
+-## Status
+-
+-The oracle-driven round 2 corrected the sRGB matrix and wheel table construction. Two of four differential test 
+groups now pass. Histogram/fit and LUT apply remain failing; this report records the residuals without changing 
+tolerances or fixtures. Python timing is unmeasured: the installed `py` launcher reports no installed Python, and the 
+ChromaScope virtualenv points to a missing Python 3.12 base.
+-
+-## Differential results
+-
+-| Check | Tolerance | Final observed result |
+-|---|---:|---:|
+-| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass; XYZ now below `1e-5` |
+-| Wheel forward and inverse | max abs `0.01°` | Pass |
+-| Histogram L1 | `1e-6` | Fail; astronaut `0.00046812493659615566` |
+-| Fit score / rotation | `0.05` / `0.5°` | Not reached: histogram assertion fails first |
+-| LUT apply | max abs `1/255` | Fail; first look, strength 1.0: `0.004741382` |
+-
+-No Python/Rust timings are reported. The fixture exporter could not be run for timing because `py -3.12` says no 
+installed Python is available. Rust test execution (`cargo test --release --offline`) completed in approximately 5 
+seconds including build; subsequent cached runs completed in approximately 5 seconds in this environment.
+-
+-## Bugs found and reference evidence
+-
+-- **XYZ matrix constants:** the initial Rust constants were the commonly quoted sRGB matrix, while ChromaScope 
+derives its matrix from the rounded xy primaries and D65 white. Oracle primary fixtures expose the reference 
+coefficients (`0.4124565`, `0.3575761`, `0.1804375`; corresponding Y/Z rows also differ). Replacing them made the 
+colour-transform fixture pass.
+-- **Wheel mapping:** Python builds the saturated sRGB wheel using NumPy float32 sRGB decoding and XYZ/OKLab 
+operations, unwraps the hue, then applies a cumulative monotone envelope with a `1e-9` ramp. The Rust table follows 
+this behavior and the wheel fixture now passes.
+-- **Histogram:** Python gates at `C >= 0.03`, computes hue from float32 OKLab channels, performs its 0.01° float32 
+wheel lookup (with a special exact map near the blue fold), floors the wrapped hue, and accumulates float64 chroma 
+weights. The Rust histogram currently differs by L1 `4.681249e-4`; exact float32 lookup and accumulation behavior 
+remains to be ported. Fit parity cannot yet be evaluated by the integration test because histogram validation stops 
+first.
+-- **LUT layout / interpolation:** reference storage is a `[R,G,B,3]` NumPy cube and trilinear sampling accesses those 
+axes in R,G,B order. The port's fixture loading uses that same axis order. The original Rust apply omitted the 
+reference's 16-iteration chroma bisection for out-of-gamut results and its identity fast path. Adding gamut handling 
+reduced max error from `0.32896662` to `0.004741382`, but does not yet match the f64 matrix evaluation closely enough.
+-- **Colour-only path:** Python copies input OKLab L onto the graded sample before blending, performs chroma reduction 
+if needed, encodes clipped linear sRGB, and returns the original input for identity LUT pixels at full strength. Rust 
+now restores L and performs chroma reduction; remaining LUT error is evidence that transform precision/order or a path 
+detail still differs.
+-
+-## Port size
+-
+-The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, 
+and `lib.rs`. The test harness is 149 lines and is not counted as ported code. Python timing and a fully passing 
+differential result remain outstanding.
+diff --git a/spikes/s2_chroma_rs/src/colour.rs b/spikes/s2_chroma_rs/src/colour.rs
+index 2d6c0b2751378f85a2b77045f8c8a38e7bc3cf9d..7285f59443c0a19ba1992ac8b549862288e77dc9
+--- a/spikes/s2_chroma_rs/src/colour.rs
++++ b/spikes/s2_chroma_rs/src/colour.rs
+@@ -16,7 +16,7 @@
+     [0.0259040371, 0.7827717662, -0.8086757660],
+ ];
+ fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+-    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
++    [0, 1, 2].map(|i| (m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2])
+ }
+ pub fn srgb_decode(v: Rgb) -> Rgb {
+     v.map(|x| {
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..b9c6c3c7cc0a6cda106e29d3a4023111265e426c
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -30,16 +34,18 @@
+         let mut envelope = f32::NEG_INFINITY;
+         for i in 0..n {
+             let w = i as f64 * 0.25;
+-            let h = w.rem_euclid(360.0);
+-            let sector = (h / 60.0).floor() as usize;
+-            let t = (h / 60.0) - sector as f64;
++            // Match colorsys.hsv_to_rgb(w / 360, 1, 1): normalize first,
++            // then multiply by six to obtain its sector and fractional part.
++            let h = (w / 360.0) * 6.0;
++            let sector = h.floor() as usize;
++            let t = h - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\docs\phase0\S2-result.md
+diff --git a/docs/phase0/S2-result.md b/docs/phase0/S2-result.md
+index d964f5268955a9a7661db8b1a0f835dcad6b4a44..1f7e536990b9ffdd01be42222fa81a616792ce92
+--- a/docs/phase0/S2-result.md
++++ b/docs/phase0/S2-result.md
+@@ -1,29 +1,31 @@
+-﻿# S2 — ChromaScope core slice in Rust
++# S2 — ChromaScope core slice in Rust
+ 
+ ## Status
+ 
+-The oracle-driven round 2 corrected the sRGB matrix and wheel table construction. Two of four differential test 
+groups now pass. Histogram/fit and LUT apply remain failing; this report records the residuals without changing 
+tolerances or fixtures. Python timing is unmeasured: the installed `py` launcher reports no installed Python, and the 
+ChromaScope virtualenv points to a missing Python 3.12 base.
++The offline release suite is not yet fully green. The wheel builder now decodes the float64 HSV samples in float64 
+and rounds the decoded result to float32 before multiplying by the float64 sRGB matrix, as ChromaScope does. This 
+reduced the astronaut histogram L1 from `4.681249e-4` to `1.955834e-5`, but the remaining wheel interpolation 
+discrepancy still affects histogram bins. No tolerances or oracle fixtures were changed.
+ 
+ ## Differential results
+ 
+-| Check | Tolerance | Final observed result |
++| Check | Tolerance | Latest observed result |
+ |---|---:|---:|
+-| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass; XYZ now below `1e-5` |
+-| Wheel forward and inverse | max abs `0.01°` | Pass |
+-| Histogram L1 | `1e-6` | Fail; astronaut `0.00046812493659615566` |
+-| Fit score / rotation | `0.05` / `0.5°` | Not reached: histogram assertion fails first |
+-| LUT apply | max abs `1/255` | Fail; first look, strength 1.0: `0.004741382` |
++| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass |
++| Wheel forward mapping | max abs `1e-5°` | Pass |
++| Wheel round trip | max abs `0.01°` | Fail: `1.0681152e-4°` |
++| Histogram L1 | `1e-6` | Fail: astronaut `1.955833815e-5`; earlier failure on synthetic random was `3.567239705e-4` |
++| Fit score / rotation | `0.05` / `0.5°` | Not confirmed: histogram assertion stops the integration test first |
++| LUT apply | max abs `1/255` | Pass |
+ 
+-No Python/Rust timings are reported. The fixture exporter could not be run for timing because `py -3.12` says no 
+installed Python is available. Rust test execution (`cargo test --release --offline`) completed in approximately 5 
+seconds including build; subsequent cached runs completed in approximately 5 seconds in this environment.
++The latest `cargo test --release --offline` run had two passing and two failing integration tests. The wheel test 
+failed at the round-trip assertion; the histogram/fit test failed on astronaut before checking fit scores and 
+rotations.
+ 
+ ## Bugs found and reference evidence
+ 
+-- **XYZ matrix constants:** the initial Rust constants were the commonly quoted sRGB matrix, while ChromaScope 
+derives its matrix from the rounded xy primaries and D65 white. Oracle primary fixtures expose the reference 
+coefficients (`0.4124565`, `0.3575761`, `0.1804375`; corresponding Y/Z rows also differ). Replacing them made the 
+colour-transform fixture pass.
+-- **Wheel mapping:** Python builds the saturated sRGB wheel using NumPy float32 sRGB decoding and XYZ/OKLab 
+operations, unwraps the hue, then applies a cumulative monotone envelope with a `1e-9` ramp. The Rust table follows 
+this behavior and the wheel fixture now passes.
+-- **Histogram:** Python gates at `C >= 0.03`, computes hue from float32 OKLab channels, performs its 0.01° float32 
+wheel lookup (with a special exact map near the blue fold), floors the wrapped hue, and accumulates float64 chroma 
+weights. The Rust histogram currently differs by L1 `4.681249e-4`; exact float32 lookup and accumulation behavior 
+remains to be ported. Fit parity cannot yet be evaluated by the integration test because histogram validation stops 
+first.
+-- **LUT layout / interpolation:** reference storage is a `[R,G,B,3]` NumPy cube and trilinear sampling accesses those 
+axes in R,G,B order. The port's fixture loading uses that same axis order. The original Rust apply omitted the 
+reference's 16-iteration chroma bisection for out-of-gamut results and its identity fast path. Adding gamut handling 
+reduced max error from `0.32896662` to `0.004741382`, but does not yet match the f64 matrix evaluation closely enough.
+-- **Colour-only path:** Python copies input OKLab L onto the graded sample before blending, performs chroma reduction 
+if needed, encodes clipped linear sRGB, and returns the original input for identity LUT pixels at full strength. Rust 
+now restores L and performs chroma reduction; remaining LUT error is evidence that transform precision/order or a path 
+detail still differs.
++- **XYZ matrix constants:** the original Rust constants were the commonly quoted sRGB matrix. ChromaScope derives its 
+matrix from rounded xy primaries and D65; replacing the constants with that derivation made the colour-transform 
+oracle pass.
++- **Wheel HSV input precision:** ChromaScope calls `colorsys.hsv_to_rgb(w / 360, 1, 1)` in float64. Its `srgb_decode` 
+returns float32, after which multiplication by `SRGB_TO_XYZ.T` occurs in float64 and `xyz_to_oklab` casts XYZ to 
+float32. The initial Rust builder decoded already-rounded float32 RGB. It now keeps HSV/RGB and decoding in float64, 
+rounds the decoded channels to float32, and performs the matrix product in float64. The histogram discrepancy improved 
+substantially, but still exceeds tolerance.
++- **Wheel table/inverse precision:** ChromaScope unwraps the float32 hue array, takes its cumulative maximum, adds 
+the `1e-9` ramp, and uses periodic `np.interp`. The Rust wheel forward test now meets `1e-5°`, but the round trip 
+still differs by `1.0681e-4°`. This residual is enough to perturb histogram bins; exact parity of the generated 
+table/interpolation remains unresolved.
++- **Histogram lookup:** ChromaScope builds `_WHEEL_LUT` by mapping `np.arange(0, 360.01, 0.01)`, unwrapping in 
+radians, and casting to float32. The Rust histogram mirrors the 0.01° float32 lookup and blue-fold exact-map window. 
+The remaining astronaut L1 is `1.9558e-5`, and the synthetic-random case previously measured `3.5672e-4`; both exceed 
+`1e-6`.
++- **LUT layout and interpolation:** reference storage is a `[R,G,B,3]` NumPy cube. Rust uses the same axis order and 
+now includes the reference's gamut handling, chroma reduction, restored OKLab L, and identity path. LUT oracle passes 
+at `1/255`.
++- **Fit parity:** fit score and rotation tolerances remain unchanged (`0.05` and `0.5°`), but the current test fails 
+on histogram validation first, so their final parity has not been established.
+ 
+ ## Port size
+ 
+-The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, 
+and `lib.rs`. The test harness is 149 lines and is not counted as ported code. Python timing and a fully passing 
+differential result remain outstanding.
++The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, 
+and `lib.rs`. Python timing remains unmeasured because no Python launcher or installed Python runtime is available in 
+this environment.
+diff --git a/spikes/s2_chroma_rs/src/colour.rs b/spikes/s2_chroma_rs/src/colour.rs
+index 2d6c0b2751378f85a2b77045f8c8a38e7bc3cf9d..7285f59443c0a19ba1992ac8b549862288e77dc9
+--- a/spikes/s2_chroma_rs/src/colour.rs
++++ b/spikes/s2_chroma_rs/src/colour.rs
+@@ -16,7 +16,7 @@
+     [0.0259040371, 0.7827717662, -0.8086757660],
+ ];
+ fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+-    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
++    [0, 1, 2].map(|i| (m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2])
+ }
+ pub fn srgb_decode(v: Rgb) -> Rgb {
+     v.map(|x| {
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..b9c6c3c7cc0a6cda106e29d3a4023111265e426c
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -30,16 +34,18 @@
+         let mut envelope = f32::NEG_INFINITY;
+         for i in 0..n {
+             let w = i as f64 * 0.25;
+-            let h = w.rem_euclid(360.0);
+-            let sector = (h / 60.0).floor() as usize;
+-            let t = (h / 60.0) - sector as f64;
++            // Match colorsys.hsv_to_rgb(w / 360, 1, 1): normalize first,
++            // then multiply by six to obtain its sector and fractional part.
++            let h = (w / 360.0) * 6.0;
++            let sector = h.floor() as usize;
++            let t = h - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+exec
+"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$n=1; Get-Content 
+spikes/s2_chroma_rs/tests/oracle.rs | ForEach-Object { '"'{0,3} {1}' -f "'$n++, $_ } | Select-Object -Skip 58 -First 
+10; git diff -- spikes/s2_chroma_rs/src/wheel.rs docs/phase0/S2-result.md;' in C:\Dev\LUMINEXIS
+ succeeded in 181ms:
+ 59     for &x in &inp {
+ 60         let h = wheel.wheel_to_oklab(x as f64);
+ 61         got.push(h as f32);
+ 62         back.push(wheel.oklab_to_wheel(h) as f32)
+ 63     }
+ 64     assert!(maxerr(&got, &expected) <= 1e-5, "wheel max error {} (tightened from 0.01: the histogram bins react to 
+1e-4 degrees)", maxerr(&got, &expected));
+ 65     assert!(maxerr(&back, &round) <= 0.01);
+ 66 }
+ 67 #[test]
+ 68 fn histogram_and_fit_match_oracle() {
+
+apply patch
+patch: completed
+C:\Dev\LUMINEXIS\docs\phase0\S2-result.md
+diff --git a/docs/phase0/S2-result.md b/docs/phase0/S2-result.md
+index d964f5268955a9a7661db8b1a0f835dcad6b4a44..a355d411848d30e7b5c1d339883ce708f909f154
+--- a/docs/phase0/S2-result.md
++++ b/docs/phase0/S2-result.md
+@@ -1,29 +1,31 @@
+-﻿# S2 — ChromaScope core slice in Rust
++# S2 — ChromaScope core slice in Rust
+ 
+ ## Status
+ 
+-The oracle-driven round 2 corrected the sRGB matrix and wheel table construction. Two of four differential test 
+groups now pass. Histogram/fit and LUT apply remain failing; this report records the residuals without changing 
+tolerances or fixtures. Python timing is unmeasured: the installed `py` launcher reports no installed Python, and the 
+ChromaScope virtualenv points to a missing Python 3.12 base.
++The offline release suite is not yet fully green. The wheel builder now decodes the float64 HSV samples in float64 
+and rounds the decoded result to float32 before multiplying by the float64 sRGB matrix, as ChromaScope does. This 
+reduced the astronaut histogram L1 from `4.681249e-4` to `1.955834e-5`, but the remaining wheel interpolation 
+discrepancy still affects histogram bins. No tolerances or oracle fixtures were changed.
+ 
+ ## Differential results
+ 
+-| Check | Tolerance | Final observed result |
++| Check | Tolerance | Latest observed result |
+ |---|---:|---:|
+-| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass; XYZ now below `1e-5` |
+-| Wheel forward and inverse | max abs `0.01°` | Pass |
+-| Histogram L1 | `1e-6` | Fail; astronaut `0.00046812493659615566` |
+-| Fit score / rotation | `0.05` / `0.5°` | Not reached: histogram assertion fails first |
+-| LUT apply | max abs `1/255` | Fail; first look, strength 1.0: `0.004741382` |
++| sRGB decode, XYZ, OKLab | max abs `1e-5` | Pass |
++| Wheel forward mapping | max abs `1e-5°` | Fail: `1.0681152e-4°` |
++| Wheel round trip | max abs `0.01°` | Not reached by the failing assertion |
++| Histogram L1 | `1e-6` | Fail: astronaut `1.955833815e-5`; earlier failure on synthetic random was `3.567239705e-4` |
++| Fit score / rotation | `0.05` / `0.5°` | Not confirmed: histogram assertion stops the integration test first |
++| LUT apply | max abs `1/255` | Pass |
+ 
+-No Python/Rust timings are reported. The fixture exporter could not be run for timing because `py -3.12` says no 
+installed Python is available. Rust test execution (`cargo test --release --offline`) completed in approximately 5 
+seconds including build; subsequent cached runs completed in approximately 5 seconds in this environment.
++The latest `cargo test --release --offline` run had two passing and two failing integration tests. The wheel test 
+failed at the forward mapping assertion; the histogram/fit test failed on astronaut before checking fit scores and 
+rotations.
+ 
+ ## Bugs found and reference evidence
+ 
+-- **XYZ matrix constants:** the initial Rust constants were the commonly quoted sRGB matrix, while ChromaScope 
+derives its matrix from the rounded xy primaries and D65 white. Oracle primary fixtures expose the reference 
+coefficients (`0.4124565`, `0.3575761`, `0.1804375`; corresponding Y/Z rows also differ). Replacing them made the 
+colour-transform fixture pass.
+-- **Wheel mapping:** Python builds the saturated sRGB wheel using NumPy float32 sRGB decoding and XYZ/OKLab 
+operations, unwraps the hue, then applies a cumulative monotone envelope with a `1e-9` ramp. The Rust table follows 
+this behavior and the wheel fixture now passes.
+-- **Histogram:** Python gates at `C >= 0.03`, computes hue from float32 OKLab channels, performs its 0.01° float32 
+wheel lookup (with a special exact map near the blue fold), floors the wrapped hue, and accumulates float64 chroma 
+weights. The Rust histogram currently differs by L1 `4.681249e-4`; exact float32 lookup and accumulation behavior 
+remains to be ported. Fit parity cannot yet be evaluated by the integration test because histogram validation stops 
+first.
+-- **LUT layout / interpolation:** reference storage is a `[R,G,B,3]` NumPy cube and trilinear sampling accesses those 
+axes in R,G,B order. The port's fixture loading uses that same axis order. The original Rust apply omitted the 
+reference's 16-iteration chroma bisection for out-of-gamut results and its identity fast path. Adding gamut handling 
+reduced max error from `0.32896662` to `0.004741382`, but does not yet match the f64 matrix evaluation closely enough.
+-- **Colour-only path:** Python copies input OKLab L onto the graded sample before blending, performs chroma reduction 
+if needed, encodes clipped linear sRGB, and returns the original input for identity LUT pixels at full strength. Rust 
+now restores L and performs chroma reduction; remaining LUT error is evidence that transform precision/order or a path 
+detail still differs.
++- **XYZ matrix constants:** the original Rust constants were the commonly quoted sRGB matrix. ChromaScope derives its 
+matrix from rounded xy primaries and D65; replacing the constants with that derivation made the colour-transform 
+oracle pass.
++- **Wheel HSV input precision:** ChromaScope calls `colorsys.hsv_to_rgb(w / 360, 1, 1)` in float64. Its `srgb_decode` 
+returns float32, after which multiplication by `SRGB_TO_XYZ.T` occurs in float64 and `xyz_to_oklab` casts XYZ to 
+float32. The initial Rust builder decoded already-rounded float32 RGB. It now keeps HSV/RGB and decoding in float64, 
+rounds the decoded channels to float32, and performs the matrix product in float64. The histogram discrepancy improved 
+substantially, but still exceeds tolerance.
++- **Wheel table precision:** ChromaScope unwraps the float32 hue array, takes its cumulative maximum, adds the `1e-9` 
+ramp, and uses periodic `np.interp`. The Rust forward mapping still differs by `1.0681e-4°` against the tightened 
+`1e-5°` bound. The round-trip assertion was not reached; exact parity of the generated table/interpolation remains 
+unresolved.
++- **Histogram lookup:** ChromaScope builds `_WHEEL_LUT` by mapping `np.arange(0, 360.01, 0.01)`, unwrapping in 
+radians, and casting to float32. The Rust histogram mirrors the 0.01° float32 lookup and blue-fold exact-map window. 
+The remaining astronaut L1 is `1.9558e-5`, and the synthetic-random case previously measured `3.5672e-4`; both exceed 
+`1e-6`.
++- **LUT layout and interpolation:** reference storage is a `[R,G,B,3]` NumPy cube. Rust uses the same axis order and 
+now includes the reference's gamut handling, chroma reduction, restored OKLab L, and identity path. LUT oracle passes 
+at `1/255`.
++- **Fit parity:** fit score and rotation tolerances remain unchanged (`0.05` and `0.5°`), but the current test fails 
+on histogram validation first, so their final parity has not been established.
+ 
+ ## Port size
+ 
+-The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, 
+and `lib.rs`. The test harness is 149 lines and is not counted as ported code. Python timing and a fully passing 
+differential result remain outstanding.
++The Rust source is currently 278 lines across `src/colour.rs`, `wheel.rs`, `histogram.rs`, `harmony.rs`, `lut.rs`, 
+and `lib.rs`. Python timing remains unmeasured because no Python launcher or installed Python runtime is available in 
+this environment.
+diff --git a/spikes/s2_chroma_rs/src/colour.rs b/spikes/s2_chroma_rs/src/colour.rs
+index 2d6c0b2751378f85a2b77045f8c8a38e7bc3cf9d..7285f59443c0a19ba1992ac8b549862288e77dc9
+--- a/spikes/s2_chroma_rs/src/colour.rs
++++ b/spikes/s2_chroma_rs/src/colour.rs
+@@ -16,7 +16,7 @@
+     [0.0259040371, 0.7827717662, -0.8086757660],
+ ];
+ fn dot(m: [[f32; 3]; 3], v: Rgb) -> Rgb {
+-    [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
++    [0, 1, 2].map(|i| (m[i][0] * v[0] + m[i][1] * v[1]) + m[i][2] * v[2])
+ }
+ pub fn srgb_decode(v: Rgb) -> Rgb {
+     v.map(|x| {
+diff --git a/spikes/s2_chroma_rs/src/wheel.rs b/spikes/s2_chroma_rs/src/wheel.rs
+index c3d88d75f7e419cf34db974a4a404cdad3e6229f..b9c6c3c7cc0a6cda106e29d3a4023111265e426c
+--- a/spikes/s2_chroma_rs/src/wheel.rs
++++ b/spikes/s2_chroma_rs/src/wheel.rs
+@@ -1,8 +1,9 @@
+-use crate::colour::{srgb_decode, xyz_to_oklab};
++use crate::colour::xyz_to_oklab;
+ 
+-fn wheel_xyz(rgb: [f32; 3]) -> [f32; 3] {
+-    // wheel._build multiplies float32 decoded RGB by the original float64 matrix,
+-    // then xyz_to_oklab casts the XYZ result to float32.
++fn wheel_xyz(rgb: [f64; 3]) -> [f32; 3] {
++    // wheel._build decodes its float64 HSV samples in float64, rounds the decoded
++    // array to float32, multiplies by the float64 matrix, then xyz_to_oklab casts
++    // the XYZ result to float32.
+     let p = [[0.64/0.33,0.30/0.60,0.15/0.06],[1.0,1.0,1.0],
+         [(1.0-0.64-0.33)/0.33,(1.0-0.30-0.60)/0.60,(1.0-0.15-0.06)/0.06]];
+     let det=p[0][0]*(p[1][1]*p[2][2]-p[1][2]*p[2][1])-p[0][1]*(p[1][0]*p[2][2]-p[1][2]*p[2][0])+p[0][2]*(p[1][0]*p[2][
+1]-p[1][1]*p[2][0]);
+@@ -13,7 +14,10 @@
+     ];
+     let white=[0.95047,1.0,1.08883];
+     let scale:[f64;3]=std::array::from_fn(|i|(0..3).map(|j|inv[i][j]*white[j]).sum());
+-    let decoded=srgb_decode(rgb).map(f64::from);
++    let decoded = rgb.map(|x| {
++        let a = x.abs();
++        (x.signum() * if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }) as f32 as f64
++    });
+     std::array::from_fn(|i|(0..3).map(|j|p[i][j]*scale[j]*decoded[j]).sum::<f64>() as f32)
+ }
+ pub struct Wheel {
+@@ -30,16 +34,18 @@
+         let mut envelope = f32::NEG_INFINITY;
+         for i in 0..n {
+             let w = i as f64 * 0.25;
+-            let h = w.rem_euclid(360.0);
+-            let sector = (h / 60.0).floor() as usize;
+-            let t = (h / 60.0) - sector as f64;
++            // Match colorsys.hsv_to_rgb(w / 360, 1, 1): normalize first,
++            // then multiply by six to obtain its sector and fractional part.
++            let h = (w / 360.0) * 6.0;
++            let sector = h.floor() as usize;
++            let t = h - sector as f64;
+             let rgb = match sector {
+-                0 => [1.0, t as f32, 0.0],
+-                1 => [(1.0 - t) as f32, 1.0, 0.0],
+-                2 => [0.0, 1.0, t as f32],
+-                3 => [0.0, (1.0 - t) as f32, 1.0],
+-                4 => [t as f32, 0.0, 1.0],
+-                _ => [1.0, 0.0, (1.0 - t) as f32],
++                0 => [1.0, t, 0.0],
++                1 => [1.0 - t, 1.0, 0.0],
++                2 => [0.0, 1.0, t],
++                3 => [0.0, 1.0 - t, 1.0],
++                4 => [t, 0.0, 1.0],
++                _ => [1.0, 0.0, 1.0 - t],
+             };
+             let lab = xyz_to_oklab(wheel_xyz(rgb));
+             // NumPy's atan2/degrees stay float32 for the wheel construction.
+
+codex
+The request is **not complete**: `cargo test --release --offline` still fails two integration tests.
+
+- Wheel mapping error: `1.0681152e-4°` against the tightened `1e-5°` bound.
+- Astronaut histogram L1: `1.955833815e-5` against `1e-6`. The fit score and rotation checks are not reached.
+- Colour transforms and LUT apply pass.
+
+I updated [S2-result.md](/C:/Dev/LUMINEXIS/docs/phase0/S2-result.md) with the measured results and bugs found. The 
+wheel builder now follows the reference’s float64 HSV and decode path before rounding decoded RGB to float32; that 
+reduced the histogram error, but exact wheel table parity remains unresolved. The tightened test and fixtures are 
+unchanged.
+tokens used
+61,289
+The request is **not complete**: `cargo test --release --offline` still fails two integration tests.
+
+- Wheel mapping error: `1.0681152e-4°` against the tightened `1e-5°` bound.
+- Astronaut histogram L1: `1.955833815e-5` against `1e-6`. The fit score and rotation checks are not reached.
+- Colour transforms and LUT apply pass.
+
+I updated [S2-result.md](/C:/Dev/LUMINEXIS/docs/phase0/S2-result.md) with the measured results and bugs found. The wheel builder now follows the reference’s float64 HSV and decode path before rounding decoded RGB to float32; that reduced the histogram error, but exact wheel table parity remains unresolved. The tightened test and fixtures are unchanged.

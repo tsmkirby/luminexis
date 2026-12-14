@@ -1,0 +1,10 @@
+8f68b009a27bfb4d7bb3b1433728f7fc *work/files/Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF
+a6a96e43f423c45e7485d5e44d585e7e *work/files/Nikon_-_D780_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF
+d21bb4950f9695c78a0431b6e25f51d5 *work/files/Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF
+5573a98954e5cc930849ddcee7c71275 *work/files/Nikon_-_Z_5_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF
+c6f1a751dce1410dc45d705547cd93f3 *work/files/Nikon_-_Z_6_2_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF
+afd6ab05fbb91fc9209b77905888f7f1 *work/files/Nikon_-_Z_8_-_8bit_8bit_compressed_(3x2).NEF
+a7b9971ff77bd13f127e79748e927ddd *work/files/Nikon_-_Z_9_-_8bit_8bit_compressed_(3x2).NEF
+913b098ead6b065c7cc8702a3adf45f5 *work/files/Nikon_-_Z_f_-_14bit_14bit_compressed_(3x2).NEF
+29c8135e15c04ceb05e978f55fc53d55 *work/files/canon_r6.cr3
+1a4aa322f1e5114c1eac8785689fb981 *work/files/leica_m10.dng

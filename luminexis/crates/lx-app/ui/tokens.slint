@@ -1,0 +1,29 @@
+// Design tokens (docs/ui/DEVELOP-UI.md "Visual language"): neutral-grey chrome,
+// 18% grey canvas surround, one cool focus colour, amber reserved for advice.
+export global Tokens {
+    out property <color> bg-app: #1c1c1c;
+    out property <color> bg-bar: #262626;
+    out property <color> bg-panel: #303030;
+    out property <color> bg-raised: #333333;
+    out property <color> bg-input: #1a1a1a;
+    out property <color> border: #3d3d3d;
+    out property <color> text: #dedede;
+    out property <color> text-dim: #a8a8a8;
+    out property <color> text-disabled: #5e5e5e;
+    // 18% reflectance grey is sRGB 119 (#777777).
+    out property <color> canvas-surround: #777777;
+    // The one cool accent: focus, selection, changed-dot.
+    out property <color> focus: #5b9bd5;
+    // Reserved for advice (ghost ticks, later slices). Unused in slice 1 by design.
+    out property <color> advice: #e0a030;
+
+    out property <length> row-h: 28px;
+    out property <length> left-w: 248px;
+    out property <length> right-w: 340px;
+    out property <length> top-h: 40px;
+    out property <length> foot-h: 36px;
+    out property <length> river-h: 30px;
+    out property <length> gap: 8px;
+    out property <length> fs: 12px;
+    out property <length> fs-lg: 13px;
+}

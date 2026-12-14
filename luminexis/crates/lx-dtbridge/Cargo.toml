@@ -1,0 +1,10 @@
+[package]
+name = "lx-dtbridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Safe Rust wrapper around the pinned darktable pipeline (dtbridge.dll)"
+
+[dependencies]
+lx-core = { path = "../lx-core" }

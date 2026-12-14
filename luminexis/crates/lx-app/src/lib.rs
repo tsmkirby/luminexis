@@ -1,0 +1,35 @@
+//! LUMINEXIS Develop shell, slice 1 (docs/ui/DEVELOP-UI.md). The UI holds no
+//! pixel algorithms; the darktable engine renders on a worker thread.
+
+pub mod controller;
+pub mod display;
+pub mod edit;
+pub mod headless;
+pub mod photo;
+pub mod revision;
+pub mod worker;
+
+slint::include_modules!();
+
+use std::path::PathBuf;
+
+/// The default corpus file (P1-08 notes): Nikon D750, 14-bit lossless NEF.
+pub const DEFAULT_RAW: &str =
+    r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
+
+pub fn default_paths() -> worker::Paths {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let runtime = std::env::var_os("LX_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../../runtime/darktable"));
+    let data = std::env::var_os("LX_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../../target/lx-app"));
+    worker::Paths { runtime, config: data.join("config"), cache: data.join("cache") }
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LX_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/lx-app"))
+}

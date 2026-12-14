@@ -1,0 +1,434 @@
+//! Semantic control layer (P2-02). The UI writes canonical semantic state; `compose` derives native darktable
+//! params from that state alone (never from deltas). Mapping version 1; see `docs/ui/CONTROLS.md`.
+//! Numbers here are product-specific starting points, not equivalent to any other editor's sliders.
+
+mod command;
+pub mod wb;
+
+pub use command::{Command, Value, parse_command};
+pub use wb::WbPreset;
+
+pub const MAPPING_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlId {
+    Temp,
+    Tint,
+    Exposure,
+    Contrast,
+    Highlights,
+    Shadows,
+    Whites,
+    Blacks,
+    Vibrance,
+    Saturation,
+}
+
+pub const ALL: [ControlId; 10] = [
+    ControlId::Temp,
+    ControlId::Tint,
+    ControlId::Exposure,
+    ControlId::Contrast,
+    ControlId::Highlights,
+    ControlId::Shadows,
+    ControlId::Whites,
+    ControlId::Blacks,
+    ControlId::Vibrance,
+    ControlId::Saturation,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    GlobalAndLocal,
+}
+
+/// How a control value becomes a native contribution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transfer {
+    /// native += gain * value (additive; allowed on shared fields).
+    Lin(f64),
+    /// native = default * 2^(per_unit * value) (exclusive fields only).
+    Log2Scale(f64),
+}
+
+/// Composition rule declared for every native field that any control writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule {
+    /// Exactly one control may write the field.
+    Exclusive,
+    /// Several controls add their `Lin` contributions to the module default; the sum is clamped.
+    SumClamped,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub module: &'static str,
+    pub field: &'static str,
+    pub transfer: Transfer,
+}
+
+/// A native field with its default (the value composed at neutral) and legal range from the C introspection.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeField {
+    pub module: &'static str,
+    pub field: &'static str,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub rule: Rule,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ControlSpec {
+    pub id: ControlId,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub neutral: f64,
+    pub units: &'static str,
+    pub step: f64,
+    pub fine_step: f64,
+    pub strip_step: f64,
+    pub scope: Scope,
+    /// Scalar bindings. Temp/Tint have none: they are composed jointly with the WB preset (see `wb`).
+    pub bindings: &'static [Binding],
+    pub interacts: &'static [ControlId],
+}
+
+const fn b(module: &'static str, field: &'static str, transfer: Transfer) -> Binding {
+    Binding { module, field, transfer }
+}
+
+use ControlId::*;
+use Transfer::*;
+
+// Tone equalizer band centres (EV from mid-grey, toneequal.c:154-155): noise -8, ultra_deep_blacks -7,
+// deep_blacks -6, blacks -5, shadows -4, midtones -3, highlights -2, whites -1, speculars 0.
+// Gains are native EV per slider unit (weight/100).
+const HIGHLIGHTS_B: [Binding; 3] = [
+    b("toneequal", "midtones", Lin(0.15 / 100.0)),
+    b("toneequal", "highlights", Lin(0.75 / 100.0)),
+    b("toneequal", "whites", Lin(0.35 / 100.0)),
+];
+const WHITES_B: [Binding; 2] = [
+    b("toneequal", "whites", Lin(0.65 / 100.0)),
+    b("toneequal", "speculars", Lin(1.0 / 100.0)),
+];
+const SHADOWS_B: [Binding; 3] = [
+    b("toneequal", "shadows", Lin(0.75 / 100.0)),
+    b("toneequal", "blacks", Lin(0.40 / 100.0)),
+    b("toneequal", "deep_blacks", Lin(0.10 / 100.0)),
+];
+const BLACKS_B: [Binding; 3] = [
+    b("toneequal", "deep_blacks", Lin(0.40 / 100.0)),
+    b("toneequal", "ultra_deep_blacks", Lin(0.80 / 100.0)),
+    b("toneequal", "noise", Lin(0.50 / 100.0)),
+];
+const EXPOSURE_B: [Binding; 1] = [b("exposure", "exposure", Lin(1.0))];
+const CONTRAST_B: [Binding; 1] = [b("sigmoid", "middle_grey_contrast", Log2Scale(1.0 / 100.0))];
+const VIBRANCE_B: [Binding; 1] = [b("colorbalancergb", "vibrance", Lin(0.01))];
+const SATURATION_B: [Binding; 1] = [b("colorbalancergb", "saturation_global", Lin(0.01))];
+
+pub static SPECS: [ControlSpec; 10] = [
+    ControlSpec { id: Temp, key: "basic.temp", label: "Temp", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "mired (+ = warmer image)", step: 1.0, fine_step: 0.1, strip_step: 10.0,
+        scope: Scope::Global, bindings: &[], interacts: &[Tint] },
+    ControlSpec { id: Tint, key: "basic.tint", label: "Tint", min: -50.0, max: 50.0, neutral: 0.0,
+        units: "duv x1000 (+ = magenta image)", step: 1.0, fine_step: 0.1, strip_step: 5.0,
+        scope: Scope::Global, bindings: &[], interacts: &[Temp] },
+    ControlSpec { id: Exposure, key: "basic.exposure", label: "Exposure", min: -5.0, max: 5.0, neutral: 0.0,
+        units: "EV", step: 0.05, fine_step: 0.01, strip_step: 0.5,
+        scope: Scope::GlobalAndLocal, bindings: &EXPOSURE_B, interacts: &[Contrast, Highlights, Whites] },
+    ControlSpec { id: Contrast, key: "basic.contrast", label: "Contrast", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider (x2^(v/100) on sigmoid contrast)", step: 1.0, fine_step: 0.1, strip_step: 20.0,
+        scope: Scope::Global, bindings: &CONTRAST_B, interacts: &[Exposure, Highlights, Shadows] },
+    ControlSpec { id: Highlights, key: "basic.highlights", label: "Highlights", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &HIGHLIGHTS_B, interacts: &[Whites, Exposure, Contrast] },
+    ControlSpec { id: Shadows, key: "basic.shadows", label: "Shadows", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &SHADOWS_B, interacts: &[Blacks, Contrast] },
+    ControlSpec { id: Whites, key: "basic.whites", label: "Whites", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &WHITES_B, interacts: &[Highlights, Exposure] },
+    ControlSpec { id: Blacks, key: "basic.blacks", label: "Blacks", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &BLACKS_B, interacts: &[Shadows] },
+    ControlSpec { id: Vibrance, key: "basic.vibrance", label: "Vibrance", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &VIBRANCE_B, interacts: &[Saturation] },
+    ControlSpec { id: Saturation, key: "basic.saturation", label: "Saturation", min: -100.0, max: 100.0, neutral: 0.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
+        scope: Scope::GlobalAndLocal, bindings: &SATURATION_B, interacts: &[Vibrance] },
+];
+
+const fn nf(module: &'static str, field: &'static str, default: f64, min: f64, max: f64, rule: Rule) -> NativeField {
+    NativeField { module, field, default, min, max, rule }
+}
+
+/// Every native field written by a scalar control or by the WB group. Defaults are darktable 5.6.2 values
+/// (exposure and sigmoid dossiers, toneequal.c:171-185, colorbalancergb.c params).
+pub static FIELDS: [NativeField; 19] = [
+    nf("exposure", "exposure", 0.7, -18.0, 18.0, Rule::Exclusive),
+    nf("sigmoid", "middle_grey_contrast", 1.5, 0.1, 10.0, Rule::Exclusive),
+    nf("toneequal", "noise", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "ultra_deep_blacks", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "deep_blacks", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "blacks", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "shadows", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "midtones", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "highlights", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "whites", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("toneequal", "speculars", 0.0, -2.0, 2.0, Rule::SumClamped),
+    nf("colorbalancergb", "vibrance", 0.0, -1.0, 1.0, Rule::Exclusive),
+    nf("colorbalancergb", "saturation_global", 0.0, -1.0, 1.0, Rule::Exclusive),
+    // WB group: owned jointly by Temp, Tint and the preset through one composer (wb.rs). The remaining WB
+    // fields (illum_fluo, illum_led) are enum selectors written only for the matching presets.
+    nf("channelmixerrgb", "illuminant", 10.0, 0.0, 10.0, Rule::Exclusive),
+    nf("channelmixerrgb", "x", 0.333, 0.0, 1.0, Rule::Exclusive),
+    nf("channelmixerrgb", "y", 0.333, 0.0, 1.0, Rule::Exclusive),
+    nf("channelmixerrgb", "temperature", 5003.0, 1667.0, 25000.0, Rule::Exclusive),
+    nf("channelmixerrgb", "illum_fluo", 0.0, 0.0, 10.0, Rule::Exclusive),
+    nf("channelmixerrgb", "illum_led", 0.0, 0.0, 10.0, Rule::Exclusive),
+];
+
+pub fn spec(id: ControlId) -> &'static ControlSpec {
+    &SPECS[idx(id)]
+}
+
+pub fn spec_by_key(key: &str) -> Option<&'static ControlSpec> {
+    SPECS.iter().find(|s| s.key == key)
+}
+
+pub fn field(module: &str, name: &str) -> Option<&'static NativeField> {
+    FIELDS.iter().find(|f| f.module == module && f.field == name)
+}
+
+fn idx(id: ControlId) -> usize {
+    ALL.iter().position(|c| *c == id).unwrap()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeWrite {
+    pub module: &'static str,
+    pub field: &'static str,
+    pub value: f64,
+}
+
+/// Loaded values of every native field the controls own. Semantic 0 means "the loaded value": the caller reads
+/// them from the engine once after load (`SemanticState::capture_baseline`). Before a capture they hold darktable
+/// 5.6.2's documented module defaults, which are only a fallback (non-raw images and other workflows differ).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Baseline {
+    /// `exposure.exposure` as loaded (the scene-referred raw default is 0.7, but it is read, not assumed).
+    pub exposure: f64,
+    other: Vec<(&'static str, &'static str, f64)>,
+}
+
+impl Default for Baseline {
+    fn default() -> Self {
+        let exposure = FIELDS.iter().find(|f| f.module == "exposure").map_or(0.0, |f| f.default);
+        let other = FIELDS
+            .iter()
+            .filter(|f| f.module != "exposure")
+            .map(|f| (f.module, f.field, f.default))
+            .collect();
+        Self { exposure, other }
+    }
+}
+
+impl Baseline {
+    pub fn get(&self, module: &str, field: &str) -> f64 {
+        if module == "exposure" && field == "exposure" {
+            return self.exposure;
+        }
+        self.other
+            .iter()
+            .find(|(m, f, _)| *m == module && *f == field)
+            .map_or(0.0, |x| x.2)
+    }
+    pub fn set(&mut self, module: &str, field: &str, value: f64) {
+        if module == "exposure" && field == "exposure" {
+            self.exposure = value;
+        } else if let Some(x) = self.other.iter_mut().find(|(m, f, _)| *m == module && *f == field) {
+            x.2 = value;
+        }
+    }
+}
+
+/// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SemanticState {
+    values: [f64; 10],
+    pub wb_preset: WbPreset,
+    /// As-shot illuminant chromaticity, read once per image from the engine (`channelmixerrgb.x/.y` after load).
+    /// Needed only when Temp/Tint are non-zero. Defaults to D50 until the caller fills it.
+    pub as_shot_xy: (f64, f64),
+    /// Estimate supplied by an analysis step for the Auto preset; `None` makes Auto behave like As Shot.
+    pub auto_xy: Option<(f64, f64)>,
+    /// Loaded native values; semantic neutral = these (decisions 4 and 6).
+    pub baseline: Baseline,
+    version: u64,
+}
+
+impl Default for SemanticState {
+    fn default() -> Self {
+        Self { values: [0.0; 10], wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None, baseline: Baseline::default(), version: 0 }
+    }
+}
+
+impl SemanticState {
+    pub fn get(&self, id: ControlId) -> f64 {
+        self.values[idx(id)]
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Absolute set, clamped to the display range. Non-finite input is ignored.
+    pub fn set(&mut self, id: ControlId, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let s = spec(id);
+        let v = value.clamp(s.min, s.max);
+        if self.values[idx(id)] != v {
+            self.values[idx(id)] = v;
+            self.version += 1;
+        }
+    }
+    pub fn adjust(&mut self, id: ControlId, delta: f64) {
+        self.set(id, self.get(id) + delta);
+    }
+    pub fn set_preset(&mut self, p: WbPreset) {
+        if self.wb_preset != p {
+            self.wb_preset = p;
+            self.version += 1;
+        }
+    }
+    pub fn reset(&mut self, id: ControlId) {
+        self.set(id, spec(id).neutral);
+    }
+    /// Temp, Tint and the preset together.
+    pub fn reset_wb(&mut self) {
+        self.reset(Temp);
+        self.reset(Tint);
+        self.set_preset(WbPreset::AsShot);
+    }
+    pub fn reset_all(&mut self) {
+        for id in ALL {
+            self.reset(id);
+        }
+        self.set_preset(WbPreset::AsShot);
+    }
+    pub fn is_neutral(&self) -> bool {
+        ALL.iter().all(|id| self.get(*id) == spec(*id).neutral) && self.wb_preset == WbPreset::AsShot
+    }
+
+    /// Read the loaded native values once after load (`read(module, field)` is typically `Engine::get_param(..).ok()`).
+    /// Fields the engine does not have yet (modules not in history) keep their documented defaults. Also fills
+    /// `as_shot_xy` from `channelmixerrgb.x/.y` when present. Does not change the version or any control.
+    pub fn capture_baseline(&mut self, mut read: impl FnMut(&str, &str) -> Option<f64>) {
+        for f in FIELDS.iter() {
+            if let Some(v) = read(f.module, f.field) {
+                self.baseline.set(f.module, f.field, v);
+            }
+        }
+        if let (Some(x), Some(y)) = (read("channelmixerrgb", "x"), read("channelmixerrgb", "y")) {
+            self.as_shot_xy = (x, y);
+        }
+    }
+
+    fn scalar_value(&self, f: &NativeField) -> f64 {
+        let base = self.baseline.get(f.module, f.field);
+        let (mut sum, mut value) = (0.0, base);
+        for s in &SPECS {
+            for bd in s.bindings.iter().filter(|bd| bd.module == f.module && bd.field == f.field) {
+                let v = self.get(s.id);
+                match bd.transfer {
+                    Lin(g) => sum += g * v,
+                    Log2Scale(p) => value = base * (p * v).exp2(),
+                }
+            }
+        }
+        (value + sum).clamp(f.min, f.max)
+    }
+
+    fn scalar_active(&self, f: &NativeField) -> bool {
+        SPECS.iter().any(|s| {
+            self.get(s.id) != s.neutral && s.bindings.iter().any(|bd| bd.module == f.module && bd.field == f.field)
+        })
+    }
+
+    /// Deterministic composition from canonical state alone. Only fields owned by a non-neutral control are
+    /// written, so neutral leaves the loaded state untouched (decision 6): neutral composes no writes at all.
+    /// Moving a control back to neutral must restore the loaded value: use [`Self::compose_restoring`].
+    pub fn compose(&self) -> Vec<NativeWrite> {
+        let mut out = Vec::new();
+        for f in FIELDS.iter().filter(|f| f.module != "channelmixerrgb") {
+            if self.scalar_active(f) {
+                out.push(NativeWrite { module: f.module, field: f.field, value: self.scalar_value(f) });
+            }
+        }
+        out.extend(wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy));
+        out
+    }
+
+    /// Every owned field, neutral ones at their baseline value (the old "full" composition; for tests and tools).
+    pub fn compose_all(&self) -> Vec<NativeWrite> {
+        let mut out: Vec<NativeWrite> = FIELDS
+            .iter()
+            .filter(|f| f.module != "channelmixerrgb")
+            .map(|f| NativeWrite { module: f.module, field: f.field, value: self.scalar_value(f) })
+            .collect();
+        let wb = wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy);
+        for f in FIELDS.iter().filter(|f| f.module == "channelmixerrgb") {
+            match wb.iter().find(|w| w.field == f.field) {
+                Some(w) => out.push(w.clone()),
+                None => out.push(NativeWrite { module: f.module, field: f.field, value: self.baseline.get(f.module, f.field) }),
+            }
+        }
+        out
+    }
+
+    /// `compose()` plus the baseline value for every field that an earlier call wrote (tracked in `applied`) and
+    /// that is now neutral again, so returning a control to neutral puts the loaded value back exactly.
+    /// A field that was never written is never touched.
+    pub fn compose_restoring(&self, applied: &mut Vec<(&'static str, &'static str)>) -> Vec<NativeWrite> {
+        let mut out = self.compose();
+        for w in &out {
+            if !applied.contains(&(w.module, w.field)) {
+                applied.push((w.module, w.field));
+            }
+        }
+        for &(m, f) in applied.iter() {
+            if !out.iter().any(|w| w.module == m && w.field == f) {
+                out.push(NativeWrite { module: m, field: f, value: self.baseline.get(m, f) });
+            }
+        }
+        out
+    }
+
+    /// Modules that carry a non-neutral contribution and must be enabled (others may be left as they are).
+    pub fn required_modules(&self) -> Vec<&'static str> {
+        let mut mods: Vec<&'static str> = Vec::new();
+        let mut add = |m: &'static str| {
+            if !mods.contains(&m) {
+                mods.push(m);
+            }
+        };
+        for s in SPECS.iter().filter(|s| self.get(s.id) != s.neutral) {
+            if matches!(s.id, Temp | Tint) {
+                add("channelmixerrgb");
+            }
+            for bd in s.bindings {
+                add(bd.module);
+            }
+        }
+        if self.wb_preset != WbPreset::AsShot {
+            add("channelmixerrgb");
+        }
+        mods
+    }
+}

@@ -1,0 +1,79 @@
+# Rust migration plan (owner direction, 2026-12-14)
+
+**Goal:** move as much of LUMINEXIS to Rust as possible, one piece at a time. darktable (C) and ChromaScope (Python)
+remain the **oracles**, never the destination. Each step ships a working app.
+
+## How a piece moves (strangler)
+1. **Dossier** from the source (`docs/ports/<module>.md`), then an independent review.
+2. **Faithful port** in `ports/lx-op-<module>` against darktable fixtures. Parity is bit-exact where achievable; any other
+   tolerance comes from measured sensitivity and is never loosened.
+3. **Live swap.** The bridge replaces the module's `process_plain` with the Rust op inside darktable's own pixelpipe
+   (P3-01). The app renders through it. A parity test compares the swapped render with the stock render on the corpus.
+   The swap is per module and can be switched off at runtime: `LX_SWAP=off` or a per-module list.
+4. **Optimise** (rayon, SIMD, WGSL twin) with the parity tests kept green.
+5. **Hollow out the bridge.** Once a contiguous run of pipeline stages is Rust, `lx-pipe` runs them directly and darktable
+   is no longer called for them. The order is from the display end inward, and from the input end outward
+   (rawprepare/demosaic last unless rawler parity is proven).
+
+## Status board
+| Area | Piece | State |
+|---|---|---|
+| Pipeline | sharpen | bit-exact port (36/36); live swap next (P3-01) |
+| Pipeline | colorbalancergb | port 16/18 within ~2e-5; JzAzBz path 7e-4 open |
+| Pipeline | rgbcurve | port; residual to recheck with the dumped Rec.2020 matrix |
+| Pipeline | exposure | **bit-exact port (42/42)**, deflicker not ported; live swap after P3-01 |
+| Pipeline | sigmoid, colorequal | dossiers approved with corrections (Sol review P3-03); ports next |
+| Pipeline | the rest of the default pipe | inventory and suggested order: `docs/tasks/P3-04-inventory.md` |
+| Semantic / edit / UI | lx-semantic, lx-app | Rust already |
+| Display encode | Rec.2020 → sRGB | Rust (`lx-app/display.rs`); ICC via lcms2 later |
+| ChromaScope | analysis (hue/chroma, harmony, advice, skin) | Python; `lx-chroma` port after the inventory |
+| Decode | LibRaw/rawspeed via darktable | rawler evaluation later (P1-02 matrix) |
+
+## Agent roster and routing (owner, 2026-12-14: Sol replaces Sonnet; DeepSeek V4.1 Flash added)
+Three subscriptions:
+- **Claude**: this Opus session, plus Haiku subagents.
+- **ChatGPT via Codex CLI**: Sol, Luna, Terra, Astra. Each call carries about 19k tokens of fixed overhead, and the
+  sandbox cannot run cargo or Python.
+- **Cursor CLI**: Grok and DeepSeek. These run on the host with cargo, Python and the built binaries.
+
+| Agent | Mechanism | Use for |
+|---|---|---|
+| Opus | this session | specs, architecture, tolerance decisions, spot-check review, integration, commits |
+| **Sol** (GPT-6.2 Sol) | `codex exec -m gpt-6.2-sol` | source dossiers and dossier review, independent numerics verification, UI/integration slices (formerly Sonnet) |
+| **Luna** (GPT-6 Luna) | `codex exec -m gpt-6-luna` | faithful ports against dossier + fixtures, test harnesses |
+| **Terra** (GPT-6.1 Terra) | `codex exec -m gpt-6.1-terra ... -i shot.png` | UX review of offscreen screenshots, UI ideation |
+| **DeepSeek** V4.1 Flash | `cursor-agent -p --force --model deepseek-v41-flash-1017-low` (`-medium` for edits) | **runs** things: cargo test/bench, harnesses, screenshot generation; digests logs and test output into short reports; mechanical edits from a precise spec (renames, boilerplate, fixture plumbing, doc formatting) |
+| **Haiku** | Claude Code Agent, `model: haiku` | repo intelligence: inventories, LOC counts, call-site maps, reading many files to answer one question |
+| Grok 4.7 | `cursor-agent -p --force --model grok-4.7-high` | native/bridge C work, disassembly-level parity, optimisation |
+| Astra | `codex exec -m gpt-6.2-astra` | escalation only, after repeated substantive disagreement |
+
+### Routing rules (token efficiency)
+1. **Cheapest capable model first.** Escalate only on a measured failure, not on a guess:
+   DeepSeek or Haiku → Luna → Sol → Grok → Astra.
+2. **Opus context is the scarcest resource:**
+   - Opus does not read raw logs, test output, or large sources;
+   - DeepSeek (execution output) or Haiku (repo reading) digests them into fewer than about 40 lines first;
+   - Opus reads result summaries and spot-checks the claims that drive decisions.
+3. **Batch Codex work.** A Codex call costs about 19k tokens before it starts, so give one task file per coherent unit of
+   work, never one-liners.
+4. **Split by environment:**
+   - Codex agents write code and docs;
+   - a DeepSeek run then builds, tests and reports;
+   - anything that needs to execute binaries (oracle runs, benches, screenshots) goes to DeepSeek or Grok, not Codex.
+5. **Implementer ≠ verifier:**
+   - a Luna or Grok port is reviewed by Sol or Opus;
+   - DeepSeek's test runs are evidence, not review.
+6. **Blind ports must be iterated by an agent that can run things.** Luna cannot run cargo, so its first pass on a
+   module with non-trivial commit maths is blind. The sigmoid port, for example, had 51/56 commit values wrong and a
+   harness that never ran. Once DeepSeek has measured a structural mismatch, the iteration to parity goes to Grok
+   (host execution plus disassembly), not to another blind Luna round. Simple modules (exposure) still go to Luna
+   alone.
+7. **Reasoning effort is matched to the task:** DeepSeek `low` for run-and-report, `medium` for edits; Grok `high` only
+   for native/numerics; Sol/Luna at default.
+
+Sonnet is no longer used.
+
+## Agent environment notes
+- Codex sandboxes (Luna, Sol, Terra) cannot see cargo or Python. After each Codex implementation task, a DeepSeek run
+  builds and tests the result.
+- Cursor agents run in PowerShell. Prepend `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` for cargo.

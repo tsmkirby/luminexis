@@ -1,0 +1,13 @@
+[package]
+name = "lx-semantic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Semantic control registry and composition into darktable native params"
+
+[dependencies]
+
+[dev-dependencies]
+lx-core = { path = "../lx-core" }
+lx-dtbridge = { path = "../lx-dtbridge" }

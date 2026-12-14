@@ -1,0 +1,311 @@
+﻿codex : OpenAI Codex v0.168.0
+At line:18 char:24
++ ...  $pf -Raw | codex exec -m gpt-6.1-terra -s read-only --skip-git-repo- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (OpenAI Codex v0.168.0:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+--------
+workdir: C:\Dev\ChromaScope
+model: gpt-6.1-terra
+provider: openai
+approval: never
+sandbox: read-only
+reasoning effort: medium
+reasoning summaries: none
+session id: 01a271ba-2aeb-78d3-a48f-6fa337111af5
+--------
+user
+You are a principal product designer for LUMINEXIS, a new GPL RAW photo editor (Windows first) built on darktable's 
+scene-referred linear Rec.2020 float pipeline, with a Lightroom-style intent-ordered editing vocabulary (Basic, Tone, 
+Curves, Color Mixer, Color Grading, Detail, Lens, Masks, Rendering/tone mapper, Calibration) where the engine, not the 
+user, chooses processing order. Its signature is ChromaScope colour intelligence: OKLab 3D point cloud of the photo, 
+hue wheel showing the photo's colour relationship (complementary, analogous, triadic...), harmony-fit scoring with 
+visual hue-shift advice (current vs target on a wheel), skin-tone line check with local people detection, 
+film-stock/look matching with A/B divider, palette extraction, colour rivers. The library is a 3D time river with 
+burst decks and a colour constellation.
+Design the most innovative AND most intuitive Develop (editing) UI. Not a clone of Lightroom/Capture One/darktable. 
+Must stay fast for pros: keyboard-first, numeric entry, double-click reset, undo, before/after, no hidden stacking. 
+Requirements: progressive disclosure; direct manipulation on the image where it is clearer than sliders; colour advice 
+integrated into editing (not a separate app); clipping/gamut indicators; masks; history/snapshots; filmstrip; 
+performance (GPU canvas, 150 ms p95 slider feedback).
+Deliver, tersely:
+1. Core concept and name, the 5 interaction principles.
+2. Screen layout (ASCII wireframe, 1920x1080) with every region's job.
+3. 8-10 signature interactions (e.g. drag on the photo to adjust the tone under the cursor, colour wheel handles that 
+edit Color Grading directly, harmony snap, time-scrubbable history), each with: gesture, what changes, why it beats a 
+slider, keyboard equivalent, risk.
+4. How a novice and a pro each experience the same UI (disclosure levels).
+5. Visual language: palette (neutral, why), type, density, motion rules.
+6. What NOT to do (pitfalls that would make it gimmicky).
+7. A build order for a Rust/Slint + wgpu implementation (slices that are each shippable).
+
+
+codex
+## 1. Core concept: **ChromaScope Develop**
+
+One photograph, one coherent edit. The image is the primary control surface; an intent-ordered tool rail provides 
+precision; ChromaScope sits beside the image as a live guide and a direct route into the relevant controls.
+
+The engine owns processing order. The user sees one current value for each adjustment, its mask context, and its 
+effect—never a hidden stack of duplicate operations.
+
+Five principles:
+
+1. **Point before you parameterize.** Start on the image when a location or colour is easier to identify than a 
+control.
+2. **One intent, one home.** Basic through Calibration stay in a predictable order, independent of engine order.
+3. **Advice is editable.** Every colour recommendation previews its effect and leads to the actual adjustment.
+4. **Precision is always near.** Every gesture has numeric entry, keyboard access, undo, and double-click reset.
+5. **Reveal complexity on demand.** Start with a small set of meaningful controls; expose masks, ranges, and advanced 
+parameters in place.
+
+## 2. Screen layout — 1920 × 1080
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ LUMINEXIS   Library  DEVELOP                          file.CR3   ★★★★    GPU ●   1:1   ?    [– □ ×]│
+├──────────┬──────────────────────────────────────────────────────────────────────┬────────────────┤
+│ NAVIGATE │                                                                      │ EDIT           │
+│          │                         PHOTO CANVAS                                 │ Basic       ▾  │
+│ Fit      │                                                                      │ Exposure  0.00 │
+│ 1:1      │     Direct manipulation cursor, mask overlays, clipping and          │ Contrast   +12 │
+│ Zoom     │     gamut warnings appear here only when requested.                  │ Highlights –18 │
+│          │                                                                      │ Shadows    +24 │
+│ MASKS    │                                                                      │ Whites       0 │
+│ + Mask   │                                                                      │ Blacks       0 │
+│ Subject  │                                                                      │                │
+│ Sky      │                                                                      │ Tone        ▸  │
+│ Brush    │                                                                      │ Curves      ▸  │
+│          │                                                                      │ Color Mixer ▸  │
+│ HISTORY  │                                                                      │ Grading     ▸  │
+│ Timeline │                                                                      │ Detail      ▸  │
+│ Snapshots│                                                                      │ Lens        ▸  │
+│          │                                                                      │ Masks       ▸  │
+│          │                                                                      │ Rendering   ▸  │
+│          │                                                                      │ Calibration ▸  │
+├──────────┴──────────────────────────────────────────────────────────────────────┼────────────────┤
+│  Before / After    Overlay: Off ▾    Shadow ▲  Highlight ▲  Gamut ◇             │ CHROMASCOPE    │
+│                                                                                 │ Hue wheel      │
+│                                                                                 │ Current/target │
+│                                                                                 │ Fit  78  ↗     │
+│                                                                                 │ [Preview]      │
+├─────────────────────────────────────────────────────────────────────────────────┴────────────────┤
+│ FILMSTRIP   ◀   [thumb] [thumb] [ SELECTED ] [thumb] [burst ▤] [thumb]                      ▶   │
+│ 248 photos     Filter ▾                                      Sync…   Copy   Paste                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Top bar:** navigation, photo identity, zoom, GPU status and help.
+- **Canvas:** image inspection, direct adjustments and temporary overlays. The canvas and panels can be maximized or 
+collapsed.
+- **Left rail:** navigation, mask selection and history. Only one rail drawer expands at a time; the selected mask 
+remains visible as a persistent context label.
+- **Right rail:** intent-ordered controls. Open sections show values and reset affordances; multiple sections may stay 
+open.
+- **ChromaScope dock:** compact, live colour feedback and actionable advice. Expand it over the canvas for the 3D 
+point cloud, palette, colour rivers, skin check and look matching.
+- **Canvas footer:** before/after and independent shadow, highlight and gamut indicators.
+- **Filmstrip:** fast image selection, ratings, filters, burst decks and multi-photo edit commands.
+
+## 3. Signature interactions
+
+All previewable actions are undoable. Numeric fields accept typed values; double-clicking a control resets it. 
+Gestures never silently create a second adjustment.
+
+| Interaction | Gesture and change | Why it helps | Keyboard equivalent | Risk |
+|---|---|---|---|---|
+| **Tone touch** | Drag vertically on the photo; adjusts the selected tonal-range control under the cursor. The 
+affected range is shown. | Targets visible tones without guessing a slider. | Sample with keyboard cursor; arrows 
+adjust, Shift accelerates. | Range boundaries can surprise; show a live affected-area preview. |
+| **Colour pick and pull** | Pick a colour in the photo; drag around or toward the hue wheel to adjust its Color Mixer 
+hue or saturation. | Connects a visible object to its colour range. | Sample, then arrows adjust the focused value. | 
+Similar colours elsewhere also change; offer a mask as an explicit next step. |
+| **Grading handles** | Drag shadow, midtone or highlight handles on the wheel; edits the corresponding Color Grading 
+controls directly. | Shows colour direction and strength together. | Tab between handles; arrows adjust, numeric 
+fields accept values. | Handles may overlap; provide a selectable list and zoomed wheel. |
+| **Harmony fit** | Choose a relationship; drag current hue markers toward suggested targets or invoke **Preview**. 
+Apply writes to named Mixer controls. | Makes the recommendation tangible and editable. | Cycle relationships; arrows 
+move selected marker; Enter applies. | A high score can harm the image; never auto-apply or imply it is an aesthetic 
+grade. |
+| **Mask-on-image** | Brush, select a detected subject, or drag a gradient; then adjust the selected mask’s controls. 
+| Makes the adjustment’s spatial scope explicit. | Mask shortcuts, keyboard focus and numeric gradient controls. | 
+Editing the wrong scope; keep the active mask name and overlay state prominent. |
+| **History scrub** | Drag through a timeline to preview prior states; release restores that state, with later states 
+retained until a new edit branches. | Compares the evolution of an edit rapidly. | Undo/redo; arrows scrub when 
+history has focus. | Accidental restoration or branching; label preview, restored state and branch clearly. |
+| **Look match divider** | Select a film-stock or look reference; drag a divider over the photo. Applying creates an 
+editable set of named adjustments. | Makes a look comparison immediate and local to the photo. | Cycle looks; arrows 
+move divider; Enter applies. | Users may mistake an approximation for a faithful stock simulation; label the match and 
+source. |
+| **Gamut probe** | Hover or sample a warning; show source colour and display/output gamut status. Open the relevant 
+rendering or colour control. | Connects a warning to a fix instead of showing a vague alarm. | Toggle warnings; sample 
+with keyboard cursor; jump to control. | Display and export gamuts can differ; name the active target. |
+| **Skin-line check** | Select a locally detected person or sample skin; show its distribution against the skin-tone 
+reference and preview a colour correction. | Provides targeted context without hunting through global hues. | Cycle 
+detected regions or sample; adjust suggested control with arrows. | Skin varies widely and detection can fail; treat 
+the line as a reference, never a pass/fail rule. |
+
+## 4. One UI, two disclosure levels
+
+**Novice:** The default view opens Basic, shows a small number of plain-language controls, and offers canvas hints on 
+first use. ChromaScope presents one optional suggestion at a time: select, preview, then apply. Advanced parameters 
+remain behind section disclosures; tooltips explain both the action and its scope.
+
+**Pro:** The same layout remembers expanded sections and density. Keyboard focus reaches every control, values can be 
+typed directly, and shortcuts invoke tools without opening drawers. Pros can pin controls, inspect the 3D cloud, use 
+masks and snapshots, synchronize selected edits across the filmstrip, and hide all hints. There is no separate “pro 
+mode” with a different mental model.
+
+## 5. Visual language
+
+- **Palette:** Neutral charcoal surfaces around a near-black canvas surround, with light neutral text. Avoid warm or 
+blue-tinted chrome that biases colour judgment. Use a restrained cyan for focus and selection; reserve warning colours 
+for clipping and gamut states, reinforced by icons and labels.
+- **Type:** A highly legible UI sans, tabular numerals for values, and consistent units. Section labels are quiet; 
+current values and active scope are prominent.
+- **Density:** Compact by default, with generous canvas space. Offer a denser control setting and scalable UI; 
+maintain practical pointer targets.
+- **Motion:** No decorative transitions during editing. The photo responds immediately; overlays and panels use short, 
+interruptible transitions. Respect reduced-motion settings. Background analysis shows progress without blocking 
+editing.
+
+## 6. What not to do
+
+- Don’t make the 3D cloud mandatory, constantly spinning, or more visually prominent than the photograph.
+- Don’t turn harmony scores or the skin line into aesthetic verdicts.
+- Don’t hide processing order by hiding **edit state**: show values, masks, active tools and reset paths.
+- Don’t make gestures the only way to perform an adjustment.
+- Don’t allow a recommendation, preset or look to add invisible cumulative edits.
+- Don’t move controls as the image changes, or obscure the image with unsolicited advice.
+- Don’t promise the same gamut result for the monitor and every export target.
+
+## 7. Shippable build order — Rust, Slint and wgpu
+
+1. **Develop foundation:** GPU-backed canvas, RAW decode and existing scene-referred pipeline integration; fit/zoom, 
+filmstrip, Basic controls, numeric entry, undo and before/after. Instrument input-to-visible-feedback latency from the 
+start.
+2. **Complete editing vocabulary:** Tone, Curves, Color Mixer, Grading, Detail, Lens, Rendering and Calibration; 
+persistent edit state, resets, clipping and target-aware gamut warnings.
+3. **Local editing:** mask creation, selection, overlays and per-mask adjustments; explicit active-scope UI and 
+keyboard access.
+4. **Direct manipulation:** tone touch and colour pick-and-pull, each mapped to existing controls with affected-range 
+previews.
+5. **ChromaScope essentials:** hue wheel, palette extraction and grading handles; harmony suggestions with preview and 
+explicit application.
+6. **Comparison and history:** snapshots, scrubbable history, look matching and A/B divider; batch copy, paste and 
+sync.
+7. **Advanced intelligence:** OKLab 3D cloud, colour rivers and local people/skin analysis, with clear confidence and 
+privacy behavior.
+8. **Performance hardening:** prioritize interactive GPU rendering, cancel stale work, use reduced-resolution 
+interactive previews where needed, and refine after input stops. Measure **p95 slider input to visible canvas feedback 
+≤150 ms** on a published Windows hardware and image-size test matrix; report when a configuration falls outside it.
+tokens used
+11,799
+## 1. Core concept: **ChromaScope Develop**
+
+One photograph, one coherent edit. The image is the primary control surface; an intent-ordered tool rail provides precision; ChromaScope sits beside the image as a live guide and a direct route into the relevant controls.
+
+The engine owns processing order. The user sees one current value for each adjustment, its mask context, and its effect—never a hidden stack of duplicate operations.
+
+Five principles:
+
+1. **Point before you parameterize.** Start on the image when a location or colour is easier to identify than a control.
+2. **One intent, one home.** Basic through Calibration stay in a predictable order, independent of engine order.
+3. **Advice is editable.** Every colour recommendation previews its effect and leads to the actual adjustment.
+4. **Precision is always near.** Every gesture has numeric entry, keyboard access, undo, and double-click reset.
+5. **Reveal complexity on demand.** Start with a small set of meaningful controls; expose masks, ranges, and advanced parameters in place.
+
+## 2. Screen layout — 1920 × 1080
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ LUMINEXIS   Library  DEVELOP                          file.CR3   ★★★★    GPU ●   1:1   ?    [– □ ×]│
+├──────────┬──────────────────────────────────────────────────────────────────────┬────────────────┤
+│ NAVIGATE │                                                                      │ EDIT           │
+│          │                         PHOTO CANVAS                                 │ Basic       ▾  │
+│ Fit      │                                                                      │ Exposure  0.00 │
+│ 1:1      │     Direct manipulation cursor, mask overlays, clipping and          │ Contrast   +12 │
+│ Zoom     │     gamut warnings appear here only when requested.                  │ Highlights –18 │
+│          │                                                                      │ Shadows    +24 │
+│ MASKS    │                                                                      │ Whites       0 │
+│ + Mask   │                                                                      │ Blacks       0 │
+│ Subject  │                                                                      │                │
+│ Sky      │                                                                      │ Tone        ▸  │
+│ Brush    │                                                                      │ Curves      ▸  │
+│          │                                                                      │ Color Mixer ▸  │
+│ HISTORY  │                                                                      │ Grading     ▸  │
+│ Timeline │                                                                      │ Detail      ▸  │
+│ Snapshots│                                                                      │ Lens        ▸  │
+│          │                                                                      │ Masks       ▸  │
+│          │                                                                      │ Rendering   ▸  │
+│          │                                                                      │ Calibration ▸  │
+├──────────┴──────────────────────────────────────────────────────────────────────┼────────────────┤
+│  Before / After    Overlay: Off ▾    Shadow ▲  Highlight ▲  Gamut ◇             │ CHROMASCOPE    │
+│                                                                                 │ Hue wheel      │
+│                                                                                 │ Current/target │
+│                                                                                 │ Fit  78  ↗     │
+│                                                                                 │ [Preview]      │
+├─────────────────────────────────────────────────────────────────────────────────┴────────────────┤
+│ FILMSTRIP   ◀   [thumb] [thumb] [ SELECTED ] [thumb] [burst ▤] [thumb]                      ▶   │
+│ 248 photos     Filter ▾                                      Sync…   Copy   Paste                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Top bar:** navigation, photo identity, zoom, GPU status and help.
+- **Canvas:** image inspection, direct adjustments and temporary overlays. The canvas and panels can be maximized or collapsed.
+- **Left rail:** navigation, mask selection and history. Only one rail drawer expands at a time; the selected mask remains visible as a persistent context label.
+- **Right rail:** intent-ordered controls. Open sections show values and reset affordances; multiple sections may stay open.
+- **ChromaScope dock:** compact, live colour feedback and actionable advice. Expand it over the canvas for the 3D point cloud, palette, colour rivers, skin check and look matching.
+- **Canvas footer:** before/after and independent shadow, highlight and gamut indicators.
+- **Filmstrip:** fast image selection, ratings, filters, burst decks and multi-photo edit commands.
+
+## 3. Signature interactions
+
+All previewable actions are undoable. Numeric fields accept typed values; double-clicking a control resets it. Gestures never silently create a second adjustment.
+
+| Interaction | Gesture and change | Why it helps | Keyboard equivalent | Risk |
+|---|---|---|---|---|
+| **Tone touch** | Drag vertically on the photo; adjusts the selected tonal-range control under the cursor. The affected range is shown. | Targets visible tones without guessing a slider. | Sample with keyboard cursor; arrows adjust, Shift accelerates. | Range boundaries can surprise; show a live affected-area preview. |
+| **Colour pick and pull** | Pick a colour in the photo; drag around or toward the hue wheel to adjust its Color Mixer hue or saturation. | Connects a visible object to its colour range. | Sample, then arrows adjust the focused value. | Similar colours elsewhere also change; offer a mask as an explicit next step. |
+| **Grading handles** | Drag shadow, midtone or highlight handles on the wheel; edits the corresponding Color Grading controls directly. | Shows colour direction and strength together. | Tab between handles; arrows adjust, numeric fields accept values. | Handles may overlap; provide a selectable list and zoomed wheel. |
+| **Harmony fit** | Choose a relationship; drag current hue markers toward suggested targets or invoke **Preview**. Apply writes to named Mixer controls. | Makes the recommendation tangible and editable. | Cycle relationships; arrows move selected marker; Enter applies. | A high score can harm the image; never auto-apply or imply it is an aesthetic grade. |
+| **Mask-on-image** | Brush, select a detected subject, or drag a gradient; then adjust the selected mask’s controls. | Makes the adjustment’s spatial scope explicit. | Mask shortcuts, keyboard focus and numeric gradient controls. | Editing the wrong scope; keep the active mask name and overlay state prominent. |
+| **History scrub** | Drag through a timeline to preview prior states; release restores that state, with later states retained until a new edit branches. | Compares the evolution of an edit rapidly. | Undo/redo; arrows scrub when history has focus. | Accidental restoration or branching; label preview, restored state and branch clearly. |
+| **Look match divider** | Select a film-stock or look reference; drag a divider over the photo. Applying creates an editable set of named adjustments. | Makes a look comparison immediate and local to the photo. | Cycle looks; arrows move divider; Enter applies. | Users may mistake an approximation for a faithful stock simulation; label the match and source. |
+| **Gamut probe** | Hover or sample a warning; show source colour and display/output gamut status. Open the relevant rendering or colour control. | Connects a warning to a fix instead of showing a vague alarm. | Toggle warnings; sample with keyboard cursor; jump to control. | Display and export gamuts can differ; name the active target. |
+| **Skin-line check** | Select a locally detected person or sample skin; show its distribution against the skin-tone reference and preview a colour correction. | Provides targeted context without hunting through global hues. | Cycle detected regions or sample; adjust suggested control with arrows. | Skin varies widely and detection can fail; treat the line as a reference, never a pass/fail rule. |
+
+## 4. One UI, two disclosure levels
+
+**Novice:** The default view opens Basic, shows a small number of plain-language controls, and offers canvas hints on first use. ChromaScope presents one optional suggestion at a time: select, preview, then apply. Advanced parameters remain behind section disclosures; tooltips explain both the action and its scope.
+
+**Pro:** The same layout remembers expanded sections and density. Keyboard focus reaches every control, values can be typed directly, and shortcuts invoke tools without opening drawers. Pros can pin controls, inspect the 3D cloud, use masks and snapshots, synchronize selected edits across the filmstrip, and hide all hints. There is no separate “pro mode” with a different mental model.
+
+## 5. Visual language
+
+- **Palette:** Neutral charcoal surfaces around a near-black canvas surround, with light neutral text. Avoid warm or blue-tinted chrome that biases colour judgment. Use a restrained cyan for focus and selection; reserve warning colours for clipping and gamut states, reinforced by icons and labels.
+- **Type:** A highly legible UI sans, tabular numerals for values, and consistent units. Section labels are quiet; current values and active scope are prominent.
+- **Density:** Compact by default, with generous canvas space. Offer a denser control setting and scalable UI; maintain practical pointer targets.
+- **Motion:** No decorative transitions during editing. The photo responds immediately; overlays and panels use short, interruptible transitions. Respect reduced-motion settings. Background analysis shows progress without blocking editing.
+
+## 6. What not to do
+
+- Don’t make the 3D cloud mandatory, constantly spinning, or more visually prominent than the photograph.
+- Don’t turn harmony scores or the skin line into aesthetic verdicts.
+- Don’t hide processing order by hiding **edit state**: show values, masks, active tools and reset paths.
+- Don’t make gestures the only way to perform an adjustment.
+- Don’t allow a recommendation, preset or look to add invisible cumulative edits.
+- Don’t move controls as the image changes, or obscure the image with unsolicited advice.
+- Don’t promise the same gamut result for the monitor and every export target.
+
+## 7. Shippable build order — Rust, Slint and wgpu
+
+1. **Develop foundation:** GPU-backed canvas, RAW decode and existing scene-referred pipeline integration; fit/zoom, filmstrip, Basic controls, numeric entry, undo and before/after. Instrument input-to-visible-feedback latency from the start.
+2. **Complete editing vocabulary:** Tone, Curves, Color Mixer, Grading, Detail, Lens, Rendering and Calibration; persistent edit state, resets, clipping and target-aware gamut warnings.
+3. **Local editing:** mask creation, selection, overlays and per-mask adjustments; explicit active-scope UI and keyboard access.
+4. **Direct manipulation:** tone touch and colour pick-and-pull, each mapped to existing controls with affected-range previews.
+5. **ChromaScope essentials:** hue wheel, palette extraction and grading handles; harmony suggestions with preview and explicit application.
+6. **Comparison and history:** snapshots, scrubbable history, look matching and A/B divider; batch copy, paste and sync.
+7. **Advanced intelligence:** OKLab 3D cloud, colour rivers and local people/skin analysis, with clear confidence and privacy behavior.
+8. **Performance hardening:** prioritize interactive GPU rendering, cancel stale work, use reduced-resolution interactive previews where needed, and refine after input stops. Measure **p95 slider input to visible canvas feedback ≤150 ms** on a published Windows hardware and image-size test matrix; report when a configuration falls outside it.

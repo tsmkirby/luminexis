@@ -1,0 +1,9 @@
+[package]
+name = "lx-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Image buffers and errors shared by the LUMINEXIS crates"
+
+[dependencies]

@@ -1,0 +1,162 @@
+error: failed retrieving file 'libgcrypt-1.12.5-1-x86_64.pkg.tar.zst' from mirror.msys2.org : TLS connect error: error:0A00010B:SSL routines::wrong version number
+error: failed retrieving file 'libcurl-8.24.0-2-x86_64.pkg.tar.zst' from mirror.msys2.org : TLS connect error: error:0A00010B:SSL routines::wrong version number
+error: failed retrieving file 'libcbor-0.15.1-1-x86_64.pkg.tar.zst' from mirror.msys2.org : TLS connect error: error:0A00010B:SSL routines::wrong version number
+warning: mingw-w64-ucrt-x86_64-curl-8.24.0-1 is up to date -- skipping
+warning: mingw-w64-ucrt-x86_64-libarchive-3.8.11-3 is up to date -- skipping
+warning: mingw-w64-ucrt-x86_64-zlib-1.4-3 is up to date -- skipping
+warning: dependency cycle detected:
+warning: mingw-w64-ucrt-x86_64-harfbuzz will be installed before its mingw-w64-ucrt-x86_64-freetype dependency
+warning: dependency cycle detected:
+warning: mingw-w64-ucrt-x86_64-libwebp will be installed before its mingw-w64-ucrt-x86_64-libtiff dependency
+Submodule 'src/external/LibRaw' (https://github.com/LibRaw/LibRaw.git) registered for path 'src/external/LibRaw'
+Submodule 'src/external/OpenCL' (https://github.com/KhronosGroup/OpenCL-Headers.git) registered for path 'src/external/OpenCL'
+Submodule 'src/external/libxcf' (https://github.com/houz/libxcf.git) registered for path 'src/external/libxcf'
+Submodule 'src/external/lua-scripts' (https://github.com/darktable-org/lua-scripts.git) registered for path 'src/external/lua-scripts'
+Submodule 'src/external/rawspeed' (https://github.com/darktable-org/rawspeed.git) registered for path 'src/external/rawspeed'
+Submodule 'src/external/whereami' (https://github.com/gpakosz/whereami) registered for path 'src/external/whereami'
+Submodule 'src/tests/integration' (https://github.com/darktable-org/darktable-tests.git) registered for path 'src/tests/integration'
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/LibRaw'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/OpenCL'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/libxcf'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/lua-scripts'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/rawspeed'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/whereami'...
+Cloning into '/c/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/tests/integration'...
+From https://github.com/LibRaw/LibRaw
+ * branch            f74ddd995c5447458f132a5377ca0f4b394dff6e -> FETCH_HEAD
+From https://github.com/KhronosGroup/OpenCL-Headers
+ * branch            8a97ebc88daa3495d6f57ec10bb515224400186f -> FETCH_HEAD
+From https://github.com/darktable-org/lua-scripts
+ * branch            055ef31b09a4a67671aa51c4b2a5a5ea9d1317c7 -> FETCH_HEAD
+From https://github.com/darktable-org/rawspeed
+ * branch            c835b05aecfacb7343f7c424abd620aa12116c3f -> FETCH_HEAD
+From https://github.com/gpakosz/whereami
+ * branch            e07bc35ecd92ee4c3ac71cf0fb6b01132bfa50de -> FETCH_HEAD
+From https://github.com/darktable-org/darktable-tests
+ * branch            aaf83597072f865417e0f2d2fe1c90d039b3d142 -> FETCH_HEAD
+-- Win32 build detected, setting default features
+-- Checking for -mtune=generic support
+CMake Warning (policy) at doc/CMakeLists.txt:16 (install):
+  Policy CMP0177 is not set: install() DESTINATION paths are normalized.  Run
+  "cmake --help-policy CMP0177" for policy details.  Use the cmake_policy
+  command to set the policy and suppress this warning.
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+
+CMake Warning (author) at src/CMakeLists.txt:1057 (target_link_libraries):
+  The library that is being linked to, SQLite::SQLite3, is marked as being
+  deprecated by the owner.  The message provided by the developer is:
+
+  The target name SQLite::SQLite3 is deprecated.  Please use SQLite3::SQLite3
+  instead.
+
+This warning is for project developers.  Use -Wno-author to suppress it.
+

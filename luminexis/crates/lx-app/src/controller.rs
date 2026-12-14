@@ -1,0 +1,686 @@
+//! UI-thread controller: turns control gestures into edit state, revision-tagged
+//! render requests, and shows results. The inspector samples the displayed float frame.
+
+mod photo_controls;
+
+use crate::edit::History;
+use crate::revision::{RenderReq, RevisionGate};
+use crate::worker::{Frame, Msg, Paths, Req, Worker};
+use crate::{MainWindow, RowData};
+use lx_core::ImageF32;
+use lx_semantic::wb::PRESETS;
+use lx_semantic::{parse_command, spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use photo_controls::PhotoControls;
+
+struct Inner {
+    /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
+    state: SemanticState,
+    history: Option<History<SemanticState>>,
+    gate: RevisionGate,
+    last_sent: Option<SemanticState>,
+    last_hash: u64,
+    loaded_hash: u64,
+    last_float: Option<Arc<ImageF32>>,
+    shown_state: Option<SemanticState>,
+    inputs: HashMap<u64, (Instant, SemanticState)>,
+    before_float: Option<Arc<ImageF32>>,
+    photo: PhotoControls,
+    lat_interactive: Vec<f64>,
+    lat_full: Vec<f64>,
+    last_frame_px: (u32, u32),
+    last_shown_input: Option<Instant>,
+    before_img: Option<Image>,
+    live_img: Option<Image>,
+    before_held: bool,
+    /// input -> image-set milliseconds
+    latencies: Vec<f64>,
+    cancelled: usize,
+    dropped_stale: usize,
+    log: Option<std::fs::File>,
+    file_name: String,
+}
+
+pub struct Controller {
+    ui: slint::Weak<MainWindow>,
+    rows: Rc<VecModel<RowData>>,
+    worker: Worker,
+    inner: RefCell<Inner>,
+}
+
+fn neutral_changed(v: f64, default: f64) -> bool {
+    (v - default).abs() > 5e-4
+}
+
+/// Two snapshots are the same edit when every control value and the preset match (the version counter is ignored).
+pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
+    a.wb_preset == b.wb_preset
+        && a.baseline == b.baseline
+        && a.as_shot_xy == b.as_shot_xy
+        && a.auto_xy == b.auto_xy
+        && ALL.iter().all(|c| a.get(*c) == b.get(*c))
+}
+
+pub fn control_index(id: ControlId) -> usize {
+    ALL.iter().position(|c| *c == id).expect("control in ALL")
+}
+
+/// Index of the preset selector in `focus-row` / `CmdOutcome::Focused`.
+pub const PRESET_ROW: usize = 10;
+
+pub fn format_value(id: ControlId, v: f64) -> String {
+    let min_decimals = if id == ControlId::Exposure { 2 } else { 0 };
+    let millis = (v * 1000.0).round() as i64;
+    let decimals = if millis % 1000 == 0 { 0 } else if millis % 100 == 0 { 1 } else if millis % 10 == 0 { 2 } else { 3 };
+    let decimals = decimals.max(min_decimals);
+    if millis == 0 { format!("{:.*}", decimals, 0.0) } else { format!("{v:+.*}", decimals) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CmdOutcome {
+    /// The command changed the edit; the string describes the result.
+    Applied(String),
+    /// Unknown text: the best-matching control row was focused (`PRESET_ROW` = the preset selector).
+    Focused(usize),
+    NoMatch,
+}
+
+/// Best-matching control for free text: exact label, prefix, substring, then synonyms. No fuzzy model.
+pub fn best_match(text: &str) -> Option<usize> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let first = t.split_whitespace().next().unwrap_or("");
+    let mut best: Option<(u32, usize)> = None;
+    let mut consider = |score: u32, idx: usize| {
+        if score > 0 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, idx));
+        }
+    };
+    for (i, id) in ALL.iter().enumerate() {
+        let l = spec(*id).label.to_ascii_lowercase();
+        let score = if l == t {
+            100
+        } else if l.starts_with(&t) {
+            80
+        } else if l.contains(&t) {
+            60
+        } else if t.contains(&l) {
+            50
+        } else if !first.is_empty() && l.starts_with(first) {
+            40
+        } else {
+            0
+        };
+        consider(score, i);
+    }
+    let wb = ["white balance", "balance", "wb", "preset", "illuminant", "white"];
+    if wb.iter().any(|w| w.starts_with(&t) || t.contains(w)) {
+        consider(70, PRESET_ROW);
+    }
+    best.map(|b| b.1)
+}
+
+fn describe_set(id: ControlId, operation: Value, current: f64, target: f64) -> String {
+    let label = spec(id).label;
+    let value = format_value(id, target);
+    match operation {
+        Value::Absolute(_) => format!("Set {label} to {value}"),
+        Value::Relative(_) => format!("{label}: {} → {value}", format_value(id, current)),
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+impl Controller {
+    pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
+        let log = log_path.and_then(|p| {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        let rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
+        let c = Rc::new(Self {
+            ui: ui.as_weak(),
+            rows: rows.clone(),
+            worker: Worker::spawn(paths),
+            inner: RefCell::new(Inner {
+                state: SemanticState::default(),
+                history: None,
+                gate: RevisionGate::new(),
+                last_sent: None,
+                last_hash: 0,
+                loaded_hash: 0,
+                last_float: None,
+                inputs: HashMap::new(),
+                shown_state: None,
+                before_float: None,
+                photo: PhotoControls::default(),
+                lat_interactive: Vec::new(),
+                lat_full: Vec::new(),
+                last_frame_px: (0, 0),
+                last_shown_input: None,
+                before_img: None,
+                live_img: None,
+                before_held: false,
+                latencies: Vec::new(),
+                cancelled: 0,
+                dropped_stale: 0,
+                log,
+                file_name: String::new(),
+            }),
+        });
+        ui.set_rows(ModelRc::from(rows));
+        let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
+        ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
+        c.show_all();
+        c.wire(ui);
+        c
+    }
+
+    fn wire(self: &Rc<Self>, ui: &MainWindow) {
+        let c = self.clone();
+        ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
+        let c = self.clone();
+        ui.on_control_committed(move |i, v| c.control_commit(i as usize, v as f64));
+        let c = self.clone();
+        ui.on_control_reset(move |i| c.control_reset(i as usize));
+        let c = self.clone();
+        ui.on_control_typed(move |i, t| c.control_typed(i as usize, t.as_str()));
+        let c = self.clone();
+        ui.on_preset_selected(move |i| c.preset_select(i as usize));
+        let c = self.clone();
+        ui.on_preset_step(move |d| c.preset_step(d));
+        let c = self.clone();
+        ui.on_command_submitted(move |t| {
+            c.run_command(t.as_str());
+        });
+        let c = self.clone();
+        ui.on_undo(move || c.undo());
+        let c = self.clone();
+        ui.on_redo(move || c.redo());
+        let c = self.clone();
+        ui.on_before_key(move |down| c.set_before(down));
+        self.wire_photo(ui);
+        let c = self.clone();
+        ui.on_command_preview(move |t| c.preview_command(t.as_str()));
+    }
+
+    pub fn load(&self, raw: &Path) {
+        let name = raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.inner.borrow_mut().file_name = name.clone();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_file_name(name.into());
+            ui.set_render_state("Loading".into());
+        }
+        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf() });
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.inner.borrow().history.is_some()
+    }
+    /// A snapshot of the current semantic state.
+    pub fn state(&self) -> SemanticState {
+        self.inner.borrow().state.clone()
+    }
+    pub fn value(&self, id: ControlId) -> f64 {
+        self.inner.borrow().state.get(id)
+    }
+    /// Semantic Exposure (0.00 = the loaded state).
+    pub fn current_exposure(&self) -> Option<f64> {
+        let i = self.inner.borrow();
+        i.history.as_ref().map(|_| i.state.get(ControlId::Exposure))
+    }
+    pub fn history_len(&self) -> usize {
+        self.inner.borrow().history.as_ref().map_or(0, |h| h.len())
+    }
+    /// Hash of the most recently shown render's float pixels (equal = bit-identical).
+    pub fn last_hash(&self) -> u64 {
+        self.inner.borrow().last_hash
+    }
+    /// Hash of the load render (the "before" state).
+    pub fn loaded_hash(&self) -> u64 {
+        self.inner.borrow().loaded_hash
+    }
+    /// The last shown edit render, shared with the inspector.
+    pub fn last_float(&self) -> Option<Arc<ImageF32>> {
+        self.inner.borrow().last_float.clone()
+    }
+    pub fn settled(&self) -> bool {
+        self.inner.borrow().gate.settled()
+    }
+    pub fn latencies(&self) -> Vec<f64> {
+        self.inner.borrow().latencies.clone()
+    }
+    /// (interactive, full) input -> image-set milliseconds.
+    pub fn latencies_split(&self) -> (Vec<f64>, Vec<f64>) {
+        let i = self.inner.borrow();
+        (i.lat_interactive.clone(), i.lat_full.clone())
+    }
+    pub fn last_frame_px(&self) -> (u32, u32) {
+        self.inner.borrow().last_frame_px
+    }
+    pub fn last_shown_input(&self) -> Option<Instant> {
+        self.inner.borrow().last_shown_input
+    }
+    pub fn stats(&self) -> (usize, usize) {
+        let i = self.inner.borrow();
+        (i.cancelled, i.dropped_stale)
+    }
+
+    fn log_line(&self, line: &str) {
+        eprintln!("{line}");
+        if let Some(f) = self.inner.borrow_mut().log.as_mut() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    // ---- gestures -------------------------------------------------------
+
+    /// Live drag/key preview of one control (full fit-size frame; no history entry).
+    pub fn control_live(&self, idx: usize, v: f64) {
+        if !self.is_loaded() || idx >= ALL.len() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut i = self.inner.borrow_mut();
+            i.state.set(ALL[idx], round3(v));
+        }
+        self.sync_render(false, now);
+        self.show_all();
+    }
+
+    /// Release / typed / wheel: set the value, record a history snapshot, render the full frame.
+    pub fn control_commit(&self, idx: usize, v: f64) {
+        if !self.is_loaded() || idx >= ALL.len() {
+            return;
+        }
+        self.inner.borrow_mut().state.set(ALL[idx], round3(v));
+        self.commit_current();
+    }
+
+    pub fn control_reset(&self, idx: usize) {
+        if idx >= ALL.len() {
+            return;
+        }
+        let n = spec(ALL[idx]).neutral;
+        self.control_commit(idx, n);
+    }
+
+    pub fn control_typed(&self, idx: usize, text: &str) {
+        let t = text.trim().trim_end_matches('%').trim_end_matches("EV").trim_end_matches("ev").trim();
+        match t.parse::<f64>() {
+            Ok(v) if v.is_finite() => self.control_commit(idx, v),
+            _ => self.show_all(), // unparseable: restore the field text
+        }
+    }
+
+    pub fn preset_select(&self, idx: usize) {
+        let Some(p) = PRESETS.get(idx).copied() else { return };
+        self.edit(|s| s.set_preset(p));
+    }
+
+    pub fn preset_step(&self, delta: i32) {
+        let cur = PRESETS.iter().position(|p| *p == self.inner.borrow().state.wb_preset).unwrap_or(0) as i32;
+        let n = PRESETS.len() as i32;
+        self.preset_select((cur + delta).rem_euclid(n) as usize);
+    }
+
+    /// Apply a mutation to the state and commit it as one history entry.
+    fn edit(&self, f: impl FnOnce(&mut SemanticState)) {
+        if !self.is_loaded() {
+            return;
+        }
+        f(&mut self.inner.borrow_mut().state);
+        self.commit_current();
+    }
+
+    /// Command bar: parse with lx-semantic and apply; unknown text focuses the best-matching control.
+    pub fn run_command(&self, text: &str) -> CmdOutcome {
+        let out = if !self.is_loaded() {
+            CmdOutcome::NoMatch
+        } else {
+            match parse_command(text) {
+                Command::Set { control, value } => {
+                    let cur = self.value(control);
+                    let target = match value {
+                        Value::Absolute(v) => v,
+                        Value::Relative(d) => cur + d,
+                    };
+                    self.edit(|s| s.set(control, round3(target)));
+                    let v = self.value(control);
+                    CmdOutcome::Applied(describe_set(control, value, cur, v))
+                }
+                Command::Preset(p) => {
+                    self.edit(|s| s.set_preset(p));
+                    CmdOutcome::Applied(format!("White balance: {}", p.label()))
+                }
+                Command::Reset(c) => {
+                    self.edit(|s| s.reset(c));
+                    CmdOutcome::Applied(format!("{} reset", spec(c).label))
+                }
+                Command::ResetWb => {
+                    self.edit(|s| s.reset_wb());
+                    CmdOutcome::Applied("White balance reset".into())
+                }
+                Command::ResetAll => {
+                    self.edit(|s| s.reset_all());
+                    CmdOutcome::Applied("All Basic controls reset".into())
+                }
+                Command::Search(t) => match best_match(&t) {
+                    Some(i) => {
+                        if let Some(ui) = self.ui.upgrade() {
+                            ui.invoke_focus_row(i as i32);
+                        }
+                        CmdOutcome::Focused(i)
+                    }
+                    None => CmdOutcome::NoMatch,
+                },
+            }
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            let status = match &out {
+                CmdOutcome::Applied(s) => s.clone(),
+                CmdOutcome::Focused(i) => {
+                    format!("Focused {}", if *i == PRESET_ROW { "White Balance" } else { spec(ALL[*i]).label })
+                }
+                CmdOutcome::NoMatch => format!("No control matches \"{}\"", text.trim()),
+            };
+            ui.set_cmd_status(status.into());
+        }
+        out
+    }
+
+    pub fn undo(&self) {
+        let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
+        if let Some(s) = s {
+            self.apply_state(s);
+        }
+    }
+
+    pub fn redo(&self) {
+        let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
+        if let Some(s) = s {
+            self.apply_state(s);
+        }
+    }
+
+    fn apply_state(&self, s: SemanticState) {
+        self.inner.borrow_mut().state = s;
+        self.sync_render(true, Instant::now());
+        self.show_all();
+    }
+
+    pub fn set_before(&self, held: bool) {
+        self.inner.borrow_mut().before_held = held;
+        self.refresh_canvas();
+    }
+
+    fn preview_command(&self, text: &str) {
+        let status = match parse_command(text) {
+            Command::Set { control, value } => {
+                let cur = self.value(control);
+                let target = match value { Value::Absolute(v) => v, Value::Relative(d) => cur + d };
+                let sp = spec(control);
+                describe_set(control, value, cur, round3(target).clamp(sp.min, sp.max))
+            }
+            Command::Preset(p) => format!("Set White Balance to {}", p.label()),
+            Command::Reset(c) => format!("Reset {}", spec(c).label),
+            Command::ResetWb => "Reset White Balance".into(),
+            Command::ResetAll if !text.trim().is_empty() => "Reset all Basic controls".into(),
+            Command::Search(t) if !t.trim().is_empty() => match best_match(&t) {
+                Some(PRESET_ROW) => "Open White Balance".into(),
+                Some(i) => format!("Focus {}", spec(ALL[i]).label),
+                None => "No matching control".into(),
+            },
+            _ => "Try shadows +20, warmer, exposure 0.3, or d65".into(),
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_cmd_status(status.into());
+        }
+    }
+
+    // ---- internals ------------------------------------------------------
+
+    /// Record one edit, then reuse the displayed or in-flight full-fit render if it matches.
+    fn commit_current(&self) {
+        let mut i = self.inner.borrow_mut();
+        let st = i.state.clone();
+        if let Some(h) = i.history.as_mut() {
+            h.push(st);
+        }
+        drop(i);
+        self.sync_render(true, Instant::now());
+        self.show_all();
+    }
+
+    fn sync_render(&self, full: bool, origin: Instant) {
+        self.close_variation(false);
+        let mut i = self.inner.borrow_mut();
+        let st = i.state.clone();
+        if i.shown_state.as_ref().is_some_and(|shown| same_edit(shown, &st)) {
+            i.gate.keep_shown();
+            i.inputs.clear();
+            i.last_sent = Some(st);
+            drop(i);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_render_state("Ready".into());
+            }
+            return;
+        }
+        if i.last_sent.as_ref().is_some_and(|sent| same_edit(sent, &st)) {
+            return;
+        }
+        let rev = i.gate.next();
+        i.inputs.insert(rev, (origin, st.clone()));
+        i.last_sent = Some(st.clone());
+        drop(i);
+        let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_render_state("Rendering".into());
+        }
+    }
+
+    /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
+    fn show_all(&self) {
+        let st = self.inner.borrow().state.clone();
+        let mut changed = 0;
+        for (i, id) in ALL.iter().enumerate() {
+            let sp = spec(*id);
+            let v = st.get(*id);
+            let ch = neutral_changed(v, sp.neutral);
+            changed += ch as i32;
+            let row = RowData {
+                label: sp.label.into(),
+                minimum: sp.min as f32,
+                maximum: sp.max as f32,
+                neutral: sp.neutral as f32,
+                step: sp.step as f32,
+                units: sp.units.into(),
+                value: v as f32,
+                text: format_value(*id, v).into(),
+                changed: ch,
+            };
+            if i < self.rows.row_count() {
+                self.rows.set_row_data(i, row);
+            } else {
+                self.rows.push(row);
+            }
+        }
+        let preset_changed = st.wb_preset != WbPreset::AsShot;
+        changed += preset_changed as i32;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_preset_text(st.wb_preset.label().into());
+            ui.set_preset_changed(preset_changed);
+            ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
+            ui.set_basic_changed(changed);
+            ui.set_changed_count(changed);
+        }
+    }
+
+    fn refresh_canvas(&self) {
+        let i = self.inner.borrow();
+        let img = if i.before_held { i.before_img.clone() } else { i.live_img.clone() };
+        let held = i.before_held;
+        drop(i);
+        if let (Some(ui), Some(img)) = (self.ui.upgrade(), img) {
+            ui.set_canvas_image(img);
+            ui.set_before_view(held);
+        } else if let Some(ui) = self.ui.upgrade() {
+            ui.set_before_view(held);
+        }
+        self.refresh_probe();
+    }
+
+    /// Drain worker messages. Call regularly on the UI thread. Returns true if
+    /// anything was received.
+    pub fn pump(&self) -> bool {
+        let mut any = false;
+        while let Ok(msg) = self.worker.rx.try_recv() {
+            any = true;
+            match msg {
+                Msg::Loaded { baseline, frame, init_ms, load_ms } => {
+                    let (hash, render_ms) = (frame.hash, frame.render_ms);
+                    let img = Image::from_rgba8(frame.pixels);
+                    {
+                        let mut i = self.inner.borrow_mut();
+                        i.state = *baseline;
+                        i.history = Some(History::new(i.state.clone(), same_edit));
+                        i.last_sent = Some(i.state.clone());
+                        i.shown_state = Some(i.state.clone());
+                        i.last_frame_px = frame.px;
+                        i.before_float = Some(frame.float.clone());
+                        i.before_img = Some(img.clone());
+                        i.live_img = Some(img);
+                        i.last_hash = hash;
+                        i.loaded_hash = hash;
+                        i.last_float = Some(frame.float);
+                    }
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_has_image(true);
+                        ui.set_photo_width(frame.px.0 as i32);
+                        ui.set_photo_height(frame.px.1 as i32);
+                        ui.set_render_state("Ready".into());
+                    }
+                    self.show_all();
+                    self.refresh_canvas();
+                    let exp = self.inner.borrow().state.baseline.exposure;
+                    self.log_line(&format!(
+                        "loaded baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0}"
+                    ));
+                }
+                Msg::Frame(f) => self.on_frame(f),
+                Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
+                Msg::ToneMask { rev, pixels } => {
+                    let current = self.inner.borrow().photo.tone.as_ref().is_some_and(|t| t.rev == rev);
+                    if current {
+                        if let Some(ui) = self.ui.upgrade() { ui.set_tone_mask(Image::from_rgba8(pixels)); }
+                    }
+                }
+                Msg::Cancelled(revs) => {
+                    let mut i = self.inner.borrow_mut();
+                    i.cancelled += revs.len();
+                    for r in &revs {
+                        i.inputs.remove(r);
+                    }
+                }
+                Msg::RenderFailed { rev, error } => {
+                    let mut i = self.inner.borrow_mut();
+                    i.inputs.remove(&rev);
+                    if i.gate.is_latest_pending(rev) {
+                        i.last_sent = None; // the same edit can be retried
+                        drop(i);
+                        self.show_error(&error);
+                    }
+                }
+                Msg::Failed(error) => self.show_error(&error),
+            }
+        }
+        any
+    }
+
+    fn show_error(&self, error: &str) {
+        self.log_line(&format!("error: {error}"));
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_message(error.into());
+            ui.set_render_state("Error".into());
+        }
+    }
+
+    fn on_frame(&self, f: Frame) {
+        let rev = f.rev;
+        let (accepted, input, settled) = {
+            let mut i = self.inner.borrow_mut();
+            let a = i.gate.accept(rev);
+            let input = i.inputs.remove(&rev);
+            if !a {
+                i.dropped_stale += 1;
+            }
+            let settled = i.gate.settled();
+            let origin = input.map(|(origin, state)| {
+                if a {
+                    i.shown_state = Some(state);
+                }
+                origin
+            });
+            (a, origin, settled)
+        };
+        if !accepted {
+            self.log_line(&format!("rev={rev} dropped (stale)"));
+            return;
+        }
+        let (full, px) = (f.full, f.px);
+        let img = Image::from_rgba8(f.pixels);
+        {
+            let mut i = self.inner.borrow_mut();
+            i.live_img = Some(img);
+            i.last_frame_px = px;
+            i.last_hash = f.hash;
+            i.last_float = Some(f.float);
+            if px.0 > 0 && px.1 > 0 {
+                i.photo.probe = i.photo.probe.map(|(x, y)| (x.min(px.0 - 1), y.min(px.1 - 1)));
+            }
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_photo_width(px.0 as i32);
+            ui.set_photo_height(px.1 as i32);
+        }
+        self.refresh_canvas();
+        let ms = input.map(|t| t.elapsed().as_secs_f64() * 1e3);
+        if let Some(ms) = ms {
+            let mut i = self.inner.borrow_mut();
+            i.latencies.push(ms);
+            if full { i.lat_full.push(ms) } else { i.lat_interactive.push(ms) }
+            i.last_shown_input = input;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            if settled {
+                ui.set_render_state("Ready".into());
+            }
+            if let Some(ms) = ms {
+                ui.set_latency_text(format!("input → frame {ms:.0} ms").into());
+            }
+        }
+        self.log_line(&format!(
+            "rev={rev} {} {}x{} input_to_image_ms={} render_ms={:.1}",
+            if full { "full" } else { "interactive" },
+            px.0,
+            px.1,
+            ms.map(|m| format!("{m:.1}")).unwrap_or_else(|| "-".into()),
+            f.render_ms
+        ));
+    }
+}

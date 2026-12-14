@@ -1,0 +1,10 @@
+﻿You are a principal product designer for LUMINEXIS, a new GPL RAW photo editor (Windows first) built on darktable's scene-referred linear Rec.2020 float pipeline, with a Lightroom-style intent-ordered editing vocabulary (Basic, Tone, Curves, Color Mixer, Color Grading, Detail, Lens, Masks, Rendering/tone mapper, Calibration) where the engine, not the user, chooses processing order. Its signature is ChromaScope colour intelligence: OKLab 3D point cloud of the photo, hue wheel showing the photo's colour relationship (complementary, analogous, triadic...), harmony-fit scoring with visual hue-shift advice (current vs target on a wheel), skin-tone line check with local people detection, film-stock/look matching with A/B divider, palette extraction, colour rivers. The library is a 3D time river with burst decks and a colour constellation.
+Design the most innovative AND most intuitive Develop (editing) UI. Not a clone of Lightroom/Capture One/darktable. Must stay fast for pros: keyboard-first, numeric entry, double-click reset, undo, before/after, no hidden stacking. Requirements: progressive disclosure; direct manipulation on the image where it is clearer than sliders; colour advice integrated into editing (not a separate app); clipping/gamut indicators; masks; history/snapshots; filmstrip; performance (GPU canvas, 150 ms p95 slider feedback).
+Deliver, tersely:
+1. Core concept and name, the 5 interaction principles.
+2. Screen layout (ASCII wireframe, 1920x1080) with every region's job.
+3. 8-10 signature interactions (e.g. drag on the photo to adjust the tone under the cursor, colour wheel handles that edit Color Grading directly, harmony snap, time-scrubbable history), each with: gesture, what changes, why it beats a slider, keyboard equivalent, risk.
+4. How a novice and a pro each experience the same UI (disclosure levels).
+5. Visual language: palette (neutral, why), type, density, motion rules.
+6. What NOT to do (pitfalls that would make it gimmicky).
+7. A build order for a Rust/Slint + wgpu implementation (slices that are each shippable).
