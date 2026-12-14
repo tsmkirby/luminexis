@@ -1,0 +1,15 @@
+[package]
+name = "lx-op-colorequal"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lx_op_colorequal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "colorequal-time"
+path = "src/bin/colorequal-time.rs"
+
+[dev-dependencies]
+serde_json = "1"

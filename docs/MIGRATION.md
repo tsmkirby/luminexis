@@ -25,7 +25,7 @@ remain the **oracles**, never the destination. Each step ships a working app.
 | Pipeline | sigmoid | **bit-exact port (56/56 commit, 36/36 pixels)**, Grok P3-08b; exactness relies on Windows UCRT libm (portable exp/pow needed for other OSes) |
 | Pipeline | agx | **bit-exact port**: 115/115 commit, 114/115 pixels; one case has undefined darktable output and is asserted on its defined properties (DeepSeek P4-09, verified by Opus) |
 | Pipeline | basecurve | port: commit 73/74 exact (+1 undefined), pixels 55/74 exact; fusion residual ≤512 ulp (max_abs 2.4e-7), traced to the oracle build's instruction schedule; **gate 2 open**, queued for Grok (DeepSeek P4-10) |
-| Pipeline | colorequal | dossier approved with corrections (Sol review P3-03); port next |
+| Pipeline | colorequal | port (Grok P4-11): commit 18/18 exact **only via compiled darktable C + OpenMP** (native Rust is 1 ulp off in a LUT); pixels 0/18 exact (max_abs ≤ 1.9e-6). **Decision (Opus, ADR-002):** the compiled-C path becomes a test-only reference; the shipping path is native Rust within a measured perceptual tolerance, and the bit-exact reference test stays. Pixel residual open |
 | Pipeline | the rest of the default pipe | inventory and suggested order: `docs/tasks/P3-04-inventory.md` |
 | Semantic / edit / UI | lx-semantic, lx-app | Rust already |
 | Display encode | Rec.2020 → sRGB | Rust (`lx-app/display.rs`); ICC via lcms2 later |

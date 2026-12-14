@@ -35,3 +35,6 @@ docs/tasks/_*
 docs/tasks/p307-greycard-develop.png
 bench/__pycache__/
 bench/bridge_bench/target/
+*.tif
+*.tiff
+*.TIF

@@ -1,0 +1,272 @@
+//! Guided chromaticity filters (`colorequal.c:470-905`), including the scale-1
+//! alias: when the downsample factor is 1 the full-resolution buffers are blurred
+//! in place, the regression reads those blurred values, and the hue lane of
+//! `corrections` is left blurred for STEP 5.
+
+use crate::crt::{self, clip01, gmax, interpolate};
+use crate::gauss::mean_blur;
+use crate::lut::satweight;
+
+/// `floorf(sigma - 1.5)` clamped to [1, 4] with GLib `MIN`/`MAX`.
+pub fn get_scaling(sigma: f32) -> f32 {
+    gmax(1.0, crt::gmin(4.0, crt::floor(sigma - 1.5)))
+}
+
+fn ds_dim(n: i32, scaling: f32) -> i32 {
+    (n as f32 / scaling) as i32
+}
+
+/// `interpolate_bilinear` (`common/fast_guided_filter.h:94-152`).
+pub fn bilinear(input: &[f32], w_in: usize, h_in: usize, output: &mut [f32], w_out: usize, h_out: usize, ch: usize) {
+    if w_in == 0 || h_in == 0 || w_out == 0 || h_out == 0 {
+        return;
+    }
+    for i in 0..h_out {
+        for j in 0..w_out {
+            let x_in = (j as f32) / (w_out as f32) * (w_in as f32);
+            let y_in = (i as f32) / (h_out as f32) * (h_in as f32);
+            let mut x_prev = crt::floor(x_in) as usize;
+            let mut y_prev = crt::floor(y_in) as usize;
+            let mut x_next = x_prev + 1;
+            let mut y_next = y_prev + 1;
+            if x_prev >= w_in { x_prev = w_in - 1; }
+            if x_next >= w_in { x_next = w_in - 1; }
+            if y_prev >= h_in { y_prev = h_in - 1; }
+            if y_next >= h_in { y_next = h_in - 1; }
+            let dy_next = (y_next as f32) - y_in;
+            let dy_prev = 1.0 - dy_next;
+            let dx_next = (x_next as f32) - x_in;
+            let dx_prev = 1.0 - dx_next;
+            for c in 0..ch {
+                let q_nw = input[(y_prev * w_in + x_prev) * ch + c];
+                let q_ne = input[(y_prev * w_in + x_next) * ch + c];
+                let q_se = input[(y_next * w_in + x_next) * ch + c];
+                let q_sw = input[(y_next * w_in + x_prev) * ch + c];
+                output[(i * w_out + j) * ch + c] =
+                    dy_prev * (q_sw * dx_next + q_se * dx_prev) + dy_next * (q_nw * dx_next + q_ne * dx_prev);
+            }
+        }
+    }
+}
+
+fn init_covariance(uv: &[f32]) -> Vec<f32> {
+    let pixels = uv.len() / 2;
+    let mut cov = vec![0.0f32; pixels * 4];
+    for k in 0..pixels {
+        let u = uv[2 * k];
+        let v = uv[2 * k + 1];
+        cov[4 * k] = u * u;
+        cov[4 * k + 1] = u * v;
+        cov[4 * k + 2] = u * v;
+        cov[4 * k + 3] = v * v;
+    }
+    cov
+}
+
+fn finish_covariance(uv: &[f32], cov: &mut [f32]) {
+    let pixels = uv.len() / 2;
+    for k in 0..pixels {
+        let u = uv[2 * k];
+        let v = uv[2 * k + 1];
+        cov[4 * k] -= u * u;
+        cov[4 * k + 1] -= u * v;
+        cov[4 * k + 2] -= u * v;
+        cov[4 * k + 3] -= v * v;
+    }
+}
+
+/// `Sigma` comes from `cov` (plus `eps` on the diagonal). The `a` coefficients
+/// come from `coeff`, which is `cov` itself in the prefilter and the
+/// correction/UV correlations in the guide. `tu`/`tv` are per-pixel targets;
+/// when `tu` is `None` the target is the UV sample (prefilter).
+fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Option<&[f32]>, eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let pixels = uv.len() / 2;
+    let mut a = vec![0.0f32; pixels * 4];
+    let mut b = vec![0.0f32; pixels * 2];
+    let thresh = 4.0 * f32::EPSILON;
+    for k in 0..pixels {
+        let q0 = coeff[4 * k];
+        let q1 = coeff[4 * k + 1];
+        let q2 = coeff[4 * k + 2];
+        let q3 = coeff[4 * k + 3];
+        let s0 = cov[4 * k] + eps;
+        let s1 = cov[4 * k + 1];
+        let s2 = cov[4 * k + 2];
+        let s3 = cov[4 * k + 3] + eps;
+        let det = s0 * s3 - s1 * s2;
+        let (a0, a1, a2, a3) = if det.abs() > thresh {
+            let i0 = s3 / det;
+            let i1 = -s1 / det;
+            let i2 = -s2 / det;
+            let i3 = s0 / det;
+            (q0 * i0 + q1 * i1, q0 * i2 + q1 * i3, q2 * i0 + q3 * i1, q2 * i2 + q3 * i3)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        a[4 * k] = a0;
+        a[4 * k + 1] = a1;
+        a[4 * k + 2] = a2;
+        a[4 * k + 3] = a3;
+        let u = uv[2 * k];
+        let v = uv[2 * k + 1];
+        let t0 = match tu {
+            Some(t) => t[k],
+            None => u,
+        };
+        let t1 = match tv {
+            Some(t) => t[k],
+            None => v,
+        };
+        b[2 * k] = (t0 - a0 * u) - a1 * v;
+        b[2 * k + 1] = (t1 - a2 * u) - a3 * v;
+    }
+    (a, b)
+}
+
+/// `_prefilter_chromaticity`. `uv` is updated in place. When not resized, the
+/// blend baseline is the already-blurred UV.
+pub fn prefilter(uv: &mut [f32], saturation: &[f32], width: i32, height: i32, sigma: f32, eps: f32, sat_shift: f32, weights: &[f32]) {
+    let scaling = get_scaling(sigma);
+    let gsigma = gmax(0.2, sigma / scaling);
+    let ds_w = ds_dim(width, scaling);
+    let ds_h = ds_dim(height, scaling);
+    if ds_w <= 0 || ds_h <= 0 {
+        return;
+    }
+    let resized = width != ds_w || height != ds_h;
+    let pixels = (width as usize) * (height as usize);
+
+    let (a, b) = if resized {
+        let mut ds = vec![0.0f32; (ds_w as usize) * (ds_h as usize) * 2];
+        bilinear(uv, width as usize, height as usize, &mut ds, ds_w as usize, ds_h as usize, 2);
+        let (mut a, mut b) = prefilter_ab(&mut ds, ds_w, ds_h, gsigma, eps);
+        let mut af = vec![0.0f32; pixels * 4];
+        let mut bf = vec![0.0f32; pixels * 2];
+        bilinear(&a, ds_w as usize, ds_h as usize, &mut af, width as usize, height as usize, 4);
+        bilinear(&b, ds_w as usize, ds_h as usize, &mut bf, width as usize, height as usize, 2);
+        a = af;
+        b = bf;
+        (a, b)
+    } else {
+        prefilter_ab(uv, width, height, gsigma, eps)
+    };
+    apply_prefilter(uv, saturation, &a, &b, sat_shift, weights);
+}
+
+fn prefilter_ab(ds_uv: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let mut cov = init_covariance(ds_uv);
+    mean_blur(ds_uv, w, h, 2, gsigma);
+    mean_blur(&mut cov, w, h, 4, gsigma);
+    finish_covariance(ds_uv, &mut cov);
+    let (mut a, mut b) = solve_ab(&cov, &cov, ds_uv, None, None, eps);
+    mean_blur(&mut a, w, h, 4, gsigma);
+    mean_blur(&mut b, w, h, 2, gsigma);
+    (a, b)
+}
+
+fn apply_prefilter(uv: &mut [f32], saturation: &[f32], a: &[f32], b: &[f32], sat_shift: f32, weights: &[f32]) {
+    let pixels = saturation.len();
+    for k in 0..pixels {
+        let u = uv[2 * k];
+        let v = uv[2 * k + 1];
+        let cv0 = (a[4 * k] * u + a[4 * k + 1] * v) + b[2 * k];
+        let cv1 = (a[4 * k + 2] * u + a[4 * k + 3] * v) + b[2 * k + 1];
+        let w = satweight(weights, saturation[k] - sat_shift);
+        uv[2 * k] = interpolate(w, cv0, u);
+        uv[2 * k + 1] = interpolate(w, cv1, v);
+    }
+}
+
+/// `_guide_with_chromaticity`. When not resized, `corrections` (both lanes) and
+/// `b_corrections` are blurred in place before the regression, so the hue lane
+/// that STEP 5 reads has been through the Gaussian.
+pub fn guide(
+    uv: &mut [f32],
+    corrections: &mut [f32],
+    saturation: &[f32],
+    b_corrections: &mut [f32],
+    gradients: &[f32],
+    width: i32,
+    height: i32,
+    sigma: f32,
+    eps: f32,
+    bright_shift: f32,
+    sat_shift: f32,
+    weights: &[f32],
+) {
+    let scaling = get_scaling(sigma);
+    let gsigma = gmax(0.2, sigma / scaling);
+    let ds_w = ds_dim(width, scaling);
+    let ds_h = ds_dim(height, scaling);
+    if ds_w <= 0 || ds_h <= 0 {
+        return;
+    }
+    let resized = width != ds_w || height != ds_h;
+    let pixels = (width as usize) * (height as usize);
+
+    let (a, b) = if resized {
+        let dsn = (ds_w as usize) * (ds_h as usize);
+        let mut ds_uv = vec![0.0f32; dsn * 2];
+        let mut ds_corr = vec![0.0f32; dsn * 2];
+        let mut ds_b = vec![0.0f32; dsn];
+        bilinear(uv, width as usize, height as usize, &mut ds_uv, ds_w as usize, ds_h as usize, 2);
+        bilinear(corrections, width as usize, height as usize, &mut ds_corr, ds_w as usize, ds_h as usize, 2);
+        bilinear(b_corrections, width as usize, height as usize, &mut ds_b, ds_w as usize, ds_h as usize, 1);
+        let (a, b) = guide_ab(&mut ds_uv, &mut ds_corr, &mut ds_b, ds_w, ds_h, gsigma, eps);
+        let mut af = vec![0.0f32; pixels * 4];
+        let mut bf = vec![0.0f32; pixels * 2];
+        bilinear(&a, ds_w as usize, ds_h as usize, &mut af, width as usize, height as usize, 4);
+        bilinear(&b, ds_w as usize, ds_h as usize, &mut bf, width as usize, height as usize, 2);
+        (af, bf)
+    } else {
+        guide_ab(uv, corrections, b_corrections, width, height, gsigma, eps)
+    };
+
+    for k in 0..pixels {
+        let u = uv[2 * k];
+        let v = uv[2 * k + 1];
+        let cv0 = (a[4 * k] * u + a[4 * k + 1] * v) + b[2 * k];
+        let cv1 = (a[4 * k + 2] * u + a[4 * k + 3] * v) + b[2 * k + 1];
+        corrections[2 * k + 1] = 1.0 + (cv0 - 1.0) * satweight(weights, saturation[k] - sat_shift);
+        let gradient_weight = 1.0 - clip01(gradients[k]);
+        b_corrections[k] = (cv1 * gradient_weight) * satweight(weights, saturation[k] - bright_shift);
+    }
+}
+
+fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32) -> (Vec<f32>, Vec<f32>) {
+    let pixels = ds_b.len();
+    let mut cov = init_covariance(ds_uv);
+    let mut corr = vec![0.0f32; pixels * 4];
+    for k in 0..pixels {
+        let u = ds_uv[2 * k];
+        let v = ds_uv[2 * k + 1];
+        let sat = ds_corr[2 * k + 1];
+        corr[4 * k] = u * sat;
+        corr[4 * k + 1] = v * sat;
+        corr[4 * k + 2] = u * ds_b[k];
+        corr[4 * k + 3] = v * ds_b[k];
+    }
+    mean_blur(ds_uv, w, h, 2, gsigma);
+    mean_blur(&mut cov, w, h, 4, gsigma);
+    mean_blur(ds_corr, w, h, 2, gsigma);
+    mean_blur(ds_b, w, h, 1, 0.1 * gsigma);
+    mean_blur(&mut corr, w, h, 4, gsigma);
+    finish_covariance(ds_uv, &mut cov);
+    for k in 0..pixels {
+        let u = ds_uv[2 * k];
+        let v = ds_uv[2 * k + 1];
+        let sat = ds_corr[2 * k + 1];
+        corr[4 * k] -= u * sat;
+        corr[4 * k + 1] -= v * sat;
+        corr[4 * k + 2] -= u * ds_b[k];
+        corr[4 * k + 3] -= v * ds_b[k];
+    }
+    let mut t_sat = vec![0.0f32; pixels];
+    for k in 0..pixels {
+        t_sat[k] = ds_corr[2 * k + 1];
+    }
+    let (mut a, mut b) = solve_ab(&cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps);
+    mean_blur(&mut a, w, h, 4, gsigma);
+    mean_blur(&mut b, w, h, 2, gsigma);
+    (a, b)
+}
