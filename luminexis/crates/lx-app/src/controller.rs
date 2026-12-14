@@ -2,6 +2,7 @@
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
 mod photo_controls;
+mod rendering;
 
 use crate::edit::History;
 use crate::revision::{RenderReq, RevisionGate};
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use photo_controls::PhotoControls;
+use rendering::{Compare, RenderingTarget};
 
 struct Inner {
     /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
@@ -34,6 +36,7 @@ struct Inner {
     inputs: HashMap<u64, (Instant, SemanticState)>,
     before_float: Option<Arc<ImageF32>>,
     photo: PhotoControls,
+    compare: Option<Compare>,
     lat_interactive: Vec<f64>,
     lat_full: Vec<f64>,
     last_frame_px: (u32, u32),
@@ -52,6 +55,7 @@ struct Inner {
 pub struct Controller {
     ui: slint::Weak<MainWindow>,
     rows: Rc<VecModel<RowData>>,
+    rendering_rows: Rc<VecModel<RowData>>,
     worker: Worker,
     inner: RefCell<Inner>,
 }
@@ -66,6 +70,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.baseline == b.baseline
         && a.as_shot_xy == b.as_shot_xy
         && a.auto_xy == b.auto_xy
+        && a.same_rendering(b)
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
 
@@ -90,6 +95,7 @@ pub enum CmdOutcome {
     Applied(String),
     /// Unknown text: the best-matching control row was focused (`PRESET_ROW` = the preset selector).
     Focused(usize),
+    OpenedRendering(&'static str),
     NoMatch,
 }
 
@@ -152,9 +158,11 @@ impl Controller {
             std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
         });
         let rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
+        let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let c = Rc::new(Self {
             ui: ui.as_weak(),
             rows: rows.clone(),
+            rendering_rows: rendering_rows.clone(),
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -168,6 +176,7 @@ impl Controller {
                 shown_state: None,
                 before_float: None,
                 photo: PhotoControls::default(),
+                compare: None,
                 lat_interactive: Vec::new(),
                 lat_full: Vec::new(),
                 last_frame_px: (0, 0),
@@ -183,6 +192,7 @@ impl Controller {
             }),
         });
         ui.set_rows(ModelRc::from(rows));
+        ui.set_rendering_rows(ModelRc::from(rendering_rows));
         let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
@@ -214,11 +224,14 @@ impl Controller {
         let c = self.clone();
         ui.on_before_key(move |down| c.set_before(down));
         self.wire_photo(ui);
+        self.wire_rendering(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
 
     pub fn load(&self, raw: &Path) {
+        self.close_compare();
+        self.close_variation(false);
         let name = raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.inner.borrow_mut().file_name = name.clone();
         if let Some(ui) = self.ui.upgrade() {
@@ -352,6 +365,13 @@ impl Controller {
     pub fn run_command(&self, text: &str) -> CmdOutcome {
         let out = if !self.is_loaded() {
             CmdOutcome::NoMatch
+        } else if let Some(target) = RenderingTarget::find(text) {
+            let opened = self.activate_rendering_target(target);
+            CmdOutcome::OpenedRendering(if opened {
+                target.description()
+            } else {
+                "Apply Sigmoid to edit its Advanced controls"
+            })
         } else {
             match parse_command(text) {
                 Command::Set { control, value } => {
@@ -394,6 +414,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             let status = match &out {
                 CmdOutcome::Applied(s) => s.clone(),
+                CmdOutcome::OpenedRendering(s) => (*s).into(),
                 CmdOutcome::Focused(i) => {
                     format!("Focused {}", if *i == PRESET_ROW { "White Balance" } else { spec(ALL[*i]).label })
                 }
@@ -430,7 +451,9 @@ impl Controller {
     }
 
     fn preview_command(&self, text: &str) {
-        let status = match parse_command(text) {
+        let status = if let Some(target) = RenderingTarget::find(text) {
+            target.description().into()
+        } else { match parse_command(text) {
             Command::Set { control, value } => {
                 let cur = self.value(control);
                 let target = match value { Value::Absolute(v) => v, Value::Relative(d) => cur + d };
@@ -447,7 +470,7 @@ impl Controller {
                 None => "No matching control".into(),
             },
             _ => "Try shadows +20, warmer, exposure 0.3, or d65".into(),
-        };
+        }};
         if let Some(ui) = self.ui.upgrade() {
             ui.set_cmd_status(status.into());
         }
@@ -468,6 +491,7 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
+        self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
         let st = i.state.clone();
@@ -527,20 +551,26 @@ impl Controller {
             ui.set_preset_changed(preset_changed);
             ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
-            ui.set_changed_count(changed);
+            ui.set_changed_count(changed + st.rendering_edit_count());
+            self.show_rendering(&st, &ui);
         }
     }
 
     fn refresh_canvas(&self) {
         let i = self.inner.borrow();
-        let img = if i.before_held { i.before_img.clone() } else { i.live_img.clone() };
+        let preview = i.compare.as_ref().and_then(Compare::image);
+        let selection = i.compare.as_ref().and_then(Compare::selection);
+        let is_preview = preview.is_some() && !i.before_held;
+        let img = if i.before_held { i.before_img.clone() } else { preview.or_else(|| i.live_img.clone()) };
         let held = i.before_held;
         drop(i);
-        if let (Some(ui), Some(img)) = (self.ui.upgrade(), img) {
-            ui.set_canvas_image(img);
+        if let Some(ui) = self.ui.upgrade() {
+            if let Some(img) = img {
+                ui.set_canvas_image(img);
+            }
             ui.set_before_view(held);
-        } else if let Some(ui) = self.ui.upgrade() {
-            ui.set_before_view(held);
+            ui.set_compare_selected(selection.map_or(-1, |n| n as i32));
+            ui.set_compare_preview(is_preview);
         }
         self.refresh_probe();
     }
@@ -552,7 +582,7 @@ impl Controller {
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;
             match msg {
-                Msg::Loaded { baseline, frame, init_ms, load_ms } => {
+                Msg::Loaded { baseline, frame, init_ms, load_ms, swapped } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let img = Image::from_rgba8(frame.pixels);
                     {
@@ -579,7 +609,7 @@ impl Controller {
                     self.refresh_canvas();
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
-                        "loaded baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0}"
+                        "loaded baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}"
                     ));
                 }
                 Msg::Frame(f) => self.on_frame(f),

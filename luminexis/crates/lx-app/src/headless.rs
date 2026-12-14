@@ -245,12 +245,30 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
     }
+    let mut compare_first = Vec::new();
+    let mut compare_all = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        h.key("r", true);
+        h.key("r", false);
+        h.wait(Duration::from_secs(60), |h| h.ctrl.compare_hashes().iter().any(Option::is_some))?;
+        h.render();
+        compare_first.push(start.elapsed().as_secs_f64() * 1e3);
+        h.wait(Duration::from_secs(60), |h| h.ctrl.compare_hashes().iter().all(Option::is_some))?;
+        h.render();
+        compare_all.push(start.elapsed().as_secs_f64() * 1e3);
+        h.key_special(slint::platform::Key::Escape, true);
+        h.key_special(slint::platform::Key::Escape, false);
+    }
     Ok(format!(
         "slider input -> first visible frame (live drag frame {}x{}, full-window software render, n=20): {}
          slider input -> committed frame ({}x{}, drag held until the live frame shows, then release): {}
          release -> committed visible frame: {}
          variation open -> first visible tile (n=5): {}
-         variation open -> all five visible tiles (n=5): {}",
-        int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c), stats(&first_tile), stats(&all_tiles)
+         variation open -> all five visible tiles (n=5): {}
+         compare open -> first tile (n=5): {}
+         compare open -> all four tiles (n=5): {}",
+        int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),
+        stats(&first_tile), stats(&all_tiles), stats(&compare_first), stats(&compare_all)
     ))
 }

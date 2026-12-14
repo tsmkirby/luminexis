@@ -1,23 +1,21 @@
-# Semantic controls: Basic and White Balance (mapping version 1)
+# Semantic controls: Basic, White Balance and Rendering (mapping version 2)
 
 Crate: `luminexis/crates/lx-semantic` (registry data in `src/lib.rs`, WB in `src/wb.rs`, parser in `src/command.rs`).
 Source: darktable 5.6.2, `spikes/s4_dt_build/src/src/` (read-only). Native modules are the project default mapper chain:
-workflow default is `scene-referred (sigmoid)` (`data/darktableconfig.xml.in:3898-3909`), so Contrast binds to sigmoid.
+workflow default is `scene-referred (sigmoid)` (`data/darktableconfig.xml.in:3898-3909`).
 All numbers below are product-specific, uncalibrated starting points. They are not equivalent to any other editor's sliders,
 and "EV" appears only where a native field is physically in EV (exposure, tone equalizer bands).
 
 ## Rules
 - UI writes canonical `SemanticState` (value per control + WB preset + as-shot/auto chromaticity). `compose()` is a pure
   function of that state and always emits every owned native field in a fixed order. No deltas are ever accumulated.
-- Neutral composes to the module default for every scalar field (tested against the loaded RAW for exposure and sigmoid,
-  against source defaults for the rest). Exception: WB (see below).
+- Neutral leaves loaded values untouched. Reset restores the captured native value for fields that have been edited.
+  Source defaults serve as the fallback before capture.
 - A native field written by two controls must be declared `SumClamped` with additive (`Lin`) transfers; all others are
   `Exclusive`. A test fails otherwise. The only shared fields are `toneequal.deep_blacks` (Shadows + Blacks) and
   `toneequal.whites` (Highlights + Whites).
-- Advanced native edits: the semantic layer owns only the fields listed here. Other fields of the same modules (for example
-  sigmoid `contrast_skewness`, color balance rgb four-way wheels) are never written.
-- Mapping version is recorded with each edit (`MAPPING_VERSION = 1`). Changing the tone mapper (filmic, AgX) or working
-  profile needs a new mapping version.
+- Rendering owns mapper parameters under `rendering.<mapper>.<param>`. Basic owns its existing fields in the table below.
+- Mapping version 2 records the change to Basic Contrast and supports switching characters within the same version.
 
 ## Controls
 
@@ -42,7 +40,7 @@ blend mask). Local instances are not implemented in this slice; the tone equaliz
 | Control | Native module.field (dossier / source reference) | Transfer (semantic v to native) | Ownership | Interacts with |
 |---|---|---|---|---|
 | Exposure | `exposure.exposure` (`exposure.c`, dossier `exposure.md` params table; default +0.7 scene-referred raw) | native = 0.7 + v | Exclusive | Contrast, Highlights, Whites |
-| Contrast | `sigmoid.middle_grey_contrast` (`sigmoid.c:57-72`, default 1.5, range 0.1..10) | native = 1.5 * 2^(v/100), so 0.75..3.0, monotonic, neutral exact | Exclusive | Exposure, Highlights, Shadows |
+| Contrast | `colorbalancergb.contrast` (`colorbalancergb.c:99-100`, default 0, range -1..1) | native = clamp(loaded + v/200, -1, 1), so -0.5..0.5 at the default, with exact loaded neutral | Exclusive | Exposure, Highlights, Shadows |
 | Highlights | `toneequal.midtones` (-3 EV), `.highlights` (-2 EV), `.whites` (-1 EV) | += v * (0.15, 0.75, 0.35)/100 EV | whites: SumClamped(+Whites); others Exclusive | Whites, Exposure, Contrast |
 | Whites | `toneequal.whites` (-1 EV), `.speculars` (0 EV) | += v * (0.65, 1.00)/100 EV | whites: SumClamped(+Highlights); speculars Exclusive | Highlights, Exposure |
 | Shadows | `toneequal.shadows` (-4 EV), `.blacks` (-5 EV), `.deep_blacks` (-6 EV) | += v * (0.75, 0.40, 0.10)/100 EV | deep_blacks: SumClamped(+Blacks) | Blacks, Contrast |
@@ -57,8 +55,10 @@ SumClamped fields add the module default (0) to the summed contributions and cla
 
 ### Why these modules
 - **Exposure to exposure**: the only module that is a physical EV scale on scene-linear data, upstream of tone mapping.
-- **Contrast to sigmoid**: sigmoid is the default mapper; `middle_grey_contrast` is a single smooth, monotonic parameter pivoting
-  at mid-grey 0.1845 (`sigmoid.c:37`). Filmic would need different bindings (new mapping version).
+- **Contrast to Color Balance RGB**. Its native power function uses exponent `1 + contrast` and pivots around the
+  loaded `grey_fulcrum`, which defaults to 0.1845 (`colorbalancergb.c:99-100,761,1106-1107`). The linear transfer
+  is monotonic and keeps the exponent in 0.5..1.5 at the source default. The scene-referred pipe runs this adjustment
+  upstream of all four mappers (`common/iop_order.c:371-379`), so the same Basic control works with every character.
 - **Highlights/Shadows/Whites/Blacks to tone equalizer**: bands are EV-addressed, scene-referred, smooth, with guided/EIGF mask
   refinement against halos. The alternative (sigmoid white/black target, exposure black) either changes the mapper's display
   targets or moves the raw black level, which is a different operation than a tonal band, and would collide with Exposure.
@@ -108,7 +108,8 @@ preset names (`d65`, `tungsten`, `as shot`, `wb f7`, ...), anything else is `Sea
 1. **Bridge** — needs `Engine::add_module(id, module)` to append a module to history with its defaults. That is task P2-03.
 2. **Shared tone-equalizer bands, sum-and-clamp** — accepted as a declared composition. The band weights are provisional
    until calibrated against renders (sweep plus the tone-equalizer dossier).
-3. **Contrast → `sigmoid.middle_grey_contrast`** — accepted. It is tied to the mapper as a versioned mapping.
+3. **Contrast → `sigmoid.middle_grey_contrast`** was the mapping in version 1. P4-06 supersedes it with
+   `colorbalancergb.contrast` in version 2.
 4. **Exposure baseline** — **changed.** Do not hard-code 0.7. Read `exposure.exposure` from the engine after load and
    store it as `baseline.exposure` (as with `as_shot_xy`). Semantic 0 EV = the loaded value. This covers non-raw images
    and other workflows.
@@ -128,10 +129,20 @@ preset names (`d65`, `tungsten`, `as shot`, `wb f7`, ...), anything else is `Sea
   bands shifts the render by up to 6.7e-3 (mean 1.2e-4), colorbalancergb by mean 5e-7, max 2.9e-2 on the most saturated pixels.
   So neutral = the module is **disabled** (render bit-identical to load, measured), not "added with defaults".
 - `SemanticState::baseline` holds loaded values (`capture_baseline(|m, f| engine.get_param(..).ok())` once after load); exposure
-  is `baseline.exposure` (0.7 on the test NEF, read as 0.699999988 f32). Contrast scales the loaded sigmoid value.
+  is `baseline.exposure` (0.7 on the test NEF, read as 0.699999988 f32).
 - `compose()` writes only fields owned by a non-neutral control (neutral = empty, including channelmixerrgb).
   `compose_restoring(&mut applied)` also emits the baseline for fields written earlier that are neutral again; the caller enables
   `required_modules()` and disables added modules that are neutral. `compose_all()` = every field (tests, tools).
+
+## P4-06 rendering parameters
+
+`lx-semantic/src/rendering.rs` records native fields, hard ranges, defaults, displayed units and stepping.
+Sources are `iop/agx.c:98-155,1817-1915,1982-2072,2199-2232,2361-2371`,
+`iop/sigmoid.c:39-73,887-975`, `iop/filmicrgb.c:100-198,3151-3176,4338-4560`,
+`iop/basecurve.c:54-72,489-530,2077-2120` and `bauhaus/bauhaus.c:3241-3273`.
+The scene-referred default is Sigmoid. The worker uses native enable flags to select one mapper, leaving every
+mapper's parameter values available when disabled. It captures the actual loaded defaults after preparing the modules,
+including Filmic's image-dependent defaults. Base curve's curve arrays stay in darktable's native parameter block.
 
 ## Calibration data (P2-03, Nikon D750 NEF, Fit 1200, linear Rec.2020)
 Mean EV change of luma over a region chosen by baseline scene luminance (tap `pre:channelmixerrgb`, EV from 1.0). `scene` = the

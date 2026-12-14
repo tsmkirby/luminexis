@@ -3,7 +3,7 @@ use crate::photo::{Probe, pixel};
 use crate::worker::{Req, VariantFrame};
 use crate::{MainWindow, VariantTile};
 use lx_core::ImageF32;
-use lx_semantic::{ALL, ControlId, spec};
+use lx_semantic::{ALL, ControlId, SemanticState, spec};
 use slint::{Image, Model, ModelRc, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,8 +28,45 @@ struct Variation {
     control: ControlId,
     step: f64,
     values: [f64; 5],
-    hashes: [Option<u64>; 5],
-    tiles: Rc<VecModel<VariantTile>>,
+    batch: TileBatch<5>,
+}
+
+/// Shared state for full-fit alternative renders.
+pub(super) struct TileBatch<const N: usize> {
+    pub hashes: [Option<u64>; N],
+    pub tiles: Rc<VecModel<VariantTile>>,
+}
+
+impl<const N: usize> TileBatch<N> {
+    pub fn new(labels: [String; N]) -> Self {
+        let tiles = labels.map(|value| VariantTile {
+            value: value.into(),
+            status: "Rendering…".into(),
+            image: Image::default(),
+        });
+        Self { hashes: [None; N], tiles: Rc::new(VecModel::from(Vec::from(tiles))) }
+    }
+
+    pub fn receive(&mut self, rev: u64, tile: usize, result: Result<VariantFrame, String>) {
+        let Some(mut row) = self.tiles.row_data(tile) else { return };
+        match result {
+            Ok(frame) => {
+                self.hashes[tile] = Some(frame.hash);
+                row.image = Image::from_rgba8(frame.pixels);
+                row.status = "".into();
+            }
+            Err(err) => {
+                row.status = "Render failed".into();
+                eprintln!("alternative render rev={rev} tile={tile}: {err}");
+            }
+        }
+        self.tiles.set_row_data(tile, row);
+    }
+
+    pub fn image(&self, tile: usize) -> Option<Image> {
+        self.hashes.get(tile)?.as_ref()?;
+        self.tiles.row_data(tile).map(|row| row.image)
+    }
 }
 
 fn fitted_point(frame: &ImageF32, x: f32, y: f32) -> (u32, u32) {
@@ -245,6 +282,7 @@ impl Controller {
         if !self.is_loaded() {
             return;
         }
+        self.close_compare();
         self.refresh_probe();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_strip_selected(2);
@@ -258,27 +296,19 @@ impl Controller {
         let rev = self.worker.strip_rev.fetch_add(1, Ordering::Relaxed) + 1;
         let mut i = self.inner.borrow_mut();
         let center = i.state.get(control);
-        let states = std::array::from_fn(|n| {
+        let states: [SemanticState; 5] = std::array::from_fn(|n| {
             let mut state = i.state.clone();
             state.set(control, round3(center + (n as f64 - 2.0) * step));
             state
         });
         let values = std::array::from_fn(|n| states[n].get(control));
-        let tiles = Rc::new(VecModel::from(
-            values
-                .map(|v| VariantTile {
-                    value: format_value(control, v).into(),
-                    status: "Rendering…".into(),
-                    image: Image::default(),
-                })
-                .to_vec(),
-        ));
+        let batch = TileBatch::new(values.map(|v| format_value(control, v)));
+        let tiles = batch.tiles.clone();
         i.photo.strip = Some(Variation {
             control,
             step,
             values,
-            hashes: [None; 5],
-            tiles: tiles.clone(),
+            batch,
         });
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
@@ -294,7 +324,7 @@ impl Controller {
         }
         let _ = self.worker.tx.send(Req::Variants {
             rev,
-            states: Box::new(states),
+            states: Vec::from(states),
         });
     }
 
@@ -322,7 +352,7 @@ impl Controller {
             .photo
             .strip
             .as_ref()
-            .map_or([None; 5], |s| s.hashes)
+            .map_or([None; 5], |s| s.batch.hashes)
     }
 
     pub(super) fn on_variant(&self, rev: u64, tile: usize, result: Result<VariantFrame, String>) {
@@ -330,24 +360,13 @@ impl Controller {
             return;
         }
         let mut i = self.inner.borrow_mut();
-        let Some(strip) = i.photo.strip.as_mut() else {
-            return;
-        };
-        let Some(mut row) = strip.tiles.row_data(tile) else {
-            return;
-        };
-        match result {
-            Ok(frame) => {
-                strip.hashes[tile] = Some(frame.hash);
-                row.image = Image::from_rgba8(frame.pixels);
-                row.status = "".into();
-            }
-            Err(err) => {
-                row.status = "Render failed".into();
-                eprintln!("variation rev={rev} tile={tile}: {err}");
-            }
+        if let Some(compare) = &mut i.compare {
+            compare.batch.receive(rev, tile, result);
+            drop(i);
+            self.refresh_canvas();
+        } else if let Some(strip) = &mut i.photo.strip {
+            strip.batch.receive(rev, tile, result);
         }
-        strip.tiles.set_row_data(tile, row);
     }
 
     fn apply_variation(&self, tile: usize) {

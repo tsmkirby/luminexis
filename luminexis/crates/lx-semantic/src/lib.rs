@@ -1,14 +1,17 @@
 //! Semantic control layer (P2-02). The UI writes canonical semantic state; `compose` derives native darktable
-//! params from that state alone (never from deltas). Mapping version 1; see `docs/ui/CONTROLS.md`.
+//! params from that state alone (never from deltas). See `docs/ui/CONTROLS.md`.
 //! Numbers here are product-specific starting points, not equivalent to any other editor's sliders.
 
 mod command;
+pub mod rendering;
 pub mod wb;
 
 pub use command::{Command, Value, parse_command};
+pub use rendering::{RenderingCharacter, RenderingParam};
 pub use wb::WbPreset;
+use std::collections::BTreeMap;
 
-pub const MAPPING_VERSION: u32 = 1;
+pub const MAPPING_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlId {
@@ -127,7 +130,7 @@ const BLACKS_B: [Binding; 3] = [
     b("toneequal", "noise", Lin(0.50 / 100.0)),
 ];
 const EXPOSURE_B: [Binding; 1] = [b("exposure", "exposure", Lin(1.0))];
-const CONTRAST_B: [Binding; 1] = [b("sigmoid", "middle_grey_contrast", Log2Scale(1.0 / 100.0))];
+const CONTRAST_B: [Binding; 1] = [b("colorbalancergb", "contrast", Lin(0.005))];
 const VIBRANCE_B: [Binding; 1] = [b("colorbalancergb", "vibrance", Lin(0.01))];
 const SATURATION_B: [Binding; 1] = [b("colorbalancergb", "saturation_global", Lin(0.01))];
 
@@ -142,7 +145,7 @@ pub static SPECS: [ControlSpec; 10] = [
         units: "EV", step: 0.05, fine_step: 0.01, strip_step: 0.5,
         scope: Scope::GlobalAndLocal, bindings: &EXPOSURE_B, interacts: &[Contrast, Highlights, Whites] },
     ControlSpec { id: Contrast, key: "basic.contrast", label: "Contrast", min: -100.0, max: 100.0, neutral: 0.0,
-        units: "slider (x2^(v/100) on sigmoid contrast)", step: 1.0, fine_step: 0.1, strip_step: 20.0,
+        units: "slider", step: 1.0, fine_step: 0.1, strip_step: 20.0,
         scope: Scope::Global, bindings: &CONTRAST_B, interacts: &[Exposure, Highlights, Shadows] },
     ControlSpec { id: Highlights, key: "basic.highlights", label: "Highlights", min: -100.0, max: 100.0, neutral: 0.0,
         units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
@@ -169,10 +172,10 @@ const fn nf(module: &'static str, field: &'static str, default: f64, min: f64, m
 }
 
 /// Every native field written by a scalar control or by the WB group. Defaults are darktable 5.6.2 values
-/// (exposure and sigmoid dossiers, toneequal.c:171-185, colorbalancergb.c params).
+/// (exposure dossier, toneequal.c:171-185, colorbalancergb.c params).
 pub static FIELDS: [NativeField; 19] = [
     nf("exposure", "exposure", 0.7, -18.0, 18.0, Rule::Exclusive),
-    nf("sigmoid", "middle_grey_contrast", 1.5, 0.1, 10.0, Rule::Exclusive),
+    nf("colorbalancergb", "contrast", 0.0, -1.0, 1.0, Rule::Exclusive),
     nf("toneequal", "noise", 0.0, -2.0, 2.0, Rule::SumClamped),
     nf("toneequal", "ultra_deep_blacks", 0.0, -2.0, 2.0, Rule::SumClamped),
     nf("toneequal", "deep_blacks", 0.0, -2.0, 2.0, Rule::SumClamped),
@@ -234,6 +237,9 @@ impl Default for Baseline {
             .iter()
             .filter(|f| f.module != "exposure")
             .map(|f| (f.module, f.field, f.default))
+            .chain(RenderingCharacter::ALL.iter().flat_map(|c| {
+                c.params().iter().map(|p| (c.module(), p.field, p.neutral))
+            }))
             .collect();
         Self { exposure, other }
     }
@@ -262,6 +268,9 @@ impl Baseline {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
     values: [f64; 10],
+    character: RenderingCharacter,
+    loaded_character: RenderingCharacter,
+    rendering: BTreeMap<&'static str, f64>,
     pub wb_preset: WbPreset,
     /// As-shot illuminant chromaticity, read once per image from the engine (`channelmixerrgb.x/.y` after load).
     /// Needed only when Temp/Tint are non-zero. Defaults to D50 until the caller fills it.
@@ -275,7 +284,12 @@ pub struct SemanticState {
 
 impl Default for SemanticState {
     fn default() -> Self {
-        Self { values: [0.0; 10], wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None, baseline: Baseline::default(), version: 0 }
+        Self {
+            values: [0.0; 10], character: RenderingCharacter::default(),
+            loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
+            wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
+            baseline: Baseline::default(), version: 0,
+        }
     }
 }
 
@@ -285,6 +299,56 @@ impl SemanticState {
     }
     pub fn version(&self) -> u64 {
         self.version
+    }
+    pub fn character(&self) -> RenderingCharacter {
+        self.character
+    }
+    pub fn set_character(&mut self, character: RenderingCharacter) {
+        if self.character != character {
+            self.character = character;
+            self.version += 1;
+        }
+    }
+    pub fn capture_character(&mut self, character: RenderingCharacter) {
+        self.loaded_character = character;
+        self.character = character;
+    }
+    pub fn mapper_enabled(&self, character: RenderingCharacter) -> bool {
+        character == self.character
+    }
+    pub fn rendering_neutral(&self, p: &RenderingParam) -> f64 {
+        self.baseline.get(p.character.module(), p.field)
+    }
+    pub fn rendering_value(&self, p: &RenderingParam) -> f64 {
+        self.rendering.get(p.key).copied().unwrap_or_else(|| self.rendering_neutral(p))
+    }
+    pub fn set_rendering(&mut self, p: &RenderingParam, value: f64) {
+        // The bridge stores native floats and discrete choices. Canonicalize
+        // before comparing to the loaded value so an exact reset stays neutral.
+        if value.is_finite() {
+            let v = value.clamp(p.min, p.max);
+            let v = if p.choices.is_empty() { f64::from(v as f32) } else { v.round() };
+            if self.rendering_value(p) != v {
+                if f64::from(self.rendering_neutral(p) as f32) == v {
+                    self.rendering.remove(p.key);
+                } else {
+                    self.rendering.insert(p.key, v);
+                }
+                self.version += 1;
+            }
+        }
+    }
+    pub fn reset_rendering(&mut self, p: &RenderingParam) {
+        if self.rendering.remove(p.key).is_some() {
+            self.version += 1;
+        }
+    }
+    pub fn same_rendering(&self, other: &Self) -> bool {
+        self.character == other.character && self.rendering == other.rendering
+    }
+    /// Character switches plus mapper parameters that differ from the loaded value.
+    pub fn rendering_edit_count(&self) -> i32 {
+        (self.character != self.loaded_character) as i32 + self.rendering.len() as i32
     }
     /// Absolute set, clamped to the display range. Non-finite input is ignored.
     pub fn set(&mut self, id: ControlId, value: f64) {
@@ -323,7 +387,10 @@ impl SemanticState {
         self.set_preset(WbPreset::AsShot);
     }
     pub fn is_neutral(&self) -> bool {
-        ALL.iter().all(|id| self.get(*id) == spec(*id).neutral) && self.wb_preset == WbPreset::AsShot
+        ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
+            && self.wb_preset == WbPreset::AsShot
+            && self.character == self.loaded_character
+            && self.rendering.is_empty()
     }
 
     /// Read the loaded native values once after load (`read(module, field)` is typically `Engine::get_param(..).ok()`).
@@ -333,6 +400,13 @@ impl SemanticState {
         for f in FIELDS.iter() {
             if let Some(v) = read(f.module, f.field) {
                 self.baseline.set(f.module, f.field, v);
+            }
+        }
+        for c in RenderingCharacter::ALL {
+            for p in c.params() {
+                if let Some(v) = read(c.module(), p.field) {
+                    self.baseline.set(c.module(), p.field, v);
+                }
             }
         }
         if let (Some(x), Some(y)) = (read("channelmixerrgb", "x"), read("channelmixerrgb", "y")) {
@@ -372,7 +446,17 @@ impl SemanticState {
             }
         }
         out.extend(wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy));
+        out.extend(self.rendering_writes(false));
         out
+    }
+
+    fn rendering_writes(&self, all: bool) -> impl Iterator<Item = NativeWrite> + '_ {
+        RenderingCharacter::ALL.into_iter().flat_map(move |c| {
+            c.params().iter().filter_map(move |p| {
+                let value = if all { self.rendering_value(p) } else { *self.rendering.get(p.key)? };
+                Some(NativeWrite { module: c.module(), field: p.field, value })
+            })
+        })
     }
 
     /// Every owned field, neutral ones at their baseline value (the old "full" composition; for tests and tools).
@@ -389,6 +473,7 @@ impl SemanticState {
                 None => out.push(NativeWrite { module: f.module, field: f.field, value: self.baseline.get(f.module, f.field) }),
             }
         }
+        out.extend(self.rendering_writes(true));
         out
     }
 
@@ -429,6 +514,7 @@ impl SemanticState {
         if self.wb_preset != WbPreset::AsShot {
             add("channelmixerrgb");
         }
+        add(self.character.module());
         mods
     }
 }

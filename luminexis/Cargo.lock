@@ -2382,6 +2382,7 @@ version = "0.1.0"
 dependencies = [
  "lx-core",
  "lx-dtbridge",
+ "lx-pipe",
  "lx-semantic",
  "png 0.17.16",
  "sha2",
@@ -2409,6 +2410,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-exposure"
+version = "0.1.0"
+
+[[package]]
 name = "lx-op-sharpen"
 version = "0.1.0"
 
@@ -2417,6 +2422,7 @@ name = "lx-pipe"
 version = "0.1.0"
 dependencies = [
  "lx-dtbridge",
+ "lx-op-exposure",
  "lx-op-sharpen",
 ]
 

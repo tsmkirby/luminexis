@@ -8,7 +8,7 @@ use crate::photo::{luma, tone_control};
 use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
 use lx_dtbridge::{Engine, ImageId, RenderSize};
-use lx_semantic::{ControlId, SemanticState};
+use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,7 @@ pub enum Req {
     Load { raw: PathBuf },
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
-    Variants { rev: u64, states: Box<[SemanticState; 5]> },
+    Variants { rev: u64, states: Vec<SemanticState> },
     ToneMask { rev: u64, frame: Arc<ImageF32>, control: ControlId },
     Quit,
 }
@@ -54,7 +54,8 @@ pub struct Frame {
 
 pub enum Msg {
     /// `baseline`: a default `SemanticState` with the loaded native values captured.
-    Loaded { baseline: Box<SemanticState>, frame: Frame, init_ms: f64, load_ms: f64 },
+    /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
+    Loaded { baseline: Box<SemanticState>, frame: Frame, init_ms: f64, load_ms: f64, swapped: String },
     Frame(Frame),
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
@@ -120,14 +121,63 @@ fn fnv(data: &[f32]) -> u64 {
 struct Applier {
     applied: Vec<(&'static str, &'static str)>,
     added: Vec<&'static str>,
+    loaded_enabled: Vec<&'static str>,
+    active_mapper: Option<RenderingCharacter>,
 }
 
 const ADDED_MODULES: [&str; 2] = ["toneequal", "colorbalancergb"];
 
 impl Applier {
+    fn prepare(eng: &Engine, id: ImageId) -> Result<(Self, SemanticState), String> {
+        let history = eng.history(id).map_err(|e| e.to_string())?;
+        let enabled = |module: &str| {
+            history.lines().rev().filter_map(|line| {
+                let mut fields = line.split('\t').skip(1);
+                let flag = fields.next()?;
+                (fields.next()? == module).then_some(flag == "1")
+            }).next().unwrap_or(false)
+        };
+        // Prefer the workflow default if a loaded history has stacked mappers.
+        let active = [RenderingCharacter::Sigmoid, RenderingCharacter::AgX, RenderingCharacter::Filmic,
+            RenderingCharacter::BaseCurve].into_iter()
+            .find(|c| enabled(c.module())).unwrap_or_default();
+        for c in RenderingCharacter::ALL {
+            let module = c.module();
+            let present = history.lines().any(|line| line.split('\t').nth(2) == Some(module));
+            if !present {
+                eng.add_module(id, module).map_err(|e| format!("add {module}: {e}"))?;
+            }
+            if !present || enabled(module) != (c == active) {
+                eng.set_enabled(id, module, c == active)
+                    .map_err(|e| format!("set {module} enabled: {e}"))?;
+            }
+        }
+        let mut baseline = SemanticState::default();
+        baseline.capture_character(active);
+        baseline.capture_baseline(|m, f| eng.get_param(id, m, f).ok());
+        Ok((Self {
+            active_mapper: Some(active),
+            loaded_enabled: ADDED_MODULES.into_iter().filter(|m| enabled(m)).collect(),
+            ..Self::default()
+        }, baseline))
+    }
+
     fn apply(&mut self, eng: &Engine, id: ImageId, st: &SemanticState) -> Result<(), String> {
         let req = st.required_modules();
+        if self.active_mapper != Some(st.character()) {
+            // Clear the cache before editing so a partial failure can be retried.
+            self.active_mapper = None;
+            for c in RenderingCharacter::ALL.into_iter().filter(|c| !st.mapper_enabled(*c)) {
+                eng.set_enabled(id, c.module(), false).map_err(|e| format!("disable {}: {e}", c.module()))?;
+            }
+            let m = st.character().module();
+            eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
+            self.active_mapper = Some(st.character());
+        }
         for m in ADDED_MODULES {
+            if self.loaded_enabled.contains(&m) {
+                continue;
+            }
             if req.contains(&m) {
                 eng.add_module(id, m).map_err(|e| format!("add {m}: {e}"))?;
                 eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
@@ -174,6 +224,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
     let mut engine: Option<Engine> = None;
     let mut image: Option<ImageId> = None;
     let mut applier = Applier::default();
+    let mut main_state = SemanticState::default();
     let mut pending: Vec<Req> = Vec::new();
     loop {
         if pending.is_empty() {
@@ -202,10 +253,12 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 }
                 Req::Variants { rev, states } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
+                    let mut touched = false;
                     for (tile, state) in states.iter().enumerate() {
                         if strip_rev.load(Ordering::Relaxed) != rev {
                             break;
                         }
+                        touched = true;
                         let result = applier.apply(eng, id, state)
                             .and_then(|_| render_pipe(eng, id))
                             .map(|img| encode_frame(&img, &lut));
@@ -214,25 +267,36 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                         }
                         let _ = tx.send(Msg::Variant { rev, tile, result });
                     }
+                    if touched {
+                        if let Err(error) = applier.apply(eng, id, &main_state) {
+                            let _ = tx.send(Msg::Failed(format!("restore after previews: {error}")));
+                        }
+                    }
                 }
                 Req::Load { raw } => {
                     let t0 = Instant::now();
                     let started = Engine::start(&paths.runtime, &paths.config, &paths.cache);
                     let init_ms = t0.elapsed().as_secs_f64() * 1e3;
                     let res = started.map_err(|e| e.to_string()).and_then(|eng| {
+                        // Install the Rust op swaps once, before the first render, so
+                        // every export pipe this process creates is born swapped.
+                        // `LX_SWAP` selects them (unset = all, `off` = none).
+                        lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
+                        let swapped = lx_pipe::swap_report();
                         let t1 = Instant::now();
                         let id = eng.load(&raw).map_err(|e| e.to_string())?;
-                        let mut baseline = SemanticState::default();
-                        baseline.capture_baseline(|m, f| eng.get_param(id, m, f).ok());
+                        let (prepared, baseline) = Applier::prepare(&eng, id)?;
                         let frame = render_frame(&eng, id, 0, true, &lut)?;
                         engine = Some(eng);
                         image = Some(id);
-                        applier = Applier::default();
+                        applier = prepared;
+                        main_state = baseline.clone();
                         Ok(Msg::Loaded {
                             baseline: Box::new(baseline),
                             frame,
                             init_ms,
                             load_ms: t1.elapsed().as_secs_f64() * 1e3,
+                            swapped,
                         })
                     });
                     let _ = tx.send(res.unwrap_or_else(Msg::Failed));
@@ -245,11 +309,103 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     let res = applier
                         .apply(eng, id, &state)
                         .and_then(|_| render_frame(eng, id, q.rev, q.full, &lut));
+                    if res.is_ok() {
+                        main_state = *state;
+                    }
                     let _ = tx.send(match res {
                         Ok(f) => Msg::Frame(f),
                         Err(error) => Msg::RenderFailed { rev: q.rev, error },
                     });
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Warm two exposure edits, then time `n` more. Restores the loaded exposure.
+    fn exposure_drag_ms(engine: &Engine, id: ImageId, n: usize) -> (f64, f64, f64) {
+        let base = engine.get_param(id, "exposure", "exposure").unwrap();
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n + 2 {
+            engine
+                .set_param(id, "exposure", "exposure", base + (i as f64 + 1.0) * 0.03)
+                .unwrap();
+            let t = Instant::now();
+            render_pipe(engine, id).unwrap();
+            if i >= 2 {
+                samples.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        engine.set_param(id, "exposure", "exposure", base).unwrap();
+        render_pipe(engine, id).unwrap();
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[0], samples[n / 2], samples[n - 1])
+    }
+
+    #[test]
+    fn bridge_enables_one_mapper_and_preparation_preserves_the_loaded_render() {
+        let mut paths = crate::default_paths();
+        let data = crate::data_dir().join("mapper-chain-test");
+        paths.config = data.join("config");
+        paths.cache = data.join("cache");
+        let engine = Engine::start(paths.runtime, paths.config, paths.cache).unwrap();
+        let id = engine.load(crate::DEFAULT_RAW).unwrap();
+        let loaded_img = render_pipe(&engine, id).unwrap();
+        let loaded = fnv(&loaded_img.data);
+        let exposure = engine.get_param(id, "exposure", "exposure").unwrap();
+        // Same process, back to back: did preparing the disabled mappers slow an exposure drag?
+        let before_ms = exposure_drag_ms(&engine, id, 7);
+        assert_eq!(loaded, fnv(&render_pipe(&engine, id).unwrap().data), "exposure restore drifted");
+        let enabled = |history: &str| {
+            history
+                .lines()
+                .filter(|line| line.split('\t').nth(1) == Some("1"))
+                .filter_map(|line| line.split('\t').nth(2))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        eprintln!("enabled before prepare: {}", enabled(&engine.history(id).unwrap()));
+        let (mut applier, mut state) = Applier::prepare(&engine, id).unwrap();
+        let prepared = render_pipe(&engine, id).unwrap();
+        eprintln!(
+            "enabled after prepare: {} ({}x{})",
+            enabled(&engine.history(id).unwrap()),
+            prepared.w,
+            prepared.h
+        );
+        assert_eq!(loaded, fnv(&prepared.data));
+        // The faster post-prepare samples must still be real exposure edits.
+        engine.set_param(id, "exposure", "exposure", exposure + 0.3).unwrap();
+        let edited = fnv(&render_pipe(&engine, id).unwrap().data);
+        engine.set_param(id, "exposure", "exposure", exposure).unwrap();
+        assert_ne!(edited, loaded, "exposure +0.3 did not change the render after prepare");
+        assert_eq!(loaded, fnv(&render_pipe(&engine, id).unwrap().data));
+        let after_ms = exposure_drag_ms(&engine, id, 7);
+        assert_eq!(loaded, fnv(&render_pipe(&engine, id).unwrap().data), "exposure restore drifted after prepare");
+        engine.add_module(id, "colorbalancergb").unwrap();
+        engine.set_enabled(id, "colorbalancergb", true).unwrap();
+        let balance_ms = exposure_drag_ms(&engine, id, 7);
+        engine.set_enabled(id, "colorbalancergb", false).unwrap();
+        let restored_ms = exposure_drag_ms(&engine, id, 7);
+        assert_eq!(loaded, fnv(&render_pipe(&engine, id).unwrap().data), "disabled colorbalancergb drifted");
+        eprintln!(
+            "LATENCY exposure-drag min/median/max n=7 after 2 warmups: stock {before_ms:?}, disabled mappers {after_ms:?}, colorbalancergb enabled at default {balance_ms:?}, colorbalancergb disabled again {restored_ms:?}"
+        );
+        for character in RenderingCharacter::ALL {
+            state.set_character(character);
+            applier.apply(&engine, id, &state).unwrap();
+            let history = engine.history(id).unwrap();
+            for c in RenderingCharacter::ALL {
+                let flag = history.lines().rev().find_map(|line| {
+                    let mut fields = line.split('\t').skip(1);
+                    let flag = fields.next()?;
+                    (fields.next()? == c.module()).then_some(flag)
+                });
+                assert_eq!(flag, Some(if character == c { "1" } else { "0" }), "{history}");
             }
         }
     }

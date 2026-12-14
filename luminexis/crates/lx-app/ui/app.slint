@@ -1,5 +1,6 @@
 import { Tokens } from "tokens.slint";
 import { Tab, SectionHeader, ToggleButton, ParamRow } from "widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 
 export struct RowData {
     label: string,
@@ -82,6 +83,39 @@ component Placeholder inherits Rectangle {
     }
 }
 
+component RenderingAction inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback activated();
+    height: Tokens.row-h + 2px;
+    background: hit.has-hover || action-focus.has-focus ? Tokens.bg-raised : Tokens.bg-panel;
+    border-width: 1px;
+    border-color: action-focus.has-focus ? Tokens.focus : Tokens.border;
+    border-radius: 3px;
+    Text { x: 10px; text: root.label; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; }
+    action-focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.activated(); return accept; }
+            reject
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        clicked => { action-focus.focus(); root.activated(); }
+    }
+}
+
+component RenderingRow inherits CtlRow {
+    in property <int> focus-target: -1;
+    in property <int> focus-generation;
+    label-width: 112px;
+    value-width: root.discrete ? 122px : 65px;
+    discrete: root.idx == 2 || root.idx == 4;
+    changed focus-generation => { if (root.focus-target == root.idx) { root.focus-slider(); } }
+    init => { if (root.focus-target == root.idx) { root.focus-slider(); } }
+}
+
 export component MainWindow inherits Window {
     title: "LUMINEXIS - Develop";
     preferred-width: 1920px;
@@ -140,6 +174,31 @@ export component MainWindow inherits Window {
     in-out property <int> strip-selected: 2;
     out property <length> strip-y: canvas.absolute-position.y + canvas.height - 160px;
 
+    in property <string> character-name: "Sigmoid";
+    in property <int> character-index: 1;
+    in property <[RowData]> rendering-rows;
+    in property <[string]> sigmoid-processing-choices;
+    in property <[string]> sigmoid-primaries-choices;
+    in-out property <bool> rendering-open;
+    in-out property <bool> advanced-open;
+    property <bool> primaries-open: true;
+    property <bool> luminance-open: true;
+    property <int> rendering-focus: -1;
+    property <int> rendering-focus-generation;
+    in property <bool> compare-open;
+    in property <[VariantTile]> compare-tiles;
+    in property <int> compare-selected: -1;
+    in property <bool> compare-preview;
+    callback compare-open-requested();
+    callback compare-close-requested();
+    callback compare-hover(int, bool);
+    callback compare-move(int);
+    callback compare-apply(int);
+    callback rendering-live(int, float);
+    callback rendering-commit(int, float);
+    callback rendering-reset(int);
+    callback rendering-typed(int, string);
+
     callback probe-hover(float, float);
     callback probe-open(float, float);
     callback probe-move(int, int);
@@ -183,6 +242,17 @@ export component MainWindow inherits Window {
     out property <length> exposure-slider-y: r2.slider-y;
     out property <length> exposure-slider-w: r2.slider-w;
     public function focus-keys() { keys.focus(); }
+    public function focus-rendering(i: int) {
+        if (i >= 4 && i < 12) { root.primaries-open = true; }
+        if (i >= 12) { root.luminance-open = true; }
+        root.rendering-focus = i;
+        root.rendering-focus-generation += 1;
+        if (i >= 0) {
+            // Bring the focused control into view when the right column scrolls.
+            right-scroll.content-y = min(0px, max(right-scroll.visible-height - right-scroll.content-height,
+                right-scroll.visible-height - (552px + i * Tokens.row-h)));
+        }
+    }
     // Focus the slider of Basic row `i` (0 = Temp ... 9 = Saturation); 10 opens the preset list.
     public function focus-row(i: int) {
         if (i == 0) { r0.focus-slider(); } if (i == 1) { r1.focus-slider(); } if (i == 2) { r2.focus-slider(); }
@@ -194,6 +264,17 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (root.compare-open) {
+                if (e.text == Key.Escape) { root.compare-close-requested(); return accept; }
+                if (e.text == Key.Return) {
+                    root.compare-apply(root.compare-selected >= 0 ? root.compare-selected : root.character-index);
+                    return accept;
+                }
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Tab) {
+                    root.compare-move(e.text == Key.LeftArrow || e.modifiers.shift ? -1 : 1);
+                    return accept;
+                }
+            }
             if (root.strip-open) {
                 if (e.text == Key.Escape) { root.variation-close(); return accept; }
                 if (e.text == Key.Return) { root.variation-apply(root.strip-selected); return accept; }
@@ -216,6 +297,7 @@ export component MainWindow inherits Window {
             }
             if (e.text == Key.Escape && root.mini-open) { root.mini-open = false; keys.focus(); return accept; }
             if (!e.modifiers.control && !e.modifiers.alt) {
+                if (e.text == "r" || e.text == "R") { root.compare-open-requested(); return accept; }
                 if (e.text == "i" || e.text == "I") { root.set-mode(1); return accept; }
                 if (e.text == "t" || e.text == "T") { root.set-mode(2); return accept; }
                 if (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.LeftArrow || e.text == Key.RightArrow) {
@@ -342,7 +424,7 @@ export component MainWindow inherits Window {
                             bt := Text { text: "BEFORE"; color: #ffffff; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         photo-touch := TouchArea {
-                            enabled: !root.strip-open && root.has-image;
+                            enabled: !root.strip-open && !root.compare-open && root.has-image;
                             property <bool> on-photo: self.mouse-x >= photo.x && self.mouse-x < photo.x + photo.width
                                 && self.mouse-y >= photo.y && self.mouse-y < photo.y + photo.height;
                             property <float> px: (self.mouse-x - photo.x) / photo.width;
@@ -368,7 +450,7 @@ export component MainWindow inherits Window {
                                 if (root.tone-dragging && e.kind == PointerEventKind.cancel) { root.tone-end(false); }
                             }
                         }
-                        if root.has-image && root.photo-mode == 1 && !root.strip-open && !root.mini-open
+                        if root.has-image && root.photo-mode == 1 && !root.strip-open && !root.compare-open && !root.mini-open
                             && (root.probe-keyboard || (photo-touch.has-hover && photo-touch.on-photo)): Rectangle {
                             width: 248px; height: 83px;
                             property <length> ax: photo.x + photo.width * root.probe-x;
@@ -418,6 +500,54 @@ export component MainWindow inherits Window {
                                     c-reset(i) => { root.control-reset(i); }
                                     c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); }
                                     c-variation(i) => { root.variation-open(i); }
+                                }
+                            }
+                        }
+                        if root.compare-open: Rectangle {
+                            x: 12px; y: parent.height - 198px; width: parent.width - 24px; height: 186px;
+                            background: Tokens.bg-panel; border-width: 1px; border-radius: 5px; border-color: Tokens.border;
+                            VerticalLayout {
+                                padding: 8px; spacing: 6px;
+                                HorizontalLayout {
+                                    height: 20px; spacing: 12px;
+                                    Text {
+                                        text: "Compare characters";
+                                        color: Tokens.text; font-size: Tokens.fs-lg; font-weight: 600;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: root.compare-preview ? "Previewing " + root.compare-tiles[root.compare-selected].value
+                                            : root.character-name + " applied";
+                                        color: root.compare-preview ? Tokens.focus : Tokens.text-dim;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text { text: "← → select  ·  Enter apply  ·  Esc cancel"; color: Tokens.text-dim; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for tile[k] in root.compare-tiles: Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px;
+                                        background: Tokens.bg-input; clip: true;
+                                        border-width: k == root.compare-selected ? 2px : 1px;
+                                        border-color: k == root.compare-selected ? Tokens.focus : Tokens.border;
+                                        if tile.status == "": Image {
+                                            x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 28px;
+                                            source: tile.image; image-fit: contain;
+                                        }
+                                        if tile.status != "": Text {
+                                            height: parent.height - 25px; text: tile.status; color: Tokens.text-dim;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        Text {
+                                            y: parent.height - 24px; height: 22px;
+                                            text: tile.value + (k == root.character-index ? " · Applied" : "");
+                                            color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        TouchArea {
+                                            changed has-hover => { root.compare-hover(k, self.has-hover); }
+                                            clicked => { root.compare-apply(k); }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -516,8 +646,12 @@ export component MainWindow inherits Window {
                     width: Tokens.right-w;
                     background: Tokens.bg-panel;
                     Rectangle { x: 0px; width: 1px; background: Tokens.border; }
+                    right-scroll := ScrollView {
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.width;
                     VerticalLayout {
                         alignment: start;
+                        padding-right: 12px;
                         // scope header
                         Rectangle {
                             height: 34px;
@@ -553,14 +687,74 @@ export component MainWindow inherits Window {
                         r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                         r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                         r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        RenderingAction {
+                            label: (root.rendering-open ? "v" : ">") + "  Rendering   ·   " + root.character-name;
+                            activated => { root.rendering-open = !root.rendering-open; }
+                        }
+                        RenderingAction {
+                            label: root.compare-open ? "Close comparison" : "Compare characters (R)";
+                            enabled: root.has-image;
+                            activated => {
+                                if (root.compare-open) { root.compare-close-requested(); }
+                                else { root.compare-open-requested(); }
+                            }
+                        }
+                        if root.rendering-open: RenderingAction {
+                            label: (root.advanced-open ? "v" : ">") + "  Advanced";
+                            activated => { root.advanced-open = !root.advanced-open; }
+                        }
+                        if root.rendering-open && root.advanced-open && root.character-index != 1: Text {
+                            text: "Full controls coming"; height: Tokens.row-h;
+                            color: Tokens.text-dim; vertical-alignment: center;
+                        }
+                        if root.rendering-open && root.advanced-open && root.character-index == 1: VerticalLayout {
+                            for n in 4: RenderingRow {
+                                idx: n + 0; d: root.rendering-rows[self.idx];
+                                choices: self.idx == 2 ? root.sigmoid-processing-choices : [];
+                                focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
+                                c-live(i, v) => { root.rendering-live(i, v); }
+                                c-committed(i, v) => { root.rendering-commit(i, v); }
+                                c-reset(i) => { root.rendering-reset(i); }
+                                c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                            }
+                            RenderingAction {
+                                label: (root.primaries-open ? "v" : ">") + "  Primaries";
+                                activated => { root.primaries-open = !root.primaries-open; }
+                            }
+                            if root.primaries-open: VerticalLayout {
+                                for n in 8: RenderingRow {
+                                    idx: n + 4; d: root.rendering-rows[self.idx];
+                                    choices: self.idx == 4 ? root.sigmoid-primaries-choices : [];
+                                    focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
+                                    c-live(i, v) => { root.rendering-live(i, v); }
+                                    c-committed(i, v) => { root.rendering-commit(i, v); }
+                                    c-reset(i) => { root.rendering-reset(i); }
+                                    c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                                }
+                            }
+                            RenderingAction {
+                                label: (root.luminance-open ? "v" : ">") + "  Display luminance";
+                                activated => { root.luminance-open = !root.luminance-open; }
+                            }
+                            if root.luminance-open: VerticalLayout {
+                                for n in 2: RenderingRow {
+                                    idx: n + 12; d: root.rendering-rows[self.idx];
+                                    focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
+                                    c-live(i, v) => { root.rendering-live(i, v); }
+                                    c-committed(i, v) => { root.rendering-commit(i, v); }
+                                    c-reset(i) => { root.rendering-reset(i); }
+                                    c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                                }
+                            }
+                        }
                         SectionHeader { label: "Tone"; }
                         SectionHeader { label: "Curves"; }
                         SectionHeader { label: "Mixer"; }
                         SectionHeader { label: "Grading"; }
                         SectionHeader { label: "Detail"; }
                         SectionHeader { label: "Lens"; }
-                        SectionHeader { label: "Rendering"; }
                         SectionHeader { label: "Calibration"; }
+                    }
                     }
                     if root.preset-open: Rectangle {
                         x: 104px; y: 120px;

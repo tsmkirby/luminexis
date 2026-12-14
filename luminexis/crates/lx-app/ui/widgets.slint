@@ -66,6 +66,7 @@ export component ParamSlider inherits Rectangle {
     in property <float> neutral: 0;
     in property <bool> enabled: true;
     in property <float> step: 0.05;   // arrow-key / wheel step; Shift x10, Alt x0.1
+    in property <bool> discrete;
     out property <bool> dragging;
     out property <bool> focused: fs.has-focus;
     out property <length> ax: root.absolute-position.x;
@@ -118,7 +119,7 @@ export component ParamSlider inherits Rectangle {
             if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
                 root.live(max(root.minimum, min(root.maximum,
                     root.value + (e.text == Key.RightArrow ? 1.0 : -1.0) * root.step
-                    * (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0)))));
+                    * (root.discrete ? 1.0 : (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0))))));
                 return accept;
             }
             reject
@@ -137,7 +138,7 @@ export component ParamSlider inherits Rectangle {
             if (!fs.has-focus || e.delta-y == 0) { return reject; }
             root.committed(max(root.minimum, min(root.maximum,
                 root.value + (e.delta-y > 0 ? 1.0 : -1.0) * root.step
-                * (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0)))));
+                * (root.discrete ? 1.0 : (e.modifiers.shift ? 10.0 : (e.modifiers.alt ? 0.1 : 1.0))))));
             accept
         }
         pointer-event(e) => {
@@ -153,10 +154,10 @@ export component ParamSlider inherits Rectangle {
                     * (root.maximum - root.minimum) * (e.modifiers.alt ? 0.1 : 1.0)));
                 root.last-x = self.mouse-x;
                 root.moved = true;
-                root.live(root.drag-value);
+                root.live(root.discrete ? round(root.drag-value) : root.drag-value);
             } else if ((e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) && root.dragging) {
                 root.dragging = false;
-                if (root.moved) { root.committed(root.drag-value); }
+                if (root.moved) { root.committed(root.discrete ? round(root.drag-value) : root.drag-value); }
             }
         }
         double-clicked => { root.reset(); }
@@ -175,6 +176,10 @@ export component ParamRow inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> changed;
     in property <float> step: 0.05;
+    in property <length> label-width: 74px;
+    in property <length> value-width: 56px;
+    in property <bool> discrete;
+    in property <[string]> choices;
     out property <length> slider-x: sl.ax;
     out property <length> slider-y: sl.ay;
     out property <length> slider-w: sl.width;
@@ -200,7 +205,7 @@ export component ParamRow inherits Rectangle {
         }
         Text {
             text: root.label;
-            width: 74px;
+            width: root.label-width;
             color: !root.enabled ? Tokens.text-disabled : (root.changed ? Tokens.text : Tokens.text-dim);
             font-size: Tokens.fs;
             vertical-alignment: center;
@@ -208,6 +213,7 @@ export component ParamRow inherits Rectangle {
         sl := ParamSlider {
             horizontal-stretch: 1;
             step: root.step;
+            discrete: root.discrete;
             minimum: root.minimum;
             maximum: root.maximum;
             value: root.value;
@@ -219,7 +225,7 @@ export component ParamRow inherits Rectangle {
             variations => { root.variations(); }
         }
         if root.enabled: Rectangle {
-            width: 56px;
+            width: root.value-width;
             background: Tokens.bg-input;
             border-radius: 2px;
             border-width: 1px;
@@ -229,17 +235,46 @@ export component ParamRow inherits Rectangle {
             changed shown => { ti.text = self.shown; }
             ti := TextInput {
                 x: 4px;
-                width: parent.width - 8px;
+                width: parent.width - (root.choices.length > 0 ? 23px : 8px);
                 text: root.text;
                 color: Tokens.text;
                 font-size: Tokens.fs-lg;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 single-line: true;
-                accepted => { root.typed(self.text); }
+                accepted => { root.typed(self.text); self.text = root.text; }
                 key-pressed(e) => {
                     if (!e.modifiers.control && (e.text == "v" || e.text == "V")) { root.variations(); return accept; }
                     reject
+                }
+            }
+            if root.choices.length > 0: Rectangle {
+                x: parent.width - 18px;
+                width: 18px;
+                Text { text: "v"; color: Tokens.text-dim; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { options.show(); } }
+                options := PopupWindow {
+                    x: parent.width - 190px; y: parent.height;
+                    width: 190px; height: root.choices.length * Tokens.row-h + 2px;
+                    Rectangle {
+                        background: Tokens.bg-panel;
+                        border-width: 1px; border-color: Tokens.focus;
+                        VerticalLayout {
+                            padding: 1px;
+                            for choice[n] in root.choices: Rectangle {
+                                height: Tokens.row-h;
+                                background: click.has-hover || root.value == n ? Tokens.bg-raised : Tokens.bg-panel;
+                                Text {
+                                    x: 8px; width: parent.width - 16px;
+                                    text: (root.value == n ? "✓  " : "    ") + choice;
+                                    color: Tokens.text; vertical-alignment: center;
+                                }
+                                click := TouchArea {
+                                    clicked => { root.typed(choice); options.close(); root.focus-slider(); }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

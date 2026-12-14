@@ -23,7 +23,7 @@ fn neutral_composes_to_module_defaults() {
         assert_eq!(val(&w, f.module, f.field), f.default);
     }
     assert!(SemanticState::default().is_neutral());
-    assert!(SemanticState::default().required_modules().is_empty());
+    assert_eq!(SemanticState::default().required_modules(), ["sigmoid"]);
 }
 
 #[test]
@@ -62,6 +62,62 @@ fn ownership_is_declared_and_checked() {
 }
 
 #[test]
+fn basic_writes_no_field_of_any_mapper() {
+    use lx_semantic::rendering::BASE_CURVE_ARRAYS;
+    use std::collections::HashSet;
+
+    let mut mapper_fields = HashSet::new();
+    let mut ids = HashSet::new();
+    for character in RenderingCharacter::ALL {
+        assert_eq!(character.params().len(), match character {
+            RenderingCharacter::AgX => 36,
+            RenderingCharacter::Sigmoid => 14,
+            RenderingCharacter::Filmic => 29,
+            RenderingCharacter::BaseCurve => 4,
+        });
+        for p in character.params() {
+            assert!(ids.insert(p.key));
+            assert!(mapper_fields.insert((character.module(), p.field)));
+            assert!(p.neutral >= p.min && p.neutral <= p.max && p.step > 0.0);
+        }
+    }
+    mapper_fields.extend(BASE_CURVE_ARRAYS.map(|f| ("basecurve", f)));
+    for basic in &SPECS {
+        let mut state = SemanticState::default();
+        for value in [basic.min, basic.max] {
+            state.set(basic.id, value);
+            for w in state.compose() {
+                assert!(!mapper_fields.contains(&(w.module, w.field)), "{}", basic.key);
+                assert!(RenderingCharacter::ALL.iter().all(|c| c.module() != w.module));
+            }
+        }
+    }
+}
+
+#[test]
+fn mapper_selection_is_exclusive_and_preserves_edits_and_resets() {
+    use lx_semantic::rendering::SIGMOID;
+    let mut s = SemanticState::default();
+    let p = &SIGMOID[0];
+    s.capture_baseline(|m, f| (m == "sigmoid" && f == p.field).then_some(1.25));
+    assert!(s.compose().is_empty());
+    s.set_rendering(p, 1.75);
+    let mut applied = Vec::new();
+    for character in RenderingCharacter::ALL {
+        s.set_character(character);
+        let enabled: Vec<_> = RenderingCharacter::ALL.into_iter().filter(|&c| s.mapper_enabled(c)).collect();
+        assert_eq!(enabled, [character]);
+        assert_eq!(s.required_modules(), [character.module()]);
+        assert_eq!(s.rendering_value(p), 1.75);
+        assert_eq!(val(&s.compose_restoring(&mut applied), "sigmoid", p.field), 1.75);
+    }
+    s.reset_rendering(p);
+    s.set_character(RenderingCharacter::Sigmoid);
+    assert!(s.is_neutral());
+    assert_eq!(val(&s.compose_restoring(&mut applied), "sigmoid", p.field), 1.25);
+}
+
+#[test]
 fn compose_is_idempotent_and_history_free() {
     let mut a = SemanticState::default();
     a.set(ControlId::Exposure, 1.0);
@@ -92,7 +148,7 @@ fn shared_fields_sum_and_clamp() {
     s.set(ControlId::Blacks, 100.0);
     s.set(ControlId::Shadows, 100.0);
     assert!((val(&s.compose(), "toneequal", "deep_blacks") - 0.5).abs() < 1e-12);
-    assert_eq!(s.required_modules(), vec!["toneequal"]);
+    assert_eq!(s.required_modules(), ["toneequal", "sigmoid"]);
 }
 
 #[test]
@@ -119,9 +175,9 @@ fn endpoints_and_monotonic() {
     }
     let mut s = SemanticState::default();
     s.set(ControlId::Contrast, -100.0);
-    assert!((val(&s.compose(), "sigmoid", "middle_grey_contrast") - 0.75).abs() < 1e-12);
+    assert!((val(&s.compose(), "colorbalancergb", "contrast") + 0.5).abs() < 1e-12);
     s.set(ControlId::Contrast, 100.0);
-    assert!((val(&s.compose(), "sigmoid", "middle_grey_contrast") - 3.0).abs() < 1e-12);
+    assert!((val(&s.compose(), "colorbalancergb", "contrast") - 0.5).abs() < 1e-12);
     s.set(ControlId::Exposure, 99.0);
     assert_eq!(s.get(ControlId::Exposure), 5.0);
     s.set(ControlId::Exposure, f64::NAN);
@@ -188,10 +244,10 @@ fn baseline_is_read_not_assumed_and_restore_is_exact() {
     assert_eq!(val(&w, "channelmixerrgb", "illuminant"), 6.0);
     assert_eq!(val(&w, "channelmixerrgb", "x"), 0.3502);
     assert!(w.iter().all(|x| x.module == "exposure" || x.module == "channelmixerrgb"));
-    // Contrast scales the loaded sigmoid value, not a constant.
-    s.capture_baseline(|m, f| (m == "sigmoid" && f == "middle_grey_contrast").then_some(1.2));
+    // Contrast applies a scene-referred offset to the loaded value.
+    s.capture_baseline(|m, f| (m == "colorbalancergb" && f == "contrast").then_some(0.2));
     s.set(ControlId::Contrast, 100.0);
-    assert!((val(&s.compose(), "sigmoid", "middle_grey_contrast") - 2.4).abs() < 1e-12);
+    assert!((val(&s.compose(), "colorbalancergb", "contrast") - 0.7).abs() < 1e-12);
 }
 
 #[test]
