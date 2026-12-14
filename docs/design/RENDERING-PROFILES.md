@@ -106,20 +106,17 @@ These are designed **together**, as one look. Today they are independent module 
 - **JPEG matching = GreyCard's camera match in a separate Look slot** (owner decision, 2026-12-14, final; it supersedes
   the starting-values solver idea, which the owner judged too inaccurate). It replaces Adobe's "Camera Matching"
   profiles.
-  - **The layers (owner, 2026-12-14):** **Profile** (its own Amount) → **Look slot** (the JPEG-match `.cube`, its own
-    **Amount**) → **the user's slider edits**. The Look slot is not the profile slot. The sliders start from the matched
-    look and edit it.
-  - **The physical order that delivers this:**
-    - **Plan:** fit the `.cube` display-referred, as GreyCard does. Then lift it to **scene-referred** by conjugating it
-      with the active tone mapper, `T⁻¹ ∘ cube ∘ T` (plus Amount). Place it right after the profile's camera
-      characterization and **before** the user-edit modules. User exposure, tone and colour edits then genuinely apply on
-      top of the look.
-    - **Gate:** with every user slider at neutral, the lifted look must reproduce the display-referred fit within a
-      measured tolerance.
-    - **Risk:** inverting the mapper near white or clipping.
-    - **Fallback, if the gate fails:** keep the look display-referred, after tone. The perceived layering stays the same
-      (the sliders still start from the matched look), but the edits are then physically upstream of it. Measurement
-      decides.
+  - **The layers (owner, 2026-12-14, final):** the **Profile layer** holds two components, each with its own slider:
+    - our **profile** (Amount);
+    - the optional **JPEG-match look** (its own Amount; empty or identity data when not selected).
+
+    The user's slider edits sit on top of the Profile layer. The look is part of the **baseline** and never writes user
+    values. It is recorded with the edit together with the profile ID and version.
+  - **Physical placement:** the look joins the profile's **display-referred components**, after the tone mapper, where
+    it was fitted (as in GreyCard). A profile already spans the pipeline: camera characterization early, tone and gamut
+    at and after the mapper. User scene-referred edits (e.g. exposure) therefore already precede the profile's tone
+    component, exactly as in Lightroom. No inversion or scene-referred lift is needed, so the earlier conjugation plan is
+    dropped.
   - **What is fitted:** `greycard-match` (borrowed with attribution, tier 2) fits the **difference between our selected
     profile's render and the embedded JPEG**: a matrix, curves and a 33³ residual lattice, written as a `.cube`. The fit
     pipeline is GreyCard's: `register`, `pairs` (block means, dropping textured and clipped blocks), per-frame `exposure`,
@@ -128,8 +125,7 @@ These are designed **together**, as one look. Today they are independent module 
     into the `.cube`.
   - **It is re-fitted when the profile changes,** and cached per (image, camera, profile ID and version).
   - **Amount** blends identity → the full `.cube`, the same convention as the profile Amount.
-  - **Pipeline:** the Look slot is a stage in `lx-pipe`. It is scene-referred before the user edits under the plan, or
-    after tone under the fallback; see above. LUT loading and application borrow GreyCard's `core/lut.rs` (tier 2), with a GPU twin.
+  - **Pipeline:** the look is a display-referred stage of the profile in `lx-pipe`, after the mapper. LUT loading and application borrow GreyCard's `core/lut.rs` (tier 2), with a GPU twin.
   - darktable-chart is a reference only.
 
 **Naming.**
