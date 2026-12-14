@@ -57,3 +57,26 @@ These are designed **together**, as one look. Today they are independent module 
   - hand-authored coordinated parameters;
   - deriving them from existing edits;
   - a combination of these.
+
+## Authoring notes (2026-12-14)
+- **Confirmed (owner):** at least one profile is **learned from the embedded JPEG** (manufacturer look; `greycard-match`
+  approach).
+- **Candidate: reference-fitted profiles (black-box fit to the output of Lightroom and Capture One).**
+  - **Never** extract, decompile or ship their profile files (DCP/ICC/curves) or code: that is copyright, and the
+    licences forbid reverse engineering.
+  - **Instead:**
+    - feed inputs we made: synthetic linear DNG charts, densely sampling camera RGB across exposures and tagged with each
+      camera's make/model/matrices, plus corpus RAWs and edge/sine targets;
+    - the owner exports the renders on their licensed software;
+    - we fit **our own profile parameters** (camera matrix, tone curve, chromatic shifts, highlight saturation, gamut,
+      spatial-frequency defaults), with an optional small residual LUT;
+    - the result plugs into Amount, the expanded controls and the inheritance.
+  - **Guardrails:**
+    - only inputs we created;
+    - no trademark names in profile names, and no "identical to X" claims;
+    - check the vendors' current licence terms about using exported output;
+    - legal review before fitted profiles ship in a public release.
+  - **Practical:**
+    - Capture One needs a licence (the owner has Lightroom only);
+    - chart renders are needed per camera model;
+    - verify early that the vendor applies its camera-specific profile to a synthetic DNG.
