@@ -65,6 +65,22 @@ DTB_API void dtb_process_info(float *out, int reset);
 DTB_API int dtb_profile_info(int32_t id, int type, float *out, int n);
 DTB_API int dtb_commit_dump(int32_t id, const char *module, uint8_t *out, int nbytes, float *extra, float *luts, int lut_n);
 
+/* P4-04: run one module's CPU process() on a caller-supplied RGBA f32 buffer.
+   The buffer is the module's whole ROI; `scale`/`iscale` are the roi_in.scale and
+   piece->iscale a real pipe would present, `x`/`y` its origin. The work profile is
+   colourin's `type_work` (the same profile the export pipe installs), so the module
+   sees the same matrices as in `dtb_render_filter`. OpenCL is never used.
+   `out_ptr` needs w*h*4 floats. Returns 0, or negative with dtb_last_error(). */
+DTB_API int dtb_process_direct(int32_t id, const char *module, const float *in_ptr, int w, int h,
+                               int x, int y, float scale, float iscale, int buf_w, int buf_h,
+                               int work_profile_type, int out_profile_type, int fast_pipe,
+                               float *out_ptr);
+
+/* P4-04: module identity for the fixture header. out[0] = the introspection
+   params_version (= the history version the dossier documents), out[1] = the
+   params struct size in bytes. */
+DTB_API int dtb_module_info(const char *module, float *out);
+
 DTB_API void dtb_shutdown(void);
 DTB_API const char *dtb_last_error(void);
 

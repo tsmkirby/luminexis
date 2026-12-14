@@ -680,10 +680,116 @@ DTB_API int dtb_set_exif_bias(int32_t id, float bias, float hilite)
   return 0;
 }
 
+/* ---- P4-04: run one module's CPU process() on a caller-supplied buffer ---- */
+/* The pipe/piece built here is the minimum a CPU process() reads: the work
+   profile (colourin's type_work, which is what the export pipe installs),
+   the optional output profile, the piece flags/colors and the two ROIs.
+   piece->buf_in/out describe the whole buffer at scale 1, as in a real pipe. */
+DTB_API int dtb_process_direct(int32_t id, const char *module, const float *in_ptr, int w, int h,
+                               int x, int y, float scale, float iscale, int buf_w, int buf_h,
+                               int work_profile_type, int out_profile_type, int fast_pipe,
+                               float *out_ptr)
+{
+  if(!module || !in_ptr || !out_ptr) return fail("null buffer");
+  if(w <= 0 || h <= 0) return fail("empty buffer");
+  if(buf_w <= 0 || buf_h <= 0) return fail("empty full buffer");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist(module, &count);
+  if(!hist || !hist->module) return fail("module not in history");
+  dt_iop_module_t *m = hist->module;
+  if(!m->process_plain) return fail("no process_plain");
+
+  dt_dev_pixelpipe_t *pipe = calloc(1, sizeof(dt_dev_pixelpipe_t));
+  dt_dev_pixelpipe_iop_t *piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  pipe->type = DT_DEV_PIXELPIPE_FULL | (fast_pipe ? DT_DEV_PIXELPIPE_FAST : 0);
+  /* work profile: -1 = the export pipe's own (colourin type_work), -2 = none at
+     all (the dossier's profileless cases), >= 0 = that darktable profile. */
+  if(work_profile_type >= 0)
+    pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)work_profile_type, "", DT_INTENT_PERCEPTUAL);
+  if(!pipe->work_profile_info && work_profile_type != -2)
+  {
+    dt_colorspaces_color_profile_type_t wt = DT_COLORSPACE_NONE;
+    const char *wf = NULL;
+    dt_ioppr_get_work_profile_type(&g_dev, &wt, &wf);
+    if(wt != DT_COLORSPACE_NONE && wf)
+      pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(&g_dev, wt, wf, DT_INTENT_PERCEPTUAL);
+  }
+  if(!pipe->work_profile_info && work_profile_type != -2)
+    pipe->work_profile_info =
+        dt_ioppr_add_profile_info_to_list(&g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
+  if(!pipe->work_profile_info && work_profile_type != -2)
+  {
+    free(piece);
+    free(pipe);
+    return fail("no work profile");
+  }
+  if(out_profile_type >= 0)
+    pipe->output_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)out_profile_type, "", DT_INTENT_PERCEPTUAL);
+  piece->module = m;
+  piece->pipe = pipe;
+  piece->enabled = TRUE;
+  piece->colors = 4;
+  piece->iscale = iscale;
+  piece->iwidth = buf_w;
+  piece->iheight = buf_h;
+  piece->dsc_in.channels = piece->dsc_out.channels = 4;
+  piece->buf_in.x = piece->buf_out.x = 0;
+  piece->buf_in.y = piece->buf_out.y = 0;
+  piece->buf_in.width = piece->buf_out.width = buf_w;
+  piece->buf_in.height = piece->buf_out.height = buf_h;
+  piece->buf_in.scale = piece->buf_out.scale = 1.0f;
+
+  if(m->init_pipe) m->init_pipe(m, pipe, piece);
+  if(!piece->data) { free(piece); free(pipe); return fail("no piece data"); }
+  if(m->commit_params) m->commit_params(m, hist->params, pipe, piece);
+
+  dt_iop_roi_t roi_in = { x, y, w, h, scale };
+  dt_iop_roi_t roi_out = roi_in;
+  m->process_plain(m, piece, in_ptr, out_ptr, &roi_in, &roi_out);
+
+  if(m->cleanup_pipe) m->cleanup_pipe(m, pipe, piece);
+  free(piece);
+  free(pipe);
+  return 0;
+}
+
+/* out[0] = introspection params_version (the module's history version),
+   out[1] = params struct size in bytes. No develop needed. */
+DTB_API int dtb_module_info(const char *module, float *out)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!module || !out) return fail("null argument");
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(!strcmp(so->op, module))
+    {
+      if(!so->get_introspection) return fail("module has no introspection");
+      dt_introspection_t *in = so->get_introspection();
+      if(!in) return fail("no introspection");
+      out[0] = (float)in->params_version;
+      out[1] = (float)in->size;
+      return 0;
+    }
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
+}
+
 /* ---- P1-08 follow-up: record roi/iscale seen by a module's process inside the real export pipe ---- */
-static void (*g_orig_process)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *, const void *, void *,
-                              const dt_iop_roi_t *, const dt_iop_roi_t *) = NULL;
-static float g_pi_iscale, g_pi_in_scale, g_pi_out_scale;
+/* Up to 8 hooked modules: the wrapper dispatches on self->op so several modules
+   can be instrumented in one process. */
+#define DTB_HOOKS 8
+static struct
+{
+  char op[32];
+  void (*orig)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *, const void *, void *,
+               const dt_iop_roi_t *, const dt_iop_roi_t *);
+} g_hooks[DTB_HOOKS];
+static int g_nhooks = 0;static float g_pi_iscale, g_pi_in_scale, g_pi_out_scale;
 static int g_pi_calls, g_pi_in_w, g_pi_in_h, g_pi_out_w, g_pi_out_h;
 static void hook_process(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const void *i, void *o,
                          const dt_iop_roi_t *ri, const dt_iop_roi_t *ro)
@@ -693,17 +799,24 @@ static void hook_process(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_i
   g_pi_out_scale = ro->scale;
   g_pi_in_w = ri->width; g_pi_in_h = ri->height; g_pi_out_w = ro->width; g_pi_out_h = ro->height;
   g_pi_calls++;
-  g_orig_process(self, piece, i, o, ri, ro);
+  for(int k = 0; k < g_nhooks; k++)
+    if(self && !strcmp(g_hooks[k].op, self->op)) return g_hooks[k].orig(self, piece, i, o, ri, ro);
+  dt_print(DT_DEBUG_ALWAYS, "[dtbridge] hook_process: unknown op '%s'", self ? self->op : "?");
 }
 DTB_API int dtb_hook_process(const char *op)
 {
-  if(g_orig_process) return 0;
+  if(!op) return fail("null module");
+  for(int k = 0; k < g_nhooks; k++)
+    if(!strcmp(g_hooks[k].op, op)) return 0; /* already hooked */
+  if(g_nhooks >= DTB_HOOKS) return fail("too many hooked modules");
   for(GList *l = darktable.iop; l; l = g_list_next(l))
   {
     dt_iop_module_so_t *so = l->data;
     if(!strcmp(so->op, op) && so->process_plain)
     {
-      g_orig_process = so->process_plain;
+      g_strlcpy(g_hooks[g_nhooks].op, op, sizeof g_hooks[0].op);
+      g_hooks[g_nhooks].orig = so->process_plain;
+      g_nhooks++;
       so->process_plain = hook_process;
       return 0;
     }
