@@ -1,0 +1,11 @@
+[package]
+name = "lx-op-agx"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lx_op_agx"
+path = "src/lib.rs"
+
+[dev-dependencies]
+serde_json = "1"
