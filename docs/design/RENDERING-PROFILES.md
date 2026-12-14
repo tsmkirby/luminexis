@@ -103,12 +103,17 @@ These are designed **together**, as one look. Today they are independent module 
 - **Two replicas with generic names:** an Adobe Color-like profile and a Capture One default-like profile.
 - **Brand-style looks** for the major brands, usable on any camera.
 - **A few creative profiles.**
-- **JPEG matching,** replacing Adobe's "Camera Matching" profiles: darktable's raw-to-JPEG engine, **darktable-chart**
-  (`src/chart/`, about 3.5k LOC), ported to Rust. It fits a tone curve plus a thin-plate-spline colour LUT (darktable's
-  `colorchecker` module) from raw/JPEG patch pairs.
-  - It runs automatically on the **embedded JPEG**, with no chart needed.
+- **JPEG matching,** replacing Adobe's "Camera Matching" profiles: **GreyCard's camera colour match**
+  (`greycard-match`, about 3.6k LOC, GPL; `docs/SOURCING.md` tier 2 BORROW-GC; `docs/tasks/P3-07c-result.md`).
+  - It learns a camera's own JPEG look (e.g. Canon Standard, Fujifilm Provia) from a varied set of RAW+JPEG frames: a
+    RAW→JPEG style fit plus a residual cube. GreyCard's Python reference is `tools/camera-match/fit.py`, and its fit
+    quality is documented in `docs/camera-match.md` in the GreyCard tree.
+  - It is borrowed with attribution and adapted to our camera-neutral starting point.
+  - It runs automatically on the **embedded JPEG**, and on RAW+JPEG pairs when the user has them.
   - It is offered as an option on top of any profile, not as the starting point. Our profiles are **starting points**,
     with JPEG matching available.
+  - Owner correction (2026-12-14): the engine meant is GreyCard's, not darktable's. darktable-chart (`src/chart/`: tone
+    curve plus thin-plate LUT) remains a reference only.
 
 **Naming.**
 - Brand and film-stock names (Fujifilm, Classic Chrome, Provia, Velvia, Adobe Color, Capture One, …) are trademarks.
