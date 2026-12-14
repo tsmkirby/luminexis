@@ -79,7 +79,15 @@ Three subscriptions:
 
    Batch **within** a tier, one Codex call per tier per wave, never one huge call that makes the most expensive agent
    do mechanical work. Example: `docs/tasks/P4-07-raw-side-breakdown.md`.
-8. **Reasoning effort is matched to the task:** DeepSeek `low` for run-and-report, `medium` for edits; Grok `high` only
+8. **Visual judgement goes to Terra, not Opus** (2026-12-14).
+   - **Screenshot review:** Terra reviews every UI screenshot set against `DEVELOP-UI.md` and principle 7, and returns a
+     short verdict. Opus reads the verdict, and a screenshot only when one is flagged.
+   - **Presence checks** ("did it render, is the element there") go to a Haiku subagent reading the image, which is
+     cheap and costs no Codex quota.
+   - **Image-quality and artistic scoring** (ADR-002) also goes to Terra. **DeepSeek prepares compact, blind, labelled
+     crop sheets**, never full frames, so each review stays cheap.
+   - Terra shares the Codex quota with Sol and Luna, so it never takes text or numerics work.
+9. **Reasoning effort is matched to the task:** DeepSeek `low` for run-and-report, `medium` for edits; Grok `high` only
    for native/numerics; Sol/Luna at default.
 
 Sonnet is no longer used.
