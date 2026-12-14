@@ -71,7 +71,15 @@ Three subscriptions:
    harness that never ran. Once DeepSeek has measured a structural mismatch, the iteration to parity goes to Grok
    (host execution plus disassembly), not to another blind Luna round. Simple modules (exposure) still go to Luna
    alone.
-7. **Reasoning effort is matched to the task:** DeepSeek `low` for run-and-report, `medium` for edits; Grok `high` only
+7. **Decompose big jobs by tier** (owner, 2026-12-14):
+   - **Haiku** extracts facts (source maps, layouts, call graphs);
+   - **Luna** drafts the simpler modules' dossiers and fixture plans;
+   - **Sol** takes only the hard numerics and reviews Luna's work;
+   - **DeepSeek** captures and runs.
+
+   Batch **within** a tier, one Codex call per tier per wave, never one huge call that makes the most expensive agent
+   do mechanical work. Example: `docs/tasks/P4-07-raw-side-breakdown.md`.
+8. **Reasoning effort is matched to the task:** DeepSeek `low` for run-and-report, `medium` for edits; Grok `high` only
    for native/numerics; Sol/Luna at default.
 
 Sonnet is no longer used.
