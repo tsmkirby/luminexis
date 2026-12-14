@@ -103,33 +103,22 @@ These are designed **together**, as one look. Today they are independent module 
 - **Two replicas with generic names:** an Adobe Color-like profile and a Capture One default-like profile.
 - **Brand-style looks** for the major brands, usable on any camera.
 - **A few creative profiles.**
-- **JPEG matching: "Match camera JPEG", which solves starting values** (owner clarification, 2026-12-14). It replaces
-  Adobe's "Camera Matching" profiles.
-  - **Behaviour.** When selected, it sets the **starting values of the modules** (our semantic controls) to whatever
-    reproduces the embedded JPEG most closely. These values are **non-zero** and visible on the sliders, so the user
-    adjusts each one from where the engine put it.
-    - A **profile** is the baseline: its sliders sit at 0.
-    - A **JPEG match** writes real slider values on top of the chosen profile, as one history entry with a match score.
-  - **Neither existing engine does this, so it is BUILD:**
-    - GreyCard's `greycard-match` fits a matrix, curves and a 33³ residual lattice written as a `.cube` look. That is a
-      profile-like artefact. Keep it as an optional "exact JPEG look" profile.
-    - darktable-chart sets values only in its `tonecurve` and `colorchecker` LUT modules, which are not user-meaningful
-      sliders. It is a reference only.
-  - **Borrow GreyCard's front end:** `register` (aligning the JPEG over our render), `pairs` (block means, dropping
-    textured and clipped blocks so sharpening and noise reduction are not fitted) and `exposure`.
-  - **Solve in a photographer's order,** minimising OKLab ΔE (`lx-chroma`) on the block pairs:
-    1. WB (Temp, Tint);
-    2. Exposure;
-    3. tone (Contrast, Highlights, Shadows, Whites, Blacks, then the tone curve for the remainder);
-    4. colour (Vibrance and Saturation, then the 24 Mixer HSL controls, then grading).
-  - **Regularisation:** a ridge towards 0, and only controls that measurably reduce the error get moved. The result reads
-    like a sensible edit, never 40 sliders at extremes. Report what the controls can't reach as a residual; never hide
-    it in a LUT.
-  - **Speed:** the forward model runs our ported native modules on a few thousand block samples, so many evaluations take
-    well under a second. It depends on the module ports. Neighbourhood ops (toneequal and colorequal guided filters) need
-    a block-level approximation, validated against full renders.
-  - **UI:** one "Match camera JPEG" action (`DEVELOP-UI.md` principle 7): Auto-like, so intuitive, and aimed at the
-    camera's own rendering, so innovative.
+- **JPEG matching = GreyCard's camera match in a separate Look slot** (owner decision, 2026-12-14, final; it supersedes
+  the starting-values solver idea, which the owner judged too inaccurate). It replaces Adobe's "Camera Matching"
+  profiles.
+  - **The layers:** our **Profile** (its own Amount slider) → the user's slider edits → the **Look slot**, which holds
+    the JPEG-match `.cube` (its own **Amount** slider). The Look slot is **not** the profile slot.
+  - **What is fitted:** `greycard-match` (borrowed with attribution, tier 2) fits the **difference between our selected
+    profile's render and the embedded JPEG**: a matrix, curves and a 33³ residual lattice, written as a `.cube`. The fit
+    pipeline is GreyCard's: `register`, `pairs` (block means, dropping textured and clipped blocks), per-frame `exposure`,
+    `fit`, the `grey` check, `cube`, and `radial` (vignetting kept out).
+  - **The fit is made against the profile render with every user slider at neutral,** so user edits are never baked
+    into the `.cube`.
+  - **It is re-fitted when the profile changes,** and cached per (image, camera, profile ID and version).
+  - **Amount** blends identity → the full `.cube`, the same convention as the profile Amount.
+  - **Pipeline:** the Look slot is a stage in `lx-pipe`, after tone (as in GreyCard, whose look section applies after the
+    tone curve). LUT loading and application borrow GreyCard's `core/lut.rs` (tier 2), with a GPU twin.
+  - darktable-chart is a reference only.
 
 **Naming.**
 - Brand and film-stock names (Fujifilm, Classic Chrome, Provia, Velvia, Adobe Color, Capture One, …) are trademarks.
