@@ -1,0 +1,32 @@
+# colorin dossier (darktable 5.6.2)
+
+Sources (read-only): `spikes/s4_dt_build/src/src/iop/colorin.c`, `common/iop_profile.c`. Matrix processing is the target port priority; ICC/lcms2 fallback is scoped here. Struct sizes are estimates on source-map x64 assumptions.
+
+## Graph and dispatch
+
+- `commit_params` (colorin.c:1245) resolves selected input and work profiles, builds conversion matrices/shaper LUTs and unbounded extrapolation coefficients, sets `blue_mapping` / `nonlinearlut`, and handles invalid profiles. `_resolve_work_profile` (151) replaces unsuitable work profile with linear Rec.2020. `common/iop_profile.c` owns profile selection/resolution and matrix/profile transforms (`dt_ioppr_get_*_profile_type`, `dt_ioppr_transform_image_colorspace*`; source-map functions at 1052+, 1199+, 1282+).
+- `process` (1184): source profile Lab → Lab handling; valid input matrix → `process_cmatrix` (1069); invalid/missing matrix → lcms2 `process_lcms2_bm` if blue mapping, else `process_lcms2_proper` (1096/1136). Matrix path: blue mapping → `_process_cmatrix_bm` (753); else linear LUT → `process_cmatrix_fastpath` (900); nonlinear shaper → `process_cmatrix_proper` (1026). Each produces working RGB and retains the pipeline’s Lab output contract where relevant.
+- `process_cl` (630) is an OpenCL conversion path for supported matrix/LUT configurations; global kernels are unbound/clipping (two IDs, colorin.c:91-95). Unsupported profile/transform states can use host fallback or mark CL unavailable. Verify which precise matrix subpaths are actually selected in s4 at runtime; CPU dispatch is authoritative from source.
+- No geometric ROI or crop operation: each pixel is addressed through ROI width/height and processed pointwise. No tile callback. Input dimensions/origin must be preserved.
+
+## Parameters and versions
+
+Introspection v7 (colorin.c:59). `dt_iop_colorin_params_t` (72-82), estimated 1044 bytes: input profile enum, 512-byte filename, intent enum, normalize enum (`off`, sRGB, Adobe RGB compatible, linear Rec.709, linear Rec.2020), bool blue_mapping, work-profile enum and 512-byte filename. Defaults: enhanced matrix input, perceptual intent, normalization off, linear Rec.2020 work profile; blue mapping set by runtime/default/history. `legacy_params` (191-473) upgrades v1-v6 directly to v7; older filename fields can be 100 rather than 512 bytes and migration sets defaults (v1/v2 enable blue mapping). Pipe data (97-116) includes five profile/transform pointers, three 65536-float LUTs (786432 B), three aligned 4×4 matrices (source map estimates 64 B each), 3×3 extrapolation coefficients, flags/enums and filenames; estimate ~787776 B. Global data: two kernel IDs.
+
+## Matrix numerics and GPU
+
+Pixels, 3×3/4×4 matrix terms, LUT values and arithmetic are float. The fastpath applies a linear matrix without nonlinear shaper lookups. Proper path applies LUT/shaper then matrix. Blue mapping is a separate gamut mapping route with nonlinear operations and branch/threshold behavior; do not collapse it into fastpath. Normalization/clipping choices affect profile/LUT preparation. Matrix data and profile-derived LUTs are committed from higher-precision profile machinery; compare stored float coefficients as well as outputs.
+
+OpenCL path uses kernels in `data/kernels/basic.cl` (program 2; confirm kernel names/selection in s4 capture). GPU arithmetic may fuse multiply-add or differ in LUT interpolation, clipping, and blue-map boundaries. Compiler lowering likely affects matrix dot products and interpolation; inspect s4 CPU DLL and device results. Do not promise CPU/GPU bit identity. Capture status/metadata with pixels.
+
+## ICC fallback (brief scope)
+
+When the profile has no usable matrix, CPU invokes lcms2 transforms prepared by commit; proper and blue-mapping fallbacks are separate. The data holds `cmsHPROFILE`/`cmsHTRANSFORM` handles and LUT approximations. `common/iop_profile.c` provides profile transforms and OpenCL ICC-profile parameter construction (`dt_ioppr_build_iccprofile_params_cl`, 1408). This fallback is later port scope; fixture one stable matrixless ICC input and record transform intent, profile identity, and fallback branch.
+
+## Ranked hazards
+
+1. Correct branch selection: Lab, matrix fastpath, matrix proper, matrix blue mapping, or lcms2 fallback.
+2. Matrix orientation/order, input/work profile resolution, float coefficient precision and channel layout.
+3. Blue mapping and proper path nonlinear behavior, clipping/normalization, LUT boundaries and extrapolation.
+4. CPU compiler FMA/vector lowering and OpenCL differences at interpolation/gamut boundaries.
+5. ICC profile identity, intent and lcms2 implementation when no matrix is available.

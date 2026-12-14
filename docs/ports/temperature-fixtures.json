@@ -1,0 +1,14 @@
+[
+ {"case":"nikon-z9-as-shot","params":{"camera":"Nikon Z9","preset":"as-shot"},"note":"Corpus NEF; log raw WB metadata, solved coeffs and output. Capture both pre:colorin camera RGB and post:colorin working RGB."},
+ {"case":"nikon-z8-he-fallback","params":{"camera":"Nikon Z8 HE","preset":"as-shot"},"note":"Record decoder status and bogus/missing-WB fallback if available; do not invent decode result."},
+ {"case":"leica-dng-as-shot","params":{"camera":"Leica DNG","preset":"as-shot"},"note":"Corpus DNG; include color matrices and source metadata; both colorin taps."},
+ {"case":"canon-cr3-as-shot","params":{"camera":"Canon CR3","preset":"as-shot"},"note":"Corpus CR3; verify camera preset lookup and four coefficients; both colorin taps."},
+ {"case":"nikon-corpus-presets","params":{"camera":"Nikon corpus files","presets":["as-shot","spot","user","D65","D65-late"]},"note":"Capture each supported mode; spot uses injected picker values, user uses explicit coefficient fixture. Include both taps."},
+ {"case":"bogus-daylight-fallback","params":{"camera":"synthetic raw","preset":"as-shot","wb_metadata":null,"camera_matrix":"valid"},"note":"Force missing as-shot coefficients; capture _calculate_bogus_daylight_wb success and final coeffs. Repeat invalid/missing matrix and record fallback status."},
+ {"case":"wb-extremes","params":{"red":0,"green":8,"blue":0,"various":8,"preset":"user"},"note":"Boundary gains and mixed CFA sites; test samples zero, negative, finite-high, NaN and infinity where harness permits."},
+ {"case":"each-gain-endpoint","params":{"red":[0,8],"green":[0,8],"blue":[0,8],"various":[0,8]},"note":"Capture each gain parameter at min and max independently, then all-low and all-high; retain resulting coefficient serialization."},
+ {"case":"preset-enum-states","params":{"preset_values":[-1,0,1,2,3,4]},"note":"Exercise unknown, as-shot, spot, user, D65 and D65-late states with controlled metadata/picker values."},
+ {"case":"bayer-site-ramp-odd-crop","params":{"synthetic":"2x2 CFA site-coded float ramp","crop":[1,1,0,0],"preset":"user","coefficients":[1,2,3,4]},"note":"Check phase inherited from rawprepare and site-specific gain assignment, including row tail and widths not divisible by four."},
+ {"case":"xtrans-phase-ramp","params":{"synthetic":"6x6 X-Trans site-coded ramp","crop":[1,3,0,0],"preset":"user","coefficients":[1,2,3,4]},"note":"Odd crop shifts X-Trans phase; compare CPU and OpenCL at every site, including short rows."},
+ {"case":"rgb-four-channel","params":{"synthetic":"RGBA float","preset":"user","coefficients":[0.5,1,2,1.5]},"note":"Exercise 4f pointwise mode and alpha/4th-channel scaling. Capture both colorin taps."}
+]

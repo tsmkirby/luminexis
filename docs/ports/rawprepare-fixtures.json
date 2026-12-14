@@ -1,0 +1,13 @@
+[
+ {"case":"nikon-z9-cfa-even-crop","params":{"camera":"Nikon Z9","crop":[0,0,0,0],"flat_field":0},"note":"Use corpus NEF. Capture rawprepare output and downstream taps; record decoded black/white and crop."},
+ {"case":"nikon-z9-cfa-odd-crop","params":{"camera":"Nikon Z9","crop":[1,3,5,7]},"note":"Synthetic 2x2 Bayer-coded site ramp; assert odd x/y phase shifts in both sample normalization and published CFA filters."},
+ {"case":"nikon-z8-he-nef","params":{"camera":"Nikon Z8 HE","flat_field":0},"note":"Corpus decode-gap case; preserve decoder failure/bridge fallback status, do not fabricate pixel parity."},
+ {"case":"leica-dng-gainmap","params":{"camera":"Leica DNG","flat_field":1,"crop":[1,1,3,3]},"note":"Capture embedded gainmap enabled and disabled on same DNG. Use synthetic 6x6 X-Trans phase ramp plus odd crop to check table shift; record actual camera CFA."},
+ {"case":"canon-cr3","params":{"camera":"Canon CR3","flat_field":0},"note":"Corpus CR3; capture uint16 mosaic, levels and processed float mosaic."},
+ {"case":"black-white-extremes","params":{"raw_black_level_separate":[0,65535,1,65534],"raw_white_point":65535},"note":"Exercise per-site extremes; include samples below black, at black, at white, above white; report zero/negative divisor behavior."},
+ {"case":"each-level-endpoint","params":{"raw_black_level_separate_min":[0,0,0,0],"raw_black_level_separate_max":[65535,65535,65535,65535],"raw_white_point_min":0,"raw_white_point_max":65535},"note":"Capture every introspection endpoint independently as well as combined extremes; include commit validation/fallback behavior."},
+ {"case":"flat-field-enum","params":{"flat_field_values":[0,1]},"note":"Capture OFF and EMBEDDED modes with gainmap-present and gainmap-absent images."},
+ {"case":"crop-max","params":{"left":65535,"top":65535,"right":65535,"bottom":65535},"note":"Commit boundary/extreme crop; preserve reject/clamp behavior and ROI dimensions."},
+ {"case":"gainmap-boundary","params":{"flat_field":1,"synthetic_gainmap":{"size":[2,2],"values":[1,2,3,4]}},"note":"Probe map corners, exact final coordinate and outside-clamped edges, all four Bayer sites."},
+ {"case":"pre-downsampled-rgb","params":{"input":"float-interleaved","raw_black_level_separate":[10,20,30,40],"raw_white_point":4095},"note":"Exercise 4f path with site/channel normalization; include input-origin and scaled ROI."}
+]
