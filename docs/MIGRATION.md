@@ -22,7 +22,8 @@ remain the **oracles**, never the destination. Each step ships a working app.
 | Pipeline | colorbalancergb | port 16/18 within ~2e-5; JzAzBz path 7e-4 open |
 | Pipeline | rgbcurve | port; residual to recheck with the dumped Rec.2020 matrix |
 | Pipeline | exposure | **bit-exact port (42/42)**, deflicker not ported; live swap after P3-01 |
-| Pipeline | sigmoid, colorequal | dossiers approved with corrections (Sol review P3-03); ports next |
+| Pipeline | sigmoid | **bit-exact port (56/56 commit, 36/36 pixels)**, Grok P3-08b; exactness relies on Windows UCRT libm (portable exp/pow needed for other OSes) |
+| Pipeline | colorequal | dossier approved with corrections (Sol review P3-03); port next |
 | Pipeline | the rest of the default pipe | inventory and suggested order: `docs/tasks/P3-04-inventory.md` |
 | Semantic / edit / UI | lx-semantic, lx-app | Rust already |
 | Display encode | Rec.2020 → sRGB | Rust (`lx-app/display.rs`); ICC via lcms2 later |
