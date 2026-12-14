@@ -3,15 +3,18 @@
 //! Numbers here are product-specific starting points, not equivalent to any other editor's sliders.
 
 mod command;
+pub mod mixer;
 pub mod rendering;
 pub mod wb;
 
 pub use command::{Command, Value, parse_command};
+pub use mixer::{Band, MixerChannel, MixerId};
 pub use rendering::{RenderingCharacter, RenderingParam};
 pub use wb::WbPreset;
 use std::collections::BTreeMap;
 
-pub const MAPPING_VERSION: u32 = 2;
+/// 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
+pub const MAPPING_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlId {
@@ -240,6 +243,7 @@ impl Default for Baseline {
             .chain(RenderingCharacter::ALL.iter().flat_map(|c| {
                 c.params().iter().map(|p| (c.module(), p.field, p.neutral))
             }))
+            .chain(mixer::baseline_keys())
             .collect();
         Self { exposure, other }
     }
@@ -268,6 +272,7 @@ impl Baseline {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
     values: [f64; 10],
+    mixer: [f64; mixer::COUNT],
     character: RenderingCharacter,
     loaded_character: RenderingCharacter,
     rendering: BTreeMap<&'static str, f64>,
@@ -285,7 +290,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
-            values: [0.0; 10], character: RenderingCharacter::default(),
+            values: [0.0; 10], mixer: [0.0; mixer::COUNT], character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
             baseline: Baseline::default(), version: 0,
@@ -296,6 +301,18 @@ impl Default for SemanticState {
 impl SemanticState {
     pub fn get(&self, id: ControlId) -> f64 {
         self.values[idx(id)]
+    }
+    pub fn mixer(&self, id: MixerId) -> f64 {
+        self.mixer[mixer::index(id)]
+    }
+    pub fn hue_shift(&self) -> f32 {
+        self.baseline.get("colorequal", "hue_shift") as f32
+    }
+    pub fn same_mixer(&self, other: &Self) -> bool {
+        self.mixer == other.mixer
+    }
+    pub fn mixer_edit_count(&self) -> i32 {
+        mixer::IDS.iter().filter(|id| self.mixer(MixerId::new(id.band, id.channel)) != 0.0).count() as i32
     }
     pub fn version(&self) -> u64 {
         self.version
@@ -371,6 +388,18 @@ impl SemanticState {
             self.version += 1;
         }
     }
+    pub fn set_mixer(&mut self, id: MixerId, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let s = mixer::spec(id);
+        let v = value.clamp(s.min, s.max);
+        let i = mixer::index(id);
+        if self.mixer[i] != v {
+            self.mixer[i] = v;
+            self.version += 1;
+        }
+    }
     pub fn reset(&mut self, id: ControlId) {
         self.set(id, spec(id).neutral);
     }
@@ -384,10 +413,14 @@ impl SemanticState {
         for id in ALL {
             self.reset(id);
         }
+        for id in mixer::IDS {
+            self.set_mixer(id, 0.0);
+        }
         self.set_preset(WbPreset::AsShot);
     }
     pub fn is_neutral(&self) -> bool {
         ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
+            && self.mixer.iter().all(|v| *v == 0.0)
             && self.wb_preset == WbPreset::AsShot
             && self.character == self.loaded_character
             && self.rendering.is_empty()
@@ -407,6 +440,11 @@ impl SemanticState {
                 if let Some(v) = read(c.module(), p.field) {
                     self.baseline.set(c.module(), p.field, v);
                 }
+            }
+        }
+        for (module, field, _) in mixer::baseline_keys() {
+            if let Some(v) = read(module, field) {
+                self.baseline.set(module, field, v);
             }
         }
         if let (Some(x), Some(y)) = (read("channelmixerrgb", "x"), read("channelmixerrgb", "y")) {
@@ -447,7 +485,23 @@ impl SemanticState {
         }
         out.extend(wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy));
         out.extend(self.rendering_writes(false));
+        out.extend(self.mixer_writes(false));
         out
+    }
+
+    fn mixer_writes(&self, all: bool) -> Vec<NativeWrite> {
+        mixer::IDS.iter().filter_map(|id| {
+            let semantic = self.mixer(*id);
+            let spec = mixer::spec(*id);
+            if !all && semantic == spec.neutral {
+                return None;
+            }
+            Some(NativeWrite {
+                module: "colorequal",
+                field: spec.field,
+                value: mixer::native_value(self.baseline.get("colorequal", spec.field), semantic, &spec),
+            })
+        }).collect()
     }
 
     fn rendering_writes(&self, all: bool) -> impl Iterator<Item = NativeWrite> + '_ {
@@ -474,6 +528,7 @@ impl SemanticState {
             }
         }
         out.extend(self.rendering_writes(true));
+        out.extend(self.mixer_writes(true));
         out
     }
 
@@ -513,6 +568,9 @@ impl SemanticState {
         }
         if self.wb_preset != WbPreset::AsShot {
             add("channelmixerrgb");
+        }
+        if self.mixer.iter().any(|v| *v != 0.0) {
+            add("colorequal");
         }
         add(self.character.module());
         mods

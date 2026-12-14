@@ -62,6 +62,35 @@ fn ownership_is_declared_and_checked() {
 }
 
 #[test]
+fn only_mixer_writes_colorequal() {
+    for s in &SPECS {
+        for b in s.bindings {
+            assert_ne!(b.module, "colorequal", "{}", s.key);
+        }
+    }
+    let neutral = SemanticState::default().compose();
+    assert!(neutral.iter().all(|w| w.module != "colorequal"));
+    let mut s = SemanticState::default();
+    s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Sat), -20.0);
+    let w = s.compose();
+    assert_eq!(w.iter().filter(|x| x.module == "colorequal").map(|x| x.field).collect::<Vec<_>>(), ["sat_blue"]);
+    assert!((val(&w, "colorequal", "sat_blue") - 0.8).abs() < 1e-12);
+    s.set_mixer(MixerId::new(Band::Cyan, MixerChannel::Hue), 5.0);
+    let fields: Vec<_> = s.compose().iter().filter(|x| x.module == "colorequal").map(|x| x.field).collect();
+    assert_eq!(fields, ["hue_cyan", "sat_blue"]);
+    assert!(s.required_modules().contains(&"colorequal"));
+    s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Sat), 0.0);
+    s.set_mixer(MixerId::new(Band::Cyan, MixerChannel::Hue), 0.0);
+    assert!(!s.compose().iter().any(|x| x.module == "colorequal"));
+    assert!(!s.required_modules().contains(&"colorequal"));
+    for basic in &SPECS {
+        let mut state = SemanticState::default();
+        state.set(basic.id, basic.max);
+        assert!(state.compose().iter().all(|w| w.module != "colorequal"), "{}", basic.key);
+    }
+}
+
+#[test]
 fn basic_writes_no_field_of_any_mapper() {
     use lx_semantic::rendering::BASE_CURVE_ARRAYS;
     use std::collections::HashSet;
@@ -298,6 +327,30 @@ fn parser_cases() {
     assert_eq!(parse_command("shadows +NaN"), Command::Search("shadows +NaN".into()));
     assert_eq!(parse_command(""), Command::Search(String::new()));
     assert_eq!(parse_command("Vibrance"), Command::Search("Vibrance".into()));
+    assert_eq!(
+        parse_command("blue saturation -20"),
+        Command::SetMixer { band: Band::Blue, channel: MixerChannel::Sat, value: Value::Relative(-20.0) }
+    );
+    assert_eq!(
+        parse_command("aqua hue 12"),
+        Command::SetMixer { band: Band::Cyan, channel: MixerChannel::Hue, value: Value::Absolute(12.0) }
+    );
+    assert_eq!(
+        parse_command("purple luminance +5"),
+        Command::SetMixer { band: Band::Lavender, channel: MixerChannel::Lum, value: Value::Relative(5.0) }
+    );
+    assert_eq!(
+        parse_command("sky hue +5"),
+        Command::Sky { channel: MixerChannel::Hue, value: Value::Relative(5.0) }
+    );
+    assert!(matches!(
+        parse_command("sat 500"),
+        Command::Set { control: ControlId::Saturation, value: Value::Absolute(v) } if v == 500.0
+    ));
+    assert!(matches!(
+        parse_command("less saturation"),
+        Command::Set { control: ControlId::Saturation, value: Value::Relative(v) } if v < 0.0
+    ));
     let mut s = SemanticState::default();
     if let Command::Set { control, value: Value::Relative(d) } = parse_command("shadows +20") {
         s.adjust(control, d);

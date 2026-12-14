@@ -8,6 +8,7 @@ use crate::photo::{luma, tone_control};
 use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
 use lx_dtbridge::{Engine, ImageId, RenderSize};
+use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::path::PathBuf;
@@ -38,6 +39,7 @@ pub enum Req {
     Render(RenderReq, Box<SemanticState>),
     Variants { rev: u64, states: Vec<SemanticState> },
     ToneMask { rev: u64, frame: Arc<ImageF32>, control: ControlId },
+    ColourMask { rev: u64, frame: Arc<ImageF32>, weights: [f64; 8] },
     Quit,
 }
 
@@ -59,6 +61,7 @@ pub enum Msg {
     Frame(Frame),
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
+    ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
     Cancelled(Vec<u64>),
     RenderFailed { rev: u64, error: String },
     Failed(String),
@@ -125,7 +128,7 @@ struct Applier {
     active_mapper: Option<RenderingCharacter>,
 }
 
-const ADDED_MODULES: [&str; 2] = ["toneequal", "colorbalancergb"];
+const ADDED_MODULES: [&str; 3] = ["toneequal", "colorbalancergb", "colorequal"];
 
 impl Applier {
     fn prepare(eng: &Engine, id: ImageId) -> Result<(Self, SemanticState), String> {
@@ -219,6 +222,142 @@ fn tone_mask(frame: &ImageF32, control: ControlId) -> SharedPixelBuffer<Rgba8Pix
     pixels
 }
 
+/// Unaffected pixels are dimmed to this fraction of their brightness. The rest
+/// of the falloff is the gesture's curve response, so the locked colour stays
+/// at full brightness.
+const COLOUR_DIM: f64 = 0.45;
+/// Curve response at which a pixel counts as inside the edited colour. The
+/// outline is drawn just outside that contour, on a blurred response so weave
+/// and ring texture do not become a stippled edge.
+const OUTLINE_RESPONSE: f32 = 0.45;
+const OUTLINE_RADIUS: i32 = 2;
+const OUTLINE_BLUR: i32 = 8;
+
+/// Dim pixels the locked colour-touch weights do not move, and stroke the
+/// contour. Computed once, on the press frame, at full fit size.
+fn colour_mask(frame: &ImageF32, locked: &[f64; 8]) -> SharedPixelBuffer<Rgba8Pixel> {
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    let ch = frame.channels as usize;
+    let mut response = vec![0.0_f32; w.saturating_mul(h)];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let rows_per = (h / threads).max(1);
+    std::thread::scope(|scope| {
+        let mut rest = response.as_mut_slice();
+        let mut y0 = 0;
+        while y0 < h {
+            let rows = (h - y0).min(rows_per);
+            let (chunk, tail) = rest.split_at_mut(rows * w);
+            rest = tail;
+            let data = &frame.data;
+            let y_start = y0;
+            scope.spawn(move || {
+                for row in 0..rows {
+                    let y = y_start + row;
+                    for x in 0..w {
+                        let i = (y * w + x) * ch;
+                        let src = &data[i..i + 3];
+                        chunk[row * w + x] = if has_colour(src) {
+                            range_response(sample_ucs(src).hue, locked) as f32
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            });
+            y0 += rows;
+        }
+    });
+    let response = box_blur(&response, w, h, OUTLINE_BLUR);
+
+    let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
+    let out = pixels.make_mut_slice();
+    std::thread::scope(|scope| {
+        let response = response.as_slice();
+        let mut rest = out;
+        let mut y0 = 0;
+        while y0 < h {
+            let rows = (h - y0).min(rows_per);
+            let (dst, tail) = rest.split_at_mut(rows * w);
+            rest = tail;
+            let y_start = y0;
+            scope.spawn(move || {
+                for row in 0..rows {
+                    let y = y_start + row;
+                    for x in 0..w {
+                        let dst = &mut dst[row * w + x];
+                        if colour_outline(response, w, h, x, y) {
+                            *dst = Rgba8Pixel { r: 236, g: 232, b: 220, a: 220 };
+                            continue;
+                        }
+                        let gain = COLOUR_DIM + (1.0 - COLOUR_DIM) * f64::from(response[y * w + x]);
+                        let alpha = ((1.0 - gain) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        *dst = Rgba8Pixel { r: 0, g: 0, b: 0, a: alpha };
+                    }
+                }
+            });
+            y0 += rows;
+        }
+    });
+    pixels
+}
+
+/// Separable box blur. The window shrinks at the frame edge so the rim is not
+/// pulled toward zero.
+fn box_blur(src: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> {
+    let mut horizontal = vec![0.0_f32; w.saturating_mul(h)];
+    for y in 0..h {
+        let row = y * w;
+        let mut prefix = vec![0.0_f32; w + 1];
+        for x in 0..w {
+            prefix[x + 1] = prefix[x] + src[row + x];
+        }
+        for x in 0..w {
+            let x0 = (x as i32 - radius).max(0) as usize;
+            let x1 = ((x as i32 + radius + 1).min(w as i32)) as usize;
+            horizontal[row + x] = (prefix[x1] - prefix[x0]) / (x1 - x0) as f32;
+        }
+    }
+    let mut out = vec![0.0_f32; w.saturating_mul(h)];
+    for x in 0..w {
+        let mut prefix = vec![0.0_f32; h + 1];
+        for y in 0..h {
+            prefix[y + 1] = prefix[y] + horizontal[y * w + x];
+        }
+        for y in 0..h {
+            let y0 = (y as i32 - radius).max(0) as usize;
+            let y1 = ((y as i32 + radius + 1).min(h as i32)) as usize;
+            out[y * w + x] = (prefix[y1] - prefix[y0]) / (y1 - y0) as f32;
+        }
+    }
+    out
+}
+
+/// A pixel just outside the edited colour: itself below the contour, with an
+/// in-range pixel inside a 2px radius. That is a thin ring at fit resolution.
+fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> bool {
+    if response[y * w + x] >= OUTLINE_RESPONSE {
+        return false;
+    }
+    let (x0, y0) = (x as i32, y as i32);
+    for dy in -OUTLINE_RADIUS..=OUTLINE_RADIUS {
+        for dx in -OUTLINE_RADIUS..=OUTLINE_RADIUS {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = x0 + dx;
+            let ny = y0 + dy;
+            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                continue;
+            }
+            if response[ny as usize * w + nx as usize] >= OUTLINE_RESPONSE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let mut engine: Option<Engine> = None;
@@ -250,6 +389,9 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 Req::Quit => return,
                 Req::ToneMask { rev, frame, control } => {
                     let _ = tx.send(Msg::ToneMask { rev, pixels: tone_mask(&frame, control) });
+                }
+                Req::ColourMask { rev, frame, weights } => {
+                    let _ = tx.send(Msg::ColourMask { rev, pixels: colour_mask(&frame, &weights) });
                 }
                 Req::Variants { rev, states } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };

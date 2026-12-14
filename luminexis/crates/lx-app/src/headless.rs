@@ -196,12 +196,66 @@ fn stats(v: &[f64]) -> String {
     format!("p50={:.1} ms p95={:.1} ms min={:.1} max={:.1}", pct(&s, 0.5), pct(&s, 0.95), s[0], s[s.len() - 1])
 }
 
+/// Eight colour-touch steps on a saturated pixel, each waited until the frame
+/// is shown. The samples are the controller's input-to-image times (the same
+/// metric as the P4-08 debug line). One undo restores the loaded grade before
+/// the slider timings run.
+fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
+    use crate::photo::pixel;
+    use lx_semantic::mixer::has_colour;
+    let frame = h.ctrl.last_float().ok_or("no frame for colour-touch bench")?;
+    let mut pick: Option<(f32, u32, u32)> = None;
+    for y in (16..frame.h.saturating_sub(16)).step_by(8) {
+        for x in (16..frame.w.saturating_sub(400)).step_by(8) {
+            let rgb = pixel(&frame, (x, y));
+            if !has_colour(rgb) {
+                continue;
+            }
+            let chroma = lx_semantic::mixer::oklab_chroma(rgb);
+            if pick.as_ref().map(|(best, _, _)| chroma > *best).unwrap_or(true) {
+                pick = Some((chroma, x, y));
+            }
+        }
+    }
+    let (_, px, py) = pick.ok_or("no coloured pixel for the colour-touch bench")?;
+    let x = h.ui.get_photo_x() + (px as f32 + 0.5) * h.ui.get_photo_w() / frame.w as f32;
+    let y = h.ui.get_photo_y() + (py as f32 + 0.5) * h.ui.get_photo_h() / frame.h as f32;
+    let logged = h.ctrl.latencies_split().0.len();
+    h.pointer_move(x, y);
+    h.pointer_down(x, y);
+    for step in 1..=8 {
+        h.pointer_move(x + 16.0 * step as f32, y);
+        let need = logged + step;
+        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() >= need && h.ctrl.settled())?;
+    }
+    let samples = h.ctrl.latencies_split().0;
+    let fresh = samples.get(logged..).ok_or("colour-touch latency samples missing")?.to_vec();
+    if fresh.len() < 8 {
+        return Err(format!("colour-touch frames: {}", fresh.len()));
+    }
+    let size = h.ctrl.last_frame_px();
+    h.pointer_up(x + 128.0, y);
+    h.ctrl.undo();
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let build = if cfg!(debug_assertions) { "debug" } else { "release" };
+    Ok(format!(
+        "colour-touch drag input -> shown frame ({}x{}, n={}, {}, swaps={}): {}",
+        size.0,
+        size.1,
+        fresh.len(),
+        build,
+        lx_pipe::swap_report(),
+        stats(&fresh)
+    ))
+}
+
 /// Measure full-window drag presentation, reuse at release, and the
 /// first and fifth full-fit variation crops reaching the offscreen UI.
 pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut h = Headless::new()?;
     h.load_and_wait(raw, Duration::from_secs(180))?;
     h.render();
+    let colour_touch = colour_touch_line(&mut h)?;
     let base = 0.0;
     // Untimed warm-up of both paths.
     h.ctrl.control_live(EXPO, base + 0.05);
@@ -267,8 +321,9 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
          variation open -> first visible tile (n=5): {}
          variation open -> all five visible tiles (n=5): {}
          compare open -> first tile (n=5): {}
-         compare open -> all four tiles (n=5): {}",
+         compare open -> all four tiles (n=5): {}
+         {}",
         int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),
-        stats(&first_tile), stats(&all_tiles), stats(&compare_first), stats(&compare_all)
+        stats(&first_tile), stats(&all_tiles), stats(&compare_first), stats(&compare_all), colour_touch
     ))
 }

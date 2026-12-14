@@ -10,6 +10,7 @@ use crate::worker::{Frame, Msg, Paths, Req, Worker};
 use crate::{MainWindow, RowData};
 use lx_core::ImageF32;
 use lx_semantic::wb::PRESETS;
+use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{parse_command, spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -56,6 +57,7 @@ pub struct Controller {
     ui: slint::Weak<MainWindow>,
     rows: Rc<VecModel<RowData>>,
     rendering_rows: Rc<VecModel<RowData>>,
+    mixer_rows: Rc<VecModel<RowData>>,
     worker: Worker,
     inner: RefCell<Inner>,
 }
@@ -71,6 +73,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.as_shot_xy == b.as_shot_xy
         && a.auto_xy == b.auto_xy
         && a.same_rendering(b)
+        && a.same_mixer(b)
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
 
@@ -145,6 +148,51 @@ fn describe_set(id: ControlId, operation: Value, current: f64, target: f64) -> S
     }
 }
 
+fn describe_mixer(band: Band, channel: MixerChannel, operation: Value, current: f64, applied: f64) -> String {
+    let label = format!("{} {}", band.label(), channel.label().to_ascii_lowercase());
+    match operation {
+        Value::Absolute(_) => format!("Set {label} to {}", format_mixer(applied)),
+        Value::Relative(_) => format!("{label}: {} → {}", format_mixer(current), format_mixer(applied)),
+    }
+}
+
+fn describe_sky(channel: MixerChannel, state: &SemanticState, weights: &[f64; 8]) -> String {
+    let mut text = format!("Sky {}", channel.label().to_ascii_lowercase());
+    let mut bands: Vec<(f64, Band)> = Band::ALL
+        .into_iter()
+        .filter(|b| weights[*b as usize].abs() >= mixer::WEIGHT_FLOOR)
+        .map(|b| (weights[b as usize].abs(), b))
+        .collect();
+    bands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, band) in bands.iter().take(4) {
+        let v = state.mixer(MixerId::new(*band, channel));
+        text.push_str(&format!(" · {} {}", band.label(), format_mixer(v)));
+    }
+    text
+}
+
+/// `value_i = start_i + w_i * d` for a relative sky; an absolute sky sets every weighted band to that value.
+fn apply_weighted(state: &mut SemanticState, channel: MixerChannel, value: Value, weights: &[f64; 8]) {
+    for band in Band::ALL {
+        let w = weights[band as usize];
+        if w.abs() < mixer::WEIGHT_FLOOR {
+            continue;
+        }
+        let id = MixerId::new(band, channel);
+        let next = match value {
+            Value::Absolute(v) => v,
+            Value::Relative(d) => state.mixer(id) + w * d,
+        };
+        state.set_mixer(id, round3(next));
+    }
+}
+
+fn format_mixer(v: f64) -> String {
+    let millis = (v * 1000.0).round() as i64;
+    let decimals = if millis % 1000 == 0 { 0 } else if millis % 100 == 0 { 1 } else if millis % 10 == 0 { 2 } else { 3 };
+    if millis == 0 { "0".into() } else { format!("{v:+.*}", decimals) }
+}
+
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -159,10 +207,12 @@ impl Controller {
         });
         let rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
+        let mixer_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let c = Rc::new(Self {
             ui: ui.as_weak(),
             rows: rows.clone(),
             rendering_rows: rendering_rows.clone(),
+            mixer_rows: mixer_rows.clone(),
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -193,6 +243,7 @@ impl Controller {
         });
         ui.set_rows(ModelRc::from(rows));
         ui.set_rendering_rows(ModelRc::from(rendering_rows));
+        ui.set_mixer_rows(ModelRc::from(mixer_rows));
         let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
@@ -225,6 +276,7 @@ impl Controller {
         ui.on_before_key(move |down| c.set_before(down));
         self.wire_photo(ui);
         self.wire_rendering(ui);
+        self.wire_mixer(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
@@ -301,6 +353,65 @@ impl Controller {
     }
 
     // ---- gestures -------------------------------------------------------
+
+    fn wire_mixer(self: &Rc<Self>, ui: &MainWindow) {
+        let c = self.clone();
+        ui.on_mixer_live(move |i, v| c.mixer_live(i as usize, v as f64));
+        let c = self.clone();
+        ui.on_mixer_commit(move |i, v| c.mixer_commit(i as usize, v as f64));
+        let c = self.clone();
+        ui.on_mixer_reset(move |i| c.mixer_reset(i as usize));
+        let c = self.clone();
+        ui.on_mixer_typed(move |i, t| c.mixer_typed(i as usize, t.as_str()));
+    }
+
+    /// Live drag of one Mixer slider (full fit-size frame; no history entry).
+    pub fn mixer_live(&self, idx: usize, v: f64) {
+        let Some(&id) = mixer::IDS.get(idx) else { return };
+        if !self.is_loaded() {
+            return;
+        }
+        self.inner.borrow_mut().state.set_mixer(id, round3(v));
+        self.sync_render(false, Instant::now());
+        self.show_all();
+    }
+
+    pub fn mixer_commit(&self, idx: usize, v: f64) {
+        let Some(&id) = mixer::IDS.get(idx) else { return };
+        if !self.is_loaded() {
+            return;
+        }
+        self.inner.borrow_mut().state.set_mixer(id, round3(v));
+        self.commit_current();
+    }
+
+    pub fn mixer_reset(&self, idx: usize) {
+        self.mixer_commit(idx, 0.0);
+    }
+
+    pub fn mixer_typed(&self, idx: usize, text: &str) {
+        let t = text.trim().trim_end_matches(|c: char| c == '%' || c == '°');
+        match t.parse::<f64>() {
+            Ok(v) if v.is_finite() => self.mixer_commit(idx, v),
+            _ => self.show_all(),
+        }
+    }
+
+    /// Live colour-touch update of every band. Values are rounded as they are stored.
+    pub(super) fn write_mixer_live(&self, values: &[f64; mixer::COUNT]) {
+        if !self.is_loaded() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut i = self.inner.borrow_mut();
+            for id in mixer::IDS {
+                i.state.set_mixer(id, round3(values[mixer::index(id)]));
+            }
+        }
+        self.sync_render(false, now);
+        self.show_all();
+    }
 
     /// Live drag/key preview of one control (full fit-size frame; no history entry).
     pub fn control_live(&self, idx: usize, v: f64) {
@@ -384,6 +495,22 @@ impl Controller {
                     let v = self.value(control);
                     CmdOutcome::Applied(describe_set(control, value, cur, v))
                 }
+                Command::SetMixer { band, channel, value } => {
+                    let id = MixerId::new(band, channel);
+                    let cur = self.inner.borrow().state.mixer(id);
+                    let target = match value {
+                        Value::Absolute(v) => v,
+                        Value::Relative(d) => cur + d,
+                    };
+                    self.edit(|s| s.set_mixer(id, round3(target)));
+                    let v = self.inner.borrow().state.mixer(id);
+                    CmdOutcome::Applied(describe_mixer(band, channel, value, cur, v))
+                }
+                Command::Sky { channel, value } => {
+                    let weights = self.sky_weights();
+                    self.edit(|s| apply_weighted(s, channel, value, &weights));
+                    CmdOutcome::Applied(describe_sky(channel, &self.inner.borrow().state, &weights))
+                }
                 Command::Preset(p) => {
                     self.edit(|s| s.set_preset(p));
                     CmdOutcome::Applied(format!("White balance: {}", p.label()))
@@ -459,6 +586,19 @@ impl Controller {
                 let target = match value { Value::Absolute(v) => v, Value::Relative(d) => cur + d };
                 let sp = spec(control);
                 describe_set(control, value, cur, round3(target).clamp(sp.min, sp.max))
+            }
+            Command::SetMixer { band, channel, value } => {
+                let id = MixerId::new(band, channel);
+                let cur = self.inner.borrow().state.mixer(id);
+                let sp = mixer::spec(id);
+                let target = match value { Value::Absolute(v) => v, Value::Relative(d) => cur + d };
+                describe_mixer(band, channel, value, cur, round3(target).clamp(sp.min, sp.max))
+            }
+            Command::Sky { channel, value } => {
+                let weights = self.sky_weights();
+                let mut preview = self.inner.borrow().state.clone();
+                apply_weighted(&mut preview, channel, value, &weights);
+                describe_sky(channel, &preview, &weights)
             }
             Command::Preset(p) => format!("Set White Balance to {}", p.label()),
             Command::Reset(c) => format!("Reset {}", spec(c).label),
@@ -551,8 +691,33 @@ impl Controller {
             ui.set_preset_changed(preset_changed);
             ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
-            ui.set_changed_count(changed + st.rendering_edit_count());
+            ui.set_mixer_changed(st.mixer_edit_count());
+            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count());
             self.show_rendering(&st, &ui);
+            self.show_mixer(&st);
+        }
+    }
+
+    fn show_mixer(&self, st: &SemanticState) {
+        for (i, id) in mixer::IDS.iter().enumerate() {
+            let sp = mixer::spec(*id);
+            let v = st.mixer(*id);
+            let row = RowData {
+                label: format!("{} {}", id.band.label(), id.channel.short()).into(),
+                minimum: sp.min as f32,
+                maximum: sp.max as f32,
+                neutral: 0.0,
+                step: sp.step as f32,
+                units: sp.units.into(),
+                value: v as f32,
+                text: format_mixer(v).into(),
+                changed: neutral_changed(v, 0.0),
+            };
+            if i < self.mixer_rows.row_count() {
+                self.mixer_rows.set_row_data(i, row);
+            } else {
+                self.mixer_rows.push(row);
+            }
         }
     }
 
@@ -615,9 +780,13 @@ impl Controller {
                 Msg::Frame(f) => self.on_frame(f),
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
                 Msg::ToneMask { rev, pixels } => {
-                    let current = self.inner.borrow().photo.tone.as_ref().is_some_and(|t| t.rev == rev);
-                    if current {
+                    if self.inner.borrow().photo.tone_mask_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_tone_mask(Image::from_rgba8(pixels)); }
+                    }
+                }
+                Msg::ColourMask { rev, pixels } => {
+                    if self.inner.borrow().photo.colour_mask_current(rev) {
+                        if let Some(ui) = self.ui.upgrade() { ui.set_colour_mask(Image::from_rgba8(pixels)); }
                     }
                 }
                 Msg::Cancelled(revs) => {

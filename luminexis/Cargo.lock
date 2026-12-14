@@ -2430,6 +2430,7 @@ dependencies = [
 name = "lx-semantic"
 version = "0.1.0"
 dependencies = [
+ "lx-chroma",
  "lx-core",
  "lx-dtbridge",
 ]

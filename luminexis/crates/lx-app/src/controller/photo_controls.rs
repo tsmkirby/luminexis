@@ -3,25 +3,55 @@ use crate::photo::{Probe, pixel};
 use crate::worker::{Req, VariantFrame};
 use crate::{MainWindow, VariantTile};
 use lx_core::ImageF32;
+use lx_semantic::mixer::{self, band_weights, edit_weights, has_colour, sample_ucs, Band, MixerChannel, MixerId};
 use lx_semantic::{ALL, ControlId, SemanticState, spec};
 use slint::{Image, Model, ModelRc, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+const AXIS_LOCK_PX: f32 = 6.0;
+const DRAG_PER_PX: f64 = 0.5;
+const DRAG_FINE: f64 = 0.25;
+const NO_COLOUR: &str = "No colour here — try a more saturated spot";
+
 #[derive(Default)]
 pub(super) struct PhotoControls {
     pub probe: Option<(u32, u32)>,
-    pub tone: Option<ToneDrag>,
-    tone_rev: u64,
+    gesture: Option<Gesture>,
+    gesture_rev: u64,
     strip: Option<Variation>,
 }
 
-pub(super) struct ToneDrag {
-    pub rev: u64,
-    control: ControlId,
-    last_y: f32,
-    value: f64,
+impl PhotoControls {
+    pub fn tone_mask_current(&self, rev: u64) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.rev == rev && matches!(g.lock, Lock::Tone { .. }))
+    }
+    pub fn colour_mask_current(&self, rev: u64) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.rev == rev && matches!(g.lock, Lock::Colour { .. }))
+    }
+}
+
+struct Gesture {
+    rev: u64,
+    press_x: f32,
+    press_y: f32,
+    lock: Lock,
+    ctrl: bool,
+    alt: bool,
+    neutral: bool,
+    weights: [f64; 8],
+    mixer_start: [f64; 24],
+    tone_control: ControlId,
+    tone_value: f64,
+    frame: Arc<ImageF32>,
+}
+
+enum Lock {
+    Pending,
+    Tone { control: ControlId, last_y: f32, value: f64 },
+    Colour { channel: MixerChannel, last_x: f32, values: [f64; 24] },
+    Rejected,
 }
 
 struct Variation {
@@ -69,6 +99,33 @@ impl<const N: usize> TileBatch<N> {
     }
 }
 
+fn signed_band(v: f64) -> String {
+    let r = round3(v);
+    let whole = (r - r.round()).abs() < 5e-4;
+    let body = if whole { format!("{}", r.abs().round() as i64) } else { format!("{:.1}", r.abs()) };
+    if r < -5e-4 { format!("−{body}") } else if r > 5e-4 { format!("+{body}") } else { "0".into() }
+}
+
+fn colour_readout(channel: MixerChannel, start: &[f64; 24], values: &[f64; 24], weights: &[f64; 8]) -> String {
+    let mut bands = Vec::new();
+    for band in Band::ALL {
+        let i = mixer::index(MixerId::new(band, channel));
+        let d = round3(values[i]) - round3(start[i]);
+        if d.abs() >= 0.5 {
+            bands.push((weights[band as usize].abs(), band, round3(values[i])));
+        }
+    }
+    bands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut text = channel.label().to_string();
+    for (_, band, shown) in bands.iter().take(6) {
+        text.push_str(" · ");
+        text.push_str(band.label());
+        text.push(' ');
+        text.push_str(&signed_band(*shown));
+    }
+    text
+}
+
 fn fitted_point(frame: &ImageF32, x: f32, y: f32) -> (u32, u32) {
     ((x * frame.w as f32) as u32, (y * frame.h as f32) as u32)
 }
@@ -82,13 +139,15 @@ impl Controller {
         let c = self.clone();
         ui.on_probe_move(move |dx, dy| c.move_probe(dx, dy));
         let c = self.clone();
-        ui.on_tone_start(move |x, y, screen_y| c.start_tone(x, y, screen_y));
+        ui.on_canvas_press(move |x, y, sx, sy, ctrl, alt| c.start_canvas(x, y, sx, sy, ctrl, alt));
         let c = self.clone();
-        ui.on_tone_move(move |y, fine| c.move_tone(y, fine));
+        ui.on_canvas_move(move |sx, sy, shift| c.move_canvas(sx, sy, shift));
         let c = self.clone();
-        ui.on_tone_end(move |commit| c.end_tone(commit));
+        ui.on_canvas_release(move |commit| c.end_canvas(commit));
         let c = self.clone();
         ui.on_tone_nudge(move |delta| c.nudge_tone(delta));
+        let c = self.clone();
+        ui.on_colour_nudge(move |dir, shift, ctrl, alt| c.nudge_colour(dir, shift, ctrl, alt));
         let c = self.clone();
         ui.on_variation_open(move |idx| c.open_variation(idx as usize));
         let c = self.clone();
@@ -188,80 +247,250 @@ impl Controller {
         ui.set_mini_open(true);
     }
 
-    fn start_tone(&self, x: f32, y: f32, screen_y: f32) {
+    fn start_canvas(&self, x: f32, y: f32, sx: f32, sy: f32, ctrl: bool, alt: bool) {
         if self.inner.borrow().before_held {
+            self.clear_gesture_chrome();
             return;
         }
         self.set_probe(x, y);
         let (Some(ui), Some(frame), Some(probe)) =
             (self.ui.upgrade(), self.probe_frame(), self.probe_readout())
         else {
+            self.clear_gesture_chrome();
             return;
         };
+        let (px, py) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
+        let rgb = pixel(&frame, (px.min(frame.w - 1), py.min(frame.h - 1)));
+        let sample = sample_ucs(rgb);
         let mut i = self.inner.borrow_mut();
-        i.photo.tone_rev += 1;
-        let rev = i.photo.tone_rev;
-        let control = probe.control;
-        let value = i.state.get(control);
-        i.photo.tone = Some(ToneDrag {
+        i.photo.gesture_rev += 1;
+        let rev = i.photo.gesture_rev;
+        let shift = i.state.hue_shift();
+        let mixer_start = std::array::from_fn(|n| i.state.mixer(mixer::IDS[n]));
+        i.photo.gesture = Some(Gesture {
             rev,
-            control,
-            value,
-            last_y: screen_y,
+            press_x: sx,
+            press_y: sy,
+            lock: Lock::Pending,
+            ctrl,
+            alt,
+            neutral: !has_colour(rgb),
+            weights: edit_weights(band_weights(sample.hue, shift)),
+            mixer_start,
+            tone_control: probe.control,
+            tone_value: i.state.get(probe.control),
+            frame,
         });
         drop(i);
+        ui.set_gesture_live(true);
+        ui.set_tone_dragging(false);
+        ui.set_colour_dragging(false);
+        ui.set_gesture_note(false);
         ui.set_tone_mask(Image::default());
-        ui.set_tone_dragging(true);
-        ui.set_tone_text(
-            format!("{} {}", spec(control).label, format_value(control, value)).into(),
-        );
-        let _ = self.worker.tx.send(Req::ToneMask {
-            rev,
-            frame,
-            control,
-        });
+        ui.set_colour_mask(Image::default());
     }
 
-    fn move_tone(&self, y: f32, fine: bool) {
-        let (id, value) = {
+    fn move_canvas(&self, x: f32, y: f32, shift: bool) {
+        enum Kind { Tone, Colour, Rejected }
+        struct Step {
+            kind: Kind,
+            tone: Option<(ControlId, f64)>,
+            colour: Option<[f64; 24]>,
+            text: String,
+            mask_tone: Option<(u64, Arc<ImageF32>, ControlId)>,
+            mask_colour: Option<(u64, Arc<ImageF32>, [f64; 8])>,
+        }
+        let step = {
             let mut i = self.inner.borrow_mut();
-            let Some(tone) = i.photo.tone.as_mut() else {
-                return;
-            };
-            let sp = spec(tone.control);
-            let scale = if tone.control == ControlId::Exposure {
-                0.01
-            } else {
-                0.5
-            };
-            let delta = f64::from(tone.last_y - y) * scale * if fine { 0.1 } else { 1.0 };
-            tone.last_y = y;
-            tone.value = (tone.value + delta).clamp(sp.min, sp.max);
-            (tone.control, tone.value)
+            let Some(g) = i.photo.gesture.as_mut() else { return };
+            let mut just_locked = false;
+            if matches!(g.lock, Lock::Pending) {
+                let dx = x - g.press_x;
+                let dy = y - g.press_y;
+                if dx.hypot(dy) < AXIS_LOCK_PX {
+                    return;
+                }
+                just_locked = true;
+                if g.ctrl || g.alt || dx.abs() >= dy.abs() {
+                    if g.neutral {
+                        g.lock = Lock::Rejected;
+                    } else {
+                        let channel = if g.ctrl {
+                            MixerChannel::Hue
+                        } else if g.alt {
+                            MixerChannel::Lum
+                        } else {
+                            MixerChannel::Sat
+                        };
+                        g.lock = Lock::Colour { channel, last_x: g.press_x, values: g.mixer_start };
+                    }
+                } else {
+                    g.lock = Lock::Tone { control: g.tone_control, last_y: g.press_y, value: g.tone_value };
+                }
+            }
+            let weights = g.weights;
+            let start = g.mixer_start;
+            let rev = g.rev;
+            let frame = just_locked.then(|| g.frame.clone());
+            let fine = if shift { DRAG_FINE } else { 1.0 };
+            match &mut g.lock {
+                Lock::Pending => return,
+                Lock::Rejected => Step {
+                    kind: Kind::Rejected,
+                    tone: None,
+                    colour: None,
+                    text: NO_COLOUR.into(),
+                    mask_tone: None,
+                    mask_colour: None,
+                },
+                Lock::Tone { control, last_y, value } => {
+                    let id = *control;
+                    let scale = if id == ControlId::Exposure { 0.01 } else { DRAG_PER_PX };
+                    let delta = f64::from(*last_y - y) * scale * fine;
+                    *last_y = y;
+                    let sp = spec(id);
+                    *value = (*value + delta).clamp(sp.min, sp.max);
+                    let v = *value;
+                    Step {
+                        kind: Kind::Tone,
+                        tone: Some((id, v)),
+                        colour: None,
+                        text: format!("{} {}", spec(id).label, format_value(id, round3(v))),
+                        mask_tone: frame.map(|frame| (rev, frame, id)),
+                        mask_colour: None,
+                    }
+                }
+                Lock::Colour { channel, last_x, values } => {
+                    let channel = *channel;
+                    let delta = f64::from(x - *last_x) * DRAG_PER_PX * fine;
+                    *last_x = x;
+                    for band in Band::ALL {
+                        let w = weights[band as usize];
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let id = MixerId::new(band, channel);
+                        let idx = mixer::index(id);
+                        let sp = mixer::spec(id);
+                        values[idx] = (values[idx] + w * delta).clamp(sp.min, sp.max);
+                    }
+                    let now = *values;
+                    Step {
+                        kind: Kind::Colour,
+                        tone: None,
+                        colour: Some(now),
+                        text: colour_readout(channel, &start, &now, &weights),
+                        mask_tone: None,
+                        mask_colour: frame.map(|frame| (rev, frame, weights)),
+                    }
+                }
+            }
         };
-        self.control_live(control_index(id), value);
+        match step.kind {
+            Kind::Tone => {
+                let (id, value) = step.tone.unwrap();
+                self.control_live(control_index(id), value);
+            }
+            Kind::Colour => self.write_mixer_live(&step.colour.unwrap()),
+            Kind::Rejected => {}
+        }
+        if let Some((rev, frame, control)) = step.mask_tone {
+            let _ = self.worker.tx.send(Req::ToneMask { rev, frame, control });
+        }
+        if let Some((rev, frame, weights)) = step.mask_colour {
+            let _ = self.worker.tx.send(Req::ColourMask { rev, frame, weights });
+        }
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_tone_text(
-                format!("{} {}", spec(id).label, format_value(id, self.value(id))).into(),
-            );
+            ui.set_tone_dragging(matches!(step.kind, Kind::Tone));
+            ui.set_colour_dragging(matches!(step.kind, Kind::Colour));
+            ui.set_gesture_note(matches!(step.kind, Kind::Rejected));
+            ui.set_tone_text(step.text.into());
         }
     }
 
-    fn end_tone(&self, commit: bool) {
-        let tone = self.inner.borrow_mut().photo.tone.take();
-        let Some(tone) = tone else { return };
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_tone_dragging(false);
-            ui.set_tone_mask(Image::default());
-        }
-        if commit {
-            self.control_commit(control_index(tone.control), tone.value);
-        } else {
-            let committed = self.inner.borrow().history.as_ref().map(|h| h.current());
-            if let Some(state) = committed {
-                self.apply_state(state);
+    fn end_canvas(&self, commit: bool) {
+        let gesture = self.inner.borrow_mut().photo.gesture.take();
+        self.clear_gesture_chrome();
+        let Some(gesture) = gesture else { return };
+        let edited = matches!(gesture.lock, Lock::Tone { .. } | Lock::Colour { .. });
+        if !commit || !edited {
+            if !commit && edited {
+                let committed = self.inner.borrow().history.as_ref().map(|h| h.current());
+                if let Some(state) = committed {
+                    self.apply_state(state);
+                }
             }
+            return;
         }
+        match gesture.lock {
+            Lock::Tone { control, value, .. } => self.control_commit(control_index(control), value),
+            Lock::Colour { values, .. } => {
+                {
+                    let mut i = self.inner.borrow_mut();
+                    for id in mixer::IDS {
+                        i.state.set_mixer(id, round3(values[mixer::index(id)]));
+                    }
+                }
+                self.commit_current();
+            }
+            Lock::Pending | Lock::Rejected => {}
+        }
+    }
+
+    fn clear_gesture_chrome(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_gesture_live(false);
+            ui.set_tone_dragging(false);
+            ui.set_colour_dragging(false);
+            ui.set_gesture_note(false);
+            ui.set_tone_mask(Image::default());
+            ui.set_colour_mask(Image::default());
+        }
+    }
+
+    /// Weights of the inspector probe, when that pixel is above the chroma gate.
+    pub(super) fn probe_weights(&self) -> Option<[f64; 8]> {
+        let frame = self.probe_frame()?;
+        let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
+        let rgb = pixel(&frame, (x.min(frame.w - 1), y.min(frame.h - 1)));
+        let sample = sample_ucs(rgb);
+        if !has_colour(rgb) {
+            return None;
+        }
+        let shift = self.inner.borrow().state.hue_shift();
+        Some(edit_weights(band_weights(sample.hue, shift)))
+    }
+
+    pub(super) fn sky_weights(&self) -> [f64; 8] {
+        self.probe_weights().unwrap_or_else(mixer::sky_fallback_weights)
+    }
+
+    fn nudge_colour(&self, dir: i32, shift: bool, ctrl: bool, alt: bool) {
+        if dir == 0 || self.inner.borrow().before_held || !self.is_loaded() {
+            return;
+        }
+        let channel = if ctrl { MixerChannel::Hue } else if alt { MixerChannel::Lum } else { MixerChannel::Sat };
+        let Some(weights) = self.probe_weights() else {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_gesture_note(true);
+                ui.set_tone_text(NO_COLOUR.into());
+            }
+            return;
+        };
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_gesture_note(false);
+        }
+        let step = mixer::spec(MixerId::new(Band::Red, channel)).step * if shift { 10.0 } else { 1.0 } * f64::from(dir);
+        self.edit(|s| {
+            for band in Band::ALL {
+                let w = weights[band as usize];
+                if w.abs() < mixer::WEIGHT_FLOOR {
+                    continue;
+                }
+                let id = MixerId::new(band, channel);
+                s.set_mixer(id, round3(s.mixer(id) + w * step));
+            }
+        });
     }
 
     fn nudge_tone(&self, delta: i32) {

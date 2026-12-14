@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Semantic control registry and composition into darktable native params"
 
 [dependencies]
+lx-chroma = { path = "../lx-chroma" }
 
 [dev-dependencies]
 lx-core = { path = "../lx-core" }

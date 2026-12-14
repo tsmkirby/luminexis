@@ -1,4 +1,4 @@
-# Semantic controls: Basic, White Balance and Rendering (mapping version 2)
+# Semantic controls: Basic, White Balance, Rendering and Color Mixer (mapping version 3)
 
 Crate: `luminexis/crates/lx-semantic` (registry data in `src/lib.rs`, WB in `src/wb.rs`, parser in `src/command.rs`).
 Source: darktable 5.6.2, `spikes/s4_dt_build/src/src/` (read-only). Native modules are the project default mapper chain:
@@ -15,7 +15,8 @@ and "EV" appears only where a native field is physically in EV (exposure, tone e
   `Exclusive`. A test fails otherwise. The only shared fields are `toneequal.deep_blacks` (Shadows + Blacks) and
   `toneequal.whites` (Highlights + Whites).
 - Rendering owns mapper parameters under `rendering.<mapper>.<param>`. Basic owns its existing fields in the table below.
-- Mapping version 2 records the change to Basic Contrast and supports switching characters within the same version.
+- Mapping version 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
+  Version 2 recorded the change to Basic Contrast and character switching.
 
 ## Controls
 
@@ -143,6 +144,56 @@ Sources are `iop/agx.c:98-155,1817-1915,1982-2072,2199-2232,2361-2371`,
 The scene-referred default is Sigmoid. The worker uses native enable flags to select one mapper, leaving every
 mapper's parameter values available when disabled. It captures the actual loaded defaults after preparing the modules,
 including Filmic's image-dependent defaults. Base curve's curve arrays stay in darktable's native parameter block.
+
+## Color Mixer (mapping version 3)
+
+24 controls, `mixer.<band>.{hue,sat,lum}`, over darktable `colorequal`. Bands, in node order: red, orange,
+yellow, green, cyan, blue, lavender, magenta. Only these controls write `colorequal`. `hue_shift` is read into the
+baseline and never written; it moves the nodes and therefore the weights below.
+
+| Channel | Semantic range | Neutral | Step / fine / strip | Native field | Transfer |
+|---|---|---|---|---|---|
+| Hue | −180..180 ° | 0 | 1 / 0.1 / 10 | `hue_<band>` (−180..180, default 0) | native = clamp(loaded + v, −180, 180) |
+| Saturation | −100..100 | 0 | 1 / 0.1 / 25 | `sat_<band>` (0..2, default 1) | native = clamp(loaded + v/100, 0, 2) |
+| Luminance | −100..100 | 0 | 1 / 0.1 / 25 | `bright_<band>` (0..2, default 1) | native = clamp(loaded + v/100, 0, 2) |
+
+Semantic 0 composes no write, so the loaded render stays bit-identical. A non-zero mixer value makes `required_modules`
+include `colorequal`. The worker adds and enables the module then, and disables it again when the edit returns to
+neutral, the same pattern as the tone equalizer (the module is not an identity merely by being present).
+
+The diagnostic basis is `colorequal`'s periodic radial basis, not a hand-made tent. Node `k` sits at
+`deg2rad(k * 360/8 + hue_shift + 20)` (`_get_hue_node`, `colorequal.c:1642-1646`, `ANGLE_SHIFT` at 437-441).
+Smoothing is `M_PI` for saturation, brightness, and the hue LUT at the default `smoothing_hue` of 1
+(`commit_params`, `colorequal.c:1805-1822`). The kernel is the one in `_periodic_RBF_interpolate`
+(`colorequal.c:1654-1707`): `m = ceil(3 * sqrt(smoothing))` cosine terms, `coeff(l) = exp(−l² / smoothing)`,
+`kernel = exp(Σ coeff · cos(l · |hue − node|))`. `band_weights` is `A⁻¹ φ(hue)` with `A_ij = kernel(node_i, node_j)`.
+At a node that vector is 1 on that band and 0 elsewhere, and the eight weights sum to about 1 (measured
+0.9985..1.0000 around the circle). A midpoint is not 0.5/0.5: it is about 0.598 on each neighbour, then −0.127,
++0.036, −0.007. Up to four bands exceed 0.05. That full vector is diagnostic only.
+
+A drag, a key nudge, and `sky` do not apply it. They keep positive weights ≥ 0.10, at most the three strongest.
+The survivors are scaled by `α = 1 / Σ kept b_i²`, where `b` is the full basis at the sampled hue, so
+`Σ b_i · w_i = 1`. Adding `w_i · d` to node `i` therefore moves the colorequal curve at that hue by `d`. The
+scale is that basis dot product. It is not a renormalisation that forces the kept weights to sum to 1: at a
+midpoint the two kept basis weights sum to about 1.20, `α` is about 1.40, and each gesture weight is about 0.84.
+The negative lobes stay put, so the readout, the mixer dots, and the history step name only the kept bands.
+
+Hue is darktable UCS 22 `atan2(V, U)` (`colorspaces_inline_conversions.h`, `dt_UCS_LUV_to_JCH`, 1314-1321), the angle
+the LUT is built for (`colorequal.c:1685-1692`). The sample is the displayed linear Rec.2020 float: `input_matrix =
+XYZ_D50_to_D65_CAT16 × Rec.2020 matrix_in` (`colorequal.c:1005`, CAT16 at `chromatic_adaptation.h:375-378`). White is
+the module default `exp2(white_level)` with `white_level` 1, so Y = 2. This is the display-referred preview, not the
+scene-linear buffer the module sees inside the pipe.
+
+The neutral gate is OKLab chroma of that same preview (`lx_chroma::colour::linear_rec2020_to_oklab`, chroma
+`hypot(a, b)`), threshold 0.05. It is not the inspector's UCS neutral cut. 0.02 was the starting point; on the
+Nikon D750 fit render the ball centre is 0.021 and the strongest cyan/blue pixel is 0.039, so 0.02 still edits
+that metal as cyan/blue, while the saturated cloth is 0.087–0.105 and the brass is 0.215. 0.05 sits in that gap.
+Pixels under the threshold do not edit. The probe table is in `docs/tasks/P4-08-result.md` (P4-08b).
+
+`sky` in the command bar (`sky hue +5`) splits a relative delta across the inspector probe's kept bands with these
+gesture weights. With no coloured probe it falls back to cyan 0.5 and blue 0.5. An absolute `sky` sets every kept
+band to that value and leaves the others. `aqua` is cyan and `purple` is lavender. `sat 500` and `less saturation`
+stay Basic Saturation.
 
 ## Calibration data (P2-03, Nikon D750 NEF, Fit 1200, linear Rec.2020)
 Mean EV change of luma over a region chosen by baseline scene luminance (tap `pre:channelmixerrgb`, EV from 1.0). `scene` = the

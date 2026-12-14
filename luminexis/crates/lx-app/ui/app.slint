@@ -153,7 +153,7 @@ export component MainWindow inherits Window {
     out property <length> photo-y: photo.absolute-position.y;
     out property <length> photo-w: photo.width;
     out property <length> photo-h: photo.height;
-    property <int> photo-mode; // 0 browse, 1 inspect, 2 tone touch
+    in-out property <int> photo-mode; // 0 browse, 1 inspect, 2 tone touch, 3 colour touch
     property <int> surround: 1;
     in property <float> probe-x: 0.5;
     in property <float> probe-y: 0.5;
@@ -165,9 +165,18 @@ export component MainWindow inherits Window {
     in property <[int]> mini-rows;
     in property <float> mini-x;
     in property <float> mini-y;
+    in-out property <bool> gesture-live;
     in property <bool> tone-dragging;
     in property <image> tone-mask;
     in property <string> tone-text;
+    in property <bool> colour-dragging;
+    in property <image> colour-mask;
+    in property <bool> gesture-note;
+    in property <[RowData]> mixer-rows;
+    in-out property <bool> mixer-open;
+    in-out property <int> mixer-tab: 1;
+    in property <int> mixer-changed;
+    property <[string]> mixer-tabs: ["Hue", "Saturation", "Luminance", "All"];
     in property <bool> strip-open;
     in property <string> strip-title;
     in property <[VariantTile]> strip-tiles;
@@ -202,10 +211,15 @@ export component MainWindow inherits Window {
     callback probe-hover(float, float);
     callback probe-open(float, float);
     callback probe-move(int, int);
-    callback tone-start(float, float, float);
-    callback tone-move(float, bool);
-    callback tone-end(bool);
+    callback canvas-press(float, float, float, float, bool, bool);
+    callback canvas-move(float, float, bool);
+    callback canvas-release(bool);
     callback tone-nudge(int);
+    callback colour-nudge(int, bool, bool, bool);
+    callback mixer-live(int, float);
+    callback mixer-commit(int, float);
+    callback mixer-reset(int);
+    callback mixer-typed(int, string);
     callback variation-open(int);
     callback variation-wheel(int);
     callback variation-apply(int);
@@ -213,7 +227,7 @@ export component MainWindow inherits Window {
     callback command-preview(string);
 
     function set-mode(mode: int) {
-        if (root.tone-dragging) { root.tone-end(false); }
+        if (root.gesture-live) { root.canvas-release(false); }
         root.photo-mode = root.photo-mode == mode ? 0 : mode;
         root.mini-open = false;
         root.probe-keyboard = root.photo-mode == 1;
@@ -254,6 +268,11 @@ export component MainWindow inherits Window {
         }
     }
     // Focus the slider of Basic row `i` (0 = Temp ... 9 = Saturation); 10 opens the preset list.
+    public function reveal-mixer() {
+        root.mixer-open = true;
+        root.mixer-tab = 1;
+        right-scroll.content-y = min(0px, right-scroll.visible-height - right-scroll.content-height);
+    }
     public function focus-row(i: int) {
         if (i == 0) { r0.focus-slider(); } if (i == 1) { r1.focus-slider(); } if (i == 2) { r2.focus-slider(); }
         if (i == 3) { r3.focus-slider(); } if (i == 4) { r4.focus-slider(); } if (i == 5) { r5.focus-slider(); }
@@ -264,6 +283,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (e.text == Key.Alt) { return accept; }
             if (root.compare-open) {
                 if (e.text == Key.Escape) { root.compare-close-requested(); return accept; }
                 if (e.text == Key.Return) {
@@ -291,15 +311,20 @@ export component MainWindow inherits Window {
                     return accept;
                 }
             }
-            if (root.tone-dragging) {
-                if (e.text == Key.Escape) { root.tone-end(false); }
+            if (root.gesture-live) {
+                if (e.text == Key.Escape) { root.canvas-release(false); }
                 return accept;
             }
             if (e.text == Key.Escape && root.mini-open) { root.mini-open = false; keys.focus(); return accept; }
+            if (root.photo-mode == 3 && (e.text == Key.LeftArrow || e.text == Key.RightArrow)) {
+                root.colour-nudge(e.text == Key.RightArrow ? 1 : -1, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
+                return accept;
+            }
             if (!e.modifiers.control && !e.modifiers.alt) {
                 if (e.text == "r" || e.text == "R") { root.compare-open-requested(); return accept; }
                 if (e.text == "i" || e.text == "I") { root.set-mode(1); return accept; }
                 if (e.text == "t" || e.text == "T") { root.set-mode(2); return accept; }
+                if (e.text == "c" || e.text == "C") { root.set-mode(3); return accept; }
                 if (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.LeftArrow || e.text == Key.RightArrow) {
                     if (root.photo-mode == 2 && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
                         root.tone-nudge((e.text == Key.UpArrow ? 1 : -1) * (e.modifiers.shift ? 10 : 1));
@@ -324,6 +349,7 @@ export component MainWindow inherits Window {
             reject
         }
         key-released(e) => {
+            if (e.text == Key.Alt) { return accept; }
             if (e.text == "\\") { root.before-key(false); return accept; }
             reject
         }
@@ -408,6 +434,10 @@ export component MainWindow inherits Window {
                             x: photo.x; y: photo.y; width: photo.width; height: photo.height;
                             source: root.tone-mask; image-fit: fill;
                         }
+                        if root.colour-dragging: Image {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            source: root.colour-mask; image-fit: fill;
+                        }
                         if !root.has-image: Text {
                             text: root.message == "" ? "Loading..." : root.message;
                             color: Tokens.bg-app;
@@ -436,18 +466,21 @@ export component MainWindow inherits Window {
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
-                                    if (self.on-photo && root.photo-mode == 2) {
-                                        root.tone-start(self.px, self.py, self.mouse-y / 1px);
+                                    if (self.on-photo && root.photo-mode != 1) {
+                                        root.gesture-live = true;
+                                        root.canvas-press(self.px, self.py, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.alt);
                                     } else if (self.on-photo && root.photo-mode == 1) {
                                         root.probe-open(self.px, self.py);
                                     }
                                 }
-                                if (root.tone-dragging && e.kind == PointerEventKind.move) { root.tone-move(self.mouse-y / 1px, e.modifiers.alt); }
-                                if (root.tone-dragging && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                    root.tone-move(self.mouse-y / 1px, e.modifiers.alt);
-                                    root.tone-end(true);
+                                if (root.gesture-live && e.kind == PointerEventKind.move) {
+                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift);
                                 }
-                                if (root.tone-dragging && e.kind == PointerEventKind.cancel) { root.tone-end(false); }
+                                if (root.gesture-live && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift);
+                                    root.canvas-release(true);
+                                }
+                                if (root.gesture-live && e.kind == PointerEventKind.cancel) { root.canvas-release(false); }
                             }
                         }
                         if root.has-image && root.photo-mode == 1 && !root.strip-open && !root.compare-open && !root.mini-open
@@ -467,7 +500,7 @@ export component MainWindow inherits Window {
                                 Text { text: "Mask · Global   ·   Click for controls"; color: Tokens.text-dim; }
                             }
                         }
-                        if root.tone-dragging: Rectangle {
+                        if root.tone-dragging || root.colour-dragging || root.gesture-note: Rectangle {
                             width: tone-label.preferred-width + 20px; height: 28px;
                             x: clamp(photo-touch.mouse-x + (photo-touch.mouse-x + self.width + 16px > canvas.width ? -self.width - 16px : 16px), 0px, canvas.width - self.width);
                             y: clamp(photo-touch.mouse-y - 36px, 0px, canvas.height - self.height);
@@ -531,8 +564,8 @@ export component MainWindow inherits Window {
                                         border-width: k == root.compare-selected ? 2px : 1px;
                                         border-color: k == root.compare-selected ? Tokens.focus : Tokens.border;
                                         if tile.status == "": Image {
-                                            x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 28px;
-                                            source: tile.image; image-fit: contain;
+                                            x: 0px; y: 0px; width: parent.width; height: parent.height - 24px;
+                                            source: tile.image; image-fit: cover;
                                         }
                                         if tile.status != "": Text {
                                             height: parent.height - 25px; text: tile.status; color: Tokens.text-dim;
@@ -620,6 +653,7 @@ export component MainWindow inherits Window {
                             if root.width >= 1330px: ToggleButton { label: "Change map"; }
                             ToggleButton { label: "⊕ Inspector (I)"; placeholder: false; on: root.photo-mode == 1; toggled => { root.set-mode(1); } }
                             ToggleButton { label: "Tone Touch (T)"; placeholder: false; on: root.photo-mode == 2; toggled => { root.set-mode(2); } }
+                            ToggleButton { label: "Colour (C)"; placeholder: false; on: root.photo-mode == 3; toggled => { root.set-mode(3); } }
                             Rectangle { horizontal-stretch: 1; }
                             Rectangle {
                                 width: 124px; background: Tokens.bg-raised; border-radius: 3px;
@@ -749,7 +783,43 @@ export component MainWindow inherits Window {
                         }
                         SectionHeader { label: "Tone"; }
                         SectionHeader { label: "Curves"; }
-                        SectionHeader { label: "Mixer"; }
+                        RenderingAction {
+                            label: (root.mixer-open ? "v" : ">") + "  Mixer" + (root.mixer-changed > 0 ? "  ·  " + root.mixer-changed : "");
+                            activated => { root.mixer-open = !root.mixer-open; }
+                        }
+                        if root.mixer-open: VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 4px;
+                                for label[i] in root.mixer-tabs: Rectangle {
+                                    height: 22px; horizontal-stretch: 1;
+                                    background: root.mixer-tab == i ? Tokens.bg-raised : transparent;
+                                    border-width: 1px;
+                                    border-color: root.mixer-tab == i ? Tokens.focus : Tokens.border;
+                                    border-radius: 3px;
+                                    Text {
+                                        text: label;
+                                        color: root.mixer-tab == i ? Tokens.text : Tokens.text-dim;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.mixer-tab = i; } }
+                                }
+                            }
+                            for row[i] in root.mixer-rows: Rectangle {
+                                property <bool> shown: root.mixer-tab == 3 || Math.floor(i / 8) == root.mixer-tab;
+                                visible: shown;
+                                height: shown ? Tokens.row-h : 0px;
+                                clip: true;
+                                if shown: CtlRow {
+                                    idx: i; d: row;
+                                    label-width: 96px;
+                                    c-live(n, v) => { root.mixer-live(n, v); }
+                                    c-committed(n, v) => { root.mixer-commit(n, v); }
+                                    c-reset(n) => { root.mixer-reset(n); }
+                                    c-typed(n, t) => { root.mixer-typed(n, t); self.focus-slider(); }
+                                }
+                            }
+                        }
                         SectionHeader { label: "Grading"; }
                         SectionHeader { label: "Detail"; }
                         SectionHeader { label: "Lens"; }

@@ -3,6 +3,7 @@
 //! an unsigned number or one written `=n` / `to n` is absolute. `warmer`/`cooler`/`brighter`/`darker`
 //! (+ optional amount), `more|less <control>`, `reset [control|all|wb]`, WB preset names, else `Search`.
 
+use crate::mixer::{Band, MixerChannel};
 use crate::wb::{PRESETS, WbPreset};
 use crate::{ControlId, SPECS, spec};
 
@@ -15,6 +16,10 @@ pub enum Value {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Set { control: ControlId, value: Value },
+    /// One Color Mixer band, e.g. `blue saturation -20`.
+    SetMixer { band: Band, channel: MixerChannel, value: Value },
+    /// `sky` — the caller splits `value` across the probe colour's bands.
+    Sky { channel: MixerChannel, value: Value },
     Preset(WbPreset),
     Reset(ControlId),
     ResetWb,
@@ -54,6 +59,40 @@ fn preset_by_words(s: &str) -> Option<WbPreset> {
     })
 }
 
+fn band_word(w: &str) -> Option<Band> {
+    Some(match w {
+        "red" => Band::Red,
+        "orange" => Band::Orange,
+        "yellow" => Band::Yellow,
+        "green" => Band::Green,
+        "cyan" | "aqua" => Band::Cyan,
+        "blue" => Band::Blue,
+        "lavender" | "purple" => Band::Lavender,
+        "magenta" => Band::Magenta,
+        _ => return None,
+    })
+}
+
+fn channel_word(w: &str) -> Option<MixerChannel> {
+    Some(match w {
+        "hue" => MixerChannel::Hue,
+        "saturation" | "sat" => MixerChannel::Sat,
+        "luminance" | "lum" | "brightness" | "bright" => MixerChannel::Lum,
+        _ => return None,
+    })
+}
+
+/// `<band|sky> <hue|saturation|luminance> <number>`. `aqua` is cyan and `purple` is lavender.
+fn parse_mixer(toks: &[&str]) -> Option<Command> {
+    let [name, channel, number] = toks else { return None };
+    let channel = channel_word(channel)?;
+    let value = parse_number(number)?;
+    if *name == "sky" {
+        return Some(Command::Sky { channel, value });
+    }
+    Some(Command::SetMixer { band: band_word(name)?, channel, value })
+}
+
 fn parse_number(tok: &str) -> Option<Value> {
     let t = tok.trim_end_matches(['%', 'k']);
     if let Some(rest) = t.strip_prefix('=') {
@@ -74,6 +113,9 @@ pub fn parse_command(input: &str) -> Command {
     }
     let toks: Vec<&str> = lower.split_whitespace().collect();
 
+    if let Some(cmd) = parse_mixer(&toks) {
+        return cmd;
+    }
     if toks[0] == "reset" {
         return match toks.get(1).copied() {
             None | Some("all") => Command::ResetAll,
