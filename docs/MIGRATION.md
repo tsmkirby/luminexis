@@ -74,6 +74,18 @@ Three subscriptions:
 
 Sonnet is no longer used.
 
+## When a subscription hits its limit
+The ChatGPT/Codex usage limit was first hit on 2026-12-14 (reset 18:41). **Never buy credits.** Re-route instead:
+
+| Codex agent | Fallback | Notes |
+|---|---|---|
+| Sol | Grok (Cursor) | Grok can build and test, so it finishes the work itself |
+| Luna | DeepSeek `-medium` (Cursor), or Grok for numerics | |
+| Terra | a Haiku subagent reading the screenshots, or wait for the reset | the visual judgement is weaker |
+
+An unfinished Codex task leaves partial edits and no result file. The fallback agent must first inventory what exists
+(`git status`, the spec) and then finish it.
+
 ## Agent environment notes
 - Codex sandboxes (Luna, Sol, Terra) cannot see cargo or Python. After each Codex implementation task, a DeepSeek run
   builds and tests the result.
