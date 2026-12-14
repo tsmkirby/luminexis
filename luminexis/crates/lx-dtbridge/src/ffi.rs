@@ -61,8 +61,9 @@ pub(crate) type ProcessCb = unsafe extern "C" fn(
     i32,
     *const c_void,
     usize,
+    *mut f32,
     *mut c_void,
-);
+) -> i32;
 type SwapFn = unsafe extern "C" fn(*const c_char, ProcessCb, *mut c_void) -> i32;
 type UnswapFn = unsafe extern "C" fn(*const c_char) -> i32;
 

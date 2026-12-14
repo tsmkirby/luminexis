@@ -1,4 +1,4 @@
-//! One thread owns the darktable singleton. `Engine` is `Send + Sync`.
+﻿//! One thread owns the darktable singleton. `Engine` is `Send + Sync`.
 
 use crate::ffi::{self, Bridge, CRoi, FfiError};
 use lx_core::ImageF32;
@@ -46,6 +46,20 @@ pub struct ProcessArgs<'a> {
     pub iscale: f32,
     pub channels: i32,
     pub data: &'a [u8],
+    /// The pipe's `processed_maximum` (4 floats). An op that the stock module
+    /// makes scale it must do so here, as the module's own process does.
+    pub pipe_state: &'a mut [f32],
+}
+
+/// What a swapped process did with one piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    /// `output` holds the result.
+    Done,
+    /// The op declines this piece. darktable's own `process_plain` then runs
+    /// instead, exactly as if the module were not swapped. This is the only
+    /// fallback to the stock process.
+    FallBackToStock,
 }
 
 /// Full resolution uses darktable's high-quality export. `Fit` is the early
@@ -163,7 +177,7 @@ enum Req {
     },
     Swap {
         op: String,
-        func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+        func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
         reply: Sender<Result<(), Error>>,
     },
     Unswap {
@@ -199,7 +213,7 @@ struct State {
 }
 
 struct Hook {
-    func: RwLock<Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>>,
+    func: RwLock<Arc<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>>,
 }
 
 struct Inner {
@@ -376,11 +390,13 @@ impl Engine {
     /// The callback runs on the thread darktable uses for that piece, with
     /// the swap table's reader lock held. It must not call back into this
     /// engine. A second call for the same op replaces the callback. The
-    /// module is kept off OpenCL, and the preview cache is flushed.
+    /// module is kept off OpenCL, and the preview cache is flushed. Returning
+    /// [`ProcessOutcome::FallBackToStock`] makes darktable run the module's
+    /// own CPU process for that piece.
     pub fn swap_process(
         &self,
         op: &str,
-        process: Box<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+        process: Box<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
     ) -> Result<(), Error> {
         let op = op.to_string();
         let func = Arc::from(process);
@@ -590,7 +606,7 @@ fn dispatch(state: &mut State, req: Req) {
 fn install_swap(
     state: &mut State,
     op: &str,
-    func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) + Send + Sync>,
+    func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
 ) -> Result<(), Error> {
     if let Some(hook) = state.hooks.get(op) {
         *hook.func.write().unwrap_or_else(|err| err.into_inner()) = func;
@@ -649,6 +665,9 @@ fn plane_len(width: i32, height: i32, channels: i32) -> Option<usize> {
 /// Safety: `user` is a `Hook` kept alive by the shim's reader lock, which is
 /// held for this whole call. `in_ptr` / `out_ptr` cover `roi * channels` floats
 /// when the counts are non-zero. `data` covers `data_size` bytes.
+///
+/// Returns 0 when the callback wrote the output, or 1 to let darktable run the
+/// module's own CPU process for this piece.
 unsafe extern "C" fn process_trampoline(
     in_ptr: *const f32,
     out_ptr: *mut f32,
@@ -658,22 +677,23 @@ unsafe extern "C" fn process_trampoline(
     channels: i32,
     data: *const c_void,
     data_size: usize,
+    pipe_state: *mut f32,
     user: *mut c_void,
-) {
+) -> i32 {
     if user.is_null() || roi_in.is_null() || roi_out.is_null() {
-        return;
+        return 1;
     }
     let hook = unsafe { &*(user as *const Hook) };
     let ri = unsafe { &*roi_in };
     let ro = unsafe { &*roi_out };
     let Some(in_n) = plane_len(ri.width, ri.height, channels) else {
-        return;
+        return 1;
     };
     let Some(out_n) = plane_len(ro.width, ro.height, channels) else {
-        return;
+        return 1;
     };
     if (in_n > 0 && in_ptr.is_null()) || (out_n > 0 && out_ptr.is_null()) {
-        return;
+        return 1;
     }
     let input = if in_n == 0 {
         &[]
@@ -690,6 +710,12 @@ unsafe extern "C" fn process_trampoline(
     } else {
         unsafe { std::slice::from_raw_parts(data as *const u8, data_size) }
     };
+    // `pipe_state` is the pipe's processed_maximum: 4 floats, never null.
+    let pipe = if pipe_state.is_null() {
+        &mut [][..]
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(pipe_state, 4) }
+    };
     let func = {
         let guard = hook.func.read().unwrap_or_else(|err| err.into_inner());
         Arc::clone(&guard)
@@ -703,12 +729,18 @@ unsafe extern "C" fn process_trampoline(
             iscale,
             channels,
             data: bytes,
-        });
+            pipe_state: pipe,
+        })
     };
-    if panic::catch_unwind(AssertUnwindSafe(run)).is_err() {
-        eprintln!("[lx-dtbridge] swapped process panicked; copying the input through");
-        let n = input.len().min(output.len());
-        output[..n].copy_from_slice(&input[..n]);
+    match panic::catch_unwind(AssertUnwindSafe(run)) {
+        Ok(ProcessOutcome::Done) => 0,
+        Ok(ProcessOutcome::FallBackToStock) => 1,
+        Err(_) => {
+            // A panicking op must not leave a half-written buffer behind; the
+            // stock process is the only safe result.
+            eprintln!("[lx-dtbridge] swapped process panicked; falling back to the stock process");
+            1
+        }
     }
 }
 

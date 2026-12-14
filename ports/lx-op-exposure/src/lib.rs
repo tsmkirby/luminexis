@@ -32,6 +32,21 @@ pub struct Data {
     pub deflicker: bool,
 }
 
+impl Data {
+    /// The values darktable keeps in the committed `dt_iop_exposure_data_t`
+    /// (`exposure.c:104-109`): the four fields `commit_params` copies (`:611-614`),
+    /// its `deflicker` flag (`:629-641`) and the effective `exposure` it derives
+    /// (`:620-627`). `black` and `exposure` are already bias-compensated, so
+    /// neither [`Params`] nor [`ImageBias`] is needed here.
+    ///
+    /// `mode` is not part of the committed values: C never writes the internal
+    /// struct's `mode`, it stays 0 (MANUAL), and [`process`] ignores it.
+    pub fn from_committed(black: f32, exposure: f32, deflicker_percentile: f32,
+                          deflicker_target_level: f32, deflicker: bool) -> Self {
+        Data { mode: 0, black, exposure, deflicker_percentile, deflicker_target_level, deflicker }
+    }
+}
+
 /// Mirrors v7 commit_params. Deflicker is enabled only for eligible raw u16 mono input.
 pub fn commit_params(p: &Params, image: ImageBias, is_raw: bool, channels: u32,
                      uint16: bool) -> Data {
@@ -87,5 +102,34 @@ mod tests {
         assert_eq!(black_scale(&positive).1, 1.0f64 as f32 / 2.0f32.powi(-18));
         let negative=commit_params(&params(-18.0,0.0,false,false),ImageBias{exposure_bias:None,highlight_preservation:0.0},false,4,false);
         assert_eq!(black_scale(&negative).1, (1.0f64 / 262144.0) as f32);
+    }
+    /// The committed-struct constructor must equal `commit_params` followed by
+    /// reading the struct back, for the same params and image.
+    #[test] fn from_committed_matches_commit() {
+        let image = ImageBias { exposure_bias: Some(0.5), highlight_preservation: 0.33 };
+        for &(ev, black, cb, ch, is_raw, channels, uint16) in &[
+            (0.7f32, -0.000244140625f32, true, true, true, 1u32, true),
+            (-1.0, 0.1, false, false, true, 1, true),
+            (2.0, -0.5, true, false, false, 4, false),
+            (0.0, 0.0, false, true, true, 3, true),
+        ] {
+            let p = params(ev, black, cb, ch);
+            let c = commit_params(&p, image, is_raw, channels, uint16);
+            let d = Data::from_committed(c.black, c.exposure, c.deflicker_percentile,
+                                         c.deflicker_target_level, c.deflicker);
+            assert_eq!(d.black, c.black);
+            assert_eq!(d.exposure, c.exposure);
+            assert_eq!(d.deflicker_percentile, c.deflicker_percentile);
+            assert_eq!(d.deflicker_target_level, c.deflicker_target_level);
+            assert_eq!(d.deflicker, c.deflicker);
+            assert_eq!(black_scale(&d), black_scale(&c));
+            let src: Vec<f32> = (0..64).map(|i| (i as f32 - 20.0) * 0.03125).collect();
+            let (mut a, mut b) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            process(&c, &src, 16, 4, &mut a);
+            process(&d, &src, 16, 4, &mut b);
+            let (ba, bb): (Vec<u32>, Vec<u32>) =
+                (a.iter().map(|v| v.to_bits()).collect(), b.iter().map(|v| v.to_bits()).collect());
+            assert_eq!(ba, bb);
+        }
     }
 }

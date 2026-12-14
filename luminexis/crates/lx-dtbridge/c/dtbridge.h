@@ -90,12 +90,20 @@ typedef struct dtb_roi
    in_ptr / out_ptr are packed float buffers of roi_*->width * height * channels
    (channels is piece->colors). data is piece->data; data_size is the CRT
    allocation size (_msize), which is at least the struct and may be rounded
-   up. user is the pointer passed to dtb_swap_process.
+   up. pipe_state points at the pipe's dt_iop_buffer_dsc_t.processed_maximum
+   (4 floats, never NULL) so an op can apply its own scaling to the pipe state,
+   as the module's process does. user is the pointer passed to
+   dtb_swap_process.
+   Return 0 if out_ptr and the pipe state hold the result. Return non-zero to
+   decline this piece: the module's own process_plain then runs instead,
+   exactly as if it were not swapped (this is the only fallback to the stock
+   process, and it also restores any pipe state the callback did not update).
    Called with the swap table's reader lock held. Must not call dtb_*. */
-typedef void (*dtb_process_fn)(const float *in_ptr, float *out_ptr,
-                               const dtb_roi *roi_in, const dtb_roi *roi_out,
-                               float iscale, int32_t channels,
-                               const void *data, size_t data_size, void *user);
+typedef int32_t (*dtb_process_fn)(const float *in_ptr, float *out_ptr,
+                                  const dtb_roi *roi_in, const dtb_roi *roi_out,
+                                  float iscale, int32_t channels,
+                                  const void *data, size_t data_size,
+                                  float *pipe_state, void *user);
 
 /* Replace op's CPU process_plain with fn. Forces that piece off OpenCL
    (process_cl_ready = FALSE after commit_params). A second call for the

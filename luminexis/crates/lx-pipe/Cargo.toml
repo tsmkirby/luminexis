@@ -9,3 +9,4 @@ description = "Rust pixelpipe ops swapped into darktable's process_plain"
 [dependencies]
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
+lx-op-exposure = { path = "../../../ports/lx-op-exposure" }

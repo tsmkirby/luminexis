@@ -1,12 +1,21 @@
-//! Live swap of sharpen inside darktable's pipe. Originals are only read.
-//! One engine, so this file is run with `--test-threads=1` if more tests are added.
+//! Live swap of sharpen and exposure inside darktable's pipe. Originals are
+//! only read. There is one engine per process, so every test here holds
+//! [`PIPE`]; the swap table and the develop are process-wide state.
 
-use lx_dtbridge::{Engine, ImageF32, ImageId, ProcessArgs, RenderSize};
+use lx_dtbridge::{Engine, ImageF32, ImageId, ProcessArgs, ProcessOutcome, RenderSize};
 use lx_pipe::apply_swap_spec;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+
+/// Serialises the tests in this file. darktable's develop, preview pipe and
+/// swap table are process-wide, so two tests must never render at once.
+static PIPE: Mutex<()> = Mutex::new(());
+
+fn pipe() -> MutexGuard<'static, ()> {
+    PIPE.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 const LEICA: &str = r"C:\Users\tsmki\AppData\Local\Temp\claude\ff880137324c2f54\b3604184-b6e5-4642-8a0b-9a7b4f1e0e71\scratchpad\raw_dl\leica_m10.dng";
 const NIKON: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
@@ -192,7 +201,7 @@ fn render_export(id: ImageId, size: RenderSize) -> ImageF32 {
     engine().render(id, size).unwrap()
 }
 
-fn sentinel(args: ProcessArgs<'_>) {
+fn sentinel(args: ProcessArgs<'_>) -> ProcessOutcome {
     let n = args.input.len().min(args.output.len());
     args.output[..n].copy_from_slice(&args.input[..n]);
     let step = if args.channels > 0 { args.channels as usize } else { 4 };
@@ -201,12 +210,219 @@ fn sentinel(args: ProcessArgs<'_>) {
         args.output[i] = args.input[i] + 50.0;
         i += step;
     }
+    ProcessOutcome::Done
+}
+
+/// Declines every piece, so darktable must run each module's own process.
+/// The result has to be bit-identical to a stock render.
+fn decline(_: ProcessArgs<'_>) -> ProcessOutcome {
+    ProcessOutcome::FallBackToStock
+}
+
+/// One exposure case: EV and the manual black level, both set through
+/// introspection on the committed params (non-zero black on both images).
+struct ExposureCase {
+    ev: f64,
+    nikon_black: f64,
+    leica_black: f64,
+}
+
+const EXPOSURE_CASES: &[ExposureCase] = &[
+    ExposureCase { ev: -1.0, nikon_black: -0.000244140625, leica_black: -0.000244140625 },
+    ExposureCase { ev: 0.7, nikon_black: -0.05, leica_black: -0.05 },
+    ExposureCase { ev: 2.0, nikon_black: 0.02, leica_black: -0.2 },
+];
+
+fn set_exposure(id: ImageId, case: &ExposureCase, black: f64) {
+    let engine = engine();
+    engine.set_param(id, "exposure", "mode", 0.0).unwrap();
+    engine.set_param(id, "exposure", "exposure", case.ev).unwrap();
+    engine.set_param(id, "exposure", "black", black).unwrap();
+}
+
+fn black_for(raw: &Raw, case: &ExposureCase) -> f64 {
+    if raw.name == "nikon_d750" { case.nikon_black } else { case.leica_black }
+}
+
+/// Records the originals and checks afterwards that they are untouched.
+struct Originals(Vec<(String, u64, Vec<(String, u64)>, PathBuf)>);
+
+impl Originals {
+    fn take() -> Self {
+        let mut v = Vec::new();
+        for raw in RAWS {
+            let path = Path::new(raw.path);
+            assert!(path.is_file(), "missing {}", path.display());
+            let (hash, len) = file_sha(path);
+            let names = dir_names(path.parent().unwrap());
+            eprintln!("hash before {} {hash} len {len}", raw.name);
+            v.push((hash, len, names, path.to_path_buf()));
+        }
+        Self(v)
+    }
+
+    fn verify(&self) {
+        for (hash, len, names, path) in &self.0 {
+            let (after, after_len) = file_sha(path);
+            assert_eq!(&after, hash, "original changed: {}", path.display());
+            assert_eq!(after_len, *len);
+            let xmp = {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(".xmp");
+                PathBuf::from(name)
+            };
+            assert!(!xmp.exists(), "sidecar appeared: {}", xmp.display());
+            assert_eq!(
+                dir_names(path.parent().unwrap()),
+                *names,
+                "directory changed: {}",
+                path.parent().unwrap().display()
+            );
+            eprintln!("hash after {} {after}", path.file_name().unwrap().to_string_lossy());
+        }
+    }
+}
+
+/// Renders stock and swapped at `size` on preview and export and requires
+/// 0 RGB bit diffs on both. Returns the swapped export for hashing.
+fn check_pair(raw: &Raw, id: ImageId, label: &str, size: RenderSize) -> (ImageF32, ImageF32) {
+    let engine = engine();
+    let (stock_p, stock_e) = render_pair(id, size);
+    apply_swap_spec(engine, "all").unwrap();
+    let (swap_p, swap_e) = render_pair(id, size);
+    for (path, stock, swapped) in [("preview", &stock_p, &swap_p), ("export", &stock_e, &swap_e)] {
+        let diff = rgb_diff(stock, swapped);
+        eprintln!(
+            "{name} {path} {label} {w}x{h} rgb_bit_diffs={bits} alpha_bit_diffs={alpha} sha256={hash}",
+            name = raw.name,
+            w = swapped.w,
+            h = swapped.h,
+            bits = diff.bits,
+            alpha = diff.alpha_bits,
+            hash = hash_image(swapped),
+        );
+        assert_eq!(diff.bits, 0, "{name} {path} {label} channels 0-2 differ", name = raw.name);
+        assert_eq!(diff.alpha_bits, 0, "{name} {path} {label} alpha differs", name = raw.name);
+    }
+    (stock_p, swap_e)
+}
+
+#[test]
+fn live_exposure_matches_stock() {
+    let _guard = pipe();
+    let originals = Originals::take();
+    let engine = engine();
+    apply_swap_spec(engine, "off").unwrap();
+    let mut ids = Vec::new();
+    for raw in RAWS {
+        let id = engine.load(raw.path).unwrap_or_else(|err| panic!("load {}: {err}", raw.name));
+        ids.push(id);
+    }
+
+    // Exposure alone, EV -1 / +0.7 / +2 with a non-zero black on both images.
+    for case in EXPOSURE_CASES {
+        for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+            set_exposure(id, case, black_for(raw, case));
+            apply_swap_spec(engine, "off").unwrap();
+            let label = format!("exposure_ev={ev}_black={black}", ev = case.ev, black = black_for(raw, case));
+            check_pair(raw, id, &label, RenderSize::Fit(1600, 1600));
+        }
+    }
+
+    // Full-resolution export, +0.7 EV with black -0.05.
+    for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+        set_exposure(id, &EXPOSURE_CASES[1], EXPOSURE_CASES[1].nikon_black);
+        apply_swap_spec(engine, "off").unwrap();
+        let stock = render_export(id, RenderSize::Full);
+        apply_swap_spec(engine, "all").unwrap();
+        let swapped = render_export(id, RenderSize::Full);
+        let diff = rgb_diff(&stock, &swapped);
+        eprintln!(
+            "{name} export full exposure_ev=0.7_black=-0.05 {w}x{h} rgb_bit_diffs={bits} alpha_bit_diffs={alpha} sha256={hash}",
+            name = raw.name,
+            w = swapped.w,
+            h = swapped.h,
+            bits = diff.bits,
+            alpha = diff.alpha_bits,
+            hash = hash_image(&swapped),
+        );
+        assert_eq!(diff.bits, 0, "{} full export exposure channels 0-2 differ", raw.name);
+    }
+
+    // Exposure and sharpen swapped together.
+    for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+        engine
+            .add_module(id, "sharpen")
+            .unwrap_or_else(|err| panic!("add sharpen {}: {err}", raw.name));
+        set_exposure(id, &EXPOSURE_CASES[2], black_for(raw, &EXPOSURE_CASES[2]));
+        set_sharpen(id, &CASES[0]);
+        apply_swap_spec(engine, "off").unwrap();
+        let stock = render_export(id, RenderSize::Fit(1600, 1600));
+        apply_swap_spec(engine, "all").unwrap();
+        let swapped = render_export(id, RenderSize::Fit(1600, 1600));
+        let diff = rgb_diff(&stock, &swapped);
+        eprintln!(
+            "{name} export exposure+sharpen ev=2_black={black} {w}x{h} rgb_bit_diffs={bits} alpha_bit_diffs={alpha} sha256={hash}",
+            name = raw.name,
+            black = black_for(raw, &EXPOSURE_CASES[2]),
+            w = swapped.w,
+            h = swapped.h,
+            bits = diff.bits,
+            alpha = diff.alpha_bits,
+            hash = hash_image(&swapped),
+        );
+        assert_eq!(diff.bits, 0, "{} exposure+sharpen export channels 0-2 differ", raw.name);
+    }
+
+    // Swap/unswap of exposure is observable, and unswapping restores stock.
+    for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+        set_exposure(id, &EXPOSURE_CASES[1], black_for(raw, &EXPOSURE_CASES[1]));
+        set_sharpen(id, &CASES[0]);
+        apply_swap_spec(engine, "off").unwrap();
+        let stock = render_export(id, RenderSize::Fit(800, 800));
+        engine.swap_process("exposure", Box::new(sentinel)).unwrap();
+        let sentinel_out = render_export(id, RenderSize::Fit(800, 800));
+        assert_ne!(rgb_diff(&stock, &sentinel_out).bits, 0, "{} exposure sentinel did not change the image", raw.name);
+        engine.unswap_process("exposure").unwrap();
+        let again = render_export(id, RenderSize::Fit(800, 800));
+        assert_eq!(rgb_diff(&stock, &again).bits, 0, "{} exposure unswap leaked the sentinel", raw.name);
+        eprintln!("{name} exposure sentinel 800 changed, unswap restores stock", name = raw.name);
+    }
+
+    // A non-default EV must actually be applied by the swap (not silently inert).
+    for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+        let minus_one = ExposureCase { ev: -1.0, nikon_black: -0.000244140625, leica_black: -0.000244140625 };
+        let plus_two = ExposureCase { ev: 2.0, nikon_black: 0.02, leica_black: -0.2 };
+        set_exposure(id, &minus_one, black_for(raw, &minus_one));
+        apply_swap_spec(engine, "all").unwrap();
+        let swapped = render_export(id, RenderSize::Fit(800, 800));
+        set_exposure(id, &plus_two, black_for(raw, &plus_two));
+        let other = render_export(id, RenderSize::Fit(800, 800));
+        assert_ne!(rgb_diff(&swapped, &other).bits, 0, "{} exposure EV had no effect", raw.name);
+    }
+
+    // A declined piece must fall back to the module's own process, i.e. be
+    // bit-identical to stock, on preview and export, for both swapped ops.
+    for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
+        set_exposure(id, &EXPOSURE_CASES[1], black_for(raw, &EXPOSURE_CASES[1]));
+        apply_swap_spec(engine, "off").unwrap();
+        let (stock_p, stock_e) = render_pair(id, RenderSize::Fit(800, 800));
+        engine.swap_process("exposure", Box::new(decline)).unwrap();
+        engine.swap_process("sharpen", Box::new(decline)).unwrap();
+        let (decl_p, decl_e) = render_pair(id, RenderSize::Fit(800, 800));
+        for (path, stock, swapped) in [("preview", &stock_p, &decl_p), ("export", &stock_e, &decl_e)] {
+            assert_eq!(rgb_diff(stock, swapped).bits, 0, "{} {path} declined piece is not the stock process", raw.name);
+        }
+        eprintln!("{name} decline preview+export matches stock", name = raw.name);
+    }
+
+    apply_swap_spec(engine, "off").unwrap();
+    originals.verify();
 }
 
 #[test]
 fn live_sharpen_matches_stock() {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap();
+    let _guard = pipe();
     assert_eq!(
         hex(&sha256(b"abc")),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
