@@ -80,3 +80,40 @@ These are designed **together**, as one look. Today they are independent module 
     - Capture One needs a licence (the owner has Lightroom only);
     - chart renders are needed per camera model;
     - verify early that the vendor applies its camera-specific profile to a synthetic DNG.
+
+## Owner direction, round 2 (2026-12-14): the product set and brand-agnostic looks
+**Do not replicate every camera model's profiles.** Cover the major brands. **The implementation is brand-agnostic:** a
+"Fuji-style" profile can be loaded on a Nikon.
+
+**Two layers (Opus, reconciling this with the inheritance decision):**
+1. **Camera characterization** is technical, per camera and automatic, and the user never chooses it. It maps each
+   camera's raw colour to a common camera-neutral starting point, using the camera matrices, DNG data and our own
+   calibration. **The generic → manufacturer → model inheritance applies here.**
+2. **The look** is portable and brand-agnostic: tone, chromatic, highlight, gamut and spatial-frequency defaults, defined
+   on the camera-neutral starting point. Any look runs on any camera.
+
+**Planned set:**
+- **LUMINEXIS default profiles,** proprietary. They are designed from a **measured comparison** of:
+  - Adobe's defaults: Adobe Color, Neutral, Portrait, Landscape, Vivid, Standard;
+  - Capture One's defaults: its standard rendering and its base-characteristic curves, such as Film Standard, Film Extra
+    Shadow, Film High Contrast and Linear Response.
+
+  They take the best behaviour of each, judged per component: tone, skin, saturation roll-off, highlights, gamut,
+  sharpening.
+- **Two replicas with generic names:** an Adobe Color-like profile and a Capture One default-like profile.
+- **Brand-style looks** for the major brands, usable on any camera.
+- **A few creative profiles.**
+- **JPEG matching,** replacing Adobe's "Camera Matching" profiles: darktable's raw-to-JPEG engine, **darktable-chart**
+  (`src/chart/`, about 3.5k LOC), ported to Rust. It fits a tone curve plus a thin-plate-spline colour LUT (darktable's
+  `colorchecker` module) from raw/JPEG patch pairs.
+  - It runs automatically on the **embedded JPEG**, with no chart needed.
+  - It is offered as an option on top of any profile, not as the starting point. Our profiles are **starting points**,
+    with JPEG matching available.
+
+**Naming.**
+- Brand and film-stock names (Fujifilm, Classic Chrome, Provia, Velvia, Adobe Color, Capture One, …) are trademarks.
+- Profiles get our own generic names. Decide the naming scheme when the work starts.
+
+**The comparison data** comes from the black-box reference rig above: synthetic chart DNGs, corpus RAWs and edge
+targets, rendered by the owner through each Adobe default, and through Capture One on a trial licence. It runs when
+profile work begins, after porting.
