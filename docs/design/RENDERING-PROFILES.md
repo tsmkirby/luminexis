@@ -40,9 +40,20 @@ These are designed **together**, as one look. Today they are independent module 
 5. **Every component must be a ported, native module before profiles ship.** Profiles are gated on the efficiency and
    quality gates (ADR-002) for every stage they touch.
 
-## Open questions (decide when the work starts)
-- **Per camera, or per camera family?** Inheritance: generic → maker → model.
-- **Coordinated controls.** Should a profile expose an "amount" slider (blend towards neutral), like Lightroom's profile
-  amount, or coordinated sub-controls?
-- **Authoring.** How profiles are made: a built-in authoring tool (fit from reference renders or colour charts)?
-- **Interaction with masks.** Is a profile global only?
+## Owner decisions (2026-12-14)
+- **Inheritance:** generic → manufacturer → model. A model profile overrides only what differs from its manufacturer's
+  profile, which in turn overrides the generic one.
+- **Controls:** one **Amount** slider (blend from neutral to the full profile), expandable into **several coordinated
+  controls** for advanced users. This stands unless something more innovative and original, and still intuitive, comes
+  up (DEVELOP-UI principle 7).
+- **Scope:** global only. Masks never take a profile.
+
+## Still open
+- **Authoring.** How profiles are made is undecided, and so are the alternatives. Options to evaluate when the work
+  starts:
+  - a fit from manufacturer JPEGs (camera look);
+  - a fit from colour charts;
+  - a fit from reference renders;
+  - hand-authored coordinated parameters;
+  - deriving them from existing edits;
+  - a combination of these.
