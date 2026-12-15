@@ -41,3 +41,16 @@ Small owner-requested UI fixes are the exception.
   4.9–20.3 MB). These were REFERENCE-GC and are now BORROW-GC, run through the same `ort` runtime as the mask models.
 - Both are offered as explicit, versioned denoise options alongside denoiseprofile, with their quality measured.
 - The same model rules as masks apply: downloaded on first use, licence shown, local only.
+
+## Order from the census (P4-31, Opus decision)
+1. **Default-on gaps:** flip, colorout, gamma, finalscale. Then crop. Dossiers: P4-32 (Luna).
+2. shadhi, bilat (local contrast), atrous.
+3. **denoiseprofile and lens:** Sol dossiers. denoiseprofile is ported faithfully *and* AI denoise is added; they are
+   separate options, not either/or.
+4. **darktable AI denoise** (`src/common/ai/restore*.c`, `src/ai/backend_onnx.c`, NIND/RawNIND models).
+   - **Blocker:** our oracle build has `USE_AI=OFF`. It needs a darktable rebuild with ONNX Runtime and the models
+     before fixtures can be captured.
+   - Check the model package licences (manifest `license` / `training_data_license`) at that point.
+5. darktable's AI segmentation (`src/common/ai/segmentation.c`) is noted. Masks come from GreyCard (owner), so it is
+   not ported.
+6. Then the remaining P1 modules in census order. P2 modules last. Deprecated modules (X) are skipped.
