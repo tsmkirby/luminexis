@@ -115,7 +115,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - highlights: the remaining modes;
   - toneequal, channelmixerrgb and RCD demosaic ports (running);
   - module census done (94 modules: 14 default-on, 46 common, 17 niche, 17 deprecated); dossiers for flip, colorout,
-    gamma, finalscale and crop next;
+    gamma, finalscale and crop done (Luna draft, Sol review: 1–9 days each); their oracle capture is running;
   - AI denoise: porting both darktable's (`src/common/ai/restore*`, needs an oracle rebuild with AI enabled) and
     GreyCard's is in scope.
 - **Masks** (`docs/design/MASKS.md`): GreyCard's mask shapes and composition are in `lx-mask` (6/6 tests); next is a

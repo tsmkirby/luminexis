@@ -1,0 +1,304 @@
+[
+  {
+    "case": "orientation-all-eight",
+    "params": {
+      "orientation_values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          7
+        ],
+        [
+          7,
+          1
+        ],
+        [
+          5,
+          3
+        ],
+        [
+          4,
+          6
+        ]
+      ],
+      "planes": [
+        "RGBA",
+        "single-float mask"
+      ],
+      "taps": [
+        "committed:flip",
+        "pre:flip",
+        "post:flip",
+        "post_mask:flip"
+      ]
+    },
+    "note": "Use coordinate- and lane-coded bytes, with specials as opaque payloads for CPU copies. Exercise identity both as disabled pipeline state and as direct copy."
+  },
+  {
+    "case": "auto-and-explicit-overrides",
+    "params": {
+      "orientation_values": [
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "exif_codes": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "stored_image_orientations": [
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "taps": [
+        "decoded_exif:flip",
+        "committed:flip",
+        "enabled:flip"
+      ]
+    },
+    "note": "Run EXIF decoding separately from explicit commit. Cross all valid stored values with all user overrides and confirm AUTO and explicit identity."
+  },
+  {
+    "case": "legacy-v1",
+    "params": {
+      "versions": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "orientation_values": [
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        13
+      ],
+      "image_contexts": [
+        "none",
+        "stored -1",
+        "stored 0–7"
+      ],
+      "enabled": [
+        false,
+        true
+      ],
+      "taps": [
+        "migration:flip",
+        "history:flip",
+        "committed:flip"
+      ]
+    },
+    "note": "Sweep the complete 8×8 v1 composition with an image, plus no-image presets. Save status, length, version and little-endian bytes. Include enabled and disabled old history, and direct unsupported callback versions separately from the current v2 history load."
+  },
+  {
+    "case": "scaled-inclusive-roi",
+    "params": {
+      "orientation_values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "scales": [
+        0.5,
+        0.73,
+        1,
+        1.5
+      ],
+      "origins": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          -1,
+          -2
+        ]
+      ],
+      "extents": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          5,
+          7
+        ]
+      ],
+      "taps": [
+        "roi_in:flip",
+        "roi_out:flip"
+      ]
+    },
+    "note": "Choose asymmetric buffer extents, scaled extent just below/at/above an integer, and first/last valid pixel. Check swap of the dimensions only on forward ROI; record inclusive four-corner bounds on inverse ROI. Out-of-bounds and empty or overflowing synthetic ROIs are callback-only where arithmetic stays defined."
+  },
+  {
+    "case": "continuous-points",
+    "params": {
+      "orientation_values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        13
+      ],
+      "dimensions": [
+        [
+          5,
+          3
+        ],
+        [
+          1235,
+          777
+        ]
+      ],
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          5,
+          3
+        ],
+        [
+          4,
+          2
+        ],
+        [
+          1.25,
+          0.5
+        ],
+        [
+          -1,
+          4
+        ]
+      ],
+      "point_counts": [
+        0,
+        1,
+        500,
+        501
+      ],
+      "special_points": [
+        "signed zero",
+        "subnormal",
+        "NaN payload",
+        "positive and negative infinity"
+      ],
+      "taps": [
+        "distort:flip",
+        "backdistort:flip"
+      ]
+    },
+    "note": "Check both maps from independently supplied points and round trip. Compare finite results against oracle bits and classify zero sign and moved or reflected specials."
+  },
+  {
+    "case": "tiling-and-opencl",
+    "params": {
+      "orientation_values": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "dimensions": [
+        [
+          5,
+          3
+        ],
+        [
+          64,
+          37
+        ]
+      ],
+      "tile_origins": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          2
+        ],
+        [
+          3,
+          5
+        ]
+      ],
+      "backends": [
+        "CPU serial",
+        "CPU threaded",
+        "OpenCL"
+      ],
+      "taps": [
+        "roi_in:flip",
+        "roi_out:flip",
+        "post:flip"
+      ]
+    },
+    "note": "Compare all lanes and edge tiles with their full-frame rectangles. Probe padded work items and guarded destinations with prefilled canaries on CL and safely allocated input/output."
+  }
+]

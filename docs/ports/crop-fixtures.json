@@ -1,0 +1,388 @@
+[
+  {
+    "case": "defaults-focus-and-clamp",
+    "params": {
+      "usercrop": [
+        [
+          0,
+          0,
+          1,
+          1
+        ],
+        [
+          0.2,
+          0.1,
+          0.9,
+          0.8
+        ]
+      ],
+      "crop_rectangles": [
+        [
+          0,
+          0,
+          1,
+          1
+        ],
+        [
+          0.1,
+          0.2,
+          0.8,
+          0.9
+        ],
+        [
+          0,
+          0,
+          0.01,
+          0.01
+        ],
+        [
+          0.99,
+          0.99,
+          1,
+          1
+        ],
+        [
+          0.9,
+          0.9,
+          0.1,
+          0.1
+        ]
+      ],
+      "focus": [
+        false,
+        true
+      ],
+      "pipe_kinds": [
+        "BASIC",
+        "PREVIEW",
+        "EXPORT"
+      ],
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          3,
+          5
+        ],
+        [
+          4,
+          4
+        ],
+        [
+          5,
+          7
+        ],
+        [
+          641,
+          479
+        ]
+      ],
+      "taps": [
+        "defaults:crop",
+        "committed:crop",
+        "roi_in:crop",
+        "roi_out:crop"
+      ]
+    },
+    "note": "Use coordinate-bit neighbors around 0, 0.01, 0.99, and 1 and floor/truncation boundaries. See independent edge clamps, focused BASIC override with ratios retained and four-pixel output minimum."
+  },
+  {
+    "case": "ratio-modes-and-export-alignment",
+    "params": {
+      "ratios_n_d": [
+        [
+          0,
+          0
+        ],
+        [
+          -1,
+          -1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          -1
+        ],
+        [
+          0,
+          2
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          -4
+        ],
+        [
+          9,
+          16
+        ],
+        [
+          16,
+          9
+        ],
+        [
+          6,
+          9
+        ],
+        [
+          11,
+          22
+        ],
+        [
+          7,
+          14
+        ],
+        [
+          4,
+          16
+        ],
+        [
+          1,
+          16
+        ],
+        [
+          1,
+          17
+        ]
+      ],
+      "pipe_kinds": [
+        "PREVIEW",
+        "THUMBNAIL",
+        "EXPORT"
+      ],
+      "dimensions": [
+        [
+          641,
+          479
+        ],
+        [
+          479,
+          641
+        ],
+        [
+          641,
+          641
+        ]
+      ],
+      "taps": [
+        "committed:crop",
+        "roi_out:crop",
+        "distort:crop"
+      ]
+    },
+    "note": "Cover ratio sentinel and signs, aligner reductions by all factors 2–7 (include e.g. 5 and 7 common factors), retained prime 11, cutoff 16, unit pair, swapped widths, odx>ody and equal cases, odd/even remainders and lower clamp. Assert logged tentative ratio sizes do not replace the actual modulus-aligned sizes."
+  },
+  {
+    "case": "legacy-version-chain",
+    "params": {
+      "versions": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "v2_aligned": [
+        0,
+        1
+      ],
+      "image_contexts": [
+        "none",
+        "landscape no swap",
+        "portrait with swap",
+        "stored -1",
+        "square",
+        "width or height <=4"
+      ],
+      "ratios_n_d": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          -1
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          2
+        ],
+        [
+          1,
+          1
+        ],
+        [
+          -1,
+          -1
+        ]
+      ],
+      "rectangles": [
+        "correct aspect",
+        "correct reciprocal",
+        "corrupt square",
+        "wrong non-square",
+        "strict 0.01 boundary and neighbors",
+        "zero width or height"
+      ],
+      "taps": [
+        "migration:crop",
+        "history:crop",
+        "committed:crop"
+      ]
+    },
+    "note": "Capture separate v1→v2 and v2→v3 transitions and final framework bytes. Exercise all four signed/orientation repairs, both safe/unsafe geometry and square-only warning, unchanged ratios and unsupported direct versions."
+  },
+  {
+    "case": "roi-and-point-transform-sequence",
+    "params": {
+      "rectangles": [
+        [
+          0,
+          0,
+          1,
+          1
+        ],
+        [
+          0.13,
+          0.27,
+          0.81,
+          0.92
+        ]
+      ],
+      "ratios_n_d": [
+        [
+          0,
+          0
+        ],
+        [
+          9,
+          16
+        ]
+      ],
+      "scales": [
+        0.5,
+        0.73,
+        1,
+        1.5
+      ],
+      "origins": [
+        [
+          0,
+          0
+        ],
+        [
+          1,
+          3
+        ],
+        [
+          -1,
+          -3
+        ]
+      ],
+      "point_counts": [
+        0,
+        1,
+        100,
+        101
+      ],
+      "points": [
+        [
+          0,
+          0
+        ],
+        [
+          1.25,
+          1
+        ],
+        [
+          641,
+          479
+        ],
+        [
+          -1,
+          1
+        ]
+      ],
+      "pipe_kinds": [
+        "PREVIEW",
+        "THUMBNAIL",
+        "EXPORT"
+      ],
+      "taps": [
+        "roi_in:crop",
+        "roi_out:crop",
+        "distort:crop",
+        "backdistort:crop"
+      ]
+    },
+    "note": "Record offset from actual full ROI-out independently from ROI-in origin, with export odd modulus, nonzero origin and quotient at integer boundaries. Include both nonpositive offset skip and float special probes."
+  },
+  {
+    "case": "roi-copy-mask-and-device",
+    "params": {
+      "copy_modes": [
+        "equal extents with origins differing",
+        "valid contained row crop with nonnegative offset",
+        "padded per-pixel fallback with unavailable right or bottom samples"
+      ],
+      "planes": [
+        "RGBA CPU",
+        "one-channel mask CPU",
+        "RGBA OpenCL"
+      ],
+      "taps": [
+        "pre:crop",
+        "post:crop",
+        "post_mask:crop",
+        "device_status:crop"
+      ]
+    },
+    "note": "Use coordinate/lane-coded f32 bits and canaries. Distinguish contiguous, row and zero-fill paths, and OpenCL origin-to-origin copy. Use bounds-safe regions for CPU and guarded device-status capture for inconsistent sizes."
+  },
+  {
+    "case": "tile-boundaries-and-malformed-state",
+    "params": {
+      "tiles": [
+        "full",
+        "split at odd origins",
+        "export aligned edge tile"
+      ],
+      "values": [
+        "NaN",
+        "+Inf",
+        "-Inf",
+        "-0",
+        "outside [0,1]",
+        "INT_MAX",
+        "INT_MIN"
+      ],
+      "taps": [
+        "committed:crop",
+        "roi_in:crop",
+        "roi_out:crop",
+        "post:crop"
+      ]
+    },
+    "note": "Check lanes exactly on valid paths and compare corresponding tile/full captures. INT_MIN when passed to abs and nonrepresentable float casts are invalid-domain cases, not oracle raster inputs."
+  }
+]

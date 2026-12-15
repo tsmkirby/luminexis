@@ -1,0 +1,234 @@
+[
+  {
+    "case": "ordinary-byte-encode",
+    "params": {
+      "values": [
+        "negative",
+        "-0",
+        "+0",
+        "subnormal",
+        "0.0031308f and adjacent values",
+        "1 and adjacent values",
+        "above 1",
+        "NaN",
+        "+Inf",
+        "-Inf"
+      ],
+      "half_steps": "For each n=0..254, probe nearest input to (n+0.5)/255 and adjacent f32; also collect actual scaled values immediately below, at and above n+0.5 when representable.",
+      "taps": [
+        "pre:gamma",
+        "post:gamma"
+      ]
+    },
+    "note": "Use distinct RGB and input alpha, prefill byte 3 and guard bytes. Require exact BGR and byte-3 preservation, record f32 product bits and classify s4 half-step lowering."
+  },
+  {
+    "case": "overlay-transfer-and-mix",
+    "params": {
+      "mode": [
+        "mask only",
+        "channel monochrome",
+        "channel false-color"
+      ],
+      "pref_mix": [
+        -1,
+        0,
+        0.3,
+        1,
+        2,
+        "NaN"
+      ],
+      "channel_values": [
+        "negative",
+        "-0",
+        "subnormal",
+        "0.0031308f and adjacent values",
+        "1",
+        "above 1",
+        "NaN",
+        "+Inf",
+        "-Inf"
+      ],
+      "alpha_lane": [
+        -0.25,
+        0,
+        0.5,
+        1,
+        1.25,
+        "NaN"
+      ],
+      "taps": [
+        "pre:gamma",
+        "overlay_linear_rgb:gamma",
+        "post:gamma"
+      ]
+    },
+    "note": "Pin yellow and encoded-space blend, check 0.0031308 threshold with mono overlay or construction that gives exact transfer input; include no early clamp and post-blend half steps."
+  },
+  {
+    "case": "all-false-color-channels",
+    "params": {
+      "channels": [
+        "Lab a",
+        "Lab b",
+        "R",
+        "G",
+        "B",
+        "LCh C",
+        "HSL S",
+        "Jz Cz",
+        "LCh h",
+        "HSL H",
+        "Jz hz",
+        "Lab L",
+        "gray",
+        "HSL l",
+        "Jz Jz",
+        "PASSTHRU",
+        "unrecognized selector",
+        "combined selectors that alias a valid value"
+      ],
+      "also_mask": [
+        false,
+        true
+      ],
+      "also_output_flag": [
+        false,
+        true
+      ],
+      "values": [
+        "0",
+        "1",
+        "Lab a and b clamp cutoffs and neighbors",
+        "each k/6 hue sector and neighbors",
+        "+0/-0",
+        "finite HDR"
+      ],
+      "taps": [
+        "pre:gamma",
+        "overlay_linear_rgb:gamma",
+        "post:gamma"
+      ]
+    },
+    "note": "Compare false-color switch with monochrome preference for all channels. Include all HSL sector permutations and exercise polar hue normalization and default fallback. Keep unsafe hue casts out of generic nonfinite sweeps."
+  },
+  {
+    "case": "dispatch-and-cache",
+    "params": {
+      "display_flags": [
+        "none",
+        "MASK only",
+        "CHANNEL without ANY",
+        "ANY without CHANNEL",
+        "CHANNEL plus ANY",
+        "CHANNEL plus ANY plus MASK",
+        "CHANNEL plus ANY plus OUTPUT",
+        "CHANNEL plus OUTPUT without a channel selector",
+        "OUTPUT only"
+      ],
+      "channel_display_preference": [
+        "false color",
+        "monochrome",
+        "unknown"
+      ],
+      "taps": [
+        "post:gamma",
+        "input_cache_status:gamma"
+      ]
+    },
+    "note": "Check branch priority, flag stripping in false-color dispatch and invalidation for any nonzero display flag after valid processing."
+  },
+  {
+    "case": "shape-history-and-no-gamma",
+    "params": {
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          3,
+          2
+        ],
+        [
+          17,
+          9
+        ]
+      ],
+      "input_channels": [
+        1,
+        3,
+        4,
+        5
+      ],
+      "shapes": [
+        "same",
+        "different width",
+        "different height"
+      ],
+      "history_versions": [
+        0,
+        1,
+        2
+      ],
+      "params_v1": [
+        [
+          0,
+          0
+        ],
+        [
+          2.4,
+          0.0031308
+        ]
+      ],
+      "enabled": [
+        false,
+        true
+      ],
+      "pipe_calls": [
+        "normal",
+        "no_gamma"
+      ],
+      "taps": [
+        "history:gamma",
+        "enabled:gamma",
+        "post:gamma"
+      ]
+    },
+    "note": "Check format guard before shape, float scratch for min(channel,4) copy, untouched valid-format mismatched output, v1 parameter irrelevance, unsupported migration/future version behavior, and render without gamma."
+  },
+  {
+    "case": "colorout-boundary-and-display-twin",
+    "params": {
+      "profiles": [
+        "sRGB",
+        "linear Rec.709",
+        "Display P3"
+      ],
+      "working_profile": "linear Rec.2020",
+      "pixels": [
+        "black",
+        "white",
+        "0.18 neutral",
+        "Rec.2020 primaries and secondaries",
+        "signed HDR",
+        "every LUT half-index neighbor"
+      ],
+      "backends": [
+        "darktable CPU serial",
+        "darktable CPU threaded",
+        "lx-pipe CPU",
+        "lx-pipe GPU"
+      ],
+      "taps": [
+        "pre_conversion:colorout",
+        "pre:colorout",
+        "post:colorout",
+        "pre:gamma",
+        "post:gamma",
+        "lx-pipe:display"
+      ]
+    },
+    "note": "Disable display overlays initially. Quantize the exact captured gamma input, then compare end-to-end sRGB after explicit BGR/RGBA channel mapping. Characterize 4097-entry twin LUT and matrix error separately, use padded GPU input stride and check alpha=255 only for the twin."
+  }
+]
