@@ -22,6 +22,8 @@ lx-op-rawprepare = { path = "../../../ports/lx-op-rawprepare" }
 lx-op-temperature = { path = "../../../ports/lx-op-temperature" }
 lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
 lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
+lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
+lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"

@@ -1,10 +1,7 @@
 // highlights twin: clip, and opposed / linear opposed.
-// Chrominance uses the port's fixed bands (32, or one band for linear). A
-// parallel pass marks each 128-pixel tile whose dilated mask can contribute.
-// Thread 0 of the band then adds the hot tiles in the port's row-major order
-// with the same f32 add; cold tiles are skipped, which is an identity for that
-// add. Bands fold ascending. The cube root is `(f64)cbrt` rounded to f32:
-// three Halley steps from the 0x2a51067f seed. CFA uses global_invocation_id.
+// Chrominance evaluates candidate deltas in parallel, adds them in row-major
+// order inside each of the port's fixed bands, then folds bands ascending.
+// The cube root is f64 rounded to f32, using three Halley steps.
 // Workgroup X is 32 and Y is 1, so a local row id is not a sensor row.
 
 struct HlParams {
@@ -53,7 +50,7 @@ struct HlParams {
 @group(0) @binding(0) var<storage, read> src: array<f32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<storage, read_write> mask: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read_write> partials: array<f32>;
+@group(0) @binding(3) var<storage, read_write> partials: array<u32>;
 @group(0) @binding(4) var<storage, read_write> chroma: array<f32>;
 @group(0) @binding(5) var<storage, read> params: HlParams;
 @group(0) @binding(6) var<storage, read> xt: array<u32>;
@@ -65,7 +62,7 @@ var<workgroup> tn0: array<f32, 32>;
 var<workgroup> tn1: array<f32, 32>;
 var<workgroup> tn2: array<f32, 32>;
 var<workgroup> tcol: array<u32, 32>;
-var<workgroup> tile_hot: atomic<u32>;
+var<workgroup> tile_hits: array<atomic<u32>, 12>;
 
 const TILE: u32 = 128u;
 
@@ -331,14 +328,14 @@ fn dilate_cell(col: u32, row: u32) {
 
 fn store_band(band: u32, s0: f32, s1: f32, s2: f32, s3: f32, c0: f32, c1: f32, c2: f32, c3: f32) {
     let base = band * 8u;
-    partials[base] = s0;
-    partials[base + 1u] = s1;
-    partials[base + 2u] = s2;
-    partials[base + 3u] = s3;
-    partials[base + 4u] = c0;
-    partials[base + 5u] = c1;
-    partials[base + 6u] = c2;
-    partials[base + 7u] = c3;
+    partials[base] = bitcast<u32>(s0);
+    partials[base + 1u] = bitcast<u32>(s1);
+    partials[base + 2u] = bitcast<u32>(s2);
+    partials[base + 3u] = bitcast<u32>(s3);
+    partials[base + 4u] = bitcast<u32>(c0);
+    partials[base + 5u] = bitcast<u32>(c1);
+    partials[base + 6u] = bitcast<u32>(c2);
+    partials[base + 7u] = bitcast<u32>(c3);
 }
 
 fn take_color(color: u32, delta: f32, s0: ptr<function, f32>, s1: ptr<function, f32>, s2: ptr<function, f32>, s3: ptr<function, f32>, c0: ptr<function, f32>, c1: ptr<function, f32>, c2: ptr<function, f32>, c3: ptr<function, f32>) {
@@ -353,102 +350,85 @@ fn tiles_per_band() -> u32 {
     return (params.per * params.width + (TILE - 1u)) / TILE;
 }
 
-// Dilated mask nonzero: the pixel may contribute. The value test happens when the tile is summed.
-fn mask_maybe(row: u32, col: u32) -> bool {
-    let color = fcol(row, col);
-    if (color >= 3u) { return false; }
-    let cmap = (row / 3u) * params.mwidth + (col / 3u);
-    let plane = (color + 3u) * params.msize + cmap;
-    if (plane >= params.clear_n) { return false; }
-    return atomicLoad(&mask[plane]) != 0u;
-}
-
 fn flag_index(band: u32, tile: u32, tpb: u32) -> u32 {
-    return 256u + band * tpb + tile;
+    return 256u + (band * tpb + tile) * 12u;
 }
 
-fn flags_cover(band: u32) -> bool {
-    let tpb = tiles_per_band();
-    if (tpb == 0u) { return true; }
-    return flag_index(band, tpb - 1u, tpb) < arrayLength(&partials);
+fn gather_fits() -> bool {
+    return flag_index(params.bands, 0u, tiles_per_band()) <= arrayLength(&partials) &&
+        params.clear_n + params.width * params.height <= arrayLength(&mask);
 }
 
-// One workgroup per tile column. Writes 0/1 over the band header in `partials`.
-fn mark_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
-    if (params.linear == 1u || band >= params.bands || stride == 0u) { return; }
+// Evaluate each eligible site's contribution in parallel. Four bitmasks per colour
+// record the contributing lanes in each tile, so cold sites require no fold.
+fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
+    if (band >= params.bands || !gather_fits()) { return; }
     let tpb = tiles_per_band();
     let start = band * params.per;
-    var end = start + params.per;
-    if (end > params.height) { end = params.height; }
-    let span = params.per * params.width;
-    var tile = tile0;
-    loop {
-        if (tile >= tpb) { break; }
-        if (lid == 0u) { atomicStore(&tile_hot, 0u); }
+    let end = min(start + params.per, params.height);
+    for (var tile = tile0; tile < tpb; tile += stride) {
+        if (lid < 12u) { atomicStore(&tile_hits[lid], 0u); }
         workgroupBarrier();
-        for (var step = 0u; step < 4u; step = step + 1u) {
+        for (var step = 0u; step < 4u; step += 1u) {
             let local = tile * TILE + step * 32u + lid;
-            if (local < span) {
-                let row = start + local / params.width;
-                let col = local % params.width;
-                if (row < end && mask_maybe(row, col)) { atomicOr(&tile_hot, 1u); }
-            }
-        }
-        workgroupBarrier();
-        if (lid == 0u) {
-            let i = flag_index(band, tile, tpb);
-            if (i < arrayLength(&partials)) {
-                partials[i] = f32(atomicLoad(&tile_hot));
-            }
-        }
-        workgroupBarrier();
-        tile = tile + stride;
-    }
-}
-
-// Thread 0. Hot tiles are folded in row-major order; a cold tile adds nothing.
-fn reduce_marked(band: u32) {
-    let tpb = tiles_per_band();
-    let start = band * params.per;
-    var end = start + params.per;
-    if (end > params.height) { end = params.height; }
-    let span = params.per * params.width;
-    var s0 = 0.0;
-    var s1 = 0.0;
-    var s2 = 0.0;
-    var s3 = 0.0;
-    var c0 = 0.0;
-    var c1 = 0.0;
-    var c2 = 0.0;
-    var c3 = 0.0;
-    for (var tile = 0u; tile < tpb; tile = tile + 1u) {
-        if (partials[flag_index(band, tile, tpb)] != 0.0) {
-            let base = tile * TILE;
-            for (var k = 0u; k < TILE; k = k + 1u) {
-                let local = base + k;
-                if (local < span) {
-                    let row = start + local / params.width;
-                    let col = local % params.width;
-                    if (row < end) {
-                        let color = fcol(row, col);
-                        if (color < 3u) {
-                            let inval = src[row * params.stride + col];
-                            let cmap = (row / 3u) * params.mwidth + (col / 3u);
-                            let plane = (color + 3u) * params.msize + cmap;
-                            if (inval < clip_at(color) && inval > lo_at(color) && plane < params.clear_n && atomicLoad(&mask[plane]) != 0u) {
-                                take_color(color, hsub(inval, refavg(row, col)), &s0, &s1, &s2, &s3, &c0, &c1, &c2, &c3);
-                            }
-                        }
+            let row = start + local / params.width;
+            let col = local % params.width;
+            if (row < end) {
+                let color = fcol(row, col);
+                if (color < 3u) {
+                    let inval = src[row * params.stride + col];
+                    let cmap = (row / 3u) * params.mwidth + (col / 3u);
+                    let plane = (color + 3u) * params.msize + cmap;
+                    if (plane < params.clear_n && atomicLoad(&mask[plane]) != 0u &&
+                        inval < clip_at(color) && inval > lo_at(color)) {
+                        let delta = hsub(inval, refavg(row, col));
+                        atomicStore(&mask[params.clear_n + row * params.width + col], bitcast<u32>(delta));
+                        atomicOr(&tile_hits[color * 4u + step], 1u << lid);
                     }
                 }
             }
         }
+        workgroupBarrier();
+        if (lid < 12u) {
+            partials[flag_index(band, tile, tpb) + lid] = atomicLoad(&tile_hits[lid]);
+        }
+        workgroupBarrier();
     }
-    store_band(band, s0, s1, s2, s3, c0, c1, c2, c3);
+}
+
+// Each band visits contributors in sensor order, and fold_bands consumes
+// bands in ascending order. Only the independent delta evaluation is tiled.
+fn reduce_gathered(band: u32, color: u32) {
+    let tpb = tiles_per_band();
+    let start = band * params.per * params.width;
+    var sum = 0.0;
+    var count = 0u;
+    for (var tile = 0u; tile < tpb; tile += 1u) {
+        let flags = flag_index(band, tile, tpb) + color * 4u;
+        for (var step = 0u; step < 4u; step += 1u) {
+            var hits = partials[flags + step];
+            count += countOneBits(hits);
+            while (hits != 0u) {
+                let local = tile * TILE + step * 32u + firstTrailingBit(hits);
+                let delta = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
+                sum = hadd(sum, delta);
+                hits &= hits - 1u;
+            }
+        }
+    }
+    // Header words are disjoint between colours. The unused fourth lane
+    // stays zero because mosaic reconstruction only addresses RGB.
+    let header = band * 8u;
+    partials[header + color] = bitcast<u32>(sum);
+    partials[header + color + 4u] = bitcast<u32>(f32(count));
+    if (color == 0u) {
+        partials[header + 3u] = 0u;
+        partials[header + 7u] = 0u;
+    }
 }
 
 // One workgroup owns one band. Thread 0 adds in the port's row-major order.
-fn reduce_band(band: u32, lid: u32) {
+fn reduce_band(band: u32, color_group: u32, lid: u32) {
     var s0 = 0.0;
     var s1 = 0.0;
     var s2 = 0.0;
@@ -521,10 +501,11 @@ fn reduce_band(band: u32, lid: u32) {
         if (lid == 0u) { store_band(0u, s0, s1, s2, s3, c0, c1, c2, c3); }
         return;
     }
-    if (flags_cover(band)) {
-        if (lid == 0u) { reduce_marked(band); }
+    if (gather_fits()) {
+        if (lid == 0u) { reduce_gathered(band, color_group); }
         return;
     }
+    if (color_group != 0u) { return; }
     let start = band * params.per;
     var end = start + params.per;
     if (end > params.height) { end = params.height; }
@@ -582,14 +563,14 @@ fn fold_bands() {
     var c3 = 0.0;
     for (var b = 0u; b < params.bands; b = b + 1u) {
         let base = b * 8u;
-        s0 = hadd(s0, partials[base]);
-        s1 = hadd(s1, partials[base + 1u]);
-        s2 = hadd(s2, partials[base + 2u]);
-        s3 = hadd(s3, partials[base + 3u]);
-        c0 = hadd(c0, partials[base + 4u]);
-        c1 = hadd(c1, partials[base + 5u]);
-        c2 = hadd(c2, partials[base + 6u]);
-        c3 = hadd(c3, partials[base + 7u]);
+        s0 = hadd(s0, bitcast<f32>(partials[base]));
+        s1 = hadd(s1, bitcast<f32>(partials[base + 1u]));
+        s2 = hadd(s2, bitcast<f32>(partials[base + 2u]));
+        s3 = hadd(s3, bitcast<f32>(partials[base + 3u]));
+        c0 = hadd(c0, bitcast<f32>(partials[base + 4u]));
+        c1 = hadd(c1, bitcast<f32>(partials[base + 5u]));
+        c2 = hadd(c2, bitcast<f32>(partials[base + 6u]));
+        c3 = hadd(c3, bitcast<f32>(partials[base + 7u]));
     }
     chroma[0] = 0.0;
     chroma[1] = 0.0;
@@ -654,8 +635,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         return;
     }
     if (op == 3u) { dilate_cell(gid.x, gid.y); return; }
-    if (op == 4u) { reduce_band(wgid.x, lid.x); return; }
-    if (op == 8u) { mark_tiles(wgid.x, wgid.y, lid.x, nwg.x); return; }
+    if (op == 4u) { reduce_band(wgid.x, wgid.y, lid.x); return; }
+    if (op == 8u) { gather_tiles(wgid.x, wgid.y, lid.x, nwg.x); return; }
     if (op == 5u) {
         if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
         return;

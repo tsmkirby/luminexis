@@ -1,8 +1,7 @@
-use lx_app::controller::{control_index, same_edit};
+﻿use lx_app::controller::{control_index, same_edit};
 use lx_app::headless::Headless;
-use lx_chroma::advice::{Evidence, harmony_recommendations};
-use lx_chroma::harmony::{Harmony, Wheel, analyze_harmony, fit_at, normalized_wheel};
-use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
+use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
+use lx_chroma::harmony::{ORDER, analyze_harmony};
 use lx_semantic::{ControlId, GradeRange};
 use sha2::{Digest, Sha256};
 use slint::Model;
@@ -11,11 +10,12 @@ use std::{path::Path, time::Duration};
 const WAIT: Duration = Duration::from_secs(180);
 
 fn wheel(h: &Headless) -> lx_chroma::Analysis {
-    let frame = h.ctrl.last_float().unwrap();
-    let stride = (frame.w as usize * frame.h as usize / 8192).max(1);
-    let samples: Vec<_> = frame.data.chunks_exact(4).step_by(stride)
-        .map(|p| [p[0], p[1], p[2]]).collect();
-    lx_chroma::analyse_rgb(&samples).unwrap()
+    let display = h.ui.get_canvas_image().to_rgba8().unwrap();
+    let stride = (display.as_slice().len() / 8192).max(1);
+    let xyz = display.as_slice().iter().step_by(stride).map(|p| {
+        linear_srgb_to_xyz([p.r, p.g, p.b].map(|c| srgb_decode(f32::from(c) / 255.0)))
+    });
+    lx_chroma::analysis::analyse_xyz(xyz).unwrap()
 }
 
 #[test]
@@ -115,9 +115,10 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     h.pointer_move(wx + 222.0, wy + 122.0);
     h.pointer_up(wx + 222.0, wy + 122.0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    let grade = h.ctrl.state().grade(GradeRange::Shadows);
-    assert_eq!(grade.chroma, 1.0);
-    assert_eq!(grade.hue, 90.0);
+    let grade = lx_semantic::wheel_map::wheel_position(
+        GradeRange::Shadows, h.ctrl.state().grade(GradeRange::Shadows));
+    assert!((grade.chroma - 1.0).abs() < 1e-6);
+    assert!((grade.hue - 90.0).abs() < 1e-5);
     assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
     h.ui.invoke_grade_value(0, 2, "-0.5".into());
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
@@ -140,81 +141,248 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert!(h.ui.get_roll_photos().row_data(0).unwrap().current);
     h.ctrl.control_commit(exposure, 0.0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    let before_advice = h.ctrl.state();
-    let before_wheel = wheel(&h);
-    let before_analysis = analyze_harmony(&before_wheel, None);
-    let before_fit = before_analysis.fit(Harmony::Square).unwrap();
-    let before_mass: Wheel = std::array::from_fn(|i| f64::from(before_wheel.wheel_hist[i]));
-    let ungraded = h.ui.get_canvas_image();
-    h.ui.invoke_harmony_select(6);
-    h.wait(WAIT, |h| h.ui.get_harmony_can_apply()).unwrap();
-    assert_eq!(h.ui.get_harmony_selected(), 6);
-    assert!(h.ui.get_harmony_summary().starts_with("Square"));
-    assert_eq!(h.ui.get_harmony_targets().row_count(), 0);
-    let mut recommendations = harmony_recommendations(&before_mass, &before_analysis, before_fit);
-    recommendations.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.confidence.total_cmp(&a.confidence)));
-    let advice = &recommendations[0];
-    assert_eq!(h.ui.get_harmony_advice().as_str(), advice.action);
-    let Evidence::Outside { shift_lo: Some(lo), shift_hi: Some(hi), .. } = advice.evidence else {
-        panic!("expected selective hue advice");
-    };
-    assert_eq!(h.ui.get_harmony_preview_label().as_str(), "Previewing: Square advice");
-    h.render();
-    let (ax, ay) = (h.ui.get_harmony_x(), h.ui.get_harmony_y());
-    h.pointer_move(ax, ay);
-    h.wait(WAIT, |h| h.ui.get_harmony_previewing()).unwrap();
-    let preview = h.ui.get_canvas_image();
-    assert_ne!(preview, ungraded);
-    assert_eq!(preview.size(), ungraded.size());
-    assert!(same_edit(&h.ctrl.state(), &before_advice));
-    h.pointer_move(0.0, 0.0);
-    assert!(!h.ui.get_harmony_previewing());
-    assert_eq!(h.ui.get_canvas_image(), ungraded);
-    assert!(same_edit(&h.ctrl.state(), &before_advice));
-
-    h.pointer_move(ax, ay);
-    h.wait(WAIT, |h| h.ui.get_harmony_previewing()).unwrap();
-    h.pointer_down(ax, ay);
-    h.pointer_up(ax, ay);
-    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    assert!(!h.ui.get_harmony_previewing());
-    let applied = h.ui.get_canvas_image().to_rgba8().unwrap();
-    assert!(applied.as_slice() == preview.to_rgba8().unwrap().as_slice(), "applied pixels differ from preview");
-    let after_advice = h.ctrl.state();
-    assert!(after_advice.same_grading(&before_advice));
-    let changed: Vec<_> = mixer::IDS.into_iter()
-        .filter(|&id| after_advice.mixer(id) != before_advice.mixer(id)).collect();
-    assert_eq!(changed, [MixerId::new(Band::Red, MixerChannel::Hue)]);
-    let after_wheel = wheel(&h);
-    let after_mass: Wheel = std::array::from_fn(|i| f64::from(after_wheel.wheel_hist[i]));
-    let fixed = fit_at(&normalized_wheel(&after_mass), before_fit.harmony, before_fit.rotation);
-    let after_analysis = analyze_harmony(&after_wheel, None);
-    let after_fit = after_analysis.fit(before_fit.harmony).unwrap();
-    let total: f64 = before_mass.iter().sum();
-    let delta = (f64::from(lo) + f64::from(hi)) / 2.0;
-    let [start, end] = advice.hue_range;
-    let destination = ((start + delta).ceil() as usize)..=((end + delta).floor() as usize);
-    let destination_gain = destination.map(|i| after_mass[i] - before_mass[i]).sum::<f64>() / total;
-    // The Red Mixer node has smooth shoulders. Check other hue families
-    // independently so gains and losses in their bins cannot cancel.
-    let outside_band = (50..290).map(|i| (after_mass[i] - before_mass[i]).abs()).sum::<f64>() / total;
-    let outside_sweep = (0..360).filter(|&i| (i as f64) < start + delta || (i as f64) > end)
-        .map(|i| (after_mass[i] - before_mass[i]).abs()).sum::<f64>() / total;
-    eprintln!(
-        "Square fit {:.4} -> {:.4} (fixed rotation {:.4}); destination gain {:.4}; outside band {:.4}; outside sweep {:.4}",
-        before_fit.score, after_fit.score, fixed.score, destination_gain, outside_band, outside_sweep,
-    );
-    assert!(destination_gain > 0.5, "destination gained {destination_gain:.3}");
-    assert!(outside_band < 0.005, "outside-band histogram change {outside_band:.4}");
-    assert!(after_fit.score > before_fit.score, "fit {:.4} -> {:.4}", before_fit.score, after_fit.score);
-    assert_eq!(after_advice.get(ControlId::Exposure), before_advice.get(ControlId::Exposure));
-    for range in GradeRange::ALL {
-        assert_eq!(after_advice.grade(range).luminance, before_advice.grade(range).luminance);
-    }
-    h.pointer_move(0.0, 0.0);
-    h.ctrl.undo();
-    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    assert!(same_edit(&h.ctrl.state(), &before_advice));
+    verify_harmony_cards(&mut h, "D750");
     assert_eq!(Sha256::digest(std::fs::read(raw).unwrap()), original);
     assert_eq!(Sha256::digest(std::fs::read(&second).unwrap()), original);
+    verify_synthetic_harmonies(&mut h);
 }
+
+fn verify_harmony_cards(h: &mut Headless, name: &str) -> usize {
+    verify_harmony_selections(h, name, 0..=6, None)
+}
+
+fn write_blind_crop(
+    dir: &Path,
+    name: &str,
+    selection: i32,
+    before: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+    after: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+) {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir).unwrap();
+    let hash = Sha256::digest(format!("{name}/{selection}"));
+    let case = format!("{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2]);
+    let after_on_left = hash[3] & 1 == 0;
+    let sides = if after_on_left { [after, before] } else { [before, after] };
+    let w = before.width().min(360) as usize;
+    let h = before.height().min(320) as usize;
+    let stride = before.width() as usize;
+    let left = (stride - w) / 2;
+    let top = (before.height() as usize - h) / 2;
+    let mut rgb = Vec::with_capacity(2 * w * h * 3);
+    for row in top..top + h {
+        let start = row * stride + left;
+        for side in sides {
+            for p in &side.as_slice()[start..start + w] {
+                rgb.extend_from_slice(&[p.r, p.g, p.b]);
+            }
+        }
+    }
+    let file = std::fs::File::create(dir.join(format!("{case}.png"))).unwrap();
+    let mut png = png::Encoder::new(file, (2 * w) as u32, h as u32);
+    png.set_color(png::ColorType::Rgb);
+    png.write_header().unwrap().write_image_data(&rgb).unwrap();
+    let key_path = dir.join("review-key.txt");
+    if std::fs::read_to_string(&key_path).is_ok_and(|key| key.lines().any(|line| line.starts_with(&case))) {
+        return;
+    }
+    let mut key = std::fs::OpenOptions::new().create(true).append(true).open(key_path).unwrap();
+    let relationship = if selection == 0 { "Auto" } else { ORDER[selection as usize - 1].name() };
+    let side = if after_on_left { "left" } else { "right" };
+    writeln!(key, "{case} | {relationship} | after: {side} | {name}").unwrap();
+}
+
+fn verify_harmony_selections(
+    h: &mut Headless,
+    name: &str,
+    selections: impl IntoIterator<Item = i32>,
+    crops: Option<&Path>,
+) -> usize {
+    let mut winners = 0;
+    for selection in selections {
+        h.ui.invoke_harmony_select(selection);
+        h.wait(WAIT, |h| {
+            let text = h.ui.get_harmony_advice();
+            h.ui.get_harmony_can_apply() || text == "No further grading recommended"
+                || h.ui.get_harmony_summary() == "Too little colour to judge"
+        }).unwrap();
+        assert_eq!(h.ui.get_harmony_selected(), selection);
+        if !h.ui.get_harmony_can_apply() {
+            eprintln!("{name} selection {selection}: {}", h.ui.get_harmony_advice());
+            continue;
+        }
+        let ungraded = h.ui.get_canvas_image().to_rgba8().unwrap();
+        let before_state = h.ctrl.state();
+        let before = analyze_harmony(&wheel(h), None);
+        let relationship = if selection == 0 { before.best().unwrap().harmony } else { ORDER[selection as usize - 1] };
+        let before_fit = before.fit(relationship).unwrap();
+        assert!(h.ui.get_harmony_summary().contains('→'));
+        let ghost = h.ui.get_harmony_targets();
+        h.ui.invoke_harmony_hover(true);
+        assert!(h.ui.get_harmony_previewing());
+        let preview = h.ui.get_canvas_image().to_rgba8().unwrap();
+        assert_eq!((preview.width(), preview.height()), (ungraded.width(), ungraded.height()));
+        assert!(preview.as_slice() != ungraded.as_slice());
+        assert!(same_edit(&h.ctrl.state(), &before_state));
+        h.ui.invoke_harmony_hover(false);
+        assert!(!h.ui.get_harmony_previewing());
+        assert!(h.ui.get_canvas_image().to_rgba8().unwrap().as_slice() == ungraded.as_slice());
+        h.ui.invoke_harmony_hover(true);
+        h.ui.invoke_harmony_apply();
+        h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+        assert!(!h.ui.get_harmony_previewing());
+        let applied = h.ui.get_canvas_image().to_rgba8().unwrap();
+        assert!(applied.as_slice() == preview.as_slice(), "applied pixels differ from preview");
+        let after = analyze_harmony(&wheel(h), None);
+        let score = after.fit(relationship).unwrap().score;
+        assert!(score - before_fit.score >= lx_app::worker::MIN_HARMONY_GAIN);
+        eprintln!("{name} selection {selection}: {relationship:?} {:.3} -> {score:.3}", before_fit.score);
+        if let Some(dir) = crops {
+            write_blind_crop(dir, name, selection, &ungraded, &applied);
+        }
+        let after_state = h.ctrl.state();
+        for control in lx_semantic::ALL {
+            assert_eq!(after_state.get(control), before_state.get(control));
+        }
+        assert_eq!(after_state.wb_preset, before_state.wb_preset);
+        for range in GradeRange::ALL {
+            assert_eq!(after_state.grade(range).luminance, before_state.grade(range).luminance);
+        }
+        if ghost.row_count() > 0 {
+            let handles = h.ui.get_grade_handles();
+            for i in 0..3 {
+                assert_eq!(ghost.row_data(i), handles.row_data(i));
+            }
+        }
+        h.ctrl.undo();
+        h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+        assert!(same_edit(&h.ctrl.state(), &before_state));
+        winners += 1;
+    }
+    winners
+}
+
+#[test]
+#[ignore = "offscreen review of every corpus photo and relationship"]
+fn corpus_harmony() {
+    let corpus = std::env::var_os("LX_CALIBRATION_CORPUS").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Dev\LUMINEXIS_data\corpus\nikon"));
+    let mut raws: Vec<_> = std::fs::read_dir(corpus).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nef"))).collect();
+    raws.sort();
+    let hashes: Vec<_> = raws.iter().map(|p| Sha256::digest(std::fs::read(p).unwrap())).collect();
+    let mut h = Headless::new().unwrap();
+    let mut winners = 0;
+    for raw in &raws {
+        let name = raw.file_name().unwrap().to_string_lossy();
+        h.ctrl.load(raw);
+        h.wait(WAIT, |h| (h.ctrl.is_loaded() && h.ctrl.settled())
+            || h.ui.get_message().contains("preview: raw buffer unavailable")).unwrap();
+        if !h.ctrl.is_loaded() || h.ui.get_message().contains("preview: raw buffer unavailable") {
+            assert!(name.starts_with("Nikon_-_Z_8_-"), "failed loading {name}: {}", h.ui.get_message());
+            eprintln!("{name}: {}", h.ui.get_message());
+            continue;
+        }
+        let crops = std::env::var_os("LX_HARMONY_CROPS").map(std::path::PathBuf::from);
+        winners += verify_harmony_selections(&mut h, &name, 0..=6, crops.as_deref());
+    }
+    assert!(winners > 0);
+    for (raw, before) in raws.iter().zip(hashes) {
+        assert_eq!(Sha256::digest(std::fs::read(raw).unwrap()), before, "{}", raw.display());
+    }
+}
+
+fn synthetic_chart(path: &Path, hues: &[f64]) {
+    use lx_chroma::colour::{oklab_to_xyz, srgb_encode, xyz_to_linear_srgb};
+    use lx_chroma::wheel::wheel_to_oklab;
+
+    let mut rgb = Vec::new();
+    for _ in 0..96 {
+        for &wheel in hues {
+            let (b, a) = wheel_to_oklab(wheel).to_radians().sin_cos();
+            let encoded = xyz_to_linear_srgb(oklab_to_xyz([0.66, 0.20 * a, 0.20 * b]))
+                .map(|v| (srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
+            for _ in 0..48 {
+                rgb.extend_from_slice(&encoded);
+            }
+        }
+    }
+    let file = std::fs::File::create(path).unwrap();
+    let mut png = png::Encoder::new(file, 48 * hues.len() as u32, 96);
+    png.set_color(png::ColorType::Rgb);
+    png.write_header().unwrap().write_image_data(&rgb).unwrap();
+}
+
+fn verify_synthetic_harmonies(h: &mut Headless) {
+    let data = lx_app::data_dir().join("harmony-charts");
+    std::fs::create_dir_all(&data).unwrap();
+    let examples: &[(i32, &[f64])] = &[
+        (0, &[90.0, 120.0, 150.0, 90.0, 120.0, 150.0, 240.0]),
+        (1, &[100.0, 280.0, 160.0]),
+        (2, &[90.0, 120.0, 150.0, 240.0]),
+        (3, &[95.0, 245.0, 305.0, 170.0]),
+        (4, &[75.0, 195.0, 315.0, 130.0]),
+        (5, &[80.0, 140.0, 260.0, 320.0, 200.0]),
+        (6, &[75.0, 165.0, 255.0, 345.0, 120.0]),
+    ];
+    let mut missing = Vec::new();
+    for &(selection, hues) in examples {
+        let path = data.join(format!("{selection}.png"));
+        synthetic_chart(&path, hues);
+        h.load_and_wait(&path, WAIT).unwrap();
+        let name = if selection == 0 { "Auto" } else { ORDER[selection as usize - 1].name() };
+        let crops = std::env::var_os("LX_HARMONY_CROPS").map(std::path::PathBuf::from);
+        let checked = verify_harmony_selections(h, name, [selection], crops.as_deref());
+        if checked == 0 {
+            missing.push(name);
+        }
+    }
+    assert!(missing.is_empty(), "no verified action for {missing:?}");
+}
+
+#[test]
+#[ignore = "read-only portrait fixture in the adjacent ChromaScope checkout"]
+fn portrait_harmony_preserves_face_skin() {
+    use lx_chroma::harmony::{is_skin_candidate, measure_skin_where, skin_check};
+
+    let path = Path::new(r"C:\Dev\ChromaScope\tests\data\astronaut.png");
+    let hash = Sha256::digest(std::fs::read(path).unwrap());
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(path, WAIT).unwrap();
+    let face = |h: &Headless| {
+        let display = h.ui.get_canvas_image().to_rgba8().unwrap();
+        let w = display.width() as usize;
+        let height = display.height() as usize;
+        (90 * height / 512..170 * height / 512).flat_map(move |y| {
+            let display = display.clone();
+            (184 * w / 512..266 * w / 512).map(move |x| {
+                let p = display.as_slice()[y * w + x];
+                [p.r, p.g, p.b].map(|c| f64::from(c) / 255.0)
+            })
+        }).collect::<Vec<_>>()
+    };
+    let original = face(&h);
+    let mask: Vec<_> = original.iter().copied().map(is_skin_candidate).collect();
+    let baseline = skin_check(&measure_skin_where(original, |i, _| mask[i]));
+    assert!(baseline.detected);
+    let mut shown = 0;
+    for selection in 0..=6 {
+        h.ui.invoke_harmony_select(selection);
+        h.wait(WAIT, |h| h.ui.get_harmony_can_apply()
+            || h.ui.get_harmony_advice() == "No further grading recommended").unwrap();
+        if h.ui.get_harmony_can_apply() {
+            h.ui.invoke_harmony_hover(true);
+            let trial = skin_check(&measure_skin_where(face(&h), |i, _| mask[i]));
+            assert!(trial.detected);
+            assert!(trial.deviation.unwrap().abs() <= baseline.deviation.unwrap().abs(),
+                "face skin moved away from the line for selection {selection}: {baseline:?} -> {trial:?}");
+            assert!(trial.saturation_verdict == baseline.saturation_verdict || trial.saturation_verdict == "ok");
+            h.ui.invoke_harmony_hover(false);
+            shown += 1;
+        }
+    }
+    eprintln!("portrait face deviation {:?}, {shown} verified actions", baseline.deviation);
+    assert_eq!(Sha256::digest(std::fs::read(path).unwrap()), hash);
+}
+

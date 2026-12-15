@@ -8,6 +8,13 @@
 use lx_core::ImageF32;
 use lx_dtbridge::{Engine, RenderSize};
 use lx_op_agx::{commit_params as agx_commit, process as agx_process, Params as AgxParams, WORK_REC2020 as AGX_2020, WORK_REC709};
+use lx_op_channelmixerrgb::{
+    commit_params as cm_commit, process as cm_process, Adaptation, CommitContext, Params as CmParams, Profiles,
+    Version,
+};
+use lx_op_toneequal::{
+    commit_params as te_commit, details, method, modify_roi_in, process as te_process, Params as TeParams, Roi,
+};
 use lx_op_basecurve::{commit_params as base_commit, process as base_process, Node as BaseNode, Params as BaseParams, MAXNODES};
 use lx_op_colorbalancergb::{process as cbr_process, Params as CbrParams, SaturationFormula, WorkProfile as CbrProfile};
 use lx_op_colorequal::{process as ce_process, Params as CeParams, WORK_REC2020 as CE_2020};
@@ -1044,6 +1051,23 @@ fn rawside_synthetics() {
     eprintln!("highlights opposed max abs {mx:e} p99.9 {p999:e} bit-exact {bits}");
     assert!(mx <= 1.0e-6, "highlights opposed max abs {mx:e}");
 
+    let bw = 256usize;
+    let bh = 192usize;
+    let mut broad = vec![0.2f32; bw * bh];
+    for (i, px) in broad.iter_mut().enumerate() {
+        if i % 4 == 0 {
+            *px = 1.5;
+        }
+    }
+    let broi = Roi::new(0, 0, bw as i64, bh as i64);
+    let mut bcpu = vec![0.0f32; broad.len()];
+    hl_process(&opposed, &octx, &mut OpposedCache::cold(), &broi, &broad, &broi, &mut bcpu).unwrap();
+    let bgpu = pipe.eval_highlights(&broad, &opposed, &octx, &broi, &broi).unwrap();
+    let (bmx, bp999) = abs_stats(&bgpu, &bcpu);
+    let bbits = bgpu.iter().zip(&bcpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    eprintln!("highlights opposed 12-tile max abs {bmx:e} p99.9 {bp999:e} bit-exact {bbits}");
+    assert!(bmx <= 1.0e-6, "highlights opposed multi-tile max abs {bmx:e}");
+
     let mut low = octx;
     low.high_quality = false;
     let mut lcpu = vec![0.0f32; flat.len()];
@@ -1207,6 +1231,285 @@ fn rawside_synthetics() {
     owned.run().unwrap();
     let after = owned.read_exposure().unwrap();
     assert_ne!(before, after, "four-channel temperature changes the exposure input");
+}
+
+fn rec2020_profiles() -> Profiles {
+    // The linear Rec.2020 pair recorded by the channelmixerrgb bench.
+    Profiles {
+        rgb_to_xyz: [
+            [0.673_474_8, 0.165_675_46, 0.125_049_73, 0.0],
+            [0.279_040_55, 0.675_347_3, 0.045_612_1, 0.0],
+            [-0.001_932_709_7, 0.029_981_442, 0.796_851_3, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        xyz_to_rgb: [
+            [1.647_250_3, -0.393_625_86, -0.235_971_38, 0.0],
+            [-0.682_616_65, 1.647_609_6, 0.012_813_048, 0.0],
+            [0.029_678_674, -0.062_945_84, 1.253_884_9, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+    }
+}
+
+fn cm_frame(w: u32, h: u32) -> Vec<f32> {
+    let mut rgba = vec![0.0f32; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let u = x as f32 / w as f32;
+            let v = y as f32 / h as f32;
+            rgba[i] = 0.04 + 1.3 * u;
+            rgba[i + 1] = 0.02 + 0.9 * v;
+            rgba[i + 2] = 0.15 * (1.0 - u) + 0.01;
+            rgba[i + 3] = 0.35 + 0.4 * v;
+            if (x + y) % 11 == 0 {
+                rgba[i] = 0.0;
+            }
+            if (x * 3 + y) % 13 == 0 {
+                rgba[i + 2] = -0.04;
+            }
+        }
+    }
+    rgba
+}
+
+fn cm_varied() -> CmParams {
+    let mut params = CmParams::default();
+    params.red = [0.9, 0.06, 0.04, 0.0];
+    params.green = [0.05, 0.9, 0.05, 0.0];
+    params.blue = [0.03, 0.07, 0.9, 0.0];
+    params.saturation = [0.2, -0.1, 0.15, 0.0];
+    params.lightness = [0.1, 0.0, -0.05, 0.0];
+    params
+}
+
+fn expect_cm(pipe: &mut GpuPipe, label: &str, params: &CmParams, rgba: &[f32], w: u32, h: u32) {
+    let ctx = CommitContext::synthetic();
+    let profiles = rec2020_profiles();
+    let piece = cm_commit(params, &ctx);
+    let mut cpu = vec![0.0f32; rgba.len()];
+    cm_process(&piece, &ctx, &profiles, rgba, &mut cpu).expect(label);
+    let gpu = pipe.eval_channelmixerrgb(rgba, w, h, params, &ctx, &profiles).expect(label);
+    let (mx, p999) = abs_stats(&gpu, &cpu);
+    let bits = gpu.iter().zip(&cpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    eprintln!("channelmixerrgb {label} max abs {mx:e} p99.9 {p999:e} bit-exact {bits}");
+    assert_same_bits(&format!("channelmixerrgb {label}"), &gpu, &cpu);
+}
+
+#[test]
+fn channelmixerrgb_twin_matches_the_port() {
+    let mut pipe = pipe();
+    let rgba = cm_frame(32, 24);
+    let (w, h) = (32, 24);
+    expect_cm(&mut pipe, "identity", &CmParams::default(), &rgba, w, h);
+    expect_cm(&mut pipe, "cat16 v3", &cm_varied(), &rgba, w, h);
+
+    let mut bradford = cm_varied();
+    bradford.adaptation = Adaptation::LinearBradford;
+    expect_cm(&mut pipe, "linear bradford", &bradford, &rgba, w, h);
+
+    let mut xyz = cm_varied();
+    xyz.adaptation = Adaptation::Xyz;
+    expect_cm(&mut pipe, "xyz", &xyz, &rgba, w, h);
+
+    let mut rgb = cm_varied();
+    rgb.adaptation = Adaptation::Rgb;
+    expect_cm(&mut pipe, "rgb", &rgb, &rgba, w, h);
+
+    for (name, version) in [("v1", Version::V1), ("v2", Version::V2)] {
+        let mut params = cm_varied();
+        params.version = version;
+        expect_cm(&mut pipe, name, &params, &rgba, w, h);
+    }
+
+    let mut open = cm_varied();
+    open.clip = false;
+    expect_cm(&mut pipe, "clip off", &open, &rgba, w, h);
+
+    let mut grey = cm_varied();
+    grey.grey = [0.2, 0.5, 0.3, 0.0];
+    expect_cm(&mut pipe, "grey", &grey, &rgba, w, h);
+
+    let mut flat = cm_varied();
+    flat.gamut = 0.0;
+    expect_cm(&mut pipe, "gamut 0", &flat, &rgba, w, h);
+
+    let mut compressed = cm_varied();
+    compressed.gamut = 2.5;
+    expect_cm(&mut pipe, "gamut 2.5", &compressed, &rgba, w, h);
+
+    let ctx = CommitContext::synthetic();
+    let profiles = rec2020_profiles();
+    let mut full = cm_varied();
+    full.adaptation = Adaptation::FullBradford;
+    assert!(pipe.eval_channelmixerrgb(&rgba, w, h, &full, &ctx, &profiles).is_err());
+    let mut last = cm_varied();
+    last.adaptation = Adaptation::Last;
+    assert!(pipe.eval_channelmixerrgb(&rgba, w, h, &last, &ctx, &profiles).is_err());
+}
+
+fn tone_frame(w: u32, h: u32) -> Vec<f32> {
+    let mut rgba = vec![0.0f32; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            rgba[i] = 0.002 + 0.9 * u * u;
+            rgba[i + 1] = 0.004 + 0.5 * v;
+            rgba[i + 2] = 0.01 + 0.3 * (1.0 - u) * v;
+            rgba[i + 3] = 0.8;
+            if (x + 2 * y) % 9 == 0 {
+                rgba[i] = 0.0;
+                rgba[i + 1] = 0.0;
+                rgba[i + 2] = 0.0;
+            }
+        }
+    }
+    rgba
+}
+
+fn tone_gains(params: &mut TeParams) {
+    params.shadows = 0.4;
+    params.midtones = -0.2;
+    params.highlights = 0.15;
+}
+
+fn tone_ref(params: &TeParams, rgba: &[f32], w: u32, h: u32, scale: f32) -> Vec<f32> {
+    let mut data = te_commit(params);
+    let roi = Roi::new(0, 0, w as i64, h as i64, scale);
+    modify_roi_in(&mut data, (w as i64, h as i64), &roi);
+    let mut out = vec![0.0f32; rgba.len()];
+    te_process(&data, rgba, &mut out, &roi).expect("toneequal cpu");
+    out
+}
+
+fn expect_tone_bits(pipe: &mut GpuPipe, label: &str, params: &TeParams, rgba: &[f32], w: u32, h: u32) {
+    let cpu = tone_ref(params, rgba, w, h, 1.0);
+    let gpu = pipe.eval_toneequal(rgba, w, h, params, 1.0).expect(label);
+    let (mx, p999) = abs_stats(&gpu, &cpu);
+    let bits = gpu.iter().zip(&cpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    eprintln!("toneequal {label} max abs {mx:e} p99.9 {p999:e} bit-exact {bits}");
+    assert_same_bits(&format!("toneequal {label}"), &gpu, &cpu);
+}
+
+#[test]
+fn toneequal_lut_apply_matches_the_port() {
+    let mut pipe = pipe();
+    let rgba = tone_frame(24, 16);
+    let (w, h) = (24, 16);
+    for (name, which) in [
+        ("norm2", method::NORM_2),
+        ("mean", method::MEAN),
+        ("lightness", method::LIGHTNESS),
+        ("value", method::VALUE),
+        ("norm1", method::NORM_1),
+        ("norm power", method::NORM_POWER),
+        ("geomean", method::GEOMEAN),
+    ] {
+        let mut params = TeParams::default();
+        params.details = details::NONE;
+        params.method = which;
+        tone_gains(&mut params);
+        expect_tone_bits(&mut pipe, name, &params, &rgba, w, h);
+    }
+}
+
+/// Guided and EIGF divide `a` with the CPU's rcpps reciprocal. Measured
+/// 2026-12-15 on the RTX 4090, 64×48, blending 40, two iterations: worst guided
+/// (the geomean blend) 1.6868114e-5, worst EIGF 1.4483929e-5. The margin is
+/// about 3e-6. The LUT apply itself is the bit-exact test above.
+const TONE_GUIDED_MAX_ABS: f32 = 1.686_811_4e-5;
+const TONE_GUIDED_MARGIN: f32 = 3.0e-6;
+const TONE_EIGF_MAX_ABS: f32 = 1.448_392_9e-5;
+const TONE_EIGF_MARGIN: f32 = 3.0e-6;
+
+#[test]
+fn toneequal_filters_stay_inside_the_measured_ceiling() {
+    let mut pipe = pipe();
+    let rgba = tone_frame(64, 48);
+    let (w, h) = (64, 48);
+    let mut cases = Vec::new();
+    let mut guided = TeParams::default();
+    guided.details = details::GUIDED;
+    guided.blending = 40.0;
+    guided.iterations = 2;
+    tone_gains(&mut guided);
+    cases.push(("guided", guided, TONE_GUIDED_MAX_ABS + TONE_GUIDED_MARGIN));
+    let mut avg = guided;
+    avg.details = details::AVG_GUIDED;
+    cases.push(("avg guided", avg, TONE_GUIDED_MAX_ABS + TONE_GUIDED_MARGIN));
+    let mut quant = guided;
+    quant.details = details::GUIDED;
+    quant.iterations = 1;
+    quant.quantization = 1.0;
+    cases.push(("guided quant", quant, TONE_GUIDED_MAX_ABS + TONE_GUIDED_MARGIN));
+    let mut eigf = TeParams::default();
+    eigf.details = details::EIGF;
+    eigf.blending = 40.0;
+    eigf.iterations = 2;
+    tone_gains(&mut eigf);
+    cases.push(("eigf", eigf, TONE_EIGF_MAX_ABS + TONE_EIGF_MARGIN));
+    let mut avg_eigf = eigf;
+    avg_eigf.details = details::AVG_EIGF;
+    cases.push(("avg eigf", avg_eigf, TONE_EIGF_MAX_ABS + TONE_EIGF_MARGIN));
+    eigf.quantization = 1.0;
+    cases.push(("eigf quant", eigf, TONE_EIGF_MAX_ABS + TONE_EIGF_MARGIN));
+
+    for (label, params, ceiling) in cases {
+        let cpu = tone_ref(&params, &rgba, w, h, 1.0);
+        let gpu = pipe.eval_toneequal(&rgba, w, h, &params, 1.0).expect(label);
+        let (mx, p999) = abs_stats(&gpu, &cpu);
+        eprintln!("toneequal {label} max abs {mx:e} p99.9 {p999:e} ceiling {ceiling:e}");
+        assert!(mx <= ceiling, "toneequal {label} max abs {mx:e} > measured ceiling {ceiling:e}");
+        assert!(p999 <= ceiling, "toneequal {label} p99.9 {p999:e} > measured ceiling {ceiling:e}");
+    }
+}
+
+#[test]
+fn toneequal_and_channelmixerrgb_join_the_pipe() {
+    use lx_op_colorin::{commit, CommitRequest, MatrixSource, Normalize, ProfileKind};
+
+    let mut owned = GpuPipe::new().unwrap();
+    let rgba = tone_frame(32, 24);
+    owned.upload_rgba(&rgba, 32, 24).unwrap();
+    owned.set_exposure(&ExposureData::from_committed(0.0, 0.0, 50.0, -4.0, false)).unwrap();
+    owned.run().unwrap();
+    let exposure = owned.read_exposure().unwrap();
+    assert_same_bits("untouched toneequal and channelmixerrgb", &owned.read_basecurve().unwrap(), &exposure);
+    let mut tone = TeParams::default();
+    tone.details = details::NONE;
+    tone_gains(&mut tone);
+    owned.set_toneequal(&tone, 1.0).unwrap();
+    let cm = cm_varied();
+    let ctx = CommitContext::synthetic();
+    let profiles = rec2020_profiles();
+    let colorin = commit(&CommitRequest {
+        source: MatrixSource::Builtin(ProfileKind::LinRec2020),
+        work: ProfileKind::LinRec2020,
+        normalize: Normalize::Off,
+        blue_mapping: false,
+        matrix_correction_supported: true,
+    });
+    let correction = [1.1, 0.9, 1.3, 1.0];
+    owned.set_colorin(&colorin, correction, None).unwrap();
+    owned.set_channelmixerrgb(&cm, &ctx, &profiles).unwrap();
+    let first = owned.run().unwrap();
+    assert!(first.stages.contains(&Stage::ToneEqual));
+    assert!(first.stages.contains(&Stage::ChannelMixerRgb));
+    assert!(Stage::ToneEqual < Stage::ColorIn && Stage::ColorIn < Stage::ChannelMixerRgb);
+    let again = owned.run().unwrap();
+    assert!(again.stages.is_empty(), "unchanged toneequal and channelmixerrgb must not dispatch");
+    tone.midtones = 0.3;
+    owned.set_toneequal(&tone, 1.0).unwrap();
+    let edited = owned.run().unwrap();
+    assert_eq!(edited.stages.first(), Some(&Stage::ToneEqual));
+    let tone_pixels = tone_ref(&tone, &exposure, 32, 24, 1.0);
+    let mut working = vec![0.0; rgba.len()];
+    assert!(colorin.process(&tone_pixels, &mut working, correction));
+    let mut expected = vec![0.0; rgba.len()];
+    cm_process(&cm_commit(&cm, &ctx), &ctx, &profiles, &working, &mut expected).unwrap();
+    assert_same_bits("toneequal edit through colorin and channelmixerrgb", &owned.read_basecurve().unwrap(), &expected);
 }
 
 fn cpu_display(rgba: &[f32]) -> Vec<u8> {

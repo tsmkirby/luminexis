@@ -1,12 +1,10 @@
-//! Fit selection and a temporary full-fit preview driven by the same edit as Apply.
+//! Fit selection and the cached, verified full-Fit edit used by hover and Apply.
 use super::v2::{grade_handle, model};
-use super::{Controller, Inner, MainWindow, SemanticState, same_edit};
+use super::{Controller, Inner, MainWindow, same_edit};
 use crate::instruments::HarmonyMeasurement;
-use crate::worker::{Req, VariantFrame};
-use lx_chroma::advice::{Category, Evidence, Recommendation, harmony_recommendations};
-use lx_chroma::harmony::ORDER;
+use crate::worker::{HarmonySearch, Req, VerifiedHarmony};
+use lx_chroma::harmony::{Harmony, ORDER};
 use lx_semantic::GradeRange;
-use lx_semantic::mixer::{self, MixerChannel, MixerId};
 use slint::Image;
 use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering};
@@ -15,97 +13,47 @@ use std::sync::{Arc, atomic::Ordering};
 pub(super) struct HarmonyState {
     pub measurement: Option<HarmonyMeasurement>,
     selected: usize,
-    preview: Option<Preview>,
+    preview: Option<Image>,
+    pub(super) active_wheel: Option<Image>,
+    pending: Option<(u64, usize)>,
+    verified: [Option<Option<VerifiedHarmony>>; 6],
 }
 
-struct Preview {
-    rev: u64,
-    image: Option<Image>,
+fn relation_index(relationship: Harmony) -> usize {
+    ORDER
+        .iter()
+        .position(|&candidate| candidate == relationship)
+        .unwrap()
 }
 
 impl HarmonyState {
     pub(super) fn image(&self) -> Option<Image> {
-        self.preview.as_ref()?.image.clone()
+        self.preview.clone()
     }
 
-    fn selected_move(&self) -> Option<Recommendation> {
-        let measurement = self.measurement.as_ref()?;
-        let best = measurement.report.best()?;
-        let fit = if self.selected == 0 {
-            best
+    pub(super) fn wheel(&self) -> Option<Image> {
+        if self.preview.is_some() {
+            if let Some(verified) = self.selected_verified() {
+                return Some(Image::from_rgba8(verified.wheel.clone()));
+            }
+        }
+        self.active_wheel.clone()
+    }
+
+    fn selected_verified(&self) -> Option<&VerifiedHarmony> {
+        let slot = if self.selected == 0 {
+            relation_index(self.measurement.as_ref()?.report.best()?.harmony)
         } else {
-            measurement.report.fit(ORDER[self.selected - 1])?
+            self.selected - 1
         };
-        let mut recs = harmony_recommendations(&measurement.raw, &measurement.report, fit);
-        recs.sort_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then(b.confidence.total_cmp(&a.confidence))
-        });
-        recs.into_iter().next()
+        self.verified[slot].as_ref()?.as_ref()
     }
 }
-
-fn vector(hue: f64, chroma: f64) -> (f64, f64) {
-    let (y, x) = hue.to_radians().sin_cos();
-    (chroma * x, chroma * y)
-}
-
-fn target_state(state: &SemanticState, rec: &Recommendation) -> SemanticState {
-    let mut target = state.clone();
-    match (rec.category, &rec.evidence) {
-        (Category::HueShift, Evidence::Outside { shift_lo: Some(lo), shift_hi: Some(hi), .. }) => {
-            let shift = state.hue_shift();
-            let delta = (f64::from(*lo) + f64::from(*hi)) / 2.0;
-            for band in mixer::bands_covering_wheel_range(rec.hue_range, shift) {
-                let id = MixerId::new(band, MixerChannel::Hue);
-                let native_delta = mixer::wheel_hue_delta(band, shift, state.mixer_native(id), delta);
-                target.set_mixer(id, state.mixer(id) + native_delta / mixer::spec(id).gain);
-            }
-        }
-        (Category::Saturation, Evidence::Outside { .. }) => {
-            // The oracle's selective saturation action recommends a 30–60% cut.
-            for band in mixer::bands_covering_wheel_range(rec.hue_range, state.hue_shift()) {
-                let id = MixerId::new(band, MixerChannel::Sat);
-                let native_delta = mixer::relative_saturation_delta(state.mixer_native(id), -0.45);
-                target.set_mixer(id, state.mixer(id) + native_delta / mixer::spec(id).gain);
-            }
-        }
-        (Category::Accent | Category::TonalTint, Evidence::Missing { node, .. }) => {
-            apply_tint(&mut target, rec, *node);
-        }
-        _ => {}
-    }
-    target
-}
-
-/// Add the missing-node tint on the existing hard [0, 1] chroma scale.
-fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64) {
-    let (x, y) = vector(node, if rec.category == Category::Accent { 0.08 } else { 0.10 });
-    let factors = match (rec.category, rec.region.as_str()) {
-        (Category::TonalTint, "highlights") => [0.0, 0.5, 1.0],
-        (Category::TonalTint, _) => [1.0, 0.5, 0.0],
-        _ => [0.65, 1.0, 0.8],
-    };
-    for (range, factor) in GradeRange::ALL.into_iter().zip(factors) {
-        if factor == 0.0 {
-            continue;
-        }
-        let mut grade = target.grade(range);
-        let (base_x, base_y) = vector(grade.hue, grade.chroma);
-        let (x, y) = (base_x + x * factor, base_y + y * factor);
-        grade.chroma = x.hypot(y).min(1.0);
-        if grade.chroma > 0.0 {
-            grade.hue = y.atan2(x).to_degrees().rem_euclid(360.0);
-        }
-        target.set_grade(range, grade);
-    }
-}
-
 impl Inner {
     fn can_apply_harmony(&self) -> bool {
         !self.before_held
             && !self.shell.loading()
+            && self.gate.settled()
             && self.compare.is_none()
             && !self.photo.variation_open()
             && self.shell.river_preview.is_none()
@@ -126,7 +74,13 @@ impl Controller {
         ui.on_harmony_select(move |index| {
             if (0..=6).contains(&index) {
                 c.clear_harmony_preview();
-                c.inner.borrow_mut().shell.harmony.selected = index as usize;
+                let mut inner = c.inner.borrow_mut();
+                if inner.shell.harmony.selected != index as usize {
+                    inner.shell.harmony.pending = None;
+                    c.worker.harmony_rev.fetch_add(1, Ordering::Relaxed);
+                }
+                inner.shell.harmony.selected = index as usize;
+                drop(inner);
                 c.show_harmony();
             }
         });
@@ -138,8 +92,11 @@ impl Controller {
 
     pub(super) fn show_harmony(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let inner = self.inner.borrow();
-        let harmony = &inner.shell.harmony;
+        let mut inner = self.inner.borrow_mut();
+        let current = inner.can_apply_harmony();
+        let state = inner.state.clone();
+        let pixels = inner.shell.live_pixels.clone();
+        let harmony = &mut inner.shell.harmony;
         let mut summary = if ui.get_has_image() {
             "Measuring colour…"
         } else {
@@ -181,18 +138,44 @@ impl Controller {
                     .clusters
                     .first()
                     .map_or(-1.0, |cluster| cluster.wheel_hue as f32);
-                if let Some(rec) = harmony.selected_move() {
-                    let target = target_state(&inner.state, &rec);
-                    action = rec.action;
-                    enabled = !same_edit(&target, &inner.state) && inner.can_apply_harmony();
-                    if enabled && !target.same_grading(&inner.state) {
-                        targets = GradeRange::ALL
-                            .into_iter()
-                            .map(|range| grade_handle(range, &target))
-                            .collect();
+                if current {
+                    let relationship = fit.harmony;
+                    let slot = relation_index(relationship);
+                    match &harmony.verified[slot] {
+                        Some(Some(verified)) => {
+                            action = verified.action.clone();
+                            summary = format!(
+                                "{} · {:.1}% → {:.1}%",
+                                relationship_label(relationship),
+                                verified.before,
+                                verified.after
+                            );
+                            enabled = true;
+                            if !verified.target.same_grading(&state) {
+                                targets = GradeRange::ALL
+                                    .into_iter()
+                                    .map(|range| grade_handle(range, &verified.target))
+                                    .collect();
+                            }
+                        }
+                        Some(None) => action = "No further grading recommended".into(),
+                        None => {
+                            action = "Verifying advice…".into();
+                            if harmony.pending.is_none() {
+                                let rev =
+                                    self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                                harmony.pending = Some((rev, slot));
+                                let request = HarmonySearch {
+                                    rev,
+                                    relationship,
+                                    baseline: state.clone(),
+                                    measurement: measurement.clone(),
+                                    pixels: pixels.clone().expect("analysed live frame"),
+                                };
+                                let _ = self.worker.tx.send(Req::Harmony(Box::new(request)));
+                            }
+                        }
                     }
-                } else {
-                    action = "No further harmony edits recommended.".into();
                 }
             }
         }
@@ -209,54 +192,55 @@ impl Controller {
         ui.set_harmony_can_apply(enabled);
     }
 
-    fn harmony_target(&self) -> Option<SemanticState> {
-        let inner = self.inner.borrow();
-        if !inner.can_apply_harmony() {
-            return None;
-        }
-        let recommendation = inner.shell.harmony.selected_move()?;
-        let target = target_state(&inner.state, &recommendation);
-        (!same_edit(&target, &inner.state)).then_some(target)
-    }
-
     fn hover_harmony(&self, hovered: bool) {
         if !hovered {
             self.clear_harmony_preview();
             return;
         }
-        let Some(target) = self.harmony_target() else {
-            return;
-        };
-        if self.inner.borrow().shell.harmony.preview.is_some() {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.can_apply_harmony() || inner.shell.harmony.preview.is_some() {
             return;
         }
+        let Some(verified) = inner.shell.harmony.selected_verified() else {
+            return;
+        };
+        inner.shell.harmony.preview = Some(Image::from_rgba8(verified.pixels.clone()));
+        drop(inner);
         self.clear_range();
-        let rev = self.worker.strip_rev.fetch_add(1, Ordering::Relaxed) + 1;
-        self.inner.borrow_mut().shell.harmony.preview = Some(Preview { rev, image: None });
-        let _ = self.worker.tx.send(Req::Variants {
-            rev,
-            states: vec![target],
-        });
+        self.refresh_canvas();
     }
 
-    pub(super) fn receive_harmony(&self, rev: u64, result: &Result<VariantFrame, String>) -> bool {
+    pub(super) fn receive_harmony(
+        &self,
+        rev: u64,
+        result: Result<Option<VerifiedHarmony>, String>,
+    ) {
         let mut inner = self.inner.borrow_mut();
-        let Some(preview) = inner
-            .shell
-            .harmony
-            .preview
-            .as_mut()
-            .filter(|p| p.rev == rev)
-        else {
-            return false;
-        };
-        match result {
-            Ok(frame) => preview.image = Some(Image::from_rgba8(frame.pixels.clone())),
-            Err(_) => inner.shell.harmony.preview = None,
+        let harmony = &mut inner.shell.harmony;
+        if let Some((pending, slot)) = harmony.pending.filter(|(pending, _)| *pending == rev) {
+            debug_assert_eq!(rev, pending);
+            harmony.pending = None;
+            harmony.verified[slot] = Some(result.unwrap_or_else(|error| {
+                eprintln!("harmony verification failed: {error}");
+                None
+            }));
+            drop(inner);
+            self.show_harmony();
         }
+    }
+
+    pub(super) fn invalidate_harmony(&self) {
+        self.clear_harmony_preview();
+        self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed);
+        let mut inner = self.inner.borrow_mut();
+        inner.shell.harmony.pending = None;
+        inner.shell.harmony.verified = Default::default();
         drop(inner);
-        self.refresh_canvas();
-        true
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_harmony_can_apply(false);
+            ui.set_harmony_advice("".into());
+            ui.set_harmony_targets(model(Vec::new()));
+        }
     }
 
     pub(super) fn clear_harmony_preview(&self) {
@@ -269,13 +253,18 @@ impl Controller {
             .take()
             .is_some()
         {
-            self.worker.strip_rev.fetch_add(1, Ordering::Relaxed);
             self.refresh_canvas();
         }
     }
-
     fn apply_harmony(&self) {
-        let target = self.harmony_target();
+        let target = {
+            let inner = self.inner.borrow();
+            inner
+                .can_apply_harmony()
+                .then(|| inner.shell.harmony.selected_verified())
+                .flatten()
+                .map(|v| v.target.clone())
+        };
         self.clear_harmony_preview();
         if let Some(target) = target {
             self.edit(|state| *state = target);

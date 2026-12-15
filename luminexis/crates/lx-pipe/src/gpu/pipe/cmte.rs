@@ -1,0 +1,1645 @@
+//! GPU twins for toneequal and channelmixerrgb.
+//!
+//! Channel mix matrices are the port's, uploaded once. Divisions that are
+//! `divss` on the CPU are f64-rounded in the shader; the gamut power is the
+//! precise entry only when the exponent is neither 0 nor 1. Toneequal uploads
+//! the committed LUT. The guided box mean keeps the port's running sum. The
+//! variance and EIGF blend divides are the rcpps sites, so those paths are a
+//! measured ceiling. Full Bradford and adaptation Last are refused.
+
+use super::{bind_n, param_buffer, GpuPipe};
+use crate::gpu::layout;
+use crate::gpu::plan::Stage;
+use crate::gpu::pool::IMAGE;
+use crate::gpu::GpuError;
+use bytemuck::Zeroable;
+use lx_op_channelmixerrgb::{
+    colormatrix_mul, colormatrix_transpose, commit_params as cm_commit, piece_at_process,
+    Adaptation, CommitContext, Params as CmParamsIn, Piece, Profiles, BRADFORD_LMS_TO_XYZ,
+    CAT16_LMS_TO_XYZ, D50_XY, INVERSE_SQRT_3, NORM_MIN, XYZ_TO_BRADFORD_LMS, XYZ_TO_CAT16_LMS,
+};
+use lx_op_toneequal::{
+    commit_params as te_commit, details, exp, exp2, method, Data as TeData, Params as TeParamsIn,
+    CONTRAST_FULCRUM, LUT_LEN, LUT_RESOLUTION, MAX_EV, MIN_EV, MIN_FLOAT,
+};
+use std::{sync::OnceLock, time::Duration};
+
+const CM_WGSL: &str = include_str!("../channelmixerrgb.wgsl");
+const TE_WGSL: &str = include_str!("../toneequal.wgsl");
+const TE_MAX_ITERATIONS: i32 = 20;
+// Guided with quantization uses up to twelve passes per iteration, plus setup and apply.
+const TE_SLOTS: usize = TE_MAX_ITERATIONS as usize * 12 + 4;
+const D50_UV: [f32; 2] = [0.20915914598542354, 0.488075320769787];
+
+// The CPU's first representable luminance in each LUT bin, including its
+// log2f and rounding behaviour. The shader uses log2 only to seed the lookup.
+fn tone_lut_edges() -> &'static [f32] {
+    static EDGES: OnceLock<Vec<f32>> = OnceLock::new();
+    EDGES.get_or_init(|| {
+        let mut edges = vec![0.0];
+        let mut lo = MIN_FLOAT.to_bits();
+        for bin in 1..LUT_LEN {
+            let mut hi = 1.0f32.to_bits();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let ev = lx_op_toneequal::log2(f32::from_bits(mid)).clamp(MIN_EV, MAX_EV);
+                let scaled = (ev - MIN_EV) * LUT_RESOLUTION as f32;
+                if (lx_op_toneequal::round_half_away(scaled) as usize) < bin {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            edges.push(f32::from_bits(lo));
+        }
+        edges
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CmGpu {
+    width: u32,
+    height: u32,
+    stride: u32,
+    kind: u32,
+    version: u32,
+    clip: u32,
+    grey: u32,
+    precise: u32,
+    gamut: f32,
+    p: f32,
+    floorv: f32,
+    norm_min: f32,
+    one_third: f32,
+    sqrt3: f32,
+    inv_sqrt3: f32,
+    pad0: f32,
+    ill0: f32,
+    ill1: f32,
+    ill2: f32,
+    ill3: f32,
+    sat0: f32,
+    sat1: f32,
+    sat2: f32,
+    sat3: f32,
+    lit0: f32,
+    lit1: f32,
+    lit2: f32,
+    lit3: f32,
+    gry0: f32,
+    gry1: f32,
+    gry2: f32,
+    gry3: f32,
+    d50_0: f32,
+    d50_1: f32,
+    d50_2: f32,
+    d50_3: f32,
+    uv0: f32,
+    uv1: f32,
+    xy0: f32,
+    xy1: f32,
+    mats: [f32; 96],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TeGpu {
+    op: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    width_out: u32,
+    height_out: u32,
+    ch: u32,
+    radius: u32,
+    method: u32,
+    blend: u32,
+    flags: u32,
+    lut_last: u32,
+    exposure_boost: f32,
+    fulcrum: f32,
+    contrast: f32,
+    feathering: f32,
+    sampling: f32,
+    quant_min: f32,
+    quant_max: f32,
+    min_float: f32,
+    min_ev: f32,
+    lut_res: f32,
+    third_boost: f32,
+    half_boost: f32,
+    a0: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    b1: f32,
+    b2: f32,
+    coefp: f32,
+    coefn: f32,
+    gmin: f32,
+    pad1: f32,
+    pad2: f32,
+    pad3: f32,
+}
+
+struct TonePipes {
+    layout: wgpu::BindGroupLayout,
+    lum: wgpu::ComputePipeline,
+    apply: wgpu::ComputePipeline,
+    bilinear: wgpu::ComputePipeline,
+    pack: wgpu::ComputePipeline,
+    box_row: wgpu::ComputePipeline,
+    transpose: wgpu::ComputePipeline,
+    var_ab: wgpu::ComputePipeline,
+    blend: wgpu::ComputePipeline,
+    var_finish: wgpu::ComputePipeline,
+    gauss_col: wgpu::ComputePipeline,
+    gauss_row: wgpu::ComputePipeline,
+    mm_init: wgpu::ComputePipeline,
+    quant: wgpu::ComputePipeline,
+}
+
+struct ToneJob {
+    pipe: u8,
+    group: wgpu::BindGroup,
+    nx: u32,
+    ny: u32,
+}
+
+struct CmState {
+    gpu: CmGpu,
+    precise: bool,
+}
+
+struct TeState {
+    data: TeData,
+    scale: f32,
+}
+
+pub(super) struct ToneScratch {
+    lum: wgpu::Buffer,
+    aux: wgpu::Buffer,
+    p: wgpu::Buffer,
+    q: wgpu::Buffer,
+    ab: wgpu::Buffer,
+    s: wgpu::Buffer,
+    plane: u64,
+    wide: u64,
+    filtered: bool,
+}
+
+pub(super) struct CmTe {
+    cm_layout: wgpu::BindGroupLayout,
+    cm_fast: wgpu::ComputePipeline,
+    cm_precise: wgpu::ComputePipeline,
+    cm_buf: wgpu::Buffer,
+    tone: TonePipes,
+    te_buf: Vec<wgpu::Buffer>,
+    lut: wgpu::Buffer,
+    /// Read-only placeholder. A read_write binding cannot alias it in one dispatch.
+    dummy_ro: wgpu::Buffer,
+    dummy_rw: wgpu::Buffer,
+    dummy_dst: wgpu::Buffer,
+    mm: wgpu::Buffer,
+    pub aux: u64,
+    cm: Option<CmState>,
+    te: Option<TeState>,
+    pub cm_live: bool,
+    pub te_live: bool,
+    jobs: Vec<ToneJob>,
+}
+
+const P_LUM: u8 = 0;
+const P_APPLY: u8 = 1;
+const P_BILINEAR: u8 = 2;
+const P_PACK: u8 = 3;
+const P_BOX: u8 = 4;
+const P_TRANSPOSE: u8 = 5;
+const P_VAR: u8 = 6;
+const P_BLEND: u8 = 7;
+const P_VFIN: u8 = 8;
+const P_GCOL: u8 = 9;
+const P_GROW: u8 = 10;
+const P_MM: u8 = 11;
+const P_QUANT: u8 = 12;
+
+impl CmTe {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (cm_layout, cm_pipes) = build_multi(
+            device,
+            "channelmixerrgb",
+            CM_WGSL,
+            &["cs", "cs_precise"],
+            &[(0, true), (1, false), (2, true)],
+        );
+        let (tone_layout, tone_pipes) = build_multi(
+            device,
+            "toneequal",
+            TE_WGSL,
+            &[
+                "lum",
+                "apply",
+                "bilinear",
+                "pack",
+                "box_row",
+                "transpose",
+                "var_ab",
+                "blend",
+                "var_finish",
+                "gauss_col",
+                "gauss_row",
+                "mm_init",
+                "quant",
+            ],
+            &[
+                (0, true),
+                (1, false),
+                (2, false),
+                (3, true),
+                (4, true),
+                (5, true),
+                (6, false),
+            ],
+        );
+        let te_size = std::mem::size_of::<TeGpu>() as u64;
+        let cm_size = std::mem::size_of::<CmGpu>() as u64;
+        let lut_bytes = (2 * LUT_LEN * std::mem::size_of::<f32>()) as u64;
+        let te_buf = (0..TE_SLOTS)
+            .map(|_| param_buffer(device, "toneequal-params", te_size))
+            .collect::<Vec<_>>();
+        let cm_buf = param_buffer(device, "channelmixerrgb-params", cm_size);
+        let lut = param_buffer(device, "toneequal-lut", lut_bytes);
+        queue.write_buffer(&lut, lut_bytes / 2, bytemuck::cast_slice(tone_lut_edges()));
+        let dummy_ro = param_buffer(device, "cmte-dummy-ro", 256);
+        let dummy_rw = param_buffer(device, "cmte-dummy-rw", 256);
+        let dummy_dst = param_buffer(device, "cmte-dummy-dst", 256);
+        let mm = param_buffer(device, "toneequal-minmax", 64);
+        let aux = te_size * TE_SLOTS as u64 + cm_size + lut_bytes + 256 * 3 + 64;
+        let tone = TonePipes {
+            layout: tone_layout,
+            lum: tone_pipes[0].clone(),
+            apply: tone_pipes[1].clone(),
+            bilinear: tone_pipes[2].clone(),
+            pack: tone_pipes[3].clone(),
+            box_row: tone_pipes[4].clone(),
+            transpose: tone_pipes[5].clone(),
+            var_ab: tone_pipes[6].clone(),
+            blend: tone_pipes[7].clone(),
+            var_finish: tone_pipes[8].clone(),
+            gauss_col: tone_pipes[9].clone(),
+            gauss_row: tone_pipes[10].clone(),
+            mm_init: tone_pipes[11].clone(),
+            quant: tone_pipes[12].clone(),
+        };
+        Self {
+            cm_layout,
+            cm_fast: cm_pipes[0].clone(),
+            cm_precise: cm_pipes[1].clone(),
+            cm_buf,
+            tone,
+            te_buf,
+            lut,
+            dummy_ro,
+            dummy_rw,
+            dummy_dst,
+            mm,
+            aux,
+            cm: None,
+            te: None,
+            cm_live: false,
+            te_live: false,
+            jobs: Vec::new(),
+        }
+    }
+}
+
+fn build_multi(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entries: &[&str],
+    bindings: &[(u32, bool)],
+) -> (wgpu::BindGroupLayout, Vec<wgpu::ComputePipeline>) {
+    let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
+        .iter()
+        .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &layout_entries,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipes = entries
+        .iter()
+        .map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+        .collect();
+    (layout, pipes)
+}
+
+fn refuse_adaptation(kind: Adaptation) -> Result<(), GpuError> {
+    match kind {
+        Adaptation::FullBradford => Err(GpuError::Message(
+            "channelmixerrgb full Bradford is not ported (rcpps reciprocal)".into(),
+        )),
+        Adaptation::Last => Err(GpuError::Message(
+            "channelmixerrgb adaptation Last is not ported".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn pack_cm(piece: &Piece, profiles: &Profiles, width: u32, height: u32, stride: u32) -> CmGpu {
+    let kind = piece.adaptation;
+    let (rgb_to_lms, mix_to_xyz) = match kind {
+        Adaptation::LinearBradford | Adaptation::FullBradford => (
+            colormatrix_mul(&XYZ_TO_BRADFORD_LMS, &profiles.rgb_to_xyz),
+            colormatrix_mul(&BRADFORD_LMS_TO_XYZ, &piece.mix),
+        ),
+        Adaptation::Cat16 => (
+            colormatrix_mul(&XYZ_TO_CAT16_LMS, &profiles.rgb_to_xyz),
+            colormatrix_mul(&CAT16_LMS_TO_XYZ, &piece.mix),
+        ),
+        Adaptation::Xyz => (profiles.rgb_to_xyz, piece.mix),
+        _ => (
+            [[0.0; 4]; 4],
+            colormatrix_mul(&profiles.rgb_to_xyz, &piece.mix),
+        ),
+    };
+    let (basis_to, basis_from) = match kind {
+        Adaptation::LinearBradford | Adaptation::FullBradford => {
+            (XYZ_TO_BRADFORD_LMS, BRADFORD_LMS_TO_XYZ)
+        }
+        Adaptation::Cat16 => (XYZ_TO_CAT16_LMS, CAT16_LMS_TO_XYZ),
+        _ => ([[0.0; 4]; 4], [[0.0; 4]; 4]),
+    };
+    let mats_m = [
+        colormatrix_transpose(&profiles.rgb_to_xyz),
+        colormatrix_transpose(&rgb_to_lms),
+        colormatrix_transpose(&mix_to_xyz),
+        colormatrix_transpose(&profiles.xyz_to_rgb),
+        colormatrix_transpose(&basis_to),
+        colormatrix_transpose(&basis_from),
+    ];
+    let mut mats = [0.0f32; 96];
+    for (which, m) in mats_m.iter().enumerate() {
+        for c in 0..4 {
+            for r in 0..4 {
+                mats[which * 16 + c * 4 + r] = m[c][r];
+            }
+        }
+    }
+    let d50 = match kind {
+        Adaptation::LinearBradford | Adaptation::FullBradford => [0.996078, 1.020646, 0.818155],
+        Adaptation::Cat16 => [0.994535, 1.000997, 0.833036],
+        Adaptation::Xyz => [0.9642119944211994, 1.0, 0.8251882845188288],
+        _ => [0.0; 3],
+    };
+    let precise = piece.gamut != 0.0 && piece.gamut != 1.0;
+    CmGpu {
+        width,
+        height,
+        stride,
+        kind: kind as u32,
+        version: piece.version as u32,
+        clip: u32::from(piece.clip),
+        grey: u32::from(piece.apply_grey),
+        precise: u32::from(precise),
+        gamut: piece.gamut,
+        p: piece.p,
+        floorv: if piece.clip {
+            0.0
+        } else {
+            f32::from_bits(0xff7f_ffff)
+        },
+        norm_min: NORM_MIN,
+        one_third: 1.0f32 / 3.0,
+        sqrt3: 1.0 / INVERSE_SQRT_3,
+        inv_sqrt3: INVERSE_SQRT_3,
+        pad0: 0.0,
+        ill0: piece.illuminant[0],
+        ill1: piece.illuminant[1],
+        ill2: piece.illuminant[2],
+        ill3: piece.illuminant[3],
+        sat0: piece.saturation[0],
+        sat1: piece.saturation[1],
+        sat2: piece.saturation[2],
+        sat3: piece.saturation[3],
+        lit0: piece.lightness[0],
+        lit1: piece.lightness[1],
+        lit2: piece.lightness[2],
+        lit3: piece.lightness[3],
+        gry0: piece.grey[0],
+        gry1: piece.grey[1],
+        gry2: piece.grey[2],
+        gry3: piece.grey[3],
+        d50_0: d50[0],
+        d50_1: d50[1],
+        d50_2: d50[2],
+        d50_3: 0.0,
+        uv0: D50_UV[0],
+        uv1: D50_UV[1],
+        xy0: D50_XY[0],
+        xy1: D50_XY[1],
+        mats,
+    }
+}
+
+fn cm_key(piece: &Piece, profiles: &Profiles) -> u64 {
+    let mut words = Vec::new();
+    for b in piece.to_bytes().chunks(4) {
+        words.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    }
+    for m in [profiles.rgb_to_xyz, profiles.xyz_to_rgb] {
+        for row in m {
+            for v in row {
+                words.push(v.to_bits());
+            }
+        }
+    }
+    mix_key(&words)
+}
+
+fn mix_key(parts: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for bits in parts {
+        h = h
+            .wrapping_mul(0x9E37_79B1_85EB_CA87)
+            .wrapping_add(u64::from(*bits));
+    }
+    h
+}
+
+fn gauss_zero(sigma: f32) -> [f32; 8] {
+    let alpha = 1.695 / sigma;
+    let ema = exp(-alpha);
+    let ema2 = exp(-2.0 * alpha);
+    let b1 = -2.0 * ema;
+    let b2 = ema2;
+    let k = ((1.0 - ema) * (1.0 - ema)) / (1.0 + (2.0 * alpha * ema) - ema2);
+    let a0 = k;
+    let a1 = (k * (alpha - 1.0)) * ema;
+    let a2 = (k * (alpha + 1.0)) * ema;
+    let a3 = (-k) * ema2;
+    let den = (1.0 + b1) + b2;
+    let coefp = (a0 + a1) / den;
+    let coefn = (a2 + a3) / den;
+    [a0, a1, a2, a3, b1, b2, coefp, coefn]
+}
+
+struct ToneGeom {
+    width: u32,
+    height: u32,
+    stride: u32,
+    radius: i32,
+    #[allow(dead_code)]
+    details: i32,
+    method: i32,
+    iterations: i32,
+    feathering: f32,
+    quantization: f32,
+    exposure_boost: f32,
+    contrast: f32,
+    fulcrum: f32,
+    blend: u32,
+    filtered: bool,
+    guided: bool,
+}
+
+fn tone_geom_from(
+    data: &TeData,
+    width: u32,
+    height: u32,
+    stride: u32,
+    scale: f32,
+) -> Result<ToneGeom, GpuError> {
+    let max_size = width.max(height) as f32;
+    let diameter = data.blending * max_size * scale;
+    let radius = ((diameter - 1.0) / 2.0) as i32;
+    let guided = matches!(data.details, details::GUIDED | details::AVG_GUIDED);
+    let eigf = matches!(data.details, details::EIGF | details::AVG_EIGF);
+    let filtered = guided || eigf;
+    if filtered && !(1..=TE_MAX_ITERATIONS).contains(&data.iterations) {
+        return Err(GpuError::Message(
+            "toneequal filter iterations must be in 1..=20".into(),
+        ));
+    }
+    if !(method::MEAN..=method::GEOMEAN).contains(&data.method) {
+        return Err(GpuError::Message(
+            "unsupported toneequal luminance method".into(),
+        ));
+    }
+    if guided && (width < 4 || height < 4) {
+        return Err(GpuError::Message(
+            "toneequal guided filter needs at least 4 pixels".into(),
+        ));
+    }
+    if eigf {
+        let sigma = radius.max(0) as f32;
+        let scaling = clampf(sigma, 1.0, 4.0);
+        if (height as f32) < scaling || (width as f32) < scaling {
+            return Err(GpuError::Message(
+                "toneequal EIGF downsample is empty".into(),
+            ));
+        }
+    }
+    let buffered = matches!(data.details, details::GUIDED | details::EIGF);
+    let (fulcrum, contrast) = if buffered {
+        (CONTRAST_FULCRUM, data.contrast_boost)
+    } else {
+        (0.0, 1.0)
+    };
+    let blend = u32::from(matches!(
+        data.details,
+        details::AVG_GUIDED | details::AVG_EIGF
+    ));
+    Ok(ToneGeom {
+        width,
+        height,
+        stride,
+        radius,
+        details: data.details,
+        method: data.method,
+        iterations: data.iterations,
+        feathering: data.feathering,
+        quantization: data.quantization,
+        exposure_boost: data.exposure_boost,
+        contrast,
+        fulcrum,
+        blend,
+        filtered,
+        guided,
+    })
+}
+
+fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    let t = if v < hi { v } else { hi };
+    if t > lo {
+        t
+    } else {
+        lo
+    }
+}
+
+fn te_base(g: &ToneGeom) -> TeGpu {
+    let third = f32::from_bits(0x3eaa_aaab) * g.exposure_boost;
+    TeGpu {
+        op: 0,
+        width: g.width,
+        height: g.height,
+        stride: g.stride,
+        width_out: g.width,
+        height_out: g.height,
+        ch: 1,
+        radius: g.radius.max(0) as u32,
+        method: g.method as u32,
+        blend: g.blend,
+        flags: 0,
+        lut_last: (LUT_LEN - 1) as u32,
+        exposure_boost: g.exposure_boost,
+        fulcrum: g.fulcrum,
+        contrast: g.contrast,
+        feathering: g.feathering,
+        sampling: g.quantization,
+        quant_min: exp2(-14.0),
+        quant_max: 4.0,
+        min_float: MIN_FLOAT,
+        min_ev: MIN_EV,
+        lut_res: 10_000.0,
+        third_boost: third,
+        half_boost: 0.5 * g.exposure_boost,
+        a0: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+        a3: 0.0,
+        b1: 0.0,
+        b2: 0.0,
+        coefp: 0.0,
+        coefn: 0.0,
+        gmin: 10_000_000.0,
+        pad1: 0.0,
+        pad2: 0.0,
+        pad3: 0.0,
+    }
+}
+
+impl GpuPipe {
+    pub(in crate::gpu::pipe) fn tone_output(&self) -> Option<wgpu::Buffer> {
+        if !self.cmte.te_live {
+            return None;
+        }
+        self.images.as_ref().and_then(|images| images.tone.clone())
+    }
+
+    pub(in crate::gpu::pipe) fn cm_output(&self) -> Option<wgpu::Buffer> {
+        if !self.cmte.cm_live {
+            return None;
+        }
+        self.images
+            .as_ref()
+            .and_then(|images| images.channelmix.clone())
+    }
+
+    pub(in crate::gpu::pipe) fn pre_sharpen_source(&self) -> wgpu::Buffer {
+        if let Some(buf) = self.cm_output() {
+            return buf;
+        }
+        if let Some(buf) = self.colorin_output() {
+            return buf;
+        }
+        if let Some(buf) = self.tone_output() {
+            return buf;
+        }
+        self.images.as_ref().expect("frame").exposure.clone()
+    }
+
+    pub(in crate::gpu::pipe) fn colorin_source(&self) -> wgpu::Buffer {
+        if let Some(buf) = self.tone_output() {
+            return buf;
+        }
+        self.images.as_ref().expect("frame").exposure.clone()
+    }
+
+    pub fn set_channelmixerrgb(
+        &mut self,
+        params: &CmParamsIn,
+        ctx: &CommitContext,
+        profiles: &Profiles,
+    ) -> Result<(), GpuError> {
+        refuse_adaptation(params.adaptation)?;
+        let piece = cm_commit(params, ctx);
+        let eff = piece_at_process(&piece, ctx);
+        refuse_adaptation(eff.adaptation)?;
+        let gpu = pack_cm(&eff, profiles, self.width, self.height, self.stride);
+        let precise = gpu.precise != 0;
+        let key = cm_key(&eff, profiles);
+        self.cmte.cm = Some(CmState { gpu, precise });
+        if !self.cmte.cm_live {
+            self.cmte.cm_live = true;
+            self.plan.touch(Stage::ChannelMixerRgb);
+        }
+        self.plan.set_key(Stage::ChannelMixerRgb, key);
+        Ok(())
+    }
+
+    pub fn set_toneequal(&mut self, params: &TeParamsIn, roi_scale: f32) -> Result<(), GpuError> {
+        let data = te_commit(params);
+        let bytes = params.to_bytes();
+        let mut words = bytes
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        words.push(roi_scale.to_bits());
+        let key = mix_key(&words);
+        self.cmte.te = Some(TeState {
+            data,
+            scale: roi_scale,
+        });
+        if !self.cmte.te_live {
+            self.cmte.te_live = true;
+            self.plan.touch(Stage::ToneEqual);
+        }
+        self.plan.set_key(Stage::ToneEqual, key);
+        Ok(())
+    }
+
+    pub fn eval_channelmixerrgb(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        params: &CmParamsIn,
+        ctx: &CommitContext,
+        profiles: &Profiles,
+    ) -> Result<Vec<f32>, GpuError> {
+        refuse_adaptation(params.adaptation)?;
+        let piece = cm_commit(params, ctx);
+        let eff = piece_at_process(&piece, ctx);
+        refuse_adaptation(eff.adaptation)?;
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        let gpu = pack_cm(&eff, profiles, width, height, stride);
+        let precise = gpu.precise != 0;
+        self.core
+            .queue
+            .write_buffer(&self.cmte.cm_buf, 0, bytemuck::bytes_of(&gpu));
+        let pipe = if precise {
+            &self.cmte.cm_precise
+        } else {
+            &self.cmte.cm_fast
+        };
+        let group = bind_n(
+            &self.core.device,
+            &self.cmte.cm_layout,
+            &[&src, &dst, &self.cmte.cm_buf],
+        );
+        super::dispatch(&self.core, pipe, &group, width, height);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_toneequal(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        params: &TeParamsIn,
+        roi_scale: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let data = te_commit(params);
+        let stride_guess = layout::row_stride(width);
+        let geom = tone_geom_from(&data, width, height, stride_guess, roi_scale)?;
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        self.core.queue.write_buffer(
+            &self.cmte.lut,
+            0,
+            bytemuck::cast_slice(&data.correction_lut),
+        );
+        let scratch = self.alloc_named_scratch(&geom)?;
+        let mut jobs = Vec::new();
+        let built = self.build_tone(&geom, &src, &dst, &scratch, &mut jobs);
+        if let Err(err) = built {
+            drop(jobs);
+            self.free_scratch(scratch);
+            self.release_eval_pair(src, dst, bytes);
+            return Err(err);
+        }
+        self.submit_tone(&jobs);
+        drop(jobs);
+        self.free_scratch(scratch);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub(in crate::gpu::pipe) fn prepare_cmte(&mut self, work: &[Stage]) -> Result<(), GpuError> {
+        self.cmte.jobs.clear();
+        if let Some(old) = self.tone_scratch.take() {
+            self.free_scratch(old);
+        }
+        if work.contains(&Stage::ToneEqual) && self.cmte.te_live {
+            let data = self.cmte.te.as_ref().expect("toneequal state").data.clone();
+            let scale = self.cmte.te.as_ref().expect("toneequal state").scale;
+            self.core.queue.write_buffer(
+                &self.cmte.lut,
+                0,
+                bytemuck::cast_slice(&data.correction_lut),
+            );
+            let geom = tone_geom_from(&data, self.width, self.height, self.stride, scale)?;
+            self.alloc_tone_out()?;
+            let scratch = self.alloc_named_scratch(&geom)?;
+            let src = self.images.as_ref().unwrap().exposure.clone();
+            let dst = self.images.as_ref().unwrap().tone.clone().unwrap();
+            let mut jobs = Vec::new();
+            if let Err(err) = self.build_tone(&geom, &src, &dst, &scratch, &mut jobs) {
+                drop(jobs);
+                self.free_scratch(scratch);
+                return Err(err);
+            }
+            self.cmte.jobs = jobs;
+            self.tone_scratch = Some(scratch);
+        }
+        if work.contains(&Stage::ChannelMixerRgb) && self.cmte.cm_live {
+            self.alloc_cm_out()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu::pipe) fn finish_cmte(&mut self) {
+        self.cmte.jobs.clear();
+        if let Some(scratch) = self.tone_scratch.take() {
+            self.free_scratch(scratch);
+        }
+    }
+
+    pub(in crate::gpu::pipe) fn encode_toneequal(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        if !self.cmte.te_live || self.cmte.jobs.is_empty() {
+            self.stamp_noop(encoder, begin, end);
+            return;
+        }
+        self.record_tone(encoder, &self.cmte.jobs, begin, end);
+    }
+
+    pub(in crate::gpu::pipe) fn encode_channelmixerrgb(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let Some(state) = &self.cmte.cm else {
+            self.stamp_noop(encoder, begin, end);
+            return;
+        };
+        if !self.cmte.cm_live {
+            self.stamp_noop(encoder, begin, end);
+            return;
+        }
+        let mut gpu = state.gpu;
+        gpu.width = self.width;
+        gpu.height = self.height;
+        gpu.stride = self.stride;
+        self.core
+            .queue
+            .write_buffer(&self.cmte.cm_buf, 0, bytemuck::bytes_of(&gpu));
+        let src = self.cm_source();
+        let dst = self
+            .images
+            .as_ref()
+            .expect("frame")
+            .channelmix
+            .clone()
+            .expect("channelmix output");
+        let pipe = if state.precise {
+            &self.cmte.cm_precise
+        } else {
+            &self.cmte.cm_fast
+        };
+        let group = bind_n(
+            &self.core.device,
+            &self.cmte.cm_layout,
+            &[&src, &dst, &self.cmte.cm_buf],
+        );
+        self.record(
+            encoder,
+            pipe,
+            &group,
+            self.width.div_ceil(16),
+            self.height.div_ceil(16),
+            begin,
+            end,
+        );
+    }
+
+    fn cm_source(&self) -> wgpu::Buffer {
+        if let Some(buf) = self.colorin_output() {
+            return buf;
+        }
+        if let Some(buf) = self.tone_output() {
+            return buf;
+        }
+        self.images.as_ref().expect("frame").exposure.clone()
+    }
+
+    fn alloc_tone_out(&mut self) -> Result<(), GpuError> {
+        if self
+            .images
+            .as_ref()
+            .ok_or_else(|| GpuError::Message("no frame".into()))?
+            .tone
+            .is_some()
+        {
+            return Ok(());
+        }
+        let bytes = self.images.as_ref().unwrap().f32_bytes;
+        let buf = self.pooled("toneequal-out", bytes);
+        self.images.as_mut().unwrap().tone = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_cm_out(&mut self) -> Result<(), GpuError> {
+        if self
+            .images
+            .as_ref()
+            .ok_or_else(|| GpuError::Message("no frame".into()))?
+            .channelmix
+            .is_some()
+        {
+            return Ok(());
+        }
+        let bytes = self.images.as_ref().unwrap().f32_bytes;
+        let buf = self.pooled("channelmixerrgb-out", bytes);
+        self.images.as_mut().unwrap().channelmix = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_named_scratch(&mut self, geom: &ToneGeom) -> Result<ToneScratch, GpuError> {
+        let plane = u64::from(geom.width) * u64::from(geom.height) * 4;
+        let wide = plane * 4;
+        let lum = self.pooled("tone-lum", plane.max(16));
+        if !geom.filtered {
+            let dummy = self.cmte.dummy_ro.clone();
+            return Ok(ToneScratch {
+                aux: dummy.clone(),
+                p: dummy.clone(),
+                q: dummy.clone(),
+                ab: dummy.clone(),
+                s: dummy,
+                lum,
+                plane,
+                wide: 0,
+                filtered: false,
+            });
+        }
+        Ok(ToneScratch {
+            lum,
+            aux: self.pooled("tone-aux", plane.max(16)),
+            p: self.pooled("tone-p", wide.max(16)),
+            q: self.pooled("tone-q", wide.max(16)),
+            ab: self.pooled("tone-ab", wide.max(16)),
+            s: self.pooled("tone-s", wide.max(16)),
+            plane,
+            wide,
+            filtered: true,
+        })
+    }
+
+    fn free_scratch(&mut self, scratch: ToneScratch) {
+        self.pool.recycle(scratch.lum, scratch.plane.max(16), IMAGE);
+        if scratch.filtered {
+            self.pool.recycle(scratch.aux, scratch.plane.max(16), IMAGE);
+            self.pool.recycle(scratch.p, scratch.wide.max(16), IMAGE);
+            self.pool.recycle(scratch.q, scratch.wide.max(16), IMAGE);
+            self.pool.recycle(scratch.ab, scratch.wide.max(16), IMAGE);
+            self.pool.recycle(scratch.s, scratch.wide.max(16), IMAGE);
+        }
+    }
+
+    fn build_tone(
+        &self,
+        geom: &ToneGeom,
+        rgba_src: &wgpu::Buffer,
+        rgba_dst: &wgpu::Buffer,
+        scratch: &ToneScratch,
+        jobs: &mut Vec<ToneJob>,
+    ) -> Result<(), GpuError> {
+        let mut slot = 0usize;
+        let mut base = te_base(geom);
+        base.ch = 1;
+        self.push(
+            jobs,
+            &mut slot,
+            P_LUM,
+            base,
+            rgba_src,
+            &scratch.lum,
+            &self.cmte.dummy_rw,
+            &self.cmte.dummy_ro,
+            geom.width.div_ceil(16),
+            geom.height.div_ceil(16),
+        )?;
+        if geom.filtered {
+            if geom.guided {
+                self.plan_guided(geom, scratch, jobs, &mut slot)?;
+            } else {
+                self.plan_eigf(geom, scratch, jobs, &mut slot)?;
+            }
+        }
+        self.push(
+            jobs,
+            &mut slot,
+            P_APPLY,
+            base,
+            rgba_src,
+            rgba_dst,
+            &self.cmte.dummy_rw,
+            &scratch.lum,
+            geom.width.div_ceil(16),
+            geom.height.div_ceil(16),
+        )?;
+        Ok(())
+    }
+
+    fn plan_guided(
+        &self,
+        geom: &ToneGeom,
+        scratch: &ToneScratch,
+        jobs: &mut Vec<ToneJob>,
+        slot: &mut usize,
+    ) -> Result<(), GpuError> {
+        let ds_w = (geom.width as f32 / 4.0) as u32;
+        let ds_h = (geom.height as f32 / 4.0) as u32;
+        let ds_radius = if geom.radius < 4 {
+            1u32
+        } else {
+            (geom.radius.max(0) as u32) / 4
+        };
+        self.resample(
+            jobs,
+            slot,
+            &scratch.lum,
+            &scratch.aux,
+            geom.width,
+            geom.height,
+            ds_w,
+            ds_h,
+            1,
+        )?;
+        let iters = geom.iterations.max(1);
+        for i in 0..iters {
+            if geom.quantization != 0.0 {
+                let mut q = te_base(geom);
+                q.width = ds_w;
+                q.height = ds_h;
+                q.ch = 1;
+                self.push(
+                    jobs,
+                    slot,
+                    P_QUANT,
+                    q,
+                    &scratch.aux,
+                    &scratch.q,
+                    &self.cmte.dummy_rw,
+                    &self.cmte.dummy_ro,
+                    ds_w.div_ceil(16),
+                    ds_h.div_ceil(16),
+                )?;
+            }
+            let (guide, image) = if geom.quantization != 0.0 {
+                (&scratch.q, &scratch.aux)
+            } else {
+                (&scratch.aux, &scratch.aux)
+            };
+            let mut pack = te_base(geom);
+            pack.width = ds_w;
+            pack.height = ds_h;
+            pack.ch = 4;
+            self.push(
+                jobs,
+                slot,
+                P_PACK,
+                pack,
+                guide,
+                &scratch.p,
+                &self.cmte.dummy_rw,
+                image,
+                ds_w.div_ceil(16),
+                ds_h.div_ceil(16),
+            )?;
+            self.box_mean(
+                jobs, slot, &scratch.p, &scratch.q, &scratch.s, ds_w, ds_h, 4, ds_radius,
+            )?;
+            let mut var = te_base(geom);
+            var.width = ds_w;
+            var.height = ds_h;
+            var.flags = 0;
+            self.push(
+                jobs,
+                slot,
+                P_VAR,
+                var,
+                &scratch.p,
+                &scratch.ab,
+                &self.cmte.dummy_rw,
+                &self.cmte.dummy_ro,
+                ds_w.div_ceil(16),
+                ds_h.div_ceil(16),
+            )?;
+            self.box_mean(
+                jobs,
+                slot,
+                &scratch.ab,
+                &scratch.q,
+                &scratch.s,
+                ds_w,
+                ds_h,
+                2,
+                ds_radius,
+            )?;
+            if i + 1 != iters {
+                let mut blend = te_base(geom);
+                blend.width = ds_w;
+                blend.height = ds_h;
+                blend.blend = 0;
+                blend.flags = 0;
+                self.push(
+                    jobs,
+                    slot,
+                    P_BLEND,
+                    blend,
+                    &scratch.ab,
+                    &scratch.aux,
+                    &self.cmte.dummy_rw,
+                    &self.cmte.dummy_ro,
+                    ds_w.div_ceil(16),
+                    ds_h.div_ceil(16),
+                )?;
+            }
+        }
+        self.resample(
+            jobs,
+            slot,
+            &scratch.ab,
+            &scratch.p,
+            ds_w,
+            ds_h,
+            geom.width,
+            geom.height,
+            2,
+        )?;
+        let mut blend = te_base(geom);
+        blend.flags = 0;
+        self.push(
+            jobs,
+            slot,
+            P_BLEND,
+            blend,
+            &scratch.p,
+            &scratch.lum,
+            &self.cmte.dummy_rw,
+            &self.cmte.dummy_ro,
+            geom.width.div_ceil(16),
+            geom.height.div_ceil(16),
+        )?;
+        Ok(())
+    }
+
+    fn plan_eigf(
+        &self,
+        geom: &ToneGeom,
+        scratch: &ToneScratch,
+        jobs: &mut Vec<ToneJob>,
+        slot: &mut usize,
+    ) -> Result<(), GpuError> {
+        let sigma = geom.radius.max(0) as f32;
+        let scaling = clampf(sigma, 1.0, 4.0);
+        let ds_sigma = (sigma / scaling).max(1.0);
+        let ds_w = (geom.width as f32 / scaling) as u32;
+        let ds_h = (geom.height as f32 / scaling) as u32;
+        if ds_w == 0 || ds_h == 0 {
+            return Err(GpuError::Message(
+                "toneequal EIGF downsample is empty".into(),
+            ));
+        }
+        let coeffs = gauss_zero(ds_sigma);
+        let iters = geom.iterations.max(1);
+        let masked = geom.quantization != 0.0;
+        let channels = if masked { 4 } else { 2 };
+        for i in 0..iters {
+            self.resample(
+                jobs,
+                slot,
+                &scratch.lum,
+                &scratch.aux,
+                geom.width,
+                geom.height,
+                ds_w,
+                ds_h,
+                1,
+            )?;
+            if masked {
+                self.push(
+                    jobs,
+                    slot,
+                    P_QUANT,
+                    te_base(geom),
+                    &scratch.lum,
+                    &scratch.s,
+                    &self.cmte.dummy_rw,
+                    &self.cmte.dummy_ro,
+                    geom.width.div_ceil(16),
+                    geom.height.div_ceil(16),
+                )?;
+                self.resample(
+                    jobs,
+                    slot,
+                    &scratch.s,
+                    &scratch.q,
+                    geom.width,
+                    geom.height,
+                    ds_w,
+                    ds_h,
+                    1,
+                )?;
+            }
+            let init = te_base(geom);
+            self.push(
+                jobs,
+                slot,
+                P_MM,
+                init,
+                &self.cmte.dummy_ro,
+                &self.cmte.dummy_dst,
+                &self.cmte.dummy_rw,
+                &self.cmte.dummy_ro,
+                1,
+                1,
+            )?;
+            let mut pack = te_base(geom);
+            pack.width = ds_w;
+            pack.height = ds_h;
+            pack.ch = channels;
+            pack.flags = 1;
+            let guide = if masked { &scratch.q } else { &scratch.aux };
+            self.push(
+                jobs,
+                slot,
+                P_PACK,
+                pack,
+                guide,
+                &scratch.p,
+                &self.cmte.dummy_rw,
+                &scratch.aux,
+                ds_w.div_ceil(16),
+                ds_h.div_ceil(16),
+            )?;
+            let mut g = te_base(geom);
+            g.width = ds_w;
+            g.height = ds_h;
+            g.ch = channels;
+            g.a0 = coeffs[0];
+            g.a1 = coeffs[1];
+            g.a2 = coeffs[2];
+            g.a3 = coeffs[3];
+            g.b1 = coeffs[4];
+            g.b2 = coeffs[5];
+            g.coefp = coeffs[6];
+            g.coefn = coeffs[7];
+            self.push(
+                jobs,
+                slot,
+                P_GCOL,
+                g,
+                &scratch.p,
+                &scratch.q,
+                &self.cmte.dummy_rw,
+                &self.cmte.dummy_ro,
+                ds_w.div_ceil(64),
+                1,
+            )?;
+            self.push(
+                jobs,
+                slot,
+                P_GROW,
+                g,
+                &scratch.q,
+                &scratch.ab,
+                &self.cmte.dummy_rw,
+                &self.cmte.dummy_ro,
+                ds_h.div_ceil(64),
+                1,
+            )?;
+            let mut fin = te_base(geom);
+            fin.width = ds_w;
+            fin.height = ds_h;
+            fin.ch = channels;
+            self.push(
+                jobs,
+                slot,
+                P_VFIN,
+                fin,
+                &self.cmte.dummy_ro,
+                &scratch.ab,
+                &self.cmte.dummy_rw,
+                &self.cmte.dummy_ro,
+                ds_w.div_ceil(16),
+                ds_h.div_ceil(16),
+            )?;
+            self.resample(
+                jobs,
+                slot,
+                &scratch.ab,
+                &scratch.p,
+                ds_w,
+                ds_h,
+                geom.width,
+                geom.height,
+                channels,
+            )?;
+            let mut blend = te_base(geom);
+            blend.flags = 1;
+            blend.ch = channels;
+            blend.blend = if i + 1 == iters { geom.blend } else { 0 };
+            let mask = if masked {
+                &scratch.s
+            } else {
+                &self.cmte.dummy_ro
+            };
+            self.push(
+                jobs,
+                slot,
+                P_BLEND,
+                blend,
+                &scratch.p,
+                &scratch.lum,
+                &self.cmte.dummy_rw,
+                mask,
+                geom.width.div_ceil(16),
+                geom.height.div_ceil(16),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn resample(
+        &self,
+        jobs: &mut Vec<ToneJob>,
+        slot: &mut usize,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        sw: u32,
+        sh: u32,
+        dw: u32,
+        dh: u32,
+        ch: u32,
+    ) -> Result<(), GpuError> {
+        let mut p = TeGpu::zeroed();
+        p.width = sw;
+        p.height = sh;
+        p.width_out = dw;
+        p.height_out = dh;
+        p.ch = ch;
+        p.min_float = MIN_FLOAT;
+        p.min_ev = MIN_EV;
+        p.lut_res = 10_000.0;
+        p.lut_last = (LUT_LEN - 1) as u32;
+        p.gmin = 10_000_000.0;
+        self.push(
+            jobs,
+            slot,
+            P_BILINEAR,
+            p,
+            src,
+            dst,
+            &self.cmte.dummy_rw,
+            &self.cmte.dummy_ro,
+            dw.div_ceil(16),
+            dh.div_ceil(16),
+        )
+    }
+
+    fn box_mean(
+        &self,
+        jobs: &mut Vec<ToneJob>,
+        slot: &mut usize,
+        src: &wgpu::Buffer,
+        ping: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        ch: u32,
+        radius: u32,
+    ) -> Result<(), GpuError> {
+        let mut p = TeGpu::zeroed();
+        p.width = width;
+        p.height = height;
+        p.ch = ch;
+        p.radius = radius;
+        self.push(
+            jobs,
+            slot,
+            P_BOX,
+            p,
+            src,
+            ping,
+            scratch,
+            &self.cmte.dummy_ro,
+            height.div_ceil(64),
+            1,
+        )?;
+        self.push(
+            jobs,
+            slot,
+            P_TRANSPOSE,
+            p,
+            ping,
+            src,
+            &self.cmte.dummy_rw,
+            &self.cmte.dummy_ro,
+            width.div_ceil(16),
+            height.div_ceil(16),
+        )?;
+        let mut swapped = p;
+        swapped.width = height;
+        swapped.height = width;
+        self.push(
+            jobs,
+            slot,
+            P_BOX,
+            swapped,
+            src,
+            ping,
+            scratch,
+            &self.cmte.dummy_ro,
+            width.div_ceil(64),
+            1,
+        )?;
+        self.push(
+            jobs,
+            slot,
+            P_TRANSPOSE,
+            swapped,
+            ping,
+            src,
+            &self.cmte.dummy_rw,
+            &self.cmte.dummy_ro,
+            height.div_ceil(16),
+            width.div_ceil(16),
+        )?;
+        Ok(())
+    }
+
+    fn push(
+        &self,
+        jobs: &mut Vec<ToneJob>,
+        slot: &mut usize,
+        pipe: u8,
+        params: TeGpu,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+        extra: &wgpu::Buffer,
+        nx: u32,
+        ny: u32,
+    ) -> Result<(), GpuError> {
+        if *slot >= self.cmte.te_buf.len() {
+            return Err(GpuError::Message(
+                "toneequal dispatch exceeded the parameter slots".into(),
+            ));
+        }
+        let buf = &self.cmte.te_buf[*slot];
+        self.core
+            .queue
+            .write_buffer(buf, 0, bytemuck::bytes_of(&params));
+        let group = bind_n(
+            &self.core.device,
+            &self.cmte.tone.layout,
+            &[src, dst, scratch, extra, buf, &self.cmte.lut, &self.cmte.mm],
+        );
+        jobs.push(ToneJob {
+            pipe,
+            group,
+            nx: nx.max(1),
+            ny: ny.max(1),
+        });
+        *slot += 1;
+        Ok(())
+    }
+
+    fn submit_tone(&self, jobs: &[ToneJob]) {
+        let mut encoder =
+            self.core
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("toneequal eval"),
+                });
+        self.record_tone(&mut encoder, jobs, None, None);
+        self.core.queue.submit([encoder.finish()]);
+        self.core.wait();
+    }
+
+    fn record_tone(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        jobs: &[ToneJob],
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let timestamp_writes = self
+            .timestamps
+            .as_ref()
+            .filter(|_| begin.is_some() || end.is_some())
+            .map(|ts| wgpu::ComputePassTimestampWrites {
+                query_set: &ts.set,
+                beginning_of_pass_write_index: begin,
+                end_of_pass_write_index: end,
+            });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("toneequal"),
+            timestamp_writes,
+        });
+        for job in jobs {
+            pass.set_pipeline(self.tone_pipe(job.pipe));
+            pass.set_bind_group(0, &job.group, &[]);
+            pass.dispatch_workgroups(job.nx, job.ny, 1);
+        }
+    }
+
+    fn tone_pipe(&self, id: u8) -> &wgpu::ComputePipeline {
+        let t = &self.cmte.tone;
+        match id {
+            P_LUM => &t.lum,
+            P_APPLY => &t.apply,
+            P_BILINEAR => &t.bilinear,
+            P_PACK => &t.pack,
+            P_BOX => &t.box_row,
+            P_TRANSPOSE => &t.transpose,
+            P_VAR => &t.var_ab,
+            P_BLEND => &t.blend,
+            P_VFIN => &t.var_finish,
+            P_GCOL => &t.gauss_col,
+            P_GROW => &t.gauss_row,
+            P_MM => &t.mm_init,
+            _ => &t.quant,
+        }
+    }
+
+    /// Device time for one channelmixerrgb dispatch. The upload happens once
+    /// and is not included. Nothing is read back.
+    pub fn bench_channelmixerrgb(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        params: &CmParamsIn,
+        ctx: &CommitContext,
+        profiles: &Profiles,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        refuse_adaptation(params.adaptation)?;
+        let piece = cm_commit(params, ctx);
+        let eff = piece_at_process(&piece, ctx);
+        refuse_adaptation(eff.adaptation)?;
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        let gpu = pack_cm(&eff, profiles, width, height, stride);
+        let precise = gpu.precise != 0;
+        self.core
+            .queue
+            .write_buffer(&self.cmte.cm_buf, 0, bytemuck::bytes_of(&gpu));
+        let pipe = if precise {
+            self.cmte.cm_precise.clone()
+        } else {
+            self.cmte.cm_fast.clone()
+        };
+        let group = bind_n(
+            &self.core.device,
+            &self.cmte.cm_layout,
+            &[&src, &dst, &self.cmte.cm_buf],
+        );
+        let times = self.repeat(repeats, |this, encoder| {
+            this.record(
+                encoder,
+                &pipe,
+                &group,
+                width.div_ceil(16),
+                height.div_ceil(16),
+                Some(0),
+                Some(1),
+            );
+        });
+        self.release_eval_pair(src, dst, bytes);
+        Ok(times)
+    }
+
+    /// Device time for the whole toneequal stage (one compute pass). The LUT
+    /// upload and the job setup happen once and are not included.
+    pub fn bench_toneequal(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        params: &TeParamsIn,
+        roi_scale: f32,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        let data = te_commit(params);
+        let stride_guess = layout::row_stride(width);
+        let geom = tone_geom_from(&data, width, height, stride_guess, roi_scale)?;
+        let (src, dst, bytes, _stride) = self.scratch_pair(rgba, width, height)?;
+        self.core.queue.write_buffer(
+            &self.cmte.lut,
+            0,
+            bytemuck::cast_slice(&data.correction_lut),
+        );
+        let scratch = self.alloc_named_scratch(&geom)?;
+        let mut jobs = Vec::new();
+        if let Err(err) = self.build_tone(&geom, &src, &dst, &scratch, &mut jobs) {
+            drop(jobs);
+            self.free_scratch(scratch);
+            self.release_eval_pair(src, dst, bytes);
+            return Err(err);
+        }
+        let times = self.repeat(repeats, |this, encoder| {
+            this.record_tone(encoder, &jobs, Some(0), Some(1));
+        });
+        drop(jobs);
+        self.free_scratch(scratch);
+        self.release_eval_pair(src, dst, bytes);
+        Ok(times)
+    }
+
+    fn release_eval_pair(&mut self, src: wgpu::Buffer, dst: wgpu::Buffer, bytes: u64) {
+        if self.scratch_borrowed {
+            self.scratch_borrowed = false;
+            return;
+        }
+        self.pool.recycle(src, bytes, IMAGE);
+        self.pool.recycle(dst, bytes, IMAGE);
+    }
+}

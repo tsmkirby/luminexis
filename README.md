@@ -149,8 +149,12 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **Before/after:** a split view (Y), or hold `\`.
 - **Clipping view.**
 - **The Ctrl+K command bar.**
-- **Live wheel:** the photo's hue cloud and S/M/H grading handles, bound to colorbalancergb at full range, plus ChromaScope's six colour relationships
-  with advice that previews on hover and applies on click (end-to-end calibration planned, `docs/tasks/P5-04-…`).
+- **Live wheel:**
+  - the photo's hue cloud, verified against ChromaScope;
+  - S/M/H grading handles on colorbalancergb at full range, with a measured map (direction accuracy still being
+    improved, P5-04b);
+  - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
+    before → after, previewed on hover and applied on click.
 
 **In the Slint app** (`lx-app`): the v2 shell, stage 2 (P5-05, verified by DeepSeek P5-05v):
 - **Added:** hover markers on the strips; Touch sample (3×3 default) in Settings; 344 px side columns; centred stage

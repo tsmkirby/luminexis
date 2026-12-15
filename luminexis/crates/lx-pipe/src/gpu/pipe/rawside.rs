@@ -31,10 +31,10 @@ const HL_REDUCE: u32 = 4;
 const HL_FOLD: u32 = 5;
 const HL_RECON: u32 = 6;
 const HL_CLEAR: u32 = 7;
-const HL_MARK: u32 = 8;
-/// 256 f32 band accumulators, then one f32 flag per 128-pixel tile.
-/// 8 MiB covers about 2.6e8 samples.
-const PARTIALS_BYTES: u64 = 8 * 1024 * 1024;
+const HL_GATHER: u32 = 8;
+/// 256 band accumulator words, then four bitmasks per colour and 128-pixel tile.
+/// 16 MiB covers about 44 million samples.
+const PARTIALS_BYTES: u64 = 16 * 1024 * 1024;
 const HL_TILE: u32 = 128;
 
 const RP: usize = 0;
@@ -321,7 +321,7 @@ impl RawTwins {
         let lut_bytes = (LUT_FLOATS * 4) as u64;
         let mut aux = std::mem::size_of::<RpParams>() as u64
             + std::mem::size_of::<TpParams>() as u64
-            + std::mem::size_of::<HlParams>() as u64 * 9
+            + std::mem::size_of::<HlParams>() as u64 * 10
             + std::mem::size_of::<CinParams>() as u64
             + gain_cap
             + 256
@@ -505,6 +505,15 @@ impl super::GpuPipe {
         }
     }
 
+    pub(in crate::gpu::pipe) fn stamp_noop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        self.record(encoder, &self.raw.noop.pipeline, &self.raw.noop_group, 1, 1, begin, end);
+    }
+
     fn chain_buffers(&self, ordinal: usize) -> (wgpu::Buffer, wgpu::Buffer) {
         let images = self.images.as_ref().expect("frame");
         let src = if ordinal == 0 {
@@ -551,19 +560,22 @@ impl super::GpuPipe {
     }
 
     fn encode_colorin_graph(&self, encoder: &mut wgpu::CommandEncoder, begin: Option<u32>, end: Option<u32>) {
-        let Some(state) = &self.raw.cin_state else { return };
-        let images = self.images.as_ref().expect("frame");
-        let dst = &self.raw.colorin.as_ref().expect("colorin output").buf;
-        let mut params = state.params;
-        params.width = self.width;
-        params.height = self.height;
-        params.stride = self.stride;
-        self.core.queue.write_buffer(&self.raw.cin_params, 0, bytemuck::bytes_of(&params));
-        if !state.lut.is_empty() {
-            self.core.queue.write_buffer(&self.raw.lut, 0, bytemuck::cast_slice(&state.lut));
-        }
+        let ready = {
+            let Some(state) = &self.raw.cin_state else { return };
+            let mut params = state.params;
+            params.width = self.width;
+            params.height = self.height;
+            params.stride = self.stride;
+            self.core.queue.write_buffer(&self.raw.cin_params, 0, bytemuck::bytes_of(&params));
+            if !state.lut.is_empty() {
+                self.core.queue.write_buffer(&self.raw.lut, 0, bytemuck::cast_slice(&state.lut));
+            }
+            self.raw.colorin.as_ref().map(|held| held.buf.clone())
+        };
+        let Some(dst) = ready else { return };
+        let src = self.colorin_source();
         let group = bind_n(&self.core.device, &self.raw.cin.layout, &[
-            &images.exposure, dst, &self.raw.cin_params, &self.raw.lut,
+            &src, &dst, &self.raw.cin_params, &self.raw.lut,
         ]);
         self.record(
             encoder,
@@ -750,7 +762,7 @@ impl super::GpuPipe {
         self.pool.recycle(src, align_up(src_n as u64 * 4, 16), IMAGE);
         self.pool.recycle(dst, bytes, IMAGE);
         if geom.opposed {
-            let mask_bytes = align_up((6 * mask_size(wi as u32, hi as u32).max(1)) * 4, 16);
+            let mask_bytes = mask.size();
             self.pool.recycle(mask, mask_bytes, IMAGE);
         }
         Ok(out)
@@ -928,7 +940,7 @@ impl super::GpuPipe {
         let dst = self.pooled("hl-dst", dst_bytes);
         self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
         let mask = if geom.opposed {
-            let bytes = align_up((6 * mask_size(width, height).max(1)) * 4, 16);
+            let bytes = self.hl_eval_mask_bytes(width, height, geom.linear);
             let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
             if bytes > limit {
                 self.pool.recycle(src, src_bytes, IMAGE);
@@ -1018,9 +1030,9 @@ impl super::GpuPipe {
                 if !geom.linear && width > 0 {
                     let tpb = (u64::from(per) * u64::from(width)).div_ceil(u64::from(HL_TILE));
                     let nx = u32::try_from(tpb.min(65535)).unwrap_or(65535).max(1);
-                    steps.push((HL_MARK, nx, bands.max(1)));
+                    steps.push((HL_GATHER, nx, bands.max(1)));
                 }
-                steps.push((HL_REDUCE, bands, 1));
+                steps.push((HL_REDUCE, bands, if geom.linear { 1 } else { 3 }));
                 steps.push((HL_FOLD, 1, 1));
             }
             steps.push((HL_RECON, out_w, out_h));
@@ -1079,9 +1091,7 @@ impl super::GpuPipe {
             let (nx, ny) = if op == HL_CLEAR {
                 let span = 8192u32;
                 (span.div_ceil(32), dim_x.div_ceil(span).max(1))
-            } else if op == HL_REDUCE {
-                (dim_x.max(1), 1)
-            } else if op == HL_MARK {
+            } else if op == HL_REDUCE || op == HL_GATHER {
                 (dim_x.max(1), dim_y.max(1))
             } else if op == HL_FOLD {
                 (1, 1)
@@ -1184,7 +1194,7 @@ impl super::GpuPipe {
         let src = self.pooled("bench-hl-src", bytes);
         let dst = self.pooled("bench-hl-dst", bytes);
         write_const(&self.core.queue, &src, n, 0.4);
-        let mask_bytes = align_up((6 * mask_size(width, height).max(1)) * 4, 16);
+        let mask_bytes = self.hl_eval_mask_bytes(width, height, geom.linear);
         let mask = if geom.opposed {
             let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
             if mask_bytes > limit {
@@ -1224,6 +1234,108 @@ impl super::GpuPipe {
             self.pool.drop_idle();
         }
         Ok(times)
+    }
+
+    /// Opposed highlights on a caller mosaic. `samples` is one float per CFA site,
+    /// row-major RGGB, length `width * height`, with unit temperature gains.
+    /// Values at or above the effective opposed threshold (0.987) are
+    /// the hot sites. Returns the whole-pipeline device times and the reduce-step
+    /// times. The reduce step is re-timed after the candidate deltas exist.
+    pub fn bench_opposed_mosaic(
+        &mut self,
+        samples: &[f32],
+        width: u32,
+        height: u32,
+        repeats: usize,
+    ) -> Result<(Vec<Duration>, Vec<Duration>), GpuError> {
+        let n = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| GpuError::Message("highlights mosaic size overflow".into()))?;
+        if samples.len() != n || repeats == 0 {
+            return Err(GpuError::Message(format!(
+                "highlights mosaic len {} != {width}*{height}",
+                samples.len()
+            )));
+        }
+        let bytes = align_up((n as u64) * 4, 16);
+        let data = HlData {
+            params: lx_op_highlights::Params { mode: mode::OPPOSED, clip: 1.0, ..lx_op_highlights::Params::default() },
+        };
+        let ctx = HlCtx::mosaic(0x9494_9494);
+        let geom = classify_highlights(&data, &ctx)?;
+        let src = self.pooled("bench-hl-src", bytes);
+        let dst = self.pooled("bench-hl-dst", bytes);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(samples));
+        let mask_bytes = self.hl_eval_mask_bytes(width, height, geom.linear);
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if mask_bytes > limit {
+            self.release_pair(src, dst, bytes);
+            return Err(GpuError::Message(format!(
+                "highlights mask is {mask_bytes} bytes, above the storage binding limit {limit}"
+            )));
+        }
+        let mask = self.pooled("bench-hl-mask", mask_bytes);
+        let total = self.repeat(repeats, |this, encoder| {
+            this.dispatch_highlights(
+                Some(encoder),
+                &src,
+                &dst,
+                &mask,
+                &geom,
+                width,
+                height,
+                width,
+                width,
+                height,
+                width,
+                0,
+                0,
+                0,
+                0,
+                Some(0),
+                Some(1),
+            );
+        });
+        // One more full pass so the mask and the candidate deltas are current, then
+        // time only the reduce dispatch.
+        self.dispatch_highlights(
+            None,
+            &src,
+            &dst,
+            &mask,
+            &geom,
+            width,
+            height,
+            width,
+            width,
+            height,
+            width,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+        );
+        let reduce = self.repeat(repeats, |this, encoder| {
+            let params = &this.raw.hl_params[HL_REDUCE as usize];
+            let group = bind_n(&this.core.device, &this.raw.hl.layout, &[
+                &src, &dst, &mask, &this.raw.partials, &this.raw.chroma, params, &this.raw.xt,
+            ]);
+            let bands = if height == 0 { 1 } else { 32.min(height).max(1) };
+            this.record(encoder, &this.raw.hl.pipeline, &group, bands, 3, Some(0), Some(1));
+        });
+        self.release_pair(src, dst, bytes);
+        self.pool.recycle(mask, mask_bytes, IMAGE);
+        self.pool.drop_idle();
+        Ok((total, reduce))
+    }
+
+    fn hl_eval_mask_bytes(&self, width: u32, height: u32, linear: bool) -> u64 {
+        let base = align_up(6 * mask_size(width, height).max(1) * 4, 16);
+        let gathered = align_up(base + u64::from(width) * u64::from(height) * 4, 16);
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if !linear && gathered <= limit { gathered } else { base }
     }
 
     fn bench_colorin(&mut self, width: u32, height: u32, repeats: usize) -> Result<Vec<Duration>, GpuError> {
@@ -1268,7 +1380,7 @@ impl super::GpuPipe {
         Ok(times)
     }
 
-    fn repeat(&mut self, n: usize, mut f: impl FnMut(&Self, &mut wgpu::CommandEncoder)) -> Vec<Duration> {
+    pub(in crate::gpu::pipe) fn repeat(&mut self, n: usize, mut f: impl FnMut(&Self, &mut wgpu::CommandEncoder)) -> Vec<Duration> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(self.time_encoder(&mut f));
@@ -1276,7 +1388,7 @@ impl super::GpuPipe {
         out
     }
 
-    fn time_encoder(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
+    pub(in crate::gpu::pipe) fn time_encoder(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
         let wall = std::time::Instant::now();
         let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("rawside bench"),

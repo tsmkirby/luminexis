@@ -619,7 +619,7 @@ impl Controller {
         if self.worker.strip_rev.load(Ordering::Relaxed) != rev {
             return;
         }
-        if self.receive_river(rev, &result) || self.receive_harmony(rev, &result) { return; }
+        if self.receive_river(rev, &result) { return; }
         let mut i = self.inner.borrow_mut();
         if let Some(compare) = &mut i.compare {
             compare.batch.receive(rev, tile, result);

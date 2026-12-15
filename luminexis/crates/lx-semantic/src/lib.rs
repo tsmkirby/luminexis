@@ -4,6 +4,7 @@
 
 mod command;
 pub mod grading;
+pub mod wheel_map;
 pub mod mixer;
 pub use grading::{Grade, GradeRange};
 pub mod rendering;

@@ -848,7 +848,9 @@ export component MainWindow inherits Window {
                     alignment: start; padding: 10px; padding-bottom: 24px; spacing: 8px;
                     live-wheel := LiveWheel {
                         reduce-motion: root.reduce-motion;
-                        cloud: root.wheel-image; handles: root.grade-handles; enabled: root.has-image;
+                        cloud: root.wheel-image;
+                        handles: root.harmony-previewing && root.harmony-targets.length == 3 ? root.harmony-targets : root.grade-handles;
+                        enabled: root.has-image;
                         harmony-targets: root.harmony-targets; harmony-sectors: root.harmony-sectors;
                         harmony-dominant: root.harmony-dominant; harmony-scores: root.harmony-scores;
                         harmony-selected: root.harmony-selected; harmony-summary: root.harmony-summary;

@@ -19,8 +19,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 mod hybrid;
+mod harmony;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
+pub use harmony::{HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
 
 pub const FIT: u32 = 1600;
 
@@ -62,6 +64,7 @@ pub enum Req {
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Variants { rev: u64, states: Vec<SemanticState> },
+    Harmony(Box<HarmonySearch>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
     Quit,
@@ -113,6 +116,7 @@ pub enum Msg {
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
+    Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
     Cancelled(Vec<u64>),
@@ -131,6 +135,7 @@ pub struct Worker {
     pub rx: Receiver<Msg>,
     pub strip_rev: Arc<AtomicU64>,
     pub range_rev: Arc<AtomicU64>,
+    pub harmony_rev: Arc<AtomicU64>,
     fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
@@ -143,13 +148,15 @@ impl Worker {
         let worker_rev = strip_rev.clone();
         let range_rev = Arc::new(AtomicU64::new(0));
         let range = range_rev.clone();
+        let harmony_rev = Arc::new(AtomicU64::new(0));
+        let advice = harmony_rev.clone();
         let fit = Arc::new(AtomicU64::new(pack_fit((fit_px(), fit_px()))));
         let worker_fit = fit.clone();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, wrx, wtx, worker_rev, range, worker_fit))
+            .spawn(move || run(paths, wrx, wtx, worker_rev, range, advice, worker_fit))
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, fit, join: Some(join) }
     }
     pub(crate) fn set_fit(&self, fit: FitBounds) -> bool {
         let packed = pack_fit(fit);
@@ -165,6 +172,7 @@ fn unpack_fit(value: u64) -> FitBounds { ((value >> 32) as u32, value as u32) }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.strip_rev.fetch_add(1, Ordering::Relaxed);
+        self.harmony_rev.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Req::Quit);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -425,12 +433,13 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
 }
 
 fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
-    range_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
+    range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let mut engine: Option<Engine> = None;
     let mut image: Option<ImageId> = None;
     let mut applier = Applier::default();
     let mut hybrid = Hybrid::new();
+    let mut grey_ramp = None;
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut before_fit = (0, 0);
@@ -465,6 +474,37 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     let _ = tx.send(Msg::ColourMask { rev, pixels: colour_mask(&frame.linear(), &weights) });
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
+                Req::Harmony(request) => {
+                    let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
+                    let rev = request.rev;
+                    let current = || harmony_rev.load(Ordering::Relaxed) == rev
+                        && unpack_fit(fit.load(Ordering::Relaxed)) == bounds;
+                    if !current() { continue; }
+                    let mut touched = false;
+                    let mut reference = None;
+                    let result = harmony::search(&request, current, |state| {
+                        touched = true;
+                        applier.apply(eng, id, state)?;
+                        hybrid.render(eng, id, state, RenderReq { rev, full: true }, &lut, bounds)
+                    }, |state| {
+                        if grey_ramp.is_none() {
+                            grey_ramp = Some(harmony::GreyRamp::load(eng, &paths.config)?);
+                        }
+                        let ramp = grey_ramp.as_mut().expect("ramp loaded");
+                        if reference.is_none() {
+                            reference = Some(ramp.render(eng, &lut, &request.baseline)?);
+                        }
+                        let trial = ramp.render(eng, &lut, state)?;
+                        Ok(harmony::preserves_ramp(reference.as_ref().expect("baseline ramp"), &trial))
+                    });
+                    let restored = if touched { applier.apply(eng, id, &main_state) } else { Ok(()) };
+                    if current() {
+                        let result = restored.and(result);
+                        let _ = tx.send(Msg::Harmony { rev, result });
+                    } else if let Err(error) = restored {
+                        let _ = tx.send(Msg::Failed(format!("restore after advice search: {error}")));
+                    }
+                }
                 Req::Variants { rev, states } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     let mut touched = false;
@@ -645,3 +685,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod calibration;

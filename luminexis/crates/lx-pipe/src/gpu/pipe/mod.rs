@@ -9,6 +9,7 @@
 //! darktable defaults again is a second grade. Intermediates stay on the device.
 //! [`GpuPipe::run`] dispatches the stages [`super::plan::Plan`] marks.
 
+mod cmte;
 mod rawside;
 
 pub use rawside::RawBench;
@@ -102,6 +103,11 @@ struct Images {
     exposure: wgpu::Buffer,
     /// Present only while sharpen is writing. Folded into `exposure` afterwards.
     sharpen: Option<wgpu::Buffer>,
+    /// Tone equalizer output. Kept while that stage is live so a later colorin
+    /// edit still reads it. Absent until the stage runs.
+    tone: Option<wgpu::Buffer>,
+    /// channelmixerrgb output. Kept while that stage is live.
+    channelmix: Option<wgpu::Buffer>,
     base: Option<wgpu::Buffer>,
     sigmoid: Option<wgpu::Buffer>,
     display: Option<wgpu::Buffer>,
@@ -192,6 +198,8 @@ pub struct GpuPipe {
     sigmoid: SigmoidData,
     twins: stages::Twins,
     raw: rawside::RawTwins,
+    cmte: cmte::CmTe,
+    tone_scratch: Option<cmte::ToneScratch>,
     luma_cut: f32,
     uploads: u64,
     aux_bytes: u64,
@@ -223,6 +231,7 @@ impl GpuPipe {
         let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);
         let raw = rawside::RawTwins::new(device);
+        let cmte = cmte::CmTe::new(device, &core.queue);
         if let Some(err) = device.pop_error_scope().await {
             return Err(GpuError::Message(err.to_string()));
         }
@@ -277,6 +286,7 @@ impl GpuPipe {
         twins.seed(&mut plan);
         aux += twins.aux_bytes;
         aux += raw.aux_bytes();
+        aux += cmte.aux;
 
         Ok(Self {
             core,
@@ -301,6 +311,8 @@ impl GpuPipe {
             sigmoid,
             twins,
             raw,
+            cmte,
+            tone_scratch: None,
             luma_cut: luma_cut(),
             uploads: 0,
             aux_bytes: aux,
@@ -413,6 +425,10 @@ impl GpuPipe {
         }
         work.extend_from_slice(&stages);
         self.binds = None;
+        if let Err(err) = self.prepare_cmte(&work) {
+            self.plan.touch(stages[0]);
+            return Err(err);
+        }
 
         let mut wall = Duration::ZERO;
         let mut stage_gpu = Vec::new();
@@ -434,6 +450,7 @@ impl GpuPipe {
             let (part, gpu) = self.submit(&head, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
+            self.finish_cmte();
             self.fold_sharpen_into_exposure();
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
@@ -467,6 +484,7 @@ impl GpuPipe {
             wall += part;
         }
         self.free_ping();
+        self.finish_cmte();
         let gpu_total = if stage_gpu.is_empty() {
             None
         } else {
@@ -699,6 +717,8 @@ impl GpuPipe {
             source_cpu: Vec::new(),
             exposure,
             sharpen: None,
+            tone: None,
+            channelmix: None,
             base: None,
             sigmoid: None,
             display: None,
@@ -777,17 +797,20 @@ impl GpuPipe {
             self.encode_raw_stage(encoder, stage, begin, end);
             return;
         }
+        if stage == Stage::ToneEqual {
+            self.encode_toneequal(encoder, begin, end);
+            return;
+        }
+        if stage == Stage::ChannelMixerRgb {
+            self.encode_channelmixerrgb(encoder, begin, end);
+            return;
+        }
         if stage == Stage::Sharpen {
             if self.twins.live[stages::LIVE_SHARP] {
                 self.encode_sharpen(encoder, begin, end);
             } else {
-                let colorin = self.colorin_output();
-                let (src, dst) = {
-                    let images = self.images.as_ref().expect("frame");
-                    let dst = images.sharpen.as_ref().expect("sharpen output").clone();
-                    let src = colorin.unwrap_or_else(|| images.exposure.clone());
-                    (src, dst)
-                };
+                let src = self.pre_sharpen_source();
+                let dst = self.images.as_ref().expect("frame").sharpen.as_ref().expect("sharpen output").clone();
                 self.encode_copy(encoder, &src, &dst, begin, end);
             }
             return;
@@ -839,6 +862,7 @@ impl GpuPipe {
             }
             Stage::Display => (&self.display_pipe.pipeline, &binds.display),
             Stage::Sharpen | Stage::ColorEqual => unreachable!(),
+            Stage::ToneEqual | Stage::ChannelMixerRgb => unreachable!(),
             Stage::RawPrepare | Stage::Temperature | Stage::Highlights | Stage::ColorIn => unreachable!(),
         };
         let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
@@ -945,6 +969,12 @@ impl Images {
         if self.sharpen.is_some() {
             n += self.f32_bytes;
         }
+        if self.tone.is_some() {
+            n += self.f32_bytes;
+        }
+        if self.channelmix.is_some() {
+            n += self.f32_bytes;
+        }
         for extra in [&self.base, &self.sigmoid, &self.ping] {
             if extra.is_some() {
                 n += self.f32_bytes;
@@ -975,12 +1005,15 @@ impl GpuPipe {
         if let Some(buf) = old.source { self.destroy_buf(buf, old.f32_bytes); }
         self.destroy_buf(old.exposure, old.f32_bytes);
         if let Some(buf) = old.sharpen { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.tone { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.channelmix { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.base { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.sigmoid { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.display { self.destroy_buf(buf, old.u8_bytes); }
         if let Some(buf) = old.ping { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.sharpen_temp { self.destroy_buf(buf, old.line_bytes); }
         if let Some(ce) = old.ce { self.destroy_ce(ce); }
+        self.finish_cmte();
         if self.pool.poll_if_dropped() {
             self.core.wait();
         }

@@ -489,33 +489,57 @@ pub(crate) fn overlaps_skin_wheel(start: usize, end: usize) -> bool {
 /// Colour-based skin candidates measured on gamut-clipped encoded display RGB.
 /// Thresholds and BT.601 vectorscope measurements follow ChromaScope's skin.py.
 pub fn measure_skin(rgb: impl IntoIterator<Item = [f64; 3]>) -> SkinMetrics {
+    measure_skin_where(rgb, |_, rgb| is_skin_candidate(rgb))
+}
+
+pub fn is_skin_candidate([r, g, b]: [f64; 3]) -> bool {
+    let value = r.max(g).max(b);
+    if !(0.20..=0.98).contains(&value) {
+        return false;
+    }
+    let delta = value - r.min(g).min(b);
+    let sat = delta / value;
+    if !(0.10..=0.75).contains(&sat) {
+        return false;
+    }
+    let hue = encoded_hue(r, g, b, value, delta);
+    hue <= 50.0 || hue >= 345.0
+}
+
+fn encoded_hue(r: f64, g: f64, b: f64, value: f64, delta: f64) -> f64 {
+    if delta == 0.0 {
+        return 0.0;
+    }
+    let hue = if value == r {
+        (g - b) / delta
+    } else if value == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    };
+    (hue * 60.0).rem_euclid(360.0)
+}
+
+/// Measure the same candidate locations across two registered display frames.
+pub fn measure_skin_where(
+    rgb: impl IntoIterator<Item = [f64; 3]>,
+    mut keep: impl FnMut(usize, [f64; 3]) -> bool,
+) -> SkinMetrics {
     let mut n = 0;
     let mut start = f64::INFINITY;
     let mut end = f64::NEG_INFINITY;
     let mut angles = Vec::new();
     let mut saturations = Vec::new();
-    for [r, g, b] in rgb {
+    for (index, rgb) in rgb.into_iter().enumerate() {
         n += 1;
+        if !keep(index, rgb) {
+            continue;
+        }
+        let [r, g, b] = rgb;
         let value = r.max(g).max(b);
-        if !(0.20..=0.98).contains(&value) {
-            continue;
-        }
         let delta = value - r.min(g).min(b);
-        let sat = delta / value;
-        if !(0.10..=0.75).contains(&sat) {
-            continue;
-        }
-        let hue = if value == r {
-            (g - b) / delta
-        } else if value == g {
-            (b - r) / delta + 2.0
-        } else {
-            (r - g) / delta + 4.0
-        };
-        let hue = (hue * 60.0).rem_euclid(360.0);
-        if hue > 50.0 && hue < 345.0 {
-            continue;
-        }
+        let sat = if value == 0.0 { 0.0 } else { delta / value };
+        let hue = encoded_hue(r, g, b, value, delta);
         let shifted = (hue - 345.0).rem_euclid(360.0);
         start = start.min(shifted);
         end = end.max(shifted);

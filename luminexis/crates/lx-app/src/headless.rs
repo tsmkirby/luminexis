@@ -369,6 +369,7 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     // Use a fitted relationship with a previewable move when the input has one.
     for relation in [3, 1, 2, 4, 5, 6] {
         h.ui.invoke_harmony_select(relation);
+        h.wait(timeout, |h| h.ui.get_harmony_advice() != "Verifying advice…")?;
         if !h.ui.get_harmony_can_apply() { continue; }
         let rgb = h.render();
         write_png_at(&dir.join("p5-09-harmony-pinned.png"), &rgb, h.size)?;

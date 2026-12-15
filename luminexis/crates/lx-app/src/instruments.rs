@@ -1,6 +1,7 @@
 //! Display-only instruments derived from the active full-fit frame.
 use crate::photo::{HueAxis, luma, tone_position};
 use crate::worker::PhotoFrame;
+use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
 use lx_chroma::harmony::{HarmonyAnalysis, Wheel, analysis_from_arrays, measure_skin, normalized_wheel};
 use lx_semantic::mixer::{has_colour, sample_ucs};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -22,9 +23,60 @@ pub struct Input {
     pub clipping: bool,
 }
 
-pub(crate) struct HarmonyMeasurement {
-    pub report: HarmonyAnalysis,
+#[derive(Clone)]
+pub struct HarmonyMeasurement {
+    pub report: Arc<HarmonyAnalysis>,
     pub raw: Wheel,
+    pub cloud: Arc<[lx_chroma::analysis::CloudPoint]>,
+}
+
+pub(crate) fn sampled_pixels(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> impl Iterator<Item = Rgba8Pixel> + '_ {
+    let data = pixels.as_slice();
+    data.iter().copied().step_by((data.len() / 8192).max(1))
+}
+
+pub(crate) fn encoded_rgb(p: Rgba8Pixel) -> [f64; 3] {
+    [p.r, p.g, p.b].map(|c| f64::from(c) / 255.0)
+}
+
+pub(crate) fn display_xyz(p: Rgba8Pixel) -> [f32; 3] {
+    linear_srgb_to_xyz([p.r, p.g, p.b].map(|c| srgb_decode(f32::from(c) / 255.0)))
+}
+
+pub(crate) fn measure_harmony(
+    pixels: &SharedPixelBuffer<Rgba8Pixel>,
+) -> Option<HarmonyMeasurement> {
+    let analysis = lx_chroma::analysis::analyse_xyz(sampled_pixels(pixels).map(display_xyz)).ok()?;
+    let raw = std::array::from_fn(|i| f64::from(analysis.wheel_hist[i]));
+    let counts = std::array::from_fn(|i| analysis.wheel_hist_count[i] as f64);
+    let skin = measure_skin(sampled_pixels(pixels).map(encoded_rgb));
+    let report = analysis_from_arrays(&normalized_wheel(&raw), &raw, Some(&counts),
+                                      analysis.chromatic_fraction, Some(&skin));
+    Some(HarmonyMeasurement { report: Arc::new(report), raw, cloud: analysis.cloud.into() })
+}
+
+pub(crate) fn wheel_image(
+    pixels: &SharedPixelBuffer<Rgba8Pixel>,
+    cloud: &[lx_chroma::analysis::CloudPoint],
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let mut wheel = wheel_grid();
+    let samples: Vec<_> = sampled_pixels(pixels).collect();
+    for point in cloud {
+        let angle = (point.wheel_hue as f32).to_radians() - FRAC_PI_2;
+        let radius = point.chroma * RADIUS;
+        let x = (122.0 + angle.cos() * radius).round() as usize;
+        let y = (122.0 + angle.sin() * radius).round() as usize;
+        let colour = samples[point.pixel_index];
+        let pixels = wheel.make_mut_slice();
+        for (x, y) in [(x, y), (x + 1, y), (x, y + 1)] {
+            let p = &mut pixels[y * WHEEL as usize + x];
+            p.r = mix(p.r, colour.r);
+            p.g = mix(p.g, colour.g);
+            p.b = mix(p.b, colour.b);
+            p.a = 225;
+        }
+    }
+    wheel
 }
 
 pub struct Instruments {
@@ -83,7 +135,6 @@ fn analyse(input: Input) -> Instruments {
     let stride = (count / 8192).max(1);
     let mut tone = [0.0_f32; BINS];
     let mut hue = [0.0_f32; BINS];
-    let mut samples = Vec::with_capacity(count.div_ceil(stride));
     let axis = HueAxis::new(input.hue_shift);
     for i in (0..count).step_by(stride) {
         let rgb = frame.rgb(((i % frame.w as usize) as u32, (i / frame.w as usize) as u32));
@@ -94,43 +145,15 @@ fn analyse(input: Input) -> Instruments {
             let turn = axis.position(sample.hue, input.hue_shift);
             hue[(turn * BINS as f32) as usize % BINS] += sample.chroma;
         }
-        samples.push(rgb);
     }
 
-    let mut wheel = wheel_grid();
-    let mut harmony = None;
-    if let Ok(analysis) = lx_chroma::analyse_rgb(&samples) {
-        let raw = std::array::from_fn(|i| f64::from(analysis.wheel_hist[i]));
-        let counts = std::array::from_fn(|i| analysis.wheel_hist_count[i] as f64);
-        let rgb = input.pixels.as_slice().iter().step_by(stride).map(|p| {
-            [p.r, p.g, p.b].map(|channel| f64::from(channel) / 255.0)
-        });
-        let skin = measure_skin(rgb);
-        let report = analysis_from_arrays(&normalized_wheel(&raw), &raw, Some(&counts),
-                                          analysis.chromatic_fraction, Some(&skin));
-        harmony = Some(HarmonyMeasurement { report, raw });
-        for point in analysis.cloud {
-            // The prototype uses RGB chroma relative to peak channel for
-            // radial display gain. Keep the cloud's lx-chroma wheel hue.
-            let [r, g, b] = samples[point.pixel_index];
-            let relative = (r - (g + b) * 0.5).hypot(0.866_025_4 * (g - b))
-                / (r.max(g).max(b) + 1e-6);
-            if relative < 0.03 { continue; }
-            let angle = (point.wheel_hue as f32).to_radians() - FRAC_PI_2;
-            let radius = (relative * 1.7).clamp(0.0, 1.0) * RADIUS;
-            let x = (122.0 + angle.cos() * radius).round() as usize;
-            let y = (122.0 + angle.sin() * radius).round() as usize;
-            let colour = input.pixels.as_slice()[point.pixel_index * stride];
-            let pixels = wheel.make_mut_slice();
-            for (x, y) in [(x, y), (x + 1, y), (x, y + 1)] {
-                let p = &mut pixels[y * WHEEL as usize + x];
-                p.r = mix(p.r, colour.r);
-                p.g = mix(p.g, colour.g);
-                p.b = mix(p.b, colour.b);
-                p.a = 225;
-            }
+    let (harmony, wheel) = match measure_harmony(&input.pixels) {
+        Some(measurement) => {
+            let wheel = wheel_image(&input.pixels, &measurement.cloud);
+            (Some(measurement), wheel)
         }
-    }
+        None => (None, wheel_grid()),
+    };
 
     let clipping = input.clipping.then(|| {
         let mut mask = SharedPixelBuffer::new(frame.w, frame.h);

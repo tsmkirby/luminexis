@@ -322,6 +322,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.invalidate_harmony();
         self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
@@ -685,6 +686,7 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
+        self.invalidate_harmony();
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -791,6 +793,7 @@ impl Controller {
         let i = self.inner.borrow();
         let selection = i.compare.as_ref().and_then(Compare::selection);
         let harmony_preview = i.shell.harmony.image();
+        let wheel = i.shell.harmony.wheel();
         let harmony_visible = !i.before_held && harmony_preview.is_some();
         let preview = harmony_preview.or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
         let img = if i.before_held { i.before_img.clone() } else { preview.or_else(|| i.live_img.clone()) };
@@ -803,6 +806,9 @@ impl Controller {
             }
             ui.set_before_view(held);
             ui.set_harmony_previewing(harmony_visible);
+            if let Some(wheel) = wheel {
+                ui.set_wheel_image(wheel);
+            }
             ui.set_compare_selected(selection.map_or(-1, |n| n as i32));
             if let Some(before) = before { ui.set_before_image(before); }
         }
@@ -824,6 +830,7 @@ impl Controller {
                     {
                         let mut i = self.inner.borrow_mut();
                         i.shell.harmony.measurement = None;
+                        i.shell.harmony.active_wheel = None;
                         i.state = *baseline;
                         i.photo = PhotoControls::default();
                         i.before_held = false;
@@ -886,6 +893,7 @@ impl Controller {
                     }
                 }
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
+                Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
                 Msg::ToneMask { rev, pixels } => {
                     if self.range_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(Image::from_rgba8(pixels)); }
@@ -948,6 +956,7 @@ impl Controller {
             self.log_line(&format!("rev={rev} path={} dropped (stale)", f.info.path.label()));
             return;
         }
+        self.invalidate_harmony();
         let (full, px) = (f.full, f.px);
         let pixels = f.pixels;
         let img = Image::from_rgba8(pixels.clone());

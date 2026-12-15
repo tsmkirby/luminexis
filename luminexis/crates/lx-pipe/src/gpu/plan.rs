@@ -18,7 +18,12 @@ pub enum Stage {
     Temperature,
     Highlights,
     Exposure,
+    /// Tone equalizer, v50 24.0. No runtime fixture integer was recorded; 2400
+    /// would sit before exposure's 2500 and fail the monotonic fixture check.
+    ToneEqual,
     ColorIn,
+    /// channelmixerrgb, fixture 3400, immediately after colorin.
+    ChannelMixerRgb,
     Sharpen,
     ColorEqual,
     ColorBalanceRgb,
@@ -30,12 +35,14 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 13] = [
+    pub const ALL: [Stage; 15] = [
         Stage::RawPrepare,
         Stage::Temperature,
         Stage::Highlights,
         Stage::Exposure,
+        Stage::ToneEqual,
         Stage::ColorIn,
+        Stage::ChannelMixerRgb,
         Stage::Sharpen,
         Stage::ColorEqual,
         Stage::ColorBalanceRgb,
@@ -52,7 +59,9 @@ impl Stage {
             Stage::Temperature => "temperature",
             Stage::Highlights => "highlights",
             Stage::Exposure => "exposure",
+            Stage::ToneEqual => "toneequal",
             Stage::ColorIn => "colorin",
+            Stage::ChannelMixerRgb => "channelmixerrgb",
             Stage::Sharpen => "sharpen",
             Stage::ColorEqual => "colorequal",
             Stage::ColorBalanceRgb => "colorbalancergb",
@@ -71,7 +80,9 @@ impl Stage {
             Stage::Temperature => 3.0,
             Stage::Highlights => 4.0,
             Stage::Exposure => 21.0,
+            Stage::ToneEqual => 24.0,
             Stage::ColorIn => 28.0,
+            Stage::ChannelMixerRgb => 28.5,
             Stage::Sharpen => 35.0,
             Stage::ColorEqual => 41.2,
             Stage::ColorBalanceRgb => 41.5,
@@ -92,12 +103,13 @@ impl Stage {
             Stage::Highlights => Some(500),
             Stage::Exposure => Some(2500),
             Stage::ColorIn => Some(3300),
+            Stage::ChannelMixerRgb => Some(3400),
             Stage::Sharpen => Some(4600),
             Stage::ColorEqual => Some(5300),
             Stage::BaseCurve => Some(5700),
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
-            Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Display => None,
+            Stage::ToneEqual | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Display => None,
         }
     }
 
@@ -109,13 +121,13 @@ impl Stage {
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// One key per stage except display, which has no parameters.
-    keys: [Option<u64>; 12],
+    keys: [Option<u64>; 14],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { keys: [None; 12], dirty: None }
+        Self { keys: [None; 14], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
@@ -218,6 +230,14 @@ mod tests {
         assert_eq!(Stage::ColorEqual.fixture_iop(), Some(5300));
         assert_eq!(Stage::BaseCurve.fixture_iop(), Some(5700));
         assert!(Stage::Display > Stage::Agx);
+        assert!(Stage::Exposure < Stage::ToneEqual);
+        assert!(Stage::ToneEqual < Stage::ColorIn);
+        assert!(Stage::ColorIn < Stage::ChannelMixerRgb);
+        assert!(Stage::ChannelMixerRgb < Stage::Sharpen);
+        assert_eq!(Stage::ToneEqual.iop_v50(), 24.0);
+        assert_eq!(Stage::ToneEqual.fixture_iop(), None);
+        assert_eq!(Stage::ChannelMixerRgb.iop_v50(), 28.5);
+        assert_eq!(Stage::ChannelMixerRgb.fixture_iop(), Some(3400));
     }
 
     #[test]

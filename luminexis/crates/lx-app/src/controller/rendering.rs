@@ -92,6 +92,7 @@ impl Controller {
         if !self.is_loaded() {
             return;
         }
+        self.clear_harmony_preview();
         self.clear_river();
         self.clear_range();
         self.close_variation(false);

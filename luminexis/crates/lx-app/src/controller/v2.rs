@@ -158,7 +158,7 @@ pub(super) fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 const SHORT_ZONES: [&str; 5] = ["Blk", "Shd", "Exp", "Hi", "Wh"];
 
 pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
-    let grade = state.grade(range);
+    let grade = lx_semantic::wheel_map::wheel_position(range, state.grade(range));
     let angle = grade.hue.to_radians();
     let neutral_offset = if grade.chroma == 0.0 {
         (range as i32 - 1) as f32 * 24.0
@@ -298,13 +298,13 @@ impl Controller {
             }
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
                 let mut i = c.inner.borrow_mut();
-                let mut grade = i.state.grade(range);
+                let mut grade = lx_semantic::wheel_map::wheel_position(range, i.state.grade(range));
                 let (x, y) = (f64::from(x), f64::from(y));
                 grade.chroma = x.hypot(y).min(1.0);
                 if grade.chroma > 0.0 {
                     grade.hue = x.atan2(-y).to_degrees().rem_euclid(360.0);
                 }
-                i.state.set_grade(range, grade);
+                i.state.set_grade(range, lx_semantic::wheel_map::native_position(range, grade));
                 drop(i);
                 c.sync_render(false, Instant::now());
                 c.show_all();
@@ -335,10 +335,16 @@ impl Controller {
             ) {
                 c.edit(|s| {
                     let mut g = s.grade(range);
-                    match field {
-                        0 => g.hue = value,
-                        1 => g.chroma = value,
-                        _ => g.luminance = value,
+                    if field == 2 {
+                        g.luminance = value;
+                    } else {
+                        g = lx_semantic::wheel_map::wheel_position(range, g);
+                        if field == 0 {
+                            g.hue = value.clamp(0.0, 360.0);
+                        } else {
+                            g.chroma = value.clamp(0.0, 1.0);
+                        }
+                        g = lx_semantic::wheel_map::native_position(range, g);
                     }
                     s.set_grade(range, g);
                 });
@@ -353,8 +359,10 @@ impl Controller {
                     if luminance {
                         g.luminance += f64::from(dy) * 0.01;
                     } else {
+                        g = lx_semantic::wheel_map::wheel_position(range, g);
                         g.hue = (g.hue + f64::from(dx)).rem_euclid(360.0);
-                        g.chroma += f64::from(dy) * 0.01;
+                        g.chroma = (g.chroma + f64::from(dy) * 0.01).clamp(0.0, 1.0);
+                        g = lx_semantic::wheel_map::native_position(range, g);
                     }
                     s.set_grade(range, g);
                 });
@@ -428,6 +436,7 @@ impl Controller {
         if !self.worker.set_fit(fit) || !self.is_loaded() {
             return;
         }
+        self.invalidate_harmony();
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -495,12 +504,16 @@ impl Controller {
         }
         i.shell.analysed = Arc::downgrade(&done.frame);
         i.shell.harmony.measurement = done.harmony;
+        i.shell.harmony.active_wheel = Some(Image::from_rgba8(done.wheel));
+        let wheel = i.shell.harmony.wheel();
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
             self.show_harmony();
             ui.set_tone_density(Image::from_rgba8(done.tone));
             ui.set_hue_density(Image::from_rgba8(done.hue));
-            ui.set_wheel_image(Image::from_rgba8(done.wheel));
+            if let Some(wheel) = wheel {
+                ui.set_wheel_image(wheel);
+            }
             if ui.get_clipping_on() {
                 if let Some(mask) = done.clipping {
                     ui.set_clipping_mask(Image::from_rgba8(mask));
