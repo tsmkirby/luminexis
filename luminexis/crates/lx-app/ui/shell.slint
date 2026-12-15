@@ -284,7 +284,8 @@ export component Ribbon inherits Rectangle {
             border-width: region-focus.has-focus ? 1px : 0px; border-color: Tokens.focus;
             background: hit.has-hover || root.probe-region == i ? Tokens.focus-dim : transparent;
             accessible-role: slider; accessible-label: root.labels[i];
-            if root.strip == 0: Rectangle { width: 1px; background: Tokens.border; }
+            // Zone divider on the zone's left edge (Slint centres a child with no x).
+            if root.strip == 0 && i > 0: Rectangle { x: 0px; width: 1px; background: Tokens.border; }
             if root.strip == 0: Rectangle {
                 x: 5px; y: parent.value-y; width: max(0px, parent.width - 10px); height: 2px;
                 border-radius: 1px; background: value != 0 ? Tokens.focus : #ffffff55;
