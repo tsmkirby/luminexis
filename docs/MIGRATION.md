@@ -143,3 +143,6 @@ config change cannot raise it.
 **Routing lesson (2026-12-15, P4-59/P4-60):** Luna at medium effort stops after the first easy half of multi-step
 tasks: it skipped the shipped-side driver and the capture. **Give Luna single-step tasks** (one capture, one speed
 pass, or one runner job). Multi-step closure work (capture, then port, then transcribe) goes to Sol at medium.
+
+**Owner rule (2026-12-15): serial work.** After the Live wheel and ChromaScope priority, there is one module in flight
+at a time, until parity. No parallel agent launches across modules. See `docs/PORT-FOCUS.md`.

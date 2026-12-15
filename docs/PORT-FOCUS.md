@@ -88,3 +88,11 @@ These come **before** the closure board above. In order:
 3. **P5-10:** the rest of ChromaScope's analysis and advice in `lx-chroma` (scope set by a Haiku inventory).
 
 Closure work resumes as Codex capacity allows. The GPU twins (P4-44) wait behind P5-09 and P5-04.
+
+## One module at a time (owner, 2026-12-15)
+After priority 1 (P5-09, P5-04, P5-10), work runs **serially: one module until it reaches parity**, then the next.
+- **Parity** means it is exact against the shipped darktable, identical across thread modes, has a GPU twin inside
+  its gate, and is at least darktable's best speed.
+- **Why:** parallel work risks running out of usage with several modules half-finished.
+- Only one agent works on the module at a time. Opus verifies each step and commits before the next starts.
+- **Order:** the closure board, then new modules in census order.
