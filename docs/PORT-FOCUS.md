@@ -76,4 +76,5 @@ Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called r
 | RCD | ~~81 ms vs 43 ms~~ **38.5 ms, exact (closed)**; no GPU twin yet | P4-51 GPU part |
 | channelmixerrgb, toneequal | GPU twins | P4-44 (Grok) |
 | flip, crop, gamma, finalscale, colorout, Filmic | GPU twins | after P4-54 |
+| **Harmony advice (lx-app)** | "Relationship fitting unavailable": ChromaScope fitting/advice not ported to `lx-chroma` | P5-09 (Sol) |
 | sigmoid, colorbalancergb (CPU) | 73 ms vs 16 / 434 ms vs 18 (the GPU twins meet the bar; CPU fallback speed) | after the exact ports |
