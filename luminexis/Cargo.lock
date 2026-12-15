@@ -2575,7 +2575,28 @@ name = "lx-op-colorequal"
 version = "0.1.0"
 
 [[package]]
+name = "lx-op-colorin"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-exposure"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-highlights"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-rawprepare"
 version = "0.1.0"
 dependencies = [
  "lx-par",
@@ -2603,6 +2624,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-temperature"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-par"
 version = "0.1.0"
 dependencies = [
@@ -2621,10 +2649,14 @@ dependencies = [
  "lx-op-basecurve",
  "lx-op-colorbalancergb",
  "lx-op-colorequal",
+ "lx-op-colorin",
  "lx-op-exposure",
+ "lx-op-highlights",
+ "lx-op-rawprepare",
  "lx-op-rgbcurve",
  "lx-op-sharpen",
  "lx-op-sigmoid",
+ "lx-op-temperature",
  "pollster",
  "serde_json",
  "wgpu 24.0.5",

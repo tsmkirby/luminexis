@@ -337,9 +337,11 @@ impl GpuPipe {
         begin: Option<u32>,
         end: Option<u32>,
     ) {
+        let colorin = self.colorin_output();
         let images = self.images.as_ref().expect("frame");
         let device = self.core.device.as_ref();
-        let src = &images.exposure;
+        let exposure = colorin.unwrap_or_else(|| images.exposure.clone());
+        let src = &exposure;
         let dst = images.sharpen.as_ref().expect("sharpen output");
         let temp = images.sharpen_temp.as_ref().expect("sharpen temp");
         let gv = bind_at(device, &self.twins.sharp_v.layout, &[

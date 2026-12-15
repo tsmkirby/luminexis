@@ -84,8 +84,8 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
-| toneequal | oracle fixtures captured; port running |
-| RCD demosaic | commit data exact (60/60); pixels exact against darktable's source rebuilt here, not yet against the shipped build (20% of reconstructed lanes, mostly ≤ 4 ULP); 71 ms vs dt 43 ms |
+| toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| RCD demosaic | commit data exact (60/60); tile phase fixed; 27% of reconstructed lanes still differ (-ffast-math evaluation, being transcribed); 65 ms vs dt 43 ms |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -99,7 +99,9 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | colorbalancergb | 434 | **0.8** | 18 (OpenCL) |
 | colorequal | — | 4.1 at Fit 1600; 52–63 full (target 40) | 297 (OpenCL) |
 | AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
-| colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
+| colorin | (see `docs/tasks/P4-19-result.md`) | **11.7** (bit-exact) | 18 (OpenCL) |
+| rawprepare / temperature | — | **0.57 / 0.33** (bit-exact) | — |
+| highlights clip / opposed | — | **0.33** / 252 (bit-exact; opposed being parallelised) | 9 (OpenCL) |
 
 ## In progress
 **Focus (owner, 2026-12-15):** every darktable module ported and up to spec before new features
@@ -108,7 +110,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
   - colorequal at full resolution (52–63 ms, target 40);
-  - next, colorin and channelmixerrgb twins.
+  - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed speed next;
+  - flip, crop, gamma, finalscale and colorout oracle fixtures captured (1,108 cases); ports next.
 - **Ports:**
   - Filmic rgb pixel parity;
   - highlights: the remaining modes;

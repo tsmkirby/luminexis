@@ -1,5 +1,14 @@
 # P4-30 — demosaic-rcd, faithful Rust port
 
+> **Superseded in part by P4-37** (the section at the end of this file). §3's attribution of the
+> 19.96 % reconstructed-lane residual to "the compiler's lowering" is wrong: the shipped object's
+> `.text` is byte-identical to a rebuild from the same source with `build.ninja`'s flags, and the
+> residual is RCD's **tile-grid phase** (`rcd_demosaic` tiles from the origin of the buffer it is
+> given, and a capture is a window cut from a whole-frame render). With the phase restored, the
+> unmodified source with the shipped flags reproduces every lane of every windowed capture. What
+> remains in the port is the difference between `-fno-fast-math` and `-ffast-math`, which the
+> asserted capture gate now reports. The text below is kept as written.
+
 Status: **gate 1 green at tolerance 0** (9/9 tests, 60/60 committed blobs). **Gate 2 is green at
 tolerance 0 against a reproducible build of the reference source** (4/4 tests; 35/35 fixtures
 bit-identical in all four lanes) **and against every sampled lane of every capture** (2,764,800
@@ -382,3 +391,217 @@ python cref/overlap.py        # the difference sets against the capture
 python cref/omp.py            # serial vs OpenMP PPG passes
 python cref/sampled.py        # sampled-lane exactness per fixture
 ```
+
+## P4-37 — the capture residual is the tile grid's phase, not compiler lowering
+
+Status: **gate 2 now has an asserted capture test and it fails**, as P4-37 asked. The reason it
+fails is not the one §3 gave, and that is this task's main finding.
+
+### 1. §3's attribution is wrong: the shipped lowering is already ours
+
+`cref/build_real_tu.cmd` compiles `build/lib/darktable/plugins/introspection_demosaic.c` — which
+is `iop/demosaic.c` plus every `iop/demosaicing/*.c` — with the command `compile_commands.json`
+records for it, verbatim, including `-fopenmp -mtune=generic -g -O3 -ffast-math
+-fno-finite-math-only -fexpensive-optimizations -fvisibility=hidden`. The `.text` section of the
+result is **byte identical** to the shipped object:
+
+```
+shipped  CMakeFiles/demosaic.dir/introspection_demosaic.c.obj   .text 233,600 B
+ours     cref/real_tu.obj                                        .text 233,600 B
+SHA-256 of the two .text sections                                identical
+```
+
+So `rcd_demosaic` in our hands is the shipped `rcd_demosaic`, instruction for instruction. There
+is no remaining lowering to find: the `rcpps`-with-Newton sequences, the packed reductions and the
+reassociated sums are all in the object we build from the same source with the same flags. §3's
+conclusion that closing the gap "needs the compiler's lowering, not the source's" is backwards —
+we already had the compiler's lowering, and it still differed from the capture by 55,062 lanes.
+
+### 2. What the residual actually is: `rcd_demosaic` tiles from the buffer's origin
+
+`rcd_demosaic` starts its grid at the origin of the buffer `process` hands it (rcd.c:154):
+
+```
+rowStart = tile_vertical * RCD_TILEVALID        RCD_TILEVALID = 92
+```
+
+with tile 0 taking `RCD_MARGIN = 9` on its outer side instead of `RCD_BORDER = 10`, and the last
+tile clipped. A **capture is a 640x480 window cut from a render of the whole frame**, stored with
+16 pixels of real neighbourhood around it. Replaying it on the standalone buffer puts the grid at
+the window's corner, so both outer edges and every interior seam land somewhere else. Unless the
+window's frame origin happens to be a multiple of 92 — and none of the nine camera windows is —
+the reconstructed lanes move by up to thousands of ULP while the sampled lanes stay exact.
+
+`cref/phaseshift.py` pads the buffer at the top-left by `origin % 92` and re-runs the same binary.
+`cref/phaseshift_all.py` does that over the whole set, on unmodified sources with the shipped
+flags:
+
+```
+fixture                                   grid at window origin   grid at frame origin   lanes
+canon_r6__corpus-canon-r6                                  21                       0   1228800
+leica_m10__corpus-leica-m10                                15                       0   1228800
+nikon_d750__corpus-nikon-d750                              18                       0   1228800
+nikon_d780__corpus-nikon-d780                              25                       0   1228800
+nikon_d850__corpus-nikon-d850                              85                       0   1228800
+nikon_z6_2__corpus-nikon-z6ii                              12                       0   1228800
+nikon_z_5__corpus-nikon-z5                                 19                       0   1228800
+nikon_z_9__corpus-nikon-z9                              50787                       0   1228800
+nikon_z_f__corpus-nikon-zf                                 57                       0   1228800
+TOTAL                                                   51039                       0  11059200
+```
+
+**Every lane of every windowed capture, exact, from the unmodified source with `build.ninja`'s
+flags.** The 51,039 is 92.7 % of §3's 55,062. The remaining 4,023 are on the synthetic
+whole-frame fixtures, where the buffer *is* the frame so no phase applies; those are the genuine
+lowering residue (§6).
+
+`cref/regions.py` locates the same thing from the other direction: at the window's phase the
+differing lanes sit at the tile borders — the distance-to-written-edge histogram spikes at 9
+(`int:9` 19,458, `marg:9` 12,534, `part:9` 1,521) — which is a geometry signature, not a rounding
+one.
+
+### 3. The port now has it, as `rcd::rcd_demosaic_at`
+
+`rcd_demosaic_at(out, in, w, h, filters, scaler, origin_x, origin_y)` runs the same tile loop over
+the input extended up to the next grid origin, then copies the window out. Both origins zero —
+every full-frame render — is `rcd_demosaic` unchanged and costs nothing. Verified directly:
+`examples/phase.rs` on `canon_r6` with the capture's buffer origin `(2412, 1578)` gives the same
+buffer as pre-padding the input and running `harness_ieee.exe` on it, **0 of 1,376,256 lanes**.
+
+`process` deliberately still calls `rcd_demosaic`, not `rcd_demosaic_at`. darktable hands the
+module its *input ROI*, so the module's own grid does start at the ROI's corner; the frame origin
+is a replay question, not the module's behaviour. Wiring the origin into `process` would be the
+port bug, not the fix.
+
+### 4. The gate, asserted at tolerance 0 — and failing
+
+`tests/oracle_pixels.rs::reconstructed_lanes_match_the_capture` asserts every **reconstructed**
+lane — each lane that is not the CFA site's own colour — against the capture at tolerance 0, using
+`run_case_in_frame`, which replays each capture as a window of a whole-frame render:
+
+```
+gate 2: 2259724 of 8294400 reconstructed lanes differ over 9 fixtures (27.24 %),
+        98.20 % of them within 4 ULP, max 200165 ULP
+  canon_r6__corpus-canon-r6       233977/921600  max   2921 ulp
+  leica_m10__corpus-leica-m10     251859/921600  max 200165 ulp
+  nikon_z_9__corpus-nikon-z9      250025/921600  max  78394 ulp
+```
+
+The "matches our rebuild" test stays as the secondary check it is
+(`every_served_fixture_matches_the_reference_source`, 35/35; `cref/parity.py` still prints
+`bit-identical to the reference C source: 35 of 35`). No tolerance was loosened and no test was
+deleted.
+
+**This is a different quantity from §3's 19.96 %.** §3 measured all lanes over 35 fixtures; this
+measures only reconstructed lanes over the 9 windowed captures. The port's arithmetic is
+`-O3 -fno-fast-math` by design, and §3's own `IEEE` column shows that build is 2,259,724
+reconstructed lanes from the capture at *either* tile phase — the phase moves the shipped build
+and not the IEEE one, which is the cleanest statement of the split. §3 called this "the compiler's
+lowering"; it is the difference between source-order evaluation and `-ffast-math`, i.e. two
+different programs.
+
+`cref/stack.py` stacks the candidate transcriptions on the IEEE build, with the phase corrected so
+the two effects are not confounded:
+
+```
+build           flags     differ
+none             ship          0     <- unmodified source, shipped flags, frame phase
+none             ieee    2259724     <- the port
+pq-body          ship          0     <- the packed reciprocal, transcribed as emitted
+pq-body          ieee    2260136
+vh-body          ship      12443
+recip-both       ship     105977
+hp-tree          ship     304036
+```
+
+The base build already scores 0 and every hand transcription on top of it is neutral or worse —
+which is what "there is no lowering left to find" means in numbers. On the IEEE build every layer
+is worth 0–2 %: the gap is a long tail of reassociated sums over ~44 statements, not the four
+reciprocals §3 pointed at. `cref/probe/patch2.py` and `cref/probe/tree2.py` hold the two
+transcriptions tried, and `cref/probe/assoc.py` recovers gcc's association per call site from
+`-fdump-tree-optimized`.
+
+So closing this gate needs the port's arithmetic to *become* `-ffast-math`'s, statement by
+statement. That is not a transcription of four instructions but of roughly forty, each chosen per
+call site, and `docs/PORTING.md` step 2 forbids inventing them. It is stated here rather than
+guessed at, and it is the one thing this task could not finish.
+
+### 5. Speed
+
+`cargo run --release --example ppgcost` (new) found the dominant cost, and it was not arithmetic:
+the whole-plane lane-3 clear. `demosaic_ppg` writes one `f32` every sixteen bytes over the entire
+buffer, so it touches every cache line, and it ran serially:
+
+```
+LX_THREADS=1   lane-3 clear  39.9 ms   PPG(margin 10, RCD's call)  43.8 ms
+LX_THREADS=0   lane-3 clear  37.5 ms   PPG(margin 10, RCD's call)  16.2 ms
+```
+
+It is now banded through `lx-par`. A store with no arithmetic and no interaction cannot change a
+bit under any split, and the measured proof is that
+`every_served_fixture_matches_the_reference_source` still reports 35/35 and `parity.py` still
+`35 of 35` — the buffer is unchanged while PPG's ring drops from §5's 26.3 ms to **16.2–17.3 ms**.
+
+```
+                      P4-30            P4-37
+pool p50            71 ms            64.1–66.0 ms
+PPG ring (pool)     26.3 ms          16.2–17.3 ms
+RCD tiles (pool)    44.8 ms          48.4–49.0 ms
+pool, Mpx/s         320–341          360.8–373.6
+```
+
+Pooled total against darktable's best 43 ms: **1.49×**, from 1.65×. The remaining gap is unchanged
+in kind and is now measured: `examples/split.rs` reports PPG 16.5 ms and RCD tiles 48.9 ms at
+`LX_THREADS=0`, so the tiles are 75 % of the run and the ring 25 %.
+
+What is still available, in order: the tiles are scalar, while the shipped object vectorises steps
+1.2 and 4.1 four columns at a time (`rcpps` at `rcd_demosaic._omp_fn.0+0xc40` and `+0x1940`, both
+`addps`/`maxps`-fed packed bodies with a `divss` tail); and PPG pass 3 is still serial for the
+reason §5 gives. Neither is done here, and neither changes a bit if done as §1's object does it.
+
+Single-thread figures were noisy on this machine across invocations (602–918 ms) and are not
+quoted as a point. The pooled figures reproduced to within 1.9 ms over five invocations.
+
+### 6. The 4,023 whole-frame lanes
+
+On the synthetic fixtures the buffer *is* the frame, so the phase is not in question; the shipped
+build still differs from the capture on them (max 8 ULP, `rcd-edges-and-fine-detail` and
+`rcd-optional-pipeline` accounting for most). Those are the true residue: same source, same flags,
+byte-identical `.text`, a different answer — which points at the one thing a `.text` comparison
+cannot cover, the `DT_OMP_FOR` scheduling of PPG's passes under a different thread count. §3's
+`cref/omp.py` measured that direction (68,789 lanes with `-fopenmp` against 55,062 serial) but
+attributed all of it to the race. It is left open, at 4,023 of 12,203,770 lanes (0.03 %).
+
+### 7. What changed
+
+| file | change |
+|---|---|
+| `src/rcd.rs` | `rcd_demosaic_at` + `rcd_demosaic_tiled`; the tile loop is the same code, the new entry restores the grid phase. The doc comment carries the measurement. |
+| `src/ppg.rs` | the lane-3 clear is banded; the comment explains why a pure store is safe to split and what it cost |
+| `tests/oracle_pixels.rs` | `reconstructed_lanes_match_the_capture` (the asserted capture gate, failing), and `the_replay_is_process_with_the_frame_origin`, which pins that the replay equals `process` at origin zero and that these nine fixtures ask for nothing but plain RCD; `run_case_in_frame` / `run_case_with_origin` |
+| `tests/common/mod.rs` | `Case::buffer_origin` |
+| `examples/phase.rs` | one window of one capture, at a given origin |
+| `examples/ppgcost.rs` | the lane-3 clear, PPG at RCD's margin, PPG at its own |
+| `cref/harness_{omp,tile,probe,mxcsr}.c` | the four harness variants the measurements needed |
+| `cref/{phaseshift,phaseshift_all,stack,versus,search,sweep,regions,phase,positional,map,where,lines,diff,stream}.py` | the measurements above |
+| `cref/probe/{patch,patch2,tree,tree2,hp,assoc}.py` | the transcriptions tried, and the tree reader |
+| `cref/build_real_tu.cmd`, `cref/real_flags.rsp` | the exact `build.ninja` command for the shipped translation unit |
+
+Both thread modes: `cargo test --release` gives the same verdict with `LX_THREADS=1` and with the
+pool — gate 1 9/9, gate 2 5/6 with the capture gate failing, thread invariance 2/2.
+
+### 8. Commands added
+
+```
+python cref/phaseshift_all.py harness_ship.exe   # 0 of 11,059,200 with the frame phase
+python cref/phaseshift_all.py harness_ieee.exe   # 2,259,724 at either phase
+python cref/stack.py                             # the layer table in §4
+python cref/versus.py <exe> [fixture...]         # any build against the capture
+python cref/regions.py <exe>                     # residual by tile role
+python cref/lines.py dll|exe:<bin> [fp]          # per-source-line instruction census
+python cref/diff.py <bin>                        # the same, diffed against the DLL
+python cref/stream.py <lo> <hi> [exe:<bin>]      # the emitted stream for a line range
+cargo run --release --example phase -- in w h filters scaler out ox oy
+cargo run --release --example ppgcost
+```
+

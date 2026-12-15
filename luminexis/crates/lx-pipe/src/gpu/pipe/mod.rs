@@ -1,12 +1,17 @@
 //! Upload the working image once, then run from the edited stage downward.
 //!
 //! The suffix the app and the rotated-frame test use is exposure → sigmoid →
-//! display. Sharpen, colorequal, color balance, the curves and AgX stay
+//! display. Rawprepare, temperature, highlights and colorin sit ahead of that
+//! suffix and stay timestamped no-ops until their setters turn them on.
+//! Sharpen, colorequal, color balance, the curves and AgX stay
 //! copies until [`GpuPipe::set_sharpen`] and the other setters turn them on.
 //! A pre:sigmoid working image already contains those modules; running the
 //! darktable defaults again is a second grade. Intermediates stay on the device.
 //! [`GpuPipe::run`] dispatches the stages [`super::plan::Plan`] marks.
 
+mod rawside;
+
+pub use rawside::RawBench;
 mod stages;
 
 use std::time::{Duration, Instant};
@@ -186,6 +191,7 @@ pub struct GpuPipe {
     exposure: ExposureData,
     sigmoid: SigmoidData,
     twins: stages::Twins,
+    raw: rawside::RawTwins,
     luma_cut: f32,
     uploads: u64,
     aux_bytes: u64,
@@ -216,6 +222,7 @@ impl GpuPipe {
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
         let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);
+        let raw = rawside::RawTwins::new(device);
         if let Some(err) = device.pop_error_scope().await {
             return Err(GpuError::Message(err.to_string()));
         }
@@ -269,6 +276,7 @@ impl GpuPipe {
         plan.set_sigmoid(sigmoid_key(&sigmoid));
         twins.seed(&mut plan);
         aux += twins.aux_bytes;
+        aux += raw.aux_bytes();
 
         Ok(Self {
             core,
@@ -292,6 +300,7 @@ impl GpuPipe {
             exposure,
             sigmoid,
             twins,
+            raw,
             luma_cut: luma_cut(),
             uploads: 0,
             aux_bytes: aux,
@@ -377,6 +386,7 @@ impl GpuPipe {
         if self.images.is_none() {
             return Err(GpuError::Message("upload a working image before running".into()));
         }
+        self.prepare_raw_graph()?;
         let stages = self.plan.take();
         if stages.is_empty() {
             return Ok(RunReport {
@@ -563,7 +573,7 @@ impl GpuPipe {
     }
 
     pub fn memory(&self) -> GpuMemory {
-        let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0);
+        let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0) + self.raw.graph_bytes();
         GpuMemory {
             image_bytes,
             auxiliary_bytes: self.aux_bytes,
@@ -670,6 +680,7 @@ impl GpuPipe {
         }
         if let Some(old) = self.images.take() {
             self.destroy_images(old);
+            self.release_raw_graph();
         }
         let stride = super::layout::row_stride(width);
         let f32_bytes = u64::from(stride) * u64::from(height) * 16;
@@ -762,14 +773,20 @@ impl GpuPipe {
         begin: Option<u32>,
         end: Option<u32>,
     ) {
+        if matches!(stage, Stage::RawPrepare | Stage::Temperature | Stage::Highlights | Stage::ColorIn) {
+            self.encode_raw_stage(encoder, stage, begin, end);
+            return;
+        }
         if stage == Stage::Sharpen {
             if self.twins.live[stages::LIVE_SHARP] {
                 self.encode_sharpen(encoder, begin, end);
             } else {
+                let colorin = self.colorin_output();
                 let (src, dst) = {
                     let images = self.images.as_ref().expect("frame");
                     let dst = images.sharpen.as_ref().expect("sharpen output").clone();
-                    (images.exposure.clone(), dst)
+                    let src = colorin.unwrap_or_else(|| images.exposure.clone());
+                    (src, dst)
                 };
                 self.encode_copy(encoder, &src, &dst, begin, end);
             }
@@ -782,10 +799,11 @@ impl GpuPipe {
             return;
         }
         if stage == Stage::Exposure {
+            let prefix = self.exposure_source();
             let images = self.images.as_ref().expect("frame");
-            let source = images.source.as_ref().expect("working image");
+            let source = prefix.unwrap_or_else(|| images.source.as_ref().expect("working image").clone());
             let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
-                source, &images.exposure, &self.exp_buf,
+                &source, &images.exposure, &self.exp_buf,
             ]);
             let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
                 (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
@@ -821,6 +839,7 @@ impl GpuPipe {
             }
             Stage::Display => (&self.display_pipe.pipeline, &binds.display),
             Stage::Sharpen | Stage::ColorEqual => unreachable!(),
+            Stage::RawPrepare | Stage::Temperature | Stage::Highlights | Stage::ColorIn => unreachable!(),
         };
         let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
             (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {

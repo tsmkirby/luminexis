@@ -14,7 +14,11 @@
 /// the enum does too. Display is the encode after the pixelpipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {
+    RawPrepare,
+    Temperature,
+    Highlights,
     Exposure,
+    ColorIn,
     Sharpen,
     ColorEqual,
     ColorBalanceRgb,
@@ -26,8 +30,12 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 13] = [
+        Stage::RawPrepare,
+        Stage::Temperature,
+        Stage::Highlights,
         Stage::Exposure,
+        Stage::ColorIn,
         Stage::Sharpen,
         Stage::ColorEqual,
         Stage::ColorBalanceRgb,
@@ -40,7 +48,11 @@ impl Stage {
 
     pub fn name(self) -> &'static str {
         match self {
+            Stage::RawPrepare => "rawprepare",
+            Stage::Temperature => "temperature",
+            Stage::Highlights => "highlights",
             Stage::Exposure => "exposure",
+            Stage::ColorIn => "colorin",
             Stage::Sharpen => "sharpen",
             Stage::ColorEqual => "colorequal",
             Stage::ColorBalanceRgb => "colorbalancergb",
@@ -55,7 +67,11 @@ impl Stage {
     /// `v50_order` float. Display is past colorout's 70, so it stays last.
     pub fn iop_v50(self) -> f32 {
         match self {
+            Stage::RawPrepare => 1.0,
+            Stage::Temperature => 3.0,
+            Stage::Highlights => 4.0,
             Stage::Exposure => 21.0,
+            Stage::ColorIn => 28.0,
             Stage::Sharpen => 35.0,
             Stage::ColorEqual => 41.2,
             Stage::ColorBalanceRgb => 41.5,
@@ -68,9 +84,14 @@ impl Stage {
     }
 
     /// Oracle `module_iop_order` where a fixture recorded one.
+    /// Highlights is 500 on this runtime, not `4.0 * 100`.
     pub fn fixture_iop(self) -> Option<i32> {
         match self {
+            Stage::RawPrepare => Some(100),
+            Stage::Temperature => Some(300),
+            Stage::Highlights => Some(500),
             Stage::Exposure => Some(2500),
+            Stage::ColorIn => Some(3300),
             Stage::Sharpen => Some(4600),
             Stage::ColorEqual => Some(5300),
             Stage::BaseCurve => Some(5700),
@@ -88,19 +109,19 @@ impl Stage {
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// One key per stage except display, which has no parameters.
-    keys: [Option<u64>; 8],
+    keys: [Option<u64>; 12],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { keys: [None; 8], dirty: None }
+        Self { keys: [None; 12], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
     /// parameter keys stay, because the edit did not change.
     pub fn source_replaced(&mut self) {
-        self.mark(Stage::Exposure);
+        self.mark(Stage::RawPrepare);
     }
 
     /// Record a stage's uniform key. A repeat of the same bits does not dirty
@@ -215,7 +236,7 @@ mod tests {
         assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
 
         plan.set_exposure(4);
-        assert_eq!(plan.take(), Stage::ALL.to_vec());
+        assert_eq!(plan.take(), from(Stage::Exposure));
     }
 
     #[test]
@@ -223,6 +244,10 @@ mod tests {
         let mut plan = Plan::new();
         plan.set_exposure(1);
         plan.set_sigmoid(2);
-        assert_eq!(plan.take(), Stage::ALL);
+        assert_eq!(plan.take(), from(Stage::Exposure));
+    }
+
+    fn from(stage: Stage) -> Vec<Stage> {
+        Stage::ALL.into_iter().filter(|item| *item >= stage).collect()
     }
 }

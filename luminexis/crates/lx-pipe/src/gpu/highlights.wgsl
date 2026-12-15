@@ -1,0 +1,469 @@
+// highlights twin: clip, and opposed / linear opposed.
+// Chrominance is reduced in the port's fixed bands (32, or one serial loop for
+// linear), each band in row-major order, then folded ascending. The cube root
+// is `(f64)cbrt` rounded to f32: three Halley steps from the 0x2a51067f seed.
+// CFA uses global_invocation_id. Workgroup X is 32 and Y is 1, so a local row
+// id is not a sensor row.
+
+struct HlParams {
+    op: u32,
+    linear: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    out_w: u32,
+    out_h: u32,
+    out_stride: u32,
+    filters: u32,
+    mwidth: u32,
+    mheight: u32,
+    msize: u32,
+    bands: u32,
+    per: u32,
+    in_x: i32,
+    in_y: i32,
+    out_x: i32,
+    out_y: i32,
+    clear_n: u32,
+    clear_span: u32,
+    passthru: u32,
+    pad_u: u32,
+    clip0: f32,
+    clip1: f32,
+    clip2: f32,
+    clip3: f32,
+    corr0: f32,
+    corr1: f32,
+    corr2: f32,
+    corr3: f32,
+    lo0: f32,
+    lo1: f32,
+    lo2: f32,
+    lo3: f32,
+    gate: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+    pad3: f32,
+    pad4: f32,
+}
+
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<storage, read_write> mask: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> partials: array<f32>;
+@group(0) @binding(4) var<storage, read_write> chroma: array<f32>;
+@group(0) @binding(5) var<storage, read> params: HlParams;
+@group(0) @binding(6) var<storage, read> xt: array<u32>;
+
+fn hadd(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }
+fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }
+fn hmul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }
+
+fn cbrt_hl(x: f32) -> f32 {
+    if (x == 0.0) { return x; }
+    let neg = x < 0.0;
+    var a = x;
+    if (neg) { a = -x; }
+    let bits = bitcast<u32>(a);
+    let seed = bitcast<f32>(0x2a51067fu + bits / 3u);
+    var y = f64(seed);
+    let xd = f64(a);
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        y = y * (y3 + 2.0 * xd) / (2.0 * y3 + xd);
+    }
+    var r = f32(y);
+    if (neg) { r = -r; }
+    return r;
+}
+
+fn fcube(a: f32) -> f32 {
+    let a2 = hmul(a, a);
+    return hmul(a2, a);
+}
+
+fn clip_at(c: u32) -> f32 {
+    if (c == 0u) { return params.clip0; }
+    if (c == 1u) { return params.clip1; }
+    if (c == 2u) { return params.clip2; }
+    return params.clip3;
+}
+
+fn corr_at(c: u32) -> f32 {
+    if (c == 0u) { return params.corr0; }
+    if (c == 1u) { return params.corr1; }
+    if (c == 2u) { return params.corr2; }
+    return params.corr3;
+}
+
+fn lo_at(c: u32) -> f32 {
+    if (c == 0u) { return params.lo0; }
+    if (c == 1u) { return params.lo1; }
+    if (c == 2u) { return params.lo2; }
+    return params.lo3;
+}
+
+fn chroma_at(c: u32) -> f32 {
+    if (c == 0u) { return chroma[0]; }
+    if (c == 1u) { return chroma[1]; }
+    if (c == 2u) { return chroma[2]; }
+    return chroma[3];
+}
+
+fn fcol(row: u32, col: u32) -> u32 {
+    if (params.filters == 9u) {
+        let irow = (row + 600u) % 6u;
+        let icol = (col + 600u) % 6u;
+        return xt[irow * 6u + icol];
+    }
+    let r = (row << 1u) & 14u;
+    let c = col & 1u;
+    return (params.filters >> ((r + c) << 1u)) & 3u;
+}
+
+fn root_mean(mean: f32, cnt: f32, corr: f32) -> f32 {
+    if (!(cnt > 0.0)) { return 0.0; }
+    return cbrt_hl(hmul(corr, mean) / cnt);
+}
+
+fn refavg(row: u32, col: u32) -> f32 {
+    let color = fcol(row, col);
+    var dymin = 0u;
+    if (row > 0u) { dymin = row - 1u; }
+    var dxmin = 0u;
+    if (col > 0u) { dxmin = col - 1u; }
+    var h1 = 0u;
+    if (params.height > 0u) { h1 = params.height - 1u; }
+    var w1 = 0u;
+    if (params.width > 0u) { w1 = params.width - 1u; }
+    let dymax = min(h1, row + 2u);
+    let dxmax = min(w1, col + 2u);
+    var mean0 = 0.0;
+    var mean1 = 0.0;
+    var mean2 = 0.0;
+    var mean3 = 0.0;
+    var cnt0 = 0.0;
+    var cnt1 = 0.0;
+    var cnt2 = 0.0;
+    var cnt3 = 0.0;
+    for (var dy = dymin; dy < dymax; dy = dy + 1u) {
+        for (var dx = dxmin; dx < dxmax; dx = dx + 1u) {
+            var val = src[dy * params.stride + dx];
+            if (val < 0.0) { val = 0.0; }
+            let c = fcol(dy, dx);
+            if (c == 0u) { mean0 = hadd(mean0, val); cnt0 = hadd(cnt0, 1.0); }
+            else if (c == 1u) { mean1 = hadd(mean1, val); cnt1 = hadd(cnt1, 1.0); }
+            else if (c == 2u) { mean2 = hadd(mean2, val); cnt2 = hadd(cnt2, 1.0); }
+            else { mean3 = hadd(mean3, val); cnt3 = hadd(cnt3, 1.0); }
+        }
+    }
+    mean0 = root_mean(mean0, cnt0, params.corr0);
+    mean1 = root_mean(mean1, cnt1, params.corr1);
+    mean2 = root_mean(mean2, cnt2, params.corr2);
+    mean3 = root_mean(mean3, cnt3, params.corr3);
+    var r = 0.0;
+    if (color == 0u) { r = hmul(0.5, hadd(mean1, mean2)); }
+    else if (color == 1u) { r = hmul(0.5, hadd(mean0, mean2)); }
+    else if (color == 2u) { r = hmul(0.5, hadd(mean0, mean1)); }
+    return fcube(r);
+}
+
+fn linear_ref(idx: u32, color: u32) -> f32 {
+    var a0 = src[idx];
+    var a1 = src[idx + 1u];
+    var a2 = src[idx + 2u];
+    if (a0 < 0.0) { a0 = 0.0; }
+    if (a1 < 0.0) { a1 = 0.0; }
+    if (a2 < 0.0) { a2 = 0.0; }
+    let i0 = cbrt_hl(a0);
+    let i1 = cbrt_hl(a1);
+    let i2 = cbrt_hl(a2);
+    var opp = 0.0;
+    if (color == 0u) { opp = hmul(0.5, hadd(i1, i2)); }
+    else if (color == 1u) { opp = hmul(0.5, hadd(i0, i2)); }
+    else if (color == 2u) { opp = hmul(0.5, hadd(i0, i1)); }
+    return fcube(opp);
+}
+
+fn mask_load(base: u32, row: i32, col: i32) -> u32 {
+    return atomicLoad(&mask[base + u32(row) * params.mwidth + u32(col)]);
+}
+
+fn mask_store(i: u32, v: u32) {
+    atomicStore(&mask[i], v);
+}
+
+fn dilated(base: u32, row: u32, col: u32) -> u32 {
+    let r = i32(row);
+    let c = i32(col);
+    if (mask_load(base, r, c) != 0u) { return 1u; }
+    let ring = mask_load(base, r - 1, c - 1) | mask_load(base, r - 1, c) | mask_load(base, r - 1, c + 1)
+        | mask_load(base, r, c - 1) | mask_load(base, r, c + 1)
+        | mask_load(base, r + 1, c - 1) | mask_load(base, r + 1, c) | mask_load(base, r + 1, c + 1);
+    if (ring != 0u) { return 1u; }
+    let outer = mask_load(base, r - 3, c - 2) | mask_load(base, r - 3, c - 1) | mask_load(base, r - 3, c)
+        | mask_load(base, r - 3, c + 1) | mask_load(base, r - 3, c + 2)
+        | mask_load(base, r - 2, c - 3) | mask_load(base, r - 2, c - 2) | mask_load(base, r - 2, c - 1)
+        | mask_load(base, r - 2, c) | mask_load(base, r - 2, c + 1) | mask_load(base, r - 2, c + 2) | mask_load(base, r - 2, c + 3)
+        | mask_load(base, r - 1, c - 3) | mask_load(base, r - 1, c - 2) | mask_load(base, r - 1, c + 2) | mask_load(base, r - 1, c + 3)
+        | mask_load(base, r, c - 3) | mask_load(base, r, c - 2) | mask_load(base, r, c + 2) | mask_load(base, r, c + 3)
+        | mask_load(base, r + 1, c - 3) | mask_load(base, r + 1, c - 2) | mask_load(base, r + 1, c + 2) | mask_load(base, r + 1, c + 3)
+        | mask_load(base, r + 2, c - 3) | mask_load(base, r + 2, c - 2) | mask_load(base, r + 2, c - 1)
+        | mask_load(base, r + 2, c) | mask_load(base, r + 2, c + 1) | mask_load(base, r + 2, c + 2) | mask_load(base, r + 2, c + 3)
+        | mask_load(base, r + 3, c - 2) | mask_load(base, r + 3, c - 1) | mask_load(base, r + 3, c)
+        | mask_load(base, r + 3, c + 1) | mask_load(base, r + 3, c + 2);
+    if (outer != 0u) { return 1u; }
+    return 0u;
+}
+
+fn clip_rgba(x: u32, y: u32) {
+    if (x >= params.out_w || y >= params.out_h) { return; }
+    let i = (y * params.out_stride + x) * 4u;
+    let cl = params.clip0;
+    for (var c = 0u; c < 4u; c = c + 1u) {
+        var v = src[i + c];
+        if (v > cl) { v = cl; }
+        dst[i + c] = v;
+    }
+}
+
+fn clip_mosaic(x: u32, y: u32) {
+    if (x >= params.out_w || y >= params.out_h) { return; }
+    let irow = i32(y) + params.out_y - params.in_y;
+    let icol = i32(x) + params.out_x - params.in_x;
+    let o = y * params.out_stride + x;
+    let inside = irow >= 0 && icol >= 0 && irow < i32(params.height) && icol < i32(params.width);
+    if (!inside) {
+        dst[o] = 0.0;
+        return;
+    }
+    let row = u32(irow);
+    let col = u32(icol);
+    let sample = src[row * params.stride + col];
+    if (params.passthru == 1u) {
+        dst[o] = sample;
+        return;
+    }
+    let cl = clip_at(fcol(row, col));
+    var v = sample;
+    if (v > cl) { v = cl; }
+    dst[o] = v;
+}
+
+fn mask_linear_px(x: u32, y: u32) {
+    if (x + 1u >= params.width || y + 1u >= params.height) { return; }
+    let v0 = src[(y * params.stride + x) * 4u];
+    let cmap = (y / 3u) * params.mwidth + (x / 3u);
+    if (v0 >= params.clip0) {
+        let p = cmap;
+        if (p < params.clear_n) { atomicOr(&mask[p], 1u); }
+    }
+    if (v0 >= params.clip1) {
+        let p = params.msize + cmap;
+        if (p < params.clear_n) { atomicOr(&mask[p], 1u); }
+    }
+    if (v0 >= params.clip2) {
+        let p = params.msize * 2u + cmap;
+        if (p < params.clear_n) { atomicOr(&mask[p], 1u); }
+    }
+}
+
+fn mask_cell(mcol: u32, mrow: u32) {
+    if (mcol >= params.mwidth || mrow >= params.mheight) { return; }
+    var mb0 = 0u;
+    var mb1 = 0u;
+    var mb2 = 0u;
+    for (var y = 0u; y < 3u; y = y + 1u) {
+        for (var x = 0u; x < 3u; x = x + 1u) {
+            let row = 3u * mrow + y;
+            let col = 3u * mcol + x;
+            if (row >= params.height || col >= params.width) { continue; }
+            let color = fcol(row, col);
+            let v = src[row * params.stride + col];
+            if (v >= clip_at(color)) {
+                if (color == 0u) { mb0 = 1u; }
+                else if (color == 1u) { mb1 = 1u; }
+                else if (color == 2u) { mb2 = 1u; }
+            }
+        }
+    }
+    let cell = mrow * params.mwidth + mcol;
+    mask_store(cell, mb0);
+    mask_store(params.msize + cell, mb1);
+    mask_store(params.msize * 2u + cell, mb2);
+}
+
+fn dilate_cell(col: u32, row: u32) {
+    if (col >= params.mwidth || row >= params.mheight) { return; }
+    let mx = row * params.mwidth + col;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        let src_base = c * params.msize;
+        let dst_i = (c + 3u) * params.msize + mx;
+        if (params.linear == 1u) {
+            if (row >= 3u && col >= 3u && row + 3u < params.mheight && col + 3u < params.mwidth) {
+                mask_store(dst_i, dilated(src_base, row, col));
+            }
+        } else {
+            let safe = col >= 3u && row >= 3u && col + 4u < params.mwidth && row + 4u < params.mheight;
+            if (safe) {
+                mask_store(dst_i, dilated(src_base, row, col));
+            } else {
+                mask_store(dst_i, atomicLoad(&mask[src_base + mx]));
+            }
+        }
+    }
+}
+
+fn acc_add(band: u32, color: u32, delta: f32) {
+    let base = band * 8u + color;
+    partials[base] = hadd(partials[base], delta);
+    partials[base + 4u] = hadd(partials[base + 4u], 1.0);
+}
+
+fn reduce_at(band: u32) {
+    let base = band * 8u;
+    partials[base] = 0.0;
+    partials[base + 1u] = 0.0;
+    partials[base + 2u] = 0.0;
+    partials[base + 3u] = 0.0;
+    partials[base + 4u] = 0.0;
+    partials[base + 5u] = 0.0;
+    partials[base + 6u] = 0.0;
+    partials[base + 7u] = 0.0;
+    if (band >= params.bands) { return; }
+    if (params.linear == 1u) {
+        if (band != 0u) { return; }
+        let h0 = 3u;
+        var h1 = 0u;
+        if (params.height > 3u) { h1 = params.height - 3u; }
+        var w1 = 0u;
+        if (params.width > 3u) { w1 = params.width - 3u; }
+        for (var row = h0; row < h1; row = row + 1u) {
+            for (var col = h0; col < w1; col = col + 1u) {
+                let idx = (row * params.stride + col) * 4u;
+                let cmap = (row / 3u) * params.mwidth + (col / 3u);
+                for (var c = 0u; c < 3u; c = c + 1u) {
+                    let inval = src[idx + c];
+                    let plane = (c + 3u) * params.msize + cmap;
+                    if (inval > lo_at(c) && inval < clip_at(c) && plane < params.clear_n && atomicLoad(&mask[plane]) != 0u) {
+                        acc_add(0u, c, hsub(inval, linear_ref(idx, c)));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let start = band * params.per;
+    var end = start + params.per;
+    if (end > params.height) { end = params.height; }
+    if (start >= params.height) { return; }
+    for (var row = start; row < end; row = row + 1u) {
+        for (var col = 0u; col < params.width; col = col + 1u) {
+            let color = fcol(row, col);
+            if (color >= 3u) { continue; }
+            let inval = src[row * params.stride + col];
+            let cmap = (row / 3u) * params.mwidth + (col / 3u);
+            let plane = (color + 3u) * params.msize + cmap;
+            if (inval < clip_at(color) && inval > lo_at(color) && plane < params.clear_n && atomicLoad(&mask[plane]) != 0u) {
+                acc_add(band, color, hsub(inval, refavg(row, col)));
+            }
+        }
+    }
+}
+
+fn fold_bands() {
+    var s0 = 0.0;
+    var s1 = 0.0;
+    var s2 = 0.0;
+    var s3 = 0.0;
+    var c0 = 0.0;
+    var c1 = 0.0;
+    var c2 = 0.0;
+    var c3 = 0.0;
+    for (var b = 0u; b < params.bands; b = b + 1u) {
+        let base = b * 8u;
+        s0 = hadd(s0, partials[base]);
+        s1 = hadd(s1, partials[base + 1u]);
+        s2 = hadd(s2, partials[base + 2u]);
+        s3 = hadd(s3, partials[base + 3u]);
+        c0 = hadd(c0, partials[base + 4u]);
+        c1 = hadd(c1, partials[base + 5u]);
+        c2 = hadd(c2, partials[base + 6u]);
+        c3 = hadd(c3, partials[base + 7u]);
+    }
+    chroma[0] = 0.0;
+    chroma[1] = 0.0;
+    chroma[2] = 0.0;
+    chroma[3] = 0.0;
+    if (c0 > params.gate) { chroma[0] = s0 / c0; }
+    if (c1 > params.gate) { chroma[1] = s1 / c1; }
+    if (c2 > params.gate) { chroma[2] = s2 / c2; }
+    if (c3 > params.gate) { chroma[3] = s3 / c3; }
+}
+
+fn recon_at(x: u32, y: u32) {
+    if (x >= params.out_w || y >= params.out_h) { return; }
+    let irow = i32(y) + params.out_y - params.in_y;
+    let icol = i32(x) + params.out_x - params.in_x;
+    let inside = irow >= 0 && icol >= 0 && u32(irow) < params.height && u32(icol) < params.width;
+    if (params.linear == 1u) {
+        let base = (y * params.out_stride + x) * 4u;
+        if (!inside) {
+            dst[base] = 0.0;
+            dst[base + 1u] = 0.0;
+            dst[base + 2u] = 0.0;
+            dst[base + 3u] = 0.0;
+            return;
+        }
+        let idx = (u32(irow) * params.stride + u32(icol)) * 4u;
+        for (var c = 0u; c < 3u; c = c + 1u) {
+            var inval = src[idx + c];
+            if (inval < 0.0) { inval = 0.0; }
+            var o = inval;
+            if (inval >= clip_at(c)) {
+                o = max(inval, hadd(linear_ref(idx, c), chroma_at(c)));
+            }
+            dst[base + c] = o;
+        }
+        dst[base + 3u] = src[idx + 3u];
+        return;
+    }
+    let o = y * params.out_stride + x;
+    if (!inside) {
+        dst[o] = 0.0;
+        return;
+    }
+    let row = u32(irow);
+    let col = u32(icol);
+    let color = fcol(row, col);
+    var v = src[row * params.stride + col];
+    if (v >= clip_at(color)) {
+        v = max(v, hadd(refavg(row, col), chroma_at(color)));
+    }
+    dst[o] = v;
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let op = params.op;
+    if (op == 0u) { clip_rgba(gid.x, gid.y); return; }
+    if (op == 1u) { clip_mosaic(gid.x, gid.y); return; }
+    if (op == 2u) {
+        if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
+        else { mask_cell(gid.x, gid.y); }
+        return;
+    }
+    if (op == 3u) { dilate_cell(gid.x, gid.y); return; }
+    if (op == 4u) { reduce_at(gid.x); return; }
+    if (op == 5u) {
+        if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
+        return;
+    }
+    if (op == 6u) { recon_at(gid.x, gid.y); return; }
+    if (op == 7u) {
+        let i = gid.x + gid.y * params.clear_span;
+        if (i < params.clear_n) { mask_store(i, 0u); }
+    }
+}

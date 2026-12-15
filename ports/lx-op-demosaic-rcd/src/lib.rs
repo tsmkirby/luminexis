@@ -878,6 +878,11 @@ pub fn process(
     } else if meth == method::VNG4 || is_4bayer {
         return Err(Error::NotPorted("VNG4 (vng.c)"));
     } else if meth == method::RCD {
+        // `rcd_demosaic` tiles from the origin of the buffer `process` hands it (rcd.c:154), and
+        // darktable hands it the *input ROI*, so a windowed or strip render starts its grid at
+        // that ROI's corner. Passing `roi_in`'s origin here would be the wrong direction:
+        // `rcd::rcd_demosaic_at` exists to reconstruct a capture that was cut out of a
+        // whole-frame render, which is a replay question, not this one. See its doc comment.
         rcd::rcd_demosaic(out, src, width, height, filters, procmax);
     } else if meth == method::LMMSE {
         return Err(Error::NotPorted("LMMSE (lmmse.c)"));

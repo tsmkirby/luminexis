@@ -201,11 +201,88 @@ pub fn tile_grid(width: usize, height: usize) -> (usize, usize) {
     (nv, nh)
 }
 
-/// `rcd_demosaic` (rcd.c:119-392).
+/// `rcd_demosaic` (rcd.c:119-392), tiled from the origin of the buffer it is handed.
 ///
-/// `out` is four lanes per sample. `demosaic_ppg` writes all of it first (rcd.c:126), so the
-/// caller need not clear it. `scaler` is `dt_iop_get_processed_maximum(piece)`, at least 1.
+/// This is the module's own behaviour for a render whose input *is* the frame, which is what
+/// every full-resolution export is. `out` is four lanes per sample; `demosaic_ppg` writes all
+/// of it first (rcd.c:126), so the caller need not clear it. `scaler` is
+/// `dt_iop_get_processed_maximum(piece)`, at least 1.
 pub fn rcd_demosaic(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    scaler: f32,
+) {
+    rcd_demosaic_at(out, input, width, height, filters, scaler, 0, 0);
+}
+
+/// `rcd_demosaic` as if this buffer began at `(origin_x, origin_y)` in a larger image.
+///
+/// `rcd_demosaic` tiles from the origin of the buffer it is handed (rcd.c:154):
+///
+/// ```text
+/// rowStart = tile_vertical * RCD_TILEVALID          RCD_TILEVALID = 92
+/// ```
+///
+/// so a run over a *window* of a larger image places the grid - both outer edges, where tile 0
+/// takes `RCD_MARGIN = 9` instead of `RCD_BORDER = 10`, and every interior seam - at the window's
+/// corner rather than where the full-image run put them. This function asks the opposite
+/// question: where would the run have put them if the buffer had started at `(origin_x,
+/// origin_y)`? It answers by running over the input extended up to the next grid origin, which
+/// is exactly the phase the full-image run had.
+///
+/// That is what replaying a captured window needs. A capture is a 640x480 window cut from a
+/// render of the whole frame, and the harness that drives the extracted buffer has only the
+/// window - so without this its grid is out of phase by `origin % 92` on each axis. The effect
+/// is large and is not arithmetic: on the nine windowed captures the unmodified sources built
+/// with `build.ninja`'s flags leave 51,039 reconstructed lanes differing from the capture at the
+/// window's phase and **0** at the frame's (`cref/phaseshift_all.py`), while the sampled lanes
+/// are exact either way. `docs/tasks/P4-30-result.md` §3's 19.96 % residual is that number,
+/// misattributed to compiler lowering.
+///
+/// The extension repeats the outermost row and column. No compared pixel depends on it: a tile
+/// writes from `RCD_MARGIN` (or `RCD_BORDER` inside) and its estimates reach four rows and
+/// columns further, and every capture keeps at least `RCD_BORDER` pixels of real neighbourhood
+/// around its window. When both origins are already multiples of 92 this is exactly
+/// `rcd_demosaic` at no extra cost; `examples/phase.rs` runs one window of one capture.
+pub fn rcd_demosaic_at(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    scaler: f32,
+    origin_x: i64,
+    origin_y: i64,
+) {
+    let pad_y = origin_y.rem_euclid(TILEVALID as i64) as usize;
+    let pad_x = origin_x.rem_euclid(TILEVALID as i64) as usize;
+    if pad_y == 0 && pad_x == 0 || width < 2 * BORDER || height < 2 * BORDER {
+        rcd_demosaic_tiled(out, input, width, height, filters, scaler);
+        return;
+    }
+    let (pw, ph) = (width + pad_x, height + pad_y);
+    let mut padded = vec![0.0f32; pw * ph];
+    for r in 0..ph {
+        let sr = (r as i64 - pad_y as i64).clamp(0, height as i64 - 1) as usize;
+        for c in 0..pw {
+            let sc = (c as i64 - pad_x as i64).clamp(0, width as i64 - 1) as usize;
+            padded[r * pw + c] = input[sr * width + sc];
+        }
+    }
+    let mut padded_out = vec![0.0f32; pw * ph * 4];
+    rcd_demosaic_tiled(&mut padded_out, &padded, pw, ph, filters, scaler);
+    for r in 0..height {
+        let dst = &mut out[r * width * 4..(r + 1) * width * 4];
+        let base = ((r + pad_y) * pw + pad_x) * 4;
+        dst.copy_from_slice(&padded_out[base..base + width * 4]);
+    }
+}
+
+/// The tile loop itself (rcd.c:126-392), for a buffer whose origin is a grid origin.
+fn rcd_demosaic_tiled(
     out: &mut [f32],
     input: &[f32],
     width: usize,

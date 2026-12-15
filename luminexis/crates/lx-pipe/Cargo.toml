@@ -18,6 +18,10 @@ lx-op-colorequal = { path = "../../../ports/lx-op-colorequal" }
 lx-op-rgbcurve = { path = "../../../ports/lx-op-rgbcurve" }
 lx-op-agx = { path = "../../../ports/lx-op-agx" }
 lx-op-basecurve = { path = "../../../ports/lx-op-basecurve" }
+lx-op-rawprepare = { path = "../../../ports/lx-op-rawprepare" }
+lx-op-temperature = { path = "../../../ports/lx-op-temperature" }
+lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
+lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"
@@ -27,4 +31,8 @@ lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
+lx-op-rawprepare = { path = "../../../ports/lx-op-rawprepare" }
+lx-op-temperature = { path = "../../../ports/lx-op-temperature" }
+lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
+lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
 serde_json = "1"

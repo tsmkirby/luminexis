@@ -167,7 +167,8 @@ int dtb_load(const char *path)
   return (int)id;
 }
 
-int dtb_apply_xmp(int32_t id, const char *xmp_path)
+/* Drop a cached develop so the next param edit reloads the XMP history. */
+int dtb_apply_xmp_ex(int32_t id, const char *xmp_path, int history_only)
 {
   if(!g_inited) return fail("dtb_init has not been called");
   if(!dt_is_valid_imgid(id)) return fail("invalid image id");
@@ -176,11 +177,10 @@ int dtb_apply_xmp(int32_t id, const char *xmp_path)
     snprintf(g_err, sizeof g_err, "xmp missing: %s", xmp_path ? xmp_path : "(null)");
     return -1;
   }
-  /* Drop a cached develop so the next param edit reloads the XMP history. */
   if(g_dev_open && g_dev_id == id) dev_close();
   dt_image_t *im = dt_image_cache_get(id, 'w');
   if(!im) return fail("image cache miss");
-  gboolean bad = dt_exif_xmp_read(im, xmp_path, FALSE);
+  gboolean bad = dt_exif_xmp_read(im, xmp_path, history_only ? TRUE : FALSE);
   dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
   if(bad)
   {
@@ -188,6 +188,11 @@ int dtb_apply_xmp(int32_t id, const char *xmp_path)
     return -1;
   }
   return 0;
+}
+
+int dtb_apply_xmp(int32_t id, const char *xmp_path)
+{
+  return dtb_apply_xmp_ex(id, xmp_path, 0);
 }
 
 static dt_dev_history_item_t *active_hist(const char *op, int *count)
@@ -1039,7 +1044,7 @@ int dtb_raw_mipmap(int32_t id, void *out_ptr, size_t out_cap, dtb_desc_t *desc,
 /* P4-15: the RAW-side modules init_pipe() their piece data with a bare malloc
    (colorin.c:1583, temperature.c:734, highlights.c:1106, demosaic.c:1462) and only
    write some members in commit_params(). Every fixture hex-dumps that buffer, so
-   the unvisited bytes would otherwise be whatever the allocator last held — which
+   the unvisited bytes would otherwise be whatever the allocator last held - which
    made two cold captures of the same case differ. Zeroing it first makes the dump
    a function of the case alone, and lets a field commit_params never touches show
    up as zero instead of as noise. rawprepare's own init_pipe uses calloc already. */
@@ -1758,6 +1763,12 @@ DTB_API void dtb_process_info(float *out, int reset)
 
 #include "common/opencl.h"
 #include "develop/pixelpipe_hb.h"
+#include "common/imagebuf.h"
+#include "common/interpolation.h"
+#include "control/conf.h"
+#include "common/calculator.h"
+#include "develop/format.h"
+#include "develop/tiling.h"
 
 /* out[0] runtime inited, out[1] enabled, out[2] num_devs, out[3] locked export device. */
 DTB_API int dtb_opencl_state(float *out, int n)
@@ -1824,7 +1835,7 @@ static void pipe_profiles_from_colorin(dt_dev_pixelpipe_t *pipe)
   free(piece);
 }
 
-/* P4-22: the same direct path as dtb_process_direct_ex, with one addition —
+/* P4-22: the same direct path as dtb_process_direct_ex, with one addition -
    `derive_profiles` makes the pipe carry the work AND input profile info a live
    pipe would carry at this position. channelmixerrgb's process() reads
    input_profile->matrix_out unconditionally (channelmixerrgb.c:2147), which a
@@ -1873,7 +1884,7 @@ DTB_API int dtb_process_direct_prof(int32_t id, const char *module, const void *
   if(want_cl)
   {
     /* the OpenCL backend: allocate device images, run the module's own
-       process_cl(), read the output back. No CPU fallback is hidden here — if
+       process_cl(), read the output back. No CPU fallback is hidden here - if
        process_cl is absent or returns an error that is the recorded outcome. */
     /* DT_DEV_PIXELPIPE_EXPORT's priority list is the one a full-quality write
        takes, and it is the one branch of dt_opencl_lock_device() that does not
@@ -2009,7 +2020,7 @@ DTB_API int dtb_pipe_profiles(int32_t id, const char *module, const dtb_direct_i
 }
 
 /* Install a raw params blob into the active history item's params *and* the
-   module instance's own copy, then write the history — the same two places
+   module instance's own copy, then write the history - the same two places
    dtb_set_param touches (dtbridge.c touch_param). Needed for the array fields the
    introspection setter cannot address as a unit and for a migrated legacy blob,
    whose bytes are the oracle. */
@@ -2154,11 +2165,1398 @@ DTB_API int dtb_chroma_from_temperature(int32_t id, int preset)
   }
   if(tm->commit_params) tm->commit_params(tm, hist->params, pipe, piece);
   /* temperature has no chroma-clearing cleanup_pipe, so the chroma state this
-     commit wrote is left standing — which is the point: it is the state the next
+     commit wrote is left standing - which is the point: it is the state the next
      module would see. Its cleanup only frees the piece. */
   if(tm->cleanup_pipe) tm->cleanup_pipe(tm, pipe, piece);
   else free(piece->data);
   free(piece);
   free(pipe);
   return 0;
+}
+/* ================= P4-34: flip / crop / gamma / finalscale / colorout ======= */
+
+/* One scratch pipe and piece per call, never reused, so no case can see another
+   case's piece data or pipe flags. Everything a capture reads comes from the
+   plan through dtb_p434_t, and every global this touches is restored in
+   p434_finish(). The modules themselves decide: the harness never reimplements
+   a pipe predicate, an alignment reduction or a clamp. */
+typedef struct
+{
+  dt_dev_pixelpipe_t *pipe;
+  dt_dev_pixelpipe_iop_t *piece;
+  dt_iop_module_t *m;
+  dt_dev_history_item_t *hist;
+  dt_iop_module_t *saved_gui_module;
+  gboolean saved_gui_attached;
+  gboolean saved_late;
+  int cache_inited;
+  dt_iop_buffer_dsc_t in_dsc;
+  gchar *icc_name;
+} p434_t;
+
+/* Build the pipe and piece a live pixelpipe would hand this module. */
+static int p434_setup(int32_t id, const char *module, const dtb_p434_t *cfg, p434_t *c)
+{
+  memset(c, 0, sizeof *c);
+  if(!cfg) return fail("null cfg");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist(module, &count);
+  if(!hist || !hist->module) return fail("module not in history");
+  dt_iop_module_t *m = hist->module;
+  if(!m->process_plain) return fail("no process_plain");
+  c->m = m;
+  c->hist = hist;
+
+  /* crop's commit clears its box when the module has GUI focus in a BASIC pipe;
+     finalscale reads late_scaling. dt_iop_has_focus() also requires the develop to
+     be GUI-attached, which this scratch develop is not, so that flag is raised for
+     the call too - otherwise the focus branch would be unreachable and the plan's
+     focus axis would silently measure the non-focus path in both cases. */
+  c->saved_gui_module = g_dev.gui_module;
+  c->saved_gui_attached = g_dev.gui_attached;
+  if(cfg->focus)
+  {
+    g_dev.gui_module = m;
+    g_dev.gui_attached = TRUE;
+  }
+  c->saved_late = darktable.develop->late_scaling.enabled;
+  darktable.develop->late_scaling.enabled = cfg->late_scaling ? TRUE : FALSE;
+
+  /* the processed sensor dimensions crop's v2 repair and its sensor aspect read */
+  if(cfg->img_w > 0 && cfg->img_h > 0)
+  {
+    dt_image_t *im = dt_image_cache_get(id, 'w');
+    if(im)
+    {
+      im->p_width = cfg->img_w;
+      im->p_height = cfg->img_h;
+      g_dev.image_storage.p_width = cfg->img_w;
+      g_dev.image_storage.p_height = cfg->img_h;
+      dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
+    }
+  }
+  /* the stored orientation flip's AUTO commit and crop's repair read; -1 is a
+     real value here (stored -1 means "no orientation recorded") */
+  if(cfg->stored_orientation != -9999)
+  {
+    dt_image_t *im = dt_image_cache_get(id, 'w');
+    if(im)
+    {
+      im->orientation = (dt_image_orientation_t)cfg->stored_orientation;
+      g_dev.image_storage.orientation = im->orientation;
+      dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
+    }
+  }
+
+  dt_dev_pixelpipe_t *pipe = calloc(1, sizeof(dt_dev_pixelpipe_t));
+  dt_dev_pixelpipe_iop_t *piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  c->pipe = pipe;
+  c->piece = piece;
+  /* 0 is a real pipe type here (DT_DEV_PIXELPIPE_NONE), so FULL is spelled out */
+  pipe->type = cfg->pipe_type >= 0 ? (dt_dev_pixelpipe_type_t)cfg->pipe_type
+                                   : DT_DEV_PIXELPIPE_FULL;
+  pipe->image = g_dev.image_storage;
+  pipe->iop_order_list = g_dev.iop_order_list;
+  pipe->iwidth = cfg->buf_w;
+  pipe->iheight = cfg->buf_h;
+  pipe->mask_display = (dt_dev_pixelpipe_display_mask_t)cfg->mask_display;
+  pipe->icc_type = cfg->icc_type >= 0 ? (dt_colorspaces_color_profile_type_t)cfg->icc_type
+                                      : DT_COLORSPACE_NONE;
+  if(cfg->icc_filename && cfg->icc_filename[0])
+  {
+    c->icc_name = g_strdup(cfg->icc_filename);
+    pipe->icc_filename = c->icc_name;
+  }
+  pipe->icc_intent = (dt_iop_color_intent_t)(cfg->icc_intent >= 0 ? cfg->icc_intent : 0);
+  /* the piece hash includes these pointers, so a per-capture identity keeps
+     darktable's file-static render caches from leaking across cases */
+  pipe->input_profile_info = salt_for(cfg->salt_slot);
+
+  if(cfg->work_profile >= 0)
+    pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)cfg->work_profile, "", DT_INTENT_PERCEPTUAL);
+  if(!pipe->work_profile_info)
+    pipe->work_profile_info =
+        dt_ioppr_add_profile_info_to_list(&g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
+  if(cfg->out_profile >= 0)
+    pipe->output_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)cfg->out_profile, "", DT_INTENT_PERCEPTUAL);
+
+  memset(&c->in_dsc, 0, sizeof c->in_dsc);
+  c->in_dsc.channels = cfg->in_channels > 0 ? cfg->in_channels : 4;
+  c->in_dsc.datatype = TYPE_FLOAT;
+  c->in_dsc.cst = (dt_iop_colorspace_type_t)cfg->in_cst;
+  for(int i = 0; i < 4; i++) c->in_dsc.processed_maximum[i] = 1.0f;
+  pipe->dsc = c->in_dsc;
+
+  piece->module = m;
+  piece->pipe = pipe;
+  piece->enabled = hist->enabled ? TRUE : FALSE;
+  piece->colors = cfg->in_channels > 0 ? cfg->in_channels : 4;
+  piece->iscale = cfg->iscale > 0 ? cfg->iscale : 1.0f;
+  piece->iwidth = cfg->buf_w;
+  piece->iheight = cfg->buf_h;
+  piece->dsc_in = piece->dsc_out = c->in_dsc;
+  piece->buf_in.x = piece->buf_out.x = 0;
+  piece->buf_in.y = piece->buf_out.y = 0;
+  piece->buf_in.width = piece->buf_out.width = cfg->buf_w;
+  piece->buf_in.height = piece->buf_out.height = cfg->buf_h;
+  piece->buf_in.scale = piece->buf_out.scale = cfg->scale > 0 ? cfg->scale : 1.0f;
+  /* a live pipe starts the piece ready; commit_params may clear it */
+  piece->process_cl_ready = TRUE;
+
+  if(cfg->cache_entries > 0)
+  {
+    if(!dt_dev_pixelpipe_cache_init(pipe, cfg->cache_entries, 0, 1))
+    {
+      free(piece);
+      free(pipe);
+      c->pipe = NULL;
+      c->piece = NULL;
+      return fail("cache init");
+    }
+    c->cache_inited = 1;
+  }
+  return 0;
+}
+
+static void p434_finish(p434_t *c)
+{
+  if(!c->pipe) return;
+  if(c->m && c->m->cleanup_pipe) c->m->cleanup_pipe(c->m, c->pipe, c->piece);
+  else if(c->piece && c->piece->data) free(c->piece->data);
+  if(c->cache_inited) dt_dev_pixelpipe_cache_cleanup(c->pipe);
+  free(c->piece);
+  free(c->pipe);
+  free(c->icc_name);
+  g_dev.gui_module = c->saved_gui_module;
+  g_dev.gui_attached = c->saved_gui_attached;
+  darktable.develop->late_scaling.enabled = c->saved_late;
+  c->pipe = NULL;
+  c->piece = NULL;
+  c->icc_name = NULL;
+}
+
+/* commit_params, then the input descriptor re-asserted and output_format asked,
+   exactly as _dev_pixelpipe_process_rec does before handing the piece on. */
+static int p434_commit(p434_t *c)
+{
+  dt_iop_module_t *m = c->m;
+  if(m->init_pipe) m->init_pipe(m, c->pipe, c->piece);
+  if(!c->piece->data && m->init_pipe) return fail("no piece data");
+  if(m->commit_params) m->commit_params(m, c->hist->params, c->pipe, c->piece);
+  c->pipe->dsc = c->in_dsc;
+  c->piece->dsc_in = c->in_dsc;
+  if(m->output_format) m->output_format(m, c->pipe, c->piece, &c->piece->dsc_out);
+  else
+  {
+    c->piece->dsc_out = c->in_dsc;
+    c->piece->dsc_out.channels = 4;
+  }
+  return 0;
+}
+
+/* x, y, width, height as integers and the scale as its exact f32 bits, since a
+   scale is only ever compared bit for bit in these fixtures. */
+static void p434_roi_io(const dt_iop_roi_t *a, const dt_iop_roi_t *b, const dt_iop_roi_t *c,
+                        float *info)
+{
+  const dt_iop_roi_t *v[3] = { a, b, c };
+  for(int k = 0; k < 3; k++)
+  {
+    float *o = info + 5 * k;
+    if(!v[k])
+    {
+      for(int i = 0; i < 5; i++) o[i] = -12345.f;
+      continue;
+    }
+    o[0] = (float)v[k]->x;
+    o[1] = (float)v[k]->y;
+    o[2] = (float)v[k]->width;
+    o[3] = (float)v[k]->height;
+    o[4] = *(const float *)&v[k]->scale;
+  }
+}
+
+/* mode 0: modify_roi_out(roi_in) then modify_roi_in() on the roi_out it produced
+   (the order the pipe negotiates them in); 1: modify_roi_out only; 2: the
+   cfg rectangle IS the roi_out and only modify_roi_in runs. */
+DTB_API int dtb_p434_roi(int32_t id, const char *module, const dtb_p434_t *cfg, int mode,
+                         float *info, int ninfo)
+{
+  if(!info || ninfo < 22) return fail("roi info buffer too small");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_iop_module_t *m = c.m;
+  dt_iop_roi_t in = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale > 0 ? cfg->scale : 1.0f };
+  dt_iop_roi_t out = in;
+  dt_iop_roi_t derived = { 0, 0, 0, 0, 0 };
+  if(mode == 0 || mode == 1) m->modify_roi_out(m, c.piece, &out, &in);
+  if(mode == 2)
+  {
+    m->modify_roi_in(m, c.piece, &out, &derived);
+    c.piece->buf_in = derived;
+    c.piece->buf_out = out;
+  }
+  else if(mode == 0)
+  {
+    c.piece->buf_in = in;
+    c.piece->buf_out = out;
+    m->modify_roi_in(m, c.piece, &out, &derived);
+  }
+  else
+  {
+    c.piece->buf_in = in;
+    c.piece->buf_out = out;
+  }
+  p434_roi_io(&in, &out, (mode == 0 || mode == 2) ? &derived : NULL, info);
+  info[15] = c.piece->enabled ? 1.f : 0.f;
+  info[16] = c.piece->process_cl_ready ? 1.f : 0.f;
+  info[17] = (float)c.pipe->type;
+  info[18] = (float)c.piece->colors;
+  info[19] = (float)c.piece->buf_in.width;
+  info[20] = (float)c.piece->buf_in.height;
+  info[21] = (float)c.piece->buf_out.width;
+  if(ninfo > 22) info[22] = (float)c.piece->buf_out.height;
+  p434_finish(&c);
+  return 0;
+}
+
+DTB_API int dtb_p434_commit(int32_t id, const char *module, const dtb_p434_t *cfg, uint8_t *out,
+                            int nbytes, float *info, int ninfo)
+{
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  if(out && nbytes > 0) memcpy(out, c.piece->data, (size_t)nbytes);
+  if(info)
+  {
+    if(ninfo > 0) info[0] = c.piece->enabled ? 1.f : 0.f;
+    if(ninfo > 1) info[1] = c.piece->process_cl_ready ? 1.f : 0.f;
+    if(ninfo > 2) info[2] = (float)c.m->iop_order;
+    if(ninfo > 3) info[3] = (float)c.m->input_colorspace(c.m, c.pipe, c.piece);
+    if(ninfo > 4) info[4] = (float)c.m->output_colorspace(c.m, c.pipe, c.piece);
+    if(ninfo > 5) info[5] = (float)c.piece->colors;
+    if(ninfo > 6) info[6] = (float)c.piece->dsc_out.channels;
+    if(ninfo > 7) info[7] = c.piece->dsc_out.datatype == TYPE_UINT16 ? 1.f : 0.f;
+    if(ninfo > 8) info[8] = (float)c.piece->dsc_out.cst;
+    if(ninfo > 9) info[9] = (float)c.m->params_size;
+  }
+  p434_finish(&c);
+  return 0;
+}
+
+/* distort_transform (dir 0) / distort_backtransform (dir 1). Both read
+   piece->buf_in as the pipe leaves it, so the geometry is the module's own. */
+DTB_API int dtb_p434_points(int32_t id, const char *module, const dtb_p434_t *cfg, float *xy,
+                            int npoints, int dir, float *info, int ninfo)
+{
+  if(!xy && npoints > 0) return fail("null points");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_iop_module_t *m = c.m;
+  dt_iop_roi_t in = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale > 0 ? cfg->scale : 1.0f };
+  dt_iop_roi_t out = in;
+  m->modify_roi_out(m, c.piece, &out, &in);
+  c.piece->buf_in = in;
+  c.piece->buf_out = out;
+  gboolean ret = FALSE;
+  if(dir == 0)
+  {
+    if(!m->distort_transform)
+    {
+      p434_finish(&c);
+      return fail("module has no distort_transform");
+    }
+    ret = m->distort_transform(m, c.piece, xy, (size_t)npoints);
+  }
+  else
+  {
+    if(!m->distort_backtransform)
+    {
+      p434_finish(&c);
+      return fail("module has no distort_backtransform");
+    }
+    ret = m->distort_backtransform(m, c.piece, xy, (size_t)npoints);
+  }
+  if(info && ninfo > 0) info[0] = ret ? 1.f : 0.f;
+  p434_finish(&c);
+  return 0;
+}
+
+/* process_plain (or process_cl when the case asks and the device allows it) on a
+   caller buffer. gamma's output is 4 bytes per pixel, so exactly one of out_b /
+   out_f is used; the caller prefills byte 3 of every pixel as a canary.
+   With `cache_entries` set the input is served from a seeded cache line, which is
+   the only way gamma's deliberate invalidation of its own input is observable. */
+DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *cfg,
+                             const void *in_ptr, size_t in_cap, float *out_f, void *out_b,
+                             size_t out_cap, float *info, int ninfo)
+{
+  if(!in_ptr) return fail("null input");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_iop_module_t *m = c.m;
+  dt_iop_roi_t roi_out = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale > 0 ? cfg->scale : 1.0f };
+  dt_iop_roi_t roi_in = roi_out;
+  if(cfg->ri_set)
+  {
+    /* the case states the input rectangle its buffer actually holds, which is
+       what the ROI callback reported in a previous capture */
+    roi_in.x = cfg->ri_x;
+    roi_in.y = cfg->ri_y;
+    roi_in.width = cfg->ri_w;
+    roi_in.height = cfg->ri_h;
+    roi_in.scale = cfg->ri_scale > 0 ? cfg->ri_scale : roi_out.scale;
+  }
+  else if(cfg->derive_roi == 1)
+  {
+    c.piece->buf_in.scale = roi_out.scale;
+    c.piece->buf_out.scale = roi_out.scale;
+    m->modify_roi_in(m, c.piece, &roi_out, &roi_in);
+  }
+  else if(cfg->derive_roi == 2)
+  {
+    c.piece->buf_in.scale = roi_out.scale;
+    c.piece->buf_out.scale = roi_out.scale;
+    m->modify_roi_out(m, c.piece, &roi_out, &roi_in);
+  }
+  c.piece->processed_roi_in = roi_in;
+  c.piece->processed_roi_out = roi_out;
+  const size_t in_need = (size_t)roi_in.width * (size_t)roi_in.height
+                         * (size_t)c.in_dsc.channels * sizeof(float);
+  if(in_cap < in_need)
+  {
+    p434_finish(&c);
+    snprintf(g_err, sizeof g_err, "input buffer too small: roi_in is %dx%d x%dch (%zu B)",
+             roi_in.width, roi_in.height, c.in_dsc.channels, in_need);
+    return fail(g_err);
+  }
+
+  const int out_ch = c.piece->dsc_out.channels > 0 ? c.piece->dsc_out.channels : 4;
+  const gboolean bytes = (out_b != NULL);
+  const size_t need =
+      (size_t)roi_out.width * (size_t)roi_out.height * (bytes ? 4u : (size_t)out_ch * sizeof(float));
+  if(need > out_cap)
+  {
+    p434_finish(&c);
+    return fail("output buffer too small");
+  }
+
+  const void *src = in_ptr;
+  dt_hash_t seeded = DT_INVALID_HASH;
+  if(cfg->cache_entries > 0)
+  {
+    dt_iop_buffer_dsc_t dsc = c.in_dsc;
+    dt_iop_buffer_dsc_t *pdsc = &dsc;
+    void *buf = NULL;
+    seeded = dt_dev_pixelpipe_cache_hash(&roi_in, c.pipe, 1);
+    dt_dev_pixelpipe_cache_get(c.pipe, seeded, in_cap, &buf, &pdsc, m, TRUE);
+    if(buf)
+    {
+      memcpy(buf, in_ptr, in_cap);
+      src = buf;
+    }
+  }
+
+  int ran_gpu = 0;
+  int clerr = 0;
+  int devid = DT_DEVICE_CPU;
+  if(cfg->use_opencl)
+  {
+    devid = dt_opencl_lock_device(DT_DEV_PIXELPIPE_EXPORT);
+    if(devid > DT_DEVICE_CPU) dt_opencl_check_tuning(devid);
+    const int bpp = bytes ? 4 : out_ch * (int)sizeof(float);
+    if(devid <= DT_DEVICE_CPU)
+      clerr = DT_OPENCL_NODEVICE;
+    else if(!m->process_cl)
+      clerr = DT_OPENCL_PROCESS_CL;
+    else
+    {
+      cl_mem din = dt_opencl_alloc_device(devid, roi_in.width, roi_in.height, bpp);
+      cl_mem dout = dt_opencl_alloc_device(devid, roi_out.width, roi_out.height, bpp);
+      if(!din || !dout)
+        clerr = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      else
+      {
+        clerr = dt_opencl_write_host_to_image(devid, src, din, roi_in.width, roi_in.height, bpp);
+        if(clerr == CL_SUCCESS)
+        {
+          c.pipe->devid = devid;
+          clerr = m->process_cl(m, c.piece, din, dout, &roi_in, &roi_out);
+        }
+        if(clerr == CL_SUCCESS)
+        {
+          clerr = dt_opencl_copy_image_to_host(devid, bytes ? out_b : (void *)out_f, dout,
+                                               roi_out.width, roi_out.height, bpp);
+          if(clerr == CL_SUCCESS) ran_gpu = 1;
+        }
+      }
+      if(din) dt_opencl_release_mem_object(din);
+      if(dout) dt_opencl_release_mem_object(dout);
+    }
+    dt_opencl_unlock_device(devid);
+  }
+  else if(bytes)
+    m->process_plain(m, c.piece, src, out_b, &roi_in, &roi_out);
+  else
+    m->process_plain(m, c.piece, src, out_f, &roi_in, &roi_out);
+
+  /* did the module drop the cache line it was given? gamma does, for any
+     nonzero display flag (gamma.c:328-329). */
+  gboolean invalidated = FALSE;
+  if(cfg->cache_entries > 0 && seeded != DT_INVALID_HASH)
+  {
+    gboolean still = FALSE;
+    for(int k = DT_PIPECACHE_MIN; k < c.pipe->cache.entries; k++)
+      if(c.pipe->cache.hash[k] == seeded) still = TRUE;
+    invalidated = !still;
+  }
+  if(info)
+  {
+    // The ROI block occupies info[0..15): three 5-float rectangles, with an absent
+    // one filled in. The process outcome therefore starts at 15, never inside it.
+    p434_roi_io(&roi_in, &roi_out, NULL, info);
+    if(ninfo > 15) info[15] = (float)ran_gpu;
+    if(ninfo > 16) info[16] = (float)clerr;
+    if(ninfo > 17) info[17] = (float)devid;
+    if(ninfo > 18) info[18] = c.piece->enabled ? 1.f : 0.f;
+    if(ninfo > 19) info[19] = invalidated ? 1.f : 0.f;
+    if(ninfo > 20) info[20] = (float)out_ch;
+    if(ninfo > 21) info[21] = (float)roi_in.width;
+    if(ninfo > 22) info[22] = (float)roi_in.height;
+    if(ninfo > 23) info[23] = cfg->use_opencl ? 1.f : 0.f;
+  }
+  p434_finish(&c);
+  if(cfg->use_opencl && !ran_gpu)
+  {
+    snprintf(g_err, sizeof g_err,
+             "process_cl did not run: device %d, cl error %d (%s)", devid, clerr,
+             clerr == DT_OPENCL_NODEVICE ? "no device"
+             : clerr == DT_OPENCL_PROCESS_CL
+                 ? (m->process_cl ? "the module declined to run it, which is how finalscale rejects an "
+                                    "upscale on the device path (finalscale.c:145-153) and how a module "
+                                    "with no device path answers"
+                                  : "module has no process_cl")
+             : clerr == CL_MEM_OBJECT_ALLOCATION_FAILURE ? "device allocation failed"
+             : "kernel/queue error");
+    return -3;
+  }
+  return 0;
+}
+
+/* distort_mask: the one-channel copy/resample path (crop's plain copy, flip's
+   byte permutation on a float lane, finalscale's masking resampler). */
+DTB_API int dtb_p434_mask(int32_t id, const char *module, const dtb_p434_t *cfg, const float *in,
+                          float *out, size_t out_cap, float *info, int ninfo)
+{
+  if(!in || !out) return fail("null buffer");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_iop_module_t *m = c.m;
+  dt_iop_roi_t roi_out = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale > 0 ? cfg->scale : 1.0f };
+  dt_iop_roi_t roi_in = roi_out;
+  if(cfg->ri_set)
+  {
+    roi_in.x = cfg->ri_x;
+    roi_in.y = cfg->ri_y;
+    roi_in.width = cfg->ri_w;
+    roi_in.height = cfg->ri_h;
+    roi_in.scale = cfg->ri_scale > 0 ? cfg->ri_scale : roi_out.scale;
+  }
+  else if(cfg->derive_roi == 1)
+  {
+    c.piece->buf_in.scale = roi_out.scale;
+    c.piece->buf_out.scale = roi_out.scale;
+    m->modify_roi_in(m, c.piece, &roi_out, &roi_in);
+  }
+  else if(cfg->derive_roi == 2)
+  {
+    c.piece->buf_in.scale = roi_out.scale;
+    c.piece->buf_out.scale = roi_out.scale;
+    m->modify_roi_out(m, c.piece, &roi_out, &roi_in);
+  }
+  c.piece->processed_roi_in = roi_in;
+  c.piece->processed_roi_out = roi_out;
+  const size_t need = (size_t)roi_out.width * (size_t)roi_out.height * sizeof(float);
+  if(need > out_cap)
+  {
+    p434_finish(&c);
+    return fail("mask output too small");
+  }
+  if(!m->distort_mask)
+  {
+    p434_finish(&c);
+    return fail("module has no distort_mask");
+  }
+  m->distort_mask(m, c.piece, in, out, &roi_in, &roi_out);
+  if(info)
+  {
+    /* the mask call reports geometry only; the third rectangle is absent, so the
+       bridge leaves its placeholder in place rather than a zero a reader could
+       mistake for a real rectangle */
+    p434_roi_io(&roi_in, &roi_out, NULL, info);
+  }
+  p434_finish(&c);
+  return 0;
+}
+
+DTB_API int dtb_p434_tiling(int32_t id, const char *module, const dtb_p434_t *cfg, float *info,
+                            int ninfo)
+{
+  if(!info || ninfo < 7) return fail("tiling buffer too small");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_iop_module_t *m = c.m;
+  dt_iop_roi_t in = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale > 0 ? cfg->scale : 1.0f };
+  dt_iop_roi_t out = in;
+  m->modify_roi_out(m, c.piece, &out, &in);
+  dt_iop_roi_t got = out;
+  c.piece->buf_in = in;
+  c.piece->buf_out = out;
+  m->modify_roi_in(m, c.piece, &out, &got);
+  dt_develop_tiling_t t;
+  memset(&t, 0, sizeof t);
+  t.factor_cl = t.maxbuf_cl = -1.0f;
+  if(!m->tiling_callback)
+  {
+    p434_finish(&c);
+    return fail("module has no tiling_callback");
+  }
+  m->tiling_callback(m, c.piece, &got, &out, &t);
+  info[0] = t.factor;
+  info[1] = t.factor_cl;
+  info[2] = t.maxbuf;
+  info[3] = t.maxbuf_cl;
+  info[4] = (float)t.overhead;
+  info[5] = (float)t.overlap;
+  info[6] = (float)t.align;
+  p434_finish(&c);
+  return 0;
+}
+
+/* colorout's piece data, read with the layout its source declares
+   (colorout.c:44-54): type, mode, three 65536-entry f32 LUTs, a padded 4x4
+   matrix, the LCMS transform and three triples of extrapolation coefficients.
+   The struct is file-private, so it is replicated here; `type` is compared by
+   the harness against the params it asked for, so a layout drift shows up as a
+   mismatch rather than as silently mis-read LUT bits. */
+typedef struct
+{
+  int type;
+  int mode;
+  float lut[3][0x10000];
+  float cmatrix[4][4];
+  void *xform;
+  float unbounded_coeffs[3][3];
+} p434_colorout_piece_t;
+
+DTB_API int dtb_p434_piece_profile(int32_t id, const char *module, const dtb_p434_t *cfg,
+                                   float *info, int ninfo, float *luts, int lut_n)
+{
+  if(!info || ninfo < 31) return fail("profile info buffer too small");
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  const p434_colorout_piece_t *d = (const p434_colorout_piece_t *)c.piece->data;
+  if(!d)
+  {
+    p434_finish(&c);
+    return fail("no piece data");
+  }
+  info[0] = (float)d->type;
+  info[1] = (float)d->mode;
+  info[2] = d->xform ? 1.f : 0.f;
+  for(int i = 0; i < 4; i++)
+    for(int j = 0; j < 4; j++) info[3 + i * 4 + j] = d->cmatrix[i][j];
+  for(int k = 0; k < 3; k++)
+    for(int j = 0; j < 3; j++) info[19 + k * 3 + j] = d->unbounded_coeffs[k][j];
+  info[28] = d->lut[0][0];
+  info[29] = d->lut[1][0];
+  info[30] = d->lut[2][0];
+  if(luts && lut_n > 0)
+    for(int k = 0; k < 3; k++)
+      memcpy(luts + (size_t)k * lut_n, d->lut[k], sizeof(float) * (size_t)lut_n);
+  p434_finish(&c);
+  return 0;
+}
+
+/* The ICC bytes the commit actually resolved. which 0 = the effective output
+   profile the pipe publishes (pipe->output_profile_info), 1 = the export profile
+   info taken from the pre-override params, 2 = the params' own requested type. */
+DTB_API int dtb_p434_profile_bytes(int32_t id, const char *module, const dtb_p434_t *cfg,
+                                   int which, uint8_t *out, int cap, float *info, int ninfo)
+{
+  p434_t c;
+  if(p434_setup(id, module, cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  dt_colorspaces_color_profile_type_t type = DT_COLORSPACE_NONE;
+  const char *filename = "";
+  const dt_iop_order_iccprofile_info_t *pi = NULL;
+  if(which == 0) pi = c.pipe->output_profile_info;
+  else if(which == 1) pi = c.pipe->export_profile_info;
+  if(pi)
+  {
+    type = pi->type;
+    filename = pi->filename;
+  }
+  else if(which == 2 && c.m->params)
+  {
+    /* params are { enum type; char filename[512]; enum intent; } */
+    const uint8_t *p = (const uint8_t *)c.m->params;
+    memcpy(&type, p, sizeof(int));
+    filename = (const char *)(p + 4);
+  }
+  const dt_colorspaces_color_profile_t *cp =
+      dt_colorspaces_get_profile(type, filename, DT_PROFILE_DIRECTION_ANY);
+  int written = 0;
+  if(info) memset(info, 0, sizeof(float) * (size_t)ninfo);
+  if(cp && cp->profile && out && cap > 0)
+  {
+    cmsUInt32Number size = 0;
+    if(cmsSaveProfileToMem(cp->profile, NULL, &size) && size > 0 && (int)size <= cap
+       && cmsSaveProfileToMem(cp->profile, out, &size))
+    {
+      written = (int)size;
+      /* lcms stamps the creation date and the profile ID from the wall clock when
+         it builds an in-memory profile, so the same capture run twice would differ
+         in those header bytes alone. Both are replaced with the same fixed values
+         the synthetic ICCs use, which makes the saved bytes a function of the
+         profile's content. A profile that came from a file already has fixed bytes,
+         so it is saved verbatim. */
+      if(type != DT_COLORSPACE_FILE && size >= 100)
+      {
+        uint8_t *b = out;
+        b[24] = 0x07; b[25] = 0xEA; /* 2026 */
+        b[26] = 0x00; b[27] = 0x0C; /* December */
+        b[28] = 0x00; b[29] = 0x0E; /* 14th */
+        b[30] = b[31] = b[32] = b[33] = b[34] = b[35] = 0;
+        memset(b + 84, 0, 16);
+      }
+      if(info)
+      {
+        if(ninfo > 0) info[0] = (float)written;
+        if(ninfo > 1) info[1] = cmsIsMatrixShaper(cp->profile) ? 1.f : 0.f;
+        if(ninfo > 2)
+          info[2] = (cmsIsCLUT(cp->profile, INTENT_PERCEPTUAL, LCMS_USED_AS_OUTPUT)
+                     || cmsIsCLUT(cp->profile, INTENT_RELATIVE_COLORIMETRIC, LCMS_USED_AS_OUTPUT)
+                     || cmsIsCLUT(cp->profile, INTENT_ABSOLUTE_COLORIMETRIC, LCMS_USED_AS_OUTPUT)
+                     || cmsIsCLUT(cp->profile, INTENT_SATURATION, LCMS_USED_AS_OUTPUT)) ? 1.f : 0.f;
+        if(ninfo > 3) info[3] = (float)cmsGetColorSpace(cp->profile);
+        if(ninfo > 4) info[4] = (float)cmsGetPCS(cp->profile);
+        if(ninfo > 5) info[5] = (float)cmsGetDeviceClass(cp->profile);
+        if(ninfo > 6) info[6] = (float)type;
+        if(ninfo > 10) info[10] = 1.f;
+      }
+    }
+  }
+  if(info && ninfo > 7) info[7] = cp ? 1.f : 0.f;
+  if(info && ninfo > 8) info[8] = (float)c.m->params_size;
+  if(info && ninfo > 9) info[9] = (float)filename[0];
+  p434_finish(&c);
+  if(written <= 0)
+  {
+    snprintf(g_err, sizeof g_err, "profile bytes unavailable (type %d, '%s')", (int)type,
+             filename ? filename : "");
+    return -1;
+  }
+  return 0;
+}
+
+/* The active history row's params and the facts the framework reports about it,
+   which is what a history version/size gate case needs. */
+DTB_API int dtb_p434_history(int32_t id, const char *module, uint8_t *out, int cap, float *info,
+                             int ninfo)
+{
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *h = active_hist(module, &count);
+  if(info)
+  {
+    memset(info, 0, sizeof(float) * (size_t)ninfo);
+    if(ninfo > 0) info[0] = (h && h->enabled) ? 1.f : 0.f;
+    if(ninfo > 1) info[1] = (float)count;
+    if(ninfo > 2) info[2] = (float)(h && h->module ? h->module->version() : -1);
+    if(ninfo > 3) info[3] = (float)g_dev.history_end;
+    if(ninfo > 4) info[4] = g_dev.history_updating ? 1.f : 0.f;
+  }
+  if(!h || !h->module) return fail("module not in history");
+  const int n = (int)h->module->params_size;
+  if(!out || cap < n) return fail("history buffer too small");
+  memcpy(out, h->params, (size_t)n);
+  return n;
+}
+
+DTB_API int dtb_p434_exif_bits(int exif)
+{
+  return (int)dt_image_orientation_to_flip_bits(exif);
+}
+
+DTB_API int dtb_p434_set_orientation(int32_t id, int value)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *im = dt_image_cache_get(id, 'w');
+  if(!im) return fail("image cache miss");
+  im->orientation = (dt_image_orientation_t)value;
+  g_dev.image_storage.orientation = im->orientation;
+  dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+DTB_API int dtb_p434_get_orientation(int32_t id)
+{
+  if(!dt_is_valid_imgid(id)) return -1000;
+  const dt_image_t *im = dt_image_cache_get(id, 'r');
+  if(!im) return -1000;
+  const int v = (int)im->orientation;
+  dt_image_cache_read_release(im);
+  return v;
+}
+
+DTB_API int dtb_p434_set_image_geom(int32_t id, int p_w, int p_h, int orient)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *im = dt_image_cache_get(id, 'w');
+  if(!im) return fail("image cache miss");
+  if(p_w > 0 && p_h > 0)
+  {
+    im->p_width = p_w;
+    im->p_height = p_h;
+    g_dev.image_storage.p_width = p_w;
+    g_dev.image_storage.p_height = p_h;
+  }
+  if(orient != -9999)
+  {
+    im->orientation = (dt_image_orientation_t)orient;
+    g_dev.image_storage.orientation = im->orientation;
+  }
+  dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+/* dt_image_t.usercrop is stored as [top, left, bottom, right], which is the order
+   crop's reload_defaults reads it in (crop.c:882-893): dp->cx = usercrop[1],
+   dp->cy = usercrop[0], dp->cw = usercrop[3], dp->ch = usercrop[2]. */
+DTB_API int dtb_p434_get_usercrop(int32_t id, float *box, int n)
+{
+  if(!box || n < 4) return fail("usercrop buffer too small");
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  const dt_image_t *im = dt_image_cache_get(id, 'r');
+  if(!im) return fail("image cache miss");
+  for(int i = 0; i < 4; i++) box[i] = im->usercrop[i];
+  dt_image_cache_read_release(im);
+  return 0;
+}
+
+DTB_API int dtb_p434_set_usercrop(int32_t id, const float *box, int n)
+{
+  if(!box || n < 4) return fail("usercrop buffer too small");
+  if(ensure_dev(id)) return -1;
+  dt_image_t *im = dt_image_cache_get(id, 'w');
+  if(!im) return fail("image cache miss");
+  for(int i = 0; i < 4; i++)
+  {
+    im->usercrop[i] = box[i];
+    g_dev.image_storage.usercrop[i] = box[i];
+  }
+  dt_image_cache_write_release(im, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+/* develop.c:2650 always hands the live module (self->dev is valid there), while
+   the preset-migration path passes NULL. Both are reachable, so the choice is a
+   case parameter rather than a harness assumption. The loop is
+   dt_iop_legacy_params' own (imageop.c:1364-1414): a multi-step chain such as
+   crop's v1 -> v2 -> v3 keeps calling until the current version is reached, and
+   `out_info[5]` reports how many steps ran. */
+static int p434_legacy_body(dt_iop_module_so_t *so, dt_iop_module_t *live,
+                            const uint8_t *old_bytes, int old_n, int old_version, int with_dev,
+                            uint8_t *out, int out_cap, float *out_info);
+
+DTB_API int dtb_legacy_params_dev(const char *module, const uint8_t *old_bytes, int old_n,
+                                  int old_version, int with_dev, uint8_t *out, int out_cap,
+                                  float *out_info)
+{
+  if(!module || !old_bytes || !out) return fail("null argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    if(!so->legacy_params) return fail("module has no legacy_params");
+    /* the module is always handed over (develop.c:2650 passes hist->module, and
+       the preset and style paths pass their own instance); what differs between
+       those call sites is whether the instance has a dev, so with_dev 1 runs it as
+       the history reader does and with_dev 0 runs it with self->dev NULL, which is
+       the preset-migration state flip's own legacy_params tests. */
+    dt_iop_module_t *live = NULL;
+    if(g_dev_open)
+      for(GList *i = g_dev.iop; i; i = g_list_next(i))
+      {
+        dt_iop_module_t *cc = i->data;
+        if(!strcmp(cc->op, module))
+        {
+          live = cc;
+          break;
+        }
+      }
+    if(!live) return fail("module instance not in the develop");
+    dt_develop_t *saved_dev = live->dev;
+    if(!with_dev) live->dev = NULL;
+    const int rc = p434_legacy_body(so, live, old_bytes, old_n, old_version, with_dev, out, out_cap,
+                                    out_info);
+    live->dev = saved_dev;
+    return rc;
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
+}
+
+/* The conversion itself, with the module instance already prepared. Kept separate
+   so dtb_legacy_params_dev can restore self->dev on every exit path. */
+static int p434_legacy_body(dt_iop_module_so_t *so, dt_iop_module_t *live,
+                            const uint8_t *old_bytes, int old_n, int old_version, int with_dev,
+                            uint8_t *out, int out_cap, float *out_info)
+{
+  {
+    float cur[2] = { 0.f, 0.f };
+    dtb_module_info(so->op, cur);
+    const int current = (int)cur[0];
+
+    /* A direct probe bypasses the framework's version gate: the plan asks for the
+       module's own answer to a version it never had ("other direct legacy requests
+       return 1") separately from what the history reader does with the same bytes.
+       with_dev = 2 selects that; 0/1 reproduce develop.c's two call sites. */
+    if(with_dev == 2)
+    {
+      void *np = NULL;
+      int32_t nsize = 0;
+      int nver = -1;
+      const int rc = so->legacy_params(live, old_bytes, old_version, &np, &nsize, &nver);
+      if(out_info)
+      {
+        out_info[0] = (float)rc;
+        out_info[1] = (float)nver;
+        out_info[2] = (float)(rc == 0 ? nsize : 0);
+        out_info[3] = (float)current;
+        out_info[4] = live ? 1.f : 0.f;
+        out_info[5] = -3.f;
+      }
+      if(rc != 0 || !np) return 0;
+      if(nsize > out_cap)
+      {
+        free(np);
+        return fail("legacy params buffer too small");
+      }
+      memcpy(out, np, (size_t)nsize);
+      const int n = nsize;
+      free(np);
+      return n;
+    }
+
+    /* For a blob at the current version develop.c copies it (2630) and never calls
+       the module; for one from a newer darktable it installs the module defaults
+       (2638-2647). Neither is a legacy conversion, so both are reported by
+       out_info[5] = -1 (copy through) and -2 (future version, defaults) rather
+       than being folded into the chain below. */
+    if(old_version >= current)
+    {
+      const int copy = old_version == current;
+      const int n = copy ? (old_n < out_cap ? old_n : out_cap) : 0;
+      if(copy) memcpy(out, old_bytes, (size_t)n);
+      if(out_info)
+      {
+        out_info[0] = 0.f;
+        out_info[1] = (float)current;
+        out_info[2] = (float)n;
+        out_info[3] = (float)current;
+        out_info[4] = live ? 1.f : 0.f;
+        out_info[5] = copy ? -1.f : -2.f;
+      }
+      return n;
+    }
+
+    /* the framework's loop: keep converting until the requested version is the
+       current one, which for crop's v1 means running the v2 repair as well */
+    void *oparams = malloc((size_t)old_n);
+    memcpy(oparams, old_bytes, (size_t)old_n);
+    int32_t osize = old_n;
+    int cversion = old_version;
+    int steps = 0;
+    int ret = 0;
+    void *params = NULL;
+    int32_t params_size = 0;
+    int version = current;
+    if(out_info)
+    {
+      out_info[0] = 0.f;
+      out_info[1] = (float)old_version;
+      out_info[2] = 0.f;
+      out_info[3] = (float)current;
+      out_info[4] = live ? 1.f : 0.f;
+      out_info[5] = 0.f;
+    }
+    while(cversion < current)
+    {
+      params = NULL;
+      params_size = 0;
+      version = current;
+      ret = so->legacy_params(live, oparams, cversion, &params, &params_size, &version);
+      steps++;
+      if(ret == 1)
+      {
+        free(oparams);
+        if(out_info)
+        {
+          out_info[0] = 1.f;
+          out_info[1] = (float)version;
+        }
+        return 0;
+      }
+      if(ret == -1) { free(oparams); if(out_info) out_info[0] = -1.f; return 0; }
+      cversion = version;
+      free(oparams);
+      oparams = params;
+      osize = params_size;
+    }
+    if(out_info)
+    {
+      out_info[0] = (float)ret;
+      out_info[1] = (float)version;
+      out_info[2] = (float)(params ? params_size : 0);
+      out_info[3] = (float)current;
+      out_info[4] = live ? 1.f : 0.f;
+      out_info[5] = (float)steps;
+    }
+    if(!params)
+    {
+      free(oparams);
+      return 0;
+    }
+    if(params_size > out_cap)
+    {
+      free(params);
+      snprintf(g_err, sizeof g_err, "legacy params need %d bytes, buffer is %d", (int)params_size,
+               out_cap);
+      return -1;
+    }
+    memcpy(out, params, (size_t)params_size);
+    const int n = params_size;
+    free(params);
+    return n;
+  }
+}
+
+DTB_API int dtb_conf_set(const char *name, const char *value, double number, int kind)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!name) return fail("null conf name");
+  switch(kind)
+  {
+    case 0: dt_conf_set_string(name, value ? value : ""); break;
+    case 1: dt_conf_set_float(name, (float)number); break;
+    case 2: dt_conf_set_int(name, (int)number); break;
+    case 3: dt_conf_set_bool(name, number != 0.0); break;
+    default: return fail("bad conf kind");
+  }
+  return 0;
+}
+
+DTB_API int dtb_conf_get(const char *name, char *buf, size_t n, double *number)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!name) return fail("null conf name");
+  const char *s = dt_conf_get_string_const(name);
+  if(buf && n > 1) g_strlcpy(buf, s ? s : "", n);
+  if(number) *number = s ? dt_calculator_solve(1, s) : 0.0;
+  return 0;
+}
+
+/* The global profile state colorout's commit reads. -999 leaves a field alone,
+   which is how a case sets only one of the two monitor slots. */
+DTB_API int dtb_p434_color_profiles(int display_type, const char *display_name, int display_intent,
+                                    int display2_type, const char *display2_name, int display2_intent,
+                                    int softproof_type, const char *softproof_name,
+                                    int softproof_intent, int mode)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  dt_colorspaces_t *cp = darktable.color_profiles;
+  if(!cp) return fail("no color profiles");
+  if(display_type != -999) cp->display_type = (dt_colorspaces_color_profile_type_t)display_type;
+  if(display_name) g_strlcpy(cp->display_filename, display_name, sizeof cp->display_filename);
+  if(display_intent != -999) cp->display_intent = (dt_iop_color_intent_t)display_intent;
+  if(display2_type != -999) cp->display2_type = (dt_colorspaces_color_profile_type_t)display2_type;
+  if(display2_name) g_strlcpy(cp->display2_filename, display2_name, sizeof cp->display2_filename);
+  if(display2_intent != -999) cp->display2_intent = (dt_iop_color_intent_t)display2_intent;
+  if(softproof_type != -999) cp->softproof_type = (dt_colorspaces_color_profile_type_t)softproof_type;
+  if(softproof_name) g_strlcpy(cp->softproof_filename, softproof_name, sizeof cp->softproof_filename);
+  if(softproof_intent != -999) cp->softproof_intent = (dt_iop_color_intent_t)softproof_intent;
+  if(mode != -999) cp->mode = (dt_colorspaces_color_mode_t)mode;
+  return 0;
+}
+
+/* Which interpolator DT_INTERPOLATION_USERPREF resolves to right now: the
+   preference finalscale's sampling reads, with the factory fallback included. */
+DTB_API int dtb_p434_interpolator(float *out, int n, char *name, size_t nn)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+  if(!itor) return fail("no interpolator");
+  if(out)
+  {
+    if(n > 0) out[0] = (float)itor->id;
+    if(n > 1) out[1] = (float)itor->width;
+  }
+  if(name && nn > 1) g_strlcpy(name, itor->name ? itor->name : "?", nn);
+  return 0;
+}
+
+/* The module's introspection fields in declaration order, as
+   "offset\tsize\ttype\tname\tdescription" lines. The harness uses this to
+   confirm the params layout it packs rather than assuming one. */
+DTB_API int dtb_p434_fields(const char *module, char *buf, size_t n)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!module || !buf || n < 2) return fail("bad argument");
+  buf[0] = 0;
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    if(!so->get_introspection_linear) return fail("module has no introspection");
+    dt_introspection_field_t *i = so->get_introspection_linear();
+    if(!i) return fail("no introspection");
+    size_t used = 0;
+    for(; i->header.type != DT_INTROSPECTION_TYPE_NONE; i++)
+    {
+      if(i->header.type == DT_INTROSPECTION_TYPE_STRUCT) continue;
+      char line[512];
+      snprintf(line, sizeof line, "%u\t%u\t%s\t%s\t%s\n", (unsigned)i->header.offset,
+               (unsigned)i->header.size, i->header.type_name,
+               i->header.field_name ? i->header.field_name : "",
+               i->header.description ? i->header.description : "");
+      const size_t len = strlen(line);
+      if(used + len + 1 >= n) break;
+      memcpy(buf + used, line, len + 1);
+      used += len;
+    }
+    return (int)used;
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
+}
+
+/* ---- synthetic ICCs for colorout's LUT-sentinel and LCMS cases ------------ */
+
+/* Stamp reproducible header bytes (fixed date, no profile ID) and write. */
+static int p434_write_icc(cmsHPROFILE h, const char *path, int *size_out)
+{
+  cmsUInt32Number size = 0;
+  if(!cmsSaveProfileToMem(h, NULL, &size) || size == 0) return fail("lcms2: size");
+  void *mem = malloc(size);
+  if(!mem) return fail("lcms2: no memory");
+  if(!cmsSaveProfileToMem(h, mem, &size))
+  {
+    free(mem);
+    return fail("lcms2: serialize");
+  }
+  if(size >= 100)
+  {
+    uint8_t *b = mem;
+    b[24] = 0x07; b[25] = 0xEA; /* 2026 */
+    b[26] = 0x00; b[27] = 0x0C; /* December */
+    b[28] = 0x00; b[29] = 0x0E; /* 14th */
+    b[30] = b[31] = b[32] = b[33] = b[34] = b[35] = 0;
+    memset(b + 84, 0, 16);
+  }
+  FILE *f = fopen(path, "wb");
+  if(!f)
+  {
+    free(mem);
+    return fail("cannot write ICC");
+  }
+  fwrite(mem, 1, size, f);
+  fclose(f);
+  free(mem);
+  if(size_out) *size_out = (int)size;
+  return 0;
+}
+
+/* kind 0/3 = gamma 1.0 (linear: lcms flags the LUT as linear either way),
+   kind 1 = gamma 2.2 (a recognized parametric curve), kind 2 = a monotone
+   sampled table lcms cannot invert analytically (nonlinear, not parametric). */
+static cmsToneCurve *p434_trc(int kind)
+{
+  if(kind == 1) return cmsBuildGamma(NULL, 2.2);
+  if(kind == 0 || kind == 3) return cmsBuildGamma(NULL, 1.0);
+  const int n = 1024;
+  cmsUInt16Number tab[1024];
+  for(int i = 0; i < n; i++)
+  {
+    const double x = i / (double)(n - 1);
+    const double y = 0.5 * pow(x, 0.9) + 0.5 * pow(x, 0.5);
+    double v = y * 65535.0;
+    if(v < 0) v = 0;
+    if(v > 65535) v = 65535;
+    tab[i] = (cmsUInt16Number)(v + 0.5);
+  }
+  return cmsBuildTabulatedToneCurve16(NULL, n, tab);
+}
+
+DTB_API int dtb_p434_write_matrix_shaper_icc(const char *path, const char *desc, int r, int g,
+                                             int b, int narrow, int *size_out)
+{
+  cmsCIExyY wp = { 0.3127, 0.3290, 1.0 };
+  cmsCIExyYTRIPLE tri = { { 0.6400, 0.3300, 1.0 }, { 0.3000, 0.6000, 1.0 },
+                          { 0.1500, 0.0600, 1.0 } };
+  if(narrow)
+  {
+    /* pull the three primaries toward the white point, which shrinks the gamut
+       while keeping it a valid matrix shaper: a saturated Rec.2020 colour then
+       lands outside it */
+    const double k = 0.35, gx = 0.3127, gy = 0.3290;
+    cmsCIExyY *dst[3] = { &tri.Red, &tri.Green, &tri.Blue };
+    for(int i = 0; i < 3; i++)
+    {
+      dst[i]->x = gx + k * (dst[i]->x - gx);
+      dst[i]->y = gy + k * (dst[i]->y - gy);
+      dst[i]->Y = 1.0;
+    }
+  }
+  cmsToneCurve *curves[3] = { p434_trc(r), p434_trc(g), p434_trc(b) };
+  if(!curves[0] || !curves[1] || !curves[2])
+  {
+    for(int i = 0; i < 3; i++)
+      if(curves[i]) cmsFreeToneCurve(curves[i]);
+    return fail("lcms2: trc");
+  }
+  cmsHPROFILE h = cmsCreateRGBProfile(&wp, &tri, curves);
+  for(int i = 0; i < 3; i++) cmsFreeToneCurve(curves[i]);
+  if(!h) return fail("lcms2: cmsCreateRGBProfile");
+  cmsSetProfileVersion(h, 2.1);
+  {
+    cmsMLU *mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", desc ? desc : "LUMINEXIS P4-34 matrix shaper");
+    cmsWriteTag(h, cmsSigProfileDescriptionTag, mlu);
+    cmsMLUfree(mlu);
+    mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", "CC0 / generated by tools/module_oracle");
+    cmsWriteTag(h, cmsSigCopyrightTag, mlu);
+    cmsMLUfree(mlu);
+  }
+  const int rc = p434_write_icc(h, path, size_out);
+  cmsCloseProfile(h);
+  return rc;
+}
+
+DTB_API int dtb_p434_write_clut_icc(const char *path, const char *desc, int intent_clut,
+                                    int size_out_bits, int *size_out)
+{
+  /* v4, Lab PCS, RGB device space, output class, no colorant/TRC tags at all:
+     cmsIsMatrixShaper is false and only an output-direction LUT makes it usable.
+     intent_clut selects which BToA tag is written; -1 writes all of them. */
+  (void)size_out_bits;
+  cmsHPROFILE h = cmsCreateProfilePlaceholder(NULL);
+  if(!h) return fail("lcms2: no profile");
+  cmsSetProfileVersion(h, 4.3);
+  cmsSetDeviceClass(h, cmsSigOutputClass);
+  cmsSetColorSpace(h, cmsSigRgbData);
+  cmsSetPCS(h, cmsSigLabData);
+  cmsSetHeaderRenderingIntent(h, INTENT_PERCEPTUAL);
+  {
+    cmsMLU *mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", desc ? desc : "LUMINEXIS P4-34 CLUT only");
+    cmsWriteTag(h, cmsSigProfileDescriptionTag, mlu);
+    cmsMLUfree(mlu);
+    mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", "CC0 / generated by tools/module_oracle");
+    cmsWriteTag(h, cmsSigCopyrightTag, mlu);
+    cmsMLUfree(mlu);
+  }
+  {
+    cmsCIEXYZ wp = { 0.9642, 1.0, 0.8249 };
+    cmsWriteTag(h, cmsSigMediaWhitePointTag, &wp);
+  }
+  cmsPipeline *pl = cmsPipelineAlloc(NULL, 3, 3);
+  if(!pl)
+  {
+    cmsCloseProfile(h);
+    return fail("lcms2: no pipeline");
+  }
+  {
+    const int n = 2;
+    const size_t grid = (size_t)n * n * n;
+    cmsUInt16Number *tab = calloc(3 * grid, sizeof(cmsUInt16Number));
+    size_t k = 0;
+    for(int rr = 0; rr < n; rr++)
+      for(int gg = 0; gg < n; gg++)
+        for(int bb = 0; bb < n; bb++)
+        {
+          tab[3 * k + 0] = (cmsUInt16Number)(rr ? 60000 : 4000);
+          tab[3 * k + 1] = (cmsUInt16Number)(gg ? 60000 : 4000);
+          tab[3 * k + 2] = (cmsUInt16Number)(bb ? 60000 : 4000);
+          k++;
+        }
+    cmsStage *clut = cmsStageAllocCLut16bit(NULL, n, 3, 3, tab);
+    free(tab);
+    if(!clut || !cmsPipelineInsertStage(pl, cmsAT_BEGIN, clut))
+    {
+      cmsPipelineFree(pl);
+      cmsCloseProfile(h);
+      return fail("lcms2: CLUT stage failed");
+    }
+  }
+  const cmsTagSignature tags[3] = { cmsSigBToA0Tag, cmsSigBToA1Tag, cmsSigBToA2Tag };
+  int wrote = 0;
+  for(int i = 0; i < 3; i++)
+  {
+    if(intent_clut >= 0 && i != intent_clut) continue;
+    if(cmsWriteTag(h, tags[i], pl)) wrote++;
+  }
+  cmsPipelineFree(pl);
+  if(!wrote)
+  {
+    cmsCloseProfile(h);
+    return fail("lcms2: no BToA tag written");
+  }
+  const int rc = p434_write_icc(h, path, size_out);
+  cmsCloseProfile(h);
+  return rc;
+}
+
+/* develop.c's post-read decisions for one history row, driven through the same
+   dt_iop_legacy_params() the file uses (imageop.c:1364-1414). See the header for
+   which lines each step reproduces and why the sidecar reader itself is not
+   driven from here. */
+DTB_API int dtb_p434_history_row(const char *module, const uint8_t *old_bytes, int old_n,
+                                 int modversion, int row_enabled, uint8_t *out_params,
+                                 int out_cap, float *info, int ninfo)
+{
+  if(!module || !old_bytes || !out_params) return fail("null argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    dt_iop_module_t *m = NULL;
+    if(g_dev_open)
+      for(GList *i = g_dev.iop; i; i = g_list_next(i))
+      {
+        dt_iop_module_t *cc = i->data;
+        if(!strcmp(cc->op, module))
+        {
+          m = cc;
+          break;
+        }
+      }
+    if(!m) return fail("module instance not in the develop");
+    const int current = m->version();
+    const int32_t psize = (int32_t)m->params_size;
+    if(out_cap < psize) return fail("history row buffer too small");
+
+    float f_enabled = row_enabled ? 1.f : 0.f;
+    float f_survived = 1.f;
+    float f_legacy = 0.f;
+    float f_flip_repair = 0.f;
+    float f_always_on = 0.f;
+
+    /* the version+size gate at develop.c:2628-2637: an exact match is a plain
+       copy and the module is never called */
+    const gboolean exact = (modversion == current && old_n == psize);
+    if(exact)
+      memcpy(out_params, old_bytes, (size_t)psize);
+    else if(modversion > current)
+    {
+      /* 2638-2647: an unknown newer version falls back to the defaults */
+      memcpy(out_params, m->default_params, (size_t)psize);
+    }
+    else
+    {
+      /* 2649-2686: the framework's conversion loop */
+      void *np = out_params;
+      const int rc = dt_iop_legacy_params(m, old_bytes, old_n, modversion, &np, current);
+      if(rc == 1)
+      {
+        f_survived = 0.f;
+        if(info)
+        {
+          memset(info, 0, sizeof(float) * (size_t)ninfo);
+          if(ninfo > 0) info[0] = 0.f;
+          if(ninfo > 1) info[1] = 0.f;
+          if(ninfo > 5) info[5] = (float)current;
+        }
+        return 0;
+      }
+      f_legacy = 1.f;
+      /* 2688-2696: a disabled migrated v1 flip row is replaced with the defaults
+         and enabled */
+      if(!strcmp(module, "flip") && !row_enabled && labs(modversion) == 1)
+      {
+        memcpy(out_params, m->default_params, (size_t)psize);
+        f_enabled = 1.f;
+        f_flip_repair = 1.f;
+      }
+    }
+
+    /* 2699-2701: an always-on module is always on */
+    if(m->default_enabled && m->hide_enable_button && f_enabled < 0.5f)
+    {
+      f_enabled = 1.f;
+      f_always_on = 1.f;
+    }
+
+    if(info)
+    {
+      memset(info, 0, sizeof(float) * (size_t)ninfo);
+      if(ninfo > 0) info[0] = f_enabled;
+      if(ninfo > 1) info[1] = f_survived;
+      if(ninfo > 2) info[2] = f_legacy;
+      if(ninfo > 3) info[3] = f_flip_repair;
+      if(ninfo > 4) info[4] = f_always_on;
+      if(ninfo > 5) info[5] = (float)current;
+      if(ninfo > 6) info[6] = (float)m->default_enabled;
+      if(ninfo > 7) info[7] = (float)m->hide_enable_button;
+    }
+    return psize;
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
 }

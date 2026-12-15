@@ -125,7 +125,6 @@ fn border_pixel(out: &mut [f32], input: &[f32], width: usize, height: usize, fil
         };
     }
 }
-
 /// `demosaic_ppg` (ppg.c:19-222).
 ///
 /// `out` is four lanes per sample and `input` one sample per pixel.
@@ -141,8 +140,26 @@ pub fn demosaic_ppg(
     if width == 0 || height == 0 || out.len() < width * height * 4 {
         return;
     }
-    for lane in out[..width * height * 4].chunks_mut(4) {
-        lane[3] = 0.0;
+    // Lane 3 is alpha: no pass of `demosaic_ppg` computes it. Pass 1 fills lanes 0-2 only
+    // (ppg.c:44-55); pass 2 sets `color[3] = 0.0f` for the columns it visits (ppg.c:128); pass 3
+    // carries the lane through with `fmaxf(0.0f, color[3])`, reading back whatever is there. For
+    // the pixels pass 2 never reached that is the caller's allocation, and darktable hands the
+    // module a zeroed buffer (DM:761), so the reference value is zero everywhere. Clearing the
+    // lane states that instead of inheriting it, which is what makes the result a function of
+    // the input.
+    //
+    // The clear is banded because it is a strided write over the whole plane - one `f32` every
+    // sixteen bytes, so every cache line - and serially it cost 37.9 ms of a 41.1 ms PPG call at
+    // 5976x3984, more than the arithmetic it protects (`cargo run --release --example ppgcost`).
+    // A store with no arithmetic and no interaction cannot change a bit under any split, so
+    // banding it is free in the only sense that matters here.
+    {
+        let plane = &mut out[..width * height * 4];
+        lx_par::par_bands_mut(plane, width * 4, 4, |_j0, band| {
+            for lane in band.chunks_mut(4) {
+                lane[3] = 0.0;
+            }
+        });
     }
 
     // ---- pass 1: the outermost three rows and columns (ppg.c:30-57).

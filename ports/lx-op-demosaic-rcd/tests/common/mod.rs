@@ -150,6 +150,18 @@ impl Case {
         Some((w["x"].as_i64()?, w["y"].as_i64()?, w["w"].as_i64()?, w["h"].as_i64()?))
     }
 
+    /// The buffer's top-left corner in *frame* coordinates.
+    ///
+    /// The capture stores the output window plus `in_margin` pixels of real neighbourhood on
+    /// every side, so the buffer starts that many pixels outside the window. A synthetic
+    /// whole-frame capture has no window and starts at the frame origin.
+    pub fn buffer_origin(&self) -> (i64, i64) {
+        match self.window() {
+            Some((wx, wy, _, _)) => (wx - self.margin(), wy - self.margin()),
+            None => (0, 0),
+        }
+    }
+
     /// The params the history carried, from the capture's own `params` block. A capture that
     /// lists only `demosaicing_method` relies on the introspection defaults for the rest.
     pub fn params(&self) -> Params {

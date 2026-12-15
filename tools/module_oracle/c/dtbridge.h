@@ -290,6 +290,199 @@ DTB_API int dtb_rescan_profiles(void);
 /* Set a string param field (colorin's filename / filename_work). */
 DTB_API int dtb_set_param_str(int32_t id, const char *module, const char *field, const char *value);
 
+/* ---- P4-34: flip / crop / gamma / finalscale / colorout --------------------- */
+
+/* The pipe a capture presents. These modules branch on the pipe type
+   (dt_pipe_is_export / is_thumb / is_basic / is_canvas / is_image), on
+   `darktable.develop->late_scaling.enabled`, on pipe->mask_display and, for
+   crop, on whether the module believes it has GUI focus. All of that is set
+   from here so the module's own predicates decide, not the harness.
+   `pipe_type` is the raw DT_DEV_PIXELPIPE_* bit set; -1 means
+   DT_DEV_PIXELPIPE_FULL (0 is DT_DEV_PIXELPIPE_NONE and really is "no type"). */
+typedef struct dtb_p434_t
+{
+  int pipe_type;
+  int late_scaling;
+  int mask_display;
+  int focus;         /* emulate dev->gui_module == this module for the call */
+  int derive_profiles;
+  int derive_roi;    /* 1: modify_roi_in from roi_out, 2: modify_roi_out from roi_in */
+  int use_opencl;
+  int w, h, x, y;
+  float scale, iscale;
+  int buf_w, buf_h;      /* piece->buf_in / buf_out at scale 1 (the full frame) */
+  int in_channels;       /* piece->colors and the input packing */
+  int in_cst;            /* 0 RAW, 1 LAB, 2 RGB */
+  int work_profile;      /* -1 = the pipe's default (linear Rec.2020) */
+  int out_profile;       /* -1 = none */
+  int icc_type;          /* >= 0: the export override the pipe would carry */
+  const char *icc_filename;
+  int icc_intent;
+  int cache_entries;     /* > 0: init a pixelpipe cache and seed the input line */
+  int salt_slot;         /* >= 0: reuse a saved profile identity */
+  int img_w, img_h;      /* > 0: override the image's processed dimensions */
+  int stored_orientation;/* -9999 = leave; else the image orientation these modules read */
+  /* Explicit input ROI. A module's process() receives a buffer sized to its
+     roi_in, so a probe whose roi_in the callback derives is run in two steps:
+     the ROI call reports what roi_in must be, then this states it and the buffer
+     is allocated to match. ri_set 0 leaves the bridge deriving it (derive_roi). */
+  int ri_set;
+  int ri_x, ri_y, ri_w, ri_h;
+  float ri_scale;
+} dtb_p434_t;
+
+/* ROI negotiation. mode 0: modify_roi_out(roi_in) then modify_roi_in() on the
+   roi_out it produced (the order the pipe negotiates them in); 1: modify_roi_out
+   only; 2: the cfg rectangle IS the roi_out, and only modify_roi_in runs.
+   info[0..4] roi_in (x,y,w,h,scale bits), [5..9] roi_out, [10..14] the derived
+   roi_in (mode 0/2), [15] piece enabled, [16] process_cl_ready, [17] pipe->type,
+   [18] piece->colors, [19..20] piece->buf_in wh, [21..22] piece->buf_out wh. */
+DTB_API int dtb_p434_roi(int32_t id, const char *module, const dtb_p434_t *cfg, int mode,
+                         float *info, int ninfo);
+
+/* The committed piece data (commit_params only, no ROI call), plus
+   info[0] piece enabled, [1] process_cl_ready, [2] iop_order, [3] input cst,
+   [4] output cst, [5] piece->colors, [6] dsc_out channels, [7] dsc_out datatype
+   (0 float, 1 uint16). `nbytes` must be the module's piece size (0 for a module
+   with no piece data, which is gamma). */
+DTB_API int dtb_p434_commit(int32_t id, const char *module, const dtb_p434_t *cfg, uint8_t *out,
+                            int nbytes, float *info, int ninfo);
+
+/* distort_transform (dir 0) / distort_backtransform (dir 1) on `npoints` xy
+   pairs in place. Returns 0 on success; info[0] = the callback's return value. */
+DTB_API int dtb_p434_points(int32_t id, const char *module, const dtb_p434_t *cfg, float *xy,
+                            int npoints, int dir, float *info, int ninfo);
+
+/* process_plain (or process_cl when the case asks, and only then) on a caller
+   buffer. Exactly one of out_f/out_b is used: out_b for gamma, 4 bytes per pixel
+   with byte 3 prefilled by the caller as a canary, out_f otherwise.
+   info[0..14] the roi_in / roi_out the module saw (the same three-rectangle block
+   dtb_p434_roi reports), then [15] ran_on_gpu, [16] cl error, [17] device,
+   [18] piece enabled, [19] 1 when a seeded cacheline was invalidated (gamma does
+   that for any nonzero display flag), [20] output channels, [21..22] the actual
+   input extent the module was handed, [23] whether OpenCL was requested. */
+DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *cfg,
+                             const void *in_ptr, size_t in_cap, float *out_f, void *out_b,
+                             size_t out_cap, float *info, int ninfo);
+
+/* distort_mask (one-channel copy/resample), same ROI rules as process. */
+DTB_API int dtb_p434_mask(int32_t id, const char *module, const dtb_p434_t *cfg, const float *in,
+                          float *out, size_t out_cap, float *info, int ninfo);
+
+/* tiling_callback for the rois in cfg: [0] factor, [1] factor_cl, [2] maxbuf,
+   [3] maxbuf_cl, [4] overhead, [5] overlap, [6] align. */
+DTB_API int dtb_p434_tiling(int32_t id, const char *module, const dtb_p434_t *cfg, float *info,
+                            int ninfo);
+
+/* colorout's committed piece, read with the documented layout: info[0] type,
+   [1] mode, [2] has_xform, [3..18] cmatrix, [19..27] unbounded_coeffs,
+   [28..30] lut[0][0] of each channel. luts receives 3*lut_n floats (channel
+   major) when non-null. */
+DTB_API int dtb_p434_piece_profile(int32_t id, const char *module, const dtb_p434_t *cfg,
+                                   float *info, int ninfo, float *luts, int lut_n);
+
+/* ICC bytes of the profile the commit resolved. which 0 = effective output
+   profile (pipe->output_profile_info), 1 = export profile info, 2 = the params'
+   requested profile. info[0] byte count, [1] cmsIsMatrixShaper, [2] cmsIsCLUT,
+   [3] color-space signature, [4] PCS signature, [5] profile class, [6] type,
+   [7] found, [8] params size, [9] filename non-empty, [10] the header date and
+   ID fields were stamped with fixed values (lcms writes the wall clock there for
+   an in-memory profile, which would otherwise make two cold captures differ). */
+DTB_API int dtb_p434_profile_bytes(int32_t id, const char *module, const dtb_p434_t *cfg,
+                                   int which, uint8_t *out, int cap, float *info, int ninfo);
+
+/* The active history item's params verbatim, plus info[0] enabled, [1] count of
+   items for this module, [2] the module's current version, [3] history_end. */
+DTB_API int dtb_p434_history(int32_t id, const char *module, uint8_t *out, int cap, float *info,
+                             int ninfo);
+
+/* dt_image_orientation_to_flip_bits() for one EXIF code (0..9 and invalid). */
+DTB_API int dtb_p434_exif_bits(int exif);
+
+/* Set the image's stored orientation (the value flip's AUTO commit and crop's
+   v2 repair read). Negative is written as-is, so -1 is reachable. */
+DTB_API int dtb_p434_set_orientation(int32_t id, int value);
+DTB_API int dtb_p434_get_orientation(int32_t id);
+
+/* The processed dimensions and stored orientation at once, for the callbacks that
+   read them without a cfg (both modules' legacy_params). p_w/p_h <= 0 keep the
+   image's own; orient -9999 keeps the stored value. */
+DTB_API int dtb_p434_set_image_geom(int32_t id, int p_w, int p_h, int orient);
+
+/* The image's stored usercrop box (dt_image_t.usercrop, in the image's own
+   [top, left, bottom, right] order), which crop's reload_defaults maps into its
+   four edge fields. `box` is [top, left, bottom, right]; pass four values. */
+DTB_API int dtb_p434_get_usercrop(int32_t id, float *box, int n);
+DTB_API int dtb_p434_set_usercrop(int32_t id, const float *box, int n);
+
+/* dtb_legacy_params with the choice develop.c makes: with_dev 1 hands the live
+   module (self->dev valid), 0 hands NULL (the preset path), 2 bypasses the
+   framework's version gate and asks the module directly (its own rejection answer
+   for a version it never had).
+   out_info: [0] return, [1] resulting version, [2] bytes copied, [3] the module's
+   current version, [4] whether a live module was handed over, [5] the path taken:
+   >=0 the number of chained steps, -1 same-version copy through, -2 future version
+   (defaults installed, nothing converted), -3 a direct module probe. */
+DTB_API int dtb_legacy_params_dev(const char *module, const uint8_t *old_bytes, int old_n,
+                                  int old_version, int with_dev, uint8_t *out, int out_cap,
+                                  float *out_info);
+
+/* Set one configuration key. kind 0 = string, 1 = float, 2 = integer/bool. */
+DTB_API int dtb_conf_set(const char *name, const char *value, double number, int kind);
+DTB_API int dtb_conf_get(const char *name, char *buf, size_t n, double *number);
+
+/* The global profile state colorout's commit reads: display (type, filename,
+   intent), display2, softproof, and the global mode. Any index may be passed as
+   -999 to leave that field alone. */
+DTB_API int dtb_p434_color_profiles(int display_type, const char *display_name, int display_intent,
+                                    int display2_type, const char *display2_name, int display2_intent,
+                                    int softproof_type, const char *softproof_name, int softproof_intent,
+                                    int mode);
+
+/* Which interpolator DT_INTERPOLATION_USERPREF resolves to right now.
+   out[0] id, out[1] half-width; name buffer gets the registered name. */
+DTB_API int dtb_p434_interpolator(float *out, int n, char *name, size_t nn);
+
+/* The module's introspection fields in declaration order, as
+   "offset\tsize\ttype\tname\tdescription" lines. The harness uses this to
+   confirm the params layout it packs rather than assuming one. */
+DTB_API int dtb_p434_fields(const char *module, char *buf, size_t n);
+
+/* develop.c's history-row decision for one row, driven through darktable's own
+   dt_iop_legacy_params() (imageop.c:1364-1414, the same loop the file uses), then
+   the two post-steps that file applies to the converted row:
+   - the flip repair at 2688-2696 (a disabled row whose modversion was 1 gets the
+     module defaults and is enabled),
+   - the always-on rule at 2699-2701 (default_enabled + hide_enable_button forces
+     the row enabled).
+   `row_enabled` is the row's enabled flag as read from the sidecar; `modversion`
+   the version the row carried. out_params receives the row's params after those
+   steps. info: [0] enabled after, [1] the row survived, [2] a legacy conversion
+   ran, [3] the flip repair fired, [4] the always-on rule fired, [5] the version
+   the framework treats the row as. A sidecar is not synthesized here: the reader
+   itself needs a complete darktable XMP (iop order list included), so the
+   decisions that follow a successful read are reproduced instead, and P4-22's
+   `$legacy` captures remain the oracle for the conversion step alone. */
+DTB_API int dtb_p434_history_row(const char *module, const uint8_t *old_bytes, int old_n,
+                                 int modversion, int row_enabled, uint8_t *out_params,
+                                 int out_cap, float *info, int ninfo);
+
+/* A synthetic v2 RGB matrix-shaper ICC with a chosen TRC per channel:
+   0 = linear, 1 = gamma 2.2 parametric, 2 = sampled table (nonlinear but not a
+   recognized parametric curve). This is what colorout's LUT-sentinel cases need
+   (the mixed-TRC masks 001..111); the primaries are Rec.709 so the profile is
+   also usable as a narrow-gamut proof target. Fixed creation time, so the bytes
+   are reproducible. */
+DTB_API int dtb_p434_write_matrix_shaper_icc(const char *path, const char *desc, int r, int g,
+                                             int b, int narrow, int *size_out);
+
+/* A synthetic v4 Lab-PCS profile with a BToA0 CLUT and no RGB colorants: an
+   output-direction-only profile, which is what "matrixless RGB with BToA output
+   LUT" means for colorout. intent_clut picks the tag (0 BToA0, 1 BToA1, ...);
+   -1 writes only a perceptual CLUT. */
+DTB_API int dtb_p434_write_clut_icc(const char *path, const char *desc, int intent_clut,
+                                    int size_out_bits, int *size_out);
+
 DTB_API void dtb_shutdown(void);
 DTB_API const char *dtb_last_error(void);
 

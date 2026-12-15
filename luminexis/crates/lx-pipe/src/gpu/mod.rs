@@ -7,7 +7,10 @@
 //! Wiring it into `lx-app` is a later task.
 //!
 //! v0 stages, in pipe order:
+//! - rawprepare, temperature, highlights (before demosaic; mosaic twins run
+//!   through `eval_*`, and a four-channel `set_*` joins the RGBA graph)
 //! - exposure (`iop_order` 2500)
+//! - colorin (`iop_order` 3300)
 //! - sigmoid (`iop_order` 5900)
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
@@ -27,7 +30,7 @@ mod pool;
 pub use device::Core;
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
 pub use metrics::{compare_display, compare_linear, ErrorStats};
-pub use pipe::{GpuMemory, GpuPipe, RunReport};
+pub use pipe::{GpuMemory, GpuPipe, RawBench, RunReport};
 pub use plan::Stage;
 
 use std::fmt;

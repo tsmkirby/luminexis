@@ -1,0 +1,13 @@
+LIBRARY libgomp-1.dll
+EXPORTS
+GOMP_parallel
+GOMP_parallel_sections
+GOMP_sections_end_nowait
+GOMP_sections_next
+GOMP_atomic_start
+GOMP_atomic_end
+omp_get_num_threads
+omp_get_thread_num
+omp_get_max_threads
+omp_get_num_procs
+omp_set_num_threads

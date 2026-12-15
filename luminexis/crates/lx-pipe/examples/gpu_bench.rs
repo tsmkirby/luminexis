@@ -128,7 +128,10 @@ fn time_exposure(pipe: &mut GpuPipe) -> Vec<RunReport> {
     for ev in [0.55_f32, 0.60, 0.65, 0.70, 0.75] {
         pipe.set_exposure(&exposure(ev)).unwrap();
         let report = pipe.run().unwrap();
-        assert_eq!(report.stages, Stage::ALL.to_vec());
+        assert_eq!(
+            report.stages,
+            Stage::ALL.into_iter().filter(|stage| *stage >= Stage::Exposure).collect::<Vec<_>>()
+        );
         out.push(report);
     }
     out

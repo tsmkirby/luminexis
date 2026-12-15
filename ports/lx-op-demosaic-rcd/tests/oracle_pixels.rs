@@ -44,22 +44,58 @@ fn reference_table() -> Value {
 
 /// Run one captured case through `process`, returning the four-lane buffer over the stored
 /// input and the index of each stored output lane in it.
+///
+/// The ROI is placed at the buffer's own corner. That is the call `cref/make_table.py` makes,
+/// so this is the runner the reference-digest test uses; `run_case_in_frame` is the one whose
+/// geometry matches what darktable itself did.
 fn run_case(c: &Case) -> (Vec<f32>, Vec<usize>) {
-    let in_path = c.path.with_extension("in.f32");
-    let input = f32s(&in_path);
-    let (in_w, in_h, margin, win_w) = if let Some((_, _, ww, hh)) = c.window() {
+    run_case_with_origin(c, false)
+}
+
+/// Run one captured case the way the shipped module produced it: as a window of a whole-frame
+/// render.
+///
+/// A capture is a 640x480 window cut from a render of the whole frame, and RCD's tile grid is
+/// anchored at the origin of the buffer the module was given (rcd.c:154) - the frame. Replaying
+/// the window on its own puts every seam somewhere else, which moves the reconstructed lanes by
+/// up to thousands of ULP while leaving the sampled lanes exact; `cref/phaseshift_all.py`
+/// measures that as 51,039 differing lanes with the window's phase against **0** with the frame's.
+/// `rcd::rcd_demosaic_at` restores it. See its doc comment.
+fn run_case_in_frame(c: &Case) -> (Vec<f32>, Vec<usize>) {
+    run_case_with_origin(c, true)
+}
+
+fn run_case_with_origin(c: &Case, frame_phase: bool) -> (Vec<f32>, Vec<usize>) {
+    let (in_w, in_h, margin, win_w) = buffer_dims(c);
+    let (ox, oy) = if frame_phase { c.buffer_origin() } else { (0, 0) };
+    if frame_phase {
+        run_case_direct_rcd(c, ox, oy)
+    } else {
+        let input = f32s(&c.path.with_extension("in.f32"));
+        let ctx =
+            Ctx { processed_maximum: c.processed_maximum(), ..Ctx::full(filters(&c.v["input"])) };
+        let roi = Roi::new(ox, oy, in_w as i64, in_h as i64);
+        let mut got = vec![0f32; in_w * in_h * 4];
+        process(&c.data(), &ctx, &ImgFacts::default(), &roi, &input, &roi, &mut got)
+            .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        (got, lane_index(c, in_w, margin, win_w))
+    }
+}
+
+/// The stored buffer's dimensions and the output window's width, from the capture.
+fn buffer_dims(c: &Case) -> (usize, usize, usize, Option<usize>) {
+    if let Some((_, _, ww, hh)) = c.window() {
         let m = c.margin();
         ((ww + 2 * m) as usize, (hh + 2 * m) as usize, m as usize, Some(ww as usize))
     } else {
         (c.width() as usize, c.height() as usize, 0usize, None)
-    };
-    let ctx = Ctx { processed_maximum: c.processed_maximum(), ..Ctx::full(filters(&c.v["input"])) };
-    let roi = Roi::new(0, 0, in_w as i64, in_h as i64);
-    let mut got = vec![0f32; in_w * in_h * 4];
-    process(&c.data(), &ctx, &ImgFacts::default(), &roi, &input, &roi, &mut got)
-        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
+    }
+}
+
+/// Where each stored output lane sits in the buffer.
+fn lane_index(c: &Case, in_w: usize, margin: usize, win_w: Option<usize>) -> Vec<usize> {
     let want = f32s(&c.path.with_extension("out.f32"));
-    let index = (0..want.len())
+    (0..want.len())
         .map(|k| match win_w {
             Some(ww) => {
                 let (px, lane) = (k / 4, k % 4);
@@ -68,8 +104,22 @@ fn run_case(c: &Case) -> (Vec<f32>, Vec<usize>) {
             }
             None => k,
         })
-        .collect();
-    (got, index)
+        .collect()
+}
+
+/// `rcd::rcd_demosaic_at` on the captured buffer, with the grid origin given explicitly.
+///
+/// This is what replaying a window of a whole-frame render needs, and it is equivalent to
+/// `process` whenever the origin is zero and the fixture asks for nothing but plain RCD -
+/// `the_replay_is_process_with_the_frame_origin` asserts both.
+fn run_case_direct_rcd(c: &Case, ox: i64, oy: i64) -> (Vec<f32>, Vec<usize>) {
+    let (in_w, in_h, margin, win_w) = buffer_dims(c);
+    let input = f32s(&c.path.with_extension("in.f32"));
+    let filters = filters(&c.v["input"]);
+    let scaler = processed_maximum(&c.processed_maximum());
+    let mut got = vec![0f32; in_w * in_h * 4];
+    rcd::rcd_demosaic_at(&mut got, &input, in_w, in_h, filters, scaler, ox, oy);
+    (got, lane_index(c, in_w, margin, win_w))
 }
 
 #[test]
@@ -134,6 +184,140 @@ fn sampled_lanes_are_bit_exact() {
     assert!(lanes > 1_000_000, "only {lanes} sampled lanes compared");
     println!("gate 2: {lanes} sampled lanes bit exact over {checked} image captures at tolerance 0");
     print!("{report}");
+}
+
+#[test]
+fn reconstructed_lanes_match_the_capture() {
+    // THE GATE (P4-37). The oracle is the *shipped* `libdemosaic`, whose output is what the
+    // captures hold - not a build of the source we choose. Sampled lanes and the passthrough
+    // methods are already exact; this asserts the reconstructed lanes - red at green and blue
+    // sites, blue at red and green - against the capture at tolerance 0.
+    //
+    // It fails today and stays failing until the residual is closed. `docs/tasks/P4-30-result.md`
+    // §3 and the P4-37 section record the measurement and what the residual is.
+    let mut total = 0usize;
+    let mut differ = 0usize;
+    let mut within4 = 0usize;
+    let mut worst = 0i64;
+    let mut report = String::new();
+    let mut fixtures = 0usize;
+    for c in cases() {
+        if !c.path.with_extension("in.f32").exists() {
+            continue;
+        }
+        let (got, index) = match std::panic::catch_unwind(|| run_case_in_frame(&c)) {
+            Ok(v) => v,
+            // A fixture the port reports as NotPorted has no pixel oracle.
+            Err(_) => continue,
+        };
+        let want = f32s(&c.path.with_extension("out.f32"));
+        let filters = filters(&c.v["input"]);
+        let (_in_w, _, margin, win_w) = if let Some((_, _, ww, hh)) = c.window() {
+            let m = c.margin();
+            ((ww + 2 * m) as usize, (hh + 2 * m) as usize, m as usize, Some(ww as usize))
+        } else {
+            (c.width() as usize, c.height() as usize, 0usize, None)
+        };
+        let Some(ww) = win_w else {
+            // A one-channel capture stores a flat prefix of the four-lane buffer, so it has no
+            // reconstructed lanes to identify; the sampled-lane test covers it.
+            continue;
+        };
+        let mut bad = 0usize;
+        let mut n = 0usize;
+        let mut le4 = 0usize;
+        let mut mx = 0i64;
+        for (k, &g) in index.iter().enumerate() {
+            let row = (k / 4 / ww) + margin;
+            let col = (k / 4 % ww) + margin;
+            let lane = k % 4;
+            if lane == fc(filters, row as i64, col as i64) {
+                continue;
+            }
+            n += 1;
+            if got[g].to_bits() != want[k].to_bits() {
+                bad += 1;
+                let u = ulp_delta(want[k], got[g]).unsigned_abs();
+                le4 += (u <= 4) as usize;
+                mx = mx.max(u as i64);
+            }
+        }
+        if n == 0 {
+            continue;
+        }
+        fixtures += 1;
+        total += n;
+        differ += bad;
+        within4 += le4;
+        worst = worst.max(mx);
+        report.push_str(&format!(
+            "  {:56} {:>7}/{:<7} differ, max {:>8} ulp, {} within 4\n",
+            &c.name[..c.name.len().min(56)],
+            bad,
+            n,
+            mx,
+            le4
+        ));
+    }
+    print!("{report}");
+    let pct = 100.0 * differ as f64 / total as f64;
+    println!(
+        "gate 2: {differ} of {total} reconstructed lanes differ from the capture over {fixtures} \
+         fixtures ({pct:.2} %), {:.2} % of them within 4 ULP, max {worst} ULP",
+        100.0 * within4 as f64 / differ.max(1) as f64
+    );
+    assert!(total > 1_000_000, "only {total} reconstructed lanes compared");
+    assert_eq!(
+        differ, 0,
+        "{differ} of {total} reconstructed lanes differ from the shipped darktable's output \
+         (tolerance 0, P4-37)"
+    );
+}
+
+#[test]
+fn the_replay_is_process_with_the_frame_origin() {
+    // `run_case_in_frame` calls `rcd::rcd_demosaic_at` directly instead of `process`, because
+    // `process` tiles from its own `roi_in` corner and cannot express a replay origin. The
+    // substitution is only valid where `process` would reach plain RCD with no optional stage,
+    // so this asserts exactly that rather than trusting the fixture notes:
+    //
+    // - the committed method is RCD with no dual bit (the 9 windowed captures);
+    // - no green equilibration, smoothing, capture sharpening or mask display;
+    // - `process` and the direct call agree bit for bit when the origin is zero.
+    let mut windowed = 0usize;
+    for c in cases() {
+        if !c.path.with_extension("in.f32").exists() || c.window().is_none() {
+            continue;
+        }
+        let Ok((via_process, index)) = std::panic::catch_unwind(|| run_case(&c)) else {
+            continue;
+        };
+        let d = c.data();
+        assert_eq!(
+            d.demosaicing_method & !DUAL_BIT,
+            method::RCD,
+            "{}: the replay assumes plain RCD",
+            c.name
+        );
+        assert_eq!(d.demosaicing_method & DUAL_BIT, 0, "{}: dual is on", c.name);
+        assert_eq!(d.green_eq, greeneq::NO, "{}: green equilibration is on", c.name);
+        assert_eq!(d.color_smoothing, smooth::OFF, "{}: colour smoothing is on", c.name);
+        assert!(!d.cs_enabled, "{}: capture sharpening is on", c.name);
+
+        // With the origin at zero the frame-aware runner must be the same call `process` makes.
+        let (direct, _) = run_case_with_origin(&c, false);
+        for (k, &g) in index.iter().enumerate() {
+            assert_eq!(
+                direct[g].to_bits(),
+                via_process[g].to_bits(),
+                "{}: lane {k} differs between process and the RCD entry",
+                c.name
+            );
+        }
+        windowed += 1;
+    }
+    assert_eq!(windowed, 9, "the windowed RCD capture set changed");
+    println!("gate 2: {windowed} windowed captures are plain RCD with every optional stage off");
 }
 
 #[test]

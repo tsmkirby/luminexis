@@ -153,7 +153,10 @@ fn slider_reruns_from_the_edited_stage_and_keeps_the_upload() {
 
     pipe.set_exposure(&ExposureData::from_committed(0.0, 1.0, 50.0, -4.0, false)).unwrap();
     let slider = pipe.run().unwrap();
-    assert_eq!(slider.stages, Stage::ALL.to_vec());
+    assert_eq!(
+        slider.stages,
+        Stage::ALL.into_iter().filter(|stage| *stage >= Stage::Exposure).collect::<Vec<_>>()
+    );
     assert_eq!(pipe.uploads(), 1, "an exposure slider does not upload the working image again");
 }
 
@@ -805,6 +808,405 @@ fn base_params(v: &Value) -> BaseParams {
     p.exposure_bias = fnum(&v["exposure_bias"]);
     p.preserve_colors = v["preserve_colors"].as_i64().unwrap() as i32;
     p
+}
+
+fn assert_same_bits(what: &str, gpu: &[f32], cpu: &[f32]) {
+    assert_eq!(gpu.len(), cpu.len(), "{what} length");
+    let mut bad = 0usize;
+    for (i, (g, c)) in gpu.iter().zip(cpu).enumerate() {
+        if g.to_bits() != c.to_bits() {
+            if bad < 6 {
+                eprintln!(
+                    "{what} [{i}] gpu {g:e} ({:08x}) cpu {c:e} ({:08x})",
+                    g.to_bits(),
+                    c.to_bits()
+                );
+            }
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{what}: {bad} values are not bit-exact");
+}
+
+fn abs_stats(gpu: &[f32], cpu: &[f32]) -> (f32, f32) {
+    let mut d: Vec<f32> = gpu
+        .iter()
+        .zip(cpu)
+        .map(|(g, c)| (g - c).abs())
+        .filter(|v| v.is_finite())
+        .collect();
+    if d.is_empty() {
+        return (0.0, 0.0);
+    }
+    let max = d.iter().copied().fold(0.0f32, f32::max);
+    d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = ((d.len() - 1) as f64 * 0.999) as usize;
+    (max, d[at])
+}
+
+#[test]
+fn rawside_synthetics() {
+    use lx_op_colorin::{commit, CommitRequest, MatrixSource, Normalize, ProfileKind};
+    use lx_op_highlights::opposed::OpposedCache;
+    use lx_op_highlights::{mode, process as hl_process, Ctx as HlCtx, Data as HlData, Params as HlParams, Roi};
+    use lx_op_rawprepare::{
+        process_f32_interleaved, process_f32_mosaic, process_u16, Call, Ctx as RpCtx, Data as RpData, GainMap,
+        GainMapMeta,
+    };
+    use lx_op_temperature::{process_bayer, process_rgba, process_xtrans, Data as TpData};
+
+    let mut pipe = pipe();
+    let w = 40usize;
+    let h = 20usize;
+
+    let rp = RpData {
+        crop: [1, 1, 0, 0],
+        sub: [1.0, 2.0, 3.0, 4.0],
+        div: [10.0, 20.0, 30.0, 40.0],
+        black: 0,
+        white: 1000,
+        apply_gainmaps: false,
+    };
+    let call = Call {
+        width: w,
+        height: h,
+        in_stride: w + 3,
+        out_origin: [1, 0],
+        read_origin: [2, 1],
+        crop_origin: [1, 1],
+        site_crop: [1, 1],
+    };
+    let src_len = call.in_stride * (h + call.read_origin[1]) + call.read_origin[0] + w;
+    let src: Vec<f32> = (0..src_len).map(|i| (i % 97) as f32 + 0.25).collect();
+    let mut cpu = vec![0.0f32; w * h];
+    let rows = process_f32_mosaic(&rp, &call, &src, &RpCtx::plain(), &mut cpu);
+    let gpu = pipe.eval_rawprepare(&rp, &call, 1, &src, &RpCtx::plain()).unwrap();
+    assert_same_bits("rawprepare mosaic", &gpu, &cpu[..rows * w]);
+
+    let div0 = RpData {
+        crop: [1, 1, 0, 0],
+        sub: [1.0; 4],
+        div: [0.0; 4],
+        black: 0,
+        white: 1000,
+        apply_gainmaps: false,
+    };
+    let zcall = Call::new(4, 2, 4, [0, 0]);
+    let zsrc = vec![3.0f32; 8];
+    let mut zcpu = vec![0.0f32; 8];
+    process_f32_mosaic(&div0, &zcall, &zsrc, &RpCtx::plain(), &mut zcpu);
+    let zgpu = pipe.eval_rawprepare(&div0, &zcall, 1, &zsrc, &RpCtx::plain()).unwrap();
+    assert_same_bits("rawprepare zero divisor", &zgpu, &zcpu);
+
+    let u16s: Vec<u16> = (0..w * h).map(|i| (i * 17) as u16).collect();
+    let as_f32: Vec<f32> = u16s.iter().copied().map(|v| v as f32).collect();
+    let ucall = Call::new(w, h, w, [1, 0]);
+    let mut ucpu = vec![0.0f32; w * h];
+    let urows = process_u16(&rp, &ucall, &u16s, &RpCtx::plain(), &mut ucpu);
+    let ugpu = pipe.eval_rawprepare(&rp, &ucall, 1, &as_f32, &RpCtx::plain()).unwrap();
+    assert_same_bits("rawprepare u16 as f32", &ugpu, &ucpu[..urows * w]);
+
+    let interleaved = RpData {
+        crop: [0; 4],
+        sub: [0.5, 1.5, 2.5, 3.5],
+        div: [2.0, 4.0, 8.0, 16.0],
+        black: 0,
+        white: 1000,
+        apply_gainmaps: false,
+    };
+    let icall = Call::new(w, h, w, [0, 0]);
+    let isrc: Vec<f32> = (0..w * h * 4).map(|i| (i % 13) as f32 * 0.1).collect();
+    let mut icpu = vec![0.0f32; isrc.len()];
+    process_f32_interleaved(&interleaved, 4, &icall, &isrc, &mut icpu);
+    let igpu = pipe.eval_rawprepare(&interleaved, &icall, 4, &isrc, &RpCtx::plain()).unwrap();
+    assert_same_bits("rawprepare interleaved", &igpu, &icpu);
+
+    let sensor = [8u32, 8];
+    let phases = [[0u32, 0], [0, 1], [1, 0], [1, 1]];
+    let blocks: [[f32; 4]; 4] = [
+        [1.0, 2.0, 3.0, 4.0],
+        [2.0, 3.0, 4.0, 5.0],
+        [3.0, 4.0, 5.0, 6.0],
+        [4.0, 5.0, 6.0, 7.0],
+    ];
+    let metas: Vec<GainMapMeta> = phases
+        .iter()
+        .map(|phase| GainMapMeta::for_phase(sensor, *phase, [2, 2], [0.25, 0.25], [0.25, 0.25]))
+        .collect();
+    let maps = [
+        GainMap { width: 2, height: 2, values: &blocks[0], meta: metas[0] },
+        GainMap { width: 2, height: 2, values: &blocks[1], meta: metas[1] },
+        GainMap { width: 2, height: 2, values: &blocks[2], meta: metas[2] },
+        GainMap { width: 2, height: 2, values: &blocks[3], meta: metas[3] },
+    ];
+    let gained = RpData {
+        crop: [1, 1, 0, 0],
+        sub: [1.0, 2.0, 3.0, 4.0],
+        div: [10.0, 20.0, 30.0, 40.0],
+        black: 0,
+        white: 1000,
+        apply_gainmaps: true,
+    };
+    let gcall = Call::new(8, 8, 8, [0, 0]);
+    let gsrc: Vec<f32> = (0..64).map(|i| i as f32 + 10.0).collect();
+    let mut gcpu = vec![0.0f32; 64];
+    let gctx = RpCtx::with_maps([8.0, 8.0], &maps);
+    process_f32_mosaic(&gained, &gcall, &gsrc, &gctx, &mut gcpu);
+    let ggpu = pipe.eval_rawprepare(&gained, &gcall, 1, &gsrc, &gctx).unwrap();
+    assert_same_bits("rawprepare gain", &ggpu, &gcpu);
+
+    let tp = TpData { coeffs: [1.25, 0.5, 2.0, 4.0], preset: 0 };
+    let filters = 0x0000_00b4u32;
+    let tsrc: Vec<f32> = (0..w * h).map(|i| (i as f32) * 0.01 + 0.1).collect();
+    let mut tcpu = vec![0.0f32; w * h];
+    process_bayer(&tp, filters, w, &tsrc, &mut tcpu);
+    let xt0 = [0u8; 36];
+    let tgpu = pipe
+        .eval_temperature(&tsrc, w as u32, h as u32, &tp, filters, &xt0, [0, 0])
+        .unwrap();
+    assert_same_bits("temperature bayer origin 0", &tgpu, &tcpu);
+
+    let origin = [3u32, 5];
+    let mut manual = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let site = lx_op_temperature::fc(filters, y + origin[1] as usize, x + origin[0] as usize);
+            manual[y * w + x] = tsrc[y * w + x] * tp.coeffs[site];
+        }
+    }
+    let ogpu = pipe
+        .eval_temperature(&tsrc, w as u32, h as u32, &tp, filters, &xt0, origin)
+        .unwrap();
+    assert_same_bits("temperature bayer origin", &ogpu, &manual);
+
+    let mut xt = [0u8; 36];
+    for (i, v) in xt.iter_mut().enumerate() {
+        *v = (i % 3) as u8;
+    }
+    let mut xcpu = vec![0.0f32; w * h];
+    process_xtrans(&tp, &xt, w, &tsrc, &mut xcpu);
+    let xgpu = pipe
+        .eval_temperature(&tsrc, w as u32, h as u32, &tp, 9, &xt, [0, 0])
+        .unwrap();
+    assert_same_bits("temperature xtrans", &xgpu, &xcpu);
+
+    let rgba: Vec<f32> = (0..w * h * 4).map(|i| (i % 9) as f32 * 0.2 + 0.05).collect();
+    let mut rcpu = vec![0.0f32; rgba.len()];
+    process_rgba(&tp, &rgba, &mut rcpu);
+    let rgpu = pipe
+        .eval_temperature(&rgba, w as u32, h as u32, &tp, 0, &xt0, [7, 9])
+        .unwrap();
+    assert_same_bits("temperature rgba", &rgpu, &rcpu);
+
+    let clip = HlData { params: HlParams { mode: mode::CLIP, clip: 0.75, ..HlParams::default() } };
+    let mut hctx = HlCtx::mosaic(0);
+    let rin = Roi::new(0, 0, 3, 2);
+    let rgba_in = vec![0.2f32, 2.0, 0.4, 9.0, 0.1, 0.1, 0.1, 0.1, 1.0, 1.0, 1.0, 3.0, 0.0, 0.5, 2.0, 0.25, 0.8, 0.2, 0.2, 4.0, 0.3, 0.3, 0.3, 0.9];
+    let mut hcpu = vec![0.0f32; rgba_in.len()];
+    hl_process(&clip, &hctx, &mut OpposedCache::cold(), &rin, &rgba_in, &rin, &mut hcpu).unwrap();
+    let hgpu = pipe.eval_highlights(&rgba_in, &clip, &hctx, &rin, &rin).unwrap();
+    assert_same_bits("highlights clip rgba", &hgpu, &hcpu);
+
+    hctx = HlCtx::mosaic(filters);
+    hctx.late_correction = true;
+    hctx.d65 = [2.0, 1.0, 1.0, 1.0];
+    hctx.as_shot = [1.0, 1.0, 2.0, 1.0];
+    let mw = 40i64;
+    let mh = 20i64;
+    let min = Roi::new(0, 0, mw, mh);
+    let mosaic_in = vec![5.0f32; (mw * mh) as usize];
+    let mout = Roi { x: -2, y: 1, width: mw, height: mh, scale: 1.0 };
+    let mut mcpu = vec![7.0f32; (mw * mh) as usize];
+    hl_process(&clip, &hctx, &mut OpposedCache::cold(), &min, &mosaic_in, &mout, &mut mcpu).unwrap();
+    let mgpu = pipe.eval_highlights(&mosaic_in, &clip, &hctx, &min, &mout).unwrap();
+    assert_same_bits("highlights clip mosaic", &mgpu, &mcpu);
+
+    let opposed = HlData { params: HlParams { mode: mode::OPPOSED, clip: 1.0, ..HlParams::default() } };
+    let octx = HlCtx::mosaic(filters);
+    let ow = 48usize;
+    let oh = 36usize;
+    let mut flat = vec![0.4f32; ow * oh];
+    let oroi = Roi::new(0, 0, ow as i64, oh as i64);
+    let mut ocpu = vec![0.0f32; flat.len()];
+    hl_process(&opposed, &octx, &mut OpposedCache::cold(), &oroi, &flat, &oroi, &mut ocpu).unwrap();
+    let og = pipe.eval_highlights(&flat, &opposed, &octx, &oroi, &oroi).unwrap();
+    assert_same_bits("highlights unclipped opposed", &og, &ocpu);
+
+    flat[10] = 4.0;
+    flat[ow + 11] = 6.0;
+    flat[3 * ow + 20] = 5.0;
+    flat[20 * ow + 30] = 8.0;
+    let mut ocpu = vec![0.0f32; flat.len()];
+    hl_process(&opposed, &octx, &mut OpposedCache::cold(), &oroi, &flat, &oroi, &mut ocpu).unwrap();
+    let og = pipe.eval_highlights(&flat, &opposed, &octx, &oroi, &oroi).unwrap();
+    let (mx, p999) = abs_stats(&og, &ocpu);
+    let bits = og.iter().zip(&ocpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    eprintln!("highlights opposed max abs {mx:e} p99.9 {p999:e} bit-exact {bits}");
+    assert!(mx <= 1.0e-6, "highlights opposed max abs {mx:e}");
+
+    let mut low = octx;
+    low.high_quality = false;
+    let mut lcpu = vec![0.0f32; flat.len()];
+    hl_process(&opposed, &low, &mut OpposedCache::cold(), &oroi, &flat, &oroi, &mut lcpu).unwrap();
+    let lg = pipe.eval_highlights(&flat, &opposed, &low, &oroi, &oroi).unwrap();
+    assert_same_bits("highlights opposed quality off", &lg, &lcpu);
+
+    let mut lin_ctx = HlCtx::mosaic(0);
+    lin_ctx.high_quality = true;
+    let lw = 40usize;
+    let lh = 20usize;
+    let mut lsrc = vec![0.3f32; lw * lh * 4];
+    lsrc[4 * (3 * lw + 4)] = 5.0;
+    lsrc[4 * (8 * lw + 10) + 1] = 4.0;
+    lsrc[4 * (12 * lw + 15) + 2] = 6.0;
+    let lroi = Roi::new(0, 0, lw as i64, lh as i64);
+    let mut lincpu = vec![0.0f32; lsrc.len()];
+    hl_process(&opposed, &lin_ctx, &mut OpposedCache::cold(), &lroi, &lsrc, &lroi, &mut lincpu).unwrap();
+    let lingpu = pipe.eval_highlights(&lsrc, &opposed, &lin_ctx, &lroi, &lroi).unwrap();
+    let (mx, p999) = abs_stats(&lingpu, &lincpu);
+    let bits = lingpu.iter().zip(&lincpu).all(|(a, b)| a.to_bits() == b.to_bits());
+    eprintln!("highlights linear opposed max abs {mx:e} p99.9 {p999:e} bit-exact {bits}");
+    assert!(mx <= 1.0e-6, "highlights linear opposed max abs {mx:e}");
+
+    let inpaint = HlData { params: HlParams { mode: mode::INPAINT, ..HlParams::default() } };
+    let err = pipe.eval_highlights(&flat, &inpaint, &octx, &oroi, &oroi);
+    assert!(err.is_err(), "inpaint is not ported");
+
+    let matrix = commit(&CommitRequest {
+        source: MatrixSource::Builtin(ProfileKind::LinRec2020),
+        work: ProfileKind::LinRec2020,
+        normalize: Normalize::Off,
+        blue_mapping: false,
+        matrix_correction_supported: true,
+    });
+    let cin: Vec<f32> = (0..16 * 12 * 4).map(|i| ((i % 17) as f32) * 0.05 - 0.1).collect();
+    let mut ccpu = vec![0.0f32; cin.len()];
+    assert!(matrix.process(&cin, &mut ccpu, [1.1, 0.9, 1.3, 1.0]));
+    let cgpu = pipe
+        .eval_colorin(&cin, 16, 12, &matrix, [1.1, 0.9, 1.3, 1.0], None)
+        .unwrap();
+    let (mx, p999) = abs_stats(&cgpu, &ccpu);
+    eprintln!("colorin matrix max abs {mx:e} p99.9 {p999:e}");
+    assert!(mx <= 1.0e-6, "colorin matrix max abs {mx:e}");
+
+    let lab = commit(&CommitRequest {
+        source: MatrixSource::Builtin(ProfileKind::Lab),
+        work: ProfileKind::Lab,
+        normalize: Normalize::Off,
+        blue_mapping: false,
+        matrix_correction_supported: false,
+    });
+    let mut lccpu = vec![0.0f32; cin.len()];
+    assert!(lab.process(&cin, &mut lccpu, [1.0; 4]));
+    let lggpu = pipe.eval_colorin(&cin, 16, 12, &lab, [1.0; 4], None).unwrap();
+    assert_same_bits("colorin lab copy", &lggpu, &lccpu);
+
+    let mut invalid = matrix.clone();
+    invalid.matrix_valid = false;
+    invalid.lab_copy = false;
+    let z = pipe.eval_colorin(&cin, 16, 12, &invalid, [1.0; 4], None).unwrap();
+    assert!(z.iter().all(|v| *v == 0.0), "invalid matrix is zeros");
+
+    let srgb = commit(&CommitRequest {
+        source: MatrixSource::Builtin(ProfileKind::Srgb),
+        work: ProfileKind::LinRec2020,
+        normalize: Normalize::Srgb,
+        blue_mapping: false,
+        matrix_correction_supported: true,
+    });
+    let curve = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045];
+    let mut scpu = vec![0.0f32; cin.len()];
+    assert!(srgb.process(&cin, &mut scpu, [1.0; 4]));
+    let sgpu = pipe.eval_colorin(&cin, 16, 12, &srgb, [1.0; 4], Some(curve)).unwrap();
+    let (mx, p999) = abs_stats(&sgpu, &scpu);
+    eprintln!("colorin srgb lut max abs {mx:e} p99.9 {p999:e}");
+    assert!(mx <= 1.0e-6, "colorin srgb lut max abs {mx:e}");
+
+    let cam = [1.2f32, -0.1, 0.02, 0.03, 0.9, 0.04, -0.02, 0.1, 1.1];
+    let blue_px = vec![
+        0.05f32, 0.05, 0.90, 1.0, 0.20, 0.10, 0.70, 1.0, 0.40, 0.20, 0.10, 1.0, 0.00, 0.00, 0.00, 1.0,
+    ];
+    for (label, norm) in [("colorin blue", Normalize::Off), ("colorin blue clip", Normalize::Srgb)] {
+        let piece = commit(&CommitRequest {
+            source: MatrixSource::XyzToCam(cam),
+            work: ProfileKind::LinRec2020,
+            normalize: norm,
+            blue_mapping: true,
+            matrix_correction_supported: true,
+        });
+        let mut bcpu = vec![0.0f32; blue_px.len()];
+        assert!(piece.process(&blue_px, &mut bcpu, [1.2, 0.8, 1.1, 1.0]), "{label}");
+        let curve = (norm == Normalize::Srgb).then_some(curve);
+        let bgpu = pipe.eval_colorin(&blue_px, 2, 2, &piece, [1.2, 0.8, 1.1, 1.0], curve).unwrap();
+        let (mx, p999) = abs_stats(&bgpu, &bcpu);
+        eprintln!("{label} max abs {mx:e} p99.9 {p999:e}");
+        assert!(mx <= 1.0e-6, "{label} max abs {mx:e}");
+    }
+
+    let cam_m = [1.2f32, -0.1, 0.02, 0.03, 0.9, 0.04, -0.02, 0.1, 1.1];
+    let srgb_curve = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045];
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../ports/fixtures/colorin");
+    for (file, piece, curve_opt) in [
+        (
+            "synthetic__matrix-fastpath-extremes_late0_norm0",
+            commit(&CommitRequest {
+                source: MatrixSource::XyzToCam(cam_m),
+                work: ProfileKind::LinRec2020,
+                normalize: Normalize::Off,
+                blue_mapping: false,
+                matrix_correction_supported: true,
+            }),
+            None,
+        ),
+        (
+            "synthetic__blue-mapping-gamut_late0_norm0",
+            commit(&CommitRequest {
+                source: MatrixSource::XyzToCam(cam_m),
+                work: ProfileKind::LinRec2020,
+                normalize: Normalize::Off,
+                blue_mapping: true,
+                matrix_correction_supported: true,
+            }),
+            None,
+        ),
+        (
+            "synthetic__proper-nonlinear-lut_late0_norm0",
+            commit(&CommitRequest {
+                source: MatrixSource::Builtin(ProfileKind::Srgb),
+                work: ProfileKind::LinRec2020,
+                normalize: Normalize::Off,
+                blue_mapping: false,
+                matrix_correction_supported: true,
+            }),
+            Some(srgb_curve),
+        ),
+    ] {
+        let meta = fixture_dir.join(format!("{file}.json"));
+        let input = read_f32(&sidecar(&meta, "in.f32"));
+        let expected = read_f32(&sidecar(&meta, "out.f32"));
+        let w = (input.len() / 4) as u32;
+        let mut cpu = vec![0.0f32; input.len()];
+        assert!(piece.process(&input, &mut cpu, [1.0; 4]), "{file} cpu");
+        let gpu = pipe.eval_colorin(&input, w, 1, &piece, [1.0; 4], curve_opt).unwrap();
+        let (mx, p999) = abs_stats(&gpu, &expected);
+        let (gx, gp) = abs_stats(&gpu, &cpu);
+        eprintln!("colorin fixture {file} gpu-vs-file {mx:e} p99.9 {p999:e} gpu-vs-cpu {gx:e} p99.9 {gp:e}");
+        // Matrix fixtures are bit-exact. The sRGB file's v>=1 samples take UCRT
+        // powf in the unbounded shaper; Lab then multiplies that residual by 500.
+        let limit = if curve_opt.is_some() { 6.2e-5 } else { 0.0 };
+        assert!(mx <= limit, "colorin fixture {file} max abs {mx:e}");
+    }
+
+    drop(pipe);
+    let mut owned = GpuPipe::new().unwrap();
+    let frame = vec![0.25f32; 8 * 8 * 4];
+    owned.upload_rgba(&frame, 8, 8).unwrap();
+    owned.run().unwrap();
+    let before = owned.read_exposure().unwrap();
+    owned.set_temperature(&tp, 0).unwrap();
+    owned.run().unwrap();
+    let after = owned.read_exposure().unwrap();
+    assert_ne!(before, after, "four-channel temperature changes the exposure input");
 }
 
 fn cpu_display(rgba: &[f32]) -> Vec<u8> {
