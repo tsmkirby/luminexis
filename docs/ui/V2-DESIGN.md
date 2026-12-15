@@ -126,6 +126,7 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
   - **While dragging:** during a tone-touch or colour-touch drag the markers track the **pressed pixel** as its value
     changes, so the strip shows the edit live.
   - No mask is drawn on the photo.
-- **Colour strip axis:** it starts at **337.5°**, between magenta (315°) and red (0°), so no band is split across the
-  strip's ends. Before, a magenta-red colour near 350° sat at the far right edge with no band dot beneath it.
+- **Colour strip axis:** each of the eight bands gets an **equal-width section**, so the dots are evenly spaced (owner).
+  Hue is interpolated piecewise between band centres. The strip starts halfway between magenta and red, so no band is
+  split across the ends; this also fixed the missing magenta dot under a peak near 350°.
 - **Wide layout:** the left column is **344 px**, the same as the right column (owner).
