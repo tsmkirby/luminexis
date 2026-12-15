@@ -782,3 +782,19 @@ Given the blocker is structural rather than incremental, the next step is a deci
 
 ### Opus decision (2026-12-15)
 Implement the **lane-keyed** transcription: the horizontal high pass and its dependents get one tree per lane class `(col-3) % 4`, plus the peeled iterations, exactly as the optimized GIMPLE shows. It is deterministic and verifiable, so it stays bit-exact. A ULP tolerance is **not** taken (P4-43).
+
+## P4-43: RCD, the lane-keyed transcription (DeepSeek; numbers measured by Opus)
+
+**Status: in progress.** DeepSeek's session ended before it filled this section in. Opus measured the state of the
+tree. `src/rcd.rs` has +147/-17 lines: the lane-keyed trees for the horizontal high pass.
+
+| | lanes differing (capture gate, 8,294,400) | within 4 ULP | max |
+|---|---:|---:|---:|
+| P4-42 | 344,666 (4.16%) | 98.66% | 200k ULP before; now bounded |
+| **P4-43** | **97,616 (1.18%)** | **99.51%** | **20 ULP** |
+
+- Both gate-2 assertions are still at tolerance 0 and still fail; it is the same in both thread modes.
+- Speed: pooled p50 66.8 ms; single-threaded 659 ms. darktable's best is 43 ms (CPU).
+
+**Next:** continue the same method on the remaining lane-dependent SLP statements (`forest.py`), scored with
+`score.py`/`whereat.py`.

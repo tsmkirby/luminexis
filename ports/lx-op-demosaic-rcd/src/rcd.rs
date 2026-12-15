@@ -103,16 +103,19 @@ fn interpolatef(a: f32, b: f32, c: f32) -> f32 {
 ///
 /// with `a_k` the taps towards `-w1` and `b_k` towards `+w1`, and `-O3 -ffast-math` turns that
 /// into a different tree. `-fdump-tree-optimized` on the shipped translation unit prints, at
-/// every one of the five call sites (`rcd.c:189`, `:205`, `:209`, `:274`, `:275`):
+/// `rcd.c:189`, `:209`, `:274` and `:275`:
 ///
 /// ```text
 /// ((a3 + b3) - b1) + ((6*a0 - a1) - 3*(a2 + b2))
 /// ```
 ///
-/// The grouping differs, so the result does: this is not a cosmetic rewrite. gcc gives all five
-/// sites the same tree, and so does the vector body and the scalar tail of each, which is why
-/// one helper expresses it (`cref/probe/trees.py --sqrf`, resolved to taps by
-/// `cref/probe/forest.py --sqrf`).
+/// `rcd.c:205`, the horizontal pass, does **not** get this tree - it is SLP-vectorised and each of
+/// its lanes gets its own - so it uses `hp7_h` below instead. `cref/probe/trees.py --sqrf` prints
+/// all twelve sites; `cref/probe/forest.py --raw --bb 96/136/159/141` resolves them to taps.
+///
+/// The grouping differs from the source's, so the result does: this is not a cosmetic rewrite. At
+/// the four sites above the vector body and the scalar tail of each carry the same tree, which is
+/// why one helper expresses them.
 ///
 /// The operands are named to match the tree, and the intermediate `let`s are load-bearing: they
 /// pin the order so the Rust compiler cannot reassociate them back.
@@ -128,18 +131,142 @@ fn hp7(a3: f32, a1: f32, b1: f32, b3: f32, a2: f32, b2: f32, a0: f32) -> f32 {
     u_outer + v
 }
 
-/// The seven-tap high pass through `sqrf`, for a horizontal window at `indx`.
+// ---------------------------------------------------------------------------------------------
+// The horizontal high pass, lane-keyed.
+//
+// `hp7` above is one tree, and it is gcc's tree at every *vertical* and *diagonal* site
+// (rcd.c:189, 209, 274, 275): those loops are not SLP-vectorised, so each of their iterations
+// carries the same association.
+//
+// `rcd.c:205` is not like that. Its loop steps one column at a time, so gcc's SLP vectoriser
+// batches four consecutive columns into one `vector(4) float`, and it does *not* give the four
+// lanes the same tree: `-fdump-tree-optimized` on the shipped translation unit prints four
+// distinct trees for the body (`_949`, `_2411`, `_2359`, `_1933` at `bb 141`) and four more for
+// the peeled scalar tail (`_724`, `_769`, `_365`, `_805`). All eight are regroupings of the same
+// seven taps, so they differ in the last bits and a column's high pass therefore depends on its
+// position in the loop. No single expression reproduces the statement - `cref/hphab.py` measured
+// that applying any one tree uniformly is 5.48 M lanes *worse* than this scheme.
+//
+// These are gcc 15/16's SLP decisions for the shipped build, not a choice the port makes:
+//
+// - the translation unit is the one `cref/build_real_tu_dump.cmd` compiles with `build.ninja`'s
+//   own command, whose `.text` P4-37 §1 showed is byte identical to what ships, so the dump is
+//   the shipped code's GIMPLE (`cref/probe/forest.py --raw --bb 141`, `--bb 144`..`:152`);
+// - the lane assignment comes from the vector store: `{_949, _2411, _2359, _1933}` goes to
+//   `&bufferH + -28B + ivtmp.5927 * 4` with `ivtmp.5927` entering at 7 and the statement's own
+//   `bufferH[col - 3]`, so `_949` is the loop's first column and the other three follow it;
+// - the body/tail split is the dump's own guard and trip count, `tileCols > 10` and
+//   `_394 = 4*((tileCols - 11) >> 2) + 11` over `ivtmp.5927` from 7 in steps of 4.
+//
+// Both are functions of `tile_cols` alone, so the keying is a function of geometry: a given
+// column of a given tile always gets the same tree, in either thread mode. The intermediates are
+// load-bearing - they pin each tree so the Rust compiler cannot regroup it back.
+
+/// `rcd.c:205`'s SLP body, one tree per lane `(col - 3) & 3`.
+///
+/// The taps are the statement's own window: `m_k` = `cfa[indx - k]`, `c0` = `cfa[indx]`,
+/// `p_k` = `cfa[indx + k]`. Written as the dump prints them, with the taps' names substituted:
+///
+/// ```text
+/// _949   ((p3 - p1) - (m1 + 3*(p2 + m2))) + (m3 + 6*c0)
+/// _2411  ((6*c0 - p1) - m1) + ((m3 + p3) - 3*(m2 + p2))
+/// _2359  (6*c0 + (m3 + p3)) - (3*(m2 + p2) + (p1 + m1))
+/// _1933  ((m3 + p3) - p1) + ((6*c0 - m1) - 3*(p2 + m2))
+/// ```
+///
+/// Only `_1933` is `hp7`'s tree; the other three group the same seven taps differently.
 #[inline]
-fn hp7_h(c: &[f32], indx: usize) -> f32 {
-    sqrf(hp7(
-        c[indx - 3],
-        c[indx - 1],
-        c[indx + 1],
-        c[indx + 3],
-        c[indx - 2],
-        c[indx + 2],
-        c[indx],
-    ))
+fn hp7_h_lane(lane: usize, m3: f32, m2: f32, m1: f32, c0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    match lane {
+        0 => {
+            let inner = m1 + (p2 + m2) * 3.0;
+            let centre = m3 + c0 * 6.0;
+            ((p3 - p1) - inner) + centre
+        }
+        1 => {
+            let centre = (c0 * 6.0 - p1) - m1;
+            let outer = (m3 + p3) - (m2 + p2) * 3.0;
+            centre + outer
+        }
+        2 => {
+            let outer = c0 * 6.0 + (m3 + p3);
+            let inner = (p1 + m1) + (m2 + p2) * 3.0;
+            outer - inner
+        }
+        _ => {
+            let outer = (m3 + p3) - p1;
+            let inner = (c0 * 6.0 - m1) - (p2 + m2) * 3.0;
+            outer + inner
+        }
+    }
+}
+
+/// The peeled tail's trees, one per peeled copy, each evaluated in that column's own window.
+///
+/// The tail is **not** the body's lanes repeated, and the four copies are not each other either.
+/// Each copy's loads are addressed from the *first* tail column's `indx`, so converting a copy to
+/// its own `m3..p3` is a shift of one tap per copy; doing that for `bb 147`, `:151`, `:152`
+/// reduces them to trees the body already uses:
+///
+/// ```text
+/// _724  k=0  (6*c0 + (m3 + p3)) - (3*(m2 + p2) + (m1 + p1))   = _2359
+/// _769  k=1  ((m3 + p3) - m1) + ((6*c0 - p1) - 3*(m2 + p2))   <- only here
+/// _365  k=2  ((m3 + p3) - p1) + ((6*c0 - m1) - 3*(m2 + p2))   = _1933
+/// _805  k=3  ((6*c0 - m1) - 3*(m2 + p2)) + ((m3 + p3) - p1)   = _1933, halves exchanged
+/// ```
+///
+/// `k=2` and `k=3` differ only by an exchange of the two top-level addends, which IEEE addition
+/// makes exact, so one arm serves both. `k=1` is the one tree that appears in no other place.
+#[inline]
+fn hp7_h_tail(k: usize, m3: f32, m2: f32, m1: f32, c0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    match k {
+        0 => {
+            let left = c0 * 6.0 + (m3 + p3);
+            let right = (m1 + p1) + (m2 + p2) * 3.0;
+            left - right
+        }
+        1 => {
+            let outer = (m3 + p3) - m1;
+            let inner = (c0 * 6.0 - p1) - (m2 + p2) * 3.0;
+            outer + inner
+        }
+        _ => {
+            let outer = (m3 + p3) - p1;
+            let inner = (c0 * 6.0 - m1) - (p2 + m2) * 3.0;
+            outer + inner
+        }
+    }
+}
+
+/// How many of `rcd.c:205`'s columns gcc's SLP body covers, for a tile `tile_cols` wide.
+///
+/// The dump's guard is `if (tileCols > 10)` and its trip count ends `ivtmp.5927` at
+/// `4*((tileCols - 11) >> 2) + 11`, having entered at 7 in steps of 4: so
+/// `(tileCols - 11) / 4 + 1` iterations of four columns. Everything past that is the peeled tail,
+/// which is `(tileCols - 11) % 4 + 1` columns wide and never more than four - the dump peels it by
+/// one column, not by four (`bb 144`, `:147`, `:151`, `:152`).
+#[inline]
+fn hp7_h_body_cols(tile_cols: usize) -> usize {
+    if tile_cols > 10 {
+        4 * ((tile_cols - 11) / 4 + 1)
+    } else {
+        0
+    }
+}
+
+/// `rcd.c:205` at one column, then `sqrf`: the body's lane tree, or the peeled tail's own tree.
+///
+/// `off` is `col - 3`, the loop's own iteration index, because `bufferH` starts at `col = 3`.
+#[inline]
+fn hp7_h(c: &[f32], indx: usize, off: usize, body_cols: usize) -> f32 {
+    let (m3, m2, m1, c0) = (c[indx - 3], c[indx - 2], c[indx - 1], c[indx]);
+    let (p1, p2, p3) = (c[indx + 1], c[indx + 2], c[indx + 3]);
+    let t = if off < body_cols {
+        hp7_h_lane(off & 3, m3, m2, m1, c0, p1, p2, p3)
+    } else {
+        hp7_h_tail(off - body_cols, m3, m2, m1, c0, p1, p2, p3)
+    };
+    sqrf(t)
 }
 
 /// The seven-tap high pass through `sqrf`, for a vertical window at `indx`.
@@ -599,11 +726,14 @@ fn run_tile(
 
     // Step 1.2 (rcd.c:194-219): three rolling vertical rows, `V0`/`V1`/`V2`.
     let mut buffer_h = [0.0f32; TILESIZE];
+    // `hp7_h` needs the column's position in the loop, not just its value, because gcc
+    // SLP-vectorises this loop and gives each lane a different tree (see `hp7_h_lane`).
+    let body_cols = hp7_h_body_cols(tile_cols);
     let (mut v0, mut v1, mut v2) = (0usize, 1usize, 2usize);
     for row in 4..tile_rows.saturating_sub(4) {
         for col in 3..tile_cols.saturating_sub(3) {
             let indx = row * TILESIZE + col;
-            buffer_h[col - 3] = hp7_h(&s.cfa, indx);
+            buffer_h[col - 3] = hp7_h(&s.cfa, indx, col - 3, body_cols);
         }
         for col in 4..tile_cols.saturating_sub(4) {
             let indx = (row + 1) * TILESIZE + col;

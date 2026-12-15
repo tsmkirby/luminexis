@@ -86,7 +86,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
-| RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to 4.2% of reconstructed lanes differing (98.7% ≤ 4 ULP), lane-keyed SLP transcription next; 63 ms vs dt 43 ms |
+| RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to 1.2% of reconstructed lanes differing (max 20 ULP), lane-keyed transcription continuing; 67 ms vs dt 43 ms |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
