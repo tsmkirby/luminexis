@@ -43,7 +43,7 @@ other two are the real app (`lx-app`, Slint, rendering through darktable). Sampl
 
 | Real app: Develop v2 shell (1920×1080) | Real app: colour touch (3×3 band mix shown at the pointer) |
 |---|---|
-| ![LUMINEXIS Develop in the Slint app](docs/ui/shots/p5-05-1920x1080.png) | ![Colour touch in the Slint app](docs/ui/shots/p5-05-colourtouch.png) |
+| ![LUMINEXIS Develop in the Slint app](docs/readme/app-develop-1920.png) | ![Colour touch in the Slint app](docs/readme/app-colour-touch.png) |
 
 ### 3. Touch the photo, see before you set
 Editing happens on the image as much as on sliders:
