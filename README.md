@@ -62,28 +62,14 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sigmoid, **GPU twin** | **1.7 ms** | 16 ms (OpenCL) |
 
 ## In progress
-- **Develop UI v2 overhaul:** Terra's two rounds were judged too conventional. Opus built the v2 prototype
-  (`prototypes/develop-v2.html`) with real per-pixel processing:
-  - a tone ribbon (a live histogram with five draggable zones);
-  - a colour ribbon (the photo's hue density with eight draggable bands);
-  - a lens at the pointer for tone and colour touch;
-  - the Live wheel with S/M/H grading and harmony advice;
-  - Compare characters, the variation strip, an edit river with thumbnails and branches, and the command bar.
-
-  Owner review 1 has been applied: Compare is a canvas-filling 2×2 grid; the strips sit in one compact row; the colour
-  strip is the primary Mixer; Shift+drag sets luminance and Alt is fine; no masks while editing; the edit river is a full-width
-  scrubbable river under the photo with pins and branches;
-  the Live wheel offers ChromaScope's six colour relationships (plus Auto), each with a fit score and a previewable move; on ultrawide screens (aspect > 1.9) the instruments
-  and a vertical edit river move to a left column, giving the photo the full height (2560×1080: 31% → 49% of the window). See `docs/ui/V2-DESIGN.md`.
-- **The GPU pipeline in the app:**
-  - the router, fallback and path logging are built (Sol, under verification);
-  - **live GPU frames wait on two ports:** darktable runs exposure **before** colorin and white balance (see the ADR-002
-    correction), so the GPU suffix starts after demosaic and needs **colorin (matrix)** and **channelmixerrgb** twins.
+- **The Develop UI v2 rebuild in Slint** (stage 1: layout, chrome and wiring) to the accepted prototype
+  `prototypes/develop-v2.html`.
 - **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
-- **The RAW side:** fixtures captured (87/88); ports next. colorin (matrix) is first, because the live GPU path needs it.
-- **toneequal and channelmixerrgb** (the modules behind Highlights/Shadows/Whites/Blacks and WB): dossiers reviewed
-  (approved with corrections); fixture capture next.
-
+- **colorin (matrix path):** escalated (lcms2 commit path, an input offset). It is on the critical path for live GPU
+  frames, with channelmixerrgb.
+- **RAW side:** rawprepare and temperature ports; fixtures for highlights, demosaic and colorin are captured.
+- **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
+- **Filmic rgb port.**
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.
 - `docs/ui/DEVELOP-UI.md`: the Develop UI definition and its principles.

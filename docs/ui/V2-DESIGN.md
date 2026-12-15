@@ -108,3 +108,11 @@ The production UI writes canonical semantic state; the engine owns pixel operati
     - the photo gets the full stage height.
   - A 3:2 photo on 32:9 is height-bound by nature, so the remaining side margins are not wasted chrome.
   - In the Slint app the same rule applies: aspect-driven placement of the instruments and river.
+
+## Status: accepted as the current iteration (owner, 2026-12-14)
+`prototypes/develop-v2.html` (published as "LUMINEXIS Develop", version 5) is the reference for the Slint rebuild.
+
+Requirement added (owner question): the Live wheel's S/M/H handles map to **colorbalancergb**
+`shadows_/midtones_/highlights_{C,H}` (and luminance) at **full range**: chroma 0..1, hard limits; darktable's UI soft
+range is 0..0.5 (`colorbalancergb.c:63-74,1914`). The wheel's outer ring is chroma 1.0. The prototype's small JS range
+was only an approximation.
