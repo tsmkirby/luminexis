@@ -135,3 +135,7 @@ workspace-write sandbox (cargo/rustc 1.100.1, `--offline`). The "no cargo in the
 - **Opus** re-runs the gates before every commit.
 - **The stalled Cursor runs** (P4-44, P4-48, P4-51, P4-53) were stopped. Their partial work stays in the tree for the
   Codex continuation.
+
+**Owner rule (2026-12-15): Sol never runs above medium reasoning effort.** `~/.codex/config.toml` defaults to
+`model_reasoning_effort = "medium"`. Every Codex launch also passes `-c model_reasoning_effort=medium` explicitly, so a
+config change cannot raise it.
