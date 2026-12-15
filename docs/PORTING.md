@@ -59,3 +59,11 @@ The dossier is reviewed (by Opus) before porting starts.
 - **Transcribing the lowering is allowed** (precedents: colorin `mat3inv`, channelmixerrgb, RCD) when it is recovered
   from evidence (disassembly, `-fdump-tree-optimized` GIMPLE, ablation of flags) and verified lane for lane. Guessing a
   lowering without that evidence is not allowed.
+
+## Hardware-defined instructions (Opus, 2026-12-15, from RCD P4-43)
+Where darktable's shipped build uses an approximate instruction (`rcpps`/`rsqrtps`), its output depends on the CPU's
+own lookup table.
+- Intel and AMD tables differ, so **darktable's own output differs between vendors**.
+- Ports reproduce the oracle machine's table as a constant (`ports/lx-op-demosaic-rcd/src/rcp_table.rs`, proven over
+  every input). LUMINEXIS is therefore deterministic on every CPU and equals darktable-on-Intel (i9-13900K).
+- Record each such site in the port's dossier.
