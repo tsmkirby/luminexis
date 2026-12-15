@@ -73,7 +73,8 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   Owner review 1 has been applied: Compare is a canvas-filling 2×2 grid; the strips sit in one compact row; the colour
   strip is the primary Mixer; Shift+drag sets luminance and Alt is fine; no masks while editing; the edit river is a full-width
   scrubbable river under the photo with pins and branches;
-  the Live wheel offers ChromaScope's six colour relationships (plus Auto), each with a fit score and a previewable move. See `docs/ui/V2-DESIGN.md`.
+  the Live wheel offers ChromaScope's six colour relationships (plus Auto), each with a fit score and a previewable move; on ultrawide screens (aspect > 1.9) the instruments
+  and a vertical edit river move to a left column, giving the photo the full height (2560×1080: 31% → 49% of the window). See `docs/ui/V2-DESIGN.md`.
 - **The GPU pipeline in the app:**
   - the router, fallback and path logging are built (Sol, under verification);
   - **live GPU frames wait on two ports:** darktable runs exposure **before** colorin and white balance (see the ADR-002

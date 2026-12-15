@@ -90,3 +90,21 @@ The production UI writes canonical semantic state; the engine owns pixel operati
     edit).
   - The prototype's fit and move are heuristics. In the app they come from `lx-chroma` (the ChromaScope port), which
     is bit-identical to the Python oracle.
+- **Resolution check and a wide layout** (owner on an ultrawide, 2026-12-14). Photo share of the window, measured
+  headless:
+
+  | Window | Before | After |
+  |---|---|---|
+  | 2560×1080 | 31% (1076×719) | 49% (1360×909) |
+  | 3440×1440 | 38% (1614×1079) | 52% (1899×1269) |
+  | 5120×1440 | 25% (1614×1079) | 35% (1899×1269) |
+  | 1920×1080 | 41% | unchanged |
+  | 1440×900 | 38% | unchanged |
+
+  - **Above an aspect of 1.9 (and ≥ 2200 px):**
+    - the tone and colour strips and the edit river move into a left column;
+    - **the river runs top to bottom**;
+    - the stage pills move into the top bar;
+    - the photo gets the full stage height.
+  - A 3:2 photo on 32:9 is height-bound by nature, so the remaining side margins are not wasted chrome.
+  - In the Slint app the same rule applies: aspect-driven placement of the instruments and river.

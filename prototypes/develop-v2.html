@@ -40,7 +40,26 @@ button,input,select{font:inherit;color:inherit}
 .iconbtn{width:30px;height:30px;display:grid;place-items:center;border-radius:var(--r1);border:1px solid transparent;background:none;cursor:pointer;color:var(--fg2)}
 .iconbtn:hover{background:var(--bg3)}.iconbtn[aria-pressed=true]{color:var(--accent);border-color:var(--accent-dim);background:var(--accent-dim)}
 svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-.stage{position:relative;background:var(--surround);overflow:hidden;min-height:0;transition:background .18s var(--ease)}
+.stage{grid-column:1;grid-row:2;position:relative;background:var(--surround);overflow:hidden;min-height:0;transition:background .18s var(--ease)}
+/* Wide layout (ultrawide, aspect > 1.9): instruments and the river move into a left column; the photo gets the full height. */
+.app.wide{grid-template-columns:320px minmax(0,1fr) 344px;grid-template-rows:48px minmax(0,1fr)}
+.app.wide .stage{grid-column:2;grid-row:2}
+.app.wide .side{grid-column:3;grid-row:2}
+.app.wide .deck{grid-column:1;grid-row:2;display:flex;flex-direction:column;border-top:0;border-right:1px solid var(--line);min-height:0}
+.app.wide .ribbons{grid-template-columns:1fr;gap:14px;padding:14px}
+.app.wide .rib{grid-template-columns:1fr;gap:6px}
+.app.wide .rib .lab{flex-direction:row;align-items:center;justify-content:space-between}
+.app.wide .rib canvas{height:72px}
+.app.wide .riverband{flex:1;min-height:0;grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr) auto;padding:12px 14px;align-items:stretch}
+.app.wide .rlab{flex-direction:row;justify-content:space-between;align-items:baseline}
+.app.wide .flow{height:auto;min-height:120px}
+.app.wide .flow svg{height:100%}
+.app.wide .rthumb{bottom:auto;left:50% !important}
+.app.wide .rollwrap{align-items:stretch}.app.wide .roll{justify-content:flex-start}
+.app.wide.focus{grid-template-columns:0 minmax(0,1fr) 0}.app.wide.focus .deck{display:none}
+.app.wide .frame{top:50%}
+.stagebar.intop{position:static;flex:0 1 auto;pointer-events:auto}
+.stagebar.intop .spacer{flex:0 0 10px}
 .frame{position:absolute;left:50%;top:calc(50% + 18px);transform:translate(-50%,-50%);box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .frame canvas{display:block}
 #before,#overlay{position:absolute;inset:0;pointer-events:none}
@@ -300,7 +319,7 @@ function render(s,out,keep){
   return performance.now()-t0;
 }
 const view=$("#view"), before=$("#before"), overlay=$("#overlay"), frame=$("#frame"), stage=$("#stage");
-function fitSize(img){const r=stage.getBoundingClientRect(); const mw=Math.max(200,r.width-40), mh=Math.max(150,r.height-72); const s=Math.min(mw/img.naturalWidth,mh/img.naturalHeight,1); return [Math.round(img.naturalWidth*s),Math.round(img.naturalHeight*s)];}
+function fitSize(img){const r=stage.getBoundingClientRect(); const wide=$("#app").classList.contains("wide"); const mw=Math.max(200,r.width-40), mh=Math.max(150,r.height-(wide?28:72)); const s=Math.min(mw/img.naturalWidth,mh/img.naturalHeight,1); return [Math.round(img.naturalWidth*s),Math.round(img.naturalHeight*s)];}
 function decode(img){
   [W,H]=fitSize(img); N=W*H;
   for(const c of [view,before,overlay]){c.width=W;c.height=H;c.style.width=W+"px";c.style.height=H+"px";}
@@ -326,14 +345,17 @@ function commit(label){const rec=store[P];
 function thumb(){const t=document.createElement("canvas"); t.width=156; t.height=104; const c=t.getContext("2d"); const s=Math.max(156/W,104/H); c.drawImage(view,(156-W*s)/2,(104-H*s)/2,W*s,H*s); return t.toDataURL("image/jpeg",0.8);}
 /* The edit river: time flows left to right along a winding channel; each edit is a node; branches fork off below. */
 let riverPts=[], scrubK=-1;
-function renderRiver(){const rec=store[P], flow=$("#flow"), svg=$("#flowsvg"); const w=Math.max(200,flow.getBoundingClientRect().width), H0=30;
+let VERT=false;
+function renderRiver(){const rec=store[P], flow=$("#flow"), svg=$("#flowsvg"); const fr=flow.getBoundingClientRect(); VERT=$("#app").classList.contains("wide");
+  const len=VERT?Math.max(120,fr.height):Math.max(200,fr.width), H0=VERT?Math.round(fr.width/2)-30:30;
   const all=rec.hist.length, br=(rec.branch&&rec.branch.length)?rec.branch:[]; const total=Math.max(all+br.length,2);
-  const gap=Math.min(72,(w-24)/(total-1)); const X=k=>12+k*gap, Y=k=>H0+Math.sin(k*0.9)*5;
-  riverPts=rec.hist.map((h,k)=>({x:X(k),y:Y(k),k,h,br:false}));
-  const bp=br.map((h,j)=>({x:X(rec.idx+1+j),y:Y(rec.idx+1+j)+17,k:j,h,br:true}));
-  const path=pts=>pts.map((p,i)=>i?`C${(pts[i-1].x+p.x)/2} ${pts[i-1].y} ${(pts[i-1].x+p.x)/2} ${p.y} ${p.x} ${p.y}`:`M${p.x} ${p.y}`).join(" ");
+  const gap=Math.min(VERT?56:72,(len-24)/(total-1)); const A=k=>12+k*gap, B=k=>H0+Math.sin(k*0.9)*5;
+  const pt=(a,b)=>VERT?{x:b,y:a}:{x:a,y:b};
+  riverPts=rec.hist.map((h,k)=>Object.assign(pt(A(k),B(k)),{k,h,br:false}));
+  const bp=br.map((h,j)=>Object.assign(pt(A(rec.idx+1+j),B(rec.idx+1+j)+22),{k:j,h,br:true}));
+  const path=pts=>pts.map((p,i)=>{if(!i) return `M${p.x} ${p.y}`; const q=pts[i-1]; return VERT?`C${q.x} ${(q.y+p.y)/2} ${p.x} ${(q.y+p.y)/2} ${p.x} ${p.y}`:`C${(q.x+p.x)/2} ${q.y} ${(q.x+p.x)/2} ${p.y} ${p.x} ${p.y}`;}).join(" ");
   const cur=riverPts.slice(0,rec.idx+1), fut=riverPts.slice(rec.idx);
-  let s=`<path d="M0 ${H0} L${w} ${H0}" stroke="#1f1f1f" stroke-width="14" stroke-linecap="round" fill="none"/>`;
+  let s=VERT?`<path d="M${H0} 0 L${H0} ${len}" stroke="#1f1f1f" stroke-width="14" stroke-linecap="round" fill="none"/>`:`<path d="M0 ${H0} L${len} ${H0}" stroke="#1f1f1f" stroke-width="14" stroke-linecap="round" fill="none"/>`;
   if(bp.length){const fork=[riverPts[rec.idx]].concat(bp); s+=`<path d="${path(fork)}" stroke="#3a3a3a" stroke-width="2" stroke-dasharray="4 4" fill="none"/>`;}
   if(fut.length>1) s+=`<path d="${path(fut)}" stroke="#3a3a3a" stroke-width="2" fill="none"/>`;
   if(cur.length>1) s+=`<path d="${path(cur)}" stroke="#6aa8ff" stroke-width="2.5" fill="none"/>`;
@@ -342,16 +364,16 @@ function renderRiver(){const rec=store[P], flow=$("#flow"), svg=$("#flowsvg"); c
     if(rec.pins.has(p.k)) s+=`<rect x="${p.x-4}" y="${p.y-17}" width="8" height="8" transform="rotate(45 ${p.x} ${p.y-13})" fill="#e9a13b"/>`;
     s+=`<circle cx="${p.x}" cy="${p.y}" r="${isCur?6.5:4}" fill="${isCur?"#6aa8ff":past?"#cfdfff":"#2a2a2a"}" stroke="${isCur?"#0c0c0c":"#555"}" stroke-width="${isCur?2.5:1}"/>`;
     if(p.k===scrubK) s+=`<circle cx="${p.x}" cy="${p.y}" r="9" fill="none" stroke="#ececec" stroke-width="1.5"/>`;});
-  const last=riverPts[riverPts.length-1]; if(last) s+=`<text x="${Math.min(w-4,last.x+12)}" y="${last.y+4}" fill="#6e6e6e" font-size="10.5" font-family="Geist Mono, monospace">${rec.hist.length} edit${rec.hist.length>1?"s":""}${bp.length?" · branch "+bp.length:""}</text>`;
+  const last=riverPts[riverPts.length-1]; if(last) s+=VERT?`<text x="${last.x+14}" y="${last.y+4}" fill="#6e6e6e" font-size="10.5" font-family="Geist Mono, monospace">${rec.hist[rec.idx].label}</text>`:`<text x="${Math.min(len-4,last.x+12)}" y="${last.y+4}" fill="#6e6e6e" font-size="10.5" font-family="Geist Mono, monospace">${rec.hist.length} edit${rec.hist.length>1?"s":""}${bp.length?" · branch "+bp.length:""}</text>`;
   svg.innerHTML=s; riverPts=riverPts.concat(bp);}
-function nearest(x){let best=null,bd=1e9; riverPts.forEach(p=>{const d=Math.abs(p.x-x); if(d<bd){bd=d;best=p;}}); return bd<40?best:null;}
+function nearest(v){let best=null,bd=1e9; riverPts.forEach(p=>{const d=Math.abs((VERT?p.y:p.x)-v); if(d<bd){bd=d;best=p;}}); return bd<40?best:null;}
 const flowEl=$("#flow"), rth=$("#rthumb");
-flowEl.onpointermove=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(e.clientX-r.left); if(!p){flowEl.onpointerleave(); return;}
+flowEl.onpointermove=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(VERT?e.clientY-r.top:e.clientX-r.left); if(!p){flowEl.onpointerleave(); return;}
   const key=(p.br?"b":"")+p.k; if(rth.dataset.key===key) return; rth.dataset.key=key; scrubK=p.br?-1:p.k;
-  rth.hidden=false; rth.style.left=Math.max(66,Math.min(r.width-66,p.x))+"px"; const im=rth.querySelector("img"); if(p.h.thumb) im.src=p.h.thumb; else im.removeAttribute("src");
+  rth.hidden=false; if(VERT){rth.style.top=Math.max(0,p.y-110)+"px";} else rth.style.left=Math.max(66,Math.min(r.width-66,p.x))+"px"; const im=rth.querySelector("img"); if(p.h.thumb) im.src=p.h.thumb; else im.removeAttribute("src");
   rth.querySelector("span").textContent=(p.br?"branch · ":"")+p.h.label; preview=clone(p.h.st); paint(); showPrev((p.br?"branch · ":"")+p.h.label); renderRiver();};
 flowEl.onpointerleave=()=>{rth.hidden=true; rth.dataset.key=""; scrubK=-1; if(preview){preview=null; paint();} showPrev(null); renderRiver();};
-flowEl.onclick=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(e.clientX-r.left); if(!p) return; const rec=store[P];
+flowEl.onclick=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(VERT?e.clientY-r.top:e.clientX-r.left); if(!p) return; const rec=store[P];
   if(p.br){const tail=rec.hist.slice(rec.idx+1), base=rec.idx; rec.hist=rec.hist.slice(0,base+1).concat(rec.branch); rec.branch=tail.length?tail:null; rec.idx=base+1+p.k;}
   else rec.idx=p.k;
   st=clone(rec.hist[rec.idx].st); rec.st=st; preview=null; showPrev(null); rth.hidden=true; renderRiver(); paint(); toast("Returned to: "+rec.hist[rec.idx].label);};
@@ -401,7 +423,7 @@ function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("
   set("light",sumL,"As shot · no changes"); set("colour",sumC,"no changes"); set("render",[],CHARS.find(c=>c.id===s.char).n);
   const n=sumL.length+COLOUR.filter(k=>s[k]).length+nm+(s.char!=="sigmoid"?1:0)+(["S","M","H"].some(k=>s.grade[k][0]||s.grade[k][1])?1:0); $("#count").textContent=n?`${n} changed`:"no changes";}
 const toneRib=$("#toneRib"), hueRib=$("#hueRib"); let hoverZone=null, hoverBand=null, mode="s";
-function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
+function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=$("#app").classList.contains("wide")?72:50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
 const evX=(e,w)=>(e+8)/11.2*w;
 function drawRibbons(){if(!SY) return; const s=preview||st;
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
@@ -415,7 +437,8 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
   ZONES.forEach((z,i)=>{const x0=evX(z.a,w), x1=evX(z.b,w), v=s[z.k], vt=z.k==="ev"?v/3*100:v, on=Math.abs(v)>1e-9;
     if(i<4){c.strokeStyle="#2b2b2b"; c.beginPath(); c.moveTo(x1+.5,0); c.lineTo(x1+.5,h); c.stroke();}
     const y=h/2+4-vt/100*(h/2-8); c.strokeStyle=on?"#6aa8ff":"rgba(255,255,255,.28)"; c.lineWidth=2; c.beginPath(); c.moveTo(x0+6,y); c.lineTo(x1-6,y); c.stroke(); c.lineWidth=1;
-    c.font="500 10.5px 'Instrument Sans', system-ui"; c.fillStyle=hoverZone===i?"#ececec":"#8c8c8c"; c.fillText(z.n,x0+6,4);
+    c.font="500 10.5px 'Instrument Sans', system-ui"; c.fillStyle=hoverZone===i?"#ececec":"#8c8c8c";
+    const lab=(x1-x0)<c.measureText(z.n).width+14?{Blacks:"Blk",Shadows:"Shd",Exposure:"Exp",Highlights:"Hi",Whites:"Wh"}[z.n]:z.n; c.fillText(lab,x0+6,4);
     if(on){const t=fmt(z.k,v); c.font="10.5px 'Geist Mono', monospace"; c.fillStyle="#6aa8ff"; c.fillText(t,x1-6-c.measureText(t).width,4);}});
   if(lo>N/400){c.fillStyle="#4f8cff"; c.fillRect(0,0,3,h);} if(hi>N/400){c.fillStyle="#ff6a5c"; c.fillRect(w-3,0,3,h);}
   [w,h]=ribSize(hueRib); c=hueRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
@@ -590,8 +613,13 @@ document.addEventListener("keyup",e=>{if(e.key==="\\"&&holdBefore){holdBefore=fa
 function toggleFocus(){const a=$("#app"); a.classList.toggle("focus"); $("#focusbtn").setAttribute("aria-pressed",a.classList.contains("focus")); setTimeout(relayout,40);}
 $("#focusbtn").onclick=toggleFocus;
 let tt; function toast(t){const el=$("#toast"); el.textContent=t; el.classList.add("on"); clearTimeout(tt); tt=setTimeout(()=>el.classList.remove("on"),1700);}
-function relayout(){const rec=store[P]; if(rec&&rec.img){decode(rec.img); paint(); renderRiver();}}
+function applyLayout(){const wide=innerWidth/innerHeight>1.9&&innerWidth>=2200; $("#app").classList.toggle("wide",wide);
+  const sb=$(".stagebar"), top=$(".top");
+  if(wide&&sb.parentElement!==top){top.insertBefore(sb,top.querySelector(".spacer")); sb.classList.add("intop");}
+  else if(!wide&&sb.parentElement===top){stage.appendChild(sb); sb.classList.remove("intop");} const sv=$("#flowsvg"); sv.setAttribute("height",$("#app").classList.contains("wide")?"100%":"64");}
+function relayout(){applyLayout(); const rec=store[P]; if(rec&&rec.img){decode(rec.img); paint(); renderRiver();}}
 let rz; window.addEventListener("resize",()=>{clearTimeout(rz); rz=setTimeout(relayout,140);});
+applyLayout();
 buildCards();
 PHOTOS.forEach((p,i)=>{const b=document.createElement("button"); b.title=p.name; b.innerHTML=`<img alt="${p.name}" src="${p.src}">`; b.onclick=()=>loadPhoto(i); $("#roll").appendChild(b);});
 $("#rollinfo").textContent="3 photos · CC0 sample set";
