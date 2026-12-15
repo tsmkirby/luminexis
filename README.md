@@ -112,6 +112,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - highlights: the remaining modes;
   - toneequal and channelmixerrgb ports;
   - RCD demosaic.
+- **Masks** (`docs/design/MASKS.md`): GreyCard's mask shapes and composition are in `lx-mask` (6/6 tests); next is a
+  GPU local layer.
 - **Design, decided:**
   - **Tone curve** (`docs/design/TONE-CURVE.md`): Lightroom-style parametric, point and RGB controls on darktable's
     rgbcurve engine (preserve-colour norms, independent RGB), using GreyCard's parametric maths.
@@ -140,6 +142,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - `lx-dtbridge`: the darktable bridge;
   - `lx-pipe`: live swaps, and the native GPU editing pipeline (`src/gpu`);
   - `lx-chroma`: ChromaScope analysis;
+  - `lx-mask`: mask shapes and composition, lifted from GreyCard (CPU reference);
   - `lx-core`.
 - `ports/`: the Rust ports of darktable modules, with their oracle tests (the fixtures are not included), and `lx-par`
   (threading).
