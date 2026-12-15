@@ -1,5 +1,8 @@
 //! CPU port of darktable 5.6.2 `rgbcurve` processing (GPL-3.0-or-later).
-//! Curve types follow `common/curve_tools.c`; pixels are independent and may be chunked in parallel.
+//! Curve types follow `common/curve_tools.c`. Pixels are independent; `lx_par`
+//! chunks them after the curves are built. `LX_THREADS=1` is the single loop.
+
+pub use lx_par::threads as kernel_threads;
 
 pub const MODULE_VERSION: u32 = 1;
 pub const MAX_NODES: usize = 20;
@@ -348,30 +351,33 @@ pub fn process(
         make_curve(params, 2),
     ];
     let mut out = vec![0.0; input.len()];
-    for (src, dst) in input.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        match params.curve_autoscale {
-            Autoscale::ManualRgb => {
-                for c in 0..3 {
-                    dst[c] = apply(&curves[c], src[c]);
+    lx_par::par_bands_mut(&mut out, 4, 1_024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let src = &input[(i0 + i) * 4..(i0 + i) * 4 + 4];
+            match params.curve_autoscale {
+                Autoscale::ManualRgb => {
+                    for c in 0..3 {
+                        dst[c] = apply(&curves[c], src[c]);
+                    }
+                }
+                Autoscale::AutomaticRgb if params.preserve_colors == PreserveColors::None => {
+                    for c in 0..3 {
+                        dst[c] = apply(&curves[0], src[c]);
+                    }
+                }
+                Autoscale::AutomaticRgb => {
+                    let lum = norm(src, params.preserve_colors, work_profile);
+                    let mut ratio = 1.0;
+                    if lum > 0.0 {
+                        ratio = apply(&curves[0], lum) / lum;
+                    }
+                    for c in 0..3 {
+                        dst[c] = ratio * src[c];
+                    }
                 }
             }
-            Autoscale::AutomaticRgb if params.preserve_colors == PreserveColors::None => {
-                for c in 0..3 {
-                    dst[c] = apply(&curves[0], src[c]);
-                }
-            }
-            Autoscale::AutomaticRgb => {
-                let lum = norm(src, params.preserve_colors, work_profile);
-                let mut ratio = 1.0;
-                if lum > 0.0 {
-                    ratio = apply(&curves[0], lum) / lum;
-                }
-                for c in 0..3 {
-                    dst[c] = ratio * src[c];
-                }
-            }
+            dst[3] = src[3];
         }
-        dst[3] = src[3];
-    }
+    });
     out
 }

@@ -1,6 +1,7 @@
 ﻿//! CPU port of darktable 5.6.2 `agx` (module params v7).
 //!
-//! Scalar f32, in the s4 Release operation order (`-O3 -ffast-math`, SSE2, no FMA). No optimisation.
+//! Scalar f32, in the s4 Release operation order (`-O3 -ffast-math`, SSE2, no FMA).
+//! Pixels are independent; `lx_par` splits them. `LX_THREADS=1` is the single loop.
 //!
 //! The oracle is `spikes/s4_dt_build/install/lib/darktable/plugins/libagx.dll`:
 //! `commit_params` RVA `0x88e0`, `_calculate_tone_mapping_params` RVA `0x1b50`,
@@ -11,6 +12,8 @@
 //! `powf`, `log2f`, `fminf`, `fmaxf`, `remainderf`, `atan2f` are the UCRT imports those DLLs tail-call; Rust's own
 //! `f32` functions do not reproduce them. `sqrtf` is folded to `sqrtss` (Rust `f32::sqrt`) and `floorf` to a
 //! `cvttss2si` sequence (see `floor_f`).
+
+pub use lx_par::threads as kernel_threads;
 
 /// UCRT math, the same imports `libagx.dll` and `libdarktable.dll` tail-call.
 mod crt {
@@ -1105,30 +1108,32 @@ pub fn process(d: &Data, pipe_work: &'static Profile, input: &[f32], pixels: usi
     // Hoisted reciprocals (see the loop prologue at +0x2A0).
     let inv_range_in_ev = 1.0 / t.range_in_ev;
 
-    for i in 0..pixels {
-        let k = i * 4;
-        let mut sanitised_in = [0.0f32; 4];
-        for c in 0..4 {
-            sanitised_in[c] = sanitise(input[k + c]);
+    lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let k = (i0 + i) * 4;
+            let mut sanitised_in = [0.0f32; 4];
+            for c in 0..4 {
+                sanitised_in[c] = sanitise(input[k + c]);
+            }
+            let px = [sanitised_in[0], sanitised_in[1], sanitised_in[2]];
+
+            let mut base_rgb = if base_working_same_profile {
+                px
+            } else {
+                apply(&pipe_to_base, px)
+            };
+            compress_into_gamut(&mut base_rgb);
+
+            let mut rendering = apply(&base_to_rendering, base_rgb);
+            agx_tone_mapping(&mut rendering, t, &rendering_to_xyz, inv_range_in_ev);
+
+            let rgb = apply(&rendering_to_pipe, rendering);
+            dst[0] = rgb[0];
+            dst[1] = rgb[1];
+            dst[2] = rgb[2];
+            dst[3] = sanitised_in[3];
         }
-        let px = [sanitised_in[0], sanitised_in[1], sanitised_in[2]];
-
-        let mut base_rgb = if base_working_same_profile {
-            px
-        } else {
-            apply(&pipe_to_base, px)
-        };
-        compress_into_gamut(&mut base_rgb);
-
-        let mut rendering = apply(&base_to_rendering, base_rgb);
-        agx_tone_mapping(&mut rendering, t, &rendering_to_xyz, inv_range_in_ev);
-
-        let rgb = apply(&rendering_to_pipe, rendering);
-        out[k] = rgb[0];
-        out[k + 1] = rgb[1];
-        out[k + 2] = rgb[2];
-        out[k + 3] = sanitised_in[3];
-    }
+    });
 }
 
 

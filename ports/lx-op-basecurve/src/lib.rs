@@ -1,5 +1,10 @@
 //! CPU port of darktable 5.6.2 base curve (module params v6).
 //!
+//! Per-pixel curve application is split across `lx_par`. The exposure-fusion
+//! pyramid still walks exposures from coarse to fine in order; only the pixels
+//! inside one exposure run together. The 5-tap blur sum stays in tap order.
+//! `LX_THREADS=1` runs each of those loops on the caller.
+//!
 //! Scalar f32 throughout, in the `-O3 -ffast-math` operation order the s4 build
 //! emitted (baseline SSE2, no FMA), not the source order. Two independent inputs
 //! for that order are `docs/ports/basecurve.md` and the disassembly of
@@ -12,6 +17,8 @@
 //!
 //! `powf`, `exp2f`, `logf`, `fmaxf`, `fminf` are the UCRT imports those DLLs
 //! tail-call; Rust's own `f32` methods do not reproduce them.
+
+pub use lx_par::threads as kernel_threads;
 
 /// UCRT math, the same imports `libbasecurve.dll` / `libdarktable.dll` tail-call.
 mod crt {
@@ -627,18 +634,20 @@ fn rgb_norm(inp: [f32; 3], norm: i32, profile: Option<&WorkProfile>) -> f32 {
 
 /// `apply_legacy_curve` (`basecurve.c:988`, kernel RVA `0x1840`).
 fn apply_legacy_curve(input: &[f32], out: &mut [f32], npixels: usize, mul: f32, d: &Data) {
-    for k in 0..npixels {
-        let o = k * 4;
-        for i in 0..3 {
-            let f = input[o + i] * mul;
-            out[o + i] = if f < 1.0 {
-                crt::max(d.table[clamp_lut(f2i(f * C65536))], 0.0)
-            } else {
-                crt::max(eval_exp(&d.unbounded_coeffs, f), 0.0)
-            };
+    lx_par::par_bands_mut(&mut out[..npixels * 4], 4, 1_024, |k0, band| {
+        for (i, px) in band.chunks_exact_mut(4).enumerate() {
+            let o = (k0 + i) * 4;
+            for c in 0..3 {
+                let f = input[o + c] * mul;
+                px[c] = if f < 1.0 {
+                    crt::max(d.table[clamp_lut(f2i(f * C65536))], 0.0)
+                } else {
+                    crt::max(eval_exp(&d.unbounded_coeffs, f), 0.0)
+                };
+            }
+            px[3] = input[o + 3];
         }
-        out[o + 3] = input[o + 3];
-    }
+    });
 }
 
 /// `apply_curve` (`basecurve.c:1015`, kernel RVA `0x1a70`).
@@ -651,24 +660,26 @@ fn apply_curve(
     d: &Data,
     profile: Option<&WorkProfile>,
 ) {
-    for k in 0..npixels {
-        let o = k * 4;
-        let px = [input[o], input[o + 1], input[o + 2]];
-        let lum = mul * rgb_norm(px, preserve_colors, profile);
-        let mut ratio = 1.0f32;
-        if lum > 0.0 {
-            let curve_lum = if lum < 1.0 {
-                d.table[clamp_lut(f2i(lum * C65536))]
-            } else {
-                eval_exp(&d.unbounded_coeffs, lum)
-            };
-            ratio = mul * curve_lum / lum;
+    lx_par::par_bands_mut(&mut out[..npixels * 4], 4, 1_024, |k0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let o = (k0 + i) * 4;
+            let px = [input[o], input[o + 1], input[o + 2]];
+            let lum = mul * rgb_norm(px, preserve_colors, profile);
+            let mut ratio = 1.0f32;
+            if lum > 0.0 {
+                let curve_lum = if lum < 1.0 {
+                    d.table[clamp_lut(f2i(lum * C65536))]
+                } else {
+                    eval_exp(&d.unbounded_coeffs, lum)
+                };
+                ratio = mul * curve_lum / lum;
+            }
+            for c in 0..3 {
+                dst[c] = crt::max(ratio * px[c], 0.0);
+            }
+            dst[3] = input[o + 3];
         }
-        for c in 0..3 {
-            out[o + c] = crt::max(ratio * px[c], 0.0);
-        }
-        out[o + 3] = input[o + 3];
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -696,106 +707,126 @@ fn exposure_increment(stops: f32, e: i32, fusion: i32, bias: f32) -> f32 {
 
 /// `compute_features` (`basecurve.c:1049`), in source order.
 fn compute_features(col: &mut [f32], npixels: usize) {
-    for k in 0..npixels {
-        let x = k * 4;
-        let (r, g, b) = (col[x], col[x + 1], col[x + 2]);
-        let max = crt::max(r, crt::max(g, b));
-        let min = crt::min(r, crt::min(g, b));
-        let sat = C0_1 + C0_1 * (max - min) / crt::max(C1E_4, max);
+    lx_par::par_bands_mut(&mut col[..npixels * 4], 4, 1_024, |_, band| {
+        for px in band.chunks_exact_mut(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            let max = crt::max(r, crt::max(g, b));
+            let min = crt::min(r, crt::min(g, b));
+            let sat = C0_1 + C0_1 * (max - min) / crt::max(C1E_4, max);
 
-        let c = C0_54;
-        let mut v = (r - c).abs();
-        v = crt::max((g - c).abs(), v);
-        v = crt::max((b - c).abs(), v);
-        let var = HALF;
-        let e = C0_2 + fast_expf(-v * v / (var * var));
-        col[x + 3] = sat * e;
+            let c = C0_54;
+            let mut v = (r - c).abs();
+            v = crt::max((g - c).abs(), v);
+            v = crt::max((b - c).abs(), v);
+            let var = HALF;
+            let e = C0_2 + fast_expf(-v * v / (var * var));
+            px[3] = sat * e;
+        }
+    });
+}
+
+/// Horizontal pass of the separable blur, one row. `tmp_row` is that row of the
+/// zeroed scratch buffer. Input indices are the original absolute expressions.
+fn blur_row_h(input: &[f32], tmp_row: &mut [f32], j: usize, wd: usize, w: &[f32; 5]) {
+    let row = j * wd;
+    for i in 0..2.min(wd) {
+        for ii in 0..5 {
+            let d = ii as i32 - 2;
+            let src = (-((i as i32) + d)).max((i as i32) + d) as usize;
+            let dst = 4 * i;
+            let s = 4 * (row + src);
+            for c in 0..4 {
+                tmp_row[dst + c] += input[s + c] * w[ii];
+            }
+        }
+    }
+    for i in 2..wd.saturating_sub(2) {
+        for ii in 0..5 {
+            let d = ii as i32 - 2;
+            let dst = 4 * i;
+            let s = 4 * (((row + i) as i32 + d) as usize);
+            for c in 0..4 {
+                tmp_row[dst + c] += input[s + c] * w[ii];
+            }
+        }
+    }
+    for i in wd.saturating_sub(2)..wd {
+        for ii in 0..5 {
+            let d = ii as i32 - 2;
+            let v = (i as i32) + d;
+            let src = v.min(wd as i32 - (v - wd as i32 + 1)) as usize;
+            let dst = 4 * i;
+            let s = 4 * (row + src);
+            for c in 0..4 {
+                tmp_row[dst + c] += input[s + c] * w[ii];
+            }
+        }
+    }
+}
+
+/// Vertical pass, one column. `output` and `tmp` are the full images.
+/// Each column writes only `4 * (j * wd + i) + c`, so columns do not alias.
+unsafe fn blur_column_v(output: *mut f32, tmp: *const f32, i: usize, wd: usize, ht: usize, w: &[f32; 5]) {
+    for j in 0..2.min(ht) {
+        for jj in 0..5 {
+            let d = jj as i32 - 2;
+            let src = (-((j as i32) + d)).max((j as i32) + d) as usize;
+            let dst = 4 * (j * wd + i);
+            let s = 4 * (src * wd + i);
+            for c in 0..4 {
+                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
+            }
+        }
+    }
+    for j in 2..ht.saturating_sub(2) {
+        for jj in 0..5 {
+            let d = jj as i32 - 2;
+            let dst = 4 * (j * wd + i);
+            let s = 4 * (((j as i32 + d) as usize) * wd + i);
+            for c in 0..4 {
+                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
+            }
+        }
+    }
+    for j in ht.saturating_sub(2)..ht {
+        for jj in 0..5 {
+            let d = jj as i32 - 2;
+            let v = (j as i32) + d;
+            let src = v.min(ht as i32 - (v - ht as i32 + 1)) as usize;
+            let dst = 4 * (j * wd + i);
+            let s = 4 * (src * wd + i);
+            for c in 0..4 {
+                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
+            }
+        }
     }
 }
 
 /// The separable [1,4,6,4,1]/16 blur (`basecurve.c:1076`, kernels RVA `0x2f70`
 /// and `0x32a0`), with the source's absolute-coordinate mirror on both edges.
+/// Rows of the horizontal pass are independent, then columns of the vertical
+/// pass. The 5-tap sum inside a pixel stays in tap order.
 fn gauss_blur(input: &[f32], output: &mut [f32], wd: usize, ht: usize) {
+    if wd == 0 || ht == 0 {
+        return;
+    }
     let w = [C0_0625, C0_25, C0_375, C0_25, C0_0625];
     let mut tmp = vec![0.0f32; 4 * wd * ht];
+    let row_floats = wd * 4;
+    lx_par::par_bands_mut(&mut tmp, row_floats, 1, |j0, band| {
+        for (r, tmp_row) in band.chunks_exact_mut(row_floats).enumerate() {
+            blur_row_h(input, tmp_row, j0 + r, wd, &w);
+        }
+    });
 
-    for j in 0..ht {
-        let row = j * wd;
-        // Left borders: MAX(-i-ii, i+ii).
-        for i in 0..2.min(wd) {
-            for ii in 0..5 {
-                let d = ii as i32 - 2;
-                let src = (-((i as i32) + d)).max((i as i32) + d) as usize;
-                let dst = 4 * (row + i);
-                let s = 4 * (row + src);
-                for c in 0..4 {
-                    tmp[dst + c] += input[s + c] * w[ii];
-                }
-            }
-        }
-        for i in 2..wd.saturating_sub(2) {
-            for ii in 0..5 {
-                let d = ii as i32 - 2;
-                let dst = 4 * (row + i);
-                let s = 4 * (((row + i) as i32 + d) as usize);
-                for c in 0..4 {
-                    tmp[dst + c] += input[s + c] * w[ii];
-                }
-            }
-        }
-        // Right borders: MIN(i+ii, wd-(i+ii-wd+1)).
-        for i in wd.saturating_sub(2)..wd {
-            for ii in 0..5 {
-                let d = ii as i32 - 2;
-                let v = (i as i32) + d;
-                let src = v.min(wd as i32 - (v - wd as i32 + 1)) as usize;
-                let dst = 4 * (row + i);
-                let s = 4 * (row + src);
-                for c in 0..4 {
-                    tmp[dst + c] += input[s + c] * w[ii];
-                }
-            }
-        }
-    }
-
-    for v in output[..4 * wd * ht].iter_mut() {
-        *v = 0.0;
-    }
-    for i in 0..wd {
-        for j in 0..2.min(ht) {
-            for jj in 0..5 {
-                let d = jj as i32 - 2;
-                let src = (-((j as i32) + d)).max((j as i32) + d) as usize;
-                let dst = 4 * (j * wd + i);
-                let s = 4 * (src * wd + i);
-                for c in 0..4 {
-                    output[dst + c] += tmp[s + c] * w[jj];
-                }
-            }
-        }
-        for j in 2..ht.saturating_sub(2) {
-            for jj in 0..5 {
-                let d = jj as i32 - 2;
-                let dst = 4 * (j * wd + i);
-                let s = 4 * (((j as i32 + d) as usize) * wd + i);
-                for c in 0..4 {
-                    output[dst + c] += tmp[s + c] * w[jj];
-                }
-            }
-        }
-        for j in ht.saturating_sub(2)..ht {
-            for jj in 0..5 {
-                let d = jj as i32 - 2;
-                let v = (j as i32) + d;
-                let src = v.min(ht as i32 - (v - ht as i32 + 1)) as usize;
-                let dst = 4 * (j * wd + i);
-                let s = 4 * (src * wd + i);
-                for c in 0..4 {
-                    output[dst + c] += tmp[s + c] * w[jj];
-                }
-            }
-        }
-    }
+    let n = 4 * wd * ht;
+    output[..n].fill(0.0);
+    let out_addr = output.as_mut_ptr() as usize;
+    let tmp_addr = tmp.as_ptr() as usize;
+    // Columns are disjoint. `tmp` is not written again. The two buffers do not alias.
+    lx_par::par_index(wd, 16, move |i| unsafe {
+        blur_column_v(out_addr as *mut f32, tmp_addr as *const f32, i, wd, ht, &w);
+    });
 }
 
 /// `gauss_expand` (`basecurve.c:1123`, kernel RVA `0x3670`): 4x the coarse
@@ -837,9 +868,12 @@ fn gauss_reduce(input: &[f32], coarse: &mut [f32], detail: Option<&mut [f32]>, w
     }
     if let Some(detail) = detail {
         gauss_expand(coarse, detail, wd, ht);
-        for k in 0..wd * ht * 4 {
-            detail[k] = input[k] - detail[k];
-        }
+        let n = wd * ht * 4;
+        lx_par::zip_chunks_mut(&input[..n], &mut detail[..n], 4_096, |src, dst| {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d = *s - *d;
+            }
+        });
     }
 }
 
@@ -898,11 +932,16 @@ pub fn process_fusion(
             gauss_reduce(&head[0], &mut tail[0], Some(out), wd, ht);
         }
         // Weight times the Laplacian magnitude: `.1f + sqrtf(r^2 + g^2 + b^2)`
-        // in source order.
-        for k in 0..npixels {
-            let x = k * 4;
-            let l = ((out[x] * out[x] + out[x + 1] * out[x + 1]) + out[x + 2] * out[x + 2]).sqrt();
-            col[0][x + 3] *= C0_1 + l;
+        // in source order. Pixels are independent; exposures stay in order outside.
+        {
+            let lap = &out[..npixels * 4];
+            lx_par::par_bands_mut(&mut col[0][..npixels * 4], 4, 256, |k0, band| {
+                for (i, px) in band.chunks_exact_mut(4).enumerate() {
+                    let x = (k0 + i) * 4;
+                    let l = ((lap[x] * lap[x] + lap[x + 1] * lap[x + 1]) + lap[x + 2] * lap[x + 2]).sqrt();
+                    px[3] *= C0_1 + l;
+                }
+            });
         }
 
         let (mut w, mut h) = (wd, ht);
@@ -924,20 +963,24 @@ pub fn process_fusion(
             }
             let n = w * h;
             let coarsest = k == num_levels - 1;
-            for x in 0..n {
-                let q = x * 4;
-                let weight = col[k][q + 3];
-                if coarsest {
-                    for c in 0..3 {
-                        comb[k][q + c] += weight * col[k][q + c];
+            let src = &col[k][..n * 4];
+            let expanded = &out[..n * 4];
+            lx_par::par_bands_mut(&mut comb[k][..n * 4], 4, 256, |x0, band| {
+                for (i, px) in band.chunks_exact_mut(4).enumerate() {
+                    let q = (x0 + i) * 4;
+                    let weight = src[q + 3];
+                    if coarsest {
+                        for c in 0..3 {
+                            px[c] += weight * src[q + c];
+                        }
+                    } else {
+                        for c in 0..3 {
+                            px[c] += weight * (src[q + c] - expanded[q + c]);
+                        }
                     }
-                } else {
-                    for c in 0..3 {
-                        comb[k][q + c] += weight * (col[k][q + c] - out[q + c]);
-                    }
+                    px[3] += weight;
                 }
-                comb[k][q + 3] += weight;
-            }
+            });
         }
     }
 
@@ -949,31 +992,40 @@ pub fn process_fusion(
             h = (h - 1) / 2 + 1;
         }
         let n = w * h;
-        for x in 0..n {
-            let q = x * 4;
-            if comb[k][q + 3] > C1E_8 {
-                for c in 0..3 {
-                    comb[k][q + c] /= comb[k][q + 3];
+        lx_par::par_bands_mut(&mut comb[k][..n * 4], 4, 256, |_, band| {
+            for px in band.chunks_exact_mut(4) {
+                if px[3] > C1E_8 {
+                    for c in 0..3 {
+                        px[c] /= px[3];
+                    }
                 }
             }
-        }
+        });
         if k < num_levels - 1 {
             gauss_expand(&comb[k + 1], out, w, h);
-            for x in 0..n {
-                let q = x * 4;
-                for c in 0..3 {
-                    comb[k][q + c] += out[q + c];
+            let expanded = &out[..n * 4];
+            lx_par::par_bands_mut(&mut comb[k][..n * 4], 4, 256, |x0, band| {
+                for (i, px) in band.chunks_exact_mut(4).enumerate() {
+                    let q = (x0 + i) * 4;
+                    for c in 0..3 {
+                        px[c] += expanded[q + c];
+                    }
                 }
-            }
+            });
         }
     }
 
-    for k in 0..npixels {
-        let q = k * 4;
-        out[q] = crt::max(comb[0][q], 0.0);
-        out[q + 1] = crt::max(comb[0][q + 1], 0.0);
-        out[q + 2] = crt::max(comb[0][q + 2], 0.0);
-        out[q + 3] = input[q + 3];
+    {
+        let base = &comb[0][..npixels * 4];
+        lx_par::par_bands_mut(&mut out[..npixels * 4], 4, 256, |k0, band| {
+            for (i, px) in band.chunks_exact_mut(4).enumerate() {
+                let q = (k0 + i) * 4;
+                px[0] = crt::max(base[q], 0.0);
+                px[1] = crt::max(base[q + 1], 0.0);
+                px[2] = crt::max(base[q + 2], 0.0);
+                px[3] = input[q + 3];
+            }
+        });
     }
 }
 

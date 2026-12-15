@@ -6,6 +6,15 @@
 //! darktable is GPL-3.0-or-later. This port keeps the C f32 operations, including
 //! `dt_vector_powf`'s polynomial `log2`/`exp2` (used for the mid-tone power) and
 //! libm `hypotf` (`__FAST_MATH__` is off in that Release build).
+//!
+//! Pixels do not depend on each other. `lx_par` splits the frame after
+//! `commit_params` has built the gamut LUT once. The UCS LUT sum stays a
+//! sequential loop: darktable's OpenMP `reduction(+:)` would add those terms
+//! in a tree and move a few ulps. `LX_THREADS=1` runs the pixel loop on the caller.
+
+pub use lx_par::threads as kernel_threads;
+
+use std::time::Instant;
 
 mod color;
 mod math;
@@ -255,7 +264,28 @@ struct Pipe<'a> {
     l_white: f32,
 }
 
-fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
+struct Front {
+    xyz: Pix,
+    opacities: Pix,
+}
+
+fn pipe_from<'a>(committed: &'a Committed, profile: &WorkProfile) -> Pipe<'a> {
+    let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
+    Pipe {
+        d: committed,
+        input_t,
+        output_t,
+        hue_r00: committed.hue_angle.cos(),
+        hue_r01: -committed.hue_angle.sin(),
+        hue_r10: committed.hue_angle.sin(),
+        hue_r11: committed.hue_angle.cos(),
+        l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
+    }
+}
+
+/// Scene-referred grade, through the Y fulcrum contrast. Returns D65 XYZ and the luma masks.
+#[inline]
+fn pixel_front(px: &[f32], pipe: &Pipe<'_>) -> Front {
     let d = pipe.d;
     let mut rgb = [px[0], px[1], px[2], px[3]];
     clipneg(&mut rgb);
@@ -313,8 +343,12 @@ fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
     yrg[0] = maxf(yrg[0] / d.white_fulcrum, 0.0).powf(d.midtones_y) * d.white_fulcrum;
     yrg[0] = d.grey_fulcrum * (yrg[0] / d.grey_fulcrum).powf(d.contrast);
     lms = yrg_to_lms(yrg);
-    let mut xyz_d65 = lms_to_xyz(lms);
+    Front { xyz: lms_to_xyz(lms), opacities }
+}
 
+#[inline]
+fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
+    let d = pipe.d;
     if d.saturation_formula == SaturationFormula::JzAzBz {
         let jab = xyz_to_jzazbz(xyz_d65);
         let mut jc = [jab[0], fast_hypot(jab[1], jab[2])];
@@ -396,31 +430,93 @@ fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
         let xyy_out = dt_ucs_jch_to_xyy(jch, pipe.l_white);
         xyz_d65 = xyy_to_xyz(xyy_out);
     }
+    xyz_d65
+}
 
+#[inline(always)]
+fn pixel_project(xyz_d65: Pix, pipe: &Pipe<'_>) -> [f32; 4] {
     let mut pix_out = apply_transposed(xyz_d65, pipe.output_t);
     clipneg(&mut pix_out);
     pix_out
 }
 
+#[inline(always)]
+fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
+    let front = pixel_front(px, pipe);
+    let xyz = pixel_perceptual(front.xyz, front.opacities, pipe);
+    pixel_project(xyz, pipe)
+}
+
+fn render_pixels(input: &[f32], out: &mut [f32], pipe: &Pipe<'_>) {
+    lx_par::par_bands_mut(out, 4, 1_024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let s = (i0 + i) * 4;
+            dst.copy_from_slice(&process_pixel(&input[s..s + 4], pipe));
+        }
+    });
+}
+
 /// Per-pixel CPU `process`. `input` is tightly packed RGBA f32, length `w * h * 4`.
 /// Mask preview is off, matching a pipeline render with no GUI attached.
+///
+/// `commit_params` (the gamut LUT) runs once per call, then the pixels. The LUT
+/// is not rebuilt per pixel, and the pixel loop does not allocate.
 pub fn process(input: &[f32], w: usize, h: usize, params: &Params, profile: &WorkProfile) -> Vec<f32> {
     assert_eq!(input.len(), w * h * 4, "RGBA buffer length must equal w*h*4");
     let committed = commit_params(params, profile);
-    let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
-    let pipe = Pipe {
-        d: &committed,
-        input_t,
-        output_t,
-        hue_r00: committed.hue_angle.cos(),
-        hue_r01: -committed.hue_angle.sin(),
-        hue_r10: committed.hue_angle.sin(),
-        hue_r11: committed.hue_angle.cos(),
-        l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
-    };
+    let pipe = pipe_from(&committed, profile);
     let mut out = Vec::with_capacity(input.len());
-    for px in input.chunks_exact(4) {
-        out.extend_from_slice(&process_pixel(px, &pipe));
-    }
+    // Every lane is written by `render_pixels` before the buffer is read.
+    unsafe { out.set_len(input.len()); }
+    render_pixels(input, &mut out, &pipe);
     out
+}
+
+/// One-thread stage times for the bench. Not the shipped `process` path:
+/// each stage is timed over the whole frame, serially, so the three pixel
+/// figures add up to one pass and the LUT build is separate.
+pub struct StageProfile {
+    pub commit_ms: f64,
+    pub yrg_grade_ms: f64,
+    pub perceptual_ms: f64,
+    pub project_ms: f64,
+}
+
+pub fn profile_stages(input: &[f32], w: usize, h: usize, params: &Params, profile: &WorkProfile) -> StageProfile {
+    assert_eq!(input.len(), w * h * 4, "RGBA buffer length must equal w*h*4");
+    let t = Instant::now();
+    let committed = commit_params(params, profile);
+    let commit_ms = t.elapsed().as_secs_f64() * 1e3;
+    let pipe = pipe_from(&committed, profile);
+    let mut yrg = 0.0;
+    let mut perceptual = 0.0;
+    let mut project = 0.0;
+    // Reused so the timers are the arithmetic, not a fresh allocation per chunk.
+    let mut fronts: Vec<Front> = Vec::with_capacity(4_096);
+    let mut xyzs: Vec<Pix> = Vec::with_capacity(4_096);
+    for chunk in input.chunks(4_096 * 4) {
+        fronts.clear();
+        let t = Instant::now();
+        for px in chunk.chunks_exact(4) {
+            fronts.push(pixel_front(px, &pipe));
+        }
+        yrg += t.elapsed().as_secs_f64();
+        xyzs.clear();
+        let t = Instant::now();
+        for front in &fronts {
+            xyzs.push(pixel_perceptual(front.xyz, front.opacities, &pipe));
+        }
+        perceptual += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        for xyz in &xyzs {
+            std::hint::black_box(pixel_project(*xyz, &pipe));
+        }
+        project += t.elapsed().as_secs_f64();
+    }
+    StageProfile {
+        commit_ms,
+        yrg_grade_ms: yrg * 1e3,
+        perceptual_ms: perceptual * 1e3,
+        project_ms: project * 1e3,
+    }
 }

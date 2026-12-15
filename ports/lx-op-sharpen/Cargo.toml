@@ -8,3 +8,4 @@ name = "lx_op_sharpen"
 path = "src/lib.rs"
 
 [dependencies]
+lx-par = { path = "../lx-par" }

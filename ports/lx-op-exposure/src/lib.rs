@@ -1,4 +1,10 @@
 //! Faithful CPU port of darktable 5.6.2 exposure (module params v7).
+//!
+//! The map `(x - black) * scale` is per element. `lx_par` splits the buffer;
+//! each element is still that one subtraction and one multiply. There is no
+//! cross-element reduction. `LX_THREADS=1` runs the same loop on the caller.
+
+pub use lx_par::threads as kernel_threads;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -79,7 +85,13 @@ pub fn process(d: &Data, input: &[f32], pixels: usize, channels: usize, out: &mu
     let len = pixels.saturating_mul(channels);
     if input.len() < len || out.len() < len { return; }
     let (black, scale) = black_scale(d);
-    for k in 0..len { out[k] = (input[k] - black) * scale; }
+    // Chunks below a couple of rows stay one loop, so the tiny unit tests take
+    // the same path as `LX_THREADS=1`. A full frame is split across the pool.
+    lx_par::zip_chunks_mut(&input[..len], &mut out[..len], 8_192, |src, dst| {
+        for (o, i) in dst.iter_mut().zip(src.iter()) {
+            *o = (*i - black) * scale;
+        }
+    });
 }
 
 #[cfg(test)]

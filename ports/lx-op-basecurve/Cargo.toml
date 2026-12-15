@@ -8,6 +8,7 @@ name = "lx_op_basecurve"
 path = "src/lib.rs"
 
 [dependencies]
+lx-par = { path = "../lx-par" }
 
 [dev-dependencies]
 serde_json = "1"

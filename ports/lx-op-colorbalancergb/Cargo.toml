@@ -6,3 +6,6 @@ edition = "2021"
 [lib]
 name = "lx_op_colorbalancergb"
 path = "src/lib.rs"
+
+[dependencies]
+lx-par = { path = "../lx-par" }

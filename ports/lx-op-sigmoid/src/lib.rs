@@ -1,10 +1,13 @@
 //! CPU port of darktable 5.6.2 sigmoid (module params v3).
-//! Scalar f32, in the s4 Release operation order. No optimisation.
+//! Scalar f32, in the s4 Release operation order. Pixels are independent;
+//! `lx_par` splits them. `LX_THREADS=1` is the single loop.
 //!
 //! `commit_params` follows `libsigmoid.dll` (`commit_params` at RVA 0x1820),
 //! which `-O3 -ffast-math` lowered away from the `powf` source. Pixel `powf`,
 //! `fminf` and `fmaxf` are the UCRT imports that DLL uses; `sqrtss` is Rust
 //! `f32::sqrt` (the rgb-ratio kernel emits `sqrtss`, not `sqrtf`).
+
+pub use lx_par::threads as kernel_threads;
 
 /// UCRT math, the same imports `libsigmoid.dll` and `libdarktable.dll` tail-call.
 mod crt {
@@ -562,27 +565,29 @@ pub fn process(d: &Data, input: &[f32], pixels: usize, out: &mut [f32]) {
     } else {
         None
     };
-    for i in 0..pixels {
-        let k = i * 4;
-        let px = [input[k], input[k + 1], input[k + 2]];
-        let alpha = input[k + 3];
-        let rgb = if let Some((pipe_to_base, base_to_rendering, rendering_to_pipe)) = mats {
-            let in_base = apply(&pipe_to_base, px);
-            let positive = desaturate(in_base);
-            let rendering = apply(&base_to_rendering, positive);
-            let pc = [
-                sigmoid(rendering[0], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
-                sigmoid(rendering[1], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
-                sigmoid(rendering[2], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
-            ];
-            let corrected = preserve_hue(rendering, pc, d.hue_preservation);
-            apply(&rendering_to_pipe, corrected)
-        } else {
-            rgb_ratio(d, desaturate(px))
-        };
-        out[k] = rgb[0];
-        out[k + 1] = rgb[1];
-        out[k + 2] = rgb[2];
-        out[k + 3] = alpha;
-    }
+    lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let k = (i0 + i) * 4;
+            let px = [input[k], input[k + 1], input[k + 2]];
+            let alpha = input[k + 3];
+            let rgb = if let Some((pipe_to_base, base_to_rendering, rendering_to_pipe)) = mats {
+                let in_base = apply(&pipe_to_base, px);
+                let positive = desaturate(in_base);
+                let rendering = apply(&base_to_rendering, positive);
+                let pc = [
+                    sigmoid(rendering[0], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
+                    sigmoid(rendering[1], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
+                    sigmoid(rendering[2], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
+                ];
+                let corrected = preserve_hue(rendering, pc, d.hue_preservation);
+                apply(&rendering_to_pipe, corrected)
+            } else {
+                rgb_ratio(d, desaturate(px))
+            };
+            dst[0] = rgb[0];
+            dst[1] = rgb[1];
+            dst[2] = rgb[2];
+            dst[3] = alpha;
+        }
+    });
 }

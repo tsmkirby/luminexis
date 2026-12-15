@@ -1,4 +1,11 @@
 //! Faithful CPU port of darktable 5.6.2 sharpen.
+//!
+//! Each output row reads only the input and writes only that row. `lx_par`
+//! hands each worker a band of rows and a private `temp` line. The vertical
+//! sum and `red4` stay in their original order inside the row; that reduction
+//! is per pixel, not across rows. `LX_THREADS=1` is one band, one `temp`.
+
+pub use lx_par::threads as kernel_threads;
 
 pub const MAXR: usize = 12;
 
@@ -32,7 +39,7 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
     if input.len() < len || out.len() < len { return; }
     let scaled = (d.radius * roi_scale) / iscale;
     let rad = if scaled.is_nan() || scaled <= 0.0 { 0 } else { (scaled.ceil() as usize).min(MAXR) };
-    if rad == 0 || width < 2 * rad + 1 || height < 2 * rad + 1 {
+    if rad == 0 || width < 2 * rad + 1 || height < 2 * rad + 1 || width == 0 {
         out[..len].copy_from_slice(&input[..len]);
         return;
     }
@@ -43,49 +50,65 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
     let sigma2 = ((r64 * r64) * (1.0f64 / 6.25)) as f32;
     let kernel = gaussian_kernel(rad, sigma2);
     let wd = 2 * rad + 1;
-
-    // Vertical pass. asm 22f881720..: for the bulk (4 columns at a time) a 4-lane mulps/addps,
-    // strictly ascending k per lane (no reassociation, no FMA).
-    // Leftover columns (width%4) use `red4` (22f881900..22f8819d2).
-    let mut temp = vec![0.0f32; width];
     let end_bulk = width & !3;
-    for y in 0..height {
-        if y < rad || y >= height - rad {
-            let start = y * width * 4;
-            out[start..start + width * 4].copy_from_slice(&input[start..start + width * 4]);
-            continue;
+    let row_floats = width * 4;
+
+    lx_par::par_bands_mut(&mut out[..len], row_floats, 2, |y0, band| {
+        // One scratch line per band, reused down the band. Rows do not share it.
+        let mut temp = vec![0.0f32; width];
+        for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
+            sharpen_row(d, input, row, &mut temp, y0 + r, width, height, rad, &kernel, wd, end_bulk);
         }
-        let start_row = y - rad;
-        for x in 0..end_bulk {
-            let mut sum = 0.0f32;
-            for k in 0..wd { sum += kernel[k] * input[((start_row + k) * width + x) * 4]; }
-            temp[x] = sum;
-        }
-        for x in end_bulk..width {
-            let prods: Vec<f32> = (0..wd).map(|k| kernel[k] * input[((start_row + k) * width + x) * 4]).collect();
-            temp[x] = red4(&prods);
-        }
-        let row = y * width * 4;
-        for x in 0..rad {
-            let i = row + x * 4; out[i..i+4].copy_from_slice(&input[i..i+4]);
-        }
-        for x in rad..width-rad {
-            // Horizontal reduction, asm 22f881b00..22f881b88 (see `red4`).
-            let mut prods = [0.0f32; 2 * MAXR + 1];
-            for k in 0..wd { prods[k] = kernel[k] * temp[x + k - rad]; }
-            let sum = red4(&prods[..wd]);
-            let i = row + x * 4;
-            let diff = input[i] - sum;
-            let absdiff = diff.abs();
-            let detail = if absdiff > d.threshold {
-                diff.signum() * (absdiff - d.threshold).max(0.0f32)
-            } else { 0.0 };
-            out[i] = input[i] + detail * d.amount;
-            out[i+1] = input[i+1]; out[i+2] = input[i+2];
-        }
-        for x in width-rad..width {
-            let i = row + x * 4; out[i..i+4].copy_from_slice(&input[i..i+4]);
-        }
+    });
+}
+
+/// One output row. Vertical products are summed in ascending `k` (the bulk
+/// path) or through `red4` (the leftover columns). The horizontal mix is `red4`.
+fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], y: usize,
+               width: usize, height: usize, rad: usize, kernel: &[f32], wd: usize, end_bulk: usize) {
+    if y < rad || y >= height - rad {
+        let start = y * width * 4;
+        row_out.copy_from_slice(&input[start..start + width * 4]);
+        return;
+    }
+    let start_row = y - rad;
+    for x in 0..end_bulk {
+        let mut sum = 0.0f32;
+        for k in 0..wd { sum += kernel[k] * input[((start_row + k) * width + x) * 4]; }
+        temp[x] = sum;
+    }
+    for x in end_bulk..width {
+        // Same products `red4` used to see from a freshly collected `Vec`.
+        let mut prods = [0.0f32; 2 * MAXR + 1];
+        for k in 0..wd { prods[k] = kernel[k] * input[((start_row + k) * width + x) * 4]; }
+        temp[x] = red4(&prods[..wd]);
+    }
+    let row = y * width * 4;
+    for x in 0..rad {
+        let i = x * 4;
+        let s = row + i;
+        row_out[i..i + 4].copy_from_slice(&input[s..s + 4]);
+    }
+    for x in rad..width - rad {
+        // Horizontal reduction, asm 22f881b00..22f881b88 (see `red4`).
+        let mut prods = [0.0f32; 2 * MAXR + 1];
+        for k in 0..wd { prods[k] = kernel[k] * temp[x + k - rad]; }
+        let sum = red4(&prods[..wd]);
+        let i = x * 4;
+        let src = row + i;
+        let diff = input[src] - sum;
+        let absdiff = diff.abs();
+        let detail = if absdiff > d.threshold {
+            diff.signum() * (absdiff - d.threshold).max(0.0f32)
+        } else { 0.0 };
+        row_out[i] = input[src] + detail * d.amount;
+        row_out[i + 1] = input[src + 1];
+        row_out[i + 2] = input[src + 2];
+    }
+    for x in width - rad..width {
+        let i = x * 4;
+        let s = row + i;
+        row_out[i..i + 4].copy_from_slice(&input[s..s + 4]);
     }
 }
 
