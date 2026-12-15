@@ -78,3 +78,13 @@ Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called r
 | flip, crop, gamma, finalscale, colorout, Filmic | GPU twins | after P4-54 |
 | **Harmony advice (lx-app)** | "Relationship fitting unavailable": ChromaScope fitting/advice not ported to `lx-chroma` | P5-09 (Sol) |
 | sigmoid, colorbalancergb (CPU) | 73 ms vs 16 / 434 ms vs 18 (the GPU twins meet the bar; CPU fallback speed) | after the exact ports |
+
+## Priority 1 (owner, 2026-12-15): the Live wheel and the ChromaScope port
+These come **before** the closure board above. In order:
+1. **P5-09:** ChromaScope harmony fitting and advice in `lx-chroma` (bit-identical), wired into the app (chips with fit
+   %, advice, hover preview, apply).
+2. **P5-04:** the Live wheel calibrated end to end: an accurate vectorscope, a measured `wheel_map` to darktable
+   colorbalancergb at full range, and recommendations proven to raise the fit.
+3. **P5-10:** the rest of ChromaScope's analysis and advice in `lx-chroma` (scope set by a Haiku inventory).
+
+Closure work resumes as Codex capacity allows. The GPU twins (P4-44) wait behind P5-09 and P5-04.
