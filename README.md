@@ -45,6 +45,7 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | Filmic rgb | dossier and fixtures ready |
+| toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
 | RAW side: rawprepare, temperature, highlights, RCD demosaic, colorin | dossiers reviewed, fixtures being captured |
 
 The ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
@@ -64,7 +65,8 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **The GPU pipeline in the app:** slider edits use the GPU path, with the darktable bridge as the fallback.
 - **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
 - **The RAW side:** darktable oracle fixture capture for rawprepare, temperature, highlights, RCD demosaic and colorin.
-- **Dossiers for toneequal and channelmixerrgb:** the modules behind Highlights/Shadows/Whites/Blacks and WB.
+- **toneequal and channelmixerrgb** (the modules behind Highlights/Shadows/Whites/Blacks and WB): Luna's dossiers and
+  fixture plans are done; Sol's review is next.
 
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.

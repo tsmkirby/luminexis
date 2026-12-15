@@ -1,0 +1,254 @@
+﻿[
+    {
+        "case":  "defaults",
+        "params":  {
+                       "noise":  0,
+                       "ultra_deep_blacks":  0,
+                       "deep_blacks":  0,
+                       "blacks":  0,
+                       "shadows":  0,
+                       "midtones":  0,
+                       "highlights":  0,
+                       "whites":  0,
+                       "speculars":  0,
+                       "blending":  5,
+                       "smoothing":  1.414213562,
+                       "feathering":  1,
+                       "quantization":  0,
+                       "contrast_boost":  0,
+                       "exposure_boost":  0,
+                       "details":  4,
+                       "method":  4,
+                       "iterations":  1
+                   },
+        "note":  "Introspection defaults. Method enum: MEAN=0, LIGHTNESS=1, VALUE=2, NORM_1=3, NORM_2=4, NORM_POWER=5, GEOMEAN=6."
+    },
+    {
+        "case":  "basic-highlights-whites-max",
+        "params":  {
+                       "highlights":  0.75,
+                       "midtones":  0.15,
+                       "whites":  1.0,
+                       "speculars":  1.0,
+                       "$image":  "ramp"
+                   },
+        "note":  "CONTROLS-bound Highlights/Whites weights at +100; capture committed factors/LUT and output. Other values at defaults."
+    },
+    {
+        "case":  "basic-shadows-blacks-max",
+        "params":  {
+                       "shadows":  0.75,
+                       "blacks":  0.8,
+                       "deep_blacks":  0.5,
+                       "ultra_deep_blacks":  0.8,
+                       "noise":  0.5,
+                       "$image":  "ramp"
+                   },
+        "note":  "CONTROLS-bound Shadows/Blacks weights at +100; capture shared deep_blacks composition and output."
+    },
+    {
+        "case":  "basic-all-bound-min",
+        "params":  {
+                       "midtones":  -0.15,
+                       "highlights":  -0.75,
+                       "whites":  -0.35,
+                       "speculars":  -1.0,
+                       "shadows":  -0.75,
+                       "blacks":  -0.4,
+                       "deep_blacks":  -0.1,
+                       "ultra_deep_blacks":  -0.8,
+                       "noise":  -0.5,
+                       "$image":  "ramp"
+                   },
+        "note":  "CONTROLS-bound fields at -100 according to CONTROLS.md transfers."
+    },
+    {
+        "case":  "guided-average",
+        "params":  {
+                       "details":  1,
+                       "method":  4,
+                       "blending":  5,
+                       "smoothing":  1.414213562,
+                       "feathering":  1,
+                       "iterations":  1,
+                       "exposure_boost":  0,
+                       "quantization":  0,
+                       "$image":  "edge-step"
+                   },
+        "note":  "AVG_GUIDED enum 1; edge step exercises geometric blend and ROI boundaries."
+    },
+    {
+        "case":  "guided-full-contrast",
+        "params":  {
+                       "details":  2,
+                       "method":  4,
+                       "blending":  5,
+                       "smoothing":  1.414213562,
+                       "feathering":  1,
+                       "iterations":  1,
+                       "contrast_boost":  2,
+                       "exposure_boost":  -2,
+                       "quantization":  0.25,
+                       "$image":  "edge-step"
+                   },
+        "note":  "GUIDED enum 2; non-neutral fulcrum contrast/exposure compensation."
+    },
+    {
+        "case":  "eigf-average",
+        "params":  {
+                       "details":  3,
+                       "method":  4,
+                       "blending":  5,
+                       "smoothing":  1.414213562,
+                       "feathering":  1,
+                       "iterations":  1,
+                       "exposure_boost":  0,
+                       "quantization":  0,
+                       "$image":  "edge-step"
+                   },
+        "note":  "AVG_EIGF enum 3; include flat, ramp, and sharp-edge regions to cover low variance."
+    },
+    {
+        "case":  "eigf-full-contrast",
+        "params":  {
+                       "details":  4,
+                       "method":  4,
+                       "blending":  5,
+                       "smoothing":  1.414213562,
+                       "feathering":  1,
+                       "iterations":  3,
+                       "contrast_boost":  2,
+                       "exposure_boost":  -2,
+                       "quantization":  0.25,
+                       "$image":  "edge-step"
+                   },
+        "note":  "Default EIGF enum 4; iterative mode with compensation."
+    },
+    {
+        "case":  "none-and-luminance-estimators",
+        "params":  {
+                       "details":  0,
+                       "method":  0,
+                       "$image":  "rgb-primary-luma-chart"
+                   },
+        "note":  "NONE enum 0 and alternate luminance estimator. Repeat for every method enum from defining header; method names/values must be captured, including NORM_2 default."
+    },
+    {
+        "case":  "radius-and-iteration-extremes",
+        "params":  {
+                       "details":  4,
+                       "blending":  100,
+                       "feathering":  0.01,
+                       "iterations":  20,
+                       "smoothing":  0.1,
+                       "quantization":  2,
+                       "$image":  "edge-step",
+                       "$roi":  {
+                                    "scale":  0.25
+                                }
+                   },
+        "note":  "Introspection extremes; radius depends on max piece dimension times ROI scale. Capture full and preview dimensions."
+    },
+    {
+        "case":  "roi-tile-seam",
+        "params":  {
+                       "details":  2,
+                       "blending":  10,
+                       "feathering":  10,
+                       "iterations":  3,
+                       "$image":  "edge-step",
+                       "$tile":  {
+                                     "x":  16,
+                                     "y":  8,
+                                     "width":  32,
+                                     "height":  16
+                                 },
+                       "$compareFullFrame":  true
+                   },
+        "note":  "Compare tile against same coordinates in full-frame output; record required halo and border differences."
+    },
+    {
+        "case":  "legacy-v1",
+        "params":  {
+                       "$legacy":  {
+                                       "version":  1,
+                                       "fields":  {
+                                                      "noise":  0,
+                                                      "ultra_deep_blacks":  0,
+                                                      "deep_blacks":  0,
+                                                      "blacks":  0,
+                                                      "shadows":  0,
+                                                      "midtones":  0,
+                                                      "highlights":  0,
+                                                      "whites":  0,
+                                                      "speculars":  0,
+                                                      "blending":  5,
+                                                      "feathering":  1,
+                                                      "contrast_boost":  0,
+                                                      "exposure_boost":  0,
+                                                      "details":  4,
+                                                      "iterations":  1,
+                                                      "method":  4
+                                                  }
+                                   }
+                   },
+        "note":  "Pack legacy v1 declaration order (iterations precedes method); migration supplies quantization=0,smoothing=sqrt(2), returns v2."
+    },
+    {
+        "case":  "bad-feathering-zero",
+        "params":  {
+                       "details":  4,
+                       "feathering":  0,
+                       "$image":  "edge-step"
+                   },
+        "note":  "Malformed-history hazard, no GUI slider clamp; capture NaN/Inf behavior, do not infer safe output."
+    },
+    {
+        "params":  {
+                       "$image":  "ramp",
+                       "contrast_boost":  -16,
+                       "quantization":  0,
+                       "midtones":  -2,
+                       "shadows":  -2,
+                       "iterations":  1,
+                       "noise":  -2,
+                       "highlights":  -2,
+                       "blacks":  -2,
+                       "details":  0,
+                       "deep_blacks":  -2,
+                       "whites":  -2,
+                       "method":  0,
+                       "feathering":  0.01,
+                       "blending":  0.01,
+                       "speculars":  -2,
+                       "exposure_boost":  -16,
+                       "ultra_deep_blacks":  -2
+                   },
+        "case":  "all-parameter-minima",
+        "note":  "Hard minima for every introspected bounded toneequal field; smoothing has no hard introspection bounds, so separately probe positive small and large values."
+    },
+    {
+        "params":  {
+                       "$image":  "ramp",
+                       "contrast_boost":  16,
+                       "quantization":  2,
+                       "midtones":  2,
+                       "shadows":  2,
+                       "iterations":  20,
+                       "noise":  2,
+                       "highlights":  2,
+                       "blacks":  2,
+                       "details":  4,
+                       "deep_blacks":  2,
+                       "whites":  2,
+                       "method":  6,
+                       "feathering":  10000,
+                       "blending":  100,
+                       "speculars":  2,
+                       "exposure_boost":  16,
+                       "ultra_deep_blacks":  2
+                   },
+        "case":  "all-parameter-maxima",
+        "note":  "Hard maxima for every introspected bounded toneequal field."
+    }
+]
