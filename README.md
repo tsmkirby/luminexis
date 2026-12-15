@@ -85,6 +85,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
 | RCD demosaic | commit data exact (60/60); tile phase fixed; 27% of reconstructed lanes still differ (-ffast-math evaluation, being transcribed); 65 ms vs dt 43 ms |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
@@ -111,7 +112,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **GPU:**
   - colorequal at full resolution (52–63 ms, target 40);
   - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed speed next;
-  - flip, crop, gamma, finalscale and colorout oracle fixtures captured (1,108 cases); ports next.
+  - finalscale and colorout ports next (flip, crop, gamma done).
 - **Ports:**
   - Filmic rgb pixel parity;
   - highlights: the remaining modes;
