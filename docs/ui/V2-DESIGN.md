@@ -130,3 +130,5 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
   Hue is interpolated piecewise between band centres. The strip starts halfway between magenta and red, so no band is
   split across the ends; this also fixed the missing magenta dot under a peak near 350°.
 - **Wide layout:** the left column is **344 px**, the same as the right column (owner).
+- **Wide layout, the stage buttons** (Before/after, Clipping, Inspect, Characters, Range, Surround) sit in the top bar
+  **centred over the canvas column** and keep their natural width, never wrapping (owner).

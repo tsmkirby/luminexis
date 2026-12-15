@@ -58,8 +58,11 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .app.wide .rollwrap{align-items:stretch}.app.wide .roll{justify-content:flex-start}
 .app.wide.focus{grid-template-columns:0 minmax(0,1fr) 0}.app.wide.focus .deck{display:none}
 .app.wide .frame{top:50%}
-.stagebar.intop{position:static;flex:0 1 auto;pointer-events:auto}
-.stagebar.intop .spacer{flex:0 0 10px}
+.top{position:relative}
+.pill{white-space:nowrap;flex-shrink:0}
+/* Wide layout: the stage pills sit in the top bar, centred over the canvas column (between the two 344 px columns). */
+.stagebar.intop{position:absolute;left:calc(344px + (100% - 688px) / 2);right:auto;top:50%;transform:translate(-50%,-50%);pointer-events:auto;gap:6px}
+.stagebar.intop .spacer{display:none}
 .frame{position:absolute;left:50%;top:calc(50% + 18px);transform:translate(-50%,-50%);box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .frame canvas{display:block}
 #before,#overlay{position:absolute;inset:0;pointer-events:none}
