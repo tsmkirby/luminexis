@@ -85,7 +85,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
 | toneequal | oracle fixtures captured; port running |
-| RCD demosaic | dossier reviewed; fixtures captured |
+| RCD demosaic | commit data exact (60/60); pixels exact against darktable's source rebuilt here, not yet against the shipped build (20% of reconstructed lanes, mostly ≤ 4 ULP); 71 ms vs dt 43 ms |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
