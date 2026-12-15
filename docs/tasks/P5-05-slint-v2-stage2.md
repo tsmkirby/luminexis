@@ -41,7 +41,7 @@
 **Deliverable.** `docs/tasks/P5-05-result.md`.
 
 ## Addendum (owner, 2026-12-15): Touch sample setting
-- Add **Settings › Touch sample: Pixel / 3×3 / 5×5 / 10×10**, persisted. See `V2-DESIGN.md`, "Touch sample", and
+- Add **Settings › Touch sample: Pixel / 3×3 / 5×5 / 10×10**, persisted, **default 3×3** (owner). See `V2-DESIGN.md`, "Touch sample", and
   `prototypes/develop-v2.html` `sampleAt`.
 - Tone: average **linear** luminance over the patch, then EV.
 - Colour: sum each chromatic pixel's band weights, chroma-gated, then normalise, so the bands move in the ratio of the
@@ -49,4 +49,4 @@
 - Use it for tone touch, colour touch, the strip markers and the inspector.
 - Tests:
   - a synthetic 70/30 blue/aqua patch yields weights ≈ 0.7/0.3 at 5×5;
-  - Pixel mode is unchanged from today.
+  - Pixel mode is unchanged from today; the default is 3×3.

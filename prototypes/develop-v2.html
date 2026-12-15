@@ -501,7 +501,7 @@ view.onpointerdown=e=>{if(splitOn) return; const [x,y,lx,ly]=pxAt(e); view.setPo
 /* Touch sampling (Settings): pixel, 3×3, 5×5 or 10×10. Tone averages linear luminance, then converts to EV.
    Colour sums each chromatic pixel's band weights, weighted by its chroma, so the bands move in the ratio of the
    colours actually under the pointer. Neutral pixels don't vote; under 30% chromatic coverage means "no colour". */
-let SAMPLE=1; try{SAMPLE=+localStorage.getItem("lx.sample")||1;}catch(e){}
+let SAMPLE=3; try{SAMPLE=+localStorage.getItem("lx.sample")||3;}catch(e){}
 function sampleAt(x,y){const n=SAMPLE, h0=Math.floor((n-1)/2); let ys=0,c=0,wsum=0,vx=0,vy=0,cp=0; const ws=new Float32Array(8);
   for(let dy=-h0;dy<n-h0;dy++) for(let dx=-h0;dx<n-h0;dx++){const xx=Math.min(W-1,Math.max(0,x+dx)), yy=Math.min(H-1,Math.max(0,y+dy)), i=yy*W+xx; ys+=SY[i]; c++;
     const ch=CHR[i]; if(ch>0.05){cp++; const g=Math.min(1,(ch-0.05)/0.12); for(const [b,w] of bandW(HUE[i])) ws[b]+=w*g; wsum+=g; const a=HUE[i]*Math.PI/180; vx+=Math.cos(a)*ch; vy+=Math.sin(a)*ch;}}

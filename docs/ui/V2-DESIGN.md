@@ -139,7 +139,7 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
     moves the real handles onto them.
   - **For the app (P5-04):** the same single convention applies, and the calibration test asserts that the ghost
     positions equal the post-apply handle positions, which equal the measured shift direction.
-- **Touch sample setting** (owner, 2026-12-15): Settings › "Touch sample" offers **Pixel, 3×3, 5×5 or 10×10**. It
+- **Touch sample setting** (owner, 2026-12-15): Settings › "Touch sample" offers **Pixel, 3×3 (default, owner), 5×5 or 10×10**. It
   applies to tone touch, colour touch, the strip hover markers and the inspector, and is persisted per user.
   - **Tone:** the average of **linear** luminance over the patch, converted to EV, picks the zone.
   - **Colour:** each chromatic pixel (OKLab chroma > 0.05) contributes its band weights, weighted by a chroma gate;
