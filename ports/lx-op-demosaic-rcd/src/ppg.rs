@@ -183,23 +183,15 @@ pub fn demosaic_ppg(
     // (ppg.c:44-55); pass 2 sets `color[3] = 0.0f` for the columns it visits (ppg.c:128); pass 3
     // carries the lane through with `fmaxf(0.0f, color[3])`, reading back whatever is there. For
     // the pixels pass 2 never reached that is the caller's allocation, and darktable hands the
-    // module a zeroed buffer (DM:761), so the reference value is zero everywhere. Clearing the
-    // lane states that instead of inheriting it, which is what makes the result a function of
-    // the input.
+    // module a zeroed buffer (DM:761), so the reference value is zero everywhere.
     //
-    // The clear is banded because it is a strided write over the whole plane - one `f32` every
-    // sixteen bytes, so every cache line - and serially it cost 37.9 ms of a 41.1 ms PPG call at
-    // 5976x3984, more than the arithmetic it protects (`cargo run --release --example ppgcost`).
-    // A store with no arithmetic and no interaction cannot change a bit under any split, so
-    // banding it is free in the only sense that matters here.
-    {
-        let plane = &mut out[..width * height * 4];
-        lx_par::par_bands_mut(plane, width * 4, 4, |_j0, band| {
-            for lane in band.chunks_mut(4) {
-                lane[3] = 0.0;
-            }
-        });
-    }
+    // P4-43 stated that by clearing the lane across the whole plane first. It is cheaper and
+    // exactly equivalent to state it where the lane is written: pass 3 writes **every** pixel of
+    // the buffer (`for i = 0; i < width` on every row), and its lane-3 output is
+    // `fmaxf(0.0f, color[3])`, so seeding `color[3] = 0.0f` there makes that output `0.0f` on
+    // every pixel - the same value the clear produced, with no extra pass over 380 MB. See
+    // `docs/tasks/P4-30-result.md` P4-51 §2 for the measurement: the clear was 11.9 ms of a
+    // 16.4 ms pooled `demosaic_ppg` call at 5976x3984.
 
     // ---- pass 1: the outermost three rows and columns (ppg.c:30-57).
     for j in 0..height {
@@ -364,7 +356,10 @@ pub fn demosaic_ppg(
                 i = width - margin;
             }
             let o = (j * width + i) * 4;
-            let mut color = [out[o], out[o + 1], out[o + 2], out[o + 3]];
+            // `color[3]` is stated rather than inherited: see the note at the top of this
+            // function. `fmaxf(0.0f, 0.0f)` is `0.0f`, so this writes exactly the value the
+            // whole-plane clear used to leave here.
+            let mut color = [out[o], out[o + 1], out[o + 2], 0.0];
             if j > 0 && i > 0 && i + 1 < width && j + 1 < height {
                 let c = fc(filters, j as i64, i as i64);
                 if c & 1 == 1 {

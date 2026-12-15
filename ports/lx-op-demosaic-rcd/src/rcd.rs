@@ -176,8 +176,8 @@ fn hp7(a3: f32, a1: f32, b1: f32, b3: f32, a2: f32, b2: f32, a0: f32) -> f32 {
 ///
 /// Only `_1933` is `hp7`'s tree; the other three group the same seven taps differently.
 #[inline]
-fn hp7_h_lane(lane: usize, m3: f32, m2: f32, m1: f32, c0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
-    match lane {
+fn hp7_h_lane<const LANE: usize>(m3: f32, m2: f32, m1: f32, c0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    match LANE {
         0 => {
             let inner = m1 + (p2 + m2) * 3.0;
             let centre = m3 + c0 * 6.0;
@@ -262,12 +262,49 @@ fn hp7_h(c: &[f32], indx: usize, off: usize, body_cols: usize) -> f32 {
     let (m3, m2, m1, c0) = (c[indx - 3], c[indx - 2], c[indx - 1], c[indx]);
     let (p1, p2, p3) = (c[indx + 1], c[indx + 2], c[indx + 3]);
     let t = if off < body_cols {
-        hp7_h_lane(off & 3, m3, m2, m1, c0, p1, p2, p3)
+        match off & 3 {
+            0 => hp7_h_lane::<0>(m3, m2, m1, c0, p1, p2, p3),
+            1 => hp7_h_lane::<1>(m3, m2, m1, c0, p1, p2, p3),
+            2 => hp7_h_lane::<2>(m3, m2, m1, c0, p1, p2, p3),
+            _ => hp7_h_lane::<3>(m3, m2, m1, c0, p1, p2, p3),
+        }
     } else {
         hp7_h_tail(off - body_cols, m3, m2, m1, c0, p1, p2, p3)
     };
     sqrf(t)
 }
+
+/// Four consecutive columns of `rcd.c:205`'s SLP body, one lane class each.
+///
+/// The lane class is the loop's `off & 3` and `off` runs `0, 1, 2, …` from `col = 3`, so a group
+/// of four columns starting at a multiple of four takes classes `0, 1, 2, 3` in that order every
+/// time. Writing the four lanes out here makes the class a monomorphisation constant: each arm of
+/// [`hp7_h_lane`] is compiled once, the group has no per-column select, and the compiler is free
+/// to keep the four lanes in registers as one vector - which is the shape gcc emitted for the same
+/// statement (`cref/probe/forest.py --raw --bb 141`).
+///
+/// `indx` is the group's first column. The group reads `indx - 3 ..= indx + 6`, and a body group
+/// ends at most at `col = 3 + body_cols - 1 < tile_cols - 3`, so its last tap is at most
+/// `col + 6 = tile_cols + 2`, inside the row: `tile_cols <= TILESIZE` bounds it by `TILESIZE`'s
+/// stride.
+#[inline]
+fn hp7_h_group(c: &[f32], indx: usize) -> [f32; 4] {
+    debug_assert!(indx >= 3 && indx + 6 <= c.len());
+    let t0 = hp7_h_lane::<0>(
+        c[indx - 3], c[indx - 2], c[indx - 1], c[indx], c[indx + 1], c[indx + 2], c[indx + 3],
+    );
+    let t1 = hp7_h_lane::<1>(
+        c[indx - 2], c[indx - 1], c[indx], c[indx + 1], c[indx + 2], c[indx + 3], c[indx + 4],
+    );
+    let t2 = hp7_h_lane::<2>(
+        c[indx - 1], c[indx], c[indx + 1], c[indx + 2], c[indx + 3], c[indx + 4], c[indx + 5],
+    );
+    let t3 = hp7_h_lane::<3>(
+        c[indx], c[indx + 1], c[indx + 2], c[indx + 3], c[indx + 4], c[indx + 5], c[indx + 6],
+    );
+    [sqrf(t0), sqrf(t1), sqrf(t2), sqrf(t3)]
+}
+
 
 /// The seven-tap high pass through `sqrf`, for a vertical window at `indx`.
 #[inline]
@@ -536,7 +573,7 @@ pub(crate) fn div(a: f32, b: f32) -> f32 {
 #[inline]
 fn div_rcp(a: f32, b: f32) -> f32 {
     debug_assert!(b > 0.0 && b.is_finite());
-    let r = crate::rcp_table::rcpss_pos(b);
+    let r = crate::sse_rcp::reciprocal(b);
     a * crate::rcp_table::newton(b, r)
 }
 
@@ -920,32 +957,51 @@ fn rcd_demosaic_tiled(
     }
 
     let workers = lx_par::threads().min(num_vertical).max(1);
+    let bands = &bands;
     if workers == 1 {
+        let mut s = Scratch::new();
         for (tv, band) in slices.iter_mut().enumerate() {
-            run_band(band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height, filters, scaler, revscaler);
+            run_band_with(
+                &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height, filters,
+                scaler, revscaler,
+            );
         }
         return;
     }
-    let per = num_vertical.div_ceil(workers);
-    let bands = &bands;
+    // Bands are claimed from a shared queue, not handed out in fixed chunks.
+    //
+    // The work per band is uniform (one tile row of `num_horizontal` tiles), so a static split is
+    // only balanced when the workers are equal - and on a hybrid CPU they are not. This machine
+    // has 8 P-cores and 16 E-cores, and `cref/sweep51.py` measures one P thread at 602 ms against
+    // one E thread at 1,232 ms for the same tiles: a chunked split puts an E-core worker on the
+    // critical path with nothing left for the idle P-cores to take. Claiming makes each worker's
+    // share follow its own speed. It also removes an arithmetic defect of the old split:
+    // `num_vertical.div_ceil(workers)` is 2 for 44 bands over 24 workers, which makes 22 chunks,
+    // so two of the 24 workers never started at all.
+    //
+    // The claim order does not change any value: a band writes only its own rows (see the module
+    // comment on determinism), so which worker runs it is not observable and the order they
+    // finish in is not either. `LX_THREADS=1` keeps the sequential path above, and
+    // `tests/thread_invariance.rs` asserts the two agree bit for bit.
+    let queue = std::sync::Mutex::new(slices.into_iter().enumerate().map(|(tv, b)| (tv, b)).collect::<Vec<_>>());
     std::thread::scope(|scope| {
-        for (chunk_index, chunk) in slices.chunks_mut(per).enumerate() {
-            let chunk_start = chunk_index * per;
+        for _ in 0..workers {
+            let queue = &queue;
             scope.spawn(move || {
-                for (k, band) in chunk.iter_mut().enumerate() {
-                    let tv = chunk_start + k;
-                    run_band(
-                        band,
-                        bands[tv].0,
-                        tv,
-                        num_vertical,
-                        num_horizontal,
-                        input,
-                        width,
-                        height,
-                        filters,
-                        scaler,
-                        revscaler,
+                // One `Scratch` per worker, reused across every band it claims: that is how the
+                // source allocates its planes (rcd.c:138-146, once per OpenMP thread) and it
+                // avoids re-zeroing 326 KB for each of the 2,860 bands of a full frame.
+                let mut s = Scratch::new();
+                loop {
+                    let Some((tv, band)) = ({
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.pop()
+                    }) else {
+                        return;
+                    };
+                    run_band_with(
+                        &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height,
+                        filters, scaler, revscaler,
                     );
                 }
             });
@@ -953,10 +1009,17 @@ fn rcd_demosaic_tiled(
     });
 }
 
-/// One vertical band: every tile with `tile_vertical == tv`. `band` starts at global row
-/// `band_first`.
+/// One vertical band, on a caller-owned [`Scratch`].
+///
+/// The scratch is reused between bands, which is what the source does: darktable allocates its six
+/// tile planes once per OpenMP thread (rcd.c:138-146), not once per tile or per band. The port
+/// allocated a fresh 326 KB scratch per band until P4-51, and at 5976x3984 that is 2,860 bands and
+/// ~933 MB of zeroing that the arithmetic never sees. Reuse is safe for the same reason the source
+/// relies on it: every buffer a step reads before writing is one an earlier step of the *same*
+/// tile wrote, or one the partial-tile branch cleared. See the module comment.
 #[allow(clippy::too_many_arguments)]
-fn run_band(
+fn run_band_with(
+    s: &mut Scratch,
     band: &mut [f32],
     band_first: usize,
     tv: usize,
@@ -969,10 +1032,9 @@ fn run_band(
     scaler: f32,
     revscaler: f32,
 ) {
-    let mut s = Scratch::new();
     for th in 0..num_horizontal {
         run_tile(
-            &mut s, band, band_first, input, width, height, filters, scaler, revscaler, tv, th, num_vertical,
+            s, band, band_first, input, width, height, filters, scaler, revscaler, tv, th, num_vertical,
             num_horizontal, NoTrace,
         );
     }
@@ -1074,14 +1136,25 @@ fn run_tile<T: Sink>(
 
     // Step 1.2 (rcd.c:194-219): three rolling vertical rows, `V0`/`V1`/`V2`.
     let mut buffer_h = [0.0f32; TILESIZE];
-    // `hp7_h` needs the column's position in the loop, not just its value, because gcc
-    // SLP-vectorises this loop and gives each lane a different tree (see `hp7_h_lane`).
+    // `hp7_h`'s lane class is the column's position in the loop, so gcc gives each of the four
+    // SLP lanes a different tree (see `hp7_h_lane`). The body is a whole number of four-column
+    // groups starting at `off = 0`, so a group always takes classes 0-3 in order and
+    // `hp7_h_group` writes them with the class as a constant. Only the peeled tail, at most four
+    // columns, still selects per column.
     let body_cols = hp7_h_body_cols(tile_cols);
+    let body_end = 3 + body_cols;
+    let col_stop = tile_cols.saturating_sub(3);
     let (mut v0, mut v1, mut v2) = (0usize, 1usize, 2usize);
     for row in 4..tile_rows.saturating_sub(4) {
-        for col in 3..tile_cols.saturating_sub(3) {
-            let indx = row * TILESIZE + col;
-            buffer_h[col - 3] = hp7_h(&s.cfa, indx, col - 3, body_cols);
+        let base = row * TILESIZE;
+        let mut col = 3usize;
+        while col < body_end {
+            buffer_h[col - 3..col + 1].copy_from_slice(&hp7_h_group(&s.cfa, base + col));
+            col += 4;
+        }
+        while col < col_stop {
+            buffer_h[col - 3] = hp7_h(&s.cfa, base + col, col - 3, body_cols);
+            col += 1;
         }
         for col in 4..tile_cols.saturating_sub(4) {
             let indx = (row + 1) * TILESIZE + col;

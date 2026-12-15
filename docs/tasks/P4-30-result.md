@@ -1203,3 +1203,39 @@ passthrough method. `cref/shipped.exe` has no passthrough symbol to call - `proc
 it answers those with whatever `rcd_demosaic` does instead, and the totals become meaningless (68,959
 against the port's 51,039). Adding `--methods 5` restricts both to the fixtures the shipped object can
 actually serve, and the two agree exactly: **51,039 / 12,167,930** each.
+
+## P4-51 CPU — in progress
+
+Reviewing DeepSeek's partial CPU optimization. The GPU twin is out of scope. I will record benchmark, parity, and thread-mode results here as the CPU work proceeds.
+### P4-51 CPU progress (Codex, 2026-12-15)
+
+**Status: parity green; speed target not yet met.** This section covers only the CPU portion of P4-51.
+The GPU twin is out of scope here.
+
+Reviewed and retained the partial CPU work in `ports/lx-op-demosaic-rcd`: the horizontal high-pass is
+processed in four-column groups with constant lane classes; RCD scratch is reused per worker across
+bands; bands are dynamically claimed to avoid the fixed-chunk underutilization on the hybrid CPU;
+and PPG pass 3 uses the banded pool. These scheduling and reuse changes preserve disjoint output
+rows and bit-identical thread behavior.
+
+Added `src/sse_rcp.rs`, a narrow SSE intrinsic module. On x86 it checks SSE support and verifies all
+254 x 2048 positive-normal exponent/mantissa table bins against `rcp_table::rcpss_pos` once per
+process. `div_rcp` uses the hardware reciprocal estimate only after that proof; all other targets
+and any mismatch use the table. Unsafe code is allowed only for this module; the crate denies it
+elsewhere.
+
+**Gates:** `cargo test --release --offline` passed with `LX_THREADS=1` and with `LX_THREADS` unset.
+Gate 2 remains tolerance 0: all six pixel oracle tests passed in both modes, including reference
+source hashes, reconstructed capture lanes, and sampled lanes. Thread invariance also passed in both
+runs.
+
+**Timing:** `cargo run --release --offline --example bench` reported 68.4 ms pooled p50 (67.3 ms
+minimum) and 865.2 ms single-thread p50 (786.7 ms minimum) on the synthetic 5976x3984 workload.
+The prior pre-intrinsic run was 67.7 ms pooled and 778.2 ms single-thread p50. These timings do not
+meet the task's <=43 ms CPU target; the SSE change proved parity but did not demonstrate a speedup.
+Further CPU profiling/optimization is required before P4-51 CPU can be marked complete.
+
+A pool-width sweep of the tile-only `poolbench` also missed the target: among 4, 8, 12, 16, 20,
+24, 28, 32, 40 and 44 workers, 28 was fastest at 62.9 ms for the tile region (66.4 ms including
+the PPG ring); 24 workers measured 65.2 ms for tiles. The default full-call benchmark is therefore
+not just dominated by PPG or a poor choice of pool width. The remaining gap is in the tile kernel.

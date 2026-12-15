@@ -241,3 +241,22 @@ evaluators, `ypp` sharing in `spline_cubic_val`, the `E`/`D`/`F` groupings, `(fl
   loop). Left alone: restructuring them belongs to the optimisation step, not to a faithfulness question.
 - **A throwaway C transcription and a Python model live outside the repo** in the agent-tools scratch
   directory; they were investigation aids only, nothing in the deliverable depends on them.
+# P4-53 — basecurve exposure-fusion residual (in progress)
+
+**Status: not closed.** The port remains 55/74 exact at tolerance 0; fusion residual max_abs is 2.4e-7. Tests confirm the same failure in both `LX_THREADS=1` and parallel mode. No tolerance was changed. The existing row/pixel `lx-par` partition is already active in the fusion stages and preserves global coordinates.
+
+The saved exact-command rebuild in `ports/lx-op-basecurve/cref/build_real_tu.cmd` succeeds. Its executable and read-only data sections (`.text`, `.data`, `.rdata`, `.xdata`, `.pdata`) have identical SHA-256 hashes to the shipped `introspection_basecurve.c.obj`. After `objcopy --strip-debug` on copies of both objects, the resulting 92,430-byte COFF files are byte-identical (SHA-256 `A6254D4F78DC57C152C3B2203E9CDD2964CCE0EC18694E919501EE73883E5198`). The full COFF files are not byte-identical because DWARF records the `cref` output path. Thus the processing object is byte-identical after removing build-path-only debug data; the complete debug-bearing object is not. The rebuild supports parity of the shipped processing code, not an independent fixture oracle.
+
+Stage-by-stage localization is still open. Fixture JSON contains only committed data and final pixels, not captured Gaussian, Laplacian, weight, or combined-pyramid buffers; the saved GIMPLE/disassembly documents the lowering but does not by itself identify which intermediate first differs from the fixture capture. The prior plain-source C transcription agrees with the Rust port, so changing arithmetic without a matched intermediate capture would be guessing and would violate the source-first gate.
+
+Verification, `cargo test --offline --release --test oracle -- --nocapture` in `ports/lx-op-basecurve`:
+
+| Mode | Result | Pixel gate |
+|---|---|---|
+| `LX_THREADS=1` | 4/5 tests pass | fails at tolerance 0 with the existing 18 defined fusion residual cases and undefined duplicate-node LUT probe |
+| default parallel pool (32 workers) | 4/5 tests pass | same fixture residual; alpha remains exact |
+
+Timing from `cargo run --offline --release --example bench -- 1600 1066` (default curve, fusion off; one warmup and five runs): sequential p50/min **11.12/10.63 ms**, parallel **1.29/1.01 ms**. `docs/bench/BASELINE.md` has no basecurve row and no exposure-fusion timing, so a darktable-best ratio cannot be reported from existing comparable measurements. These numbers are not a fusion benchmark.
+
+---
+

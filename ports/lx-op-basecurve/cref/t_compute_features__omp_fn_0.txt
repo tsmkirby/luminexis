@@ -1,0 +1,859 @@
+;; Function compute_features._omp_fn.0 (compute_features._omp_fn.0, funcdef_no=11508, decl_uid=213759, cgraph_uid=11599, symbol_order=11598)
+
+Removing basic block 11
+Removing basic block 14
+Removing basic block 17
+Removing basic block 20
+Removing basic block 23
+Removing basic block 24
+Removing basic block 25
+Removing basic block 26
+Removing basic block 27
+Removing basic block 29
+Removing basic block 31
+Removing basic block 33
+void compute_features._omp_fn.0 (struct .omp_data_s.150 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.734;
+  unsigned long long ivtmp.731;
+  vector(4) float vect__69.726;
+  const vector(4) float vect_exp_65.725;
+  vector(4) float vect__75.724;
+  vector(4) int vect__74.723;
+  const vector(4) int vect_k0_73.722;
+  vector(4) float vect__72.721;
+  vector(4) float vect__64.720;
+  vector(4) float vect_powmult_5.719;
+  vector(4) float vect__44.718;
+  vector(4) <signed-boolean:32> mask__43.717;
+  vector(4) float vect__60.716;
+  vector(4) float vect__59.715;
+  vector(4) float vect__46.714;
+  vector(4) <signed-boolean:32> mask__45.713;
+  vector(4) float vect__58.712;
+  vector(4) float vect__57.711;
+  vector(4) float vect_v_56.710;
+  vector(4) float vect__55.709;
+  const vector(4) float vect_sat_54.708;
+  vector(4) float vect__53.707;
+  vector(4) float vect_iftmp.706;
+  vector(4) <signed-boolean:32> mask__145.705;
+  vector(4) float vect__52.704;
+  vector(4) float vect__51.703;
+  vector(4) float vect__40.702;
+  vector(4) <signed-boolean:32> mask__39.701;
+  vector(4) float vect__48.700;
+  vector(4) <signed-boolean:32> mask__47.699;
+  vector(4) float vect__42.698;
+  vector(4) <signed-boolean:32> mask__41.697;
+  vector(4) float vect__50.696;
+  vector(4) <signed-boolean:32> mask__49.695;
+  vector(4) float vect__30.694;
+  vector(4) float vect__30.693;
+  vector(4) float vect__30.692;
+  vector(4) float vect__30.691;
+  float * vectp.690;
+  size_t tmp.688;
+  long long unsigned int bnd.686;
+  long long unsigned int ni_gap.685;
+  const int k0;
+  const float exp;
+  float v;
+  const float sat;
+  size_t x;
+  float * const col;
+  const size_t npixels;
+  size_t q.152_1;
+  size_t tt.153_2;
+  float * _4;
+  float _5;
+  float _6;
+  long long unsigned int _13;
+  int _14;
+  long long unsigned int _15;
+  int _16;
+  long long unsigned int _17;
+  long long unsigned int _18;
+  long long unsigned int _19;
+  size_t q.152_20;
+  size_t tt.153_21;
+  size_t q.152_22;
+  long long unsigned int _23;
+  long long unsigned int _24;
+  long long unsigned int _25;
+  long long unsigned int _27;
+  long long unsigned int _28;
+  float * _29;
+  float _30;
+  sizetype _32;
+  float * _33;
+  float _34;
+  sizetype _36;
+  float * _37;
+  float _38;
+  _Bool _39;
+  float _40;
+  _Bool _41;
+  float _42;
+  float _43;
+  float powmult_44;
+  float _45;
+  float _46;
+  _Bool _47;
+  float _48;
+  _Bool _49;
+  float _50;
+  float _51;
+  float _52;
+  float _54;
+  float _56;
+  float _57;
+  _Bool _58;
+  float _59;
+  _Bool _60;
+  sizetype _61;
+  float _63;
+  float _64;
+  sizetype _66;
+  float * _67;
+  float _68;
+  sizetype _70;
+  void * _71;
+  int _73;
+  float _74;
+  float * _76;
+  sizetype _77;
+  float _79;
+  float * _80;
+  long long unsigned int _81;
+  __complex__ long long unsigned int divmod_tmp_82;
+  long long unsigned int _85;
+  long long unsigned int _86;
+  void * _87;
+  _Bool _88;
+  long long unsigned int _90;
+  float * _93;
+  long long unsigned int _94;
+  float _95;
+  float _96;
+  float _98;
+  float _100;
+  float iftmp.149_101;
+  float _102;
+  float _103;
+  float _104;
+  _Bool _105;
+  float _106;
+  _Bool _107;
+  float _108;
+  _Bool _109;
+  float _110;
+  _Bool _111;
+  float _112;
+  float * _113;
+  sizetype _114;
+  float _116;
+  float * _117;
+  sizetype _118;
+  float _120;
+  float * _121;
+  long long unsigned int _122;
+  float _127;
+  float * _128;
+  sizetype _129;
+  float _132;
+  int _133;
+  float _135;
+  float _136;
+  float powmult_137;
+  float _138;
+  _Bool _139;
+  float _140;
+  float _141;
+  _Bool _142;
+  float _143;
+  float iftmp.149_145;
+  float _146;
+  _Bool _147;
+  float _148;
+  _Bool _149;
+  float _150;
+  _Bool _151;
+  float _152;
+  _Bool _153;
+  float _154;
+  float _155;
+  float _156;
+  float iftmp.149_157;
+  float _158;
+  float _160;
+  float _162;
+  float _163;
+  _Bool _164;
+  float _165;
+  float _166;
+  float _167;
+  _Bool _168;
+  float _169;
+  float powmult_170;
+  float _171;
+  float _172;
+  int _174;
+  float _175;
+  sizetype _178;
+  float * _179;
+  float _180;
+  _Bool _188;
+  long long unsigned int _191;
+  _Bool _192;
+  _Bool _193;
+  unsigned long long _195;
+  long long unsigned int _201;
+  sizetype _204;
+  vector(4) float _214;
+  vector(4) float _215;
+  vector(4) float _216;
+  vector(4) float _217;
+  vector(4) float _218;
+  vector(4) float _219;
+  vector(4) float _220;
+  float _253;
+  sizetype _255;
+  float * _256;
+  float _259;
+  float _262;
+  float _265;
+  float _268;
+  float * _273;
+  float _274;
+  sizetype _276;
+  float * _277;
+  float _278;
+  _Bool _279;
+  float _280;
+  _Bool _281;
+  float _282;
+  _Bool _283;
+  float _284;
+  _Bool _285;
+  float _286;
+  float _287;
+  float _288;
+  float iftmp.149_289;
+  float _290;
+  float _292;
+  float _294;
+  float _295;
+  _Bool _296;
+  float _297;
+  float _298;
+  float _299;
+  _Bool _300;
+  float _301;
+  float powmult_302;
+  float _303;
+  float _304;
+  int _306;
+  float _307;
+  sizetype _310;
+  float * _311;
+  float _312;
+  unsigned long long _316;
+
+  <bb 2> [local count: 236341369]:
+  npixels_11 = *.omp_data_i_10(D).npixels;
+  # DEBUG npixels => npixels_11
+  # DEBUG col => *.omp_data_i_10(D).col
+  # DEBUG BEGIN_STMT
+  _13 = npixels_11 * 4;
+  if (_13 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 236341369]:
+  return;
+
+  <bb 4> [local count: 236223200]:
+  _14 = __builtin_omp_get_num_threads ();
+  _15 = (long long unsigned int) _14;
+  _16 = __builtin_omp_get_thread_num ();
+  _17 = (long long unsigned int) _16;
+  _18 = _13 + 3;
+  _19 = _18 >> 2;
+  divmod_tmp_82 = .DIVMOD (_19, _15);
+  q.152_20 = REALPART_EXPR <divmod_tmp_82>;
+  tt.153_21 = IMAGPART_EXPR <divmod_tmp_82>;
+  if (_17 < tt.153_21)
+    goto <bb 22>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 236223200]:
+  # q.152_1 = PHI <q.152_22(22), q.152_20(4)>
+  # tt.153_2 = PHI <0(22), tt.153_21(4)>
+  _23 = q.152_1 * _17;
+  _24 = tt.153_2 + _23;
+  _25 = q.152_1 + _24;
+  if (_24 >= _25)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 118111600]:
+  col_12 = *.omp_data_i_10(D).col;
+  x_26 = _24 * 4;
+  # DEBUG x => x_26
+  _27 = _25 * 4;
+  _90 = x_26 + 4;
+  _86 = q.152_1 + 18446744073709551615;
+  _188 = _27 <= _90;
+  _191 = _86 & 4611686018427387900;
+  _192 = _191 == 0;
+  _193 = _188 | _192;
+  if (_193 != 0)
+    goto <bb 10>; [10.00%]
+  else
+    goto <bb 7>; [90.00%]
+
+  <bb 7> [local count: 106300440]:
+  _88 = _27 > _90;
+  _85 = _86 & 4611686018427387903;
+  ni_gap.685_197 = _88 ? _85 : 0;
+  bnd.686_198 = ni_gap.685_197 >> 2;
+  _204 = _24 * 16;
+  vectp.690_202 = col_12 + _204;
+  _255 = _204 + 12;
+  _256 = col_12 + _255;
+  ivtmp.731_189 = (unsigned long long) vectp.690_202;
+  ivtmp.734_185 = (unsigned long long) _256;
+  _195 = bnd.686_198 * 64;
+  _316 = ivtmp.731_189 + _195;
+
+  <bb 8> [local count: 966367640]:
+  # ivtmp.731_194 = PHI <ivtmp.731_190(8), ivtmp.731_189(7)>
+  # ivtmp.734_187 = PHI <ivtmp.734_186(8), ivtmp.734_185(7)>
+  # DEBUG x => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG D#99 => col_12 + D#100
+  _87 = (void *) ivtmp.731_194;
+  vect__30.691_207 = MEM <vector(4) float> [(float *)_87];
+  vect__30.692_209 = MEM <vector(4) float> [(float *)_87 + 16B];
+  vect__30.693_211 = MEM <vector(4) float> [(float *)_87 + 32B];
+  vect__30.694_213 = MEM <vector(4) float> [(float *)_87 + 48B];
+  _217 = VEC_PERM_EXPR <vect__30.691_207, vect__30.692_209, { 1, 3, 5, 7 }>;
+  _218 = VEC_PERM_EXPR <vect__30.693_211, vect__30.694_213, { 1, 3, 5, 7 }>;
+  _219 = VEC_PERM_EXPR <_217, _218, { 0, 2, 4, 6 }>;
+  vect__57.711_237 = _219 + { -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1 };
+  vect__58.712_238 = ABS_EXPR <vect__57.711_237>;
+  _214 = VEC_PERM_EXPR <vect__30.691_207, vect__30.692_209, { 0, 2, 4, 6 }>;
+  _215 = VEC_PERM_EXPR <vect__30.693_211, vect__30.694_213, { 0, 2, 4, 6 }>;
+  _220 = VEC_PERM_EXPR <_214, _215, { 1, 3, 5, 7 }>;
+  vect__59.715_241 = _220 + { -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1 };
+  vect__60.716_242 = ABS_EXPR <vect__59.715_241>;
+  mask__47.699_225 = _219 < _220;
+  vect__48.700_226 = .VCOND_MASK (mask__47.699_225, _219, _220);
+  mask__49.695_221 = _219 > _220;
+  vect__50.696_222 = .VCOND_MASK (mask__49.695_221, _219, _220);
+  _216 = VEC_PERM_EXPR <_214, _215, { 0, 2, 4, 6 }>;
+  vect__55.709_235 = _216 + { -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1, -5.40000021457672119140625e-1 };
+  vect_v_56.710_236 = ABS_EXPR <vect__55.709_235>;
+  mask__45.713_239 = vect_v_56.710_236 < vect__58.712_238;
+  vect__46.714_240 = .VCOND_MASK (mask__45.713_239, vect__58.712_238, vect_v_56.710_236);
+  mask__43.717_243 = vect__46.714_240 < vect__60.716_242;
+  vect__44.718_244 = .VCOND_MASK (mask__43.717_243, vect__60.716_242, vect__46.714_240);
+  vect_powmult_5.719_245 = vect__44.718_244 * vect__44.718_244;
+  vect__64.720_246 = vect_powmult_5.719_245 * { -4.56052e+7, -4.56052e+7, -4.56052e+7, -4.56052e+7 };
+  vect__72.721_247 = vect__64.720_246 + { 1.065353216e+9, 1.065353216e+9, 1.065353216e+9, 1.065353216e+9 };
+  vect_k0_73.722_248 = (const vector(4) int) vect__72.721_247;
+  vect__74.723_249 = MAX_EXPR <vect_k0_73.722_248, { 0, 0, 0, 0 }>;
+  vect__75.724_250 = VIEW_CONVERT_EXPR<vector(4) float>(vect__74.723_249);
+  vect_exp_65.725_251 = vect__75.724_250 + { 2.0000000298023223876953125e-1, 2.0000000298023223876953125e-1, 2.0000000298023223876953125e-1, 2.0000000298023223876953125e-1 };
+  mask__39.701_227 = _216 < vect__48.700_226;
+  vect__40.702_228 = .VCOND_MASK (mask__39.701_227, _216, vect__48.700_226);
+  mask__41.697_223 = _216 > vect__50.696_222;
+  vect__42.698_224 = .VCOND_MASK (mask__41.697_223, _216, vect__50.696_222);
+  mask__145.705_231 = vect__42.698_224 u>= { 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5 };
+  vect_iftmp.706_232 = .VCOND_MASK (mask__145.705_231, vect__42.698_224, { 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5, 9.99999974737875163555145263671875e-5 });
+  vect__51.703_229 = vect__42.698_224 - vect__40.702_228;
+  vect__52.704_230 = vect__51.703_229 * { 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1 };
+  vect__53.707_233 = vect__52.704_230 / vect_iftmp.706_232;
+  vect_sat_54.708_234 = vect__53.707_233 + { 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1, 1.00000001490116119384765625e-1 };
+  vect__69.726_252 = vect_sat_54.708_234 * vect_exp_65.725_251;
+  # DEBUG D#98 => *D#99
+  # DEBUG D#96 => D#97 * 4
+  # DEBUG D#95 => col_12 + D#96
+  # DEBUG D#94 => *D#95
+  # DEBUG D#92 => D#93 * 4
+  # DEBUG D#91 => col_12 + D#92
+  # DEBUG D#90 => *D#91
+  # DEBUG D#89 => D#94 > D#90
+  # DEBUG D#88 => D#89 ? D#94 : D#90
+  # DEBUG D#87 => D#98 > D#88
+  # DEBUG D#86 => D#87 ? D#98 : D#88
+  # DEBUG max => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG D#85 => D#94 < D#90
+  # DEBUG D#84 => D#85 ? D#94 : D#90
+  # DEBUG D#83 => D#98 < D#84
+  # DEBUG D#82 => D#83 ? D#98 : D#84
+  # DEBUG min => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG D#81 => D#86 - D#82
+  # DEBUG D#80 => D#81 * 1.00000001490116119384765625e-1
+  # DEBUG D#79 => D#86 u>= 9.99999974737875163555145263671875e-5
+  # DEBUG D#78 => D#79 ? D#86 : 9.99999974737875163555145263671875e-5
+  # DEBUG D#77 => D#80 / D#78
+  # DEBUG sat => D#77 + 1.00000001490116119384765625e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 5.40000021457672119140625e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#76 => D#98 - 5.40000021457672119140625e-1
+  # DEBUG D#75 => ABS_EXPR <D#76>
+  # DEBUG BEGIN_STMT
+  # DEBUG D#74 => D#94 - 5.40000021457672119140625e-1
+  # DEBUG D#73 => ABS_EXPR <D#74>
+  # DEBUG D#72 => D#75 < D#73
+  # DEBUG D#71 => D#72 ? D#73 : D#75
+  # DEBUG BEGIN_STMT
+  # DEBUG D#70 => D#90 - 5.40000021457672119140625e-1
+  # DEBUG D#69 => ABS_EXPR <D#70>
+  # DEBUG D#68 => D#71 < D#69
+  # DEBUG D#67 => D#68 ? D#69 : D#71
+  # DEBUG v => D#67
+  # DEBUG BEGIN_STMT
+  # DEBUG var => 5.0e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#60 => -D#67
+  # DEBUG D#59 => D#60 * D#67
+  # DEBUG x => D#59 * 4.0e+0
+  # DEBUG INLINE_ENTRY dt_fast_expf
+  # DEBUG BEGIN_STMT
+  # DEBUG i1 => 1065353216
+  # DEBUG BEGIN_STMT
+  # DEBUG i2 => 1076754516
+  # DEBUG BEGIN_STMT
+  # DEBUG D#66 => D#67 * D#67
+  # DEBUG D#65 => D#66 * -4.56052e+7
+  # DEBUG D#64 => D#65 + 1.065353216e+9
+  # DEBUG D#63 => (const int) D#64
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG D#62 => MAX_EXPR <D#63, 0>
+  # DEBUG BEGIN_STMT
+  # DEBUG D#61 => VIEW_CONVERT_EXPR<float>(D#62)
+  # DEBUG u$k => NULL
+  # DEBUG x => NULL
+  # DEBUG k0 => NULL
+  # DEBUG exp => D#61 + 2.0000000298023223876953125e-1
+  # DEBUG BEGIN_STMT
+  _259 = BIT_FIELD_REF <vect__69.726_252, 32, 0>;
+  _71 = (void *) ivtmp.734_187;
+  MEM[(float *)_71] = _259;
+  _262 = BIT_FIELD_REF <vect__69.726_252, 32, 32>;
+  MEM[(float *)_71 + 16B] = _262;
+  _265 = BIT_FIELD_REF <vect__69.726_252, 32, 64>;
+  MEM[(float *)_71 + 32B] = _265;
+  _268 = BIT_FIELD_REF <vect__69.726_252, 32, 96>;
+  MEM[(float *)_71 + 48B] = _268;
+  # DEBUG x => NULL
+  ivtmp.731_190 = ivtmp.731_194 + 64;
+  ivtmp.734_186 = ivtmp.734_187 + 64;
+  if (ivtmp.731_190 != _316)
+    goto <bb 8>; [89.00%]
+  else
+    goto <bb 9>; [11.00%]
+
+  <bb 9> [local count: 106300440]:
+  _201 = bnd.686_198 * 16;
+  tmp.688_200 = x_26 + _201;
+
+  <bb 10> [local count: 118111600]:
+  # x_144 = PHI <x_26(6), tmp.688_200(9)>
+  # DEBUG x => x_144
+  # DEBUG BEGIN_STMT
+  _28 = x_144 * 4;
+  _29 = col_12 + _28;
+  _30 = *_29;
+  _32 = _28 + 4;
+  _33 = col_12 + _32;
+  _34 = *_33;
+  _36 = _28 + 8;
+  _37 = col_12 + _36;
+  _38 = *_37;
+  _49 = _34 > _38;
+  _50 = _49 ? _34 : _38;
+  _41 = _30 > _50;
+  _42 = _41 ? _30 : _50;
+  # DEBUG max => _42
+  # DEBUG BEGIN_STMT
+  _47 = _34 < _38;
+  _48 = _47 ? _34 : _38;
+  _39 = _30 < _48;
+  _40 = _39 ? _30 : _48;
+  # DEBUG min => _40
+  # DEBUG BEGIN_STMT
+  _51 = _42 - _40;
+  _52 = _51 * 1.00000001490116119384765625e-1;
+  if (_42 u>= 9.99999974737875163555145263671875e-5)
+    goto <bb 12>; [50.00%]
+  else
+    goto <bb 11>; [50.00%]
+
+  <bb 11> [local count: 59055800]:
+
+  <bb 12> [local count: 118111600]:
+  # iftmp.149_145 = PHI <_42(10), 9.99999974737875163555145263671875e-5(11)>
+  _6 = _52 / iftmp.149_145;
+  sat_53 = _6 + 1.00000001490116119384765625e-1;
+  # DEBUG sat => sat_53
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 5.40000021457672119140625e-1
+  # DEBUG BEGIN_STMT
+  _54 = _30 - 5.40000021457672119140625e-1;
+  v_55 = ABS_EXPR <_54>;
+  # DEBUG v => v_55
+  # DEBUG BEGIN_STMT
+  _56 = _34 - 5.40000021457672119140625e-1;
+  _57 = ABS_EXPR <_56>;
+  _58 = v_55 < _57;
+  _45 = _58 ? _57 : v_55;
+  # DEBUG v => _45
+  # DEBUG BEGIN_STMT
+  _46 = _38 - 5.40000021457672119140625e-1;
+  _59 = ABS_EXPR <_46>;
+  _60 = _45 < _59;
+  _43 = _60 ? _59 : _45;
+  # DEBUG v => _43
+  # DEBUG BEGIN_STMT
+  # DEBUG var => 5.0e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#60 => -_43
+  # DEBUG D#59 => D#60 * _43
+  # DEBUG x => D#59 * 4.0e+0
+  # DEBUG INLINE_ENTRY dt_fast_expf
+  # DEBUG BEGIN_STMT
+  # DEBUG i1 => 1065353216
+  # DEBUG BEGIN_STMT
+  # DEBUG i2 => 1076754516
+  # DEBUG BEGIN_STMT
+  powmult_44 = _43 * _43;
+  _5 = powmult_44 * -4.56052e+7;
+  _64 = _5 + 1.065353216e+9;
+  k0_72 = (const int) _64;
+  # DEBUG k0 => k0_72
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _73 = MAX_EXPR <k0_72, 0>;
+  # DEBUG u$k => _73
+  # DEBUG BEGIN_STMT
+  _74 = VIEW_CONVERT_EXPR<float>(_73);
+  # DEBUG u$k => NULL
+  # DEBUG x => NULL
+  # DEBUG k0 => NULL
+  exp_75 = _74 + 2.0000000298023223876953125e-1;
+  # DEBUG exp => exp_75
+  # DEBUG BEGIN_STMT
+  _66 = _28 + 12;
+  _67 = col_12 + _66;
+  _68 = sat_53 * exp_75;
+  *_67 = _68;
+  x_270 = x_144 + 4;
+  # DEBUG x => x_270
+  if (_27 > x_270)
+    goto <bb 13>; [75.00%]
+  else
+    goto <bb 3>; [25.00%]
+
+  <bb 13> [local count: 88583700]:
+  # DEBUG x => x_270
+  # DEBUG BEGIN_STMT
+  _94 = _28 + 16;
+  _93 = col_12 + _94;
+  _120 = *_93;
+  _118 = _28 + 20;
+  _117 = col_12 + _118;
+  _116 = *_117;
+  _114 = _28 + 24;
+  _113 = col_12 + _114;
+  _112 = *_113;
+  _111 = _112 < _116;
+  _110 = _111 ? _116 : _112;
+  _109 = _110 < _120;
+  _108 = _109 ? _120 : _110;
+  # DEBUG max => _108
+  # DEBUG BEGIN_STMT
+  _107 = _112 > _116;
+  _106 = _107 ? _116 : _112;
+  _105 = _106 > _120;
+  _104 = _105 ? _120 : _106;
+  # DEBUG min => _104
+  # DEBUG BEGIN_STMT
+  _103 = _108 - _104;
+  _102 = _103 * 1.00000001490116119384765625e-1;
+  if (_108 u>= 9.99999974737875163555145263671875e-5)
+    goto <bb 15>; [50.00%]
+  else
+    goto <bb 14>; [50.00%]
+
+  <bb 14> [local count: 44291850]:
+
+  <bb 15> [local count: 88583700]:
+  # iftmp.149_101 = PHI <_108(13), 9.99999974737875163555145263671875e-5(14)>
+  _100 = _102 / iftmp.149_101;
+  sat_99 = _100 + 1.00000001490116119384765625e-1;
+  # DEBUG sat => sat_99
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 5.40000021457672119140625e-1
+  # DEBUG BEGIN_STMT
+  _98 = _120 - 5.40000021457672119140625e-1;
+  v_97 = ABS_EXPR <_98>;
+  # DEBUG v => v_97
+  # DEBUG BEGIN_STMT
+  _96 = _116 - 5.40000021457672119140625e-1;
+  _95 = ABS_EXPR <_96>;
+  _142 = _95 > v_97;
+  _143 = _142 ? _95 : v_97;
+  # DEBUG v => _143
+  # DEBUG BEGIN_STMT
+  _141 = _112 - 5.40000021457672119140625e-1;
+  _140 = ABS_EXPR <_141>;
+  _139 = _140 > _143;
+  _138 = _139 ? _140 : _143;
+  # DEBUG v => _138
+  # DEBUG BEGIN_STMT
+  # DEBUG var => 5.0e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#60 => -_138
+  # DEBUG D#59 => D#60 * _138
+  # DEBUG x => D#59 * 4.0e+0
+  # DEBUG INLINE_ENTRY dt_fast_expf
+  # DEBUG BEGIN_STMT
+  # DEBUG i1 => 1065353216
+  # DEBUG BEGIN_STMT
+  # DEBUG i2 => 1076754516
+  # DEBUG BEGIN_STMT
+  powmult_137 = _138 * _138;
+  _136 = powmult_137 * -4.56052e+7;
+  _135 = _136 + 1.065353216e+9;
+  k0_134 = (const int) _135;
+  # DEBUG k0 => k0_134
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _133 = MAX_EXPR <k0_134, 0>;
+  # DEBUG u$k => _133
+  # DEBUG BEGIN_STMT
+  _132 = VIEW_CONVERT_EXPR<float>(_133);
+  # DEBUG u$k => NULL
+  # DEBUG x => NULL
+  # DEBUG k0 => NULL
+  exp_131 = _132 + 2.0000000298023223876953125e-1;
+  # DEBUG exp => exp_131
+  # DEBUG BEGIN_STMT
+  _129 = _28 + 28;
+  _128 = col_12 + _129;
+  _127 = sat_99 * exp_131;
+  *_128 = _127;
+  x_125 = x_144 + 8;
+  # DEBUG x => x_125
+  if (_27 > x_125)
+    goto <bb 16>; [75.00%]
+  else
+    goto <bb 3>; [25.00%]
+
+  <bb 16> [local count: 66437775]:
+  # DEBUG x => x_125
+  # DEBUG BEGIN_STMT
+  _122 = _28 + 32;
+  _121 = col_12 + _122;
+  _253 = *_121;
+  _70 = _28 + 36;
+  _273 = col_12 + _70;
+  _274 = *_273;
+  _276 = _28 + 40;
+  _277 = col_12 + _276;
+  _278 = *_277;
+  _279 = _274 > _278;
+  _280 = _279 ? _274 : _278;
+  _281 = _253 > _280;
+  _282 = _281 ? _253 : _280;
+  # DEBUG max => _282
+  # DEBUG BEGIN_STMT
+  _283 = _274 < _278;
+  _284 = _283 ? _274 : _278;
+  _285 = _253 < _284;
+  _286 = _285 ? _253 : _284;
+  # DEBUG min => _286
+  # DEBUG BEGIN_STMT
+  _287 = _282 - _286;
+  _288 = _287 * 1.00000001490116119384765625e-1;
+  if (_282 u>= 9.99999974737875163555145263671875e-5)
+    goto <bb 18>; [50.00%]
+  else
+    goto <bb 17>; [50.00%]
+
+  <bb 17> [local count: 33218888]:
+
+  <bb 18> [local count: 66437775]:
+  # iftmp.149_289 = PHI <_282(16), 9.99999974737875163555145263671875e-5(17)>
+  _290 = _288 / iftmp.149_289;
+  sat_291 = _290 + 1.00000001490116119384765625e-1;
+  # DEBUG sat => sat_291
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 5.40000021457672119140625e-1
+  # DEBUG BEGIN_STMT
+  _292 = _253 - 5.40000021457672119140625e-1;
+  v_293 = ABS_EXPR <_292>;
+  # DEBUG v => v_293
+  # DEBUG BEGIN_STMT
+  _294 = _274 - 5.40000021457672119140625e-1;
+  _295 = ABS_EXPR <_294>;
+  _296 = v_293 < _295;
+  _297 = _296 ? _295 : v_293;
+  # DEBUG v => _297
+  # DEBUG BEGIN_STMT
+  _298 = _278 - 5.40000021457672119140625e-1;
+  _299 = ABS_EXPR <_298>;
+  _300 = _297 < _299;
+  _301 = _300 ? _299 : _297;
+  # DEBUG v => _301
+  # DEBUG BEGIN_STMT
+  # DEBUG var => 5.0e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#60 => -_301
+  # DEBUG D#59 => D#60 * _301
+  # DEBUG x => D#59 * 4.0e+0
+  # DEBUG INLINE_ENTRY dt_fast_expf
+  # DEBUG BEGIN_STMT
+  # DEBUG i1 => 1065353216
+  # DEBUG BEGIN_STMT
+  # DEBUG i2 => 1076754516
+  # DEBUG BEGIN_STMT
+  powmult_302 = _301 * _301;
+  _303 = powmult_302 * -4.56052e+7;
+  _304 = _303 + 1.065353216e+9;
+  k0_305 = (const int) _304;
+  # DEBUG k0 => k0_305
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _306 = MAX_EXPR <k0_305, 0>;
+  # DEBUG u$k => _306
+  # DEBUG BEGIN_STMT
+  _307 = VIEW_CONVERT_EXPR<float>(_306);
+  # DEBUG u$k => NULL
+  # DEBUG x => NULL
+  # DEBUG k0 => NULL
+  exp_308 = _307 + 2.0000000298023223876953125e-1;
+  # DEBUG exp => exp_308
+  # DEBUG BEGIN_STMT
+  _310 = _28 + 44;
+  _311 = col_12 + _310;
+  _312 = sat_291 * exp_308;
+  *_311 = _312;
+  x_314 = x_144 + 12;
+  # DEBUG x => x_314
+  if (_27 > x_314)
+    goto <bb 19>; [75.00%]
+  else
+    goto <bb 3>; [25.00%]
+
+  <bb 19> [local count: 49828331]:
+  # DEBUG x => x_314
+  # DEBUG BEGIN_STMT
+  _81 = _28 + 48;
+  _80 = col_12 + _81;
+  _79 = *_80;
+  _77 = _28 + 52;
+  _76 = col_12 + _77;
+  _63 = *_76;
+  _61 = _28 + 56;
+  _4 = col_12 + _61;
+  _146 = *_4;
+  _147 = _63 > _146;
+  _148 = _147 ? _63 : _146;
+  _149 = _79 > _148;
+  _150 = _149 ? _79 : _148;
+  # DEBUG max => _150
+  # DEBUG BEGIN_STMT
+  _151 = _63 < _146;
+  _152 = _151 ? _63 : _146;
+  _153 = _79 < _152;
+  _154 = _153 ? _79 : _152;
+  # DEBUG min => _154
+  # DEBUG BEGIN_STMT
+  _155 = _150 - _154;
+  _156 = _155 * 1.00000001490116119384765625e-1;
+  if (_150 u>= 9.99999974737875163555145263671875e-5)
+    goto <bb 21>; [50.00%]
+  else
+    goto <bb 20>; [50.00%]
+
+  <bb 20> [local count: 24914166]:
+
+  <bb 21> [local count: 49828331]:
+  # iftmp.149_157 = PHI <_150(19), 9.99999974737875163555145263671875e-5(20)>
+  _158 = _156 / iftmp.149_157;
+  sat_159 = _158 + 1.00000001490116119384765625e-1;
+  # DEBUG sat => sat_159
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 5.40000021457672119140625e-1
+  # DEBUG BEGIN_STMT
+  _160 = _79 - 5.40000021457672119140625e-1;
+  v_161 = ABS_EXPR <_160>;
+  # DEBUG v => v_161
+  # DEBUG BEGIN_STMT
+  _162 = _63 - 5.40000021457672119140625e-1;
+  _163 = ABS_EXPR <_162>;
+  _164 = v_161 < _163;
+  _165 = _164 ? _163 : v_161;
+  # DEBUG v => _165
+  # DEBUG BEGIN_STMT
+  _166 = _146 - 5.40000021457672119140625e-1;
+  _167 = ABS_EXPR <_166>;
+  _168 = _165 < _167;
+  _169 = _168 ? _167 : _165;
+  # DEBUG v => _169
+  # DEBUG BEGIN_STMT
+  # DEBUG var => 5.0e-1
+  # DEBUG BEGIN_STMT
+  # DEBUG D#60 => -_169
+  # DEBUG D#59 => D#60 * _169
+  # DEBUG x => D#59 * 4.0e+0
+  # DEBUG INLINE_ENTRY dt_fast_expf
+  # DEBUG BEGIN_STMT
+  # DEBUG i1 => 1065353216
+  # DEBUG BEGIN_STMT
+  # DEBUG i2 => 1076754516
+  # DEBUG BEGIN_STMT
+  powmult_170 = _169 * _169;
+  _171 = powmult_170 * -4.56052e+7;
+  _172 = _171 + 1.065353216e+9;
+  k0_173 = (const int) _172;
+  # DEBUG k0 => k0_173
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _174 = MAX_EXPR <k0_173, 0>;
+  # DEBUG u$k => _174
+  # DEBUG BEGIN_STMT
+  _175 = VIEW_CONVERT_EXPR<float>(_174);
+  # DEBUG u$k => NULL
+  # DEBUG x => NULL
+  # DEBUG k0 => NULL
+  exp_176 = _175 + 2.0000000298023223876953125e-1;
+  # DEBUG exp => exp_176
+  # DEBUG BEGIN_STMT
+  _178 = _28 + 60;
+  _179 = col_12 + _178;
+  _180 = sat_159 * exp_176;
+  *_179 = _180;
+  # DEBUG x => x_144 + 16
+  goto <bb 3>; [100.00%]
+
+  <bb 22> [local count: 59055800]:
+  q.152_22 = q.152_20 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+

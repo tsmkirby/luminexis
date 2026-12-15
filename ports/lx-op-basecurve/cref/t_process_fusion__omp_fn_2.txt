@@ -1,0 +1,162 @@
+;; Function process_fusion._omp_fn.2 (process_fusion._omp_fn.2, funcdef_no=11503, decl_uid=213065, cgraph_uid=11583, symbol_order=11582)
+
+Removing basic block 11
+Removing basic block 12
+Removing basic block 13
+Removing basic block 14
+Removing basic block 15
+Removing basic block 16
+void process_fusion._omp_fn.2 (struct .omp_data_s.118 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.587;
+  vector(2) float vect__59.579;
+  vector(2) float vect__57.578;
+  size_t i;
+  float * * comb;
+  int w;
+  int h;
+  int k;
+  size_t q.132_1;
+  size_t tt.133_2;
+  unsigned long long _8;
+  long long unsigned int _15;
+  long long unsigned int _16;
+  long long unsigned int _17;
+  long long unsigned int _18;
+  int _19;
+  long long unsigned int _20;
+  int _21;
+  long long unsigned int _22;
+  long long unsigned int _23;
+  long long unsigned int _24;
+  size_t q.132_25;
+  size_t tt.133_26;
+  size_t q.132_27;
+  long long unsigned int _28;
+  long long unsigned int _29;
+  long long unsigned int _30;
+  long long unsigned int _32;
+  long long unsigned int _33;
+  long long unsigned int _34;
+  float * * _35;
+  float * _36;
+  float _40;
+  void * _48;
+  __complex__ long long unsigned int divmod_tmp_57;
+  vector(2) float _63;
+  unsigned long long _71;
+  float _79;
+  float _81;
+
+  <bb 2> [local count: 218834598]:
+  # DEBUG k => *.omp_data_i_10(D).k
+  h_12 = *.omp_data_i_10(D).h;
+  # DEBUG h => h_12
+  w_13 = *.omp_data_i_10(D).w;
+  # DEBUG w => w_13
+  # DEBUG comb => *.omp_data_i_10(D).comb
+  # DEBUG BEGIN_STMT
+  _15 = (long long unsigned int) w_13;
+  _16 = (long long unsigned int) h_12;
+  _17 = _15 * _16;
+  _18 = _17 * 4;
+  if (_18 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 218834599]:
+  return;
+
+  <bb 4> [local count: 218725182]:
+  _19 = __builtin_omp_get_num_threads ();
+  _20 = (long long unsigned int) _19;
+  _21 = __builtin_omp_get_thread_num ();
+  _22 = (long long unsigned int) _21;
+  _23 = _18 + 3;
+  _24 = _23 >> 2;
+  divmod_tmp_57 = .DIVMOD (_24, _20);
+  q.132_25 = REALPART_EXPR <divmod_tmp_57>;
+  tt.133_26 = IMAGPART_EXPR <divmod_tmp_57>;
+  if (_22 < tt.133_26)
+    goto <bb 10>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 218725182]:
+  # q.132_1 = PHI <q.132_27(10), q.132_25(4)>
+  # tt.133_2 = PHI <0(10), tt.133_26(4)>
+  _28 = q.132_1 * _22;
+  _29 = tt.133_2 + _28;
+  _30 = q.132_1 + _29;
+  if (_29 >= _30)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 109362591]:
+  k_11 = *.omp_data_i_10(D).k;
+  comb_14 = *.omp_data_i_10(D).comb;
+  i_31 = _29 * 4;
+  # DEBUG i => i_31
+  _32 = _30 * 4;
+  _33 = (long long unsigned int) k_11;
+  _34 = _33 * 8;
+  _35 = comb_14 + _34;
+  _36 = *_35;
+  _8 = _29 * 16;
+  _71 = (unsigned long long) _36;
+  ivtmp.587_83 = _8 + _71;
+
+  <bb 7> [local count: 994205380]:
+  # i_3 = PHI <i_31(6), i_50(9)>
+  # ivtmp.587_74 = PHI <ivtmp.587_83(6), ivtmp.587_75(9)>
+  # DEBUG i => i_3
+  # DEBUG BEGIN_STMT
+  _48 = (void *) ivtmp.587_74;
+  _40 = MEM[(float *)_48 + 12B];
+  if (_40 > 9.99999993922529029077850282192230224609375e-9)
+    goto <bb 8>; [27.00%]
+  else
+    goto <bb 9>; [73.00%]
+
+  <bb 8> [local count: 268435456]:
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  vect__57.578_72 = MEM <vector(2) float> [(float *)_48];
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _63 = {_40, _40};
+  vect__59.579_62 = vect__57.578_72 / _63;
+  MEM <vector(2) float> [(float *)_48] = vect__59.579_62;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _79 = MEM[(float *)_48 + 8B];
+  _81 = _79 / _40;
+  MEM[(float *)_48 + 8B] = _81;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+
+  <bb 9> [local count: 994205382]:
+  i_50 = i_3 + 4;
+  # DEBUG i => i_50
+  ivtmp.587_75 = ivtmp.587_74 + 16;
+  if (_32 > i_50)
+    goto <bb 7>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 10> [local count: 54681296]:
+  q.132_27 = q.132_25 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+

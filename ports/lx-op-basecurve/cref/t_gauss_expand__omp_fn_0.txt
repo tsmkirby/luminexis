@@ -1,0 +1,197 @@
+;; Function gauss_expand._omp_fn.0 (gauss_expand._omp_fn.0, funcdef_no=11511, decl_uid=214342, cgraph_uid=11602, symbol_order=11601)
+
+Removing basic block 13
+Removing basic block 14
+Removing basic block 15
+Removing basic block 16
+Removing basic block 17
+Removing basic block 18
+void gauss_expand._omp_fn.0 (struct .omp_data_s.162 & restrict .omp_data_i)
+{
+  unsigned int ivtmp.932;
+  float * vectp.929;
+  vector(4) float vect__66.927;
+  const vector(4) float vect__57.926;
+  const float * vectp.925;
+  int j;
+  int i;
+  const float * const input;
+  float * const fine;
+  const size_t wd;
+  const size_t ht;
+  const size_t cw;
+  unsigned int q.168_1;
+  unsigned int tt.169_2;
+  __complex__ unsigned int divmod_tmp_3;
+  int _17;
+  int _18;
+  int _19;
+  int _20;
+  unsigned int .count.166_21;
+  int _22;
+  int _23;
+  unsigned int .count.167_24;
+  unsigned int .count.164_25;
+  int _26;
+  unsigned int _27;
+  int _28;
+  unsigned int _29;
+  unsigned int q.168_30;
+  unsigned int tt.169_31;
+  unsigned int q.168_32;
+  unsigned int _33;
+  unsigned int _34;
+  unsigned int _35;
+  unsigned int _37;
+  int _38;
+  unsigned int .tem.170_40;
+  int .tem.171_41;
+  int _47;
+  long long unsigned int _48;
+  long long unsigned int _49;
+  int _50;
+  long long unsigned int _58;
+  long long unsigned int _59;
+  unsigned int _128;
+  sizetype _135;
+  sizetype _136;
+  sizetype _137;
+  __complex__ unsigned int divmod_tmp_141;
+  sizetype _143;
+  sizetype _144;
+  sizetype _145;
+
+  <bb 2> [local count: 29557450]:
+  # DEBUG cw => *.omp_data_i_11(D).cw
+  ht_13 = *.omp_data_i_11(D).ht;
+  # DEBUG ht => ht_13
+  # DEBUG wd => *.omp_data_i_11(D).wd
+  # DEBUG fine => *.omp_data_i_11(D).fine
+  # DEBUG input => *.omp_data_i_11(D).input
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _17 = (int) ht_13;
+  if (_17 > 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 29557450]:
+  return;
+
+  <bb 4> [local count: 29542671]:
+  wd_14 = *.omp_data_i_11(D).wd;
+  _18 = (int) wd_14;
+  if (_18 > 0)
+    goto <bb 5>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 5> [local count: 29527900]:
+  _19 = _17 + 1;
+  _20 = _19 >> 1;
+  .count.166_21 = (unsigned int) _20;
+  _22 = _18 + 1;
+  _23 = _22 >> 1;
+  .count.167_24 = (unsigned int) _23;
+  .count.164_25 = .count.166_21 * .count.167_24;
+  _26 = __builtin_omp_get_num_threads ();
+  _27 = (unsigned int) _26;
+  _28 = __builtin_omp_get_thread_num ();
+  _29 = (unsigned int) _28;
+  divmod_tmp_141 = .DIVMOD (.count.164_25, _27);
+  q.168_30 = REALPART_EXPR <divmod_tmp_141>;
+  tt.169_31 = IMAGPART_EXPR <divmod_tmp_141>;
+  if (_29 < tt.169_31)
+    goto <bb 12>; [25.00%]
+  else
+    goto <bb 6>; [75.00%]
+
+  <bb 6> [local count: 29527900]:
+  # q.168_1 = PHI <q.168_32(12), q.168_30(5)>
+  # tt.169_2 = PHI <0(12), tt.169_31(5)>
+  _33 = q.168_1 * _29;
+  _34 = tt.169_2 + _33;
+  _35 = q.168_1 + _34;
+  if (_34 >= _35)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 7>; [50.00%]
+
+  <bb 7> [local count: 14763950]:
+  cw_12 = *.omp_data_i_11(D).cw;
+  fine_15 = *.omp_data_i_11(D).fine;
+  input_16 = *.omp_data_i_11(D).input;
+  divmod_tmp_3 = .DIVMOD (_34, .count.167_24);
+  _37 = IMAGPART_EXPR <divmod_tmp_3>;
+  _38 = (int) _37;
+  i_39 = _38 * 2;
+  # DEBUG i => i_39
+  .tem.170_40 = REALPART_EXPR <divmod_tmp_3>;
+  .tem.171_41 = (int) .tem.170_40;
+  j_42 = .tem.171_41 * 2;
+  # DEBUG j => j_42
+  _128 = q.168_1 + 4294967295;
+  goto <bb 9>; [100.00%]
+
+  <bb 8> [local count: 119453778]:
+  # i_43 = PHI <i_45(10), 0(11)>
+  # j_36 = PHI <j_5(10), j_46(11)>
+  ivtmp.932_126 = ivtmp.932_125 + 1;
+
+  <bb 9> [local count: 134217728]:
+  # i_4 = PHI <i_43(8), i_39(7)>
+  # j_5 = PHI <j_36(8), j_42(7)>
+  # ivtmp.932_125 = PHI <ivtmp.932_126(8), 0(7)>
+  # DEBUG j => j_5
+  # DEBUG i => i_4
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  _47 = j_5 /[ex] 2;
+  _48 = (long long unsigned int) _47;
+  _49 = cw_12 * _48;
+  _50 = i_4 /[ex] 2;
+  _58 = (long long unsigned int) j_5;
+  _59 = wd_14 * _58;
+  _145 = (sizetype) _50;
+  _144 = _49 + _145;
+  _143 = _144 * 16;
+  vectp.925_148 = input_16 + _143;
+  _137 = (sizetype) i_4;
+  _136 = _59 + _137;
+  _135 = _136 * 16;
+  vectp.929_138 = fine_15 + _135;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  vect__57.926_140 = MEM <const vector(4) float> [(const float *)vectp.925_148];
+  vect__66.927_139 = vect__57.926_140 * { 4.0e+0, 4.0e+0, 4.0e+0, 4.0e+0 };
+  MEM <vector(4) float> [(float *)vectp.929_138] = vect__66.927_139;
+  # DEBUG c => NULL
+  if (ivtmp.932_125 != _128)
+    goto <bb 10>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 10> [local count: 119453778]:
+  i_45 = i_4 + 2;
+  # DEBUG i => i_45
+  if (_18 > i_45)
+    goto <bb 8>; [87.50%]
+  else
+    goto <bb 11>; [12.50%]
+
+  <bb 11> [local count: 14931722]:
+  # DEBUG i => 0
+  j_46 = j_5 + 2;
+  # DEBUG j => j_46
+  goto <bb 8>; [100.00%]
+
+  <bb 12> [local count: 7381975]:
+  q.168_32 = q.168_30 + 1;
+  goto <bb 6>; [100.00%]
+
+}
+
+
+

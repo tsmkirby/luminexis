@@ -1,0 +1,534 @@
+;; Function process_fusion._omp_fn.3 (process_fusion._omp_fn.3, funcdef_no=11504, decl_uid=213082, cgraph_uid=11584, symbol_order=11583)
+
+Removing basic block 20
+Removing basic block 21
+Removing basic block 22
+Removing basic block 23
+Removing basic block 24
+Removing basic block 25
+Removing basic block 26
+Removing basic block 27
+Removing basic block 28
+Removing basic block 29
+Removing basic block 30
+Removing basic block 31
+Removing basic block 32
+void process_fusion._omp_fn.3 (struct .omp_data_s.119 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.569;
+  unsigned long long ivtmp.566;
+  unsigned long long ivtmp.561;
+  vector(2) float vect__131.536;
+  vector(2) float vect__130.535;
+  vector(2) float vect__130.534;
+  vector(2) float vect__130.533;
+  vector(2) float vect__130.532;
+  vector(2) float vect__130.531;
+  vector(2) float vect__130.530;
+  float * vectp.529;
+  vector(2) float vect__128.527;
+  vector(2) float vect__128.526;
+  vector(2) float vect__128.525;
+  vector(2) float vect__128.524;
+  vector(2) float vect__128.523;
+  vector(2) float vect__128.522;
+  float * vectp.521;
+  size_t tmp.519;
+  long long unsigned int niters_vector_mult_vf.518;
+  long long unsigned int bnd.517;
+  long long unsigned int niters.516;
+  vector(4) float vect__61.515;
+  vector(4) float vect__60.514;
+  vector(4) float vect__60.513;
+  vector(4) float vect__60.512;
+  vector(4) float vect__60.511;
+  vector(4) float vect__60.510;
+  vector(4) float vect__60.509;
+  vector(4) float vect__60.508;
+  vector(4) float vect__58.505;
+  vector(4) float vect__58.504;
+  vector(4) float vect__58.503;
+  vector(4) float vect__58.502;
+  vector(4) float vect__58.501;
+  vector(4) float vect__58.500;
+  vector(4) float vect__58.499;
+  size_t tmp.496;
+  long long unsigned int niters_vector_mult_vf.495;
+  long long unsigned int bnd.494;
+  size_t x;
+  float * const out;
+  float * * comb;
+  int w;
+  int h;
+  int k;
+  size_t q.130_1;
+  size_t tt.131_2;
+  float _6;
+  long long unsigned int _15;
+  long long unsigned int _16;
+  long long unsigned int _17;
+  long long unsigned int _18;
+  int _19;
+  long long unsigned int _20;
+  int _21;
+  long long unsigned int _22;
+  long long unsigned int _23;
+  long long unsigned int _24;
+  size_t q.130_25;
+  size_t tt.131_26;
+  size_t q.130_27;
+  long long unsigned int _28;
+  long long unsigned int _29;
+  long long unsigned int _30;
+  long long unsigned int _32;
+  float _34;
+  float _36;
+  _Bool _42;
+  _Bool _43;
+  float * _44;
+  vector(2) float _46;
+  float * _47;
+  long long unsigned int _50;
+  long long unsigned int _51;
+  float * * _52;
+  float * _53;
+  _Bool _55;
+  float * _63;
+  unsigned long long _64;
+  unsigned long long _65;
+  float * _66;
+  sizetype _67;
+  sizetype _68;
+  void * _69;
+  float _75;
+  _Bool _79;
+  _Bool _80;
+  long long unsigned int _81;
+  long long unsigned int _82;
+  _Bool _84;
+  long long unsigned int _86;
+  float _100;
+  float _102;
+  float _103;
+  float _108;
+  float _110;
+  float _111;
+  vector(4) float _115;
+  vector(2) float _119;
+  long long unsigned int _123;
+  vector(4) float _131;
+  float _135;
+  void * _142;
+  float _143;
+  long long unsigned int _158;
+  long long unsigned int _168;
+  vector(2) float _169;
+  vector(2) float _209;
+  vector(2) float _211;
+  float _213;
+  __complex__ long long unsigned int divmod_tmp_216;
+  float _220;
+  vector(2) float _223;
+  float _227;
+  float _234;
+  float _236;
+  void * _243;
+  long long unsigned int _246;
+  unsigned long long _247;
+  long long unsigned int _251;
+  float * _252;
+  float _253;
+  float * _254;
+  float _255;
+  float _256;
+  long long unsigned int _259;
+  float * _260;
+  float _261;
+  float * _262;
+  float _263;
+  float _264;
+  long long unsigned int _267;
+  float * _268;
+  float _269;
+  float * _270;
+  float _271;
+  float _272;
+  unsigned long long _277;
+  long long unsigned int _292;
+  sizetype _295;
+  sizetype _296;
+  float _305;
+  float _321;
+  float _338;
+  float _345;
+
+  <bb 2> [local count: 59085342]:
+  # DEBUG k => *.omp_data_i_9(D).k
+  h_11 = *.omp_data_i_9(D).h;
+  # DEBUG h => h_11
+  w_12 = *.omp_data_i_9(D).w;
+  # DEBUG w => w_12
+  # DEBUG comb => *.omp_data_i_9(D).comb
+  # DEBUG out => *.omp_data_i_9(D).out
+  # DEBUG BEGIN_STMT
+  _15 = (long long unsigned int) h_11;
+  _16 = (long long unsigned int) w_12;
+  _17 = _15 * _16;
+  _18 = _17 * 4;
+  if (_18 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 59085342]:
+  return;
+
+  <bb 4> [local count: 59055800]:
+  _19 = __builtin_omp_get_num_threads ();
+  _20 = (long long unsigned int) _19;
+  _21 = __builtin_omp_get_thread_num ();
+  _22 = (long long unsigned int) _21;
+  _23 = _18 + 3;
+  _24 = _23 >> 2;
+  divmod_tmp_216 = .DIVMOD (_24, _20);
+  q.130_25 = REALPART_EXPR <divmod_tmp_216>;
+  tt.131_26 = IMAGPART_EXPR <divmod_tmp_216>;
+  if (_22 < tt.131_26)
+    goto <bb 19>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 59055800]:
+  # q.130_1 = PHI <q.130_27(19), q.130_25(4)>
+  # tt.131_2 = PHI <0(19), tt.131_26(4)>
+  _28 = q.130_1 * _22;
+  _29 = tt.131_2 + _28;
+  _30 = q.130_1 + _29;
+  if (_29 >= _30)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 29527900]:
+  k_10 = *.omp_data_i_9(D).k;
+  comb_13 = *.omp_data_i_9(D).comb;
+  out_14 = *.omp_data_i_9(D).out;
+  x_31 = _29 * 4;
+  # DEBUG x => x_31
+  _32 = _30 * 4;
+  _50 = (long long unsigned int) k_10;
+  _51 = _50 * 8;
+  _52 = comb_13 + _51;
+  _53 = *_52;
+  _86 = x_31 + 4;
+  _84 = _32 > _86;
+  _82 = q.130_1 + 18446744073709551615;
+  _81 = _82 & 4611686018427387903;
+  _80 = _81 != 0;
+  _79 = _80 & _84;
+  if (_79 != 0)
+    goto <bb 7>; [89.44%]
+  else
+    goto <bb 17>; [10.56%]
+
+  <bb 7> [local count: 26410557]:
+  _68 = _29 * 16;
+  _67 = _68 + 60;
+  _66 = out_14 + _67;
+  _63 = _53 + _68;
+  _55 = _63 >= _66;
+  _47 = _53 + _67;
+  _44 = out_14 + _68;
+  _43 = _44 >= _47;
+  _42 = _43 | _55;
+  if (_42 != 0)
+    goto <bb 8>; [89.44%]
+  else
+    goto <bb 17>; [10.56%]
+
+  <bb 8> [local count: 23622320]:
+  _123 = _81 + 1;
+  _158 = _82 & 4611686018427387900;
+  if (_158 == 0)
+    goto <bb 12>; [10.00%]
+  else
+    goto <bb 9>; [90.00%]
+
+  <bb 9> [local count: 21260088]:
+  bnd.494_165 = _81 >> 2;
+  ivtmp.566_344 = (unsigned long long) _63;
+  ivtmp.569_335 = (unsigned long long) _44;
+  _247 = bnd.494_165 * 64;
+  _277 = _247 + ivtmp.566_344;
+
+  <bb 10> [local count: 193273529]:
+  # ivtmp.566_314 = PHI <ivtmp.566_344(9), ivtmp.566_298(10)>
+  # ivtmp.569_342 = PHI <ivtmp.569_335(9), ivtmp.569_337(10)>
+  # DEBUG x => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _142 = (void *) ivtmp.566_314;
+  vect__58.499_176 = MEM <vector(4) float> [(float *)_142];
+  vect__58.500_178 = MEM <vector(4) float> [(float *)_142 + 16B];
+  vect__58.501_180 = MEM <vector(4) float> [(float *)_142 + 32B];
+  vect__58.502_182 = MEM <vector(4) float> [(float *)_142 + 48B];
+  vect__58.503_183 = VEC_PERM_EXPR <vect__58.499_176, vect__58.500_178, { 0, 1, 2, 4 }>;
+  vect__58.504_184 = VEC_PERM_EXPR <vect__58.500_178, vect__58.501_180, { 1, 2, 4, 5 }>;
+  vect__58.505_185 = VEC_PERM_EXPR <vect__58.501_180, vect__58.502_182, { 2, 4, 5, 6 }>;
+  _243 = (void *) ivtmp.569_342;
+  vect__60.508_191 = MEM <vector(4) float> [(float *)_243];
+  vect__60.509_193 = MEM <vector(4) float> [(float *)_243 + 16B];
+  vect__60.510_195 = MEM <vector(4) float> [(float *)_243 + 32B];
+  vect__60.511_197 = MEM <vector(4) float> [(float *)_243 + 48B];
+  vect__60.512_198 = VEC_PERM_EXPR <vect__60.508_191, vect__60.509_193, { 0, 1, 2, 4 }>;
+  vect__60.513_199 = VEC_PERM_EXPR <vect__60.509_193, vect__60.510_195, { 1, 2, 4, 5 }>;
+  vect__60.514_200 = VEC_PERM_EXPR <vect__60.510_195, vect__60.511_197, { 2, 4, 5, 6 }>;
+  vect__61.515_201 = vect__58.503_183 + vect__60.512_198;
+  _46 = BIT_FIELD_REF <vect__61.515_201, 64, 0>;
+  vect__61.515_202 = vect__58.504_184 + vect__60.513_199;
+  _119 = BIT_FIELD_REF <vect__61.515_202, 64, 64>;
+  vect__61.515_203 = vect__58.505_185 + vect__60.514_200;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  MEM <vector(2) float> [(float *)_142] = _46;
+  _213 = BIT_FIELD_REF <vect__61.515_201, 32, 64>;
+  MEM[(float *)_142 + 8B] = _213;
+  _131 = VEC_PERM_EXPR <vect__61.515_201, vect__61.515_202, { 3, 4, 6, 7 }>;
+  _169 = BIT_FIELD_REF <_131, 64, 0>;
+  MEM <vector(2) float> [(float *)_142 + 16B] = _169;
+  _220 = BIT_FIELD_REF <vect__61.515_202, 32, 32>;
+  MEM[(float *)_142 + 24B] = _220;
+  MEM <vector(2) float> [(float *)_142 + 32B] = _119;
+  _227 = BIT_FIELD_REF <vect__61.515_203, 32, 0>;
+  MEM[(float *)_142 + 40B] = _227;
+  _115 = VEC_PERM_EXPR <vect__61.515_203, vect__61.515_203, { 1, 2, 2, 3 }>;
+  _209 = BIT_FIELD_REF <_115, 64, 0>;
+  MEM <vector(2) float> [(float *)_142 + 48B] = _209;
+  _234 = BIT_FIELD_REF <vect__61.515_203, 32, 96>;
+  MEM[(float *)_142 + 56B] = _234;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG x => NULL
+  ivtmp.566_298 = ivtmp.566_314 + 64;
+  ivtmp.569_337 = ivtmp.569_342 + 64;
+  if (_277 != ivtmp.566_298)
+    goto <bb 10>; [89.00%]
+  else
+    goto <bb 11>; [11.00%]
+
+  <bb 11> [local count: 21260088]:
+  niters_vector_mult_vf.495_166 = bnd.494_165 * 4;
+  _168 = bnd.494_165 * 16;
+  tmp.496_167 = x_31 + _168;
+  niters.516_239 = _123 - niters_vector_mult_vf.495_166;
+  if (niters.516_239 == 1)
+    goto <bb 16>; [11.11%]
+  else
+    goto <bb 12>; [88.89%]
+
+  <bb 12> [local count: 21260088]:
+  # x_244 = PHI <tmp.496_167(11), x_31(8)>
+  # _246 = PHI <niters_vector_mult_vf.495_166(11), _158(8)>
+  # niters.516_139 = PHI <niters.516_239(11), _123(8)>
+  bnd.517_289 = niters.516_139 >> 1;
+  _295 = _29 + _246;
+  _296 = _295 * 16;
+  vectp.521_293 = _53 + _296;
+  vectp.529_309 = out_14 + _296;
+  # DEBUG x => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  vect__128.522_60 = MEM <vector(2) float> [(float *)vectp.521_293];
+  vect__128.523_71 = MEM <vector(2) float> [(float *)vectp.521_293 + 8B];
+  vect__128.524_73 = MEM <vector(2) float> [(float *)vectp.521_293 + 16B];
+  _75 = MEM[(float *)vectp.521_293 + 24B];
+  vect__128.525_76 = {_75, 0.0};
+  vect__128.526_77 = VEC_PERM_EXPR <vect__128.523_71, vect__128.524_73, { 0, 2 }>;
+  vect__128.527_87 = VEC_PERM_EXPR <vect__128.524_73, vect__128.525_76, { 1, 2 }>;
+  vect__130.530_88 = MEM <vector(2) float> [(float *)vectp.529_309];
+  vect__130.531_90 = MEM <vector(2) float> [(float *)vectp.529_309 + 8B];
+  vect__130.532_92 = MEM <vector(2) float> [(float *)vectp.529_309 + 16B];
+  _236 = MEM[(float *)vectp.529_309 + 24B];
+  vect__130.533_33 = {_236, 0.0};
+  vect__130.534_124 = VEC_PERM_EXPR <vect__130.531_90, vect__130.532_92, { 0, 2 }>;
+  vect__130.535_126 = VEC_PERM_EXPR <vect__130.532_92, vect__130.533_33, { 1, 2 }>;
+  vect__131.536_127 = vect__128.522_60 + vect__130.530_88;
+  vect__131.536_128 = vect__128.526_77 + vect__130.534_124;
+  vect__131.536_129 = vect__128.527_87 + vect__130.535_126;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  MEM <vector(2) float> [(float *)vectp.521_293] = vect__131.536_127;
+  _135 = BIT_FIELD_REF <vect__131.536_128, 32, 0>;
+  MEM[(float *)vectp.521_293 + 8B] = _135;
+  _211 = VEC_PERM_EXPR <vect__131.536_128, vect__131.536_129, { 1, 2 }>;
+  MEM <vector(2) float> [(float *)vectp.521_293 + 16B] = _211;
+  _143 = BIT_FIELD_REF <vect__131.536_129, 32, 32>;
+  MEM[(float *)vectp.521_293 + 24B] = _143;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG x => NULL
+  if (bnd.517_289 != 1)
+    goto <bb 13>; [50.00%]
+  else
+    goto <bb 14>; [50.00%]
+
+  <bb 13> [local count: 10630044]:
+  # DEBUG x => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  vect__128.522_299 = MEM <vector(2) float> [(float *)vectp.521_293 + 32B];
+  vect__128.523_301 = MEM <vector(2) float> [(float *)vectp.521_293 + 40B];
+  vect__128.524_303 = MEM <vector(2) float> [(float *)vectp.521_293 + 48B];
+  _305 = MEM[(float *)vectp.521_293 + 56B];
+  vect__128.525_306 = {_305, 0.0};
+  vect__128.526_307 = VEC_PERM_EXPR <vect__128.523_301, vect__128.524_303, { 0, 2 }>;
+  vect__128.527_308 = VEC_PERM_EXPR <vect__128.524_303, vect__128.525_306, { 1, 2 }>;
+  vect__130.530_315 = MEM <vector(2) float> [(float *)vectp.529_309 + 32B];
+  vect__130.531_317 = MEM <vector(2) float> [(float *)vectp.529_309 + 40B];
+  vect__130.532_319 = MEM <vector(2) float> [(float *)vectp.529_309 + 48B];
+  _321 = MEM[(float *)vectp.529_309 + 56B];
+  vect__130.533_322 = {_321, 0.0};
+  vect__130.534_323 = VEC_PERM_EXPR <vect__130.531_317, vect__130.532_319, { 0, 2 }>;
+  vect__130.535_324 = VEC_PERM_EXPR <vect__130.532_319, vect__130.533_322, { 1, 2 }>;
+  vect__131.536_325 = vect__128.522_299 + vect__130.530_315;
+  vect__131.536_326 = vect__128.526_307 + vect__130.534_323;
+  vect__131.536_327 = vect__128.527_308 + vect__130.535_324;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  MEM <vector(2) float> [(float *)vectp.521_293 + 32B] = vect__131.536_325;
+  _338 = BIT_FIELD_REF <vect__131.536_326, 32, 0>;
+  MEM[(float *)vectp.521_293 + 40B] = _338;
+  _223 = VEC_PERM_EXPR <vect__131.536_326, vect__131.536_327, { 1, 2 }>;
+  MEM <vector(2) float> [(float *)vectp.521_293 + 48B] = _223;
+  _345 = BIT_FIELD_REF <vect__131.536_327, 32, 32>;
+  MEM[(float *)vectp.521_293 + 56B] = _345;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG x => NULL
+
+  <bb 14> [local count: 21260088]:
+  niters_vector_mult_vf.518_290 = bnd.517_289 * 2;
+  if (niters.516_139 == niters_vector_mult_vf.518_290)
+    goto <bb 3>; [33.33%]
+  else
+    goto <bb 15>; [66.67%]
+
+  <bb 15> [local count: 14173392]:
+  _292 = bnd.517_289 * 8;
+  tmp.519_291 = x_244 + _292;
+
+  <bb 16> [local count: 16535624]:
+  # x_249 = PHI <tmp.496_167(11), tmp.519_291(15)>
+  # DEBUG x => x_249
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _251 = x_249 * 4;
+  _252 = _53 + _251;
+  _253 = *_252;
+  _254 = out_14 + _251;
+  _255 = *_254;
+  _256 = _253 + _255;
+  *_252 = _256;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _259 = _251 + 4;
+  _260 = _53 + _259;
+  _261 = *_260;
+  _262 = out_14 + _259;
+  _263 = *_262;
+  _264 = _261 + _263;
+  *_260 = _264;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _267 = _251 + 8;
+  _268 = _53 + _267;
+  _269 = *_268;
+  _270 = out_14 + _267;
+  _271 = *_270;
+  _272 = _269 + _271;
+  *_268 = _272;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG x => x_249 + 4
+  goto <bb 3>; [100.00%]
+
+  <bb 17> [local count: 5905580]:
+  _64 = _29 * 16;
+  _65 = (unsigned long long) _53;
+  ivtmp.561_54 = _64 + _65;
+
+  <bb 18> [local count: 53687090]:
+  # x_40 = PHI <x_31(17), x_113(18)>
+  # ivtmp.561_48 = PHI <ivtmp.561_54(17), ivtmp.561_49(18)>
+  # DEBUG x => x_40
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _69 = (void *) ivtmp.561_48;
+  _36 = MEM[(float *)_69];
+  _34 = MEM[(float *)out_14 + x_40 * 4];
+  _6 = _34 + _36;
+  MEM[(float *)_69] = _6;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _100 = MEM[(float *)_69 + 4B];
+  _102 = MEM[(float *)out_14 + 4B + x_40 * 4];
+  _103 = _100 + _102;
+  MEM[(float *)_69 + 4B] = _103;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _108 = MEM[(float *)_69 + 8B];
+  _110 = MEM[(float *)out_14 + 8B + x_40 * 4];
+  _111 = _108 + _110;
+  MEM[(float *)_69 + 8B] = _111;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  x_113 = x_40 + 4;
+  # DEBUG x => x_113
+  ivtmp.561_49 = ivtmp.561_48 + 16;
+  if (_32 > x_113)
+    goto <bb 18>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 19> [local count: 14763950]:
+  q.130_27 = q.130_25 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+

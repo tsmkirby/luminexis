@@ -35,11 +35,13 @@
 //! Nothing here consults the working profile. `roi_in` must be at the input origin and at
 //! the same scale as `roi_out`, which is what the captured fixtures present.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod basics;
 pub mod ppg;
 pub mod rcd;
+#[allow(unsafe_code)]
+mod sse_rcp;
 mod rcp_table;
 
 /// `DT_DEMOSAIC_XTRANS` (DM:52).

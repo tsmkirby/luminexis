@@ -1,0 +1,133 @@
+;; Function process_fusion._omp_fn.4 (process_fusion._omp_fn.4, funcdef_no=11505, decl_uid=213099, cgraph_uid=11585, symbol_order=11584)
+
+Removing basic block 9
+Removing basic block 10
+Removing basic block 11
+Removing basic block 12
+Removing basic block 13
+void process_fusion._omp_fn.4 (struct .omp_data_s.120 & restrict .omp_data_i)
+{
+  size_t k;
+  const float * const in;
+  float * const out;
+  const int wd;
+  const int ht;
+  float * * comb;
+  size_t q.134_1;
+  size_t tt.135_2;
+  long long unsigned int _13;
+  long long unsigned int _14;
+  long long unsigned int _15;
+  long long unsigned int _16;
+  int _17;
+  long long unsigned int _18;
+  int _19;
+  long long unsigned int _20;
+  long long unsigned int _21;
+  long long unsigned int _22;
+  size_t q.134_23;
+  size_t tt.135_24;
+  size_t q.134_25;
+  long long unsigned int _26;
+  long long unsigned int _27;
+  long long unsigned int _28;
+  long long unsigned int _30;
+  float * _31;
+  __complex__ long long unsigned int divmod_tmp_32;
+  float _34;
+  float _36;
+  float _41;
+  float _43;
+  float _48;
+  float _50;
+  float _56;
+
+  <bb 2> [local count: 236341369]:
+  # DEBUG comb => *.omp_data_i_7(D).comb
+  ht_9 = *.omp_data_i_7(D).ht;
+  # DEBUG ht => ht_9
+  wd_10 = *.omp_data_i_7(D).wd;
+  # DEBUG wd => wd_10
+  # DEBUG out => *.omp_data_i_7(D).out
+  # DEBUG in => *.omp_data_i_7(D).in
+  # DEBUG BEGIN_STMT
+  _13 = (long long unsigned int) wd_10;
+  _14 = (long long unsigned int) ht_9;
+  _15 = _13 * _14;
+  _16 = _15 * 4;
+  if (_16 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 236341369]:
+  return;
+
+  <bb 4> [local count: 236223200]:
+  _17 = __builtin_omp_get_num_threads ();
+  _18 = (long long unsigned int) _17;
+  _19 = __builtin_omp_get_thread_num ();
+  _20 = (long long unsigned int) _19;
+  _21 = _16 + 3;
+  _22 = _21 >> 2;
+  divmod_tmp_32 = .DIVMOD (_22, _18);
+  q.134_23 = REALPART_EXPR <divmod_tmp_32>;
+  tt.135_24 = IMAGPART_EXPR <divmod_tmp_32>;
+  if (_20 < tt.135_24)
+    goto <bb 8>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 236223200]:
+  # q.134_1 = PHI <q.134_25(8), q.134_23(4)>
+  # tt.135_2 = PHI <0(8), tt.135_24(4)>
+  _26 = q.134_1 * _20;
+  _27 = tt.135_2 + _26;
+  _28 = q.134_1 + _27;
+  if (_27 >= _28)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 118111600]:
+  comb_8 = *.omp_data_i_7(D).comb;
+  out_11 = *.omp_data_i_7(D).out;
+  in_12 = *.omp_data_i_7(D).in;
+  k_29 = _27 * 4;
+  # DEBUG k => k_29
+  _30 = _28 * 4;
+  _31 = *comb_8;
+
+  <bb 7> [local count: 1073741824]:
+  # k_3 = PHI <k_29(6), k_58(7)>
+  # DEBUG k => k_3
+  # DEBUG BEGIN_STMT
+  _34 = MEM[(float *)_31 + k_3 * 4];
+  _36 = fmaxf (_34, 0.0);
+  MEM[(float *)out_11 + k_3 * 4] = _36;
+  # DEBUG BEGIN_STMT
+  _41 = MEM[(float *)_31 + 4B + k_3 * 4];
+  _43 = fmaxf (_41, 0.0);
+  MEM[(float *)out_11 + 4B + k_3 * 4] = _43;
+  # DEBUG BEGIN_STMT
+  _48 = MEM[(float *)_31 + 8B + k_3 * 4];
+  _50 = fmaxf (_48, 0.0);
+  MEM[(float *)out_11 + 8B + k_3 * 4] = _50;
+  # DEBUG BEGIN_STMT
+  _56 = MEM[(const float *)in_12 + 12B + k_3 * 4];
+  MEM[(float *)out_11 + 12B + k_3 * 4] = _56;
+  k_58 = k_3 + 4;
+  # DEBUG k => k_58
+  if (_30 > k_58)
+    goto <bb 7>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 8> [local count: 59055800]:
+  q.134_25 = q.134_23 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+

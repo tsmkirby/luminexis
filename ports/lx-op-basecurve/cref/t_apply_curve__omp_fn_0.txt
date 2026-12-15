@@ -1,0 +1,3234 @@
+;; Function apply_curve._omp_fn.0 (apply_curve._omp_fn.0, funcdef_no=11507, decl_uid=213559, cgraph_uid=11598, symbol_order=11597)
+
+Removing basic block 32
+Removing basic block 39
+Removing basic block 46
+Removing basic block 113
+Removing basic block 114
+Removing basic block 115
+Removing basic block 116
+Removing basic block 117
+Removing basic block 118
+Removing basic block 119
+Removing basic block 120
+Removing basic block 121
+Removing basic block 122
+Removing basic block 123
+Removing basic block 124
+Removing basic block 125
+Removing basic block 127
+Removing basic block 129
+Removing basic block 131
+Removing basic block 132
+Removing basic block 133
+Removing basic block 134
+Removing basic block 135
+Removing basic block 136
+Removing basic block 137
+Removing basic block 138
+Removing basic block 139
+Removing basic block 140
+Removing basic block 141
+Removing basic block 142
+Removing basic block 143
+Removing basic block 144
+Removing basic block 145
+Removing basic block 146
+Removing basic block 147
+Removing basic block 148
+Removing basic block 149
+Removing basic block 150
+Removing basic block 151
+Removing basic block 152
+Removing basic block 153
+Removing basic block 154
+Removing basic block 155
+Removing basic block 156
+void apply_curve._omp_fn.0 (struct .omp_data_s.142 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.677;
+  unsigned long long ivtmp.669;
+  const float ft;
+  const int t;
+  const float f;
+  const float l1;
+  const float l2;
+  float luminance;
+  const float curve_lum;
+  const float lum;
+  float ratio;
+  size_t k;
+  const float * const in;
+  float * const out;
+  const int preserve_colors;
+  const float mul;
+  const float * const table;
+  const float * const unbounded_coeffs;
+  const struct dt_iop_order_iccprofile_info_t * const work_profile;
+  const size_t npixels;
+  size_t q.144_1;
+  size_t tt.145_2;
+  float _5;
+  float _8;
+  long long unsigned int _20;
+  int _21;
+  long long unsigned int _22;
+  int _23;
+  long long unsigned int _24;
+  long long unsigned int _25;
+  long long unsigned int _26;
+  size_t q.144_27;
+  size_t tt.145_28;
+  size_t q.144_29;
+  long long unsigned int _30;
+  long long unsigned int _31;
+  long long unsigned int _32;
+  long long unsigned int _34;
+  float _37;
+  float _40;
+  float _41;
+  int _42;
+  long long unsigned int _43;
+  sizetype iftmp.141_44;
+  const float * _45;
+  float _47;
+  void * _51;
+  float pretmp_52;
+  float _53;
+  float _56;
+  float _57;
+  float _58;
+  float _59;
+  float pretmp_60;
+  float pretmp_61;
+  float pretmp_62;
+  void * _63;
+  float _65;
+  float _66;
+  float _67;
+  float _68;
+  float pretmp_69;
+  float _72;
+  float _73;
+  float _74;
+  long long unsigned int _75;
+  float _76;
+  sizetype iftmp.141_77;
+  float _78;
+  float _79;
+  const float * _80;
+  float _82;
+  float pretmp_83;
+  float _86;
+  float _89;
+  float _97;
+  void * _101;
+  float pretmp_104;
+  unsigned long long _105;
+  void * _107;
+  float _108;
+  unsigned long long _109;
+  float _115;
+  float _116;
+  float _119;
+  float _120;
+  float pretmp_121;
+  float _122;
+  unsigned long long _124;
+  void * _132;
+  void * _135;
+  float _137;
+  float _138;
+  void * _139;
+  float _141;
+  float _143;
+  float _145;
+  float _149;
+  float _151;
+  float _152;
+  float _153;
+  float _155;
+  float _156;
+  float pretmp_157;
+  float _158;
+  float _160;
+  float pretmp_161;
+  float _163;
+  float _165;
+  float _167;
+  float _168;
+  float _169;
+  float _170;
+  float _171;
+  float _172;
+  float pretmp_175;
+  float pretmp_176;
+  float pretmp_177;
+  void * _178;
+  float _185;
+  float _187;
+  float _188;
+  float _189;
+  float _191;
+  float _192;
+  float _193;
+  float _195;
+  void * _198;
+  float pretmp_199;
+  float pretmp_200;
+  float _201;
+  float _203;
+  float _205;
+  float pretmp_206;
+  float _208;
+  float _209;
+  float _210;
+  float _211;
+  float _212;
+  float _213;
+  float pretmp_215;
+  float _218;
+  float _219;
+  float _220;
+  float _221;
+  float pretmp_224;
+  float pretmp_225;
+  float _226;
+  float _227;
+  float _228;
+  float _229;
+  float _230;
+  float _231;
+  float _232;
+  float pretmp_234;
+  void * _235;
+  void * _241;
+  float _244;
+  float _245;
+  float _247;
+  float _248;
+  float _249;
+  float _251;
+  float _256;
+  float _257;
+  float _258;
+  float _259;
+  float _260;
+  float _264;
+  float _265;
+  float _266;
+  float _267;
+  float _268;
+  float _269;
+  float _271;
+  float _273;
+  float _274;
+  float pretmp_275;
+  float pretmp_276;
+  float _277;
+  float pretmp_279;
+  float pretmp_280;
+  float _283;
+  float _284;
+  float _285;
+  float _287;
+  void * _288;
+  float pretmp_289;
+  float _290;
+  void * _292;
+  float _293;
+  float _294;
+  float _295;
+  float _297;
+  float _299;
+  float _302;
+  float _307;
+  float _308;
+  float _309;
+  float _310;
+  float _311;
+  float _315;
+  float _316;
+  float _317;
+  float _318;
+  float _319;
+  float _320;
+  float _322;
+  float _324;
+  float _325;
+  float _328;
+  float pretmp_330;
+  float pretmp_331;
+  float _333;
+  float _334;
+  float _335;
+  float _336;
+  float _337;
+  void * _343;
+  float _344;
+  float _345;
+  float _350;
+  float _353;
+  float _358;
+  float _359;
+  float _360;
+  float _361;
+  float _362;
+  float _366;
+  float _367;
+  float _368;
+  float _369;
+  float _370;
+  float _371;
+  float _373;
+  float _375;
+  void * _377;
+  float _379;
+  float pretmp_381;
+  float pretmp_382;
+  float _385;
+  float _389;
+  float _393;
+  float pretmp_396;
+  float pretmp_401;
+  float _422;
+  float _423;
+  float _424;
+  float _425;
+  float _426;
+  float _427;
+  float _428;
+  float _429;
+  float _430;
+  float _431;
+  const float * _433;
+  sizetype _434;
+  float _435;
+  const float * _437;
+  long long unsigned int _438;
+  long long unsigned int _439;
+  float _441;
+  float _443;
+  float _444;
+  int _445;
+  float prephitmp_446;
+  float _448;
+  float _449;
+  _Bool _450;
+  float _451;
+  float _452;
+  int _453;
+  float _454;
+  float _455;
+  float _456;
+  float _457;
+  float _458;
+  float _459;
+  float _460;
+  float _461;
+  float _462;
+  float _463;
+  const float * _465;
+  sizetype _466;
+  float pretmp_469;
+  float _470;
+  const float * _471;
+  long long unsigned int _472;
+  long long unsigned int _473;
+  float _475;
+  float _477;
+  float _478;
+  int _479;
+  float prephitmp_480;
+  float _482;
+  float _483;
+  _Bool _484;
+  float _485;
+  float _486;
+  int _487;
+  float _488;
+  float _489;
+  float _490;
+  float _491;
+  float _492;
+  float _493;
+  float _494;
+  float _495;
+  float _496;
+  float _497;
+  float _499;
+  const float * _500;
+  sizetype _501;
+  float _502;
+  const float * _504;
+  long long unsigned int _505;
+  long long unsigned int _506;
+  float pretmp_508;
+  float _509;
+  float _510;
+  float _512;
+  float _513;
+  int _514;
+  float prephitmp_515;
+  float _517;
+  float _518;
+  _Bool _519;
+  float _520;
+  float _521;
+  int _522;
+  float _524;
+  float _525;
+  float _526;
+  float _527;
+  float iftmp.146_528;
+  float _529;
+  float * _530;
+  float iftmp.146_531;
+  float _532;
+  float * _533;
+  float iftmp.146_534;
+  float _535;
+  float * _536;
+  int _537;
+  float _539;
+  float _540;
+  float pretmp_541;
+  float _542;
+  float _543;
+  float _544;
+  float pretmp_545;
+  float pretmp_546;
+  float pretmp_547;
+  int _548;
+  float _549;
+  float _550;
+  float _551;
+  float _552;
+  float _553;
+  float _554;
+  float _555;
+  float _556;
+  float _557;
+  float _558;
+  float _559;
+  float powmult_560;
+  float _561;
+  float powmult_562;
+  float powmult_563;
+  float _564;
+  float _565;
+  float pretmp_566;
+  float _567;
+  float _568;
+  float _569;
+  float _570;
+  float _571;
+  float _572;
+  float powmult_573;
+  float powmult_574;
+  float powmult_575;
+  float _576;
+  float _577;
+  float _578;
+  float pretmp_579;
+  float pretmp_580;
+  float pretmp_581;
+  float _582;
+  float _584;
+  float prephitmp_585;
+  float _589;
+  float _590;
+  float pretmp_592;
+  float _593;
+  float pretmp_594;
+  float pretmp_595;
+  float pretmp_597;
+  float _598;
+  int _599;
+  float pretmp_600;
+  float pretmp_601;
+  float pretmp_602;
+  unsigned long long _603;
+  float _604;
+  int _605;
+  long long unsigned int _606;
+  sizetype iftmp.141_607;
+  const float * _608;
+  float pretmp_610;
+  float _611;
+  float _613;
+  float _616;
+  float _618;
+  float _619;
+  float _620;
+  float _622;
+  float _623;
+  float _624;
+  float _626;
+  void * _633;
+  float pretmp_634;
+  float pretmp_635;
+  float pretmp_636;
+  float _637;
+  int _638;
+  long long unsigned int _639;
+  sizetype iftmp.141_640;
+  const float * _641;
+  float pretmp_643;
+  float _644;
+  float _646;
+  float pretmp_647;
+  float pretmp_648;
+  float _649;
+  float _651;
+  float _652;
+  float _653;
+  float _655;
+  float _656;
+  float _657;
+  float _659;
+  void * _666;
+  float pretmp_667;
+  float pretmp_668;
+  float pretmp_669;
+  float _670;
+  int _671;
+  long long unsigned int _672;
+  sizetype iftmp.141_673;
+  const float * _674;
+  void * _676;
+  float _677;
+  float _679;
+  float pretmp_680;
+  void * _681;
+  float _682;
+  float _684;
+  float _685;
+  float _686;
+  float _688;
+  float _689;
+  float _690;
+  float _692;
+  void * _699;
+  float pretmp_700;
+  float pretmp_701;
+  float pretmp_702;
+  float _703;
+  int _704;
+  long long unsigned int _705;
+  sizetype iftmp.141_706;
+  const float * _707;
+  float _710;
+  float _712;
+  float _715;
+  float _717;
+  float _718;
+  float _719;
+  float _721;
+  float _722;
+  float _723;
+  float _725;
+  void * _732;
+  float pretmp_733;
+  float pretmp_734;
+  float pretmp_735;
+  float _736;
+  int _737;
+  long long unsigned int _738;
+  sizetype iftmp.141_739;
+  const float * _740;
+  float _743;
+  float _745;
+  float pretmp_747;
+  float _748;
+  float _750;
+  float _751;
+  float _752;
+  float _754;
+  float _755;
+  float _756;
+  float _758;
+  void * _765;
+  float pretmp_766;
+  float pretmp_767;
+  float pretmp_768;
+  float _769;
+  int _770;
+  long long unsigned int _771;
+  sizetype iftmp.141_772;
+  const float * _773;
+  float _776;
+  float _778;
+  float pretmp_779;
+  float pretmp_780;
+  float _781;
+  float _783;
+  float _784;
+  float _785;
+  float _787;
+  float _788;
+  float _789;
+  float _791;
+  void * _798;
+  float pretmp_799;
+  float pretmp_800;
+  float pretmp_801;
+  float _802;
+  int _803;
+  long long unsigned int _804;
+  sizetype iftmp.141_805;
+  const float * _806;
+  float pretmp_808;
+  float _809;
+  float _811;
+  void * _812;
+  float _814;
+  float _816;
+  float _817;
+  float _818;
+  float _820;
+  float _821;
+  float _822;
+  float _824;
+  void * _831;
+  float pretmp_832;
+  float pretmp_833;
+  float pretmp_834;
+  float _837;
+  float _839;
+  float _841;
+  float _843;
+  float _845;
+  float _847;
+  void * _854;
+  float pretmp_855;
+  float pretmp_856;
+  float pretmp_857;
+  float _860;
+  float _862;
+  float _864;
+  float _866;
+  float _868;
+  float _870;
+  void * _877;
+  float pretmp_878;
+  float pretmp_879;
+  float pretmp_880;
+  float _883;
+  float _885;
+  float _887;
+  float _889;
+  float _891;
+  float _893;
+  void * _900;
+  float pretmp_901;
+  float pretmp_902;
+  float pretmp_903;
+  float _906;
+  float _908;
+  float _910;
+  float _912;
+  float _914;
+  float _916;
+  void * _923;
+  float pretmp_924;
+  float pretmp_925;
+  float pretmp_926;
+  float _929;
+  float _931;
+  float _933;
+  float _935;
+  float _937;
+  float _939;
+  void * _946;
+  float pretmp_947;
+  float pretmp_948;
+  float pretmp_949;
+  float _952;
+  float _954;
+  float _956;
+  float _958;
+  float _960;
+  float _962;
+  void * _969;
+  float pretmp_970;
+  float pretmp_971;
+  float pretmp_972;
+  float _975;
+  float _977;
+  float _979;
+  float _981;
+  float _983;
+  float _985;
+  __complex__ long long unsigned int divmod_tmp_989;
+  void * _992;
+  float pretmp_993;
+  float pretmp_994;
+  float pretmp_995;
+  void * _1002;
+  void * _1003;
+  void * _1004;
+  void * _1005;
+  void * _1006;
+  void * _1007;
+  float pretmp_1008;
+  float pretmp_1009;
+  float pretmp_1010;
+  float pretmp_1011;
+  float pretmp_1012;
+  float pretmp_1013;
+  float pretmp_1014;
+  float pretmp_1015;
+  float pretmp_1016;
+  float pretmp_1017;
+  float pretmp_1018;
+  float pretmp_1019;
+  float pretmp_1020;
+  float pretmp_1021;
+  float pretmp_1022;
+  float pretmp_1023;
+  float pretmp_1024;
+  float pretmp_1025;
+
+  <bb 2> [local count: 59085342]:
+  npixels_12 = *.omp_data_i_11(D).npixels;
+  # DEBUG npixels => npixels_12
+  # DEBUG D#25 => *.omp_data_i_11(D).work_profile
+  # DEBUG work_profile => D#25
+  # DEBUG D#24 => *.omp_data_i_11(D).unbounded_coeffs
+  # DEBUG unbounded_coeffs => D#24
+  # DEBUG table => *.omp_data_i_11(D).table
+  # DEBUG mul => *.omp_data_i_11(D).mul
+  # DEBUG D#23 => *.omp_data_i_11(D).preserve_colors
+  # DEBUG preserve_colors => D#23
+  # DEBUG out => *.omp_data_i_11(D).out
+  # DEBUG in => *.omp_data_i_11(D).in
+  # DEBUG BEGIN_STMT
+  _20 = npixels_12 * 4;
+  if (_20 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 59085342]:
+  return;
+
+  <bb 4> [local count: 59055800]:
+  _21 = __builtin_omp_get_num_threads ();
+  _22 = (long long unsigned int) _21;
+  _23 = __builtin_omp_get_thread_num ();
+  _24 = (long long unsigned int) _23;
+  _25 = _20 + 3;
+  _26 = _25 >> 2;
+  divmod_tmp_989 = .DIVMOD (_26, _22);
+  q.144_27 = REALPART_EXPR <divmod_tmp_989>;
+  tt.145_28 = IMAGPART_EXPR <divmod_tmp_989>;
+  if (_24 < tt.145_28)
+    goto <bb 112>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 59055800]:
+  # q.144_1 = PHI <q.144_29(112), q.144_27(4)>
+  # tt.145_2 = PHI <0(112), tt.145_28(4)>
+  _30 = q.144_1 * _24;
+  _31 = tt.145_2 + _30;
+  _32 = q.144_1 + _31;
+  if (_31 >= _32)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 29527900]:
+  unbounded_coeffs_14 = *.omp_data_i_11(D).unbounded_coeffs;
+  table_15 = *.omp_data_i_11(D).table;
+  mul_16 = *.omp_data_i_11(D).mul;
+  preserve_colors_17 = *.omp_data_i_11(D).preserve_colors;
+  out_18 = *.omp_data_i_11(D).out;
+  in_19 = *.omp_data_i_11(D).in;
+  k_33 = _31 * 4;
+  # DEBUG k => k_33
+  _34 = _32 * 4;
+  if (preserve_colors_17 == 3)
+    goto <bb 105>; [28.57%]
+  else
+    goto <bb 7>; [71.43%]
+
+  <bb 7> [local count: 21091358]:
+  _105 = _31 * 16;
+  _109 = (unsigned long long) in_19;
+  ivtmp.669_92 = _105 + _109;
+  # DEBUG k => k_33
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) ivtmp.669_92
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _107 = (void *) ivtmp.669_92;
+  pretmp_581 = MEM[(const float *)_107];
+  pretmp_580 = MEM[(const float *)_107 + 4B];
+  pretmp_579 = MEM[(const float *)_107 + 8B];
+  switch (preserve_colors_17) <default: <L14> [2.91%], case 1: <L27> [19.42%], case 2: <L16> [19.42%], case 4: <L17> [19.42%], case 5: <L18> [19.42%], case 6: <L19> [19.42%]>
+
+  <bb 8> [local count: 4095400]:
+<L27>:
+  work_profile_13 = *.omp_data_i_11(D).work_profile;
+  goto <bb 20>; [100.00%]
+
+  <bb 9> [local count: 48756644]:
+  # ivtmp.669_813 = PHI <ivtmp.669_827(51), ivtmp.669_35(55), ivtmp.669_93(53)>
+  # _812 = PHI <_831(51), _51(55), _198(53)>
+  # pretmp_780 = PHI <pretmp_834(51), pretmp_215(55), pretmp_597(53)>
+  # pretmp_779 = PHI <pretmp_833(51), pretmp_83(55), pretmp_200(53)>
+  # pretmp_747 = PHI <pretmp_832(51), pretmp_52(55), pretmp_199(53)>
+  # k_714 = PHI <k_826(51), k_583(55), k_91(53)>
+
+  <bb 10> [local count: 54782746]:
+  # ivtmp.669_996 = PHI <ivtmp.669_813(9), ivtmp.669_92(7)>
+  # _1002 = PHI <_812(9), _107(7)>
+  # pretmp_1008 = PHI <pretmp_780(9), pretmp_579(7)>
+  # pretmp_1014 = PHI <pretmp_779(9), pretmp_580(7)>
+  # pretmp_1020 = PHI <pretmp_747(9), pretmp_581(7)>
+  # k_1032 = PHI <k_714(9), k_33(7)>
+<L14>:
+  # DEBUG BEGIN_STMT
+  _578 = pretmp_1014 + pretmp_1020;
+  _577 = _578 + pretmp_1008;
+  _576 = _577 * 3.333333432674407958984375e-1;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_110 = mul_16 * _576;
+  # DEBUG lum => lum_110
+  # DEBUG BEGIN_STMT
+  if (lum_110 > 0.0)
+    goto <bb 49>; [59.00%]
+  else
+    goto <bb 54>; [41.00%]
+
+  <bb 11> [local count: 24378322]:
+  # ivtmp.669_709 = PHI <ivtmp.669_988(99), ivtmp.669_129(104), ivtmp.669_794(102)>
+  # _676 = PHI <_992(99), _63(104), _798(102)>
+  # pretmp_643 = PHI <pretmp_995(99), pretmp_60(104), pretmp_801(102)>
+  # pretmp_610 = PHI <pretmp_994(99), pretmp_61(104), pretmp_800(102)>
+  # pretmp_592 = PHI <pretmp_993(99), pretmp_62(104), pretmp_799(102)>
+  # k_166 = PHI <k_987(99), k_133(104), k_793(102)>
+
+  <bb 12> [local count: 27391373]:
+  # ivtmp.669_997 = PHI <ivtmp.669_709(11), ivtmp.669_92(7)>
+  # _1003 = PHI <_676(11), _107(7)>
+  # pretmp_1009 = PHI <pretmp_643(11), pretmp_579(7)>
+  # pretmp_1015 = PHI <pretmp_610(11), pretmp_580(7)>
+  # pretmp_1021 = PHI <pretmp_592(11), pretmp_581(7)>
+  # k_1033 = PHI <k_166(11), k_33(7)>
+<L19>:
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  powmult_575 = pretmp_1021 * pretmp_1021;
+  # DEBUG R => powmult_575
+  # DEBUG BEGIN_STMT
+  powmult_574 = pretmp_1015 * pretmp_1015;
+  # DEBUG G => powmult_574
+  # DEBUG BEGIN_STMT
+  powmult_573 = pretmp_1009 * pretmp_1009;
+  # DEBUG B => powmult_573
+  # DEBUG BEGIN_STMT
+  _572 = powmult_575 * pretmp_1021;
+  _571 = powmult_574 * pretmp_1015;
+  _570 = _571 + _572;
+  _569 = powmult_573 * pretmp_1009;
+  _568 = _569 + _570;
+  _567 = powmult_574 + powmult_575;
+  _565 = _567 + powmult_573;
+  _564 = _568 / _565;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_173 = mul_16 * _564;
+  # DEBUG lum => lum_173
+  # DEBUG BEGIN_STMT
+  if (lum_173 > 0.0)
+    goto <bb 100>; [59.00%]
+  else
+    goto <bb 98>; [41.00%]
+
+  <bb 13> [local count: 24378322]:
+  # ivtmp.669_378 = PHI <ivtmp.669_965(92), ivtmp.669_182(97), ivtmp.669_761(95)>
+  # _377 = PHI <_969(92), _178(97), _765(95)>
+  # pretmp_401 = PHI <pretmp_972(92), pretmp_175(97), pretmp_768(95)>
+  # pretmp_396 = PHI <pretmp_971(92), pretmp_176(97), pretmp_767(95)>
+  # pretmp_808 = PHI <pretmp_970(92), pretmp_177(97), pretmp_766(95)>
+  # k_742 = PHI <k_964(92), k_183(97), k_760(95)>
+
+  <bb 14> [local count: 27391373]:
+  # ivtmp.669_998 = PHI <ivtmp.669_378(13), ivtmp.669_92(7)>
+  # _1004 = PHI <_377(13), _107(7)>
+  # pretmp_1010 = PHI <pretmp_401(13), pretmp_579(7)>
+  # pretmp_1016 = PHI <pretmp_396(13), pretmp_580(7)>
+  # pretmp_1022 = PHI <pretmp_808(13), pretmp_581(7)>
+  # k_1034 = PHI <k_742(13), k_33(7)>
+<L18>:
+  # DEBUG BEGIN_STMT
+  powmult_563 = pretmp_1022 * pretmp_1022;
+  powmult_562 = pretmp_1016 * pretmp_1016;
+  _561 = powmult_562 + powmult_563;
+  powmult_560 = pretmp_1010 * pretmp_1010;
+  _559 = powmult_560 + _561;
+  _558 = sqrtf (_559);
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_214 = mul_16 * _558;
+  # DEBUG lum => lum_214
+  # DEBUG BEGIN_STMT
+  if (lum_214 > 0.0)
+    goto <bb 93>; [59.00%]
+  else
+    goto <bb 91>; [41.00%]
+
+  <bb 15> [local count: 24378322]:
+  # ivtmp.669_197 = PHI <ivtmp.669_942(85), ivtmp.669_239(90), ivtmp.669_728(88)>
+  # _288 = PHI <_946(85), _235(90), _732(88)>
+  # pretmp_289 = PHI <pretmp_949(85), pretmp_224(90), pretmp_735(88)>
+  # pretmp_276 = PHI <pretmp_948(85), pretmp_225(90), pretmp_734(88)>
+  # pretmp_275 = PHI <pretmp_947(85), pretmp_234(90), pretmp_733(88)>
+  # k_326 = PHI <k_941(85), k_242(90), k_727(88)>
+
+  <bb 16> [local count: 27391373]:
+  # ivtmp.669_999 = PHI <ivtmp.669_197(15), ivtmp.669_92(7)>
+  # _1005 = PHI <_288(15), _107(7)>
+  # pretmp_1011 = PHI <pretmp_289(15), pretmp_579(7)>
+  # pretmp_1017 = PHI <pretmp_276(15), pretmp_580(7)>
+  # pretmp_1023 = PHI <pretmp_275(15), pretmp_581(7)>
+  # k_1035 = PHI <k_326(15), k_33(7)>
+<L17>:
+  # DEBUG BEGIN_STMT
+  _557 = pretmp_1017 + pretmp_1023;
+  _556 = _557 + pretmp_1011;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_338 = mul_16 * _556;
+  # DEBUG lum => lum_338
+  # DEBUG BEGIN_STMT
+  if (lum_338 > 0.0)
+    goto <bb 86>; [59.00%]
+  else
+    goto <bb 84>; [41.00%]
+
+  <bb 17> [local count: 24378322]:
+  # ivtmp.669_140 = PHI <ivtmp.669_919(78), ivtmp.669_254(83), ivtmp.669_695(81)>
+  # _139 = PHI <_923(78), _241(83), _699(81)>
+  # pretmp_104 = PHI <pretmp_926(78), pretmp_595(83), pretmp_702(81)>
+  # pretmp_121 = PHI <pretmp_925(78), pretmp_594(83), pretmp_701(81)>
+  # pretmp_161 = PHI <pretmp_924(78), pretmp_69(83), pretmp_700(81)>
+  # k_196 = PHI <k_918(78), k_253(83), k_694(81)>
+
+  <bb 18> [local count: 27391373]:
+  # ivtmp.669_1000 = PHI <ivtmp.669_140(17), ivtmp.669_92(7)>
+  # _1006 = PHI <_139(17), _107(7)>
+  # pretmp_1012 = PHI <pretmp_104(17), pretmp_579(7)>
+  # pretmp_1018 = PHI <pretmp_121(17), pretmp_580(7)>
+  # pretmp_1024 = PHI <pretmp_161(17), pretmp_581(7)>
+  # k_1036 = PHI <k_196(17), k_33(7)>
+<L16>:
+  # DEBUG BEGIN_STMT
+  # DEBUG array => D#26
+  # DEBUG INLINE_ENTRY max3f
+  # DEBUG BEGIN_STMT
+  _555 = fmaxf (pretmp_1018, pretmp_1024);
+  _554 = fmaxf (_555, pretmp_1012);
+  # DEBUG array => NULL
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_263 = mul_16 * _554;
+  # DEBUG lum => lum_263
+  # DEBUG BEGIN_STMT
+  if (lum_263 > 0.0)
+    goto <bb 79>; [59.00%]
+  else
+    goto <bb 77>; [41.00%]
+
+  <bb 19> [local count: 24378322]:
+  # ivtmp.669_713 = PHI <ivtmp.669_896(71), ivtmp.669_127(62), ivtmp.669_356(69), ivtmp.669_305(76), ivtmp.669_349(60), ivtmp.669_629(67), ivtmp.669_662(74), ivtmp.669_850(57), ivtmp.669_873(64)>
+  # _681 = PHI <_900(71), _135(62), _343(69), _292(76), _132(60), _633(67), _666(74), _854(57), _877(64)>
+  # pretmp_680 = PHI <pretmp_903(71), pretmp_541(62), pretmp_508(69), pretmp_469(76), pretmp_157(60), pretmp_636(67), pretmp_669(74), pretmp_857(57), pretmp_880(64)>
+  # pretmp_648 = PHI <pretmp_902(71), pretmp_382(62), pretmp_331(69), pretmp_280(76), pretmp_206(60), pretmp_635(67), pretmp_668(74), pretmp_856(57), pretmp_879(64)>
+  # pretmp_647 = PHI <pretmp_901(71), pretmp_381(62), pretmp_330(69), pretmp_279(76), pretmp_566(60), pretmp_634(67), pretmp_667(74), pretmp_855(57), pretmp_878(64)>
+  # k_614 = PHI <k_895(71), k_383(62), k_355(69), k_304(76), k_346(60), k_628(67), k_661(74), k_849(57), k_872(64)>
+
+  <bb 20> [local count: 27391373]:
+  # ivtmp.669_1001 = PHI <ivtmp.669_713(19), ivtmp.669_92(8)>
+  # _1007 = PHI <_681(19), _107(8)>
+  # pretmp_1013 = PHI <pretmp_680(19), pretmp_579(8)>
+  # pretmp_1019 = PHI <pretmp_648(19), pretmp_580(8)>
+  # pretmp_1025 = PHI <pretmp_647(19), pretmp_581(8)>
+  # k_1037 = PHI <k_614(19), k_33(8)>
+  # DEBUG BEGIN_STMT
+  if (work_profile_13 != 0B)
+    goto <bb 22>; [70.00%]
+  else
+    goto <bb 21>; [30.00%]
+
+  <bb 21> [local count: 8217412]:
+  # DEBUG rgb => D#26
+  # DEBUG INLINE_ENTRY dt_camera_rgb_luminance
+  # DEBUG BEGIN_STMT
+  _553 = pretmp_1025 * 2.2250449657440185546875e-1;
+  _552 = pretmp_1019 * 7.16878592967987060546875e-1;
+  _551 = _552 + _553;
+  _550 = pretmp_1013 * 6.06168992817401885986328125e-2;
+  _549 = _550 + _551;
+  # DEBUG rgb => NULL
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_314 = mul_16 * _549;
+  # DEBUG lum => lum_314
+  # DEBUG BEGIN_STMT
+  if (lum_314 > 0.0)
+    goto <bb 72>; [59.00%]
+  else
+    goto <bb 70>; [41.00%]
+
+  <bb 22> [local count: 19173961]:
+  _548 = *work_profile_13.nonlinearlut;
+  # DEBUG D#22 => *D#25.lutsize
+  # DEBUG D#18 => &D#25->unbounded_coeffs_in
+  # DEBUG rgb => D#26
+  # DEBUG matrix_in => &D#25->matrix_in
+  # DEBUG lut_in => &D#25->lut_in
+  # DEBUG unbounded_coeffs_in => D#18
+  # DEBUG lutsize => D#22
+  # DEBUG nonlinearlut => _548
+  # DEBUG INLINE_ENTRY dt_ioppr_get_rgb_matrix_luminance
+  # DEBUG BEGIN_STMT
+  # DEBUG luminance => 0.0
+  # DEBUG BEGIN_STMT
+  pretmp_547 = MEM[(const float[4] *)work_profile_13 + 592B][0];
+  pretmp_546 = MEM[(const float[4] *)work_profile_13 + 592B][1];
+  pretmp_545 = MEM[(const float[4] *)work_profile_13 + 592B][2];
+  if (_548 != 0)
+    goto <bb 24>; [33.00%]
+  else
+    goto <bb 23>; [67.00%]
+
+  <bb 23> [local count: 12846554]:
+  # DEBUG BEGIN_STMT
+  _544 = pretmp_547 * pretmp_1025;
+  _543 = pretmp_546 * pretmp_1019;
+  _540 = _543 + _544;
+  _539 = pretmp_545 * pretmp_1013;
+  luminance_538 = _539 + _540;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_365 = mul_16 * luminance_538;
+  # DEBUG lum => lum_365
+  # DEBUG BEGIN_STMT
+  if (lum_365 > 0.0)
+    goto <bb 65>; [59.00%]
+  else
+    goto <bb 63>; [41.00%]
+
+  <bb 24> [local count: 6327407]:
+  _537 = *work_profile_13.lutsize;
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _536 = MEM[(float * const *)work_profile_13 + 712B];
+  _535 = *_536;
+  if (_535 >= 0.0)
+    goto <bb 42>; [59.00%]
+  else
+    goto <bb 25>; [41.00%]
+
+  <bb 25> [local count: 6327407]:
+  # iftmp.146_534 = PHI <pretmp_1025(24), _428(47), _422(48)>
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _533 = MEM[(float * const *)work_profile_13 + 720B];
+  _532 = *_533;
+  if (_532 >= 0.0)
+    goto <bb 35>; [59.00%]
+  else
+    goto <bb 26>; [41.00%]
+
+  <bb 26> [local count: 6327407]:
+  # iftmp.146_531 = PHI <pretmp_1019(25), _460(40), _454(41)>
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _530 = MEM[(float * const *)work_profile_13 + 728B];
+  _529 = *_530;
+  if (_529 >= 0.0)
+    goto <bb 28>; [59.00%]
+  else
+    goto <bb 27>; [41.00%]
+
+  <bb 27> [local count: 6327407]:
+  # iftmp.146_528 = PHI <pretmp_1013(26), _494(33), _488(34)>
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  _527 = iftmp.146_534 * pretmp_547;
+  _526 = iftmp.146_531 * pretmp_546;
+  _525 = _526 + _527;
+  _524 = iftmp.146_528 * pretmp_545;
+  luminance_523 = _524 + _525;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_217 = mul_16 * luminance_523;
+  # DEBUG lum => lum_217
+  # DEBUG BEGIN_STMT
+  if (lum_217 > 0.0)
+    goto <bb 58>; [59.00%]
+  else
+    goto <bb 56>; [41.00%]
+
+  <bb 28> [local count: 3733170]:
+  # DEBUG D#19 => MEM[(const float *)D#26 + 8B]
+  if (pretmp_1013 < 1.0e+0)
+    goto <bb 29>; [41.00%]
+  else
+    goto <bb 34>; [59.00%]
+
+  <bb 29> [local count: 1530600]:
+  # DEBUG lut => _530
+  # DEBUG v => D#19
+  # DEBUG lutsize => D#22
+  # DEBUG INLINE_ENTRY extrapolate_lut
+  # DEBUG BEGIN_STMT
+  _522 = _537 + -1;
+  _521 = (float) _522;
+  _520 = _521 * pretmp_1013;
+  if (_520 > 0.0)
+    goto <bb 30>; [59.00%]
+  else
+    goto <bb 31>; [41.00%]
+
+  <bb 30> [local count: 903054]:
+  _519 = _520 < _521;
+  _518 = _519 ? _520 : _521;
+  _517 = 1.0e+0 - _518;
+
+  <bb 31> [local count: 1530600]:
+  # ft_516 = PHI <0.0(29), _518(30)>
+  # prephitmp_515 = PHI <1.0e+0(29), _517(30)>
+  # DEBUG ft => ft_516
+  # DEBUG BEGIN_STMT
+  _514 = _537 + -2;
+  _513 = (float) _514;
+  if (_513 u<= ft_516)
+    goto <bb 33>; [50.00%]
+  else
+    goto <bb 32>; [50.00%]
+
+  <bb 32> [local count: 765300]:
+
+  <bb 33> [local count: 1530600]:
+  # _512 = PHI <_513(31), ft_516(32)>
+  # DEBUG t => NULL
+  t_511 = (const int) _512;
+  # DEBUG t => t_511
+  # DEBUG BEGIN_STMT
+  _510 = (float) t_511;
+  f_507 = ft_516 - _510;
+  # DEBUG f => f_507
+  # DEBUG BEGIN_STMT
+  _506 = (long long unsigned int) t_511;
+  _505 = _506 * 4;
+  _504 = _530 + _505;
+  l1_503 = *_504;
+  # DEBUG l1 => l1_503
+  # DEBUG BEGIN_STMT
+  _501 = _505 + 4;
+  _500 = _530 + _501;
+  l2_498 = *_500;
+  # DEBUG l2 => l2_498
+  # DEBUG BEGIN_STMT
+  _497 = _510 + prephitmp_515;
+  _496 = _497 * l1_503;
+  _495 = l2_498 * f_507;
+  _494 = _495 + _496;
+  # DEBUG lut => NULL
+  # DEBUG v => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG l2 => NULL
+  # DEBUG l1 => NULL
+  # DEBUG f => NULL
+  # DEBUG t => NULL
+  # DEBUG ft => NULL
+  goto <bb 27>; [100.00%]
+
+  <bb 34> [local count: 2202571]:
+  # DEBUG coeff => D#18 + 24
+  # DEBUG x => D#19
+  # DEBUG INLINE_ENTRY eval_exp
+  # DEBUG BEGIN_STMT
+  _493 = MEM[(const float *)work_profile_13 + 796B];
+  _492 = MEM[(const float *)work_profile_13 + 800B];
+  _491 = MEM[(const float *)work_profile_13 + 792B];
+  _490 = _491 * pretmp_1013;
+  _489 = powf (_490, _492);
+  _488 = _489 * _493;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  goto <bb 27>; [100.00%]
+
+  <bb 35> [local count: 3733170]:
+  # DEBUG D#20 => MEM[(const float *)D#26 + 4B]
+  if (pretmp_1019 < 1.0e+0)
+    goto <bb 36>; [41.00%]
+  else
+    goto <bb 41>; [59.00%]
+
+  <bb 36> [local count: 1530600]:
+  # DEBUG lut => _533
+  # DEBUG v => D#20
+  # DEBUG lutsize => D#22
+  # DEBUG INLINE_ENTRY extrapolate_lut
+  # DEBUG BEGIN_STMT
+  _487 = _537 + -1;
+  _486 = (float) _487;
+  _485 = _486 * pretmp_1019;
+  if (_485 > 0.0)
+    goto <bb 37>; [59.00%]
+  else
+    goto <bb 38>; [41.00%]
+
+  <bb 37> [local count: 903054]:
+  _484 = _485 < _486;
+  _483 = _484 ? _485 : _486;
+  _482 = 1.0e+0 - _483;
+
+  <bb 38> [local count: 1530600]:
+  # ft_481 = PHI <0.0(36), _483(37)>
+  # prephitmp_480 = PHI <1.0e+0(36), _482(37)>
+  # DEBUG ft => ft_481
+  # DEBUG BEGIN_STMT
+  _479 = _537 + -2;
+  _478 = (float) _479;
+  if (_478 u<= ft_481)
+    goto <bb 40>; [50.00%]
+  else
+    goto <bb 39>; [50.00%]
+
+  <bb 39> [local count: 765300]:
+
+  <bb 40> [local count: 1530600]:
+  # _477 = PHI <_478(38), ft_481(39)>
+  # DEBUG t => NULL
+  t_476 = (const int) _477;
+  # DEBUG t => t_476
+  # DEBUG BEGIN_STMT
+  _475 = (float) t_476;
+  f_474 = ft_481 - _475;
+  # DEBUG f => f_474
+  # DEBUG BEGIN_STMT
+  _473 = (long long unsigned int) t_476;
+  _472 = _473 * 4;
+  _471 = _533 + _472;
+  l1_468 = *_471;
+  # DEBUG l1 => l1_468
+  # DEBUG BEGIN_STMT
+  _466 = _472 + 4;
+  _465 = _533 + _466;
+  l2_464 = *_465;
+  # DEBUG l2 => l2_464
+  # DEBUG BEGIN_STMT
+  _463 = _475 + prephitmp_480;
+  _462 = _463 * l1_468;
+  _461 = l2_464 * f_474;
+  _460 = _461 + _462;
+  # DEBUG lut => NULL
+  # DEBUG v => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG l2 => NULL
+  # DEBUG l1 => NULL
+  # DEBUG f => NULL
+  # DEBUG t => NULL
+  # DEBUG ft => NULL
+  goto <bb 26>; [100.00%]
+
+  <bb 41> [local count: 2202571]:
+  # DEBUG coeff => D#18 + 12
+  # DEBUG x => D#20
+  # DEBUG INLINE_ENTRY eval_exp
+  # DEBUG BEGIN_STMT
+  _459 = MEM[(const float *)work_profile_13 + 784B];
+  _458 = MEM[(const float *)work_profile_13 + 788B];
+  _457 = MEM[(const float *)work_profile_13 + 780B];
+  _456 = _457 * pretmp_1019;
+  _455 = powf (_456, _458);
+  _454 = _455 * _459;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  goto <bb 26>; [100.00%]
+
+  <bb 42> [local count: 3733170]:
+  # DEBUG D#21 => *D#26
+  if (pretmp_1025 < 1.0e+0)
+    goto <bb 43>; [41.00%]
+  else
+    goto <bb 48>; [59.00%]
+
+  <bb 43> [local count: 1530600]:
+  # DEBUG lut => _536
+  # DEBUG v => D#21
+  # DEBUG lutsize => D#22
+  # DEBUG INLINE_ENTRY extrapolate_lut
+  # DEBUG BEGIN_STMT
+  _453 = _537 + -1;
+  _452 = (float) _453;
+  _451 = _452 * pretmp_1025;
+  if (_451 > 0.0)
+    goto <bb 44>; [59.00%]
+  else
+    goto <bb 45>; [41.00%]
+
+  <bb 44> [local count: 903054]:
+  _450 = _451 < _452;
+  _449 = _450 ? _451 : _452;
+  _448 = 1.0e+0 - _449;
+
+  <bb 45> [local count: 1530600]:
+  # ft_447 = PHI <0.0(43), _449(44)>
+  # prephitmp_446 = PHI <1.0e+0(43), _448(44)>
+  # DEBUG ft => ft_447
+  # DEBUG BEGIN_STMT
+  _445 = _537 + -2;
+  _444 = (float) _445;
+  if (_444 u<= ft_447)
+    goto <bb 47>; [50.00%]
+  else
+    goto <bb 46>; [50.00%]
+
+  <bb 46> [local count: 765300]:
+
+  <bb 47> [local count: 1530600]:
+  # _443 = PHI <_444(45), ft_447(46)>
+  # DEBUG t => NULL
+  t_442 = (const int) _443;
+  # DEBUG t => t_442
+  # DEBUG BEGIN_STMT
+  _441 = (float) t_442;
+  f_440 = ft_447 - _441;
+  # DEBUG f => f_440
+  # DEBUG BEGIN_STMT
+  _439 = (long long unsigned int) t_442;
+  _438 = _439 * 4;
+  _437 = _536 + _438;
+  l1_436 = *_437;
+  # DEBUG l1 => l1_436
+  # DEBUG BEGIN_STMT
+  _434 = _438 + 4;
+  _433 = _536 + _434;
+  l2_432 = *_433;
+  # DEBUG l2 => l2_432
+  # DEBUG BEGIN_STMT
+  _431 = _441 + prephitmp_446;
+  _430 = _431 * l1_436;
+  _429 = l2_432 * f_440;
+  _428 = _429 + _430;
+  # DEBUG lut => NULL
+  # DEBUG v => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG l2 => NULL
+  # DEBUG l1 => NULL
+  # DEBUG f => NULL
+  # DEBUG t => NULL
+  # DEBUG ft => NULL
+  goto <bb 25>; [100.00%]
+
+  <bb 48> [local count: 2202571]:
+  # DEBUG coeff => D#18
+  # DEBUG x => D#21
+  # DEBUG INLINE_ENTRY eval_exp
+  # DEBUG BEGIN_STMT
+  _427 = MEM[(const float *)work_profile_13 + 772B];
+  _426 = MEM[(const float *)work_profile_13 + 776B];
+  _425 = MEM[(const float *)work_profile_13 + 768B];
+  _424 = _425 * pretmp_1025;
+  _423 = powf (_424, _426);
+  _422 = _423 * _427;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  goto <bb 25>; [100.00%]
+
+  <bb 49> [local count: 32321820]:
+  # DEBUG BEGIN_STMT
+  if (lum_110 < 1.0e+0)
+    goto <bb 50>; [41.00%]
+  else
+    goto <bb 52>; [59.00%]
+
+  <bb 50> [local count: 13251946]:
+  _802 = lum_110 * 6.5536e+4;
+  _803 = (int) _802;
+  _804 = (long long unsigned int) _803;
+  iftmp.141_805 = _804 * 4;
+  _806 = table_15 + iftmp.141_805;
+  curve_lum_807 = *_806;
+  # DEBUG curve_lum => curve_lum_807
+  # DEBUG BEGIN_STMT
+  _809 = mul_16 * curve_lum_807;
+  ratio_810 = _809 / lum_110;
+  # DEBUG ratio => ratio_810
+  _811 = ratio_810 * pretmp_1020;
+  # DEBUG ratio => ratio_810
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _814 = fmaxf (_811, 0.0);
+  MEM[(float *)out_18 + k_1032 * 4] = _814;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _816 = MEM[(const float *)_1002 + 4B];
+  _817 = ratio_810 * _816;
+  _818 = fmaxf (_817, 0.0);
+  MEM[(float *)out_18 + 4B + k_1032 * 4] = _818;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _820 = MEM[(const float *)_1002 + 8B];
+  _821 = ratio_810 * _820;
+  _822 = fmaxf (_821, 0.0);
+  MEM[(float *)out_18 + 8B + k_1032 * 4] = _822;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _824 = MEM[(const float *)_1002 + 12B];
+  MEM[(float *)out_18 + 12B + k_1032 * 4] = _824;
+  k_826 = k_1032 + 4;
+  # DEBUG k => k_826
+  # DEBUG D#47 => ivtmp.669_996 + 16
+  if (_34 > k_826)
+    goto <bb 51>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 51> [local count: 11794232]:
+  ivtmp.669_827 = ivtmp.669_996 + 16;
+  # DEBUG k => k_826
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#47
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _831 = (void *) ivtmp.669_827;
+  pretmp_832 = MEM[(const float *)_831];
+  pretmp_833 = MEM[(const float *)_831 + 4B];
+  pretmp_834 = MEM[(const float *)_831 + 8B];
+  goto <bb 9>; [100.00%]
+
+  <bb 52> [local count: 19069874]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_110
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _59 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _58 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _57 = *unbounded_coeffs_14;
+  _56 = _57 * lum_110;
+  _8 = powf (_56, _58);
+  _86 = _8 * _59;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _86
+  # DEBUG BEGIN_STMT
+  _89 = mul_16 * _86;
+  ratio_118 = _89 / lum_110;
+  # DEBUG ratio => ratio_118
+  _119 = ratio_118 * pretmp_1020;
+  # DEBUG ratio => ratio_118
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _290 = fmaxf (_119, 0.0);
+  MEM[(float *)out_18 + k_1032 * 4] = _290;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _72 = MEM[(const float *)_1002 + 4B];
+  _108 = _72 * ratio_118;
+  _73 = fmaxf (_108, 0.0);
+  MEM[(float *)out_18 + 4B + k_1032 * 4] = _73;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _294 = MEM[(const float *)_1002 + 8B];
+  _97 = ratio_118 * _294;
+  _297 = fmaxf (_97, 0.0);
+  MEM[(float *)out_18 + 8B + k_1032 * 4] = _297;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _345 = MEM[(const float *)_1002 + 12B];
+  MEM[(float *)out_18 + 12B + k_1032 * 4] = _345;
+  k_91 = k_1032 + 4;
+  # DEBUG k => k_91
+  # DEBUG D#46 => ivtmp.669_996 + 16
+  if (_34 > k_91)
+    goto <bb 53>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 53> [local count: 16972188]:
+  ivtmp.669_93 = ivtmp.669_996 + 16;
+  # DEBUG k => k_91
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#46
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _198 = (void *) ivtmp.669_93;
+  pretmp_199 = MEM[(const float *)_198];
+  pretmp_200 = MEM[(const float *)_198 + 4B];
+  pretmp_597 = MEM[(const float *)_198 + 8B];
+  goto <bb 9>; [100.00%]
+
+  <bb 54> [local count: 22460926]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _201 = fmaxf (pretmp_1020, 0.0);
+  MEM[(float *)out_18 + k_1032 * 4] = _201;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _116 = MEM[(const float *)_1002 + 4B];
+  _115 = fmaxf (_116, 0.0);
+  MEM[(float *)out_18 + 4B + k_1032 * 4] = _115;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _502 = MEM[(const float *)_1002 + 8B];
+  _435 = fmaxf (_502, 0.0);
+  MEM[(float *)out_18 + 8B + k_1032 * 4] = _435;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _389 = MEM[(const float *)_1002 + 12B];
+  MEM[(float *)out_18 + 12B + k_1032 * 4] = _389;
+  k_583 = k_1032 + 4;
+  # DEBUG k => k_583
+  # DEBUG D#45 => ivtmp.669_996 + 16
+  if (_34 > k_583)
+    goto <bb 55>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 55> [local count: 19990224]:
+  ivtmp.669_35 = ivtmp.669_996 + 16;
+  # DEBUG k => k_583
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#45
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _51 = (void *) ivtmp.669_35;
+  pretmp_52 = MEM[(const float *)_51];
+  pretmp_83 = MEM[(const float *)_51 + 4B];
+  pretmp_215 = MEM[(const float *)_51 + 8B];
+  goto <bb 9>; [100.00%]
+
+  <bb 56> [local count: 2594237]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _837 = fmaxf (pretmp_1025, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _837;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _839 = MEM[(const float *)_1007 + 4B];
+  _841 = fmaxf (_839, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _841;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _843 = MEM[(const float *)_1007 + 8B];
+  _845 = fmaxf (_843, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _845;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _847 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _847;
+  k_849 = k_1037 + 4;
+  # DEBUG k => k_849
+  # DEBUG D#38 => ivtmp.669_1001 + 16
+  if (_34 > k_849)
+    goto <bb 57>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 57> [local count: 2308871]:
+  ivtmp.669_850 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_849
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#38
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _854 = (void *) ivtmp.669_850;
+  pretmp_855 = MEM[(const float *)_854];
+  pretmp_856 = MEM[(const float *)_854 + 4B];
+  pretmp_857 = MEM[(const float *)_854 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 58> [local count: 3733170]:
+  # DEBUG BEGIN_STMT
+  if (lum_217 < 1.0e+0)
+    goto <bb 59>; [41.00%]
+  else
+    goto <bb 61>; [59.00%]
+
+  <bb 59> [local count: 1530600]:
+  _598 = lum_217 * 6.5536e+4;
+  _599 = (int) _598;
+  _75 = (long long unsigned int) _599;
+  iftmp.141_77 = _75 * 4;
+  _80 = table_15 + iftmp.141_77;
+  curve_lum_591 = *_80;
+  # DEBUG curve_lum => curve_lum_591
+  # DEBUG BEGIN_STMT
+  _593 = mul_16 * curve_lum_591;
+  ratio_136 = _593 / lum_217;
+  # DEBUG ratio => ratio_136
+  _137 = ratio_136 * pretmp_1025;
+  # DEBUG ratio => ratio_136
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _143 = fmaxf (_137, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _143;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _590 = MEM[(const float *)_1007 + 4B];
+  _244 = ratio_136 * _590;
+  _247 = fmaxf (_244, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _247;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _499 = MEM[(const float *)_1007 + 8B];
+  _589 = ratio_136 * _499;
+  _295 = fmaxf (_589, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _295;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _5 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _5;
+  k_346 = k_1037 + 4;
+  # DEBUG k => k_346
+  # DEBUG D#41 => ivtmp.669_1001 + 16
+  if (_34 > k_346)
+    goto <bb 60>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 60> [local count: 1362234]:
+  ivtmp.669_349 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_346
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#41
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _132 = (void *) ivtmp.669_349;
+  pretmp_566 = MEM[(const float *)_132];
+  pretmp_206 = MEM[(const float *)_132 + 4B];
+  pretmp_157 = MEM[(const float *)_132 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 61> [local count: 2202570]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_217
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _220 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _226 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _227 = *unbounded_coeffs_14;
+  _228 = lum_217 * _227;
+  _231 = powf (_228, _226);
+  _344 = _220 * _231;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _344
+  # DEBUG BEGIN_STMT
+  _385 = mul_16 * _344;
+  ratio_388 = _385 / lum_217;
+  # DEBUG ratio => ratio_388
+  _393 = ratio_388 * pretmp_1025;
+  # DEBUG ratio => ratio_388
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _582 = fmaxf (_393, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _582;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _76 = MEM[(const float *)_1007 + 4B];
+  _78 = _76 * ratio_388;
+  _79 = fmaxf (_78, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _79;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _82 = MEM[(const float *)_1007 + 8B];
+  _138 = _82 * ratio_388;
+  _141 = fmaxf (_138, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _141;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _145 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _145;
+  k_383 = k_1037 + 4;
+  # DEBUG k => k_383
+  # DEBUG D#36 => ivtmp.669_1001 + 16
+  if (_34 > k_383)
+    goto <bb 62>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 62> [local count: 1960287]:
+  ivtmp.669_127 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_383
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#36
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _135 = (void *) ivtmp.669_127;
+  pretmp_381 = MEM[(const float *)_135];
+  pretmp_382 = MEM[(const float *)_135 + 4B];
+  pretmp_541 = MEM[(const float *)_135 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 63> [local count: 5267087]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _860 = fmaxf (pretmp_1025, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _860;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _862 = MEM[(const float *)_1007 + 4B];
+  _864 = fmaxf (_862, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _864;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _866 = MEM[(const float *)_1007 + 8B];
+  _868 = fmaxf (_866, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _868;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _870 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _870;
+  k_872 = k_1037 + 4;
+  # DEBUG k => k_872
+  # DEBUG D#37 => ivtmp.669_1001 + 16
+  if (_34 > k_872)
+    goto <bb 64>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 64> [local count: 4687707]:
+  ivtmp.669_873 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_872
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#37
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _877 = (void *) ivtmp.669_873;
+  pretmp_878 = MEM[(const float *)_877];
+  pretmp_879 = MEM[(const float *)_877 + 4B];
+  pretmp_880 = MEM[(const float *)_877 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 65> [local count: 7579467]:
+  # DEBUG BEGIN_STMT
+  if (lum_365 < 1.0e+0)
+    goto <bb 66>; [41.00%]
+  else
+    goto <bb 68>; [59.00%]
+
+  <bb 66> [local count: 3107581]:
+  _604 = lum_365 * 6.5536e+4;
+  _605 = (int) _604;
+  _606 = (long long unsigned int) _605;
+  iftmp.141_607 = _606 * 4;
+  _608 = table_15 + iftmp.141_607;
+  curve_lum_609 = *_608;
+  # DEBUG curve_lum => curve_lum_609
+  # DEBUG BEGIN_STMT
+  _611 = mul_16 * curve_lum_609;
+  ratio_612 = _611 / lum_365;
+  # DEBUG ratio => ratio_612
+  _613 = ratio_612 * pretmp_1025;
+  # DEBUG ratio => ratio_612
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _616 = fmaxf (_613, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _616;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _618 = MEM[(const float *)_1007 + 4B];
+  _619 = ratio_612 * _618;
+  _620 = fmaxf (_619, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _620;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _622 = MEM[(const float *)_1007 + 8B];
+  _623 = ratio_612 * _622;
+  _624 = fmaxf (_623, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _624;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _626 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _626;
+  k_628 = k_1037 + 4;
+  # DEBUG k => k_628
+  # DEBUG D#40 => ivtmp.669_1001 + 16
+  if (_34 > k_628)
+    goto <bb 67>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 67> [local count: 2765747]:
+  ivtmp.669_629 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_628
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#40
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _633 = (void *) ivtmp.669_629;
+  pretmp_634 = MEM[(const float *)_633];
+  pretmp_635 = MEM[(const float *)_633 + 4B];
+  pretmp_636 = MEM[(const float *)_633 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 68> [local count: 4471886]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_365
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _366 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _367 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _368 = *unbounded_coeffs_14;
+  _369 = lum_365 * _368;
+  _370 = powf (_369, _367);
+  _371 = _366 * _370;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _371
+  # DEBUG BEGIN_STMT
+  _373 = mul_16 * _371;
+  ratio_374 = _373 / lum_365;
+  # DEBUG ratio => ratio_374
+  _375 = ratio_374 * pretmp_1025;
+  # DEBUG ratio => ratio_374
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _379 = fmaxf (_375, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _379;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _542 = MEM[(const float *)_1007 + 4B];
+  _361 = ratio_374 * _542;
+  _362 = fmaxf (_361, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _362;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _358 = MEM[(const float *)_1007 + 8B];
+  _359 = _358 * ratio_374;
+  _360 = fmaxf (_359, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _360;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _353 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _353;
+  k_355 = k_1037 + 4;
+  # DEBUG k => k_355
+  # DEBUG D#43 => ivtmp.669_1001 + 16
+  if (_34 > k_355)
+    goto <bb 69>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 69> [local count: 3979979]:
+  ivtmp.669_356 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_355
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#43
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _343 = (void *) ivtmp.669_356;
+  pretmp_330 = MEM[(const float *)_343];
+  pretmp_331 = MEM[(const float *)_343 + 4B];
+  pretmp_508 = MEM[(const float *)_343 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 70> [local count: 3369139]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _883 = fmaxf (pretmp_1025, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _883;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _885 = MEM[(const float *)_1007 + 4B];
+  _887 = fmaxf (_885, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _887;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _889 = MEM[(const float *)_1007 + 8B];
+  _891 = fmaxf (_889, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _891;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _893 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _893;
+  k_895 = k_1037 + 4;
+  # DEBUG k => k_895
+  # DEBUG D#44 => ivtmp.669_1001 + 16
+  if (_34 > k_895)
+    goto <bb 71>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 71> [local count: 2998534]:
+  ivtmp.669_896 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_895
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#44
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _900 = (void *) ivtmp.669_896;
+  pretmp_901 = MEM[(const float *)_900];
+  pretmp_902 = MEM[(const float *)_900 + 4B];
+  pretmp_903 = MEM[(const float *)_900 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 72> [local count: 4848273]:
+  # DEBUG BEGIN_STMT
+  if (lum_314 < 1.0e+0)
+    goto <bb 73>; [41.00%]
+  else
+    goto <bb 75>; [59.00%]
+
+  <bb 73> [local count: 1987792]:
+  _637 = lum_314 * 6.5536e+4;
+  _638 = (int) _637;
+  _639 = (long long unsigned int) _638;
+  iftmp.141_640 = _639 * 4;
+  _641 = table_15 + iftmp.141_640;
+  curve_lum_642 = *_641;
+  # DEBUG curve_lum => curve_lum_642
+  # DEBUG BEGIN_STMT
+  _644 = mul_16 * curve_lum_642;
+  ratio_645 = _644 / lum_314;
+  # DEBUG ratio => ratio_645
+  _646 = ratio_645 * pretmp_1025;
+  # DEBUG ratio => ratio_645
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _649 = fmaxf (_646, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _649;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _651 = MEM[(const float *)_1007 + 4B];
+  _652 = ratio_645 * _651;
+  _653 = fmaxf (_652, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _653;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _655 = MEM[(const float *)_1007 + 8B];
+  _656 = ratio_645 * _655;
+  _657 = fmaxf (_656, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _657;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _659 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _659;
+  k_661 = k_1037 + 4;
+  # DEBUG k => k_661
+  # DEBUG D#39 => ivtmp.669_1001 + 16
+  if (_34 > k_661)
+    goto <bb 74>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 74> [local count: 1769135]:
+  ivtmp.669_662 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_661
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#39
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _666 = (void *) ivtmp.669_662;
+  pretmp_667 = MEM[(const float *)_666];
+  pretmp_668 = MEM[(const float *)_666 + 4B];
+  pretmp_669 = MEM[(const float *)_666 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 75> [local count: 2860481]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_314
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _315 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _316 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _317 = *unbounded_coeffs_14;
+  _318 = lum_314 * _317;
+  _319 = powf (_318, _316);
+  _320 = _315 * _319;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _320
+  # DEBUG BEGIN_STMT
+  _322 = mul_16 * _320;
+  ratio_323 = _322 / lum_314;
+  # DEBUG ratio => ratio_323
+  _324 = ratio_323 * pretmp_1025;
+  # DEBUG ratio => ratio_323
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _328 = fmaxf (_324, 0.0);
+  MEM[(float *)out_18 + k_1037 * 4] = _328;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _509 = MEM[(const float *)_1007 + 4B];
+  _310 = ratio_323 * _509;
+  _311 = fmaxf (_310, 0.0);
+  MEM[(float *)out_18 + 4B + k_1037 * 4] = _311;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _307 = MEM[(const float *)_1007 + 8B];
+  _308 = _307 * ratio_323;
+  _309 = fmaxf (_308, 0.0);
+  MEM[(float *)out_18 + 8B + k_1037 * 4] = _309;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _302 = MEM[(const float *)_1007 + 12B];
+  MEM[(float *)out_18 + 12B + k_1037 * 4] = _302;
+  k_304 = k_1037 + 4;
+  # DEBUG k => k_304
+  # DEBUG D#42 => ivtmp.669_1001 + 16
+  if (_34 > k_304)
+    goto <bb 76>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 76> [local count: 2545828]:
+  ivtmp.669_305 = ivtmp.669_1001 + 16;
+  # DEBUG k => k_304
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#42
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _292 = (void *) ivtmp.669_305;
+  pretmp_279 = MEM[(const float *)_292];
+  pretmp_280 = MEM[(const float *)_292 + 4B];
+  pretmp_469 = MEM[(const float *)_292 + 8B];
+  goto <bb 19>; [100.00%]
+
+  <bb 77> [local count: 11230463]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _906 = fmaxf (pretmp_1024, 0.0);
+  MEM[(float *)out_18 + k_1036 * 4] = _906;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _908 = MEM[(const float *)_1006 + 4B];
+  _910 = fmaxf (_908, 0.0);
+  MEM[(float *)out_18 + 4B + k_1036 * 4] = _910;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _912 = MEM[(const float *)_1006 + 8B];
+  _914 = fmaxf (_912, 0.0);
+  MEM[(float *)out_18 + 8B + k_1036 * 4] = _914;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _916 = MEM[(const float *)_1006 + 12B];
+  MEM[(float *)out_18 + 12B + k_1036 * 4] = _916;
+  k_918 = k_1036 + 4;
+  # DEBUG k => k_918
+  # DEBUG D#35 => ivtmp.669_1000 + 16
+  if (_34 > k_918)
+    goto <bb 78>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 78> [local count: 9995112]:
+  ivtmp.669_919 = ivtmp.669_1000 + 16;
+  # DEBUG k => k_918
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#35
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _923 = (void *) ivtmp.669_919;
+  pretmp_924 = MEM[(const float *)_923];
+  pretmp_925 = MEM[(const float *)_923 + 4B];
+  pretmp_926 = MEM[(const float *)_923 + 8B];
+  goto <bb 17>; [100.00%]
+
+  <bb 79> [local count: 16160910]:
+  # DEBUG BEGIN_STMT
+  if (lum_263 < 1.0e+0)
+    goto <bb 80>; [41.00%]
+  else
+    goto <bb 82>; [59.00%]
+
+  <bb 80> [local count: 6625973]:
+  _670 = lum_263 * 6.5536e+4;
+  _671 = (int) _670;
+  _672 = (long long unsigned int) _671;
+  iftmp.141_673 = _672 * 4;
+  _674 = table_15 + iftmp.141_673;
+  curve_lum_675 = *_674;
+  # DEBUG curve_lum => curve_lum_675
+  # DEBUG BEGIN_STMT
+  _677 = mul_16 * curve_lum_675;
+  ratio_678 = _677 / lum_263;
+  # DEBUG ratio => ratio_678
+  _679 = ratio_678 * pretmp_1024;
+  # DEBUG ratio => ratio_678
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _682 = fmaxf (_679, 0.0);
+  MEM[(float *)out_18 + k_1036 * 4] = _682;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _684 = MEM[(const float *)_1006 + 4B];
+  _685 = ratio_678 * _684;
+  _686 = fmaxf (_685, 0.0);
+  MEM[(float *)out_18 + 4B + k_1036 * 4] = _686;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _688 = MEM[(const float *)_1006 + 8B];
+  _689 = ratio_678 * _688;
+  _690 = fmaxf (_689, 0.0);
+  MEM[(float *)out_18 + 8B + k_1036 * 4] = _690;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _692 = MEM[(const float *)_1006 + 12B];
+  MEM[(float *)out_18 + 12B + k_1036 * 4] = _692;
+  k_694 = k_1036 + 4;
+  # DEBUG k => k_694
+  # DEBUG D#34 => ivtmp.669_1000 + 16
+  if (_34 > k_694)
+    goto <bb 81>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 81> [local count: 5897116]:
+  ivtmp.669_695 = ivtmp.669_1000 + 16;
+  # DEBUG k => k_694
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#34
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _699 = (void *) ivtmp.669_695;
+  pretmp_700 = MEM[(const float *)_699];
+  pretmp_701 = MEM[(const float *)_699 + 4B];
+  pretmp_702 = MEM[(const float *)_699 + 8B];
+  goto <bb 17>; [100.00%]
+
+  <bb 82> [local count: 9534937]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_263
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _264 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _265 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _266 = *unbounded_coeffs_14;
+  _267 = lum_263 * _266;
+  _268 = powf (_267, _265);
+  _269 = _264 * _268;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _269
+  # DEBUG BEGIN_STMT
+  _271 = mul_16 * _269;
+  ratio_272 = _271 / lum_263;
+  # DEBUG ratio => ratio_272
+  _273 = ratio_272 * pretmp_1024;
+  # DEBUG ratio => ratio_272
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _277 = fmaxf (_273, 0.0);
+  MEM[(float *)out_18 + k_1036 * 4] = _277;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _470 = MEM[(const float *)_1006 + 4B];
+  _259 = ratio_272 * _470;
+  _260 = fmaxf (_259, 0.0);
+  MEM[(float *)out_18 + 4B + k_1036 * 4] = _260;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _256 = MEM[(const float *)_1006 + 8B];
+  _257 = _256 * ratio_272;
+  _258 = fmaxf (_257, 0.0);
+  MEM[(float *)out_18 + 8B + k_1036 * 4] = _258;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _251 = MEM[(const float *)_1006 + 12B];
+  MEM[(float *)out_18 + 12B + k_1036 * 4] = _251;
+  k_253 = k_1036 + 4;
+  # DEBUG k => k_253
+  # DEBUG D#33 => ivtmp.669_1000 + 16
+  if (_34 > k_253)
+    goto <bb 83>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 83> [local count: 8486094]:
+  ivtmp.669_254 = ivtmp.669_1000 + 16;
+  # DEBUG k => k_253
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#33
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _241 = (void *) ivtmp.669_254;
+  pretmp_69 = MEM[(const float *)_241];
+  pretmp_594 = MEM[(const float *)_241 + 4B];
+  pretmp_595 = MEM[(const float *)_241 + 8B];
+  goto <bb 17>; [100.00%]
+
+  <bb 84> [local count: 11230463]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _929 = fmaxf (pretmp_1023, 0.0);
+  MEM[(float *)out_18 + k_1035 * 4] = _929;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _931 = MEM[(const float *)_1005 + 4B];
+  _933 = fmaxf (_931, 0.0);
+  MEM[(float *)out_18 + 4B + k_1035 * 4] = _933;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _935 = MEM[(const float *)_1005 + 8B];
+  _937 = fmaxf (_935, 0.0);
+  MEM[(float *)out_18 + 8B + k_1035 * 4] = _937;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _939 = MEM[(const float *)_1005 + 12B];
+  MEM[(float *)out_18 + 12B + k_1035 * 4] = _939;
+  k_941 = k_1035 + 4;
+  # DEBUG k => k_941
+  # DEBUG D#32 => ivtmp.669_999 + 16
+  if (_34 > k_941)
+    goto <bb 85>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 85> [local count: 9995112]:
+  ivtmp.669_942 = ivtmp.669_999 + 16;
+  # DEBUG k => k_941
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#32
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _946 = (void *) ivtmp.669_942;
+  pretmp_947 = MEM[(const float *)_946];
+  pretmp_948 = MEM[(const float *)_946 + 4B];
+  pretmp_949 = MEM[(const float *)_946 + 8B];
+  goto <bb 15>; [100.00%]
+
+  <bb 86> [local count: 16160910]:
+  # DEBUG BEGIN_STMT
+  if (lum_338 < 1.0e+0)
+    goto <bb 87>; [41.00%]
+  else
+    goto <bb 89>; [59.00%]
+
+  <bb 87> [local count: 6625973]:
+  _703 = lum_338 * 6.5536e+4;
+  _704 = (int) _703;
+  _705 = (long long unsigned int) _704;
+  iftmp.141_706 = _705 * 4;
+  _707 = table_15 + iftmp.141_706;
+  curve_lum_708 = *_707;
+  # DEBUG curve_lum => curve_lum_708
+  # DEBUG BEGIN_STMT
+  _710 = mul_16 * curve_lum_708;
+  ratio_711 = _710 / lum_338;
+  # DEBUG ratio => ratio_711
+  _712 = ratio_711 * pretmp_1023;
+  # DEBUG ratio => ratio_711
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _715 = fmaxf (_712, 0.0);
+  MEM[(float *)out_18 + k_1035 * 4] = _715;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _717 = MEM[(const float *)_1005 + 4B];
+  _718 = ratio_711 * _717;
+  _719 = fmaxf (_718, 0.0);
+  MEM[(float *)out_18 + 4B + k_1035 * 4] = _719;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _721 = MEM[(const float *)_1005 + 8B];
+  _722 = ratio_711 * _721;
+  _723 = fmaxf (_722, 0.0);
+  MEM[(float *)out_18 + 8B + k_1035 * 4] = _723;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _725 = MEM[(const float *)_1005 + 12B];
+  MEM[(float *)out_18 + 12B + k_1035 * 4] = _725;
+  k_727 = k_1035 + 4;
+  # DEBUG k => k_727
+  # DEBUG D#31 => ivtmp.669_999 + 16
+  if (_34 > k_727)
+    goto <bb 88>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 88> [local count: 5897116]:
+  ivtmp.669_728 = ivtmp.669_999 + 16;
+  # DEBUG k => k_727
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#31
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _732 = (void *) ivtmp.669_728;
+  pretmp_733 = MEM[(const float *)_732];
+  pretmp_734 = MEM[(const float *)_732 + 4B];
+  pretmp_735 = MEM[(const float *)_732 + 8B];
+  goto <bb 15>; [100.00%]
+
+  <bb 89> [local count: 9534937]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_338
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _337 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _336 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _335 = *unbounded_coeffs_14;
+  _334 = _335 * lum_338;
+  _333 = powf (_334, _336);
+  _325 = _333 * _337;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _325
+  # DEBUG BEGIN_STMT
+  _299 = mul_16 * _325;
+  ratio_296 = _299 / lum_338;
+  # DEBUG ratio => ratio_296
+  _293 = ratio_296 * pretmp_1023;
+  # DEBUG ratio => ratio_296
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _287 = fmaxf (_293, 0.0);
+  MEM[(float *)out_18 + k_1035 * 4] = _287;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _285 = MEM[(const float *)_1005 + 4B];
+  _284 = _285 * ratio_296;
+  _283 = fmaxf (_284, 0.0);
+  MEM[(float *)out_18 + 4B + k_1035 * 4] = _283;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _274 = MEM[(const float *)_1005 + 8B];
+  _249 = _274 * ratio_296;
+  _248 = fmaxf (_249, 0.0);
+  MEM[(float *)out_18 + 8B + k_1035 * 4] = _248;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _245 = MEM[(const float *)_1005 + 12B];
+  MEM[(float *)out_18 + 12B + k_1035 * 4] = _245;
+  k_242 = k_1035 + 4;
+  # DEBUG k => k_242
+  # DEBUG D#30 => ivtmp.669_999 + 16
+  if (_34 > k_242)
+    goto <bb 90>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 90> [local count: 8486094]:
+  ivtmp.669_239 = ivtmp.669_999 + 16;
+  # DEBUG k => k_242
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#30
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _235 = (void *) ivtmp.669_239;
+  pretmp_234 = MEM[(const float *)_235];
+  pretmp_225 = MEM[(const float *)_235 + 4B];
+  pretmp_224 = MEM[(const float *)_235 + 8B];
+  goto <bb 15>; [100.00%]
+
+  <bb 91> [local count: 11230463]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _952 = fmaxf (pretmp_1022, 0.0);
+  MEM[(float *)out_18 + k_1034 * 4] = _952;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _954 = MEM[(const float *)_1004 + 4B];
+  _956 = fmaxf (_954, 0.0);
+  MEM[(float *)out_18 + 4B + k_1034 * 4] = _956;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _958 = MEM[(const float *)_1004 + 8B];
+  _960 = fmaxf (_958, 0.0);
+  MEM[(float *)out_18 + 8B + k_1034 * 4] = _960;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _962 = MEM[(const float *)_1004 + 12B];
+  MEM[(float *)out_18 + 12B + k_1034 * 4] = _962;
+  k_964 = k_1034 + 4;
+  # DEBUG k => k_964
+  # DEBUG D#29 => ivtmp.669_998 + 16
+  if (_34 > k_964)
+    goto <bb 92>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 92> [local count: 9995112]:
+  ivtmp.669_965 = ivtmp.669_998 + 16;
+  # DEBUG k => k_964
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#29
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _969 = (void *) ivtmp.669_965;
+  pretmp_970 = MEM[(const float *)_969];
+  pretmp_971 = MEM[(const float *)_969 + 4B];
+  pretmp_972 = MEM[(const float *)_969 + 8B];
+  goto <bb 13>; [100.00%]
+
+  <bb 93> [local count: 16160910]:
+  # DEBUG BEGIN_STMT
+  if (lum_214 < 1.0e+0)
+    goto <bb 94>; [41.00%]
+  else
+    goto <bb 96>; [59.00%]
+
+  <bb 94> [local count: 6625973]:
+  _736 = lum_214 * 6.5536e+4;
+  _737 = (int) _736;
+  _738 = (long long unsigned int) _737;
+  iftmp.141_739 = _738 * 4;
+  _740 = table_15 + iftmp.141_739;
+  curve_lum_741 = *_740;
+  # DEBUG curve_lum => curve_lum_741
+  # DEBUG BEGIN_STMT
+  _743 = mul_16 * curve_lum_741;
+  ratio_744 = _743 / lum_214;
+  # DEBUG ratio => ratio_744
+  _745 = ratio_744 * pretmp_1022;
+  # DEBUG ratio => ratio_744
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _748 = fmaxf (_745, 0.0);
+  MEM[(float *)out_18 + k_1034 * 4] = _748;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _750 = MEM[(const float *)_1004 + 4B];
+  _751 = ratio_744 * _750;
+  _752 = fmaxf (_751, 0.0);
+  MEM[(float *)out_18 + 4B + k_1034 * 4] = _752;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _754 = MEM[(const float *)_1004 + 8B];
+  _755 = ratio_744 * _754;
+  _756 = fmaxf (_755, 0.0);
+  MEM[(float *)out_18 + 8B + k_1034 * 4] = _756;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _758 = MEM[(const float *)_1004 + 12B];
+  MEM[(float *)out_18 + 12B + k_1034 * 4] = _758;
+  k_760 = k_1034 + 4;
+  # DEBUG k => k_760
+  # DEBUG D#28 => ivtmp.669_998 + 16
+  if (_34 > k_760)
+    goto <bb 95>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 95> [local count: 5897116]:
+  ivtmp.669_761 = ivtmp.669_998 + 16;
+  # DEBUG k => k_760
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#28
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _765 = (void *) ivtmp.669_761;
+  pretmp_766 = MEM[(const float *)_765];
+  pretmp_767 = MEM[(const float *)_765 + 4B];
+  pretmp_768 = MEM[(const float *)_765 + 8B];
+  goto <bb 13>; [100.00%]
+
+  <bb 96> [local count: 9534937]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_214
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _213 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _212 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _211 = *unbounded_coeffs_14;
+  _210 = _211 * lum_214;
+  _209 = powf (_210, _212);
+  _208 = _209 * _213;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _208
+  # DEBUG BEGIN_STMT
+  _205 = mul_16 * _208;
+  ratio_204 = _205 / lum_214;
+  # DEBUG ratio => ratio_204
+  _203 = ratio_204 * pretmp_1022;
+  # DEBUG ratio => ratio_204
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _195 = fmaxf (_203, 0.0);
+  MEM[(float *)out_18 + k_1034 * 4] = _195;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _193 = MEM[(const float *)_1004 + 4B];
+  _192 = _193 * ratio_204;
+  _191 = fmaxf (_192, 0.0);
+  MEM[(float *)out_18 + 4B + k_1034 * 4] = _191;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _189 = MEM[(const float *)_1004 + 8B];
+  _188 = _189 * ratio_204;
+  _187 = fmaxf (_188, 0.0);
+  MEM[(float *)out_18 + 8B + k_1034 * 4] = _187;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _185 = MEM[(const float *)_1004 + 12B];
+  MEM[(float *)out_18 + 12B + k_1034 * 4] = _185;
+  k_183 = k_1034 + 4;
+  # DEBUG k => k_183
+  # DEBUG D#27 => ivtmp.669_998 + 16
+  if (_34 > k_183)
+    goto <bb 97>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 97> [local count: 8486094]:
+  ivtmp.669_182 = ivtmp.669_998 + 16;
+  # DEBUG k => k_183
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#27
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _178 = (void *) ivtmp.669_182;
+  pretmp_177 = MEM[(const float *)_178];
+  pretmp_176 = MEM[(const float *)_178 + 4B];
+  pretmp_175 = MEM[(const float *)_178 + 8B];
+  goto <bb 13>; [100.00%]
+
+  <bb 98> [local count: 11230463]:
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _975 = fmaxf (pretmp_1021, 0.0);
+  MEM[(float *)out_18 + k_1033 * 4] = _975;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _977 = MEM[(const float *)_1003 + 4B];
+  _979 = fmaxf (_977, 0.0);
+  MEM[(float *)out_18 + 4B + k_1033 * 4] = _979;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _981 = MEM[(const float *)_1003 + 8B];
+  _983 = fmaxf (_981, 0.0);
+  MEM[(float *)out_18 + 8B + k_1033 * 4] = _983;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _985 = MEM[(const float *)_1003 + 12B];
+  MEM[(float *)out_18 + 12B + k_1033 * 4] = _985;
+  k_987 = k_1033 + 4;
+  # DEBUG k => k_987
+  # DEBUG D#48 => ivtmp.669_997 + 16
+  if (_34 > k_987)
+    goto <bb 99>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 99> [local count: 9995112]:
+  ivtmp.669_988 = ivtmp.669_997 + 16;
+  # DEBUG k => k_987
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#48
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _992 = (void *) ivtmp.669_988;
+  pretmp_993 = MEM[(const float *)_992];
+  pretmp_994 = MEM[(const float *)_992 + 4B];
+  pretmp_995 = MEM[(const float *)_992 + 8B];
+  goto <bb 11>; [100.00%]
+
+  <bb 100> [local count: 16160910]:
+  # DEBUG BEGIN_STMT
+  if (lum_173 < 1.0e+0)
+    goto <bb 101>; [41.00%]
+  else
+    goto <bb 103>; [59.00%]
+
+  <bb 101> [local count: 6625973]:
+  _769 = lum_173 * 6.5536e+4;
+  _770 = (int) _769;
+  _771 = (long long unsigned int) _770;
+  iftmp.141_772 = _771 * 4;
+  _773 = table_15 + iftmp.141_772;
+  curve_lum_774 = *_773;
+  # DEBUG curve_lum => curve_lum_774
+  # DEBUG BEGIN_STMT
+  _776 = mul_16 * curve_lum_774;
+  ratio_777 = _776 / lum_173;
+  # DEBUG ratio => ratio_777
+  _778 = ratio_777 * pretmp_1021;
+  # DEBUG ratio => ratio_777
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _781 = fmaxf (_778, 0.0);
+  MEM[(float *)out_18 + k_1033 * 4] = _781;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _783 = MEM[(const float *)_1003 + 4B];
+  _784 = ratio_777 * _783;
+  _785 = fmaxf (_784, 0.0);
+  MEM[(float *)out_18 + 4B + k_1033 * 4] = _785;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _787 = MEM[(const float *)_1003 + 8B];
+  _788 = ratio_777 * _787;
+  _789 = fmaxf (_788, 0.0);
+  MEM[(float *)out_18 + 8B + k_1033 * 4] = _789;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _791 = MEM[(const float *)_1003 + 12B];
+  MEM[(float *)out_18 + 12B + k_1033 * 4] = _791;
+  k_793 = k_1033 + 4;
+  # DEBUG k => k_793
+  # DEBUG D#49 => ivtmp.669_997 + 16
+  if (_34 > k_793)
+    goto <bb 102>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 102> [local count: 5897116]:
+  ivtmp.669_794 = ivtmp.669_997 + 16;
+  # DEBUG k => k_793
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#49
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _798 = (void *) ivtmp.669_794;
+  pretmp_799 = MEM[(const float *)_798];
+  pretmp_800 = MEM[(const float *)_798 + 4B];
+  pretmp_801 = MEM[(const float *)_798 + 8B];
+  goto <bb 11>; [100.00%]
+
+  <bb 103> [local count: 9534937]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_173
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _172 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _171 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _170 = *unbounded_coeffs_14;
+  _169 = _170 * lum_173;
+  _168 = powf (_169, _171);
+  _167 = _168 * _172;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _167
+  # DEBUG BEGIN_STMT
+  _165 = mul_16 * _167;
+  ratio_164 = _165 / lum_173;
+  # DEBUG ratio => ratio_164
+  _163 = ratio_164 * pretmp_1021;
+  # DEBUG ratio => ratio_164
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _160 = fmaxf (_163, 0.0);
+  MEM[(float *)out_18 + k_1033 * 4] = _160;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _158 = MEM[(const float *)_1003 + 4B];
+  _156 = _158 * ratio_164;
+  _155 = fmaxf (_156, 0.0);
+  MEM[(float *)out_18 + 4B + k_1033 * 4] = _155;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _153 = MEM[(const float *)_1003 + 8B];
+  _152 = _153 * ratio_164;
+  _151 = fmaxf (_152, 0.0);
+  MEM[(float *)out_18 + 8B + k_1033 * 4] = _151;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _149 = MEM[(const float *)_1003 + 12B];
+  MEM[(float *)out_18 + 12B + k_1033 * 4] = _149;
+  k_133 = k_1033 + 4;
+  # DEBUG k => k_133
+  # DEBUG D#50 => ivtmp.669_997 + 16
+  if (_34 > k_133)
+    goto <bb 104>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 104> [local count: 8486094]:
+  ivtmp.669_129 = ivtmp.669_997 + 16;
+  # DEBUG k => k_133
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG D#26 => (const float *) D#50
+  # DEBUG in => D#26
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _63 = (void *) ivtmp.669_129;
+  pretmp_62 = MEM[(const float *)_63];
+  pretmp_61 = MEM[(const float *)_63 + 4B];
+  pretmp_60 = MEM[(const float *)_63 + 8B];
+  goto <bb 11>; [100.00%]
+
+  <bb 105> [local count: 8436543]:
+  _603 = _31 * 16;
+  _124 = (unsigned long long) in_19;
+  ivtmp.677_111 = _124 + _603;
+
+  <bb 106> [local count: 76695844]:
+  # k_3 = PHI <k_55(107), k_33(105)>
+  # ivtmp.677_113 = PHI <ivtmp.677_112(107), ivtmp.677_111(105)>
+  # DEBUG k => k_3
+  # DEBUG BEGIN_STMT
+  # DEBUG ratio => 1.0e+0
+  # DEBUG BEGIN_STMT
+  # DEBUG in => (const float *) ivtmp.677_113
+  # DEBUG norm => D#23
+  # DEBUG work_profile => D#25
+  # DEBUG INLINE_ENTRY dt_rgb_norm
+  # DEBUG BEGIN_STMT
+  _101 = (void *) ivtmp.677_113;
+  pretmp_600 = MEM[(const float *)_101];
+  pretmp_601 = MEM[(const float *)_101 + 4B];
+  pretmp_602 = MEM[(const float *)_101 + 8B];
+  # DEBUG BEGIN_STMT
+  _120 = pretmp_600 + pretmp_601;
+  _122 = _120 + pretmp_602;
+  _350 = mul_16 * 3.333333432674407958984375e-1;
+  # DEBUG rgb => NULL
+  # DEBUG matrix_in => NULL
+  # DEBUG lut_in => NULL
+  # DEBUG unbounded_coeffs_in => NULL
+  # DEBUG lutsize => NULL
+  # DEBUG nonlinearlut => NULL
+  # DEBUG luminance => NULL
+  # DEBUG in => NULL
+  # DEBUG norm => NULL
+  # DEBUG work_profile => NULL
+  # DEBUG B => NULL
+  # DEBUG G => NULL
+  # DEBUG R => NULL
+  lum_39 = _122 * _350;
+  # DEBUG lum => lum_39
+  # DEBUG BEGIN_STMT
+  if (lum_39 > 0.0)
+    goto <bb 108>; [59.00%]
+  else
+    goto <bb 107>; [41.00%]
+
+  <bb 107> [local count: 76695844]:
+  # ratio_4 = PHI <1.0e+0(106), ratio_48(109)>
+  # prephitmp_585 = PHI <pretmp_600(106), _584(109)>
+  # DEBUG ratio => ratio_4
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _74 = fmaxf (prephitmp_585, 0.0);
+  MEM[(float *)out_18 + k_3 * 4] = _74;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _218 = MEM[(const float *)_101 + 4B];
+  _219 = ratio_4 * _218;
+  _221 = fmaxf (_219, 0.0);
+  MEM[(float *)out_18 + 4B + k_3 * 4] = _221;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _229 = MEM[(const float *)_101 + 8B];
+  _230 = ratio_4 * _229;
+  _232 = fmaxf (_230, 0.0);
+  MEM[(float *)out_18 + 8B + k_3 * 4] = _232;
+  # DEBUG BEGIN_STMT
+  # DEBUG c => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  _53 = MEM[(const float *)_101 + 12B];
+  MEM[(float *)out_18 + 12B + k_3 * 4] = _53;
+  k_55 = k_3 + 4;
+  # DEBUG k => k_55
+  ivtmp.677_112 = ivtmp.677_113 + 16;
+  if (_34 > k_55)
+    goto <bb 106>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 108> [local count: 45250548]:
+  # DEBUG BEGIN_STMT
+  if (lum_39 < 1.0e+0)
+    goto <bb 111>; [41.00%]
+  else
+    goto <bb 110>; [59.00%]
+
+  <bb 109> [local count: 45250548]:
+  # curve_lum_6 = PHI <curve_lum_46(111), _68(110)>
+  # DEBUG curve_lum => curve_lum_6
+  # DEBUG BEGIN_STMT
+  _47 = curve_lum_6 * mul_16;
+  ratio_48 = _47 / lum_39;
+  # DEBUG ratio => ratio_48
+  _584 = ratio_48 * pretmp_600;
+  goto <bb 107>; [100.00%]
+
+  <bb 110> [local count: 26697824]:
+  # DEBUG coeff => D#24
+  # DEBUG x => lum_39
+  # DEBUG INLINE_ENTRY dt_iop_eval_exp
+  # DEBUG BEGIN_STMT
+  _40 = MEM[(const float *)unbounded_coeffs_14 + 4B];
+  _37 = MEM[(const float *)unbounded_coeffs_14 + 8B];
+  _65 = *unbounded_coeffs_14;
+  _66 = lum_39 * _65;
+  _67 = powf (_66, _37);
+  _68 = _40 * _67;
+  # DEBUG coeff => NULL
+  # DEBUG x => NULL
+  # DEBUG curve_lum => _68
+  goto <bb 109>; [100.00%]
+
+  <bb 111> [local count: 18552725]:
+  _41 = lum_39 * 6.5536e+4;
+  _42 = (int) _41;
+  _43 = (long long unsigned int) _42;
+  iftmp.141_44 = _43 * 4;
+  _45 = table_15 + iftmp.141_44;
+  curve_lum_46 = *_45;
+  # DEBUG curve_lum => curve_lum_46
+  goto <bb 109>; [100.00%]
+
+  <bb 112> [local count: 14763950]:
+  q.144_29 = q.144_27 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+

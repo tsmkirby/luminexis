@@ -1,0 +1,481 @@
+;; Function gauss_blur._omp_fn.0 (gauss_blur._omp_fn.0, funcdef_no=11509, decl_uid=214032, cgraph_uid=11600, symbol_order=11599)
+
+Removing basic block 13
+Removing basic block 14
+Removing basic block 15
+Removing basic block 16
+Removing basic block 17
+Removing basic block 18
+Removing basic block 19
+Removing basic block 20
+Removing basic block 21
+Removing basic block 22
+Removing basic block 23
+void gauss_blur._omp_fn.0 (struct .omp_data_s.154 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.824;
+  long long unsigned int ivtmp.823;
+  unsigned long long ivtmp.820;
+  unsigned long long ivtmp.819;
+  unsigned long long ivtmp.813;
+  unsigned long long ivtmp.812;
+  unsigned long long ivtmp.798;
+  vector(4) float vect__124.776;
+  vector(4) float vect__123.775;
+  const vector(4) float vect__120.774;
+  vector(4) float vect__109.771;
+  vector(4) float vect__96.766;
+  vector(4) float vect__95.765;
+  const vector(4) float vect__92.764;
+  vector(4) float vect__85.761;
+  vector(4) float vect__73.756;
+  vector(4) float vect__72.755;
+  const vector(4) float vect__69.754;
+  const float * vectp.753;
+  vector(4) float vect__57.751;
+  int j;
+  const float * const input;
+  const size_t wd;
+  const size_t ht;
+  const float w[5];
+  float * tmp;
+  int q.160_1;
+  int tt.161_2;
+  void * _22;
+  const float[5] * _27;
+  int _32;
+  int _33;
+  int _34;
+  int q.160_35;
+  int tt.161_36;
+  int q.160_37;
+  int _38;
+  int _39;
+  int _40;
+  unsigned int _43;
+  unsigned int _44;
+  complex int divmod_tmp_45;
+  long long unsigned int _51;
+  long long unsigned int _62;
+  long long unsigned int _63;
+  long long unsigned int _78;
+  long long unsigned int _84;
+  long long unsigned int _85;
+  void * _94;
+  sizetype _96;
+  sizetype _98;
+  unsigned long long _110;
+  long long unsigned int _116;
+  sizetype _117;
+  sizetype _118;
+  long long unsigned int _129;
+  long long unsigned int _137;
+  void * _162;
+  unsigned long long _175;
+  long long unsigned int _176;
+  unsigned long long _188;
+  unsigned long long _211;
+  long long unsigned int _213;
+  long long unsigned int _237;
+  sizetype _259;
+  sizetype _260;
+  long long unsigned int _266;
+  long long unsigned int _267;
+  sizetype _286;
+  sizetype _287;
+  long long unsigned int _336;
+  long long unsigned int _337;
+  sizetype _345;
+  sizetype _346;
+  long long unsigned int _356;
+  unsigned long long _376;
+  void * _378;
+  sizetype _409;
+  long long unsigned int _417;
+  unsigned long long _432;
+  unsigned long long _433;
+  float _463;
+  long long unsigned int _465;
+  vector(4) float _472;
+  void * _483;
+  float _484;
+  vector(4) float _489;
+  float _498;
+  vector(4) float _503;
+  long long unsigned int _511;
+  float _514;
+  long long unsigned int _518;
+  vector(4) float _519;
+  float _530;
+  long long unsigned int _531;
+  vector(4) float _535;
+
+  <bb 2> [local count: 730078]:
+  tmp_26 = *.omp_data_i_25(D).tmp;
+  # DEBUG tmp => tmp_26
+  _27 = *.omp_data_i_25(D).w;
+  w = (*_27);
+  ht_29 = *.omp_data_i_25(D).ht;
+  # DEBUG ht => ht_29
+  # DEBUG wd => *.omp_data_i_25(D).wd
+  # DEBUG input => *.omp_data_i_25(D).input
+  # DEBUG BEGIN_STMT
+  _32 = (int) ht_29;
+  _33 = __builtin_omp_get_num_threads ();
+  _34 = __builtin_omp_get_thread_num ();
+  divmod_tmp_45 = .DIVMOD (_32, _33);
+  q.160_35 = REALPART_EXPR <divmod_tmp_45>;
+  tt.161_36 = IMAGPART_EXPR <divmod_tmp_45>;
+  if (_34 < tt.161_36)
+    goto <bb 12>; [25.00%]
+  else
+    goto <bb 3>; [75.00%]
+
+  <bb 3> [local count: 730078]:
+  # q.160_1 = PHI <q.160_37(12), q.160_35(2)>
+  # tt.161_2 = PHI <0(12), tt.161_36(2)>
+  _38 = q.160_1 * _34;
+  _39 = tt.161_2 + _38;
+  _40 = q.160_1 + _39;
+  if (_39 >= _40)
+    goto <bb 11>; [50.00%]
+  else
+    goto <bb 4>; [50.00%]
+
+  <bb 4> [local count: 365039]:
+  wd_30 = *.omp_data_i_25(D).wd;
+  input_31 = *.omp_data_i_25(D).input;
+  _137 = wd_30 + 18446744073709551614;
+  _43 = (unsigned int) wd_30;
+  _44 = _43 + 4294967294;
+  _129 = (long long unsigned int) _44;
+  _78 = wd_30 * 2;
+  _51 = _78 + 18446744073709551615;
+  _409 = wd_30 * 16;
+  _417 = (long long unsigned int) _39;
+  _432 = _409 * _417;
+  _433 = (unsigned long long) tmp_26;
+  ivtmp.819_416 = _432 + _433;
+  _110 = (unsigned long long) input_31;
+  ivtmp.820_442 = _110 + _432;
+  ivtmp.823_122 = wd_30 * _417;
+  _211 = _417 + 1;
+  _188 = _211 * _409;
+  _175 = _433 + 18446744073709551552;
+  ivtmp.824_234 = _175 + _188;
+  _463 = w[0];
+  _472 = {_463, _463, _463, _463};
+  _484 = w[1];
+  _489 = {_484, _484, _484, _484};
+  _498 = w[2];
+  _503 = {_498, _498, _498, _498};
+  _514 = w[3];
+  _519 = {_514, _514, _514, _514};
+  _530 = w[4];
+  _535 = {_530, _530, _530, _530};
+  _376 = _129 * 16;
+
+  <bb 5> [local count: 3318538]:
+  # j_3 = PHI <_39(4), j_47(10)>
+  # ivtmp.819_414 = PHI <ivtmp.819_416(4), ivtmp.819_415(10)>
+  # ivtmp.820_436 = PHI <ivtmp.820_442(4), ivtmp.820_441(10)>
+  # ivtmp.823_112 = PHI <ivtmp.823_122(4), ivtmp.823_113(10)>
+  # ivtmp.824_351 = PHI <ivtmp.824_234(4), ivtmp.824_242(10)>
+  # DEBUG j => j_3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => 0
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -2
+  # DEBUG BEGIN_STMT
+  _94 = (void *) ivtmp.819_414;
+  vect__109.771_473 = MEM <vector(4) float> [(float *)_94];
+  _162 = (void *) ivtmp.820_436;
+  vect__120.774_474 = MEM <const vector(4) float> [(const float *)_162 + 32B];
+  vect__123.775_475 = _472 * vect__120.774_474;
+  vect__124.776_476 = vect__109.771_473 + vect__123.775_475;
+  MEM <vector(4) float> [(float *)_94] = vect__124.776_476;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -1
+  # DEBUG BEGIN_STMT
+  vect__120.774_490 = MEM <const vector(4) float> [(const float *)_162 + 16B];
+  vect__123.775_491 = _489 * vect__120.774_490;
+  vect__124.776_492 = vect__124.776_476 + vect__123.775_491;
+  MEM <vector(4) float> [(float *)_94] = vect__124.776_492;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 0
+  # DEBUG BEGIN_STMT
+  vect__120.774_504 = MEM <const vector(4) float> [(const float *)_162];
+  vect__123.775_505 = _503 * vect__120.774_504;
+  vect__124.776_506 = vect__124.776_492 + vect__123.775_505;
+  MEM <vector(4) float> [(float *)_94] = vect__124.776_506;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 1
+  # DEBUG BEGIN_STMT
+  vect__120.774_520 = MEM <const vector(4) float> [(const float *)_162 + 16B];
+  vect__123.775_521 = _519 * vect__120.774_520;
+  vect__124.776_522 = vect__124.776_506 + vect__123.775_521;
+  MEM <vector(4) float> [(float *)_94] = vect__124.776_522;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 2
+  # DEBUG BEGIN_STMT
+  vect__120.774_536 = MEM <const vector(4) float> [(const float *)_162 + 32B];
+  vect__123.775_537 = _535 * vect__120.774_536;
+  vect__124.776_538 = vect__124.776_522 + vect__123.775_537;
+  MEM <vector(4) float> [(float *)_94] = vect__124.776_538;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => 1
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -2
+  # DEBUG BEGIN_STMT
+  vect__109.771_14 = MEM <vector(4) float> [(float *)_94 + 16B];
+  vect__120.774_12 = MEM <const vector(4) float> [(const float *)_162 + 16B];
+  vect__123.775_11 = vect__120.774_12 * _472;
+  vect__124.776_10 = vect__123.775_11 + vect__109.771_14;
+  MEM <vector(4) float> [(float *)_94 + 16B] = vect__124.776_10;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -1
+  # DEBUG BEGIN_STMT
+  vect__120.774_393 = MEM <const vector(4) float> [(const float *)_162];
+  vect__123.775_394 = vect__120.774_393 * _489;
+  vect__124.776_395 = vect__124.776_10 + vect__123.775_394;
+  MEM <vector(4) float> [(float *)_94 + 16B] = vect__124.776_395;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 0
+  # DEBUG BEGIN_STMT
+  vect__120.774_420 = MEM <const vector(4) float> [(const float *)_162 + 16B];
+  vect__123.775_421 = vect__120.774_420 * _503;
+  vect__124.776_422 = vect__124.776_395 + vect__123.775_421;
+  MEM <vector(4) float> [(float *)_94 + 16B] = vect__124.776_422;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 1
+  # DEBUG BEGIN_STMT
+  vect__120.774_447 = MEM <const vector(4) float> [(const float *)_162 + 32B];
+  vect__123.775_448 = vect__120.774_447 * _519;
+  vect__124.776_449 = vect__124.776_422 + vect__123.775_448;
+  MEM <vector(4) float> [(float *)_94 + 16B] = vect__124.776_449;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 2
+  # DEBUG BEGIN_STMT
+  vect__120.774_292 = MEM <const vector(4) float> [(const float *)_162 + 48B];
+  vect__123.775_290 = vect__120.774_292 * _535;
+  vect__124.776_289 = vect__123.775_290 + vect__124.776_449;
+  MEM <vector(4) float> [(float *)_94 + 16B] = vect__124.776_289;
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => 2
+  # DEBUG BEGIN_STMT
+  # DEBUG i => 2
+  # DEBUG BEGIN_STMT
+  if (_137 > 2)
+    goto <bb 6>; [89.00%]
+  else
+    goto <bb 7>; [11.00%]
+
+  <bb 6> [local count: 26849988]:
+  # ivtmp.812_543 = PHI <ivtmp.812_148(6), ivtmp.819_414(5)>
+  # ivtmp.813_79 = PHI <ivtmp.813_61(6), ivtmp.820_436(5)>
+  # DEBUG i => (int) ((ivtmp.812_543 - ((unsigned long long) ivtmp.823_112 * 16 + (unsigned long long) tmp_26)) /[ex] 16) + 2
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -2
+  # DEBUG BEGIN_STMT
+  _22 = (void *) ivtmp.812_543;
+  vect__85.761_233 = MEM <vector(4) float> [(float *)_22 + 32B];
+  _378 = (void *) ivtmp.813_79;
+  vect__92.764_232 = MEM <const vector(4) float> [(const float *)_378];
+  vect__95.765_231 = vect__92.764_232 * _472;
+  vect__96.766_230 = vect__95.765_231 + vect__85.761_233;
+  MEM <vector(4) float> [(float *)_22 + 32B] = vect__96.766_230;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -1
+  # DEBUG BEGIN_STMT
+  vect__92.764_209 = MEM <const vector(4) float> [(const float *)_378 + 16B];
+  vect__95.765_208 = vect__92.764_209 * _489;
+  vect__96.766_207 = vect__95.765_208 + vect__96.766_230;
+  MEM <vector(4) float> [(float *)_22 + 32B] = vect__96.766_207;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 0
+  # DEBUG BEGIN_STMT
+  vect__92.764_186 = MEM <const vector(4) float> [(const float *)_378 + 32B];
+  vect__95.765_185 = vect__92.764_186 * _503;
+  vect__96.766_184 = vect__95.765_185 + vect__96.766_207;
+  MEM <vector(4) float> [(float *)_22 + 32B] = vect__96.766_184;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 1
+  # DEBUG BEGIN_STMT
+  vect__92.764_141 = MEM <const vector(4) float> [(const float *)_378 + 48B];
+  vect__95.765_140 = vect__92.764_141 * _519;
+  vect__96.766_139 = vect__95.765_140 + vect__96.766_184;
+  MEM <vector(4) float> [(float *)_22 + 32B] = vect__96.766_139;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 2
+  # DEBUG BEGIN_STMT
+  vect__92.764_317 = MEM <const vector(4) float> [(const float *)_378 + 64B];
+  vect__95.765_315 = vect__92.764_317 * _535;
+  vect__96.766_314 = vect__96.766_139 + vect__95.765_315;
+  MEM <vector(4) float> [(float *)_22 + 32B] = vect__96.766_314;
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => (int) ((ivtmp.812_543 - ((unsigned long long) ivtmp.823_112 * 16 + (unsigned long long) tmp_26)) /[ex] 16) + 3
+  # DEBUG BEGIN_STMT
+  ivtmp.812_148 = ivtmp.812_543 + 16;
+  ivtmp.813_61 = ivtmp.813_79 + 16;
+  if (ivtmp.812_148 != ivtmp.824_351)
+    goto <bb 6>; [89.00%]
+  else
+    goto <bb 7>; [11.00%]
+
+  <bb 7> [local count: 3318538]:
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => (int) _44
+  # DEBUG BEGIN_STMT
+  if (wd_30 > _129)
+    goto <bb 8>; [89.00%]
+  else
+    goto <bb 10>; [11.00%]
+
+  <bb 8> [local count: 2953499]:
+  ivtmp.798_457 = _376 + ivtmp.819_414;
+
+  <bb 9> [local count: 26849988]:
+  # _176 = PHI <_518(9), _129(8)>
+  # ivtmp.798_20 = PHI <ivtmp.798_160(9), ivtmp.798_457(8)>
+  # DEBUG i => (int) _176
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -2
+  # DEBUG c => 0
+  _465 = _176 + 18446744073709551614;
+  _213 = _78 + 1;
+  _116 = _213 - _176;
+  _356 = MIN_EXPR <_116, _465>;
+  _117 = ivtmp.823_112 + _356;
+  _118 = _117 * 16;
+  vectp.753_119 = input_31 + _118;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  _483 = (void *) ivtmp.798_20;
+  vect__57.751_123 = MEM <vector(4) float> [(float *)_483];
+  vect__69.754_124 = MEM <const vector(4) float> [(const float *)vectp.753_119];
+  vect__72.755_126 = vect__69.754_124 * _472;
+  vect__73.756_355 = vect__57.751_123 + vect__72.755_126;
+  MEM <vector(4) float> [(float *)_483] = vect__73.756_355;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => -1
+  # DEBUG c => 0
+  _511 = _176 + 18446744073709551615;
+  _84 = _78 - _176;
+  _85 = MIN_EXPR <_84, _511>;
+  _96 = _85 + ivtmp.823_112;
+  _98 = _96 * 16;
+  vectp.753_359 = input_31 + _98;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  vect__69.754_364 = MEM <const vector(4) float> [(const float *)vectp.753_359];
+  vect__72.755_152 = vect__69.754_364 * _489;
+  vect__73.756_54 = vect__72.755_152 + vect__73.756_355;
+  MEM <vector(4) float> [(float *)_483] = vect__73.756_54;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 0
+  # DEBUG c => 0
+  _337 = _51 - _176;
+  _336 = MIN_EXPR <_176, _337>;
+  _287 = ivtmp.823_112 + _336;
+  _286 = _287 * 16;
+  vectp.753_285 = input_31 + _286;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  vect__69.754_97 = MEM <const vector(4) float> [(const float *)vectp.753_285];
+  vect__72.755_74 = vect__69.754_97 * _503;
+  vect__73.756_279 = vect__73.756_54 + vect__72.755_74;
+  MEM <vector(4) float> [(float *)_483] = vect__73.756_279;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 1
+  # DEBUG c => 0
+  _518 = _176 + 1;
+  _267 = _51 - _518;
+  _266 = MIN_EXPR <_267, _518>;
+  _260 = ivtmp.823_112 + _266;
+  _259 = _260 * 16;
+  vectp.753_258 = input_31 + _259;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  vect__69.754_255 = MEM <const vector(4) float> [(const float *)vectp.753_258];
+  vect__72.755_254 = vect__69.754_255 * _519;
+  vect__73.756_253 = vect__72.755_254 + vect__73.756_279;
+  MEM <vector(4) float> [(float *)_483] = vect__73.756_253;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 2
+  # DEBUG c => 0
+  _531 = _176 + 2;
+  _237 = _78 + 18446744073709551614;
+  _62 = _237 - _518;
+  _63 = MIN_EXPR <_62, _531>;
+  _346 = _63 + ivtmp.823_112;
+  _345 = _346 * 16;
+  vectp.753_347 = input_31 + _345;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  vect__69.754_342 = MEM <const vector(4) float> [(const float *)vectp.753_347];
+  vect__72.755_340 = vect__69.754_342 * _535;
+  vect__73.756_339 = vect__73.756_253 + vect__72.755_340;
+  MEM <vector(4) float> [(float *)_483] = vect__73.756_339;
+  # DEBUG c => NULL
+  # DEBUG BEGIN_STMT
+  # DEBUG ii => 3
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG i => (int) ((unsigned int) _176 + 1)
+  # DEBUG BEGIN_STMT
+  ivtmp.798_160 = ivtmp.798_20 + 16;
+  if (wd_30 != _518)
+    goto <bb 9>; [89.00%]
+  else
+    goto <bb 10>; [11.00%]
+
+  <bb 10> [local count: 3318538]:
+  j_47 = j_3 + 1;
+  # DEBUG j => j_47
+  ivtmp.819_415 = _409 + ivtmp.819_414;
+  ivtmp.820_441 = _409 + ivtmp.820_436;
+  ivtmp.823_113 = wd_30 + ivtmp.823_112;
+  ivtmp.824_242 = ivtmp.824_351 + _409;
+  if (_40 != j_47)
+    goto <bb 5>; [89.00%]
+  else
+    goto <bb 11>; [11.00%]
+
+  <bb 11> [local count: 730078]:
+  return;
+
+  <bb 12> [local count: 182520]:
+  q.160_37 = q.160_35 + 1;
+  goto <bb 3>; [100.00%]
+
+}
+
+
+
