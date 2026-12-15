@@ -32,3 +32,12 @@ Small owner-requested UI fixes are the exception.
 | channelmixerrgb | fixtures ✔ | — | — | — | **P4-29 port** |
 | RCD demosaic | fixtures ✔ | — | — | — | **P4-30 port** |
 | remaining modules | — | — | — | — | **P4-31 census** (Haiku) |
+| **AI denoise** (owner, 2026-12-15) | — | — | — | — | port **both** darktable's (identified by P4-31) and GreyCard's learned denoisers |
+
+## AI denoise: in port scope (owner, 2026-12-15)
+- **darktable:** its learned denoise path, if 5.6.2 has one (P4-31 identifies the file, model and runtime). Port it
+  faithfully against the oracle, like any other module.
+- **GreyCard:** its own denoisers (v15, v19, v20, X-Trans; GPL-3.0-or-later weights, `greycard-ai/src/denoise.rs`,
+  4.9–20.3 MB). These were REFERENCE-GC and are now BORROW-GC, run through the same `ort` runtime as the mask models.
+- Both are offered as explicit, versioned denoise options alongside denoiseprofile, with their quality measured.
+- The same model rules as masks apply: downloaded on first use, licence shown, local only.

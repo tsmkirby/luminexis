@@ -79,8 +79,9 @@ noted as differences, not sources.
   - the resolved stage list per purpose;
   - the layering test;
   - kept-point caching (copy the pattern into `lx-pipe`).
-- **Learned denoise, learned highlight fill, a per-frame noise estimator:** possible later "quality modes". Check
-  `hl-1.bin` provenance first.
+- **Learned denoise:** now in port scope (owner, 2026-12-15). Port both darktable's and GreyCard's; see `PORT-FOCUS.md`.
+- **Learned highlight fill, a per-frame noise estimator:** possible later "quality modes". Check `hl-1.bin` provenance
+  first.
 - **Retouch, X-Trans CA, the display curve:** as alternatives to study.
 - **UI panels:** accordion, filmstrip, presets/history, masks, crop overlay, theme tokens.
 
