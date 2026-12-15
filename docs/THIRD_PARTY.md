@@ -12,3 +12,13 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 | GreyCard mask geometry, brush schema, and composition maths | `luminexis/crates/lx-mask/` | GPL-3.0-or-later | Lifted from `spikes/s5_greycard/src/crates/greycard-edit/src/mask.rs` and `brush.rs`; CPU reference implementation. GreyCard Edit/Look types, AI inference, UI, GPU code, and sidecars are excluded. |
 
 ChromaScope's FiveK-derived Retoucher looks are research-only and are not shipped.
+
+## AI models (downloaded on first use, never bundled; owner decision 2026-12-15)
+Following GreyCard's licence interpretation (see `docs/design/MASKS.md`):
+- BiRefNet lite (MIT; ImageNet backbone caveat);
+- EoMT-S (MIT);
+- SAM 2.1 Hiera-S (Apache-2.0; SA-1B research data, released by the same owner);
+- SAM 3 (Meta SAM License);
+- Depth Anything 3 Metric Large (Apache-2.0, to be confirmed);
+- LaMa (Apache-2.0);
+- RORem (CreativeML Open RAIL++-M; use restrictions passed on to users).

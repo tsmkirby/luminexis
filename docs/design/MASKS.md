@@ -26,18 +26,29 @@ Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: 
 - **Mask-in-mask:** GreyCard has none; add it later if wanted.
 - **Touch gestures inside a mask scope** act on that layer (the DEVELOP-UI scope header).
 
-## AI models: licence status (owner decision needed before shipping each one)
-| Model | Use | Licence | Proposed |
-|---|---|---|---|
-| BiRefNet | subject / background | MIT | ship (download on first use) |
-| EoMT | people parts / segmentation | MIT | ship (download on first use) |
-| SAM 2.1 | object click | Apache-2.0 (code/weights); research-data caveat noted by GreyCard | owner decision |
-| SAM 3 | object / text prompts | SAM License (custom) | owner decision |
-| DA3 Metric Large | depth range | to verify | verify, then decide |
-| LaMa | inpaint (retouch, not masks) | to verify | out of scope for masks |
-| RORem | object removal | RAIL++-M (use restrictions) | exclude for now |
+## AI models: licence decision (owner, 2026-12-15)
+**Include every model GreyCard ships, under GreyCard's interpretation** (GreyCard `docs/notes/170-...md:11-23`).
+- **Clean:** the weights allow any use, and either the training data does too or the data's owner published the
+  weights.
+- **Clean with the ImageNet caveat:** the only non-commercial link is a pretrained backbone.
+- **Ruled out:** a third party trained on someone else's non-commercial data, or the weights' own licence forbids
+  commercial use.
 
-Models are never bundled. Each is downloaded on first use after a licence prompt, runs locally, and never uploads.
+| Model | Use | Licence | Caveat recorded in notices |
+|---|---|---|---|
+| BiRefNet lite | subject / background | MIT | ImageNet-pretrained backbone |
+| EoMT-S | sky, landscape labels | MIT | — |
+| SAM 2.1 Hiera-S | object click/box; sky fallback | Apache-2.0 | trained on Meta's SA-1B (research-only data, same owner) |
+| SAM 3 | people parts | SAM License (Meta, custom) | the licence text is shown at download |
+| Depth Anything 3 Metric Large | depth range | Apache-2.0 (per GreyCard registry; verify the model card at implementation) | — |
+| LaMa | fill (retouch) | Apache-2.0 | — |
+| RORem | generative remove (retouch) | CreativeML Open RAIL++-M | use-based restrictions must be passed on to users; training sets include non-commercial data (as GreyCard notes) |
+
+**Rules:**
+- Never bundled. Each model is downloaded on first use after a sheet showing its licence, with a SHA-256 check and its
+  `LICENSE.txt` stored beside the model.
+- Runs locally and never uploads.
+- Each model and caveat is listed in `docs/THIRD_PARTY.md`.
 
 ## Order of work
 1. Port the mask schema and composition with unit tests (Luna).
