@@ -110,3 +110,7 @@ An unfinished Codex task leaves partial edits and no result file. The fallback a
 - **DeepSeek in non-interactive mode can stop to ask** ("say go") or switch language. Every DeepSeek prompt must say
   "Write and reply only in English. Do not ask for confirmation; you are authorised; implement now."
 - Cursor agents run in PowerShell. Prepend `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` for cargo.
+
+**Routing lesson (2026-12-15):** Luna's source dossiers came back too thin twice in a row: P4-32 at about 3 KB and
+P4-46 at about 5 KB, with invalid fixture JSON. Each needed a full Sol pass anyway. **From P4-48, dossiers go straight
+to Sol.** Luna keeps the faithful-port and test-harness work, where it has been reliable with a DeepSeek runner.
