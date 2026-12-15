@@ -1,560 +1,391 @@
-﻿[
-    {
-        "case":  "defaults",
-        "params":  {
-                       "red":  [
-                                   1,
-                                   0,
-                                   0,
-                                   0
-                               ],
-                       "green":  [
-                                     0,
-                                     1,
-                                     0,
-                                     0
-                                 ],
-                       "blue":  [
-                                    0,
-                                    0,
-                                    1,
-                                    0
-                                ],
-                       "saturation":  [
-                                          0,
-                                          0,
-                                          0,
-                                          0
-                                      ],
-                       "lightness":  [
-                                         0,
-                                         0,
-                                         0,
-                                         0
-                                     ],
-                       "grey":  [
-                                    0,
-                                    0,
-                                    0,
-                                    0
-                                ],
-                       "normalize_R":  false,
-                       "normalize_G":  false,
-                       "normalize_B":  false,
-                       "normalize_sat":  false,
-                       "normalize_light":  false,
-                       "normalize_grey":  true,
-                       "illuminant":  0,
-                       "illum_fluo":  3,
-                       "illum_led":  4,
-                       "adaptation":  1,
-                       "x":  0.333,
-                       "y":  0.333,
-                       "temperature":  5003,
-                       "gamut":  1,
-                       "clip":  true,
-                       "version":  2
-                   },
-        "note":  "Defaults after register/init must be verified: scene-referred preset changes adaptation/illuminant. Enum identities from defining headers; version=2 is CHANNELMIXERRGB_V_3."
+[
+  {
+    "case": "defaults",
+    "params": {
+    "red": [1, 0, 0, 0],
+    "green": [0, 1, 0, 0],
+    "blue": [0, 0, 1, 0],
+    "saturation": [0, 0, 0, 0],
+    "lightness": [0, 0, 0, 0],
+    "grey": [0, 0, 0, 0],
+    "normalize_R": false,
+    "normalize_G": false,
+    "normalize_B": false,
+    "normalize_sat": false,
+    "normalize_light": false,
+    "normalize_grey": false,
+    "illuminant": 2,
+    "illum_fluo": 2,
+    "illum_led": 4,
+    "adaptation": 1,
+    "x": 0.333,
+    "y": 0.333,
+    "temperature": 5003,
+    "gamut": 1,
+    "clip": true,
+    "version": 2
     },
-    {
-        "case":  "basic-temp-warm-customxy",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.345,
-                       "y":  0.355,
-                       "adaptation":  1,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "CONTROLS-bound custom xy after positive Temp mired shift; CAT16 default. Include neutral, +100, -100 Temp from preset baseline in captured cases."
+    "note": "Post-init defaults before image-dependent reload. Introspection initializes all coefficient arrays and flags to zero, then init writes the identity mixer."
+  },
+  {
+    "case": "basic-temp-warm-customxy",
+    "params": {
+    "illuminant": 7,
+    "x": 0.345,
+    "y": 0.355,
+    "adaptation": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "basic-tint-magenta-customxy",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.351,
-                       "y":  0.349,
-                       "adaptation":  1,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "CONTROLS-bound custom xy after positive Tint; include -50/+50 endpoints and verify uv normal sign."
+    "note": "Exercise the CUSTOM xy input used by Temp. These xy inputs are illustrative; capture actual composed endpoint writes from lx-semantic separately."
+  },
+  {
+    "case": "basic-tint-magenta-customxy",
+    "params": {
+    "illuminant": 7,
+    "x": 0.351,
+    "y": 0.349,
+    "adaptation": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "basic-wb-as-shot-camera",
-        "params":  {
-                       "illuminant":  10,
-                       "adaptation":  1,
-                       "temperature":  5003,
-                       "$profile":  "raw-camera-wb",
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "CONTROLS As Shot; CAMERA enum=10. Commit resolves camera coefficients, process re-resolves live WB from RAW; preserve profile and temperature-module state."
+    "note": "Exercise the CUSTOM xy input used by Tint. These xy inputs are illustrative; capture actual composed endpoint writes from lx-semantic separately."
+  },
+  {
+    "case": "basic-wb-as-shot-camera",
+    "params": {
+    "illuminant": 10,
+    "adaptation": 1,
+    "$profile": "raw-camera-wb"
     },
-    {
-        "case":  "basic-wb-auto-fallback",
-        "params":  {
-                       "illuminant":  10,
-                       "$profile":  "raw-camera-wb",
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Auto with caller-provided estimate equal to As Shot; include a separate custom estimated xy case. GUI/AI detector itself is nondeterministic and not this fixture."
+    "note": "Explicit native CAMERA on the reference RAW after scene-referred reload. Preserve loaded x/y/temperature and upstream temperature state. Compare with the unedited loaded default."
+  },
+  {
+    "case": "basic-wb-auto-fallback",
+    "params": {
+    "$profile": "raw-camera-wb"
     },
-    {
-        "case":  "basic-wb-d65",
-        "params":  {
-                       "illuminant":  2,
-                       "temperature":  6504,
-                       "adaptation":  1,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "CONTROLS preset D65: selector and temperature fields. Also exercise A=1, D50 PIPE=0, D55/D75 enum 2 with corresponding temperature, E=3, F2/F7/F11 enum 4 plus illum_fluo 1/6/10, LED enum 5 plus illum_led 4."
+    "note": "With Temp and Tint neutral and no caller estimate, Auto emits no native writes. Preserve the loaded image selector and fields."
+  },
+  {
+    "case": "basic-wb-d65",
+    "params": {
+    "illuminant": 2,
+    "temperature": 6504,
+    "adaptation": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "adaptation-linear-bradford",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  0,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Enum 0 linear Bradford; mixed-sign RGB and neutral white."
+    "note": "CONTROLS preset D65: selector and temperature fields. Also exercise A=1, D50 PIPE=0, D55/D75 enum 2 with corresponding temperature, E=3, F2/F7/F11 enum 4 plus illum_fluo 1/6/10, LED enum 5 plus illum_led 4."
+  },
+  {
+    "case": "adaptation-linear-bradford",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 0,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "adaptation-cat16",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  1,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Enum 1 CAT16; baseline Basic WB adaptation."
+    "note": "Enum 0 linear Bradford; mixed-sign RGB and neutral white."
+  },
+  {
+    "case": "adaptation-cat16",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "adaptation-full-bradford",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  2,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Enum 2 nonlinear Bradford; test low luminance and saturated blue."
+    "note": "Enum 1 CAT16; baseline Basic WB adaptation."
+  },
+  {
+    "case": "adaptation-full-bradford",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 2,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "adaptation-xyz",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  3,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Enum 3 XYZ adaptation."
+    "note": "Enum 2 nonlinear Bradford; test low luminance and saturated blue."
+  },
+  {
+    "case": "adaptation-xyz",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 3,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "adaptation-rgb-bypass",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  4,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Enum 4 no adaptation; still exercises matrix/mix/gamut stages."
+    "note": "Enum 3 XYZ adaptation."
+  },
+  {
+    "case": "adaptation-rgb-bypass",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 4,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "clip-and-gamut-endpoints",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  1,
-                       "clip":  true,
-                       "gamut":  0,
-                       "$pixels":  [
-                                       [
-                                           -0.2,
-                                           0.1,
-                                           0.4,
-                                           0.25
-                                       ],
-                                       [
-                                           2,
-                                           0.1,
-                                           -0.5,
-                                           0.5
-                                       ],
-                                       [
-                                           0,
-                                           0,
-                                           0,
-                                           0.75
-                                       ],
-                                       [
-                                           0.18,
-                                           0.18,
-                                           0.18,
-                                           1
-                                       ]
-                                   ]
-                   },
-        "note":  "Gamut 0 bypass exponent; negative clipping, black, neutral and over-range test. Repeat clip=false and gamut endpoints 0,1,12."
+    "note": "Enum 4 no adaptation; still exercises matrix/mix/gamut stages."
+  },
+  {
+    "case": "clip-and-gamut-endpoints",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 1,
+    "clip": true,
+    "gamut": 0,
+    "$pixels": [[-0.2, 0.1, 0.4, 0.25], [2, 0.1, -0.5, 0.5], [0, 0, 0, 0.75], [0.18, 0.18, 0.18, 1]]
     },
-    {
-        "case":  "normalization-and-grey",
-        "params":  {
-                       "normalize_R":  true,
-                       "normalize_G":  true,
-                       "normalize_B":  true,
-                       "normalize_sat":  true,
-                       "normalize_light":  true,
-                       "normalize_grey":  true,
-                       "grey":  [
-                                    0.2,
-                                    0.3,
-                                    0.5,
-                                    0
-                                ],
-                       "saturation":  [
-                                          -2,
-                                          0,
-                                          2,
-                                          0
-                                      ],
-                       "lightness":  [
-                                         -2,
-                                         0,
-                                         2,
-                                         0
-                                     ],
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Exercise all normalization paths and grey output; compare normalize_grey false and nonzero/zero sum."
+    "note": "Gamut zero skips powf; the chromaticity round trip and sanitization still run. Repeat with clip off and gamut 1/12."
+  },
+  {
+    "case": "normalization-and-grey",
+    "params": {
+    "normalize_R": true,
+    "normalize_G": true,
+    "normalize_B": true,
+    "normalize_sat": true,
+    "normalize_light": true,
+    "normalize_grey": true,
+    "grey": [0.2, 0.3, 0.5, 0],
+    "saturation": [-2, 0, 1, 0],
+    "lightness": [-2, 0, 1, 0],
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]],
+    "red": [2, 1, 0, 0],
+    "green": [0, 2, 1, 0],
+    "blue": [1, 0, 2, 0]
     },
-    {
-        "case":  "channelmix-version1",
-        "params":  {
-                       "version":  0,
-                       "saturation":  [
-                                          -1,
-                                          0,
-                                          1,
-                                          0
-                                      ],
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Legacy algorithm v1 swaps saturation R/B at commit; compare v2 and v3 values 1 and 2."
+    "note": "Exercise all normalization paths and grey output; compare normalize_grey false and nonzero/zero sum."
+  },
+  {
+    "case": "channelmix-version1",
+    "params": {
+    "version": 0,
+    "saturation": [-1, 0, 1, 0],
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
     },
-    {
-        "case":  "legacy-v1-history",
-        "params":  {
-                       "$legacy":  {
-                                       "version":  1,
-                                       "fields":  {
-                                                      "red":  [
-                                                                  1,
-                                                                  0,
-                                                                  0,
-                                                                  0
-                                                              ],
-                                                      "green":  [
-                                                                    0,
-                                                                    1,
-                                                                    0,
-                                                                    0
-                                                                ],
-                                                      "blue":  [
-                                                                   0,
-                                                                   0,
-                                                                   1,
-                                                                   0
-                                                               ],
-                                                      "saturation":  [
-                                                                         -1,
-                                                                         0,
-                                                                         1,
-                                                                         0
-                                                                     ],
-                                                      "lightness":  [
-                                                                        0,
-                                                                        0,
-                                                                        0,
-                                                                        0
-                                                                    ],
-                                                      "grey":  [
-                                                                   0,
-                                                                   0,
-                                                                   0,
-                                                                   0
-                                                               ],
-                                                      "normalize_R":  false,
-                                                      "normalize_G":  false,
-                                                      "normalize_B":  false,
-                                                      "normalize_sat":  false,
-                                                      "normalize_light":  false,
-                                                      "normalize_grey":  false,
-                                                      "illuminant":  2,
-                                                      "illum_fluo":  3,
-                                                      "illum_led":  4,
-                                                      "adaptation":  1,
-                                                      "x":  0.333,
-                                                      "y":  0.333,
-                                                      "temperature":  5003,
-                                                      "gamut":  1,
-                                                      "clip":  true
-                                                  }
-                                   }
-                   },
-        "note":  "Use v1 blob field order; migration forces normalize_grey true, swaps saturation indices 0 and 2, sets algorithm version 0, returns current history version 3."
-    },
-    {
-        "case":  "legacy-v2-history",
-        "params":  {
-                       "$legacy":  {
-                                       "version":  2,
-                                       "fields":  {
-                                                      "red":  [
-                                                                  1,
-                                                                  0,
-                                                                  0,
-                                                                  0
-                                                              ],
-                                                      "green":  [
-                                                                    0,
-                                                                    1,
-                                                                    0,
-                                                                    0
-                                                                ],
-                                                      "blue":  [
-                                                                   0,
-                                                                   0,
-                                                                   1,
-                                                                   0
-                                                               ],
-                                                      "saturation":  [
-                                                                         -1,
-                                                                         0,
-                                                                         1,
-                                                                         0
-                                                                     ],
-                                                      "lightness":  [
-                                                                        0,
-                                                                        0,
-                                                                        0,
-                                                                        0
-                                                                    ],
-                                                      "grey":  [
-                                                                   0,
-                                                                   0,
-                                                                   0,
-                                                                   0
-                                                               ],
-                                                      "normalize_R":  false,
-                                                      "normalize_G":  false,
-                                                      "normalize_B":  false,
-                                                      "normalize_sat":  false,
-                                                      "normalize_light":  false,
-                                                      "normalize_grey":  false,
-                                                      "illuminant":  2,
-                                                      "illum_fluo":  3,
-                                                      "illum_led":  4,
-                                                      "adaptation":  1,
-                                                      "x":  0.333,
-                                                      "y":  0.333,
-                                                      "temperature":  5003,
-                                                      "gamut":  1,
-                                                      "clip":  true
-                                                  }
-                                   }
-                   },
-        "note":  "Use v2 field order; migration swaps saturation R/B, sets algorithm version 0, returns history version 3; normalize_grey copied as stored."
-    },
-    {
-        "case":  "zero-row-and-zero-grey",
-        "params":  {
-                       "normalize_R":  true,
-                       "red":  [
-                                   0,
-                                   0,
-                                   0,
-                                   0
-                               ],
-                       "normalize_grey":  true,
-                       "grey":  [
-                                    0,
-                                    0,
-                                    0,
-                                    0
-                                ],
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "note":  "Malformed/edge normalization: row division by zero; grey normalization falls back to 1 and apply_grey remains false."
-    },
-    {
-        "case":  "cpu-opencl-parity",
-        "params":  {
-                       "illuminant":  7,
-                       "x":  0.3457,
-                       "y":  0.3585,
-                       "adaptation":  1,
-                       "gamut":  1,
-                       "clip":  true,
-                       "$image":  "rgb-primary-grey-chart",
-                       "$backends":  [
-                                         "CPU",
-                                         "OpenCL"
-                                     ]
-                   },
-        "note":  "Run across all five adaptation values, clipping on/off and negative/near-neutral pixels. Save device, driver and fast-math settings."
-    },
-    {
-        "params":  {
-                       "illuminant":  0,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "case":  "illuminant-fixed-pipe-a-e",
-        "note":  "Fixed PIPE/D50 enum 0."
-    },
-    {
-        "params":  {
-                       "illuminant":  1,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "case":  "illuminant-a",
-        "note":  "Fixed A enum 1."
-    },
-    {
-        "params":  {
-                       "illuminant":  3,
-                       "$image":  "rgb-primary-grey-chart"
-                   },
-        "case":  "illuminant-e",
-        "note":  "Fixed E enum 3."
-    },
-    {
-        "params":  {
-                       "$image":  "rgb-primary-grey-chart",
-                       "illuminant":  6,
-                       "temperature":  2856
-                   },
-        "case":  "illuminant-bb",
-        "note":  "Blackbody enum 6, low temperature."
-    },
-    {
-        "params":  {
-                       "$image":  "rgb-primary-grey-chart",
-                       "illuminant":  4,
-                       "illum_fluo":  6
-                   },
-        "case":  "illuminant-fluorescent-f7",
-        "note":  "Fluorescent enum 4, F7 sub-enum 6."
-    },
-    {
-        "params":  {
-                       "$image":  "rgb-primary-grey-chart",
-                       "illuminant":  5,
-                       "illum_led":  4
-                   },
-        "case":  "illuminant-led-b5",
-        "note":  "LED enum 5, B5 sub-enum 4."
-    },
-    {
-        "params":  {
-                       "y":  0,
-                       "red":  [
-                                   -2,
-                                   -2,
-                                   -2,
-                                   0
-                               ],
-                       "x":  0,
-                       "green":  [
-                                     -2,
-                                     -2,
-                                     -2,
-                                     0
-                                 ],
-                       "clip":  true,
-                       "saturation":  [
-                                          -2,
-                                          -2,
-                                          -2,
-                                          0
-                                      ],
-                       "lightness":  [
-                                         -2,
-                                         -2,
-                                         -2,
-                                         0
-                                     ],
-                       "gamut":  0,
-                       "grey":  [
-                                    -2,
-                                    -2,
-                                    -2,
-                                    0
-                                ],
-                       "blue":  [
-                                    -2,
-                                    -2,
-                                    -2,
-                                    0
-                                ],
-                       "$image":  "rgb-primary-grey-chart",
-                       "temperature":  2000
-                   },
-        "case":  "all-controls-minima",
-        "note":  "Hard minima of bounded color arrays, xy, temperature and gamut; flags false baseline, test clip both states."
-    },
-    {
-        "params":  {
-                       "y":  1,
-                       "red":  [
-                                   2,
-                                   2,
-                                   2,
-                                   0
-                               ],
-                       "x":  1,
-                       "green":  [
-                                     2,
-                                     2,
-                                     2,
-                                     0
-                                 ],
-                       "clip":  false,
-                       "saturation":  [
-                                          2,
-                                          2,
-                                          2,
-                                          0
-                                      ],
-                       "lightness":  [
-                                         2,
-                                         2,
-                                         2,
-                                         0
-                                     ],
-                       "gamut":  12,
-                       "grey":  [
-                                    2,
-                                    2,
-                                    2,
-                                    0
-                                ],
-                       "blue":  [
-                                    2,
-                                    2,
-                                    2,
-                                    0
-                                ],
-                       "$image":  "rgb-primary-grey-chart",
-                       "temperature":  20000
-                   },
-        "case":  "all-controls-maxima",
-        "note":  "Hard maxima of bounded color arrays, xy, temperature and gamut; tests sanitized/degenerate chromaticity."
+    "note": "Algorithm value 0 reverses stored red/blue saturation coefficients at commit. Compare algorithm values 1 and 2."
+  },
+  {
+    "case": "legacy-v1-history",
+    "params": {
+    "$legacy": {
+      "version": 1,
+      "fields": {
+        "red": [1, 0, 0, 0],
+        "green": [0, 1, 0, 0],
+        "blue": [0, 0, 1, 0],
+        "saturation": [-1, 0, 1, 0],
+        "lightness": [0, 0, 0, 0],
+        "grey": [0, 0, 0, 0],
+        "normalize_R": false,
+        "normalize_G": false,
+        "normalize_B": false,
+        "normalize_sat": false,
+        "normalize_light": false,
+        "normalize_grey": false,
+        "illuminant": 2,
+        "illum_fluo": 2,
+        "illum_led": 4,
+        "adaptation": 1,
+        "x": 0.333,
+        "y": 0.333,
+        "temperature": 5003,
+        "gamut": 1,
+        "clip": true
+      }
     }
+    },
+    "note": "Use v1 blob field order; migration forces normalize_grey true, swaps saturation indices 0 and 2, sets algorithm version 0, returns current history version 3."
+  },
+  {
+    "case": "legacy-v2-history",
+    "params": {
+    "$legacy": {
+      "version": 2,
+      "fields": {
+        "red": [1, 0, 0, 0],
+        "green": [0, 1, 0, 0],
+        "blue": [0, 0, 1, 0],
+        "saturation": [-1, 0, 1, 0],
+        "lightness": [0, 0, 0, 0],
+        "grey": [0, 0, 0, 0],
+        "normalize_R": false,
+        "normalize_G": false,
+        "normalize_B": false,
+        "normalize_sat": false,
+        "normalize_light": false,
+        "normalize_grey": false,
+        "illuminant": 2,
+        "illum_fluo": 2,
+        "illum_led": 4,
+        "adaptation": 1,
+        "x": 0.333,
+        "y": 0.333,
+        "temperature": 5003,
+        "gamut": 1,
+        "clip": true
+      }
+    }
+    },
+    "note": "Use v2 field order; migration swaps saturation R/B, sets algorithm version 0, returns history version 3; normalize_grey copied as stored."
+  },
+  {
+    "case": "zero-row-and-zero-grey",
+    "params": {
+    "normalize_R": true,
+    "red": [0, 0, 0, 0],
+    "normalize_grey": true,
+    "grey": [0, 0, 0, 0],
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Malformed/edge normalization: row division by zero; grey normalization falls back to 1 and apply_grey remains false."
+  },
+  {
+    "case": "cpu-opencl-parity",
+    "params": {
+    "illuminant": 7,
+    "x": 0.3457,
+    "y": 0.3585,
+    "adaptation": 1,
+    "gamut": 1,
+    "clip": true,
+    "$backends": ["CPU", "OpenCL"],
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Run across all five adaptation values, clipping on/off and negative/near-neutral pixels. Save device, driver and fast-math settings."
+  },
+  {
+    "case": "illuminant-pipe-d50",
+    "params": {
+    "illuminant": 0,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Fixed PIPE/D50 enum 0."
+  },
+  {
+    "case": "illuminant-a",
+    "params": {
+    "illuminant": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Fixed A enum 1."
+  },
+  {
+    "case": "illuminant-e",
+    "params": {
+    "illuminant": 3,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Fixed E enum 3."
+  },
+  {
+    "case": "illuminant-bb",
+    "params": {
+    "illuminant": 6,
+    "temperature": 2856,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Blackbody enum 6, low temperature."
+  },
+  {
+    "case": "illuminant-fluorescent-f7",
+    "params": {
+    "illuminant": 4,
+    "illum_fluo": 6,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Fluorescent enum 4, F7 sub-enum 6."
+  },
+  {
+    "case": "illuminant-led-b5",
+    "params": {
+    "illuminant": 5,
+    "illum_led": 4,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "LED enum 5, B5 sub-enum 4."
+  },
+  {
+    "case": "all-controls-minima",
+    "params": {
+    "y": 0,
+    "red": [-2, -2, -2, -2],
+    "x": 0,
+    "green": [-2, -2, -2, -2],
+    "clip": true,
+    "saturation": [-2, -2, -2, -2],
+    "lightness": [-2, -2, -2, -2],
+    "gamut": 0,
+    "grey": [-2, -2, -2, -2],
+    "blue": [-2, -2, -2, -2],
+    "temperature": 1667,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]],
+    "illuminant": 7
+    },
+    "note": "Array and gamut endpoints with explicit CUSTOM xy boundary input. Temperature is stored at its introspection endpoint and is unused by CUSTOM."
+  },
+  {
+    "case": "all-controls-maxima",
+    "params": {
+    "y": 1,
+    "red": [2, 2, 2, 2],
+    "x": 1,
+    "green": [2, 2, 2, 2],
+    "clip": false,
+    "saturation": [2, 2, 2, 2],
+    "lightness": [2, 2, 2, 2],
+    "gamut": 12,
+    "grey": [2, 2, 2, 2],
+    "blue": [2, 2, 2, 2],
+    "temperature": 25000,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]],
+    "illuminant": 7
+    },
+    "note": "Array and gamut endpoints with explicit CUSTOM xy boundary input. Temperature is stored at its introspection endpoint and is unused by CUSTOM."
+  },
+  {
+    "case": "scene-referred-loaded-default",
+    "params": {
+    "$profile": "raw-camera-wb"
+    },
+    "note": "Capture auto-applied image defaults and enabled state after history load with no overlays. Record selector and the input/output taps around CAT16."
+  },
+  {
+    "case": "basic-wb-auto-estimated",
+    "params": {
+    "illuminant": 7,
+    "x": 0.35,
+    "y": 0.355,
+    "adaptation": 1,
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Caller-supplied Auto estimate selects CUSTOM and writes xy."
+  },
+  {
+    "case": "active-zero-sum-grey",
+    "params": {
+    "normalize_grey": true,
+    "grey": [1, -1, 0, 0],
+    "$pixels": [[0, 0, 0, 0], [0.18, 0.18, 0.18, 0.125], [1, 0, 0, 0.25], [0, 1, 0, 0.375], [0, 0, 1, 0.5], [1, 1, 1, 0.625], [-0.2, 0.1, 0.4, 0.75], [2, 0.1, -0.5, 0.875], [1e-06, 0, 0, 1]]
+    },
+    "note": "Grey is active, with denominator fallback to 1 because the nonzero coefficients cancel."
+  },
+  {
+    "case": "cat16-special-pixels",
+    "params": {
+    "illuminant": 7,
+    "x": 0.34567,
+    "y": 0.3585,
+    "clip": false,
+    "$pixels": [["NaN", 0.2, 0.4, "NaN"], ["+Inf", 0.2, 0.4, "+Inf"], ["-Inf", 0.2, 0.4, "-Inf"], [-0.0, 0, 0, -0.0]]
+    },
+    "note": "Capture classifications and copied alpha bits. Repeat with clip enabled."
+  }
 ]
 
