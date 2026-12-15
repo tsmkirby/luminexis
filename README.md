@@ -151,8 +151,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The Ctrl+K command bar.**
 - **Live wheel:**
   - the photo's hue cloud, verified against ChromaScope;
-  - S/M/H grading handles on colorbalancergb at full range, with a measured map (direction accuracy still being
-    improved, P5-04b);
+  - S/M/H grading handles, moving to `lx-grade` (colorbalancergb recalibrated to our measurements, P5-13);
   - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
     before → after, previewed on hover and applied on click.
 
@@ -169,7 +168,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for exposure,
   sigmoid, sharpen, colorbalancergb, colorequal, rgbcurve, Base curve and the display encode.
   - **Split point:** darktable's demosaiced image is cached once per photo.
-  - **Live GPU frames in the app** still need colorin and channelmixerrgb twins, because darktable runs exposure before
+  - **Live GPU frames in the app** still need the channelmixerrgb (and toneequal) twins; colorin's twin is done, because darktable runs exposure before
     colorin and white balance (the ADR-002 correction). Until then the app renders through the bridge.
 
 ## Module port status
@@ -208,32 +207,51 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | highlights clip / opposed | — | **0.33** / **2.2** (bit-exact; empty-mask case, clipped-image benchmark next) | 9 (OpenCL) |
 
 ## In progress
-**Focus (owner, 2026-12-15):** close every open issue on modules already ported before any new module, and every
-darktable module up to spec before new features
-(`docs/PORT-FOCUS.md`). Masks, UI stage 3, the AI runner, profiles and wheel calibration are paused.
+**Working rules (owner, 2026-12-15):**
+- **Priority 1** is the Live wheel and the ChromaScope port.
+- After that, work runs **one module at a time until parity**. Parity means exact against the shipped darktable,
+  identical across threads, a GPU twin inside its gate, and at least darktable's best speed.
+- Every open issue on an already-ported module is closed before any new module starts (`docs/PORT-FOCUS.md`).
 
-- **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
-- **GPU:**
-  - colorequal at full resolution (52–63 ms, target 40);
-  - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed parallelised; channelmixerrgb and toneequal twins next;
-  - default-on batch ported (flip, crop, gamma, finalscale, colorout); colorout closed;
-    dossiers for shadhi, bilat and atrous done (Sol; 4–12 days each), oracle capture running;
-    denoiseprofile (12–17 days) and lens (10–15 days, lensfun kept as a replaceable LGPL DLL) dossiers done.
-- **Ports:**
-  - Filmic rgb pixel parity;
-  - highlights: the remaining modes;
-  - toneequal, channelmixerrgb and RCD demosaic ports (running);
-  - module census done (94 modules: 14 default-on, 46 common, 17 niche, 17 deprecated); dossiers for flip, colorout,
-    gamma, finalscale and crop done (Luna draft, Sol review: 1–9 days each); their oracle capture is running;
-  - AI denoise: porting both darktable's (`src/common/ai/restore*`, needs an oracle rebuild with AI enabled) and
-    GreyCard's is in scope.
-- **Masks** (`docs/design/MASKS.md`): GreyCard's mask shapes and composition are in `lx-mask` (6/6 tests); next is a
-  GPU local layer.
-- **Design, decided:**
-  - **Tone curve** (`docs/design/TONE-CURVE.md`): Lightroom-style parametric, point and RGB controls on darktable's
-    rgbcurve engine (preserve-colour norms, independent RGB), using GreyCard's parametric maths.
-  - **Rendering profiles** (`docs/design/RENDERING-PROFILES.md`): after the ports.
-  - **Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`).
+**Now:**
+- **Live wheel grading operator, `lx-grade` (P5-13):** darktable's colorbalancergb maths **recalibrated to our
+  measurements** (hue correction, per-zone gain, less-overlapping tonal masks), so each handle moves colour in the
+  direction it shows (gates ±5° grey ramp, ±10° photos).
+  - Why: plain colorbalancergb missed those gates because its tonal masks overlap.
+  - colorbalancergb itself stays exact and supported for darktable edits.
+
+**Done in this priority:**
+- **Harmony in Rust:** ChromaScope's fitting and advice in `lx-chroma`, checked against the Python oracle; fit-% chips;
+  advice routed to the Mixer (hue and saturation moves) or grading (tints); every action render-verified to raise the
+  fit.
+- **Develop UI:**
+  - panels match the accepted prototype;
+  - direct-manipulation colour strip;
+  - even-zone tone strip.
+
+**Next, in order:**
+1. **The rest of ChromaScope** (P5-10 inventory): skin and white-balance analysis, Live-wheel data, series, palette,
+   reference, looks and match.
+2. **Closure board, one module at a time:**
+   - Filmic rgb pixels (28/197);
+   - colorequal pixels and full-resolution GPU speed;
+   - colorbalancergb and rgbcurve redone exactly (dossiers done);
+   - Base curve (55/74);
+   - highlights' remaining modes;
+   - colorin/colorout lcms2 fallback;
+   - the missing GPU twins (channelmixerrgb, toneequal, RCD, Filmic, flip, crop, gamma, finalscale, colorout).
+3. **New modules in census order:**
+   - shadhi, bilat, atrous (dossiers done);
+   - denoiseprofile and lens (dossiers done; lensfun kept as a replaceable LGPL DLL);
+   - AI denoise from both darktable (needs an AI-enabled oracle build) and GreyCard.
+
+**Agent availability:** Cursor (Grok, DeepSeek) returns 2026-12-22. Until then Codex (Sol at medium effort) and
+Claude (Opus, Sonnet, Haiku) carry the work.
+
+**Decided, waiting for the ports:**
+- **Masks** from GreyCard (`lx-mask` has the shapes; `docs/design/MASKS.md`);
+- the **tone curve** (`docs/design/TONE-CURVE.md`);
+- **rendering profiles** (`docs/design/RENDERING-PROFILES.md`).
 
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.
