@@ -12,7 +12,12 @@
   - **desaturation near clip**;
   - **independent RGB** channel curves.
 
-  darktable `rgbcurve` and `tonecurve` already expose these behaviours (to be mapped exactly by the P5-06 research).
+  **Correction (P5-06):**
+  - `rgbcurve` exposes **preserve-colour norms** (7: none, luminance, max, average, sum, norm, power) and
+    **linked/independent** RGB;
+  - **"desaturation near clip" is not a curve-module control**. The nearest features are filmic rgb's saturation at
+    extreme luminance (`filmicrgb.c:1001-1011`) and tonecurve's Lab chroma scaling (`tonecurve.c:442-455`);
+  - the owner's intended meaning is being confirmed.
 - **Evaluate GreyCard's curve implementation first.** Borrow it if it fits; otherwise **build our own controls**.
 
 ## Design constraints (from DEVELOP-UI and ADR-002)
@@ -52,3 +57,19 @@ stages.
 | Ctrl + drag ↔ | colour touch: hue |
 | Shift + drag ↔ | colour touch: luminance |
 | Alt + any | fine |
+
+## Decision (Opus, 2026-12-15, from `docs/tasks/P5-06-tone-curve-research.md`)
+- **Maths: BORROW-GC.** GreyCard's parametric curve model (Highlights / Lights / Darks / Shadows with three splits) and
+  its monotone point-curve maths (`greycard-edit/src/curve.rs`, about 530 non-test LOC, GPL-3.0-or-later, depends only
+  on serde and grading).
+  - Credit it in `docs/THIRD_PARTY.md`.
+  - GreyCard applies the parametric curve per channel; ours must **not** be locked to that (see Engine).
+- **Widget: BUILD.** Our own Slint curve widget, with Lightroom-like parametric / point / R-G-B tabs, plus the hover
+  marker, Shift + vertical drag on the photo, the histogram backdrop and the variation strip. GreyCard's widget is
+  coupled to its app.
+- **Engine: the rgbcurve port (and GPU twin).** It supplies the preserve-colour norms, luminance-only operation and
+  independent RGB.
+  - The parametric curve is a **versioned LUMINEXIS stage composed into the curve LUT** before rgbcurve's own nodes.
+  - With the parametric curve at neutral, rgbcurve parity with darktable is unchanged.
+- **Desaturation near clip:** pending the owner's answer (filmic-style extreme-luminance desaturation, tonecurve-style
+  chroma scaling, or a dedicated control we build).
