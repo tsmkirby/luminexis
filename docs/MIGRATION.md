@@ -125,3 +125,13 @@ to Sol.** Luna keeps the faithful-port and test-harness work, where it has been 
   runner prompts stay short and output-only.
 - **No new Cursor launches** until the owner says the limits have reset. Grok's and DeepSeek's queued tasks (P4-54,
   P4-55, the P4-51 GPU twin) wait.
+
+**Update (2026-12-15): Codex can run cargo.** A Luna probe built and tested `ports/lx-op-sigmoid` inside the
+workspace-write sandbox (cargo/rustc 1.100.1, `--offline`). The "no cargo in the Codex sandbox" note is obsolete.
+**Cursor is out until 2026-12-22.** Until then:
+- **Sol takes Grok's role:** hard numerics, shipped-object transcription and GPU twins (GPU access in the sandbox is to
+  be confirmed on the first twin run).
+- **Luna takes DeepSeek's role:** faithful ports, captures and speed work, iterating with its own test runs.
+- **Opus** re-runs the gates before every commit.
+- **The stalled Cursor runs** (P4-44, P4-48, P4-51, P4-53) were stopped. Their partial work stays in the tree for the
+  Codex continuation.

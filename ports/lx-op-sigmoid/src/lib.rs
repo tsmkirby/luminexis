@@ -516,9 +516,11 @@ fn preserve_hue(input: [f32; 3], pc: [f32; 3], h: f32) -> [f32; 3] {
 
 /// sigmoid.c:566-654. Luma is the desaturated mean, compared as f64 against 1e-9
 /// (`cvtss2sd` / `comisd` at rgb-ratio omp +0x344). Gamut math uses `sqrtss`.
-fn rgb_ratio(d: &Data, rgb: [f32; 3]) -> [f32; 3] {
+#[inline]
+fn rgb_ratio_values(white_target: f32, black_target: f32, paper_exposure: f32,
+    film_fog: f32, film_power: f32, paper_power: f32, rgb: [f32; 3]) -> [f32; 3] {
     let luma = ((rgb[0] + rgb[1]) + rgb[2]) * ONE_THIRD;
-    let mapped = sigmoid(luma, d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power);
+    let mapped = sigmoid(luma, white_target, paper_exposure, film_fog, film_power, paper_power);
     // 1e-9 is a double literal. 1e-9f itself compares below it.
     let pre = if (luma as f64) > 1e-9 {
         let s = mapped / luma;
@@ -536,8 +538,8 @@ fn rgb_ratio(d: &Data, rgb: [f32; 3]) -> [f32; 3] {
     //   hyper denom = (1+eps) - mapping^2            with 1+eps folded to 0x3f800008
     let epsilon = 1e-6f64 as f32;
     let neg_eps = -epsilon;
-    let white = (d.white_target - mapped) / (pixel_max + (epsilon - mapped));
-    let black = (d.black_target - mapped) / (pixel_min + (neg_eps - mapped));
+    let white = (white_target - mapped) / (pixel_max + (epsilon - mapped));
+    let black = (black_target - mapped) / (pixel_min + (neg_eps - mapped));
     let border = crt::min(white, black);
     let mapping = (mapped - pixel_min) / (mapped + epsilon);
     let adj = 1.0 / ((mapping * border) + epsilon);
@@ -572,34 +574,50 @@ pub fn rendering_matrices(d: &Data) -> Option<[[[f32; 4]; 4]; 3]> {
 pub fn process(d: &Data, input: &[f32], pixels: usize, out: &mut [f32]) {
     let n = pixels.saturating_mul(4);
     if input.len() < n || out.len() < n { return; }
-    let mats = if d.color_processing == 0 {
-        Some(adjusted_primaries(d))
-    } else {
-        None
-    };
-    lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let k = (i0 + i) * 4;
-            let px = [input[k], input[k + 1], input[k + 2]];
-            let alpha = input[k + 3];
-            let rgb = if let Some((pipe_to_base, base_to_rendering, rendering_to_pipe)) = mats {
+    // Snapshot per-frame values before entering the pixel loop. Keep the calls to `sigmoid`
+    // and all floating-point operations in their original order; only remove repeated Data
+    // loads and the per-pixel choice of processing mode.
+    let white = d.white_target;
+    let black = d.black_target;
+    let exposure = d.paper_exposure;
+    let fog = d.film_fog;
+    let film_power = d.film_power;
+    let paper_power = d.paper_power;
+    let hue = d.hue_preservation;
+    if d.color_processing == 0 {
+        let (pipe_to_base, base_to_rendering, rendering_to_pipe) = adjusted_primaries(d);
+        lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+            for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+                let k = (i0 + i) * 4;
+                let px = [input[k], input[k + 1], input[k + 2]];
+                let alpha = input[k + 3];
                 let in_base = apply(&pipe_to_base, px);
                 let positive = desaturate(in_base);
                 let rendering = apply(&base_to_rendering, positive);
                 let pc = [
-                    sigmoid(rendering[0], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
-                    sigmoid(rendering[1], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
-                    sigmoid(rendering[2], d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power),
+                    sigmoid(rendering[0], white, exposure, fog, film_power, paper_power),
+                    sigmoid(rendering[1], white, exposure, fog, film_power, paper_power),
+                    sigmoid(rendering[2], white, exposure, fog, film_power, paper_power),
                 ];
-                let corrected = preserve_hue(rendering, pc, d.hue_preservation);
-                apply(&rendering_to_pipe, corrected)
-            } else {
-                rgb_ratio(d, desaturate(px))
-            };
-            dst[0] = rgb[0];
-            dst[1] = rgb[1];
-            dst[2] = rgb[2];
-            dst[3] = alpha;
-        }
-    });
+                let corrected = preserve_hue(rendering, pc, hue);
+                let rgb = apply(&rendering_to_pipe, corrected);
+                dst[0] = rgb[0];
+                dst[1] = rgb[1];
+                dst[2] = rgb[2];
+                dst[3] = alpha;
+            }
+        });
+    } else {
+        lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+            for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+                let k = (i0 + i) * 4;
+                let px = [input[k], input[k + 1], input[k + 2]];
+                let rgb = rgb_ratio_values(white, black, exposure, fog, film_power, paper_power, desaturate(px));
+                dst[0] = rgb[0];
+                dst[1] = rgb[1];
+                dst[2] = rgb[2];
+                dst[3] = input[k + 3];
+            }
+        });
+    }
 }
