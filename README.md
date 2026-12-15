@@ -101,6 +101,9 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
 
 ## In progress
+**Focus (owner, 2026-12-15):** every darktable module ported and up to spec before new features
+(`docs/PORT-FOCUS.md`). Masks, UI stage 3, the AI runner, profiles and wheel calibration are paused.
+
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
   - AgX twin speed (it now meets the accuracy gate, but slowly) and GPU memory (7.6 GB per full frame, target 2.5 GB);
@@ -110,8 +113,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **Ports:**
   - Filmic rgb pixel parity;
   - highlights: the remaining modes;
-  - toneequal and channelmixerrgb ports;
-  - RCD demosaic.
+  - toneequal, channelmixerrgb and RCD demosaic ports (running);
+  - a census of every darktable module to order the rest.
 - **Masks** (`docs/design/MASKS.md`): GreyCard's mask shapes and composition are in `lx-mask` (6/6 tests); next is a
   GPU local layer.
 - **Design, decided:**
