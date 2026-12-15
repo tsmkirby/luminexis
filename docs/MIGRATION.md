@@ -114,3 +114,14 @@ An unfinished Codex task leaves partial edits and no result file. The fallback a
 **Routing lesson (2026-12-15):** Luna's source dossiers came back too thin twice in a row: P4-32 at about 3 KB and
 P4-46 at about 5 KB, with invalid fixture JSON. Each needed a full Sol pass anyway. **From P4-48, dossiers go straight
 to Sol.** Luna keeps the faithful-port and test-harness work, where it has been reliable with a DeepSeek runner.
+
+**Cursor limits (2026-12-15).** When DeepSeek and Grok are both at their usage limits:
+- **In-flight Cursor runs** are left to stop on their own. Their partial work stays in the tree, uncommitted, until Opus
+  reviews it. Nothing is killed.
+- **Codex** (Sol, Luna) takes the reading and writing work: dossiers and plans to Sol; port code to Luna. The Codex
+  sandbox cannot run cargo.
+- **A Haiku subagent is the host runner:** it builds, runs the tests and benchmarks, and reports pass counts and
+  residuals. It never edits source. Codex then iterates on that report. Haiku shares the Claude plan with Opus, so
+  runner prompts stay short and output-only.
+- **No new Cursor launches** until the owner says the limits have reset. Grok's and DeepSeek's queued tasks (P4-54,
+  P4-55, the P4-51 GPU twin) wait.
