@@ -149,3 +149,9 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
     - Bands under 10% are dropped and the rest are renormalised.
     - Below 30% chromatic coverage, the readout says "No colour here".
   - The lens readout lists the band mix and the sample size, e.g. "Blue 72% Aqua 28% · 5×5 avg".
+- **Tone strip on an even-zone axis** (owner, 2026-12-15):
+  - Like the colour strip, each of the five tone zones (Blacks, Shadows, Exposure, Highlights, Whites) takes an equal
+    fifth of the strip. EV is linear inside each zone.
+  - One mapping (`photo::ev_position` in lx-app; `evU`/`uEv` in the prototype) drives the histogram bins, the zone
+    edges, the hover marker and the probe.
+  - The narrow Exposure and Highlights zones are no longer slivers, and full labels fit.

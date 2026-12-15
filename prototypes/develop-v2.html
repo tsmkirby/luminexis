@@ -432,7 +432,11 @@ function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("
   const n=sumL.length+COLOUR.filter(k=>s[k]).length+nm+(s.char!=="sigmoid"?1:0)+(["S","M","H"].some(k=>s.grade[k][0]||s.grade[k][1])?1:0); $("#count").textContent=n?`${n} changed`:"no changes";}
 const toneRib=$("#toneRib"), hueRib=$("#hueRib"); let hoverZone=null, hoverBand=null, mode="s";
 function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=$("#app").classList.contains("wide")?72:50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
-const evX=(e,w)=>(e+8)/11.2*w;
+/* Even-zone tone axis (owner, 2026-12-15): each of the five zones gets an equal fifth, with EV linear inside a zone,
+   as the colour strip's bands are evenly spaced. */
+const evU=e=>{e=Math.max(-8,Math.min(3.2,e)); for(let z=0;z<5;z++){const q=ZONES[z]; if(e<q.b||z===4) return (z+Math.max(0,Math.min(1,(e-q.a)/(q.b-q.a))))/5;} return 1;};
+const uEv=u=>{u=Math.max(0,Math.min(1,u)); const z=Math.min(4,Math.floor(u*5)), q=ZONES[z]; return q.a+(u*5-z)*(q.b-q.a);};
+const evX=(e,w)=>evU(e)*w;
 /* The colour strip gives each of the eight bands an equal-width section (dots evenly spaced); hue is interpolated
    piecewise between band centres. The strip starts halfway between magenta and red, so no band is split. */
 const BC=BANDS.map(b=>b.h).concat([360]);
@@ -442,7 +446,7 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
   if(probeXY&&probeXY[0]<W&&probeXY[1]<H){const sm=sampleAt(probeXY[0],probeXY[1]); probeEV=sm.ev; probeHue=sm.hue;}
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
   const bins=new Float32Array(224); let hi=0,lo=0;
-  for(let i=0;i<N;i+=3){const x=Math.floor((Math.log2(Math.max(SY[i],1e-7)/0.18)+8)/11.2*224); if(x<0) lo++; else if(x>=224) hi++; else bins[x]++;}
+  for(let i=0;i<N;i+=3){const ev=Math.log2(Math.max(SY[i],1e-7)/0.18); if(ev<-8) lo++; else if(ev>=3.2) hi++; else bins[Math.min(223,Math.floor(evU(ev)*224))]++;}
   let mx=0; for(const v of bins) mx=Math.max(mx,v);
   ZONES.forEach((z,i)=>{const x0=evX(z.a,w), x1=evX(z.b,w); c.fillStyle=hoverZone===i?"rgba(106,168,255,.14)":(i%2?"#131313":"#0f0f0f"); c.fillRect(x0,0,x1-x0,h);});
   c.beginPath(); c.moveTo(0,h); for(let x=0;x<224;x++) c.lineTo((x+.5)/224*w,h-2-Math.sqrt(bins[x]/(mx||1))*(h-16)); c.lineTo(w,h); c.closePath();
@@ -468,7 +472,7 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
     c.fillStyle=b.c; c.beginPath(); c.arc(x,y,hoverBand===i?6.5:5,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke(); c.lineWidth=1;
     if(v){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText((v>0?"+":"")+v,x+9,y-6);}});
 }
-function zoneAt(x,w){const e=x/w*11.2-8; return ZONES.findIndex(z=>e>=z.a&&e<z.b);}
+function zoneAt(x,w){const e=uEv(x/w); return ZONES.findIndex(z=>e>=z.a&&e<z.b);}
 let ribDrag=null;
 toneRib.onpointermove=e=>{const r=toneRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, z=ZONES[ribDrag.z], f=e.altKey?.25:1; setVal(z.k,ribDrag.v+(z.k==="ev"?dy*0.03:dy*1.2)*f); return;}
   const z=zoneAt(e.clientX-r.left,r.width); if(z!==hoverZone){hoverZone=z; drawRibbons(); rangeOn&&z>=0?maskZone(z):clearMask();}};

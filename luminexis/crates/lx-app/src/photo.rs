@@ -23,13 +23,59 @@ pub fn tone_position(y: f32) -> f32 {
     ev_position((y.max(0.0) / MID_GREY).log2())
 }
 
+/// The strip spans -8 EV .. +3.2 EV around middle grey.
+const EV_MIN: f32 = -8.0;
+const EV_MAX: f32 = 3.2;
+
+/// The zone boundaries in EV relative to middle grey, from the native luminance edges above.
+fn zone_knots() -> [f32; 6] {
+    let ev = |y: f32| (y / MID_GREY).log2();
+    [EV_MIN, ev(BLACKS_EDGE), ev(SHADOWS_EDGE), ev(HIGHLIGHTS_EDGE), ev(WHITES_EDGE), EV_MAX]
+}
+
+/// The strip position of an EV, on an **even-zone** axis (owner, 2026-12-15). As on the colour strip, each of the five
+/// tone zones gets an equal fifth of the width. The EV is interpolated linearly inside its zone, so the narrow Exposure
+/// and Highlights zones are stretched and the wide Blacks zone is compressed. The histogram, zone edges, hover marker
+/// and probe all use this one mapping.
 pub fn ev_position(ev: f32) -> f32 {
-    ((ev + 8.0) / 11.2).clamp(0.0, 1.0)
+    let k = zone_knots();
+    let ev = ev.clamp(EV_MIN, EV_MAX);
+    for z in 0..5 {
+        if ev <= k[z + 1] || z == 4 {
+            let t = ((ev - k[z]) / (k[z + 1] - k[z])).clamp(0.0, 1.0);
+            return (z as f32 + t) / 5.0;
+        }
+    }
+    1.0
 }
 
 pub fn tone_edges() -> [f32; 6] {
-    [0.0, tone_position(BLACKS_EDGE), tone_position(SHADOWS_EDGE),
-        tone_position(HIGHLIGHTS_EDGE), tone_position(WHITES_EDGE), 1.0]
+    [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+}
+
+#[cfg(test)]
+mod even_zone_tests {
+    use super::*;
+
+    #[test]
+    fn zone_edges_land_on_fifths_and_the_axis_is_monotonic() {
+        let k = zone_knots();
+        for (z, ev) in k.iter().enumerate() {
+            assert!((ev_position(*ev) - z as f32 / 5.0).abs() < 1e-6, "edge {z}");
+        }
+        let mut last = -1.0;
+        for i in 0..=1120 {
+            let p = ev_position(EV_MIN + i as f32 * 0.01);
+            assert!(p >= last);
+            last = p;
+        }
+        // Every luminance classifies into the zone whose fifth contains its position.
+        for y in [0.001f32, 0.05, 0.15, 0.18, 0.25, 0.6, 2.0] {
+            let zone = TONE_CONTROLS.iter().position(|c| *c == tone_control(y)).unwrap();
+            let p = tone_position(y);
+            assert!(p >= zone as f32 / 5.0 - 1e-6 && p <= (zone + 1) as f32 / 5.0 + 1e-6, "y {y}");
+        }
+    }
 }
 
 pub fn luma(rgb: &[f32]) -> f32 {

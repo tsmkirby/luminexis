@@ -12,8 +12,10 @@ analysis).
   advice text, priorities and ranges). See `docs/HARMONY.md` in ChromaScope for the templates and thresholds.
 - **Into `lx-chroma`:** new modules `harmony.rs` and `advice.rs`.
 - **Oracle:** generate fixtures with ChromaScope's own venv (`C:\Dev\ChromaScope\.venv\Scripts\python.exe`). Use the
-  lx-chroma slice-1 fixture images plus synthetic hue distributions for each relationship, with skin cases. Gate fits,
-  rotations, scores and advice records **bit-identical** (f64), as slice 1 is.
+  lx-chroma slice-1 fixture images plus synthetic hue distributions for each relationship, with skin cases. Gate **discrete outputs exactly** (the relationship chosen, rotation bins, priorities and advice text) and continuous
+  values (fit scores, angles) within a proposed f64 tolerance, as slice 1 does (its wheel gate is 1e-5°).
+- **Hidden dependency** (P5-10 inventory): `harmony/__init__.py` needs `CB_SCALE`/`CR_SCALE` from
+  `chromascope/analysis/skin.py`. Port those constants and their derivation too.
 - ChromaScope must never be modified.
 
 **Part 2: wire into lx-app.**

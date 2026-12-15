@@ -84,7 +84,7 @@ move through. Prototype: `prototypes/library-space.html`; ideation: `docs/librar
 River view. It also offers Colour constellation, Decision lanes and Grid views.*
 
 ### 5. Colour intelligence (ChromaScope)
-ChromaScope's analysis is ported to Rust (`lx-chroma`, bit-identical to the Python oracle). It feeds:
+ChromaScope's analysis is ported to Rust (`lx-chroma`; it matches the Python oracle exactly on discrete outputs and within f64 tolerances such as 1e-5° on the wheel for continuous ones). It feeds:
 - the vectorscope cloud in the Live wheel;
 - the six colour relationships (complementary, analogous, split-complementary, triadic, tetradic, square), with
   advice that previews on hover;
@@ -105,7 +105,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - the photo stage with a selectable surround (18% grey by default);
 - a calm right column: the **Live wheel** plus Light, Colour, Rendering, Detail and Optics cards, each summarising what
   changed;
-- a compact **tone strip** (live histogram, five draggable zones) and **colour strip** (the photo's hue density, eight
+- a compact **tone strip** (live histogram, five equal-width draggable zones on an even-zone EV axis) and **colour strip** (the photo's hue density, eight
   evenly spaced draggable bands), side by side;
 - a full-width **edit river** (scrubbable history with pins and branches);
 - on ultrawide screens (aspect > 1.9), the strips and a **vertical** river move to a left column the same width as the
@@ -161,7 +161,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 |---|---|
 | exposure, sharpen, sigmoid, rawprepare, temperature, colorin (matrix paths) | **bit-exact** |
 | AgX | **bit-exact**; one case is undefined in darktable itself |
-| ChromaScope core (`lx-chroma`) | **bit-identical** to the Python oracle |
+| ChromaScope core (`lx-chroma`) | matches the Python oracle: exact on discrete outputs, 1e-5° wheel / 1e-6 histogram tolerance on continuous ones |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
 | Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
 | colorbalancergb, rgbcurve | **not exact**: their own 1e-5 test gates fail (worst residuals about 5e-4); being redone from the new dossiers |
