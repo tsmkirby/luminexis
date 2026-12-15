@@ -81,3 +81,21 @@ One references" below, read **darktable + GreyCard** for the build phase.
 
 For each module the outcome is **source** (darktable port / GreyCard borrow / build), **UI** (innovative / Lightroom-like),
 **look** (darktable / our own, with its argument), and **gate status**.
+
+## Correction (Opus, 2026-12-14, from Sol's P4-16 trace)
+darktable 5.6.2's real pipe order is:
+
+`rawprepare → temperature → highlights → demosaic → **exposure (2500)** → **colorin (3300)** → **channelmixerrgb (3400)** → … → sigmoid (5900) → colorout`
+
+**Exposure runs on camera RGB, before input colour and white balance.** The earlier assumption, that the editing modules
+are contiguous after colorin, was wrong. The `pre:exposure` tap is camera RGB after demosaic.
+
+**The split moves to after demosaic.**
+- The cached prefix is rawprepare → temperature → highlights → demosaic, computed once per image (the bridge now, native
+  later).
+- The GPU suffix starts at **exposure** and includes **colorin (matrix path)** and **channelmixerrgb (CAT/WB)** twins.
+- **Gain:** Temp, Tint and WB-preset edits become GPU stages and no longer re-run darktable.
+- **New prerequisites for the live GPU path:** colorin (matrix) and channelmixerrgb CPU ports and their twins.
+
+P4-14's kernel measurements are still valid: each twin was compared to its CPU port on the same input. Its full-frame
+timings, however, omitted two stages.

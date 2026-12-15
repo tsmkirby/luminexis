@@ -28,8 +28,8 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
   - Offscreen screenshots are in `docs/ui/shots/`.
 - **Live swaps** (`lx-pipe`): Rust modules replace darktable's inside its own pixelpipe, with output **bit-identical** to
   stock. Exposure and sharpen are live today.
-- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): darktable produces the linear working image **once per
-  photo**. The GPU runs the editing stages from the edited stage onwards, with exposure, sigmoid and display twins.
+- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): darktable produces the demosaiced image **once per
+  photo** (the split is after demosaic; ADR-002 correction). The GPU runs the editing stages from the edited stage onwards, with exposure, sigmoid and display twins.
   - **Full resolution (M10):** a frame takes **4.7 ms**, while darktable's OpenCL needs 16–17 ms per module.
   - **At 1600 px:** a slider step costs **0.18 ms**.
   - **Accuracy gates (approved):** exposure 0; sigmoid ΔE×100 ≤ 1.0; display one 8-bit code.
@@ -66,7 +66,10 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   direction (a tone ribbon, a hue ribbon, a contextual lens at the pointer, a Character carousel, a thumbnail edit river,
   calm intent cards) as a real-pixel interactive prototype (`prototypes/develop-v2.html`), for owner review before the
   Slint rebuild.
-- **The GPU pipeline in the app:** slider edits use the GPU path, with the darktable bridge as the fallback.
+- **The GPU pipeline in the app:**
+  - the router, fallback and path logging are built (Sol, under verification);
+  - **live GPU frames wait on two ports:** darktable runs exposure **before** colorin and white balance (see the ADR-002
+    correction), so the GPU suffix starts after demosaic and needs **colorin (matrix)** and **channelmixerrgb** twins.
 - **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
 - **The RAW side:** darktable oracle fixture capture for rawprepare, temperature, highlights, RCD demosaic and colorin.
 - **toneequal and channelmixerrgb** (the modules behind Highlights/Shadows/Whites/Blacks and WB): Luna's dossiers and
