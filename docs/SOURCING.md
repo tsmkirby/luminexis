@@ -147,4 +147,4 @@ BUILD" recommendation.
 - **Privacy:** AI masks run locally, never upload, and network access is used only to fetch a model (as in GreyCard,
   and as in ChromaScope's ADR-13).
 
-**Next:** P5-07 (Haiku) inventories GreyCard's masking, then an integration plan.
+**Inventory:** `docs/tasks/P5-07-greycard-masks-inventory.md`. **Plan:** `docs/design/MASKS.md`.
