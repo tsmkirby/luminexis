@@ -22,3 +22,17 @@
 
 **Screenshots** in `docs/ui/shots/`: `p5-11-strip-edits.png`, `p5-11-colourtouch.png`, `p5-11-tonetouch.png`
 (plus the existing p5-05 set regenerated).
+
+## Follow-up (owner)
+- Saturation ring shows only while saturation is being adjusted (Shift-drag, or wheel until the 600 ms commit), on the strip
+  dot and on the Colour block. At rest there is no ring; the fill alone shows the total change. Driven by `sat-active` /
+  `strip-active` window properties set in `controller/v2.rs`; shared `SatRing` component in `shell.slint`.
+- The 8 Colour blocks are 44 px swatches with no permanent text or marker; fill = the same `band_colour` as the dots. Same
+  controls as the strip (drag up/down = luminance, left/right = hue with one block width = 100, wheel or Shift+drag =
+  saturation, Alt fine, double-click resets the band).
+- Readout (per the owner's correction): hovering a strip dot or a block shows that band's values ("H+20 S+35 L-10", nothing
+  if unchanged); it also shows during drag/wheel. On blocks it is a small pill above the swatch. Absolute values live in
+  "Precise values". **Note for V2-DESIGN.md (owner edits it):** values on hover/adjust only; ring only while adjusting saturation.
+- Screenshots regenerated with `--screenshot-v2`: `p5-11-strip-edits.png` (at rest, no ring), `p5-11-sat-adjust.png` (wheel on
+  Blue in progress; ring on dot and block; blocks visible), `p5-11-colourtouch.png`, `p5-11-tonetouch.png`.
+- Tests: all lx-app and lx-semantic pass, 0 failures. Only lx-app files changed in this follow-up.

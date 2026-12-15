@@ -3,7 +3,7 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
+import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
 export { GradeHandle, BandDot, RiverNode, RollPhoto }
 
 export struct RowData {
@@ -171,6 +171,8 @@ export component MainWindow inherits Window {
     in property <image> river-preview-image;
     in property <[RollPhoto]> roll-photos;
     in property <[BandDot]> band-dots;
+    in property <int> strip-active: -1;
+    in property <int> sat-active: -1;
     property <[string]> character-labels: ["AgX", "Sigmoid", "Filmic", "Base curve"];
 
     callback clipping-changed();
@@ -878,15 +880,41 @@ export component MainWindow inherits Window {
                             }
                         }
                         if root.colour-open: HorizontalLayout {
-                            height: 26px; spacing: 4px;
+                            height: 44px; spacing: 4px;
                             for dot[n] in root.band-dots: Rectangle {
                                 background: dot.colour; border-radius: Tokens.radius;
-                                opacity: dot.changed ? 1 : 0.55;
-                                accessible-role: text; accessible-label: dot.text;
-                                Text {
-                                    text: dot.changed ? dot.short : "";
-                                    color: Tokens.bg-app; font-size: 10px; font-family: Tokens.number-font;
-                                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                                accessible-role: slider; accessible-label: "Band colour";
+                                SatRing {
+                                    visible: root.sat-active == n;
+                                    sat: dot.sat; ring-r: min(parent.width, parent.height) / 2 - 8px;
+                                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                }
+                                if dot.text != "" && (blk-hit.has-hover || root.strip-active == n): Rectangle {
+                                    width: blk-text.preferred-width + 10px; height: 18px;
+                                    x: (parent.width - self.width) / 2; y: -22px;
+                                    background: Tokens.bg-raised; border-radius: 4px; border-width: 1px; border-color: Tokens.border-strong;
+                                    blk-text := Text {
+                                        text: dot.text; color: Tokens.text; font-size: 10.5px; font-family: Tokens.number-font;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                                blk-hit := TouchArea {
+                                    enabled: root.has-image; mouse-cursor: move;
+                                    scroll-event(e) => {
+                                        if (e.delta-y != 0) { root.band-wheel(n, e.delta-y > 0 ? 1 : -1, e.modifiers.alt); return accept; }
+                                        reject
+                                    }
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                            root.band-press(n, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, e.modifiers.shift);
+                                        }
+                                        if (e.kind == PointerEventKind.move && self.pressed) {
+                                            root.band-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift, e.modifiers.alt);
+                                        }
+                                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) { root.ribbon-release(true); }
+                                        if (e.kind == PointerEventKind.cancel) { root.ribbon-release(false); }
+                                    }
+                                    double-clicked => { root.ribbon-reset(1, n, -1); }
                                 }
                             }
                         }
@@ -1033,7 +1061,7 @@ export component MainWindow inherits Window {
                 x: root.wide ? 14px : tone.x + tone.width + 18px;
                 y: root.wide ? tone.y + tone.height + 14px : tone.y;
                 width: tone.width; height: tone.height;
-                strip: 1; density: root.hue-density; dots: root.band-dots;
+                strip: 1; density: root.hue-density; dots: root.band-dots; strip-active: root.strip-active; sat-active: root.sat-active;
                 marker: root.colour-marker;
                 probe-region: root.probe-visible && photo-touch.enabled ? root.colour-probe-band : -1;
                 values: [0, 0, 0, 0, 0, 0, 0, 0];

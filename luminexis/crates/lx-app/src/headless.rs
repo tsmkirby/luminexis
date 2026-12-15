@@ -312,6 +312,14 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         let rgb = h.render();
         write_png_at(&dir.join("p5-11-strip-edits.png"), &rgb, h.size)?;
 
+        // Saturation adjustment in progress (wheel on Blue, before the idle commit): the ring shows on the dot and block.
+        h.ctrl.band_wheel(Band::Blue as i32, 1.0, false);
+        h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())?;
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-11-sat-adjust.png"), &rgb, h.size)?;
+        h.ctrl.wheel_flush();
+        h.wait(timeout, |h| h.ctrl.settled())?;
+
         h.pointer_move(x, y);
         h.pointer_down(x, y);
         h.pointer_move(x + 64.0, y);

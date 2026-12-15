@@ -41,13 +41,18 @@ other two are the real app (`lx-app`, Slint, rendering through darktable). Sampl
 
 ![Develop: the v2 design prototype, with the Live wheel, colour-relationship advice, and the tone and colour strips](docs/readme/develop-prototype.png)
 
-| Real app: edits shown on both strips | Real app: colour touch (Red saturation) | Real app: tone touch (Shadows) |
-|---|---|---|
-| ![Tone edits on the tone strip; hue, luminance and saturation edits on the colour strip dots, rings and panel blocks](docs/readme/app-strip-edits.png) | ![Colour touch in progress on the photo](docs/readme/app-colour-touch-edits.png) | ![Tone touch in progress on the photo](docs/readme/app-tone-touch.png) |
+| Real app: edits shown on both strips (at rest) | Real app: adjusting Blue's saturation (ring) |
+|---|---|
+| ![Tone edits on the tone strip; colour edits shown by the dots' positions and colours and by the panel swatches](docs/readme/app-strip-edits-v2.png) | ![Saturation ring on the strip dot and the panel swatch while adjusting, with the hover readout](docs/readme/app-sat-adjust.png) |
+
+| Real app: colour touch (Red saturation) | Real app: tone touch (Shadows) |
+|---|---|
+| ![Colour touch in progress on the photo](docs/readme/app-colour-touch-v2.png) | ![Tone touch in progress on the photo](docs/readme/app-tone-touch-v2.png) |
 
 The colour strip is manipulated directly: drag a band's dot up or down for luminance, left or right to move its hue
-toward the neighbouring colour, and use the wheel or Shift for saturation (the ring around the dot). Dots and the Colour
-panel's blocks show each band's resulting colour.
+toward the neighbouring colour, and use the wheel or Shift for saturation. A ring shows only while saturation is being
+adjusted. Each dot, and its larger swatch in the Colour panel (same controls), is filled with the band's resulting
+colour. Values show on hover, and absolute numbers are under Precise values.
 
 ### 3. Touch the photo, see before you set
 Editing happens on the image as much as on sliders:

@@ -656,6 +656,14 @@ impl Controller {
         }
     }
 
+    /// Transient strip chrome: the band being adjusted (readout) and the band whose saturation ring shows.
+    fn strip_chrome(&self, active: i32, sat: i32) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_strip_active(active);
+            ui.set_sat_active(sat);
+        }
+    }
+
     /// Press on a colour-strip band's dot. `spacing` is one band's width in px; Shift locks saturation at once.
     pub fn band_press(&self, band: i32, x: f32, y: f32, spacing: f32, shift: bool) {
         self.clear_range();
@@ -678,10 +686,12 @@ impl Controller {
             start,
             value: lock.map_or(0.0, |c| start[c as usize]),
         });
+        self.strip_chrome(band as i32, if shift { band as i32 } else { -1 });
     }
 
     /// Pointer move during a colour-strip drag (`x`, `y` in the same space as the press).
     pub fn band_move(&self, x: f32, y: f32, shift: bool, fine: bool) {
+        let mut sat_band = None;
         let (idx, value) = {
             let mut i = self.inner.borrow_mut();
             let Some(drag) = i.shell.colour_drag.as_mut() else {
@@ -701,6 +711,9 @@ impl Controller {
                 };
                 drag.lock = Some(channel);
                 drag.value = drag.start[channel as usize];
+                if channel == MixerChannel::Sat {
+                    sat_band = Some(drag.band as i32);
+                }
             }
             let channel = drag.lock.unwrap_or(MixerChannel::Lum);
             let k = if fine { 0.25 } else { 1.0 };
@@ -713,6 +726,11 @@ impl Controller {
             drag.value = (drag.start[channel as usize] + delta * k).round().clamp(sp.min, sp.max);
             (mixer::index(MixerId::new(drag.band, channel)), drag.value)
         };
+        if let Some(b) = sat_band {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_sat_active(b);
+            }
+        }
         self.mixer_live(idx, value);
     }
 
@@ -733,6 +751,7 @@ impl Controller {
         let now = self.state().mixer(id);
         let value = (now + f64::from(dir.signum()) * step).clamp(sp.min, sp.max);
         self.inner.borrow_mut().shell.wheel_pending = Some(band as usize);
+        self.strip_chrome(band, band);
         self.mixer_live(mixer::index(id), value);
     }
 
@@ -754,6 +773,7 @@ impl Controller {
             i.shell.wheel_pending.take()
         };
         if pending.is_some() {
+            self.strip_chrome(-1, -1);
             self.commit_current();
         }
     }
@@ -761,6 +781,7 @@ impl Controller {
     fn strip_release(&self, commit: bool) {
         let colour = self.inner.borrow_mut().shell.colour_drag.take();
         if let Some(drag) = colour {
+            self.strip_chrome(-1, -1);
             match (commit, drag.lock) {
                 (true, Some(channel)) => {
                     self.mixer_commit(mixer::index(MixerId::new(drag.band, channel)), drag.value)
