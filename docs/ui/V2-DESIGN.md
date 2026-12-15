@@ -181,3 +181,11 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
     - the reason: when editing the photo directly, tone is the most frequent adjustment and saturation the next;
     - the strip's mapping (↕ luminance, ↔ hue, wheel saturation) suits manipulating a band's position, so the two
       deliberately differ.
+- **Colour strip refinements** (owner, 2026-12-15):
+  - the saturation ring shows **only while saturation is being adjusted**; at rest, the dot's fill alone shows the
+    total hue, luminance and saturation change;
+  - **the Colour panel's band blocks carry no values.** They are larger swatches of the same dots, with the **same
+    controls** (↕ luminance, ↔ hue, one block width = 100, wheel or Shift saturation, Alt fine, double-click reset),
+    and show the ring only while adjusting saturation;
+  - **numbers appear only under "Precise values".** The strip shows no persistent or hover readout, only a transient
+    readout during an active drag or wheel, like the tone-touch lens.
