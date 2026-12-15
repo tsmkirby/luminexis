@@ -550,15 +550,20 @@ function drawWheel(){if(!SY) return; const s=preview||st; wc.setTransform(2,0,0,
   for(let i=0;i<N;i+=step){const c=CHR[i]; if(c<0.03) continue; const a=(HUE[i]-90)*Math.PI/180, r=Math.min(1,c*1.7)*R, j=i*4; wc.fillStyle=`rgba(${o[j]},${o[j+1]},${o[j+2]},.6)`; wc.fillRect(CX+r*Math.cos(a)-1.1,CY+r*Math.sin(a)-1.1,2.2,2.2);}
   if(ghost){const da=(ghost.dom-90)*Math.PI/180; wc.strokeStyle="#ececec"; wc.lineWidth=2; wc.beginPath(); wc.moveTo(CX+(R+3)*Math.cos(da),CY+(R+3)*Math.sin(da)); wc.lineTo(CX+(R+15)*Math.cos(da),CY+(R+15)*Math.sin(da)); wc.stroke();
     wc.strokeStyle="#e9a13b"; ghost.targets.forEach(t=>{const a=(t-90)*Math.PI/180; wc.lineWidth=2; wc.beginPath(); wc.moveTo(CX+(R+3)*Math.cos(a),CY+(R+3)*Math.sin(a)); wc.lineTo(CX+(R+15)*Math.cos(a),CY+(R+15)*Math.sin(a)); wc.stroke();
-      wc.setLineDash([3,3]); wc.lineWidth=1.2; wc.beginPath(); wc.arc(CX+R*.5*Math.cos(a),CY+R*.5*Math.sin(a),9,0,7); wc.stroke(); wc.setLineDash([]);
-      wc.globalAlpha=.12; wc.fillStyle="#e9a13b"; wc.beginPath(); wc.moveTo(CX,CY); wc.arc(CX,CY,R,a-0.42,a+0.42); wc.closePath(); wc.fill(); wc.globalAlpha=1;}); wc.lineWidth=1;}
-  ["S","M","H"].forEach((k,n)=>{const [gx,gy]=s.grade[k], moved=gx||gy; const x=CX+gx/GS*R+(moved?0:(n-1)*24), y=CY-gy/GS*R;
+        wc.globalAlpha=.12; wc.fillStyle="#e9a13b"; wc.beginPath(); wc.moveTo(CX,CY); wc.arc(CX,CY,R,a-0.42,a+0.42); wc.closePath(); wc.fill(); wc.globalAlpha=1;}); wc.lineWidth=1;}
+  if(ghost&&!wheelDrag){const ag=advGrade(); ["S","M","H"].forEach(k=>{const g=ag[k]; if(!(g[0]||g[1])) return; const [x,y]=g2xy(g);
+      wc.strokeStyle="#e9a13b"; wc.setLineDash([3,3]); wc.lineWidth=1.4; wc.beginPath(); wc.arc(x,y,10,0,7); wc.stroke(); wc.setLineDash([]);
+      wc.fillStyle="#e9a13b"; wc.font="600 9px 'Instrument Sans', system-ui"; wc.textAlign="center"; wc.textBaseline="middle"; wc.fillText(k,x,y+.5);}); wc.textAlign="start"; wc.lineWidth=1;}
+  ["S","M","H"].forEach((k,n)=>{const g=s.grade[k], moved=g[0]||g[1]; const [x,y]=moved?g2xy(g):[CX+(n-1)*24,CY];
     wc.fillStyle="#141414"; wc.strokeStyle=moved?"#6aa8ff":"#9a9a9a"; wc.lineWidth=2; wc.beginPath(); wc.arc(x,y,10,0,7); wc.fill(); wc.stroke(); wc.lineWidth=1;
     wc.fillStyle="#ececec"; wc.font="600 10px 'Instrument Sans', system-ui"; wc.textAlign="center"; wc.textBaseline="middle"; wc.fillText(k,x,y+.5);}); wc.textAlign="start";}
-function handlePos(k,n){const [gx,gy]=st.grade[k], moved=gx||gy; return [CX+gx/GS*R+(moved?0:(n-1)*24), CY-gy/GS*R];}
+/* Grade vectors live in the same hue convention as the cloud: hue 0 (red) at the top, increasing clockwise. */
+function g2xy(g){const amt=Math.hypot(g[0],g[1]), hue=Math.atan2(g[1],g[0]), r=amt/GS*R; return [CX+r*Math.cos(hue-Math.PI/2), CY+r*Math.sin(hue-Math.PI/2)];}
+function xy2g(dx,dy){const d=Math.min(R,Math.hypot(dx,dy)), hue=Math.atan2(dy,dx)+Math.PI/2, amt=d/R*GS; return [amt*Math.cos(hue), amt*Math.sin(hue)];}
+function handlePos(k,n){const g=st.grade[k]; return (g[0]||g[1])?g2xy(g):[CX+(n-1)*24,CY];}
 wheel.onpointerdown=e=>{const r=wheel.getBoundingClientRect(), x=(e.clientX-r.left)/r.width*244, y=(e.clientY-r.top)/r.height*244; let best=null,bd=18;
   ["S","M","H"].forEach((k,n)=>{const [hx,hy]=handlePos(k,n), d=Math.hypot(hx-x,hy-y); if(d<bd){bd=d;best=k;}}); if(!best) return; wheelDrag=best; wheel.setPointerCapture(e.pointerId);};
-wheel.onpointermove=e=>{if(!wheelDrag) return; const r=wheel.getBoundingClientRect(); let x=(e.clientX-r.left)/r.width*244-CX, y=(e.clientY-r.top)/r.height*244-CY; const d=Math.hypot(x,y); if(d>R){x*=R/d;y*=R/d;} st.grade[wheelDrag]=[x/R*GS,-y/R*GS]; paint();};
+wheel.onpointermove=e=>{if(!wheelDrag) return; const r=wheel.getBoundingClientRect(); const x=(e.clientX-r.left)/r.width*244-CX, y=(e.clientY-r.top)/r.height*244-CY; st.grade[wheelDrag]=xy2g(x,y); paint();};
 wheel.onpointerup=()=>{if(wheelDrag){commit("Grade · "+{S:"shadows",M:"midtones",H:"highlights"}[wheelDrag]); wheelDrag=null;}};
 wheel.ondblclick=()=>{st.grade={S:[0,0],M:[0,0],H:[0,0]}; paint(); commit("Grade reset");};
 /* ChromaScope's six colour relationships on the standard wheel, relative to the photo's dominant hue. */

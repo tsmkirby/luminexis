@@ -132,3 +132,10 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
 - **Wide layout:** the left column is **344 px**, the same as the right column (owner).
 - **Wide layout, the stage buttons** (Before/after, Clipping, Inspect, Characters, Range, Surround) sit in the top bar
   **centred over the canvas column** and keep their natural width, never wrapping (owner).
+- **Wheel geometry is one convention** (owner found a mismatch). The cloud, the target sectors and the S/M/H handles
+  all use the standard wheel: hue 0° (red) at the top, increasing clockwise. The handles previously used a different
+  convention, so the advice's effect and the handle positions disagreed.
+  - The amber ghost handles (S, M, H) mark **exactly** where the advice will put each handle, and hovering the advice
+    moves the real handles onto them.
+  - **For the app (P5-04):** the same single convention applies, and the calibration test asserts that the ghost
+    positions equal the post-apply handle positions, which equal the measured shift direction.
