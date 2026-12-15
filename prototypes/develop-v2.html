@@ -120,27 +120,34 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .chips8 div{height:26px;border-radius:6px;display:grid;place-items:center;font:10.5px var(--num);color:#111}
 .note{color:var(--fg3);font-size:12px;padding:4px 0}
 .deck{grid-column:1;grid-row:3;display:grid;grid-template-columns:minmax(0,1fr) 392px;border-top:1px solid var(--line);background:var(--bg1)}
-.ribbons{padding:10px 14px 12px;display:grid;gap:8px;border-right:1px solid var(--line);min-width:0}
-.rib{display:grid;grid-template-columns:92px minmax(0,1fr);gap:12px;align-items:stretch}
+.ribbons{padding:10px 14px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;border-right:1px solid var(--line);min-width:0;align-content:center}
+.rib{display:grid;grid-template-columns:74px minmax(0,1fr);gap:10px;align-items:stretch}
+.quad{position:absolute;inset:52px 14px 14px;display:none;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:8px;z-index:5}
+.quad.on{display:grid}
+.quad figure{margin:0;position:relative;border-radius:10px;overflow:hidden;cursor:pointer;background:#111;border:1px solid rgba(255,255,255,.08);display:grid;place-items:center;min-height:0}
+.quad figure canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+.quad figure:hover{border-color:#ececec}.quad figure.cur{border-color:var(--accent)}
+.quad figcaption{position:absolute;left:10px;bottom:10px;padding:5px 9px;border-radius:6px;background:rgba(12,12,12,.8);font-size:12.5px}
+.quad figcaption span{font:11px var(--num);color:var(--fg3);margin-left:8px}
 .rib .lab{display:flex;flex-direction:column;justify-content:center;gap:3px}
 .rib .lab b{font-weight:600}.rib .lab span{font-size:11.5px;color:var(--fg3)}
 .rib .lab .modes{display:flex;gap:3px;margin-top:4px}
 .rib .lab .modes button{width:24px;height:20px;border-radius:5px;border:1px solid var(--line2);background:var(--bg2);font:10.5px var(--num);cursor:pointer;color:var(--fg2)}
 .rib .lab .modes button[aria-pressed=true]{border-color:var(--accent);color:var(--fg);background:var(--accent-dim)}
-.rib canvas{width:100%;height:78px;display:block;border-radius:8px;background:var(--bg0);cursor:ns-resize;touch-action:none}
-.river{padding:10px 14px 12px;display:grid;gap:6px;min-width:0}
+.rib canvas{width:100%;height:50px;display:block;border-radius:8px;background:var(--bg0);cursor:ns-resize;touch-action:none}
+.river{padding:8px 14px 8px;display:grid;gap:4px;min-width:0}
 .riverhead{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .riverhead b{font-weight:600}.riverhead span{font-size:11.5px;color:var(--fg3)}
-.steps{display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;min-height:86px;scrollbar-width:thin}
-.step{flex:0 0 auto;width:78px;position:relative;cursor:pointer}
-.step img{width:78px;height:52px;object-fit:cover;border-radius:6px;display:block;border:1px solid var(--line2);background:var(--bg3)}
+.steps{display:flex;gap:8px;overflow-x:auto;padding:10px 2px 2px;min-height:70px;scrollbar-width:thin}
+.step{flex:0 0 auto;width:66px;position:relative;cursor:pointer}
+.step img{width:66px;height:42px;object-fit:cover;border-radius:6px;display:block;border:1px solid var(--line2);background:var(--bg3)}
 .step span{display:block;font-size:10.5px;color:var(--fg3);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .step.cur img{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .step.cur span{color:var(--fg2)}
 .step.fut{opacity:.38}
 .step.pin::before{content:"";position:absolute;top:-9px;left:34px;width:9px;height:9px;transform:rotate(45deg);background:var(--advice);border-radius:2px}
 .roll{display:flex;gap:6px;align-items:center}
-.roll button{padding:0;border:1px solid var(--line2);border-radius:6px;overflow:hidden;width:58px;height:38px;cursor:pointer;background:var(--bg2)}
+.roll button{padding:0;border:1px solid var(--line2);border-radius:6px;overflow:hidden;width:48px;height:32px;cursor:pointer;background:var(--bg2)}
 .roll button img{width:100%;height:100%;object-fit:cover;display:block}
 .roll button[aria-current]{border-color:var(--fg2);box-shadow:0 0 0 1px var(--fg2)}
 .cmdk{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:flex-start;justify-content:center;padding-top:14vh;z-index:20}
@@ -190,12 +197,13 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
       <button class="pill" id="bClip" aria-pressed="false" title="Clipping (J)">△ Clipping <span class="k">J</span></button>
       <button class="pill" id="bInsp" aria-pressed="false" title="Inspector (I)">Inspect <span class="k">I</span></button>
       <button class="pill" id="bComp" aria-pressed="false" title="Compare characters (R)">Characters <span class="k">R</span></button>
+      <button class="pill" id="bRange" aria-pressed="false" title="Show the affected range when hovering the tone or colour strip (Q). Never shown while editing.">Range <span class="k">Q</span></button>
       <span class="spacer"></span>
       <button class="pill" id="bSur" title="Surround colour">Surround · <span id="surname">18% grey</span></button>
     </div>
     <div class="lens" id="lens"><svg viewBox="0 0 132 132" width="132" height="132"><circle cx="66" cy="66" r="30" fill="none" stroke="rgba(255,255,255,.9)" stroke-width="1.5"/><circle cx="66" cy="66" r="44" fill="none" stroke="rgba(255,255,255,.18)" stroke-width="6"/><path id="lensArc" fill="none" stroke="#6aa8ff" stroke-width="6" stroke-linecap="round" d=""/><circle cx="66" cy="66" r="2.5" fill="#fff"/></svg><div class="card"><b id="lensT">Shadows</b><span id="lensV">+0</span></div></div>
     <div class="loupe" id="loupe"><canvas id="loupec" width="96" height="96"></canvas><div class="rd" id="loupeTxt"></div></div>
-    <section class="sheet" id="compare" aria-label="Compare characters"><header><b>Rendering characters</b><span>Real renders of this photo · hover previews on the photo · click applies · Esc closes</span></header><div class="tiles" id="compTiles" style="--n:4"></div></section>
+    <section class="quad" id="compare" aria-label="Compare characters: click one to apply, R or Esc closes without a change"></section>
     <section class="sheet" id="vary" aria-label="Variations"><header><b id="varyT">Variations</b><span>Five real renders · ← → select · Enter applies · Esc closes</span></header><div class="tiles" id="varyTiles" style="--n:5"></div></section>
   </main>
 
@@ -212,14 +220,13 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 
   <section class="deck">
     <div class="ribbons">
-      <div class="rib"><div class="lab"><b>Tone</b><span>drag a zone up or down</span></div><canvas id="toneRib" aria-label="Tone ribbon"></canvas></div>
-      <div class="rib"><div class="lab"><b>Colour</b><span>drag a band</span><div class="modes" id="hueModes"><button data-m="s" aria-pressed="true" title="Saturation">S</button><button data-m="h" aria-pressed="false" title="Hue (or hold Ctrl)">H</button><button data-m="l" aria-pressed="false" title="Luminance (or hold Alt)">L</button></div></div><canvas id="hueRib" aria-label="Colour ribbon"></canvas></div>
+      <div class="rib"><div class="lab"><b>Tone</b><span>drag ↕</span></div><canvas id="toneRib" aria-label="Tone ribbon"></canvas></div>
+      <div class="rib"><div class="lab"><b>Colour</b><div class="modes" id="hueModes"><button data-m="s" aria-pressed="true" title="Saturation">S</button><button data-m="h" aria-pressed="false" title="Hue (or hold Ctrl)">H</button><button data-m="l" aria-pressed="false" title="Luminance (or hold Shift)">L</button></div></div><canvas id="hueRib" aria-label="Colour ribbon"></canvas></div>
     </div>
     <div class="river">
       <div class="riverhead"><b>Edit river</b><span>hover previews · click returns · <span class="kbd">S</span> pins</span></div>
       <div class="steps" id="steps"></div>
-      <div class="riverhead"><b>Roll</b><span id="rollinfo"></span></div>
-      <div class="roll" id="roll"></div>
+      <div class="riverhead"><div class="roll" id="roll"></div><span id="rollinfo"></span></div>
     </div>
   </section>
 </div>
@@ -341,11 +348,11 @@ function buildCards(){
   $("#wbsel").onchange=e=>{const v=WB[e.target.value]; if(!v) return; st.temp=v[0]; st.tint=v[1]; st.wb=e.target.value; paint(); commit("White balance · "+e.target.value);};
   LIGHT.forEach(k=>slider(light,k));
   const col=card("colour","Colour",true); COLOUR.forEach(k=>slider(col,k));
-  const mx=document.createElement("div"); mx.innerHTML=`<div class="note">Mixer · drag sideways on the photo (Ctrl hue, Alt luminance) or drag a band in the colour ribbon</div><div class="chips8" id="chips8"></div>`; col.appendChild(mx);
+  const mx=document.createElement("div"); mx.innerHTML=`<div class="note">Mixer · drag sideways on the photo (Ctrl hue, Shift luminance, Alt fine) or drag a band in the colour strip</div><div class="chips8" id="chips8"></div>`; col.appendChild(mx);
   const ren=card("render","Rendering",false); const seg=document.createElement("div"); seg.className="seg"; seg.id="charseg";
   seg.innerHTML=CHARS.map(c=>`<button data-c="${c.id}" title="${c.d}">${c.n}</button>`).join(""); ren.appendChild(seg);
   seg.onclick=e=>{const b=e.target.closest("button"); if(!b) return; st.char=b.dataset.c; paint(); commit("Character · "+CHARS.find(c=>c.id===st.char).n);};
-  const rb=document.createElement("div"); rb.className="subrow"; rb.innerHTML=`<button class="btn">Compare characters</button><span class="kbd">R</span>`; ren.appendChild(rb); rb.querySelector("button").onclick=()=>openCompare();
+  const rb=document.createElement("div"); rb.className="subrow"; rb.innerHTML=`<button class="btn">Compare characters</button><span class="kbd">R</span>`; ren.appendChild(rb); rb.querySelector("button").onclick=()=>{$("#compare").classList.contains("on")?closeSheets():openCompare();};
   const det=card("detail","Detail",false); det.parentElement.classList.add("off"); det.innerHTML=`<div class="note">Sharpening and noise reduction arrive with their native GPU ports.</div>`;
   const opt=card("optics","Optics",false); opt.parentElement.classList.add("off"); opt.innerHTML=`<div class="note">Lens corrections and geometry arrive with their ports.</div>`;
 }
@@ -358,7 +365,7 @@ function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("
   set("light",sumL,"As shot · no changes"); set("colour",sumC,"no changes"); set("render",[],CHARS.find(c=>c.id===s.char).n);
   const n=sumL.length+COLOUR.filter(k=>s[k]).length+nm+(s.char!=="sigmoid"?1:0)+(["S","M","H"].some(k=>s.grade[k][0]||s.grade[k][1])?1:0); $("#count").textContent=n?`${n} changed`:"no changes";}
 const toneRib=$("#toneRib"), hueRib=$("#hueRib"); let hoverZone=null, hoverBand=null, mode="s";
-function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=78; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
+function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
 const evX=(e,w)=>(e+8)/11.2*w;
 function drawRibbons(){if(!SY) return; const s=preview||st;
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
@@ -366,41 +373,41 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
   for(let i=0;i<N;i+=3){const x=Math.floor((Math.log2(Math.max(SY[i],1e-7)/0.18)+8)/11.2*224); if(x<0) lo++; else if(x>=224) hi++; else bins[x]++;}
   let mx=0; for(const v of bins) mx=Math.max(mx,v);
   ZONES.forEach((z,i)=>{const x0=evX(z.a,w), x1=evX(z.b,w); c.fillStyle=hoverZone===i?"rgba(106,168,255,.14)":(i%2?"#131313":"#0f0f0f"); c.fillRect(x0,0,x1-x0,h);});
-  c.beginPath(); c.moveTo(0,h); for(let x=0;x<224;x++) c.lineTo((x+.5)/224*w,h-3-Math.sqrt(bins[x]/(mx||1))*(h-24)); c.lineTo(w,h); c.closePath();
+  c.beginPath(); c.moveTo(0,h); for(let x=0;x<224;x++) c.lineTo((x+.5)/224*w,h-2-Math.sqrt(bins[x]/(mx||1))*(h-16)); c.lineTo(w,h); c.closePath();
   const gr=c.createLinearGradient(0,0,w,0); gr.addColorStop(0,"#2c2c2c"); gr.addColorStop(1,"#d2d2d2"); c.fillStyle=gr; c.globalAlpha=.8; c.fill(); c.globalAlpha=1;
   c.textBaseline="top";
   ZONES.forEach((z,i)=>{const x0=evX(z.a,w), x1=evX(z.b,w), v=s[z.k], vt=z.k==="ev"?v/3*100:v, on=Math.abs(v)>1e-9;
     if(i<4){c.strokeStyle="#2b2b2b"; c.beginPath(); c.moveTo(x1+.5,0); c.lineTo(x1+.5,h); c.stroke();}
-    const y=h/2-vt/100*(h/2-14); c.strokeStyle=on?"#6aa8ff":"rgba(255,255,255,.28)"; c.lineWidth=2; c.beginPath(); c.moveTo(x0+8,y); c.lineTo(x1-8,y); c.stroke(); c.lineWidth=1;
-    c.font="500 11px 'Instrument Sans', system-ui"; c.fillStyle=hoverZone===i?"#ececec":"#8c8c8c"; c.fillText(z.n,x0+8,6);
-    c.font="11px 'Geist Mono', monospace"; c.fillStyle=on?"#6aa8ff":"#555"; c.fillText(fmt(z.k,v),x0+8,h-17);});
+    const y=h/2+4-vt/100*(h/2-8); c.strokeStyle=on?"#6aa8ff":"rgba(255,255,255,.28)"; c.lineWidth=2; c.beginPath(); c.moveTo(x0+6,y); c.lineTo(x1-6,y); c.stroke(); c.lineWidth=1;
+    c.font="500 10.5px 'Instrument Sans', system-ui"; c.fillStyle=hoverZone===i?"#ececec":"#8c8c8c"; c.fillText(z.n,x0+6,4);
+    if(on){const t=fmt(z.k,v); c.font="10.5px 'Geist Mono', monospace"; c.fillStyle="#6aa8ff"; c.fillText(t,x1-6-c.measureText(t).width,4);}});
   if(lo>N/400){c.fillStyle="#4f8cff"; c.fillRect(0,0,3,h);} if(hi>N/400){c.fillStyle="#ff6a5c"; c.fillRect(w-3,0,3,h);}
   [w,h]=ribSize(hueRib); c=hueRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
   const hb=new Float32Array(180); for(let i=0;i<N;i+=3){const r=CHR[i]; if(r>0.04) hb[Math.min(179,(HUE[i]/2)|0)]+=r;} let hm=0; for(const v of hb) hm=Math.max(hm,v);
-  for(let x=0;x<w;x+=1){c.fillStyle=`hsl(${x/w*360},55%,24%)`; c.fillRect(x,h-12,1.5,12);}
-  if(hoverBand!==null){const bx=BANDS[hoverBand].h/360*w; c.fillStyle="rgba(255,255,255,.08)"; c.fillRect(bx-w/16,0,w/8,h-12);}
-  c.beginPath(); c.moveTo(0,h-12); for(let x=0;x<180;x++) c.lineTo((x+.5)/180*w,h-12-Math.sqrt(hb[x]/(hm||1))*(h-30)); c.lineTo(w,h-12); c.closePath();
+  for(let x=0;x<w;x+=1){c.fillStyle=`hsl(${x/w*360},55%,26%)`; c.fillRect(x,h-7,1.5,7);}
+  if(hoverBand!==null){const bx=BANDS[hoverBand].h/360*w; c.fillStyle="rgba(255,255,255,.08)"; c.fillRect(bx-w/16,0,w/8,h-7);}
+  c.beginPath(); c.moveTo(0,h-7); for(let x=0;x<180;x++) c.lineTo((x+.5)/180*w,h-7-Math.sqrt(hb[x]/(hm||1))*(h-14)); c.lineTo(w,h-7); c.closePath();
   c.fillStyle="rgba(236,236,236,.14)"; c.fill(); c.strokeStyle="rgba(236,236,236,.5)"; c.stroke();
   const arr=s[mode==="h"?"mh":mode==="l"?"ml":"ms"];
-  BANDS.forEach((b,i)=>{const x=b.h/360*w+(i===0?10:0), v=arr[i], y=(h-12)/2-v/100*((h-12)/2-9);
+  BANDS.forEach((b,i)=>{const x=b.h/360*w+(i===0?10:0), v=arr[i], y=(h-7)/2-v/100*((h-7)/2-7);
     c.fillStyle=b.c; c.beginPath(); c.arc(x,y,hoverBand===i?6.5:5,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke(); c.lineWidth=1;
     if(v){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText((v>0?"+":"")+v,x+9,y-6);}});
 }
 function zoneAt(x,w){const e=x/w*11.2-8; return ZONES.findIndex(z=>e>=z.a&&e<z.b);}
 let ribDrag=null;
-toneRib.onpointermove=e=>{const r=toneRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, z=ZONES[ribDrag.z], f=e.shiftKey?.25:1; setVal(z.k,ribDrag.v+(z.k==="ev"?dy*0.02:dy*0.8)*f); return;}
-  const z=zoneAt(e.clientX-r.left,r.width); if(z!==hoverZone){hoverZone=z; drawRibbons(); z>=0?maskZone(z):clearMask();}};
+toneRib.onpointermove=e=>{const r=toneRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, z=ZONES[ribDrag.z], f=e.altKey?.25:1; setVal(z.k,ribDrag.v+(z.k==="ev"?dy*0.03:dy*1.2)*f); return;}
+  const z=zoneAt(e.clientX-r.left,r.width); if(z!==hoverZone){hoverZone=z; drawRibbons(); rangeOn&&z>=0?maskZone(z):clearMask();}};
 toneRib.onpointerleave=()=>{if(!ribDrag){hoverZone=null; drawRibbons(); clearMask();}};
-toneRib.onpointerdown=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z<0) return; toneRib.setPointerCapture(e.pointerId); ribDrag={z,y:e.clientY,v:st[ZONES[z].k]}; maskZone(z);};
+toneRib.onpointerdown=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z<0) return; toneRib.setPointerCapture(e.pointerId); ribDrag={z,y:e.clientY,v:st[ZONES[z].k]}; clearMask();};
 toneRib.onpointerup=()=>{if(!ribDrag) return; const z=ZONES[ribDrag.z]; ribDrag=null; commit(`${z.n} ${fmt(z.k,st[z.k])}`);};
 toneRib.ondblclick=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z>=0){setVal(ZONES[z].k,0); commit(ZONES[z].n+" reset");}};
 document.querySelectorAll("#hueModes button").forEach(b=>b.onclick=()=>{mode=b.dataset.m; document.querySelectorAll("#hueModes button").forEach(x=>x.setAttribute("aria-pressed",x===b)); drawRibbons(); syncUI();});
 function bandAt(x,w){let best=null,bd=24; BANDS.forEach((b,i)=>{const d=Math.abs(b.h/360*w+(i===0?10:0)-x); if(d<bd){bd=d;best=i;}}); return best;}
-hueRib.onpointermove=e=>{const r=hueRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, f=e.shiftKey?.25:1; st[ribDrag.k][ribDrag.b]=Math.max(-100,Math.min(100,Math.round(ribDrag.v+dy*0.9*f))); paint(); return;}
-  const b=bandAt(e.clientX-r.left,r.width); if(b!==hoverBand){hoverBand=b; drawRibbons(); b!==null?maskBand([b]):clearMask();}};
+hueRib.onpointermove=e=>{const r=hueRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, f=e.altKey?.25:1; st[ribDrag.k][ribDrag.b]=Math.max(-100,Math.min(100,Math.round(ribDrag.v+dy*1.4*f))); paint(); return;}
+  const b=bandAt(e.clientX-r.left,r.width); if(b!==hoverBand){hoverBand=b; drawRibbons(); rangeOn&&b!==null?maskBand([b]):clearMask();}};
 hueRib.onpointerleave=()=>{if(!ribDrag){hoverBand=null; drawRibbons(); clearMask();}};
 hueRib.onpointerdown=e=>{const r=hueRib.getBoundingClientRect(), b=bandAt(e.clientX-r.left,r.width); if(b===null) return; hueRib.setPointerCapture(e.pointerId);
-  const m=e.ctrlKey?"h":e.altKey?"l":mode, key=m==="h"?"mh":m==="l"?"ml":"ms"; ribDrag={b,y:e.clientY,v:st[key][b],k:key}; maskBand([b]);};
+  const m=e.ctrlKey?"h":e.shiftKey?"l":mode, key=m==="h"?"mh":m==="l"?"ml":"ms"; ribDrag={b,y:e.clientY,v:st[key][b],k:key}; clearMask();};
 hueRib.onpointerup=()=>{if(!ribDrag) return; const k=ribDrag.k, b=ribDrag.b; ribDrag=null; commit(`${BANDS[b].n} ${{ms:"sat",mh:"hue",ml:"lum"}[k]} ${st[k][b]>0?"+":""}${st[k][b]}`);};
 function maskZone(zi){const z=ZONES[zi], oc=overlay.getContext("2d"), im=oc.createImageData(W,H), d=im.data;
   for(let i=0,j=3;i<N;i++,j+=4){const e=Math.log2(Math.max(SY[i],1e-7)/0.18); d[j]=Math.round((1-Math.exp(-((e-z.c)*(e-z.c))/1.8))*150);} oc.putImageData(im,0,0);}
@@ -415,10 +422,10 @@ function pxAt(e){const r=view.getBoundingClientRect(), x=Math.round((e.clientX-r
 view.onpointerdown=e=>{if(splitOn) return; const [x,y,lx,ly]=pxAt(e), i=y*W+x; view.setPointerCapture(e.pointerId);
   const ev=Math.log2(Math.max(SY[i],1e-7)/0.18); let zi=ZONES.findIndex(z=>ev>=z.a&&ev<z.b); if(zi<0) zi=ev<-8?0:4;
   const wts=CHR[i]>0.05?bandW(HUE[i]).filter(([,w])=>w>=0.1):null;
-  touch={x0:e.clientX,y0:e.clientY,lx,ly,zi,axis:e.ctrlKey||e.altKey?"x":null,mod:e.ctrlKey?"h":e.altKey?"l":"s",start:clone(st),wts};
+  touch={x0:e.clientX,y0:e.clientY,lx,ly,zi,axis:e.ctrlKey||e.shiftKey?"x":null,mod:e.ctrlKey?"h":e.shiftKey?"l":"s",start:clone(st),wts};
   lensShow(lx,ly,ZONES[zi].n+(wts?" · "+BANDS[wts[0][0]].n:" · neutral"),"drag ↕ tone · ↔ colour",0); e.preventDefault();};
-view.onpointermove=e=>{if(inspOn&&!touch) inspect(e); if(!touch) return; const dx=e.clientX-touch.x0, dy=touch.y0-e.clientY, f=e.shiftKey?.25:1;
-  if(!touch.axis&&Math.hypot(dx,dy)>6){touch.axis=Math.abs(dy)>=Math.abs(dx)?"y":"x"; touch.axis==="y"?maskZone(touch.zi):touch.wts&&maskBand(touch.wts.map(([b])=>b));}
+view.onpointermove=e=>{if(inspOn&&!touch) inspect(e); if(!touch) return; const dx=e.clientX-touch.x0, dy=touch.y0-e.clientY, f=e.altKey?.25:1;
+  if(!touch.axis&&Math.hypot(dx,dy)>6){touch.axis=Math.abs(dy)>=Math.abs(dx)?"y":"x";}
   if(touch.axis==="y"){const z=ZONES[touch.zi]; setVal(z.k,touch.start[z.k]+(z.k==="ev"?dy*0.012:dy*0.6)*f); lensShow(touch.lx,touch.ly,z.n,fmt(z.k,st[z.k])+(z.k==="ev"?" EV":""),z.k==="ev"?st.ev/3:st[z.k]/100);}
   else if(touch.axis==="x"){if(!touch.wts){lensShow(touch.lx,touch.ly,"No colour here","try a more saturated spot",0); return;}
     const key=touch.mod==="h"?"mh":touch.mod==="l"?"ml":"ms", d=dx*0.5*f; let tw=0; touch.wts.forEach(([,w])=>tw+=w);
@@ -445,18 +452,20 @@ $("#bInsp").onclick=()=>{inspOn=!inspOn; $("#bInsp").setAttribute("aria-pressed"
 const SUR=[["18% grey","#777777"],["black","#050505"],["white","#f4f4f4"]]; let sur=0;
 $("#bSur").onclick=()=>{sur=(sur+1)%3; document.documentElement.style.setProperty("--surround",SUR[sur][1]); $("#surname").textContent=SUR[sur][0];};
 function renderTo(s,cv){const t=new ImageData(W,H); render(s,t,false); cv.width=W; cv.height=H; cv.getContext("2d").putImageData(t,0,0);}
-function openCompare(){closeSheets(); $("#compare").classList.add("on"); $("#bComp").setAttribute("aria-pressed",true); const el=$("#compTiles"); el.innerHTML="";
-  CHARS.forEach((c,k)=>{const f=document.createElement("figure"); f.className="tile"+(c.id===st.char?" cur":""); f.innerHTML=`<canvas></canvas><figcaption><b>${c.n}</b><span>${c.id===st.char?"applied":c.d}</span></figcaption>`; el.appendChild(f);
-    setTimeout(()=>{const s=clone(st); s.char=c.id; renderTo(s,f.querySelector("canvas"));},40+k*30);
-    f.onmouseenter=()=>{preview=clone(st); preview.char=c.id; paint(); showPrev(c.n);}; f.onmouseleave=()=>{preview=null; paint(); showPrev(null);};
-    f.onclick=()=>{preview=null; showPrev(null); st.char=c.id; paint(); commit("Character · "+c.n); closeSheets();};});}
+function openCompare(){closeSheets(); const el=$("#compare"); el.innerHTML=""; el.classList.add("on"); $("#bComp").setAttribute("aria-pressed",true);
+  CHARS.forEach((c,k)=>{const f=document.createElement("figure"); f.className=c.id===st.char?"cur":""; f.tabIndex=0; f.innerHTML=`<canvas></canvas><figcaption><b>${c.n}</b><span>${c.id===st.char?"current":c.d}</span></figcaption>`; el.appendChild(f);
+    setTimeout(()=>{const s=clone(st); s.char=c.id; renderTo(s,f.querySelector("canvas"));},30+k*25);
+    const apply=()=>{if(c.id!==st.char){st.char=c.id; paint(); commit("Character · "+c.n);} closeSheets();};
+    f.onclick=apply; f.onkeydown=e=>{if(e.key==="Enter") apply();};});}
 let varyKey=null,varySel=2;
 function openVary(key){closeSheets(); varyKey=key; varySel=2; const [lab,min,max,,vs]=CTRL[key]; $("#varyT").textContent=`${lab} · step ${key==="ev"?vs.toFixed(2)+" EV":vs}`; const el=$("#varyTiles"); el.innerHTML=""; $("#vary").classList.add("on");
   [-2,-1,0,1,2].forEach((m,k)=>{const v=Math.max(min,Math.min(max,st[key]+m*vs)); const f=document.createElement("figure"); f.className="tile"+(m===0?" cur":"");
     f.innerHTML=`<canvas></canvas><figcaption><b>${fmt(key,v)}</b><span>${m===0?"current":(m>0?"+":"−")+Math.abs(m)+" step"}</span></figcaption>`; el.appendChild(f);
     setTimeout(()=>{const s=clone(st); s[key]=v; renderTo(s,f.querySelector("canvas"));},40+k*25);
     f.onclick=()=>{setVal(key,v); commit(`${lab} ${fmt(key,st[key])} · variation`); closeSheets();};});}
-function closeSheets(){document.querySelectorAll(".sheet").forEach(s=>s.classList.remove("on")); $("#bComp").setAttribute("aria-pressed",false); if(preview){preview=null; paint();} showPrev(null); varyKey=null;}
+let rangeOn=false;
+$("#bRange").onclick=()=>{rangeOn=!rangeOn; $("#bRange").setAttribute("aria-pressed",rangeOn); if(!rangeOn) clearMask();};
+function closeSheets(){document.querySelectorAll(".sheet,.quad").forEach(s=>s.classList.remove("on")); $("#bComp").setAttribute("aria-pressed",false); if(preview){preview=null; paint();} showPrev(null); varyKey=null;}
 $("#bComp").onclick=()=>{$("#compare").classList.contains("on")?closeSheets():openCompare();};
 const wheel=$("#wheel"), wc=wheel.getContext("2d"); let wheelDrag=null, ghost=null; const R=100, CX=122, CY=122, GS=0.16;
 function drawWheel(){if(!SY) return; const s=preview||st; wc.setTransform(2,0,0,2,0,0); wc.clearRect(0,0,244,244);
@@ -513,7 +522,7 @@ document.addEventListener("keydown",e=>{
   if(e.altKey) e.preventDefault(); if(e.ctrlKey||e.metaKey||e.altKey) return;
   const k=e.key.toLowerCase();
   if(e.key==="\\"){if(!holdBefore){holdBefore=true; before.hidden=false; before.style.clipPath="none"; $("#tagL").hidden=false;}}
-  else if(k==="y") setSplit(!splitOn); else if(k==="j") $("#bClip").click(); else if(k==="i") $("#bInsp").click();
+  else if(k==="y") setSplit(!splitOn); else if(k==="j") $("#bClip").click(); else if(k==="i") $("#bInsp").click(); else if(k==="q") $("#bRange").click();
   else if(k==="r") $("#compare").classList.contains("on")?closeSheets():openCompare(); else if(k==="f") toggleFocus();
   else if(k==="v"){const key=hoverKey||(document.activeElement&&document.activeElement.closest&&document.activeElement.closest(".row")?document.activeElement.closest(".row").querySelector(".val").id.slice(2):null); if(key) openVary(key);}
   else if(k==="s"){const rec=store[P]; rec.pins.has(rec.idx)?rec.pins.delete(rec.idx):rec.pins.add(rec.idx); renderRiver(); toast("Snapshot "+(rec.pins.has(rec.idx)?"pinned":"removed"));}

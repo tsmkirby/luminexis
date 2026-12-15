@@ -47,3 +47,26 @@ Controls need idle, hover, keyboard focus, pressed, changed, disabled and advice
 ## Rendering and Slint boundary
 
 The production UI writes canonical semantic state; the engine owns pixel operations and mapper parameters. Fit previews, including drag, comparison, variation and history, must be full fit resolution, cancellable and revision-tagged. Cache and GPU processing, not reduced-resolution frames, meet the p95 ≤150 ms target. Slint 1.19 rectangles, clipping, text, paths, gradients and short transitions cover the shell. The histogram, hue density, wheel cloud, photo overlays and image presentation need custom rendering/engine integration. No continuous animation or full-screen blur belongs on the photo path.
+
+## Owner review 1 of the Opus prototype (2026-12-14) and the decisions taken
+- **Compare characters** is a **canvas-filling 2×2 grid** of real renders. Click applies; clicking Compare, R or Esc
+  again closes with **no change**. There are no hover previews and no bottom sheet: the full-size grid makes them
+  redundant.
+- **The tone and colour strips** are compacted into **one row, side by side** (50 px tall). The deck is shorter.
+- **The Mixer (evaluated).** The colour strip is the **primary Mixer surface**: it shows where the photo's colours are,
+  is direct to manipulate, and mirrors colour touch.
+  - The right panel therefore drops the 24-slider H/S/L stack and keeps only an **8-chip summary**, plus a collapsed
+    **"Precise values"** disclosure: 24 numeric fields for keyboard and typed entry, as the Lightroom-like fallback
+    (principle 7).
+  - Numeric and command-bar access (`blue sat -20`) stay complete.
+- **Modifiers:**
+  - plain drag = **saturation**;
+  - **Ctrl = hue**;
+  - **Shift = luminance** (was Alt);
+  - **Alt = fine** (×0.25), matching Alt-for-fine on the sliders.
+
+  This applies to on-photo colour touch and to the colour strip.
+- **No range masking while editing.** Tone-touch and colour-touch drags show only the lens readout, never a dimming mask,
+  so the edit can be judged on the real photo. The affected-range view is **opt-in** through a **Range** toggle (Q), and
+  only when hovering a strip, never during a drag.
+- **For the Slint app:** apply the same changes to P4-08's colour touch (Shift/Alt swap, no drag mask) in the v2 rebuild.
