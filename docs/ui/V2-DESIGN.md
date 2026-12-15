@@ -118,3 +118,11 @@ range is 0..0.5 (`colorbalancergb.c:63-74,1914`). The wheel's outer ring is chro
 was only an approximation.
 
 Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its recommendations, and how its handles adjust darktable must be calibrated end to end. See `docs/tasks/P5-04-wheel-calibration.md`: an accurate cloud (lx-chroma); a measured `wheel_map` so a handle's position equals the measured shift; and recommendations proven to raise the relationship fit without harming neutrals or skin.
+- **Hovering the photo highlights the strips** (owner, 2026-12-14):
+  - **Tone strip:** moving over the canvas lights the zone the pixel belongs to, with a white marker at the pixel's
+    exact EV.
+  - **Colour strip:** it lights the pixel's dominant band, with a marker at its hue. Near-neutral pixels show no colour
+    marker.
+  - **While dragging:** during a tone-touch or colour-touch drag the markers track the **pressed pixel** as its value
+    changes, so the strip shows the edit live.
+  - No mask is drawn on the photo.

@@ -55,3 +55,9 @@ real cargo.
 - Never use reduced-resolution previews.
 
 **Deliverable.** `docs/tasks/P5-03-result.md`.
+
+## Addendum (owner, 2026-12-14): hovering the photo highlights the strips
+- Hovering the canvas highlights the tone zone and the colour band of the pixel under the pointer, with exact markers
+  (the pixel's EV on the tone strip, its hue on the colour strip; none for near-neutral pixels).
+- During tone or colour touch the markers follow the pressed pixel's live value.
+- See `prototypes/develop-v2.html` `probeAt` and `drawRibbons`. If stage 1 is already done, carry this into stage 2.

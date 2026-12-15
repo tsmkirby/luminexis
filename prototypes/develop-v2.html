@@ -426,6 +426,7 @@ const toneRib=$("#toneRib"), hueRib=$("#hueRib"); let hoverZone=null, hoverBand=
 function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=$("#app").classList.contains("wide")?72:50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
 const evX=(e,w)=>(e+8)/11.2*w;
 function drawRibbons(){if(!SY) return; const s=preview||st;
+  if(probeIdx!==null&&probeIdx<N){probeEV=Math.log2(Math.max(SY[probeIdx],1e-7)/0.18); probeHue=CHR[probeIdx]>0.05?HUE[probeIdx]:null;}
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
   const bins=new Float32Array(224); let hi=0,lo=0;
   for(let i=0;i<N;i+=3){const x=Math.floor((Math.log2(Math.max(SY[i],1e-7)/0.18)+8)/11.2*224); if(x<0) lo++; else if(x>=224) hi++; else bins[x]++;}
@@ -441,12 +442,14 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
     const lab=(x1-x0)<c.measureText(z.n).width+14?{Blacks:"Blk",Shadows:"Shd",Exposure:"Exp",Highlights:"Hi",Whites:"Wh"}[z.n]:z.n; c.fillText(lab,x0+6,4);
     if(on){const t=fmt(z.k,v); c.font="10.5px 'Geist Mono', monospace"; c.fillStyle="#6aa8ff"; c.fillText(t,x1-6-c.measureText(t).width,4);}});
   if(lo>N/400){c.fillStyle="#4f8cff"; c.fillRect(0,0,3,h);} if(hi>N/400){c.fillStyle="#ff6a5c"; c.fillRect(w-3,0,3,h);}
+  if(probeEV!==null){const px=Math.max(1,Math.min(w-1,evX(probeEV,w))); c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
   [w,h]=ribSize(hueRib); c=hueRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
   const hb=new Float32Array(180); for(let i=0;i<N;i+=3){const r=CHR[i]; if(r>0.04) hb[Math.min(179,(HUE[i]/2)|0)]+=r;} let hm=0; for(const v of hb) hm=Math.max(hm,v);
   for(let x=0;x<w;x+=1){c.fillStyle=`hsl(${x/w*360},55%,26%)`; c.fillRect(x,h-7,1.5,7);}
   if(hoverBand!==null){const bx=BANDS[hoverBand].h/360*w; c.fillStyle="rgba(255,255,255,.08)"; c.fillRect(bx-w/16,0,w/8,h-7);}
   c.beginPath(); c.moveTo(0,h-7); for(let x=0;x<180;x++) c.lineTo((x+.5)/180*w,h-7-Math.sqrt(hb[x]/(hm||1))*(h-14)); c.lineTo(w,h-7); c.closePath();
   c.fillStyle="rgba(236,236,236,.14)"; c.fill(); c.strokeStyle="rgba(236,236,236,.5)"; c.stroke();
+  if(probeHue!==null){const px=probeHue/360*w; c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
   const arr=s[mode==="h"?"mh":mode==="l"?"ml":"ms"];
   BANDS.forEach((b,i)=>{const x=b.h/360*w+(i===0?10:0), v=arr[i], y=(h-7)/2-v/100*((h-7)/2-7);
     c.fillStyle=b.c; c.beginPath(); c.arc(x,y,hoverBand===i?6.5:5,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke(); c.lineWidth=1;
@@ -483,16 +486,20 @@ view.onpointerdown=e=>{if(splitOn) return; const [x,y,lx,ly]=pxAt(e), i=y*W+x; v
   const wts=CHR[i]>0.05?bandW(HUE[i]).filter(([,w])=>w>=0.1):null;
   touch={x0:e.clientX,y0:e.clientY,lx,ly,zi,axis:e.ctrlKey||e.shiftKey?"x":null,mod:e.ctrlKey?"h":e.shiftKey?"l":"s",start:clone(st),wts};
   lensShow(lx,ly,ZONES[zi].n+(wts?" · "+BANDS[wts[0][0]].n:" · neutral"),"drag ↕ tone · ↔ colour",0); e.preventDefault();};
-view.onpointermove=e=>{if(inspOn&&!touch) inspect(e); if(!touch) return; const dx=e.clientX-touch.x0, dy=touch.y0-e.clientY, f=e.altKey?.25:1;
+let probeEV=null, probeHue=null, probeIdx=null;
+function probeAt(e){const [x,y]=pxAt(e), i=y*W+x, ev=Math.log2(Math.max(SY[i],1e-7)/0.18);
+  probeIdx=i; probeEV=ev; probeHue=CHR[i]>0.05?HUE[i]:null; const z=ZONES.findIndex(q=>ev>=q.a&&ev<q.b); hoverZone=z>=0?z:(ev<-8?0:4);
+  hoverBand=probeHue===null?null:bandW(probeHue).reduce((a,b)=>b[1]>a[1]?b:a)[0]; drawRibbons();}
+view.onpointermove=e=>{if(!touch) probeAt(e); if(inspOn&&!touch) inspect(e); if(!touch) return; const dx=e.clientX-touch.x0, dy=touch.y0-e.clientY, f=e.altKey?.25:1;
   if(!touch.axis&&Math.hypot(dx,dy)>6){touch.axis=Math.abs(dy)>=Math.abs(dx)?"y":"x";}
   if(touch.axis==="y"){const z=ZONES[touch.zi]; setVal(z.k,touch.start[z.k]+(z.k==="ev"?dy*0.012:dy*0.6)*f); lensShow(touch.lx,touch.ly,z.n,fmt(z.k,st[z.k])+(z.k==="ev"?" EV":""),z.k==="ev"?st.ev/3:st[z.k]/100);}
   else if(touch.axis==="x"){if(!touch.wts){lensShow(touch.lx,touch.ly,"No colour here","try a more saturated spot",0); return;}
     const key=touch.mod==="h"?"mh":touch.mod==="l"?"ml":"ms", d=dx*0.5*f; let tw=0; touch.wts.forEach(([,w])=>tw+=w);
     touch.wts.forEach(([b,w])=>{st[key][b]=Math.max(-100,Math.min(100,Math.round(touch.start[key][b]+d*w/tw)));}); paint();
     lensShow(touch.lx,touch.ly,{ms:"Saturation",mh:"Hue",ml:"Luminance"}[key],touch.wts.map(([b])=>`${BANDS[b].n} ${st[key][b]>0?"+":""}${st[key][b]}`).join(" · "),st[key][touch.wts[0][0]]/100);}};
-view.onpointerup=()=>{if(!touch) return; const t=touch; touch=null; lens.classList.remove("on"); clearMask();
+view.onpointerup=e=>{if(!touch) return; const t=touch; touch=null; lens.classList.remove("on"); clearMask(); probeAt(e);
   if(t.axis==="y"){const z=ZONES[t.zi]; commit(`${z.n} ${fmt(z.k,st[z.k])}`);} else if(t.axis==="x"&&t.wts){const key=t.mod==="h"?"mh":t.mod==="l"?"ml":"ms"; commit(`${BANDS[t.wts[0][0]].n} ${{ms:"sat",mh:"hue",ml:"lum"}[key]} · touch`);}};
-view.onpointerleave=()=>{$("#loupe").style.display="none";};
+view.onpointerleave=()=>{$("#loupe").style.display="none"; if(!touch){probeEV=null; probeHue=null; probeIdx=null; hoverZone=null; hoverBand=null; drawRibbons();}};
 let inspOn=false, clipOn=false, splitOn=false, splitX=.5;
 function inspect(e){const [x,y,lx,ly]=pxAt(e), i=y*W+x, lp=$("#loupe"); lp.style.display="flex"; const fr=frame.getBoundingClientRect(), sr=stage.getBoundingClientRect();
   let px=fr.left-sr.left+lx+18, py=fr.top-sr.top+ly+18; if(px>sr.width-300) px-=310; if(py>sr.height-130) py-=140; lp.style.left=px+"px"; lp.style.top=py+"px";
