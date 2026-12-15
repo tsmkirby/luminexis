@@ -8,92 +8,125 @@ LUMINEXIS is a GPL-3.0 RAW photo editor written in Rust. It aims to be native, m
 - **Interface:** its own Develop UI, "touch the photo, see before you set". Every UI decision must be **both innovative
   and intuitive**; where an idea is not intuitive, the UI falls back to the Lightroom-like convention.
 
-**Status:** early development, December 2026. darktable 5.6.2 runs live through `lx-dtbridge` as both the engine and the
-numerical oracle, while modules move to native Rust. The goal (ADR-002) is to **match or beat darktable's efficiency at
-its best (OpenCL on) at equal quality** before moving to each next phase.
+**Status:** early development, December 2026.
+- darktable 5.6.2 runs live through `lx-dtbridge` as both the engine and the numerical oracle, while modules move to
+  native Rust and the GPU.
+- The goal (ADR-002) is **total efficiency**: match or beat darktable at its best (OpenCL on), in both the UI and the
+  processing, at equal quality, before each next phase.
 
-## What works today
-- **Develop app** (`lx-app`, Slint), rendering real RAWs through darktable at **full fit resolution** (never a
-  reduced-resolution preview). It has:
-  - **the Basic panel:** Temp, Tint, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation;
-    white-balance presets;
-  - **editing:** undo/redo, a before view, and the **Ctrl+K command bar**;
-  - **on-photo editing:**
-    - the **pixel inspector**;
-    - **tone touch** (vertical drag edits the tone zone under the pointer);
-    - **colour touch** (horizontal drag = saturation, Ctrl = hue, Alt = luminance, moving the Color Mixer bands of the
-      colour under the pointer, as with a targeted-adjustment tool);
-  - **the variation strip:** five real renders at −2…+2 steps;
-  - **Rendering characters:** darktable's AgX, Sigmoid, Filmic rgb and Base curve, compared side by side as real renders.
-  - Offscreen screenshots are in `docs/ui/shots/`.
-- **Live swaps** (`lx-pipe`): Rust modules replace darktable's inside its own pixelpipe, with output **bit-identical** to
-  stock. Exposure and sharpen are live today.
-- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): darktable produces the demosaiced image **once per
-  photo** (the split is after demosaic; ADR-002 correction). The GPU runs the editing stages from the edited stage onwards, with exposure, sigmoid and display twins.
-  - **Full resolution (M10):** a frame takes **4.7 ms**, while darktable's OpenCL needs 16–17 ms per module.
-  - **At 1600 px:** a slider step costs **0.18 ms**.
-  - **Accuracy gates (approved):** exposure 0; sigmoid ΔE×100 ≤ 1.0; display one 8-bit code.
+## The Develop UI (v2, accepted design)
+The accepted interactive prototype is `prototypes/develop-v2.html`, and the design record is `docs/ui/V2-DESIGN.md`.
+
+**Layout:**
+- the photo stage with a selectable surround (18% grey by default);
+- a calm right column: the **Live wheel** plus Light, Colour, Rendering, Detail and Optics cards, each summarising what
+  changed;
+- a compact **tone strip** (live histogram, five draggable zones) and **colour strip** (the photo's hue density, eight
+  evenly spaced draggable bands), side by side;
+- a full-width **edit river** (scrubbable history with pins and branches);
+- on ultrawide screens (aspect > 1.9), the strips and a **vertical** river move to a left column the same width as the
+  right one, and the stage buttons sit centred over the canvas in the top bar.
+
+**Touching the photo:**
+
+| Gesture on the photo | Effect |
+|---|---|
+| Drag ↕ | **tone touch**: the Basic zone (Blacks…Whites) under the pointer |
+| Shift + drag ↕ | **tone curve**: the region or point at that tone (planned, `docs/design/TONE-CURVE.md`) |
+| Drag ↔ | **colour touch**: saturation of the bands that make up that colour |
+| Ctrl + drag ↔ | colour touch: hue |
+| Shift + drag ↔ | colour touch: luminance |
+| Alt + any drag | fine adjustment |
+
+- **Feedback:** a readout appears at the pointer. **No mask is drawn while editing**; the Range toggle (Q) shows the
+  affected range on strip hover only.
+- **Hover markers:** hovering the photo marks the pixel's tone and colour on the strips.
+- **Touch sample** (Settings): Pixel, **3×3 (default)**, 5×5 or 10×10.
+  - Tone uses averaged linear brightness.
+  - Colour moves the bands **in the ratio of the colours under the pointer**.
+
+**Also:**
+- **Compare characters:** a canvas-filling 2×2 grid of real renders (AgX, Sigmoid, Filmic rgb, Base curve).
+- **The variation strip:** five real renders at −2…+2 steps.
+- **The inspector:** a magnifier readout of the pixel.
+- **Before/after:** a split view (Y), or hold `\`.
+- **Clipping view.**
+- **The Ctrl+K command bar.**
+- **Live wheel:** the photo's hue cloud and S/M/H grading handles, bound to colorbalancergb at full range, plus ChromaScope's six colour relationships
+  with advice that previews on hover and applies on click (end-to-end calibration planned, `docs/tasks/P5-04-…`).
+
+**In the Slint app** (`lx-app`): the v2 shell (stage 1) is built and committed as work in progress. Stage 2 fixes its
+verification failures and adds the hover markers, touch sampling and polish (`docs/tasks/P5-05-…`).
+
+## Engine status
+- **Live swaps** (`lx-pipe`): Rust exposure and sharpen run inside darktable's own pixelpipe, **bit-identical** to stock.
+- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for exposure,
+  sigmoid, sharpen, colorbalancergb, colorequal, rgbcurve, Base curve and the display encode.
+  - **Split point:** darktable's demosaiced image is cached once per photo.
+  - **Live GPU frames in the app** still need colorin and channelmixerrgb twins, because darktable runs exposure before
+    colorin and white balance (the ADR-002 correction). Until then the app renders through the bridge.
 
 ## Module port status
 
 | Module | Rust port vs darktable 5.6.2 |
 |---|---|
-| exposure, sharpen, sigmoid | **bit-exact** |
+| exposure, sharpen, sigmoid, rawprepare, temperature, colorin (matrix paths) | **bit-exact** |
 | AgX | **bit-exact**; one case is undefined in darktable itself |
 | ChromaScope core (`lx-chroma`) | **bit-identical** to the Python oracle |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
+| Filmic rgb | commit data exact 197/197; pixels 13/197 exact (being fixed) |
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
-| Filmic rgb | commit data bit-exact 197/197; pixels 13/197 exact (median residual 1.8e-6, max 0.5); escalated |
-| toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
-| rawprepare, temperature | **bit-exact** (23/23 + 29/29; 21/21 + 30/30), identical serial and threaded |
-| colorin (matrix paths) | **bit-exact** native Rust; the lcms2 fallback is not ported; one Canon matrix-derivation residual is documented |
-| RAW side: highlights, RCD demosaic | dossiers reviewed; oracle fixtures captured; highlights port in progress |
+| highlights | port in progress (opposed mode first) |
+| toneequal, channelmixerrgb | dossiers reviewed; oracle fixtures being captured |
+| RCD demosaic | dossier reviewed; fixtures captured |
 
-The ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
+All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
-**Efficiency vs darktable's best, M10 full resolution** (`docs/bench/BASELINE.md`, `docs/tasks/P4-12-result.md`):
+**Efficiency vs darktable's best, M10 full resolution, ms** (`docs/bench/BASELINE.md`, P4-12, P4-17):
 
-| Module | Ours | darktable's best |
-|---|---|---|
-| exposure | 15.8 ms | 16 ms |
-| sharpen | 23.9 ms | 50 ms |
-| sigmoid | 73 ms | 16 ms (OpenCL) |
-| colorbalancergb | 434 ms | 18 ms (OpenCL) |
-| exposure, **GPU twin** | **0.8 ms** | 17 ms (OpenCL) |
-| sigmoid, **GPU twin** | **0.8 ms** | 16 ms (OpenCL) |
-| sharpen, **GPU twin** | **1.4 ms** | 50 ms (OpenCL) |
-| colorbalancergb, **GPU twin** | **0.8 ms** | 18 ms (OpenCL) |
-| colorequal, **GPU twin** | 162 ms | 297 ms (OpenCL); optimisation next |
+| Module | Ours, CPU threaded | Ours, GPU twin | darktable's best |
+|---|---:|---:|---:|
+| exposure | 15.8 | **0.8** | 16 |
+| sharpen | 23.9 | **1.4** | 50 (OpenCL) |
+| sigmoid | 73 | **0.8** | 16 (OpenCL) |
+| colorbalancergb | 434 | **0.8** | 18 (OpenCL) |
+| colorequal | — | 162 (being optimised) | 297 (OpenCL) |
+| colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
 
 ## In progress
-- **The Develop UI v2 rebuild in Slint** (stage 1: layout, chrome and wiring) to the accepted prototype
-  `prototypes/develop-v2.html`.
-- **GPU twins:**
-  - sharpen, colorbalancergb, colorequal, rgbcurve and Base curve are done; their gates are approved;
-  - the AgX twin must be fixed at the slider endpoints;
-  - the colorequal twin needs optimising;
-  - colorin and channelmixerrgb twins are next.
-- **colorin is done** (bit-exact). The live GPU path now needs a colorin twin and a channelmixerrgb port and twin.
-- **RAW side:** rawprepare and temperature are done (bit-exact); highlights and RCD demosaic ports are next.
-- **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
-- **Filmic rgb:** pixel parity escalated to Grok.
-- **Queued, Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`): an accurate vectorscope, a measured
-  handle-to-darktable map, and recommendations proven to improve the relationship fit.
+- **UI:** Slint v2 stage 2.
+- **GPU:**
+  - the AgX twin at its slider endpoints;
+  - colorequal twin speed;
+  - a GPU memory budget;
+  - the rotated-frame regression;
+  - next, colorin and channelmixerrgb twins.
+- **Ports:**
+  - Filmic rgb pixel parity;
+  - highlights;
+  - toneequal and channelmixerrgb fixtures, then their ports;
+  - RCD demosaic.
+- **Design, decided:**
+  - **Tone curve** (`docs/design/TONE-CURVE.md`): Lightroom-style parametric, point and RGB controls on darktable's
+    rgbcurve engine (preserve-colour norms, independent RGB), using GreyCard's parametric maths.
+  - **Rendering profiles** (`docs/design/RENDERING-PROFILES.md`): after the ports.
+  - **Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`).
+
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.
-- `docs/ui/DEVELOP-UI.md`: the Develop UI definition and its principles.
+- `docs/ui/DEVELOP-UI.md` and `docs/ui/V2-DESIGN.md`: the Develop UI definition and the accepted v2 design.
 - `docs/ui/CONTROLS.md`: how every control maps to native parameters.
 - `docs/adr/`:
   - ADR-001: foundation;
-  - ADR-002: total efficiency, the output standard, and the per-module evaluation.
+  - ADR-002: total efficiency, the output standard, the module evaluation, and the corrected split point.
 - `docs/SOURCING.md`: what is ported from darktable, borrowed from GreyCard, or built here.
-- `docs/MIGRATION.md`: the Rust migration status board, and how the agents are routed.
+- `docs/MIGRATION.md`: the Rust migration status board and how the agents are routed.
 - `docs/PORTING.md`: the porting method (source dossier → faithful port → optimisation).
 - `docs/ports/`: the per-module source dossiers and fixture plans; `raw-side-plan.md` for decode and camera data.
-- `docs/design/RENDERING-PROFILES.md`: planned rendering profiles, for after the ports.
+- `docs/design/`: tone curve and rendering profiles.
 - `docs/bench/BASELINE.md`: the efficiency baseline against darktable.
-- `docs/THIRD_PARTY.md`: third-party code and its licences.
+- `docs/THIRD_PARTY.md`: third-party code, fonts and their licences.
 
 ## Layout
 - `luminexis/`: the Cargo workspace:
@@ -107,7 +140,7 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   (threading).
 - `tools/`: the oracle capture (`module_oracle`) and comparison tools.
 - `bench/`: the efficiency benchmark harness.
-- `prototypes/`: HTML UI prototypes (Develop, Library Space).
+- `prototypes/`: HTML UI prototypes (Develop v2, Library Space).
 - `spikes/`: the Phase 0 investigations.
 
 **Not in this repository:**
