@@ -139,3 +139,7 @@ workspace-write sandbox (cargo/rustc 1.100.1, `--offline`). The "no cargo in the
 **Owner rule (2026-12-15): Sol never runs above medium reasoning effort.** `~/.codex/config.toml` defaults to
 `model_reasoning_effort = "medium"`. Every Codex launch also passes `-c model_reasoning_effort=medium` explicitly, so a
 config change cannot raise it.
+
+**Routing lesson (2026-12-15, P4-59/P4-60):** Luna at medium effort stops after the first easy half of multi-step
+tasks: it skipped the shipped-side driver and the capture. **Give Luna single-step tasks** (one capture, one speed
+pass, or one runner job). Multi-step closure work (capture, then port, then transcribe) goes to Sol at medium.
