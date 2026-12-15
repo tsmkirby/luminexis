@@ -1,0 +1,305 @@
+[
+  {
+    "case": "history-defaults-and-presets",
+    "params": {
+      "versions": [
+        1,
+        2
+      ],
+      "migrationReject": [
+        0,
+        2,
+        3
+      ],
+      "mix": [
+        -2,
+        -1,
+        0,
+        0.5,
+        1,
+        2
+      ],
+      "octaves": [
+        0,
+        3,
+        6,
+        7,
+        8,
+        -1,
+        2147483647
+      ],
+      "presets": [
+        "coarse",
+        "denoise & sharpen",
+        "sharpen",
+        "denoise chroma",
+        "denoise",
+        "bloom",
+        "clarity",
+        "deblur large/medium/fine strength 1/2/3"
+      ],
+      "taps": [
+        "defaults-after-init",
+        "history-bytes",
+        "migration-status-size-version-bytes",
+        "piece-octaves",
+        "anchors",
+        "scale-count",
+        "post:atrous"
+      ]
+    },
+    "note": "Pack v1 as 244 bytes with distinct x/y and octaves; migration preserves the prefix and sets mix to 1. Hold ROI fixed while changing stored octaves."
+  },
+  {
+    "case": "curves",
+    "params": {
+      "channels": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "mix": [
+        -2,
+        -1,
+        0,
+        0.5,
+        1,
+        2
+      ],
+      "patterns": [
+        "default",
+        "asymmetric nonuniform x with distinct y",
+        "interior knots shifted by mix",
+        "x endpoints inside [0,1]",
+        "overshoot above 1 or below 0",
+        "duplicate and descending knots after mix"
+      ],
+      "probes": [
+        "each knot and both adjacent f32s",
+        "t below first and above last knot",
+        "clamped x/y edges",
+        "nonfinite anchors in isolation"
+      ],
+      "taps": [
+        "raw-and-mixed-anchors",
+        "tangents",
+        "selected-interval",
+        "hermite-coefficients",
+        "unclamped-and-clamped-y"
+      ]
+    },
+    "note": "Use direct curve-stage samples in addition to naturally reached t. Verify invalid order returns zero and mix=0 restores defaults."
+  },
+  {
+    "case": "roi-scales-and-threshold-power",
+    "params": {
+      "roiScales": [
+        0.125,
+        0.25,
+        0.5,
+        1,
+        2
+      ],
+      "iscales": [
+        0.5,
+        1,
+        2
+      ],
+      "dimensions": [
+        [
+          4,
+          4
+        ],
+        [
+          7,
+          9
+        ],
+        [
+          8,
+          8
+        ],
+        [
+          15,
+          17
+        ],
+        [
+          16,
+          17
+        ],
+        [
+          31,
+          33
+        ],
+        [
+          257,
+          193
+        ],
+        [
+          1025,
+          1025
+        ],
+        [
+          2600,
+          1100
+        ]
+      ],
+      "probes": [
+        "20% support limit and 513 cap",
+        "all eight candidate supports",
+        "t below, at, above 0 and 1",
+        "input short side 2^(k+2) and neighbors",
+        "threshold powers for 10 and 20 multipliers",
+        "GUI graph metadata versus process t"
+      ],
+      "taps": [
+        "input-roi-piece-full-dimensions",
+        "supp0-i0",
+        "supp-in-i-in-t",
+        "roi-cap-and-return-count",
+        "boost-threshold-sharpness"
+      ]
+    },
+    "note": "Choose source dimensions independently of tile dimensions and include discarded candidate coefficients. Include a ROI large enough for eight active scales."
+  },
+  {
+    "case": "eaw-decomposition-and-synthesis",
+    "params": {
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "threads": [
+        1,
+        2,
+        4,
+        16,
+        32
+      ],
+      "patterns": [
+        "flat",
+        "center/edge/corner impulses",
+        "hard vertical/horizontal steps",
+        "checkerboard",
+        "vary L only",
+        "vary a/b oppositely",
+        "vary lane 3 only",
+        "signed and HDR Lab"
+      ],
+      "probes": [
+        "first and last 2*m rows and columns",
+        "odd height with long and short interleave groups",
+        "positive/negative details at threshold and adjacent f32s",
+        "zero and nonzero thresholds",
+        "zero/unit/max boost",
+        "sharpness zero and maximum",
+        "exp cutoff neighbors"
+      ],
+      "taps": [
+        "row-permutation",
+        "25-taps",
+        "exp-arguments-and-bits",
+        "weight-sums",
+        "weighted-sums",
+        "base",
+        "detail",
+        "signed-thresholded-detail",
+        "accumulator-each-scale",
+        "residue",
+        "post:atrous"
+      ]
+    },
+    "note": "Capture lane 3 separately and use asymmetrical boosts and thresholds to expose CPU versus device accumulation order. Record CPU worker and device math configuration."
+  },
+  {
+    "case": "tile-support",
+    "params": {
+      "dimensions": [
+        [
+          129,
+          65
+        ],
+        [
+          257,
+          193
+        ],
+        [
+          513,
+          513
+        ]
+      ],
+      "tileOrigins": [
+        "odd and even x/y",
+        "outer edge"
+      ],
+      "roiScales": [
+        0.25,
+        0.5,
+        1,
+        2
+      ],
+      "halos": [
+        "0",
+        "stage radius",
+        "dependency radius minus 1",
+        "dependency radius",
+        "callback overlap",
+        "callback overlap plus 1"
+      ],
+      "taps": [
+        "full-and-per-tile-k",
+        "tiling-estimates",
+        "core-crop",
+        "full-frame-crop"
+      ]
+    },
+    "note": "Compare a crop that retains full-frame k with narrower tiles that reduce k. Use high-contrast structure across each seam."
+  },
+  {
+    "case": "zero-scale-faults-and-device-fallback",
+    "params": {
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          3,
+          7
+        ],
+        [
+          4,
+          4
+        ],
+        [
+          7,
+          7
+        ]
+      ],
+      "probes": [
+        "nonpositive scale count from ROI or t cutoff",
+        "overly small unscaled full extent",
+        "ROI scratch allocation failure",
+        "OpenCL temporary-image or enqueue failure",
+        "NaN/Inf and signed zero",
+        "exp argument outside signed integer domain"
+      ],
+      "taps": [
+        "computed-count",
+        "branch-or-error",
+        "fallback-copy-and-canaries",
+        "finite-bits-and-exception-classification"
+      ]
+    },
+    "note": "Use guarded isolated captures for undefined shifts/casts. Compare normal CL with framework fallback and record actual kernel selection; USE_NEW_CL is absent from baseline capture."
+  }
+]

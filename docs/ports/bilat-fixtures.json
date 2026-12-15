@@ -1,0 +1,375 @@
+[
+  {
+    "case": "history-and-commit",
+    "params": {
+      "versions": [
+        1,
+        2,
+        3
+      ],
+      "migrationReject": [
+        0,
+        3,
+        4
+      ],
+      "modes": [
+        0,
+        1,
+        2
+      ],
+      "presets": [
+        "clarity",
+        "HDR local tone-mapping"
+      ],
+      "taps": [
+        "default-bytes",
+        "serialized-history",
+        "migration-status-size-version-bytes",
+        "committed-fields",
+        "cl-ready",
+        "tiling-ready",
+        "post:bilat"
+      ]
+    },
+    "note": "Pack little-endian 12/16/20-byte blobs with distinct floats. v1 forces mode 0; v2 retains 0/1 and malformed 2; both set midtone .2f. v3 loads directly. Test atomics permitted and avoided."
+  },
+  {
+    "case": "grid-sizing-ties-and-limits",
+    "params": {
+      "mode": 0,
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          31,
+          33
+        ],
+        [
+          3001,
+          5
+        ],
+        [
+          5,
+          3001
+        ]
+      ],
+      "sigma_s": [
+        0,
+        0.25,
+        0.5,
+        0.75,
+        2,
+        100
+      ],
+      "sigma_r": [
+        1,
+        2,
+        4,
+        8,
+        20,
+        25,
+        100
+      ],
+      "probes": [
+        "half-integer provisional X/Y/Z rounding and adjacent f32",
+        "X/Y independent clamping at 4 and 3000",
+        "Z clamping at 4 and 50",
+        "ceil of final effective extent and adjacent f32"
+      ],
+      "taps": [
+        "rounded-and-clamped-xyz",
+        "effective-sigmas",
+        "reciprocals",
+        "xyz",
+        "slice-allocation-shape"
+      ]
+    },
+    "note": "Include transposed and asymmetric ROIs so the axis that sets effective S changes. Compare host geometry used by CPU and CL."
+  },
+  {
+    "case": "splat-blur-slice",
+    "params": {
+      "mode": 0,
+      "detail": [
+        -1,
+        0,
+        0.25,
+        1,
+        4
+      ],
+      "threads": [
+        1,
+        2,
+        4,
+        16
+      ],
+      "patterns": [
+        "constant",
+        "center and corner impulses",
+        "axis ramps",
+        "hard edge",
+        "signed and HDR Lab",
+        "varying lane 3"
+      ],
+      "probes": [
+        "grid integer and fractional points",
+        "neighboring f32 at lower/upper L extent",
+        "weights with fraction 0 and 1",
+        "spatial and range first two/interior/last two cells",
+        "overlapping, partial and empty thread slices"
+      ],
+      "taps": [
+        "pre:bilat",
+        "base-and-fractions",
+        "eight-contributions",
+        "private-slices",
+        "merged-grid",
+        "blur-x",
+        "blur-y",
+        "derivative-z",
+        "slice-sum",
+        "post:bilat"
+      ]
+    },
+    "note": "Capture L and the pass-through lanes. Probe negative L at detail zero and nonzero, and allocation-failure copy with an output prefill."
+  },
+  {
+    "case": "local-laplacian-pyramid",
+    "params": {
+      "mode": 1,
+      "dimensions": [
+        [
+          4,
+          4
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          7,
+          9
+        ],
+        [
+          8,
+          8
+        ],
+        [
+          9,
+          17
+        ],
+        [
+          31,
+          32
+        ],
+        [
+          32,
+          33
+        ],
+        [
+          63,
+          129
+        ],
+        [
+          65,
+          129
+        ]
+      ],
+      "midtone": [
+        0.001,
+        0.2,
+        0.5,
+        1
+      ],
+      "sigma_s": [
+        0,
+        0.5,
+        2,
+        100
+      ],
+      "sigma_r": [
+        0,
+        0.5,
+        3,
+        100
+      ],
+      "detail": [
+        -1,
+        0,
+        0.25,
+        1,
+        4
+      ],
+      "patterns": [
+        "flat",
+        "stripe",
+        "checkerboard",
+        "impulses",
+        "signed and HDR Lab",
+        "nonzero lane 3 with distinct output canary"
+      ],
+      "taps": [
+        "num-levels-last-padding",
+        "padded-input",
+        "unremapped-levels",
+        "six-anchors-and-remaps",
+        "six-gaussian-pyramids",
+        "exp-argument-and-bits",
+        "expanded-coarse",
+        "bands-and-bracket-blend",
+        "cropped-Labx"
+      ]
+    },
+    "note": "Cover power-of-two level changes, interior/tail reduction grouping, four expansion parities, asymmetric boundary replication, and threaded versus serial reduction threshold cw*ch>2000. Probe each anchor, c=0 and ±2*midtone (both adjacent f32s), outside first/last anchor and exponential clipping. Include independent shadow/highlight slopes and presets."
+  },
+  {
+    "case": "tile-and-scale",
+    "params": {
+      "modes": [
+        0,
+        1
+      ],
+      "roiScales": [
+        0.25,
+        0.5,
+        1,
+        2
+      ],
+      "iscales": [
+        0.5,
+        1,
+        2
+      ],
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "halos": [
+        "0",
+        "one below callback",
+        "callback",
+        "one above callback",
+        "larger than callback"
+      ],
+      "origins": [
+        "aligned x/y",
+        "one pixel shift on one or both axes",
+        "tile at full-image edge"
+      ],
+      "taps": [
+        "tiling-ready",
+        "factor-maxbuf-overlap",
+        "tile-rois",
+        "tile-effective-sigmas-or-depth",
+        "full-frame-crop",
+        "retained-tile-crop"
+      ]
+    },
+    "note": "Exercise both sides of iscale/roi.scale=1 and memory-driven tiling choice. Check the normal local-Laplacian tiling gate. A forced local-Laplacian crop is a diagnostic for pyramid phase, padding and level count."
+  },
+  {
+    "case": "device-path-and-fallback",
+    "params": {
+      "modes": [
+        0,
+        1
+      ],
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "conditions": [
+        "atomics allowed",
+        "atomics avoided",
+        "local group area below 256",
+        "odd rounded device extents",
+        "grid/image allocation or kernel error"
+      ],
+      "taps": [
+        "device-build-options-and-group-size",
+        "dispatch-status",
+        "stage-buffers",
+        "lane3",
+        "fallback-output"
+      ]
+    },
+    "note": "Repeat exact device cases to record atomic sum variability. Check CPU and CL lane 3 for local Laplacian separately."
+  },
+  {
+    "case": "isolated-boundaries",
+    "params": {
+      "modes": [
+        0,
+        1,
+        2
+      ],
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          9
+        ],
+        [
+          2,
+          2
+        ],
+        [
+          3,
+          9
+        ],
+        [
+          0,
+          4
+        ]
+      ],
+      "probes": [
+        "range sigma 0 or negative",
+        "midtone 0 or negative",
+        "NaN and infinities in parameters or input",
+        "positive and negative zero",
+        "initial padding allocation failure",
+        "later pyramid allocation failure"
+      ],
+      "taps": [
+        "status",
+        "allocation-stage",
+        "output-canaries",
+        "exception-classification"
+      ]
+    },
+    "note": "Use separate guarded oracle runs for undefined casts, indexing and shifts. Confirm no-write for CPU min dimension 1 and full copy on recoverable late allocation failure. Record CL single-level behavior by stage."
+  },
+  {
+    "case": "helper-preview-modes",
+    "params": {
+      "helper": "local_laplacian_internal",
+      "boundaryModes": [
+        0,
+        1,
+        2
+      ],
+      "probes": [
+        "record a full preview then read at fractional mip",
+        "coordinates outside full buffer",
+        "last-level-4 cap",
+        "inline diagnostic dumps disabled"
+      ],
+      "taps": [
+        "retained-preview-levels",
+        "padded-ROI",
+        "mip-indices-weight",
+        "coarse-replacement"
+      ]
+    },
+    "note": "Optional shared-helper coverage outside bilat normal dispatch. Module fixtures should verify the null boundary argument."
+  }
+]

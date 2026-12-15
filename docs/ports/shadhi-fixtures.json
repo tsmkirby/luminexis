@@ -1,0 +1,301 @@
+[
+  {
+    "case": "history-and-piece",
+    "params": {
+      "versions": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "migrationReject": [
+        0,
+        5,
+        6
+      ],
+      "radiusVariants": [
+        100,
+        -100,
+        0,
+        "-0"
+      ],
+      "algorithms": [
+        0,
+        1,
+        2
+      ],
+      "taps": [
+        "default-params",
+        "history",
+        "migration-status-size-version-bytes",
+        "committed-fields",
+        "cl-ready",
+        "post:shadhi"
+      ]
+    },
+    "note": "Pack distinct little-endian 28/36/40/44/48-byte histories. v1 tests sign and half strengths, v1–3 default low approximation, v4 preserves it; both signed zeros pick Gaussian. Check reserved2 retention in migrated history and omission from piece."
+  },
+  {
+    "case": "recursive-gaussian",
+    "params": {
+      "algorithm": 0,
+      "orders": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "radius": [
+        0.01,
+        0.1,
+        1,
+        100,
+        500
+      ],
+      "roiScales": [
+        0.125,
+        0.5,
+        1,
+        2
+      ],
+      "iscales": [
+        0.5,
+        1,
+        2
+      ],
+      "flags": [
+        0,
+        64,
+        127
+      ],
+      "dimensions": [
+        [
+          1,
+          1
+        ],
+        [
+          1,
+          9
+        ],
+        [
+          9,
+          1
+        ],
+        [
+          35,
+          33
+        ],
+        [
+          129,
+          65
+        ]
+      ],
+      "patterns": [
+        "constant",
+        "edge and center impulse",
+        "ramps",
+        "alternating chroma",
+        "signed and HDR Lab",
+        "varying lane 3"
+      ],
+      "taps": [
+        "sigma",
+        "alpha-e-e2",
+        "a0-a1-a2-a3-b1-b2-coefp-coefn",
+        "clamped-seeds",
+        "vertical-forward-plus-reverse",
+        "horizontal-forward-plus-reverse",
+        "post:shadhi"
+      ]
+    },
+    "note": "Include coefficient underflow/cancellation and order-2 zero denominator, default order branch, and CL comparison. Gaussian CPU lane 3 comes from the blur."
+  },
+  {
+    "case": "bilateral-base",
+    "params": {
+      "algorithm": 1,
+      "orders": [
+        0,
+        1,
+        2
+      ],
+      "radius": [
+        0.1,
+        0.5,
+        1,
+        100,
+        500
+      ],
+      "flags": [
+        0,
+        64,
+        128,
+        192,
+        127,
+        255
+      ],
+      "threads": [
+        1,
+        2,
+        4,
+        16
+      ],
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "taps": [
+        "grid-dimensions-and-sigmas",
+        "per-slice-splat",
+        "merged-grid",
+        "blur-x-y-z",
+        "base-L-and-lane3",
+        "mask",
+        "post:shadhi"
+      ]
+    },
+    "note": "Use the bilateral shared cases at requested range 100 and detail −1. Verify mask bit 128 changes mixing only and only for bilateral; Gaussian bit 64 is inactive in this mode. Include an atomics-disabled device fallback."
+  },
+  {
+    "case": "compression-overlay",
+    "params": {
+      "algorithms": [
+        0,
+        1
+      ],
+      "highlightAndShadowSlider": [
+        -100,
+        -86.60254,
+        -70.71068,
+        -50,
+        0,
+        50,
+        70.71068,
+        86.60254,
+        100
+      ],
+      "whitepoint": [
+        -10,
+        0,
+        10,
+        99,
+        100,
+        110
+      ],
+      "compress": [
+        -1,
+        0,
+        50,
+        98.99999,
+        99,
+        99.00001,
+        100
+      ],
+      "low_approximation": [
+        0,
+        0.000001,
+        0.01,
+        -0.01
+      ],
+      "chromaCorrections": [
+        -1,
+        0,
+        50,
+        100,
+        101
+      ],
+      "probes": [
+        "all 64 low-six-bit flag combinations",
+        "each mask bit alone and together",
+        "only highlights",
+        "only shadows",
+        "both passes",
+        "strength^2 around 0,1,2,3,4",
+        "m.L around 0,compress,1−compress and 1",
+        "la at ±low,.5,1±low and 1, including f32 neighbors",
+        "negative or HDR L and a/b saturation",
+        "positive and negative zero"
+      ],
+      "taps": [
+        "blur-and-mask-original",
+        "ta-tb-after-whitepoint",
+        "per-pass-xform",
+        "per-chunk-strength-opacity-la-lb-lref-href",
+        "L-after-pass-clamp",
+        "chroma-factor-and-clamped-values",
+        "post:shadhi"
+      ]
+    },
+    "note": "Use injected blur intermediates for exact branch probes in addition to end-to-end images. Cross mismatched highlight/shadow L flags to catch CPU shadow input clamp, and use zero transform with nonzero strength."
+  },
+  {
+    "case": "roi-device-and-tiling",
+    "params": {
+      "algorithms": [
+        0,
+        1
+      ],
+      "backends": [
+        "CPU",
+        "OpenCL"
+      ],
+      "roiScales": [
+        0.25,
+        0.5,
+        1,
+        2
+      ],
+      "iscales": [
+        0.5,
+        1,
+        2
+      ],
+      "origins": [
+        "even",
+        "odd",
+        "frame edge"
+      ],
+      "halos": [
+        "0",
+        "callback minus 1",
+        "callback",
+        "callback plus 1",
+        "larger halo"
+      ],
+      "taps": [
+        "tiling-overlap-factor-maxbuf",
+        "vertical-and-horizontal-base",
+        "full-frame-vs-tile-core",
+        "lane3-before-after-module-and-after-blend",
+        "device-build-options-status"
+      ]
+    },
+    "note": "Record recursive boundaries separately from grid phase. Probe la=1 for CL sign and differing lane 3 behavior. In a guarded direct call, vary input/output dimensions to verify the CPU/CL dimension contract."
+  },
+  {
+    "case": "isolated-input-and-failures",
+    "params": {
+      "algorithms": [
+        0,
+        1,
+        2
+      ],
+      "probes": [
+        "missing fourth input lane",
+        "blur allocation failure",
+        "CL duplicate image failure",
+        "nonfinite input and parameters",
+        "zero or nonfinite ROI scale",
+        "extreme or invalid sigma and low approximation"
+      ],
+      "taps": [
+        "dispatch-and-status",
+        "copied-lanes",
+        "output-canaries",
+        "exception-classification"
+      ]
+    },
+    "note": "Use isolated captures for invalid history and division/cast hazards. Verify CPU helper failures leave output prefill, and capture framework recovery separately."
+  }
+]
