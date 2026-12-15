@@ -25,7 +25,7 @@ fn slider_pointer_and_keyboard() {
     let (sx, sy, sw) = h.exposure_slider();
     assert!(sw > 100.0, "slider geometry not laid out: {sw}");
     let (cx, cy) = (sx + sw / 2.0, sy + 12.0);
-    let per_px = 10.0 / (sw as f64 - 12.0); // EV per pixel (registry range -5..5)
+    let per_px = 10.0 / (sw as f64 - 14.0); // EV per pixel (thumb travel = width - 14px thumb) (registry range -5..5)
     let settle = |h: &mut Headless| h.wait(T, |h| h.ctrl.settled()).expect("settle");
 
     // 1. drag +20 px (relative to the press point)

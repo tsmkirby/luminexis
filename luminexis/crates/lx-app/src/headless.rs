@@ -342,6 +342,26 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         h.pointer_up(x, y - 48.0);
         h.wait(timeout, |h| h.ctrl.settled())?;
     }
+
+    // P5-12: collapsed cards show only the header, one-line summary and count badge (the chevron turns down when open).
+    {
+        h.ui.set_light_open(false);
+        h.ui.set_colour_open(true);
+        h.ui.set_rendering_open(false);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        h.render();
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-12-panel-collapsed.png"), &rgb, h.size)?;
+        h.ui.set_colour_open(false);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        h.render();
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-12-panel-all-collapsed.png"), &rgb, h.size)?;
+        h.ui.set_light_open(true);
+        h.ui.set_colour_open(true);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        h.render();
+    }
     Ok(report)
 }
 

@@ -3,7 +3,7 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
+import { Pill, StagePills, Card, Chevron, Disclosure, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
 export { GradeHandle, BandDot, RiverNode, RollPhoto }
 
 export struct RowData {
@@ -27,27 +27,28 @@ export struct VariantTile {
 component PresetRow inherits Rectangle {
     in property <string> text;
     in property <bool> changed;
+    in property <bool> reduce-motion;
     callback prev();
     callback next();
     callback open-list();
-    height: Tokens.row-h;
+    height: 36px;
     HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 6px;
-        Rectangle { width: 8px; Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Tokens.focus; visible: root.changed; } }
-        Text { text: "White Bal."; width: 74px; color: root.changed ? Tokens.text : Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
+        spacing: 4px; padding-bottom: 8px;
+        // prototype select: bg1, line2 border, 7px radius
         Rectangle {
             horizontal-stretch: 1;
-            background: Tokens.bg-input; border-radius: 2px; border-width: 1px; border-color: Tokens.border;
-            Text { x: 8px; width: parent.width - 40px; text: root.text; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
-            Text { x: parent.width - 18px; text: "v"; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
-            TouchArea { clicked => { root.open-list(); } }
+            background: Tokens.bg-bar; border-radius: 7px; border-width: 1px;
+            border-color: sel-hit.has-hover ? Tokens.focus : Tokens.border-strong;
+            Text { x: 10px; width: parent.width - 36px; text: root.text; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
+            Chevron { x: parent.width - 20px; y: (parent.height - self.height) / 2; open: true; tint: Tokens.text-dim; reduce-motion: true; }
+            sel-hit := TouchArea { clicked => { root.open-list(); } }
         }
-        Rectangle { width: 22px; background: Tokens.bg-raised; border-radius: 2px;
-            Text { text: "<"; color: Tokens.text; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea { clicked => { root.prev(); } } }
-        Rectangle { width: 22px; background: Tokens.bg-raised; border-radius: 2px;
-            Text { text: ">"; color: Tokens.text; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea { clicked => { root.next(); } } }
+        Rectangle { width: 26px; background: pb.has-hover ? Tokens.bg-input : Tokens.bg-raised; border-radius: 7px; border-width: 1px; border-color: Tokens.border-strong;
+            Text { text: "‹"; color: Tokens.text; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+            pb := TouchArea { clicked => { root.prev(); } } }
+        Rectangle { width: 26px; background: nb.has-hover ? Tokens.bg-input : Tokens.bg-raised; border-radius: 7px; border-width: 1px; border-color: Tokens.border-strong;
+            Text { text: "›"; color: Tokens.text; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+            nb := TouchArea { clicked => { root.next(); } } }
     }
 }
 
@@ -147,8 +148,8 @@ export component MainWindow inherits Window {
     out property <length> wheel-y: live-wheel.dial-y;
     out property <length> wide-rail-width: root.left-width;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
-    property <bool> light-open: true;
-    property <bool> colour-open: true;
+    in-out property <bool> light-open: true;
+    in-out property <bool> colour-open: true;
     in property <string> light-summary;
     in property <string> colour-summary;
     in property <int> light-changed;
@@ -828,6 +829,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: start; padding: 10px; padding-bottom: 24px; spacing: 8px;
                     live-wheel := LiveWheel {
+                        reduce-motion: root.reduce-motion;
                         cloud: root.wheel-image; handles: root.grade-handles; enabled: root.has-image;
                         drag(n, x, y) => { root.grade-drag(n, x, y); }
                         finish(ok) => { root.grade-finish(ok); }
@@ -835,54 +837,38 @@ export component MainWindow inherits Window {
                         nudge(n, x, y, lum) => { root.grade-nudge(n, x, y, lum); }
                         value-entered(n, field, t) => { root.grade-value(n, field, t); }
                     }
-                    VerticalLayout {
-                        spacing: 0px;
-                        IntentHeader {
-                            label: "Light"; summary: root.light-summary; count: root.light-changed; open: root.light-open;
-                            activated => { root.light-open = !root.light-open; root.preset-open = false; }
+                    Card {
+                        label: "Light"; summary: root.light-summary; count: root.light-changed; open: root.light-open; reduce-motion: root.reduce-motion;
+                        activated => { root.light-open = !root.light-open; root.preset-open = false; }
+                        wb := PresetRow {
+                            text: root.preset-text; changed: root.preset-changed;
+                            prev => { root.preset-step(-1); }
+                            next => { root.preset-step(1); }
+                            open-list => { root.preset-open = !root.preset-open; }
                         }
-                        Rectangle {
-                            visible: root.light-open;
-                            height: root.light-open ? 9 * Tokens.row-h + 4px : 0px; clip: true;
-                            background: Tokens.bg-panel; border-radius: Tokens.radius;
-                            VerticalLayout {
-                                padding-bottom: 4px;
-                                wb := PresetRow {
-                                    text: root.preset-text; changed: root.preset-changed;
-                                    prev => { root.preset-step(-1); }
-                                    next => { root.preset-step(1); }
-                                    open-list => { root.preset-open = !root.preset-open; }
-                                }
-                                r0 := CtlRow { idx: 0; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r1 := CtlRow { idx: 1; d: root.rows[1]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            }
-                        }
+                        r0 := CtlRow { idx: 0; gradient: 1; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r1 := CtlRow { idx: 1; gradient: 2; d: root.rows[1]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                     }
-                    VerticalLayout {
-                        spacing: 0px;
-                        IntentHeader {
-                            label: "Colour"; summary: root.colour-summary; count: root.colour-changed; open: root.colour-open;
-                            activated => { root.colour-open = !root.colour-open; }
+                    Card {
+                        label: "Colour"; summary: root.colour-summary; count: root.colour-changed; open: root.colour-open; reduce-motion: root.reduce-motion;
+                        activated => { root.colour-open = !root.colour-open; }
+                        r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        Text {
+                            text: "Mixer · drag a band in the colour strip (↕ luminance, ↔ hue, wheel or Shift saturation) or drag on the photo";
+                            wrap: word-wrap; color: Tokens.text-disabled; font-size: 12px;
                         }
-                        Rectangle {
-                            visible: root.colour-open;
-                            height: root.colour-open ? 2 * Tokens.row-h : 0px; clip: true;
-                            background: Tokens.bg-panel;
-                            VerticalLayout {
-                                r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                                r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            }
-                        }
-                        if root.colour-open: HorizontalLayout {
-                            height: 44px; spacing: 4px;
+                        Rectangle { height: 6px; }
+                        HorizontalLayout {
+                            height: 32px; spacing: 4px;
                             for dot[n] in root.band-dots: Rectangle {
-                                background: dot.colour; border-radius: Tokens.radius;
+                                background: dot.colour; border-radius: 6px;
                                 accessible-role: slider; accessible-label: "Band colour";
                                 SatRing {
                                     visible: root.sat-active == n;
@@ -918,11 +904,11 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        if root.colour-open: RenderingAction {
-                            label: root.mixer-open ? "⌄  Precise values" : "›  Precise values";
+                        Disclosure {
+                            label: "Precise values"; open: root.mixer-open; reduce-motion: root.reduce-motion;
                             activated => { root.mixer-open = !root.mixer-open; }
                         }
-                        if root.colour-open && root.mixer-open: VerticalLayout {
+                        if root.mixer-open: VerticalLayout {
                             spacing: 4px; padding: 6px;
                             HorizontalLayout {
                                 Text { width: 74px; }
@@ -942,12 +928,10 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    rendering-header := IntentHeader {
-                        label: "Rendering"; summary: root.character-name; count: root.rendering-changed; open: root.rendering-open;
+                    rendering-header := Card {
+                        label: "Rendering"; summary: root.character-name; count: root.rendering-changed; open: root.rendering-open; reduce-motion: root.reduce-motion;
                         activated => { root.rendering-open = !root.rendering-open; }
-                    }
-                    if root.rendering-open: VerticalLayout {
-                        spacing: 3px;
+                        Rectangle { height: 2px; }
                         HorizontalLayout {
                             spacing: 4px; height: 28px;
                             for name[n] in root.character-labels: Pill {
@@ -959,8 +943,8 @@ export component MainWindow inherits Window {
                             label: root.compare-open ? "Close comparison (R)" : "Compare characters (R)";
                             enabled: root.has-image; activated => { root.compare-open-requested(); }
                         }
-                        RenderingAction {
-                            label: (root.advanced-open ? "v" : ">") + "  Advanced";
+                        Disclosure {
+                            label: "Advanced"; open: root.advanced-open; reduce-motion: root.reduce-motion;
                             activated => { root.advanced-open = !root.advanced-open; }
                         }
                         if root.rendering-open && root.advanced-open && root.character-index != 1: Text {
@@ -977,8 +961,8 @@ export component MainWindow inherits Window {
                                 c-reset(i) => { root.rendering-reset(i); }
                                 c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
                             }
-                            RenderingAction {
-                                label: (root.primaries-open ? "v" : ">") + "  Primaries";
+                            Disclosure {
+                                label: "Primaries"; open: root.primaries-open; reduce-motion: root.reduce-motion;
                                 activated => { root.primaries-open = !root.primaries-open; }
                             }
                             if root.primaries-open: VerticalLayout {
@@ -992,8 +976,8 @@ export component MainWindow inherits Window {
                                     c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
                                 }
                             }
-                            RenderingAction {
-                                label: (root.luminance-open ? "v" : ">") + "  Display luminance";
+                            Disclosure {
+                                label: "Display luminance"; open: root.luminance-open; reduce-motion: root.reduce-motion;
                                 activated => { root.luminance-open = !root.luminance-open; }
                             }
                             if root.luminance-open: VerticalLayout {
@@ -1008,13 +992,13 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    IntentHeader { label: "Detail"; summary: "Sharpening and noise reduction"; enabled: false; }
-                    IntentHeader { label: "Optics"; summary: "Lens corrections and geometry"; enabled: false; }
+                    Card { label: "Detail"; summary: "Sharpening and noise reduction"; enabled: false; reduce-motion: root.reduce-motion; }
+                    Card { label: "Optics"; summary: "Lens corrections and geometry"; enabled: false; reduce-motion: root.reduce-motion; }
                 }
             }
                     if root.preset-open: Rectangle {
-                        x: 98px; y: clamp(wb.absolute-position.y - sidebar.absolute-position.y + wb.height, 0px, sidebar.height - self.height);
-                        width: parent.width - 104px - 66px;
+                        x: 23px; y: clamp(wb.absolute-position.y - sidebar.absolute-position.y + wb.height - 8px, 0px, sidebar.height - self.height);
+                        width: parent.width - 23px - 23px - 60px;
                         height: root.preset-labels.length * 24px + 2px;
                         background: Tokens.bg-raised;
                         border-width: 1px; border-color: Tokens.focus; border-radius: 3px;

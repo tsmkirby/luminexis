@@ -62,6 +62,7 @@ export component ParamSlider inherits Rectangle {
     in property <bool> enabled: true;
     in property <float> step: 0.05;   // arrow-key / wheel step; Shift x10, Alt x0.1
     in property <bool> discrete;
+    in property <int> gradient;   // 0 plain, 1 Temp (blue to amber), 2 Tint (green to magenta)
     out property <bool> dragging;
     out property <bool> focused: fs.has-focus;
     out property <length> ax: root.absolute-position.x;
@@ -78,34 +79,41 @@ export component ParamSlider inherits Rectangle {
     property <float> frac: max(0, min(1, (shown - minimum) / (maximum - minimum)));
     property <float> nfrac: max(0, min(1, (neutral - minimum) / (maximum - minimum)));
     height: Tokens.row-h;
+    // track (prototype: 2px, bg4; Temp and Tint carry colour gradients)
     Rectangle {
-        y: (parent.height - 4px) / 2;
-        height: 4px;
-        border-radius: 2px;
-        background: root.enabled ? Tokens.bg-input : #202020;
-    }
-    if root.enabled: Rectangle {
-        x: min(root.frac, root.nfrac) * (root.width - 12px) + 6px;
         y: (parent.height - 2px) / 2;
-        width: abs(root.frac - root.nfrac) * (root.width - 12px); height: 2px;
+        height: 2px;
+        border-radius: 2px;
+        background: !root.enabled ? #202020
+            : root.gradient == 1 ? @linear-gradient(90deg, #7a8cff 0%, #5ec8e5 25%, #7bd389 50%, #ffd166 75%, #ff9f5a 100%)
+            : root.gradient == 2 ? @linear-gradient(90deg, #55c46a 0%, #c45ec8 100%)
+            : Tokens.bg-input;
+    }
+    if root.enabled && root.gradient == 0: Rectangle {
+        x: min(root.frac, root.nfrac) * (root.width - 14px) + 7px;
+        y: (parent.height - 2px) / 2;
+        width: abs(root.frac - root.nfrac) * (root.width - 14px); height: 2px;
         border-radius: 1px; background: Tokens.focus;
     }
-    // neutral tick
+    // zero tick
     Rectangle {
-        x: root.nfrac * (root.width - 12px) + 5px;
-        y: (parent.height - 12px) / 2;
-        width: 2px;
-        height: 12px;
-        background: root.enabled ? Tokens.text-dim : Tokens.text-disabled;
+        x: root.nfrac * (root.width - 14px) + 6.5px;
+        y: (parent.height - 10px) / 2;
+        width: 1px;
+        height: 10px;
+        background: root.gradient == 0 ? Tokens.border-strong : #ffffff55;
     }
-    // thumb
+    // thumb (prototype: 14px, #f2f2f2, soft shadow, grows slightly on hover or drag)
     Rectangle {
-        x: root.frac * (root.width - 12px);
-        y: (parent.height - 12px) / 2;
-        width: 12px;
-        height: 12px;
-        border-radius: 6px;
-        background: !root.enabled ? Tokens.text-disabled : (root.dragging ? Tokens.focus : Tokens.text);
+        property <length> d: root.dragging || hover-area.has-hover ? 16px : 14px;
+        x: root.frac * (root.width - 14px) + 7px - self.d / 2;
+        y: (parent.height - self.d) / 2;
+        width: self.d;
+        height: self.d;
+        border-radius: self.d / 2;
+        background: !root.enabled ? Tokens.text-disabled : #f2f2f2;
+        drop-shadow-color: #00000080; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px;
+        animate width, height, x, y { duration: 100ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
     }
     // keyboard focus ring (shape, not colour only: a 2px underline)
     if root.focused: Rectangle {
@@ -133,7 +141,8 @@ export component ParamSlider inherits Rectangle {
             reject
         }
     }
-    if root.enabled: TouchArea {
+    hover-area := TouchArea {
+        enabled: root.enabled;
         scroll-event(e) => {
             // Wheel adjusts only when the slider has keyboard focus.
             if (!fs.has-focus || e.delta-y == 0) { return reject; }
@@ -151,7 +160,7 @@ export component ParamSlider inherits Rectangle {
                 root.last-x = self.mouse-x;
             } else if (e.kind == PointerEventKind.move && root.dragging) {
                 root.drag-value = max(root.minimum, min(root.maximum,
-                    root.drag-value + (self.mouse-x - root.last-x) / (root.width - 12px)
+                    root.drag-value + (self.mouse-x - root.last-x) / (root.width - 14px)
                     * (root.maximum - root.minimum) * (e.modifiers.alt ? 0.1 : 1.0)));
                 root.last-x = self.mouse-x;
                 root.moved = true;
@@ -177,8 +186,8 @@ export component ParamRow inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> changed;
     in property <float> step: 0.05;
-    in property <length> label-width: 74px;
-    in property <length> value-width: 56px;
+    in property <length> label-width: 84px;
+    in property <length> value-width: 58px;
     in property <bool> discrete;
     in property <[string]> choices;
     out property <length> slider-x: sl.ax;
@@ -191,28 +200,24 @@ export component ParamRow inherits Rectangle {
     callback typed(string);
     height: Tokens.row-h;
     public function focus-slider() { sl.focus-slider(); }
+    in property <int> gradient;
+    // changed-dot sits in the card's left padding (prototype); the label also turns bright, never colour only
+    if root.changed: Rectangle {
+        x: -9px; y: (root.height - 5px) / 2; width: 5px; height: 5px; border-radius: 2.5px; background: Tokens.focus;
+    }
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 6px;
-        // changed-dot (dot + the label turns bright; never colour only)
-        Rectangle {
-            width: 8px;
-            Rectangle {
-                width: 6px; height: 6px; border-radius: 3px;
-                background: Tokens.focus;
-                visible: root.changed;
-            }
-        }
+        spacing: 10px;
         Text {
             text: root.label;
             width: root.label-width;
             color: !root.enabled ? Tokens.text-disabled : (root.changed ? Tokens.text : Tokens.text-dim);
             font-size: Tokens.fs;
             vertical-alignment: center;
+            overflow: elide;
         }
         sl := ParamSlider {
             horizontal-stretch: 1;
+            gradient: root.gradient;
             step: root.step;
             discrete: root.discrete;
             minimum: root.minimum;
@@ -227,16 +232,18 @@ export component ParamRow inherits Rectangle {
         }
         if root.enabled: Rectangle {
             width: root.value-width;
+            Rectangle {
+            y: (parent.height - 24px) / 2; height: 24px;
             background: Tokens.bg-bar;
-            border-radius: Tokens.radius;
+            border-radius: 6px;
             border-width: 1px;
-            border-color: ti.has-focus ? Tokens.focus : Tokens.border;
+            border-color: ti.has-focus ? Tokens.focus : transparent;
             property <string> shown: root.text;
             // typing breaks the TextInput's text binding; re-sync when the controller sets a new text
             changed shown => { ti.text = self.shown; }
             ti := TextInput {
-                x: 4px;
-                width: parent.width - (root.choices.length > 0 ? 23px : 8px);
+                x: 7px;
+                width: parent.width - (root.choices.length > 0 ? 26px : 14px);
                 text: root.text;
                 color: Tokens.text;
                 font-size: 12px;
@@ -278,6 +285,7 @@ export component ParamRow inherits Rectangle {
                         }
                     }
                 }
+            }
             }
         }
         if !root.enabled: Text {

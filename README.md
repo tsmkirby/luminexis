@@ -43,11 +43,15 @@ other two are the real app (`lx-app`, Slint, rendering through darktable). Sampl
 
 | Real app: edits shown on both strips (at rest) | Real app: adjusting Blue's saturation (ring) |
 |---|---|
-| ![Tone edits on the tone strip; colour edits shown by the dots' positions and colours and by the panel swatches](docs/readme/app-strip-edits-v2.png) | ![Saturation ring on the strip dot and the panel swatch while adjusting, with the hover readout](docs/readme/app-sat-adjust.png) |
+| ![Tone edits on the tone strip; colour edits shown by the dots' positions and colours and by the panel swatches](docs/readme/app-v3-strip-edits.png) | ![Saturation ring on the strip dot and the panel swatch while adjusting, with the hover readout](docs/readme/app-v3-sat-adjust.png) |
 
 | Real app: colour touch (Red saturation) | Real app: tone touch (Shadows) |
 |---|---|
-| ![Colour touch in progress on the photo](docs/readme/app-colour-touch-v2.png) | ![Tone touch in progress on the photo](docs/readme/app-tone-touch-v2.png) |
+| ![Colour touch in progress on the photo](docs/readme/app-v3-colour-touch.png) | ![Tone touch in progress on the photo](docs/readme/app-v3-tone-touch.png) |
+
+| Real app: collapsible cards (chevron, summary of changes, change count) |
+|---|
+| ![Light and Rendering collapsed to their summaries, Colour open with its swatches](docs/readme/app-v3-panels-collapsed.png) |
 
 The colour strip is manipulated directly: drag a band's dot up or down for luminance, left or right to move its hue
 toward the neighbouring colour, and use the wheel or Shift for saturation. A ring shows only while saturation is being

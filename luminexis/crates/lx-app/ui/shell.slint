@@ -56,37 +56,102 @@ export component StagePills inherits HorizontalLayout {
     Pill { label: (root.compact ? "" : "Surround · ") + (root.surround == 0 ? "Black" : root.surround == 2 ? "White" : "18% grey"); activated => { root.action(5); } }
 }
 
-export component IntentHeader inherits Rectangle {
+// Chevron that points right when closed and rotates to point down when open (prototype .chev).
+export component Chevron inherits Rectangle {
+    in property <bool> open;
+    in property <bool> reduce-motion;
+    in property <brush> tint: Tokens.text-disabled;
+    width: 10px; height: 10px;
+    // Cross-fade between the right-pointing and down-pointing glyphs (the 90 degree turn of the prototype's .chev).
+    Image {
+        x: 1px; y: 0px; width: 8px; height: 10px; source: @image-url("icons/chevron.svg"); colorize: root.tint;
+        opacity: root.open ? 0.0 : 1.0;
+        animate opacity { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+    }
+    Image {
+        x: 0px; y: 1px; width: 10px; height: 8px; source: @image-url("icons/chevron-down.svg"); colorize: root.tint;
+        opacity: root.open ? 1.0 : 0.0;
+        animate opacity { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+    }
+}
+
+// Prototype .card: header (chevron, title, one-line summary, changed-count) over an animated-height body.
+export component Card inherits Rectangle {
     in property <string> label;
     in property <string> summary;
     in property <int> count;
     in property <bool> open;
     in property <bool> enabled: true;
+    in property <bool> reduce-motion;
     callback activated();
-    height: 55px;
-    border-radius: Tokens.overlay-radius;
+    property <length> body-h: root.open && root.enabled ? body-content.preferred-height + 12px : 0px;
+    height: head.height + body.height + 2px;
+    border-radius: 12px;
     border-width: 1px;
-    border-color: header-focus.has-focus ? Tokens.focus : Tokens.border;
-    background: hit.has-hover && root.enabled ? Tokens.bg-raised : Tokens.bg-panel;
-    Text { x: 12px; y: 10px; text: root.enabled ? (root.open ? "⌄" : "›") : "·"; color: Tokens.text-disabled; }
-    Text { x: 34px; y: 9px; text: root.label; color: root.enabled ? Tokens.text : Tokens.text-dim; font-weight: 600; }
-    Text {
-        x: 34px; y: 30px; width: parent.width - 46px; text: root.summary;
-        color: root.count > 0 ? Tokens.text-dim : Tokens.text-disabled;
-        font-family: Tokens.number-font; font-size: 11px; overflow: elide;
+    border-color: Tokens.border;
+    background: Tokens.bg-panel;
+    opacity: root.enabled ? 1.0 : 0.55;
+    head := Rectangle {
+        y: 0px; height: 56px;
+        border-radius: 12px;
+        background: hit.has-hover && root.enabled ? #ffffff08 : transparent;
+        border-width: header-focus.has-focus ? 2px : 0px;
+        border-color: Tokens.focus;
+        Chevron {
+            x: 12px; y: 13px; open: root.open && root.enabled; reduce-motion: root.reduce-motion;
+        }
+        Text { x: 38px; y: 9px; text: root.label; color: Tokens.text; font-weight: 600; font-size: 13.5px; }
+        Text {
+            x: 38px; y: 31px; width: parent.width - 50px; text: root.summary;
+            color: root.count > 0 ? Tokens.text-dim : Tokens.text-disabled;
+            font-family: Tokens.number-font; font-size: 11.5px; overflow: elide;
+        }
+        if root.count > 0: Text {
+            x: parent.width - self.width - 12px; y: 11px; width: self.preferred-width;
+            text: root.count; font-family: Tokens.number-font; font-size: 11px; color: Tokens.focus;
+        }
+        header-focus := FocusScope {
+            enabled: root.enabled;
+            key-pressed(e) => {
+                if (e.text == Key.Return || e.text == " ") { root.activated(); return accept; }
+                reject
+            }
+        }
+        hit := TouchArea { enabled: root.enabled; clicked => { header-focus.focus(); root.activated(); } }
     }
-    if root.count > 0: Text {
-        x: parent.width - self.width - 12px; y: 10px; width: self.preferred-width;
-        text: "● " + root.count; font-family: Tokens.number-font; font-size: 11px; color: Tokens.focus;
+    body := Rectangle {
+        y: head.height; height: root.body-h; clip: true;
+        visible: self.height > 0px;
+        animate height { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
+        body-content := VerticalLayout {
+            y: 2px; x: 12px; width: parent.width - 24px; height: self.preferred-height; spacing: 2px;
+            @children
+        }
     }
-    header-focus := FocusScope {
+}
+
+// Prototype disclosure ("Precise values", "Grading values", ...): the same rotating chevron, on a plain row.
+export component Disclosure inherits Rectangle {
+    in property <string> label;
+    in property <bool> open;
+    in property <bool> enabled: true;
+    in property <bool> reduce-motion;
+    callback activated();
+    height: 28px;
+    border-radius: Tokens.radius;
+    background: hit.has-hover ? #ffffff0a : transparent;
+    border-width: df.has-focus ? 1px : 0px;
+    border-color: Tokens.focus;
+    Chevron { x: 4px; y: 9px; open: root.open; reduce-motion: root.reduce-motion; }
+    Text { x: 22px; text: root.label; color: root.enabled ? Tokens.text-dim : Tokens.text-disabled; font-size: 12.5px; vertical-alignment: center; }
+    df := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == Key.Return || e.text == " ") { root.activated(); return accept; }
             reject
         }
     }
-    hit := TouchArea { enabled: root.enabled; clicked => { header-focus.focus(); root.activated(); } }
+    hit := TouchArea { enabled: root.enabled; clicked => { df.focus(); root.activated(); } }
 }
 
 export component NumberField inherits Rectangle {
@@ -123,13 +188,14 @@ export component LiveWheel inherits Rectangle {
     out property <length> dial-x: dial.absolute-position.x;
     out property <length> dial-y: dial.absolute-position.y;
     in-out property <bool> values-open;
+    in property <bool> reduce-motion;
     callback drag(int, float, float);
     callback finish(bool);
     callback reset(int);
     callback nudge(int, int, int, bool);
     callback value-entered(int, int, string);
     height: content.preferred-height;
-    background: Tokens.bg-panel; border-radius: Tokens.overlay-radius; border-width: 1px; border-color: Tokens.border;
+    background: Tokens.bg-panel; border-radius: 12px; border-width: 1px; border-color: Tokens.border;
     content := VerticalLayout {
         padding: 12px; spacing: 6px;
         HorizontalLayout {
@@ -192,7 +258,7 @@ export component LiveWheel inherits Rectangle {
             Text { x: 8px; text: "◇  Harmony"; color: Tokens.advice; font-size: 12px; vertical-alignment: center; }
             Text { x: 100px; text: "Relationship fitting unavailable"; color: Tokens.text-dim; font-size: 11px; vertical-alignment: center; }
         }
-        Pill { label: root.values-open ? "⌄ Grading values" : "› Grading values"; rounded: false; activated => { root.values-open = !root.values-open; } }
+        Disclosure { label: "Grading values"; open: root.values-open; reduce-motion: root.reduce-motion; activated => { root.values-open = !root.values-open; } }
         if root.values-open: VerticalLayout {
             spacing: 4px;
             HorizontalLayout {
