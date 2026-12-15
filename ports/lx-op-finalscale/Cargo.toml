@@ -1,0 +1,13 @@
+[package]
+name = "lx-op-finalscale"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "CPU port of darktable 5.6.2 iop/finalscale.c and common/interpolation.c (final scale into output size)"
+
+[dependencies]
+lx-par = { path = "../lx-par" }
+
+[dev-dependencies]
+serde_json = "1"

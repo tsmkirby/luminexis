@@ -85,6 +85,8 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
+| colorout (matrix/LUT) | **bit-exact** on the LUT path; the ≥ 1 extrapolation arm is 1 ulp on 10% of lanes because of a capture-bridge layout bug (being fixed); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
 | RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to 1.2% of reconstructed lanes differing (max 20 ULP), lane-keyed transcription continuing; 67 ms vs dt 43 ms |
 
@@ -112,7 +114,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **GPU:**
   - colorequal at full resolution (52–63 ms, target 40);
   - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed parallelised; channelmixerrgb and toneequal twins next;
-  - finalscale and colorout ports next (flip, crop, gamma done).
+  - default-on batch ported (flip, crop, gamma, finalscale, colorout); colorout's last residuals being closed.
 - **Ports:**
   - Filmic rgb pixel parity;
   - highlights: the remaining modes;
