@@ -51,3 +51,11 @@ The dossier is reviewed (by Opus) before porting starts.
 - **Optimisation:** Grok.
 - **Review and tolerance decisions:** Opus, with Sol as independent numerics verifier.
 - **Source inventories and call-site maps:** Haiku.
+
+## The shipped object is the oracle (Opus, 2026-12-15)
+- **Gate references:** when a module is built with `-ffast-math` (or is vectorised), its gates compare against the
+  **shipped** darktable build: fixture captures, or a C reference compiled with the exact shipped command, proven
+  byte-identical where possible. A strict-IEEE rebuild of the source is never a gate reference.
+- **Transcribing the lowering is allowed** (precedents: colorin `mat3inv`, channelmixerrgb, RCD) when it is recovered
+  from evidence (disassembly, `-fdump-tree-optimized` GIMPLE, ablation of flags) and verified lane for lane. Guessing a
+  lowering without that evidence is not allowed.
