@@ -5232,8 +5232,11 @@ fn capture_co_threads(ext: &Ext, id: i32, c: &Case, dir: &PathBuf, ver: u32) -> 
                                 let lane3: Vec<f32> = out.iter().skip(3).step_by(4).copied().collect();
                                 let lo = lane3.iter().fold(f32::INFINITY, |a, b| if *b < a { *b } else { a });
                                 let hi = lane3.iter().fold(f32::NEG_INFINITY, |a, b| if *b > a { *b } else { a });
+                                // P4-45: the piece's own inverse and fit triple, so the
+                                // extrapolation path has an oracle beside the pixels it produced.
+                                let (pj, _) = piece_profile(ext, id, &cfg, 4);
                                 let extra = format!(
-                                    "{}, {}, \"lane3\": {{\"distinct\": {}, \
+                                    "{}, {}, {pj}, \"lane3\": {{\"distinct\": {}, \
                                      \"min\": {}, \"max\": {}, \"census\": {}}}",
                                     proc_json(&p),
                                     commit_json(&do_commit(ext, id, "colorout", &cfg, 0)?),

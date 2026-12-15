@@ -15,6 +15,20 @@
 //! - the two CPU pixel paths: the matrix pass and the tone-curve second pass (`COUT:360-486`);
 //! - the Lab copy-through and the format guard (`COUT:521-546`, `imageop.c:3950-3989`).
 //!
+//! # Both CPU paths are bit-exact (P4-45)
+//!
+//! Every lane of the matrix path and of the tone-curve pass now matches the capture at tolerance 0,
+//! including the extrapolation arm (`dt_iop_eval_exp` for a channel value at or above 1) that P4-41
+//! could only bound. Two things had to be recovered, and neither was the arithmetic of the port:
+//!
+//! * the captured fit triple was missing from the fixture, because the oracle bridge's copy of this
+//!   module's file-private piece struct spelled `cmatrix` as a plain `float[4][4]` instead of the
+//!   real `dt_colormatrix_t`, whose `DT_ALIGNED_ARRAY` is `aligned(64)`. Every field behind it was
+//!   read fourteen floats early. With the layout fixed, [`estimate_unbounded`]'s `logf(a)/logf(b)`
+//!   turns out to be a reciprocal multiply, and every nonlinear built-in's triple reproduces;
+//! * the PQ and HLG shapers were darktable's own `-ffast-math` sampling grid, not lcms' `pow`, and
+//!   [`colorspaces::transfer_table`] transcribes it. All nine nonlinear shapers are now exact.
+//!
 //! # Not ported, and reported as such
 //!
 //! The lcms2 pixel transform (`cmsCreateProofingTransform` + `cmsDoTransform`), soft proofing,
@@ -45,8 +59,9 @@ pub mod colorspaces;
 
 pub use colorspaces::{
     builtin_colorants, builtin_curve, builtin_spec, curve_table16_for_residual, eval_parametric,
-    mat3sseinv_pad, reversed_shaper, transpose_3xsse, Colorants, CurveSpec, Intent, NotPorted, ProfileMode,
-    ProfileType, SampledTransfer, ICC_LEN, ICC_LEN_V4, INVALID_MATRIX, LUT_SAMPLES, MODULE_VERSION,
+    mat3sseinv_pad, reversed_shaper, source_text_table16, transfer_table, transpose_3xsse, Colorants,
+    CurveSpec, Intent, NotPorted, ProfileMode, ProfileType, SampledTransfer, ICC_LEN, ICC_LEN_V4,
+    INVALID_MATRIX, LUT_SAMPLES, MODULE_VERSION,
 };
 pub use lx_par::threads as kernel_threads;
 
@@ -407,6 +422,23 @@ pub struct OutputMatrix {
 ///
 /// The sample values come from `_lerp_u_lut`, whose clamp is `CLAMPS(v*(n-1), 0, n-1)` and whose
 /// lower tap index is clamped to `n-2`.
+///
+/// # The shipped lowering, recovered in P4-45
+///
+/// Now that the bridge records the real `unbounded_coeffs` (see `P4-41-result.md`), the triple is
+/// an oracle rather than a guess, and it is `0x3ee1ae78` for the sRGB curve — a *third* value, not
+/// the two P4-41 could distinguish. Two lowerings produce it, both from `-ffast-math`'s
+/// `-freciprocal-math`:
+///
+/// * each term is `logf(y/y0) * (1/logf(x/x0))`, not a division. The third term's logarithm ratio
+///   is `bd3df019 / bdd7c745`, which divides to `0x3ee157bf` and multiplies to `0x3ee157be`; with
+///   the division the sum is one ulp high and `g` comes out `0x3ee1ae79`;
+/// * `g *= 1.0f / cnt` is the source's own form and is kept as written. For `cnt == 3` it gives
+///   the same bits as a division on all twelve built-ins, so the capture cannot separate the two
+///   here, and the source text wins.
+///
+/// The twelve built-in shapers' triples are asserted bit for bit by `tests/gate1.rs`, which is what
+/// pins both facts.
 pub fn estimate_unbounded(lut: &[f32]) -> [f32; 3] {
     let x = [0.7f32, 0.8, 0.9, 1.0];
     let mut y = [0.0f32; 4];
@@ -421,17 +453,13 @@ pub fn estimate_unbounded(lut: &[f32]) -> [f32; 3] {
         let yy = y[k] / y0;
         let xx = x[k] / x0;
         if yy > 0.0 && xx > 0.0 {
-            g += crt::log(y[k] / y0) / crt::log(x[k] / x0);
+            // `-ffast-math` turns `logf(a) / logf(b)` into `logf(a) * (1 / logf(b))`.
+            g += crt::log(y[k] / y0) * (1.0 / crt::log(x[k] / x0));
             cnt += 1.0;
         }
     }
     if cnt != 0.0 {
-        // The source writes `g *= 1.0f / cnt`. Under `-ffast-math` the shipped build divides by
-        // `cnt` instead, and the two disagree in the last bit of `g` whenever `1/cnt` is inexact:
-        // the sRGB curve's `g` is `0x3ee1ae79` here against `0x3ee1ae7a` from the reciprocal, and
-        // the capture's `dt_iop_eval_exp` lane (`thread-tiles-and-lane-three-t1i0-257x193`, pixel
-        // 886, channel 2) is only reproduced by the division.
-        g /= cnt;
+        g *= 1.0 / cnt;
     } else {
         g = 1.0;
     }
@@ -729,7 +757,54 @@ pub fn resolve(req: ProfileType, found: bool, force_lcms2: bool) -> Resolution {
 
 /// Commit a built-in output profile the way `commit_params` + `dt_ioppr_set_pipe_output_profile_info`
 /// leave the piece.
+///
+/// `found` is the registry lookup's answer, and it is not the same for all twelve built-ins: XYZ and
+/// Lab are registered for output only under `allow_lab_output` (`CS:1563-1573`), whose installed
+/// default is false (`darktableconfig.xml.in`). With the default, an XYZ request finds nothing and
+/// takes `COUT:648-656`'s sRGB substitution.
 pub fn commit(t: ProfileType, intent: Intent) -> Result<Piece, BuildError> {
+    commit_requested(t, output_registered(t), intent)
+}
+
+/// Whether `dt_colorspaces_get_profile(t, "", OUT|DISPLAY|DISPLAY2)` can match, with
+/// `allow_lab_output = false`.
+///
+/// The output-capable registrations are `CS:1478-1585`; XYZ and Lab sit there too but with
+/// `dt_conf_get_bool("allow_lab_output") ? ++out_pos : -1`, and the default is false.
+pub fn output_registered(t: ProfileType) -> bool {
+    !matches!(t, ProfileType::Xyz | ProfileType::Lab | ProfileType::File)
+}
+
+/// The same, with `commit_params`'s registry lookup spelled out.
+///
+/// `dt_colorspaces_get_profile(out_type, out_filename, OUT|DISPLAY|DISPLAY2)` (`COUT:637-657`) can
+/// miss, and `COUT:648-656` then substitutes the built-in sRGB profile *for the matrix and the
+/// curves* while `d->type` keeps the requested type — it is assigned at `COUT:621`, before the
+/// lookup. So a requested profile that is registered for input only (XYZ and Lab are, under
+/// `allow_lab_output = false`, `CS:1563-1573`) still reaches the matrix path, with sRGB's inverse
+/// and shapers, and reports `piece.type == 5` or `6`. P4-45's re-capture is where that became
+/// visible: the XYZ rows carry sRGB's `0x4048974e` inverse and a zero `lut[0][0]`, and their pixel
+/// buffers are byte-identical to the sRGB rows'.
+///
+/// Lab is the exception the source special-cases at `COUT:621-627`: it returns before the lookup, so
+/// it is a four-lane copy and has no matrix at all.
+pub fn commit_requested(requested: ProfileType, found: bool, intent: Intent) -> Result<Piece, BuildError> {
+    // `COUT:621-627`: the Lab test is on `out_type`, i.e. the *requested* type, and it runs before
+    // the registry lookup, so a Lab request is a copy whether or not the profile was found.
+    if requested == ProfileType::Lab {
+        return Ok(commit_lab());
+    }
+    let effective = if found { requested } else { ProfileType::Srgb };
+    let mut piece = commit_matrix(effective, intent)?;
+    if !found {
+        // The substitution keeps `d->type` as the requested profile while the matrix, the shapers
+        // and the fit all come from sRGB.
+        piece.profile_type = requested as i32;
+    }
+    Ok(piece)
+}
+
+fn commit_matrix(t: ProfileType, intent: Intent) -> Result<Piece, BuildError> {
     let _ = intent;
     let built = matrix_from_output_profile(t)?;
     let mut unbounded = [[-1.0f32; 3]; 3];
@@ -928,3 +1003,4 @@ mod tests {
         );
     }
 }
+

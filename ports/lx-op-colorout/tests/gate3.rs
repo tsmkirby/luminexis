@@ -11,11 +11,15 @@
 //!   committed piece takes, and therefore which of the two CPU transforms runs;
 //! * the format guard, `min(channels, 4)` lanes per sample for any lane count but four;
 //! * the Lab identity, a four-lane copy;
-//! * the matrix path, `Lab → XYZ → RGB`, with zero in lane three.
+//! * the matrix path, `Lab → XYZ → RGB`, with zero in lane three, on **both** of its pixel paths —
+//!   the shaper LUT lookup and the `dt_iop_eval_exp` extrapolation. P4-45 closed the last residual
+//!   here (5 132 one-ulp lanes), so both are asserted at tolerance 0.
 //!
-//! The XYZ output is the LCMS arm (it is packed as `TYPE_XYZA_FLT`, `COUT:643`), so those rows
-//! assert `NotPorted` rather than a pixel comparison — the dossier's `lcms-output-icc-and-reject-reasons`
-//! and `identity-xyz-and-format-guard` cases cover it separately and the captures pin the bytes.
+//! The XYZ output is *not* the LCMS arm in practice: with the installed `allow_lab_output = false`
+//! the XYZ profile is registered for input only, so `commit_params` misses the lookup and
+//! substitutes built-in sRGB for the matrix while `d->type` stays 5. Those rows are the matrix path
+//! with sRGB's inverse, which P4-45's re-capture made visible and this gate now compares lane by
+//! lane. `lcms-output-icc-and-reject-reasons` remains the case that pins the LCMS bytes.
 
 mod common;
 
@@ -36,14 +40,15 @@ fn piece_for(kind: ProfileType) -> Option<Piece> {
 }
 
 /// `identity-xyz-and-format-guard`: Lab is a copy, every other lane count is the format guard's
-/// copy, and XYZ is the LCMS arm the port declines.
+/// copy, and XYZ — which the installed `allow_lab_output = false` leaves registered for input only —
+/// is the sRGB substitution's matrix path, not the LCMS arm.
 #[test]
 fn the_identity_and_guard_rows_match_the_capture() {
     let d = dir();
     let mut rows = 0;
     let mut guard_rows = 0;
     let mut lab_rows = 0;
-    let mut declined_xyz = 0;
+    let mut substituted_xyz = 0;
     let mut failures: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&d).unwrap() {
         let path = entry.unwrap().path();
@@ -62,27 +67,31 @@ fn the_identity_and_guard_rows_match_the_capture() {
         let channels = v["commit"]["colors"].as_u64().unwrap() as usize;
         let kind = ProfileType::from_i32(v["piece"]["type"].as_i64().unwrap() as i32).unwrap();
 
-        if kind == ProfileType::Xyz && channels == 4 {
-            // `cmsCreateProofingTransform(..., TYPE_XYZA_FLT, ...)` (`COUT:643`): the LCMS arm, so
-            // there is no matrix to run and no CPU path to compare.
-            assert!(v["piece"]["has_lcms_transform"].as_bool().unwrap());
-            declined_xyz += 1;
-            rows += 1;
-            continue;
-        }
         // For a lane count other than four the format guard runs *first* and never reads the
         // matrix, so any piece serves.
         let Some(piece) = piece_for(kind).or_else(|| (channels != 4).then(commit_lab)) else {
             failures.push(format!("{stem}: no piece for {kind:?}"));
             continue;
         };
+        // The piece the port commits must agree with the capture's own, field for field: this is
+        // where the XYZ substitution shows up (`has_lcms_transform == false` plus sRGB's inverse).
+        assert_eq!(
+            piece.has_lcms_transform,
+            v["piece"]["has_lcms_transform"].as_bool().unwrap(),
+            "{stem}: has_lcms_transform"
+        );
+        assert_eq!(piece.cmatrix[0].to_bits(), bits_of(&v["piece"]["cmatrix"][0][0]), "{stem}: cmatrix[0][0]");
 
         match process(&piece, &input, &mut got, channels, n) {
             Ok(o) => {
                 match o.branch {
                     Branch::FormatGuard => guard_rows += 1,
                     Branch::LabCopy => lab_rows += 1,
-                    Branch::Matrix | Branch::MatrixAndCurves => {}
+                    Branch::Matrix | Branch::MatrixAndCurves => {
+                        if kind == ProfileType::Xyz && channels == 4 {
+                            substituted_xyz += 1;
+                        }
+                    }
                     Branch::Lcms => failures.push(format!("{stem}: unexpected lcms")),
                 }
                 for i in 0..want.len().min(got.len()) {
@@ -101,13 +110,14 @@ fn the_identity_and_guard_rows_match_the_capture() {
         }
     }
     eprintln!(
-        "colorout identity/guard: {rows} rows ({guard_rows} guard, {lab_rows} Lab, {declined_xyz} XYZ declined)"
+        "colorout identity/guard: {rows} rows ({guard_rows} guard, {lab_rows} Lab, \
+         {substituted_xyz} XYZ via the sRGB substitution)"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(rows, 18, "3 profiles x 3 lane counts x 2 intents");
     assert_eq!(guard_rows, 12, "lane counts 1 and 3, all three profiles");
     assert_eq!(lab_rows, 2, "the Lab profile at four lanes, both intents");
-    assert_eq!(declined_xyz, 2, "XYZ at four lanes is the LCMS arm");
+    assert_eq!(substituted_xyz, 2, "XYZ at four lanes reaches the matrix path with sRGB's inverse");
 }
 
 /// The profile type out of a `thread-tiles-and-lane-three-t<N>i<M>-…` case name.
@@ -120,23 +130,17 @@ fn thread_case_type(stem: &str) -> Option<ProfileType> {
 /// The matrix path's own captures: `thread-tiles-and-lane-three-t1*`, `-t4*` and `-t26*`, every
 /// output lane bit for bit, including the zero in lane three.
 ///
-/// # The one residual, measured
+/// # Both paths at zero
 ///
-/// Two paths share this loop. A channel value **below 1** takes `_lerp_lut`, and every such lane is
-/// bit-exact. A value **at or above 1** takes `dt_iop_eval_exp`,
-/// `coeff[1] * powf(x * coeff[0], coeff[2])`, and a small fraction of those lanes differ by exactly
-/// one ulp.
+/// Two paths share this loop. A channel value **below 1** takes `_lerp_lut`, and a value **at or
+/// above 1** takes `dt_iop_eval_exp`, `coeff[1] * powf(x * coeff[0], coeff[2])`. P4-41 could assert
+/// only the first: the bridge's `piece` replica read `unbounded_coeffs` fourteen floats early, so the
+/// captured triple was not in the fixture and the fit had no oracle for its input, and 5 132 of
+/// 50 428 exp-path lanes were one ulp out.
 ///
-/// The cause is the extrapolation triple, not the port's arithmetic. The bridge's `piece` replica
-/// reads `unbounded_coeffs` 14 floats early (see `common::recorded_inverse_mid`), so the captured
-/// triple is not in the fixture at all, and the fit is the one place where the port has no oracle
-/// for its input. What the captures *do* pin is `dt_iop_estimate_exp`'s own lowering: its
-/// `g *= 1.0f / cnt` is a **division** under the shipped `-ffast-math`, and that single change moves
-/// the pinned lane `thread-tiles-and-lane-three-t1i0-257x193` pixel 886 channel 2 from `3fa09322`
-/// to the capture's `3fa09321`.
-///
-/// So the test asserts the LUT path bit for bit and reports the exp path's residual, bounded at
-/// 11 %, instead of loosening a tolerance.
+/// P4-45 fixed the replica and re-captured. The fit is now recorded, `estimate_unbounded` reproduces
+/// it bit for bit (its `logf(a)/logf(b)` is a reciprocal multiply, see `lib.rs`), and **both** paths
+/// are zero: `exp_residual == 0` is asserted, not bounded.
 #[test]
 fn the_matrix_path_rows_match_the_capture() {
     let d = dir();
@@ -203,6 +207,12 @@ fn the_matrix_path_rows_match_the_capture() {
                             exp_lanes += 1;
                             if !same {
                                 exp_residual += 1;
+                                failures.push(format!(
+                                    "{stem}: exp lane {} ch{c} got {:08x} want {:08x}",
+                                    s + c,
+                                    got[s + c].to_bits(),
+                                    want[s + c].to_bits()
+                                ));
                             }
                         } else {
                             lut_lanes += 1;
@@ -225,26 +235,24 @@ fn the_matrix_path_rows_match_the_capture() {
     }
     eprintln!(
         "colorout matrix: {rows} cases, {lanes} lanes; LUT path {lut_lanes} exact, \
-         exp path {exp_lanes} with {exp_residual} one-ulp residual"
+         exp path {exp_lanes} with {exp_residual} residual"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(rows, 12, "12 matrix-path captures");
     assert!(lut_lanes >= 500_000, "{lut_lanes}");
-    assert!(
-        exp_residual * 100 < exp_lanes * 11,
-        "the exp path residual stays under 11 %: {exp_residual}/{exp_lanes}"
-    );
+    assert_eq!(exp_residual, 0, "the exp path is asserted at tolerance 0: {exp_lanes} lanes");
+    assert!(exp_lanes >= 50_000, "the exp path is actually exercised: {exp_lanes}");
 }
 
-/// `dt_iop_estimate_exp`'s `g` is a division, not the source's `g *= 1.0f / cnt`.
+/// `dt_iop_estimate_exp`'s own arithmetic, pinned by the captured triples.
 ///
-/// `IMGOPM:122` writes `g *= 1.0f / cnt`. Under `-ffast-math` the s4 build divides instead, and this
-/// pins which one by the lane the capture decides: `thread-tiles-and-lane-three-t1i0-257x193`,
-/// pixel 886, channel 2, whose `Lab → RGB` chain puts `x = 1.6725957` on `dt_iop_eval_exp`'s path.
-/// With the reciprocal `g` is `0x3ee1ae7a` and the lane is `3fa09322`; with the division it is
-/// `0x3ee1ae79` and the lane is the capture's `3fa09321`.
+/// P4-41 read `g` as a division (`0x3ee1ae79`) or the source's reciprocal (`0x3ee1ae7a`) and picked
+/// the division from one pixel lane. With the fit recorded, the capture says both were wrong: `g` is
+/// `0x3ee1ae78`, and the per-term `logf(y/y0) / logf(x/x0)` is a **reciprocal multiply** under
+/// `-ffast-math`. `every_builtin_matrix_and_fit_matches_the_capture` in `gate1.rs` is the
+/// twelve-profile assertion; this one names the three readings so a regression is legible.
 #[test]
-fn the_fit_divides_where_the_source_multiplies() {
+fn the_fit_is_a_reciprocal_multiply_not_a_division() {
     let piece = commit(ProfileType::Srgb, lx_op_colorout::Intent::Perceptual).unwrap();
     let lut = piece.lut[2].as_ref().unwrap();
     let hi = lx_op_colorout::LUT_SAMPLES as f32 - 1.0;
@@ -258,18 +266,20 @@ fn the_fit_divides_where_the_source_multiplies() {
     };
     let xs = [0.7f32, 0.8, 0.9, 1.0];
     let ys: Vec<f32> = xs.iter().map(|x| lerp_u(*x)).collect();
-    let y0 = ys[3];
-    let mut g = 0.0f32;
+    let mut g_div = 0.0f32;
+    let mut g_recip = 0.0f32;
     for k in 0..3 {
-        g += (ys[k] / y0).ln() / (xs[k] / xs[3]).ln();
+        let ly = (ys[k] / ys[3]).ln();
+        let lx = (xs[k] / xs[3]).ln();
+        g_div += ly / lx;
+        g_recip += ly * (1.0 / lx);
     }
-    let reciprocal = g * (1.0f32 / 3.0);
-    let divided = g / 3.0;
-    assert_ne!(reciprocal.to_bits(), divided.to_bits(), "the two readings differ here");
-    assert_eq!(reciprocal.to_bits(), 0x3ee1_ae7a);
-    assert_eq!(divided.to_bits(), 0x3ee1_ae79);
-    // `commit` used the division, so the port's own `g` is the one the capture implies.
-    assert_eq!(piece.unbounded[2][2].to_bits(), divided.to_bits());
+    let divided = g_div / 3.0;
+    let multiplied = g_recip * (1.0f32 / 3.0);
+    assert_eq!(divided.to_bits(), 0x3ee1_ae79, "the division reading");
+    assert_eq!(multiplied.to_bits(), 0x3ee1_ae78, "the reciprocal reading");
+    // `commit` took the reciprocal, so the port's own `g` is the one the capture records.
+    assert_eq!(piece.unbounded[2][2].to_bits(), multiplied.to_bits());
     let x = 1.6725957f32;
     let co = piece.unbounded[2];
     assert_eq!(
@@ -277,11 +287,11 @@ fn the_fit_divides_where_the_source_multiplies() {
         0x3fa0_9321,
         "the capture's value for that lane"
     );
-    assert_eq!(
-        (co[1] * (x * co[0]).powf(reciprocal)).to_bits(),
-        0x3fa0_9322,
-        "the reciprocal reading is one ulp off"
-    );
+    // P4-41 read this lane as deciding between the division and the reciprocal, and it did not:
+    // both `0x3ee1ae79` (the division) and `0x3ee1ae78` (the recorded value) give the capture's
+    // `3fa09321` here, and only `0x3ee1ae7a` is excluded. The recorded triple is what decides, and
+    // `gate1`'s `every_builtin_matrix_and_fit_matches_the_capture` asserts all nine entries of
+    // every built-in's fit — including the `0x3ee1ae78` this lane cannot tell from `0x3ee1ae79`.
 }
 
 /// The captures' own lane-3 census: zero on every matrix row.

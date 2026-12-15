@@ -596,10 +596,11 @@ pub enum NotPorted {
     Proofing,
     /// A profile that is neither a built-in nor a matrix-shaper the port can read.
     ExternalProfile,
-    /// A sampled transfer curve whose 16-bit table depends on the shipped lcms build's own
-    /// `-ffast-math` lowering of `pow`, which is not recovered here.
-    UnloweredCurve(&'static str),
 }
+
+// P4-45 removed `NotPorted::UnloweredCurve`: the PQ and HLG shapers are transcribed now (see
+// `transfer_table`), so no built-in's curve is declined any more and the variant would be a dead
+// branch claiming a gap that no longer exists.
 
 impl core::fmt::Display for NotPorted {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -608,9 +609,6 @@ impl core::fmt::Display for NotPorted {
             NotPorted::LcmsTransform => write!(f, "the lcms2 pixel transform is not ported"),
             NotPorted::Proofing => write!(f, "proofing and gamut check are not ported"),
             NotPorted::ExternalProfile => write!(f, "the lcms2 profile reader is not ported"),
-            NotPorted::UnloweredCurve(what) => {
-                write!(f, "the {what} shaper table needs the shipped lcms build's own pow lowering")
-            }
         }
     }
 }
@@ -620,28 +618,98 @@ impl std::error::Error for NotPorted {}
 /// `_colorspaces_create_transfer` (`CS:387-401`): the 4096-sample f32 table a PQ or HLG curve is
 /// built from.
 ///
-/// `const double x = (float)i / (size - 1);` — an f32 division promoted to double, which is *not*
-/// the same as `i / (size - 1)` in double for every i. `y = MIN(fct(x), 1.0f)` promotes the f32
-/// `1.0f` to double, so the cap is exactly one.
+/// # The shipped lowering, recovered in P4-45
 ///
-/// This is the *source's* table. The 16-bit table lcms derives from it under the shipped
-/// `-ffast-math` flags is what the captures record, and that derivation is not reproduced yet; see
-/// [`NotPorted::UnloweredCurve`].
+/// The source writes `const double x = (float)i / (size - 1);`. Under the s4 command line
+/// (`-O3 -ffast-math -fno-finite-math-only -fexpensive-optimizations`) GCC folds that division into
+/// the f32 reciprocal, and the difference is not cosmetic: a source-text build reproduces the
+/// captured `profile.icc` TRC on 4084 of 4096 rows for PQ and 4085 for HLG, while the reciprocal
+/// grid reproduces all 4096. The `-fdump-tree-optimized` dump of the shipped
+/// `common/colorspaces.c` (functions `_colorspaces_create_transfer.constprop.0` for PQ and `.1` for
+/// HLG) states the whole set of changes, and they are transcribed here:
+///
+/// * the grid is `(float)i * (1.0f/(size-1))` — `_50 = _51 * 2.4420025874860584735870361328125e-4`;
+/// * PQ's `MAX(xpo - C1, 0.0)` becomes a forward branch on `xpo > C1`, and its zero test is on the
+///   f32 grid value (`_50 == 0.0`);
+/// * HLG's `(e - C)` with `e = x*0.96 + 0.04` is reassociated to `x*0.96 - (C - 0.04)`, dropping
+///   the intermediate add (`_45 = _6 - 5.19910729499999946234822800761321559548377990723e-1`);
+/// * HLG's `/3.0` and `/12.0` become `* (1.0/3.0)` and `* (1.0/12.0)`, and its `MIN(res, 1.0f)`
+///   becomes a comparison against the pre-image of one (`_41 < 11.715331080000000341`);
+/// * both `MIN(fct(x), 1.0f)` are folded the same way, so the cap is a branch rather than a `min`.
+///
+/// The recovery is `tools/module_oracle/c/p445_pq.c` (which places the residual: lcms' own 16-bit
+/// table is reproduced exactly from either grid, so the residual was never lcms) and `p445_pq2.c`
+/// (this transcription, asserted at 0 rows by `tests/gate1.rs`).
 pub fn transfer_table(size: usize, kind: SampledTransfer) -> Vec<f32> {
     let mut values = Vec::with_capacity(size);
+    let inv = 1.0f32 / (size as f32 - 1.0);
     for i in 0..size {
-        let x = (i as f32) / ((size - 1) as f32);
-        let xd = x as f64;
+        let xf = (i as f32) * inv;
+        let xd = xf as f64;
         let y = match kind {
-            SampledTransfer::Pq => pq_fct(xd),
-            SampledTransfer::Hlg => hlg_fct(xd),
+            SampledTransfer::Pq => pq_fct_lowered(xd, xf),
+            SampledTransfer::Hlg => hlg_fct_lowered(xd),
         };
-        values.push((y.min(1.0)) as f32);
+        values.push(y as f32);
     }
     values
 }
 
-/// `_PQ_fct` (`CS:337-354`).
+/// `_PQ_fct` (`CS:337-354`) in the shipped lowering.
+fn pq_fct_lowered(xd: f64, xf: f32) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = (2523.0 / 4096.0) * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = (2413.0 / 4096.0) * 32.0;
+    const C3: f64 = (2392.0 / 4096.0) * 32.0;
+    // `if(x == 0.0)`, whose compare is on the f32 grid value.
+    if xf == 0.0 {
+        return 0.0;
+    }
+    let xpo = crt::powd(xd.abs(), 1.0 / M2);
+    // `MAX(xpo - C1, 0.0)` as the forward branch the dump shows.
+    let num = if xpo > C1 { xpo - C1 } else { 0.0 };
+    let den = C2 - xpo * C3;
+    let res = crt::powd(num / den, 1.0 / M1);
+    // `MIN(res, 1.0f)`: the dump's `if (_27 < 1.0e+0)`.
+    let capped = if res < 1.0 { res } else { 1.0 };
+    capped.copysign(xd)
+}
+
+/// `_HLG_fct` (`CS:357-384`) in the shipped lowering.
+fn hlg_fct_lowered(x: f64) -> f64 {
+    /// `1.0 - Beta`.
+    const K1: f64 = 0.96;
+    /// `1/A`, `A = 0.17883277`.
+    const RA: f64 = 5.591816309728916;
+    /// `1 - 4A`.
+    const B: f64 = 0.28466892;
+    /// `C - Beta`, the dump's `5.19910729499999946234822800761321559548377990723e-1`.
+    const K2: f64 = 0.5599107295 - 0.04;
+    /// `12.0 - B`, the pre-image of the folded `MIN` the dump compares against.
+    const ONE_PREIMAGE: f64 = 12.0 - 0.28466892;
+    /// `(0.5 - Beta) / K1`, the same branch expressed in `x`.
+    const HALF_X: f64 = (0.5 - 0.04) / 0.96;
+
+    let t = x * K1;
+    if x <= HALF_X {
+        // `e*e/3.0` with `e = t + 0.04`; the square needs the add, and `1/3` is folded.
+        let e = t + 0.04;
+        return (e * e) * (1.0 / 3.0);
+    }
+    let ex = crt::expd((t - K2) * RA);
+    if ex < ONE_PREIMAGE {
+        let res = (ex + B) * (1.0 / 12.0);
+        return res.copysign(1.0);
+    }
+    1.0
+}
+
+/// `_PQ_fct` (`CS:337-354`), the source text's own arithmetic.
+///
+/// Kept because the residual it produces is the measurement that placed the P4-41 gap: a build of
+/// this form misses 12 of the captured PQ TRC rows by one code each, and the lowered
+/// [`pq_fct_lowered`] misses none. `tests/gate1.rs` asserts both.
 fn pq_fct(x: f64) -> f64 {
     const M1: f64 = 2610.0 / 16384.0;
     const M2: f64 = (2523.0 / 4096.0) * 128.0;
@@ -660,7 +728,7 @@ fn pq_fct(x: f64) -> f64 {
     res.copysign(sign)
 }
 
-/// `_HLG_fct` (`CS:357-384`).
+/// `_HLG_fct` (`CS:357-384`), the source text's own arithmetic. See [`pq_fct`].
 fn hlg_fct(x: f64) -> f64 {
     const BETA: f64 = 0.04;
     const RA: f64 = 5.591816309728916; // 1/A where A = 0.17883277
@@ -824,33 +892,54 @@ pub fn reversed_shaper(profile: ProfileType, curve: CurveSpec, lutsize: usize) -
         }
         CurveSpec::Sampled(kind) => {
             // `_colorspaces_create_transfer(4096, fct)` builds a 4096-sample f32 table and hands it
-            // to `cmsBuildTabulatedToneCurveFloat`, whose own 16-bit table is produced by the
-            // shipped lcms build under `-ffast-math`. `cmsBuildSegmentedToneCurve` evaluates the
-            // sampled segment through `LinLerp1Dfloat`, and the `pow` calls inside `_PQ_fct` /
-            // `_HLG_fct` are lowered by that build: a faithful f64 transcription disagrees with the
-            // captured `builtins-t22/t23/t24/t25*.profile.icc` TRC tables on 12 of 4096 rows for PQ
-            // and 11 for HLG, by one code each, at rows where the value lands within an ulp of a
-            // `.5` boundary (row 3257 of the PQ table is 9767.4974 against a stored 9768).
-            // Recovering that lowering needs the lcms DLL's disassembly or a GIMPLE dump of it,
-            // which this task does not have, so the PQ and HLG shapers are declined rather than
-            // approximated; `tests/gate1.rs` measures the residual and states it.
-            return Err(NotPorted::UnloweredCurve(match kind {
-                SampledTransfer::Pq => "PQ (ST 2084)",
-                SampledTransfer::Hlg => "HLG",
-            }));
+            // to `cmsBuildTabulatedToneCurveFloat`, which makes a *three-segment* curve (constant,
+            // sampled, constant) and fills a 4096-entry `Table16` through `EvalSegmentedFn` and
+            // `LinLerp1Dfloat`. `cmsReverseToneCurveEx` cannot take the analytic path for a
+            // three-segment curve, so it reverses that 16-bit table into 0x8000 entries, and
+            // `cmsEvalToneCurveFloat` on the result reads it back through the 16-bit interpolator.
+            //
+            // P4-45 closed this. The residual P4-41 measured was never lcms: the port's lcms model
+            // already reproduces the shipped build's own `Table16` exactly from either grid
+            // (`p445_pq.c`, `p445_model.py`). It was darktable's `-ffast-math` lowering of the
+            // sampling grid and of `_HLG_fct`'s arithmetic; see [`transfer_table`].
+            let table = tabulated_curve_table16(&transfer_table(4096, kind));
+            let rev = reverse_tabulated(&table, 0x8000);
+            for k in 0..lutsize {
+                let x = (k as f32) * inv;
+                out.push(eval_tone_curve_16(&rev, x));
+            }
         }
     }
     let _ = profile;
     Ok(Some(out))
 }
 
-/// The 16-bit table the port derives for a sampled transfer curve.
+/// The 16-bit table the port derives for a sampled transfer curve, in the shipped lowering.
 ///
-/// Exposed so the residual against the captured `profile.icc` TRC can be measured and stated rather
-/// than hidden; it is not on the shaper path, which declines these curves
-/// ([`NotPorted::UnloweredCurve`]).
+/// This is also the table the source-text reading would miss: [`source_text_table16`] builds the
+/// same thing from the un-lowered arithmetic, and `tests/gate1.rs` states both residual counts.
 pub fn curve_table16_for_residual(kind: SampledTransfer) -> Vec<u16> {
     tabulated_curve_table16(&transfer_table(4096, kind))
+}
+
+/// The same 16-bit table built from the *source text's* arithmetic — `i / (size - 1)` in f64 and
+/// `_PQ_fct`/`_HLG_fct` as written, with no `-ffast-math` folding.
+///
+/// It is the measurement that placed the P4-41 residual: it misses 12 of the captured PQ TRC rows
+/// and 11 of HLG's, one code each, and it is what the port used to build. It is not on any path the
+/// port takes.
+pub fn source_text_table16(kind: SampledTransfer) -> Vec<u16> {
+    let mut values = Vec::with_capacity(4096);
+    for i in 0..4096usize {
+        // `const double x = (float)i / (size - 1);` — the division itself is in f32.
+        let x = ((i as f32) / (4096.0f32 - 1.0)) as f64;
+        let y = match kind {
+            SampledTransfer::Pq => pq_fct(x),
+            SampledTransfer::Hlg => hlg_fct(x),
+        };
+        values.push(y.min(1.0) as f32);
+    }
+    tabulated_curve_table16(&values)
 }
 
 /// The 16-bit table lcms builds for a curve, or `None` for a table-only "linear" spec.

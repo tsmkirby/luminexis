@@ -1,25 +1,31 @@
 //! Gate 1 for `lx-op-colorout`: the params, both legacy migrations, the framework's history
-//! decisions, the built-in colourants and the matrix inverse, at tolerance 0.
+//! decisions, the built-in colourants, the matrix inverse, the extrapolation fit and every shaper
+//! table, at tolerance 0.
 //!
-//! # The `-ffast-math` lowering this gate pins
+//! # The `-ffast-math` lowerings this gate pins
 //!
-//! The shipped build is the oracle (`docs/PORTING.md`). Two facts came out of evidence rather than
-//! from the source text, and both are reproduced:
+//! The shipped build is the oracle (`docs/PORTING.md`). Four facts came out of evidence rather than
+//! from the source text, and all four are reproduced:
 //!
 //! * the builder's colourants are the **f64** RGB→XYZ matrix lcms computes, cast to f32
 //!   (`cmsReadTag` of a profile darktable has just built in memory does not present the s15.16
 //!   values a round-trip through a file would);
 //! * the shaper's input is `k * (1/(lutsize-1))`, because `-ffast-math` folds the division. The
 //!   two readings differ on 284 of 65536 rows for the sRGB curve, and `builtins-*i0.lut.f32` is
-//!   the file that decides it.
+//!   the file that decides it;
+//! * `dt_iop_estimate_exp`'s per-term `logf(y/y0) / logf(x/x0)` is a **reciprocal multiply**, which
+//!   is `0x3ee1ae78` for sRGB against `0x3ee1ae79` divided (P4-45, from the recorded triples);
+//! * the PQ and HLG sampling grid is `(float)i * (1.0f/4095.0f)`, and `_HLG_fct`'s `(e - C)` is
+//!   reassociated — together these close the 12-row and 11-row TRC residuals P4-41 measured
+//!   (P4-45, from the `-fdump-tree-optimized` of the shipped `common/colorspaces.c`).
 
 mod common;
 
-use common::{bits_of, dir, f32s, load, recorded_inverse_head, recorded_inverse_mid};
+use common::{bits_of, dir, f32s, load, recorded_fit, recorded_inverse};
 use lx_op_colorout::{
-    builtin_colorants, builtin_curve, builtin_spec, history_row, legacy_params, mat3sseinv_pad,
-    profile_types_with_fixtures, reversed_shaper, CurveSpec, HistoryDecision, Intent, Migration, Params,
-    ParamsV3, ParamsV4, ProfileType, LUT_SAMPLES, MODULE_VERSION,
+    builtin_colorants, builtin_curve, builtin_spec, estimate_unbounded, history_row, legacy_params,
+    mat3sseinv_pad, profile_types_with_fixtures, reversed_shaper, CurveSpec, HistoryDecision, Intent,
+    Migration, Params, ParamsV3, ParamsV4, ProfileType, LUT_SAMPLES, MODULE_VERSION,
 };
 use std::collections::BTreeMap;
 
@@ -31,12 +37,16 @@ fn params_are_520_bytes_with_the_intent_at_516() {
     assert_eq!(Params::from_bytes(&p.to_bytes()), Some(p));
 }
 
-/// Every `builtins-*i0` case: the colourants become the inverse's first two and middle nine
-/// entries, compared bit for bit.
+/// Every `builtins-*i0` case: the padded inverse and the fit triple, compared bit for bit.
+///
+/// P4-45 re-captured these with the bridge's layout fixed, so this is now the module's own
+/// `d->cmatrix` (sixteen entries, the padding included) and its own `d->unbounded_coeffs` (nine
+/// entries) rather than the mis-read window P4-41 had to work around.
 #[test]
-fn every_builtin_matrix_matches_the_capture() {
+fn every_builtin_matrix_and_fit_matches_the_capture() {
     let d = dir();
     let mut rows = 0;
+    let mut fitted = 0;
     let mut names: BTreeMap<i32, usize> = BTreeMap::new();
     for entry in std::fs::read_dir(&d).unwrap() {
         let path = entry.unwrap().path();
@@ -52,24 +62,44 @@ fn every_builtin_matrix_matches_the_capture() {
             panic!("{name}: no built-in for type {t}");
         };
         let inverse = mat3sseinv_pad(&colorants.padded()).unwrap();
-
-        let (a, b) = recorded_inverse_head(&v);
-        assert_eq!(inverse[0].to_bits(), a, "{name}: inverse[0]");
-        assert_eq!(inverse[1].to_bits(), b, "{name}: inverse[1]");
-        let mid = recorded_inverse_mid(&v);
-        for (k, want) in mid.iter().enumerate() {
+        let recorded = recorded_inverse(&v);
+        for k in 0..16 {
             assert_eq!(
-                inverse[4 + k].to_bits(),
-                *want,
-                "{name}: inverse[{}]",
-                4 + k
+                inverse[k].to_bits(),
+                recorded[k],
+                "{name}: cmatrix[{}][{}]",
+                k / 4,
+                k % 4
             );
+        }
+        // The fit: `dt_iop_estimate_exp` over the shaper, or the `-1` sentinel in slot 0 for a
+        // linear channel.
+        let fit = recorded_fit(&v);
+        let curve = builtin_curve(kind).unwrap();
+        if matches!(curve, CurveSpec::Linear) {
+            for k in 0..3 {
+                assert_eq!(fit[k * 3], (-1.0f32).to_bits(), "{name}: linear channel {k} sentinel");
+                assert_eq!(fit[k * 3 + 1], 0, "{name}: linear channel {k} past the sentinel");
+                assert_eq!(fit[k * 3 + 2], 0, "{name}: linear channel {k} past the sentinel");
+            }
+        } else {
+            let lut = expect_shaper(kind, curve);
+            let want = estimate_unbounded(&lut);
+            for k in 0..3 {
+                for j in 0..3 {
+                    assert_eq!(
+                        want[j].to_bits(),
+                        fit[k * 3 + j],
+                        "{name}: unbounded_coeffs[{k}][{j}]"
+                    );
+                }
+            }
+            fitted += 1;
         }
         // The sentinels say which channels are linear.
         let lut_first = &v["piece"]["lut_first"];
         for k in 0..3 {
             let recorded = bits_of(&lut_first[k]);
-            let curve = builtin_curve(kind).unwrap();
             let linear = matches!(curve, CurveSpec::Linear);
             if linear {
                 assert_eq!(recorded, (-1.0f32).to_bits(), "{name}: channel {k} should be linear");
@@ -80,23 +110,31 @@ fn every_builtin_matrix_matches_the_capture() {
         *names.entry(t).or_default() += 1;
         rows += 1;
     }
+    eprintln!("colorout matrix/fit: {rows} built-ins, {fitted} with a fit triple");
     assert_eq!(rows, 12, "one case per registered output built-in: {names:?}");
+    assert_eq!(fitted, 9, "the three linear profiles carry the -1 sentinel instead");
+}
+
+/// The shaper of a nonlinear built-in, which its fit is computed from.
+fn expect_shaper(kind: ProfileType, curve: CurveSpec) -> Vec<f32> {
+    reversed_shaper(kind, curve, LUT_SAMPLES).unwrap().unwrap()
 }
 
 /// Every `builtins-*i0.lut.f32`: all 65536 entries of every shaper, bit for bit.
 ///
-/// PQ and HLG are the two the port declines. Their 4096-sample f32 table is built correctly, but
-/// the 16-bit table lcms derives from it comes out of the shipped lcms build's `-ffast-math`
-/// lowering of `pow`, and a faithful f64 transcription of `_PQ_fct`/`_HLG_fct` disagrees with the
-/// captured `profile.icc` TRC on 12 (PQ) and 11 (HLG) of 4096 rows, by one code each, at rows
-/// whose value lands within an ulp of a `.5` boundary. The residual is measured below and reported
-/// rather than papered over, and those two profiles return `NotPorted::UnloweredCurve`.
+/// This is now all twelve, PQ and HLG included. P4-41 declined those four because a faithful f64
+/// transcription of `_PQ_fct`/`_HLG_fct` missed 12 of the captured PQ TRC rows and 11 of HLG's, one
+/// code each, and read that as the shipped lcms build's own `pow` lowering. It was not: the port's
+/// model of `cmsBuildTabulatedToneCurveFloat` + `cmsBuildSegmentedToneCurve` reproduces the shipped
+/// build's own 16-bit table exactly from *either* grid, so the residual was darktable's
+/// `-ffast-math` lowering of the sampling grid and of HLG's arithmetic. Both are transcribed now
+/// (`colorspaces::transfer_table`), and `the_pq_and_hlg_source_text_residual_is_still_measured`
+/// keeps the old measurement visible.
 #[test]
 fn every_builtin_shaper_lut_matches_the_capture() {
     let d = dir();
     let mut checked = 0usize;
     let mut lanes = 0usize;
-    let mut declined: Vec<(String, &'static str)> = Vec::new();
     for entry in std::fs::read_dir(&d).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
@@ -115,10 +153,6 @@ fn every_builtin_shaper_lut_matches_the_capture() {
         let want = f32s(&lut_path);
         assert_eq!(want.len(), 3 * LUT_SAMPLES, "{stem}: three full tables");
         match reversed_shaper(kind, curve, LUT_SAMPLES) {
-            Err(lx_op_colorout::NotPorted::UnloweredCurve(what)) => {
-                declined.push((stem.to_string(), what));
-                continue;
-            }
             Err(other) => panic!("{stem}: {other}"),
             Ok(None) => {
                 // A linear profile stores `-1` in `lut[k][0]` and nothing else: the piece data is
@@ -152,20 +186,20 @@ fn every_builtin_shaper_lut_matches_the_capture() {
         checked += 1;
     }
     eprintln!("colorout shaper LUTs: {checked} profiles, {lanes} entries identical");
-    eprintln!("  declined: {declined:?}");
-    assert_eq!(checked + declined.len(), 12);
-    assert_eq!(declined.len(), 4, "PQ Rec2020, HLG Rec2020, PQ P3, HLG P3");
-    assert!(lanes >= 900_000, "the nonlinear profiles' tables: {lanes}");
+    assert_eq!(checked, 12, "every output built-in, PQ and HLG included");
+    assert_eq!(lanes, 9 * 3 * LUT_SAMPLES, "nine nonlinear profiles, three channels each");
 }
 
-/// The measured residual of the declined PQ shaper, stated so the report can quote it.
+/// The P4-41 residual, kept measurable: the *source text's* grid and arithmetic against the same
+/// captured TRCs.
 ///
-/// The table the port *can* build is the 16-bit one lcms derives from `_colorseries_create_transfer`,
-/// and this compares that against the captured `profile.icc` TRC to give the exact row count and
-/// the one-code magnitude.
+/// It is the measurement that placed the gap (12 rows for PQ, 11 for HLG, one code each, always at a
+/// value within an ulp of a `.5` boundary), and it is what the port used to build. The shaper path
+/// no longer takes it, so it cannot hide a future regression, but it must not be lost either.
 #[test]
-fn the_pq_and_hlg_residual_is_measured_not_hidden() {
+fn the_pq_and_hlg_source_text_residual_is_still_measured() {
     let d = dir();
+    let mut total = 0usize;
     for (stem, name) in [
         ("builtins-t22i0", "PQ Rec2020"),
         ("builtins-t23i0", "HLG Rec2020"),
@@ -180,19 +214,32 @@ fn the_pq_and_hlg_residual_is_measured_not_hidden() {
         } else {
             lx_op_colorout::SampledTransfer::Hlg
         };
+        // The shipped lowering: exact.
         let ours = lx_op_colorout::curve_table16_for_residual(kind);
+        assert_eq!(ours.len(), 4096, "{name}");
         let bad: Vec<usize> = (0..4096).filter(|i| ours[*i] != stored[*i]).collect();
+        assert!(bad.is_empty(), "{name}: the shipped lowering is exact, residual {bad:?}");
+
+        // The source text's own arithmetic: the P4-41 residual, unchanged.
+        let old = lx_op_colorout::source_text_table16(kind);
+        let off: Vec<usize> = (0..4096).filter(|i| old[*i] != stored[*i]).collect();
         let expected = match kind {
             lx_op_colorout::SampledTransfer::Pq => 12,
             lx_op_colorout::SampledTransfer::Hlg => 11,
         };
-        eprintln!("  {name}: {} of 4096 TRC rows differ by one code: {:?}", bad.len(), &bad[..bad.len().min(6)]);
-        assert_eq!(bad.len(), expected, "{name}: the measured residual");
+        eprintln!(
+            "  {name}: shipped 0 of 4096 rows differ; source text {}: {:?}",
+            off.len(),
+            &off[..off.len().min(6)]
+        );
+        assert_eq!(off.len(), expected, "{name}: the source-text residual");
         // Every difference is exactly one code, and the captured value is the higher one.
-        for i in &bad {
-            assert_eq!(stored[*i] as i32 - ours[*i] as i32, 1, "{name} row {i}");
+        for i in &off {
+            assert_eq!(stored[*i] as i32 - old[*i] as i32, 1, "{name} row {i}");
         }
+        total += off.len();
     }
+    assert_eq!(total, 46, "12 + 11 twice, once per gamut pair");
 }
 
 /// The `curv` tag's 16-bit table out of an ICC file.

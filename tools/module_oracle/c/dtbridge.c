@@ -2765,21 +2765,101 @@ DTB_API int dtb_p434_tiling(int32_t id, const char *module, const dtb_p434_t *cf
   return 0;
 }
 
-/* colorout's piece data, read with the layout its source declares
-   (colorout.c:44-54): type, mode, three 65536-entry f32 LUTs, a padded 4x4
-   matrix, the LCMS transform and three triples of extrapolation coefficients.
-   The struct is file-private, so it is replicated here; `type` is compared by
-   the harness against the params it asked for, so a layout drift shows up as a
-   mismatch rather than as silently mis-read LUT bits. */
+/* colorout's piece data, read with the layout the source declares
+   (colorout.c:49-57): type, mode, three 65536-entry f32 LUTs, a `dt_colormatrix_t`,
+   the LCMS transform and three triples of extrapolation coefficients.
+
+   The struct is file-private, so it is replicated here. P4-45: the matrix member is
+   a real `dt_colormatrix_t`, which carries `DT_ALIGNED_ARRAY` = `aligned(64)`
+   (`DT:56,63`); spelling it as a plain `float[4][4]` (as P4-34 did) put `cmatrix`,
+   `xform` and `unbounded_coeffs` 56 bytes - fourteen floats - short of the real
+   offsets, so every `builtins-*` capture recorded the *inverse* where the fit should
+   be.  The offsets below are asserted rather than trusted: a drift in darktable's
+   own layout is a compile error here, not a silently mis-read fixture. */
 typedef struct
 {
   int type;
   int mode;
   float lut[3][0x10000];
-  float cmatrix[4][4];
+  dt_colormatrix_t cmatrix;
   void *xform;
   float unbounded_coeffs[3][3];
 } p434_colorout_piece_t;
+
+_Static_assert(sizeof(dt_colormatrix_t) == 64, "dt_colormatrix_t is the DT_ALIGNED_ARRAY one");
+_Static_assert(_Alignof(dt_colormatrix_t) == 64, "dt_colormatrix_t carries aligned(64)");
+_Static_assert(sizeof(p434_colorout_piece_t) == 786624, "colorout piece size");
+_Static_assert(offsetof(p434_colorout_piece_t, lut) == 8, "lut offset");
+_Static_assert(offsetof(p434_colorout_piece_t, cmatrix) == 786496, "cmatrix offset");
+_Static_assert(offsetof(p434_colorout_piece_t, xform) == 786560, "xform offset");
+_Static_assert(offsetof(p434_colorout_piece_t, unbounded_coeffs) == 786568, "fit-triple offset");
+
+/* The bug this replaces, pinned by its size so it cannot come back quietly: a plain
+   `float cmatrix[4][4]` has alignment 4, so the compiler is free to place it two bytes
+   after `lut`'s end, and every field behind it moves 56 bytes - fourteen floats -
+   earlier. `builtins-*` then recorded `cmatrix[3][2..3]` (the inverse's first two
+   entries) where the inverse should start and the inverse's flat 4..12 where the fit
+   belongs. */
+typedef struct
+{
+  int type;
+  int mode;
+  float lut[3][0x10000];
+  float cmatrix_unaligned[4][4];
+  void *xform;
+  float unbounded_coeffs[3][3];
+} p434_colorout_buggy_piece_t;
+
+_Static_assert(_Alignof(float[4][4]) == 4, "an unaligned 4x4 float matrix has alignment 4");
+_Static_assert((offsetof(p434_colorout_piece_t, cmatrix) - offsetof(p434_colorout_buggy_piece_t, cmatrix_unaligned)) / 4 == 14,
+               "the misaligned replica was fourteen floats short, not some other distance");
+
+/* The other replicas, audited in P4-45 against the size each module's own `init_pipe`
+   actually asks the allocator for (the immediate in the shipped plugin DLL, read by
+   `p445/p445_pieces.sh`):
+
+     flip        malloc(0x4)              = 4      the harness reads 4
+     crop        malloc(0x1c)             = 28     the harness reads 28
+     finalscale  calloc(1, 0x4)           = 4      the harness reads 4
+     colorout    calloc(1, 0xc00c0)       = 786624 the replica above is 786624
+     gamma       no `init_pipe` at all: the allocation line is commented out
+                 (`gamma.c:332`), so `piece->data` stays NULL and nothing reads it
+
+   None of the other four is an aligned aggregate, so the defect above had no counterpart
+   there; these pins keep it that way. `flip` and `finalscale` alias their params
+   structs (`flip.c:49`, `finalscale.c:33`), each a single 32-bit field; `crop`'s is
+   `{aspect, cx, cy, cw, ch, ratio_n, ratio_d}` (`crop.c:112-118`). */
+typedef struct
+{
+  float aspect;
+  float cx, cy, cw, ch;
+  int ratio_n;
+  int ratio_d;
+} p434_crop_piece_t;
+
+_Static_assert(sizeof(p434_crop_piece_t) == 28, "crop piece size, as its init_pipe allocates");
+_Static_assert(offsetof(p434_crop_piece_t, aspect) == 0, "crop piece aspect offset");
+_Static_assert(offsetof(p434_crop_piece_t, cx) == 4, "crop piece cx offset");
+_Static_assert(offsetof(p434_crop_piece_t, ch) == 16, "crop piece ch offset");
+_Static_assert(offsetof(p434_crop_piece_t, ratio_n) == 20, "crop piece ratio_n offset");
+_Static_assert(offsetof(p434_crop_piece_t, ratio_d) == 24, "crop piece ratio_d offset");
+_Static_assert(sizeof(int) == 4, "flip/finalscale pieces are one 32-bit field");
+
+/* The offsets the fields really sit at, from `offsetof` on the replica above. The piece
+   data `calloc` hands out is not 64-byte aligned (the source's own `init_pipe` is
+   `calloc(1, sizeof(dt_iop_colorout_data_t))`), so every read is a `memcpy` from a byte
+   base rather than through a 64-byte-aligned pointer type: the layout is what matters
+   here, and forming a stronger-aligned lvalue would be the undefined part. */
+#define P434_CO_TYPE_OFF ((size_t)offsetof(p434_colorout_piece_t, type))
+#define P434_CO_MODE_OFF ((size_t)offsetof(p434_colorout_piece_t, mode))
+#define P434_CO_LUT_OFF ((size_t)offsetof(p434_colorout_piece_t, lut))
+#define P434_CO_CMATRIX_OFF ((size_t)offsetof(p434_colorout_piece_t, cmatrix))
+#define P434_CO_XFORM_OFF ((size_t)offsetof(p434_colorout_piece_t, xform))
+#define P434_CO_UNB_OFF ((size_t)offsetof(p434_colorout_piece_t, unbounded_coeffs))
+
+/* One channel's 65536-entry shaper, which is `lut[k]` in the source's layout. */
+#define P434_CO_LUT_CHANNEL(base, k)                                                                 \
+  ((const char *)(base) + P434_CO_LUT_OFF + sizeof(float) * (size_t)0x10000 * (size_t)(k))
 
 DTB_API int dtb_p434_piece_profile(int32_t id, const char *module, const dtb_p434_t *cfg,
                                    float *info, int ninfo, float *luts, int lut_n)
@@ -2792,25 +2872,30 @@ DTB_API int dtb_p434_piece_profile(int32_t id, const char *module, const dtb_p43
     p434_finish(&c);
     return -1;
   }
-  const p434_colorout_piece_t *d = (const p434_colorout_piece_t *)c.piece->data;
-  if(!d)
+  const char *base = (const char *)c.piece->data;
+  if(!base)
   {
     p434_finish(&c);
     return fail("no piece data");
   }
-  info[0] = (float)d->type;
-  info[1] = (float)d->mode;
-  info[2] = d->xform ? 1.f : 0.f;
-  for(int i = 0; i < 4; i++)
-    for(int j = 0; j < 4; j++) info[3 + i * 4 + j] = d->cmatrix[i][j];
+  int type, mode;
+  void *xform;
+  memcpy(&type, base + P434_CO_TYPE_OFF, sizeof type);
+  memcpy(&mode, base + P434_CO_MODE_OFF, sizeof mode);
+  memcpy(&xform, base + P434_CO_XFORM_OFF, sizeof xform);
+  info[0] = (float)type;
+  info[1] = (float)mode;
+  info[2] = xform ? 1.f : 0.f;
+  /* the padded inverse, `dt_colormatrix_t` rows and all */
+  memcpy(&info[3], base + P434_CO_CMATRIX_OFF, sizeof(float) * 16);
+  /* the fit triples, `unbounded_coeffs[3][3]`, which is what `dt_iop_eval_exp` reads */
+  memcpy(&info[19], base + P434_CO_UNB_OFF, sizeof(float) * 9);
+  /* `d->lut[k][0]`, the per-channel linearity sentinel */
   for(int k = 0; k < 3; k++)
-    for(int j = 0; j < 3; j++) info[19 + k * 3 + j] = d->unbounded_coeffs[k][j];
-  info[28] = d->lut[0][0];
-  info[29] = d->lut[1][0];
-  info[30] = d->lut[2][0];
+    memcpy(&info[28 + k], P434_CO_LUT_CHANNEL(base, k), sizeof(float));
   if(luts && lut_n > 0)
     for(int k = 0; k < 3; k++)
-      memcpy(luts + (size_t)k * lut_n, d->lut[k], sizeof(float) * (size_t)lut_n);
+      memcpy(luts + (size_t)k * lut_n, P434_CO_LUT_CHANNEL(base, k), sizeof(float) * (size_t)lut_n);
   p434_finish(&c);
   return 0;
 }

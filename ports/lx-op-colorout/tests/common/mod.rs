@@ -98,27 +98,31 @@ pub fn f32s(path: &Path) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
-/// The `cmatrix` the bridge replica reports, re-aligned to the real struct.
+/// The piece's padded inverse, `dt_colormatrix_t` rows, as the capture records it.
 ///
-/// `p434_colorout_piece_t` in `tools/module_oracle/c/dtbridge.c` declares `float cmatrix[4][4]`
-/// without the `alignas(64)` that `dt_colormatrix_t` carries (`DT:63`), so its `cmatrix`,
-/// `xform` and `unbounded_coeffs` all land 56 bytes (14 floats) short of the real ones. What that
-/// does to the capture is measurable and reproduced here:
+/// Until P4-45 the bridge's `p434_colorout_piece_t` declared `float cmatrix[4][4]` instead of the
+/// real `dt_colormatrix_t`, whose `DT_ALIGNED_ARRAY` is `aligned(64)` (`DT:56,63`). That put
+/// `cmatrix`, `xform` and `unbounded_coeffs` fourteen floats short, and the effect was measurable:
 ///
-/// * the recorded `cmatrix` is zero except `[3][2]` and `[3][3]`, which are the **first two**
-///   entries of the real inverse (`cmatrix[0]`, `cmatrix[1]`);
-/// * the recorded `unbounded_coeffs` are the real inverse's flat entries **4..=12**, not the fit
-///   triples at all.
+/// * the recorded `cmatrix` was zero except `[3][2]` and `[3][3]`, which were the real inverse's
+///   first two entries;
+/// * the recorded `unbounded_coeffs` were the real inverse's flat entries 4..=12, not the fit.
 ///
-/// So the fit cannot be read from the fixture; it is verified through the pixels instead, where a
-/// channel value at or above 1 takes `dt_iop_eval_exp` with those coefficients.
-pub fn recorded_inverse_head(v: &Value) -> (u32, u32) {
-    (bits_of(&v["piece"]["cmatrix"][3][2]), bits_of(&v["piece"]["cmatrix"][3][3]))
+/// The bridge now spells the layout with `dt_colormatrix_t` and asserts the offsets, so all three
+/// fields are read where the module really wrote them, and `fixtures.rs`-era workarounds are gone.
+pub fn recorded_inverse(v: &Value) -> Vec<u32> {
+    let mut out = Vec::with_capacity(16);
+    for i in 0..4 {
+        for j in 0..4 {
+            out.push(bits_of(&v["piece"]["cmatrix"][i][j]));
+        }
+    }
+    out
 }
 
-/// The nine recorded entries that are really the inverse's flat 4..=12.
-pub fn recorded_inverse_mid(v: &Value) -> Vec<u32> {
-    let mut out = Vec::new();
+/// The nine real fit triples, `d->unbounded_coeffs[3][3]`.
+pub fn recorded_fit(v: &Value) -> Vec<u32> {
+    let mut out = Vec::with_capacity(9);
     for k in 0..3 {
         for j in 0..3 {
             out.push(bits_of(&v["piece"]["unbounded_coeffs"][k][j]));

@@ -86,7 +86,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
-| colorout (matrix/LUT) | **bit-exact** on the LUT path; the ≥ 1 extrapolation arm is 1 ulp on 10% of lanes because of a capture-bridge layout bug (being fixed); lcms2 fallback not ported |
+| colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
 | RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to **145 of 8.3M** reconstructed lanes differing (max 7 ULP; the shipped `rcpps` reciprocal table reproduced), closing; 67 ms vs dt 43 ms |
 
@@ -114,7 +114,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **GPU:**
   - colorequal at full resolution (52–63 ms, target 40);
   - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed parallelised; channelmixerrgb and toneequal twins next;
-  - default-on batch ported (flip, crop, gamma, finalscale, colorout); colorout's last residuals being closed;
+  - default-on batch ported (flip, crop, gamma, finalscale, colorout); colorout closed;
     dossiers for shadhi, bilat and atrous done (Sol; 4–12 days each), oracle capture running;
     denoiseprofile (12–17 days) and lens (10–15 days, lensfun kept as a replaceable LGPL DLL) dossiers done.
 - **Ports:**
