@@ -88,7 +88,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
 | colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
-| RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to **145 of 8.3M** reconstructed lanes differing (max 7 ULP; the shipped `rcpps` reciprocal table reproduced), closing; 67 ms vs dt 43 ms |
+| RCD demosaic | **bit-exact** (all 12 stage planes, every lane of every capture, both thread modes; shipped fast-math trees and the CPU's `rcpps` table transcribed); 81 ms vs dt 43 ms, speed work next |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 

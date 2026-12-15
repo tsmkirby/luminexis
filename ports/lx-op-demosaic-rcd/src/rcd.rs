@@ -283,6 +283,158 @@ fn hp7_v(c: &[f32], indx: usize) -> f32 {
     ))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Step 2's low pass, lane-keyed at the two-column vector epilogue.
+//
+// The source is `rcd.c:221-231`, one statement:
+//
+// ```text
+// lpf[indx/2] = cfa[indx] + 0.5f*(near ring) + 0.25f*(far ring)
+// ```
+//
+// `-O3 -ffast-math` vectorises it and gcc emits it in **four** code shapes
+// (`cref/probe/forest.py --raw --bb 111..121`), of which one regroups the statement and three do
+// not:
+//
+// ```text
+// bb 112  4-lane SLP body, 4 columns per iteration
+// bb 121  the scalar loop it falls back to (the tail, and bb 120's alias-failure path)
+// bb 116  the epilogue's second pair of columns
+//
+//     near = (c[+w1]   + c[-w1]  ) + (c[+1]    + c[-1]  )
+//     far  = (c[-w1+1] + c[-w1-1]) + (c[+w1+1] + c[+w1-1])
+//     lpf  = ((far * 0.25) + (near * 0.5)) + c[0]              <- all three agree
+//
+// bb 115  the epilogue's FIRST pair of columns - the only shape that differs
+//
+//     near = (c[+w1] + c[-w1]) + (c[-1] + c[+1])
+//     far  = (c[-w1-1] + c[+w1-1]) + (c[+w1+1] + c[-w1+1])     <- paired by column, not by row
+//     lpf  = ((near * 0.5) + c[0]) + (far * 0.25)               <- the centre is folded in early
+// ```
+//
+// So the answer for a column depends only on whether it is one of the first pair the epilogue took.
+// `cref/probe/lpfshapes.py` measures exactly that over the shipped planes: iterations `k` 0..51
+// (of 54, for a full tile) are reproduced by `body` or `epi_hi` interchangeably, and `k` 52..53
+// by `epi_lo` alone.
+//
+// The cursor arithmetic is resolved, not guessed: `bb 111` hoists the body's five tap cursors to
+// `_2507 + {1, -111, +1, -109, +115}` floats, where `_2507 = row*112 + (FC&1)` is two floats
+// before the row's first column; `bb 115` hoists the epilogue's to `_2107 + {1, -111, +113, 1,
+// -109, +115}` with `_2107 = (row*56 + body_lanes)*2 + (FC&1)`, i.e. two floats before the
+// epilogue's first column. Each load is a `vector(2)` at a contiguous base, so the deinterleaving
+// `VEC_PERM_EXPR <a, b, {0,2}>`/`{1,3}` selects the even or the odd float of each pair - which is
+// what `cref/probe/epiaddr.py` prints, tap by tap.
+//
+// The split is a function of `tile_cols` and the row's CFA parity alone - both from the dump's own
+// trip counts - so it is geometry, and identical in either thread mode.
+
+/// `rcd.c:221-231` in `bb 112`/`bb 116`/`bb 121`'s tree: each ring paired along its own axis, both
+/// scaled, summed, and the centre added last. This covers every column except the epilogue's first
+/// pair.
+#[inline]
+fn lpf_body(c: &[f32], indx: usize) -> f32 {
+    let far_lo = c[indx - W1 + 1] + c[indx - W1 - 1];
+    let far_hi = c[indx + W1 + 1] + c[indx + W1 - 1];
+    let far = (far_lo + far_hi) * 0.25;
+    let near_lo = c[indx + W1] + c[indx - W1];
+    let near_hi = c[indx + 1] + c[indx - 1];
+    let near = (near_lo + near_hi) * 0.5;
+    (far + near) + c[indx]
+}
+
+/// `rcd.c:221-231` in `bb 115`'s tree: the far ring paired across the ring, and the centre folded
+/// into the near ring before the far one is added. Two columns per tile take this shape.
+#[inline]
+fn lpf_epilogue(c: &[f32], indx: usize) -> f32 {
+    let near_lo = c[indx + W1] + c[indx - W1];
+    let near_hi = c[indx - 1] + c[indx + 1];
+    let near = (near_lo + near_hi) * 0.5;
+    let near_c = near + c[indx];
+    let far_lo = c[indx - W1 - 1] + c[indx + W1 - 1];
+    let far_hi = c[indx + W1 + 1] + c[indx - W1 + 1];
+    let far = (far_lo + far_hi) * 0.25;
+    near_c + far
+}
+
+/// The two cells of step 2's loop that take `bb 115`'s tree, if the epilogue runs at all.
+///
+/// The dump's own bounds (`bb 106`, `bb 108`, `bb 110`, `bb 113`, `bb 117`), re-derived rather than
+/// copied:
+///
+/// ```text
+/// n           = tileCols - 5 - (FC&1)            _2519   (== tileCols - (start + 3))
+/// cells       = (n >> 1) + 1                     _2513, one two-column cell each
+/// body cells  = 4 * (n >> 3)                     bnd.5352 iterations x 4 columns
+/// epi iters   = (cells - body) >> 1              bnd.5415
+/// tail cells  = (cells - body) - 2 * epi         bb 119
+/// ```
+///
+/// Each epilogue iteration loads two `vector(2)` chunks over **four** consecutive floats, which in a
+/// plane stepped two columns at a time is two cells - `VEC_PERM_EXPR <a, b, {0,2}>` and `{1,3}`
+/// select the even and the odd float of each pair. `bb 115` is the first iteration and `bb 116` the
+/// second, and only `bb 115` regroups the statement, so exactly the two cells at `body` differ, and
+/// only when the epilogue runs at all. `bb 119`'s scalar tail resolves to the body's own tree
+/// (`cref/probe/forest.py --bb 119`: `far = (c[-w1-1] + c[-w1+1]) + (c[+w1+1] + c[+w1-1])`,
+/// `near = (c[+w1] + c[-w1]) + (c[+1] + c[-1])`, `lpf = (far + near) + c[0]`), so it needs no arm.
+///
+/// `cref/probe/lpfshapes.py` confirms the boundary on the shipped planes: a full tile is 54 cells,
+/// 0..51 reproduced by the body's tree and 52..53 by `bb 115`'s alone.
+#[inline]
+fn lpf_epilogue_cells(tile_cols: usize, start: usize) -> (usize, usize) {
+    let n = tile_cols.saturating_sub(start + 3);
+    let cells = (n >> 1) + 1;
+    let body = 4 * (n >> 3);
+    if cells.saturating_sub(body) >= 2 {
+        (body, body + 2)
+    } else {
+        (body, body)
+    }
+}
+
+
+/// Step 4.1's `Q_Stat` in `bb 82`'s tree: the two upper taps paired, the lower one added last.
+///
+/// `rcd.c:284` writes `q[indx3+1] + q[indx2] + q[indx4]` left-associatively; gcc's 4-lane SLP body
+/// prints `_2230 = q[+1] + q[0]` then `_493 = _2230 + q[-1]`.
+#[inline]
+fn q_stat_body(q3: f32, q2: f32, q4: f32) -> f32 {
+    let hi = q3 + q2;
+    hi + q4
+}
+
+/// Step 4.1's `Q_Stat` in `bb 86`'s (2-lane epilogue) and `bb 88`'s (scalar tail) tree: the two
+/// *lower* taps paired, the upper one added last.
+///
+/// The epilogue prints `_2770 = q[-1] + q[0]` then `_2769 = q[+1] + _2770`, and the tail
+/// `_2642 = q[-1] + q[0]` then `_2641 = _2642 + q[+1]` - the same value, so one arm serves both.
+/// `P_Stat` is the same in all three shapes (addition commutes exactly), so only `Q_Stat` is keyed.
+#[inline]
+fn q_stat_epilogue(q3: f32, q2: f32, q4: f32) -> f32 {
+    let lo = q4 + q2;
+    q3 + lo
+}
+
+/// How many of step 4.1's loop cells `bb 82`'s 4-lane body takes; every cell from there on is
+/// `bb 86` (pairs of cells) or `bb 88` (at most one), and those two share a tree.
+///
+/// The dump's own bounds (`bb 78`, `bb 80`, `bb 81`), re-derived rather than copied:
+///
+/// ```text
+/// n      = tileCols - 9 - (FC&1)          _2923   (== tileCols - (start + 5))
+/// cells  = (n >> 1) + 1                   niters.5280_2805
+/// body   = 4 * (cells >> 2)               bnd.5281_2746 iterations of four
+/// epi    = 2 * ((cells - body) >> 1)      bnd.5316_2617 iterations of two
+/// ```
+///
+/// A full 112-wide tile is 52 cells, all of them the body's; a 28-wide one (the right-edge tile of
+/// a 672-wide capture) is 10 cells, of which the last two are the epilogue's.
+#[inline]
+fn q_stat_body_cells(tile_cols: usize, start: usize) -> usize {
+    let n = tile_cols.saturating_sub(start + 5);
+    let cells = (n >> 1) + 1;
+    4 * (cells >> 2)
+}
+
 /// A three-term gradient sum in the shape `(|t3| + (|t1| + eps)) + |t2|`.
 ///
 /// Steps 4.2 and 4.3 write `eps + |t1| + |t2| + |t3|`, and gcc keeps neither that grouping nor
@@ -956,23 +1108,18 @@ fn run_tile<T: Sink>(
         let start = 2 + (fc(filters, row as i64, 0) & 1);
         let mut indx = row * TILESIZE + start;
         let mut lp = indx / 2;
+        // Two cells of this row's loop take `bb 115`'s tree instead - see `lpf_epilogue_cells`.
+        let (epi_first, epi_last) = lpf_epilogue_cells(tile_cols, start);
+        let mut cell = 0usize;
         for _ in (start..tile_cols.saturating_sub(2)).step_by(2) {
-            // gcc computes the far ring, then the cardinal ring, then adds the centre last -
-            // not the source's `cfa + 0.5*(..) + 0.25*(..)` order - and pairs each ring's four
-            // taps its own way (`cref/probe/forest.py --bb 121`, the loop's scalar tail):
-            //
-            //   far  = (c[-w1+1] + c[-w1-1]) + (c[+w1+1] + c[+w1-1])
-            //   near = (c[+w1]   + c[-w1]  ) + (c[+1]    + c[-1]   )
-            //   lpf  = ((far * 0.25) + (near * 0.5)) + c[0]
-            let far_lo = s.cfa[indx - W1 + 1] + s.cfa[indx - W1 - 1];
-            let far_hi = s.cfa[indx + W1 + 1] + s.cfa[indx + W1 - 1];
-            let far = (far_lo + far_hi) * 0.25;
-            let near_lo = s.cfa[indx + W1] + s.cfa[indx - W1];
-            let near_hi = s.cfa[indx + 1] + s.cfa[indx - 1];
-            let near = (near_lo + near_hi) * 0.5;
-            s.pq[lp] = (far + near) + s.cfa[indx];
+            s.pq[lp] = if cell >= epi_first && cell < epi_last {
+                lpf_epilogue(&s.cfa, indx)
+            } else {
+                lpf_body(&s.cfa, indx)
+            };
             indx += 2;
             lp += 1;
+            cell += 1;
         }
     }
     trace.lpf(&s.pq);
@@ -1083,13 +1230,24 @@ fn run_tile<T: Sink>(
         let mut indx2 = indx / 2;
         let mut indx3 = (indx - W1 - 1) / 2;
         let mut indx4 = (indx + W1 - 1) / 2;
+        // `Q_Stat` is lane-keyed: `bb 82`'s SLP body pairs the upper two taps, and `bb 86`'s
+        // two-cell epilogue and `bb 88`'s scalar tail pair the lower two (see `q_stat_epilogue`).
+        // `P_Stat` is the same value in all three shapes, so it needs no arm.
+        let body_cells = q_stat_body_cells(tile_cols, start);
+        let mut cell = 0usize;
         for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
             let p_stat = EPSSQ.max(s.p_cd[indx3] + s.p_cd[indx2] + s.p_cd[indx4 + 1]);
-            let q_stat = EPSSQ.max(s.q_cd[indx3 + 1] + s.q_cd[indx2] + s.q_cd[indx4]);
+            let q = if cell < body_cells {
+                q_stat_body(s.q_cd[indx3 + 1], s.q_cd[indx2], s.q_cd[indx4])
+            } else {
+                q_stat_epilogue(s.q_cd[indx3 + 1], s.q_cd[indx2], s.q_cd[indx4])
+            };
+            let q_stat = EPSSQ.max(q);
             s.pq[indx2] = div_rcp(p_stat, p_stat + q_stat);
             indx2 += 1;
             indx3 += 1;
             indx4 += 1;
+            cell += 1;
         }
     }
     trace.pq1(&s.pq);

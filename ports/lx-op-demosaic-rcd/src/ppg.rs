@@ -125,6 +125,45 @@ fn border_pixel(out: &mut [f32], input: &[f32], width: usize, height: usize, fil
         };
     }
 }
+/// `(a + b) + 2g - (a1 + b1)`, in the association gcc emits for PPG's pass 3.
+///
+/// The source writes `nt[k] + nb[k] + 2.0f * color[1] - nt[1] - nb[1]` (ppg.c:171-172, 176-177,
+/// 193-195, 204-206), which is left-associative, and `-O3 -ffast-math` re-pairs it: gcc keeps the
+/// two positive taps and the doubled green together and subtracts the *sum* of the two neighbour
+/// greens. `-fdump-tree-optimized` on `demosaic_ppg._omp_fn.1` prints
+///
+/// ```text
+/// bb 37, 38 (green sites)     _278 = (nt[k] + nb[k]) + 2c ;  _308 = nt[1] + nb[1]
+///                             _172 = _278 - _308 ;           color = _172 * 0.5
+/// bb 26, 27 (red/blue sites)  _292 = (ntl[k] + nbr[k]) + 2c ; _312 = ntl[1] + nbr[1]
+///                             guess1 = _292 - _312
+/// ```
+///
+/// So the source's last two subtractions become one. That is not cosmetic: `(x - a) - b` and
+/// `x - (a + b)` differ whenever `a + b` rounds.
+#[inline]
+fn ppg_guess(a: f32, b: f32, g2: f32, a1: f32, b1: f32) -> f32 {
+    let pos = a + b;
+    let scaled = pos + g2;
+    let neg = a1 + b1;
+    scaled - neg
+}
+
+/// `|a - b| + (|a1 - g| + |b1 - g|)`, in the association gcc emits for PPG's pass 3.
+///
+/// The source's `fabsf(ntl[2] - nbr[2]) + fabsf(ntl[1] - color[1]) + fabsf(nbr[1] - color[1])`
+/// (ppg.c:191-192, 196-197) is left-associative. gcc hoists the two colour-difference pairs into
+/// one sum, shares it between the two branches, and adds it to the cross difference last;
+/// `-fdump-tree-optimized` prints `_277 = |ntl[1] - c| + |nbr[1] - c|` in `bb 25`, shared by
+/// `bb 26` and `bb 31`, with `diff1 = |ntl[k] - nbr[k]| + _277`.
+#[inline]
+fn ppg_diff(a: f32, b: f32, a1: f32, b1: f32, g: f32) -> f32 {
+    let cross = (a - b).abs();
+    let d1 = (a1 - g).abs();
+    let d2 = (b1 - g).abs();
+    cross + (d1 + d2)
+}
+
 /// `demosaic_ppg` (ppg.c:19-222).
 ///
 /// `out` is four lanes per sample and `input` one sample per pixel.
@@ -227,12 +266,69 @@ pub fn demosaic_ppg(
                         let px_m2 = row_src[base + 2];
                         let px_m3 = row_src[base + 3];
 
-                        let guessx = (pxm + pc + px_m) * 2.0 - px_m2 - pxm2;
-                        let diffx = ((pxm2 - pc).abs() + (px_m2 - pc).abs() + (pxm - px_m).abs()) * 3.0
-                            + ((px_m3 - px_m).abs() + (pxm3 - pxm).abs()) * 2.0;
-                        let guessy = (pym + pc + py_m) * 2.0 - py_m2 - pym2;
-                        let diffy = ((pym2 - pc).abs() + (py_m2 - pc).abs() + (pym - py_m).abs()) * 3.0
-                            + ((py_m3 - py_m).abs() + (pym3 - pym).abs()) * 2.0;
+                        // gcc keeps the source's `pxm + pc + pxM` as `pxM + (pxm + pc)` and folds
+                        // the two far taps into one sum before subtracting
+                        // (`-fdump-tree-optimized`, `demosaic_ppg._omp_fn.0` bb 18/19):
+                        //
+                        //   _297 = pxm + pc ;  _298 = pxM + _297 ;  _299 = _298 * 2
+                        //   _165 = pxM2 + pxm2 ;  guessx = _299 - _165
+                        let guessx = {
+                            let lo = pxm + pc;
+                            let mid = px_m + lo;
+                            let scaled = mid * 2.0;
+                            let far = px_m2 + pxm2;
+                            scaled - far
+                        };
+                        // ... and each `diff` keeps the near cross term outside and the two
+                        // centre differences in one right-nested sum (bb 17):
+                        //
+                        //   _207 = |pxM2 - pc| + |pxm2 - pc|
+                        //   _204 = |pxm - pxM| + _207     ;  _203 = _204 * 3
+                        //   _198 = |pxm3 - pxm| + |pxM3 - pxM| ;  _197 = _198 * 2
+                        //   diffx = _197 + _203
+                        let diffx = {
+                            let near = (px_m2 - pc).abs() + (pxm2 - pc).abs();
+                            let near = (pxm - px_m).abs() + near;
+                            let far = (pxm3 - pxm).abs() + (px_m3 - px_m).abs();
+                            far * 2.0 + near * 3.0
+                        };
+                        // gcc split pass 2's outer loop into **two copies**, and gives them
+                        // different trees (`-fdump-tree-optimized`, `demosaic_ppg._omp_fn.0`).
+                        // `bb 5` tests `j < height - border` and sends the two cases to two
+                        // separate copies, each its own SSA region with its own grouping:
+                        //
+                        //   bb 21..31  rows `j < height - border`, the ones that can still
+                        //              reach the `i == border` jump:
+                        //              _164 = pym + pyM ; _124 = pc + _164 ; _125 = _124 * 2
+                        //              _223 = pym2 + pyM2 ; guessy = _125 - _223
+                        //              -> the row taps are summed first, the centre outside
+                        //
+                        //   bb 13..19  rows `j >= height - border`, which cannot:
+                        //              _287 = pym + pc ; _288 = pyM + _287 ; _289 = _288 * 2
+                        //              _219 = pyM2 + pym2 ; guessy = _289 - _219
+                        //              -> the centre is inside, the upper tap outside
+                        //
+                        // Only the last `border` rows take the second, so the row index decides
+                        // the tree. `cref/probe/ppgrow.py` reads that split off the residual.
+                        let guessy = if j + border < height {
+                            let taps = pym + py_m;
+                            let mid = pc + taps;
+                            let scaled = mid * 2.0;
+                            let far = pym2 + py_m2;
+                            scaled - far
+                        } else {
+                            let lo = pym + pc;
+                            let mid = py_m + lo;
+                            let scaled = mid * 2.0;
+                            let far = py_m2 + pym2;
+                            scaled - far
+                        };
+                        let diffy = {
+                            let near = (py_m2 - pc).abs() + (pym2 - pc).abs();
+                            let near = (pym - py_m).abs() + near;
+                            let far = (pym3 - pym).abs() + (py_m3 - py_m).abs();
+                            far * 2.0 + near * 3.0
+                        };
                         if diffx > diffy {
                             let m = pym.min(py_m);
                             let big = pym.max(py_m);
@@ -279,11 +375,13 @@ pub fn demosaic_ppg(
                     let nl = o - 4;
                     let nr = o + 4;
                     if fc(filters, j as i64, i as i64 + 1) == 0 {
-                        color[2] = (out[nt + 2] + out[nb + 2] + 2.0 * color[1] - out[nt + 1] - out[nb + 1]) * 0.5;
-                        color[0] = (out[nl] + out[nr] + 2.0 * color[1] - out[nl + 1] - out[nr + 1]) * 0.5;
+                        let g2 = 2.0 * color[1];
+                        color[2] = ppg_guess(out[nt + 2], out[nb + 2], g2, out[nt + 1], out[nb + 1]) * 0.5;
+                        color[0] = ppg_guess(out[nl], out[nr], g2, out[nl + 1], out[nr + 1]) * 0.5;
                     } else {
-                        color[0] = (out[nt] + out[nb] + 2.0 * color[1] - out[nt + 1] - out[nb + 1]) * 0.5;
-                        color[2] = (out[nl + 2] + out[nr + 2] + 2.0 * color[1] - out[nl + 1] - out[nr + 1]) * 0.5;
+                        let g2 = 2.0 * color[1];
+                        color[0] = ppg_guess(out[nt], out[nb], g2, out[nt + 1], out[nb + 1]) * 0.5;
+                        color[2] = ppg_guess(out[nl + 2], out[nr + 2], g2, out[nl + 1], out[nr + 1]) * 0.5;
                     }
                 } else {
                     // A red or blue site: the opposite colour from the diagonals, choosing
@@ -295,16 +393,12 @@ pub fn demosaic_ppg(
                     // `c` is the site's own colour; the source writes `color[2]` at a red
                     // site and `color[0]` at a blue one, reading the same lane back.
                     let (target, lane) = if c == 0 { (2usize, 2usize) } else { (0usize, 0usize) };
-                    let diff1 = (out[ntl + lane] - out[nbr + lane]).abs()
-                        + (out[ntl + 1] - color[1]).abs()
-                        + (out[nbr + 1] - color[1]).abs();
-                    let guess1 =
-                        out[ntl + lane] + out[nbr + lane] + 2.0 * color[1] - out[ntl + 1] - out[nbr + 1];
-                    let diff2 = (out[ntr + lane] - out[nbl + lane]).abs()
-                        + (out[ntr + 1] - color[1]).abs()
-                        + (out[nbl + 1] - color[1]).abs();
-                    let guess2 =
-                        out[ntr + lane] + out[nbl + lane] + 2.0 * color[1] - out[ntr + 1] - out[nbl + 1];
+                    let g2 = 2.0 * color[1];
+                    let g = color[1];
+                    let diff1 = ppg_diff(out[ntl + lane], out[nbr + lane], out[ntl + 1], out[nbr + 1], g);
+                    let guess1 = ppg_guess(out[ntl + lane], out[nbr + lane], g2, out[ntl + 1], out[nbr + 1]);
+                    let diff2 = ppg_diff(out[ntr + lane], out[nbl + lane], out[ntr + 1], out[nbl + 1], g);
+                    let guess2 = ppg_guess(out[ntr + lane], out[nbl + lane], g2, out[ntr + 1], out[nbl + 1]);
                     color[target] = if diff1 > diff2 {
                         guess2 * 0.5
                     } else if diff1 < diff2 {

@@ -785,81 +785,49 @@ Implement the **lane-keyed** transcription: the horizontal high pass and its dep
 
 ## P4-43: RCD, the lane-keyed transcription (DeepSeek)
 
-**Status: the capture gate is 145 of 8,294,400 reconstructed lanes (0.0017 %), down from 97,616
-(1.18 %) - a 99.85 % reduction - and the digest gate's residual drops 71 %.** The gate is still not
-zero and both assertions are still asserted at tolerance 0, but what is left is no longer a
-transcription problem at the two statements that dominated it: `VH_Dir`, `PQ_Dir`, `cfa`,
-`P_CDiff_Hpf` and `Q_CDiff_Hpf` are now **bit-exact on every lane**. The 145 surviving lanes all fall
-at green sites, where step 4.3 writes both colour lanes (`cref/whereat.py`), and the measurement in
-§2 traces them back to step 2: it is the one remaining statement whose tree is not yet right, and
-`cref/probe/step2prop.py` shows 100 % of the differing step-3 pixels read an `lpf` cell that step 2
-got wrong.
+**Status: both gate-2 assertions are at 0, in both thread modes, at tolerance 0.**
 
-The finding that closed it: the shipped build does not divide the two ratio statements. It evaluates
-them as the hardware reciprocal estimate `rcpps` followed by one Newton-Raphson step **in the
-arrangement the disassembly actually emits**, and that arrangement - `2r - (d*r)*r`, not the
-algebraically equal `r*(2 - d*r)` - is worth four orders of magnitude.
+| assertion | P4-42 | first session | now |
+|---|---:|---:|---:|
+| `reconstructed_lanes_match_the_capture` (9 windowed captures, 8,294,400 lanes) | 2,259,724 | 145 | **0** |
+| `every_served_fixture_matches_the_reference_source` (33 fixtures, SHA-256 each) | 0/33 exact | 0/33 exact | **33/33 exact** |
+| digest residual at the frame phase (`cref/score.py --frame`, 12,203,770 lanes) | 149,314 | 43,826 | **0** |
+| digest residual, frame phase (`cref/score.py --frame`, 12,203,770 lanes) | 149,314 | 43,826 | **0** |
+| digest residual, window phase, `--methods 5` | 195,167 | 94,577 | 51,039 |
 
-### 1. The result, measured
+The 51,039 on the last row is **not a residual in the port**: it is the difference between the tile
+grid's two possible phases, and `cref/shipped.exe` itself scores the same 51,039 when `score.py` drives
+it the same way. The port's output buffer is byte-for-byte identical to the shipped object's on all 33
+fixtures. `reconstructed_lanes_match_the_capture` measures the frame phase, which is what the module
+actually did, and that is 0. See §10.
 
-`cref/gates.py` runs both assertions with the transcription and with it disabled, in one session, so
-the delta is measured rather than inferred. The "before" column is the tree as this session received
-it, i.e. with P4-43's lane-keyed high pass already in:
-
-| assertion | before | now | |
-|---|---:|---:|---|
-| `reconstructed_lanes_match_the_capture` (9 windowed captures, 8,294,400 lanes) | 97,616 (1.18 %) | **145 (0.0017 %)** | −99.85 % |
-| digest gate, frame phase (`cref/score.py --frame`, 12,203,770 lanes) | 149,314 (1.22 %) | **43,826 (0.36 %)** | −71 % |
-| digest gate, window phase | 195,167 (1.60 %) | **94,577 (0.78 %)** | −52 % |
-
-Per fixture on the capture gate:
+Every one of RCD's twelve stage planes is now bit-exact on every lane of all nine captures, and so is
+PPG at both margins it is called with. `cref/stagetable.py`:
 
 ```
-canon_r6__corpus-canon-r6        5560 ->  9      nikon_z6_2__corpus-nikon-z6ii  16808 ->  3
-leica_m10__corpus-leica-m10      5623 ->  7      nikon_z_5__corpus-nikon-z5     13950 ->  8
-nikon_d750__corpus-nikon-d750    8927 -> 10      nikon_z_9__corpus-nikon-z9      8056 -> 31
-nikon_d780__corpus-nikon-d780    8124 ->  9      nikon_z_f__corpus-nikon-zf      9984 -> 25
-nikon_d850__corpus-nikon-d850   20584 -> 43
+step                     differ      lanes        %
+0     populate                0    3951360    0.00%
+1.2   VH_Dir                  0    3407040    0.00%
+2     low pass                0    1837080    0.00%
+3     green at R/B            0    1703520    0.00%
+4.0   P_CDiff_Hpf             0    1769670    0.00%
+4.0   Q_CDiff_Hpf             0    1769670    0.00%
+4.1   PQ_Dir                  0    1703520    0.00%
+4.2   R at B                  0    1703520    0.00%
+4.2   B at R                  0    1703520    0.00%
+4.3   R (final)               0    3543120    0.00%
+3+4.3 G (final)               0    3679200    0.00%
+4.3   B (final)               0    3543120    0.00%
 ```
 
-95.2 % of the survivors are within 4 ULP, max 7 ULP. Both thread modes give the identical count:
-gate 1 **9/9**, thread invariance **2/2**, gate 2 **4/6** with the two tolerance-0 assertions failing
-as before.
+The method never changed: read gcc's tree off the shipped dump for each statement and each code shape
+it emitted, transcribe it, and score the result. What the second session added is the recognition that
+a statement can have **more trees than the loop it is written in has copies** - so the key is not
+"body versus tail" but "which of these N emitted shapes took this cell".
 
-### 2. What is now bit-exact, per statement
+---
 
-`cref/stagetable.py`, every full tile of all nine captures (`cref/stages.py` diffs the port's planes
-against the shipped build's, which `cref/tracecheck2.py` first proves identical to the untraced
-harness - 0 of 1,376,256 lanes):
-
-```
-step                     before            after
-0     populate                 0               0   / 3951360
-1.2   VH_Dir             1410241 (41.39%)       0   / 3407040   <- exact
-2     low pass             18898 ( 1.03%)   18898   / 1837080
-3     green at R/B         21411 ( 1.26%)    7713   / 1703520
-4.0   P_CDiff_Hpf              0               0   / 1769670   <- exact
-4.0   Q_CDiff_Hpf              0               0   / 1769670   <- exact
-4.1   PQ_Dir              698850 (41.02%)       0   / 1703520   <- exact
-4.2   R at B               26666 ( 1.57%)    7209   / 1703520
-4.2   B at R               28947 ( 1.70%)    6100   / 1703520
-4.3   R (final)            69377 ( 1.96%)   15852   / 3543120
-3+4.3 G (final)            21411 ( 0.58%)    7713   / 3679200
-4.3   B (final)            81526 ( 2.30%)   15579   / 3543120
-```
-
-Five planes are exact on every lane, including the two the P4-42 residual was concentrated in.
-`cfa`, `P_CDiff_Hpf` and `Q_CDiff_Hpf` being exact already established `hp7`'s tree; these two
-establish the ratio statements.
-
-Note that step 2's 18,898 differing `lpf` lanes **do** reach the output and are the ancestor of most
-of what remains: `lpf` is `PQ_Dir`, step 3 reads it before step 4.1 overwrites it, and
-`cref/probe/step2prop.py` measures that **100 % of the differing step-3 pixels on `canon_r6` read an
-`lpf` cell that differs** (27 of 27). So step 2 is not a side issue - it is the head of the residual
-chain: step 2's 88 lanes feed step 3's 7,713, which feed step 4.2's and 4.3's. Fixing step 2's
-pairing is what would move the capture gate from 145 to 0.
-
-### 3. The finding: `rcpps`, and the arrangement of its Newton step
+### 1. The first session: `rcpps`, and the arrangement of its Newton step
 
 P4-42 stopped because the residual would not move for any regrouping. It would not, because the
 remaining difference was not a different *sum*: it was a different *division*.
@@ -892,143 +860,346 @@ own bit-exact planes:
 | `(d*r)*r`-form with an *exact* reciprocal instead of `rcpss` | 1928 |
 
 The last row is the control: the arrangement alone is not enough and neither is the estimate alone;
-it is the pair. On the synthetic ramp the same column reads 250 / 54 / **0** / 240.
+it is the pair. Applied to the port's two call sites, measured one at a time (`cref/cands4.py`,
+baseline 97,616): `vh` alone −39,212, `pq` alone −13,007. With both, and then with the arrangement
+corrected to the object's, the capture gate went 97,616 → 44,771 → **145**.
 
-Applied to the port's two call sites, measured one at a time (`cref/cands4.py`, baseline 97,616):
-`vh` alone −39,212, `pq` alone −13,007. With both, and then with the arrangement corrected to the
-object's, the capture gate goes 97,616 → 44,771 → **145**.
-
-The estimate belongs at exactly those two statements. Applying it anywhere else was re-measured
-against the corrected arrangement (`cref/cands9.py`, baseline 145) and is much worse at every other
-division in the function: step 3 `N_Est` +698,033, `S_Est` +702,020, `W_Est` +664,967, `E_Est`
-+665,364, `V/H_Est` +1,974,754, step 4.2 +260,991, step 4.3 +243,383. Two statements, which is what
-the object says.
-
-### 4. The transcription, and why it is safe
-
-`rcpss` is an SSE instruction, so the port needs a model of it (`#![forbid(unsafe_code)]`).
+`rcpss` is an SSE instruction, so the port needs a model of it (`#![forbid(unsafe_code)]`):
 
 - `cref/probe/rcptable.c` reads the instruction's table out of the CPU and proves
   `rcpss(x) == RCP[mantissa(x) >> 12] * 2^-e(x)` over **every normal input: 0 mismatches of
-  1,040,384** (all 254 exponents x all 2048 mantissa indices x both signs).
+  1,040,384**.
 - Every entry has exponent field 126, so for a **positive normal** `x` the function is one table
-  read and a shift: `MANT[mantissa >> 12] | ((253 - e) << 23)`, with no branches. That is
-  `crate::rcp_table::rcpss_pos`, which both call sites use. The general `rcpss` is kept beside it,
-  because it is the one the identity was proved for and the fast path is *derived* from it.
-- The table is not a truncation of `1/x` - `cref/probe/rcpsimple.c` tries that and mismatches 546k
-  of 1,040,384 - so the table is necessary rather than a convenience.
-- Both denominators are sums of two `fmaxf(..., epssq)` results, hence positive normal floats, so
-  the fast path covers every lane those statements visit; `div_rcp` carries a `debug_assert!`
-  saying so.
-- `python cref/gen_rcp.py` generates `src/rcp_table.rs` from the extracted table and fails if it is
-  not 2048 entries of exponent 126.
-- `newton` is the object's arrangement (`2r - (d*r)*r`) with each operation its own `let`, so the
-  Rust compiler cannot fold it back into the other form. No FMA is involved: `objdump` shows
-  `mulps`/`subps`, and P4-39's `-ffp-contract=off` ablation changed 0 lanes.
+  read and a shift: `MANT[mantissa >> 12] | ((253 - e) << 23)`, branch-free. That is
+  `crate::rcp_table::rcpss_pos`, which both call sites use.
+- `python cref/gen_rcp.py` generates `src/rcp_table.rs` from the extracted table.
 
-### 5. What else was measured, and what it ruled out
+That left 145 lanes and 43,826 on the digest gate.
 
-Every regrouping and phase the GIMPLE offers was scored (baseline as noted; `cref/ab1.py` rewrites
-`src/rcd.rs`, runs the asserted gate, restores):
+### 2. Step 2's low pass has three shapes, and one of them regroups
+
+The first session's §7 predicted step 2 would need "another lane-dependent operation" and suspected
+cross-lane sharing. That was right in kind and wrong in detail. `cref/probe/forest.py --raw --bb
+111..121` resolves step 2 into **four** code shapes, and three of them agree:
+
+```text
+bb 112  4-lane SLP body, 4 columns per iteration
+bb 121  the scalar loop it falls back to (also bb 120's alias-failure path)
+bb 116  the epilogue's second pair of columns
+
+    near = (c[+w1]   + c[-w1]  ) + (c[+1]    + c[-1]  )
+    far  = (c[-w1+1] + c[-w1-1]) + (c[+w1+1] + c[+w1-1])
+    lpf  = ((far * 0.25) + (near * 0.5)) + c[0]
+
+bb 115  the epilogue's FIRST pair of columns - the only shape that differs
+
+    near = (c[+w1] + c[-w1]) + (c[-1] + c[+1])
+    far  = (c[-w1-1] + c[+w1-1]) + (c[+w1+1] + c[-w1+1])   <- paired by column, not by row
+    lpf  = ((near * 0.5) + c[0]) + (far * 0.25)             <- the centre folded in early
+```
+
+`cref/probe/lpfshapes.py` measures that over the shipped planes: a full tile's 54 loop cells are
+`k` 0..51 reproduced by the body's tree and `k` 52..53 by `bb 115`'s alone. So exactly two cells of a
+tile take the other tree, and the split is a function of `tile_cols` and the row's CFA parity:
+
+```
+n     = tileCols - 5 - (FC&1)
+cells = (n >> 1) + 1
+body  = 4 * (n >> 3)              <- bb 112
+```
+
+`src/rcd.rs`'s `lpf_body` / `lpf_epilogue` / `lpf_epilogue_cells` are that transcription. It took the
+capture gate from 145 to **0** and the digest gate's frame phase from 43,826 to 43,681 (and its window
+phase from 94,577 to 94,720 - the window phase is a different population and moved the other way; see
+§10).
+
+The cursor arithmetic is resolved, not guessed: `bb 111` hoists the body's five tap cursors to
+`_2507 + {1, -111, +1, -109, +115}` floats where `_2507 = row*112 + (FC&1)` is two floats before the
+row's first column, and `bb 115` hoists the epilogue's to `_2107 + {1, -111, +113, 1, -109, +115}`
+with `_2107 = (row*56 + body_lanes)*2 + (FC&1)`. Each load is a `vector(2)` at a contiguous base, so
+the deinterleaving `VEC_PERM_EXPR <a, b, {0,2}>`/`{1,3}` selects the even or the odd float of each
+pair - which is what `cref/probe/epiaddr.py` prints, tap by tap.
+
+### 3. RCD is exact; the rest of the digest residual was PPG
+
+With step 2 fixed, `cref/probe/partile.py` showed all twelve RCD planes exact on every tile of the
+nine captures, partial ones included - and the digest gate still off. `cref/probe/pixmap.py`
+classifies each differing lane as inside some tile's written range (`rcd`, so RCD wrote it) or outside
+(`ppg`, so PPG's result survives), and every remaining lane was `ppg`.
+
+`cref/probe/ppgab.py` then compared PPG alone against the shipped object at the margin the *history's
+PPG choice* uses (`100000`) and found it already exact - so the residual had to be the other margin,
+`RCD_BORDER = 10`, which is what `rcd.c:126` calls PPG with on the RCD path. That needed a new pair of
+drivers (`cref/build_ppgonly.py` → `cref/ppg_shipped.exe`, and `examples/ppgonly.rs`), because
+`cref/shipped.exe <..> 0` hard-codes the harness's own margin. It found 12,506 differing lanes on
+`canon_r6` over the whole buffer, of which **1,796** were outside RCD's written range - i.e. the lanes
+where PPG's answer actually survives into the module's output; the rest hold values RCD overwrote.
+
+Two statements were wrong, both in PPG:
+
+**PPG pass 3 (the red/blue interpolation at red, blue and green sites)** - found at
+`demosaic_ppg._omp_fn.1` in the dump:
+
+```text
+bb 37, 38 (green sites)     _278 = (nt[k] + nb[k]) + 2c ;  _308 = nt[1] + nb[1]
+                            _172 = _278 - _308 ;           color = _172 * 0.5
+bb 26, 27 (red/blue sites)  _292 = (ntl[k] + nbr[k]) + 2c ; _312 = ntl[1] + nbr[1]
+                            guess1 = _292 - _312
+bb 25  _277 = |ntl[1] - c| + |nbr[1] - c|    (hoisted, shared by bb 26 and bb 31)
+bb 26  diff1 = |ntl[k] - nbr[k]| + _277
+```
+
+The source's `a + b + 2c - a1 - b1` is left-associative (ppg.c:171-177, 193-206) and gcc folds the
+last two subtractions into one; the source's `|a-b| + |a1-c| + |b1-c|` becomes
+`|a-b| + (|a1-c| + |b1-c|)`. `src/ppg.rs`'s `ppg_guess` and `ppg_diff` are that transcription.
+`cref/parity.py`'s total lanes off went **215,269 → 32,853** (and 2 of 33 fixtures fully exact).
+
+**PPG pass 2 (the green estimate at red and blue sites)** - and this one is the session's real lesson.
+
+`cref/probe/ppgforest.py` and the dump's control flow show that `demosaic_ppg._omp_fn.0` contains
+**two complete copies of pass 2's outer loop**, split by `bb 5`'s test `j_36 < height - border`:
+
+```text
+bb 21..31   rows j < height - border, the ones that can still reach the i == border jump
+            _164 = pym + pyM ; _124 = pc + _164 ; _125 = _124 * 2
+            _223 = pym2 + pyM2 ; guessy = _125 - _223     <- row taps inside, centre outside
+
+bb 13..19   rows j >= height - border, which cannot
+            _287 = pym + pc ; _288 = pyM + _287 ; _289 = _288 * 2
+            _219 = pyM2 + pym2 ; guessy = _289 - _219     <- centre inside, upper tap outside
+```
+
+I first keyed this on the column jump (`raw_tail`), which is the wrong axis - the jump is *inside*
+each copy. Measured by `cref/probe/ppgring.py` on `canon_r6` at margin 10, that reduced 12,506 → 1,325
+and then stalled. Keying on the **row** took it to 0. The tell was `cref/probe/ppgrow.py`, which prints
+the residual's row histogram against the split line: two clusters, `rows 10..12` and `rows 499..501`,
+i.e. exactly the two regions on either side of the `bb 5` test. With it, `canon_r6` went to **1 lane**
+off, and the digest gate to 32 of 33 fixtures - the last lane was RCD again.
+
+### 4. The last lane: step 4.1's `Q_Stat` is lane-keyed too
+
+One lane, `row 159 col 662 lane 0`, inside the right-edge tile of a 672-wide capture - the same
+28-column partial tile that step 2's epilogue had exposed. `cref/probe/partile.py` on that tile showed
+`PQ_Dir` differing while `P_CDiff_Hpf` and `Q_CDiff_Hpf` were exact, which isolates the statement.
+
+Step 4.1 is emitted in three shapes (`bb 82`, `bb 86`, `bb 88`) and `Q_Stat` - not `P_Stat` - differs
+between them. With `q[+1] = Q_CDiff_Hpf[indx3+1]`, `q[0] = Q_CDiff_Hpf[indx2]`, `q[-1] =
+Q_CDiff_Hpf[indx4]`:
+
+```text
+bb 82  4-lane SLP body  Q_Stat = (q[+1] + q[0]) + q[-1]
+bb 86  2-lane epilogue  Q_Stat = q[+1] + (q[-1] + q[0])
+bb 88  scalar tail      Q_Stat = (q[-1] + q[0]) + q[+1]      <- same value as bb 86
+```
+
+`P_Stat` is the same value in all three (addition commutes exactly), so only `Q_Stat` needs an arm.
+The split is `4 * (cells >> 2)` with `cells = ((tileCols - start - 5) >> 1) + 1`: a full 112-wide
+tile is 52 cells, all body; a 28-wide one is 10 cells, of which the last two are the epilogue's.
+`src/rcd.rs`'s `q_stat_body` / `q_stat_epilogue` / `q_stat_body_cells` are that transcription, and
+with it the digest gate is **33 of 33** bit-identical.
+
+### 5. The result, measured
+
+`cref/gates.py` runs both gate populations with the transcription and with `div_rcp` reverted, in one
+session, so the delta is measured rather than inferred:
+
+```
+  with rcpss         capture gate        0   digest/frame (0, 12203770)  digest/window (51039, ...)
+  div (P4-42 state)  capture gate    97495   digest/frame (105512, ...)   digest/window (151596, ...)
+```
+
+(`digest/window` is phase, not arithmetic - see §10.) The `div` row is a *control*: it is the state
+P4-42 left, with the `rcpss` transcription removed and everything else from this session still in, so
+the row above is caused by the transcription rather than by a stale build. Both rows are from one
+uninterrupted run - `gates.py` rebuilds `dump.exe` between its measurements, so a run that is
+interrupted or interleaved with another build reports the same numbers twice.
+
+Full suite, both thread modes:
+
+```
+LX_THREADS=default   6 passed (oracle_pixels), 9 passed (oracle), 2 passed (thread_invariance)
+LX_THREADS=1         6 passed (oracle_pixels), 9 passed (oracle), 2 passed (thread_invariance)
+```
+
+with the assertions printing:
+
+```
+gate 2: 0 of 8294400 reconstructed lanes differ from the capture over 9 fixtures (0.00 %), max 0 ULP
+gate 2: 33/33 served fixtures bit identical to the shipped object, tolerance 0
+gate 2: 2764800 sampled lanes bit exact over 9 image captures at tolerance 0
+gate 2: 2 passthrough captures exact in all four lanes
+gate 2: 9 windowed captures are plain RCD with every optional stage off
+```
+
+No tolerance was taken anywhere, and no test was deleted or weakened.
+
+### 6. Speed
+
+`cargo run --release --example bench`, 5976x3984, three consecutive runs:
+
+```
+LX_THREADS=1  RCD 23.81 Mpx: p50 791.1 / 800.3 / 837.0 ms, min 715.7 / 686.0 / 734.9 ms
+LX_THREADS=0  RCD 23.81 Mpx: p50  82.0 /  81.6 /  81.1 ms, min  81.1 /  81.1 /  80.4 ms
+```
+
+**Nothing this session added costs anything measurable.** That claim is measured rather than argued:
+`cref/lanecost.py` replaces each of the three new lane-keyed arms with the body's tree used everywhere -
+the cheapest code that could possibly implement those statements - and alternates the two builds, two
+rounds each:
+
+```
+as written                82.0, 82.7 ms
+step 2 epilogue -> body   84.4, 81.8 ms   delta  +0.8
+step 4.1 Q_Stat -> body   82.6, 81.9 ms   delta  -0.1
+PPG guessy -> body        81.9, 82.1 ms   delta  -0.3
+```
+
+All three deltas are inside the run-to-run spread and one is negative, i.e. the branches are invisible
+against the memory traffic of the loops they sit in. The `+0.8` is one outlier out of two readings
+(84.4 and 81.8), not a trend.
+
+The absolute figure is 81-82 ms pooled, which is the same number P4-43's first session recorded
+(`rcpss` 82.9/81.9, `div` 77.2/76.3) on this machine - so this session moved the speed neither way, and
+the ~5.6 ms the `rcpss` model costs was already paid.
+
+**The 64 ms target is not met on this machine, and was not before this session either.** The only
+comparable measurement is an A/B inside one session, and `div` - which is *not* what the shipped build
+does - scores 77.2/76.3 ms here. So no arithmetic-correct variant of this port reaches 64 ms at this
+frame size in this environment. Absolute figures are not comparable across sessions at all: P4-42 read
+66.8 ms for code that reads 77 ms here. What is recorded instead of a workaround is the A/B above: the
+transcription costs 0 ms, and the remaining gap to the target is in the code as inherited.
+
+### 7. What the measurement ruled out on the way
+
+Every regrouping and phase the GIMPLE offers was scored, and the ones that did not survive are worth
+recording so they are not tried again:
 
 | candidate | score |
 |---|---:|
-| `VH_Dir = V/(H+V)`, `PQ_Dir = P/(Q+P)` (the dumps' denominator order) | +0 (denominator addends) |
+| `VH_Dir = V/(H+V)`, `PQ_Dir = P/(Q+P)` (the dumps' denominator order) | +0 |
 | `P_Stat = P4 + (P2 + P3)` (all three step-4.1 blocks agree) | +0 |
 | `Q_Stat = (Q4 + Q2) + Q3+1` / `(Q3+1 + Q4) + Q2` (bb 88 / bb 90) | +2,164 / +2,447 |
 | step 3, 4.2, 4.3 estimate denominators | +0 each |
-| `H_Stat` left-nested, last 2/4/6/8/12/16 columns (bb 131's epilogue differs from bb 127) | +0/+0/+35/+62/+360/+678 |
-| lane phase x lane order, 20 configurations (`hsweep.py`) | current map is the minimum; 3 rotations tie exactly |
-| tail tree per copy (4 x 7), body boundary (-4/0/+4), vertical tree (`vhsearch.py`) | unchanged under all |
-| `rcpss` in the body only, `divss` in the tail, boundary 0/+1/+2/+4 (`cands8.py`, baseline 44,771) | +15 / +43 / +157 / +824 |
+| `H_Stat` left-nested, last 2/4/6/8/12/16 columns | +0/+0/+35/+62/+360/+678 |
+| lane phase x lane order, 20 configurations (`hsweep.py`) | current map is the minimum |
+| `rcpss` in the body only, `divss` in the tail, boundary 0/+1/+2/+4 (`cands8.py`) | +15 / +43 / +157 / +824 |
 | `divss` in the body, `rcpss` in the tail | +39,829 |
 | two Newton steps instead of one | +4,942 |
-| step 2: all 54 ring-pairing x outer-grouping x scale-order combinations (`solve2c.c`) | best is the port's own; 88 of 5,832 lanes explained by none of them |
-| step 2 with the two scales *factored* (`near + 0.5*far`) in four orders (`solve2e.py`) | no full match either; the port's own form is still the best at 88 differ |
+| step 2: all 54 ring-pairing x outer-grouping x scale-order combinations (`solve2c.c`) | best is the port's own |
+| the `rcpss` estimate at any other division site (`cands9.py`, baseline 145) | step 3 `N_Est` +698,033, `S_Est` +702,020, `W_Est` +664,967, `E_Est` +665,364, `V/H_Est` +1,974,754, step 4.2 +260,991, step 4.3 +243,383 |
 
 Two controls confirm the harness rebuilds what it scores: reverting step 1.2's `V_Stat` to the
 source's left-associative order scores **+8,059**, and exchanging `hp7`'s two top-level addends
 (exact in IEEE) scores **+0**.
 
-The flag ablations in `cref/q41flags.py` are what pointed here: on a *standalone* build of step 4.1,
-`-O3 -ffast-math` with `build.ninja`'s flags, `-fno-reciprocal-math`, `-fno-associative-math`,
+The flag ablations in `cref/q41flags.py` are what pointed at `rcpps`: on a *standalone* build of step
+4.1, `-O3 -ffast-math` with `build.ninja`'s flags, `-fno-reciprocal-math`, `-fno-associative-math`,
 `-fno-signed-zeros`, `-fno-tree-slp-vectorize` and plain `-O2` **all give the same 2232** on
 `canon_r6`. The reciprocal appears only in the shipped translation unit, where the loop is inlined
 into `rcd_demosaic._omp_fn.0` and SLP-vectorised with its surroundings - so the sequence had to be
-read off the object, not off a rebuild. `cref/q41all.py` confirms no standalone build reproduces the
-shipped plane.
+read off the object, not off a rebuild.
 
-One earlier reading in this session was wrong, and is recorded so it is not repeated: a first run of
-`cref/probe/q41.c` reported `0 of 5408` on all nine captures. That was a **stale trace directory**,
+One earlier reading in the first session was wrong, and is recorded so it is not repeated: a first run
+of `cref/probe/q41.c` reported `0 of 5408` on all nine captures. That was a **stale trace directory**,
 which `q41flags.py` caught by ablating flags and getting an identical count for every set - a perfect
-match could not have produced that. Every number above comes from a directory created for that run;
-`q41all.py`, `q41div.c` and `solve2d.py` wipe and recreate theirs.
+match could not have produced that. Every number above comes from a directory created for that run.
 
-### 6. Speed
+A second false reading belongs to the second session: `cref/probe/pqdiff.py` compares the two builds'
+*stage planes*, and it reported `p[indx4+1]` as `0.0` in the port against a value in the shipped
+build on the right-edge tile. That is the trace oracle, not the shipped object: `cref/trace_ship.exe`
+does not zero `P_CDiff_Hpf`/`Q_CDiff_Hpf` for a partial tile, while `cref/shipped.exe` does (see
+`cref/build_shipped.py`'s note). So the trace oracle is only valid for full tiles - which is exactly
+the restriction `cref/stages.py` already applied, and which `cref/probe/partile.py` removed without
+noticing it had. The real attribution came from `cref/probe/pixmap.py`, which compares the *output*
+buffer against `cref/shipped.exe`, and from `cref/probe/ppgring.py`, which drives `demosaic_ppg`
+through a driver that takes the margin as an argument.
 
-`cref/rcpcost.py` A/Bs the same crate with `div_rcp` mapped to `div`, alternating:
+### 8. The method, stated as a rule
 
-```
-pooled p50   rcpss 82.9 / 81.9 ms      div 77.2 / 76.3 ms      delta +5.7 / +5.6 ms
-```
+Four of this task's five statements needed the same thing, and it is worth writing down because the
+first attempt at each was wrong in the same way:
 
-so the transcription costs about 5.6 ms at this frame size - the table read standing in for a
-`divss`. A first version with the full branch chain cost +8.5 %; the branch-free positive-normal path
-brought it to +7.3 %. `p50` now: **~82 ms pooled**, 780-1040 ms single-threaded (noisy on this
-machine).
+1. `rcd.c:205`, the horizontal high pass: four trees for the SLP body's lanes, four for the peeled
+   tail (P4-42).
+2. `rcd.c:215` and `rcd.c:284`, the two ratio statements: `rcpps` + Newton in the vector body,
+   `divss` in the tail - a *different operation*, not a different tree.
+3. `rcd.c:221-231`, step 2: three shapes, one of which (`bb 115`) regroups, covering exactly two
+   columns per tile.
+4. `rcd.c:284`, step 4.1's `Q_Stat`: three shapes, one statement inside them regroups, covering at
+   most two cells per tile.
+5. PPG's `guessy`: **two copies of the whole loop**, split by a row test, each regrouped differently.
 
-The 64 ms target is not met, and it was not met before this session either - P4-42's session read
-66.8 ms for the same code that reads 77 ms here, so absolute figures are not comparable across
-sessions and only the A/B is.
+So: enumerate the code shapes gcc emitted for the statement (`cref/probe/forest.py` for RCD,
+`cref/probe/ppgforest.py` for PPG, and `--raw` at the block level for the control flow), transcribe
+one expression per shape, and derive the shape boundary from the dump's own trip counts and guards -
+never from the source's loop structure, which is what gcc rearranged. Then score: a shape that the
+boundary formula selects wrongly shows up immediately as a residual concentrated on a tile edge or a
+row band, not spread out.
 
-The stage-trace hooks cost nothing, measured: `cref/hookcost.py` deletes all eight and the pooled p50
-does not move (77.0/77.1/77.3 with vs 77.7/78.2/77.9 without), and `cref/genericcost.py` removes the
-type parameter entirely for the same answer.
-
-### 7. What is left
-
-145 lanes on the capture gate, all at green sites, so all from step 4.3, plus 43,826 on the digest
-gate at the frame phase whose distribution is dominated by steps 4.2/4.3. The two statements that
-were 82 % of the residual are now exact; what remains is a few hundred lane-values at the last bit.
-
-Step 2's residual has the same signature step 4.1 had before §3: 88 of 5,832 lanes on `canon_r6`
-that *no* combination of its ring pairings, outer groupings and scale orders reproduces
-(`solve2c.c`), spread thinly over columns rather than concentrated (`solve2d.py`), and invariant when
-its pairing changes. Step 2 has no division, so the next thing to look for there is another
-lane-dependent operation - the SLP body's cross-lane sharing of the ring sums, which is what §7 of
-P4-42 predicted for the high pass and what the ratio statements turned out to need as well.
-
-That is the next measurement, not another guess.
-
-### 8. Files
+### 9. Files
 
 | file | what it is |
 |---|---|
 | `src/rcp_table.rs` | generated by `cref/gen_rcp.py`: the `rcpss` table (proved exact against the hardware), `rcpss_pos`, the general `rcpss`, and `newton` in the object's arrangement |
-| `src/rcd.rs` | `div_rcp` and its two call sites (§3); `Sink`/`NoTrace`/`TraceDump` and `trace_one_tile` for the stage dumps |
+| `src/rcd.rs` | `div_rcp` and its call sites; the lane-keyed `hp7_h`, `lpf_body`/`lpf_epilogue`, `q_stat_body`/`q_stat_epilogue` and their boundary functions; `Sink`/`NoTrace`/`TraceDump` and `trace_one_tile` |
+| `src/ppg.rs` | `ppg_guess`/`ppg_diff` (pass 3's trees) and the row-keyed `guessy` (pass 2's two copies) |
 | `src/lib.rs` | `mod rcp_table;` |
 | `examples/trace.rs` | writes the same twelve planes `cref/tracepatch.py` dumps |
+| `examples/ppgonly.rs` | `demosaic_ppg` alone at any margin, to score PPG's ring |
 | `cref/gen_rcp.py` | builds `src/rcp_table.rs`; fails if the table's shape changes |
-| `cref/probe/rcptable.c` | extracts the table from the CPU, proves the identity over 1,040,384 inputs, emits the Rust constant |
-| `cref/probe/rcpsimple.c` | shows the table is not a truncation of `1/x` (546k mismatches) |
-| `cref/probe/q41nr.c` | §3's decisive table: the four arrangements, one of which is exact |
-| `cref/probe/q41div.c`, `vhdiv.c`, `q41both.c` | the forms against the shipped planes, per statement, crossed with the groupings |
-| `cref/probe/q41addr.py`, `q41all.py`, `q41flags.py` | the exclusions: addressing (729 offsets), standalone builds, flags |
-| `cref/probe/solve2c.c`, `solve2d.py`, `solve2.py`, `solve2b.py` | step 2's 54 combinations, and its per-column map |
-| `cref/stages.py`, `cref/stagetable.py` | the per-stage tables of §2 |
+| `cref/probe/rcptable.c` | extracts the table from the CPU, proves the identity over 1,040,384 inputs |
+| `cref/probe/q41nr.c` | the decisive table: the four Newton arrangements, one of which is exact |
+| `cref/probe/forest.py` | RCD's GIMPLE, resolved to taps per block |
+| `cref/probe/ppgforest.py` | PPG's named intermediates, copy by copy |
+| `cref/probe/lpfshapes.py`, `lpfmap.py`, `epiaddr.py` | step 2's three shapes, per loop cell, and the epilogue's cursor arithmetic |
+| `cref/probe/ppgrow.py`, `ppgring.py`, `ppgab.py` | which rows PPG's residual sits on, and PPG alone at either margin |
+| `cref/probe/partile.py` | the per-stage diff for *any* tile, partial ones included |
+| `cref/probe/pixmap.py` | the output diff, attributed to RCD's written range or PPG's ring |
+| `cref/build_ppgonly.py` | a driver for the shipped `demosaic_ppg` at any margin |
+| `cref/stages.py`, `cref/stagetable.py` | the per-stage table of this section |
+| `cref/stageulp.py`, `cref/resmap.py` | ULP distribution, and the residual's row/column map |
+| `cref/gates.py`, `cref/rcpcost.py`, `cref/lanecost.py` | the gate counts and the two speed A/Bs |
+| `cref/ab1.py`, `cref/abdigest.py`, `cref/cands0.py`..`cands9.py` | score a candidate edit by either gate |
 | `cref/tracecheck.py`, `cref/tracecheck2.py` | the instrumented build answers exactly as `shipped.exe` |
-| `cref/ab1.py`, `cref/cands0.py`..`cands9.py` | score a candidate edit by the gate; the controls and the tables of §5 |
-| `cref/gates.py`, `cref/rcpcost.py`, `cref/hookcost.py`, `cref/genericcost.py` | §1 and §6 |
-| `cref/probe/sweepvec.py` | census of the SLP-vectorised statements in the shipped GIMPLE |
 
 ```
-python cref/gates.py                        # §1, both gate counts with and without the transcription
-python cref/stagetable.py                   # §2, the per-stage table over all nine captures
+python cref/gates.py                        # both gate populations, with and without the transcription
+python cref/stagetable.py                   # the per-stage table above
+python cref/parity.py                       # the digest gate outside the harness, per fixture
 python cref/gen_rcp.py                      # regenerate src/rcp_table.rs
-cref/probe/rcptable.exe                     # re-prove the table against the hardware
-python cref/probe/q41nr.c                   # §3 (build, then run against a fresh trace)
-python cref/ab1.py --file cref/cands9.py     # §3, the other division sites
-python cref/stagetable.py                   # §2
-python cref/rcpcost.py                      # §6
-cargo run --release --example trace -- in.f32 w h filters scaler outdir [tv] [th]
+python cref/build_shipped.py                # rebuild cref/shipped.exe from the shipped object
+python cref/build_ppgonly.py                # rebuild cref/ppg_shipped.exe (margin is an argument)
+python cref/probe/forest.py --raw --bb 115  # step 2's epilogue as GIMPLE
+python cref/probe/lpfshapes.py <fixture> 0 0
+python cref/probe/partile.py <fixture>      # per stage, every tile
+python cref/probe/pixmap.py <fixture>       # the output diff, attributed
+python cref/lanecost.py                     # what the lane-keyed arms cost
+python cref/rcpcost.py                      # what the rcpss model costs
 ```
+
+### 10. What the two gates assert, and why they differ in population
+
+`reconstructed_lanes_match_the_capture` compares every non-CFA lane of each 640x480 window against the
+capture, with the tile grid at the **frame's** phase (`run_case_in_frame`). That is what the module
+did: RCD anchors its grid at the origin of the buffer it was handed, which for a real render is the
+frame.
+
+`every_served_fixture_matches_the_reference_source` compares the whole four-lane buffer, SHA-256 per
+fixture, against the **shipped object** fed the same buffer at the same phase - which for a windowed
+capture is the window's own corner, because that is what a driver handed the window can do. Both are
+tolerance 0 and both are now satisfied, but they are not the same assertion, and the second is the
+stronger one: it covers all four lanes and every fixture, including the 24 synthetic whole-frame ones
+the capture gate skips.
+
+The port reproduces `cref/shipped.exe` **byte for byte on all 33 fixtures** - measured directly, by
+running both and comparing the buffers, as well as by the gate's digests. `cref/score.py` reports
+51,039 lanes at the window phase for both builds and 0 at the frame phase (`--frame`), and those
+51,039 are the phase difference, not a transcription residual: P4-37 §2 measured the same number for
+the *unmodified C sources* built with `build.ninja`'s flags (`cref/phaseshift_all.py`).
+
+One trap in that tool, worth recording because it briefly looked like a port defect: `cref/score.py`
+without `--methods` scores **every** fixture in `cref/served.txt`, including the three that commit to a
+passthrough method. `cref/shipped.exe` has no passthrough symbol to call - `process` inlines them - so
+it answers those with whatever `rcd_demosaic` does instead, and the totals become meaningless (68,959
+against the port's 51,039). Adding `--methods 5` restricts both to the fixtures the shipped object can
+actually serve, and the two agree exactly: **51,039 / 12,167,930** each.

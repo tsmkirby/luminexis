@@ -32,8 +32,11 @@ PLAIN = """    a / b
 
 
 def gate():
+    # `--nocapture` is required: the assertion's count is a `println!`, which libtest swallows on
+    # a passing test. Without it this reports `None` exactly when the gate reaches 0.
     p = subprocess.run([CARGO, 'test', '--release', '--offline', '--test', 'oracle_pixels',
-                        'reconstructed'], cwd=CRATE, capture_output=True, text=True)
+                        'reconstructed', '--', '--nocapture'], cwd=CRATE, capture_output=True,
+                       text=True)
     for line in (p.stdout + p.stderr).splitlines():
         m = re.search(r'gate 2: (\d+) of (\d+) reconstructed lanes', line)
         if m:
