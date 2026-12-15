@@ -4,24 +4,19 @@ use crate::MainWindow;
 use crate::worker::Req;
 use lx_semantic::RenderingCharacter as Character;
 use lx_semantic::rendering::SIGMOID;
-use slint::{Image, Model, ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 pub(super) struct Compare {
     pub batch: TileBatch<4>,
-    hovered: Option<usize>,
     focused: Option<usize>,
 }
 
 impl Compare {
     pub fn selection(&self) -> Option<usize> {
-        self.hovered.or(self.focused)
-    }
-
-    pub fn image(&self) -> Option<Image> {
-        self.batch.image(self.selection()?)
+        self.focused
     }
 }
 
@@ -35,7 +30,7 @@ impl RenderingTarget {
     pub fn find(text: &str) -> Option<Self> {
         let query = text.trim().to_ascii_lowercase();
         match query.as_str() {
-            "compare characters" | "compare renderings" | "rendering" => return Some(Self::Compare(None)),
+            "compare" | "characters" | "compare characters" | "compare renderings" | "rendering" => return Some(Self::Compare(None)),
             "agx" => return Some(Self::Compare(Some(0))),
             "sigmoid" => return Some(Self::Compare(Some(1))),
             "filmic" | "filmic rgb" | "filmicrgb" => return Some(Self::Compare(Some(2))),
@@ -69,11 +64,16 @@ impl Controller {
         ui.set_sigmoid_processing_choices(choices(2));
         ui.set_sigmoid_primaries_choices(choices(4));
         let c = self.clone();
-        ui.on_compare_open_requested(move || c.open_compare(None));
+        ui.on_compare_open_requested(move || {
+            if c.inner.borrow().compare.is_some() { c.close_compare(); }
+            else { c.open_compare(None); }
+        });
+        let c = self.clone();
+        ui.on_character_selected(move |n| {
+            if let Some(&character) = Character::ALL.get(n as usize) { c.set_character(character); }
+        });
         let c = self.clone();
         ui.on_compare_close_requested(move || c.close_compare());
-        let c = self.clone();
-        ui.on_compare_hover(move |n, entered| c.hover_compare(n as usize, entered));
         let c = self.clone();
         ui.on_compare_move(move |delta| c.move_compare(delta));
         let c = self.clone();
@@ -92,6 +92,8 @@ impl Controller {
         if !self.is_loaded() {
             return;
         }
+        self.clear_river();
+        self.clear_range();
         self.close_variation(false);
         self.close_compare();
         let rev = self.worker.strip_rev.fetch_add(1, Ordering::Relaxed) + 1;
@@ -105,7 +107,6 @@ impl Controller {
         let tiles = batch.tiles.clone();
         self.inner.borrow_mut().compare = Some(Compare {
             batch,
-            hovered: None,
             focused: focus.filter(|&n| n < Character::ALL.len()),
         });
         if let Some(ui) = self.ui.upgrade() {
@@ -130,24 +131,12 @@ impl Controller {
         self.refresh_canvas();
     }
 
-    fn hover_compare(&self, n: usize, entered: bool) {
-        if n >= Character::ALL.len() { return; }
-        if let Some(compare) = &mut self.inner.borrow_mut().compare {
-            if entered {
-                compare.hovered = Some(n);
-            } else if compare.hovered == Some(n) {
-                compare.hovered = None;
-            }
-        }
-        self.refresh_canvas();
-    }
 
     fn move_compare(&self, delta: i32) {
         let mut inner = self.inner.borrow_mut();
         let first = Character::ALL.iter().position(|&c| c == inner.state.character()).unwrap();
         if let Some(compare) = &mut inner.compare {
             let current = compare.selection().unwrap_or(first);
-            compare.hovered = None;
             compare.focused = Some((current as i32 + delta).rem_euclid(Character::ALL.len() as i32) as usize);
         }
         drop(inner);
@@ -161,6 +150,7 @@ impl Controller {
     pub fn apply_compare(&self, n: usize) {
         if self.inner.borrow().compare.is_some() {
             if let Some(&character) = Character::ALL.get(n) {
+                self.close_compare();
                 self.set_character(character);
             }
         }

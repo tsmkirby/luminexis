@@ -1,6 +1,10 @@
+import "fonts/InstrumentSans.ttf";
+import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
-import { Tab, SectionHeader, ToggleButton, ParamRow } from "widgets.slint";
+import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView } from "std-widgets.slint";
+import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, River, NumberField, GradeHandle, RiverNode, RollPhoto } from "shell.slint";
+export { GradeHandle, RiverNode, RollPhoto }
 
 export struct RowData {
     label: string,
@@ -71,18 +75,6 @@ component CtlRow inherits ParamRow {
     variations => { root.c-variation(root.idx); }
 }
 
-component Placeholder inherits Rectangle {
-    in property <string> label;
-    in property <string> hint: "placeholder";
-    height: 56px;
-    background: Tokens.bg-panel;
-    HorizontalLayout {
-        padding: 10px;
-        Text { text: root.label; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; horizontal-stretch: 1; }
-        Text { text: root.hint; color: Tokens.text-disabled; font-size: 10px; vertical-alignment: center; }
-    }
-}
-
 component RenderingAction inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
@@ -124,9 +116,100 @@ export component MainWindow inherits Window {
     min-height: 640px;
     background: Tokens.bg-app;
     default-font-size: Tokens.fs;
+    default-font-family: Tokens.ui-font;
 
     // state from the controller
     in property <image> canvas-image;
+    in property <image> before-image;
+    property <bool> split;
+    property <float> split-point: 0.5;
+    in-out property <bool> clipping-on;
+    in-out property <bool> range-on;
+    in property <image> clipping-mask;
+    in property <image> range-mask;
+    in-out property <bool> focus-mode;
+    out property <bool> split-active: root.split;
+    in property <bool> reduce-motion;
+    in property <float> device-scale: 1.0;
+    out property <bool> wide: self.width >= 2200px && self.width / max(1px, self.height) > 1.9;
+    out property <length> fit-width: max(1px, center-width - 40px);
+    out property <length> fit-height: max(1px, stage-height - (wide ? 28px : 72px));
+    property <length> left-width: wide && !focus-mode ? Tokens.left-w : 0px;
+    property <length> right-width: !focus-mode ? Tokens.right-w : 0px;
+    property <length> center-width: self.width - left-width - right-width;
+    property <length> deck-height: wide ? self.height - Tokens.top-h : (focus-mode ? 69px : 146px);
+    property <length> stage-height: self.height - Tokens.top-h - (wide ? 0px : deck-height);
+    out property <length> ribbon-x: instruments.absolute-position.x;
+    out property <length> ribbon-y: instruments.absolute-position.y;
+    out property <length> river-x: river.absolute-position.x;
+    out property <length> river-y: river.absolute-position.y;
+    out property <length> wheel-x: live-wheel.dial-x;
+    out property <length> wheel-y: live-wheel.dial-y;
+    out property <bool> instruments-ready: root.tone-density.length > 0 && root.hue-density.length > 0;
+    property <bool> light-open: true;
+    property <bool> colour-open: true;
+    in property <string> light-summary;
+    in property <string> colour-summary;
+    in property <int> light-changed;
+    in property <int> colour-changed;
+    in property <int> rendering-changed;
+    in property <[float]> tone-density;
+    in property <[float]> tone-edges;
+    in property <[float]> tone-values;
+    in property <[string]> tone-labels;
+    in property <[float]> hue-density;
+    in property <image> wheel-image;
+    in property <[GradeHandle]> grade-handles;
+    in property <[RiverNode]> river-nodes;
+    in property <int> river-depth;
+    in property <float> river-extent: 14;
+    in property <int> river-preview-index: -1;
+    in property <string> river-preview-label;
+    in property <image> river-preview-image;
+    in property <[RollPhoto]> roll-photos;
+    property <[color]> band-colours: [#ff6b6b, #ff9f5a, #ffd166, #7bd389, #5ec8e5, #7a8cff, #b58cff, #ff7bd0];
+    property <[string]> character-labels: ["AgX", "Sigmoid", "Filmic", "Base curve"];
+
+    callback clipping-changed();
+    callback clear-range();
+    callback ribbon-hover(int, int);
+    callback ribbon-press(int, int, int, float);
+    callback ribbon-move(float, bool);
+    callback ribbon-release(bool);
+    callback ribbon-reset(int, int, int);
+    callback ribbon-nudge(int, int, int, int, bool);
+    callback grade-drag(int, float, float);
+    callback grade-nudge(int, int, int, bool);
+    callback grade-value(int, int, string);
+    callback grade-finish(bool);
+    callback grade-reset(int);
+    callback river-hover(int);
+    callback river-nearest(float, float, float, float) -> int;
+    callback river-restore(int);
+    callback river-pin();
+    callback roll-selected(int);
+    callback character-selected(int);
+
+    changed clipping-on => { root.clipping-changed(); }
+    property <int> hovered-strip;
+    property <int> hovered-region: -1;
+    changed range-on => {
+        if (root.range-on) { root.ribbon-hover(root.hovered-strip, root.hovered-region); }
+        else { root.clear-range(); }
+    }
+    function range-region(s: int, n: int) {
+        root.hovered-strip = s; root.hovered-region = n;
+        root.ribbon-hover(s, n);
+    }
+    function stage-action(n: int) {
+        keys.focus();
+        if (n == 0) { root.split = !root.split; }
+        if (n == 1) { root.clipping-on = !root.clipping-on; }
+        if (n == 2) { root.set-mode(1); }
+        if (n == 3) { root.compare-open-requested(); }
+        if (n == 4) { root.range-on = !root.range-on; }
+        if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
+    }
     in property <bool> has-image;
     in property <string> file-name;
     in property <string> render-state: "Loading";
@@ -167,16 +250,13 @@ export component MainWindow inherits Window {
     in property <float> mini-y;
     in-out property <bool> gesture-live;
     in property <bool> tone-dragging;
-    in property <image> tone-mask;
     in property <string> tone-text;
     in property <bool> colour-dragging;
-    in property <image> colour-mask;
     in property <bool> gesture-note;
     in property <[RowData]> mixer-rows;
     in-out property <bool> mixer-open;
     in-out property <int> mixer-tab: 1;
     in property <int> mixer-changed;
-    property <[string]> mixer-tabs: ["Hue", "Saturation", "Luminance", "All"];
     in property <bool> strip-open;
     in property <string> strip-title;
     in property <[VariantTile]> strip-tiles;
@@ -197,10 +277,8 @@ export component MainWindow inherits Window {
     in property <bool> compare-open;
     in property <[VariantTile]> compare-tiles;
     in property <int> compare-selected: -1;
-    in property <bool> compare-preview;
-    callback compare-open-requested();
+        callback compare-open-requested();
     callback compare-close-requested();
-    callback compare-hover(int, bool);
     callback compare-move(int);
     callback compare-apply(int);
     callback rendering-live(int, float);
@@ -264,16 +342,21 @@ export component MainWindow inherits Window {
         if (i >= 0) {
             // Bring the focused control into view when the right column scrolls.
             right-scroll.content-y = min(0px, max(right-scroll.visible-height - right-scroll.content-height,
-                right-scroll.visible-height - (552px + i * Tokens.row-h)));
+                right-scroll.visible-height - (rendering-header.absolute-position.y - right-scroll.absolute-position.y - right-scroll.content-y + 150px + i * Tokens.row-h)));
         }
     }
     // Focus the slider of Basic row `i` (0 = Temp ... 9 = Saturation); 10 opens the preset list.
     public function reveal-mixer() {
+        root.focus-mode = false;
+        root.colour-open = true;
         root.mixer-open = true;
-        root.mixer-tab = 1;
         right-scroll.content-y = min(0px, right-scroll.visible-height - right-scroll.content-height);
     }
     public function focus-row(i: int) {
+        root.focus-mode = false;
+        if (i == 8 || i == 9) { root.colour-open = true; }
+        else { root.light-open = true; }
+        right-scroll.content-y = 0px;
         if (i == 0) { r0.focus-slider(); } if (i == 1) { r1.focus-slider(); } if (i == 2) { r2.focus-slider(); }
         if (i == 3) { r3.focus-slider(); } if (i == 4) { r4.focus-slider(); } if (i == 5) { r5.focus-slider(); }
         if (i == 6) { r6.focus-slider(); } if (i == 7) { r7.focus-slider(); } if (i == 8) { r8.focus-slider(); }
@@ -290,12 +373,13 @@ export component MainWindow inherits Window {
                     root.compare-apply(root.compare-selected >= 0 ? root.compare-selected : root.character-index);
                     return accept;
                 }
-                if (e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Tab) {
-                    root.compare-move(e.text == Key.LeftArrow || e.modifiers.shift ? -1 : 1);
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.Tab) {
+                    root.compare-move(e.text == Key.UpArrow ? -2 : e.text == Key.DownArrow ? 2 : e.text == Key.LeftArrow || e.modifiers.shift ? -1 : 1);
                     return accept;
                 }
             }
             if (root.strip-open) {
+                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "r" || e.text == "R")) { root.stage-action(3); return accept; }
                 if (e.text == Key.Escape) { root.variation-close(); return accept; }
                 if (e.text == Key.Return) { root.variation-apply(root.strip-selected); return accept; }
                 if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
@@ -321,7 +405,14 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (!e.modifiers.control && !e.modifiers.alt) {
-                if (e.text == "r" || e.text == "R") { root.compare-open-requested(); return accept; }
+                if (e.text == "r" || e.text == "R") { root.stage-action(3); return accept; }
+                if (e.text == "y" || e.text == "Y") { root.stage-action(0); return accept; }
+                if (e.text == "j" || e.text == "J") { root.stage-action(1); return accept; }
+                if (e.text == "q" || e.text == "Q") { root.stage-action(4); return accept; }
+                if (e.text == "f" || e.text == "F") { root.focus-mode = !root.focus-mode; return accept; }
+                if (e.text == "s" || e.text == "S") { root.river-pin(); return accept; }
+                if (e.text == "[") { root.undo(); return accept; }
+                if (e.text == "]") { root.redo(); return accept; }
                 if (e.text == "i" || e.text == "I") { root.set-mode(1); return accept; }
                 if (e.text == "t" || e.text == "T") { root.set-mode(2); return accept; }
                 if (e.text == "c" || e.text == "C") { root.set-mode(3); return accept; }
@@ -353,90 +444,100 @@ export component MainWindow inherits Window {
             if (e.text == "\\") { root.before-key(false); return accept; }
             reject
         }
-        VerticalLayout {
-            // ---------------- top bar ----------------
-            Rectangle {
-                height: Tokens.top-h;
-                background: Tokens.bg-bar;
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 4px;
-                    Tab { label: "Library"; active: false; }
-                    Tab { label: "Develop"; active: true; }
-                    Tab { label: "Colour"; active: false; }
-                    Tab { label: "Export"; active: false; }
-                    Rectangle { width: 24px; }
-                    Text { text: root.file-name; color: Tokens.text; font-size: Tokens.fs-lg; vertical-alignment: center; overflow: elide; }
-                    Rectangle { horizontal-stretch: 1; }
-                    Rectangle {
-                        width: 132px;
-                        Rectangle {
-                            height: 26px; y: (parent.height - self.height) / 2;
-                            background: Tokens.bg-raised; border-radius: 3px;
-                            Text { text: "Command   Ctrl+K"; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.cmd-open = true; } }
-                        }
-                    }
-                    Rectangle { width: 12px; }
-                    Text { text: root.latency-text; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
-                    Rectangle { width: 16px; }
-                    Text { text: "Zoom " + root.zoom-text; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
-                    Rectangle { width: 16px; }
-                    Rectangle {
-                        width: 8px;
-                        Rectangle {
-                            width: 8px; height: 8px; border-radius: 4px;
-                            background: root.render-state == "Ready" ? Tokens.text : Tokens.focus;
-                        }
-                    }
-                    Text { text: "Render: " + root.render-state; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; }
-                }
-                Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
-            }
-
+        Rectangle {
+            x: 0px; y: 0px; width: root.width;
+            height: Tokens.top-h; background: Tokens.bg-bar;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
             HorizontalLayout {
-                // ---------------- left column ----------------
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                padding-left: 18px; padding-right: 14px; spacing: root.wide ? 10px : 12px;
+                alignment: stretch;
                 Rectangle {
-                    width: Tokens.left-w;
-                    background: Tokens.bg-panel;
-                    VerticalLayout {
-                        alignment: start;
-                        SectionHeader { label: "Looks"; open: true; }
-                        Placeholder { label: "Film stocks and looks"; }
-                        SectionHeader { label: "Snapshots"; open: true; }
-                        Placeholder { label: "No snapshots"; }
-                        SectionHeader { label: "Masks"; open: true; }
-                        Placeholder { label: "Global"; hint: "scope"; }
+                    width: 110px;
+                    Rectangle {
+                        x: 0px; y: (parent.height - 14px) / 2; width: 14px; height: 14px; border-radius: 7px;
+                        background: @linear-gradient(35deg, #ff6b6b, #ffd166, #7bd389, #5ec8e5, #7a8cff, #d07bff);
+                        Rectangle { x: 4px; y: 4px; width: 6px; height: 6px; border-radius: 3px; background: Tokens.bg-bar; }
                     }
-                    Rectangle { x: parent.width - 1px; width: 1px; background: Tokens.border; }
+                    Text { x: 21px; text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                 }
-
-                // ---------------- centre ----------------
+                for label[n] in ["Library", "Develop", "Colour", "Export"]: Rectangle {
+                    width: tab.preferred-width + 12px;
+                    tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; }
+                }
                 VerticalLayout {
-                    horizontal-stretch: 1;
-                    // canvas
+                    min-width: 90px; horizontal-stretch: 1; alignment: center;
+                    Text { text: root.file-name; font-size: 13px; color: Tokens.text; overflow: elide; }
+                }
+                if root.wide: Rectangle {
+                    width: top-pills.preferred-width;
+                    top-pills := StagePills {
+                        y: 10px; width: self.preferred-width;
+                        split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
+                        compare: root.compare-open; range: root.range-on; surround: root.surround;
+                        action(n) => { root.stage-action(n); }
+                    }
+                }
+                Rectangle {
+                    width: 69px;
+                    Pill { y: 10px; label: "● Global"; enabled: false; }
+                }
+                Rectangle {
+                    width: root.width < 1400px ? 170px : 276px;
+                    Pill {
+                        y: 9px; width: parent.width; height: 30px; rounded: false;
+                        label: root.width < 1400px ? "Command" : "Type a change: shadows +20";
+                        key-label: "Ctrl K"; activated => { root.cmd-open = true; }
+                    }
+                }
+                Rectangle {
+                    width: root.width < 1400px ? 108px : 180px;
+                    Rectangle {
+                        x: 0px; width: 6px; height: 6px; y: (parent.height - 6px) / 2; border-radius: 3px;
+                        background: root.render-state == "Ready" ? #58c486 : Tokens.text-disabled;
+                    }
+                    Text {
+                        x: 13px; width: parent.width - 13px; text: root.latency-text == "" || root.render-state != "Ready" ?
+                            root.render-state : root.latency-text + (root.width < 1400px ? "" : " · " + root.photo-width + "×" + root.photo-height);
+                        color: Tokens.text-dim; font-family: Tokens.number-font; font-size: 11px; vertical-alignment: center; overflow: elide;
+                    }
+                }
+                Rectangle {
+                    width: 70px;
+                    Pill {
+                        y: 10px; label: "Focus"; key-label: "F"; rounded: false; selected: root.focus-mode;
+                        activated => { root.focus-mode = !root.focus-mode; keys.focus(); }
+                    }
+                }
+            }
+        }
                     canvas := Rectangle {
-                        vertical-stretch: 1;
-                        background: root.surround == 0 ? #000 : (root.surround == 2 ? #fff : Tokens.canvas-surround);
+                        x: root.left-width; y: Tokens.top-h;
+                        width: root.center-width; height: root.stage-height;
+                        animate background { duration: root.reduce-motion ? 0ms : Tokens.surround-motion; }
+                        background: root.surround == 0 ? #050505 : (root.surround == 2 ? #f4f4f4 : Tokens.canvas-surround);
                         clip: true;
                         photo := Image {
                             property <float> aspect: root.photo-width / max(1, root.photo-height);
-                            width: max(1px, min(parent.width - 24px, (parent.height - 24px) * self.aspect));
+                            width: max(1px, min(root.fit-width, root.fit-height * self.aspect, root.photo-width * 1px / root.device-scale));
                             height: self.width / self.aspect;
                             x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            visible: root.has-image;
+                            y: (parent.height - self.height) / 2 + (root.wide ? 0px : 18px);
+                            visible: root.has-image && !root.compare-open;
                             source: root.canvas-image;
                             image-fit: fill;
                         }
-                        if root.tone-dragging: Image {
-                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
-                            source: root.tone-mask; image-fit: fill;
+                        if root.split && !root.before-view && !root.compare-open: Rectangle {
+                            x: photo.x; y: photo.y; width: photo.width * root.split-point; height: photo.height; clip: true;
+                            Image { width: photo.width; height: photo.height; source: root.before-image; image-fit: fill; }
                         }
-                        if root.colour-dragging: Image {
+                        if root.clipping-on && !root.before-view && !root.compare-open: Image {
                             x: photo.x; y: photo.y; width: photo.width; height: photo.height;
-                            source: root.colour-mask; image-fit: fill;
+                            source: root.clipping-mask; image-fit: fill;
+                        }
+                        if root.range-on && !root.gesture-live && !root.before-view && !root.compare-open: Image {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            source: root.range-mask; image-fit: fill;
                         }
                         if !root.has-image: Text {
                             text: root.message == "" ? "Loading..." : root.message;
@@ -454,7 +555,7 @@ export component MainWindow inherits Window {
                             bt := Text { text: "BEFORE"; color: #ffffff; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         photo-touch := TouchArea {
-                            enabled: !root.strip-open && !root.compare-open && root.has-image;
+                            enabled: !root.strip-open && !root.compare-open && !root.split && root.river-preview-index < 0 && root.has-image;
                             property <bool> on-photo: self.mouse-x >= photo.x && self.mouse-x < photo.x + photo.width
                                 && self.mouse-y >= photo.y && self.mouse-y < photo.y + photo.height;
                             property <float> px: (self.mouse-x - photo.x) / photo.width;
@@ -468,16 +569,16 @@ export component MainWindow inherits Window {
                                     keys.focus();
                                     if (self.on-photo && root.photo-mode != 1) {
                                         root.gesture-live = true;
-                                        root.canvas-press(self.px, self.py, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.alt);
+                                        root.canvas-press(self.px, self.py, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
                                     } else if (self.on-photo && root.photo-mode == 1) {
                                         root.probe-open(self.px, self.py);
                                     }
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.move) {
-                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift);
+                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift);
+                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                                     root.canvas-release(true);
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.cancel) { root.canvas-release(false); }
@@ -500,12 +601,42 @@ export component MainWindow inherits Window {
                                 Text { text: "Mask · Global   ·   Click for controls"; color: Tokens.text-dim; }
                             }
                         }
-                        if root.tone-dragging || root.colour-dragging || root.gesture-note: Rectangle {
+                        if root.split && !root.before-view && !root.compare-open: Rectangle {
+                            x: photo.x + 10px; y: photo.y + 10px; width: 60px; height: 22px;
+                            background: #0c0c0cb8; border-radius: 4px;
+                            Text { text: "Before"; color: Tokens.text; font-size: 11px; font-family: Tokens.number-font; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        if root.split && !root.before-view && !root.compare-open: Rectangle {
+                            x: photo.x + photo.width - self.width - 10px; y: photo.y + 10px; width: 54px; height: 22px;
+                            background: #0c0c0cb8; border-radius: 4px;
+                            Text { text: "After"; color: Tokens.text; font-size: 11px; font-family: Tokens.number-font; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        if root.split && !root.before-view && !root.compare-open: Rectangle {
+                            x: photo.x + photo.width * root.split-point - 1px; y: photo.y;
+                            width: 2px; height: photo.height; background: white;
+                            Rectangle { x: -8px; y: (parent.height - self.height) / 2; width: 18px; height: 34px; border-radius: 9px; background: white; }
+                            TouchArea {
+                                x: -10px; width: 22px; mouse-cursor: ew-resize;
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.move && self.pressed) {
+                                        root.split-point = clamp((self.absolute-position.x - photo.absolute-position.x + self.mouse-x) / photo.width, 0, 1);
+                                    }
+                                }
+                            }
+                        }
+                        if (root.tone-dragging || root.colour-dragging) && root.gesture-live: Rectangle {
+                            x: photo-touch.mouse-x - 25px; y: photo-touch.mouse-y - 25px;
+                            width: 50px; height: 50px; border-radius: 25px; border-width: 1.5px; border-color: #ffffffda;
+                            Rectangle { x: 22px; y: 22px; width: 5px; height: 5px; border-radius: 2.5px; background: white; }
+                        }
+                        Rectangle {
+                            opacity: root.tone-dragging || root.colour-dragging || root.gesture-note ? 1.0 : 0.0;
+                            animate opacity { duration: root.reduce-motion ? 0ms : Tokens.quick; }
                             width: tone-label.preferred-width + 20px; height: 28px;
                             x: clamp(photo-touch.mouse-x + (photo-touch.mouse-x + self.width + 16px > canvas.width ? -self.width - 16px : 16px), 0px, canvas.width - self.width);
                             y: clamp(photo-touch.mouse-y - 36px, 0px, canvas.height - self.height);
                             background: #181818f5; border-radius: 4px;
-                            tone-label := Text { text: root.tone-text; color: Tokens.text; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            tone-label := Text { text: root.tone-text; color: Tokens.text; font-family: Tokens.number-font; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         if root.mini-open && !root.strip-open: Rectangle {
                             width: 290px; height: 30px + root.mini-rows.length * Tokens.row-h + 6px;
@@ -537,51 +668,32 @@ export component MainWindow inherits Window {
                             }
                         }
                         if root.compare-open: Rectangle {
-                            x: 12px; y: parent.height - 198px; width: parent.width - 24px; height: 186px;
-                            background: Tokens.bg-panel; border-width: 1px; border-radius: 5px; border-color: Tokens.border;
-                            VerticalLayout {
-                                padding: 8px; spacing: 6px;
-                                HorizontalLayout {
-                                    height: 20px; spacing: 12px;
-                                    Text {
-                                        text: "Compare characters";
-                                        color: Tokens.text; font-size: Tokens.fs-lg; font-weight: 600;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Text {
-                                        text: root.compare-preview ? "Previewing " + root.compare-tiles[root.compare-selected].value
-                                            : root.character-name + " applied";
-                                        color: root.compare-preview ? Tokens.focus : Tokens.text-dim;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Text { text: "← → select  ·  Enter apply  ·  Esc cancel"; color: Tokens.text-dim; }
+                            x: 14px; y: root.wide ? 14px : 52px;
+                            width: parent.width - 28px; height: parent.height - self.y - 14px;
+                            for tile[k] in root.compare-tiles: Rectangle {
+                                x: Math.mod(k, 2) * (self.width + 8px);
+                                y: Math.floor(k / 2) * (self.height + 8px);
+                                width: (parent.width - 8px) / 2; height: (parent.height - 8px) / 2;
+                                background: #111111; clip: true; border-radius: Tokens.overlay-radius;
+                                border-width: 1px;
+                                border-color: k == root.compare-selected || k == root.character-index ? Tokens.focus :
+                                    hit.has-hover ? Tokens.text : Tokens.border-strong;
+                                if tile.status == "": Image {
+                                    x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+                                    source: tile.image; image-fit: contain;
                                 }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    for tile[k] in root.compare-tiles: Rectangle {
-                                        horizontal-stretch: 1; min-width: 0px;
-                                        background: Tokens.bg-input; clip: true;
-                                        border-width: k == root.compare-selected ? 2px : 1px;
-                                        border-color: k == root.compare-selected ? Tokens.focus : Tokens.border;
-                                        if tile.status == "": Image {
-                                            x: 0px; y: 0px; width: parent.width; height: parent.height - 24px;
-                                            source: tile.image; image-fit: cover;
-                                        }
-                                        if tile.status != "": Text {
-                                            height: parent.height - 25px; text: tile.status; color: Tokens.text-dim;
-                                            horizontal-alignment: center; vertical-alignment: center;
-                                        }
-                                        Text {
-                                            y: parent.height - 24px; height: 22px;
-                                            text: tile.value + (k == root.character-index ? " · Applied" : "");
-                                            color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
-                                        }
-                                        TouchArea {
-                                            changed has-hover => { root.compare-hover(k, self.has-hover); }
-                                            clicked => { root.compare-apply(k); }
-                                        }
+                                if tile.status != "": Text {
+                                    text: tile.status; color: Tokens.text-dim; horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    x: 10px; y: parent.height - 36px; height: 26px; width: caption.preferred-width + 18px;
+                                    background: #0c0c0cce; border-radius: Tokens.radius;
+                                    caption := Text {
+                                        text: tile.value + (k == root.character-index ? " · Current" : "");
+                                        color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
                                     }
                                 }
+                                hit := TouchArea { clicked => { root.compare-apply(k); } }
                             }
                         }
                         if root.strip-open: Rectangle {
@@ -634,106 +746,149 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                    }
-                    // canvas footer
-                    Rectangle {
-                        height: Tokens.foot-h;
-                        background: Tokens.bg-bar;
-                        HorizontalLayout {
-                            x: 0px;
-                            width: parent.width;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            padding-top: 6px;
-                            padding-bottom: 6px;
-                            spacing: 8px;
-                            if root.width >= 1330px: ToggleButton { label: "Before/After"; on: root.before-view; }
-                            if root.width >= 1330px: ToggleButton { label: "Clip"; }
-                            if root.width >= 1330px: ToggleButton { label: "Gamut"; }
-                            if root.width >= 1330px: ToggleButton { label: "Change map"; }
-                            ToggleButton { label: "⊕ Inspector (I)"; placeholder: false; on: root.photo-mode == 1; toggled => { root.set-mode(1); } }
-                            ToggleButton { label: "Tone Touch (T)"; placeholder: false; on: root.photo-mode == 2; toggled => { root.set-mode(2); } }
-                            ToggleButton { label: "Colour (C)"; placeholder: false; on: root.photo-mode == 3; toggled => { root.set-mode(3); } }
-                            Rectangle { horizontal-stretch: 1; }
-                            Rectangle {
-                                width: 124px; background: Tokens.bg-raised; border-radius: 3px;
-                                Text { text: "Surround · " + (root.surround == 0 ? "Black" : (root.surround == 2 ? "White" : "18% grey")); color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.surround = Math.mod(root.surround + 1, 3); } }
-                            }
+                        if !root.wide: StagePills {
+                            x: 14px; y: 12px; width: parent.width - 28px;
+                            compact: root.width < 1350px;
+                            split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
+                            compare: root.compare-open; range: root.range-on; surround: root.surround;
+                            action(n) => { root.stage-action(n); }
                         }
-                        Rectangle { y: 0px; height: 1px; background: Tokens.border; }
-                    }
-                    // edit river (placeholder)
-                    Rectangle {
-                        height: Tokens.river-h;
-                        background: Tokens.bg-panel;
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            Text { text: "History coming in a later build"; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
+                        if root.river-preview-index >= 0: Rectangle {
+                            x: photo.x + 10px; y: photo.y + photo.height - 34px;
+                            width: river-caption.preferred-width + 16px; height: 24px;
+                            background: #0c0c0cd0; border-radius: Tokens.radius;
+                            river-caption := Text { text: "Previewing · " + root.river-preview-label; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
                         }
-                        Rectangle { y: 0px; height: 1px; background: Tokens.border; }
                     }
+        sidebar := Rectangle {
+            visible: !root.focus-mode;
+            x: root.width - Tokens.right-w; y: Tokens.top-h;
+            width: Tokens.right-w; height: root.height - Tokens.top-h;
+            background: Tokens.bg-bar;
+            Rectangle { x: 0px; width: 1px; background: Tokens.border; }
+            Rectangle {
+                y: 0px; height: 59px;
+                Text { x: 16px; y: 10px; text: "EDITING"; color: Tokens.text-disabled; font-size: 10px; }
+                Text { x: 16px; y: 25px; text: "Global"; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                Text {
+                    x: parent.width - self.width - 16px; width: self.preferred-width;
+                    text: root.changed-count > 0 ? root.changed-count + " changed" : "no changes";
+                    color: Tokens.text-dim; font-family: Tokens.number-font; font-size: 11px; vertical-alignment: center;
                 }
-
-                // ---------------- right column ----------------
-                Rectangle {
-                    width: Tokens.right-w;
-                    background: Tokens.bg-panel;
-                    Rectangle { x: 0px; width: 1px; background: Tokens.border; }
-                    right-scroll := ScrollView {
-                        horizontal-scrollbar-policy: always-off;
-                        content-width: self.width;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
+            }
+            right-scroll := ScrollView {
+                y: 59px; height: parent.height - self.y; width: parent.width;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start; padding: 10px; padding-bottom: 24px; spacing: 8px;
+                    live-wheel := LiveWheel {
+                        cloud: root.wheel-image; handles: root.grade-handles; enabled: root.has-image;
+                        drag(n, x, y) => { root.grade-drag(n, x, y); }
+                        finish(ok) => { root.grade-finish(ok); }
+                        reset(n) => { root.grade-reset(n); }
+                        nudge(n, x, y, lum) => { root.grade-nudge(n, x, y, lum); }
+                        value-entered(n, field, t) => { root.grade-value(n, field, t); }
+                    }
                     VerticalLayout {
-                        alignment: start;
-                        padding-right: 12px;
-                        // scope header
+                        spacing: 0px;
+                        IntentHeader {
+                            label: "Light"; summary: root.light-summary; count: root.light-changed; open: root.light-open;
+                            activated => { root.light-open = !root.light-open; root.preset-open = false; }
+                        }
                         Rectangle {
-                            height: 34px;
-                            background: Tokens.bg-bar;
-                            HorizontalLayout {
-                                padding-left: 12px; padding-right: 12px; spacing: 8px;
-                                Text { text: "SCOPE"; color: Tokens.text-dim; font-size: 10px; vertical-alignment: center; }
-                                Text { text: "Global"; color: Tokens.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                Text { text: root.changed-count == 0 ? "no changes" : (root.changed-count + " changed"); color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
+                            visible: root.light-open;
+                            height: root.light-open ? 9 * Tokens.row-h + 4px : 0px; clip: true;
+                            background: Tokens.bg-panel; border-radius: Tokens.radius;
+                            VerticalLayout {
+                                padding-bottom: 4px;
+                                wb := PresetRow {
+                                    text: root.preset-text; changed: root.preset-changed;
+                                    prev => { root.preset-step(-1); }
+                                    next => { root.preset-step(1); }
+                                    open-list => { root.preset-open = !root.preset-open; }
+                                }
+                                r0 := CtlRow { idx: 0; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r1 := CtlRow { idx: 1; d: root.rows[1]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             }
                         }
-                        // live wheel placeholder
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        IntentHeader {
+                            label: "Colour"; summary: root.colour-summary; count: root.colour-changed; open: root.colour-open;
+                            activated => { root.colour-open = !root.colour-open; }
+                        }
                         Rectangle {
-                            height: Tokens.row-h;
+                            visible: root.colour-open;
+                            height: root.colour-open ? 2 * Tokens.row-h : 0px; clip: true;
                             background: Tokens.bg-panel;
-                            Text { x: 12px; text: "Live Wheel"; color: Tokens.text-dim; vertical-alignment: center; }
-                        }
-                        SectionHeader { label: "Basic"; open: true; note: root.basic-changed == 0 ? "" : (root.basic-changed + " changed"); }
-                        PresetRow {
-                            text: root.preset-text;
-                            changed: root.preset-changed;
-                            prev => { root.preset-step(-1); }
-                            next => { root.preset-step(1); }
-                            open-list => { root.preset-open = !root.preset-open; }
-                        }
-                        r0 := CtlRow { idx: 0; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r1 := CtlRow { idx: 1; d: root.rows[1]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                        RenderingAction {
-                            label: (root.rendering-open ? "v" : ">") + "  Rendering   ·   " + root.character-name;
-                            activated => { root.rendering-open = !root.rendering-open; }
-                        }
-                        RenderingAction {
-                            label: root.compare-open ? "Close comparison" : "Compare characters (R)";
-                            enabled: root.has-image;
-                            activated => {
-                                if (root.compare-open) { root.compare-close-requested(); }
-                                else { root.compare-open-requested(); }
+                            VerticalLayout {
+                                r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                                r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             }
                         }
-                        if root.rendering-open: RenderingAction {
+                        if root.colour-open: HorizontalLayout {
+                            height: 26px; spacing: 4px;
+                            for colour[n] in root.band-colours: Rectangle {
+                                background: colour; border-radius: Tokens.radius;
+                                opacity: root.mixer-rows[root.mixer-tab * 8 + n].changed ? 1 : 0.55;
+                                Text {
+                                    text: root.mixer-rows[root.mixer-tab * 8 + n].changed ? root.mixer-rows[root.mixer-tab * 8 + n].text : "";
+                                    color: Tokens.bg-app; font-size: 10px; font-family: Tokens.number-font;
+                                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                                }
+                            }
+                        }
+                        if root.colour-open: RenderingAction {
+                            label: root.mixer-open ? "⌄  Precise values" : "›  Precise values";
+                            activated => { root.mixer-open = !root.mixer-open; }
+                        }
+                        if root.colour-open && root.mixer-open: VerticalLayout {
+                            spacing: 4px; padding: 6px;
+                            HorizontalLayout {
+                                Text { width: 74px; }
+                                for label in ["Hue", "Sat", "Lum"]: Text { text: label; color: Tokens.text-dim; font-size: 11px; horizontal-stretch: 1; }
+                            }
+                            for name[n] in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]: HorizontalLayout {
+                                spacing: 4px;
+                                Text { width: 74px; text: name; color: Tokens.text-dim; vertical-alignment: center; }
+                                for c in 3: NumberField {
+                                    property <int> index: c * 8 + n;
+                                    value: root.mixer-rows[index].text;
+                                    label: root.mixer-rows[index].label;
+                                    horizontal-stretch: 1; min-width: 45px;
+                                    entered(t) => { root.mixer-typed(index, t); }
+                                    reset => { root.mixer-reset(index); }
+                                }
+                            }
+                        }
+                    }
+                    rendering-header := IntentHeader {
+                        label: "Rendering"; summary: root.character-name; count: root.rendering-changed; open: root.rendering-open;
+                        activated => { root.rendering-open = !root.rendering-open; }
+                    }
+                    if root.rendering-open: VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 4px; height: 28px;
+                            for name[n] in root.character-labels: Pill {
+                                label: name; selected: root.character-index == n; rounded: false;
+                                activated => { root.character-selected(n); }
+                            }
+                        }
+                        RenderingAction {
+                            label: root.compare-open ? "Close comparison (R)" : "Compare characters (R)";
+                            enabled: root.has-image; activated => { root.compare-open-requested(); }
+                        }
+                        RenderingAction {
                             label: (root.advanced-open ? "v" : ">") + "  Advanced";
                             activated => { root.advanced-open = !root.advanced-open; }
                         }
@@ -781,53 +936,13 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        SectionHeader { label: "Tone"; }
-                        SectionHeader { label: "Curves"; }
-                        RenderingAction {
-                            label: (root.mixer-open ? "v" : ">") + "  Mixer" + (root.mixer-changed > 0 ? "  ·  " + root.mixer-changed : "");
-                            activated => { root.mixer-open = !root.mixer-open; }
-                        }
-                        if root.mixer-open: VerticalLayout {
-                            spacing: 2px;
-                            HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 4px;
-                                for label[i] in root.mixer-tabs: Rectangle {
-                                    height: 22px; horizontal-stretch: 1;
-                                    background: root.mixer-tab == i ? Tokens.bg-raised : transparent;
-                                    border-width: 1px;
-                                    border-color: root.mixer-tab == i ? Tokens.focus : Tokens.border;
-                                    border-radius: 3px;
-                                    Text {
-                                        text: label;
-                                        color: root.mixer-tab == i ? Tokens.text : Tokens.text-dim;
-                                        horizontal-alignment: center; vertical-alignment: center;
-                                    }
-                                    TouchArea { clicked => { root.mixer-tab = i; } }
-                                }
-                            }
-                            for row[i] in root.mixer-rows: Rectangle {
-                                property <bool> shown: root.mixer-tab == 3 || Math.floor(i / 8) == root.mixer-tab;
-                                visible: shown;
-                                height: shown ? Tokens.row-h : 0px;
-                                clip: true;
-                                if shown: CtlRow {
-                                    idx: i; d: row;
-                                    label-width: 96px;
-                                    c-live(n, v) => { root.mixer-live(n, v); }
-                                    c-committed(n, v) => { root.mixer-commit(n, v); }
-                                    c-reset(n) => { root.mixer-reset(n); }
-                                    c-typed(n, t) => { root.mixer-typed(n, t); self.focus-slider(); }
-                                }
-                            }
-                        }
-                        SectionHeader { label: "Grading"; }
-                        SectionHeader { label: "Detail"; }
-                        SectionHeader { label: "Lens"; }
-                        SectionHeader { label: "Calibration"; }
                     }
-                    }
+                    IntentHeader { label: "Detail"; summary: "Sharpening and noise reduction"; enabled: false; }
+                    IntentHeader { label: "Optics"; summary: "Lens corrections and geometry"; enabled: false; }
+                }
+            }
                     if root.preset-open: Rectangle {
-                        x: 104px; y: 120px;
+                        x: 98px; y: clamp(wb.absolute-position.y - sidebar.absolute-position.y + wb.height, 0px, sidebar.height - self.height);
                         width: parent.width - 104px - 66px;
                         height: root.preset-labels.length * 24px + 2px;
                         background: Tokens.bg-raised;
@@ -844,16 +959,86 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                }
+        }
+        instruments := Rectangle {
+            x: 0px; y: root.wide ? Tokens.top-h : Tokens.top-h + root.stage-height;
+            width: root.wide ? Tokens.left-w : root.center-width;
+            height: root.deck-height; visible: !root.wide || !root.focus-mode;
+            background: Tokens.bg-bar;
+            Rectangle {
+                x: root.wide ? parent.width - 1px : 0px; width: root.wide ? 1px : parent.width;
+                height: root.wide ? parent.height : 1px; background: Tokens.border;
+            }
+            tone := Ribbon {
+                x: 14px; y: root.wide ? 14px : 10px;
+                width: root.wide ? parent.width - 28px : (parent.width - 46px) / 2;
+                height: root.wide ? 97px : 50px;
+                strip: 0; density: root.tone-density; edges: root.tone-edges; values: root.tone-values; labels: root.tone-labels;
+                    vertical: root.wide; enabled: root.has-image;
+                    range-hover(s, n) => { root.range-region(s, n); }
+                    press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
+                    slide(y, fine) => { root.ribbon-move(y, fine); }
+                    release(ok) => { root.ribbon-release(ok); }
+                    reset(s, n, c) => { root.ribbon-reset(s, n, c); }
+                    nudge(s, n, c, dir, fine) => { root.ribbon-nudge(s, n, c, dir, fine); }
+            }
+            Ribbon {
+                x: root.wide ? 14px : tone.x + tone.width + 18px;
+                y: root.wide ? tone.y + tone.height + 14px : tone.y;
+                width: tone.width; height: tone.height;
+                strip: 1; density: root.hue-density; colours: root.band-colours; channel <=> root.mixer-tab;
+                values: [
+                    root.mixer-rows[root.mixer-tab * 8 + 0].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 0].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 1].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 1].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 2].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 2].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 3].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 3].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 4].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 4].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 5].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 5].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 6].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 6].maximum),
+                    root.mixer-rows[root.mixer-tab * 8 + 7].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 7].maximum)
+                ];
+                labels: [
+                    root.mixer-rows[root.mixer-tab * 8 + 0].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 1].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 2].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 3].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 4].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 5].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 6].text,
+                    root.mixer-rows[root.mixer-tab * 8 + 7].text
+                ];
+                    vertical: root.wide; enabled: root.has-image;
+                    range-hover(s, n) => { root.range-region(s, n); }
+                    press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
+                    slide(y, fine) => { root.ribbon-move(y, fine); }
+                    release(ok) => { root.ribbon-release(ok); }
+                    reset(s, n, c) => { root.ribbon-reset(s, n, c); }
+                    nudge(s, n, c, dir, fine) => { root.ribbon-nudge(s, n, c, dir, fine); }
+            }
+            river := River {
+                visible: !root.focus-mode;
+                y: root.wide ? 236px : 69px; height: max(0px, parent.height - self.y);
+                vertical: root.wide;
+                nodes: root.river-nodes; depth: root.river-depth; extent: root.river-extent; photos: root.roll-photos;
+                preview-index: root.river-preview-index; preview-label: root.river-preview-label; preview-image: root.river-preview-image;
+                hover(n) => { root.river-hover(n); }
+                nearest(a, b, pitch, scale) => { root.river-nearest(a, b, pitch, scale) }
+                restore(n) => { root.river-restore(n); keys.focus(); }
+                select-photo(n) => { root.roll-selected(n); keys.focus(); }
+                Rectangle { y: 0px; height: 1px; background: Tokens.border; }
             }
         }
     }
 
     if root.cmd-open: Rectangle {
-        x: (root.width - 520px) / 2; y: 8px;
+        background: #00000073; z: 9;
+        TouchArea { clicked => { root.cmd-open = false; keys.focus(); } }
+    }
+    if root.cmd-open: Rectangle {
+        x: (root.width - 520px) / 2; y: root.height * 0.14;
         width: 520px; height: 85px;
         background: Tokens.bg-raised;
-        border-width: 1px; border-color: Tokens.focus; border-radius: 4px;
+        border-width: 1px; border-color: Tokens.focus; border-radius: Tokens.overlay-radius;
         z: 10;
         VerticalLayout {
             padding: 8px; spacing: 4px;
@@ -865,7 +1050,7 @@ export component MainWindow inherits Window {
                     cmd-in := TextInput {
                         x: 6px; width: parent.width - 12px;
                         text: root.cmd-text;
-                        color: Tokens.text; font-size: 14px; single-line: true; vertical-alignment: center;
+                        color: Tokens.text; font-size: 14px; font-family: Tokens.number-font; single-line: true; vertical-alignment: center;
                         init => { self.focus(); }
                         edited => { root.cmd-text = self.text; root.command-preview(self.text); }
                         accepted => { root.cmd-open = false; keys.focus(); root.command-submitted(self.text); }
@@ -881,3 +1066,5 @@ export component MainWindow inherits Window {
         }
     }
 }
+
+

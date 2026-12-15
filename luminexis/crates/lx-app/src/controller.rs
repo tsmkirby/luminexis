@@ -3,11 +3,12 @@
 
 mod photo_controls;
 mod rendering;
+mod v2;
 
 use crate::edit::History;
 use crate::revision::{RenderReq, RevisionGate};
-use crate::worker::{Frame, Msg, Paths, Req, Worker};
-use crate::{MainWindow, RowData};
+use crate::worker::{Frame, FrameInfo, Msg, Paths, PhotoFrame, Req, Worker};
+use crate::{GradeHandle, MainWindow, RowData};
 use lx_core::ImageF32;
 use lx_semantic::wb::PRESETS;
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
@@ -23,6 +24,7 @@ use std::time::Instant;
 
 use photo_controls::PhotoControls;
 use rendering::{Compare, RenderingTarget};
+use v2::Shell;
 
 struct Inner {
     /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
@@ -32,15 +34,18 @@ struct Inner {
     last_sent: Option<SemanticState>,
     last_hash: u64,
     loaded_hash: u64,
-    last_float: Option<Arc<ImageF32>>,
+    last_float: Option<Arc<PhotoFrame>>,
     shown_state: Option<SemanticState>,
     inputs: HashMap<u64, (Instant, SemanticState)>,
-    before_float: Option<Arc<ImageF32>>,
+    before_float: Option<Arc<PhotoFrame>>,
     photo: PhotoControls,
     compare: Option<Compare>,
+    shell: Shell,
     lat_interactive: Vec<f64>,
     lat_full: Vec<f64>,
     last_frame_px: (u32, u32),
+    last_frame_info: FrameInfo,
+    first_frame_times: (f64, f64, f64),
     last_shown_input: Option<Instant>,
     before_img: Option<Image>,
     live_img: Option<Image>,
@@ -58,6 +63,7 @@ pub struct Controller {
     rows: Rc<VecModel<RowData>>,
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
+    grade_handles: Rc<VecModel<GradeHandle>>,
     worker: Worker,
     inner: RefCell<Inner>,
 }
@@ -74,6 +80,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.auto_xy == b.auto_xy
         && a.same_rendering(b)
         && a.same_mixer(b)
+        && a.same_grading(b)
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
 
@@ -208,11 +215,13 @@ impl Controller {
         let rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let mixer_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
+        let grade_handles = Rc::new(VecModel::from(Vec::<GradeHandle>::new()));
         let c = Rc::new(Self {
             ui: ui.as_weak(),
             rows: rows.clone(),
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
+            grade_handles: grade_handles.clone(),
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -222,11 +231,14 @@ impl Controller {
                 last_hash: 0,
                 loaded_hash: 0,
                 last_float: None,
+                last_frame_info: FrameInfo::default(),
+                first_frame_times: (0.0, 0.0, 0.0),
                 inputs: HashMap::new(),
                 shown_state: None,
                 before_float: None,
                 photo: PhotoControls::default(),
                 compare: None,
+                shell: Shell::default(),
                 lat_interactive: Vec::new(),
                 lat_full: Vec::new(),
                 last_frame_px: (0, 0),
@@ -244,6 +256,8 @@ impl Controller {
         ui.set_rows(ModelRc::from(rows));
         ui.set_rendering_rows(ModelRc::from(rendering_rows));
         ui.set_mixer_rows(ModelRc::from(mixer_rows));
+        ui.set_grade_handles(ModelRc::from(grade_handles));
+        ui.set_reduce_motion(v2::reduce_motion());
         let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
@@ -277,24 +291,30 @@ impl Controller {
         self.wire_photo(ui);
         self.wire_rendering(ui);
         self.wire_mixer(ui);
+        self.wire_shell(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
 
     pub fn load(&self, raw: &Path) {
+        self.clear_river();
+        self.clear_range();
         self.close_compare();
         self.close_variation(false);
-        let name = raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.inner.borrow_mut().file_name = name.clone();
+        if !self.begin_photo_load(raw) { return; }
+        self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_file_name(name.into());
+            ui.set_message("Loading…".into());
+            ui.set_latency_text("".into());
+            ui.set_has_image(false);
             ui.set_render_state("Loading".into());
         }
         let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf() });
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.inner.borrow().history.is_some()
+        let i = self.inner.borrow();
+        i.history.is_some() && !i.shell.loading()
     }
     /// A snapshot of the current semantic state.
     pub fn state(&self) -> SemanticState {
@@ -311,7 +331,7 @@ impl Controller {
     pub fn history_len(&self) -> usize {
         self.inner.borrow().history.as_ref().map_or(0, |h| h.len())
     }
-    /// Hash of the most recently shown render's float pixels (equal = bit-identical).
+    /// Fingerprint of the most recently shown render.
     pub fn last_hash(&self) -> u64 {
         self.inner.borrow().last_hash
     }
@@ -319,9 +339,10 @@ impl Controller {
     pub fn loaded_hash(&self) -> u64 {
         self.inner.borrow().loaded_hash
     }
-    /// The last shown edit render, shared with the inspector.
+    /// Materialize the last linear render for offscreen analysis. The UI
+    /// inspector samples individual pixels and masks materialize on the worker.
     pub fn last_float(&self) -> Option<Arc<ImageF32>> {
-        self.inner.borrow().last_float.clone()
+        self.inner.borrow().last_float.as_ref().map(|frame| frame.linear())
     }
     pub fn settled(&self) -> bool {
         self.inner.borrow().gate.settled()
@@ -336,6 +357,12 @@ impl Controller {
     }
     pub fn last_frame_px(&self) -> (u32, u32) {
         self.inner.borrow().last_frame_px
+    }
+    pub fn last_frame_info(&self) -> FrameInfo {
+        self.inner.borrow().last_frame_info
+    }
+    pub(crate) fn first_frame_times(&self) -> (f64, f64, f64) {
+        self.inner.borrow().first_frame_times
     }
     pub fn last_shown_input(&self) -> Option<Instant> {
         self.inner.borrow().last_shown_input
@@ -553,6 +580,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
         if let Some(s) = s {
             self.apply_state(s);
@@ -560,6 +588,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
         if let Some(s) = s {
             self.apply_state(s);
@@ -570,11 +599,13 @@ impl Controller {
         self.inner.borrow_mut().state = s;
         self.sync_render(true, Instant::now());
         self.show_all();
+        self.show_river();
     }
 
     pub fn set_before(&self, held: bool) {
         self.inner.borrow_mut().before_held = held;
         self.refresh_canvas();
+        self.refresh_instruments();
     }
 
     fn preview_command(&self, text: &str) {
@@ -623,14 +654,18 @@ impl Controller {
         let mut i = self.inner.borrow_mut();
         let st = i.state.clone();
         if let Some(h) = i.history.as_mut() {
-            h.push(st);
+            let label = v2::edit_label(&h.current(), &st);
+            h.push_named(st, label);
         }
         drop(i);
         self.sync_render(true, Instant::now());
         self.show_all();
+        self.show_river();
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
+        self.clear_river();
+        self.clear_range();
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
@@ -692,7 +727,8 @@ impl Controller {
             ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
-            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count());
+            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count());
+            self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
         }
@@ -723,10 +759,10 @@ impl Controller {
 
     fn refresh_canvas(&self) {
         let i = self.inner.borrow();
-        let preview = i.compare.as_ref().and_then(Compare::image);
         let selection = i.compare.as_ref().and_then(Compare::selection);
-        let is_preview = preview.is_some() && !i.before_held;
+        let preview = i.shell.river_preview.as_ref().and_then(|p| p.image.clone());
         let img = if i.before_held { i.before_img.clone() } else { preview.or_else(|| i.live_img.clone()) };
+        let before = i.before_img.clone();
         let held = i.before_held;
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
@@ -735,7 +771,7 @@ impl Controller {
             }
             ui.set_before_view(held);
             ui.set_compare_selected(selection.map_or(-1, |n| n as i32));
-            ui.set_compare_preview(is_preview);
+            if let Some(before) = before { ui.set_before_image(before); }
         }
         self.refresh_probe();
     }
@@ -743,50 +779,86 @@ impl Controller {
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
-        let mut any = false;
+        let mut any = self.poll_instruments();
+        if self.is_loaded() { self.update_fit(); }
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;
             match msg {
-                Msg::Loaded { baseline, frame, init_ms, load_ms, swapped } => {
+                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
-                    let img = Image::from_rgba8(frame.pixels);
+                    let pixels = frame.pixels;
+                    let img = Image::from_rgba8(pixels.clone());
                     {
                         let mut i = self.inner.borrow_mut();
                         i.state = *baseline;
-                        i.history = Some(History::new(i.state.clone(), same_edit));
+                        i.photo = PhotoControls::default();
+                        i.before_held = false;
                         i.last_sent = Some(i.state.clone());
                         i.shown_state = Some(i.state.clone());
                         i.last_frame_px = frame.px;
-                        i.before_float = Some(frame.float.clone());
+                        i.before_float = Some(frame.photo.clone());
                         i.before_img = Some(img.clone());
                         i.live_img = Some(img);
+                        i.shell.live_pixels = Some(pixels.clone());
+                        i.shell.before_pixels = Some(pixels);
                         i.last_hash = hash;
                         i.loaded_hash = hash;
-                        i.last_float = Some(frame.float);
+                        i.last_float = Some(frame.photo);
+                        i.last_frame_info = frame.info;
+                        i.first_frame_times = (init_ms, load_ms, render_ms);
                     }
                     if let Some(ui) = self.ui.upgrade() {
                         ui.set_has_image(true);
                         ui.set_photo_width(frame.px.0 as i32);
                         ui.set_photo_height(frame.px.1 as i32);
+                        ui.set_latency_text(format!("render {render_ms:.0} ms").into());
                         ui.set_render_state("Ready".into());
+                        ui.set_message("".into());
                     }
+                    let restored = self.finish_photo_load();
                     self.show_all();
                     self.refresh_canvas();
+                    self.show_river();
+                    self.refresh_instruments();
+                    self.show_roll_image();
+                    // Reapply the selected photo's canonical snapshot at the current viewport size.
+                    if let Some(state) = restored { self.apply_state(state); }
+                    if self.worker.fit() != fit {
+                        self.worker.set_fit(fit);
+                        self.update_fit();
+                    }
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
-                        "loaded baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}"
+                        "loaded path={} prefix_taps={} prefix_uploads={} baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}",
+                        frame.info.path.label(), frame.info.prefix_taps, frame.info.prefix_uploads,
                     ));
                 }
-                Msg::Frame(f) => self.on_frame(f),
+                Msg::LoadFailed(error) => {
+                    self.cancel_photo_load();
+                    self.show_error(&error);
+                }
+                Msg::Frame(f) => {
+                    if self.is_loaded() { self.on_frame(f); }
+                }
+                Msg::Before { fit, frame } => {
+                    if self.worker.fit() == fit {
+                        let mut i = self.inner.borrow_mut();
+                        i.before_img = Some(Image::from_rgba8(frame.pixels.clone()));
+                        i.shell.before_pixels = Some(frame.pixels);
+                        i.before_float = Some(frame.photo);
+                        drop(i);
+                        self.refresh_canvas();
+                    }
+                }
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
                 Msg::ToneMask { rev, pixels } => {
-                    if self.inner.borrow().photo.tone_mask_current(rev) {
-                        if let Some(ui) = self.ui.upgrade() { ui.set_tone_mask(Image::from_rgba8(pixels)); }
+                    if self.range_current(rev) {
+                        if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(Image::from_rgba8(pixels)); }
                     }
                 }
                 Msg::ColourMask { rev, pixels } => {
-                    if self.inner.borrow().photo.colour_mask_current(rev) {
-                        if let Some(ui) = self.ui.upgrade() { ui.set_colour_mask(Image::from_rgba8(pixels)); }
+                    if self.range_current(rev) {
+                        if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(Image::from_rgba8(pixels)); }
                     }
                 }
                 Msg::Cancelled(revs) => {
@@ -838,17 +910,20 @@ impl Controller {
             (a, origin, settled)
         };
         if !accepted {
-            self.log_line(&format!("rev={rev} dropped (stale)"));
+            self.log_line(&format!("rev={rev} path={} dropped (stale)", f.info.path.label()));
             return;
         }
         let (full, px) = (f.full, f.px);
-        let img = Image::from_rgba8(f.pixels);
+        let pixels = f.pixels;
+        let img = Image::from_rgba8(pixels.clone());
         {
             let mut i = self.inner.borrow_mut();
             i.live_img = Some(img);
+            i.shell.live_pixels = Some(pixels);
             i.last_frame_px = px;
             i.last_hash = f.hash;
-            i.last_float = Some(f.float);
+            i.last_float = Some(f.photo);
+            i.last_frame_info = f.info;
             if px.0 > 0 && px.1 > 0 {
                 i.photo.probe = i.photo.probe.map(|(x, y)| (x.min(px.0 - 1), y.min(px.1 - 1)));
             }
@@ -869,15 +944,17 @@ impl Controller {
             if settled {
                 ui.set_render_state("Ready".into());
             }
-            if let Some(ms) = ms {
-                ui.set_latency_text(format!("input → frame {ms:.0} ms").into());
-            }
+            ui.set_latency_text(format!("render {:.0} ms", f.render_ms).into());
         }
+        self.refresh_instruments();
         self.log_line(&format!(
-            "rev={rev} {} {}x{} input_to_image_ms={} render_ms={:.1}",
+            "rev={rev} {} {}x{} path={} prefix_taps={} prefix_uploads={} input_to_image_ms={} render_ms={:.1}",
             if full { "full" } else { "interactive" },
             px.0,
             px.1,
+            f.info.path.label(),
+            f.info.prefix_taps,
+            f.info.prefix_uploads,
             ms.map(|m| format!("{m:.1}")).unwrap_or_else(|| "-".into()),
             f.render_ms
         ));

@@ -25,22 +25,29 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}\n{}\n{}", shots.loaded.display(), shots.plus_one.display(), shots.before.display());
             Ok(())
         }
+        Some("--screenshot-v2") => {
+            let dir = PathBuf::from(args.get(1).ok_or("usage: lx-app --screenshot-v2 output-dir [raw]")?);
+            print!("{}", headless::run_v2_screenshots(&dir, &raw_of(2))?);
+            Ok(())
+        }
         Some("--bench-latency") => {
             println!("{}", headless::run_bench(&raw_of(1))?);
             Ok(())
         }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)");
             Ok(())
         }
-        _ => run_gui(raw_of(0)),
+        _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }),
     }
 }
 
-fn run_gui(raw: PathBuf) -> Result<(), String> {
+fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     let ctrl = Controller::new(&ui, default_paths(), Some(data_dir().join("latency.log")));
-    ctrl.load(&raw);
+    let first = raws[0].clone();
+    ctrl.set_photo_roll(raws);
+    ctrl.load(&first);
     let timer = slint::Timer::default();
     {
         let c = ctrl.clone();

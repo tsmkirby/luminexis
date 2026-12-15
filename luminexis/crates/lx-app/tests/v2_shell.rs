@@ -1,0 +1,112 @@
+use lx_app::controller::{control_index, same_edit};
+use lx_app::headless::Headless;
+use lx_semantic::{ControlId, GradeRange};
+use sha2::{Digest, Sha256};
+use slint::Model;
+use std::{path::Path, time::Duration};
+
+const WAIT: Duration = Duration::from_secs(180);
+
+#[test]
+fn v2_layout_history_and_wheel_use_the_normal_render_path() {
+    let raw = Path::new(lx_app::DEFAULT_RAW);
+    let original = Sha256::digest(std::fs::read(raw).unwrap());
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(raw, WAIT).unwrap();
+    h.wait(WAIT, |h| h.ui.get_instruments_ready()).unwrap();
+    h.render();
+    assert!(!h.ui.get_wide());
+    assert!(h.ui.get_ribbon_y() > h.ui.get_photo_y());
+    assert!(h.ui.get_river_y() > h.ui.get_ribbon_y());
+
+    for (w, height, wide) in [
+        (2199, 1000, false),
+        (2200, 1200, false),
+        (2560, 1080, true),
+        (3440, 1440, true),
+    ] {
+        h.resize(w, height);
+        h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+        h.render();
+        assert_eq!(h.ui.get_wide(), wide, "{w}x{height}");
+        let (fw, fh) = h.ctrl.last_frame_px();
+        assert!(fw as f32 + 1.0 >= h.ui.get_photo_w());
+        assert!(fh as f32 + 1.0 >= h.ui.get_photo_h());
+        if wide {
+            assert_eq!(h.ui.get_ribbon_y(), 48.0);
+            assert!(h.ui.get_photo_x() >= 320.0);
+        }
+    }
+
+    h.resize(1920, 1080);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.render();
+    let tap = |h: &Headless, key| {
+        h.key(key, true);
+        h.key(key, false);
+    };
+    tap(&h, "y");
+    assert!(h.ui.get_split_active());
+    tap(&h, "y");
+    assert!(!h.ui.get_split_active());
+
+    let exposure = control_index(ControlId::Exposure);
+    h.ctrl.control_commit(exposure, 0.5);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    let original_edit = h.ctrl.state();
+    tap(&h, "s");
+    h.ctrl.undo();
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ctrl.control_commit(exposure, -0.4);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert_eq!(h.ui.get_river_nodes().row_count(), 3);
+    let first_fork = h.ui.get_river_nodes().row_data(1).unwrap();
+    assert!(first_fork.pinned && first_fork.branch);
+    let latest = h.ctrl.state();
+    let visible = h.ui.get_canvas_image();
+    h.ui.invoke_river_hover(1);
+    h.wait(WAIT, |h| h.ui.get_river_preview_image().size().width > 0)
+        .unwrap();
+    let size = h.ui.get_river_preview_image().size();
+    assert_eq!((size.width, size.height), h.ctrl.last_frame_px());
+    assert!(h.ui.get_canvas_image() != visible);
+    assert!(same_edit(&h.ctrl.state(), &latest));
+    h.ui.invoke_river_hover(-1);
+    assert!(h.ui.get_canvas_image() == visible);
+    h.ui.invoke_river_restore(1);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(same_edit(&h.ctrl.state(), &original_edit));
+    assert!(h.ui.get_river_nodes().row_data(2).unwrap().branch);
+
+    let (wx, wy) = (h.ui.get_wheel_x(), h.ui.get_wheel_y());
+    h.pointer_down(wx + 98.0, wy + 122.0);
+    h.pointer_move(wx + 160.0, wy + 122.0);
+    h.pointer_move(wx + 222.0, wy + 122.0);
+    h.pointer_up(wx + 222.0, wy + 122.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    let grade = h.ctrl.state().grade(GradeRange::Shadows);
+    assert_eq!(grade.chroma, 1.0);
+    assert_eq!(grade.hue, 90.0);
+    assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
+    h.ui.invoke_grade_value(0, 2, "-0.5".into());
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert_eq!(h.ctrl.state().grade(GradeRange::Shadows).luminance, -0.5);
+    h.ui.invoke_grade_reset(0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(same_edit(&h.ctrl.state(), &original_edit));
+    let second = lx_app::data_dir().join("roll-second.nef");
+    std::fs::copy(raw, &second).unwrap();
+    h.ctrl.load(&second);
+    h.wait(WAIT, |h| h.ctrl.is_loaded() && h.ctrl.settled())
+        .unwrap();
+    assert_eq!(h.ctrl.value(ControlId::Exposure), 0.0);
+    h.ctrl.control_commit(exposure, 0.1);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_roll_selected(0);
+    h.wait(WAIT, |h| h.ctrl.is_loaded() && h.ctrl.settled())
+        .unwrap();
+    assert!(same_edit(&h.ctrl.state(), &original_edit));
+    assert!(h.ui.get_roll_photos().row_data(0).unwrap().current);
+    assert_eq!(Sha256::digest(std::fs::read(raw).unwrap()), original);
+    assert_eq!(Sha256::digest(std::fs::read(&second).unwrap()), original);
+}

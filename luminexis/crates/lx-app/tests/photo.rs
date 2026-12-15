@@ -122,18 +122,12 @@ fn photo_interactions_use_the_full_fit_preview() {
         let previous_entries = h.ctrl.history_len();
         h.pointer_down(x, y);
         h.pointer_move(x, y - 80.0);
-        h.wait(T, |h| {
-            h.ctrl.settled() && h.ui.get_tone_mask().to_rgba8().is_some()
-        })
-        .unwrap();
+        h.wait(T, |h| h.ctrl.settled()).unwrap();
+        assert!(h.ui.get_range_mask().to_rgba8().is_none(), "tone drag must never mask the photo");
         assert_eq!(h.ctrl.value(id), 40.0);
         assert_eq!(h.ctrl.history_len(), previous_entries);
         if id == ControlId::Shadows {
             assert_eq!(h.ui.get_tone_text().as_str(), "Shadows +40");
-            let mask = h.ui.get_tone_mask().to_rgba8().unwrap();
-            let alpha = |(x, y)| mask.as_bytes()[((y * frame.w + x) * 4 + 3) as usize];
-            assert_ne!(alpha(shadows), 0);
-            assert_eq!(alpha(bright), 0);
             capture(&mut h, "tonetouch");
         }
         let hash = h.ctrl.last_hash();
@@ -145,7 +139,7 @@ fn photo_interactions_use_the_full_fit_preview() {
         );
         assert_eq!(h.ctrl.last_hash(), hash);
         assert_eq!(h.ctrl.latencies().len(), logged_frames);
-        assert_eq!(h.ctrl.history_len(), 2);
+        assert_eq!(h.ctrl.history_len(), previous_entries + 1);
         assert_eq!(
             h.ui.get_rows()
                 .row_data(control_index(id))
@@ -158,6 +152,17 @@ fn photo_interactions_use_the_full_fit_preview() {
         settle(&mut h);
         assert_eq!(h.ctrl.last_hash(), h.ctrl.loaded_hash());
     }
+    h.ui.set_range_on(true);
+    h.ui.invoke_ribbon_hover(0, 1);
+    h.wait(T, |h| h.ui.get_range_mask().to_rgba8().is_some()).unwrap();
+    let mask = h.ui.get_range_mask().to_rgba8().unwrap();
+    assert_eq!((mask.width(), mask.height()), (frame.w, frame.h));
+    let alpha = |(x, y)| mask.as_bytes()[((y * frame.w + x) * 4 + 3) as usize];
+    assert_ne!(alpha(shadows), 0);
+    assert_eq!(alpha(bright), 0);
+    h.ui.invoke_ribbon_hover(0, -1);
+    assert!(h.ui.get_range_mask().to_rgba8().is_none());
+    h.ui.set_range_on(false);
     special(&h, Key::UpArrow);
     assert_eq!(h.ctrl.value(ControlId::Whites), 1.0);
     h.key_special(Key::Shift, true);
@@ -245,15 +250,18 @@ fn photo_interactions_use_the_full_fit_preview() {
     );
     settle(&mut h);
 
+    h.ui.set_reduce_motion(true);
     let surround = |h: &mut Headless| {
         let rgb = h.render();
-        let i = (45 * lx_app::headless::W as usize + 253) * 3;
+        let y = h.ui.get_photo_y() as usize - 20;
+        let i = (y * lx_app::headless::W as usize + 6) * 3;
         [rgb[i], rgb[i + 1], rgb[i + 2]]
     };
     assert_eq!(surround(&mut h), [119; 3]);
-    for level in [255, 0, 119] {
-        h.pointer_down(1500.0, 1032.0);
-        h.pointer_up(1500.0, 1032.0);
+    let surround_y = h.ui.get_photo_y() - 28.0;
+    for level in [244, 5, 119] {
+        h.pointer_down(1500.0, surround_y);
+        h.pointer_up(1500.0, surround_y);
         assert_eq!(surround(&mut h), [level; 3]);
     }
     assert_eq!(sha(&raw), original, "source RAW changed");

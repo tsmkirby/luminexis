@@ -5,18 +5,13 @@ export component Tab inherits Rectangle {
     in property <bool> active;
     width: l.preferred-width + 24px;
     background: active ? Tokens.bg-raised : transparent;
-    border-radius: 3px;
+    border-radius: Tokens.radius;
     l := Text {
         text: root.label;
         color: root.active ? Tokens.text : Tokens.text-dim;
-        font-size: Tokens.fs-lg;
+        font-size: Tokens.fs;
         horizontal-alignment: center;
         vertical-alignment: center;
-    }
-    if root.active: Rectangle {
-        y: parent.height - 2px;
-        height: 2px;
-        background: Tokens.focus;
     }
 }
 
@@ -88,6 +83,12 @@ export component ParamSlider inherits Rectangle {
         height: 4px;
         border-radius: 2px;
         background: root.enabled ? Tokens.bg-input : #202020;
+    }
+    if root.enabled: Rectangle {
+        x: min(root.frac, root.nfrac) * (root.width - 12px) + 6px;
+        y: (parent.height - 2px) / 2;
+        width: abs(root.frac - root.nfrac) * (root.width - 12px); height: 2px;
+        border-radius: 1px; background: Tokens.focus;
     }
     // neutral tick
     Rectangle {
@@ -226,8 +227,8 @@ export component ParamRow inherits Rectangle {
         }
         if root.enabled: Rectangle {
             width: root.value-width;
-            background: Tokens.bg-input;
-            border-radius: 2px;
+            background: Tokens.bg-bar;
+            border-radius: Tokens.radius;
             border-width: 1px;
             border-color: ti.has-focus ? Tokens.focus : Tokens.border;
             property <string> shown: root.text;
@@ -238,7 +239,8 @@ export component ParamRow inherits Rectangle {
                 width: parent.width - (root.choices.length > 0 ? 23px : 8px);
                 text: root.text;
                 color: Tokens.text;
-                font-size: Tokens.fs-lg;
+                font-size: 12px;
+                font-family: Tokens.number-font;
                 horizontal-alignment: right;
                 vertical-alignment: center;
                 single-line: true;

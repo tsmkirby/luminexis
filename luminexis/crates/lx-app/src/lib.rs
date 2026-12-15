@@ -5,6 +5,7 @@ pub mod controller;
 pub mod display;
 pub mod edit;
 pub mod headless;
+mod instruments;
 pub mod photo;
 pub mod revision;
 pub mod worker;

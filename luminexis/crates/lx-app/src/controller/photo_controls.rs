@@ -1,8 +1,7 @@
 use super::{Controller, control_index, format_value, round3};
-use crate::photo::{Probe, pixel};
-use crate::worker::{Req, VariantFrame};
+use crate::photo::Probe;
+use crate::worker::{PhotoFrame, Req, VariantFrame};
 use crate::{MainWindow, VariantTile};
-use lx_core::ImageF32;
 use lx_semantic::mixer::{self, band_weights, edit_weights, has_colour, sample_ucs, Band, MixerChannel, MixerId};
 use lx_semantic::{ALL, ControlId, SemanticState, spec};
 use slint::{Image, Model, ModelRc, VecModel};
@@ -19,32 +18,21 @@ const NO_COLOUR: &str = "No colour here — try a more saturated spot";
 pub(super) struct PhotoControls {
     pub probe: Option<(u32, u32)>,
     gesture: Option<Gesture>,
-    gesture_rev: u64,
     strip: Option<Variation>,
 }
 
-impl PhotoControls {
-    pub fn tone_mask_current(&self, rev: u64) -> bool {
-        self.gesture.as_ref().is_some_and(|g| g.rev == rev && matches!(g.lock, Lock::Tone { .. }))
-    }
-    pub fn colour_mask_current(&self, rev: u64) -> bool {
-        self.gesture.as_ref().is_some_and(|g| g.rev == rev && matches!(g.lock, Lock::Colour { .. }))
-    }
-}
 
 struct Gesture {
-    rev: u64,
     press_x: f32,
     press_y: f32,
     lock: Lock,
     ctrl: bool,
-    alt: bool,
+    shift: bool,
     neutral: bool,
     weights: [f64; 8],
     mixer_start: [f64; 24],
     tone_control: ControlId,
     tone_value: f64,
-    frame: Arc<ImageF32>,
 }
 
 enum Lock {
@@ -93,10 +81,6 @@ impl<const N: usize> TileBatch<N> {
         self.tiles.set_row_data(tile, row);
     }
 
-    pub fn image(&self, tile: usize) -> Option<Image> {
-        self.hashes.get(tile)?.as_ref()?;
-        self.tiles.row_data(tile).map(|row| row.image)
-    }
 }
 
 fn signed_band(v: f64) -> String {
@@ -126,7 +110,7 @@ fn colour_readout(channel: MixerChannel, start: &[f64; 24], values: &[f64; 24], 
     text
 }
 
-fn fitted_point(frame: &ImageF32, x: f32, y: f32) -> (u32, u32) {
+fn fitted_point(frame: &PhotoFrame, x: f32, y: f32) -> (u32, u32) {
     ((x * frame.w as f32) as u32, (y * frame.h as f32) as u32)
 }
 
@@ -139,9 +123,9 @@ impl Controller {
         let c = self.clone();
         ui.on_probe_move(move |dx, dy| c.move_probe(dx, dy));
         let c = self.clone();
-        ui.on_canvas_press(move |x, y, sx, sy, ctrl, alt| c.start_canvas(x, y, sx, sy, ctrl, alt));
+        ui.on_canvas_press(move |x, y, sx, sy, ctrl, shift| c.start_canvas(x, y, sx, sy, ctrl, shift));
         let c = self.clone();
-        ui.on_canvas_move(move |sx, sy, shift| c.move_canvas(sx, sy, shift));
+        ui.on_canvas_move(move |sx, sy, alt| c.move_canvas(sx, sy, alt));
         let c = self.clone();
         ui.on_canvas_release(move |commit| c.end_canvas(commit));
         let c = self.clone();
@@ -158,7 +142,7 @@ impl Controller {
         ui.on_variation_close(move || c.close_variation(true));
     }
 
-    fn probe_frame(&self) -> Option<Arc<ImageF32>> {
+    fn probe_frame(&self) -> Option<Arc<PhotoFrame>> {
         let i = self.inner.borrow();
         if i.before_held {
             i.before_float.clone()
@@ -174,10 +158,7 @@ impl Controller {
     pub fn probe_readout(&self) -> Option<Probe> {
         let frame = self.probe_frame()?;
         let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        Some(Probe::read(pixel(
-            &frame,
-            (x.min(frame.w - 1), y.min(frame.h - 1)),
-        )))
+        Some(Probe::read(&frame.rgb((x.min(frame.w - 1), y.min(frame.h - 1)))))
     }
 
     fn set_probe(&self, x: f32, y: f32) {
@@ -247,7 +228,8 @@ impl Controller {
         ui.set_mini_open(true);
     }
 
-    fn start_canvas(&self, x: f32, y: f32, sx: f32, sy: f32, ctrl: bool, alt: bool) {
+    fn start_canvas(&self, x: f32, y: f32, sx: f32, sy: f32, ctrl: bool, shift: bool) {
+        self.clear_range();
         if self.inner.borrow().before_held {
             self.clear_gesture_chrome();
             return;
@@ -260,64 +242,60 @@ impl Controller {
             return;
         };
         let (px, py) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        let rgb = pixel(&frame, (px.min(frame.w - 1), py.min(frame.h - 1)));
-        let sample = sample_ucs(rgb);
+        let rgb = frame.rgb((px.min(frame.w - 1), py.min(frame.h - 1)));
+        let sample = sample_ucs(&rgb);
         let mut i = self.inner.borrow_mut();
-        i.photo.gesture_rev += 1;
-        let rev = i.photo.gesture_rev;
-        let shift = i.state.hue_shift();
+        let hue_shift = i.state.hue_shift();
         let mixer_start = std::array::from_fn(|n| i.state.mixer(mixer::IDS[n]));
         i.photo.gesture = Some(Gesture {
-            rev,
             press_x: sx,
             press_y: sy,
             lock: Lock::Pending,
             ctrl,
-            alt,
-            neutral: !has_colour(rgb),
-            weights: edit_weights(band_weights(sample.hue, shift)),
+            shift,
+            neutral: !has_colour(&rgb),
+            weights: edit_weights(band_weights(sample.hue, hue_shift)),
             mixer_start,
             tone_control: probe.control,
             tone_value: i.state.get(probe.control),
-            frame,
         });
         drop(i);
         ui.set_gesture_live(true);
         ui.set_tone_dragging(false);
         ui.set_colour_dragging(false);
         ui.set_gesture_note(false);
-        ui.set_tone_mask(Image::default());
-        ui.set_colour_mask(Image::default());
+
     }
 
-    fn move_canvas(&self, x: f32, y: f32, shift: bool) {
+    fn move_canvas(&self, x: f32, y: f32, alt: bool) {
         enum Kind { Tone, Colour, Rejected }
         struct Step {
             kind: Kind,
             tone: Option<(ControlId, f64)>,
             colour: Option<[f64; 24]>,
             text: String,
-            mask_tone: Option<(u64, Arc<ImageF32>, ControlId)>,
-            mask_colour: Option<(u64, Arc<ImageF32>, [f64; 8])>,
         }
         let step = {
             let mut i = self.inner.borrow_mut();
             let Some(g) = i.photo.gesture.as_mut() else { return };
-            let mut just_locked = false;
             if matches!(g.lock, Lock::Pending) {
                 let dx = x - g.press_x;
                 let dy = y - g.press_y;
                 if dx.hypot(dy) < AXIS_LOCK_PX {
                     return;
                 }
-                just_locked = true;
-                if g.ctrl || g.alt || dx.abs() >= dy.abs() {
+                let colour = match self.ui.upgrade().map(|ui| ui.get_photo_mode()) {
+                    Some(2) => false,
+                    Some(3) => true,
+                    _ => g.ctrl || g.shift || dx.abs() >= dy.abs(),
+                };
+                if colour {
                     if g.neutral {
                         g.lock = Lock::Rejected;
                     } else {
                         let channel = if g.ctrl {
                             MixerChannel::Hue
-                        } else if g.alt {
+                        } else if g.shift {
                             MixerChannel::Lum
                         } else {
                             MixerChannel::Sat
@@ -330,9 +308,7 @@ impl Controller {
             }
             let weights = g.weights;
             let start = g.mixer_start;
-            let rev = g.rev;
-            let frame = just_locked.then(|| g.frame.clone());
-            let fine = if shift { DRAG_FINE } else { 1.0 };
+            let fine = if alt { DRAG_FINE } else { 1.0 };
             match &mut g.lock {
                 Lock::Pending => return,
                 Lock::Rejected => Step {
@@ -340,8 +316,6 @@ impl Controller {
                     tone: None,
                     colour: None,
                     text: NO_COLOUR.into(),
-                    mask_tone: None,
-                    mask_colour: None,
                 },
                 Lock::Tone { control, last_y, value } => {
                     let id = *control;
@@ -356,8 +330,6 @@ impl Controller {
                         tone: Some((id, v)),
                         colour: None,
                         text: format!("{} {}", spec(id).label, format_value(id, round3(v))),
-                        mask_tone: frame.map(|frame| (rev, frame, id)),
-                        mask_colour: None,
                     }
                 }
                 Lock::Colour { channel, last_x, values } => {
@@ -380,8 +352,6 @@ impl Controller {
                         tone: None,
                         colour: Some(now),
                         text: colour_readout(channel, &start, &now, &weights),
-                        mask_tone: None,
-                        mask_colour: frame.map(|frame| (rev, frame, weights)),
                     }
                 }
             }
@@ -393,12 +363,6 @@ impl Controller {
             }
             Kind::Colour => self.write_mixer_live(&step.colour.unwrap()),
             Kind::Rejected => {}
-        }
-        if let Some((rev, frame, control)) = step.mask_tone {
-            let _ = self.worker.tx.send(Req::ToneMask { rev, frame, control });
-        }
-        if let Some((rev, frame, weights)) = step.mask_colour {
-            let _ = self.worker.tx.send(Req::ColourMask { rev, frame, weights });
         }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_tone_dragging(matches!(step.kind, Kind::Tone));
@@ -443,8 +407,7 @@ impl Controller {
             ui.set_tone_dragging(false);
             ui.set_colour_dragging(false);
             ui.set_gesture_note(false);
-            ui.set_tone_mask(Image::default());
-            ui.set_colour_mask(Image::default());
+
         }
     }
 
@@ -452,9 +415,9 @@ impl Controller {
     pub(super) fn probe_weights(&self) -> Option<[f64; 8]> {
         let frame = self.probe_frame()?;
         let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        let rgb = pixel(&frame, (x.min(frame.w - 1), y.min(frame.h - 1)));
-        let sample = sample_ucs(rgb);
-        if !has_colour(rgb) {
+        let rgb = frame.rgb((x.min(frame.w - 1), y.min(frame.h - 1)));
+        let sample = sample_ucs(&rgb);
+        if !has_colour(&rgb) {
             return None;
         }
         let shift = self.inner.borrow().state.hue_shift();
@@ -469,7 +432,7 @@ impl Controller {
         if dir == 0 || self.inner.borrow().before_held || !self.is_loaded() {
             return;
         }
-        let channel = if ctrl { MixerChannel::Hue } else if alt { MixerChannel::Lum } else { MixerChannel::Sat };
+        let channel = if ctrl { MixerChannel::Hue } else if shift { MixerChannel::Lum } else { MixerChannel::Sat };
         let Some(weights) = self.probe_weights() else {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_gesture_note(true);
@@ -480,7 +443,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_gesture_note(false);
         }
-        let step = mixer::spec(MixerId::new(Band::Red, channel)).step * if shift { 10.0 } else { 1.0 } * f64::from(dir);
+        let step = mixer::spec(MixerId::new(Band::Red, channel)).step * if alt { DRAG_FINE } else { 1.0 } * f64::from(dir);
         self.edit(|s| {
             for band in Band::ALL {
                 let w = weights[band as usize];
@@ -511,6 +474,8 @@ impl Controller {
         if !self.is_loaded() {
             return;
         }
+        self.clear_river();
+        self.clear_range();
         self.close_compare();
         self.refresh_probe();
         if let Some(ui) = self.ui.upgrade() {
@@ -588,6 +553,7 @@ impl Controller {
         if self.worker.strip_rev.load(Ordering::Relaxed) != rev {
             return;
         }
+        if self.receive_river(rev, &result) { return; }
         let mut i = self.inner.borrow_mut();
         if let Some(compare) = &mut i.compare {
             compare.batch.receive(rev, tile, result);

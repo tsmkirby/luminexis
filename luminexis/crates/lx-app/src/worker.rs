@@ -18,6 +18,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+mod hybrid;
+use hybrid::Hybrid;
+pub use hybrid::PhotoFrame;
+
 pub const FIT: u32 = 1600;
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
@@ -26,6 +30,16 @@ pub fn fit_px() -> u32 {
 }
 // Owner rule: no reduced-resolution previews. Every frame, including those shown
 // during a drag, is rendered at the full fit size.
+
+pub(crate) type FitBounds = (u32, u32);
+
+pub(crate) fn viewport_fit(width: f32, height: f32) -> FitBounds {
+    if std::env::var_os("LX_FIT_PX").is_some() {
+        let edge = fit_px();
+        return (edge, edge);
+    }
+    (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
+}
 
 pub struct Paths {
     pub runtime: PathBuf,
@@ -38,8 +52,8 @@ pub enum Req {
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Variants { rev: u64, states: Vec<SemanticState> },
-    ToneMask { rev: u64, frame: Arc<ImageF32>, control: ControlId },
-    ColourMask { rev: u64, frame: Arc<ImageF32>, weights: [f64; 8] },
+    ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
+    ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
     Quit,
 }
 
@@ -49,16 +63,45 @@ pub struct Frame {
     pub px: (u32, u32),
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub render_ms: f64,
-    /// FNV-1a over the float pixels: equal hashes mean bit-identical renders.
+    /// Render fingerprint for this path.
     pub hash: u64,
-    pub float: Arc<ImageF32>,
+    pub(crate) photo: Arc<PhotoFrame>,
+    pub info: FrameInfo,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderPath {
+    #[default]
+    Bridge,
+    Gpu,
+}
+
+impl RenderPath {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bridge => "bridge",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameInfo {
+    pub path: RenderPath,
+    pub prefix_taps: u64,
+    pub prefix_uploads: u64,
+    pub gpu_resident_bytes: u64,
+    pub gpu_peak_bytes: u64,
+    pub readback_bytes: u64,
 }
 
 pub enum Msg {
     /// `baseline`: a default `SemanticState` with the loaded native values captured.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { baseline: Box<SemanticState>, frame: Frame, init_ms: f64, load_ms: f64, swapped: String },
+    Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String },
+    LoadFailed(String),
     Frame(Frame),
+    Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
@@ -70,12 +113,15 @@ pub enum Msg {
 pub struct VariantFrame {
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub hash: u64,
+    pub(crate) photo: Option<Arc<PhotoFrame>>,
 }
 
 pub struct Worker {
     pub tx: Sender<Req>,
     pub rx: Receiver<Msg>,
     pub strip_rev: Arc<AtomicU64>,
+    pub range_rev: Arc<AtomicU64>,
+    fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -85,13 +131,26 @@ impl Worker {
         let (wtx, rx) = channel();
         let strip_rev = Arc::new(AtomicU64::new(0));
         let worker_rev = strip_rev.clone();
+        let range_rev = Arc::new(AtomicU64::new(0));
+        let range = range_rev.clone();
+        let fit = Arc::new(AtomicU64::new(pack_fit((fit_px(), fit_px()))));
+        let worker_fit = fit.clone();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, wrx, wtx, worker_rev))
+            .spawn(move || run(paths, wrx, wtx, worker_rev, range, worker_fit))
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, fit, join: Some(join) }
     }
+    pub(crate) fn set_fit(&self, fit: FitBounds) -> bool {
+        let packed = pack_fit(fit);
+        self.fit.swap(packed, Ordering::Relaxed) != packed
+    }
+
+    pub(crate) fn fit(&self) -> FitBounds { unpack_fit(self.fit.load(Ordering::Relaxed)) }
 }
+
+fn pack_fit((w, h): FitBounds) -> u64 { (u64::from(w) << 32) | u64::from(h) }
+fn unpack_fit(value: u64) -> FitBounds { ((value >> 32) as u32, value as u32) }
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -104,9 +163,13 @@ impl Drop for Worker {
 }
 
 /// All frames use the cached preview pipe at the full fit size.
+#[cfg(test)]
 fn render_pipe(engine: &Engine, id: ImageId) -> Result<ImageF32, String> {
-    let edge = fit_px();
-    engine.preview_render(id, RenderSize::Fit(edge, edge)).map_err(|e| e.to_string())
+    render_at_fit(engine, id, (fit_px(), fit_px()))
+}
+
+fn render_at_fit(engine: &Engine, id: ImageId, fit: FitBounds) -> Result<ImageF32, String> {
+    engine.preview_render(id, RenderSize::Fit(fit.0, fit.1)).map_err(|e| e.to_string())
 }
 
 fn fnv(data: &[f32]) -> u64 {
@@ -198,17 +261,10 @@ impl Applier {
     }
 }
 
-fn render_frame(engine: &Engine, id: ImageId, rev: u64, full: bool, lut: &EncodeLut) -> Result<Frame, String> {
-    let t = Instant::now();
-    let img = render_pipe(engine, id)?;
-    let VariantFrame { pixels, hash } = encode_frame(&img, lut);
-    Ok(Frame { rev, full, px: (img.w, img.h), pixels, render_ms: t.elapsed().as_secs_f64() * 1e3, hash, float: Arc::new(img) })
-}
-
 fn encode_frame(img: &ImageF32, lut: &EncodeLut) -> VariantFrame {
     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(img.w, img.h);
     encode_rgba8(img, lut, pixels.make_mut_bytes());
-    VariantFrame { pixels, hash: fnv(&img.data) }
+    VariantFrame { pixels, hash: fnv(&img.data), photo: None }
 }
 
 // Classify the press frame once. The mask stays fixed while live renders change.
@@ -358,12 +414,16 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>) {
+fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+    range_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let mut engine: Option<Engine> = None;
     let mut image: Option<ImageId> = None;
     let mut applier = Applier::default();
+    let mut hybrid = Hybrid::new();
     let mut main_state = SemanticState::default();
+    let mut baseline_state = SemanticState::default();
+    let mut before_fit = (0, 0);
     let mut pending: Vec<Req> = Vec::new();
     loop {
         if pending.is_empty() {
@@ -385,14 +445,16 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
             let _ = tx.send(Msg::Cancelled(cancelled));
         }
         for r in batch {
+            let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
                 Req::Quit => return,
-                Req::ToneMask { rev, frame, control } => {
-                    let _ = tx.send(Msg::ToneMask { rev, pixels: tone_mask(&frame, control) });
+                Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
+                    let _ = tx.send(Msg::ToneMask { rev, pixels: tone_mask(&frame.linear(), control) });
                 }
-                Req::ColourMask { rev, frame, weights } => {
-                    let _ = tx.send(Msg::ColourMask { rev, pixels: colour_mask(&frame, &weights) });
+                Req::ColourMask { rev, frame, weights } if rev == range_rev.load(Ordering::Relaxed) => {
+                    let _ = tx.send(Msg::ColourMask { rev, pixels: colour_mask(&frame.linear(), &weights) });
                 }
+                Req::ToneMask { .. } | Req::ColourMask { .. } => {}
                 Req::Variants { rev, states } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     let mut touched = false;
@@ -402,8 +464,11 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                         }
                         touched = true;
                         let result = applier.apply(eng, id, state)
-                            .and_then(|_| render_pipe(eng, id))
-                            .map(|img| encode_frame(&img, &lut));
+                            .and_then(|_| hybrid.render(eng, id, state, RenderReq { rev, full: true }, &lut, bounds))
+                            .map(|frame| {
+                                eprintln!("variant rev={rev} tile={tile} path={}", frame.info.path.label());
+                                VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) }
+                            });
                         if strip_rev.load(Ordering::Relaxed) != rev {
                             break;
                         }
@@ -417,40 +482,57 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 }
                 Req::Load { raw } => {
                     let t0 = Instant::now();
-                    let started = Engine::start(&paths.runtime, &paths.config, &paths.cache);
-                    let init_ms = t0.elapsed().as_secs_f64() * 1e3;
-                    let res = started.map_err(|e| e.to_string()).and_then(|eng| {
-                        // Install the Rust op swaps once, before the first render, so
-                        // every export pipe this process creates is born swapped.
-                        // `LX_SWAP` selects them (unset = all, `off` = none).
-                        lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
+                    let res = (|| {
+                        if engine.is_none() {
+                            let eng = Engine::start(&paths.runtime, &paths.config, &paths.cache)
+                                .map_err(|e| e.to_string())?;
+                            // Every preview pipe starts with the existing LX_SWAP selection.
+                            lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
+                            engine = Some(eng);
+                        }
+                        let init_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        let eng = engine.as_ref().expect("started engine");
                         let swapped = lx_pipe::swap_report();
                         let t1 = Instant::now();
+                        if let Some(previous) = image {
+                            applier.apply(eng, previous, &baseline_state)?;
+                            main_state = baseline_state.clone();
+                        }
                         let id = eng.load(&raw).map_err(|e| e.to_string())?;
-                        let (prepared, baseline) = Applier::prepare(&eng, id)?;
-                        let frame = render_frame(&eng, id, 0, true, &lut)?;
-                        engine = Some(eng);
+                        let (prepared, baseline) = Applier::prepare(eng, id)?;
+                        hybrid.reset_image();
+                        let frame = hybrid.render(eng, id, &baseline, RenderReq { rev: 0, full: true }, &lut, bounds)?;
                         image = Some(id);
                         applier = prepared;
                         main_state = baseline.clone();
+                        baseline_state = baseline.clone();
+                        before_fit = bounds;
                         Ok(Msg::Loaded {
                             baseline: Box::new(baseline),
+                            fit: bounds,
                             frame,
                             init_ms,
                             load_ms: t1.elapsed().as_secs_f64() * 1e3,
                             swapped,
                         })
-                    });
-                    let _ = tx.send(res.unwrap_or_else(Msg::Failed));
+                    })();
+                    let _ = tx.send(res.unwrap_or_else(Msg::LoadFailed));
                 }
                 Req::Render(q, state) => {
                     if Some(q) != newest {
                         continue; // cancelled above
                     }
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
-                    let res = applier
-                        .apply(eng, id, &state)
-                        .and_then(|_| render_frame(eng, id, q.rev, q.full, &lut));
+                    let res = (|| {
+                        if before_fit != bounds {
+                            applier.apply(eng, id, &baseline_state)?;
+                            let frame = hybrid.render(eng, id, &baseline_state, q, &lut, bounds)?;
+                            before_fit = bounds;
+                            let _ = tx.send(Msg::Before { fit: bounds, frame });
+                        }
+                        applier.apply(eng, id, &state)?;
+                        hybrid.render(eng, id, &state, q, &lut, bounds)
+                    })();
                     if res.is_ok() {
                         main_state = *state;
                     }

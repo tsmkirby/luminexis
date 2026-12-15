@@ -1,6 +1,6 @@
 use lx_app::controller::{CmdOutcome, control_index, same_edit};
 use lx_app::headless::{Headless, write_png};
-use lx_app::{DEFAULT_RAW, worker};
+use lx_app::DEFAULT_RAW;
 use lx_core::ImageF32;
 use lx_semantic::rendering::SIGMOID;
 use lx_semantic::{ALL, ControlId, RenderingCharacter as Character};
@@ -53,7 +53,9 @@ fn rendering_characters_at_full_fit() {
     h.load_and_wait(raw, Duration::from_secs(180)).unwrap();
     let baseline = h.ctrl.last_float().unwrap();
     let loaded = h.ctrl.loaded_hash();
-    assert_eq!(baseline.w.max(baseline.h), worker::fit_px());
+    assert_eq!((baseline.w, baseline.h), h.ctrl.last_frame_px());
+    assert!(baseline.w as f32 + 1.0 >= h.ui.get_photo_w());
+    assert!(baseline.h as f32 + 1.0 >= h.ui.get_photo_h());
     assert_eq!(h.ctrl.state().character(), Character::Sigmoid);
     assert!(!h.ui.get_rendering_open());
     capture(&mut h, "basic");
@@ -110,6 +112,7 @@ fn rendering_characters_at_full_fit() {
     assert_eq!(settled(&mut h), sigmoid);
 
     let snapshot = h.ctrl.state();
+    let committed_canvas = h.ui.get_canvas_image();
     let entries = h.ctrl.history_len();
     h.ui.set_rendering_open(false);
     h.ui.invoke_focus_keys();
@@ -127,19 +130,20 @@ fn rendering_characters_at_full_fit() {
     }
     key(&h, Key::RightArrow);
     assert_eq!(h.ui.get_compare_selected(), 2);
-    assert!(h.ui.get_compare_preview());
+    assert!(h.ui.get_canvas_image() == committed_canvas);
     assert!(same_edit(&h.ctrl.state(), &snapshot));
     capture(&mut h, "compare");
     key(&h, Key::Escape);
     assert!(same_edit(&h.ctrl.state(), &snapshot));
     assert_eq!(h.ctrl.history_len(), entries);
     assert_eq!(h.ctrl.last_hash(), sigmoid);
-    assert!(!h.ui.get_compare_open() && !h.ui.get_compare_preview());
+    assert!(!h.ui.get_compare_open());
+    assert!(h.ui.get_canvas_image() == committed_canvas);
 
     h.ctrl.run_command("agx");
     assert_eq!(h.ui.get_compare_selected(), 0);
     h.wait(WAIT, |h| h.ctrl.compare_hashes()[0].is_some()).unwrap();
-    assert!(h.ui.get_compare_preview());
+    assert!(h.ui.get_canvas_image() == committed_canvas);
     key(&h, Key::Return);
     assert_eq!(settled(&mut h), direct[0]);
     assert_eq!(h.ctrl.history_len(), entries + 1);
@@ -158,12 +162,13 @@ fn rendering_characters_at_full_fit() {
     h.ctrl.run_command("compare characters");
     h.wait(WAIT, |h| h.ctrl.compare_hashes().iter().all(Option::is_some)).unwrap();
     let base_curve = h.ctrl.compare_hashes()[3].unwrap();
-    // The fourth tile occupies the rightmost quarter of the canvas strip.
-    let x = h.ui.get_photo_x() + h.ui.get_photo_w() * 0.875;
-    let y = h.ui.get_strip_y() + 60.0;
+    // Bottom right is Base curve. Hover keeps the canonical canvas and selection.
+    let canvas = h.ui.get_canvas_image();
+    let x = h.ui.get_photo_x() + h.ui.get_photo_w() * 0.75;
+    let y = h.ui.get_photo_y() + h.ui.get_photo_h() * 0.75;
     h.pointer_move(x, y);
-    assert_eq!(h.ui.get_compare_selected(), 3);
-    assert!(h.ui.get_compare_preview());
+    assert_eq!(h.ui.get_compare_selected(), -1);
+    assert!(h.ui.get_canvas_image() == canvas);
     h.pointer_down(x, y);
     h.pointer_up(x, y);
     assert_eq!(settled(&mut h), base_curve);

@@ -2,6 +2,7 @@
 //! into a memory buffer. No OS window is ever created.
 
 use crate::controller::Controller;
+use crate::worker::RenderPath;
 use crate::{default_paths, data_dir, MainWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
@@ -34,22 +35,25 @@ pub struct Headless {
     pub ctrl: Rc<Controller>,
     window: Rc<MinimalSoftwareWindow>,
     buf: Vec<slint::Rgb8Pixel>,
+    size: (u32, u32),
 }
 
 impl Headless {
     /// Must be called once per process, on the thread that will drive the UI.
-    pub fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, String> { Self::new_at(W, H) }
+
+    fn new_at(width: u32, height: u32) -> Result<Self, String> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
-        window.set_size(PhysicalSize::new(W, H));
+        window.set_size(PhysicalSize::new(width, height));
         ui.show().map_err(|e| e.to_string())?;
         let log = data_dir().join("latency.log");
         let ctrl = Controller::new(&ui, default_paths(), Some(log));
         ui.invoke_focus_keys();
-        let buf = vec![slint::Rgb8Pixel::default(); (W * H) as usize];
-        Ok(Self { ui, ctrl, window, buf })
+        let buf = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+        Ok(Self { ui, ctrl, window, buf, size: (width, height) })
     }
 
     pub fn load_and_wait(&mut self, raw: &Path, timeout: Duration) -> Result<(), String> {
@@ -72,11 +76,19 @@ impl Headless {
         }
     }
 
-    /// Render the full window; returns RGB8 bytes (W*H*3).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.window.set_size(PhysicalSize::new(width, height));
+        self.size = (width, height);
+        self.buf.resize((width * height) as usize, slint::Rgb8Pixel::default());
+        slint::platform::update_timers_and_animations();
+        self.ctrl.pump();
+    }
+
+    /// Render the full window into RGB8 bytes.
     pub fn render(&mut self) -> Vec<u8> {
         slint::platform::update_timers_and_animations();
         self.ui.window().request_redraw();
-        let (w, buf) = (W as usize, &mut self.buf);
+        let (w, buf) = (self.size.0 as usize, &mut self.buf);
         self.window.draw_if_needed(|r| {
             r.render(buf, w);
         });
@@ -137,11 +149,15 @@ impl Headless {
 }
 
 pub fn write_png(path: &Path, rgb: &[u8]) -> Result<(), String> {
+    write_png_at(path, rgb, (W, H))
+}
+
+fn write_png_at(path: &Path, rgb: &[u8], (width, height): (u32, u32)) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), W, H);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), width, height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().map_err(|e| e.to_string())?;
@@ -184,6 +200,83 @@ pub fn run_screenshots(out: &Path, raw: &Path) -> Result<Shots, String> {
     write_png(&before, &before_rgb)?;
     h.key("\\", false);
     Ok(Shots { loaded, plus_one, before, loaded_rgb, plus_one_rgb, before_rgb })
+}
+
+/// Capture the accepted shell at three sizes plus the two requested interactions.
+pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
+    use lx_semantic::mixer::has_colour;
+    use slint::{Model, platform::Key};
+
+    if std::env::var_os("LX_FIT_PX").is_some() {
+        return Err("clear LX_FIT_PX so the screenshot renders use the viewport Fit".into());
+    }
+    let timeout = Duration::from_secs(180);
+    let mut h = Headless::new_at(W, H)?;
+    h.load_and_wait(raw, timeout)?;
+    h.ctrl.control_commit(EXPO, 0.35);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ctrl.control_commit(crate::controller::control_index(lx_semantic::ControlId::Shadows), 12.0);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ui.invoke_river_pin();
+    h.ui.invoke_undo();
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ctrl.control_commit(crate::controller::control_index(lx_semantic::ControlId::Vibrance), 12.0);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ui.invoke_river_pin();
+
+    let mut report = String::new();
+    for (w, height, expect_wide) in [(W, H, false), (2560, 1080, true), (3440, 1440, true)] {
+        h.resize(w, height);
+        h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())?;
+        let rgb = h.render();
+        let (pw, ph) = (h.ui.get_photo_w(), h.ui.get_photo_h());
+        let (fw, fh) = h.ctrl.last_frame_px();
+        if h.ui.get_wide() != expect_wide || (pw - fw as f32).abs() > 2.0 || (ph - fh as f32).abs() > 2.0 {
+            return Err(format!("unexpected layout/Fit at {w}x{height}: display {pw:.1}x{ph:.1}, frame {fw}x{fh}"));
+        }
+        let photo_percent = 100.0 * pw * ph / (w * height) as f32;
+        report.push_str(&format!("{w}x{height}: photo {pw:.1}x{ph:.1} ({photo_percent:.2}%), render {fw}x{fh}\n"));
+        write_png_at(&dir.join(format!("p5-03-{w}x{height}.png")), &rgb, h.size)?;
+    }
+
+    h.resize(W, H);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ui.invoke_focus_keys();
+    h.key("r", true); h.key("r", false);
+    h.wait(timeout, |h| h.ctrl.compare_hashes().iter().all(Option::is_some))?;
+    let fit = h.ctrl.last_frame_px();
+    if h.ui.get_compare_tiles().iter().any(|tile| {
+        let size = tile.image.size();
+        (size.width, size.height) != fit
+    }) {
+        return Err("Compare renders differ from the main Fit size".into());
+    }
+    let rgb = h.render();
+    write_png_at(&dir.join("p5-03-compare.png"), &rgb, h.size)?;
+    h.key("r", true); h.key("r", false);
+    if h.ui.get_compare_open() { return Err("R did not close Compare".into()); }
+
+    let photo = h.ctrl.last_float().ok_or("missing screenshot frame")?;
+    let (x0, y0, w, height) = (h.ui.get_photo_x(), h.ui.get_photo_y(), h.ui.get_photo_w(), h.ui.get_photo_h());
+    let mut position = None;
+    'find: for y in [0.32, 0.21, 0.46, 0.65, 0.78] {
+        for x in [0.43, 0.32, 0.54, 0.21, 0.65, 0.76] {
+            let p = ((x * photo.w as f32) as u32, (y * photo.h as f32) as u32);
+            if has_colour(crate::photo::pixel(&photo, p)) { position = Some((x, y)); break 'find; }
+        }
+    }
+    let (x, y) = position.ok_or("no chromatic pixel for the colour-touch shot")?;
+    let (x, y) = (x0 + x * w, y0 + y * height);
+    h.pointer_down(x, y);
+    h.pointer_move(x + 64.0, y);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current() && h.ui.get_colour_dragging())?;
+    let rgb = h.render();
+    write_png_at(&dir.join("p5-03-colourtouch.png"), &rgb, h.size)?;
+    h.key_special(Key::Escape, true);
+    h.key_special(Key::Escape, false);
+    h.pointer_up(x + 64.0, y);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    Ok(report)
 }
 
 fn pct(sorted: &[f64], p: f64) -> f64 {
@@ -253,8 +346,13 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
 /// first and fifth full-fit variation crops reaching the offscreen UI.
 pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut h = Headless::new()?;
+    let first_start = Instant::now();
     h.load_and_wait(raw, Duration::from_secs(180))?;
     h.render();
+    let first_visible = first_start.elapsed().as_secs_f64() * 1e3;
+    let first = h.ctrl.last_frame_info();
+    let (init_ms, load_ms, render_ms) = h.ctrl.first_frame_times();
+    let first_px = h.ctrl.last_frame_px();
     let colour_touch = colour_touch_line(&mut h)?;
     let base = 0.0;
     // Untimed warm-up of both paths.
@@ -266,6 +364,9 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
     let mut int_px = (0, 0);
     let mut full_px = (0, 0);
+    let mut gpu_drag = Vec::new();
+    let mut bridge_drag = Vec::new();
+    let mut memory = first;
     for i in 0..20 {
         let ev = base + (i as f64 - 10.0) * 0.2 + 0.07;
         let t0 = Instant::now();
@@ -273,7 +374,17 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.ctrl.control_live(EXPO, ev);
         h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
         h.render();
-        a.push(t0.elapsed().as_secs_f64() * 1e3);
+        let visible_ms = t0.elapsed().as_secs_f64() * 1e3;
+        a.push(visible_ms);
+        let info = h.ctrl.last_frame_info();
+        let samples = match info.path {
+            RenderPath::Gpu => &mut gpu_drag,
+            RenderPath::Bridge => &mut bridge_drag,
+        };
+        samples.push(visible_ms);
+        if info.gpu_peak_bytes >= memory.gpu_peak_bytes {
+            memory = info;
+        }
         int_px = h.ctrl.last_frame_px();
         let t1 = Instant::now();
         h.ctrl.control_commit(EXPO, ev); // release
@@ -314,8 +425,17 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
     }
+    let row = |path: RenderPath, times: &[f64]| {
+        let timings = if times.is_empty() { "unavailable".into() } else { stats(times) };
+        format!("{}\t{}x{}\t{}\t{timings}", path.label(), int_px.0, int_px.1, times.len())
+    };
     Ok(format!(
-        "slider input -> first visible frame (live drag frame {}x{}, full-window software render, n=20): {}
+        "path\tfit\tn\tslider input -> visible
+{}
+{}
+first_frame path={} fit={}x{} input_to_visible_ms={first_visible:.1} engine_init_ms={init_ms:.1} load_and_render_ms={load_ms:.1} render_ms={render_ms:.1} prefix_taps={} prefix_uploads={}
+gpu_resident_bytes={} gpu_peak_bytes={} rgba8_readback_bytes={}
+slider input -> first visible frame (live drag frame {}x{}, full-window software render, n=20): {}
          slider input -> committed frame ({}x{}, drag held until the live frame shows, then release): {}
          release -> committed visible frame: {}
          variation open -> first visible tile (n=5): {}
@@ -323,6 +443,9 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
          compare open -> first tile (n=5): {}
          compare open -> all four tiles (n=5): {}
          {}",
+        row(RenderPath::Gpu, &gpu_drag), row(RenderPath::Bridge, &bridge_drag),
+        first.path.label(), first_px.0, first_px.1, first.prefix_taps, first.prefix_uploads,
+        memory.gpu_resident_bytes, memory.gpu_peak_bytes, memory.readback_bytes,
         int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),
         stats(&first_tile), stats(&all_tiles), stats(&compare_first), stats(&compare_all), colour_touch
     ))

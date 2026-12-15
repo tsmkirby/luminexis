@@ -1,4 +1,4 @@
-﻿use lx_core::ImageF32;
+use lx_core::ImageF32;
 use lx_semantic::ControlId;
 
 const MID_GREY: f32 = 0.18;
@@ -11,6 +11,20 @@ const BLACKS_EDGE: f32 = 0.022097087;
 const SHADOWS_EDGE: f32 = 0.125;
 const HIGHLIGHTS_EDGE: f32 = 0.21213204;
 const WHITES_EDGE: f32 = 0.35355338;
+
+/// The strip and photo probe share the same tone boundaries in scene EV.
+pub const TONE_CONTROLS: [ControlId; 5] = [
+    ControlId::Blacks, ControlId::Shadows, ControlId::Exposure, ControlId::Highlights, ControlId::Whites,
+];
+
+pub fn tone_position(y: f32) -> f32 {
+    (((y.max(0.0) / MID_GREY).log2() + 8.0) / 11.2).clamp(0.0, 1.0)
+}
+
+pub fn tone_edges() -> [f32; 6] {
+    [0.0, tone_position(BLACKS_EDGE), tone_position(SHADOWS_EDGE),
+        tone_position(HIGHLIGHTS_EDGE), tone_position(WHITES_EDGE), 1.0]
+}
 
 pub fn luma(rgb: &[f32]) -> f32 {
     0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2]

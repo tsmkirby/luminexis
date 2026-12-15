@@ -1,0 +1,829 @@
+use super::{ALL, Controller, MainWindow, SemanticState, control_index, format_value, same_edit};
+use crate::edit::History;
+use crate::instruments::{AnalysisQueue, Input};
+use crate::photo::{TONE_CONTROLS, tone_edges};
+use crate::revision::RenderReq;
+use crate::worker::{Req, VariantFrame, viewport_fit};
+use crate::{GradeHandle, RiverNode, RollPhoto};
+use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
+use lx_semantic::{GradeRange, spec};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct Shell {
+    analysis: AnalysisQueue,
+    analysed: Weak<crate::worker::PhotoFrame>,
+    pub live_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    pub before_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    range: Option<(i32, usize, u64)>,
+    drag: Option<StripDrag>,
+    pub river_preview: Option<RiverPreview>,
+    roll: Vec<(PathBuf, Image)>,
+    active_photo: Option<usize>,
+    pending_photo: Option<usize>,
+    photo_histories: HashMap<usize, History<SemanticState>>,
+}
+
+impl Shell {
+    pub fn loading(&self) -> bool {
+        self.pending_photo.is_some()
+    }
+}
+
+pub(super) fn reduce_motion() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, value: *mut i32, flags: u32) -> i32;
+        }
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled = 1;
+        // Windows writes a BOOL for SPI_GETCLIENTAREAANIMATION.
+        (unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled, 0) != 0 })
+            && enabled == 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+pub(super) struct RiverPreview {
+    node: usize,
+    rev: u64,
+    pub image: Option<Image>,
+    pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    frame: Option<Arc<crate::worker::PhotoFrame>>,
+}
+
+struct StripDrag {
+    strip: i32,
+    index: usize,
+    last_y: f32,
+    value: f64,
+}
+
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+const SHORT_ZONES: [&str; 5] = ["Blk", "Shd", "Exp", "Hi", "Wh"];
+
+fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
+    let grade = state.grade(range);
+    let angle = grade.hue.to_radians();
+    let neutral_offset = if grade.chroma == 0.0 {
+        (range as i32 - 1) as f32 * 24.0
+    } else {
+        0.0
+    };
+    GradeHandle {
+        x: 122.0 + neutral_offset + (100.0 * grade.chroma * angle.sin()) as f32,
+        y: 122.0 - (100.0 * grade.chroma * angle.cos()) as f32,
+        hue: format!("{:.1}", grade.hue).into(),
+        chroma: format!("{:.3}", grade.chroma).into(),
+        luminance: format!("{:+.3}", grade.luminance).into(),
+    }
+}
+
+pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
+    if before.character() != after.character() {
+        return after.character().label().into();
+    }
+    if before.wb_preset != after.wb_preset {
+        return after.wb_preset.label().into();
+    }
+    if let Some(&id) = ALL.iter().find(|&&id| before.get(id) != after.get(id)) {
+        return format!("{} {}", spec(id).label, format_value(id, after.get(id)));
+    }
+    if let Some(id) = mixer::IDS
+        .iter()
+        .find(|&&id| before.mixer(id) != after.mixer(id))
+    {
+        return format!("{} {}", id.band.label(), id.channel.short());
+    }
+    if !before.same_grading(after) {
+        return "Color grading".into();
+    }
+    "Rendering values".into()
+}
+
+impl Controller {
+    pub(super) fn wire_shell(self: &Rc<Self>, ui: &MainWindow) {
+        ui.set_tone_edges(model(tone_edges().to_vec()));
+        let c = self.clone();
+        ui.on_ribbon_hover(move |strip, i| c.hover_range(strip, i));
+        let c = self.clone();
+        ui.on_ribbon_press(move |strip, index, channel, y| c.strip_press(strip, index, channel, y));
+        let c = self.clone();
+        ui.on_ribbon_move(move |y, fine| c.strip_move(y, fine));
+        let c = self.clone();
+        ui.on_ribbon_release(move |commit| c.strip_release(commit));
+        let c = self.clone();
+        ui.on_ribbon_nudge(move |strip, index, channel, dir, fine| {
+            c.strip_press(strip, index, channel, 0.0);
+            let step = if strip == 0 {
+                let Some(&id) = TONE_CONTROLS.get(index as usize) else {
+                    return;
+                };
+                spec(id).step
+            } else {
+                1.0
+            };
+            c.adjust_strip(f64::from(dir) * step * if fine { 0.25 } else { 1.0 });
+            c.strip_release(true);
+        });
+        let c = self.clone();
+        ui.on_ribbon_reset(move |strip, index, channel| {
+            if strip == 0 {
+                if let Some(id) = TONE_CONTROLS.get(index as usize) {
+                    c.control_reset(control_index(*id));
+                }
+            } else if let Some(band) = Band::ALL.get(index as usize) {
+                c.mixer_reset(mixer::index(MixerId::new(
+                    *band,
+                    Self::ribbon_channel(channel),
+                )));
+            }
+        });
+        let c = self.clone();
+        ui.on_clear_range(move || c.clear_range());
+        let c = self.clone();
+        ui.on_clipping_changed(move || {
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_clipping_mask(Image::default());
+            }
+            c.refresh_instruments();
+        });
+        let c = self.clone();
+        ui.on_river_pin(move || {
+            if let Some(history) = c.inner.borrow_mut().history.as_mut() {
+                history.pin();
+            }
+            c.show_river();
+        });
+        ui.on_river_nearest({
+            let weak = ui.as_weak();
+            move |along, cross, pitch, scale| {
+                let Some(ui) = weak.upgrade() else {
+                    return -1;
+                };
+                ui.get_river_nodes()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| {
+                        let da = along - (16.0 + node.depth as f32 * pitch);
+                        let db = cross - node.cross * scale;
+                        (index as i32, da.abs() + db.abs() * 0.85)
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(-1, |(index, _)| index)
+            }
+        });
+        let c = self.clone();
+        ui.on_river_hover(move |id| c.hover_river(id));
+        let c = self.clone();
+        ui.on_river_restore(move |id| c.restore_river(id));
+        let c = self.clone();
+        ui.on_grade_drag(move |idx, x, y| {
+            if !c.is_loaded() {
+                return;
+            }
+            if let Some(&range) = GradeRange::ALL.get(idx as usize) {
+                let mut i = c.inner.borrow_mut();
+                let mut grade = i.state.grade(range);
+                let (x, y) = (f64::from(x), f64::from(y));
+                grade.chroma = x.hypot(y).min(1.0);
+                if grade.chroma > 0.0 {
+                    grade.hue = x.atan2(-y).to_degrees().rem_euclid(360.0);
+                }
+                i.state.set_grade(range, grade);
+                drop(i);
+                c.sync_render(false, Instant::now());
+                c.show_all();
+            }
+        });
+        let c = self.clone();
+        ui.on_grade_finish(move |commit| {
+            if commit {
+                c.commit_current();
+            } else {
+                let current = c.inner.borrow().history.as_ref().map(|h| h.current());
+                if let Some(state) = current {
+                    c.apply_state(state);
+                }
+            }
+        });
+        let c = self.clone();
+        ui.on_grade_reset(move |idx| {
+            if let Some(&range) = GradeRange::ALL.get(idx as usize) {
+                c.edit(|s| s.reset_grade(range));
+            }
+        });
+        let c = self.clone();
+        ui.on_grade_value(move |idx, field, text| {
+            if let (Some(&range), Ok(value)) = (
+                GradeRange::ALL.get(idx as usize),
+                text.trim().parse::<f64>(),
+            ) {
+                c.edit(|s| {
+                    let mut g = s.grade(range);
+                    match field {
+                        0 => g.hue = value,
+                        1 => g.chroma = value,
+                        _ => g.luminance = value,
+                    }
+                    s.set_grade(range, g);
+                });
+            }
+            c.show_all();
+        });
+        let c = self.clone();
+        ui.on_grade_nudge(move |idx, dx, dy, luminance| {
+            if let Some(&range) = GradeRange::ALL.get(idx as usize) {
+                c.edit(|s| {
+                    let mut g = s.grade(range);
+                    if luminance {
+                        g.luminance += f64::from(dy) * 0.01;
+                    } else {
+                        g.hue = (g.hue + f64::from(dx)).rem_euclid(360.0);
+                        g.chroma += f64::from(dy) * 0.01;
+                    }
+                    s.set_grade(range, g);
+                });
+            }
+        });
+        let c = self.clone();
+        ui.on_roll_selected(move |n| c.select_photo(n as usize));
+    }
+
+    pub(super) fn show_shell_state(&self, st: &SemanticState, ui: &MainWindow) {
+        let describe = |range: std::ops::Range<usize>| {
+            range
+                .filter_map(|i| {
+                    let id = ALL[i];
+                    (st.get(id) != spec(id).neutral)
+                        .then(|| format!("{} {}", spec(id).label, format_value(id, st.get(id))))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut light = describe(0..8);
+        if st.wb_preset != lx_semantic::WbPreset::AsShot {
+            light.insert(0, st.wb_preset.label().into());
+        }
+        let mut colour = describe(8..10);
+        if st.mixer_edit_count() > 0 {
+            colour.push(format!("Mixer {}", st.mixer_edit_count()));
+        }
+        if st.grading_edit_count() > 0 {
+            colour.push(format!("Grade {}", st.grading_edit_count()));
+        }
+        ui.set_light_summary(if light.is_empty() {
+            "As shot · no changes".into()
+        } else {
+            light.join(" · ").into()
+        });
+        ui.set_colour_summary(if colour.is_empty() {
+            "No changes".into()
+        } else {
+            colour.join(" · ").into()
+        });
+        ui.set_colour_changed(
+            describe(8..10).len() as i32 + st.mixer_edit_count() + st.grading_edit_count(),
+        );
+        ui.set_light_changed(light.len() as i32);
+        ui.set_rendering_changed(st.rendering_edit_count());
+        for (n, range) in GradeRange::ALL.into_iter().enumerate() {
+            let handle = grade_handle(range, st);
+            if n == self.grade_handles.row_count() {
+                self.grade_handles.push(handle);
+            } else if self.grade_handles.row_data(n).as_ref() != Some(&handle) {
+                self.grade_handles.set_row_data(n, handle);
+            }
+        }
+        ui.set_tone_values(model(
+            TONE_CONTROLS
+                .map(|id| (st.get(id) / spec(id).max) as f32)
+                .to_vec(),
+        ));
+        ui.set_tone_labels(model(
+            TONE_CONTROLS
+                .iter()
+                .zip(SHORT_ZONES)
+                .map(|(&id, short)| {
+                    if st.get(id) == spec(id).neutral {
+                        short.into()
+                    } else {
+                        format!("{short} {}", format_value(id, st.get(id))).into()
+                    }
+                })
+                .collect(),
+        ));
+    }
+
+    pub(super) fn update_fit(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let scale = ui.window().scale_factor();
+        ui.set_device_scale(scale);
+        let fit = viewport_fit(ui.get_fit_width() * scale, ui.get_fit_height() * scale);
+        if !self.worker.set_fit(fit) || !self.is_loaded() {
+            return;
+        }
+        self.clear_river();
+        self.clear_range();
+        self.close_compare();
+        self.close_variation(false);
+        let mut i = self.inner.borrow_mut();
+        let state = i.state.clone();
+        let rev = i.gate.next();
+        i.inputs.insert(rev, (Instant::now(), state.clone()));
+        i.last_sent = Some(state.clone());
+        i.shown_state = None;
+        drop(i);
+        let _ = self
+            .worker
+            .tx
+            .send(Req::Render(RenderReq { rev, full: true }, Box::new(state)));
+        ui.set_render_state("Rendering".into());
+    }
+
+    pub(super) fn refresh_instruments(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let mut i = self.inner.borrow_mut();
+        let (frame, pixels) = if i.before_held {
+            (i.before_float.clone(), i.shell.before_pixels.clone())
+        } else if let Some(preview) = i.shell.river_preview.as_ref().filter(|p| p.frame.is_some()) {
+            (preview.frame.clone(), preview.pixels.clone())
+        } else {
+            (i.last_float.clone(), i.shell.live_pixels.clone())
+        };
+        if let (Some(frame), Some(pixels)) = (frame, pixels) {
+            let hue_shift = i.state.hue_shift();
+            i.shell.analysis.submit(Input {
+                frame,
+                pixels,
+                hue_shift,
+                clipping: ui.get_clipping_on(),
+            });
+        }
+    }
+
+    pub(crate) fn live_instruments_current(&self) -> bool {
+        let i = self.inner.borrow();
+        i.last_float.as_ref().is_some_and(|frame| Weak::ptr_eq(&i.shell.analysed, &Arc::downgrade(frame)))
+    }
+
+    pub(super) fn poll_instruments(&self) -> bool {
+        let mut i = self.inner.borrow_mut();
+        let Some(done) = i.shell.analysis.poll() else {
+            return false;
+        };
+        let expected = if i.before_held {
+            i.before_float.as_ref()
+        } else {
+            i.shell
+                .river_preview
+                .as_ref()
+                .and_then(|p| p.frame.as_ref())
+                .or(i.last_float.as_ref())
+        };
+        if !expected.is_some_and(|f| Arc::ptr_eq(f, &done.frame))
+            || i.state.hue_shift() != done.hue_shift
+        {
+            return false;
+        }
+        i.shell.analysed = Arc::downgrade(&done.frame);
+        drop(i);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_tone_density(model(done.tone));
+            ui.set_hue_density(model(done.hue));
+            ui.set_wheel_image(Image::from_rgba8(done.wheel));
+            if ui.get_clipping_on() {
+                if let Some(mask) = done.clipping {
+                    ui.set_clipping_mask(Image::from_rgba8(mask));
+                }
+            }
+        }
+        true
+    }
+
+    fn ribbon_channel(channel: i32) -> MixerChannel {
+        match channel {
+            0 => MixerChannel::Hue,
+            2 => MixerChannel::Lum,
+            _ => MixerChannel::Sat,
+        }
+    }
+
+    fn hover_range(&self, strip: i32, index: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if !self.is_loaded()
+            || index < 0
+            || !ui.get_range_on()
+            || ui.get_gesture_live()
+            || self.inner.borrow().shell.drag.is_some()
+        {
+            self.clear_range();
+            return;
+        }
+        let index = index as usize;
+        let mut i = self.inner.borrow_mut();
+        if i.shell
+            .range
+            .is_some_and(|(s, n, _)| (s, n) == (strip, index))
+        {
+            return;
+        }
+        let Some(frame) = i.last_float.clone() else {
+            return;
+        };
+        let rev = self.worker.range_rev.fetch_add(1, Ordering::Relaxed) + 1;
+        let request = if strip == 0 {
+            let Some(&control) = TONE_CONTROLS.get(index) else {
+                return;
+            };
+            Req::ToneMask {
+                rev,
+                frame,
+                control,
+            }
+        } else {
+            let mut weights = [0.0; 8];
+            let Some(weight) = weights.get_mut(index) else {
+                return;
+            };
+            *weight = 1.0;
+            Req::ColourMask {
+                rev,
+                frame,
+                weights,
+            }
+        };
+        i.shell.range = Some((strip, index, rev));
+        drop(i);
+        ui.set_range_mask(Image::default());
+        let _ = self.worker.tx.send(request);
+    }
+
+    pub(super) fn range_current(&self, rev: u64) -> bool {
+        self.inner
+            .borrow()
+            .shell
+            .range
+            .is_some_and(|(_, _, active)| active == rev)
+    }
+
+    pub(super) fn clear_range(&self) {
+        if self.inner.borrow_mut().shell.range.take().is_some() {
+            self.worker.range_rev.fetch_add(1, Ordering::Relaxed);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_range_mask(Image::default());
+            }
+        }
+    }
+
+    fn strip_press(&self, strip: i32, index: i32, channel: i32, y: f32) {
+        self.clear_range();
+        if !self.is_loaded() || self.inner.borrow().before_held {
+            return;
+        }
+        let st = self.state();
+        let index = index as usize;
+        let (index, value) = if strip == 0 {
+            let Some(&id) = TONE_CONTROLS.get(index) else {
+                return;
+            };
+            (control_index(id), st.get(id))
+        } else {
+            let Some(&band) = Band::ALL.get(index) else {
+                return;
+            };
+            let id = MixerId::new(band, Self::ribbon_channel(channel));
+            (mixer::index(id), st.mixer(id))
+        };
+        self.inner.borrow_mut().shell.drag = Some(StripDrag {
+            strip,
+            index,
+            last_y: y,
+            value,
+        });
+    }
+
+    fn strip_move(&self, y: f32, fine: bool) {
+        let delta = {
+            let mut i = self.inner.borrow_mut();
+            let Some(drag) = i.shell.drag.as_mut() else {
+                return;
+            };
+            let scale = if drag.strip != 0 {
+                1.4
+            } else if ALL[drag.index] == lx_semantic::ControlId::Exposure {
+                0.03
+            } else {
+                1.2
+            };
+            let delta = f64::from(drag.last_y - y) * scale * if fine { 0.25 } else { 1.0 };
+            drag.last_y = y;
+            delta
+        };
+        self.adjust_strip(delta);
+    }
+
+    fn adjust_strip(&self, delta: f64) {
+        if delta == 0.0 {
+            return;
+        }
+        let (strip, index, value) = {
+            let mut i = self.inner.borrow_mut();
+            let Some(drag) = i.shell.drag.as_mut() else {
+                return;
+            };
+            let (min, max) = if drag.strip == 0 {
+                let s = spec(ALL[drag.index]);
+                (s.min, s.max)
+            } else {
+                let s = mixer::spec(mixer::IDS[drag.index]);
+                (s.min, s.max)
+            };
+            drag.value = (drag.value + delta).clamp(min, max);
+            (drag.strip, drag.index, drag.value)
+        };
+        if strip == 0 {
+            self.control_live(index, value);
+        } else {
+            self.mixer_live(index, value);
+        }
+    }
+
+    fn strip_release(&self, commit: bool) {
+        let drag = self.inner.borrow_mut().shell.drag.take();
+        let Some(drag) = drag else {
+            return;
+        };
+        if !commit {
+            let state = self.inner.borrow().history.as_ref().map(|h| h.current());
+            if let Some(state) = state {
+                self.apply_state(state);
+            }
+        } else if drag.strip == 0 {
+            self.control_commit(drag.index, drag.value);
+        } else {
+            self.mixer_commit(drag.index, drag.value);
+        }
+    }
+
+    pub(super) fn show_river(&self) {
+        let i = self.inner.borrow();
+        let Some(history) = &i.history else {
+            return;
+        };
+        let active = history.active_path();
+        let preferred = history.preferred_path();
+        let mut positions = Vec::with_capacity(history.len());
+        // Keep the selected branch on the main channel. Each competing fork gets its own lane.
+        let mut side_lanes = 0;
+        let mut nodes = Vec::with_capacity(history.len());
+        let mut occupied = std::collections::HashSet::new();
+        for (n, entry) in history.nodes().iter().enumerate() {
+            let (a, b, parent_lane) = entry.parent.map_or((0, 0.0, 0), |p| positions[p]);
+            let depth = a + i32::from(entry.parent.is_some());
+            let lane = if preferred[n] {
+                0
+            } else if parent_lane != 0 && occupied.insert((depth, parent_lane)) {
+                parent_lane
+            } else {
+                side_lanes += 1;
+                occupied.insert((depth, side_lanes));
+                side_lanes
+            };
+            let cross = 5.0 * (depth as f32 * 0.9).sin() + 14.0 * lane as f32;
+            positions.push((depth, cross, lane));
+            nodes.push(RiverNode {
+                depth,
+                cross,
+                parent_depth: a,
+                parent_cross: b,
+                has_parent: entry.parent.is_some(),
+                active: active[n],
+                branch: !preferred[n],
+                current: n == history.cursor(),
+                pinned: entry.pinned,
+                label: entry.label.as_str().into(),
+            });
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_river_depth(
+                positions
+                    .iter()
+                    .map(|(depth, _, _)| *depth)
+                    .max()
+                    .unwrap_or(0),
+            );
+            ui.set_river_extent((14 * side_lanes).max(14) as f32);
+            ui.set_river_nodes(model(nodes));
+        }
+    }
+
+    fn hover_river(&self, id: i32) {
+        let id = id as usize;
+        let (state, label) = {
+            let i = self.inner.borrow();
+            if i.compare.is_some()
+                || i.before_held
+                || i.shell.river_preview.as_ref().is_some_and(|p| p.node == id)
+            {
+                return;
+            }
+            let Some(node) = i.history.as_ref().and_then(|h| h.nodes().get(id)) else {
+                drop(i);
+                self.clear_river();
+                return;
+            };
+            (node.state.clone(), node.label.clone())
+        };
+        self.clear_river();
+        self.clear_range();
+        self.close_variation(false);
+        let rev = self.worker.strip_rev.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner.borrow_mut().shell.river_preview = Some(RiverPreview {
+            node: id,
+            rev,
+            image: None,
+            pixels: None,
+            frame: None,
+        });
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_river_preview_index(id as i32);
+            ui.set_river_preview_label(label.into());
+        }
+        let _ = self.worker.tx.send(Req::Variants {
+            rev,
+            states: vec![state],
+        });
+    }
+
+    pub(super) fn receive_river(&self, rev: u64, result: &Result<VariantFrame, String>) -> bool {
+        let mut i = self.inner.borrow_mut();
+        let Some(preview) = i.shell.river_preview.as_mut().filter(|p| p.rev == rev) else {
+            return false;
+        };
+        if let Ok(frame) = result {
+            let image = Image::from_rgba8(frame.pixels.clone());
+            preview.image = Some(image.clone());
+            preview.pixels = Some(frame.pixels.clone());
+            preview.frame = frame.photo.clone();
+            drop(i);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_river_preview_image(image);
+                ui.set_clipping_mask(Image::default());
+            }
+            self.refresh_canvas();
+            self.refresh_instruments();
+        } else if let (Err(error), Some(ui)) = (result, self.ui.upgrade()) {
+            ui.set_river_preview_label(error.as_str().into());
+        }
+        true
+    }
+
+    pub(super) fn clear_river(&self) {
+        if self.inner.borrow_mut().shell.river_preview.take().is_some() {
+            self.worker.strip_rev.fetch_add(1, Ordering::Relaxed);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_river_preview_index(-1);
+                ui.set_river_preview_image(Image::default());
+                ui.set_clipping_mask(Image::default());
+            }
+            self.refresh_canvas();
+            self.refresh_instruments();
+        }
+    }
+
+    fn restore_river(&self, id: i32) {
+        let state = self
+            .inner
+            .borrow_mut()
+            .history
+            .as_mut()
+            .and_then(|h| h.restore(id as usize));
+        if let Some(state) = state {
+            self.apply_state(state);
+        }
+    }
+
+    pub fn set_photo_roll(&self, paths: Vec<PathBuf>) {
+        self.inner.borrow_mut().shell.roll =
+            paths.into_iter().map(|p| (p, Image::default())).collect();
+        self.show_roll();
+    }
+
+    fn select_photo(&self, n: usize) {
+        let path = {
+            let i = self.inner.borrow();
+            if i.shell.active_photo == Some(n) {
+                return;
+            }
+            i.shell.roll.get(n).map(|(path, _)| path.clone())
+        };
+        if let Some(path) = path {
+            self.load(&path);
+        }
+    }
+
+    pub(super) fn show_roll(&self) {
+        let i = self.inner.borrow();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_roll_photos(model(
+                i.shell
+                    .roll
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (p, img))| RollPhoto {
+                        title: p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Photo")
+                            .into(),
+                        image: img.clone(),
+                        current: i.shell.active_photo == Some(n),
+                    })
+                    .collect(),
+            ));
+        }
+    }
+
+    pub(super) fn begin_photo_load(&self, path: &Path) -> bool {
+        let mut i = self.inner.borrow_mut();
+        if i.shell.loading() {
+            return false;
+        }
+        let n = if let Some(n) = i.shell.roll.iter().position(|(p, _)| p == path) {
+            n
+        } else {
+            i.shell.roll.push((path.to_path_buf(), Image::default()));
+            i.shell.roll.len() - 1
+        };
+        if i.shell.active_photo == Some(n) {
+            return false;
+        }
+        i.shell.pending_photo = Some(n);
+        i.gate.keep_shown();
+        i.inputs.clear();
+        true
+    }
+
+    pub(super) fn finish_photo_load(&self) -> Option<SemanticState> {
+        let mut i = self.inner.borrow_mut();
+        let n = i.shell.pending_photo.take()?;
+        if let (Some(old), Some(history)) = (i.shell.active_photo, i.history.take()) {
+            i.shell.photo_histories.insert(old, history);
+        }
+        let previous = i.shell.photo_histories.remove(&n);
+        let restored = previous.as_ref().map(|history| history.current());
+        i.history = Some(previous.unwrap_or_else(|| History::new(i.state.clone(), same_edit)));
+        i.shell.active_photo = Some(n);
+        let title = i.shell.roll[n]
+            .0
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        i.file_name.clone_from(&title);
+        drop(i);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_file_name(title.into());
+        }
+        restored
+    }
+
+    pub(super) fn cancel_photo_load(&self) {
+        let mut i = self.inner.borrow_mut();
+        i.shell.pending_photo = None;
+        i.last_sent = None;
+        i.shown_state = None;
+        let loaded = i.history.is_some();
+        drop(i);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_has_image(loaded);
+        }
+        if loaded {
+            self.sync_render(true, Instant::now());
+        }
+    }
+
+    pub(super) fn show_roll_image(&self) {
+        let mut i = self.inner.borrow_mut();
+        if let (Some(n), Some(image)) = (i.shell.active_photo, i.before_img.clone()) {
+            i.shell.roll[n].1 = image;
+        }
+        drop(i);
+        self.show_roll();
+    }
+}

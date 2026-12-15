@@ -3,7 +3,9 @@
 //! Numbers here are product-specific starting points, not equivalent to any other editor's sliders.
 
 mod command;
+pub mod grading;
 pub mod mixer;
+pub use grading::{Grade, GradeRange};
 pub mod rendering;
 pub mod wb;
 
@@ -14,7 +16,7 @@ pub use wb::WbPreset;
 use std::collections::BTreeMap;
 
 /// 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
-pub const MAPPING_VERSION: u32 = 3;
+pub const MAPPING_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControlId {
@@ -244,6 +246,7 @@ impl Default for Baseline {
                 c.params().iter().map(|p| (c.module(), p.field, p.neutral))
             }))
             .chain(mixer::baseline_keys())
+            .chain(grading::fields().map(|field| (grading::MODULE, field, 0.0)))
             .collect();
         Self { exposure, other }
     }
@@ -273,6 +276,7 @@ impl Baseline {
 pub struct SemanticState {
     values: [f64; 10],
     mixer: [f64; mixer::COUNT],
+    grades: [Option<Grade>; 3],
     character: RenderingCharacter,
     loaded_character: RenderingCharacter,
     rendering: BTreeMap<&'static str, f64>,
@@ -290,7 +294,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
-            values: [0.0; 10], mixer: [0.0; mixer::COUNT], character: RenderingCharacter::default(),
+            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
             baseline: Baseline::default(), version: 0,
@@ -417,6 +421,7 @@ impl SemanticState {
             self.set_mixer(id, 0.0);
         }
         self.set_preset(WbPreset::AsShot);
+        for range in GradeRange::ALL { self.reset_grade(range); }
     }
     pub fn is_neutral(&self) -> bool {
         ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
@@ -424,6 +429,7 @@ impl SemanticState {
             && self.wb_preset == WbPreset::AsShot
             && self.character == self.loaded_character
             && self.rendering.is_empty()
+            && self.grades.iter().all(Option::is_none)
     }
 
     /// Read the loaded native values once after load (`read(module, field)` is typically `Engine::get_param(..).ok()`).
@@ -445,6 +451,11 @@ impl SemanticState {
         for (module, field, _) in mixer::baseline_keys() {
             if let Some(v) = read(module, field) {
                 self.baseline.set(module, field, v);
+            }
+        }
+        for field in grading::fields() {
+            if let Some(value) = read(grading::MODULE, field) {
+                self.baseline.set(grading::MODULE, field, value);
             }
         }
         if let (Some(x), Some(y)) = (read("channelmixerrgb", "x"), read("channelmixerrgb", "y")) {
@@ -486,6 +497,7 @@ impl SemanticState {
         out.extend(wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy));
         out.extend(self.rendering_writes(false));
         out.extend(self.mixer_writes(false));
+        out.extend(self.grade_writes(false));
         out
     }
 
@@ -529,6 +541,7 @@ impl SemanticState {
         }
         out.extend(self.rendering_writes(true));
         out.extend(self.mixer_writes(true));
+        out.extend(self.grade_writes(true));
         out
     }
 
@@ -572,6 +585,7 @@ impl SemanticState {
         if self.mixer.iter().any(|v| *v != 0.0) {
             add("colorequal");
         }
+        if self.grades.iter().any(Option::is_some) { add(grading::MODULE); }
         add(self.character.module());
         mods
     }
