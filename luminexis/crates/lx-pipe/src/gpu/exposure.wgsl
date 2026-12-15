@@ -6,6 +6,8 @@ struct ExpParams {
     scale: f32,
     width: u32,
     height: u32,
+    stride: u32,
+    pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
@@ -17,7 +19,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let i = gid.y * params.width + gid.x;
+    let i = gid.y * params.stride + gid.x;
     let p = src[i];
     let black = params.black;
     let scale = params.scale;

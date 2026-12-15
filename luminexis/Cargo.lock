@@ -2509,8 +2509,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "lx-app"
 version = "0.1.0"
 dependencies = [
+ "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-op-exposure",
+ "lx-op-sigmoid",
  "lx-pipe",
  "lx-semantic",
  "png 0.17.16",
@@ -2539,7 +2542,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-agx"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-basecurve"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-colorbalancergb"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-colorequal"
+version = "0.1.0"
+
+[[package]]
 name = "lx-op-exposure"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-rgbcurve"
 version = "0.1.0"
 dependencies = [
  "lx-par",
@@ -2574,7 +2609,12 @@ dependencies = [
  "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-op-agx",
+ "lx-op-basecurve",
+ "lx-op-colorbalancergb",
+ "lx-op-colorequal",
  "lx-op-exposure",
+ "lx-op-rgbcurve",
  "lx-op-sharpen",
  "lx-op-sigmoid",
  "pollster",

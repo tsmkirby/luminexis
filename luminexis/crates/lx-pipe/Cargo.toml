@@ -13,6 +13,11 @@ lx-chroma = { path = "../lx-chroma" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
+lx-op-colorbalancergb = { path = "../../../ports/lx-op-colorbalancergb" }
+lx-op-colorequal = { path = "../../../ports/lx-op-colorequal" }
+lx-op-rgbcurve = { path = "../../../ports/lx-op-rgbcurve" }
+lx-op-agx = { path = "../../../ports/lx-op-agx" }
+lx-op-basecurve = { path = "../../../ports/lx-op-basecurve" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"

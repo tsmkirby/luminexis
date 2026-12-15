@@ -18,7 +18,7 @@ struct SigParams {
     one_plus_eps: f32,
     width: u32,
     height: u32,
-    pad: u32,
+    stride: u32,
     // Three matrices, each 3 rows of 4. Column 3 is unused.
     mats: array<f32, 36>,
 }
@@ -169,7 +169,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
-    let i = gid.y * params.width + gid.x;
+    let i = gid.y * params.stride + gid.x;
     let px = src[i];
     var rgb: vec3<f32>;
     if (params.color_processing == 0u) {

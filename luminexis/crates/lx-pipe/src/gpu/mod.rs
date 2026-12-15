@@ -12,8 +12,10 @@
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
 
+mod native_lut;
 mod device;
 mod display_ref;
+mod layout;
 mod metrics;
 mod pipe;
 mod plan;

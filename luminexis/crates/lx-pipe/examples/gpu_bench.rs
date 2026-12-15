@@ -1,5 +1,5 @@
-//! One cached GPU frame of exposure + sigmoid + display, at Fit 1600 and full
-//! resolution, then the same frame after an exposure slider.
+//! One cached GPU frame of the nine-stage pipe, at Fit 1600 and full resolution,
+//! then the same frame after an exposure slider and a sigmoid slider.
 //!
 //! The working image is the bridge tap `pre:exposure` with exposure disabled:
 //! linear Rec.2020 after colorin and channelmixerrgb, before exposure.
@@ -49,7 +49,7 @@ fn main() {
             pipe.set_exposure(&exposure(0.50)).unwrap();
             pipe.set_sigmoid(&sigmoid(1.5));
             let warm = pipe.run().unwrap();
-            assert_eq!(warm.stages, vec![Stage::Exposure, Stage::Sigmoid, Stage::Display], "{name} {label} warmup");
+            assert_eq!(warm.stages, Stage::ALL.to_vec(), "{name} {label} warmup");
             let warmup_ms = ms(warm.wall);
             let exposure_runs = time_exposure(&mut pipe);
             let sigmoid_runs = time_sigmoid(&mut pipe);
@@ -60,8 +60,8 @@ fn main() {
                 w = image.w,
                 h = image.h
             );
-            print_runs("  exposure slider (exposure+sigmoid+display)", &exposure_runs);
-            print_runs("  sigmoid slider  (sigmoid+display)", &sigmoid_runs);
+            print_runs("  exposure slider (full chain from exposure)", &exposure_runs);
+            print_runs("  sigmoid slider  (sigmoid+agx+display)", &sigmoid_runs);
             println!(
                 "  first frame wall {warmup_ms:.3} ms (not in the p50)"
             );
@@ -102,7 +102,7 @@ fn max_abs_sigmoid(pipe: &mut GpuPipe, image: &ImageF32, ev: f32, contrast: f32)
     let data = sigmoid(contrast);
     let mut cpu = vec![0.0; mid.len()];
     sigmoid_process(&data, &mid, pixels, &mut cpu);
-    let gpu = pipe.read_sigmoid().unwrap();
+    let gpu = pipe.eval_sigmoid(&mid, image.w, image.h, &data).unwrap();
     max_abs(&cpu, &gpu)
 }
 
@@ -115,7 +115,7 @@ fn time_exposure(pipe: &mut GpuPipe) -> Vec<RunReport> {
     for ev in [0.55_f32, 0.60, 0.65, 0.70, 0.75] {
         pipe.set_exposure(&exposure(ev)).unwrap();
         let report = pipe.run().unwrap();
-        assert_eq!(report.stages, vec![Stage::Exposure, Stage::Sigmoid, Stage::Display]);
+        assert_eq!(report.stages, Stage::ALL.to_vec());
         out.push(report);
     }
     out
@@ -126,7 +126,7 @@ fn time_sigmoid(pipe: &mut GpuPipe) -> Vec<RunReport> {
     for contrast in [1.7_f32, 1.9, 2.1, 2.3, 2.5] {
         pipe.set_sigmoid(&sigmoid(contrast));
         let report = pipe.run().unwrap();
-        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Display]);
+        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
         out.push(report);
     }
     out
@@ -137,7 +137,8 @@ fn print_runs(label: &str, runs: &[RunReport]) {
     let (p50, min) = rank(&mut wall);
     let gpu = p50_gpu(runs);
     println!("{label}  wall p50/min {p50:.3}/{min:.3} ms  gpu p50/min {gpu}");
-    for stage in [Stage::Exposure, Stage::Sigmoid, Stage::Display] {
+    let stages: Vec<Stage> = runs.first().map(|r| r.stages.clone()).unwrap_or_default();
+    for stage in stages {
         let mut samples = Vec::new();
         for run in runs {
             if let Some(time) = run.stage_gpu.iter().find(|(s, _)| *s == stage).map(|(_, d)| *d) {

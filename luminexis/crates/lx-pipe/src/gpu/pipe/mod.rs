@@ -4,6 +4,8 @@
 //! stages [`super::plan::Plan`] marks, which is the edited stage and everything
 //! after it.
 
+mod stages;
+
 use std::time::{Duration, Instant};
 
 use super::device::Core;
@@ -15,9 +17,9 @@ use lx_core::ImageF32;
 use lx_op_exposure::{black_scale, Data as ExposureData};
 use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidParams};
 
-const EXPOSURE_WGSL: &str = include_str!("exposure.wgsl");
-const SIGMOID_WGSL: &str = include_str!("sigmoid.wgsl");
-const DISPLAY_WGSL: &str = include_str!("display.wgsl");
+const EXPOSURE_WGSL: &str = include_str!("../exposure.wgsl");
+const SIGMOID_WGSL: &str = include_str!("../sigmoid.wgsl");
+const DISPLAY_WGSL: &str = include_str!("../display.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -26,6 +28,8 @@ struct ExpParams {
     scale: f32,
     width: u32,
     height: u32,
+    stride: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -46,7 +50,7 @@ struct SigParams {
     one_plus_eps: f32,
     width: u32,
     height: u32,
-    pad: u32,
+    stride: u32,
     mats: [f32; 36],
 }
 
@@ -56,7 +60,7 @@ struct DispParams {
     width: u32,
     height: u32,
     m: [f32; 9],
-    pad: u32,
+    stride: u32,
 }
 
 struct StagePipe {
@@ -67,10 +71,21 @@ struct StagePipe {
 struct Images {
     source: wgpu::Buffer,
     exposure: wgpu::Buffer,
+    sharpen: wgpu::Buffer,
+    colorequal: wgpu::Buffer,
+    colorbalance: wgpu::Buffer,
+    rgbcurve: wgpu::Buffer,
+    basecurve: wgpu::Buffer,
     sigmoid: wgpu::Buffer,
+    agx: wgpu::Buffer,
     display: wgpu::Buffer,
+    /// One f32 per pixel, row-padded. Sharpen's vertical pass.
+    sharpen_temp: wgpu::Buffer,
+    /// Four-channel row-padded scratch for colorequal's guided filter.
+    ce: [wgpu::Buffer; 10],
     f32_bytes: u64,
     u8_bytes: u64,
+    line_bytes: u64,
 }
 
 struct Timestamps {
@@ -120,8 +135,12 @@ pub struct GpuPipe {
     binds: Option<Binds>,
     width: u32,
     height: u32,
+    /// Pixel stride of every f32 image. Rounded up to a multiple of 16 so each
+    /// row starts on a 256-byte boundary. Logical width stays `width`.
+    stride: u32,
     exposure: ExposureData,
     sigmoid: SigmoidData,
+    twins: stages::Twins,
     luma_cut: f32,
     uploads: u64,
     aux_bytes: u64,
@@ -131,6 +150,10 @@ struct Binds {
     exposure: wgpu::BindGroup,
     sigmoid: wgpu::BindGroup,
     display: wgpu::BindGroup,
+    colorbalance: wgpu::BindGroup,
+    rgbcurve: wgpu::BindGroup,
+    basecurve: wgpu::BindGroup,
+    agx: wgpu::BindGroup,
 }
 
 impl GpuPipe {
@@ -142,9 +165,10 @@ impl GpuPipe {
         let core = Core::open().await?;
         let device = &core.device;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, 3);
-        let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, 3);
-        let display_pipe = build_stage(device, "display", DISPLAY_WGSL, 4);
+        let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
+        let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
+        let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
+        let twins = stages::Twins::new(device);
         if let Some(err) = device.pop_error_scope().await {
             return Err(GpuError::Message(err.to_string()));
         }
@@ -162,7 +186,7 @@ impl GpuPipe {
                 set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("lx-pipe timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 8,
+                    count: 32,
                 }),
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("lx-pipe timestamp resolve"),
@@ -194,6 +218,8 @@ impl GpuPipe {
         let (black, scale) = black_scale(&exposure);
         plan.set_exposure(u64::from(black.to_bits()) | (u64::from(scale.to_bits()) << 32));
         plan.set_sigmoid(sigmoid_key(&sigmoid));
+        twins.seed(&mut plan);
+        aux += twins.aux_bytes;
 
         Ok(Self {
             core,
@@ -211,8 +237,10 @@ impl GpuPipe {
             binds: None,
             width: 0,
             height: 0,
+            stride: 0,
             exposure,
             sigmoid,
+            twins,
             luma_cut: luma_cut(),
             uploads: 0,
             aux_bytes: aux,
@@ -264,7 +292,8 @@ impl GpuPipe {
         }
         self.ensure_images(width, height)?;
         let source = &self.images.as_ref().unwrap().source;
-        self.core.queue.write_buffer(source, 0, bytemuck::cast_slice(rgba));
+        let padded = super::layout::pad_rows(rgba, width, height, self.stride);
+        self.core.queue.write_buffer(source, 0, bytemuck::cast_slice(&padded));
         self.uploads += 1;
         self.plan.source_replaced();
         Ok(())
@@ -340,13 +369,41 @@ impl GpuPipe {
     }
 
     pub fn read_exposure(&self) -> Result<Vec<f32>, GpuError> {
-        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
-        Ok(f32_from_bytes(&read_bytes(&self.core, &images.exposure, images.f32_bytes)?))
+        self.read_plane(|images| &images.exposure)
+    }
+
+    pub fn read_sharpen(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.sharpen)
+    }
+
+    pub fn read_colorequal(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.colorequal)
+    }
+
+    pub fn read_colorbalance(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.colorbalance)
+    }
+
+    pub fn read_rgbcurve(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.rgbcurve)
+    }
+
+    pub fn read_basecurve(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.basecurve)
     }
 
     pub fn read_sigmoid(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.sigmoid)
+    }
+
+    pub fn read_agx(&self) -> Result<Vec<f32>, GpuError> {
+        self.read_plane(|images| &images.agx)
+    }
+
+    fn read_plane(&self, which: impl Fn(&Images) -> &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
         let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
-        Ok(f32_from_bytes(&read_bytes(&self.core, &images.sigmoid, images.f32_bytes)?))
+        let raw = f32_from_bytes(&read_bytes(&self.core, which(images), images.f32_bytes)?);
+        Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
     }
 
     pub fn read_display(&self) -> Result<Vec<u8>, GpuError> {
@@ -355,7 +412,7 @@ impl GpuPipe {
     }
 
     pub fn memory(&self) -> GpuMemory {
-        let image_bytes = self.images.as_ref().map(|i| i.f32_bytes * 3 + i.u8_bytes).unwrap_or(0);
+        let image_bytes = self.images.as_ref().map(|i| i.f32_bytes * 19 + i.u8_bytes + i.line_bytes).unwrap_or(0);
         GpuMemory {
             image_bytes,
             auxiliary_bytes: self.aux_bytes,
@@ -377,19 +434,14 @@ impl GpuPipe {
         if data.deflicker {
             return Err(GpuError::Message("exposure deflicker has no GPU twin".into()));
         }
-        let bytes = rgba_bytes(rgba, width, height)?;
-        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
-        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
         let (black, scale) = black_scale(data);
-        let params = ExpParams { black, scale, width, height };
+        let params = ExpParams { black, scale, width, height, stride, pad: 0 };
         self.core.queue.write_buffer(&self.exp_buf, 0, bytemuck::bytes_of(&params));
         let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[&src, &dst, &self.exp_buf]);
         dispatch(&self.core, &self.exposure_pipe.pipeline, &group, width, height);
-        let raw = read_bytes(&self.core, &dst, bytes)?;
-        self.pool.recycle(src, bytes, IMAGE);
-        self.pool.recycle(dst, bytes, IMAGE);
-        Ok(f32_from_bytes(&raw))
+        let out = self.take_scratch(src, dst, bytes, width, height, stride)?;
+        Ok(out)
     }
 
     pub fn eval_sigmoid(
@@ -399,27 +451,24 @@ impl GpuPipe {
         height: u32,
         data: &SigmoidData,
     ) -> Result<Vec<f32>, GpuError> {
-        let bytes = rgba_bytes(rgba, width, height)?;
-        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
-        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
-        let params = pack_sigmoid(data, width, height, self.luma_cut);
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        let params = pack_sigmoid(data, width, height, stride, self.luma_cut);
         self.core.queue.write_buffer(&self.sig_buf, 0, bytemuck::bytes_of(&params));
         let group = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[&src, &dst, &self.sig_buf]);
         dispatch(&self.core, &self.sigmoid_pipe.pipeline, &group, width, height);
-        let raw = read_bytes(&self.core, &dst, bytes)?;
-        self.pool.recycle(src, bytes, IMAGE);
-        self.pool.recycle(dst, bytes, IMAGE);
-        Ok(f32_from_bytes(&raw))
+        self.take_scratch(src, dst, bytes, width, height, stride)
     }
 
     pub fn eval_display(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
-        let src_bytes = rgba_bytes(rgba, width, height)?;
+        let stride = super::layout::row_stride(width);
+        let src_bytes = u64::from(stride) * u64::from(height) * 16;
+        rgba_bytes(rgba, width, height)?;
+        let padded = super::layout::pad_rows(rgba, width, height, stride);
         let dst_bytes = u64::from(width) * u64::from(height) * 4;
         let src = self.pool.alloc(&self.core.device, "scratch-src", src_bytes, IMAGE);
         let dst = self.pool.alloc(&self.core.device, "scratch-dst", dst_bytes, IMAGE);
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
-        let params = pack_display(width, height);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&padded));
+        let params = pack_display(width, height, stride);
         self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&params));
         let group = bind_n(
             &self.core.device,
@@ -440,11 +489,23 @@ impl GpuPipe {
         if let Some(old) = self.images.take() {
             self.pool.recycle(old.source, old.f32_bytes, IMAGE);
             self.pool.recycle(old.exposure, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.sharpen, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.colorequal, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.colorbalance, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.rgbcurve, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.basecurve, old.f32_bytes, IMAGE);
             self.pool.recycle(old.sigmoid, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.agx, old.f32_bytes, IMAGE);
             self.pool.recycle(old.display, old.u8_bytes, IMAGE);
+            self.pool.recycle(old.sharpen_temp, old.line_bytes, IMAGE);
+            for buf in old.ce {
+                self.pool.recycle(buf, old.f32_bytes, IMAGE);
+            }
             self.pool.drop_idle();
         }
-        let f32_bytes = u64::from(width) * u64::from(height) * 16;
+        let stride = super::layout::row_stride(width);
+        let f32_bytes = u64::from(stride) * u64::from(height) * 16;
+        let line_bytes = u64::from(stride) * u64::from(height) * 4;
         let u8_bytes = u64::from(width) * u64::from(height) * 4;
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if f32_bytes > limit {
@@ -455,11 +516,38 @@ impl GpuPipe {
         let device = std::sync::Arc::clone(&self.core.device);
         let source = self.pool.alloc(&device, "working", f32_bytes, IMAGE);
         let exposure = self.pool.alloc(&device, "exposure-out", f32_bytes, IMAGE);
+        let sharpen = self.pool.alloc(&device, "sharpen-out", f32_bytes, IMAGE);
+        let colorequal = self.pool.alloc(&device, "colorequal-out", f32_bytes, IMAGE);
+        let colorbalance = self.pool.alloc(&device, "colorbalance-out", f32_bytes, IMAGE);
+        let rgbcurve = self.pool.alloc(&device, "rgbcurve-out", f32_bytes, IMAGE);
+        let basecurve = self.pool.alloc(&device, "basecurve-out", f32_bytes, IMAGE);
         let sigmoid = self.pool.alloc(&device, "sigmoid-out", f32_bytes, IMAGE);
+        let agx = self.pool.alloc(&device, "agx-out", f32_bytes, IMAGE);
         let display = self.pool.alloc(&device, "display-out", u8_bytes, IMAGE);
-        self.images = Some(Images { source, exposure, sigmoid, display, f32_bytes, u8_bytes });
+        let sharpen_temp = self.pool.alloc(&device, "sharpen-temp", line_bytes, IMAGE);
+        let ce = std::array::from_fn(|i| {
+            self.pool.alloc(&device, &format!("colorequal-scratch-{i}"), f32_bytes, IMAGE)
+        });
+        self.images = Some(Images {
+            source,
+            exposure,
+            sharpen,
+            colorequal,
+            colorbalance,
+            rgbcurve,
+            basecurve,
+            sigmoid,
+            agx,
+            display,
+            sharpen_temp,
+            ce,
+            f32_bytes,
+            u8_bytes,
+            line_bytes,
+        });
         self.width = width;
         self.height = height;
+        self.stride = stride;
         self.binds = None;
         Ok(())
     }
@@ -473,29 +561,47 @@ impl GpuPipe {
         };
         let source = images.source.clone();
         let exposure_img = images.exposure.clone();
+        let colorequal_img = images.colorequal.clone();
+        let colorbalance_img = images.colorbalance.clone();
+        let rgb_img = images.rgbcurve.clone();
+        let base_img = images.basecurve.clone();
         let sigmoid_img = images.sigmoid.clone();
+        let agx_img = images.agx.clone();
         let display_img = images.display.clone();
         let exposure = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
             &source, &exposure_img, &self.exp_buf,
         ]);
         let sigmoid = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[
-            &exposure_img, &sigmoid_img, &self.sig_buf,
+            &base_img, &sigmoid_img, &self.sig_buf,
         ]);
         let display = bind_n(&self.core.device, &self.display_pipe.layout, &[
-            &sigmoid_img, &display_img, &self.lut_buf, &self.disp_buf,
+            &agx_img, &display_img, &self.lut_buf, &self.disp_buf,
         ]);
-        self.binds = Some(Binds { exposure, sigmoid, display });
+        let colorbalance = bind_n(&self.core.device, &self.twins.cbr.layout, &[
+            &colorequal_img, &colorbalance_img, &self.twins.cbr_lut, &self.twins.cbr_params,
+        ]);
+        let rgbcurve = bind_n(&self.core.device, &self.twins.rgb.layout, &[
+            &colorbalance_img, &rgb_img, &self.twins.rgb_lut, &self.twins.rgb_params,
+        ]);
+        let basecurve = bind_n(&self.core.device, &self.twins.base.layout, &[
+            &rgb_img, &base_img, &self.twins.base_lut, &self.twins.base_params,
+        ]);
+        let agx = bind_n(&self.core.device, &self.twins.agx.layout, &[
+            &sigmoid_img, &agx_img, &self.twins.agx_params,
+        ]);
+        self.binds = Some(Binds { exposure, sigmoid, display, colorbalance, rgbcurve, basecurve, agx });
         Ok(())
     }
 
     fn write_params(&self) {
         let (black, scale) = black_scale(&self.exposure);
-        let exp = ExpParams { black, scale, width: self.width, height: self.height };
+        let exp = ExpParams { black, scale, width: self.width, height: self.height, stride: self.stride, pad: 0 };
         self.core.queue.write_buffer(&self.exp_buf, 0, bytemuck::bytes_of(&exp));
-        let sig = pack_sigmoid(&self.sigmoid, self.width, self.height, self.luma_cut);
+        let sig = pack_sigmoid(&self.sigmoid, self.width, self.height, self.stride, self.luma_cut);
         self.core.queue.write_buffer(&self.sig_buf, 0, bytemuck::bytes_of(&sig));
-        let disp = pack_display(self.width, self.height);
+        let disp = pack_display(self.width, self.height, self.stride);
         self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&disp));
+        self.twins.upload(&self.core.queue, self.width, self.height, self.stride);
     }
 
     fn encode(
@@ -505,11 +611,24 @@ impl GpuPipe {
         begin: Option<u32>,
         end: Option<u32>,
     ) {
+        if stage == Stage::Sharpen {
+            self.encode_sharpen(encoder, begin, end);
+            return;
+        }
+        if stage == Stage::ColorEqual {
+            self.encode_colorequal(encoder, begin, end);
+            return;
+        }
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Exposure => (&self.exposure_pipe.pipeline, &binds.exposure),
+            Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
+            Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),
+            Stage::BaseCurve => (&self.twins.base.pipeline, &binds.basecurve),
             Stage::Sigmoid => (&self.sigmoid_pipe.pipeline, &binds.sigmoid),
+            Stage::Agx => (&self.twins.agx.pipeline, &binds.agx),
             Stage::Display => (&self.display_pipe.pipeline, &binds.display),
+            Stage::Sharpen | Stage::ColorEqual => unreachable!(),
         };
         let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
             (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
@@ -565,6 +684,34 @@ impl GpuPipe {
     }
 }
 
+impl GpuPipe {
+    fn scratch_pair(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<(wgpu::Buffer, wgpu::Buffer, u64, u32), GpuError> {
+        rgba_bytes(rgba, width, height)?;
+        let stride = super::layout::row_stride(width);
+        let bytes = u64::from(stride) * u64::from(height) * 16;
+        let padded = super::layout::pad_rows(rgba, width, height, stride);
+        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
+        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&padded));
+        Ok((src, dst, bytes, stride))
+    }
+
+    fn take_scratch(
+        &mut self,
+        src: wgpu::Buffer,
+        dst: wgpu::Buffer,
+        bytes: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let raw = f32_from_bytes(&read_bytes(&self.core, &dst, bytes)?);
+        self.pool.recycle(src, bytes, IMAGE);
+        self.pool.recycle(dst, bytes, IMAGE);
+        Ok(super::layout::unpack_rows(&raw, width, height, stride))
+    }
+}
+
 fn rgba_bytes(rgba: &[f32], width: u32, height: u32) -> Result<u64, GpuError> {
     let need = u64::from(width)
         .checked_mul(u64::from(height))
@@ -579,13 +726,14 @@ fn rgba_bytes(rgba: &[f32], width: u32, height: u32) -> Result<u64, GpuError> {
     Ok(need * 4)
 }
 
-fn build_stage(device: &wgpu::Device, label: &str, source: &str, bindings: u32) -> StagePipe {
-    let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..bindings)
-        .map(|binding| wgpu::BindGroupLayoutEntry {
+fn build_stage(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)]) -> StagePipe {
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
+        .iter()
+        .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: binding != 1 },
+                ty: wgpu::BufferBindingType::Storage { read_only },
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
@@ -609,7 +757,7 @@ fn build_stage(device: &wgpu::Device, label: &str, source: &str, bindings: u32) 
         label: Some(label),
         layout: Some(&pipeline_layout),
         module: &module,
-        entry_point: Some("cs"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -706,7 +854,7 @@ fn luma_cut() -> f32 {
     f32::from_bits(bits)
 }
 
-fn pack_sigmoid(data: &SigmoidData, width: u32, height: u32, cut: f32) -> SigParams {
+fn pack_sigmoid(data: &SigmoidData, width: u32, height: u32, stride: u32, cut: f32) -> SigParams {
     let mut mats = [0.0_f32; 36];
     if let Some(triple) = rendering_matrices(data) {
         for (m, matrix) in triple.iter().enumerate() {
@@ -734,18 +882,18 @@ fn pack_sigmoid(data: &SigmoidData, width: u32, height: u32, cut: f32) -> SigPar
         one_plus_eps: f32::from_bits(0x3f80_0008),
         width,
         height,
-        pad: 0,
+        stride,
         mats,
     }
 }
 
-fn pack_display(width: u32, height: u32) -> DispParams {
+fn pack_display(width: u32, height: u32, stride: u32) -> DispParams {
     let m = REC2020_TO_SRGB;
     DispParams {
         width,
         height,
         m: [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]],
-        pad: 0,
+        stride,
     }
 }
 
@@ -803,7 +951,7 @@ mod tests {
     #[test]
     fn default_sigmoid_params_are_pod_sized() {
         let data = lx_op_sigmoid::commit_params(&SigmoidParams::default());
-        let packed = pack_sigmoid(&data, 3, 5, luma_cut());
+        let packed = pack_sigmoid(&data, 3, 5, 16, luma_cut());
         assert_eq!(packed.width, 3);
         assert_eq!(packed.height, 5);
         assert_eq!(packed.color_processing, 0);

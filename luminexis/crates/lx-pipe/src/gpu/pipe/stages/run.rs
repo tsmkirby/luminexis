@@ -1,0 +1,747 @@
+use super::{AgxGpu, CbrGpu, CeGpu, DimGpu, GaussGpu};
+use crate::gpu::pipe::GpuPipe;
+use lx_op_agx::{base_profile_of, create_matrices, Data as AgxData, Profile as AgxProfile};
+use lx_op_colorbalancergb::{Committed, Params as CbrParams, WorkProfile as CbrProfile};
+use lx_op_colorequal::{Data as CeData, Params as CeParams, Profile as CeProfile};
+use lx_op_rgbcurve::WorkProfile as RgbProfile;
+
+const CAT_D50_TO_D65: [[f32; 4]; 4] = [
+    [9.89466254e-01, -4.00304626e-02, 4.40530317e-02, 0.0],
+    [-5.40518733e-03, 1.00666069e+00, -1.75551955e-03, 0.0],
+    [-4.03920992e-04, 1.50768030e-02, 1.30210211e+00, 0.0],
+    [0.0; 4],
+];
+const CAT_D65_TO_D50: [[f32; 4]; 4] = [
+    [1.01085433e+00, 4.07086103e-02, -3.41445825e-02, 0.0],
+    [5.42814201e-03, 9.93581926e-01, 1.15592039e-03, 0.0],
+    [2.50722468e-04, -1.14918759e-02, 7.67964947e-01, 0.0],
+    [0.0; 4],
+];
+
+pub(super) fn profile_luma(profile: &RgbProfile) -> [f32; 3] {
+    [profile.matrix_in[1][0], profile.matrix_in[1][1], profile.matrix_in[1][2]]
+}
+
+pub(super) fn mix_params_cbr(params: &CbrParams, profile: &CbrProfile) -> u64 {
+    super::mix(&[
+        params.global_Y.to_bits(),
+        params.saturation_global.to_bits(),
+        params.saturation_formula as u32,
+        profile.matrix_in[0][0].to_bits(),
+    ])
+}
+
+pub(super) fn pack_cbr(d: &Committed, profile: &CbrProfile) -> CbrGpu {
+    let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
+    let hue = d.hue_angle;
+    CbrGpu {
+        width: 0, height: 0, stride: 0,
+        formula: d.saturation_formula as u32,
+        g0: d.global[0], g1: d.global[1], g2: d.global[2], g3: d.global[3],
+        s0: d.shadows[0], s1: d.shadows[1], s2: d.shadows[2], s3: d.shadows[3],
+        h0: d.highlights[0], h1: d.highlights[1], h2: d.highlights[2], h3: d.highlights[3],
+        m0: d.midtones[0], m1: d.midtones[1], m2: d.midtones[2], m3: d.midtones[3],
+        c0: d.chroma[0], c1: d.chroma[1], c2: d.chroma[2], c3: d.chroma[3],
+        sat0: d.saturation[0], sat1: d.saturation[1], sat2: d.saturation[2], sat3: d.saturation[3],
+        b0: d.brilliance[0], b1: d.brilliance[1], b2: d.brilliance[2], b3: d.brilliance[3],
+        chroma_global: d.chroma_global,
+        saturation_global: d.saturation_global,
+        brilliance_global: d.brilliance_global,
+        vibrance: d.vibrance,
+        contrast: d.contrast,
+        midtones_y: d.midtones_y,
+        white_fulcrum: d.white_fulcrum,
+        grey_fulcrum: d.grey_fulcrum,
+        shadows_weight: d.shadows_weight,
+        highlights_weight: d.highlights_weight,
+        midtones_weight: d.midtones_weight,
+        mask_grey_fulcrum: d.mask_grey_fulcrum,
+        hue_r00: hue.cos(),
+        hue_r01: -hue.sin(),
+        hue_r10: hue.sin(),
+        hue_r11: hue.cos(),
+        l_white: y_to_l(d.white_fulcrum),
+        pad0: 0.0, pad1: 0.0, pad2: 0.0,
+        input_t, output_t,
+    }
+}
+
+pub(super) fn pack_agx(data: &AgxData, pipe_work: &'static AgxProfile) -> AgxGpu {
+    let base = base_profile_of(data, pipe_work);
+    let (rendering_to_xyz, pipe_to_base, base_to_rendering, rendering_to_pipe) =
+        create_matrices(&data.primaries, pipe_work, base);
+    let mut mats = [0.0f32; 64];
+    pack_mat(&mut mats, 0, &rendering_to_xyz);
+    pack_mat(&mut mats, 16, &pipe_to_base);
+    pack_mat(&mut mats, 32, &base_to_rendering);
+    pack_mat(&mut mats, 48, &rendering_to_pipe);
+    let t = &data.tone_mapping;
+    AgxGpu {
+        black_relative_ev: t.black_relative_ev,
+        inv_range_in_ev: 1.0 / t.range_in_ev,
+        curve_gamma: t.curve_gamma,
+        toe_transition_x: t.toe_transition_x,
+        shoulder_transition_x: t.shoulder_transition_x,
+        slope: t.slope,
+        intercept: t.intercept,
+        target_black: t.target_black,
+        target_white: t.target_white,
+        toe_scale: t.toe_scale,
+        toe_power: t.toe_power,
+        toe_transition_y: t.toe_transition_y,
+        toe_fallback_coefficient: t.toe_fallback_coefficient,
+        toe_fallback_power: t.toe_fallback_power,
+        shoulder_scale: t.shoulder_scale,
+        shoulder_power: t.shoulder_power,
+        shoulder_transition_y: t.shoulder_transition_y,
+        shoulder_fallback_coefficient: t.shoulder_fallback_coefficient,
+        shoulder_fallback_power: t.shoulder_fallback_power,
+        look_lift: t.look_lift,
+        look_slope: t.look_slope,
+        look_power: t.look_power,
+        look_saturation: t.look_saturation,
+        look_original_hue_mix_ratio: t.look_original_hue_mix_ratio,
+        need_convex_toe: u32::from(t.need_convex_toe),
+        need_concave_shoulder: u32::from(t.need_concave_shoulder),
+        look_tuned: u32::from(t.look_tuned),
+        restore_hue: u32::from(t.restore_hue),
+        same_profile: u32::from(std::ptr::eq(pipe_work, base)),
+        width: 0, height: 0, stride: 0,
+        mats,
+    }
+}
+
+pub(super) fn synthetic_ce(p: &CeParams, _profile: &CeProfile) -> CeData {
+    let mut max_brightness = 1.0f32;
+    for c in p.brightness {
+        max_brightness = if max_brightness > c { max_brightness } else { c };
+    }
+    let t = 5.0 * p.threshold;
+    CeData {
+        lut_saturation: [0.0; 512],
+        lut_hue: [0.0; 512],
+        lut_brightness: [0.0; 512],
+        gamut_lut: [0.0; 512],
+        lut_inited: false,
+        white_level: super::super::super::native_lut::exp2f_ucrt(p.white_level),
+        chroma_size: p.chroma_size,
+        chroma_feathering: super::super::super::native_lut::powf_ucrt(10.0, -5.0),
+        param_size: p.param_size,
+        param_feathering: super::super::super::native_lut::powf_ucrt(10.0, -6.0),
+        use_filter: p.use_filter != 0,
+        hue_shift: p.hue_shift,
+        threshold: -0.015 + 0.3 * (t * t),
+        max_brightness,
+        contrast: p.contrast,
+    }
+}
+
+pub(super) fn cat_input(matrix_in: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    mat_mul(&CAT_D50_TO_D65, matrix_in)
+}
+
+pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
+    let input = mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
+    let output = mat_mul(&profile.matrix_out, &CAT_D65_TO_D50);
+    let white = y_to_l(data.white_level);
+    let sat_shift = data.threshold;
+    let max_brightness_shift = 0.01 * data.max_brightness;
+    let corr_shift = max_brightness_shift * super::gmin(5.0, data.param_size.sqrt());
+    let bright_shift = sat_shift + corr_shift;
+    let gradient_amp = (4.0 * data.max_brightness.sqrt()) * (roi * roi);
+    CeGpu {
+        width: 0, height: 0, stride: 0,
+        use_filter: u32::from(data.use_filter),
+        white, sat_shift, bright_shift, gradient_amp,
+        input_m: flatten(&input),
+        output_m: flatten(&output),
+    }
+}
+
+pub(super) fn pack_ce_coefs(data: &CeData, roi: f32) -> [f32; 40] {
+    let hue_sigma = (0.5 * data.chroma_size) * roi;
+    let par_sigma = (0.5 * data.param_size) * roi;
+    let sat_sigma = super::gmax(0.5, roi);
+    let scharr_sigma = super::gmax(0.5, roi);
+    let pre_scale = get_scaling(hue_sigma);
+    let guide_scale = get_scaling(par_sigma);
+    let pre_g = super::gmax(0.2, hue_sigma / pre_scale);
+    let guide_g = super::gmax(0.2, par_sigma / guide_scale);
+    let mut out = [0.0f32; 40];
+    put_coef(&mut out, 0, sat_sigma);
+    put_coef(&mut out, 1, pre_g);
+    put_coef(&mut out, 2, scharr_sigma);
+    put_coef(&mut out, 3, guide_g);
+    put_coef(&mut out, 4, 0.1 * guide_g);
+    out
+}
+
+fn put_coef(out: &mut [f32; 40], index: usize, sigma: f32) {
+    let c = super::super::super::native_lut::gauss_coeffs(sigma);
+    out[index * 8..index * 8 + 8].copy_from_slice(&c);
+}
+
+fn y_to_l(y: f32) -> f32 {
+    let y_hat = super::super::super::native_lut::powf_ucrt(y, 0.631651345306265);
+    2.098883786377 * y_hat / (y_hat + 1.12426773749357)
+}
+
+fn flatten(m: &[[f32; 4]; 4]) -> [f32; 16] {
+    let mut o = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 { o[r * 4 + c] = m[r][c]; }
+    }
+    o
+}
+
+fn pack_mat(dst: &mut [f32; 64], base: usize, m: &[[f32; 4]; 4]) {
+    for k in 0..4 {
+        for r in 0..4 { dst[base + k * 4 + r] = m[k][r]; }
+    }
+}
+
+fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut dst = [[0.0f32; 4]; 4];
+    for k in 0..3 {
+        for i in 0..4 {
+            let mut sum = 0.0;
+            for j in 0..3 { sum += a[k][j] * b[j][i]; }
+            dst[k][i] = sum;
+        }
+    }
+    dst
+}
+
+fn pipe_matrices(matrix_in: [[f32; 3]; 3], matrix_out: [[f32; 3]; 3]) -> ([f32; 16], [f32; 16]) {
+    let rgb_to_xyz = expand3(matrix_in);
+    let xyz_to_rgb = expand3(matrix_out);
+    let to_d65 = mul_add_mat(&CAT_D50_TO_D65, &rgb_to_xyz);
+    let to_lms = mul_add_mat(&XYZ_D65_TO_LMS, &to_d65);
+    let from_d65 = mul_add_mat(&xyz_to_rgb, &CAT_D65_TO_D50);
+    (flatten(&transpose(&to_lms)), flatten(&transpose(&from_d65)))
+}
+
+const XYZ_D65_TO_LMS: [[f32; 4]; 4] = [
+    [0.257085, 0.859943, -0.031061, 0.0],
+    [-0.394427, 1.175800, 0.106423, 0.0],
+    [0.064856, -0.076250, 0.559067, 0.0],
+    [0.0; 4],
+];
+
+fn expand3(m: [[f32; 3]; 3]) -> [[f32; 4]; 4] {
+    let mut o = [[0.0; 4]; 4];
+    for r in 0..3 {
+        for c in 0..3 { o[r][c] = m[r][c]; }
+    }
+    o
+}
+
+fn mul_add_mat(m1: &[[f32; 4]; 4], m2: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut dst = [[0.0; 4]; 4];
+    for k in 0..3 {
+        for i in 0..4 {
+            let mut sum = 0.0;
+            for j in 0..3 { sum = m1[k][j].mul_add(m2[j][i], sum); }
+            dst[k][i] = sum;
+        }
+    }
+    dst
+}
+
+fn transpose(src: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut dst = [[0.0; 4]; 4];
+    for c in 0..4 {
+        dst[0][c] = src[c][0];
+        dst[1][c] = src[c][1];
+        dst[2][c] = src[c][2];
+        dst[3][c] = src[c][3];
+    }
+    dst
+}
+
+fn sanitise_agx_input(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        let lo = f32::from_bits(0xc974_2400);
+        let hi = f32::from_bits(0x4974_2400);
+        if x >= lo { if x <= hi { x } else { hi } } else { lo }
+    }
+}
+
+fn get_scaling(sigma: f32) -> f32 {
+    super::gmax(1.0, super::gmin(4.0, (sigma - 1.5).floor()))
+}
+
+fn ds_dim(n: u32, scaling: f32) -> u32 { (n as f32 / scaling) as i32 as u32 }
+
+fn bind_at(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, pairs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = pairs.iter().map(|(binding, buf)| wgpu::BindGroupEntry {
+        binding: *binding,
+        resource: buf.as_entire_binding(),
+    }).collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+}
+
+struct Job {
+    kind: u8,
+    group: wgpu::BindGroup,
+    nx: u32,
+    ny: u32,
+}
+
+const K_FRONT: u8 = 2;
+const K_HSB: u8 = 3;
+const K_FINISH: u8 = 4;
+const K_COV_INIT: u8 = 5;
+const K_COV_FINISH: u8 = 6;
+const K_COPY: u8 = 7;
+const K_SOLVE: u8 = 8;
+const K_PRE: u8 = 9;
+const K_GCORR: u8 = 10;
+const K_GSUB: u8 = 11;
+const K_GAPPLY: u8 = 12;
+const K_BILINEAR: u8 = 13;
+const K_GV: u8 = 14;
+const K_GH: u8 = 15;
+
+impl GpuPipe {
+    pub(in crate::gpu::pipe) fn encode_sharpen(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let images = self.images.as_ref().expect("frame");
+        let device = self.core.device.as_ref();
+        let src = &images.exposure;
+        let dst = &images.sharpen;
+        let temp = &images.sharpen_temp;
+        let gv = bind_at(device, &self.twins.sharp_v.layout, &[
+            (0, src), (1, temp), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
+        ]);
+        let gh = bind_at(device, &self.twins.sharp_h.layout, &[
+            (0, src), (1, temp), (2, dst), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
+        ]);
+        let nx = self.width.div_ceil(16);
+        let ny = self.height.div_ceil(16);
+        self.record(encoder, &self.twins.sharp_v.pipeline, &gv, nx, ny, begin, None);
+        self.record(encoder, &self.twins.sharp_h.pipeline, &gh, nx, ny, None, end);
+    }
+
+    pub(in crate::gpu::pipe) fn encode_colorequal(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let mut jobs = Vec::new();
+        self.plan_colorequal(&mut jobs);
+        let n = jobs.len();
+        for (i, job) in jobs.iter().enumerate() {
+            let b = if i == 0 { begin } else { None };
+            let e = if i + 1 == n { end } else { None };
+            let pipeline = self.kind_pipeline(job.kind);
+            self.record(encoder, pipeline, &job.group, job.nx, job.ny, b, e);
+        }
+    }
+
+    fn kind_pipeline(&self, kind: u8) -> &wgpu::ComputePipeline {
+        let ce = &self.twins.ce;
+        match kind {
+            K_FRONT => &ce.front.pipeline,
+            K_HSB => &ce.hsb.pipeline,
+            K_FINISH => &ce.finish.pipeline,
+            K_COV_INIT => &ce.cov_init.pipeline,
+            K_COV_FINISH => &ce.cov_finish.pipeline,
+            K_COPY => &ce.copy_cov.pipeline,
+            K_SOLVE => &ce.solve.pipeline,
+            K_PRE => &ce.pre_apply.pipeline,
+            K_GCORR => &ce.guide_corr.pipeline,
+            K_GSUB => &ce.guide_sub.pipeline,
+            K_GAPPLY => &ce.guide_apply.pipeline,
+            K_BILINEAR => &ce.bilinear.pipeline,
+            K_GV => &ce.gauss_v.pipeline,
+            K_GH => &ce.gauss_h.pipeline,
+            _ => &ce.front.pipeline,
+        }
+    }
+
+    fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        nx: u32,
+        ny: u32,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let timestamp_writes = self.timestamps.as_ref().filter(|_| begin.is_some() || end.is_some()).map(|ts| {
+            wgpu::ComputePassTimestampWrites {
+                query_set: &ts.set,
+                beginning_of_pass_write_index: begin,
+                end_of_pass_write_index: end,
+            }
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("lx-pipe twin"),
+            timestamp_writes,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(nx.max(1), ny.max(1), 1);
+    }
+
+    fn plan_colorequal(&self, jobs: &mut Vec<Job>) {
+        let images = self.images.as_ref().expect("frame");
+        let device = self.core.device.as_ref();
+        let ce = &images.ce;
+        let w = self.width;
+        let h = self.height;
+        let stride = self.stride;
+        let mut gi = 0usize;
+        let mut di = 0usize;
+        let nx = w.div_ceil(16);
+        let ny = h.div_ceil(16);
+        let front = bind_at(device, &self.twins.ce.front.layout, &[
+            (0, &images.sharpen), (1, &ce[0]), (2, &ce[2]), (11, &self.twins.ce_params),
+        ]);
+        jobs.push(Job { kind: K_FRONT, group: front, nx, ny });
+        self.blur(jobs, &ce[2], 0x1, 0, w, h, stride, &mut gi);
+        if self.twins.ce_gpu.use_filter != 0 {
+            self.prefilter(jobs, w, h, stride, &mut gi, &mut di);
+        }
+        let hsb = bind_at(device, &self.twins.ce.hsb.layout, &[
+            (0, &images.sharpen), (1, &ce[0]), (2, &ce[2]), (3, &ce[1]),
+            (8, &images.colorequal), (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
+        ]);
+        jobs.push(Job { kind: K_HSB, group: hsb, nx, ny });
+        if self.twins.ce_gpu.use_filter != 0 {
+            self.blur(jobs, &ce[2], 0x8, 2, w, h, stride, &mut gi);
+            self.guide(jobs, w, h, stride, &mut gi, &mut di);
+        }
+        let finish = bind_at(device, &self.twins.ce.finish.layout, &[
+            (2, &ce[2]), (3, &ce[1]), (8, &images.colorequal),
+            (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
+        ]);
+        jobs.push(Job { kind: K_FINISH, group: finish, nx, ny });
+        let _ = (gi, di);
+    }
+
+    fn blur(&self, jobs: &mut Vec<Job>, buf: &wgpu::Buffer, mask: u32, coef: u32, w: u32, h: u32, stride: u32, gi: &mut usize) {
+        let images = self.images.as_ref().expect("frame");
+        let op = GaussGpu { width: w, height: h, stride, chan_mask: mask, coef_index: coef, pad0: 0, pad1: 0, pad2: 0 };
+        let slot = &self.twins.gauss_ops[*gi];
+        self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&op));
+        let device = self.core.device.as_ref();
+        let temp = &images.ce[7];
+        let gv = bind_at(device, &self.twins.ce.gauss_v.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
+        let gh = bind_at(device, &self.twins.ce.gauss_h.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
+        jobs.push(Job { kind: K_GV, group: gv, nx: w.div_ceil(64), ny: 1 });
+        jobs.push(Job { kind: K_GH, group: gh, nx: h.div_ceil(64), ny: 1 });
+        *gi += 1;
+    }
+
+    fn dim_of(&self, di: &mut usize, w: u32, h: u32, stride: u32, flags: u32, eps: f32) -> &wgpu::Buffer {
+        let dim = DimGpu {
+            width: w, height: h, stride, flags, eps,
+            src_w: 0, src_h: 0, src_stride: 0, dst_w: 0, dst_h: 0, dst_stride: 0, ch: 0,
+        };
+        let slot = &self.twins.dims[*di];
+        self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&dim));
+        *di += 1;
+        slot
+    }
+
+    fn prefilter(&self, jobs: &mut Vec<Job>, w: u32, h: u32, stride: u32, gi: &mut usize, di: &mut usize) {
+        let hue_sigma = self.hue_sigma();
+        let scaling = get_scaling(hue_sigma);
+        let ds_w = ds_dim(w, scaling);
+        let ds_h = ds_dim(h, scaling);
+        if ds_w == 0 || ds_h == 0 { return; }
+        let images = self.images.as_ref().expect("frame");
+        let ce = &images.ce;
+        let resized = ds_w != w || ds_h != h;
+        if resized {
+            let ds_stride = super::super::super::layout::row_stride(ds_w);
+            self.bilinear(jobs, &ce[0], &ce[8], w, h, stride, ds_w, ds_h, ds_stride, 2, di);
+            self.filter_ab(jobs, &ce[8], &ce[1], ds_w, ds_h, ds_stride, 1, self.twins.eps_pre, false, gi, di);
+            self.bilinear(jobs, &ce[5], &ce[9], ds_w, ds_h, ds_stride, w, h, stride, 4, di);
+            let b_dest = &ce[8];
+            self.bilinear(jobs, &ce[6], b_dest, ds_w, ds_h, ds_stride, w, h, stride, 2, di);
+            self.pre_apply(jobs, &ce[9], b_dest, w, h);
+        } else {
+            self.filter_ab(jobs, &ce[0], &ce[1], w, h, stride, 1, self.twins.eps_pre, false, gi, di);
+            self.pre_apply(jobs, &ce[5], &ce[6], w, h);
+        }
+    }
+
+    fn guide(&self, jobs: &mut Vec<Job>, w: u32, h: u32, stride: u32, gi: &mut usize, di: &mut usize) {
+        let par = self.par_sigma();
+        let scaling = get_scaling(par);
+        let ds_w = ds_dim(w, scaling);
+        let ds_h = ds_dim(h, scaling);
+        if ds_w == 0 || ds_h == 0 { return; }
+        let images = self.images.as_ref().expect("frame");
+        let ce = &images.ce;
+        let resized = ds_w != w || ds_h != h;
+        if resized {
+            let ds_stride = super::super::super::layout::row_stride(ds_w);
+            self.bilinear(jobs, &ce[0], &ce[8], w, h, stride, ds_w, ds_h, ds_stride, 2, di);
+            self.bilinear(jobs, &ce[1], &ce[9], w, h, stride, ds_w, ds_h, ds_stride, 4, di);
+            self.filter_ab(jobs, &ce[8], &ce[9], ds_w, ds_h, ds_stride, 3, self.twins.eps_guide, true, gi, di);
+            self.bilinear(jobs, &ce[5], &ce[8], ds_w, ds_h, ds_stride, w, h, stride, 4, di);
+            self.bilinear(jobs, &ce[6], &ce[9], ds_w, ds_h, ds_stride, w, h, stride, 2, di);
+            self.guide_apply(jobs, &ce[0], &ce[1], &ce[8], &ce[9], w, h);
+        } else {
+            // guide_ab blurs corrections once, in place. The hue lane stays blurred
+            // because guide_apply only replaces the saturation lane.
+            self.filter_ab(jobs, &ce[0], &ce[1], w, h, stride, 3, self.twins.eps_guide, true, gi, di);
+            self.guide_apply(jobs, &ce[0], &ce[1], &ce[5], &ce[6], w, h);
+        }
+    }
+
+    fn filter_ab(
+        &self, jobs: &mut Vec<Job>, uv: &wgpu::Buffer, corr: &wgpu::Buffer,
+        w: u32, h: u32, stride: u32, coef: u32, eps: f32, guide: bool,
+        gi: &mut usize, di: &mut usize,
+    ) {
+        let images = self.images.as_ref().expect("frame");
+        let ce = &images.ce;
+        let nx = w.div_ceil(16);
+        let ny = h.div_ceil(16);
+        let device = self.core.device.as_ref();
+        let d0 = self.dim_slot(di, w, h, stride, 0, eps);
+        let init = bind_at(device, &self.twins.ce.cov_init.layout, &[(1, uv), (4, &ce[3]), (12, d0)]);
+        jobs.push(Job { kind: K_COV_INIT, group: init, nx, ny });
+        if guide {
+            let dg = self.dim_slot(di, w, h, stride, 1, eps);
+            let g = bind_at(device, &self.twins.ce.guide_corr.layout, &[(1, uv), (3, corr), (5, &ce[4]), (12, dg)]);
+            jobs.push(Job { kind: K_GCORR, group: g, nx, ny });
+        }
+        self.blur(jobs, uv, 0x3, coef, w, h, stride, gi);
+        self.blur(jobs, &ce[3], 0xf, coef, w, h, stride, gi);
+        if guide {
+            self.blur(jobs, corr, 0x3, coef, w, h, stride, gi);
+            self.blur(jobs, corr, 0x4, 4, w, h, stride, gi);
+            self.blur(jobs, &ce[4], 0xf, coef, w, h, stride, gi);
+        }
+        let d1 = self.dim_slot(di, w, h, stride, 0, eps);
+        let fin = bind_at(device, &self.twins.ce.cov_finish.layout, &[(1, uv), (4, &ce[3]), (12, d1)]);
+        jobs.push(Job { kind: K_COV_FINISH, group: fin, nx, ny });
+        if guide {
+            let ds = self.dim_slot(di, w, h, stride, 1, eps);
+            let sub = bind_at(device, &self.twins.ce.guide_sub.layout, &[(1, uv), (3, corr), (5, &ce[4]), (12, ds)]);
+            jobs.push(Job { kind: K_GSUB, group: sub, nx, ny });
+        } else {
+            let dc = self.dim_slot(di, w, h, stride, 0, eps);
+            let copy = bind_at(device, &self.twins.ce.copy_cov.layout, &[(4, &ce[3]), (5, &ce[4]), (12, dc)]);
+            jobs.push(Job { kind: K_COPY, group: copy, nx, ny });
+        }
+        let flags = u32::from(guide);
+        let dv = self.dim_slot(di, w, h, stride, flags, eps);
+        let solve = bind_at(device, &self.twins.ce.solve.layout, &[
+            (1, uv), (3, corr), (4, &ce[3]), (5, &ce[4]), (6, &ce[5]), (7, &ce[6]), (12, dv),
+        ]);
+        jobs.push(Job { kind: K_SOLVE, group: solve, nx, ny });
+        self.blur(jobs, &ce[5], 0xf, coef, w, h, stride, gi);
+        self.blur(jobs, &ce[6], 0x3, coef, w, h, stride, gi);
+    }
+
+    fn dim_slot(&self, di: &mut usize, w: u32, h: u32, stride: u32, flags: u32, eps: f32) -> &wgpu::Buffer {
+        self.dim_of(di, w, h, stride, flags, eps)
+    }
+
+    fn pre_apply(&self, jobs: &mut Vec<Job>, a: &wgpu::Buffer, b: &wgpu::Buffer, w: u32, h: u32) {
+        let images = self.images.as_ref().expect("frame");
+        let device = self.core.device.as_ref();
+        let g = bind_at(device, &self.twins.ce.pre_apply.layout, &[
+            (1, &images.ce[0]), (2, &images.ce[2]), (6, a), (7, b),
+            (10, &self.twins.ce_weights), (11, &self.twins.ce_params),
+        ]);
+        jobs.push(Job { kind: K_PRE, group: g, nx: w.div_ceil(16), ny: h.div_ceil(16) });
+    }
+
+    fn guide_apply(&self, jobs: &mut Vec<Job>, uv: &wgpu::Buffer, corr: &wgpu::Buffer, a: &wgpu::Buffer, b: &wgpu::Buffer, w: u32, h: u32) {
+        let images = self.images.as_ref().expect("frame");
+        let device = self.core.device.as_ref();
+        let g = bind_at(device, &self.twins.ce.guide_apply.layout, &[
+            (1, uv), (2, &images.ce[2]), (3, corr), (6, a), (7, b),
+            (10, &self.twins.ce_weights), (11, &self.twins.ce_params),
+        ]);
+        jobs.push(Job { kind: K_GAPPLY, group: g, nx: w.div_ceil(16), ny: h.div_ceil(16) });
+    }
+
+    fn bilinear(
+        &self, jobs: &mut Vec<Job>, src: &wgpu::Buffer, dst: &wgpu::Buffer,
+        sw: u32, sh: u32, ss: u32, dw: u32, dh: u32, ds: u32, ch: u32, di: &mut usize,
+    ) {
+        let dim = DimGpu {
+            width: 0, height: 0, stride: 0, flags: 0, eps: 0.0,
+            src_w: sw, src_h: sh, src_stride: ss, dst_w: dw, dst_h: dh, dst_stride: ds, ch,
+        };
+        let slot = &self.twins.dims[*di];
+        self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&dim));
+        *di += 1;
+        let device = self.core.device.as_ref();
+        let g = bind_at(device, &self.twins.ce.bilinear.layout, &[(1, src), (8, dst), (12, slot)]);
+        jobs.push(Job { kind: K_BILINEAR, group: g, nx: dw.div_ceil(16), ny: dh.div_ceil(16) });
+    }
+
+    fn hue_sigma(&self) -> f32 { self.twins.hue_sigma }
+    fn par_sigma(&self) -> f32 { self.twins.par_sigma }
+}
+
+impl GpuPipe {
+    pub fn set_sharpen(&mut self, params: &lx_op_sharpen::Params, roi_scale: f32, iscale: f32) {
+        self.twins.store_sharpen(params, roi_scale, iscale);
+        self.plan.set_key(StageKey::Sharpen, self.twins.keys[0]);
+    }
+
+    pub fn set_colorbalance(&mut self, params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile) {
+        self.twins.store_cbr(params, profile);
+        self.plan.set_key(StageKey::ColorBalanceRgb, self.twins.keys[2]);
+    }
+
+    pub fn set_rgbcurve(&mut self, params: &lx_op_rgbcurve::Params, profile: &lx_op_rgbcurve::WorkProfile) {
+        self.twins.store_rgb(params, profile);
+        self.plan.set_key(StageKey::RgbCurve, self.twins.keys[3]);
+    }
+
+    pub fn set_basecurve(&mut self, params: &lx_op_basecurve::Params) -> Result<(), crate::gpu::GpuError> {
+        if params.exposure_fusion != 0 {
+            return Err(crate::gpu::GpuError::Message("basecurve exposure fusion has no twin yet".into()));
+        }
+        self.twins.store_base(params);
+        self.plan.set_key(StageKey::BaseCurve, self.twins.keys[4]);
+        Ok(())
+    }
+
+    pub fn set_agx(&mut self, params: &lx_op_agx::Params, pipe_work: &'static lx_op_agx::Profile) {
+        self.twins.store_agx(params, pipe_work);
+        self.plan.set_key(StageKey::Agx, self.twins.keys[5]);
+    }
+
+    pub fn set_colorequal(&mut self, params: &lx_op_colorequal::Params, profile: &lx_op_colorequal::Profile, roi: f32) {
+        self.twins.store_ce(params, profile, roi);
+        self.plan.set_key(StageKey::ColorEqual, self.twins.keys[1]);
+    }
+
+    /// Max abs of the three 512-entry adjustment tables, native serial solve versus the compiled-C LUTs.
+    pub fn colorequal_lut_delta(params: &lx_op_colorequal::Params) -> [f32; 3] {
+        let native = super::super::super::native_lut::native_adjustment_luts(
+            params.saturation, params.hue, params.brightness, params.hue_shift, params.smoothing_hue,
+        );
+        let c = lx_op_colorequal::commit_params(params, None);
+        let tables = [c.lut_saturation, c.lut_hue, c.lut_brightness];
+        let mut out = [0.0f32; 3];
+        for (k, table) in tables.iter().enumerate() {
+            let mut m = 0.0f32;
+            for (a, b) in native[k].iter().zip(table.iter()) {
+                m = m.max((a - b).abs());
+            }
+            out[k] = m;
+        }
+        out
+    }
+
+    pub fn eval_sharpen(&mut self, rgba: &[f32], width: u32, height: u32, params: &lx_op_sharpen::Params, roi: f32, iscale: f32) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_sharpen(params, roi, iscale);
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        self.twins.upload(&self.core.queue, width, height, stride);
+        let line = u64::from(stride) * u64::from(height) * 4;
+        let temp = self.pool.alloc(&self.core.device, "sharp-temp", line, crate::gpu::pool::IMAGE);
+        let device = self.core.device.clone();
+        let gv = bind_at(&device, &self.twins.sharp_v.layout, &[
+            (0, &src), (1, &temp), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
+        ]);
+        let gh = bind_at(&device, &self.twins.sharp_h.layout, &[
+            (0, &src), (1, &temp), (2, &dst), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
+        ]);
+        super::super::dispatch(&self.core, &self.twins.sharp_v.pipeline, &gv, width, height);
+        super::super::dispatch(&self.core, &self.twins.sharp_h.pipeline, &gh, width, height);
+        self.pool.recycle(temp, line, crate::gpu::pool::IMAGE);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_colorbalance(
+        &mut self, rgba: &[f32], width: u32, height: u32,
+        params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_cbr(params, profile);
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        self.twins.upload(&self.core.queue, width, height, stride);
+        let group = bind_at(self.core.device.as_ref(), &self.twins.cbr.layout, &[
+            (0, &src), (1, &dst), (2, &self.twins.cbr_lut), (3, &self.twins.cbr_params),
+        ]);
+        super::super::dispatch(&self.core, &self.twins.cbr.pipeline, &group, width, height);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_rgbcurve(
+        &mut self, rgba: &[f32], width: u32, height: u32,
+        params: &lx_op_rgbcurve::Params, profile: &lx_op_rgbcurve::WorkProfile,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_rgb(params, profile);
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        self.twins.upload(&self.core.queue, width, height, stride);
+        let group = bind_at(self.core.device.as_ref(), &self.twins.rgb.layout, &[
+            (0, &src), (1, &dst), (2, &self.twins.rgb_lut), (3, &self.twins.rgb_params),
+        ]);
+        super::super::dispatch(&self.core, &self.twins.rgb.pipeline, &group, width, height);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_basecurve(
+        &mut self, rgba: &[f32], width: u32, height: u32, params: &lx_op_basecurve::Params,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        if params.exposure_fusion != 0 {
+            return Err(crate::gpu::GpuError::Message("basecurve exposure fusion has no twin yet".into()));
+        }
+        self.twins.store_base(params);
+        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
+        self.twins.upload(&self.core.queue, width, height, stride);
+        let group = bind_at(self.core.device.as_ref(), &self.twins.base.layout, &[
+            (0, &src), (1, &dst), (2, &self.twins.base_lut), (3, &self.twins.base_params),
+        ]);
+        super::super::dispatch(&self.core, &self.twins.base.pipeline, &group, width, height);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_agx(
+        &mut self, rgba: &[f32], width: u32, height: u32,
+        params: &lx_op_agx::Params, pipe_work: &'static lx_op_agx::Profile,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        // The CPU prologue classifies NaN and clamps infinities before any math.
+        // Storage-buffer loads are not a reliable place to observe those bits.
+        let cleaned: Vec<f32> = rgba.iter().copied().map(sanitise_agx_input).collect();
+        self.twins.store_agx(params, pipe_work);
+        let (src, dst, bytes, stride) = self.scratch_pair(&cleaned, width, height)?;
+        self.twins.upload(&self.core.queue, width, height, stride);
+        let group = bind_at(self.core.device.as_ref(), &self.twins.agx.layout, &[
+            (0, &src), (1, &dst), (2, &self.twins.agx_params),
+        ]);
+        super::super::dispatch(&self.core, &self.twins.agx.pipeline, &group, width, height);
+        self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+
+    pub fn eval_colorequal(
+        &mut self, rgba: &[f32], width: u32, height: u32,
+        params: &lx_op_colorequal::Params, profile: &lx_op_colorequal::Profile, roi: f32,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_ce(params, profile, roi);
+        self.ensure_images(width, height)?;
+        self.twins.upload(&self.core.queue, width, height, self.stride);
+        let padded = super::super::super::layout::pad_rows(rgba, width, height, self.stride);
+        let sharpen = self.images.as_ref().unwrap().sharpen.clone();
+        self.core.queue.write_buffer(&sharpen, 0, bytemuck::cast_slice(&padded));
+        let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ce-eval") });
+        self.encode_colorequal(&mut encoder, None, None);
+        self.core.queue.submit([encoder.finish()]);
+        self.core.wait();
+        self.read_colorequal()
+    }
+}
+
+use crate::gpu::plan::Stage as StageKey;

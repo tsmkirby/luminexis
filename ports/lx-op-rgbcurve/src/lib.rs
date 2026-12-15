@@ -333,6 +333,20 @@ fn norm(rgb: &[f32], mode: PreserveColors, profile: &WorkProfile) -> f32 {
     }
 }
 
+/// One channel's committed LUT. `table` is 65536 samples; `exp` is the unbounded fit.
+pub struct CurveSample {
+    pub table: Vec<f32>,
+    pub exp: [f32; 3],
+}
+
+/// The three channel LUTs `process` builds. The GPU twin uploads these and does the lookup.
+pub fn commit_curves(p: &Params) -> [CurveSample; 3] {
+    [0, 1, 2].map(|ch| {
+        let curve = make_curve(p, ch);
+        CurveSample { table: curve.table, exp: curve.exp }
+    })
+}
+
 /// `commit_params` equivalent followed by the per-pixel CPU `process` path.
 /// `input.len()` must be `w*h*4`; malformed lengths return an empty vector.
 pub fn process(

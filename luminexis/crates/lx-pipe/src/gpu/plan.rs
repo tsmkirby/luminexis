@@ -4,40 +4,97 @@
 //! image is not a stage: replacing it dirties the whole graph, and leaving it
 //! alone keeps the upload.
 
-/// Darktable scene-referred order for the v0 pipe. Variants are declared in
-/// pipe order, which is the `Ord`. Fixture `module_iop_order` values:
-/// exposure 2500, sigmoid 5900. Display is the encode after the pixelpipe,
-/// not a darktable iop. Sharpen (4600), colorbalancergb and colorequal (5300)
-/// sit between exposure and sigmoid; they are not in this graph yet.
+/// Darktable scene-referred order. Variants are declared in pipe order, which
+/// is the `Ord`.
+///
+/// `iop_v50` is the float in darktable 5.6.2 `v50_order` (`common/iop_order.c`).
+/// `fixture_iop` is `module->iop_order` as the oracle recorded it (that float
+/// times 100, on this runtime's order list). colorbalancergb and rgbcurve have
+/// no fixture integer; v50 places them between colorequal and basecurve, and
+/// the enum does too. Display is the encode after the pixelpipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {
     Exposure,
+    Sharpen,
+    ColorEqual,
+    ColorBalanceRgb,
+    RgbCurve,
+    BaseCurve,
     Sigmoid,
+    Agx,
     Display,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 3] = [Stage::Exposure, Stage::Sigmoid, Stage::Display];
+    pub const ALL: [Stage; 9] = [
+        Stage::Exposure,
+        Stage::Sharpen,
+        Stage::ColorEqual,
+        Stage::ColorBalanceRgb,
+        Stage::RgbCurve,
+        Stage::BaseCurve,
+        Stage::Sigmoid,
+        Stage::Agx,
+        Stage::Display,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Stage::Exposure => "exposure",
+            Stage::Sharpen => "sharpen",
+            Stage::ColorEqual => "colorequal",
+            Stage::ColorBalanceRgb => "colorbalancergb",
+            Stage::RgbCurve => "rgbcurve",
+            Stage::BaseCurve => "basecurve",
             Stage::Sigmoid => "sigmoid",
+            Stage::Agx => "agx",
             Stage::Display => "display",
         }
+    }
+
+    /// `v50_order` float. Display is past colorout's 70, so it stays last.
+    pub fn iop_v50(self) -> f32 {
+        match self {
+            Stage::Exposure => 21.0,
+            Stage::Sharpen => 35.0,
+            Stage::ColorEqual => 41.2,
+            Stage::ColorBalanceRgb => 41.5,
+            Stage::RgbCurve => 42.0,
+            Stage::BaseCurve => 44.0,
+            Stage::Sigmoid => 45.3,
+            Stage::Agx => 45.5,
+            Stage::Display => 80.0,
+        }
+    }
+
+    /// Oracle `module_iop_order` where a fixture recorded one.
+    pub fn fixture_iop(self) -> Option<i32> {
+        match self {
+            Stage::Exposure => Some(2500),
+            Stage::Sharpen => Some(4600),
+            Stage::ColorEqual => Some(5300),
+            Stage::BaseCurve => Some(5700),
+            Stage::Sigmoid => Some(5900),
+            Stage::Agx => Some(6000),
+            Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Display => None,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Plan {
-    exposure: Option<u64>,
-    sigmoid: Option<u64>,
+    /// One key per stage except display, which has no parameters.
+    keys: [Option<u64>; 8],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { exposure: None, sigmoid: None, dirty: None }
+        Self { keys: [None; 8], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
@@ -46,22 +103,28 @@ impl Plan {
         self.mark(Stage::Exposure);
     }
 
+    /// Record a stage's uniform key. A repeat of the same bits does not dirty
+    /// the graph. Display is not keyed.
+    pub fn set_key(&mut self, stage: Stage, key: u64) {
+        if stage == Stage::Display {
+            return;
+        }
+        let slot = &mut self.keys[stage.index()];
+        if *slot == Some(key) {
+            return;
+        }
+        *slot = Some(key);
+        self.mark(stage);
+    }
+
     /// Record the exposure uniform key. A repeat of the same bits does not
     /// dirty the graph.
     pub fn set_exposure(&mut self, key: u64) {
-        if self.exposure == Some(key) {
-            return;
-        }
-        self.exposure = Some(key);
-        self.mark(Stage::Exposure);
+        self.set_key(Stage::Exposure, key);
     }
 
     pub fn set_sigmoid(&mut self, key: u64) {
-        if self.sigmoid == Some(key) {
-            return;
-        }
-        self.sigmoid = Some(key);
-        self.mark(Stage::Sigmoid);
+        self.set_key(Stage::Sigmoid, key);
     }
 
     /// Stages to dispatch, in pipe order, and clears the dirty flag.
@@ -92,8 +155,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipe_order_is_exposure_sigmoid_display() {
-        assert!(Stage::Exposure < Stage::Sigmoid && Stage::Sigmoid < Stage::Display);
+    fn pipe_order_matches_darktable_iop_order() {
+        let all = Stage::ALL;
+        for pair in all.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} before {:?}", pair[0], pair[1]);
+            assert!(
+                pair[0].iop_v50() < pair[1].iop_v50(),
+                "{:?} v50 {} then {:?} {}",
+                pair[0],
+                pair[0].iop_v50(),
+                pair[1],
+                pair[1].iop_v50()
+            );
+        }
+        // Fixture integers, in the order the modules sit in the enum.
+        let fixtures: Vec<(Stage, i32)> =
+            all.into_iter().filter_map(|stage| stage.fixture_iop().map(|n| (stage, n))).collect();
+        for pair in fixtures.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "{:?} fixture {} then {:?} {}",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+        // colorbalancergb (41.5) and rgbcurve (42.0) have no fixture integer.
+        // v50 and the enum both put them after colorequal (5300 / 41.2) and
+        // before basecurve (5700 / 44.0).
+        assert!(Stage::ColorEqual < Stage::ColorBalanceRgb);
+        assert!(Stage::ColorBalanceRgb < Stage::RgbCurve);
+        assert!(Stage::RgbCurve < Stage::BaseCurve);
+        assert_eq!(Stage::ColorEqual.fixture_iop(), Some(5300));
+        assert_eq!(Stage::BaseCurve.fixture_iop(), Some(5700));
+        assert!(Stage::Display > Stage::Agx);
     }
 
     #[test]
@@ -109,7 +205,7 @@ mod tests {
         assert!(plan.take().is_empty(), "the same exposure bits are not a change");
 
         plan.set_sigmoid(3);
-        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Display]);
+        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
 
         plan.set_exposure(4);
         assert_eq!(plan.take(), Stage::ALL.to_vec());

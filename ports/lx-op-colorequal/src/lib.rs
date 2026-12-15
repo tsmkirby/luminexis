@@ -18,6 +18,8 @@ mod gauss;
 mod lut;
 mod ucs;
 
+pub use ucs::build_gamut_lut;
+
 use crt::{LUT_ELEM, NODES};
 
 #[repr(C)]

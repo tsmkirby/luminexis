@@ -58,13 +58,20 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sharpen | 23.9 ms | 50 ms |
 | sigmoid | 73 ms | 16 ms (OpenCL) |
 | colorbalancergb | 434 ms | 18 ms (OpenCL) |
-| exposure, **GPU twin** | **1.6 ms** | 17 ms (OpenCL) |
-| sigmoid, **GPU twin** | **1.7 ms** | 16 ms (OpenCL) |
+| exposure, **GPU twin** | **0.8 ms** | 17 ms (OpenCL) |
+| sigmoid, **GPU twin** | **0.8 ms** | 16 ms (OpenCL) |
+| sharpen, **GPU twin** | **1.4 ms** | 50 ms (OpenCL) |
+| colorbalancergb, **GPU twin** | **0.8 ms** | 18 ms (OpenCL) |
+| colorequal, **GPU twin** | 162 ms | 297 ms (OpenCL); optimisation next |
 
 ## In progress
 - **The Develop UI v2 rebuild in Slint** (stage 1: layout, chrome and wiring) to the accepted prototype
   `prototypes/develop-v2.html`.
-- **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
+- **GPU twins:**
+  - sharpen, colorbalancergb, colorequal, rgbcurve and Base curve are done; their gates are approved;
+  - the AgX twin must be fixed at the slider endpoints;
+  - the colorequal twin needs optimising;
+  - colorin and channelmixerrgb twins are next.
 - **colorin (matrix path):** escalated (lcms2 commit path, an input offset). It is on the critical path for live GPU
   frames, with channelmixerrgb.
 - **RAW side:** rawprepare and temperature ports; fixtures for highlights, demosaic and colorin are captured.
