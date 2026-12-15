@@ -99,3 +99,26 @@ After priority 1 (P5-09, P5-04, P5-10), work runs **serially: one module until i
 - **Why:** parallel work risks running out of usage with several modules half-finished.
 - Only one agent works on the module at a time. Opus verifies each step and commits before the next starts.
 - **Order:** the closure board, then new modules in census order.
+
+## Correction (owner, 2026-12-15): existing modules first, everything else waits
+The owner's instruction is that **every already-ported module reaches parity before anything new**. Opus had placed the
+Live wheel and ChromaScope work ahead of that and reported colorbalancergb as "close" when it failed its own gate. That
+was wrong.
+
+**Paused:** `lx-grade` (P5-13; its work stays in the tree, uncommitted), the rest of ChromaScope (P5-10), and new
+modules.
+
+**Audit of every port's own tests (Opus, 2026-12-15):**
+- **Failing:** colorbalancergb, rgbcurve, colorequal (pixels), filmicrgb (pixels), basecurve (pixels).
+- **Passing:** agx, channelmixerrgb, colorin, colorout, crop, demosaic-rcd, exposure, finalscale, flip, gamma,
+  highlights (implemented modes), rawprepare, sharpen, sigmoid, temperature, toneequal.
+
+**Parity order, one at a time:**
+1. colorbalancergb (P4-62);
+2. rgbcurve;
+3. colorequal;
+4. filmicrgb;
+5. basecurve;
+6. highlights' remaining modes;
+7. colorin and colorout lcms2 fallbacks;
+8. the missing GPU twins and speed gates for every ported module.

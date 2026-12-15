@@ -151,7 +151,8 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The Ctrl+K command bar.**
 - **Live wheel:**
   - the photo's hue cloud, verified against ChromaScope;
-  - S/M/H grading handles, moving to `lx-grade` (colorbalancergb recalibrated to our measurements, P5-13);
+  - S/M/H grading handles on colorbalancergb (direction accuracy open; `lx-grade` is paused until colorbalancergb
+    reaches parity);
   - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
     before → after, previewed on hover and applied on click.
 
@@ -208,43 +209,28 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | highlights clip / opposed | — | **0.33** / **2.2** (bit-exact; empty-mask case, clipped-image benchmark next) | 9 (OpenCL) |
 
 ## In progress
-**Working rules (owner, 2026-12-15):**
-- **Priority 1** is the Live wheel and the ChromaScope port.
-- After that, work runs **one module at a time until parity**. Parity means exact against the shipped darktable,
-  identical across threads, a GPU twin inside its gate, and at least darktable's best speed.
-- Every open issue on an already-ported module is closed before any new module starts (`docs/PORT-FOCUS.md`).
+**Rule (owner):** every already-ported module reaches parity before anything new. Parity means exact against the
+shipped darktable, identical across threads, a GPU twin inside its gate, and at least darktable's best speed. Work runs
+one module at a time (`docs/PORT-FOCUS.md`).
 
-**Now:**
-- **Live wheel grading operator, `lx-grade` (P5-13):** darktable's colorbalancergb maths **recalibrated to our
-  measurements** (hue correction, per-zone gain, less-overlapping tonal masks), so each handle moves colour in the
-  direction it shows (gates ±5° grey ramp, ±10° photos).
-  - Why: plain colorbalancergb missed those gates because its tonal masks overlap.
-  - colorbalancergb itself stays exact and supported for darktable edits.
+**Audit of every port's own tests (2026-12-15):** colorbalancergb, rgbcurve, colorequal, Filmic rgb and Base curve
+**fail**; all other ports pass.
 
-**Done in this priority:**
-- **Harmony in Rust:** ChromaScope's fitting and advice in `lx-chroma`, checked against the Python oracle; fit-% chips;
-  advice routed to the Mixer (hue and saturation moves) or grading (tints); every action render-verified to raise the
-  fit.
-- **Develop UI:**
-  - panels match the accepted prototype;
-  - direct-manipulation colour strip;
-  - even-zone tone strip.
+**Parity order:**
+1. **colorbalancergb (now, P4-62);**
+2. rgbcurve;
+3. colorequal;
+4. Filmic rgb;
+5. Base curve;
+6. highlights' remaining modes;
+7. the colorin/colorout lcms2 fallbacks;
+8. the missing GPU twins and speed gates.
 
-**Next, in order:**
-1. **The rest of ChromaScope** (P5-10 inventory): skin and white-balance analysis, Live-wheel data, series, palette,
-   reference, looks and match.
-2. **Closure board, one module at a time:**
-   - Filmic rgb pixels (28/197);
-   - colorequal pixels and full-resolution GPU speed;
-   - colorbalancergb and rgbcurve redone exactly (dossiers done);
-   - Base curve (55/74);
-   - highlights' remaining modes;
-   - colorin/colorout lcms2 fallback;
-   - the missing GPU twins (channelmixerrgb, toneequal, RCD, Filmic, flip, crop, gamma, finalscale, colorout).
-3. **New modules in census order:**
-   - shadhi, bilat, atrous (dossiers done);
-   - denoiseprofile and lens (dossiers done; lensfun kept as a replaceable LGPL DLL);
-   - AI denoise from both darktable (needs an AI-enabled oracle build) and GreyCard.
+**Paused until then:**
+- the Live wheel grading operator `lx-grade` (darktable's colorbalancergb recalibrated to our measurements; it will be
+  forked from the exact port);
+- the rest of ChromaScope;
+- all new modules (shadhi, bilat, atrous, denoiseprofile, lens, AI denoise; dossiers are ready).
 
 **Agent availability:** Cursor (Grok, DeepSeek) returns 2026-12-22. Until then Codex (Sol at medium effort) and
 Claude (Opus, Sonnet, Haiku) carry the work.
