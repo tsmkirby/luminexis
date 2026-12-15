@@ -371,6 +371,23 @@ pub(crate) fn div(a: f32, b: f32) -> f32 {
     }
 }
 
+/// A division as the shipped build computes it inside its SLP bodies.
+///
+/// `objdump` on the shipped translation unit shows the vectorised interiors dividing with `rcpps`
+/// plus one Newton-Raphson refinement (`rcd_demosaic._omp_fn.0+0xce4`: `rcpps`, `mulps`, `addps`,
+/// `mulps`, `subps`) and the scalar tails with `divss`. Those are the shipped lane values for the
+/// two ratio statements, which is why they are the two call sites that use this.
+///
+/// `b` is always a sum of two `fmaxf(..., epssq)` results at both sites, so it is a positive
+/// normal float and the branch-free [`crate::rcp_table::rcpss_pos`] covers every lane they visit.
+/// See `docs/tasks/P4-30-result.md` P4-43 §4 for what this scores.
+#[inline]
+fn div_rcp(a: f32, b: f32) -> f32 {
+    debug_assert!(b > 0.0 && b.is_finite());
+    let r = crate::rcp_table::rcpss_pos(b);
+    a * crate::rcp_table::newton(b, r)
+}
+
 /// The per-tile working set: 6.5 tile planes (rcd.c:138-146), 326,144 bytes.
 #[derive(Clone)]
 struct Scratch {
@@ -445,6 +462,180 @@ pub fn demosaic_box3(out: &mut [f32], input: &[f32], width: usize, height: usize
             }
         }
     }
+}
+
+/// Receives the tile planes at their step boundaries. [`NoTrace`] does nothing, so the processing
+/// path monomorphises the hooks away entirely; [`TraceDump`] keeps them.
+trait Sink {
+    fn cfa(&mut self, _plane: &[f32]) {}
+    fn vh(&mut self, _plane: &[f32]) {}
+    fn lpf(&mut self, _plane: &[f32]) {}
+    fn g(&mut self, _plane: &[f32]) {}
+    fn pq0(&mut self, _p: &[f32], _q: &[f32]) {}
+    fn pq1(&mut self, _plane: &[f32]) {}
+    fn rb(&mut self, _r0: &[f32], _r2: &[f32]) {}
+    fn rgb(&mut self, _r0: &[f32], _r1: &[f32], _r2: &[f32]) {}
+}
+
+/// The processing path's sink: compiles to nothing.
+struct NoTrace;
+
+impl Sink for NoTrace {}
+
+// So a `&mut TraceDump` can be handed to `run_tile` and still be readable afterwards.
+impl<S: Sink> Sink for &mut S {
+    fn cfa(&mut self, plane: &[f32]) {
+        (**self).cfa(plane)
+    }
+    fn vh(&mut self, plane: &[f32]) {
+        (**self).vh(plane)
+    }
+    fn lpf(&mut self, plane: &[f32]) {
+        (**self).lpf(plane)
+    }
+    fn g(&mut self, plane: &[f32]) {
+        (**self).g(plane)
+    }
+    fn pq0(&mut self, p: &[f32], q: &[f32]) {
+        (**self).pq0(p, q)
+    }
+    fn pq1(&mut self, plane: &[f32]) {
+        (**self).pq1(plane)
+    }
+    fn rb(&mut self, r0: &[f32], r2: &[f32]) {
+        (**self).rb(r0, r2)
+    }
+    fn rgb(&mut self, r0: &[f32], r1: &[f32], r2: &[f32]) {
+        (**self).rgb(r0, r1, r2)
+    }
+}
+
+/// The six tile planes and their intermediate states, as `rcd_demosaic` has them at each step
+/// boundary. Filled only by [`trace_one_tile`].
+///
+/// `cref/harness_trace.c` dumps the same names out of the shipped build (`cref/tracepatch.py`
+/// instruments its `rcd.c`), so `cref/stages.py` can diff the two and name the first statement
+/// that diverges. That is the measurement P4-43 needs: the residual is spread over every writer,
+/// so the way to attribute it is per step, not per output lane.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TraceDump {
+    /// `cfa` after step 0 (rcd.c:172-180).
+    pub cfa: Vec<f32>,
+    /// `VH_Dir` after step 1.2 (rcd.c:194-219).
+    pub vh: Vec<f32>,
+    /// `lpf`, which is `PQ_Dir` after step 2 (rcd.c:221-231).
+    pub lpf: Vec<f32>,
+    /// `rgb[1]` after step 3 (rcd.c:233-265).
+    pub g: Vec<f32>,
+    /// `P_CDiff_Hpf` and `Q_CDiff_Hpf` after step 4.0 (rcd.c:269-277).
+    pub pcd: Vec<f32>,
+    pub qcd: Vec<f32>,
+    /// `PQ_Dir` after step 4.1 (rcd.c:279-287).
+    pub pq: Vec<f32>,
+    /// `rgb[0]` and `rgb[2]` after step 4.2 (rcd.c:289-319).
+    pub r0a: Vec<f32>,
+    pub r2a: Vec<f32>,
+    /// All three planes after step 4.3 (rcd.c:321-365).
+    pub r0: Vec<f32>,
+    pub r1: Vec<f32>,
+    pub r2: Vec<f32>,
+}
+
+impl Sink for TraceDump {
+    fn cfa(&mut self, plane: &[f32]) {
+        self.cfa.copy_from_slice(plane);
+    }
+    fn vh(&mut self, plane: &[f32]) {
+        self.vh.copy_from_slice(plane);
+    }
+    fn lpf(&mut self, plane: &[f32]) {
+        self.lpf.copy_from_slice(plane);
+    }
+    fn g(&mut self, plane: &[f32]) {
+        self.g.copy_from_slice(plane);
+    }
+    fn pq0(&mut self, p: &[f32], q: &[f32]) {
+        self.pcd.copy_from_slice(p);
+        self.qcd.copy_from_slice(q);
+    }
+    fn pq1(&mut self, plane: &[f32]) {
+        self.pq.copy_from_slice(plane);
+    }
+    fn rb(&mut self, r0: &[f32], r2: &[f32]) {
+        self.r0a.copy_from_slice(r0);
+        self.r2a.copy_from_slice(r2);
+    }
+    fn rgb(&mut self, r0: &[f32], r1: &[f32], r2: &[f32]) {
+        self.r0.copy_from_slice(r0);
+        self.r1.copy_from_slice(r1);
+        self.r2.copy_from_slice(r2);
+    }
+}
+
+impl TraceDump {
+    fn new() -> Self {
+        const FULL: usize = TILESIZE * TILESIZE;
+        Self {
+            cfa: vec![0.0; FULL],
+            vh: vec![0.0; FULL],
+            lpf: vec![0.0; FULL / 2],
+            g: vec![0.0; FULL],
+            pcd: vec![0.0; FULL / 2],
+            qcd: vec![0.0; FULL / 2],
+            pq: vec![0.0; FULL / 2],
+            r0a: vec![0.0; FULL],
+            r2a: vec![0.0; FULL],
+            r0: vec![0.0; FULL],
+            r1: vec![0.0; FULL],
+            r2: vec![0.0; FULL],
+        }
+    }
+}
+
+/// Run exactly one tile of `rcd_demosaic` and dump its intermediate planes.
+///
+/// The counterpart of `cref/trace_ship.exe`, which dumps the same names out of the shipped build
+/// (`cref/tracepatch.py` instruments its `rcd.c`, and that build is the oracle). `cref/stages.py`
+/// diffs the two plane by plane and names the first statement that diverges, which is how
+/// `docs/tasks/P4-30-result.md` P4-43 attributes the residual instead of guessing at it.
+///
+/// `demosaic_ppg` is skipped: it writes only the output buffer, and no plane below reads it. The
+/// tile must be one the port processes in full (`tv * 92 + 112 <= height` and the same on the
+/// horizontal axis), so that neither build is reading scratch it did not write.
+#[doc(hidden)]
+pub fn trace_one_tile(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    scaler: f32,
+    tv: usize,
+    th: usize,
+) -> TraceDump {
+    let (num_vertical, num_horizontal) = tile_grid(width, height);
+    let mut s = Scratch::new();
+    let band_first = tv * TILEVALID + if tv == 0 { MARGIN } else { BORDER };
+    let row_end = (tv * TILEVALID + TILESIZE).min(height);
+    let mut band = vec![0.0f32; (row_end - band_first) * width * 4];
+    let mut dump = TraceDump::new();
+    run_tile(
+        &mut s,
+        &mut band,
+        band_first,
+        input,
+        width,
+        height,
+        filters,
+        scaler,
+        1.0 / scaler,
+        tv,
+        th,
+        num_vertical,
+        num_horizontal,
+        &mut dump,
+    );
+    dump
 }
 
 /// The tile grid `rcd_demosaic` uses (rcd.c:132-133).
@@ -630,7 +821,7 @@ fn run_band(
     for th in 0..num_horizontal {
         run_tile(
             &mut s, band, band_first, input, width, height, filters, scaler, revscaler, tv, th, num_vertical,
-            num_horizontal,
+            num_horizontal, NoTrace,
         );
     }
 }
@@ -638,8 +829,11 @@ fn run_band(
 /// One tile of `rcd_demosaic`.
 ///
 /// `band` starts at global row `band_start`, and its first element is that row's column 0.
+/// `trace` receives the six tile planes at their step boundaries. The processing path passes
+/// [`NoTrace`], whose impls are empty, so every hook below is monomorphised away and the
+/// benchmarked path carries no cost at all; [`trace_one_tile`] passes a [`TraceDump`].
 #[allow(clippy::too_many_arguments)]
-fn run_tile(
+fn run_tile<T: Sink>(
     s: &mut Scratch,
     band: &mut [f32],
     band_start: usize,
@@ -653,6 +847,7 @@ fn run_tile(
     th: usize,
     num_vertical: usize,
     num_horizontal: usize,
+    mut trace: T,
 ) {
     let row_start = tv * TILEVALID;
     let row_end = (row_start + TILESIZE).min(height);
@@ -710,6 +905,7 @@ fn run_tile(
             in_indx += 1;
         }
     }
+    trace.cfa(&s.cfa);
 
     // ---- STEP 1: vertical and horizontal interpolation directions (rcd.c:182-219).
     let mut buffer_v = [[0.0f32; VBUF]; 3];
@@ -747,12 +943,13 @@ fn run_tile(
             let v_stat =
                 EPSSQ.max(buffer_v[v2][col - 4] + (buffer_v[v1][col - 4] + buffer_v[v0][col - 4]));
             let h_stat = EPSSQ.max(buffer_h[col - 2] + (buffer_h[col - 3] + buffer_h[col - 4]));
-            s.vh[indx] = div(v_stat, v_stat + h_stat);
+            s.vh[indx] = div_rcp(v_stat, v_stat + h_stat);
         }
         // `tmp = V0; V0 = V1; V1 = V2; V2 = tmp`.
         core::mem::swap(&mut v0, &mut v1);
         core::mem::swap(&mut v1, &mut v2);
     }
+    trace.vh(&s.vh);
 
     // ---- STEP 2: the low pass on the colour-difference plane (rcd.c:221-231).
     for row in 2..tile_rows.saturating_sub(2) {
@@ -778,6 +975,7 @@ fn run_tile(
             lp += 1;
         }
     }
+    trace.lpf(&s.pq);
 
     // ---- STEP 3: green at red and blue sites (rcd.c:233-265).
     for row in 4..tile_rows.saturating_sub(4) {
@@ -843,6 +1041,7 @@ fn run_tile(
             lpindx += 1;
         }
     }
+    trace.g(&s.r1);
 
     // ---- Step 4.0: the squared P/Q diagonal high-pass (rcd.c:269-277).
     for row in 3..tile_rows.saturating_sub(3) {
@@ -872,6 +1071,7 @@ fn run_tile(
             indx2 += 1;
         }
     }
+    trace.pq0(&s.p_cd, &s.q_cd);
 
     // ---- Step 4.1: P/Q directional discrimination (rcd.c:279-287), written over `PQ_Dir`
     // and therefore over the low pass.
@@ -886,12 +1086,13 @@ fn run_tile(
         for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
             let p_stat = EPSSQ.max(s.p_cd[indx3] + s.p_cd[indx2] + s.p_cd[indx4 + 1]);
             let q_stat = EPSSQ.max(s.q_cd[indx3 + 1] + s.q_cd[indx2] + s.q_cd[indx4]);
-            s.pq[indx2] = div(p_stat, p_stat + q_stat);
+            s.pq[indx2] = div_rcp(p_stat, p_stat + q_stat);
             indx2 += 1;
             indx3 += 1;
             indx4 += 1;
         }
     }
+    trace.pq1(&s.pq);
 
     // ---- Step 4.2: red at blue sites and blue at red sites (rcd.c:289-319).
     for row in 4..tile_rows.saturating_sub(4) {
@@ -966,6 +1167,7 @@ fn run_tile(
             pqindx3 += 1;
         }
     }
+    trace.rb(&s.r0, &s.r2);
 
     // ---- Step 4.3: red and blue at green sites (rcd.c:321-365).
     for row in 4..tile_rows.saturating_sub(4) {
@@ -1025,6 +1227,7 @@ fn run_tile(
             indx += 2;
         }
     }
+    trace.rgb(&s.r0, &s.r1, &s.r2);
 
     // ---- write the interior back (rcd.c:368-381). The outermost tiles keep a smaller outer
     // margin than the internal ones.

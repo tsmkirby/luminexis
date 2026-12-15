@@ -1,0 +1,389 @@
+
+;; Function read_f32 (read_f32, funcdef_no=162, decl_uid=6168, cgraph_uid=163, symbol_order=162) (executed once)
+
+float * read_f32 (const char * path, size_t * n)
+{
+  float * p;
+  long int len;
+  struct FILE * f;
+  struct FILE * _1;
+  long long unsigned int _2;
+  long long unsigned int _3;
+  struct FILE * _4;
+  long int _5;
+  long long unsigned int _6;
+
+  <bb 2> [local count: 1073741824]:
+  f_10 = fopen (path_8(D), "rb");
+  if (f_10 == 0B)
+    goto <bb 3>; [0.04%]
+  else
+    goto <bb 4>; [99.96%]
+
+  <bb 3> [local count: 429496]:
+  _1 = __acrt_iob_func (2);
+  fprintf (_1, "open %s\n", path_8(D));
+  exit (1);
+
+  <bb 4> [local count: 1073312328]:
+  fseek (f_10, 0, 2);
+  len_13 = ftell (f_10);
+  fseek (f_10, 0, 0);
+  _2 = (long long unsigned int) len_13;
+  p_16 = malloc (_2);
+  _3 = fread (p_16, 1, _2, f_10);
+  if (_2 != _3)
+    goto <bb 5>; [0.04%]
+  else
+    goto <bb 6>; [99.96%]
+
+  <bb 5> [local count: 429324]:
+  _4 = __acrt_iob_func (2);
+  fprintf (_4, "read %s\n", path_8(D));
+  exit (1);
+
+  <bb 6> [local count: 1072883004]:
+  fclose (f_10);
+  _5 = len_13 / 4;
+  _6 = (long long unsigned int) _5;
+  *n_19(D) = _6;
+  return p_16;
+
+}
+
+
+
+;; Function main (main, funcdef_no=163, decl_uid=6175, cgraph_uid=164, symbol_order=163) (executed once)
+
+Removing basic block 19
+Removing basic block 20
+Removing basic block 21
+Removing basic block 22
+Removing basic block 23
+Removing basic block 24
+Removing basic block 25
+Removing basic block 26
+Removing basic block 27
+Removing basic block 28
+Removing basic block 29
+int main (int argc, char * * argv)
+{
+  unsigned int ivtmp.62;
+  unsigned long long ivtmp.55;
+  unsigned long long ivtmp.52;
+  unsigned long long ivtmp.47;
+  unsigned int ivtmp.34;
+  unsigned int ivtmp.32;
+  sizetype ivtmp.22;
+  int64_t d;
+  int32_t b;
+  int32_t a;
+  int indx2;
+  int col;
+  const float Q_Stat;
+  const float P_Stat;
+  int indx4;
+  int indx3;
+  int indx2;
+  int indx;
+  int col;
+  long long unsigned int maxulp;
+  int total;
+  int differ;
+  float * got;
+  float * shipped;
+  float * Q;
+  float * P;
+  size_t n;
+  char path[4096];
+  const int tileCols;
+  const int tileRows;
+  const uint32_t filters;
+  const char * dir;
+  struct FILE * _1;
+  char * _2;
+  char * _3;
+  char * _4;
+  int _5;
+  int _6;
+  int _7;
+  int _8;
+  float _12;
+  float _16;
+  float _17;
+  float _22;
+  float _23;
+  float _27;
+  float _29;
+  float _33;
+  float _34;
+  float _35;
+  float _37;
+  int _40;
+  int _41;
+  int _42;
+  sizetype _47;
+  unsigned int _48;
+  unsigned long long _50;
+  void * _55;
+  unsigned long long _59;
+  int _70;
+  unsigned int _95;
+  unsigned long long _101;
+  unsigned int _102;
+  unsigned int _125;
+  sizetype _128;
+  int _129;
+  unsigned int _130;
+  unsigned int _131;
+  int _132;
+  unsigned int _133;
+  int _152;
+  unsigned int _154;
+  unsigned int _155;
+  unsigned int _157;
+  unsigned long long _163;
+  unsigned int _236;
+  unsigned int _237;
+  unsigned int _238;
+  unsigned int _239;
+  unsigned long long _242;
+  unsigned int _244;
+  unsigned long long _245;
+  unsigned long long _246;
+  unsigned long long _247;
+  unsigned int _248;
+  unsigned int _249;
+  unsigned int _251;
+  void * _253;
+  void * _262;
+  sizetype _263;
+  sizetype _265;
+  sizetype _267;
+  unsigned int _270;
+  unsigned long long _273;
+  unsigned long long _281;
+  unsigned long long _282;
+  long long unsigned int _287;
+  long long unsigned int d.2_288;
+  long long int _289;
+  long long int _291;
+  long long int _292;
+  unsigned int _296;
+  unsigned int _297;
+  float _304;
+  unsigned long long _305;
+  unsigned int _306;
+  unsigned int _308;
+
+  <bb 2> [local count: 18648522]:
+  if (argc_74(D) <= 4)
+    goto <bb 3>; [21.72%]
+  else
+    goto <bb 4>; [78.28%]
+
+  <bb 3> [local count: 4050459]:
+  _1 = __acrt_iob_func (2);
+  __builtin_fwrite ("usage: dir filters tileRows tileCols\n", 1, 37, _1);
+  goto <bb 18>; [100.00%]
+
+  <bb 4> [local count: 14598063]:
+  dir_77 = MEM[(char * *)argv_76(D) + 8B];
+  _2 = MEM[(char * *)argv_76(D) + 16B];
+  filters_79 = strtoul (_2, 0B, 0);
+  _3 = MEM[(char * *)argv_76(D) + 24B];
+  tileRows_81 = atoi (_3);
+  _4 = MEM[(char * *)argv_76(D) + 32B];
+  tileCols_83 = atoi (_4);
+  snprintf (&path, 4096, "%s/pcd.f32", dir_77);
+  P_86 = read_f32 (&path, &n);
+  snprintf (&path, 4096, "%s/qcd.f32", dir_77);
+  Q_89 = read_f32 (&path, &n);
+  snprintf (&path, 4096, "%s/pq.f32", dir_77);
+  shipped_92 = read_f32 (&path, &n);
+  got_94 = calloc (6272, 4);
+  if (tileRows_81 > 8)
+    goto <bb 5>; [89.00%]
+  else
+    goto <bb 17>; [11.00%]
+
+  <bb 5> [local count: 12992276]:
+  _152 = tileCols_83 + -4;
+  _239 = (unsigned int) tileRows_81;
+  _238 = _239 + 4294967292;
+  _237 = _238 * 4;
+
+  <bb 6> [local count: 118111600]:
+  # ivtmp.62_241 = PHI <ivtmp.62_240(9), 16(5)>
+  _244 = ivtmp.62_241 & 28;
+  _129 = (int) _244;
+  _130 = filters_79 >> _129;
+  _95 = _130 & 1;
+  _5 = (int) _95;
+  col_110 = _5 + 4;
+  if (col_110 < _152)
+    goto <bb 7>; [89.00%]
+  else
+    goto <bb 9>; [11.00%]
+
+  <bb 7> [local count: 105119324]:
+  _236 = ivtmp.62_241 * 28;
+  _6 = (int) _236;
+  indx_111 = _6 + col_110;
+  indx2_112 = indx_111 >> 1;
+  _7 = indx_111 + -113;
+  indx3_113 = _7 >> 1;
+  _8 = indx_111 + 111;
+  indx4_114 = _8 >> 1;
+  _163 = (unsigned long long) indx3_113;
+  _282 = _163 * 4;
+  _281 = (unsigned long long) P_86;
+  ivtmp.47_46 = _281 + _282;
+  _273 = (unsigned long long) Q_89;
+  ivtmp.52_109 = _273 + _282;
+  _101 = (unsigned long long) indx2_112;
+  _59 = _101 * 4;
+  _50 = (unsigned long long) got_94;
+  ivtmp.55_276 = _50 + _59;
+  _251 = (unsigned int) tileCols_83;
+  _154 = _251 + 4294967287;
+  _249 = _154 - _95;
+  _248 = _249 >> 1;
+  _247 = (unsigned long long) _248;
+  _246 = _163 + _247;
+  _245 = _246 * 4;
+  _305 = _281 + 4;
+  _242 = _245 + _305;
+
+  <bb 8> [local count: 955630225]:
+  # ivtmp.47_104 = PHI <ivtmp.47_277(8), ivtmp.47_46(7)>
+  # ivtmp.52_64 = PHI <ivtmp.52_108(8), ivtmp.52_109(7)>
+  # ivtmp.55_274 = PHI <ivtmp.55_275(8), ivtmp.55_276(7)>
+  _55 = (void *) ivtmp.47_104;
+  _12 = MEM[(float *)_55];
+  _267 = _101 - _163;
+  _16 = MEM[(float *)_55 + _267 * 4];
+  _17 = _12 + _16;
+  _265 = (sizetype) indx4_114;
+  _263 = _265 - _163;
+  _22 = MEM[(float *)_55 + 4B + _263 * 4];
+  _23 = _17 + _22;
+  P_Stat_116 = fmaxf (_23, 1.00000001335143196001808973960578441619873046875e-10);
+  _262 = (void *) ivtmp.52_64;
+  _27 = MEM[(float *)_262 + 4B];
+  _29 = MEM[(float *)_262 + _267 * 4];
+  _33 = MEM[(float *)_262 + _263 * 4];
+  _304 = _27 + _29;
+  _34 = _33 + _304;
+  Q_Stat_117 = fmaxf (_34, 1.00000001335143196001808973960578441619873046875e-10);
+  _35 = P_Stat_116 + Q_Stat_117;
+  _37 = P_Stat_116 / _35;
+  _253 = (void *) ivtmp.55_274;
+  MEM[(float *)_253] = _37;
+  ivtmp.47_277 = ivtmp.47_104 + 4;
+  ivtmp.52_108 = ivtmp.52_64 + 4;
+  ivtmp.55_275 = ivtmp.55_274 + 4;
+  if (_242 != ivtmp.47_277)
+    goto <bb 8>; [89.00%]
+  else
+    goto <bb 9>; [11.00%]
+
+  <bb 9> [local count: 118111600]:
+  ivtmp.62_240 = ivtmp.62_241 + 4;
+  if (_237 != ivtmp.62_240)
+    goto <bb 6>; [89.00%]
+  else
+    goto <bb 10>; [11.00%]
+
+  <bb 10> [local count: 118111600]:
+  # differ_161 = PHI <differ_160(16), 0(9)>
+  # total_165 = PHI <total_164(16), 0(9)>
+  # maxulp_169 = PHI <maxulp_168(16), 0(9)>
+  # ivtmp.32_44 = PHI <ivtmp.32_43(16), 16(9)>
+  # ivtmp.34_159 = PHI <ivtmp.34_167(16), 448(9)>
+  _270 = ivtmp.32_44 & 28;
+  _132 = (int) _270;
+  _133 = filters_79 >> _132;
+  _131 = _133 & 1;
+  _40 = (int) _131;
+  col_97 = _40 + 4;
+  if (col_97 < _152)
+    goto <bb 11>; [89.00%]
+  else
+    goto <bb 16>; [11.00%]
+
+  <bb 11> [local count: 105119324]:
+  _41 = (int) ivtmp.34_159;
+  _42 = _41 + col_97;
+  indx2_98 = _42 >> 1;
+  ivtmp.22_280 = (sizetype) indx2_98;
+  _48 = (unsigned int) tileCols_83;
+  _157 = _48 + 4294967287;
+  _102 = _157 - _131;
+  _125 = _102 >> 1;
+  _128 = (sizetype) _125;
+  _47 = _128 + ivtmp.22_280;
+
+  <bb 12> [local count: 955630225]:
+  # differ_301 = PHI <differ_161(11), differ_286(14)>
+  # maxulp_302 = PHI <maxulp_169(11), maxulp_285(14)>
+  # ivtmp.22_278 = PHI <ivtmp.22_280(11), ivtmp.22_279(14)>
+  _297 = MEM <unsigned int> [(char * {ref-all})got_94 + ivtmp.22_278 * 4];
+  _296 = MEM <unsigned int> [(char * {ref-all})shipped_92 + ivtmp.22_278 * 4];
+  if (_296 == _297)
+    goto <bb 14>; [20.24%]
+  else
+    goto <bb 13>; [79.76%]
+
+  <bb 13> [local count: 762210669]:
+  differ_295 = differ_301 + 1;
+  a_294 = (int32_t) _297;
+  b_293 = (int32_t) _296;
+  _292 = (long long int) a_294;
+  _291 = (long long int) b_293;
+  d_290 = _292 - _291;
+  _289 = ABS_EXPR <d_290>;
+  d.2_288 = (long long unsigned int) _289;
+  _287 = MAX_EXPR <d.2_288, maxulp_302>;
+
+  <bb 14> [local count: 955630226]:
+  # differ_286 = PHI <differ_301(12), differ_295(13)>
+  # maxulp_285 = PHI <maxulp_302(12), _287(13)>
+  ivtmp.22_279 = ivtmp.22_278 + 1;
+  if (_47 != ivtmp.22_278)
+    goto <bb 12>; [89.00%]
+  else
+    goto <bb 15>; [11.00%]
+
+  <bb 15> [local count: 105119324]:
+  _308 = (unsigned int) total_165;
+  _155 = _308 + 1;
+  _306 = _125 + _155;
+  total_314 = (int) _306;
+
+  <bb 16> [local count: 118111600]:
+  # differ_160 = PHI <differ_286(15), differ_161(10)>
+  # total_164 = PHI <total_314(15), total_165(10)>
+  # maxulp_168 = PHI <maxulp_285(15), maxulp_169(10)>
+  ivtmp.32_43 = ivtmp.32_44 + 4;
+  ivtmp.34_167 = ivtmp.34_159 + 112;
+  if (ivtmp.32_43 != _237)
+    goto <bb 10>; [89.00%]
+  else
+    goto <bb 17>; [11.00%]
+
+  <bb 17> [local count: 14598063]:
+  # differ_162 = PHI <differ_160(16), 0(4)>
+  # total_166 = PHI <total_164(16), 0(4)>
+  # maxulp_170 = PHI <maxulp_168(16), 0(4)>
+  printf ("step 4.1 from the traced planes: %d of %d differ (max %llu ulp)\n", differ_162, total_166, maxulp_170);
+
+  <bb 18> [local count: 18648522]:
+  # _70 = PHI <2(3), 0(17)>
+  path ={v} {CLOBBER(eos)};
+  n ={v} {CLOBBER(eos)};
+  return _70;
+
+}
+
+

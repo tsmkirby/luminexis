@@ -40,6 +40,7 @@
 pub mod basics;
 pub mod ppg;
 pub mod rcd;
+mod rcp_table;
 
 /// `DT_DEMOSAIC_XTRANS` (DM:52).
 pub const XTRANS_BIT: i32 = 1024;

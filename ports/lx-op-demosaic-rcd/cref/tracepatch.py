@@ -15,6 +15,10 @@ import sys
 ANCHORS = [
     ('vh', '        // STEP 2: Calculate the low pass filter',
      '        rcd_trace_tile(tile_vertical, tile_horizontal, "vh", VH_Dir, DT_RCD_TILESIZE * DT_RCD_TILESIZE);'),
+    # NOTE: do not instrument `rcd.c:205`'s loop. A call in that body removes the SLP
+    # vectorisation that its lane-keyed lowering is a property of, so the instrumented build's
+    # `bufferH` is uniformly `hp7` and measures nothing (`cref/probe/hsolve.py`). The lane map is
+    # decided by score instead (`cref/probe/hmap2.py`).
     ('lpf', '        // STEP 3: Populate the green channel at blue and red CFA positions',
      '        rcd_trace_tile(tile_vertical, tile_horizontal, "lpf", lpf, DT_RCD_TILESIZE * DT_RCD_TILESIZE / 2);'),
     ('g', '        // STEP 4: Populate the red and blue channels',

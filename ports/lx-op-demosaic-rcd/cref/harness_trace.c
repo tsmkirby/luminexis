@@ -56,7 +56,7 @@ static inline float interpolatef(const float a, const float b, const float c)
 {
   return a * (b - c) + c;
 }
-static void *dt_alloc_align_float(size_t n) { return _aligned_malloc(n * sizeof(float), 64); }
+static void *dt_alloc_align_float(size_t n) { return _aligned_recalloc(NULL, n, sizeof(float), 64); }
 static void *dt_calloc_align_float(size_t n) { return _aligned_recalloc(NULL, n, sizeof(float), 64); }
 static void dt_free_align(void *p) { _aligned_free(p); }
 static void dt_iop_image_copy_by_size(float *dst, const float *src, size_t w, size_t h, int ch)
@@ -77,6 +77,26 @@ static void rcd_trace_tile(int tv, int th, const char *name, const float *buf, s
   snprintf(path, sizeof path, "%s/%s.f32", rcd_trace_dir, name);
   FILE *f = fopen(path, "wb");
   if (!f) { fprintf(stderr, "cannot write %s\n", path); return; }
+  fwrite(buf, sizeof(float), n, f);
+  fclose(f);
+}
+
+// One row of a plane that is rebuilt every iteration of an outer loop. `rcd.c:205`'s `bufferH` is
+// declared inside step 1.2, so it cannot be dumped after the fact; this writes the row the loop
+// just finished into its own place in a plane-sized file.
+static void rcd_trace_row(int tv, int th, int row, const char *name, const float *buf, size_t n)
+{
+  if (!rcd_trace_dir || tv != rcd_trace_tv || th != rcd_trace_th) return;
+  char path[4096];
+  snprintf(path, sizeof path, "%s/%s.f32", rcd_trace_dir, name);
+  FILE *f = fopen(path, "r+b");
+  if (!f) {
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "cannot write %s\n", path); return; }
+    float zero = 0.0f;
+    for (size_t i = 0; i < n * DT_RCD_TILESIZE; i++) fwrite(&zero, sizeof(float), 1, f);
+  }
+  fseek(f, (long)row * (long)n * 4, SEEK_SET);
   fwrite(buf, sizeof(float), n, f);
   fclose(f);
 }
