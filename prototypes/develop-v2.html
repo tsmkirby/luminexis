@@ -42,7 +42,7 @@ button,input,select{font:inherit;color:inherit}
 svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .stage{grid-column:1;grid-row:2;position:relative;background:var(--surround);overflow:hidden;min-height:0;transition:background .18s var(--ease)}
 /* Wide layout (ultrawide, aspect > 1.9): instruments and the river move into a left column; the photo gets the full height. */
-.app.wide{grid-template-columns:320px minmax(0,1fr) 344px;grid-template-rows:48px minmax(0,1fr)}
+.app.wide{grid-template-columns:344px minmax(0,1fr) 344px;grid-template-rows:48px minmax(0,1fr)}
 .app.wide .stage{grid-column:2;grid-row:2}
 .app.wide .side{grid-column:3;grid-row:2}
 .app.wide .deck{grid-column:1;grid-row:2;display:flex;flex-direction:column;border-top:0;border-right:1px solid var(--line);min-height:0}
@@ -425,6 +425,8 @@ function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("
 const toneRib=$("#toneRib"), hueRib=$("#hueRib"); let hoverZone=null, hoverBand=null, mode="s";
 function ribSize(c){const w=Math.max(100,Math.round(c.getBoundingClientRect().width)), h=$("#app").classList.contains("wide")?72:50; if(c.width!==w*2){c.width=w*2;c.height=h*2;} return [w,h];}
 const evX=(e,w)=>(e+8)/11.2*w;
+/* The colour strip starts at 337.5°, between magenta and red, so no band is split across the strip's ends. */
+const H0=337.5, hpos=h=>(((h-H0)%360)+360)%360/360;
 function drawRibbons(){if(!SY) return; const s=preview||st;
   if(probeIdx!==null&&probeIdx<N){probeEV=Math.log2(Math.max(SY[probeIdx],1e-7)/0.18); probeHue=CHR[probeIdx]>0.05?HUE[probeIdx]:null;}
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
@@ -444,14 +446,14 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
   if(lo>N/400){c.fillStyle="#4f8cff"; c.fillRect(0,0,3,h);} if(hi>N/400){c.fillStyle="#ff6a5c"; c.fillRect(w-3,0,3,h);}
   if(probeEV!==null){const px=Math.max(1,Math.min(w-1,evX(probeEV,w))); c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
   [w,h]=ribSize(hueRib); c=hueRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
-  const hb=new Float32Array(180); for(let i=0;i<N;i+=3){const r=CHR[i]; if(r>0.04) hb[Math.min(179,(HUE[i]/2)|0)]+=r;} let hm=0; for(const v of hb) hm=Math.max(hm,v);
-  for(let x=0;x<w;x+=1){c.fillStyle=`hsl(${x/w*360},55%,26%)`; c.fillRect(x,h-7,1.5,7);}
-  if(hoverBand!==null){const bx=BANDS[hoverBand].h/360*w; c.fillStyle="rgba(255,255,255,.08)"; c.fillRect(bx-w/16,0,w/8,h-7);}
+  const hb=new Float32Array(180); for(let i=0;i<N;i+=3){const r=CHR[i]; if(r>0.04) hb[Math.min(179,(hpos(HUE[i])*180)|0)]+=r;} let hm=0; for(const v of hb) hm=Math.max(hm,v);
+  for(let x=0;x<w;x+=1){c.fillStyle=`hsl(${(x/w*360+H0)%360},55%,26%)`; c.fillRect(x,h-7,1.5,7);}
+  if(hoverBand!==null){const bx=hpos(BANDS[hoverBand].h)*w; c.fillStyle="rgba(255,255,255,.08)"; c.fillRect(bx-w/16,0,w/8,h-7);}
   c.beginPath(); c.moveTo(0,h-7); for(let x=0;x<180;x++) c.lineTo((x+.5)/180*w,h-7-Math.sqrt(hb[x]/(hm||1))*(h-14)); c.lineTo(w,h-7); c.closePath();
   c.fillStyle="rgba(236,236,236,.14)"; c.fill(); c.strokeStyle="rgba(236,236,236,.5)"; c.stroke();
-  if(probeHue!==null){const px=probeHue/360*w; c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
+  if(probeHue!==null){const px=hpos(probeHue)*w; c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
   const arr=s[mode==="h"?"mh":mode==="l"?"ml":"ms"];
-  BANDS.forEach((b,i)=>{const x=b.h/360*w+(i===0?10:0), v=arr[i], y=(h-7)/2-v/100*((h-7)/2-7);
+  BANDS.forEach((b,i)=>{const x=hpos(b.h)*w, v=arr[i], y=(h-7)/2-v/100*((h-7)/2-7);
     c.fillStyle=b.c; c.beginPath(); c.arc(x,y,hoverBand===i?6.5:5,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke(); c.lineWidth=1;
     if(v){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText((v>0?"+":"")+v,x+9,y-6);}});
 }
@@ -464,7 +466,7 @@ toneRib.onpointerdown=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.cl
 toneRib.onpointerup=()=>{if(!ribDrag) return; const z=ZONES[ribDrag.z]; ribDrag=null; commit(`${z.n} ${fmt(z.k,st[z.k])}`);};
 toneRib.ondblclick=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z>=0){setVal(ZONES[z].k,0); commit(ZONES[z].n+" reset");}};
 document.querySelectorAll("#hueModes button").forEach(b=>b.onclick=()=>{mode=b.dataset.m; document.querySelectorAll("#hueModes button").forEach(x=>x.setAttribute("aria-pressed",x===b)); drawRibbons(); syncUI();});
-function bandAt(x,w){let best=null,bd=24; BANDS.forEach((b,i)=>{const d=Math.abs(b.h/360*w+(i===0?10:0)-x); if(d<bd){bd=d;best=i;}}); return best;}
+function bandAt(x,w){let best=null,bd=24; BANDS.forEach((b,i)=>{const d=Math.abs(hpos(b.h)*w-x); if(d<bd){bd=d;best=i;}}); return best;}
 hueRib.onpointermove=e=>{const r=hueRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, f=e.altKey?.25:1; st[ribDrag.k][ribDrag.b]=Math.max(-100,Math.min(100,Math.round(ribDrag.v+dy*1.4*f))); paint(); return;}
   const b=bandAt(e.clientX-r.left,r.width); if(b!==hoverBand){hoverBand=b; drawRibbons(); rangeOn&&b!==null?maskBand([b]):clearMask();}};
 hueRib.onpointerleave=()=>{if(!ribDrag){hoverBand=null; drawRibbons(); clearMask();}};

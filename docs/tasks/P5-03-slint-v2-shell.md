@@ -20,7 +20,7 @@ layer, live swaps, the P4-16 GPU route).
   - the deck: a compact **tone strip and colour strip side by side** above a **full-width edit river** with the photo
     roll at its right end.
 - **The wide layout.** When the window aspect is > 1.9 and the width ≥ 2200 px, the strips and a **vertical** river move
-  into a 320 px left column and the pills move into the top bar (measured in the prototype at 2560×1080 and 3440×1440).
+  into a 344 px left column (matching the right column) and the pills move into the top bar (measured in the prototype at 2560×1080 and 3440×1440).
 - **Wire existing features into the new chrome:**
   - the Basic sliders (with changed-dots, typed values, double-click reset, Alt fine steps);
   - WB presets;
