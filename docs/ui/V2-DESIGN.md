@@ -155,3 +155,26 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
   - One mapping (`photo::ev_position` in lx-app; `evU`/`uEv` in the prototype) drives the histogram bins, the zone
     edges, the hover marker and the probe.
   - The narrow Exposure and Highlights zones are no longer slivers, and full labels fit.
+- **Colour strip direct manipulation** (owner, 2026-12-15; prototyped in `prototypes/develop-v2.html`):
+  - **Drag a band's dot:**
+    - **up/down = luminance;**
+    - **left/right = hue, moving toward the neighbouring band in that direction.** ±100 means all the way to the
+      neighbour: red +100 becomes orange, red −100 becomes magenta.
+    - The direction locks after 5 px.
+  - **Mouse wheel over a band, or Shift+drag in any direction = saturation.** Alt = fine. Double-click = reset.
+  - **The dot shows the band's total change:**
+    - its x is the hue shift, with a dashed tether back to its home position;
+    - its y is the luminance;
+    - its fill is the band's resulting colour (hue, saturation and luminance applied);
+    - saturation is a **ring** around the dot, filled 0–100% of a turn: clockwise and bright for +, counter-clockwise
+      and grey for −.
+  - The readout ("H+20 S+35 L−10") shows on hover or drag.
+  - The **S/H/L mode buttons are removed**; direct manipulation covers all three, and "Precise values" keeps numeric
+    entry.
+  - **The Colour panel's eight band blocks** show the same resulting colour and deltas.
+  - **Hue model change:** a band's hue shift is now a fraction of the angular distance to its neighbour, not a fixed
+    ±60°. The real app's mapping to darktable (`lx-semantic` mixer → colorequal hue) must follow, calibrated like the
+    wheel.
+  - **App build:** queued after priority 1 (P5-09/P5-04), as one item, under the serial rule.
+  - **Open question for the owner:** on the photo, colour touch stays drag ↔ = saturation, Ctrl = hue,
+    Shift = luminance, unless the owner wants it to mirror the strip.

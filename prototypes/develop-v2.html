@@ -261,7 +261,7 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
   <section class="deck">
     <div class="ribbons">
       <div class="rib"><div class="lab"><b>Tone</b><span>drag ↕</span></div><canvas id="toneRib" aria-label="Tone ribbon"></canvas></div>
-      <div class="rib"><div class="lab"><b>Colour</b><div class="modes" id="hueModes"><button data-m="s" aria-pressed="true" title="Saturation">S</button><button data-m="h" aria-pressed="false" title="Hue (or hold Ctrl)">H</button><button data-m="l" aria-pressed="false" title="Luminance (or hold Shift)">L</button></div></div><canvas id="hueRib" aria-label="Colour ribbon"></canvas></div>
+      <div class="rib"><div class="lab"><b>Colour</b><span title="Drag a dot: up/down luminance, left/right hue toward the neighbouring colour. Mouse wheel or Shift+drag: saturation. Alt: fine. Double-click: reset.">drag · wheel</span></div><canvas id="hueRib" aria-label="Colour ribbon"></canvas></div>
     </div>
     <div class="riverband">
       <div class="rlab" title="Scrub to preview a past state · click to return to it · S pins a snapshot"><b>Edit river</b><span>scrub · click · S pin</span></div>
@@ -314,8 +314,8 @@ function render(s,out,keep){
       a+=(g.S[0]*ws+g.M[0]*wm+g.H[0]*wh)*m; c2+=(g.S[1]*ws+g.M[1]*wm+g.H[1]*wh)*m;}
     let f=sat*cp.ins, lg=1;
     if(mixOn&&rc>0.015){let h=Math.atan2(c2,a)*57.29578; if(h<0)h+=360; const gate=Math.min(1,(rc-0.015)/0.12); let dh=0,ds=0,dl=0;
-      for(const [bi,w] of bandW(h)){dh+=w*s.mh[bi];ds+=w*s.ms[bi];dl+=w*s.ml[bi];}
-      if(dh){const ang=dh*0.6*gate*0.0174533, ca=Math.cos(ang), sa=Math.sin(ang), a2=a*ca-c2*sa; c2=a*sa+c2*ca; a=a2;}
+      for(const [bi,w] of bandW(h)){dh+=w*hueShiftDeg(bi,s.mh[bi]);ds+=w*s.ms[bi];dl+=w*s.ml[bi];}
+      if(dh){const ang=dh*gate*0.0174533, ca=Math.cos(ang), sa=Math.sin(ang), a2=a*ca-c2*sa; c2=a*sa+c2*ca; a=a2;}
       f*=1+ds/100*gate; lg=Math.pow(2,dl/100*0.9*gate);}
     if(vib) f*=1+vib*(1-Math.min(1,rc*2.6));
     a*=f; c2*=f; const mm=m*lg, gb=c2/0.8660254; r=mm+2*a/3; const s2=3*mm-r; gg=(s2+gb)/2; b=(s2-gb)/2;
@@ -414,7 +414,7 @@ function buildCards(){
   $("#wbsel").onchange=e=>{const v=WB[e.target.value]; if(!v) return; st.temp=v[0]; st.tint=v[1]; st.wb=e.target.value; paint(); commit("White balance · "+e.target.value);};
   LIGHT.forEach(k=>slider(light,k));
   const col=card("colour","Colour",true); COLOUR.forEach(k=>slider(col,k));
-  const mx=document.createElement("div"); mx.innerHTML=`<div class="note">Mixer · drag sideways on the photo (Ctrl hue, Shift luminance, Alt fine) or drag a band in the colour strip</div><div class="chips8" id="chips8"></div>`; col.appendChild(mx);
+  const mx=document.createElement("div"); mx.innerHTML=`<div class="note">Mixer · drag a band in the colour strip (↕ luminance, ↔ hue, wheel or Shift saturation) or drag on the photo</div><div class="chips8" id="chips8"></div>`; col.appendChild(mx);
   const ren=card("render","Rendering",false); const seg=document.createElement("div"); seg.className="seg"; seg.id="charseg";
   seg.innerHTML=CHARS.map(c=>`<button data-c="${c.id}" title="${c.d}">${c.n}</button>`).join(""); ren.appendChild(seg);
   seg.onclick=e=>{const b=e.target.closest("button"); if(!b) return; st.char=b.dataset.c; paint(); commit("Character · "+CHARS.find(c=>c.id===st.char).n);};
@@ -424,7 +424,7 @@ function buildCards(){
 }
 function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("#wbsel"); if(ws) ws.value=s.wb;
   document.querySelectorAll("#charseg button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.c===s.char));
-  const arr=s[mode==="h"?"mh":mode==="l"?"ml":"ms"]; $("#chips8").innerHTML=BANDS.map((b,i)=>`<div style="background:${b.c};opacity:${arr[i]?1:.5}" title="${b.n}">${arr[i]?(arr[i]>0?"+":"")+arr[i]:""}</div>`).join("");
+  $("#chips8").innerHTML=BANDS.map((b,i)=>{const on=s.mh[i]||s.ms[i]||s.ml[i], t=[s.mh[i]?"H"+(s.mh[i]>0?"+":"")+s.mh[i]:"",s.ms[i]?"S"+(s.ms[i]>0?"+":"")+s.ms[i]:"",s.ml[i]?"L"+(s.ml[i]>0?"+":"")+s.ml[i]:""].filter(Boolean); return `<div style="background:${bandColour(i,s)};opacity:${on?1:.55}" title="${b.n}${t.length?" · "+t.join(" "):""}">${t.length?t.length>1?"●":t[0]:""}</div>`;}).join("");
   const sumL=LIGHT.filter(k=>Math.abs(s[k])>1e-9).map(k=>`${CTRL[k][0]} ${fmt(k,s[k])}`), sumC=COLOUR.filter(k=>s[k]).map(k=>`${CTRL[k][0]} ${fmt(k,s[k])}`);
   const nm=["ms","mh","ml"].reduce((a,k)=>a+s[k].filter(v=>v).length,0); if(nm) sumC.push(`Mixer ${nm}`);
   const set=(id,arr2,def)=>{const c=$("#card-"+id); const x=c.querySelector(".sum"); x.textContent=arr2.length?arr2.join(" · "):def; x.classList.toggle("has",!!arr2.length); c.querySelector(".badge").textContent=arr2.length||"";};
@@ -442,6 +442,13 @@ const evX=(e,w)=>evU(e)*w;
 const BC=BANDS.map(b=>b.h).concat([360]);
 function hpos(h){h=((h%360)+360)%360; for(let k=0;k<8;k++){if(h>=BC[k]&&h<BC[k+1]){const t=(h-BC[k])/(BC[k+1]-BC[k]); return ((k+0.5+t)/8)%1;}} return 0.5/8;}
 function hinv(p){const u=p*8-0.5, k=Math.floor(u), t=u-k, kk=((k%8)+8)%8; return (BC[kk]+t*(BC[kk+1]-BC[kk]))%360;}
+/* Colour strip direct manipulation (owner, 2026-12-15): drag a band dot up/down = luminance, left/right = hue toward the
+   neighbouring band in that direction (±100 = all the way to the neighbour), mouse wheel or Shift+drag = saturation.
+   The dot shows the band's resulting colour and position; saturation is a ring around it. The Colour panel's band
+   blocks show the same resulting colour. */
+function hueShiftDeg(i,v){if(!v) return 0; const n=BANDS[(i+(v>0?1:7))%8].h, d=v>0?((n-BANDS[i].h+360)%360):-((BANDS[i].h-n+360)%360); return d*Math.abs(v)/100;}
+function bandColour(i,s){const hh=BANDS[i].h+hueShiftDeg(i,s.mh[i]); const sat=Math.max(0,Math.min(100,80*(1+s.ms[i]/100))); const lum=Math.max(12,Math.min(88,62+s.ml[i]*0.22)); return `hsl(${(hh+360)%360},${sat}%,${lum}%)`;}
+let satActive=null;
 function drawRibbons(){if(!SY) return; const s=preview||st;
   if(probeXY&&probeXY[0]<W&&probeXY[1]<H){const sm=sampleAt(probeXY[0],probeXY[1]); probeEV=sm.ev; probeHue=sm.hue;}
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
@@ -467,10 +474,15 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
   c.beginPath(); c.moveTo(0,h-7); for(let x=0;x<180;x++) c.lineTo((x+.5)/180*w,h-7-Math.sqrt(hb[x]/(hm||1))*(h-14)); c.lineTo(w,h-7); c.closePath();
   c.fillStyle="rgba(236,236,236,.14)"; c.fill(); c.strokeStyle="rgba(236,236,236,.5)"; c.stroke();
   if(probeHue!==null){const px=hpos(probeHue)*w; c.fillStyle="#ffffff"; c.fillRect(px-1,0,2,h); c.beginPath(); c.moveTo(px-4,h); c.lineTo(px+4,h); c.lineTo(px,h-6); c.fill();}
-  const arr=s[mode==="h"?"mh":mode==="l"?"ml":"ms"];
-  BANDS.forEach((b,i)=>{const x=hpos(b.h)*w, v=arr[i], y=(h-7)/2-v/100*((h-7)/2-7);
-    c.fillStyle=b.c; c.beginPath(); c.arc(x,y,hoverBand===i?6.5:5,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke(); c.lineWidth=1;
-    if(v){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText((v>0?"+":"")+v,x+9,y-6);}});
+  BANDS.forEach((b,i)=>{const x=hpos(b.h)*w+s.mh[i]/100*(w/8), y=(h-7)/2-s.ml[i]/100*((h-7)/2-9), r=hoverBand===i?6.5:5;
+    if(s.mh[i]){c.strokeStyle="rgba(255,255,255,.25)"; c.setLineDash([2,3]); c.beginPath(); c.moveTo(hpos(b.h)*w,(h-7)/2); c.lineTo(x,y); c.stroke(); c.setLineDash([]);}
+    c.fillStyle=bandColour(i,s); c.beginPath(); c.arc(x,y,r,0,7); c.fill(); c.strokeStyle="#0c0c0c"; c.lineWidth=2; c.stroke();
+    const sv=s.ms[i]; if(sv||satActive===i){const R=r+4, f=Math.abs(sv)/100, a0=-Math.PI/2;
+      c.lineWidth=satActive===i?2.5:1.75; c.strokeStyle="rgba(255,255,255,.14)"; c.beginPath(); c.arc(x,y,R,0,7); c.stroke();
+      if(f){c.strokeStyle=sv>0?"#ececec":"#7d7d7d"; c.beginPath(); c.arc(x,y,R,a0,a0+(sv>0?1:-1)*f*2*Math.PI,sv<0); c.stroke();}}
+    c.lineWidth=1;
+    const parts=[s.mh[i]?`H${s.mh[i]>0?"+":""}${s.mh[i]}`:"",s.ms[i]?`S${s.ms[i]>0?"+":""}${s.ms[i]}`:"",s.ml[i]?`L${s.ml[i]>0?"+":""}${s.ml[i]}`:""].filter(Boolean);
+    if(parts.length&&(hoverBand===i||(ribDrag&&ribDrag.b===i)||satActive===i)){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText(parts.join(" "),Math.min(x+12,w-c.measureText(parts.join(" ")).width-2),Math.max(2,y-14));}});
 }
 function zoneAt(x,w){const e=uEv(x/w); return ZONES.findIndex(z=>e>=z.a&&e<z.b);}
 let ribDrag=null;
@@ -480,14 +492,20 @@ toneRib.onpointerleave=()=>{if(!ribDrag){hoverZone=null; drawRibbons(); clearMas
 toneRib.onpointerdown=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z<0) return; toneRib.setPointerCapture(e.pointerId); ribDrag={z,y:e.clientY,v:st[ZONES[z].k]}; clearMask();};
 toneRib.onpointerup=()=>{if(!ribDrag) return; const z=ZONES[ribDrag.z]; ribDrag=null; commit(`${z.n} ${fmt(z.k,st[z.k])}`);};
 toneRib.ondblclick=e=>{const r=toneRib.getBoundingClientRect(), z=zoneAt(e.clientX-r.left,r.width); if(z>=0){setVal(ZONES[z].k,0); commit(ZONES[z].n+" reset");}};
-document.querySelectorAll("#hueModes button").forEach(b=>b.onclick=()=>{mode=b.dataset.m; document.querySelectorAll("#hueModes button").forEach(x=>x.setAttribute("aria-pressed",x===b)); drawRibbons(); syncUI();});
 function bandAt(x,w){let best=null,bd=24; BANDS.forEach((b,i)=>{const d=Math.abs(hpos(b.h)*w-x); if(d<bd){bd=d;best=i;}}); return best;}
-hueRib.onpointermove=e=>{const r=hueRib.getBoundingClientRect(); if(ribDrag){const dy=ribDrag.y-e.clientY, f=e.altKey?.25:1; st[ribDrag.k][ribDrag.b]=Math.max(-100,Math.min(100,Math.round(ribDrag.v+dy*1.4*f))); paint(); return;}
+hueRib.onpointermove=e=>{const r=hueRib.getBoundingClientRect(); if(ribDrag){const dx=e.clientX-ribDrag.x, dy=ribDrag.y-e.clientY, f=e.altKey?.25:1;
+    if(!ribDrag.k){if(Math.hypot(dx,dy)<5) return; ribDrag.k=Math.abs(dx)>Math.abs(dy)?"mh":"ml"; ribDrag.v=st[ribDrag.k][ribDrag.b];}
+    const d=ribDrag.k==="mh"?dx/(r.width/8)*100:ribDrag.k==="ms"?(dx+dy)*1.2:dy*1.4;
+    st[ribDrag.k][ribDrag.b]=Math.max(-100,Math.min(100,Math.round(ribDrag.v+d*f))); if(ribDrag.k==="ms") satActive=ribDrag.b; paint(); return;}
   const b=bandAt(e.clientX-r.left,r.width); if(b!==hoverBand){hoverBand=b; drawRibbons(); rangeOn&&b!==null?maskBand([b]):clearMask();}};
 hueRib.onpointerleave=()=>{if(!ribDrag){hoverBand=null; drawRibbons(); clearMask();}};
 hueRib.onpointerdown=e=>{const r=hueRib.getBoundingClientRect(), b=bandAt(e.clientX-r.left,r.width); if(b===null) return; hueRib.setPointerCapture(e.pointerId);
-  const m=e.ctrlKey?"h":e.shiftKey?"l":mode, key=m==="h"?"mh":m==="l"?"ml":"ms"; ribDrag={b,y:e.clientY,v:st[key][b],k:key}; clearMask();};
-hueRib.onpointerup=()=>{if(!ribDrag) return; const k=ribDrag.k, b=ribDrag.b; ribDrag=null; commit(`${BANDS[b].n} ${{ms:"sat",mh:"hue",ml:"lum"}[k]} ${st[k][b]>0?"+":""}${st[k][b]}`);};
+  const k=e.shiftKey?"ms":null; ribDrag={b,x:e.clientX,y:e.clientY,k,v:k?st[k][b]:0}; clearMask();};
+let wheelCommit=null;
+hueRib.onwheel=e=>{const r=hueRib.getBoundingClientRect(), b=bandAt(e.clientX-r.left,r.width); if(b===null) return; e.preventDefault();
+  st.ms[b]=Math.max(-100,Math.min(100,st.ms[b]-Math.sign(e.deltaY)*(e.altKey?1:5))); satActive=b; paint();
+  clearTimeout(wheelCommit); wheelCommit=setTimeout(()=>{satActive=null; commit(`${BANDS[b].n} sat ${st.ms[b]>0?"+":""}${st.ms[b]}`); drawRibbons();},600);};
+hueRib.onpointerup=()=>{if(!ribDrag) return; const k=ribDrag.k, b=ribDrag.b; ribDrag=null; satActive=null; if(!k){drawRibbons(); return;} commit(`${BANDS[b].n} ${{ms:"sat",mh:"hue",ml:"lum"}[k]} ${st[k][b]>0?"+":""}${st[k][b]}`);};
 function maskZone(zi){const z=ZONES[zi], oc=overlay.getContext("2d"), im=oc.createImageData(W,H), d=im.data;
   for(let i=0,j=3;i<N;i++,j+=4){const e=Math.log2(Math.max(SY[i],1e-7)/0.18); d[j]=Math.round((1-Math.exp(-((e-z.c)*(e-z.c))/1.8))*150);} oc.putImageData(im,0,0);}
 function maskBand(bs){const oc=overlay.getContext("2d"), im=oc.createImageData(W,H), d=im.data;
