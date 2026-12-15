@@ -116,6 +116,8 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
 impl Controller {
     pub(super) fn wire_shell(self: &Rc<Self>, ui: &MainWindow) {
         ui.set_tone_edges(model(tone_edges().to_vec()));
+        ui.set_tone_labels(model(TONE_CONTROLS.map(|id| spec(id).label.into()).to_vec()));
+        ui.set_short_tone_labels(model(SHORT_ZONES.map(Into::into).to_vec()));
         let c = self.clone();
         ui.on_ribbon_hover(move |strip, i| c.hover_range(strip, i));
         let c = self.clone();
@@ -306,24 +308,14 @@ impl Controller {
                 self.grade_handles.set_row_data(n, handle);
             }
         }
-        ui.set_tone_values(model(
-            TONE_CONTROLS
-                .map(|id| (st.get(id) / spec(id).max) as f32)
-                .to_vec(),
-        ));
-        ui.set_tone_labels(model(
-            TONE_CONTROLS
-                .iter()
-                .zip(SHORT_ZONES)
-                .map(|(&id, short)| {
-                    if st.get(id) == spec(id).neutral {
-                        short.into()
-                    } else {
-                        format!("{short} {}", format_value(id, st.get(id))).into()
-                    }
-                })
-                .collect(),
-        ));
+        let values = TONE_CONTROLS.map(|id| (st.get(id) / spec(id).max) as f32);
+        if !ui.get_tone_values().iter().eq(values) {
+            ui.set_tone_values(model(values.to_vec()));
+        }
+        let readouts = TONE_CONTROLS.map(|id| slint::SharedString::from(format_value(id, st.get(id))));
+        if !ui.get_tone_readouts().iter().eq(readouts.iter().cloned()) {
+            ui.set_tone_readouts(model(readouts.to_vec()));
+        }
     }
 
     pub(super) fn update_fit(&self) {
@@ -404,8 +396,8 @@ impl Controller {
         i.shell.analysed = Arc::downgrade(&done.frame);
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_tone_density(model(done.tone));
-            ui.set_hue_density(model(done.hue));
+            ui.set_tone_density(Image::from_rgba8(done.tone));
+            ui.set_hue_density(Image::from_rgba8(done.hue));
             ui.set_wheel_image(Image::from_rgba8(done.wheel));
             if ui.get_clipping_on() {
                 if let Some(mask) = done.clipping {
@@ -790,16 +782,6 @@ impl Controller {
         let restored = previous.as_ref().map(|history| history.current());
         i.history = Some(previous.unwrap_or_else(|| History::new(i.state.clone(), same_edit)));
         i.shell.active_photo = Some(n);
-        let title = i.shell.roll[n]
-            .0
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        i.file_name.clone_from(&title);
-        drop(i);
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_file_name(title.into());
-        }
         restored
     }
 

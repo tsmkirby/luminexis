@@ -92,11 +92,6 @@ fn basic_controls_bound_through_semantic_layer() {
     let raw = PathBuf::from(lx_app::DEFAULT_RAW);
     assert!(raw.is_file(), "corpus file missing");
     let raw_sha = sha(&raw);
-    // SAFETY: set before the worker renders anything; nothing else reads the environment concurrently.
-    unsafe {
-        std::env::set_var("LX_FIT_PX", "400");
-        std::env::set_var("LX_KEEP_FLOAT", "1");
-    }
     let mut h = Headless::new().expect("headless");
     h.load_and_wait(&raw, T).expect("load");
     h.render();
@@ -291,7 +286,6 @@ fn basic_controls_bound_through_semantic_layer() {
     h.ui.set_cmd_open(false);
 
     // ---- screenshots at fit size
-    unsafe { std::env::set_var("LX_FIT_PX", "1600") };
     let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");
     for (id, v) in [
         (ControlId::Exposure, 0.5),
@@ -303,7 +297,7 @@ fn basic_controls_bound_through_semantic_layer() {
     ] {
         set(&mut h, id, v);
     }
-    assert_eq!(h.ctrl.last_frame_px().0, 1600);
+    assert_eq!(h.ctrl.last_frame_px(), (1217, 814));
     h.ui.invoke_focus_keys();
     h.ui.set_preset_open(false); // the "balance" command above opened the list
     let basic = h.render();

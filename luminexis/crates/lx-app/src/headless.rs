@@ -50,7 +50,7 @@ impl Headless {
         window.set_size(PhysicalSize::new(width, height));
         ui.show().map_err(|e| e.to_string())?;
         let log = data_dir().join("latency.log");
-        let ctrl = Controller::new(&ui, default_paths(), Some(log));
+        let ctrl = Controller::new_offscreen(&ui, default_paths(), Some(log));
         ui.invoke_focus_keys();
         let buf = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
         Ok(Self { ui, ctrl, window, buf, size: (width, height) })
@@ -204,7 +204,7 @@ pub fn run_screenshots(out: &Path, raw: &Path) -> Result<Shots, String> {
 
 /// Capture the accepted shell at three sizes plus the two requested interactions.
 pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
-    use lx_semantic::mixer::has_colour;
+    use crate::photo::{TouchSample, pixel};
     use slint::{Model, platform::Key};
 
     if std::env::var_os("LX_FIT_PX").is_some() {
@@ -236,7 +236,7 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         }
         let photo_percent = 100.0 * pw * ph / (w * height) as f32;
         report.push_str(&format!("{w}x{height}: photo {pw:.1}x{ph:.1} ({photo_percent:.2}%), render {fw}x{fh}\n"));
-        write_png_at(&dir.join(format!("p5-03-{w}x{height}.png")), &rgb, h.size)?;
+        write_png_at(&dir.join(format!("p5-05-{w}x{height}.png")), &rgb, h.size)?;
     }
 
     h.resize(W, H);
@@ -252,26 +252,34 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         return Err("Compare renders differ from the main Fit size".into());
     }
     let rgb = h.render();
-    write_png_at(&dir.join("p5-03-compare.png"), &rgb, h.size)?;
+    write_png_at(&dir.join("p5-05-compare.png"), &rgb, h.size)?;
     h.key("r", true); h.key("r", false);
     if h.ui.get_compare_open() { return Err("R did not close Compare".into()); }
 
     let photo = h.ctrl.last_float().ok_or("missing screenshot frame")?;
     let (x0, y0, w, height) = (h.ui.get_photo_x(), h.ui.get_photo_y(), h.ui.get_photo_w(), h.ui.get_photo_h());
+    let sample = TouchSample::from_size(h.ui.get_touch_sample()).unwrap_or_default();
+    let shift = h.ctrl.state().hue_shift();
     let mut position = None;
     'find: for y in [0.32, 0.21, 0.46, 0.65, 0.78] {
         for x in [0.43, 0.32, 0.54, 0.21, 0.65, 0.76] {
             let p = ((x * photo.w as f32) as u32, (y * photo.h as f32) as u32);
-            if has_colour(crate::photo::pixel(&photo, p)) { position = Some((x, y)); break 'find; }
+            if sample.read(p, (photo.w, photo.h), shift, |at| pixel(&photo, at).try_into().unwrap()).colour.is_some() {
+                position = Some((x, y));
+                break 'find;
+            }
         }
     }
     let (x, y) = position.ok_or("no chromatic pixel for the colour-touch shot")?;
     let (x, y) = (x0 + x * w, y0 + y * height);
+    h.pointer_move(x, y);
+    let rgb = h.render();
+    write_png_at(&dir.join("p5-05-hover.png"), &rgb, h.size)?;
     h.pointer_down(x, y);
     h.pointer_move(x + 64.0, y);
     h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current() && h.ui.get_colour_dragging())?;
     let rgb = h.render();
-    write_png_at(&dir.join("p5-03-colourtouch.png"), &rgb, h.size)?;
+    write_png_at(&dir.join("p5-05-colourtouch.png"), &rgb, h.size)?;
     h.key_special(Key::Escape, true);
     h.key_special(Key::Escape, false);
     h.pointer_up(x + 64.0, y);

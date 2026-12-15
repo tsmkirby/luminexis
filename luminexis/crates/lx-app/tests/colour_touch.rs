@@ -80,6 +80,8 @@ fn colour_touch_uses_the_full_fit_preview() {
     let raw = PathBuf::from(lx_app::DEFAULT_RAW);
     let original = sha(&raw);
     let mut h = Headless::new().expect("headless");
+    // This suite checks the calibrated single-pixel Mixer response.
+    h.ui.set_touch_sample(1);
     h.load_and_wait(&raw, T).expect("load");
     h.render();
     let frame = h.ctrl.last_float().expect("float frame");
@@ -135,6 +137,7 @@ fn colour_touch_uses_the_full_fit_preview() {
             }
             if cool >= mixer::KEEP_MIN
                 && cool >= other
+                && chroma < gate
                 && cast.as_ref().map(|h| chroma > h.chroma).unwrap_or(true)
             {
                 cast = Some(hit);
@@ -174,7 +177,7 @@ fn colour_touch_uses_the_full_fit_preview() {
         .copied()
         .max_by(|a, b| a.chroma.partial_cmp(&b.chroma).unwrap())
         .expect("fabric");
-    let cast = cast.expect("no cyan/blue pixel on the fit render");
+    let cast = cast.expect("no near-neutral cool pixel on the fit render");
     let grey_at = (
         ((0.50 * frame.w as f32) as u32).min(frame.w - 1),
         ((0.52 * frame.h as f32) as u32).min(frame.h - 1),
@@ -554,7 +557,7 @@ fn colour_touch_uses_the_full_fit_preview() {
 
     // Silver and grey: the message, and no edit. Saturated fabric was the drag above.
     let still = h.ctrl.state();
-    for (name, at) in [("silver", neutral), ("grey", grey_at)] {
+    for (name, at) in [("silver", neutral), ("grey", grey_at), ("cool cast", (cast.x, cast.y))] {
         let (nx, ny) = screen(&h, &frame, at);
         press(&h, nx, ny);
         h.pointer_move(nx + 40.0, ny);

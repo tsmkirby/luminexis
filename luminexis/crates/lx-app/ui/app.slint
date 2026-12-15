@@ -145,7 +145,8 @@ export component MainWindow inherits Window {
     out property <length> river-y: river.absolute-position.y;
     out property <length> wheel-x: live-wheel.dial-x;
     out property <length> wheel-y: live-wheel.dial-y;
-    out property <bool> instruments-ready: root.tone-density.length > 0 && root.hue-density.length > 0;
+    out property <length> wide-rail-width: root.left-width;
+    out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     property <bool> light-open: true;
     property <bool> colour-open: true;
     in property <string> light-summary;
@@ -153,11 +154,13 @@ export component MainWindow inherits Window {
     in property <int> light-changed;
     in property <int> colour-changed;
     in property <int> rendering-changed;
-    in property <[float]> tone-density;
+    in property <image> tone-density;
     in property <[float]> tone-edges;
     in property <[float]> tone-values;
     in property <[string]> tone-labels;
-    in property <[float]> hue-density;
+    in property <[string]> short-tone-labels;
+    in property <[string]> tone-readouts;
+    in property <image> hue-density;
     in property <image> wheel-image;
     in property <[GradeHandle]> grade-handles;
     in property <[RiverNode]> river-nodes;
@@ -211,7 +214,11 @@ export component MainWindow inherits Window {
         if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
     }
     in property <bool> has-image;
-    in property <string> file-name;
+    in property <string> camera-title;
+    in-out property <int> touch-sample: 3;
+    in property <string> settings-message;
+    property <bool> settings-open;
+    callback touch-sample-selected(int);
     in property <string> render-state: "Loading";
     in property <string> zoom-text: "Fit";
     in property <string> latency-text;
@@ -243,6 +250,12 @@ export component MainWindow inherits Window {
     in property <string> probe-tone;
     in property <string> probe-hue;
     in property <string> probe-clip;
+    in property <bool> probe-visible;
+    in property <int> tone-probe-zone: -1;
+    in property <int> colour-probe-band: -1;
+    in property <float> tone-marker;
+    in property <float> colour-marker;
+    in property <string> touch-mix;
     property <bool> probe-keyboard;
     in-out property <bool> mini-open;
     in property <[int]> mini-rows;
@@ -287,6 +300,7 @@ export component MainWindow inherits Window {
     callback rendering-typed(int, string);
 
     callback probe-hover(float, float);
+    callback probe-leave();
     callback probe-open(float, float);
     callback probe-move(int, int);
     callback canvas-press(float, float, float, float, bool, bool);
@@ -366,6 +380,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (root.settings-open && e.text == Key.Escape) { root.settings-open = false; return accept; }
             if (e.text == Key.Alt) { return accept; }
             if (root.compare-open) {
                 if (e.text == Key.Escape) { root.compare-close-requested(); return accept; }
@@ -444,14 +459,17 @@ export component MainWindow inherits Window {
             if (e.text == "\\") { root.before-key(false); return accept; }
             reject
         }
-        Rectangle {
+        top-bar := Rectangle {
             x: 0px; y: 0px; width: root.width;
             height: Tokens.top-h; background: Tokens.bg-bar;
+            property <length> command-width: root.width < 1400px ? 170px : 276px;
+            property <length> render-width: root.width < 1400px ? 108px : 180px;
+            property <length> header-gap: root.wide ? 10px : 12px;
+            property <length> controls-width: 221px + self.command-width + self.render-width + 4 * self.header-gap;
             Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
             HorizontalLayout {
-                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                padding-left: 18px; padding-right: 14px; spacing: root.wide ? 10px : 12px;
-                alignment: stretch;
+                x: 0px; y: 0px; width: root.wide ? top-pills.x - 10px : parent.width - parent.controls-width;
+                height: parent.height; padding-left: 18px; padding-right: 10px; spacing: parent.header-gap;
                 Rectangle {
                     width: 110px;
                     Rectangle {
@@ -467,23 +485,20 @@ export component MainWindow inherits Window {
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
-                    Text { text: root.file-name; font-size: 13px; color: Tokens.text; overflow: elide; }
-                }
-                if root.wide: Rectangle {
-                    width: top-pills.preferred-width;
-                    top-pills := StagePills {
-                        y: 10px; width: self.preferred-width;
-                        split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
-                        compare: root.compare-open; range: root.range-on; surround: root.surround;
-                        action(n) => { root.stage-action(n); }
+                    Text {
+                        text: root.camera-title; font-size: 13px; color: Tokens.text; overflow: elide;
                     }
                 }
+            }
+            HorizontalLayout {
+                x: parent.width - self.width; y: 0px; width: parent.controls-width; height: parent.height;
+                padding-right: 14px; spacing: parent.header-gap;
                 Rectangle {
                     width: 69px;
                     Pill { y: 10px; label: "● Global"; enabled: false; }
                 }
                 Rectangle {
-                    width: root.width < 1400px ? 170px : 276px;
+                    width: top-bar.command-width;
                     Pill {
                         y: 9px; width: parent.width; height: 30px; rounded: false;
                         label: root.width < 1400px ? "Command" : "Type a change: shadows +20";
@@ -491,7 +506,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    width: root.width < 1400px ? 108px : 180px;
+                    width: top-bar.render-width;
                     Rectangle {
                         x: 0px; width: 6px; height: 6px; y: (parent.height - 6px) / 2; border-radius: 3px;
                         background: root.render-state == "Ready" ? #58c486 : Tokens.text-disabled;
@@ -503,12 +518,27 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
+                    width: 68px;
+                    Pill {
+                        y: 10px; label: "Settings"; rounded: false; selected: root.settings-open;
+                        activated => { root.settings-open = !root.settings-open; keys.focus(); }
+                    }
+                }
+                Rectangle {
                     width: 70px;
                     Pill {
                         y: 10px; label: "Focus"; key-label: "F"; rounded: false; selected: root.focus-mode;
                         activated => { root.focus-mode = !root.focus-mode; keys.focus(); }
                     }
                 }
+            }
+            top-pills := StagePills {
+                x: root.left-width + (root.center-width - self.width) / 2;
+                y: 10px; width: self.preferred-width;
+                visible: root.wide;
+                split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
+                compare: root.compare-open; range: root.range-on; surround: root.surround;
+                action(n) => { root.stage-action(n); }
             }
         }
                     canvas := Rectangle {
@@ -560,10 +590,15 @@ export component MainWindow inherits Window {
                                 && self.mouse-y >= photo.y && self.mouse-y < photo.y + photo.height;
                             property <float> px: (self.mouse-x - photo.x) / photo.width;
                             property <float> py: (self.mouse-y - photo.y) / photo.height;
+                            changed has-hover => {
+                                if (!self.has-hover && !root.gesture-live) { root.probe-leave(); }
+                            }
                             pointer-event(e) => {
-                                if (e.kind == PointerEventKind.move && root.photo-mode == 1 && self.on-photo && !root.mini-open) {
-                                    root.probe-keyboard = false;
-                                    root.probe-hover(self.px, self.py);
+                                if (e.kind == PointerEventKind.move && !root.gesture-live && !root.mini-open) {
+                                    if (self.on-photo) {
+                                        root.probe-keyboard = false;
+                                        root.probe-hover(self.px, self.py);
+                                    } else { root.probe-leave(); }
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
@@ -580,23 +615,26 @@ export component MainWindow inherits Window {
                                 if (root.gesture-live && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                                     root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                                     root.canvas-release(true);
+                                    if (!self.on-photo || !self.has-hover) { root.probe-leave(); }
                                 }
-                                if (root.gesture-live && e.kind == PointerEventKind.cancel) { root.canvas-release(false); }
+                                if (root.gesture-live && e.kind == PointerEventKind.cancel) {
+                                    root.canvas-release(false); root.probe-leave();
+                                }
                             }
                         }
                         if root.has-image && root.photo-mode == 1 && !root.strip-open && !root.compare-open && !root.mini-open
                             && (root.probe-keyboard || (photo-touch.has-hover && photo-touch.on-photo)): Rectangle {
-                            width: 248px; height: 83px;
+                            width: 292px; height: probe-card.preferred-height;
                             property <length> ax: photo.x + photo.width * root.probe-x;
                             property <length> ay: photo.y + photo.height * root.probe-y;
                             x: clamp(ax + (ax + self.width + 16px > canvas.width ? -self.width - 16px : 16px), 0px, canvas.width - self.width);
                             y: clamp(ay + (ay + self.height + 16px > canvas.height ? -self.height - 16px : 16px), 0px, canvas.height - self.height);
                             background: #181818f5; border-color: Tokens.border; border-width: 1px; border-radius: 5px;
                             Rectangle { x: parent.ax - parent.x - 5px; y: parent.ay - parent.y - 5px; width: 10px; height: 10px; border-width: 1px; border-radius: 5px; border-color: white; }
-                            VerticalLayout {
+                            probe-card := VerticalLayout {
                                 padding: 8px; spacing: 2px;
                                 Text { text: root.probe-tone; color: Tokens.text; font-weight: 600; }
-                                Text { text: root.probe-hue; color: Tokens.text-dim; }
+                                Text { text: root.probe-hue; color: Tokens.text-dim; wrap: word-wrap; }
                                 Text { text: root.probe-clip; color: Tokens.text-dim; }
                                 Text { text: "Mask · Global   ·   Click for controls"; color: Tokens.text-dim; }
                             }
@@ -632,11 +670,12 @@ export component MainWindow inherits Window {
                         Rectangle {
                             opacity: root.tone-dragging || root.colour-dragging || root.gesture-note ? 1.0 : 0.0;
                             animate opacity { duration: root.reduce-motion ? 0ms : Tokens.quick; }
-                            width: tone-label.preferred-width + 20px; height: 28px;
+                            width: min(canvas.width, max(tone-label.preferred-width, mix-label.preferred-width) + 20px); height: 46px;
                             x: clamp(photo-touch.mouse-x + (photo-touch.mouse-x + self.width + 16px > canvas.width ? -self.width - 16px : 16px), 0px, canvas.width - self.width);
-                            y: clamp(photo-touch.mouse-y - 36px, 0px, canvas.height - self.height);
+                            y: clamp(photo-touch.mouse-y - 54px, 0px, canvas.height - self.height);
                             background: #181818f5; border-radius: 4px;
-                            tone-label := Text { text: root.tone-text; color: Tokens.text; font-family: Tokens.number-font; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            tone-label := Text { y: 4px; height: 18px; text: root.tone-text; color: Tokens.text; font-family: Tokens.number-font; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
+                            mix-label := Text { y: 24px; height: 18px; text: root.touch-mix; color: Tokens.text-dim; font-size: 11px; horizontal-alignment: center; overflow: elide; }
                         }
                         if root.mini-open && !root.strip-open: Rectangle {
                             width: 290px; height: 30px + root.mini-rows.length * Tokens.row-h + 6px;
@@ -974,6 +1013,10 @@ export component MainWindow inherits Window {
                 width: root.wide ? parent.width - 28px : (parent.width - 46px) / 2;
                 height: root.wide ? 97px : 50px;
                 strip: 0; density: root.tone-density; edges: root.tone-edges; values: root.tone-values; labels: root.tone-labels;
+                short-labels: root.short-tone-labels;
+                readouts: root.tone-readouts;
+                marker: root.tone-marker;
+                probe-region: root.probe-visible && photo-touch.enabled ? root.tone-probe-zone : -1;
                     vertical: root.wide; enabled: root.has-image;
                     range-hover(s, n) => { root.range-region(s, n); }
                     press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
@@ -987,6 +1030,8 @@ export component MainWindow inherits Window {
                 y: root.wide ? tone.y + tone.height + 14px : tone.y;
                 width: tone.width; height: tone.height;
                 strip: 1; density: root.hue-density; colours: root.band-colours; channel <=> root.mixer-tab;
+                marker: root.colour-marker;
+                probe-region: root.probe-visible && photo-touch.enabled ? root.colour-probe-band : -1;
                 values: [
                     root.mixer-rows[root.mixer-tab * 8 + 0].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 0].maximum),
                     root.mixer-rows[root.mixer-tab * 8 + 1].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 1].maximum),
@@ -1030,6 +1075,27 @@ export component MainWindow inherits Window {
         }
     }
 
+    if root.settings-open: Rectangle {
+        x: root.width - self.width - 92px; y: Tokens.top-h;
+        width: 294px; height: settings-content.preferred-height;
+        background: Tokens.bg-raised; border-radius: Tokens.overlay-radius;
+        border-width: 1px; border-color: Tokens.border-strong; z: 8;
+        settings-content := VerticalLayout {
+            padding: 12px; spacing: 8px;
+            Text { text: "Touch sample"; color: Tokens.text; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 5px;
+                for label[n] in ["Pixel", "3×3", "5×5", "10×10"]: Pill {
+                    property <int> size: n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 5 : 10;
+                    label: label; selected: root.touch-sample == self.size;
+                    activated => { root.touch-sample-selected(self.size); }
+                }
+            }
+            if root.settings-message != "": Text {
+                text: root.settings-message; color: Tokens.text; wrap: word-wrap;
+            }
+        }
+    }
     if root.cmd-open: Rectangle {
         background: #00000073; z: 9;
         TouchArea { clicked => { root.cmd-open = false; keys.focus(); } }

@@ -13,11 +13,31 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     let original = Sha256::digest(std::fs::read(raw).unwrap());
     let mut h = Headless::new().unwrap();
     h.load_and_wait(raw, WAIT).unwrap();
+    assert_eq!(h.ui.get_camera_title().as_str(), "Nikon D750");
+    assert_eq!(h.ui.get_touch_sample(), 3);
     h.wait(WAIT, |h| h.ui.get_instruments_ready()).unwrap();
     h.render();
     assert!(!h.ui.get_wide());
     assert!(h.ui.get_ribbon_y() > h.ui.get_photo_y());
     assert!(h.ui.get_river_y() > h.ui.get_ribbon_y());
+    let (x, y) = (h.ui.get_photo_x(), h.ui.get_photo_y());
+    let (px, py) = (x + h.ui.get_photo_w() * 0.22, y + h.ui.get_photo_h() * 0.45);
+    h.pointer_move(px, py);
+    assert!(h.ui.get_probe_visible());
+    let initial_marker = h.ui.get_tone_marker();
+    assert!(h.ui.get_tone_probe_zone() >= 0);
+    h.pointer_down(px, py);
+    let pressed = h.ctrl.probe_position();
+    assert!(pressed.is_some());
+    h.pointer_move(px, py - 40.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert_eq!(h.ctrl.probe_position(), pressed);
+    assert_ne!(h.ui.get_tone_marker(), initial_marker);
+    h.ui.invoke_canvas_release(false);
+    h.pointer_up(px, py - 40.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.pointer_move(x - 8.0, y);
+    assert!(!h.ui.get_probe_visible());
 
     for (w, height, wide) in [
         (2199, 1000, false),
@@ -34,7 +54,7 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
         assert!(fh as f32 + 1.0 >= h.ui.get_photo_h());
         if wide {
             assert_eq!(h.ui.get_ribbon_y(), 48.0);
-            assert!(h.ui.get_photo_x() >= 320.0);
+            assert_eq!(h.ui.get_wide_rail_width(), 344.0);
         }
     }
 

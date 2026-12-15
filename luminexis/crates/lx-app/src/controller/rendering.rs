@@ -229,10 +229,10 @@ impl Controller {
                 step: (p.step * factor) as f32, units: p.units.into(),
                 value: display as f32, text, changed: value != neutral,
             };
-            if n < self.rendering_rows.row_count() {
-                self.rendering_rows.set_row_data(n, row);
-            } else {
-                self.rendering_rows.push(row);
+            match self.rendering_rows.row_data(n) {
+                None => self.rendering_rows.push(row),
+                Some(current) if current != row => self.rendering_rows.set_row_data(n, row),
+                _ => {}
             }
         }
     }

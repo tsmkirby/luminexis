@@ -34,11 +34,21 @@ pub fn fit_px() -> u32 {
 pub(crate) type FitBounds = (u32, u32);
 
 pub(crate) fn viewport_fit(width: f32, height: f32) -> FitBounds {
-    if std::env::var_os("LX_FIT_PX").is_some() {
-        let edge = fit_px();
+    fit_bounds(width, height, std::env::var("LX_FIT_PX").ok().as_deref())
+}
+
+fn fit_bounds(width: f32, height: f32, override_px: Option<&str>) -> FitBounds {
+    if let Some(value) = override_px {
+        let edge = value.parse().unwrap_or(FIT);
         return (edge, edge);
     }
     (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
+}
+
+#[test]
+fn lx_fit_px_explicitly_overrides_the_viewport() {
+    assert_eq!(fit_bounds(1536.0, 814.0, None), (1536, 814));
+    assert_eq!(fit_bounds(1536.0, 814.0, Some("1600")), (1600, 1600));
 }
 
 pub struct Paths {
@@ -98,7 +108,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// `baseline`: a default `SemanticState` with the loaded native values captured.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String },
+    Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String },
     LoadFailed(String),
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
@@ -514,6 +524,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                             init_ms,
                             load_ms: t1.elapsed().as_secs_f64() * 1e3,
                             swapped,
+                            camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
                         })
                     })();
                     let _ = tx.send(res.unwrap_or_else(Msg::LoadFailed));

@@ -215,10 +215,14 @@ export component LiveWheel inherits Rectangle {
 export component Ribbon inherits Rectangle {
     in property <int> strip;
     in property <bool> vertical;
-    in property <[float]> density;
+    in property <image> density;
     in property <[float]> edges;
     in property <[float]> values;
     in property <[string]> labels;
+    in property <[string]> short-labels;
+    in property <[string]> readouts;
+    in property <int> probe-region: -1;
+    in property <float> marker;
     in property <[color]> colours;
     in-out property <int> channel;
     in property <bool> enabled;
@@ -262,12 +266,9 @@ export component Ribbon inherits Rectangle {
         x: root.vertical ? 0px : 84px; y: root.vertical ? 25px : 0px;
         width: root.width - self.x; height: root.height - self.y;
         background: Tokens.bg-app; border-radius: Tokens.radius; clip: true;
-        for level[i] in root.density: Rectangle {
-            x: (i / root.density.length) * plot.width;
-            width: plot.width / root.density.length + 1px;
-            height: level * (plot.height - 14px);
-            y: plot.height - self.height - (root.strip == 0 ? 0px : 6px);
-            background: root.strip == 0 ? @linear-gradient(0deg, #292929, #9e9e9e) : #a6a6a65c;
+        Image {
+            width: plot.width; height: plot.height - (root.strip == 0 ? 14px : 20px);
+            y: 14px; source: root.density; image-fit: fill;
         }
         if root.strip != 0: Rectangle {
             y: parent.height - 6px; height: 6px;
@@ -281,7 +282,7 @@ export component Ribbon inherits Rectangle {
             property <length> value-y: max(13px, min(parent.height - 10px, parent.height / 2 - value * (parent.height / 2 - 10px)));
             x: low * plot.width; width: (high - low) * plot.width;
             border-width: region-focus.has-focus ? 1px : 0px; border-color: Tokens.focus;
-            background: hit.has-hover ? Tokens.focus-dim : transparent;
+            background: hit.has-hover || root.probe-region == i ? Tokens.focus-dim : transparent;
             accessible-role: slider; accessible-label: root.labels[i];
             if root.strip == 0: Rectangle { width: 1px; background: Tokens.border; }
             if root.strip == 0: Rectangle {
@@ -290,11 +291,18 @@ export component Ribbon inherits Rectangle {
             }
             if root.strip == 0 || value != 0: Text {
                 x: 4px; y: 1px; width: parent.width - 5px; overflow: elide;
-                text: root.labels[i]; font-size: 10px; color: value != 0 ? Tokens.focus : Tokens.text-dim;
+                text: root.strip == 0 && parent.width < full-label.preferred-width + 9px ? root.short-labels[i] : root.labels[i];
+                font-size: 10px; color: value != 0 ? Tokens.focus : root.probe-region == i ? Tokens.text : Tokens.text-dim;
+            }
+            full-label := Text { visible: false; text: root.labels[i]; font-size: 10px; }
+            if root.strip == 0 && value != 0: Text {
+                x: 4px; y: parent.height - 14px; width: max(0px, parent.width - 5px);
+                overflow: elide; text: root.readouts[i]; color: Tokens.focus; font-size: 10px;
             }
             if root.strip != 0: Rectangle {
-                width: 10px; height: 10px; x: (parent.width - self.width) / 2; y: parent.value-y - 5px;
-                border-radius: 5px; border-color: Tokens.bg-app; border-width: 1.5px; background: root.colours[i];
+                width: root.probe-region == i ? 13px : 10px; height: self.width;
+                x: (parent.width - self.width) / 2; y: parent.value-y - self.height / 2;
+                border-radius: self.width / 2; border-color: Tokens.bg-app; border-width: 1.5px; background: root.colours[i];
             }
             region-focus := FocusScope {
                 enabled: root.enabled;
@@ -325,6 +333,10 @@ export component Ribbon inherits Rectangle {
                 }
                 double-clicked => { root.reset(root.strip, i, self.drag-channel); }
             }
+        }
+        if root.probe-region >= 0: Rectangle {
+            x: clamp(root.marker * plot.width - 1px, 0px, plot.width - 2px);
+            width: 2px; height: plot.height; background: white;
         }
     }
 }

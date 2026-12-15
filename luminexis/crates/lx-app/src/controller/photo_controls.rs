@@ -1,8 +1,8 @@
 use super::{Controller, control_index, format_value, round3};
-use crate::photo::Probe;
+use crate::photo::{HueAxis, Probe, SampleReading, TONE_CONTROLS, TouchSample, ev_position};
 use crate::worker::{PhotoFrame, Req, VariantFrame};
 use crate::{MainWindow, VariantTile};
-use lx_semantic::mixer::{self, band_weights, edit_weights, has_colour, sample_ucs, Band, MixerChannel, MixerId};
+use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{ALL, ControlId, SemanticState, spec};
 use slint::{Image, Model, ModelRc, VecModel};
 use std::rc::Rc;
@@ -17,6 +17,7 @@ const NO_COLOUR: &str = "No colour here — try a more saturated spot";
 #[derive(Default)]
 pub(super) struct PhotoControls {
     pub probe: Option<(u32, u32)>,
+    pub hover: Option<(u32, u32)>,
     gesture: Option<Gesture>,
     strip: Option<Variation>,
 }
@@ -117,7 +118,26 @@ fn fitted_point(frame: &PhotoFrame, x: f32, y: f32) -> (u32, u32) {
 impl Controller {
     pub(super) fn wire_photo(self: &Rc<Self>, ui: &MainWindow) {
         let c = self.clone();
-        ui.on_probe_hover(move |x, y| c.set_probe(x, y));
+        ui.on_probe_hover(move |x, y| c.update_probe(x, y, true));
+        let c = self.clone();
+        ui.on_probe_leave(move || {
+            c.inner.borrow_mut().photo.hover = None;
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_probe_visible(false);
+            }
+        });
+        let c = self.clone();
+        ui.on_touch_sample_selected(move |size| {
+            let (Some(ui), Some(sample)) = (c.ui.upgrade(), TouchSample::from_size(size)) else { return };
+            match super::settings::save(&c.touch_sample_path, sample) {
+                Ok(()) => {
+                    ui.set_touch_sample(size);
+                    ui.set_settings_message("".into());
+                    c.refresh_probe();
+                }
+                Err(error) => ui.set_settings_message(format!("Could not save touch sample · {error}").into()),
+            }
+        });
         let c = self.clone();
         ui.on_probe_open(move |x, y| c.open_probe_panel(x, y));
         let c = self.clone();
@@ -157,17 +177,48 @@ impl Controller {
 
     pub fn probe_readout(&self) -> Option<Probe> {
         let frame = self.probe_frame()?;
-        let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        Some(Probe::read(&frame.rgb((x.min(frame.w - 1), y.min(frame.h - 1)))))
+        Some(self.read_sample(&frame).probe)
     }
 
-    fn set_probe(&self, x: f32, y: f32) {
+    fn touch_sample(&self) -> TouchSample {
+        self.ui.upgrade().and_then(|ui| TouchSample::from_size(ui.get_touch_sample())).unwrap_or_default()
+    }
+
+    fn read_sample(&self, frame: &PhotoFrame) -> SampleReading {
+        self.read_sample_at(frame, self.probe_position())
+    }
+
+    fn read_sample_at(&self, frame: &PhotoFrame, at: Option<(u32, u32)>) -> SampleReading {
+        let (x, y) = at.unwrap_or((frame.w / 2, frame.h / 2));
+        self.touch_sample().read(
+            (x.min(frame.w - 1), y.min(frame.h - 1)),
+            (frame.w, frame.h),
+            self.inner.borrow().state.hue_shift(),
+            |at| frame.rgb(at),
+        )
+    }
+
+    fn update_probe(&self, x: f32, y: f32, hover: bool) {
         if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
             return;
         }
         if let Some(frame) = self.probe_frame() {
             let (x, y) = fitted_point(&frame, x, y);
-            self.inner.borrow_mut().photo.probe = Some((x.min(frame.w - 1), y.min(frame.h - 1)));
+            let at = Some((x.min(frame.w - 1), y.min(frame.h - 1)));
+            let inspector = self.ui.upgrade().is_some_and(|ui| ui.get_photo_mode() == 1);
+            let mut i = self.inner.borrow_mut();
+            if i.photo.gesture.is_some() {
+                return;
+            }
+            let targets_probe = !hover || inspector;
+            if i.photo.hover == at && (!targets_probe || i.photo.probe == at) {
+                return;
+            }
+            i.photo.hover = at;
+            if targets_probe {
+                i.photo.probe = at;
+            }
+            drop(i);
             self.refresh_probe();
         }
     }
@@ -184,11 +235,25 @@ impl Controller {
     }
 
     pub(super) fn refresh_probe(&self) {
-        let (Some(ui), Some(frame), Some(probe)) =
-            (self.ui.upgrade(), self.probe_frame(), self.probe_readout())
-        else {
-            return;
+        let Some(ui) = self.ui.upgrade() else { return };
+        let (at, visible) = {
+            let i = self.inner.borrow();
+            if i.photo.gesture.is_some() {
+                (i.photo.probe, true)
+            } else {
+                (i.photo.hover, i.photo.hover.is_some())
+            }
         };
+        ui.set_probe_visible(visible);
+        if !visible && ui.get_photo_mode() != 1 { return; }
+        let Some(frame) = self.probe_frame() else { return };
+        let at = if ui.get_photo_mode() == 1 { self.probe_position() } else { at };
+        let SampleReading { probe, colour } = self.read_sample_at(&frame, at);
+        let shift = self.inner.borrow().state.hue_shift();
+        ui.set_tone_marker(ev_position(probe.ev));
+        ui.set_tone_probe_zone(TONE_CONTROLS.iter().position(|&id| id == probe.control).unwrap() as i32);
+        ui.set_colour_probe_band(colour.map_or(-1, |c| c.dominant() as i32));
+        ui.set_colour_marker(colour.map_or(0.0, |c| HueAxis::new(shift).position(c.hue, shift)));
         let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
         ui.set_probe_x((x as f32 + 0.5) / frame.w as f32);
         ui.set_probe_y((y as f32 + 0.5) / frame.h as f32);
@@ -198,7 +263,13 @@ impl Controller {
             spec(probe.control).label
         };
         ui.set_probe_tone(format!("{zone} · {:+.2} EV from mid-grey", probe.ev).into());
-        ui.set_probe_hue(format!("Hue · {}", probe.hue).into());
+        let sample = self.touch_sample();
+        let hue = if sample == TouchSample::Pixel {
+            format!("Hue · {}", probe.hue)
+        } else {
+            colour.map_or_else(|| "No colour here".into(), |c| c.mix())
+        };
+        ui.set_probe_hue(format!("{hue}{}", sample.suffix()).into());
         let clip = match (probe.high_clip, probe.low_clip) {
             (true, true) => "▲ Highlight and ▼ shadow clipping",
             (true, false) => "▲ Highlight clipping",
@@ -210,7 +281,7 @@ impl Controller {
 
     fn open_probe_panel(&self, x: f32, y: f32) {
         use ControlId::{Contrast, Exposure, Vibrance};
-        self.set_probe(x, y);
+        self.update_probe(x, y, false);
         let (Some(ui), Some(probe)) = (self.ui.upgrade(), self.probe_readout()) else {
             return;
         };
@@ -234,18 +305,13 @@ impl Controller {
             self.clear_gesture_chrome();
             return;
         }
-        self.set_probe(x, y);
-        let (Some(ui), Some(frame), Some(probe)) =
-            (self.ui.upgrade(), self.probe_frame(), self.probe_readout())
-        else {
+        self.update_probe(x, y, false);
+        let (Some(ui), Some(frame)) = (self.ui.upgrade(), self.probe_frame()) else {
             self.clear_gesture_chrome();
             return;
         };
-        let (px, py) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        let rgb = frame.rgb((px.min(frame.w - 1), py.min(frame.h - 1)));
-        let sample = sample_ucs(&rgb);
+        let SampleReading { probe, colour } = self.read_sample(&frame);
         let mut i = self.inner.borrow_mut();
-        let hue_shift = i.state.hue_shift();
         let mixer_start = std::array::from_fn(|n| i.state.mixer(mixer::IDS[n]));
         i.photo.gesture = Some(Gesture {
             press_x: sx,
@@ -253,8 +319,8 @@ impl Controller {
             lock: Lock::Pending,
             ctrl,
             shift,
-            neutral: !has_colour(&rgb),
-            weights: edit_weights(band_weights(sample.hue, hue_shift)),
+            neutral: colour.is_none(),
+            weights: colour.map_or([0.0; 8], |c| c.weights),
             mixer_start,
             tone_control: probe.control,
             tone_value: i.state.get(probe.control),
@@ -264,7 +330,8 @@ impl Controller {
         ui.set_tone_dragging(false);
         ui.set_colour_dragging(false);
         ui.set_gesture_note(false);
-
+        ui.set_touch_mix(format!("{}{}", colour.map_or_else(|| "No colour here".into(), |c| c.mix()),
+            self.touch_sample().suffix()).into());
     }
 
     fn move_canvas(&self, x: f32, y: f32, alt: bool) {
@@ -411,17 +478,10 @@ impl Controller {
         }
     }
 
-    /// Weights of the inspector probe, when that pixel is above the chroma gate.
+    /// Weights of the current inspector sample, when it passes the chroma gate.
     pub(super) fn probe_weights(&self) -> Option<[f64; 8]> {
         let frame = self.probe_frame()?;
-        let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
-        let rgb = frame.rgb((x.min(frame.w - 1), y.min(frame.h - 1)));
-        let sample = sample_ucs(&rgb);
-        if !has_colour(&rgb) {
-            return None;
-        }
-        let shift = self.inner.borrow().state.hue_shift();
-        Some(edit_weights(band_weights(sample.hue, shift)))
+        self.read_sample(&frame).colour.map(|c| c.weights)
     }
 
     pub(super) fn sky_weights(&self) -> [f64; 8] {

@@ -3,6 +3,7 @@
 
 mod photo_controls;
 mod rendering;
+mod settings;
 mod v2;
 
 use crate::edit::History;
@@ -55,7 +56,6 @@ struct Inner {
     cancelled: usize,
     dropped_stale: usize,
     log: Option<std::fs::File>,
-    file_name: String,
 }
 
 pub struct Controller {
@@ -64,6 +64,7 @@ pub struct Controller {
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
     grade_handles: Rc<VecModel<GradeHandle>>,
+    touch_sample_path: PathBuf,
     worker: Worker,
     inner: RefCell<Inner>,
 }
@@ -206,6 +207,18 @@ fn round3(v: f64) -> f64 {
 
 impl Controller {
     pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
+        let touch_sample_path = settings::user_path(&paths.config);
+        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path)
+    }
+
+    pub(crate) fn new_offscreen(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
+        let touch_sample_path = paths.config.join("touch-sample");
+        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path)
+    }
+
+    fn with_touch_sample_path(
+        ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>, touch_sample_path: PathBuf,
+    ) -> Rc<Self> {
         let log = log_path.and_then(|p| {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -216,12 +229,14 @@ impl Controller {
         let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let mixer_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let grade_handles = Rc::new(VecModel::from(Vec::<GradeHandle>::new()));
+        ui.set_touch_sample(settings::load(&touch_sample_path).size());
         let c = Rc::new(Self {
             ui: ui.as_weak(),
             rows: rows.clone(),
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
             grade_handles: grade_handles.clone(),
+            touch_sample_path,
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -250,7 +265,6 @@ impl Controller {
                 cancelled: 0,
                 dropped_stale: 0,
                 log,
-                file_name: String::new(),
             }),
         });
         ui.set_rows(ModelRc::from(rows));
@@ -713,10 +727,10 @@ impl Controller {
                 text: format_value(*id, v).into(),
                 changed: ch,
             };
-            if i < self.rows.row_count() {
-                self.rows.set_row_data(i, row);
-            } else {
-                self.rows.push(row);
+            match self.rows.row_data(i) {
+                None => self.rows.push(row),
+                Some(current) if current != row => self.rows.set_row_data(i, row),
+                _ => {}
             }
         }
         let preset_changed = st.wb_preset != WbPreset::AsShot;
@@ -749,10 +763,10 @@ impl Controller {
                 text: format_mixer(v).into(),
                 changed: neutral_changed(v, 0.0),
             };
-            if i < self.mixer_rows.row_count() {
-                self.mixer_rows.set_row_data(i, row);
-            } else {
-                self.mixer_rows.push(row);
+            match self.mixer_rows.row_data(i) {
+                None => self.mixer_rows.push(row),
+                Some(current) if current != row => self.mixer_rows.set_row_data(i, row),
+                _ => {}
             }
         }
     }
@@ -779,12 +793,12 @@ impl Controller {
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
-        let mut any = self.poll_instruments();
+        let mut any = false;
         if self.is_loaded() { self.update_fit(); }
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;
             match msg {
-                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped } => {
+                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let pixels = frame.pixels;
                     let img = Image::from_rgba8(pixels.clone());
@@ -808,6 +822,7 @@ impl Controller {
                         i.first_frame_times = (init_ms, load_ms, render_ms);
                     }
                     if let Some(ui) = self.ui.upgrade() {
+                        ui.set_camera_title(camera.into());
                         ui.set_has_image(true);
                         ui.set_photo_width(frame.px.0 as i32);
                         ui.set_photo_height(frame.px.1 as i32);
@@ -880,7 +895,7 @@ impl Controller {
                 Msg::Failed(error) => self.show_error(&error),
             }
         }
-        any
+        any || self.poll_instruments()
     }
 
     fn show_error(&self, error: &str) {
@@ -918,14 +933,21 @@ impl Controller {
         let img = Image::from_rgba8(pixels.clone());
         {
             let mut i = self.inner.borrow_mut();
+            let old_px = i.last_frame_px;
             i.live_img = Some(img);
             i.shell.live_pixels = Some(pixels);
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
             i.last_frame_info = f.info;
-            if px.0 > 0 && px.1 > 0 {
-                i.photo.probe = i.photo.probe.map(|(x, y)| (x.min(px.0 - 1), y.min(px.1 - 1)));
+            if old_px != px && old_px.0 > 0 && old_px.1 > 0 {
+                let scale = |p, old, new| {
+                    let center = (f64::from(p) + 0.5) / f64::from(old);
+                    ((center * f64::from(new)) as u32).min(new - 1)
+                };
+                let scale_probe = |(x, y)| (scale(x, old_px.0, px.0), scale(y, old_px.1, px.1));
+                i.photo.probe = i.photo.probe.map(scale_probe);
+                i.photo.hover = i.photo.hover.map(scale_probe);
             }
         }
         if let Some(ui) = self.ui.upgrade() {

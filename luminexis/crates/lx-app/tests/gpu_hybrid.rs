@@ -3,7 +3,7 @@
 
 use lx_app::controller::control_index;
 use lx_app::headless::{EXPO, Headless};
-use lx_app::worker::{FIT, RenderPath};
+use lx_app::worker::RenderPath;
 use lx_semantic::{ControlId, RenderingCharacter};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -15,7 +15,8 @@ fn settle(h: &mut Headless) -> u64 {
     h.wait(TIMEOUT, |h| h.ctrl.settled()).unwrap();
     assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Bridge);
     assert_eq!(h.ctrl.last_frame_info().prefix_uploads, 0);
-    assert_eq!(h.ctrl.last_frame_px().0, FIT);
+    assert_eq!(h.ctrl.last_frame_px(), (1217, 814));
+    assert_eq!(h.ctrl.last_frame_px(), (h.ui.get_photo_w().round() as u32, h.ui.get_photo_h().round() as u32));
     h.ctrl.last_hash()
 }
 

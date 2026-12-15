@@ -1,6 +1,7 @@
 //! LUMINEXIS Develop shell, slice 1 (docs/ui/DEVELOP-UI.md). The UI holds no
 //! pixel algorithms; the darktable engine renders on a worker thread.
 
+mod camera;
 pub mod controller;
 pub mod display;
 pub mod edit;

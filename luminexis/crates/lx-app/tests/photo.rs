@@ -63,7 +63,11 @@ fn photo_interactions_use_the_full_fit_preview() {
     h.load_and_wait(&raw, T).expect("load");
     h.render();
     let frame = h.ctrl.last_float().expect("float frame in normal mode");
-    assert_eq!(frame.w, lx_app::worker::FIT);
+    assert_eq!((frame.w, frame.h), (1217, 814));
+    assert_eq!(frame.w, h.ui.get_photo_w().round() as u32);
+    assert_eq!(frame.h, h.ui.get_photo_h().round() as u32);
+    // Preserve the precision checks for the original single-pixel inspector.
+    h.ui.set_touch_sample(1);
     let shadows = find_pixel(&frame, 0.04..0.1);
     let bright = find_pixel(&frame, 0.36..1.0);
     let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");

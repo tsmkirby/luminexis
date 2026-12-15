@@ -55,8 +55,13 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **Live wheel:** the photo's hue cloud and S/M/H grading handles, bound to colorbalancergb at full range, plus ChromaScope's six colour relationships
   with advice that previews on hover and applies on click (end-to-end calibration planned, `docs/tasks/P5-04-…`).
 
-**In the Slint app** (`lx-app`): the v2 shell (stage 1) is built and committed as work in progress. Stage 2 fixes its
-verification failures and adds the hover markers, touch sampling and polish (`docs/tasks/P5-05-…`).
+**In the Slint app** (`lx-app`): the v2 shell, stage 2 (P5-05, verified by DeepSeek P5-05v):
+- **Added:** hover markers on the strips; Touch sample (3×3 default) in Settings; 344 px side columns; centred stage
+  controls on wide screens; and the camera title.
+- **Photo area:** 48% of a 1920×1080 window, 56% at 3440×1440.
+- **Slider latency:** 47 ms p50 at viewport Fit.
+- **Tests:** 48 pass; the rotated-frame GPU parity test still fails (queued).
+- **Next:** faster colour touch (143 ms), colour-relationship fitting in `lx-chroma`, and value and label polish.
 
 ## Engine status
 - **Live swaps** (`lx-pipe`): Rust exposure and sharpen run inside darktable's own pixelpipe, **bit-identical** to stock.
@@ -95,7 +100,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
 
 ## In progress
-- **UI:** Slint v2 stage 2.
+- **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
   - the AgX twin at its slider endpoints;
   - colorequal twin speed;
