@@ -47,7 +47,8 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
 | Filmic rgb | commit data bit-exact 197/197; pixels 13/197 exact (median residual 1.8e-6, max 0.5); escalated |
 | toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
 | rawprepare, temperature | **bit-exact** (23/23 + 29/29; 21/21 + 30/30), identical serial and threaded |
-| RAW side: highlights, RCD demosaic, colorin | dossiers reviewed; oracle fixtures captured |
+| colorin (matrix paths) | **bit-exact** native Rust; the lcms2 fallback is not ported; one Canon matrix-derivation residual is documented |
+| RAW side: highlights, RCD demosaic | dossiers reviewed; oracle fixtures captured; highlights port in progress |
 
 The ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -73,8 +74,7 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - the AgX twin must be fixed at the slider endpoints;
   - the colorequal twin needs optimising;
   - colorin and channelmixerrgb twins are next.
-- **colorin (matrix path):** escalated (lcms2 commit path, an input offset). It is on the critical path for live GPU
-  frames, with channelmixerrgb.
+- **colorin is done** (bit-exact). The live GPU path now needs a colorin twin and a channelmixerrgb port and twin.
 - **RAW side:** rawprepare and temperature are done (bit-exact); highlights and RCD demosaic ports are next.
 - **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
 - **Filmic rgb:** pixel parity escalated to Grok.

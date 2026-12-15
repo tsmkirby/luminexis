@@ -39,3 +39,5 @@ bench/bridge_bench/target/
 *.tiff
 *.TIF
 prototypes/assets/
+ports/lx-op-colorin/tools/*.exe
+ports/lx-op-colorin/tools/*.pdb
