@@ -158,7 +158,7 @@ pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
     }
 }
 
-pub(super) fn pack_ce_coefs(data: &CeData, roi: f32) -> [f32; 40] {
+pub(super) fn ce_sigmas(data: &CeData, roi: f32) -> [f32; 5] {
     let hue_sigma = (0.5 * data.chroma_size) * roi;
     let par_sigma = (0.5 * data.param_size) * roi;
     let sat_sigma = super::gmax(0.5, roi);
@@ -167,14 +167,26 @@ pub(super) fn pack_ce_coefs(data: &CeData, roi: f32) -> [f32; 40] {
     let guide_scale = get_scaling(par_sigma);
     let pre_g = super::gmax(0.2, hue_sigma / pre_scale);
     let guide_g = super::gmax(0.2, par_sigma / guide_scale);
+    [sat_sigma, pre_g, scharr_sigma, guide_g, 0.1 * guide_g]
+}
+
+pub(super) fn pack_ce_coefs(data: &CeData, roi: f32) -> [f32; 40] {
+    let sigmas = ce_sigmas(data, roi);
     let mut out = [0.0f32; 40];
-    put_coef(&mut out, 0, sat_sigma);
-    put_coef(&mut out, 1, pre_g);
-    put_coef(&mut out, 2, scharr_sigma);
-    put_coef(&mut out, 3, guide_g);
-    put_coef(&mut out, 4, 0.1 * guide_g);
+    for (index, sigma) in sigmas.iter().enumerate() {
+        put_coef(&mut out, index, *sigma);
+    }
     out
 }
+
+/// Samples of zero-state warmup before a chunk is bit-identical to the serial IIR.
+/// `ema^n = exp(-1.695 * n / sigma)`, so `n = 16 * sigma` is about `exp(-27)`.
+fn gauss_warmup(sigma: f32) -> u32 {
+    let n = (16.0 * sigma.max(0.0)).ceil() as u32;
+    n.saturating_add(4).max(8)
+}
+
+const GAUSS_CHUNK: u32 = 16;
 
 fn put_coef(out: &mut [f32; 40], index: usize, sigma: f32) {
     let c = super::super::super::native_lut::gauss_coeffs(sigma);
@@ -431,15 +443,19 @@ impl GpuPipe {
 
     fn blur(&self, jobs: &mut Vec<Job>, buf: &wgpu::Buffer, mask: u32, coef: u32, w: u32, h: u32, stride: u32, gi: &mut usize) {
         let images = self.images.as_ref().expect("frame");
-        let op = GaussGpu { width: w, height: h, stride, chan_mask: mask, coef_index: coef, pad0: 0, pad1: 0, pad2: 0 };
+        let sigma = self.twins.ce_sigma.get(coef as usize).copied().unwrap_or(1.0);
+        let op = GaussGpu {
+            width: w, height: h, stride, chan_mask: mask, coef_index: coef,
+            pad0: GAUSS_CHUNK, pad1: gauss_warmup(sigma), pad2: 0,
+        };
         let slot = &self.twins.gauss_ops[*gi];
         self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&op));
         let device = self.core.device.as_ref();
         let temp = &images.ce[7];
         let gv = bind_at(device, &self.twins.ce.gauss_v.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
         let gh = bind_at(device, &self.twins.ce.gauss_h.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
-        jobs.push(Job { kind: K_GV, group: gv, nx: w.div_ceil(64), ny: 1 });
-        jobs.push(Job { kind: K_GH, group: gh, nx: h.div_ceil(64), ny: 1 });
+        jobs.push(Job { kind: K_GV, group: gv, nx: w.div_ceil(32), ny: h.div_ceil(GAUSS_CHUNK).max(1) });
+        jobs.push(Job { kind: K_GH, group: gh, nx: h.div_ceil(32), ny: w.div_ceil(GAUSS_CHUNK).max(1) });
         *gi += 1;
     }
 
@@ -651,7 +667,7 @@ impl GpuPipe {
         let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
         self.twins.upload(&self.core.queue, width, height, stride);
         let line = u64::from(stride) * u64::from(height) * 4;
-        let temp = self.pool.alloc(&self.core.device, "sharp-temp", line, crate::gpu::pool::IMAGE);
+        let temp = self.pooled("sharp-temp", line);
         let device = self.core.device.clone();
         let gv = bind_at(&device, &self.twins.sharp_v.layout, &[
             (0, &src), (1, &temp), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),

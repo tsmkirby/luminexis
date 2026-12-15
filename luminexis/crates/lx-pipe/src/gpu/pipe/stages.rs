@@ -257,6 +257,7 @@ pub(super) struct Twins {
     ce_table: Vec<f32>,
     ce_weight: Vec<f32>,
     ce_coef: [f32; 40],
+    ce_sigma: [f32; 5],
     eps_pre: f32,
     eps_guide: f32,
     hue_sigma: f32,
@@ -340,6 +341,7 @@ impl Twins {
             ce_table,
             ce_weight,
             ce_coef: [0.0; 40],
+            ce_sigma: [0.0; 5],
             eps_pre: 0.0,
             eps_guide: 0.0,
             hue_sigma: 0.0,
@@ -504,11 +506,26 @@ impl Twins {
         self.ce_weight = native_lut::satweights(data.contrast);
         self.ce_gpu = run::pack_ce(&data, profile, roi);
         self.ce_coef = run::pack_ce_coefs(&data, roi);
+        self.ce_sigma = run::ce_sigmas(&data, roi);
         self.eps_pre = data.chroma_feathering;
         self.eps_guide = data.param_feathering;
         self.hue_sigma = (0.5 * data.chroma_size) * roi;
         self.par_sigma = (0.5 * data.param_size) * roi;
-        self.keys[1] = mix(&[params.threshold.to_bits(), params.chroma_size.to_bits(), params.use_filter as u32, roi.to_bits()]);
+        let mut parts = vec![
+            params.threshold.to_bits(),
+            params.smoothing_hue.to_bits(),
+            params.contrast.to_bits(),
+            params.white_level.to_bits(),
+            params.chroma_size.to_bits(),
+            params.param_size.to_bits(),
+            params.use_filter as u32,
+            params.hue_shift.to_bits(),
+            roi.to_bits(),
+        ];
+        parts.extend(params.saturation.map(f32::to_bits));
+        parts.extend(params.hue.map(f32::to_bits));
+        parts.extend(params.brightness.map(f32::to_bits));
+        self.keys[1] = mix(&parts);
     }
 }
 

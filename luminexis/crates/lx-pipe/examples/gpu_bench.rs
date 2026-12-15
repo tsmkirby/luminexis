@@ -7,6 +7,7 @@
 
 use lx_core::ImageF32;
 use lx_dtbridge::{Engine, RenderSize};
+use lx_op_colorequal::{Params as CeParams, WORK_REC2020};
 use lx_op_exposure::{process as exposure_process, Data as ExposureData};
 use lx_op_sigmoid::{commit_params, process as sigmoid_process, Params as SigmoidParams};
 use lx_pipe::gpu::{GpuPipe, RunReport, Stage};
@@ -30,6 +31,8 @@ fn main() {
     fs::create_dir_all(&cache).unwrap();
     let engine = Engine::start(&runtime, &config, &cache).unwrap();
     let mut pipe = GpuPipe::new().unwrap();
+    // One full frame fits. A second copy, or idle readback scratch on top of it, does not.
+    pipe.set_memory_budget(8_000_000_000);
     println!("adapter {}", pipe.adapter_line());
 
     for (name, path) in CORPUS {
@@ -46,6 +49,7 @@ fn main() {
             let t = Instant::now();
             pipe.upload_image(&image).unwrap();
             let upload_ms = ms(t.elapsed());
+            pipe.reset_memory_peak();
             pipe.set_exposure(&exposure(0.50)).unwrap();
             pipe.set_sigmoid(&sigmoid(1.5));
             let warm = pipe.run().unwrap();
@@ -53,8 +57,8 @@ fn main() {
             let warmup_ms = ms(warm.wall);
             let exposure_runs = time_exposure(&mut pipe);
             let sigmoid_runs = time_sigmoid(&mut pipe);
+            let colour_runs = time_colorequal(&mut pipe);
             assert_eq!(pipe.uploads(), before + 1, "{name} {label} re-uploaded");
-            let mem = pipe.memory();
             println!(
                 "{name} {label} {w}x{h} tap {tap_ms:.1} ms  upload {upload_ms:.2} ms",
                 w = image.w,
@@ -62,23 +66,29 @@ fn main() {
             );
             print_runs("  exposure slider (full chain from exposure)", &exposure_runs);
             print_runs("  sigmoid slider  (sigmoid+agx+display)", &sigmoid_runs);
+            print_runs("  colour touch (colorequal through display)", &colour_runs);
             println!(
                 "  first frame wall {warmup_ms:.3} ms (not in the p50)"
             );
-            println!(
-                "  gpu memory image {:.1} MB  auxiliary {:.2} MB  pool {:.1} MB  pool peak {:.1} MB  allocator {}",
-                mem.image_bytes as f64 / 1.0e6,
-                mem.auxiliary_bytes as f64 / 1.0e6,
-                mem.pool_bytes as f64 / 1.0e6,
-                mem.peak_pool_bytes as f64 / 1.0e6,
-                mem.allocator_bytes.map(|b| format!("{:.1} MB", b as f64 / 1.0e6)).unwrap_or_else(|| "n/a".into())
-            );
             // After the timed runs: exposure is at +0.75 EV, sigmoid contrast is 2.5.
             // Readback is not part of the frame time.
+            let exp_err = max_abs_exposure(&mut pipe, &image, 0.75);
+            let sig_err = max_abs_sigmoid(&mut pipe, &image, 0.75, 2.5);
+            let peak = pipe.memory();
+            pipe.reclaim_idle();
+            let steady = pipe.memory();
             println!(
-                "  untimed max abs  exposure {exp:.3e}  sigmoid {sig:.3e}",
-                exp = max_abs_exposure(&mut pipe, &image, 0.75),
-                sig = max_abs_sigmoid(&mut pipe, &image, 0.75, 2.5)
+                "  gpu memory image {:.1} MB  auxiliary {:.2} MB  steady {:.1} MB  resident {:.1} MB  peak {:.1} MB  budget {:.1} MB  allocator {}",
+                steady.image_bytes as f64 / 1.0e6,
+                steady.auxiliary_bytes as f64 / 1.0e6,
+                steady.steady_bytes as f64 / 1.0e6,
+                steady.pool_bytes as f64 / 1.0e6,
+                peak.peak_pool_bytes as f64 / 1.0e6,
+                steady.budget_bytes as f64 / 1.0e6,
+                steady.allocator_bytes.map(|b| format!("{:.1} MB", b as f64 / 1.0e6)).unwrap_or_else(|| "n/a".into())
+            );
+            println!(
+                "  untimed max abs  exposure {exp_err:.3e}  sigmoid {sig_err:.3e}"
             );
         }
     }
@@ -119,6 +129,46 @@ fn time_exposure(pipe: &mut GpuPipe) -> Vec<RunReport> {
         out.push(report);
     }
     out
+}
+
+fn time_colorequal(pipe: &mut GpuPipe) -> Vec<RunReport> {
+    let mut out = Vec::new();
+    for sat in [1.05_f32, 1.10, 1.15, 1.20, 1.25] {
+        pipe.set_colorequal(&colorequal(sat), &WORK_REC2020, 1.0);
+        let report = pipe.run().unwrap();
+        assert_eq!(
+            report.stages,
+            vec![
+                Stage::ColorEqual,
+                Stage::ColorBalanceRgb,
+                Stage::RgbCurve,
+                Stage::BaseCurve,
+                Stage::Sigmoid,
+                Stage::Agx,
+                Stage::Display,
+            ]
+        );
+        out.push(report);
+    }
+    out
+}
+
+fn colorequal(sat0: f32) -> CeParams {
+    let mut saturation = [1.0_f32; 8];
+    saturation[0] = sat0;
+    CeParams {
+        threshold: 0.1,
+        smoothing_hue: 1.0,
+        contrast: 0.0,
+        white_level: 1.0,
+        chroma_size: 1.5,
+        param_size: 1.0,
+        use_filter: 1,
+        saturation,
+        hue: [0.0; 8],
+        brightness: [1.0; 8],
+        hue_shift: 0.0,
+    }
 }
 
 fn time_sigmoid(pipe: &mut GpuPipe) -> Vec<RunReport> {

@@ -557,8 +557,9 @@ fn agx_twin_on_fixtures_and_corpus() {
         let gpu = pipe.eval_agx(&image.data, image.w, image.h, &params, AGX_2020).unwrap();
         agg.fold(&format!("agx corpus {name}"), &compare_linear(&cpu, &gpu));
     }
-    p417_ceiling(&agg, "agx", 8.488036990e-1, 6.935012341e-1, 9.036701202e1, 8.853051758e1, 1.0e-2, 0.5);
-    p417_ceiling(&vs, "agx vs darktable", 8.488036990e-1, 6.935012341e-1, 9.036701202e1, 8.853051758e1, 1.0e-2, 0.5);
+    // Sigmoid gate, on every AgX fixture. The old endpoint ceilings were the GPU pow/log2 step.
+    p417_ceiling(&agg, "agx", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
+    p417_ceiling(&vs, "agx vs darktable", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
 }
 
 #[test]

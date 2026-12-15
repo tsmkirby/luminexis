@@ -1,5 +1,8 @@
 // AgX twin. Tone-mapping scalars and the four matrices are the CPU commit.
-// `pow` / `log2` are the GPU ops; the residual against UCRT is what the gate measures.
+// `pow` and `log2` are Dekker double-floats. A uniform LUT and the f32 builtins
+// both miss the toe/shoulder cancellation: the residual is exactly zero in f32
+// against UCRT, and any ulp of pow flips it into a step under power 0.01.
+// f64 log2/exp2 builtins crash this Vulkan driver, so the series stays in f32.
 
 struct AgxParams {
     black_relative_ev: f32,
@@ -73,6 +76,119 @@ fn fmin(a: f32, b: f32) -> f32 {
     return b;
 }
 
+var<workgroup> pin_bits: array<atomic<u32>, 1024>;
+var<private> pin_i: u32;
+
+// One slot per lane is not enough: independent chains in the same invocation
+// share it, and the driver interleaves the stores. `bank` selects a lane-private
+// column so a chain cannot read another chain's value.
+fn pin_at(bank: u32, v: f32) -> f32 {
+    let i = pin_i + bank * 256u;
+    atomicStore(&pin_bits[i], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&pin_bits[i]));
+}
+
+fn pin(v: f32) -> f32 {
+    return pin_at(0u, v);
+}
+
+fn split_f(a: f32) -> vec2<f32> {
+    let c = pin(4097.0 * a);
+    let hi = pin(c - pin(c - a));
+    return vec2<f32>(hi, pin(a - hi));
+}
+
+fn two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = pin(a * b);
+    let as_ = split_f(a);
+    let bs = split_f(b);
+    var t = pin(-p + pin(as_.x * bs.x));
+    t = pin(t + pin(as_.x * bs.y));
+    t = pin(t + pin(as_.y * bs.x));
+    return vec2<f32>(p, pin(t + pin(as_.y * bs.y)));
+}
+
+fn two_sum(a: f32, b: f32) -> vec2<f32> {
+    // Knuth. f64(a)+f64(b) is a different rounding and breaks the UCRT pow bits
+    // the toe cancellation needs. Pins keep each step from folding to zero.
+    let s = pin(a + b);
+    let bb = pin(s - a);
+    return vec2<f32>(s, pin(pin(a - pin(s - bb)) + pin(b - bb)));
+}
+
+fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = two_sum(a.x, b.x);
+    return two_sum(s.x, pin(pin(s.y + a.y) + b.y));
+}
+
+fn df_mul_f(a: vec2<f32>, b: f32) -> vec2<f32> {
+    let p = two_prod(a.x, b);
+    return two_sum(p.x, pin(p.y + pin(a.y * b)));
+}
+
+fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = two_prod(a.x, b.x);
+    return two_sum(p.x, pin(pin(p.y + pin(a.x * b.y)) + pin(a.y * b.x)));
+}
+
+fn ln_df(x: f32) -> vec2<f32> {
+    let bits = bitcast<u32>(x);
+    var e = i32((bits >> 23u) & 0xffu) - 127;
+    var f = bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u);
+    if (f > bitcast<f32>(0x3fb504f3u)) { f = f * 0.5; e = e + 1; }
+    let s = f - 1.0;
+    var term = vec2<f32>(s, 0.0);
+    var sum = term;
+    var sign = -1.0;
+    for (var n = 2; n < 16; n = n + 1) {
+        term = df_mul(term, vec2<f32>(s, 0.0));
+        sum = df_add(sum, df_mul_f(term, sign / f32(n)));
+        sign = -sign;
+    }
+    return df_add(df_mul_f(vec2<f32>(bitcast<f32>(0x3f317218u), bitcast<f32>(0xb102e308u)), f32(e)), sum);
+}
+
+fn log2_df(x: f32) -> vec2<f32> {
+    return df_mul(ln_df(x), vec2<f32>(bitcast<f32>(0x3fb8aa3bu), bitcast<f32>(0x32a57060u)));
+}
+
+fn log2_matched(x: f32) -> f32 {
+    // The Dekker high word misses log2f on a few magnitudes and the toe/shoulder
+    // test then takes the other side. The series matches log2f closely enough.
+    return f32(ln_f64(f64(x)) / f64(0.6931471805599453));
+}
+
+fn exp_df(a: vec2<f32>) -> f32 {
+    let ln2 = bitcast<f32>(0x3f317218u);
+    let q = pin(a.x * pin(1.0 / ln2));
+    let nf = pin(select(ceil(pin(q - 0.5)), floor(pin(q + 0.5)), q >= 0.0));
+    let nh = two_prod(nf, ln2);
+    var r = df_add(a, vec2<f32>(-nh.x, -nh.y));
+    r = df_add(r, vec2<f32>(-nf * bitcast<f32>(0xb102e308u), 0.0));
+    var term = r;
+    var sum = df_add(vec2<f32>(1.0, 0.0), r);
+    for (var k = 2; k < 12; k = k + 1) {
+        term = df_mul_f(df_mul(term, r), 1.0 / f32(k));
+        sum = df_add(sum, term);
+    }
+    let n = i32(nf);
+    if (n >= 128) { return bitcast<f32>(0x7f800000u); }
+    if (n <= -127) { return 0.0; }
+    let scale = bitcast<f32>(u32(n + 127) << 23u);
+    return pin(fma(sum.x, scale, pin(sum.y * scale)));
+}
+
+fn pow_df(x: f32, y: f32) -> f32 {
+    if (!(x > 0.0)) {
+        if (x == 0.0 && y > 0.0) { return 0.0; }
+        if (x == 0.0 && y == 0.0) { return 1.0; }
+        return bitcast<f32>(0x7fc00000u);
+    }
+    let lg = df_mul_f(log2_df(x), y);
+    let a = df_mul(lg, vec2<f32>(bitcast<f32>(0x3f317218u), bitcast<f32>(0xb102e308u)));
+    return exp_df(a);
+}
+
 fn sanitise(x: f32) -> f32 {
     if (x != x) { return 0.0; }
     return clampf(x, clamp_lo(), clamp_hi());
@@ -90,22 +206,104 @@ fn mat_at(base: u32, k: u32, r: u32) -> f32 {
     return params.mats[base + k * 4u + r];
 }
 
+fn add2(a: f32, b: f32) -> f32 {
+    // f64 add of two f32 values, then round back. An f32 add in this shader is
+    // fused into a multiply-add; this is the IEEE add the CPU's addps does.
+    return f32(f64(a) + f64(b));
+}
+
+fn mul2(a: f32, b: f32) -> f32 {
+    // Exact f32 product in f64, then the IEEE round the CPU mulss does.
+    return f32(f64(a) * f64(b));
+}
+
+fn div2(a: f32, b: f32) -> f32 {
+    return f32(f64(a) / f64(b));
+}
+
 fn apply_m(base: u32, x: f32, y: f32, z: f32) -> vec3<f32> {
-    let o0 = (mat_at(base, 0u, 0u) * x + mat_at(base, 1u, 0u) * y) + mat_at(base, 2u, 0u) * z;
-    let o1 = (mat_at(base, 0u, 1u) * x + mat_at(base, 1u, 1u) * y) + mat_at(base, 2u, 1u) * z;
-    let o2 = (mat_at(base, 0u, 2u) * x + mat_at(base, 1u, 2u) * y) + mat_at(base, 2u, 2u) * z;
+    let a0 = mul2(mat_at(base, 0u, 0u), x);
+    let a1 = mul2(mat_at(base, 1u, 0u), y);
+    let a2 = mul2(mat_at(base, 2u, 0u), z);
+    let o0 = add2(add2(a0, a1), a2);
+    let b0 = mul2(mat_at(base, 0u, 1u), x);
+    let b1 = mul2(mat_at(base, 1u, 1u), y);
+    let b2 = mul2(mat_at(base, 2u, 1u), z);
+    let o1 = add2(add2(b0, b1), b2);
+    let c0 = mul2(mat_at(base, 0u, 2u), x);
+    let c1 = mul2(mat_at(base, 1u, 2u), y);
+    let c2 = mul2(mat_at(base, 2u, 2u), z);
+    let o2 = add2(add2(c0, c1), c2);
     return vec3<f32>(o0, o1, o2);
+}
+
+fn ln_f64(x: f64) -> f64 {
+    var f = x;
+    var e: i32 = 0;
+    for (var i = 0; i < 20; i = i + 1) {
+        if (f >= 1024.0) { f = f * (1.0 / 1024.0); e = e + 10; }
+    }
+    for (var i = 0; i < 20; i = i + 1) {
+        if (f < (1.0 / 1024.0)) { f = f * 1024.0; e = e - 10; }
+    }
+    for (var i = 0; i < 16; i = i + 1) {
+        if (f >= 2.0) { f = f * 0.5; e = e + 1; }
+    }
+    for (var i = 0; i < 16; i = i + 1) {
+        if (f < 1.0) { f = f * 2.0; e = e - 1; }
+    }
+    if (f > 1.4142135623730951) { f = f * 0.5; e = e + 1; }
+    let s = f - 1.0;
+    var term = s;
+    var sum = s;
+    var sign = f64(-1.0);
+    for (var n = 2; n < 40; n = n + 1) {
+        term = term * s;
+        sum = sum + term * (sign / f64(n));
+        sign = -sign;
+    }
+    return sum + f64(e) * 0.6931471805599453;
+}
+
+fn exp_f64(a: f64) -> f64 {
+    let ln2 = f64(0.6931471805599453);
+    let q = a / ln2;
+    let nf = select(ceil(q - 0.5), floor(q + 0.5), q >= 0.0);
+    let r = a - nf * ln2;
+    var term = f64(1.0);
+    var sum = f64(1.0);
+    for (var k = 1; k < 24; k = k + 1) {
+        term = term * r / f64(k);
+        sum = sum + term;
+    }
+    let n = i32(nf);
+    if (n >= 1023) { return f64(1e300) * f64(1e300); }
+    if (n <= -1022) { return f64(0.0); }
+    var scale = f64(1.0);
+    if (n >= 0) {
+        for (var i = 0; i < n; i = i + 1) { scale = scale * 2.0; }
+    } else {
+        for (var i = 0; i < -n; i = i + 1) { scale = scale * 0.5; }
+    }
+    return sum * scale;
+}
+
+fn pow_gamma(x: f32, y: f32) -> f32 {
+    if (!(x > 0.0)) { return 0.0; }
+    return f32(exp_f64(f64(y) * ln_f64(f64(x))));
 }
 
 fn gamma_pow(x: f32) -> f32 {
     let y = fmax(0.0, x);
     if (params.curve_gamma == 0.0) { return 1.0; }
-    return pow(y, params.curve_gamma);
+    // f64 exp(y*ln(x)) matches UCRT powf on the values Dekker misses once a
+    // slope of 10 has pushed the base above 1, where one ulp is already > 1e-5.
+    return pow_gamma(y, params.curve_gamma);
 }
 
 fn apply_log(x: f32) -> f32 {
     let x_rel = fmax(epsilon(), x * inv_018());
-    let mapped = (log2(fmax(x_rel, 0.0)) - params.black_relative_ev) * params.inv_range_in_ev;
+    let mapped = (log2_matched(x_rel) - params.black_relative_ev) * params.inv_range_in_ev;
     return clampf(mapped, 0.0, 1.0);
 }
 
@@ -115,18 +313,26 @@ fn pow_real(base: f32, exp: f32) -> f32 {
         // The curve clamp then takes target_black, matching the CPU.
         let whole = floor(exp);
         if (exp != whole) { return bitcast<f32>(0x7fc00000u); }
-        let mag = pow(-base, exp);
+        let mag = pow_df(-base, exp);
         let odd = (i32(whole) & 1) != 0;
         if (odd) { return -mag; }
         return mag;
     }
-    return pow(base, exp);
+    return pow_df(base, exp);
 }
 
 fn scaled_sigmoid(x: f32, scale: f32, power: f32, tx: f32, ty: f32) -> f32 {
-    let u = params.slope * (x - tx) / scale;
+    let u = pin(pin(params.slope * add2(x, -tx)) / scale);
     let z = pow_real(u, power);
-    return ((u * scale) * pow(1.0 + z, -(1.0 / power))) + ty;
+    // Exact f32 cancellation (brightness at the stop) must stay exact: gamma 0.01
+    // turns a leftover ulp into a step. Everywhere else the f64 pow stays with UCRT.
+    let prod = pin(pin(u * scale) * pow_df(add2(1.0, z), -(1.0 / power)));
+    if (!(u > 0.0)) { return add2(prod, ty); }
+    let zf = pow_gamma(u, power);
+    let wide = add2(pin(pin(u * scale) * pow_gamma(add2(1.0, zf), -(1.0 / power))), ty);
+    // Exact f32 zero is the brightness stop. A clearly positive wide sum is a real toe.
+    if (add2(prod, ty) == 0.0 && wide <= 1.0e-6) { return 0.0; }
+    return wide;
 }
 
 fn apply_curve(x: f32) -> f32 {
@@ -136,18 +342,18 @@ fn apply_curve(x: f32) -> f32 {
             if (x < 0.0) {
                 result = params.target_black;
             } else {
-                result = params.target_black + fmax(0.0, params.toe_fallback_coefficient * pow(x, params.toe_fallback_power));
+                result = params.target_black + fmax(0.0, pin(params.toe_fallback_coefficient * pow_gamma(x, params.toe_fallback_power)));
             }
         } else {
             result = scaled_sigmoid(x, params.toe_scale, params.toe_power, params.toe_transition_x, params.toe_transition_y);
         }
     } else if (x <= params.shoulder_transition_x) {
-        result = params.slope * x + params.intercept;
+        result = add2(pin(params.slope * x), params.intercept);
     } else if (params.need_concave_shoulder != 0u) {
         if (x >= 1.0) {
             result = params.target_white;
         } else {
-            result = params.target_white - fmax(0.0, params.shoulder_fallback_coefficient * pow(1.0 - x, params.shoulder_fallback_power));
+            result = params.target_white - fmax(0.0, pin(params.shoulder_fallback_coefficient * pow_gamma(1.0 - x, params.shoulder_fallback_power)));
         }
     } else {
         result = scaled_sigmoid(x, params.shoulder_scale, params.shoulder_power, params.shoulder_transition_x, params.shoulder_transition_y);
@@ -156,22 +362,24 @@ fn apply_curve(x: f32) -> f32 {
 }
 
 fn slope_lift(x: f32) -> f32 {
-    let m = params.look_slope / (1.0 + params.look_lift);
-    return (x + params.look_lift) * m;
+    let m = params.look_slope / add2(1.0, params.look_lift);
+    return pin(add2(x, params.look_lift) * m);
 }
 
 fn agx_look(r: ptr<function, f32>, g: ptr<function, f32>, b: ptr<function, f32>) {
     var x = slope_lift(*r);
     var y = slope_lift(*g);
     var z = slope_lift(*b);
-    if (x > 0.0) { x = pow(x, params.look_power); }
-    if (y > 0.0) { y = pow(y, params.look_power); }
-    if (z > 0.0) { z = pow(z, params.look_power); }
+    // powf(v, 1) is v. The Dekker pow of exponent 1 is not, and slope or
+    // saturation of 10 turns that residual into the 1e-5 miss.
+    if (x > 0.0 && params.look_power != 1.0) { x = pow_df(x, params.look_power); }
+    if (y > 0.0 && params.look_power != 1.0) { y = pow_df(y, params.look_power); }
+    if (z > 0.0 && params.look_power != 1.0) { z = pow_df(z, params.look_power); }
     let luma = apply_m(0u, x, y, z).y;
     let sat = params.look_saturation;
-    *r = luma + sat * (x - luma);
-    *g = luma + sat * (y - luma);
-    *b = luma + sat * (z - luma);
+    *r = add2(luma, pin(sat * add2(x, -luma)));
+    *g = add2(luma, pin(sat * add2(y, -luma)));
+    *b = add2(luma, pin(sat * add2(z, -luma)));
 }
 
 fn compress_gamut(r: ptr<function, f32>, g: ptr<function, f32>, b: ptr<function, f32>) {
@@ -179,35 +387,35 @@ fn compress_gamut(r: ptr<function, f32>, g: ptr<function, f32>, b: ptr<function,
     let gg = *g;
     let bb = *b;
     let max_rgb = fmax(fmax(rr, gg), bb);
-    let o0 = max_rgb - rr;
-    let o1 = max_rgb - gg;
-    let o2 = max_rgb - bb;
+    let o0 = add2(max_rgb, -rr);
+    let o1 = add2(max_rgb, -gg);
+    let o2 = add2(max_rgb, -bb);
     let max_opp = fmax(fmax(o0, o1), o2);
-    let t1 = bb * luma_b() + max_opp;
-    let t2 = o1 * luma_g() + o0 * luma_r();
-    let d = (luma_r() * rr + luma_g() * gg) - o2 * luma_b();
-    let y_comp = (t1 - t2) + d;
+    let t1 = add2(mul2(bb, luma_b()), max_opp);
+    let t2 = add2(mul2(o1, luma_g()), mul2(o0, luma_r()));
+    let d = add2(add2(mul2(luma_r(), rr), mul2(luma_g(), gg)), -mul2(o2, luma_b()));
+    let y_comp = add2(add2(t1, -t2), d);
     let min_rgb = fmin(fmin(rr, gg), bb);
     let offset = fmax(-min_rgb, 0.0);
-    let ro = rr + offset;
-    let go = gg + offset;
-    let bo = bb + offset;
+    let ro = add2(rr, offset);
+    let go = add2(gg, offset);
+    let bo = add2(bb, offset);
     let max_off = fmax(fmax(ro, go), bo);
-    let oo0 = max_off - ro;
-    let oo1 = max_off - go;
-    let oo2 = max_off - bo;
+    let oo0 = add2(max_off, -ro);
+    let oo1 = add2(max_off, -go);
+    let oo2 = add2(max_off, -bo);
     let max_inv = fmax(fmax(oo0, oo1), oo2);
-    let u1 = bo * luma_b() + max_inv;
-    let u2 = oo1 * luma_g() + oo0 * luma_r();
-    let ud = (luma_r() * ro + luma_g() * go) - oo2 * luma_b();
-    let y_new = (u1 - u2) + ud;
+    let u1 = add2(mul2(bo, luma_b()), max_inv);
+    let u2 = add2(mul2(oo1, luma_g()), mul2(oo0, luma_r()));
+    let ud = add2(add2(mul2(luma_r(), ro), mul2(luma_g(), go)), -mul2(oo2, luma_b()));
+    let y_new = add2(add2(u1, -u2), ud);
     var ratio = 1.0;
     if (y_new > y_comp && y_new > epsilon()) {
-        ratio = y_comp / y_new;
+        ratio = div2(y_comp, y_new);
     }
-    *r = ratio * ro;
-    *g = ratio * go;
-    *b = ratio * bo;
+    *r = mul2(ratio, ro);
+    *g = mul2(ratio, go);
+    *b = mul2(ratio, bo);
 }
 
 fn rgb_2_hue(r: f32, g: f32, b: f32, mx: f32, delta: f32) -> f32 {
@@ -246,13 +454,13 @@ fn rgb_2_hsv(r: f32, g: f32, b: f32) -> vec3<f32> {
 }
 
 fn hue_2_rgb(h: f32, c: f32, m: f32) -> vec3<f32> {
-    let hh = h * 6.0;
+    let hh = pin(h * 6.0);
     let i = floor_f(hh);
-    let f = hh - i;
-    let fc = f * c;
-    let top = c + m;
-    let inc = fc + m;
-    let dec = top - fc;
+    let f = pin(hh - i);
+    let fc = pin(f * c);
+    let top = pin(c + m);
+    let inc = pin(fc + m);
+    let dec = pin(top - fc);
     let idx = i32(i);
     if (idx == 0) { return vec3<f32>(top, inc, m); }
     if (idx == 1) { return vec3<f32>(dec, top, m); }
@@ -280,12 +488,13 @@ fn remainder1(x: f32) -> f32 {
 
 fn lerp_hue(original: f32, processed: f32, mix: f32) -> f32 {
     let dist = remainder1(processed - original);
-    let mixed = (1.0 - mix) * dist + original;
+    let mixed = pin((1.0 - mix) * dist) + original;
     return mixed - floor_f(mixed);
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    pin_i = lid;
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
@@ -319,7 +528,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.restore_hue != 0u) {
         let hsv = rgb_2_hsv(r, g, b);
         let h = lerp_hue(h_before, hsv.x, params.look_original_hue_mix_ratio);
-        let rgb = hue_2_rgb(h, hsv.y * hsv.z, hsv.z - hsv.y * hsv.z);
+        let c = pin(hsv.y * hsv.z);
+        let rgb = hue_2_rgb(h, c, pin(hsv.z - c));
         r = rgb.x; g = rgb.y; b = rgb.z;
     }
     let out_rgb = apply_m(48u, r, g, b);

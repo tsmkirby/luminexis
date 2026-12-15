@@ -96,15 +96,15 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sharpen | 23.9 | **1.4** | 50 (OpenCL) |
 | sigmoid | 73 | **0.8** | 16 (OpenCL) |
 | colorbalancergb | 434 | **0.8** | 18 (OpenCL) |
-| colorequal | — | 162 (being optimised) | 297 (OpenCL) |
+| colorequal | — | 4.1 at Fit 1600; 52–63 full (target 40) | 297 (OpenCL) |
+| AgX | — | **regressed**: 400–577 full, to meet the accuracy gate (fix in progress) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
 
 ## In progress
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
-  - the AgX twin at its slider endpoints;
-  - colorequal twin speed;
-  - a GPU memory budget;
+  - AgX twin speed (it now meets the accuracy gate, but slowly) and GPU memory (7.6 GB per full frame, target 2.5 GB);
+  - colorequal at full resolution (52–63 ms, target 40);
   - the rotated-frame regression;
   - next, colorin and channelmixerrgb twins.
 - **Ports:**

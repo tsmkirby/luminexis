@@ -110,11 +110,14 @@ pub struct GpuMemory {
     pub image_bytes: u64,
     /// LUT, uniforms, timestamp query buffers.
     pub auxiliary_bytes: u64,
-    /// Pool buffers still alive. Idle buffers from a previous size are dropped
-    /// on resize, so this is the current frame.
+    /// Pool buffers still alive, including idle scratch waiting for reuse.
     pub pool_bytes: u64,
-    /// High-water mark of [`Self::pool_bytes`] for this process.
+    /// Held buffers only. Idle scratch is not included.
+    pub steady_bytes: u64,
+    /// High-water mark of [`Self::pool_bytes`] since the last [`GpuPipe::reset_memory_peak`].
     pub peak_pool_bytes: u64,
+    /// Idle buffers are evicted to stay under this. `u64::MAX` means no cap.
+    pub budget_bytes: u64,
     /// wgpu's own allocator total, when the backend reports one.
     pub allocator_bytes: Option<u64>,
 }
@@ -144,6 +147,8 @@ pub struct GpuPipe {
     luma_cut: f32,
     uploads: u64,
     aux_bytes: u64,
+    /// `eval_*` borrowed colorequal scratch instead of allocating a pair.
+    scratch_borrowed: bool,
 }
 
 struct Binds {
@@ -244,6 +249,7 @@ impl GpuPipe {
             luma_cut: luma_cut(),
             uploads: 0,
             aux_bytes: aux,
+            scratch_borrowed: false,
         })
     }
 
@@ -417,9 +423,40 @@ impl GpuPipe {
             image_bytes,
             auxiliary_bytes: self.aux_bytes,
             pool_bytes: self.pool.allocated(),
+            steady_bytes: self.pool.steady(),
             peak_pool_bytes: self.pool.peak(),
+            budget_bytes: self.pool.budget(),
             allocator_bytes: allocator_bytes(&self.core.device),
         }
+    }
+
+    /// Evict idle buffers once `bytes` more would pass this cap. Exact-size
+    /// reuse still does not allocate. `u64::MAX` removes the cap. The previous
+    /// image size is always freed before a different size is created.
+    pub fn set_memory_budget(&mut self, bytes: u64) {
+        self.pool.set_budget(bytes);
+        if self.pool.poll_if_dropped() {
+            self.core.wait();
+        }
+    }
+
+    /// Destroy idle buffers and wait until the device has released them.
+    pub fn reclaim_idle(&mut self) {
+        self.pool.drop_idle();
+        self.core.wait();
+        let _ = self.pool.poll_if_dropped();
+    }
+
+    /// Peak accounting for the size that is resident now starts here.
+    pub fn reset_memory_peak(&mut self) {
+        self.pool.reset_peak();
+    }
+
+    fn pooled(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
+        if self.pool.prepare(bytes, IMAGE) {
+            self.core.wait();
+        }
+        self.pool.alloc(&self.core.device, label, bytes, IMAGE)
     }
 
     /// One exposure dispatch on `rgba`, read back. Does not replace the cached
@@ -465,8 +502,8 @@ impl GpuPipe {
         rgba_bytes(rgba, width, height)?;
         let padded = super::layout::pad_rows(rgba, width, height, stride);
         let dst_bytes = u64::from(width) * u64::from(height) * 4;
-        let src = self.pool.alloc(&self.core.device, "scratch-src", src_bytes, IMAGE);
-        let dst = self.pool.alloc(&self.core.device, "scratch-dst", dst_bytes, IMAGE);
+        let src = self.pooled("scratch-src", src_bytes);
+        let dst = self.pooled("scratch-dst", dst_bytes);
         self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&padded));
         let params = pack_display(width, height, stride);
         self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&params));
@@ -513,21 +550,18 @@ impl GpuPipe {
                 "image {width}x{height} is {f32_bytes} bytes, above the storage binding limit {limit}"
             )));
         }
-        let device = std::sync::Arc::clone(&self.core.device);
-        let source = self.pool.alloc(&device, "working", f32_bytes, IMAGE);
-        let exposure = self.pool.alloc(&device, "exposure-out", f32_bytes, IMAGE);
-        let sharpen = self.pool.alloc(&device, "sharpen-out", f32_bytes, IMAGE);
-        let colorequal = self.pool.alloc(&device, "colorequal-out", f32_bytes, IMAGE);
-        let colorbalance = self.pool.alloc(&device, "colorbalance-out", f32_bytes, IMAGE);
-        let rgbcurve = self.pool.alloc(&device, "rgbcurve-out", f32_bytes, IMAGE);
-        let basecurve = self.pool.alloc(&device, "basecurve-out", f32_bytes, IMAGE);
-        let sigmoid = self.pool.alloc(&device, "sigmoid-out", f32_bytes, IMAGE);
-        let agx = self.pool.alloc(&device, "agx-out", f32_bytes, IMAGE);
-        let display = self.pool.alloc(&device, "display-out", u8_bytes, IMAGE);
-        let sharpen_temp = self.pool.alloc(&device, "sharpen-temp", line_bytes, IMAGE);
-        let ce = std::array::from_fn(|i| {
-            self.pool.alloc(&device, &format!("colorequal-scratch-{i}"), f32_bytes, IMAGE)
-        });
+        let source = self.pooled("working", f32_bytes);
+        let exposure = self.pooled("exposure-out", f32_bytes);
+        let sharpen = self.pooled("sharpen-out", f32_bytes);
+        let colorequal = self.pooled("colorequal-out", f32_bytes);
+        let colorbalance = self.pooled("colorbalance-out", f32_bytes);
+        let rgbcurve = self.pooled("rgbcurve-out", f32_bytes);
+        let basecurve = self.pooled("basecurve-out", f32_bytes);
+        let sigmoid = self.pooled("sigmoid-out", f32_bytes);
+        let agx = self.pooled("agx-out", f32_bytes);
+        let display = self.pooled("display-out", u8_bytes);
+        let sharpen_temp = self.pooled("sharpen-temp", line_bytes);
+        let ce = std::array::from_fn(|i| self.pooled(&format!("colorequal-scratch-{i}"), f32_bytes));
         self.images = Some(Images {
             source,
             exposure,
@@ -690,8 +724,18 @@ impl GpuPipe {
         let stride = super::layout::row_stride(width);
         let bytes = u64::from(stride) * u64::from(height) * 16;
         let padded = super::layout::pad_rows(rgba, width, height, stride);
-        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
-        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
+        let borrowed = self.images.as_ref().and_then(|images| {
+            (images.f32_bytes == bytes && self.width == width && self.height == height)
+                .then(|| (images.ce[8].clone(), images.ce[9].clone()))
+        });
+        if let Some((src, dst)) = borrowed {
+            self.scratch_borrowed = true;
+            self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&padded));
+            return Ok((src, dst, bytes, stride));
+        }
+        self.scratch_borrowed = false;
+        let src = self.pooled("scratch-src", bytes);
+        let dst = self.pooled("scratch-dst", bytes);
         self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&padded));
         Ok((src, dst, bytes, stride))
     }
@@ -706,8 +750,12 @@ impl GpuPipe {
         stride: u32,
     ) -> Result<Vec<f32>, GpuError> {
         let raw = f32_from_bytes(&read_bytes(&self.core, &dst, bytes)?);
-        self.pool.recycle(src, bytes, IMAGE);
-        self.pool.recycle(dst, bytes, IMAGE);
+        if self.scratch_borrowed {
+            self.scratch_borrowed = false;
+        } else {
+            self.pool.recycle(src, bytes, IMAGE);
+            self.pool.recycle(dst, bytes, IMAGE);
+        }
         Ok(super::layout::unpack_rows(&raw, width, height, stride))
     }
 }

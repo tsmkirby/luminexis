@@ -221,3 +221,232 @@ pub fn satweights(contrast: f32) -> Vec<f32> {
     }
     w
 }
+
+#[cfg(test)]
+mod pow_probe {
+    use super::powf_ucrt;
+
+    fn split(a: f32) -> (f32, f32) {
+        let c = 4097.0 * a;
+        let hi = c - (c - a);
+        (hi, a - hi)
+    }
+
+    fn two_prod_dekker(a: f32, b: f32) -> (f32, f32) {
+        let p = a * b;
+        let (ah, al) = split(a);
+        let (bh, bl) = split(b);
+        let mut t = -p + ah * bh;
+        t += ah * bl;
+        t += al * bh;
+        (p, t + al * bl)
+    }
+
+    fn two_prod_fma(a: f32, b: f32) -> (f32, f32) {
+        let p = a * b;
+        (p, a.mul_add(b, -p))
+    }
+
+    fn two_sum(a: f32, b: f32) -> (f32, f32) {
+        let s = a + b;
+        let bb = s - a;
+        (s, (a - (s - bb)) + (b - bb))
+    }
+
+    fn df_add(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+        let (s, e) = two_sum(a.0, b.0);
+        two_sum(s, (e + a.1) + b.1)
+    }
+
+    fn df_mul_f(a: (f32, f32), b: f32, prod: fn(f32, f32) -> (f32, f32)) -> (f32, f32) {
+        let (p, e) = prod(a.0, b);
+        two_sum(p, e + a.1 * b)
+    }
+
+    fn df_mul(a: (f32, f32), b: (f32, f32), prod: fn(f32, f32) -> (f32, f32)) -> (f32, f32) {
+        let (p, e) = prod(a.0, b.0);
+        two_sum(p, (e + a.0 * b.1) + a.1 * b.0)
+    }
+
+    fn ln_df(x: f32, prod: fn(f32, f32) -> (f32, f32)) -> (f32, f32) {
+        let bits = x.to_bits();
+        let mut e = ((bits >> 23) as i32) - 127;
+        let mut f = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+        if f > std::f32::consts::SQRT_2 {
+            f *= 0.5;
+            e += 1;
+        }
+        let s = f - 1.0;
+        let sd = (s, 0.0);
+        let mut term = sd;
+        let mut sum = sd;
+        let mut sign = -1.0f32;
+        for n in 2..16 {
+            term = df_mul(term, sd, prod);
+            sum = df_add(sum, df_mul_f(term, sign / (n as f32), prod));
+            sign = -sign;
+        }
+        let ln2 = (f32::from_bits(0x3f31_7218), f32::from_bits(0xb102_e308));
+        df_add(df_mul_f(ln2, e as f32, prod), sum)
+    }
+
+    fn log2_df(x: f32, prod: fn(f32, f32) -> (f32, f32)) -> (f32, f32) {
+        let inv = (f32::from_bits(0x3fb8_aa3b), f32::from_bits(0x32a5_7060));
+        df_mul(ln_df(x, prod), inv, prod)
+    }
+
+    fn exp_df(a: (f32, f32), prod: fn(f32, f32) -> (f32, f32)) -> f32 {
+        let ln2 = f32::from_bits(0x3f31_7218);
+        let ln2_lo = f32::from_bits(0xb102_e308);
+        let n = (a.0 * (1.0 / ln2)).round();
+        let (nh, nl) = prod(n, ln2);
+        let r = df_add(df_add(a, (-nh, -nl)), (-n * ln2_lo, 0.0));
+        let mut term = r;
+        let mut sum = df_add((1.0, 0.0), r);
+        for k in 2..12 {
+            term = df_mul(term, r, prod);
+            term = df_mul_f(term, 1.0 / (k as f32), prod);
+            sum = df_add(sum, term);
+        }
+        let ni = n as i32;
+        if ni >= 128 { return f32::INFINITY; }
+        if ni <= -127 { return 0.0; }
+        let scale = f32::from_bits(((ni + 127) as u32) << 23);
+        sum.0.mul_add(scale, sum.1 * scale)
+    }
+
+    fn pow_df(x: f32, y: f32, prod: fn(f32, f32) -> (f32, f32)) -> f32 {
+        if !(x > 0.0) { return f32::NAN; }
+        let prod_lg = df_mul_f(log2_df(x, prod), y, prod);
+        let ln2 = (f32::from_bits(0x3f31_7218), f32::from_bits(0xb102_e308));
+        exp_df(df_mul(prod_lg, ln2, prod), prod)
+    }
+
+    #[test]
+    fn dekker_and_fma_pow_match_ucrt_at_gamma_min() {
+        let mut worst_fma = 0.0f32;
+        let mut worst_dk = 0.0f32;
+        let mut x = 1.0e-4f32;
+        while x < 4.0 {
+            let truth = powf_ucrt(x, 0.01);
+            worst_fma = worst_fma.max((pow_df(x, 0.01, two_prod_fma) - truth).abs());
+            worst_dk = worst_dk.max((pow_df(x, 0.01, two_prod_dekker) - truth).abs());
+            x *= 1.002;
+        }
+        eprintln!("pow 0.01 fma {worst_fma:.3e} dekker {worst_dk:.3e}");
+        assert!(worst_fma < 1.0e-6, "fma {worst_fma}");
+        assert!(worst_dk < 1.0e-6, "dekker {worst_dk}");
+    }
+
+    #[test]
+    fn exact_sigmoid_cancellation_pow() {
+        let tx = f32::from_bits(0x3f1b_26ca);
+        let scale = f32::from_bits(0xbf00_83ae);
+        let u = 3.0f32 * (0.0 - tx) / scale;
+        let z = powf_ucrt(u, 1.5);
+        let base = 1.0 + z;
+        let exp = -(1.0f32 / 1.5);
+        let ucrt = powf_ucrt(base, exp);
+        let fma = pow_df(base, exp, two_prod_fma);
+        let dk = pow_df(base, exp, two_prod_dekker);
+        eprintln!("base {base:.9e} ({:08x}) exp {exp:.9e} ({:08x})", base.to_bits(), exp.to_bits());
+        eprintln!("ucrt {:08x} fma {:08x} dekker {:08x}", ucrt.to_bits(), fma.to_bits(), dk.to_bits());
+        assert_eq!(fma.to_bits(), ucrt.to_bits());
+        assert_eq!(dk.to_bits(), ucrt.to_bits());
+    }
+
+    fn split_bits(a: f32) -> (f32, f32) {
+        let bits = a.to_bits();
+        let exp = (bits >> 23) & 0xff;
+        let sign = bits & 0x8000_0000;
+        if exp == 0 || exp == 255 {
+            return (a, 0.0);
+        }
+        let sig = (bits & 0x007f_ffff) | 0x0080_0000;
+        let hi_sig = sig & 0x00ff_f000;
+        let lo_sig = sig & 0x0000_0fff;
+        let hi = f32::from_bits(sign | (exp << 23) | (hi_sig & 0x007f_ffff));
+        if lo_sig == 0 {
+            return (hi, 0.0);
+        }
+        let highest = 31 - lo_sig.leading_zeros();
+        let new_exp = exp as i32 - (23 - highest as i32);
+        if new_exp <= 0 {
+            let mshift = exp as i32 - 1;
+            let m = if mshift >= 0 { lo_sig << mshift } else { lo_sig >> (-mshift) };
+            return (hi, f32::from_bits(sign | (m & 0x007f_ffff)));
+        }
+        let mant = (lo_sig << (23 - highest)) & 0x007f_ffff;
+        (hi, f32::from_bits(sign | ((new_exp as u32) << 23) | mant))
+    }
+
+    fn two_prod_bits(a: f32, b: f32) -> (f32, f32) {
+        let p = a * b;
+        let (ah, al) = split_bits(a);
+        let (bh, bl) = split_bits(b);
+        let mut t = -p + ah * bh;
+        t += ah * bl;
+        t += al * bh;
+        (p, t + al * bl)
+    }
+
+    #[test]
+    fn bit_split_matches_fma_error() {
+        let mut worst = 0.0f32;
+        let mut n = 0u32;
+        let mut x = -20.0f32;
+        while x < 20.0 {
+            let mut y = -8.0f32;
+            while y < 8.0 {
+                let (p, e) = two_prod_bits(x, y);
+                let ef = x.mul_add(y, -p);
+                worst = worst.max((e - ef).abs());
+                if e.to_bits() != ef.to_bits() { n += 1; }
+                y += 0.17;
+            }
+            x += 0.13;
+        }
+        eprintln!("bit-split error mismatches {n} worst {worst:.3e}");
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn dump_dekker_log_of_1em4() {
+        #[link(name = "ucrt")]
+        unsafe extern "C" { fn log2f(x: f32) -> f32; }
+        let x = 1.0e-4f32;
+        eprintln!("ucrt log2f {:08x}", unsafe { log2f(x) }.to_bits());
+        let mut miss = 0u32;
+        let mut y = 1.0e-20f32;
+        while y < 16.0 {
+            if log2_df(y, two_prod_dekker).0.to_bits() != unsafe { log2f(y) }.to_bits() {
+                miss += 1;
+            }
+            y *= 1.01;
+        }
+        eprintln!("log2 high mismatches vs log2f: {miss}");
+        #[link(name = "ucrt")]
+        unsafe extern "C" { fn remainderf(x: f32, y: f32) -> f32; }
+        let mut rmiss = 0u32;
+        let mut z = -3.0f32;
+        while z < 3.0 {
+            let hand = {
+                let f = z.floor();
+                let frac = z - f;
+                let r = if frac > 0.5 { f + 1.0 } else if frac < 0.5 { f } else if (f as i32) & 1 == 0 { f } else { f + 1.0 };
+                z - r
+            };
+            let uc = unsafe { remainderf(z, 1.0) };
+            if hand.to_bits() != uc.to_bits() { rmiss += 1; }
+            z += 0.001;
+        }
+        eprintln!("remainder mismatches {rmiss}");
+        let ln = ln_df(x, two_prod_dekker);
+        let lg = log2_df(x, two_prod_dekker);
+        let p = pow_df(x, 0.01, two_prod_dekker);
+        eprintln!(
+            "cpu ln {:08x} {:08x} log2 {:08x} {:08x} pow {:08x} ucrt {:08x}",
+            ln.0.to_bits(), ln.1.to_bits(), lg.0.to_bits(), lg.1.to_bits(), p.to_bits(), powf_ucrt(x, 0.01).to_bits()
+        );
+    }
+}
