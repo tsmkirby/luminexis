@@ -31,3 +31,24 @@
 ## Next
 P5-06 research (Haiku) → an Opus decision (borrow GreyCard's controls or build) → the build is folded into the Slint v2
 stages.
+
+## Photo gesture for the curve (owner, 2026-12-15)
+**Shift + vertical drag on the photo edits the tone curve.**
+- **Shift's direction locks on the first ~6 px of movement:**
+  - vertical edits the **curve**;
+  - horizontal edits **colour-touch luminance**, unchanged.
+- **Parametric mode:** it moves the region slider (Shadows / Darks / Lights / Highlights) that contains the pressed
+  pixel's tone.
+- **Point mode:** it moves the curve point at the pixel's input value, adding one if none is near (the
+  Lightroom-style targeted curve adjustment).
+- The readout at the pointer names the region or point. The pixel's marker on the curve tracks the edit.
+- Alt = fine.
+
+| Gesture on the photo | Effect |
+|---|---|
+| Drag ↕ | tone touch: the Basic zone (toneequal) |
+| **Shift + drag ↕** | **tone curve** (region or point) |
+| Drag ↔ | colour touch: saturation |
+| Ctrl + drag ↔ | colour touch: hue |
+| Shift + drag ↔ | colour touch: luminance |
+| Alt + any | fine |
