@@ -146,6 +146,7 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .btn{height:28px;padding:0 11px;border-radius:7px;border:1px solid var(--line2);background:var(--bg3);cursor:pointer;color:var(--fg)}
 .btn:hover{background:var(--bg4)}
 .chips8{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;margin-top:6px}
+.chips8 div:hover::after{content:attr(data-v);position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);white-space:nowrap;padding:3px 7px;border-radius:6px;background:var(--bg3,#222);border:1px solid var(--line2);color:var(--fg1,#ececec);font:10.5px var(--num);pointer-events:none;z-index:5}
 .chips8 div{height:26px;border-radius:6px;display:grid;place-items:center;font:10.5px var(--num);color:#111;touch-action:none;user-select:none}
 .note{color:var(--fg3);font-size:12px;padding:4px 0}
 .deck{grid-column:1;grid-row:3;display:grid;grid-template-columns:minmax(0,1fr);border-top:1px solid var(--line);background:var(--bg1)}
@@ -426,7 +427,8 @@ function syncUI(){const s=st; for(const k in sliders) sliders[k](); const ws=$("
   document.querySelectorAll("#charseg button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.c===s.char));
   $("#chips8").innerHTML=BANDS.map((b,i)=>{const sv=s.ms[i], f=Math.abs(sv)/100, C=2*Math.PI*9;
     const ring=satActive===i?`<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="9" fill="none" stroke="rgba(0,0,0,.25)" stroke-width="2.5"/><circle cx="12" cy="12" r="9" fill="none" stroke="${sv>=0?"#111":"#555"}" stroke-width="2.5" stroke-dasharray="${f*C} ${C}" transform="rotate(-90 12 12)${sv<0?" scale(1,-1) translate(0,-24)":""}"/></svg>`:"";
-    return `<div data-b="${i}" style="background:${bandColour(i,s)};cursor:move" title="${b.n}: drag ↕ luminance · ↔ hue · wheel or Shift saturation">${ring}</div>`;}).join("");
+    const t=[s.mh[i]?"H"+(s.mh[i]>0?"+":"")+s.mh[i]:"",s.ms[i]?"S"+(s.ms[i]>0?"+":"")+s.ms[i]:"",s.ml[i]?"L"+(s.ml[i]>0?"+":"")+s.ml[i]:""].filter(Boolean).join(" ");
+    return `<div data-b="${i}" data-v="${b.n}${t?" · "+t:""}" style="background:${bandColour(i,s)};cursor:move;position:relative" title="${b.n}${t?" · "+t:""}">${ring}</div>`;}).join("");
   const sumL=LIGHT.filter(k=>Math.abs(s[k])>1e-9).map(k=>`${CTRL[k][0]} ${fmt(k,s[k])}`), sumC=COLOUR.filter(k=>s[k]).map(k=>`${CTRL[k][0]} ${fmt(k,s[k])}`);
   const nm=["ms","mh","ml"].reduce((a,k)=>a+s[k].filter(v=>v).length,0); if(nm) sumC.push(`Mixer ${nm}`);
   const set=(id,arr2,def)=>{const c=$("#card-"+id); const x=c.querySelector(".sum"); x.textContent=arr2.length?arr2.join(" · "):def; x.classList.toggle("has",!!arr2.length); c.querySelector(".badge").textContent=arr2.length||"";};
@@ -484,7 +486,7 @@ function drawRibbons(){if(!SY) return; const s=preview||st;
       if(f){c.strokeStyle=sv>0?"#ececec":"#7d7d7d"; c.beginPath(); c.arc(x,y,R,a0,a0+(sv>0?1:-1)*f*2*Math.PI,sv<0); c.stroke();}}
     c.lineWidth=1;
     const parts=[s.mh[i]?`H${s.mh[i]>0?"+":""}${s.mh[i]}`:"",s.ms[i]?`S${s.ms[i]>0?"+":""}${s.ms[i]}`:"",s.ml[i]?`L${s.ml[i]>0?"+":""}${s.ml[i]}`:""].filter(Boolean);
-    if(parts.length&&((ribDrag&&ribDrag.b===i&&ribDrag.k)||satActive===i)){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText(parts.join(" "),Math.min(x+12,w-c.measureText(parts.join(" ")).width-2),Math.max(2,y-14));}});
+    if(parts.length&&(hoverBand===i||(ribDrag&&ribDrag.b===i&&ribDrag.k)||satActive===i)){c.fillStyle="#ececec"; c.font="10.5px 'Geist Mono', monospace"; c.fillText(parts.join(" "),Math.min(x+12,w-c.measureText(parts.join(" ")).width-2),Math.max(2,y-14));}});
 }
 function zoneAt(x,w){const e=uEv(x/w); return ZONES.findIndex(z=>e>=z.a&&e<z.b);}
 let ribDrag=null;

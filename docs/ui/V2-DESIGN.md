@@ -187,5 +187,6 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
   - **the Colour panel's band blocks carry no values.** They are larger swatches of the same dots, with the **same
     controls** (↕ luminance, ↔ hue, one block width = 100, wheel or Shift saturation, Alt fine, double-click reset),
     and show the ring only while adjusting saturation;
-  - **numbers appear only under "Precise values".** The strip shows no persistent or hover readout, only a transient
-    readout during an active drag or wheel, like the tone-touch lens.
+  - **numbers are never permanent.** Hovering a strip dot or a panel block shows that band's values
+    ("H+20 S+35 L−10"), as does an active drag or wheel. Absolute values are under "Precise values" (owner: keep the
+    hover values).
