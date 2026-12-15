@@ -46,7 +46,8 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | Filmic rgb | dossier and fixtures ready |
 | toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
-| RAW side: rawprepare, temperature, highlights, RCD demosaic, colorin | dossiers reviewed; oracle fixtures captured (87/88 cases) |
+| rawprepare, temperature | **bit-exact** (23/23 + 29/29; 21/21 + 30/30), identical serial and threaded |
+| RAW side: highlights, RCD demosaic, colorin | dossiers reviewed; oracle fixtures captured |
 
 The ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -74,7 +75,7 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - colorin and channelmixerrgb twins are next.
 - **colorin (matrix path):** escalated (lcms2 commit path, an input offset). It is on the critical path for live GPU
   frames, with channelmixerrgb.
-- **RAW side:** rawprepare and temperature ports; fixtures for highlights, demosaic and colorin are captured.
+- **RAW side:** rawprepare and temperature are done (bit-exact); highlights and RCD demosaic ports are next.
 - **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
 - **Filmic rgb port.**
 - **Queued, Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`): an accurate vectorscope, a measured
