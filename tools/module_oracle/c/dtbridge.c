@@ -88,6 +88,17 @@ static int derive_moduledir(const char *datadir)
 
 int dtb_init(const char *datadir, const char *configdir, const char *cachedir)
 {
+  return dtb_init_ex(datadir, configdir, cachedir, 0);
+}
+
+/* P4-22: the OpenCL switch. dt_init() is a process-wide singleton and starts the
+   runtime once, so an OpenCL capture has to be its own process; `allow_opencl`
+   is the only thing that differs between the two. With it off the build still
+   has HAVE_OPENCL, but dt_opencl_init() is handed exclude_opencl = TRUE, which
+   is the same state P4-04/P4-15 captured in. */
+int dtb_init_ex(const char *datadir, const char *configdir, const char *cachedir,
+                int allow_opencl)
+{
   g_err[0] = 0;
   if(g_inited) return fail("dtb_init called twice");
   if(!datadir || !configdir || !cachedir) return fail("dtb_init: null path");
@@ -101,7 +112,7 @@ int dtb_init(const char *datadir, const char *configdir, const char *cachedir)
   g_strlcpy(g_cachedir, cachedir, sizeof g_cachedir);
   if(derive_moduledir(g_datadir)) return -1;
 
-  static char *args[20];
+  static char *args[24];
   int n = 0;
   args[n++] = "dtbridge";
   args[n++] = "--datadir"; args[n++] = g_datadir;
@@ -110,8 +121,11 @@ int dtb_init(const char *datadir, const char *configdir, const char *cachedir)
   args[n++] = "--cachedir"; args[n++] = g_cachedir;
   args[n++] = "--library"; args[n++] = ":memory:";
   args[n++] = "--conf"; args[n++] = "write_sidecar_files=never";
-  args[n++] = "--conf"; args[n++] = "opencl=FALSE";
-  args[n++] = "--disable-opencl";
+  /* P4-22: opencl=FALSE and --disable-opencl are the P4-04/P4-15 state. An
+     OpenCL-backend capture asks for the opposite: no --disable-opencl, and the
+     preference on, so dt_opencl_init() probes the installed device. */
+  args[n++] = "--conf"; args[n++] = allow_opencl ? "opencl=TRUE" : "opencl=FALSE";
+  if(!allow_opencl) args[n++] = "--disable-opencl";
   if(dt_init(n, args, FALSE, FALSE, NULL))
     return fail("dt_init failed");
   g_inited = 1;
@@ -1183,6 +1197,18 @@ int dtb_commit_dump_ex(int32_t id, const char *module, uint8_t *out, int nbytes,
   dt_dev_pixelpipe_iop_t *piece = NULL;
   dt_iop_module_t *m = NULL;
   if(setup_direct(id, module, cfg, &pipe, &piece, &m)) return -1;
+  /* P4-22: a live pipe runs modify_roi_in() after commit_params and before the
+     module's process(); it is that call which stores toneequal's radius. With
+     derive_roi set the dump therefore presents the piece exactly as process()
+     would find it, instead of the calloc'd radius of 0 commit_params leaves. */
+  if(cfg->derive_roi == 1 && m->modify_roi_in)
+  {
+    dt_iop_roi_t roi_out = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale };
+    dt_iop_roi_t roi_in = roi_out;
+    piece->buf_in.scale = cfg->scale;
+    piece->buf_out.scale = cfg->scale;
+    m->modify_roi_in(m, piece, &roi_out, &roi_in);
+  }
   memcpy(out, piece->data, nbytes);
   if(extra)
   {
@@ -1726,4 +1752,413 @@ DTB_API void dtb_process_info(float *out, int reset)
   out[0] = g_pi_iscale; out[1] = g_pi_in_scale; out[2] = g_pi_out_scale; out[3] = (float)g_pi_calls;
   out[4] = (float)g_pi_in_w; out[5] = (float)g_pi_in_h; out[6] = (float)g_pi_out_w; out[7] = (float)g_pi_out_h;
   if(reset) { g_pi_calls = 0; g_pi_iscale = g_pi_in_scale = g_pi_out_scale = 0; }
+}
+
+/* ================= P4-22: toneequal / channelmixerrgb support ================= */
+
+#include "common/opencl.h"
+#include "develop/pixelpipe_hb.h"
+
+/* out[0] runtime inited, out[1] enabled, out[2] num_devs, out[3] locked export device. */
+DTB_API int dtb_opencl_state(float *out, int n)
+{
+  if(n < 4) return fail("opencl state buffer too small");
+  if(!g_inited) return fail("dtb_init has not been called");
+  const dt_opencl_t *cl = darktable.opencl;
+  out[0] = (cl && cl->inited) ? 1.f : 0.f;
+  out[1] = (cl && cl->enabled) ? 1.f : 0.f;
+  out[2] = (cl && cl->inited) ? (float)cl->num_devs : 0.f;
+  out[3] = -1.f;
+  if(cl && cl->inited && cl->enabled && cl->num_devs > 0)
+  {
+    /* what the export pipe would actually take, asked the same way it asks */
+    const int dev = dt_opencl_lock_device(DT_DEV_PIXELPIPE_EXPORT);
+    out[3] = (float)dev;
+    if(dev > DT_DEVICE_CPU) dt_opencl_unlock_device(dev);
+  }
+  return 0;
+}
+
+/* "name | platform | device_version | options" for the JSON header. */
+DTB_API int dtb_opencl_device(int devid, char *buf, size_t n)
+{
+  if(!buf || n < 2) return fail("opencl device buffer too small");
+  buf[0] = 0;
+  if(!g_inited) return fail("dtb_init has not been called");
+  const dt_opencl_t *cl = darktable.opencl;
+  if(!cl || !cl->inited || devid <= DT_DEVICE_CPU || devid >= cl->num_devs)
+  {
+    snprintf(buf, n, "none");
+    return 0;
+  }
+  snprintf(buf, n, "%s | %s | %s | %s",
+           cl->dev[devid].fullname ? cl->dev[devid].fullname : "?",
+           cl->dev[devid].platform ? cl->dev[devid].platform : "?",
+           cl->dev[devid].device_version ? cl->dev[devid].device_version : "?",
+           cl->dev[devid].options ? cl->dev[devid].options : "?");
+  return (int)strlen(buf);
+}
+
+/* The work and input profile info a module at this pipe position really sees.
+   colorin's own commit_params is what installs both on a live pipe
+   (colorin.c:1573-1576), so the same call is made here on a scratch colorin piece
+   for this pipe: the matrices then come from darktable, not from a copy. */
+static void pipe_profiles_from_colorin(dt_dev_pixelpipe_t *pipe)
+{
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist("colorin", &count);
+  if(!hist || !hist->module || !hist->module->commit_params) return;
+  dt_iop_module_t *cm = hist->module;
+  dt_dev_pixelpipe_iop_t *piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  piece->module = cm;
+  piece->pipe = pipe;
+  piece->enabled = TRUE;
+  piece->colors = 4;
+  piece->iscale = 1.0f;
+  piece->iwidth = pipe->iwidth;
+  piece->iheight = pipe->iheight;
+  piece->dsc_in = pipe->dsc;
+  if(cm->init_pipe) cm->init_pipe(cm, pipe, piece);
+  if(piece->data && cm->commit_params) cm->commit_params(cm, hist->params, pipe, piece);
+  if(cm->cleanup_pipe) cm->cleanup_pipe(cm, pipe, piece);
+  free(piece);
+}
+
+/* P4-22: the same direct path as dtb_process_direct_ex, with one addition —
+   `derive_profiles` makes the pipe carry the work AND input profile info a live
+   pipe would carry at this position. channelmixerrgb's process() reads
+   input_profile->matrix_out unconditionally (channelmixerrgb.c:2147), which a
+   colourin-less scratch pipe does not have. cfg->pipe == 3 asks for the OpenCL
+   backend: process_cl() is run on the same caller buffer instead of process().
+   `cl_state` (may be null) receives [devid, err, ran_on_gpu]. */
+DTB_API int dtb_process_direct_prof(int32_t id, const char *module, const void *in_ptr,
+                                    const dtb_direct_in_t *cfg, void *out_ptr, size_t out_cap,
+                                    dtb_desc_t *in_desc, dtb_desc_t *out_desc, int *roi_io,
+                                    float *cl_state)
+{
+  if(!in_ptr || !out_ptr) return fail("null buffer");
+  if(cfg->w <= 0 || cfg->h <= 0) return fail("empty buffer");
+  if(cfg->buf_w <= 0 || cfg->buf_h <= 0) return fail("empty full buffer");
+  dt_dev_pixelpipe_t *pipe = NULL;
+  dt_dev_pixelpipe_iop_t *piece = NULL;
+  dt_iop_module_t *m = NULL;
+  if(setup_direct(id, module, cfg, &pipe, &piece, &m)) return -1;
+  if(cfg->derive_profiles) pipe_profiles_from_colorin(pipe);
+  const size_t out_ch = (size_t)piece->dsc_out.channels;
+  const size_t need = (size_t)cfg->w * cfg->h * (out_ch ? out_ch : 1) * sizeof(float);
+  if(out_cap < need)
+  {
+    finish_direct(pipe, piece, m, NULL);
+    snprintf(g_err, sizeof g_err, "direct out too small: need %zu", need);
+    return -2;
+  }
+  if(in_desc)
+  {
+    desc_from_dsc(&piece->dsc_in, in_desc);
+    in_desc->width = cfg->w;
+    in_desc->height = cfg->h;
+  }
+  dt_iop_roi_t roi_in = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale };
+  dt_iop_roi_t roi_out = roi_in;
+  const int want_cl = cfg->use_opencl;
+  if(!want_cl && cfg->derive_roi == 1) m->modify_roi_in(m, piece, &roi_out, &roi_in);
+  if(!want_cl && cfg->derive_roi == 2) m->modify_roi_out(m, piece, &roi_out, &roi_in);
+  piece->processed_roi_in = roi_in;
+  piece->processed_roi_out = roi_out;
+  dt_dev_prepare_piece_cfa(piece, &roi_in);
+
+  int ran_gpu = 0;
+  int clerr = 0;
+  int devid = DT_DEVICE_CPU;
+  if(want_cl)
+  {
+    /* the OpenCL backend: allocate device images, run the module's own
+       process_cl(), read the output back. No CPU fallback is hidden here — if
+       process_cl is absent or returns an error that is the recorded outcome. */
+    /* DT_DEV_PIXELPIPE_EXPORT's priority list is the one a full-quality write
+       takes, and it is the one branch of dt_opencl_lock_device() that does not
+       dereference darktable.develop (unused in this bridge). */
+    devid = dt_opencl_lock_device(DT_DEV_PIXELPIPE_EXPORT);
+    /* A live export calls this before allocating; without it the device's
+       used_available is still 0 and every dt_opencl_alloc_device() returns NULL
+       (which would look like CL_MEM_OBJECT_ALLOCATION_FAILURE and be reported as
+       such, but would be a harness bug rather than an oracle fact). */
+    if(devid > DT_DEVICE_CPU) dt_opencl_check_tuning(devid);
+    const int bpp = (int)(out_ch ? out_ch : 1) * (int)sizeof(float);
+    if(devid <= DT_DEVICE_CPU)
+    {
+      clerr = DT_OPENCL_NODEVICE;
+    }
+    else if(!m->process_cl)
+    {
+      clerr = DT_OPENCL_PROCESS_CL;
+    }
+    else
+    {
+      cl_mem din = dt_opencl_alloc_device(devid, roi_in.width, roi_in.height, bpp);
+      cl_mem dout = dt_opencl_alloc_device(devid, roi_out.width, roi_out.height, bpp);
+      if(!din || !dout)
+        clerr = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      else
+      {
+        clerr = dt_opencl_write_host_to_image(devid, in_ptr, din, roi_in.width, roi_in.height, bpp);
+        if(clerr == CL_SUCCESS)
+        {
+          piece->pipe->devid = devid;
+          clerr = m->process_cl(m, piece, din, dout, &roi_in, &roi_out);
+        }
+        if(clerr == CL_SUCCESS)
+        {
+          clerr = dt_opencl_copy_image_to_host(devid, out_ptr, dout, roi_out.width, roi_out.height, bpp);
+          if(clerr == CL_SUCCESS) ran_gpu = 1;
+        }
+      }
+      if(din) dt_opencl_release_mem_object(din);
+      if(dout) dt_opencl_release_mem_object(dout);
+    }
+    dt_opencl_unlock_device(devid);
+  }
+  else
+  {
+    m->process_plain(m, piece, in_ptr, out_ptr, &roi_in, &roi_out);
+  }
+
+  if(out_desc)
+  {
+    desc_from_dsc(&pipe->dsc, out_desc);
+    out_desc->width = roi_out.width;
+    out_desc->height = roi_out.height;
+  }
+  if(roi_io)
+  {
+    roi_io[0] = roi_in.x; roi_io[1] = roi_in.y; roi_io[2] = roi_in.width; roi_io[3] = roi_in.height;
+    roi_io[4] = (int)*(int32_t *)&roi_in.scale;
+    roi_io[5] = roi_out.x; roi_io[6] = roi_out.y; roi_io[7] = roi_out.width; roi_io[8] = roi_out.height;
+    roi_io[9] = (int)*(int32_t *)&roi_out.scale;
+  }
+  if(cl_state)
+  {
+    cl_state[0] = (float)devid;
+    cl_state[1] = (float)clerr;
+    cl_state[2] = (float)ran_gpu;
+  }
+  finish_direct(pipe, piece, m, NULL);
+  if(want_cl && !ran_gpu)
+  {
+    snprintf(g_err, sizeof g_err,
+             "process_cl did not run: device %d, cl error %d (%s)", devid, clerr,
+             clerr == DT_OPENCL_NODEVICE ? "no device"
+             : clerr == DT_OPENCL_PROCESS_CL ? "module has no process_cl"
+             : clerr == CL_MEM_OBJECT_ALLOCATION_FAILURE ? "device allocation failed"
+             : "kernel/queue error");
+    return -3;
+  }
+  return 0;
+}
+
+/* The work/input profile matrices a live pipe presents at this module's position,
+   as profile_info fields: [0..15] matrix_in, [16..31] matrix_out, [32] grey,
+   [33] nonlinearlut, [34] lutsize, [35] type, [36..44] primaries, [45..46] wp. */
+DTB_API int dtb_pipe_profiles(int32_t id, const char *module, const dtb_direct_in_t *cfg,
+                              float *out, int n)
+{
+  if(n < 47) return fail("profile buffer too small");
+  if(!module || !cfg) return fail("null argument");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist(module, &count);
+  if(!hist || !hist->module) return fail("module not in history");
+  dt_dev_pixelpipe_t *pipe = calloc(1, sizeof(dt_dev_pixelpipe_t));
+  pipe->type = DT_DEV_PIXELPIPE_FULL;
+  pipe->image = g_dev.image_storage;
+  pipe->iop_order_list = g_dev.iop_order_list;
+  pipe->iwidth = cfg->buf_w;
+  pipe->iheight = cfg->buf_h;
+  dsc_from_cfg(cfg, &pipe->dsc);
+  pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
+      &g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
+  pipe_profiles_from_colorin(pipe);
+  memset(out, 0, sizeof(float) * n);
+  const dt_iop_order_iccprofile_info_t *w = pipe->work_profile_info;
+  const dt_iop_order_iccprofile_info_t *ip = pipe->input_profile_info;
+  if(w)
+  {
+    for(int i = 0; i < 4; i++)
+      for(int j = 0; j < 4; j++)
+      {
+        out[i * 4 + j] = w->matrix_in[i][j];
+        out[16 + i * 4 + j] = w->matrix_out[i][j];
+      }
+    out[32] = w->grey;
+    out[33] = (float)w->nonlinearlut;
+    out[34] = (float)w->lutsize;
+    out[35] = (float)w->type;
+    for(int i = 0; i < 3; i++) { out[36 + 2 * i] = w->primaries[i][0]; out[37 + 2 * i] = w->primaries[i][1]; }
+    out[45] = w->whitepoint[0];
+    out[46] = w->whitepoint[1];
+  }
+  if(ip)
+  {
+    for(int i = 0; i < 4; i++)
+      for(int j = 0; j < 4; j++) out[47 + i * 4 + j] = i < 3 && j < 3 ? ip->matrix_out[i][j] : 0.f;
+    out[63] = (float)ip->type;
+    out[64] = ip->matrix_out[0][0] == 0.f ? 0.f : 1.f;
+  }
+  free(pipe);
+  return 0;
+}
+
+/* Install a raw params blob into the active history item's params *and* the
+   module instance's own copy, then write the history — the same two places
+   dtb_set_param touches (dtbridge.c touch_param). Needed for the array fields the
+   introspection setter cannot address as a unit and for a migrated legacy blob,
+   whose bytes are the oracle. */
+DTB_API int dtb_set_params_blob(int32_t id, const char *module, const uint8_t *bytes, int n)
+{
+  if(!module || !bytes || n <= 0) return fail("null params");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *h = active_hist(module, &count);
+  if(!h || !h->module) return fail("module not in history");
+  if(h->module->params_size != (int32_t)n)
+  {
+    snprintf(g_err, sizeof g_err, "%s params are %d bytes, blob is %d",
+             module, (int)h->module->params_size, n);
+    return -1;
+  }
+  memcpy(h->params, bytes, n);
+  if(h->module->params && h->module->params != h->params) memcpy(h->module->params, bytes, n);
+  dt_dev_write_history(&g_dev);
+  return 0;
+}
+
+/* Read the active history item's params verbatim (the blob a commit will see). */
+DTB_API int dtb_get_params_blob(int32_t id, const char *module, uint8_t *out, int n)
+{
+  if(!module || !out) return fail("null buffer");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *h = active_hist(module, &count);
+  if(!h || !h->module) return fail("module not in history");
+  if(h->module->params_size != (int32_t)n) return fail("params size mismatch");
+  memcpy(out, h->params, n);
+  return 0;
+}
+
+/* The module's own legacy_params(), driven exactly as develop.c:2650 drives it,
+   but on a packed little-endian blob the plan supplies. out_info:
+   [0] return value, [1] new version, [2] new params size, [3] current version. */
+DTB_API int dtb_legacy_params(const char *module, const uint8_t *old_bytes, int old_n,
+                              int old_version, uint8_t *out, int out_cap, float *out_info)
+{
+  if(!module || !old_bytes || !out) return fail("null argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    if(!so->legacy_params) return fail("module has no legacy_params");
+    /* legacy_params() may consult self->dev, so hand it the live instance when a
+       develop is open and NULL only when there is none (both of these modules
+       ignore it, but the call is then still the one develop.c makes). */
+    dt_iop_module_t *live = NULL;
+    if(g_dev_open)
+    {
+      for(GList *i = g_dev.iop; i; i = g_list_next(i))
+      {
+        dt_iop_module_t *c = i->data;
+        if(!strcmp(c->op, module)) { live = c; break; }
+      }
+    }
+    void *np = NULL;
+    int32_t nsize = 0;
+    int nver = -1;
+    const int rc = so->legacy_params(live, old_bytes, old_version, &np, &nsize, &nver);
+    if(out_info)
+    {
+      float cur[2] = {0.f, 0.f};
+      dtb_module_info(module, cur);
+      out_info[0] = (float)rc;
+      out_info[1] = (float)nver;
+      out_info[2] = (float)nsize;
+      out_info[3] = cur[0];
+    }
+    if(rc != 0 || !np) return 0; /* the plan records the status; nothing to copy */
+    if(nsize > out_cap)
+    {
+      free(np);
+      snprintf(g_err, sizeof g_err, "legacy params need %d bytes, buffer is %d", (int)nsize, out_cap);
+      return -1;
+    }
+    memcpy(out, np, nsize);
+    free(np);
+    return 0;
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
+}
+
+/* The history version darktable reports for a module. For these iops the
+   introspection params_version IS the history version (DT_MODULE_INTROSPECTION's
+   first argument), which is what dtb_module_info already reads back. */
+DTB_API int dtb_module_version(const char *module)
+{
+  float info[2] = {0.f, 0.f};
+  if(dtb_module_info(module, info) != 0) return -1;
+  return (int)info[0];
+}
+
+/* P4-22: fill dev->chroma from the temperature module's own commit_params, as a
+   live pipe does before channelmixerrgb sees the image (temperature.c:704-726).
+   Without it chroma.wb_coeffs is still the initialised 1.0 and channelmixerrgb's
+   CAMERA path silently takes its no-op branch (channelmixerrgb.c:626-644), which
+   would make the fixture claim a state the pipe never has. `preset` is the
+   temperature preset enum, or -1 to leave the module's own. */
+DTB_API int dtb_chroma_from_temperature(int32_t id, int preset)
+{
+  if(ensure_dev(id)) return -1;
+  if(preset >= 0 && dtb_set_param(id, "temperature", "preset", (double)preset) != 0) return -1;
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist("temperature", &count);
+  if(!hist || !hist->module) return fail("temperature not in history");
+  dt_iop_module_t *tm = hist->module;
+  dt_dev_pixelpipe_t *pipe = calloc(1, sizeof(dt_dev_pixelpipe_t));
+  dt_dev_pixelpipe_iop_t *piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  pipe->type = DT_DEV_PIXELPIPE_FULL;
+  pipe->image = g_dev.image_storage;
+  pipe->iop_order_list = g_dev.iop_order_list;
+  /* temperature is a RAW module: its commit reads the mosaic descriptor, and the
+     coefficients it publishes go to chroma, so only that descriptor matters. */
+  dt_iop_buffer_dsc_t dsc;
+  memset(&dsc, 0, sizeof dsc);
+  dsc.channels = 1;
+  dsc.datatype = TYPE_UINT16;
+  dsc.cst = IOP_CS_RAW;
+  dsc.filters = g_dev.image_storage.buf_dsc.filters;
+  for(int i = 0; i < 4; i++) dsc.processed_maximum[i] = 1.0f;
+  dsc.rawprepare.raw_white_point = 65535;
+  pipe->dsc = piece->dsc_in = piece->dsc_out = dsc;
+  piece->module = tm;
+  piece->pipe = pipe;
+  piece->enabled = TRUE;
+  piece->colors = 1;
+  piece->iscale = 1.0f;
+  piece->iwidth = pipe->iwidth = 16;
+  piece->iheight = pipe->iheight = 16;
+  if(tm->init_pipe) tm->init_pipe(tm, pipe, piece);
+  if(!piece->data)
+  {
+    free(piece);
+    free(pipe);
+    return fail("temperature: no piece data");
+  }
+  if(tm->commit_params) tm->commit_params(tm, hist->params, pipe, piece);
+  /* temperature has no chroma-clearing cleanup_pipe, so the chroma state this
+     commit wrote is left standing — which is the point: it is the state the next
+     module would see. Its cleanup only frees the piece. */
+  if(tm->cleanup_pipe) tm->cleanup_pipe(tm, pipe, piece);
+  else free(piece->data);
+  free(piece);
+  free(pipe);
+  return 0;
 }

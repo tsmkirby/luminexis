@@ -79,11 +79,11 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | AgX | **bit-exact**; one case is undefined in darktable itself |
 | ChromaScope core (`lx-chroma`) | **bit-identical** to the Python oracle |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
-| Filmic rgb | commit data exact 197/197; pixels 13/197 exact (being fixed) |
+| Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
-| highlights | port in progress (opposed mode first) |
-| toneequal, channelmixerrgb | dossiers reviewed; oracle fixtures being captured |
+| highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
+| toneequal, channelmixerrgb | oracle fixtures captured (every planned case); ports next |
 | RCD demosaic | dossier reviewed; fixtures captured |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
@@ -109,8 +109,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - next, colorin and channelmixerrgb twins.
 - **Ports:**
   - Filmic rgb pixel parity;
-  - highlights;
-  - toneequal and channelmixerrgb fixtures, then their ports;
+  - highlights: the remaining modes;
+  - toneequal and channelmixerrgb ports;
   - RCD demosaic.
 - **Design, decided:**
   - **Tone curve** (`docs/design/TONE-CURVE.md`): Lightroom-style parametric, point and RGB controls on darktable's

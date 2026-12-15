@@ -26,6 +26,21 @@ extern "C" {
 /* Returns 0 on success, negative on failure. Details: dtb_last_error(). */
 DTB_API int dtb_init(const char *datadir, const char *configdir, const char *cachedir);
 
+/* P4-22: as dtb_init, but `allow_opencl` selects whether darktable's OpenCL
+   runtime is started at all. dtb_init() is exactly dtb_init_ex(..., 0); a plan
+   case that asks for the OpenCL backend runs in its own process with 1, so the
+   CPU oracle it is compared against is never touched by a GPU code path. */
+DTB_API int dtb_init_ex(const char *datadir, const char *configdir, const char *cachedir,
+                        int allow_opencl);
+
+/* out[0] = runtime inited, out[1] = enabled, out[2] = device count,
+   out[3] = the device the export pipe would take (-1 if none). No develop needed. */
+DTB_API int dtb_opencl_state(float *out, int n);
+
+/* Human-readable device identity for the fixture header: name / driver / flags.
+   Writes at most n-1 bytes plus a NUL; returns the length written. */
+DTB_API int dtb_opencl_device(int devid, char *buf, size_t n);
+
 /* Imports a RAW (caller already copied it). Returns an image id > 0, or negative. */
 DTB_API int dtb_load(const char *path);
 
@@ -136,6 +151,14 @@ typedef struct dtb_direct_in_t
      modify_roi_in(), exactly as _dev_pixelpipe_process_rec does. 0: the caller
      supplies roi_in == roi_out. */
   int derive_roi;
+  /* P4-22: install the work/input profile info a live pipe carries at this
+     position (colorin's own commit_params on the scratch pipe). Needed by any
+     module whose process() reads input_profile->matrix_out. */
+  int derive_profiles;
+  /* P4-22: run the module's process_cl() on the caller buffer instead of
+     process(). No CPU fallback is hidden: if it cannot run, the call fails and
+     the reason is reported. */
+  int use_opencl;
 } dtb_direct_in_t;
 
 /* The P4-04 direct path with an explicit input descriptor, so mosaic (1-channel)
@@ -213,6 +236,52 @@ DTB_API int dtb_image_strings(int32_t id, char *maker, size_t mn, char *model, s
 /* The pipe's Lab -> work-profile RGB conversion at the colorin boundary. */
 DTB_API int dtb_lab_to_working(int32_t id, const float *in, float *out, int w, int h,
                                int work_profile);
+
+/* ---- P4-22: toneequal / channelmixerrgb ------------------------------------- */
+
+/* As dtb_process_direct_ex, with two extras taken from the descriptor:
+   cfg->derive_profiles installs on the scratch pipe the work and input profile
+   info a live pipe carries at this module's position (by running colorin's own
+   commit_params on it), so a module whose process() reads
+   input_profile->matrix_out does not dereference NULL. cfg->use_opencl runs the
+   module's process_cl() instead of process(): `cl_state` receives
+   [devid, cl error, ran_on_gpu]; a case that asked for OpenCL never silently
+   falls back to CPU — the function returns -3 and cl_state says why. */
+DTB_API int dtb_process_direct_prof(int32_t id, const char *module, const void *in_ptr,
+                                    const dtb_direct_in_t *cfg, void *out_ptr, size_t out_cap,
+                                    dtb_desc_t *in_desc, dtb_desc_t *out_desc, int *roi_io,
+                                    float *cl_state);
+
+/* The work profile at this module's position, then colorin's input profile:
+   [0..15] work.matrix_in, [16..31] work.matrix_out, [32] work.grey,
+   [33] work.nonlinearlut, [34] work.lutsize, [35] work.type,
+   [36..41] work.primaries, [45..46] work.whitepoint,
+   [47..62] input.matrix_out, [63] input.type, [64] input matrix valid. n >= 65. */
+DTB_API int dtb_pipe_profiles(int32_t id, const char *module, const dtb_direct_in_t *cfg,
+                              float *out, int n);
+
+/* Whole params blob, exactly the bytes commit_params will cast. Required for
+   channelmixerrgb's float[4] arrays, which the per-field setter cannot address as
+   one unit, and for a migrated legacy blob (whose bytes are the oracle). */
+DTB_API int dtb_set_params_blob(int32_t id, const char *module, const uint8_t *bytes, int n);
+DTB_API int dtb_get_params_blob(int32_t id, const char *module, uint8_t *out, int n);
+
+/* The module's own legacy_params() on a packed little-endian blob, exactly as
+   develop.c:2650 drives it. out_info = [return value, new version, new size,
+   current history version]. On a non-zero return nothing is copied and out_info
+   is the recorded outcome. */
+DTB_API int dtb_legacy_params(const char *module, const uint8_t *old_bytes, int old_n,
+                              int old_version, uint8_t *out, int out_cap, float *out_info);
+
+/* The module's history version (introspection params_version). */
+DTB_API int dtb_module_version(const char *module);
+
+/* P4-22: fill dev->chroma from the temperature module's own commit_params, as a
+   live pipe does before channelmixerrgb sees the image (temperature.c:704-726).
+   `preset` is the temperature preset enum, or -1 to leave the module's own.
+   Without this chroma.wb_coeffs is still the initialised 1.0, and
+   channelmixerrgb's CAMERA path takes its no-op branch. */
+DTB_API int dtb_chroma_from_temperature(int32_t id, int preset);
 
 /* Rescan the color/in profile directory (so a newly written ICC is resolvable by
    filename through DT_COLORSPACE_FILE). */

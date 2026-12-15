@@ -39,7 +39,8 @@ pub fn transpose(src: &Mat) -> Mat {
 }
 
 /// `dt_apply_transposed_color_matrix` (colorspaces_inline_conversions.h:121-127):
-/// `out[r] = (m[0][r]*in[0] + m[1][r]*in[1]) + m[2][r]*in[2]`.
+/// `out[r] = (m[0][r]*in[0] + m[1][r]*in[1]) + m[2][r]*in[2]`
+/// (`gamut_check_RGB+0x189` `addps`).
 #[inline]
 pub fn apply(m: &Mat, inp: &[f32]) -> [f32; 4] {
     let mut o = [0.0f32; 4];

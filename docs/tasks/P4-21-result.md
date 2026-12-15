@@ -386,3 +386,76 @@ zero); `worst pixel` is the zero-based pixel index, `channel` 0=R, 1=G, 2=B.
 | `synthetic__science-ui-v7-norm-4` | 1.162290573e-6 | 27262976 | 15 / 1 | 0.36909994 | 0.3691011 |
 | `synthetic__science-ui-v7-norm-5` | 1.162290573e-6 | 27262976 | 15 / 1 | 0.36909994 | 0.3691011 |
 | `synthetic__special-values` | 5.820766091e-11 | 3208642565 | 3 / 0 | 0.00015176344 | 0.0001517635 |
+
+## P4-26 — pixel schedule
+
+Gate 1 is unchanged: 197/197 `commit_data` fields, 0 diffs. Gate 2, both with the rayon pool (`LX_THREADS` unset) and with `LX_THREADS=1`, is 28/197 fixtures bit-exact on channels 0–2 (68,683,814 pixels). The two modes produce the same per-fixture max. Per-fixture max-abs: median 2.38e-7, p90 1.19e-6, max 2.57e-3. The previous max was 0.4996. Tolerance is still 0. The residual is a schedule gap, and lane 3 stays uncompared.
+
+`process` itself is one loop, so the pool never splits these pixels. The two runs matching is the expected result of that.
+
+### The two 0.5 cases
+
+`*__white_point_source-min` is colour science v7 (`version == 4`), `preserve_color` power norm, saturation 0, both curves `POLY_4`, highlight reconstruction off. v7 is a 50/50 mix (`filmicrgb.c:1986`):
+
+```
+pix = (0.5 - sat) * naive + (0.5 + sat) * max_rgb
+```
+
+with `sat == 0`. `naive` is `RGB_tone_mapping_v4` (3-channel log, then `dt_vector_powf`). `max_rgb` is `norm_tone_mapping_v4` (one scalar log, then UCRT `powf`).
+
+The shoulder for this fixture is the same ill-conditioned quartic as before (`M1[1] = 0xcb59fa40` … `M5[1] = 0xcb62410c`). f32 Horner at the worst x returns a small integer, and one ulp of `x` flips that integer, so one path clamps to 0 and the other stays near 1. The mix is then about 0.5 on the sane channel. The previous port evaluated both logs with a hoisted reciprocal, so both paths took the integer and the mix collapsed.
+
+gcc does not lower the two logs the same way. In `filmic_v5._omp_fn.0`:
+
+- The 3-channel log hoists `1/grey` and `1/dynamic_range` (`divss` of the constant 1.0, then `mulps` into `log2f`). That copy stays on the reciprocal.
+- The 1-channel log is two real divisions: `divss xmm0, xmm12` at `+0x9ee` (address `0xc25e`, `norm / grey`) and `divss xmm0, xmm10` at `+0xa0b` (address `0xc27b`, `(log - black) / dynamic_range`). The same `divss` pair is in `filmic_chroma_v1` at addresses `0xa7e4`/`0xa7fa`, in `filmic_chroma_v2_v3` at `0xa2d7`/`0xa30d`, and in `filmic_chroma_v4` at `0xb4d8`/`0xb4e7`.
+
+The norm-path ratios are `1/norm` once (`+0x9ea`, address `0xc25a`, `divss xmm2, xmm0`) then `mulps` (`+0x9f7`, address `0xc267`). `pixel / norm` rounds differently. `filmic_chroma_v1._omp_fn.0+0x242`/`+0x24c` is the same reciprocal multiply. The port now divides in `log_tonemapping_v2_1ch` and `log_tonemapping_v1_div`, and forms ratios as `pixel * (1/norm)` in the norm tone map, both chroma loops, and `compute_ratios`.
+
+The spline Horner in the port already matches the DLL. The shoulder block at address `0xce41` (`type[1] == 0` and `x > latitude_max`) is `t = M5; t = t*x + M4; t = t*x + M3; t = t*x + M2; t = t*x + M1`, plain `mulss`/`addss`, and the release build emits no `vfmadd` (target is SSE2). `dt_vector_powf`'s degree-5 log and degree-4 exp2 constants in `.rdata` (`0x26c0`–`0x2790`) match the literals in `vector_log2` / `vector_exp2`. The norm path still calls UCRT `powf`. Those two were left as they are.
+
+After the division change the fixture maxima are:
+
+| fixture | max_abs | worst pixel / ch | expected | actual |
+| --- | --- | --- | --- | --- |
+| `leica_m10__white_point_source-min` | 7.153e-7 | 108542 / 0 | 0.634119 | 0.6341197 |
+| `nikon_z6_2__white_point_source-min` | 5.960e-7 | 8259 / 0 | 0.46983594 | 0.46983653 |
+
+The old canonical pixels (leica 93584, nikon 4374) are no longer the worst. The mix itself adds the max-RGB term first: `(0.5+sat)*max_rgb` then `addps` of `(0.5-sat)*naive` at `filmic_v5._omp_fn.0+0xac7` / `+0xae1`.
+
+### Highlight reconstruction
+
+Two separate bugs, both in `blur_2D_Bspline`.
+
+1. Horizontal taps were clamped to `height-1`. The source clamps vertical taps to `height-1` (`bspline.h:113-116`) and horizontal taps to `width-1` (`bspline.h:131-135`). On a 5976×3984 frame that pulled every column past x = 3983 back to column 3983. `*__enable_highlight_reconstruction-1_full` fell from 0.263 / 0.111 to 0.0528 / 0.00596 on that fix alone, and the synthetic `reconstruct_threshold-min` case fell from 1.23e-3 to 1.10e-6.
+
+2. The five taps are `{1/16, 4/16, 6/16, 4/16, 1/16}` but the two passes do not share an addition tree. Constants in `.rdata`: `0x2574` = 0.0625, `0x2430` = 0.25, `0x2410` = 0.375. Vertical (`blur_2D_Bspline._omp_fn.0+0x287`) is `((near_above*0.25 + far_above*0.0625) + far_below*0.0625) + (near_below*0.25 + center*0.375)`. Horizontal (`+0x330`) is `((far_right*0.0625 + near_right*0.25) + center*0.375) + (near_left*0.25 + far_left*0.0625)`. `maxps` against zero is the negative clip.
+
+`wavelets_reconstruct_RGB._omp_fn.0` premultiplies `gamma_comp * (1/3)` (`.rdata` `0x28e8` = `0x3eaaaaab`) and adds `(HF[1]+HF[0])+HF[2]`. The ratios kernel adds `HF[2]+(HF[0]+HF[1])` and multiplies the detail sum by the constant 0.5 (`.rdata` `0x28f8`) before `delta`. Both kernels accumulate `update + reconstructed`. The full-frame fixtures have `reconstruct_grey_vs_color = 1`, so `beta_comp` is 0 and the grey terms drop out; the detail add order is still the one above.
+
+Current reconstruction maxima:
+
+| fixture | max_abs | worst pixel / ch | expected | actual |
+| --- | --- | --- | --- | --- |
+| `leica_m10__enable_highlight_reconstruction-1_full` | 2.573e-3 | 7233 / 2 | 0.957147 | 0.9545735 |
+| `nikon_z6_2__enable_highlight_reconstruction-1_full` | 1.288e-3 | 2013516 / 1 | 0.94903684 | 0.95032483 |
+
+Leica pixel 7233 is row 1, column 1257 of 5976×3984 (`get_scales` = 9, coarsest radius 512). Of the 14.6M pixels more than 512px from the border, 2 exceed 1e-4 and the worst of those is 3.69e-4. The remaining 1e-3 is on the border rows the coarse kernel clamps into. Zeroing `noise_level` moves a previously exact clipped pixel (23356883) by 0.073, so the inpaint noise is part of the match and the border residual is on top of it. This is not an undefined lane.
+
+### What is still open
+
+169 fixtures still fail. 132 of them are at most 1e-6, 32 are in (1e-6, 1e-5], 3 are in (1e-5, 1e-4], and the two reconstruction frames are the 1e-3 pair. Largest non-reconstruction misses:
+
+| fixture | max_abs | worst pixel / ch | expected | actual |
+| --- | --- | --- | --- | --- |
+| `synthetic__profile-trc-old-luma` | 2.109e-5 | 12 / 0 | 0.20622362 | 0.20620254 |
+| `leica_m10__white_point_target-max` | 1.907e-5 | 19619 / 0 | 15.747072 | 15.747053 |
+| `nikon_z6_2__white_point_target-max` | 1.335e-5 | 14881 / 2 | 15.124602 | 15.124589 |
+| `synthetic__science-ui-v3-norm-0` | 6.437e-6 | 8 / 1 | 0.6755401 | 0.6755465 |
+| `leica_m10__latitude-max` | 1.907e-6 | 14876 / 2 | 0.94752127 | 0.94751936 |
+
+`latitude-max` is no longer the 1e-3 class from the previous writeup; the named pixels there now sit under the fixture max above.
+
+`RGB_to_Ych` inlined in `filmic_v5` adds `(m1*in1 + m0*in0) + m2*in2` (`+0xaf1`). `gamut_check_RGB+0x189` adds `(m0*in0 + m1*in1) + m2*in2`, and the next product in that function adds `m2*in2 + (m0*in0 + m1*in1)`. One `apply` cannot be all three. Pointing `rgb_to_ych` at the v5 order, and summing LMS as `L2+(L1+L0)` (`+0xb16`), left every fixture's worst pixel unchanged, so that schedule is recorded here and the shared `apply` stays on the gamut order.
+
+Open: the border rows of the two full-frame reconstructions; the sRGB-TRC work profile (`profile-trc-old-luma`, 2.1e-5); and the sub-1e-5 tail through gamut on v6/v7, which is still a per-call-site addition order rather than a wrong coefficient.

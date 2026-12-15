@@ -123,10 +123,27 @@ fn log_tonemapping_v1(x: f32, inv_grey: f32, black: f32, inv_range: f32) -> f32 
     clamp_glib(t, NORM_MIN, 1.0)
 }
 
-/// `log_tonemapping_v2_1ch` (filmicrgb.c:896-901).
+/// `log_tonemapping_v2_1ch` (filmicrgb.c:896-901) as gcc emits it for a single
+/// scalar call. The 3-channel `log_tonemapping_v2` hoists `1/grey` and
+/// `1/dynamic_range` (`filmic_v5._omp_fn.0+0xBCF4` `divss`, `+0xBD49` `divss`,
+/// then `mulps`). This one does not: `log2f(x / grey)` and
+/// `(log - black) / dynamic_range` are both `divss`
+/// (`filmic_v5._omp_fn.0+0xC25E` and `+0xC27B`,
+/// `filmic_chroma_v4._omp_fn.0+0x7A8` and `+0x7B7`,
+/// `filmic_chroma_v1._omp_fn.0+0x274` and `+0x28A`).
 #[inline]
-fn log_tonemapping_v2_1ch(x: f32, inv_grey: f32, black: f32, inv_range: f32) -> f32 {
-    clip_simd((crt::log2(x * inv_grey) - black) * inv_range)
+fn log_tonemapping_v2_1ch(x: f32, grey: f32, black: f32, dynamic_range: f32) -> f32 {
+    clip_simd((crt::log2(x / grey) - black) / dynamic_range)
+}
+
+/// `log_tonemapping_v1` in the chroma loop, where the same source is a single
+/// scalar call and gcc leaves both divisions in place
+/// (`filmic_chroma_v1._omp_fn.0+0x274` `divss` by grey, `+0x28A` `divss` by
+/// the range). The split loop hoists the reciprocals; see [`log_tonemapping_v1`].
+#[inline]
+fn log_tonemapping_v1_div(x: f32, grey: f32, black: f32, dynamic_range: f32) -> f32 {
+    let t = (crt::log2(mx(x, NORM_MIN) / grey) - black) / dynamic_range;
+    clamp_glib(t, NORM_MIN, 1.0)
 }
 
 /// `log_tonemapping_v2` (filmicrgb.c:903-924), which cannot use
@@ -346,22 +363,29 @@ fn dwt_interleave_rows(rowid: usize, height: usize, stride: usize) -> usize {
 }
 
 /// `sparse_scalar_product` (bspline.h:69-103). The taps are
-/// `{1/16, 4/16, 6/16, 4/16, 1/16}`; `-ffast-math` regroups the dot product to
-/// `((b0*0.0625 + b1*0.25) + b3*0.25) + (b4*0.0625 + b2*0.375)`, which is the
-/// `mulps`/`addps` chain at `blur_2D_Bspline._omp_fn.0+0x287`..`+0x2BE`
-/// (vertical) and `+0x330`..`+0x365` (horizontal). The constants are .rdata
-/// 0x2a520e594 (0.0625), 0x2a520e450 (0.25) and 0x2a520e430 (0.375).
+/// `{1/16, 4/16, 6/16, 4/16, 1/16}` (.rdata 0x2574 = 0.0625, 0x2430 = 0.25,
+/// 0x2410 = 0.375). `-ffast-math` does not use one tree for both passes.
+///
+/// Vertical (`blur_2D_Bspline._omp_fn.0+0x287`):
+/// `((near_above*0.25 + far_above*0.0625) + far_below*0.0625) + (near_below*0.25 + center*0.375)`.
+/// Horizontal (`+0x330`):
+/// `((far_right*0.0625 + near_right*0.25) + center*0.375) + (near_left*0.25 + far_left*0.0625)`.
+/// `idx` is `[far_lo, near_lo, center, near_hi, far_hi]`.
 #[inline]
-fn bspline_accum(buf: &[f32], idx: [usize; BSPLINE_FSIZE], c: usize, clip_neg: bool) -> f32 {
+fn bspline_accum(buf: &[f32], idx: [usize; BSPLINE_FSIZE], c: usize, clip_neg: bool, horizontal: bool) -> f32 {
     const EDGE: f32 = 0.0625;
     const NEAR: f32 = 0.25;
     const MID: f32 = 0.375;
-    let a = buf[idx[0] + c] * EDGE;
-    let b = buf[idx[1] + c] * NEAR;
-    let cc = buf[idx[2] + c] * MID;
-    let d = buf[idx[3] + c] * NEAR;
-    let e = buf[idx[4] + c] * EDGE;
-    let v = ((a + b) + d) + (e + cc);
+    let e0 = buf[idx[0] + c] * EDGE;
+    let n0 = buf[idx[1] + c] * NEAR;
+    let mid = buf[idx[2] + c] * MID;
+    let n1 = buf[idx[3] + c] * NEAR;
+    let e1 = buf[idx[4] + c] * EDGE;
+    let v = if horizontal {
+        ((e1 + n1) + mid) + (n0 + e0)
+    } else {
+        ((n0 + e0) + e1) + (n1 + mid)
+    };
     if clip_neg { if v > 0.0 { v } else { 0.0 } } else { v }
 }
 
@@ -372,10 +396,16 @@ fn bspline_accum(buf: &[f32], idx: [usize; BSPLINE_FSIZE], c: usize, clip_neg: b
 fn blur_2d_bspline(input: &[f32], out: &mut [f32], width: usize, height: usize, mult: usize, clip_neg: bool) {
     let mut temp = vec![0.0f32; width * 4];
     let m = mult as i64;
+    // Vertical taps clamp to the last row (`bspline.h:113-116`); horizontal taps
+    // clamp to the last column (`bspline.h:131-135`). Those limits differ.
     let down = |v: i64| if v < 0 { 0usize } else { v as usize };
-    let up = |v: i64| {
+    let up_row = |v: i64| {
         let h = height as i64 - 1;
         if v > h { h as usize } else { v as usize }
+    };
+    let up_col = |v: i64| {
+        let w = width as i64 - 1;
+        if v > w { w as usize } else { v as usize }
     };
     for row in 0..height {
         let i = dwt_interleave_rows(row, height, mult);
@@ -384,8 +414,8 @@ fn blur_2d_bspline(input: &[f32], out: &mut [f32], width: usize, height: usize, 
             4 * width * down(ii - 2 * m),
             4 * width * down(ii - m),
             4 * width * i,
-            4 * width * up(ii + m),
-            4 * width * up(ii + 2 * m),
+            4 * width * up_row(ii + m),
+            4 * width * up_row(ii + 2 * m),
         ];
         for j in 0..width {
             let base = j * 4;
@@ -397,15 +427,15 @@ fn blur_2d_bspline(input: &[f32], out: &mut [f32], width: usize, height: usize, 
                     rows[3] + base,
                     rows[4] + base,
                 ];
-                temp[base + c] = bspline_accum(input, idx, c, clip_neg);
+                temp[base + c] = bspline_accum(input, idx, c, clip_neg, false);
             }
         }
         let dst = i * width * 4;
         for j in 0..width {
             let jj = j as i64;
-            let cols = [4 * down(jj - 2 * m), 4 * down(jj - m), 4 * j, 4 * up(jj + m), 4 * up(jj + 2 * m)];
+            let cols = [4 * down(jj - 2 * m), 4 * down(jj - m), 4 * j, 4 * up_col(jj + m), 4 * up_col(jj + 2 * m)];
             for c in 0..4 {
-                out[dst + j * 4 + c] = bspline_accum(&temp, cols, c, clip_neg);
+                out[dst + j * 4 + c] = bspline_accum(&temp, cols, c, clip_neg, true);
             }
         }
     }
@@ -425,20 +455,33 @@ fn init_reconstruct(input: &[f32], mask: &[f32], reconstructed: &mut [f32], n: u
 fn wavelets_reconstruct_rgb(hf: &[f32], lf: &[f32], texture: &[f32], mask: &[f32], reconstructed: &mut [f32],
                             n: usize, gamma: f32, gamma_comp: f32, beta: f32, beta_comp: f32, delta: f32,
                             s: usize, scales: usize) {
+    // `1/3` is the .rdata constant 0x3eaaaaab. gcc premultiplies it into the
+    // grey weights (`wavelets_reconstruct_RGB._omp_fn.0+0x1F4`, `+0x304`).
     let inv3 = 1.0 / 3.0;
+    let grey_k = gamma_comp * inv3;
+    let resid_k = beta_comp * inv3;
     for k in 0..n {
         let alpha = mask[k];
         let hfc = &hf[k * 4..k * 4 + 4];
         let lfc = &lf[k * 4..k * 4 + 4];
         let ttc = &texture[k * 4..k * 4 + 4];
         let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
-        let grey_details = ((hfc[0] + hfc[1]) + hfc[2]) * inv3;
-        let grey_hf = beta_comp * (gamma_comp * grey_details + gamma * grey_texture);
-        let grey_residual = (beta_comp * ((lfc[0] + lfc[1]) + lfc[2])) * inv3;
+        // `(HF[1] + HF[0]) + HF[2]` (`+0x1F3`..`+0x1F7`).
+        let grey_details = ((hfc[1] + hfc[0]) + hfc[2]) * grey_k;
+        let grey_hf = (grey_details + gamma * grey_texture) * beta_comp;
+        let grey_residual = if s == scales - 1 {
+            ((lfc[0] + lfc[1]) + lfc[2]) * resid_k
+        } else {
+            0.0
+        };
         for c in 0..4 {
-            let details = (gamma_comp * hfc[c] + gamma * ttc[c]) * beta + grey_hf;
+            // `(gamma*TT + gamma_comp*HF)*beta + grey_HF` (`+0x200`..`+0x223`).
+            let details = (gamma * ttc[c] + gamma_comp * hfc[c]) * beta + grey_hf;
             let residual = if s == scales - 1 { grey_residual + lfc[c] * beta } else { 0.0 };
-            reconstructed[k * 4 + c] += alpha * (delta * details + residual);
+            // `(details*delta + residual)*alpha` is added onto the accumulator
+            // as `update + reconstructed` (`+0x246` `mulps`, `+0x267` `addps`).
+            let update = (details * delta + residual) * alpha;
+            reconstructed[k * 4 + c] = update + reconstructed[k * 4 + c];
         }
     }
 }
@@ -448,19 +491,24 @@ fn wavelets_reconstruct_rgb(hf: &[f32], lf: &[f32], texture: &[f32], mask: &[f32
 fn wavelets_reconstruct_ratios(hf: &[f32], lf: &[f32], texture: &[f32], mask: &[f32], reconstructed: &mut [f32],
                                n: usize, gamma: f32, gamma_comp: f32, _beta: f32, _beta_comp: f32,
                                delta: f32, s: usize, scales: usize) {
-    let inv3 = 1.0 / 3.0;
+    // Same `1/3`, premultiplied the other way (`+0x183` `mulss` of the
+    // constant by `gamma_comp`). The channel sum is `HF[2] + (HF[0] + HF[1])`
+    // (`+0x1D9`).
+    let grey_k = (1.0 / 3.0) * gamma_comp;
     for k in 0..n {
         let alpha = mask[k];
         let hfc = &hf[k * 4..k * 4 + 4];
         let lfc = &lf[k * 4..k * 4 + 4];
         let ttc = &texture[k * 4..k * 4 + 4];
         let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
-        let grey_details = ((hfc[0] + hfc[1]) + hfc[2]) * inv3;
-        let grey_hf = gamma_comp * grey_details + gamma * grey_texture;
+        let grey_details = (hfc[2] + (hfc[0] + hfc[1])) * grey_k;
+        let grey_hf = grey_details + gamma * grey_texture;
         for c in 0..4 {
-            let details = 0.5 * ((gamma_comp * hfc[c] + gamma * ttc[c]) + grey_hf);
+            // `((gamma_comp*HF + gamma*TT) + grey_HF) * 0.5` (`+0x27C`..`+0x284`).
+            let details = ((gamma_comp * hfc[c] + gamma * ttc[c]) + grey_hf) * 0.5;
             let residual = if s == scales - 1 { lfc[c] } else { 0.0 };
-            reconstructed[k * 4 + c] += alpha * (delta * details + residual);
+            let update = (details * delta + residual) * alpha;
+            reconstructed[k * 4 + c] = update + reconstructed[k * 4 + c];
         }
     }
 }
@@ -546,8 +594,11 @@ fn compute_ratios(input: &[f32], norms: &mut [f32], ratios: &mut [f32], work: Op
         let px = [input[4 * k], input[4 * k + 1], input[4 * k + 2], input[4 * k + 3]];
         let norm = mx(get_pixel_norm(&px, variant, work), NORM_MIN);
         norms[k] = norm;
+        // `1/norm` then multiply, the same lowering as the tone-mapping ratios
+        // (`filmic_chroma_v1._omp_fn.0+0x242` `divss`, `+0x24C` `mulps`).
+        let inv_norm = 1.0 / norm;
         for c in 0..4 {
-            ratios[4 * k + c] = px[c] / norm;
+            ratios[4 * k + c] = px[c] * inv_norm;
         }
     }
 }
@@ -619,13 +670,14 @@ fn filmic_split_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d:
 
 /// `filmic_chroma_v1` (filmicrgb.c:1484-1537), RVA 0xb870.
 fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, variant: i32, n: usize,
-                    inv_grey: f32, inv_range: f32) {
+                    _inv_grey: f32, _inv_range: f32) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut ratios = [0.0f32; 4];
         let mut norm = mx(get_pixel_norm(pix, variant, work), NORM_MIN);
+        let inv_norm = 1.0 / norm;
         for c in 0..4 {
-            ratios[c] = pix[c] / norm;
+            ratios[c] = pix[c] * inv_norm;
         }
         let min_ratios = mn(mn(ratios[0], ratios[1]), ratios[2]);
         if min_ratios < 0.0 {
@@ -633,7 +685,7 @@ fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &
                 ratios[c] -= min_ratios;
             }
         }
-        norm = log_tonemapping_v1(norm, inv_grey, d.black_source, inv_range);
+        norm = log_tonemapping_v1_div(norm, d.grey_source, d.black_source, d.dynamic_range);
         let desat = filmic_desaturate_v1(norm, d.sigma_toe, d.sigma_shoulder, d.saturation);
         for c in 0..4 {
             ratios[c] *= norm;
@@ -653,13 +705,14 @@ fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &
 
 /// `filmic_chroma_v2_v3` (filmicrgb.c:1540-1611), RVA 0xb2f0.
 fn filmic_chroma_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, variant: i32,
-                       n: usize, colourscience: i32, inv_grey: f32, inv_range: f32) {
+                       n: usize, colourscience: i32, _inv_grey: f32, _inv_range: f32) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut norm = mx(get_pixel_norm(pix, variant, work), NORM_MIN);
         let mut ratios = [0.0f32; 4];
+        let inv_norm = 1.0 / norm;
         for c in 0..4 {
-            ratios[c] = pix[c] / norm;
+            ratios[c] = pix[c] * inv_norm;
         }
         let min_ratios = mn(mn(ratios[0], ratios[1]), ratios[2]);
         if min_ratios < 0.0 {
@@ -667,7 +720,7 @@ fn filmic_chroma_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d
                 ratios[c] -= min_ratios;
             }
         }
-        norm = log_tonemapping_v2_1ch(norm, inv_grey, d.black_source, inv_range);
+        norm = log_tonemapping_v2_1ch(norm, d.grey_source, d.black_source, d.dynamic_range);
         let desat = filmic_desaturate_v2(norm, d.sigma_toe, d.sigma_shoulder, d.saturation);
         norm = crt::pow(clip01(filmic_spline(norm, &d.spline)), d.output_power);
         for c in 0..4 {
@@ -712,13 +765,16 @@ fn rgb_tone_mapping_v4(pix_in: &[f32; 4], d: &Data, display_white: f32, inv_grey
 #[allow(clippy::too_many_arguments)]
 fn norm_tone_mapping_v4(pix_in: &[f32; 4], variant: i32, work: Option<&Profile>, d: &Data,
                         norm_min: f32, norm_max: f32, display_black: f32, display_white: f32,
-                        inv_grey: f32, inv_range: f32) -> [f32; 4] {
+                        _inv_grey: f32, _inv_range: f32) -> [f32; 4] {
     let mut norm = clampf(get_pixel_norm(pix_in, variant, work), norm_min, norm_max);
+    // `1/norm` once, then `pixel * recip` (`filmic_v5._omp_fn.0+0xC25A` `divss`,
+    // `+0xC267` `mulps`). `pixel / norm` is a different rounding.
+    let inv_norm = 1.0 / norm;
     let mut ratios = [0.0f32; 4];
     for c in 0..4 {
-        ratios[c] = pix_in[c] / norm;
+        ratios[c] = pix_in[c] * inv_norm;
     }
-    norm = log_tonemapping_v2_1ch(norm, inv_grey, d.black_source, inv_range);
+    norm = log_tonemapping_v2_1ch(norm, d.grey_source, d.black_source, d.dynamic_range);
     norm = crt::pow(clamp_glib(filmic_spline(norm, &d.spline), display_black, display_white), d.output_power);
     let mut out = [0.0f32; 4];
     for c in 0..4 {
@@ -773,7 +829,9 @@ fn filmic_v5(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Opt
                                           display_white, inv_grey, inv_range);
         let mut pix_out = [0.0f32; 4];
         for c in 0..4 {
-            pix_out[c] = (0.5 - d.saturation) * naive[c] + (0.5 + d.saturation) * max_rgb[c];
+            // `(0.5+sat)*max_rgb` first, then add `(0.5-sat)*naive`
+            // (`filmic_v5._omp_fn.0+0xAC7` `mulps`, `+0xAE1` `addps`).
+            pix_out[c] = (0.5 + d.saturation) * max_rgb[c] + (0.5 - d.saturation) * naive[c];
         }
         let ych_orig = rgb_to_ych(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
@@ -798,7 +856,7 @@ pub fn debug_v5_pixel(d: &Data, work: Option<&Profile>, export: Option<&Profile>
                                        display_white, inv_grey, inv_range);
     let mut pix_out = [0.0f32; 4];
     for c in 0..4 {
-        pix_out[c] = (0.5 - d.saturation) * naive[c] + (0.5 + d.saturation) * max_rgb[c];
+        pix_out[c] = (0.5 + d.saturation) * max_rgb[c] + (0.5 - d.saturation) * naive[c];
     }
     let m = prepare_matrices(work, export);
     let ych_orig = rgb_to_ych(px, &m.input_matrix_trans);
