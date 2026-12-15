@@ -107,7 +107,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | highlights clip / opposed | — | **0.33** / **2.2** (bit-exact; empty-mask case, clipped-image benchmark next) | 9 (OpenCL) |
 
 ## In progress
-**Focus (owner, 2026-12-15):** every darktable module ported and up to spec before new features
+**Focus (owner, 2026-12-15):** close every open issue on modules already ported before any new module, and every
+darktable module up to spec before new features
 (`docs/PORT-FOCUS.md`). Masks, UI stage 3, the AI runner, profiles and wheel calibration are paused.
 
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).

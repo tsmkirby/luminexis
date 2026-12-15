@@ -60,3 +60,20 @@ Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called r
 - darktable's own lens.cc logic, embedded-metadata corrections, manual vignette and the interpolators are ported
   natively.
 - Before release, verify the provenance and licence of the lensfun **database** (XML) and ship its notices.
+
+## Close before new modules (owner, 2026-12-15)
+**No new module ports start until every module already ported has no open issue.** The running P4-48 capture
+(shadhi, bilat, atrous) may finish, but its ports, and the denoiseprofile and lens captures, wait.
+
+| Module | Open issue | Task |
+|---|---|---|
+| Filmic rgb | pixels 28/197, max 2.6e-3 | P4-54 (Grok) |
+| colorequal | pixel residual; GPU full resolution 52–63 ms vs a 40 ms target | P4-54 (Grok) |
+| colorbalancergb, rgbcurve | early P1 ports, ~1e-5, no dossier or full fixture set | P4-52 (Sol dossiers), then capture and exact ports |
+| Base curve | 55/74, exposure-fusion residual | P4-53 (DeepSeek) |
+| highlights | segmentation, guided laplacian, inpaint and LCh not ported; GPU twin on clipped images | P4-55 (DeepSeek); P4-44 (Grok) |
+| colorin, colorout | lcms2 fallback / proofing not ported; colorin Canon R6 matrix residual (4 elements) | P4-56 (Sol plan), then port |
+| RCD | 81 ms vs 43 ms; no GPU twin | P4-51 |
+| channelmixerrgb, toneequal | GPU twins | P4-44 (Grok) |
+| flip, crop, gamma, finalscale, colorout, Filmic | GPU twins | after P4-54 |
+| sigmoid, colorbalancergb (CPU) | 73 ms vs 16 / 434 ms vs 18 (the GPU twins meet the bar; CPU fallback speed) | after the exact ports |
