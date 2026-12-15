@@ -28,6 +28,11 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
   - Offscreen screenshots are in `docs/ui/shots/`.
 - **Live swaps** (`lx-pipe`): Rust modules replace darktable's inside its own pixelpipe, with output **bit-identical** to
   stock. Exposure and sharpen are live today.
+- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): darktable produces the linear working image **once per
+  photo**. The GPU runs the editing stages from the edited stage onwards, with exposure, sigmoid and display twins.
+  - **Full resolution (M10):** a frame takes **4.7 ms**, while darktable's OpenCL needs 16–17 ms per module.
+  - **At 1600 px:** a slider step costs **0.18 ms**.
+  - **Accuracy gates (approved):** exposure 0; sigmoid ΔE×100 ≤ 1.0; display one 8-bit code.
 
 ## Module port status
 
@@ -52,8 +57,14 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sharpen | 23.9 ms | 50 ms |
 | sigmoid | 73 ms | 16 ms (OpenCL) |
 | colorbalancergb | 434 ms | 18 ms (OpenCL) |
+| exposure, **GPU twin** | **1.6 ms** | 17 ms (OpenCL) |
+| sigmoid, **GPU twin** | **1.7 ms** | 16 ms (OpenCL) |
 
-Closing the remaining gaps is the job of the **native GPU editing pipeline** (wgpu, in progress).
+## In progress
+- **The GPU pipeline in the app:** slider edits use the GPU path, with the darktable bridge as the fallback.
+- **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
+- **The RAW side:** darktable oracle fixture capture for rawprepare, temperature, highlights, RCD demosaic and colorin.
+- **Dossiers for toneequal and channelmixerrgb:** the modules behind Highlights/Shadows/Whites/Blacks and WB.
 
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.
@@ -75,7 +86,7 @@ Closing the remaining gaps is the job of the **native GPU editing pipeline** (wg
   - `lx-app`: the Slint UI;
   - `lx-semantic`: controls mapped to native parameters, plus the command parser;
   - `lx-dtbridge`: the darktable bridge;
-  - `lx-pipe`: live swaps, and the GPU pipeline (in progress);
+  - `lx-pipe`: live swaps, and the native GPU editing pipeline (`src/gpu`);
   - `lx-chroma`: ChromaScope analysis;
   - `lx-core`.
 - `ports/`: the Rust ports of darktable modules, with their oracle tests (the fixtures are not included), and `lx-par`
