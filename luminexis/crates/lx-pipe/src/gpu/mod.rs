@@ -1,0 +1,45 @@
+//! Native editing pipe: a headless wgpu device, a buffer pool, and a stage
+//! graph in darktable pipe order.
+//!
+//! The bridge still produces the cached linear Rec.2020 working image (the
+//! `pre:exposure` tap, with exposure disabled). This module uploads that
+//! image once and runs the GPU twins from the edited stage onward.
+//! Wiring it into `lx-app` is a later task.
+//!
+//! v0 stages, in pipe order:
+//! - exposure (`iop_order` 2500)
+//! - sigmoid (`iop_order` 5900)
+//! - display encode (after the pixelpipe; the matrix and sRGB TRC from
+//!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
+
+mod device;
+mod display_ref;
+mod metrics;
+mod pipe;
+mod plan;
+mod pool;
+
+pub use device::Core;
+pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
+pub use metrics::{compare_display, compare_linear, ErrorStats};
+pub use pipe::{GpuMemory, GpuPipe, RunReport};
+pub use plan::Stage;
+
+use std::fmt;
+
+#[derive(Debug)]
+pub enum GpuError {
+    NoAdapter,
+    Message(String),
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GpuError::NoAdapter => f.write_str("no discrete GPU adapter for a headless wgpu device"),
+            GpuError::Message(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}

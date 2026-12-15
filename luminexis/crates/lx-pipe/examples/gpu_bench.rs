@@ -1,0 +1,182 @@
+//! One cached GPU frame of exposure + sigmoid + display, at Fit 1600 and full
+//! resolution, then the same frame after an exposure slider.
+//!
+//! The working image is the bridge tap `pre:exposure` with exposure disabled:
+//! linear Rec.2020 after colorin and channelmixerrgb, before exposure.
+//! Headless wgpu. Originals are not opened; these are the bench copies.
+
+use lx_core::ImageF32;
+use lx_dtbridge::{Engine, RenderSize};
+use lx_op_exposure::{process as exposure_process, Data as ExposureData};
+use lx_op_sigmoid::{commit_params, process as sigmoid_process, Params as SigmoidParams};
+use lx_pipe::gpu::{GpuPipe, RunReport, Stage};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const CORPUS: &[(&str, &str)] = &[
+    ("d750", r"C:\Dev\LUMINEXIS\bench\work\corpus\d750.nef"),
+    ("z6_2", r"C:\Dev\LUMINEXIS\bench\work\corpus\z62.nef"),
+    ("leica_m10", r"C:\Dev\LUMINEXIS\bench\work\corpus\leica.dng"),
+    ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
+];
+
+fn main() {
+    let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
+    let scratch = std::env::temp_dir().join("lx-pipe-p414-bench");
+    let config = scratch.join("config");
+    let cache = scratch.join("cache");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let engine = Engine::start(&runtime, &config, &cache).unwrap();
+    let mut pipe = GpuPipe::new().unwrap();
+    println!("adapter {}", pipe.adapter_line());
+
+    for (name, path) in CORPUS {
+        let id = engine.load(path).unwrap();
+        if *name == "d750" {
+            println!("history:\n{}", engine.history(id).unwrap());
+        }
+        engine.set_enabled(id, "exposure", false).unwrap();
+        for (label, size) in [("fit1600", RenderSize::Fit(1600, 1600)), ("full", RenderSize::Full)] {
+            let t = Instant::now();
+            let image = engine.render_until(id, "pre:exposure", size).unwrap();
+            let tap_ms = ms(t.elapsed());
+            let before = pipe.uploads();
+            let t = Instant::now();
+            pipe.upload_image(&image).unwrap();
+            let upload_ms = ms(t.elapsed());
+            pipe.set_exposure(&exposure(0.50)).unwrap();
+            pipe.set_sigmoid(&sigmoid(1.5));
+            let warm = pipe.run().unwrap();
+            assert_eq!(warm.stages, vec![Stage::Exposure, Stage::Sigmoid, Stage::Display], "{name} {label} warmup");
+            let warmup_ms = ms(warm.wall);
+            let exposure_runs = time_exposure(&mut pipe);
+            let sigmoid_runs = time_sigmoid(&mut pipe);
+            assert_eq!(pipe.uploads(), before + 1, "{name} {label} re-uploaded");
+            let mem = pipe.memory();
+            println!(
+                "{name} {label} {w}x{h} tap {tap_ms:.1} ms  upload {upload_ms:.2} ms",
+                w = image.w,
+                h = image.h
+            );
+            print_runs("  exposure slider (exposure+sigmoid+display)", &exposure_runs);
+            print_runs("  sigmoid slider  (sigmoid+display)", &sigmoid_runs);
+            println!(
+                "  first frame wall {warmup_ms:.3} ms (not in the p50)"
+            );
+            println!(
+                "  gpu memory image {:.1} MB  auxiliary {:.2} MB  pool {:.1} MB  pool peak {:.1} MB  allocator {}",
+                mem.image_bytes as f64 / 1.0e6,
+                mem.auxiliary_bytes as f64 / 1.0e6,
+                mem.pool_bytes as f64 / 1.0e6,
+                mem.peak_pool_bytes as f64 / 1.0e6,
+                mem.allocator_bytes.map(|b| format!("{:.1} MB", b as f64 / 1.0e6)).unwrap_or_else(|| "n/a".into())
+            );
+            // After the timed runs: exposure is at +0.75 EV, sigmoid contrast is 2.5.
+            // Readback is not part of the frame time.
+            println!(
+                "  untimed max abs  exposure {exp:.3e}  sigmoid {sig:.3e}",
+                exp = max_abs_exposure(&mut pipe, &image, 0.75),
+                sig = max_abs_sigmoid(&mut pipe, &image, 0.75, 2.5)
+            );
+        }
+    }
+    println!("bench done");
+}
+
+fn max_abs_exposure(pipe: &mut GpuPipe, image: &ImageF32, ev: f32) -> f32 {
+    let data = exposure(ev);
+    let gpu = pipe.read_exposure().unwrap();
+    let mut cpu = vec![0.0; gpu.len()];
+    exposure_process(&data, &image.data, (image.w * image.h) as usize, 4, &mut cpu);
+    max_abs(&cpu, &gpu)
+}
+
+fn max_abs_sigmoid(pipe: &mut GpuPipe, image: &ImageF32, ev: f32, contrast: f32) -> f32 {
+    // The graph sigmoid reads the exposure output, not the working image.
+    let exp = exposure(ev);
+    let pixels = (image.w * image.h) as usize;
+    let mut mid = vec![0.0; image.data.len()];
+    exposure_process(&exp, &image.data, pixels, 4, &mut mid);
+    let data = sigmoid(contrast);
+    let mut cpu = vec![0.0; mid.len()];
+    sigmoid_process(&data, &mid, pixels, &mut cpu);
+    let gpu = pipe.read_sigmoid().unwrap();
+    max_abs(&cpu, &gpu)
+}
+
+fn max_abs(cpu: &[f32], gpu: &[f32]) -> f32 {
+    cpu.iter().zip(gpu).fold(0.0_f32, |max, (a, b)| max.max((a - b).abs()))
+}
+
+fn time_exposure(pipe: &mut GpuPipe) -> Vec<RunReport> {
+    let mut out = Vec::new();
+    for ev in [0.55_f32, 0.60, 0.65, 0.70, 0.75] {
+        pipe.set_exposure(&exposure(ev)).unwrap();
+        let report = pipe.run().unwrap();
+        assert_eq!(report.stages, vec![Stage::Exposure, Stage::Sigmoid, Stage::Display]);
+        out.push(report);
+    }
+    out
+}
+
+fn time_sigmoid(pipe: &mut GpuPipe) -> Vec<RunReport> {
+    let mut out = Vec::new();
+    for contrast in [1.7_f32, 1.9, 2.1, 2.3, 2.5] {
+        pipe.set_sigmoid(&sigmoid(contrast));
+        let report = pipe.run().unwrap();
+        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Display]);
+        out.push(report);
+    }
+    out
+}
+
+fn print_runs(label: &str, runs: &[RunReport]) {
+    let mut wall: Vec<Duration> = runs.iter().map(|r| r.wall).collect();
+    let (p50, min) = rank(&mut wall);
+    let gpu = p50_gpu(runs);
+    println!("{label}  wall p50/min {p50:.3}/{min:.3} ms  gpu p50/min {gpu}");
+    for stage in [Stage::Exposure, Stage::Sigmoid, Stage::Display] {
+        let mut samples = Vec::new();
+        for run in runs {
+            if let Some(time) = run.stage_gpu.iter().find(|(s, _)| *s == stage).map(|(_, d)| *d) {
+                samples.push(time);
+            }
+        }
+        if samples.is_empty() {
+            continue;
+        }
+        let (p50, min) = rank(&mut samples);
+        println!("    {} gpu p50/min {p50:.3}/{min:.3} ms", stage.name());
+    }
+}
+
+fn p50_gpu(runs: &[RunReport]) -> String {
+    let mut samples: Vec<Duration> = runs.iter().filter_map(|r| r.gpu_total).collect();
+    if samples.is_empty() {
+        return "n/a".into();
+    }
+    let (p50, min) = rank(&mut samples);
+    format!("{p50:.3}/{min:.3} ms")
+}
+
+/// Nearest-rank p50 and the minimum. `n` is 5, so p50 is the middle sample.
+fn rank(samples: &mut [Duration]) -> (f64, f64) {
+    samples.sort();
+    let n = samples.len();
+    let index = ((0.5 * n as f64).ceil() as usize).saturating_sub(1).min(n - 1);
+    (ms(samples[index]), ms(samples[0]))
+}
+
+fn ms(time: Duration) -> f64 {
+    time.as_secs_f64() * 1.0e3
+}
+
+fn exposure(ev: f32) -> ExposureData {
+    ExposureData::from_committed(0.0, ev, 50.0, -4.0, false)
+}
+
+fn sigmoid(contrast: f32) -> lx_op_sigmoid::Data {
+    commit_params(&SigmoidParams { middle_grey_contrast: contrast, ..SigmoidParams::default() })
+}

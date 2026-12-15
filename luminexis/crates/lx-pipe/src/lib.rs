@@ -1,9 +1,12 @@
-//! Registry of Rust ops that can replace a darktable module's CPU process.
+//! Registry of Rust ops that can replace a darktable module's CPU process,
+//! and the native GPU editing pipe ([`gpu`]).
 //!
 //! Call [`apply_swap`] once the engine is up. `LX_SWAP` selects which ops
 //! are installed: `off`, `all` (the default when the variable is unset), or a
 //! comma-separated list such as `sharpen,exposure`. The host owns that call;
 //! this crate does not start the engine.
+
+pub mod gpu;
 
 use lx_dtbridge::{Engine, Error, ProcessArgs, ProcessOutcome};
 use lx_op_exposure::{process as exposure_run, Data as ExposureData};

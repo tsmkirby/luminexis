@@ -554,6 +554,18 @@ fn rgb_ratio(d: &Data, rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// The three matrices [`process`] builds once per call on the per-channel path
+/// (`color_processing == 0`): pipe→base, base→rendering, rendering→pipe.
+/// `None` on the rgb-ratio path, which applies no matrix. The GPU twin uploads
+/// these rather than recomputing the UCRT trig on the device.
+pub fn rendering_matrices(d: &Data) -> Option<[[[f32; 4]; 4]; 3]> {
+    if d.color_processing != 0 {
+        return None;
+    }
+    let (pipe_to_base, base_to_rendering, rendering_to_pipe) = adjusted_primaries(d);
+    Some([pipe_to_base, base_to_rendering, rendering_to_pipe])
+}
+
 /// Per-channel: sigmoid.c:727-760. RGB ratio: sigmoid.c:584-652.
 /// The fourth `for_each_channel` slot is scratch; alpha is copied from the input.
 /// Work profile is the captured linear Rec.2020 (every fixture).

@@ -1,0 +1,815 @@
+//! The v0 frame: upload the working image once, then exposure → sigmoid → display.
+//!
+//! Intermediates stay on the device. [`GpuPipe::run`] dispatches only the
+//! stages [`super::plan::Plan`] marks, which is the edited stage and everything
+//! after it.
+
+use std::time::{Duration, Instant};
+
+use super::device::Core;
+use super::display_ref::{EncodeLut, REC2020_TO_SRGB};
+use super::plan::{Plan, Stage};
+use super::pool::{Pool, IMAGE};
+use super::GpuError;
+use lx_core::ImageF32;
+use lx_op_exposure::{black_scale, Data as ExposureData};
+use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidParams};
+
+const EXPOSURE_WGSL: &str = include_str!("exposure.wgsl");
+const SIGMOID_WGSL: &str = include_str!("sigmoid.wgsl");
+const DISPLAY_WGSL: &str = include_str!("display.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ExpParams {
+    black: f32,
+    scale: f32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SigParams {
+    white_target: f32,
+    black_target: f32,
+    paper_exposure: f32,
+    film_fog: f32,
+    film_power: f32,
+    paper_power: f32,
+    hue: f32,
+    color_processing: u32,
+    luma_cut: f32,
+    one_third: f32,
+    epsilon: f32,
+    neg_eps: f32,
+    one_plus_eps: f32,
+    width: u32,
+    height: u32,
+    pad: u32,
+    mats: [f32; 36],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DispParams {
+    width: u32,
+    height: u32,
+    m: [f32; 9],
+    pad: u32,
+}
+
+struct StagePipe {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+struct Images {
+    source: wgpu::Buffer,
+    exposure: wgpu::Buffer,
+    sigmoid: wgpu::Buffer,
+    display: wgpu::Buffer,
+    f32_bytes: u64,
+    u8_bytes: u64,
+}
+
+struct Timestamps {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    staging: wgpu::Buffer,
+}
+
+/// What one [`GpuPipe::run`] dispatched, and how long the device took.
+pub struct RunReport {
+    pub stages: Vec<Stage>,
+    /// CPU time from submit through the device idle. No image readback.
+    pub wall: Duration,
+    /// Sum of the per-stage timestamp ranges, when the device provides them.
+    pub gpu_total: Option<Duration>,
+    pub stage_gpu: Vec<(Stage, Duration)>,
+}
+
+/// Bytes resident for the current frame, plus the pool's high-water mark.
+pub struct GpuMemory {
+    /// Working image, exposure out, sigmoid out, display out.
+    pub image_bytes: u64,
+    /// LUT, uniforms, timestamp query buffers.
+    pub auxiliary_bytes: u64,
+    /// Pool buffers still alive. Idle buffers from a previous size are dropped
+    /// on resize, so this is the current frame.
+    pub pool_bytes: u64,
+    /// High-water mark of [`Self::pool_bytes`] for this process.
+    pub peak_pool_bytes: u64,
+    /// wgpu's own allocator total, when the backend reports one.
+    pub allocator_bytes: Option<u64>,
+}
+
+pub struct GpuPipe {
+    core: Core,
+    pool: Pool,
+    plan: Plan,
+    exposure_pipe: StagePipe,
+    sigmoid_pipe: StagePipe,
+    display_pipe: StagePipe,
+    exp_buf: wgpu::Buffer,
+    sig_buf: wgpu::Buffer,
+    disp_buf: wgpu::Buffer,
+    lut_buf: wgpu::Buffer,
+    timestamps: Option<Timestamps>,
+    images: Option<Images>,
+    binds: Option<Binds>,
+    width: u32,
+    height: u32,
+    exposure: ExposureData,
+    sigmoid: SigmoidData,
+    luma_cut: f32,
+    uploads: u64,
+    aux_bytes: u64,
+}
+
+struct Binds {
+    exposure: wgpu::BindGroup,
+    sigmoid: wgpu::BindGroup,
+    display: wgpu::BindGroup,
+}
+
+impl GpuPipe {
+    pub fn new() -> Result<Self, GpuError> {
+        pollster::block_on(Self::open())
+    }
+
+    async fn open() -> Result<Self, GpuError> {
+        let core = Core::open().await?;
+        let device = &core.device;
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, 3);
+        let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, 3);
+        let display_pipe = build_stage(device, "display", DISPLAY_WGSL, 4);
+        if let Some(err) = device.pop_error_scope().await {
+            return Err(GpuError::Message(err.to_string()));
+        }
+
+        let exp_buf = param_buffer(device, "exposure-params", std::mem::size_of::<ExpParams>() as u64);
+        let sig_buf = param_buffer(device, "sigmoid-params", std::mem::size_of::<SigParams>() as u64);
+        let disp_buf = param_buffer(device, "display-params", std::mem::size_of::<DispParams>() as u64);
+        let table = EncodeLut::new().gpu_table();
+        let lut_bytes = (table.len() * std::mem::size_of::<u32>()) as u64;
+        let lut_buf = param_buffer(device, "display-lut", lut_bytes);
+        core.queue.write_buffer(&lut_buf, 0, bytemuck::cast_slice(&table));
+
+        let timestamps = if core.timestamps {
+            Some(Timestamps {
+                set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("lx-pipe timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 8,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lx-pipe timestamp resolve"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                staging: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lx-pipe timestamp read"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            })
+        } else {
+            None
+        };
+        let mut aux = std::mem::size_of::<ExpParams>() as u64
+            + std::mem::size_of::<SigParams>() as u64
+            + std::mem::size_of::<DispParams>() as u64
+            + lut_bytes;
+        if timestamps.is_some() {
+            aux += 512;
+        }
+
+        let exposure = ExposureData::from_committed(0.0, 0.0, 50.0, -4.0, false);
+        let sigmoid = lx_op_sigmoid::commit_params(&SigmoidParams::default());
+        let mut plan = Plan::new();
+        let (black, scale) = black_scale(&exposure);
+        plan.set_exposure(u64::from(black.to_bits()) | (u64::from(scale.to_bits()) << 32));
+        plan.set_sigmoid(sigmoid_key(&sigmoid));
+
+        Ok(Self {
+            core,
+            pool: Pool::new(),
+            plan,
+            exposure_pipe,
+            sigmoid_pipe,
+            display_pipe,
+            exp_buf,
+            sig_buf,
+            disp_buf,
+            lut_buf,
+            timestamps,
+            images: None,
+            binds: None,
+            width: 0,
+            height: 0,
+            exposure,
+            sigmoid,
+            luma_cut: luma_cut(),
+            uploads: 0,
+            aux_bytes: aux,
+        })
+    }
+
+    pub fn adapter_line(&self) -> String {
+        format!(
+            "{} {:?} {:?}",
+            self.core.info.name, self.core.info.device_type, self.core.info.backend
+        )
+    }
+
+    pub fn uploads(&self) -> u64 {
+        self.uploads
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn upload_image(&mut self, image: &ImageF32) -> Result<(), GpuError> {
+        if image.channels != 4 {
+            return Err(GpuError::Message(format!(
+                "working image has {} channels, the pipe wants 4",
+                image.channels
+            )));
+        }
+        self.upload_rgba(&image.data, image.w, image.h)
+    }
+
+    pub fn upload_rgba(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<(), GpuError> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| GpuError::Message("image dimensions overflow".into()))?;
+        if rgba.len() != need {
+            return Err(GpuError::Message(format!(
+                "rgba len {} != {width}*{height}*4",
+                rgba.len()
+            )));
+        }
+        if width == 0 || height == 0 {
+            return Err(GpuError::Message("empty working image".into()));
+        }
+        self.ensure_images(width, height)?;
+        let source = &self.images.as_ref().unwrap().source;
+        self.core.queue.write_buffer(source, 0, bytemuck::cast_slice(rgba));
+        self.uploads += 1;
+        self.plan.source_replaced();
+        Ok(())
+    }
+
+    pub fn set_exposure(&mut self, data: &ExposureData) -> Result<(), GpuError> {
+        if data.deflicker {
+            return Err(GpuError::Message(
+                "exposure deflicker has no GPU twin; the CPU port declines it too".into(),
+            ));
+        }
+        let (black, scale) = black_scale(data);
+        let key = u64::from(black.to_bits()) | (u64::from(scale.to_bits()) << 32);
+        self.exposure = *data;
+        self.plan.set_exposure(key);
+        Ok(())
+    }
+
+    pub fn set_sigmoid(&mut self, data: &SigmoidData) {
+        let key = sigmoid_key(data);
+        self.sigmoid = *data;
+        self.plan.set_sigmoid(key);
+    }
+
+    /// Dispatch dirty stages. Does not read the image back.
+    pub fn run(&mut self) -> Result<RunReport, GpuError> {
+        if self.images.is_none() {
+            return Err(GpuError::Message("upload a working image before running".into()));
+        }
+        let stages = self.plan.take();
+        if stages.is_empty() {
+            return Ok(RunReport {
+                stages,
+                wall: Duration::ZERO,
+                gpu_total: None,
+                stage_gpu: Vec::new(),
+            });
+        }
+        self.ensure_bound()?;
+        self.write_params();
+        let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("lx-pipe frame"),
+        });
+        let mut query_index = 0u32;
+        for stage in &stages {
+            let (begin, end) = if self.timestamps.is_some() {
+                let begin = query_index;
+                query_index += 2;
+                (Some(begin), Some(begin + 1))
+            } else {
+                (None, None)
+            };
+            self.encode(&mut encoder, *stage, begin, end);
+        }
+        if let Some(ts) = self.timestamps.as_ref() {
+            if query_index > 0 {
+                let bytes = u64::from(query_index) * 8;
+                encoder.resolve_query_set(&ts.set, 0..query_index, &ts.resolve, 0);
+                encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, bytes);
+            }
+        }
+        let t0 = Instant::now();
+        self.core.queue.submit([encoder.finish()]);
+        self.core.wait();
+        let wall = t0.elapsed();
+        let stage_gpu = self.read_timestamps(&stages, query_index)?;
+        let gpu_total = if stage_gpu.is_empty() {
+            None
+        } else {
+            Some(stage_gpu.iter().map(|(_, d)| *d).fold(Duration::ZERO, |a, b| a + b))
+        };
+        Ok(RunReport { stages, wall, gpu_total, stage_gpu })
+    }
+
+    pub fn read_exposure(&self) -> Result<Vec<f32>, GpuError> {
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+        Ok(f32_from_bytes(&read_bytes(&self.core, &images.exposure, images.f32_bytes)?))
+    }
+
+    pub fn read_sigmoid(&self) -> Result<Vec<f32>, GpuError> {
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+        Ok(f32_from_bytes(&read_bytes(&self.core, &images.sigmoid, images.f32_bytes)?))
+    }
+
+    pub fn read_display(&self) -> Result<Vec<u8>, GpuError> {
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+        read_bytes(&self.core, &images.display, images.u8_bytes)
+    }
+
+    pub fn memory(&self) -> GpuMemory {
+        let image_bytes = self.images.as_ref().map(|i| i.f32_bytes * 3 + i.u8_bytes).unwrap_or(0);
+        GpuMemory {
+            image_bytes,
+            auxiliary_bytes: self.aux_bytes,
+            pool_bytes: self.pool.allocated(),
+            peak_pool_bytes: self.pool.peak(),
+            allocator_bytes: allocator_bytes(&self.core.device),
+        }
+    }
+
+    /// One exposure dispatch on `rgba`, read back. Does not replace the cached
+    /// working image. The next [`Self::run`] writes the graph uniforms again.
+    pub fn eval_exposure(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        data: &ExposureData,
+    ) -> Result<Vec<f32>, GpuError> {
+        if data.deflicker {
+            return Err(GpuError::Message("exposure deflicker has no GPU twin".into()));
+        }
+        let bytes = rgba_bytes(rgba, width, height)?;
+        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
+        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
+        let (black, scale) = black_scale(data);
+        let params = ExpParams { black, scale, width, height };
+        self.core.queue.write_buffer(&self.exp_buf, 0, bytemuck::bytes_of(&params));
+        let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[&src, &dst, &self.exp_buf]);
+        dispatch(&self.core, &self.exposure_pipe.pipeline, &group, width, height);
+        let raw = read_bytes(&self.core, &dst, bytes)?;
+        self.pool.recycle(src, bytes, IMAGE);
+        self.pool.recycle(dst, bytes, IMAGE);
+        Ok(f32_from_bytes(&raw))
+    }
+
+    pub fn eval_sigmoid(
+        &mut self,
+        rgba: &[f32],
+        width: u32,
+        height: u32,
+        data: &SigmoidData,
+    ) -> Result<Vec<f32>, GpuError> {
+        let bytes = rgba_bytes(rgba, width, height)?;
+        let src = self.pool.alloc(&self.core.device, "scratch-src", bytes, IMAGE);
+        let dst = self.pool.alloc(&self.core.device, "scratch-dst", bytes, IMAGE);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
+        let params = pack_sigmoid(data, width, height, self.luma_cut);
+        self.core.queue.write_buffer(&self.sig_buf, 0, bytemuck::bytes_of(&params));
+        let group = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[&src, &dst, &self.sig_buf]);
+        dispatch(&self.core, &self.sigmoid_pipe.pipeline, &group, width, height);
+        let raw = read_bytes(&self.core, &dst, bytes)?;
+        self.pool.recycle(src, bytes, IMAGE);
+        self.pool.recycle(dst, bytes, IMAGE);
+        Ok(f32_from_bytes(&raw))
+    }
+
+    pub fn eval_display(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
+        let src_bytes = rgba_bytes(rgba, width, height)?;
+        let dst_bytes = u64::from(width) * u64::from(height) * 4;
+        let src = self.pool.alloc(&self.core.device, "scratch-src", src_bytes, IMAGE);
+        let dst = self.pool.alloc(&self.core.device, "scratch-dst", dst_bytes, IMAGE);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(rgba));
+        let params = pack_display(width, height);
+        self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&params));
+        let group = bind_n(
+            &self.core.device,
+            &self.display_pipe.layout,
+            &[&src, &dst, &self.lut_buf, &self.disp_buf],
+        );
+        dispatch(&self.core, &self.display_pipe.pipeline, &group, width, height);
+        let raw = read_bytes(&self.core, &dst, dst_bytes)?;
+        self.pool.recycle(src, src_bytes, IMAGE);
+        self.pool.recycle(dst, dst_bytes, IMAGE);
+        Ok(raw)
+    }
+
+    fn ensure_images(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+        if self.width == width && self.height == height && self.images.is_some() {
+            return Ok(());
+        }
+        if let Some(old) = self.images.take() {
+            self.pool.recycle(old.source, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.exposure, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.sigmoid, old.f32_bytes, IMAGE);
+            self.pool.recycle(old.display, old.u8_bytes, IMAGE);
+            self.pool.drop_idle();
+        }
+        let f32_bytes = u64::from(width) * u64::from(height) * 16;
+        let u8_bytes = u64::from(width) * u64::from(height) * 4;
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if f32_bytes > limit {
+            return Err(GpuError::Message(format!(
+                "image {width}x{height} is {f32_bytes} bytes, above the storage binding limit {limit}"
+            )));
+        }
+        let device = std::sync::Arc::clone(&self.core.device);
+        let source = self.pool.alloc(&device, "working", f32_bytes, IMAGE);
+        let exposure = self.pool.alloc(&device, "exposure-out", f32_bytes, IMAGE);
+        let sigmoid = self.pool.alloc(&device, "sigmoid-out", f32_bytes, IMAGE);
+        let display = self.pool.alloc(&device, "display-out", u8_bytes, IMAGE);
+        self.images = Some(Images { source, exposure, sigmoid, display, f32_bytes, u8_bytes });
+        self.width = width;
+        self.height = height;
+        self.binds = None;
+        Ok(())
+    }
+
+    fn ensure_bound(&mut self) -> Result<(), GpuError> {
+        if self.binds.is_some() {
+            return Ok(());
+        }
+        let Some(images) = self.images.as_ref() else {
+            return Err(GpuError::Message("upload a working image before running".into()));
+        };
+        let source = images.source.clone();
+        let exposure_img = images.exposure.clone();
+        let sigmoid_img = images.sigmoid.clone();
+        let display_img = images.display.clone();
+        let exposure = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
+            &source, &exposure_img, &self.exp_buf,
+        ]);
+        let sigmoid = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[
+            &exposure_img, &sigmoid_img, &self.sig_buf,
+        ]);
+        let display = bind_n(&self.core.device, &self.display_pipe.layout, &[
+            &sigmoid_img, &display_img, &self.lut_buf, &self.disp_buf,
+        ]);
+        self.binds = Some(Binds { exposure, sigmoid, display });
+        Ok(())
+    }
+
+    fn write_params(&self) {
+        let (black, scale) = black_scale(&self.exposure);
+        let exp = ExpParams { black, scale, width: self.width, height: self.height };
+        self.core.queue.write_buffer(&self.exp_buf, 0, bytemuck::bytes_of(&exp));
+        let sig = pack_sigmoid(&self.sigmoid, self.width, self.height, self.luma_cut);
+        self.core.queue.write_buffer(&self.sig_buf, 0, bytemuck::bytes_of(&sig));
+        let disp = pack_display(self.width, self.height);
+        self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&disp));
+    }
+
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stage: Stage,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let binds = self.binds.as_ref().expect("stages are bound before encode");
+        let (pipeline, group) = match stage {
+            Stage::Exposure => (&self.exposure_pipe.pipeline, &binds.exposure),
+            Stage::Sigmoid => (&self.sigmoid_pipe.pipeline, &binds.sigmoid),
+            Stage::Display => (&self.display_pipe.pipeline, &binds.display),
+        };
+        let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
+            (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
+                query_set: &ts.set,
+                beginning_of_pass_write_index: Some(b),
+                end_of_pass_write_index: Some(e),
+            }),
+            _ => None,
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(stage.name()),
+            timestamp_writes,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+    }
+
+    fn read_timestamps(&self, stages: &[Stage], queries: u32) -> Result<Vec<(Stage, Duration)>, GpuError> {
+        if queries == 0 || self.core.timestamp_period <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let Some(ts) = self.timestamps.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let slice = ts.staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.core.wait();
+        rx.recv()
+            .map_err(|_| GpuError::Message("timestamp map closed".into()))?
+            .map_err(|err| GpuError::Message(err.to_string()))?;
+        let view = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(stages.len());
+        for (i, stage) in stages.iter().enumerate() {
+            let at = i * 16;
+            if at + 16 > view.len() {
+                break;
+            }
+            let begin = u64::from_le_bytes(view[at..at + 8].try_into().unwrap());
+            let end = u64::from_le_bytes(view[at + 8..at + 16].try_into().unwrap());
+            let ns = (end.saturating_sub(begin) as f64) * f64::from(self.core.timestamp_period);
+            out.push((*stage, Duration::from_nanos(ns.round() as u64)));
+        }
+        drop(view);
+        ts.staging.unmap();
+        if out.iter().all(|(_, time)| time.is_zero()) {
+            return Ok(Vec::new());
+        }
+        Ok(out)
+    }
+}
+
+fn rgba_bytes(rgba: &[f32], width: u32, height: u32) -> Result<u64, GpuError> {
+    let need = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| GpuError::Message("image dimensions overflow".into()))?;
+    if width == 0 || height == 0 || rgba.len() as u64 != need {
+        return Err(GpuError::Message(format!(
+            "eval buffer {} != {width}x{height} RGBA",
+            rgba.len()
+        )));
+    }
+    Ok(need * 4)
+}
+
+fn build_stage(device: &wgpu::Device, label: &str, source: &str, bindings: u32) -> StagePipe {
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..bindings)
+        .map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: binding != 1 },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("cs"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    StagePipe { layout, pipeline }
+}
+
+fn param_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn bind_n(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, buf)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: buf.as_entire_binding(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &entries,
+    })
+}
+
+fn dispatch(core: &Core, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, width: u32, height: u32) {
+    let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lx-pipe eval"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("eval"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
+    }
+    core.queue.submit([encoder.finish()]);
+    core.wait();
+}
+
+fn f32_from_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+fn sigmoid_key(data: &SigmoidData) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, bits: u32| {
+        *h = h.wrapping_mul(0x9E37_79B1_85EB_CA87).wrapping_add(u64::from(bits));
+    };
+    mix(&mut h, data.white_target.to_bits());
+    mix(&mut h, data.black_target.to_bits());
+    mix(&mut h, data.paper_exposure.to_bits());
+    mix(&mut h, data.film_fog.to_bits());
+    mix(&mut h, data.film_power.to_bits());
+    mix(&mut h, data.paper_power.to_bits());
+    mix(&mut h, data.color_processing as u32);
+    mix(&mut h, data.hue_preservation.to_bits());
+    for v in data.inset {
+        mix(&mut h, v.to_bits());
+    }
+    for v in data.rotation {
+        mix(&mut h, v.to_bits());
+    }
+    mix(&mut h, data.purity.to_bits());
+    mix(&mut h, data.base_primaries as u32);
+    h
+}
+
+/// Greatest finite f32 whose f64 value is still `<= 1e-9`.
+/// The CPU rgb-ratio path compares the promoted luma with a double literal.
+fn luma_cut() -> f32 {
+    let mut bits = (1e-9_f64 as f32).to_bits();
+    if (f32::from_bits(bits) as f64) > 1e-9 {
+        while bits > 0 && (f32::from_bits(bits) as f64) > 1e-9 {
+            bits -= 1;
+        }
+    } else {
+        loop {
+            let next = bits + 1;
+            if next > 0x7f7f_ffff || (f32::from_bits(next) as f64) > 1e-9 {
+                break;
+            }
+            bits = next;
+        }
+    }
+    f32::from_bits(bits)
+}
+
+fn pack_sigmoid(data: &SigmoidData, width: u32, height: u32, cut: f32) -> SigParams {
+    let mut mats = [0.0_f32; 36];
+    if let Some(triple) = rendering_matrices(data) {
+        for (m, matrix) in triple.iter().enumerate() {
+            for row in 0..3 {
+                for col in 0..4 {
+                    mats[m * 12 + row * 4 + col] = matrix[row][col];
+                }
+            }
+        }
+    }
+    let epsilon = 1e-6_f64 as f32;
+    SigParams {
+        white_target: data.white_target,
+        black_target: data.black_target,
+        paper_exposure: data.paper_exposure,
+        film_fog: data.film_fog,
+        film_power: data.film_power,
+        paper_power: data.paper_power,
+        hue: data.hue_preservation,
+        color_processing: if data.color_processing == 0 { 0 } else { 1 },
+        luma_cut: cut,
+        one_third: f32::from_bits(0x3eaa_aaab),
+        epsilon,
+        neg_eps: -epsilon,
+        one_plus_eps: f32::from_bits(0x3f80_0008),
+        width,
+        height,
+        pad: 0,
+        mats,
+    }
+}
+
+fn pack_display(width: u32, height: u32) -> DispParams {
+    let m = REC2020_TO_SRGB;
+    DispParams {
+        width,
+        height,
+        m: [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]],
+        pad: 0,
+    }
+}
+
+fn allocator_bytes(device: &wgpu::Device) -> Option<u64> {
+    let report = device.generate_allocator_report()?;
+    Some(report.total_allocated_bytes)
+}
+
+fn read_bytes(core: &Core, src: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, GpuError> {
+    let staging = core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lx-pipe readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("lx-pipe readback"),
+    });
+    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, bytes);
+    core.queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    core.wait();
+    rx.recv()
+        .map_err(|_| GpuError::Message("readback map closed".into()))?
+        .map_err(|err| GpuError::Message(err.to_string()))?;
+    let view = slice.get_mapped_range();
+    let out = view.to_vec();
+    drop(view);
+    staging.unmap();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_cut_matches_the_f64_compare() {
+        let cut = luma_cut();
+        assert!((cut as f64) <= 1e-9);
+        let next = f32::from_bits(cut.to_bits() + 1);
+        assert!((next as f64) > 1e-9);
+        for bits in [0u32, 1, 0x8000_0000, 0x3f80_0000, cut.to_bits(), cut.to_bits() + 1] {
+            let x = f32::from_bits(bits);
+            if x.is_finite() {
+                assert_eq!(x > cut, (x as f64) > 1e-9, "bits {bits:08x}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_sigmoid_params_are_pod_sized() {
+        let data = lx_op_sigmoid::commit_params(&SigmoidParams::default());
+        let packed = pack_sigmoid(&data, 3, 5, luma_cut());
+        assert_eq!(packed.width, 3);
+        assert_eq!(packed.height, 5);
+        assert_eq!(packed.color_processing, 0);
+        // Identity pipe→base for the Rec.2020 base: diagonal 1s in the first matrix.
+        assert_eq!(packed.mats[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(packed.mats[5].to_bits(), 1.0f32.to_bits());
+        assert_eq!(packed.mats[10].to_bits(), 1.0f32.to_bits());
+    }
+}

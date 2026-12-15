@@ -8,5 +8,18 @@ description = "Rust pixelpipe ops swapped into darktable's process_plain"
 
 [dependencies]
 lx-dtbridge = { path = "../lx-dtbridge" }
+lx-core = { path = "../lx-core" }
+lx-chroma = { path = "../lx-chroma" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
+lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = "24"
+
+[dev-dependencies]
+lx-dtbridge = { path = "../lx-dtbridge" }
+lx-core = { path = "../lx-core" }
+lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
+lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
+serde_json = "1"
