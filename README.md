@@ -1,18 +1,88 @@
 # LUMINEXIS
 
-LUMINEXIS is a GPL-3.0 RAW photo editor written in Rust. It aims to be native, multithreaded and GPU-accelerated.
+LUMINEXIS is a GPL-3.0 RAW photo editor written in Rust. Its premise is simple: **darktable's image processing is
+proven; its interface is not where most photographers want to live.** LUMINEXIS keeps darktable's processing exactly
+(ported to native, multithreaded, GPU-accelerated Rust and checked against darktable bit for bit) and puts a new,
+innovative and intuitive experience on top of it.
 
-- **Image science:** darktable's image science is ported to Rust module by module. Each port is checked against darktable
-  running live through a bridge, then swapped into the real pipeline.
-- **Colour intelligence:** ChromaScope's colour intelligence, in Rust.
-- **Interface:** its own Develop UI, "touch the photo, see before you set". Every UI decision must be **both innovative
-  and intuitive**; where an idea is not intuitive, the UI falls back to the Lightroom-like convention.
+**Status:** early development, December 2026. darktable 5.6.2 runs live through `lx-dtbridge` as both the engine and the
+numerical oracle while its modules move to native Rust and the GPU. Today's priority (owner) is to close every open
+issue on the modules already ported before porting new ones, and to bring every darktable module up to spec before
+adding features. See "Engine status" and `docs/PORT-FOCUS.md`.
 
-**Status:** early development, December 2026.
-- darktable 5.6.2 runs live through `lx-dtbridge` as both the engine and the numerical oracle, while modules move to
-  native Rust and the GPU.
-- The goal (ADR-002) is **total efficiency**: match or beat darktable at its best (OpenCL on), in both the UI and the
-  processing, at equal quality, before each next phase.
+## Application design
+
+### 1. Proven processing, kept exact
+- **darktable is the reference, not an inspiration.** Every module is ported from darktable 5.6.2's source and gated
+  against the **shipped darktable build**, at tolerance 0 wherever the arithmetic is defined: committed parameters,
+  coordinate maps and every pixel lane.
+  - Where darktable's compiler reorders maths or uses vector and approximate instructions, the port reproduces that
+    exactly, from evidence (disassembly, compiler dumps, proven tables), never by guesswork (`docs/PORTING.md`).
+- **Then it is made faster.** Each exact CPU port is multithreaded without changing a bit. It then gets a GPU twin
+  inside an approved accuracy gate, and the target is darktable's best (OpenCL) speed or better (ADR-002, "total
+  efficiency": UI and processing together).
+- **What darktable lacks is borrowed or built**, never mixed into the parity path (`docs/SOURCING.md`):
+  - **from GreyCard:** masks and AI masks, AI denoise, DNG opcodes and DCP, gamut compression, camera matching;
+  - **built here:** ChromaScope colour intelligence, the edit store, the library.
+  - Each addition is an explicit, versioned option. With it off, output still matches darktable.
+
+### 2. An interface that hides the machinery, not the power
+darktable exposes about 90 modules with their own vocabularies. LUMINEXIS exposes **intent**:
+- **Semantic controls:** Lightroom-familiar controls (Temp, Tint, Exposure, Highlights, Shadows, Whites, Blacks,
+  Vibrance, the Color Mixer, tone curves, grading) map to darktable's modules underneath (`lx-semantic`,
+  `docs/ui/CONTROLS.md`). The user never has to know that "Shadows" is a tone-equalizer band.
+- **Rendering characters:** darktable's tone mappers (AgX, Sigmoid, Filmic rgb, Base curve) are presented as looks to
+  compare side by side as real renders, not as parameter sheets.
+- **The design rule:** every UI decision must be **both innovative and intuitive**. Where an idea would cost
+  intuitiveness, the UI falls back to the Lightroom convention.
+
+### 3. Touch the photo, see before you set
+Editing happens on the image as much as on sliders:
+- tone touch, colour touch and Shift for the curve (see the gesture table below);
+- hover markers that show where a pixel sits on the tone and colour strips;
+- a variation strip of real renders around the current value;
+- a Live wheel that grades shadows, midtones and highlights, and suggests colour relationships from ChromaScope's
+  analysis;
+- an edit river of the whole history, with pins and branches;
+- a command bar ("shadows +20").
+
+**Every preview is a real, full-resolution render: never a reduced-resolution proxy.**
+
+### 4. The Library: a place, not a grid (design stage)
+The Library is built here, not ported. darktable's lighttable is a grid; LUMINEXIS treats the catalogue as a space you
+move through. Prototype: `prototypes/library-space.html`; ideation: `docs/library-ideation-terra.txt`.
+- **Time River (default):** shoots flow left to right as a timeline that you scrub and drag. Days and sessions form
+  tributaries, and rating and flags give the vertical position, so a whole trip reads at a glance.
+- **Burst decks:** bursts and brackets stack as decks that expand instantly for side-by-side comparison. The same decks
+  appear in Develop's filmstrip.
+- **Fast culling, keyboard-first:** cull 2,000 shots without the mouse (rate, flag and reject with single keys). A
+  decision funnel filters every view. A searchable grid/list is always one key away, so speed never depends on the
+  spatial view.
+- **Colour Constellation (discovery):** the catalogue arranged by each photo's OKLab colour signature, extending
+  ChromaScope's point cloud. It finds harmonious sets, outliers and series by colour rather than by filename.
+- **Similarity (opt-in, local AI):** "more like this" from on-device embeddings; never uploaded.
+- **Built to scale:**
+  - 50k photos with GPU instancing, cached thumbnails, level-of-detail clusters when zoomed out, and only what is
+    visible rendered;
+  - reduced-motion and an orthographic default (no forced camera travel);
+  - screen-reader labels and non-colour status cues.
+- **Originals are never touched:** import never moves files by default; edits, versions and snapshots live in the app's
+  own store, never as sidecars beside the originals.
+
+### 5. Colour intelligence (ChromaScope)
+ChromaScope's analysis is ported to Rust (`lx-chroma`, bit-identical to the Python oracle). It feeds:
+- the vectorscope cloud in the Live wheel;
+- the six colour relationships (complementary, analogous, split-complementary, triadic, tetradic, square), with
+  advice that previews on hover;
+- the colour strip;
+- later, Colour Constellation and series consistency.
+
+### 6. Later, by design
+- **Masks** from GreyCard, as local adjustment layers (`docs/design/MASKS.md`).
+- **The Lightroom-style tone curve** on darktable's rgb curve engine (`docs/design/TONE-CURVE.md`).
+- **Rendering profiles:** generic → maker → model, with JPEG matching (`docs/design/RENDERING-PROFILES.md`).
+
+All of these wait until the ports are up to spec.
 
 ## The Develop UI (v2, accepted design)
 The accepted interactive prototype is `prototypes/develop-v2.html`, and the design record is `docs/ui/V2-DESIGN.md`.
