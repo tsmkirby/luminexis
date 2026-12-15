@@ -1,0 +1,254 @@
+[
+  {
+    "case": "defaults",
+    "params": {
+      "shadows_Y": 0,
+      "shadows_C": 0,
+      "shadows_H": 0,
+      "midtones_Y": 0,
+      "midtones_C": 0,
+      "midtones_H": 0,
+      "highlights_Y": 0,
+      "highlights_C": 0,
+      "highlights_H": 0,
+      "global_Y": 0,
+      "global_C": 0,
+      "global_H": 0,
+      "shadows_weight": 1,
+      "white_fulcrum": 0,
+      "highlights_weight": 1,
+      "chroma_shadows": 0,
+      "chroma_highlights": 0,
+      "chroma_global": 0,
+      "chroma_midtones": 0,
+      "saturation_global": 0,
+      "saturation_highlights": 0,
+      "saturation_midtones": 0,
+      "saturation_shadows": 0,
+      "hue_angle": 0,
+      "brilliance_global": 0,
+      "brilliance_highlights": 0,
+      "brilliance_midtones": 0,
+      "brilliance_shadows": 0,
+      "mask_grey_fulcrum": 0.1845,
+      "vibrance": 0,
+      "grey_fulcrum": 0.1845,
+      "contrast": 0,
+      "saturation_formula": 1
+    },
+    "note": "Fresh v5 defaults and photo baseline (iop/colorbalancergb.c:52-106; docs/tasks/P1-03-result.md:13-19)."
+  },
+  {
+    "case": "ucs-signed-hdr-alpha",
+    "params": {
+      "saturation_formula": 1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.2020"
+    },
+    "note": "CPU baseline: black, near-neutral Jz diagnostic, primaries, secondaries, signed/HDR and alpha (iop/colorbalancergb.c:665-717,768-941; docs/tasks/P1-04-colorbalancergb-result.md:108-128)."
+  },
+  {
+    "case": "ucs-opencl-alpha",
+    "params": {
+      "saturation_formula": 1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.2020",
+      "$backend": "opencl"
+    },
+    "note": "Request shipped process_cl via the direct OpenCL harness. Compare RGB and clipped input alpha with the paired CPU case (iop/colorbalancergb.c:947-1066; kernels/extended.cl:1003-1009)."
+  },
+  {
+    "case": "ucs-rec709-gamut",
+    "params": {
+      "saturation_formula": 1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.709",
+      "hue_angle": 179.99,
+      "saturation_global": 0.8,
+      "brilliance_global": 0.35,
+      "chroma_global": 0.65
+    },
+    "note": "Compare a narrower profile, shifted hue and compression. Capture both profile products and all gamut bins (iop/colorbalancergb.c:615-629,703-717,790-896,1184-1238)."
+  },
+  {
+    "case": "jz-signed-hdr-alpha",
+    "params": {
+      "saturation_formula": 0,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.2020"
+    },
+    "note": "CPU baseline: black, near-neutral Jz diagnostic, primaries, secondaries, signed/HDR and alpha (iop/colorbalancergb.c:665-717,768-941; docs/tasks/P1-04-colorbalancergb-result.md:108-128)."
+  },
+  {
+    "case": "jz-opencl-alpha",
+    "params": {
+      "saturation_formula": 0,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.2020",
+      "$backend": "opencl"
+    },
+    "note": "Request shipped process_cl via the direct OpenCL harness. Compare RGB and clipped input alpha with the paired CPU case (iop/colorbalancergb.c:947-1066; kernels/extended.cl:1003-1009)."
+  },
+  {
+    "case": "jz-rec709-gamut",
+    "params": {
+      "saturation_formula": 0,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]],
+      "$workProfile": "linear Rec.709",
+      "hue_angle": 179.99,
+      "saturation_global": 0.8,
+      "brilliance_global": 0.35,
+      "chroma_global": 0.65
+    },
+    "note": "Compare a narrower profile, shifted hue and compression. Capture both profile products and all gamut bins (iop/colorbalancergb.c:615-629,703-717,790-896,1184-1238)."
+  },
+  {
+    "case": "hue-ring-minus180",
+    "params": {
+      "hue_angle": -180,
+      "chroma_global": 1,
+      "saturation_global": 0.8,
+      "$pixels": [[0.5,0.01,0.01,0.25],[0.01,0.5,0.01,0.5],[0.01,0.01,0.5,0.75],[0.01,0.5,0.5,1],[0.5,0.01,0.5,0],[0.5,0.5,0.01,0.125]]
+    },
+    "note": "Tap projected hue, wrapped bin pair, interpolation and radial clipping. Pair with opposite endpoint (iop/colorbalancergb.c:703-717,882-892; common/darktable_ucs_22_helpers.h:132-163)."
+  },
+  {
+    "case": "hue-ring-plus180",
+    "params": {
+      "hue_angle": 180,
+      "chroma_global": 1,
+      "saturation_global": 0.8,
+      "$pixels": [[0.5,0.01,0.01,0.25],[0.01,0.5,0.01,0.5],[0.01,0.01,0.5,0.75],[0.01,0.5,0.5,1],[0.5,0.01,0.5,0],[0.5,0.5,0.01,0.125]]
+    },
+    "note": "Tap projected hue, wrapped bin pair, interpolation and radial clipping. Pair with opposite endpoint (iop/colorbalancergb.c:703-717,882-892; common/darktable_ucs_22_helpers.h:132-163)."
+  },
+  {
+    "case": "all-wheels-and-zones",
+    "params": {
+      "global_Y": -0.12,
+      "global_C": 0.17,
+      "global_H": 15,
+      "shadows_Y": 0.15,
+      "shadows_C": 0.3,
+      "shadows_H": 200,
+      "midtones_Y": -0.35,
+      "midtones_C": 0.41,
+      "midtones_H": 120,
+      "highlights_Y": 0.23,
+      "highlights_C": 0.22,
+      "highlights_H": 300,
+      "chroma_shadows": 0.21,
+      "chroma_midtones": -0.18,
+      "chroma_highlights": 0.14,
+      "saturation_shadows": -0.2,
+      "saturation_midtones": 0.35,
+      "saturation_highlights": 0.4,
+      "brilliance_shadows": 0.2,
+      "brilliance_midtones": -0.1,
+      "brilliance_highlights": 0.7,
+      "white_fulcrum": 2,
+      "grey_fulcrum": 0.25,
+      "mask_grey_fulcrum": 0.14,
+      "contrast": 0.4,
+      "shadows_weight": 0,
+      "highlights_weight": 3,
+      "vibrance": -0.5,
+      "$image": "ramp"
+    },
+    "note": "Trace shared grading and asymmetric masks, negative offset/sign restoration and independently weighted zones (iop/colorbalancergb.c:551-577,699-765,1105-1167)."
+  },
+  {
+    "case": "jz-saturation-limits",
+    "params": {
+      "saturation_formula": 0,
+      "chroma_global": 1,
+      "saturation_global": 1,
+      "brilliance_global": -0.8,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Capture unclipped/clipped C/J, J==0 fallback, inverse opponent LMS test and final chroma (iop/colorbalancergb.c:768-849)."
+  },
+  {
+    "case": "ucs-saturation-limits",
+    "params": {
+      "chroma_global": 1,
+      "saturation_global": 1,
+      "brilliance_global": 1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Tap HCB radius, max_a and W-prime radicand, the HSB gamut and final projection (iop/colorbalancergb.c:851-896)."
+  },
+  {
+    "case": "ucs-zero-brilliance",
+    "params": {
+      "chroma_global": -1,
+      "saturation_global": -1,
+      "brilliance_global": -1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Cover clipping to zero and zero-brightness HSB denominator guard (iop/colorbalancergb.c:711-717,858-895)."
+  },
+  {
+    "case": "zero-mask-fulcrum",
+    "params": {
+      "mask_grey_fulcrum": 0,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Record class as well as finite bits at the fulcrum/power boundary (iop/colorbalancergb.c:556-562,740-761,1162-1167)."
+  },
+  {
+    "case": "zero-grey-fulcrum",
+    "params": {
+      "grey_fulcrum": 0,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Record class as well as finite bits at the fulcrum/power boundary (iop/colorbalancergb.c:556-562,740-761,1162-1167)."
+  },
+  {
+    "case": "singular-midtone-power",
+    "params": {
+      "midtones_Y": -1,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Record class as well as finite bits at the fulcrum/power boundary (iop/colorbalancergb.c:556-562,740-761,1162-1167)."
+  },
+  {
+    "case": "white-ev-low",
+    "params": {
+      "white_fulcrum": -16,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Record class as well as finite bits at the fulcrum/power boundary (iop/colorbalancergb.c:556-562,740-761,1162-1167)."
+  },
+  {
+    "case": "white-ev-high",
+    "params": {
+      "white_fulcrum": 16,
+      "$pixels": [[0,0,0,0.75],["-0",0,0.1845,"-0"],[-0.25,0.1,0.4,0.5],[0.1845,0.1845,0.1845,1],[2.6281204,2.590804,2.3157015,0.3],[1,0,0,1],[0,1,0,0.8],[0,0,1,0.6],[0,1,1,0.4],[1,0,1,0.2],[1,1,0,0],[64,0.005,0.004,-0.25],[0.005,64,0.004,1],[0.005,0.004,64,1]]
+    },
+    "note": "Record class as well as finite bits at the fulcrum/power boundary (iop/colorbalancergb.c:556-562,740-761,1162-1167)."
+  },
+  {
+    "case": "special-inputs",
+    "params": {
+      "$pixels": [["NaN",0.15,0.7,0.5],[0.1,"-Inf",0.5,-1],["+Inf",0.25,0,1],["-0","+Inf","-Inf","NaN"]],
+      "$backend": "cpu-isolated"
+    },
+    "note": "Isolated binary diagnostics. A non-finite value reaching hue-to-int conversion has no portable C expectation (iop/colorbalancergb.c:665-699,768-896; common/darktable_ucs_22_helpers.h:139-148)."
+  },
+  {
+    "case": "roi-base",
+    "params": {
+      "$pixels": [[0.5,0.01,0.01,0.25],[0.01,0.5,0.01,0.5],[0.01,0.01,0.5,0.75],[0.01,0.5,0.5,1],[0.5,0.01,0.5,0],[0.5,0.5,0.01,0.125]]
+    },
+    "note": "Compare unchanged grade with roi-offset-scale (iop/colorbalancergb.c:659-668,899-941)."
+  },
+  {
+    "case": "roi-offset-scale",
+    "params": {
+      "$pixels": [[0.5,0.01,0.01,0.25],[0.01,0.5,0.01,0.5],[0.01,0.01,0.5,0.75],[0.01,0.5,0.5,1],[0.5,0.01,0.5,0],[0.5,0.5,0.01,0.125]],
+      "$roi": {"x":17,"y":9,"scale":0.5,"iscale":1,"fullWidth":257,"fullHeight":193}
+    },
+    "note": "Run identical pixels at a different offset and scale, then check scheduler crops separately (iop/colorbalancergb.c:659-668,908-941; develop/tiling.c:2107-2125)."
+  }
+]

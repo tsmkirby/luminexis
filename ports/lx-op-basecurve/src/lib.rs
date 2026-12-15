@@ -879,7 +879,21 @@ fn gauss_reduce(input: &[f32], coarse: &mut [f32], detail: Option<&mut [f32]>, w
 
 /// `process_fusion` (`basecurve.c:1185`, RVA `0x19f0`). `out` doubles as the
 /// module's scratch buffer, as in the source.
-pub fn process_fusion(
+/// A named, owned snapshot of one exposure-fusion intermediate. The vectors use
+/// the same RGBA layout as the working pyramid; dimensions are level dimensions.
+#[derive(Clone, Debug)]
+pub struct FusionTap {
+    pub name: String,
+    pub exposure: usize,
+    pub level: usize,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<f32>,
+}
+
+/// Capture fusion intermediates for differential diagnosis. This deliberately
+/// lives beside the normal implementation so taps observe the actual buffers.
+pub fn process_fusion_tapped(
     d: &Data,
     input: &[f32],
     out: &mut [f32],
@@ -888,7 +902,9 @@ pub fn process_fusion(
     scale: f32,
     iscale: f32,
     profile: Option<&WorkProfile>,
+    taps: Option<&mut Vec<FusionTap>>,
 ) {
+    let mut taps = taps;
     const MAX_LEVELS: usize = 8;
     let mut col: Vec<Vec<f32>> = vec![Vec::new(); MAX_LEVELS];
     let mut comb: Vec<Vec<f32>> = vec![Vec::new(); MAX_LEVELS];
@@ -923,6 +939,7 @@ pub fn process_fusion(
         }
 
         compute_features(&mut col[0], npixels);
+        if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "features".into(), exposure: e as usize, level: 0, width: wd, height: ht, pixels: col[0].clone() }); }
 
         // The unconditional first reduction targets col[1]; with a single level
         // that destination is NULL in the C and the module faults, so the port
@@ -930,6 +947,7 @@ pub fn process_fusion(
         if num_levels >= 2 {
             let (head, tail) = col.split_at_mut(1);
             gauss_reduce(&head[0], &mut tail[0], Some(out), wd, ht);
+            if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "laplacian".into(), exposure: e as usize, level: 0, width: wd, height: ht, pixels: out[..npixels * 4].to_vec() }); }
         }
         // Weight times the Laplacian magnitude: `.1f + sqrtf(r^2 + g^2 + b^2)`
         // in source order. Pixels are independent; exposures stay in order outside.
@@ -942,12 +960,14 @@ pub fn process_fusion(
                     px[3] *= C0_1 + l;
                 }
             });
+            if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "weight".into(), exposure: e as usize, level: 0, width: wd, height: ht, pixels: col[0].clone() }); }
         }
 
         let (mut w, mut h) = (wd, ht);
         for k in 1..num_levels {
             let (head, tail) = col.split_at_mut(k);
             gauss_reduce(&head[k - 1], &mut tail[0], None, w, h);
+            if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "gaussian".into(), exposure: e as usize, level: k, width: w, height: h, pixels: tail[0].clone() }); }
             w = (w - 1) / 2 + 1;
             h = (h - 1) / 2 + 1;
         }
@@ -981,6 +1001,7 @@ pub fn process_fusion(
                     px[3] += weight;
                 }
             });
+            if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "combined".into(), exposure: e as usize, level: k, width: w, height: h, pixels: comb[k][..n * 4].to_vec() }); }
         }
     }
 
@@ -1027,6 +1048,14 @@ pub fn process_fusion(
             }
         });
     }
+}
+
+/// Normal fusion entry point without diagnostic copies.
+pub fn process_fusion(
+    d: &Data, input: &[f32], out: &mut [f32], wd: usize, ht: usize,
+    scale: f32, iscale: f32, profile: Option<&WorkProfile>,
+) {
+    process_fusion_tapped(d, input, out, wd, ht, scale, iscale, profile, None);
 }
 
 /// `process` (`basecurve.c:1381`, RVA `0x1830`).
