@@ -80,7 +80,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | ChromaScope core (`lx-chroma`) | **bit-identical** to the Python oracle |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
 | Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
-| colorbalancergb, rgbcurve | close (~1e-5); residuals open |
+| colorbalancergb, rgbcurve | **not exact**: their own 1e-5 test gates fail (worst residuals about 5e-4); being redone from the new dossiers |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
