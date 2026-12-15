@@ -148,6 +148,11 @@ impl Pool {
         }
     }
 
+    /// Drop a buffer the caller is destroying. Idle reuse does not apply.
+    pub fn destroy(&mut self, bytes: u64) {
+        self.release(bytes);
+    }
+
     fn release(&mut self, bytes: u64) {
         if bytes == 0 {
             return;

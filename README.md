@@ -60,7 +60,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
   controls on wide screens; and the camera title.
 - **Photo area:** 48% of a 1920×1080 window, 56% at 3440×1440.
 - **Slider latency:** 47 ms p50 at viewport Fit.
-- **Tests:** 48 pass; the rotated-frame GPU parity test still fails (queued).
+- **Tests:** all pass, including the rotated-frame GPU parity test (fixed in P4-24).
 - **Next:** faster colour touch (143 ms), colour-relationship fitting in `lx-chroma`, and value and label polish.
 
 ## Engine status
@@ -97,7 +97,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sigmoid | 73 | **0.8** | 16 (OpenCL) |
 | colorbalancergb | 434 | **0.8** | 18 (OpenCL) |
 | colorequal | — | 4.1 at Fit 1600; 52–63 full (target 40) | 297 (OpenCL) |
-| AgX | — | **regressed**: 400–577 full, to meet the accuracy gate (fix in progress) | — |
+| AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | next | 18 (OpenCL) |
 
 ## In progress
@@ -106,9 +106,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
-  - AgX twin speed (it now meets the accuracy gate, but slowly) and GPU memory (7.6 GB per full frame, target 2.5 GB);
   - colorequal at full resolution (52–63 ms, target 40);
-  - the rotated-frame regression;
   - next, colorin and channelmixerrgb twins.
 - **Ports:**
   - Filmic rgb pixel parity;

@@ -48,30 +48,12 @@ fn main() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let delay_src = manifest.join("src/gcc/delay_gomp.c");
-    let delay_obj = out.join("delay_gomp.obj");
-    let cl = msvc_lib().with_file_name("cl.exe");
-    let delay = Command::new(&cl)
-        .arg("/nologo")
-        .arg("/c")
-        .arg(format!("/Fo:{}", delay_obj.display()))
-        .arg(&delay_src)
-        .output()
-        .expect("invoke cl for the gomp delay-load stub");
-    if !delay.status.success() {
-        panic!(
-            "gcc failed to compile {}:\n{}",
-            delay_src.display(),
-            String::from_utf8_lossy(&delay.stderr)
-        );
-    }
     let lib = out.join("colorequal_luts.lib");
     let lib_exe = msvc_lib();
     let packed = Command::new(&lib_exe)
         .arg("/NOLOGO")
         .arg(format!("/OUT:{}", lib.display()))
         .arg(&obj)
-        .arg(&delay_obj)
         .output()
         .expect("lib.exe packs the colorequal LUT object");
     if !packed.status.success() {
@@ -81,9 +63,12 @@ fn main() {
             String::from_utf8_lossy(&packed.stderr)
         );
     }
-    // rustc-link-lib / rustc-link-search propagate to dependents. The .obj's
-    // delay-load directive goes with them. The port's own binaries also get
-    // the explicit delay-load below, which is the same directive.
+    // rustc-link-lib propagates to dependents, so they import libgomp.
+    // rustc-link-arg does not. link.exe also rejects /DELAYLOAD stored in a
+    // .drectve section (LNK4229), so the flag cannot ride along inside this
+    // static lib. Each final image repeats the two link args: this package
+    // for its own bins and tests, lx-pipe/build.rs for its bins and tests,
+    // lx-app/build.rs for the shipping executable.
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=colorequal_luts");
     println!("cargo:rustc-link-search=native={}", manifest.join("src/gcc").display());

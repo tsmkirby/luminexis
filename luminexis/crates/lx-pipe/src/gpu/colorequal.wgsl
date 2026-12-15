@@ -177,7 +177,9 @@ fn front(@builtin(global_invocation_id) gid: vec3<u32>) {
     let xyy = xyz_to_xyy(xyz.x, xyz.y, xyz.z);
     let uvv = xyy_to_uv(xyy.x, xyy.y);
     uv[i] = vec4<f32>(uvv.x, uvv.y, 0.0, 0.0);
-    pack[i] = vec4<f32>(sat_of(p.x, p.y, p.z), y_to_l(xyy.z), 0.0, 0.0);
+    // Alpha rides in pack.z until hsb. The saturation blur copies that lane through,
+    // so hsb does not have to read the source image (it may be the same buffer as image).
+    pack[i] = vec4<f32>(sat_of(p.x, p.y, p.z), y_to_l(xyy.z), p.w, 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -185,6 +187,7 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
     let i = at(gid.y, gid.x, params.stride);
     let p = pack[i];
+    let alpha = p.z;
     let u = uv[i];
     let m2 = u.x * u.x + u.y * u.y;
     let j = p.y / params.white;
@@ -226,7 +229,7 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     pack[i] = vec4<f32>(p.x, p.y, bc, grad);
     corr[i] = vec4<f32>(ch, cs, bc, 0.0);
-    image[i] = vec4<f32>(h, s, bri, src[i].w);
+    image[i] = vec4<f32>(h, s, bri, alpha);
 }
 
 fn sq(x: f32) -> f32 { return x * x; }
@@ -342,7 +345,6 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
         a2 = q.z * i0 + q.w * i1;
         a3 = q.z * i2 + q.w * i3;
     }
-    abuf[i] = vec4<f32>(a0, a1, a2, a3);
     let u = uv[i].x;
     let v = uv[i].y;
     var t0 = u;
@@ -351,7 +353,10 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
         t0 = corr[i].y;
         t1 = corr[i].z;
     }
-    bbuf[i] = vec4<f32>((t0 - a0 * u) - a1 * v, (t1 - a2 * u) - a3 * v, 0.0, 0.0);
+    // `a` replaces the covariance and `b` replaces the copied coefficient.
+    // Both were read into registers above, and nothing later reads the old values.
+    cov[i] = vec4<f32>(a0, a1, a2, a3);
+    coeff[i] = vec4<f32>((t0 - a0 * u) - a1 * v, (t1 - a2 * u) - a3 * v, 0.0, 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)

@@ -1,4 +1,4 @@
-use super::{AgxGpu, CbrGpu, CeGpu, DimGpu, GaussGpu};
+use super::{AgxGpu, CbrGpu, CeGpu, DimGpu};
 use crate::gpu::pipe::GpuPipe;
 use lx_op_agx::{base_profile_of, create_matrices, Data as AgxData, Profile as AgxProfile};
 use lx_op_colorbalancergb::{Committed, Params as CbrParams, WorkProfile as CbrProfile};
@@ -187,6 +187,18 @@ fn gauss_warmup(sigma: f32) -> u32 {
 }
 
 const GAUSS_CHUNK: u32 = 16;
+/// Rows of the Gaussian intermediate. A multiple of [`GAUSS_CHUNK`] so each
+/// band is the same recurrence as the full-height filter.
+const GAUSS_BAND: u32 = 128;
+
+pub(in crate::gpu::pipe) fn gauss_band_rows(sigma: f32) -> u32 {
+    let warm = gauss_warmup(sigma).div_ceil(GAUSS_CHUNK) * GAUSS_CHUNK;
+    GAUSS_BAND.max(warm)
+}
+
+pub(in crate::gpu::pipe) fn gauss_hold_rows(sigma: f32) -> u32 {
+    gauss_warmup(sigma)
+}
 
 fn put_coef(out: &mut [f32; 40], index: usize, sigma: f32) {
     let c = super::super::super::native_lut::gauss_coeffs(sigma);
@@ -316,6 +328,7 @@ const K_GAPPLY: u8 = 12;
 const K_BILINEAR: u8 = 13;
 const K_GV: u8 = 14;
 const K_GH: u8 = 15;
+const K_GHOLD: u8 = 16;
 
 impl GpuPipe {
     pub(in crate::gpu::pipe) fn encode_sharpen(
@@ -327,8 +340,8 @@ impl GpuPipe {
         let images = self.images.as_ref().expect("frame");
         let device = self.core.device.as_ref();
         let src = &images.exposure;
-        let dst = &images.sharpen;
-        let temp = &images.sharpen_temp;
+        let dst = images.sharpen.as_ref().expect("sharpen output");
+        let temp = images.sharpen_temp.as_ref().expect("sharpen temp");
         let gv = bind_at(device, &self.twins.sharp_v.layout, &[
             (0, src), (1, temp), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
         ]);
@@ -375,11 +388,12 @@ impl GpuPipe {
             K_BILINEAR => &ce.bilinear.pipeline,
             K_GV => &ce.gauss_v.pipeline,
             K_GH => &ce.gauss_h.pipeline,
+            K_GHOLD => &ce.gauss_hold.pipeline,
             _ => &ce.front.pipeline,
         }
     }
 
-    fn record(
+    pub(in crate::gpu::pipe) fn record(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::ComputePipeline,
@@ -407,8 +421,8 @@ impl GpuPipe {
 
     fn plan_colorequal(&self, jobs: &mut Vec<Job>) {
         let images = self.images.as_ref().expect("frame");
+        let scratch = images.ce.as_ref().expect("colorequal scratch");
         let device = self.core.device.as_ref();
-        let ce = &images.ce;
         let w = self.width;
         let h = self.height;
         let stride = self.stride;
@@ -416,25 +430,26 @@ impl GpuPipe {
         let mut di = 0usize;
         let nx = w.div_ceil(16);
         let ny = h.div_ceil(16);
+        let image = &images.exposure;
         let front = bind_at(device, &self.twins.ce.front.layout, &[
-            (0, &images.sharpen), (1, &ce[0]), (2, &ce[2]), (11, &self.twins.ce_params),
+            (0, image), (1, &scratch.uv), (2, &scratch.pack), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_FRONT, group: front, nx, ny });
-        self.blur(jobs, &ce[2], 0x1, 0, w, h, stride, &mut gi);
+        self.blur(jobs, &scratch.pack, 0x1, 0, w, h, stride, &mut gi);
         if self.twins.ce_gpu.use_filter != 0 {
             self.prefilter(jobs, w, h, stride, &mut gi, &mut di);
         }
         let hsb = bind_at(device, &self.twins.ce.hsb.layout, &[
-            (0, &images.sharpen), (1, &ce[0]), (2, &ce[2]), (3, &ce[1]),
-            (8, &images.colorequal), (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
+            (1, &scratch.uv), (2, &scratch.pack), (3, &scratch.corr),
+            (8, image), (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_HSB, group: hsb, nx, ny });
         if self.twins.ce_gpu.use_filter != 0 {
-            self.blur(jobs, &ce[2], 0x8, 2, w, h, stride, &mut gi);
+            self.blur(jobs, &scratch.pack, 0x8, 2, w, h, stride, &mut gi);
             self.guide(jobs, w, h, stride, &mut gi, &mut di);
         }
         let finish = bind_at(device, &self.twins.ce.finish.layout, &[
-            (2, &ce[2]), (3, &ce[1]), (8, &images.colorequal),
+            (2, &scratch.pack), (3, &scratch.corr), (8, image),
             (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_FINISH, group: finish, nx, ny });
@@ -443,20 +458,36 @@ impl GpuPipe {
 
     fn blur(&self, jobs: &mut Vec<Job>, buf: &wgpu::Buffer, mask: u32, coef: u32, w: u32, h: u32, stride: u32, gi: &mut usize) {
         let images = self.images.as_ref().expect("frame");
+        let scratch = images.ce.as_ref().expect("colorequal scratch");
         let sigma = self.twins.ce_sigma.get(coef as usize).copied().unwrap_or(1.0);
-        let op = GaussGpu {
-            width: w, height: h, stride, chan_mask: mask, coef_index: coef,
-            pad0: GAUSS_CHUNK, pad1: gauss_warmup(sigma), pad2: 0,
-        };
-        let slot = &self.twins.gauss_ops[*gi];
-        self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&op));
         let device = self.core.device.as_ref();
-        let temp = &images.ce[7];
-        let gv = bind_at(device, &self.twins.ce.gauss_v.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
-        let gh = bind_at(device, &self.twins.ce.gauss_h.layout, &[(0, buf), (1, temp), (2, &self.twins.ce_coefs), (3, slot)]);
-        jobs.push(Job { kind: K_GV, group: gv, nx: w.div_ceil(32), ny: h.div_ceil(GAUSS_CHUNK).max(1) });
-        jobs.push(Job { kind: K_GH, group: gh, nx: h.div_ceil(32), ny: w.div_ceil(GAUSS_CHUNK).max(1) });
-        *gi += 1;
+        let warm = gauss_warmup(sigma);
+        let band = gauss_band_rows(sigma);
+        let mut row0 = 0u32;
+        while row0 < h {
+            let rows = (h - row0).min(band);
+            let op = super::GaussGpu {
+                width: w, height: h, stride, chan_mask: mask, coef_index: coef,
+                pad0: GAUSS_CHUNK, pad1: warm, row0, rows, prefix: warm,
+            };
+            let slot = &self.twins.gauss_ops[*gi];
+            self.core.queue.write_buffer(slot, 0, bytemuck::bytes_of(&op));
+            let bind = |layout: &wgpu::BindGroupLayout| {
+                bind_at(device, layout, &[
+                    (0, buf), (1, &scratch.temp), (2, &self.twins.ce_coefs), (3, slot), (4, &scratch.hold),
+                ])
+            };
+            jobs.push(Job { kind: K_GV, group: bind(&self.twins.ce.gauss_v.layout), nx: w.div_ceil(32), ny: rows.div_ceil(GAUSS_CHUNK).max(1) });
+            if row0 + rows < h {
+                let copy = bind_at(device, &self.twins.ce.gauss_hold.layout, &[
+                    (0, buf), (3, slot), (4, &scratch.hold),
+                ]);
+                jobs.push(Job { kind: K_GHOLD, group: copy, nx: w.div_ceil(32), ny: warm.max(1) });
+            }
+            jobs.push(Job { kind: K_GH, group: bind(&self.twins.ce.gauss_h.layout), nx: rows.div_ceil(32).max(1), ny: w.div_ceil(GAUSS_CHUNK).max(1) });
+            *gi += 1;
+            row0 += rows;
+        }
     }
 
     fn dim_of(&self, di: &mut usize, w: u32, h: u32, stride: u32, flags: u32, eps: f32) -> &wgpu::Buffer {
@@ -477,19 +508,20 @@ impl GpuPipe {
         let ds_h = ds_dim(h, scaling);
         if ds_w == 0 || ds_h == 0 { return; }
         let images = self.images.as_ref().expect("frame");
-        let ce = &images.ce;
+        let ce = images.ce.as_ref().expect("colorequal scratch");
         let resized = ds_w != w || ds_h != h;
         if resized {
             let ds_stride = super::super::super::layout::row_stride(ds_w);
-            self.bilinear(jobs, &ce[0], &ce[8], w, h, stride, ds_w, ds_h, ds_stride, 2, di);
-            self.filter_ab(jobs, &ce[8], &ce[1], ds_w, ds_h, ds_stride, 1, self.twins.eps_pre, false, gi, di);
-            self.bilinear(jobs, &ce[5], &ce[9], ds_w, ds_h, ds_stride, w, h, stride, 4, di);
-            let b_dest = &ce[8];
-            self.bilinear(jobs, &ce[6], b_dest, ds_w, ds_h, ds_stride, w, h, stride, 2, di);
-            self.pre_apply(jobs, &ce[9], b_dest, w, h);
+            let ds_uv = ce.ds_uv.as_ref().expect("downsample uv");
+            let ds_b = ce.ds_corr.as_ref().expect("downsample scratch");
+            self.bilinear(jobs, &ce.uv, ds_uv, w, h, stride, ds_w, ds_h, ds_stride, 2, di);
+            self.filter_ab(jobs, ds_uv, &ce.corr, ds_w, ds_h, ds_stride, 1, self.twins.eps_pre, false, gi, di);
+            self.bilinear(jobs, &ce.cov, ds_b, ds_w, ds_h, ds_stride, w, h, stride, 4, di);
+            self.bilinear(jobs, &ce.coeff, ds_uv, ds_w, ds_h, ds_stride, w, h, stride, 2, di);
+            self.pre_apply(jobs, ds_b, ds_uv, w, h);
         } else {
-            self.filter_ab(jobs, &ce[0], &ce[1], w, h, stride, 1, self.twins.eps_pre, false, gi, di);
-            self.pre_apply(jobs, &ce[5], &ce[6], w, h);
+            self.filter_ab(jobs, &ce.uv, &ce.corr, w, h, stride, 1, self.twins.eps_pre, false, gi, di);
+            self.pre_apply(jobs, &ce.cov, &ce.coeff, w, h);
         }
     }
 
@@ -500,21 +532,21 @@ impl GpuPipe {
         let ds_h = ds_dim(h, scaling);
         if ds_w == 0 || ds_h == 0 { return; }
         let images = self.images.as_ref().expect("frame");
-        let ce = &images.ce;
+        let ce = images.ce.as_ref().expect("colorequal scratch");
         let resized = ds_w != w || ds_h != h;
         if resized {
             let ds_stride = super::super::super::layout::row_stride(ds_w);
-            self.bilinear(jobs, &ce[0], &ce[8], w, h, stride, ds_w, ds_h, ds_stride, 2, di);
-            self.bilinear(jobs, &ce[1], &ce[9], w, h, stride, ds_w, ds_h, ds_stride, 4, di);
-            self.filter_ab(jobs, &ce[8], &ce[9], ds_w, ds_h, ds_stride, 3, self.twins.eps_guide, true, gi, di);
-            self.bilinear(jobs, &ce[5], &ce[8], ds_w, ds_h, ds_stride, w, h, stride, 4, di);
-            self.bilinear(jobs, &ce[6], &ce[9], ds_w, ds_h, ds_stride, w, h, stride, 2, di);
-            self.guide_apply(jobs, &ce[0], &ce[1], &ce[8], &ce[9], w, h);
+            let ds_uv = ce.ds_uv.as_ref().expect("downsample uv");
+            let ds_corr = ce.ds_corr.as_ref().expect("downsample corr");
+            self.bilinear(jobs, &ce.uv, ds_uv, w, h, stride, ds_w, ds_h, ds_stride, 2, di);
+            self.bilinear(jobs, &ce.corr, ds_corr, w, h, stride, ds_w, ds_h, ds_stride, 4, di);
+            self.filter_ab(jobs, ds_uv, ds_corr, ds_w, ds_h, ds_stride, 3, self.twins.eps_guide, true, gi, di);
+            self.bilinear(jobs, &ce.cov, ds_uv, ds_w, ds_h, ds_stride, w, h, stride, 4, di);
+            self.bilinear(jobs, &ce.coeff, ds_corr, ds_w, ds_h, ds_stride, w, h, stride, 2, di);
+            self.guide_apply(jobs, &ce.uv, &ce.corr, ds_uv, ds_corr, w, h);
         } else {
-            // guide_ab blurs corrections once, in place. The hue lane stays blurred
-            // because guide_apply only replaces the saturation lane.
-            self.filter_ab(jobs, &ce[0], &ce[1], w, h, stride, 3, self.twins.eps_guide, true, gi, di);
-            self.guide_apply(jobs, &ce[0], &ce[1], &ce[5], &ce[6], w, h);
+            self.filter_ab(jobs, &ce.uv, &ce.corr, w, h, stride, 3, self.twins.eps_guide, true, gi, di);
+            self.guide_apply(jobs, &ce.uv, &ce.corr, &ce.cov, &ce.coeff, w, h);
         }
     }
 
@@ -524,45 +556,45 @@ impl GpuPipe {
         gi: &mut usize, di: &mut usize,
     ) {
         let images = self.images.as_ref().expect("frame");
-        let ce = &images.ce;
+        let ce = images.ce.as_ref().expect("colorequal scratch");
         let nx = w.div_ceil(16);
         let ny = h.div_ceil(16);
         let device = self.core.device.as_ref();
         let d0 = self.dim_slot(di, w, h, stride, 0, eps);
-        let init = bind_at(device, &self.twins.ce.cov_init.layout, &[(1, uv), (4, &ce[3]), (12, d0)]);
+        let init = bind_at(device, &self.twins.ce.cov_init.layout, &[(1, uv), (4, &ce.cov), (12, d0)]);
         jobs.push(Job { kind: K_COV_INIT, group: init, nx, ny });
         if guide {
             let dg = self.dim_slot(di, w, h, stride, 1, eps);
-            let g = bind_at(device, &self.twins.ce.guide_corr.layout, &[(1, uv), (3, corr), (5, &ce[4]), (12, dg)]);
+            let g = bind_at(device, &self.twins.ce.guide_corr.layout, &[(1, uv), (3, corr), (5, &ce.coeff), (12, dg)]);
             jobs.push(Job { kind: K_GCORR, group: g, nx, ny });
         }
         self.blur(jobs, uv, 0x3, coef, w, h, stride, gi);
-        self.blur(jobs, &ce[3], 0xf, coef, w, h, stride, gi);
+        self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
         if guide {
             self.blur(jobs, corr, 0x3, coef, w, h, stride, gi);
             self.blur(jobs, corr, 0x4, 4, w, h, stride, gi);
-            self.blur(jobs, &ce[4], 0xf, coef, w, h, stride, gi);
+            self.blur(jobs, &ce.coeff, 0xf, coef, w, h, stride, gi);
         }
         let d1 = self.dim_slot(di, w, h, stride, 0, eps);
-        let fin = bind_at(device, &self.twins.ce.cov_finish.layout, &[(1, uv), (4, &ce[3]), (12, d1)]);
+        let fin = bind_at(device, &self.twins.ce.cov_finish.layout, &[(1, uv), (4, &ce.cov), (12, d1)]);
         jobs.push(Job { kind: K_COV_FINISH, group: fin, nx, ny });
         if guide {
             let ds = self.dim_slot(di, w, h, stride, 1, eps);
-            let sub = bind_at(device, &self.twins.ce.guide_sub.layout, &[(1, uv), (3, corr), (5, &ce[4]), (12, ds)]);
+            let sub = bind_at(device, &self.twins.ce.guide_sub.layout, &[(1, uv), (3, corr), (5, &ce.coeff), (12, ds)]);
             jobs.push(Job { kind: K_GSUB, group: sub, nx, ny });
         } else {
             let dc = self.dim_slot(di, w, h, stride, 0, eps);
-            let copy = bind_at(device, &self.twins.ce.copy_cov.layout, &[(4, &ce[3]), (5, &ce[4]), (12, dc)]);
+            let copy = bind_at(device, &self.twins.ce.copy_cov.layout, &[(4, &ce.cov), (5, &ce.coeff), (12, dc)]);
             jobs.push(Job { kind: K_COPY, group: copy, nx, ny });
         }
         let flags = u32::from(guide);
         let dv = self.dim_slot(di, w, h, stride, flags, eps);
         let solve = bind_at(device, &self.twins.ce.solve.layout, &[
-            (1, uv), (3, corr), (4, &ce[3]), (5, &ce[4]), (6, &ce[5]), (7, &ce[6]), (12, dv),
+            (1, uv), (3, corr), (4, &ce.cov), (5, &ce.coeff), (12, dv),
         ]);
         jobs.push(Job { kind: K_SOLVE, group: solve, nx, ny });
-        self.blur(jobs, &ce[5], 0xf, coef, w, h, stride, gi);
-        self.blur(jobs, &ce[6], 0x3, coef, w, h, stride, gi);
+        self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
+        self.blur(jobs, &ce.coeff, 0x3, coef, w, h, stride, gi);
     }
 
     fn dim_slot(&self, di: &mut usize, w: u32, h: u32, stride: u32, flags: u32, eps: f32) -> &wgpu::Buffer {
@@ -571,9 +603,10 @@ impl GpuPipe {
 
     fn pre_apply(&self, jobs: &mut Vec<Job>, a: &wgpu::Buffer, b: &wgpu::Buffer, w: u32, h: u32) {
         let images = self.images.as_ref().expect("frame");
+        let ce = images.ce.as_ref().expect("colorequal scratch");
         let device = self.core.device.as_ref();
         let g = bind_at(device, &self.twins.ce.pre_apply.layout, &[
-            (1, &images.ce[0]), (2, &images.ce[2]), (6, a), (7, b),
+            (1, &ce.uv), (2, &ce.pack), (6, a), (7, b),
             (10, &self.twins.ce_weights), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_PRE, group: g, nx: w.div_ceil(16), ny: h.div_ceil(16) });
@@ -581,9 +614,10 @@ impl GpuPipe {
 
     fn guide_apply(&self, jobs: &mut Vec<Job>, uv: &wgpu::Buffer, corr: &wgpu::Buffer, a: &wgpu::Buffer, b: &wgpu::Buffer, w: u32, h: u32) {
         let images = self.images.as_ref().expect("frame");
+        let ce = images.ce.as_ref().expect("colorequal scratch");
         let device = self.core.device.as_ref();
         let g = bind_at(device, &self.twins.ce.guide_apply.layout, &[
-            (1, uv), (2, &images.ce[2]), (3, corr), (6, a), (7, b),
+            (1, uv), (2, &ce.pack), (3, corr), (6, a), (7, b),
             (10, &self.twins.ce_weights), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_GAPPLY, group: g, nx: w.div_ceil(16), ny: h.div_ceil(16) });
@@ -610,18 +644,28 @@ impl GpuPipe {
 }
 
 impl GpuPipe {
+    fn engage(&mut self, index: usize, stage: StageKey) {
+        if !self.twins.live[index] {
+            self.twins.live[index] = true;
+            self.plan.touch(stage);
+        }
+    }
+
     pub fn set_sharpen(&mut self, params: &lx_op_sharpen::Params, roi_scale: f32, iscale: f32) {
         self.twins.store_sharpen(params, roi_scale, iscale);
+        self.engage(super::LIVE_SHARP, StageKey::Sharpen);
         self.plan.set_key(StageKey::Sharpen, self.twins.keys[0]);
     }
 
     pub fn set_colorbalance(&mut self, params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile) {
         self.twins.store_cbr(params, profile);
+        self.engage(super::LIVE_CBR, StageKey::ColorBalanceRgb);
         self.plan.set_key(StageKey::ColorBalanceRgb, self.twins.keys[2]);
     }
 
     pub fn set_rgbcurve(&mut self, params: &lx_op_rgbcurve::Params, profile: &lx_op_rgbcurve::WorkProfile) {
         self.twins.store_rgb(params, profile);
+        self.engage(super::LIVE_RGB, StageKey::RgbCurve);
         self.plan.set_key(StageKey::RgbCurve, self.twins.keys[3]);
     }
 
@@ -630,17 +674,24 @@ impl GpuPipe {
             return Err(crate::gpu::GpuError::Message("basecurve exposure fusion has no twin yet".into()));
         }
         self.twins.store_base(params);
+        self.engage(super::LIVE_BASE, StageKey::BaseCurve);
         self.plan.set_key(StageKey::BaseCurve, self.twins.keys[4]);
         Ok(())
     }
 
     pub fn set_agx(&mut self, params: &lx_op_agx::Params, pipe_work: &'static lx_op_agx::Profile) {
+        let was = self.twins.agx_precise;
         self.twins.store_agx(params, pipe_work);
+        if was != self.twins.agx_precise {
+            self.binds = None;
+        }
+        self.engage(super::LIVE_AGX, StageKey::Agx);
         self.plan.set_key(StageKey::Agx, self.twins.keys[5]);
     }
 
     pub fn set_colorequal(&mut self, params: &lx_op_colorequal::Params, profile: &lx_op_colorequal::Profile, roi: f32) {
         self.twins.store_ce(params, profile, roi);
+        self.engage(super::LIVE_CE, StageKey::ColorEqual);
         self.plan.set_key(StageKey::ColorEqual, self.twins.keys[1]);
     }
 
@@ -735,10 +786,11 @@ impl GpuPipe {
         self.twins.store_agx(params, pipe_work);
         let (src, dst, bytes, stride) = self.scratch_pair(&cleaned, width, height)?;
         self.twins.upload(&self.core.queue, width, height, stride);
-        let group = bind_at(self.core.device.as_ref(), &self.twins.agx.layout, &[
+        let agx_pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
+        let group = bind_at(self.core.device.as_ref(), &agx_pipe.layout, &[
             (0, &src), (1, &dst), (2, &self.twins.agx_params),
         ]);
-        super::super::dispatch(&self.core, &self.twins.agx.pipeline, &group, width, height);
+        super::super::dispatch(&self.core, &agx_pipe.pipeline, &group, width, height);
         self.take_scratch(src, dst, bytes, width, height, stride)
     }
 
@@ -748,15 +800,18 @@ impl GpuPipe {
     ) -> Result<Vec<f32>, crate::gpu::GpuError> {
         self.twins.store_ce(params, profile, roi);
         self.ensure_images(width, height)?;
+        self.alloc_ce()?;
         self.twins.upload(&self.core.queue, width, height, self.stride);
         let padded = super::super::super::layout::pad_rows(rgba, width, height, self.stride);
-        let sharpen = self.images.as_ref().unwrap().sharpen.clone();
-        self.core.queue.write_buffer(&sharpen, 0, bytemuck::cast_slice(&padded));
+        let exposure = self.images.as_ref().unwrap().exposure.clone();
+        self.core.queue.write_buffer(&exposure, 0, bytemuck::cast_slice(&padded));
         let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ce-eval") });
         self.encode_colorequal(&mut encoder, None, None);
         self.core.queue.submit([encoder.finish()]);
         self.core.wait();
-        self.read_colorequal()
+        let out = self.read_colorequal();
+        self.free_ce();
+        out
     }
 }
 

@@ -14,6 +14,9 @@
 
 mod native_lut;
 mod device;
+
+#[cfg(test)]
+mod stride_test;
 mod display_ref;
 mod layout;
 mod metrics;

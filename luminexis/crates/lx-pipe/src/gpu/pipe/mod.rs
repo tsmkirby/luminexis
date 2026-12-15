@@ -1,8 +1,11 @@
-//! The v0 frame: upload the working image once, then exposure → sigmoid → display.
+//! Upload the working image once, then run from the edited stage downward.
 //!
-//! Intermediates stay on the device. [`GpuPipe::run`] dispatches only the
-//! stages [`super::plan::Plan`] marks, which is the edited stage and everything
-//! after it.
+//! The suffix the app and the rotated-frame test use is exposure → sigmoid →
+//! display. Sharpen, colorequal, color balance, the curves and AgX stay
+//! copies until [`GpuPipe::set_sharpen`] and the other setters turn them on.
+//! A pre:sigmoid working image already contains those modules; running the
+//! darktable defaults again is a second grade. Intermediates stay on the device.
+//! [`GpuPipe::run`] dispatches the stages [`super::plan::Plan`] marks.
 
 mod stages;
 
@@ -20,6 +23,7 @@ use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidPa
 const EXPOSURE_WGSL: &str = include_str!("../exposure.wgsl");
 const SIGMOID_WGSL: &str = include_str!("../sigmoid.wgsl");
 const DISPLAY_WGSL: &str = include_str!("../display.wgsl");
+const COPY_WGSL: &str = include_str!("../copy.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -63,29 +67,65 @@ struct DispParams {
     stride: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CopyParams {
+    width: u32,
+    height: u32,
+    stride: u32,
+    pad: u32,
+}
+
 struct StagePipe {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 }
 
+/// Checkpoints a later partial run still reads, plus scratch that exists only
+/// while colorequal or the tail is in flight.
+///
+/// Steady full-resolution set: source, exposure, base, sigmoid (f32) and display
+/// (u8). Sharpen's output is folded into the exposure buffer before colorequal,
+/// and the working image is dropped from the device until exposure is restored.
+/// Colorequal keeps five f32 planes plus a 128-row Gaussian band, and destroys
+/// them before the tail allocates its ping-pong buffer. colorbalancergb and
+/// rgbcurve are not retained: an edit there replays colorequal first.
 struct Images {
-    source: wgpu::Buffer,
+    source: Option<wgpu::Buffer>,
+    /// Padded working image. Restores `source` after colorequal without a second upload.
+    source_cpu: Vec<f32>,
     exposure: wgpu::Buffer,
-    sharpen: wgpu::Buffer,
-    colorequal: wgpu::Buffer,
-    colorbalance: wgpu::Buffer,
-    rgbcurve: wgpu::Buffer,
-    basecurve: wgpu::Buffer,
-    sigmoid: wgpu::Buffer,
-    agx: wgpu::Buffer,
-    display: wgpu::Buffer,
+    /// Present only while sharpen is writing. Folded into `exposure` afterwards.
+    sharpen: Option<wgpu::Buffer>,
+    base: Option<wgpu::Buffer>,
+    sigmoid: Option<wgpu::Buffer>,
+    display: Option<wgpu::Buffer>,
+    /// AgX destination for the current tail submit. Not part of the steady set.
+    ping: Option<wgpu::Buffer>,
     /// One f32 per pixel, row-padded. Sharpen's vertical pass.
-    sharpen_temp: wgpu::Buffer,
-    /// Four-channel row-padded scratch for colorequal's guided filter.
-    ce: [wgpu::Buffer; 10],
+    sharpen_temp: Option<wgpu::Buffer>,
+    ce: Option<CeScratch>,
     f32_bytes: u64,
     u8_bytes: u64,
     line_bytes: u64,
+}
+
+struct CeScratch {
+    uv: wgpu::Buffer,
+    corr: wgpu::Buffer,
+    pack: wgpu::Buffer,
+    cov: wgpu::Buffer,
+    coeff: wgpu::Buffer,
+    temp: wgpu::Buffer,
+    /// Original rows the next Gaussian band must still read after this band is written back.
+    hold: wgpu::Buffer,
+    ds_uv: Option<wgpu::Buffer>,
+    ds_corr: Option<wgpu::Buffer>,
+    /// Bytes of one full f32 plane. The field name is historical.
+    half_bytes: u64,
+    temp_bytes: u64,
+    hold_bytes: u64,
+    ds_bytes: u64,
 }
 
 struct Timestamps {
@@ -106,7 +146,7 @@ pub struct RunReport {
 
 /// Bytes resident for the current frame, plus the pool's high-water mark.
 pub struct GpuMemory {
-    /// Working image, exposure out, sigmoid out, display out.
+    /// Bytes of the image checkpoints currently held.
     pub image_bytes: u64,
     /// LUT, uniforms, timestamp query buffers.
     pub auxiliary_bytes: u64,
@@ -129,6 +169,8 @@ pub struct GpuPipe {
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
     display_pipe: StagePipe,
+    copy_pipe: StagePipe,
+    copy_buf: wgpu::Buffer,
     exp_buf: wgpu::Buffer,
     sig_buf: wgpu::Buffer,
     disp_buf: wgpu::Buffer,
@@ -152,7 +194,6 @@ pub struct GpuPipe {
 }
 
 struct Binds {
-    exposure: wgpu::BindGroup,
     sigmoid: wgpu::BindGroup,
     display: wgpu::BindGroup,
     colorbalance: wgpu::BindGroup,
@@ -173,6 +214,7 @@ impl GpuPipe {
         let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
+        let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);
         if let Some(err) = device.pop_error_scope().await {
             return Err(GpuError::Message(err.to_string()));
@@ -181,6 +223,7 @@ impl GpuPipe {
         let exp_buf = param_buffer(device, "exposure-params", std::mem::size_of::<ExpParams>() as u64);
         let sig_buf = param_buffer(device, "sigmoid-params", std::mem::size_of::<SigParams>() as u64);
         let disp_buf = param_buffer(device, "display-params", std::mem::size_of::<DispParams>() as u64);
+        let copy_buf = param_buffer(device, "copy-params", std::mem::size_of::<CopyParams>() as u64);
         let table = EncodeLut::new().gpu_table();
         let lut_bytes = (table.len() * std::mem::size_of::<u32>()) as u64;
         let lut_buf = param_buffer(device, "display-lut", lut_bytes);
@@ -212,6 +255,7 @@ impl GpuPipe {
         let mut aux = std::mem::size_of::<ExpParams>() as u64
             + std::mem::size_of::<SigParams>() as u64
             + std::mem::size_of::<DispParams>() as u64
+            + std::mem::size_of::<CopyParams>() as u64
             + lut_bytes;
         if timestamps.is_some() {
             aux += 512;
@@ -233,6 +277,8 @@ impl GpuPipe {
             exposure_pipe,
             sigmoid_pipe,
             display_pipe,
+            copy_pipe,
+            copy_buf,
             exp_buf,
             sig_buf,
             disp_buf,
@@ -297,9 +343,11 @@ impl GpuPipe {
             return Err(GpuError::Message("empty working image".into()));
         }
         self.ensure_images(width, height)?;
-        let source = &self.images.as_ref().unwrap().source;
+        self.alloc_source_if_missing()?;
         let padded = super::layout::pad_rows(rgba, width, height, self.stride);
+        let source = self.images.as_ref().unwrap().source.as_ref().expect("working image");
         self.core.queue.write_buffer(source, 0, bytemuck::cast_slice(&padded));
+        self.images.as_mut().unwrap().source_cpu = padded;
         self.uploads += 1;
         self.plan.source_replaced();
         Ok(())
@@ -338,16 +386,101 @@ impl GpuPipe {
                 stage_gpu: Vec::new(),
             });
         }
-        self.ensure_bound()?;
+        // colorbalancergb, rgbcurve and their outputs are not kept. An edit
+        // there replays from colorequal, which still has sharpen's image.
+        // The reported stage list stays the plan's list.
+        let mut work = Vec::new();
+        if let Some(first) = stages.first().copied() {
+            if (Stage::ColorBalanceRgb..=Stage::BaseCurve).contains(&first) {
+                work.push(Stage::ColorEqual);
+                if first > Stage::ColorBalanceRgb {
+                    work.push(Stage::ColorBalanceRgb);
+                }
+                if first > Stage::RgbCurve {
+                    work.push(Stage::RgbCurve);
+                }
+            }
+        }
+        work.extend_from_slice(&stages);
+        self.binds = None;
+
+        let mut wall = Duration::ZERO;
+        let mut stage_gpu = Vec::new();
+        let clobber = work.iter().any(|stage| {
+            matches!(stage, Stage::ColorEqual | Stage::RgbCurve)
+        });
+        if let Some(at) = work.iter().position(|stage| *stage == Stage::ColorEqual) {
+            self.free_tail();
+            // A colour edit does not list sharpen. Replay it so colorequal still
+            // reads the sharpened image, and keep it out of the reported timestamps.
+            let mut head = work[..at].to_vec();
+            if !head.contains(&Stage::Sharpen) {
+                head.insert(0, Stage::Sharpen);
+            }
+            self.alloc_sharpen_dst()?;
+            if self.twins.live[stages::LIVE_SHARP] {
+                self.alloc_sharpen_temp()?;
+            }
+            let (part, gpu) = self.submit(&head, &stages)?;
+            wall += part;
+            stage_gpu.extend(gpu);
+            self.fold_sharpen_into_exposure();
+            if self.twins.live[stages::LIVE_SHARP] {
+                self.free_sharpen_temp();
+            }
+            // A suffix frame (exposure + sigmoid only) must not allocate the
+            // guided-filter scratch or run colorequal's defaults over a
+            // working image that already includes that module.
+            if self.twins.live[stages::LIVE_CE] {
+                self.park_source();
+                self.alloc_ce()?;
+                let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
+                wall += part;
+                stage_gpu.extend(gpu);
+                self.free_ce();
+            }
+            self.alloc_tail()?;
+            self.ensure_bound()?;
+            let (part, gpu) = self.submit(&work[at + 1..], &stages)?;
+            wall += part;
+            stage_gpu.extend(gpu);
+        } else {
+            self.alloc_tail()?;
+            self.ensure_bound()?;
+            let (part, gpu) = self.submit(&work, &stages)?;
+            wall += part;
+            stage_gpu.extend(gpu);
+        }
+        if clobber {
+            self.restore_source()?;
+            let (part, _) = self.submit(&[Stage::Exposure], &[])?;
+            wall += part;
+        }
+        self.free_ping();
+        let gpu_total = if stage_gpu.is_empty() {
+            None
+        } else {
+            Some(stage_gpu.iter().map(|(_, d)| *d).fold(Duration::ZERO, |a, b| a + b))
+        };
+        Ok(RunReport { stages, wall, gpu_total, stage_gpu })
+    }
+
+    fn submit(&self, work: &[Stage], timed: &[Stage]) -> Result<(Duration, Vec<(Stage, Duration)>), GpuError> {
+        if work.is_empty() {
+            return Ok((Duration::ZERO, Vec::new()));
+        }
         self.write_params();
         let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("lx-pipe frame"),
         });
         let mut query_index = 0u32;
-        for stage in &stages {
-            let (begin, end) = if self.timestamps.is_some() {
+        let mut timed_here = Vec::new();
+        for stage in work {
+            let stamp = timed.contains(stage) && self.timestamps.is_some();
+            let (begin, end) = if stamp {
                 let begin = query_index;
                 query_index += 2;
+                timed_here.push(*stage);
                 (Some(begin), Some(begin + 1))
             } else {
                 (None, None)
@@ -365,13 +498,8 @@ impl GpuPipe {
         self.core.queue.submit([encoder.finish()]);
         self.core.wait();
         let wall = t0.elapsed();
-        let stage_gpu = self.read_timestamps(&stages, query_index)?;
-        let gpu_total = if stage_gpu.is_empty() {
-            None
-        } else {
-            Some(stage_gpu.iter().map(|(_, d)| *d).fold(Duration::ZERO, |a, b| a + b))
-        };
-        Ok(RunReport { stages, wall, gpu_total, stage_gpu })
+        let stage_gpu = self.read_timestamps(&timed_here, query_index)?;
+        Ok((wall, stage_gpu))
     }
 
     pub fn read_exposure(&self) -> Result<Vec<f32>, GpuError> {
@@ -379,31 +507,32 @@ impl GpuPipe {
     }
 
     pub fn read_sharpen(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.sharpen)
+        self.read_optional(|images| images.sharpen.as_ref(), "sharpen")
     }
 
     pub fn read_colorequal(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.colorequal)
+        // `eval_colorequal` leaves the filtered image in the exposure buffer.
+        self.read_plane(|images| &images.exposure)
     }
 
     pub fn read_colorbalance(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.colorbalance)
+        Err(GpuError::Message("colorbalancergb output is not retained".into()))
     }
 
     pub fn read_rgbcurve(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.rgbcurve)
+        Err(GpuError::Message("rgbcurve output is not retained".into()))
     }
 
     pub fn read_basecurve(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.basecurve)
+        self.read_optional(|images| images.base.as_ref(), "basecurve")
     }
 
     pub fn read_sigmoid(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.sigmoid)
+        self.read_optional(|images| images.sigmoid.as_ref(), "sigmoid")
     }
 
     pub fn read_agx(&self) -> Result<Vec<f32>, GpuError> {
-        self.read_plane(|images| &images.agx)
+        Err(GpuError::Message("agx output is not retained".into()))
     }
 
     fn read_plane(&self, which: impl Fn(&Images) -> &wgpu::Buffer) -> Result<Vec<f32>, GpuError> {
@@ -412,13 +541,29 @@ impl GpuPipe {
         Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
     }
 
+    fn read_optional(
+        &self,
+        which: impl Fn(&Images) -> Option<&wgpu::Buffer>,
+        name: &str,
+    ) -> Result<Vec<f32>, GpuError> {
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+        let Some(buf) = which(images) else {
+            return Err(GpuError::Message(format!("{name} output is not resident")));
+        };
+        let raw = f32_from_bytes(&read_bytes(&self.core, buf, images.f32_bytes)?);
+        Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
+    }
+
     pub fn read_display(&self) -> Result<Vec<u8>, GpuError> {
         let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
-        read_bytes(&self.core, &images.display, images.u8_bytes)
+        let Some(display) = images.display.as_ref() else {
+            return Err(GpuError::Message("display output is not resident".into()));
+        };
+        read_bytes(&self.core, display, images.u8_bytes)
     }
 
     pub fn memory(&self) -> GpuMemory {
-        let image_bytes = self.images.as_ref().map(|i| i.f32_bytes * 19 + i.u8_bytes + i.line_bytes).unwrap_or(0);
+        let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0);
         GpuMemory {
             image_bytes,
             auxiliary_bytes: self.aux_bytes,
@@ -524,21 +669,7 @@ impl GpuPipe {
             return Ok(());
         }
         if let Some(old) = self.images.take() {
-            self.pool.recycle(old.source, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.exposure, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.sharpen, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.colorequal, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.colorbalance, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.rgbcurve, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.basecurve, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.sigmoid, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.agx, old.f32_bytes, IMAGE);
-            self.pool.recycle(old.display, old.u8_bytes, IMAGE);
-            self.pool.recycle(old.sharpen_temp, old.line_bytes, IMAGE);
-            for buf in old.ce {
-                self.pool.recycle(buf, old.f32_bytes, IMAGE);
-            }
-            self.pool.drop_idle();
+            self.destroy_images(old);
         }
         let stride = super::layout::row_stride(width);
         let f32_bytes = u64::from(stride) * u64::from(height) * 16;
@@ -552,29 +683,17 @@ impl GpuPipe {
         }
         let source = self.pooled("working", f32_bytes);
         let exposure = self.pooled("exposure-out", f32_bytes);
-        let sharpen = self.pooled("sharpen-out", f32_bytes);
-        let colorequal = self.pooled("colorequal-out", f32_bytes);
-        let colorbalance = self.pooled("colorbalance-out", f32_bytes);
-        let rgbcurve = self.pooled("rgbcurve-out", f32_bytes);
-        let basecurve = self.pooled("basecurve-out", f32_bytes);
-        let sigmoid = self.pooled("sigmoid-out", f32_bytes);
-        let agx = self.pooled("agx-out", f32_bytes);
-        let display = self.pooled("display-out", u8_bytes);
-        let sharpen_temp = self.pooled("sharpen-temp", line_bytes);
-        let ce = std::array::from_fn(|i| self.pooled(&format!("colorequal-scratch-{i}"), f32_bytes));
         self.images = Some(Images {
-            source,
+            source: Some(source),
+            source_cpu: Vec::new(),
             exposure,
-            sharpen,
-            colorequal,
-            colorbalance,
-            rgbcurve,
-            basecurve,
-            sigmoid,
-            agx,
-            display,
-            sharpen_temp,
-            ce,
+            sharpen: None,
+            base: None,
+            sigmoid: None,
+            display: None,
+            ping: None,
+            sharpen_temp: None,
+            ce: None,
             f32_bytes,
             u8_bytes,
             line_bytes,
@@ -593,37 +712,33 @@ impl GpuPipe {
         let Some(images) = self.images.as_ref() else {
             return Err(GpuError::Message("upload a working image before running".into()));
         };
-        let source = images.source.clone();
         let exposure_img = images.exposure.clone();
-        let colorequal_img = images.colorequal.clone();
-        let colorbalance_img = images.colorbalance.clone();
-        let rgb_img = images.rgbcurve.clone();
-        let base_img = images.basecurve.clone();
-        let sigmoid_img = images.sigmoid.clone();
-        let agx_img = images.agx.clone();
-        let display_img = images.display.clone();
-        let exposure = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
-            &source, &exposure_img, &self.exp_buf,
-        ]);
+        let ping = images.ping.clone().ok_or_else(|| GpuError::Message("tail ping is missing".into()))?;
+        let base_img = images.base.clone().ok_or_else(|| GpuError::Message("basecurve buffer is missing".into()))?;
+        let sigmoid_img = images.sigmoid.clone().ok_or_else(|| GpuError::Message("sigmoid buffer is missing".into()))?;
+        let display_img = images.display.clone().ok_or_else(|| GpuError::Message("display buffer is missing".into()))?;
+        // After colorequal, the exposure buffer holds that stage's image until
+        // rgbcurve overwrites it. basecurve reads that. AgX then reuses the ping.
         let sigmoid = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[
             &base_img, &sigmoid_img, &self.sig_buf,
         ]);
         let display = bind_n(&self.core.device, &self.display_pipe.layout, &[
-            &agx_img, &display_img, &self.lut_buf, &self.disp_buf,
+            &ping, &display_img, &self.lut_buf, &self.disp_buf,
         ]);
         let colorbalance = bind_n(&self.core.device, &self.twins.cbr.layout, &[
-            &colorequal_img, &colorbalance_img, &self.twins.cbr_lut, &self.twins.cbr_params,
+            &exposure_img, &ping, &self.twins.cbr_lut, &self.twins.cbr_params,
         ]);
         let rgbcurve = bind_n(&self.core.device, &self.twins.rgb.layout, &[
-            &colorbalance_img, &rgb_img, &self.twins.rgb_lut, &self.twins.rgb_params,
+            &ping, &exposure_img, &self.twins.rgb_lut, &self.twins.rgb_params,
         ]);
         let basecurve = bind_n(&self.core.device, &self.twins.base.layout, &[
-            &rgb_img, &base_img, &self.twins.base_lut, &self.twins.base_params,
+            &exposure_img, &base_img, &self.twins.base_lut, &self.twins.base_params,
         ]);
-        let agx = bind_n(&self.core.device, &self.twins.agx.layout, &[
-            &sigmoid_img, &agx_img, &self.twins.agx_params,
+        let agx_pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
+        let agx = bind_n(&self.core.device, &agx_pipe.layout, &[
+            &sigmoid_img, &ping, &self.twins.agx_params,
         ]);
-        self.binds = Some(Binds { exposure, sigmoid, display, colorbalance, rgbcurve, basecurve, agx });
+        self.binds = Some(Binds { sigmoid, display, colorbalance, rgbcurve, basecurve, agx });
         Ok(())
     }
 
@@ -635,6 +750,8 @@ impl GpuPipe {
         self.core.queue.write_buffer(&self.sig_buf, 0, bytemuck::bytes_of(&sig));
         let disp = pack_display(self.width, self.height, self.stride);
         self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&disp));
+        let copy = CopyParams { width: self.width, height: self.height, stride: self.stride, pad: 0 };
+        self.core.queue.write_buffer(&self.copy_buf, 0, bytemuck::bytes_of(&copy));
         self.twins.upload(&self.core.queue, self.width, self.height, self.stride);
     }
 
@@ -646,21 +763,62 @@ impl GpuPipe {
         end: Option<u32>,
     ) {
         if stage == Stage::Sharpen {
-            self.encode_sharpen(encoder, begin, end);
+            if self.twins.live[stages::LIVE_SHARP] {
+                self.encode_sharpen(encoder, begin, end);
+            } else {
+                let (src, dst) = {
+                    let images = self.images.as_ref().expect("frame");
+                    let dst = images.sharpen.as_ref().expect("sharpen output").clone();
+                    (images.exposure.clone(), dst)
+                };
+                self.encode_copy(encoder, &src, &dst, begin, end);
+            }
             return;
         }
         if stage == Stage::ColorEqual {
-            self.encode_colorequal(encoder, begin, end);
+            if self.twins.live[stages::LIVE_CE] {
+                self.encode_colorequal(encoder, begin, end);
+            }
+            return;
+        }
+        if stage == Stage::Exposure {
+            let images = self.images.as_ref().expect("frame");
+            let source = images.source.as_ref().expect("working image");
+            let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
+                source, &images.exposure, &self.exp_buf,
+            ]);
+            let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
+                (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &ts.set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: Some(e),
+                }),
+                _ => None,
+            };
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(stage.name()),
+                timestamp_writes,
+            });
+            pass.set_pipeline(&self.exposure_pipe.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            return;
+        }
+        if let Some((src, dst)) = self.bypass_pair(stage) {
+            self.encode_copy(encoder, &src, &dst, begin, end);
             return;
         }
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
-            Stage::Exposure => (&self.exposure_pipe.pipeline, &binds.exposure),
+            Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),
             Stage::BaseCurve => (&self.twins.base.pipeline, &binds.basecurve),
             Stage::Sigmoid => (&self.sigmoid_pipe.pipeline, &binds.sigmoid),
-            Stage::Agx => (&self.twins.agx.pipeline, &binds.agx),
+            Stage::Agx => {
+                let pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
+                (&pipe.pipeline, &binds.agx)
+            }
             Stage::Display => (&self.display_pipe.pipeline, &binds.display),
             Stage::Sharpen | Stage::ColorEqual => unreachable!(),
         };
@@ -679,6 +837,47 @@ impl GpuPipe {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+    }
+
+    /// Src/dst for a stage that is still a copy. `None` means run the real twin.
+    fn bypass_pair(&self, stage: Stage) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+        let images = self.images.as_ref()?;
+        let live = &self.twins.live;
+        match stage {
+            Stage::ColorBalanceRgb if !live[stages::LIVE_CBR] => {
+                Some((images.exposure.clone(), images.ping.clone()?))
+            }
+            Stage::RgbCurve if !live[stages::LIVE_RGB] => {
+                Some((images.ping.clone()?, images.exposure.clone()))
+            }
+            Stage::BaseCurve if !live[stages::LIVE_BASE] => {
+                Some((images.exposure.clone(), images.base.clone()?))
+            }
+            Stage::Agx if !live[stages::LIVE_AGX] => {
+                Some((images.sigmoid.clone()?, images.ping.clone()?))
+            }
+            _ => None,
+        }
+    }
+
+    fn encode_copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let group = bind_n(&self.core.device, &self.copy_pipe.layout, &[src, dst, &self.copy_buf]);
+        self.record(
+            encoder,
+            &self.copy_pipe.pipeline,
+            &group,
+            self.width.div_ceil(16),
+            self.height.div_ceil(16),
+            begin,
+            end,
+        );
     }
 
     fn read_timestamps(&self, stages: &[Stage], queries: u32) -> Result<Vec<(Stage, Duration)>, GpuError> {
@@ -718,6 +917,262 @@ impl GpuPipe {
     }
 }
 
+impl Images {
+    fn held_bytes(&self) -> u64 {
+        let mut n = self.f32_bytes;
+        if self.source.is_some() {
+            n += self.f32_bytes;
+        }
+        if self.sharpen.is_some() {
+            n += self.f32_bytes;
+        }
+        for extra in [&self.base, &self.sigmoid, &self.ping] {
+            if extra.is_some() {
+                n += self.f32_bytes;
+            }
+        }
+        if self.sharpen_temp.is_some() {
+            n += self.line_bytes;
+        }
+        if self.display.is_some() {
+            n += self.u8_bytes;
+        }
+        if let Some(ce) = &self.ce {
+            n += ce.half_bytes * 5 + ce.temp_bytes + ce.hold_bytes
+                + ce.ds_bytes * u64::from(ce.ds_uv.is_some())
+                + ce.ds_bytes * u64::from(ce.ds_corr.is_some());
+        }
+        n
+    }
+}
+
+impl GpuPipe {
+    fn destroy_buf(&mut self, buf: wgpu::Buffer, bytes: u64) {
+        drop(buf);
+        self.pool.destroy(bytes);
+    }
+
+    fn destroy_images(&mut self, old: Images) {
+        if let Some(buf) = old.source { self.destroy_buf(buf, old.f32_bytes); }
+        self.destroy_buf(old.exposure, old.f32_bytes);
+        if let Some(buf) = old.sharpen { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.base { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.sigmoid { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.display { self.destroy_buf(buf, old.u8_bytes); }
+        if let Some(buf) = old.ping { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.sharpen_temp { self.destroy_buf(buf, old.line_bytes); }
+        if let Some(ce) = old.ce { self.destroy_ce(ce); }
+        if self.pool.poll_if_dropped() {
+            self.core.wait();
+        }
+    }
+
+    fn destroy_ce(&mut self, ce: CeScratch) {
+        self.destroy_buf(ce.uv, ce.half_bytes);
+        self.destroy_buf(ce.corr, ce.half_bytes);
+        self.destroy_buf(ce.pack, ce.half_bytes);
+        self.destroy_buf(ce.cov, ce.half_bytes);
+        self.destroy_buf(ce.coeff, ce.half_bytes);
+        self.destroy_buf(ce.temp, ce.temp_bytes);
+        self.destroy_buf(ce.hold, ce.hold_bytes);
+        if let Some(buf) = ce.ds_uv { self.destroy_buf(buf, ce.ds_bytes); }
+        if let Some(buf) = ce.ds_corr { self.destroy_buf(buf, ce.ds_bytes); }
+    }
+
+    fn free_tail(&mut self) {
+        let taken = self.images.as_mut().map(|images| {
+            (
+                images.base.take(),
+                images.sigmoid.take(),
+                images.display.take(),
+                images.ping.take(),
+                images.f32_bytes,
+                images.u8_bytes,
+            )
+        });
+        let Some((base, sigmoid, display, ping, f32_bytes, u8_bytes)) = taken else { return };
+        if let Some(buf) = base { self.destroy_buf(buf, f32_bytes); }
+        if let Some(buf) = sigmoid { self.destroy_buf(buf, f32_bytes); }
+        if let Some(buf) = display { self.destroy_buf(buf, u8_bytes); }
+        if let Some(buf) = ping { self.destroy_buf(buf, f32_bytes); }
+        self.binds = None;
+        if self.pool.poll_if_dropped() {
+            self.core.wait();
+        }
+    }
+
+    fn free_ping(&mut self) {
+        let taken = self.images.as_mut().map(|images| (images.ping.take(), images.f32_bytes));
+        let Some((ping, bytes)) = taken else { return };
+        self.binds = None;
+        if let Some(buf) = ping {
+            self.destroy_buf(buf, bytes);
+        }
+    }
+
+    fn free_sharpen_temp(&mut self) {
+        let taken = self.images.as_mut().map(|images| (images.sharpen_temp.take(), images.line_bytes));
+        let Some((temp, bytes)) = taken else { return };
+        if let Some(buf) = temp {
+            self.destroy_buf(buf, bytes);
+        }
+    }
+
+    fn alloc_sharpen_temp(&mut self) -> Result<(), GpuError> {
+        let bytes = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.line_bytes;
+        if self.images.as_ref().unwrap().sharpen_temp.is_some() {
+            return Ok(());
+        }
+        let buf = self.pooled("sharpen-temp", bytes);
+        self.images.as_mut().unwrap().sharpen_temp = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_sharpen_dst(&mut self) -> Result<(), GpuError> {
+        if self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.sharpen.is_some() {
+            return Ok(());
+        }
+        let bytes = self.images.as_ref().unwrap().f32_bytes;
+        let buf = self.pooled("sharpen-out", bytes);
+        self.images.as_mut().unwrap().sharpen = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_source_if_missing(&mut self) -> Result<(), GpuError> {
+        if self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.source.is_some() {
+            return Ok(());
+        }
+        let bytes = self.images.as_ref().unwrap().f32_bytes;
+        let buf = self.pooled("working", bytes);
+        self.images.as_mut().unwrap().source = Some(buf);
+        Ok(())
+    }
+
+    /// Keep the sharpened pixels in the exposure buffer and drop the exposure-bit copy.
+    fn fold_sharpen_into_exposure(&mut self) {
+        let (stale, bytes) = {
+            let images = self.images.as_mut().expect("frame");
+            let sharpened = images.sharpen.take().expect("sharpen output");
+            let stale = std::mem::replace(&mut images.exposure, sharpened);
+            (stale, images.f32_bytes)
+        };
+        self.destroy_buf(stale, bytes);
+    }
+
+    /// Drop the working image from the device. The CPU copy brings it back.
+    fn park_source(&mut self) {
+        let (buf, bytes) = {
+            let images = self.images.as_mut().expect("frame");
+            (images.source.take(), images.f32_bytes)
+        };
+        if let Some(buf) = buf {
+            self.destroy_buf(buf, bytes);
+        }
+        if self.pool.poll_if_dropped() {
+            self.core.wait();
+        }
+    }
+
+    fn restore_source(&mut self) -> Result<(), GpuError> {
+        if self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.source.is_some() {
+            return Ok(());
+        }
+        let bytes = self.images.as_ref().unwrap().f32_bytes;
+        let buf = self.pooled("working", bytes);
+        {
+            let cpu = &self.images.as_ref().unwrap().source_cpu;
+            if cpu.is_empty() {
+                return Err(GpuError::Message("working image was parked with no CPU copy".into()));
+            }
+            self.core.queue.write_buffer(&buf, 0, bytemuck::cast_slice(cpu));
+        }
+        self.images.as_mut().unwrap().source = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_tail(&mut self) -> Result<(), GpuError> {
+        let (f32_bytes, u8_bytes) = {
+            let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+            (images.f32_bytes, images.u8_bytes)
+        };
+        if self.images.as_ref().unwrap().base.is_none() {
+            let buf = self.pooled("basecurve-out", f32_bytes);
+            self.images.as_mut().unwrap().base = Some(buf);
+        }
+        if self.images.as_ref().unwrap().sigmoid.is_none() {
+            let buf = self.pooled("sigmoid-out", f32_bytes);
+            self.images.as_mut().unwrap().sigmoid = Some(buf);
+        }
+        if self.images.as_ref().unwrap().display.is_none() {
+            let buf = self.pooled("display-out", u8_bytes);
+            self.images.as_mut().unwrap().display = Some(buf);
+        }
+        if self.images.as_ref().unwrap().ping.is_none() {
+            let buf = self.pooled("tail-ping", f32_bytes);
+            self.images.as_mut().unwrap().ping = Some(buf);
+        }
+        Ok(())
+    }
+
+    fn alloc_ce(&mut self) -> Result<(), GpuError> {
+        self.free_ce();
+        let half = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.f32_bytes;
+        let stride = super::layout::row_stride(self.width);
+        let mut band_rows = 128u32;
+        let mut hold_rows = 8u32;
+        for sigma in self.twins.ce_sigma {
+            band_rows = band_rows.max(stages::run::gauss_band_rows(sigma));
+            hold_rows = hold_rows.max(stages::run::gauss_hold_rows(sigma));
+        }
+        let temp_bytes = u64::from(stride) * u64::from(band_rows) * 16;
+        let hold_bytes = u64::from(stride) * u64::from(hold_rows) * 16;
+        let hue = self.twins.hue_sigma;
+        let par = self.twins.par_sigma;
+        let ds_bytes = ds_scratch_bytes(self.width, self.height, hue).max(ds_scratch_bytes(self.width, self.height, par));
+        let need_ds = ds_bytes > 0;
+        let uv = self.pooled("ce-uv", half);
+        let corr = self.pooled("ce-corr", half);
+        let pack = self.pooled("ce-pack", half);
+        let cov = self.pooled("ce-cov", half);
+        let coeff = self.pooled("ce-coeff", half);
+        let temp = self.pooled("ce-gauss-temp", temp_bytes);
+        let hold = self.pooled("ce-gauss-hold", hold_bytes);
+        let ds_uv = need_ds.then(|| self.pooled("ce-ds-uv", ds_bytes));
+        let ds_corr = need_ds.then(|| self.pooled("ce-ds-corr", ds_bytes));
+        self.images.as_mut().unwrap().ce = Some(CeScratch {
+            uv, corr, pack, cov, coeff, temp, hold, ds_uv, ds_corr,
+            half_bytes: half, temp_bytes, hold_bytes, ds_bytes,
+        });
+        Ok(())
+    }
+
+    fn free_ce(&mut self) {
+        let ce = self.images.as_mut().and_then(|images| images.ce.take());
+        if let Some(ce) = ce {
+            self.destroy_ce(ce);
+        }
+        if self.pool.poll_if_dropped() {
+            self.core.wait();
+        }
+    }
+}
+
+fn ds_scratch_bytes(width: u32, height: u32, sigma: f32) -> u64 {
+    let floored = (sigma - 1.5).floor();
+    let scaling = if floored > 4.0 { 4.0 } else if floored < 1.0 { 1.0 } else { floored };
+    if scaling <= 1.0 {
+        return 0;
+    }
+    let dw = (width as f32 / scaling) as i32 as u32;
+    let dh = (height as f32 / scaling) as i32 as u32;
+    if dw == 0 || dh == 0 {
+        return 0;
+    }
+    // The same buffer is later the full-resolution upsample destination.
+    let stride = super::layout::row_stride(width);
+    u64::from(stride) * u64::from(height) * 16
+}
+
 impl GpuPipe {
     fn scratch_pair(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<(wgpu::Buffer, wgpu::Buffer, u64, u32), GpuError> {
         rgba_bytes(rgba, width, height)?;
@@ -725,8 +1180,13 @@ impl GpuPipe {
         let bytes = u64::from(stride) * u64::from(height) * 16;
         let padded = super::layout::pad_rows(rgba, width, height, stride);
         let borrowed = self.images.as_ref().and_then(|images| {
-            (images.f32_bytes == bytes && self.width == width && self.height == height)
-                .then(|| (images.ce[8].clone(), images.ce[9].clone()))
+            if images.f32_bytes != bytes || self.width != width || self.height != height {
+                return None;
+            }
+            // Reuse two checkpoints so a full-frame eval does not allocate.
+            // The caller finishes the frame after this readback.
+            // Exposure stays intact: a later partial run still reads it.
+            Some((images.sigmoid.clone()?, images.base.clone()?))
         });
         if let Some((src, dst)) = borrowed {
             self.scratch_borrowed = true;

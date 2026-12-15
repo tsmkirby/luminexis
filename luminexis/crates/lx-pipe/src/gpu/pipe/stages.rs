@@ -1,4 +1,4 @@
-mod run;
+pub(super) mod run;
 
 // WGSL twins for sharpen, colorequal, colorbalancergb, rgbcurve, basecurve and AgX.
 // What the CPU commit computes (LUTs, matrices, IIR coefficients) is uploaded.
@@ -20,10 +20,11 @@ const CBR_WGSL: &str = include_str!("../colorbalance.wgsl");
 const RGB_WGSL: &str = include_str!("../rgbcurve.wgsl");
 const BASE_WGSL: &str = include_str!("../basecurve.wgsl");
 const AGX_WGSL: &str = include_str!("../agx.wgsl");
+const AGX_FAST_WGSL: &str = include_str!("../agx_fast.wgsl");
 const GAUSS_WGSL: &str = include_str!("../gauss.wgsl");
 const CE_WGSL: &str = include_str!("../colorequal.wgsl");
 
-const GAUSS_OPS: usize = 40;
+const GAUSS_OPS: usize = 4096;
 const DIMS: usize = 40;
 
 #[repr(C)]
@@ -184,7 +185,9 @@ struct GaussGpu {
     coef_index: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
+    row0: u32,
+    rows: u32,
+    prefix: u32,
 }
 
 #[repr(C)]
@@ -219,6 +222,7 @@ struct CePipes {
     bilinear: StagePipe,
     gauss_v: StagePipe,
     gauss_h: StagePipe,
+    gauss_hold: StagePipe,
 }
 
 pub(super) struct Twins {
@@ -232,6 +236,10 @@ pub(super) struct Twins {
     pub(super) base_params: wgpu::Buffer,
     pub(super) base_lut: wgpu::Buffer,
     pub(super) agx: StagePipe,
+    pub(super) agx_fast: StagePipe,
+    /// Endpoint curves (gamma, look power, slope, saturation, toe/shoulder fallbacks)
+    /// miss the sigmoid gate on the f32 transcendentals. Those frames use `agx`.
+    pub(super) agx_precise: bool,
     pub(super) agx_params: wgpu::Buffer,
     sharp_v: StagePipe,
     sharp_h: StagePipe,
@@ -242,7 +250,7 @@ pub(super) struct Twins {
     ce_luts: wgpu::Buffer,
     ce_weights: wgpu::Buffer,
     ce_coefs: wgpu::Buffer,
-    gauss_ops: [wgpu::Buffer; GAUSS_OPS],
+    gauss_ops: Vec<wgpu::Buffer>,
     dims: [wgpu::Buffer; DIMS],
     sharp: SharpGpu,
     kernel: [f32; 25],
@@ -257,14 +265,24 @@ pub(super) struct Twins {
     ce_table: Vec<f32>,
     ce_weight: Vec<f32>,
     ce_coef: [f32; 40],
-    ce_sigma: [f32; 5],
+    pub(super) ce_sigma: [f32; 5],
     eps_pre: f32,
     eps_guide: f32,
-    hue_sigma: f32,
-    par_sigma: f32,
+    pub(super) hue_sigma: f32,
+    pub(super) par_sigma: f32,
     keys: [u64; 6],
+    /// Sharpen, colorequal, color balance, rgb curve, base curve, AgX.
+    /// False copies the stage's input to its output. `set_*` turns the twin on.
+    pub(super) live: [bool; 6],
     pub(super) aux_bytes: u64,
 }
+
+pub(super) const LIVE_SHARP: usize = 0;
+pub(super) const LIVE_CE: usize = 1;
+pub(super) const LIVE_CBR: usize = 2;
+pub(super) const LIVE_RGB: usize = 3;
+pub(super) const LIVE_BASE: usize = 4;
+pub(super) const LIVE_AGX: usize = 5;
 
 fn rw(bindings: &[u32], writers: &[u32]) -> Vec<(u32, bool)> {
     bindings.iter().map(|b| (*b, !writers.contains(b))).collect()
@@ -278,21 +296,23 @@ impl Twins {
         let rgb = build_stage(device, "rgbcurve", RGB_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let base = build_stage(device, "basecurve", BASE_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let agx = build_stage(device, "agx", AGX_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
+        let agx_fast = build_stage(device, "agx-fast", AGX_FAST_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
         let ce = CePipes {
             front: build_stage(device, "ce-front", CE_WGSL, "front", &rw(&[0, 1, 2, 11], &[1, 2])),
-            hsb: build_stage(device, "ce-hsb", CE_WGSL, "hsb", &rw(&[0, 1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
+            hsb: build_stage(device, "ce-hsb", CE_WGSL, "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
             finish: build_stage(device, "ce-finish", CE_WGSL, "finish", &rw(&[2, 3, 8, 9, 11], &[2, 3, 8])),
             cov_init: build_stage(device, "ce-cov-init", CE_WGSL, "cov_init", &rw(&[1, 4, 12], &[1, 4])),
             cov_finish: build_stage(device, "ce-cov-finish", CE_WGSL, "cov_finish", &rw(&[1, 4, 12], &[1, 4])),
             copy_cov: build_stage(device, "ce-copy-cov", CE_WGSL, "copy_cov", &rw(&[4, 5, 12], &[4, 5])),
-            solve: build_stage(device, "ce-solve", CE_WGSL, "solve", &rw(&[1, 3, 4, 5, 6, 7, 12], &[1, 3, 4, 5, 6, 7])),
+            solve: build_stage(device, "ce-solve", CE_WGSL, "solve", &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5])),
             pre_apply: build_stage(device, "ce-pre", CE_WGSL, "pre_apply", &rw(&[1, 2, 6, 7, 10, 11], &[1, 2, 6, 7])),
             guide_corr: build_stage(device, "ce-gcorr", CE_WGSL, "guide_corr", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
             guide_sub: build_stage(device, "ce-gsub", CE_WGSL, "guide_sub", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
             guide_apply: build_stage(device, "ce-gapply", CE_WGSL, "guide_apply", &rw(&[1, 2, 3, 6, 7, 10, 11], &[1, 2, 3, 6, 7])),
             bilinear: build_stage(device, "ce-bilinear", CE_WGSL, "bilinear", &rw(&[1, 8, 12], &[1, 8])),
-            gauss_v: build_stage(device, "gauss-v", GAUSS_WGSL, "gauss_v", &rw(&[0, 1, 2, 3], &[0, 1])),
-            gauss_h: build_stage(device, "gauss-h", GAUSS_WGSL, "gauss_h", &rw(&[0, 1, 2, 3], &[0, 1])),
+            gauss_v: build_stage(device, "gauss-v", GAUSS_WGSL, "gauss_v", &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            gauss_h: build_stage(device, "gauss-h", GAUSS_WGSL, "gauss_h", &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            gauss_hold: build_stage(device, "gauss-hold", GAUSS_WGSL, "copy_hold", &rw(&[0, 3, 4], &[0, 4])),
         };
         let rgb_table = vec![0.0f32; 3 * 65536];
         let base_table = vec![0.0f32; 65536];
@@ -312,7 +332,9 @@ impl Twins {
         let ce_luts = param_buffer(device, "ce-luts", (ce_table.len() * 4) as u64);
         let ce_weights = param_buffer(device, "ce-weights", (ce_weight.len() * 4) as u64);
         let ce_coefs = param_buffer(device, "ce-coefs", 40 * 4);
-        let gauss_ops = std::array::from_fn(|i| param_buffer(device, &format!("gauss-op-{i}"), std::mem::size_of::<GaussGpu>() as u64));
+        let gauss_ops: Vec<wgpu::Buffer> = (0..GAUSS_OPS)
+            .map(|i| param_buffer(device, &format!("gauss-op-{i}"), std::mem::size_of::<GaussGpu>() as u64))
+            .collect();
         let dims = std::array::from_fn(|i| param_buffer(device, &format!("ce-dim-{i}"), std::mem::size_of::<DimGpu>() as u64));
         let aux = std::mem::size_of::<SharpGpu>() as u64 + 100
             + std::mem::size_of::<CbrGpu>() as u64 + (cbr_table.len() * 4) as u64
@@ -325,7 +347,8 @@ impl Twins {
             + (DIMS as u64) * std::mem::size_of::<DimGpu>() as u64;
         let _ = aux;
         let mut twins = Self {
-            cbr, cbr_params, cbr_lut, rgb, rgb_params, rgb_lut, base, base_params, base_lut, agx, agx_params,
+            cbr, cbr_params, cbr_lut, rgb, rgb_params, rgb_lut, base, base_params, base_lut,
+            agx, agx_fast, agx_precise: false, agx_params,
             sharp_v, sharp_h, sharp_params, sharp_kernel, ce, ce_params, ce_luts, ce_weights, ce_coefs,
             gauss_ops, dims,
             sharp: SharpGpu::zeroed(),
@@ -347,6 +370,7 @@ impl Twins {
             hue_sigma: 0.0,
             par_sigma: 0.0,
             keys: [0; 6],
+            live: [false; 6],
             aux_bytes: 0,
         };
         twins.store_sharpen(&SharpParamsIn::default(), 1.0, 1.0);
@@ -488,6 +512,7 @@ impl Twins {
     fn store_agx(&mut self, params: &AgxParamsIn, pipe_work: &'static lx_op_agx::Profile) {
         let data = agx_commit(params);
         self.agx_gpu = run::pack_agx(&data, pipe_work);
+        self.agx_precise = agx_needs_precise(&self.agx_gpu);
         self.keys[5] = mix(&[params.curve_gamma.to_bits(), params.look_slope.to_bits(), params.base_primaries as u32]);
     }
 
@@ -527,6 +552,23 @@ impl Twins {
         parts.extend(params.brightness.map(f32::to_bits));
         self.keys[1] = mix(&parts);
     }
+}
+
+/// The f32 log2/pow path stays inside the sigmoid gate for ordinary curves.
+/// Fallbacks, a gamma outside about [1, 3], a look power far from 1, or a
+/// slope/saturation past 2 are the ranges P4-17 missed by more than 1e-5.
+fn agx_needs_precise(g: &AgxGpu) -> bool {
+    let gamma = g.curve_gamma;
+    let power = g.look_power;
+    let slope = if g.look_slope >= 0.0 { g.look_slope } else { -g.look_slope };
+    let sat = if g.look_saturation >= 0.0 { g.look_saturation } else { -g.look_saturation };
+    g.need_convex_toe != 0
+        || g.need_concave_shoulder != 0
+        || gamma < 1.0
+        || gamma > 3.0
+        || slope > 2.0
+        || sat > 2.0
+        || (g.look_tuned != 0 && (power < 0.5 || power > 2.0))
 }
 
 fn mix(parts: &[u32]) -> u64 {

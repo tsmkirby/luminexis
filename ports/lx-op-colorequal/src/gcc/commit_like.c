@@ -8,10 +8,6 @@
 #include <string.h>
 #include "choleski.h"
 
-/* Travels with this object so dependents delay-load libgomp. */
-__attribute__((section(".drectve"), used))
-static const char lx_delay_gomp[] = " -DELAYLOAD:libgomp-1.dll -defaultlib:delayimp ";
-
 #define NODES 8
 #define LUT_ELEM 512
 #ifndef M_PI_F

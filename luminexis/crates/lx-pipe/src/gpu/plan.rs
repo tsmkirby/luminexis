@@ -136,6 +136,13 @@ impl Plan {
         Stage::ALL.into_iter().filter(|stage| *stage >= from).collect()
     }
 
+    /// Dirty `stage` even when its uniform key is unchanged. Used when a
+    /// pass-through stage is switched on and must run once with the key it
+    /// already had.
+    pub fn touch(&mut self, stage: Stage) {
+        self.mark(stage);
+    }
+
     fn mark(&mut self, stage: Stage) {
         self.dirty = Some(match self.dirty {
             Some(earlier) if earlier < stage => earlier,

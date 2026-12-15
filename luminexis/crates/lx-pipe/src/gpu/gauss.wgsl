@@ -8,6 +8,9 @@
 // every recursion input are clamped to ±1e9.
 //
 // pad0 = chunk length in pixels, pad1 = warmup samples.
+// row0/rows select a horizontal band. The vertical pass reads the full source
+// (warmup included) and writes only that band into `temp`. The horizontal pass
+// reads the band back. A band on a chunk boundary matches the full-frame IIR.
 
 struct GaussOp {
     width: u32,
@@ -17,13 +20,18 @@ struct GaussOp {
     coef_index: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
+    row0: u32,
+    rows: u32,
+    prefix: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> temp: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> coefs: array<f32>;
 @group(0) @binding(3) var<storage, read> op: GaussOp;
+// Original samples from the previous band. The horizontal pass overwrites those
+// rows in `buf`; the next band's vertical warmup still has to see them.
+@group(0) @binding(4) var<storage, read_write> hold: array<vec4<f32>>;
 
 const RANGE: f32 = 1e9;
 
@@ -65,14 +73,42 @@ fn clamp4(v: vec4<f32>) -> vec4<f32> {
 
 fn coef(k: u32) -> f32 { return coefs[op.coef_index * 8u + k]; }
 
-fn index_of(line: u32, i: u32, vertical: bool) -> u32 {
+fn line_of(gid_x: u32, vertical: bool) -> u32 {
+    if (vertical) { return gid_x; }
+    return gid_x + op.row0;
+}
+
+fn origin_of(gid_y: u32, chunk: u32, vertical: bool) -> u32 {
+    if (vertical) { return op.row0 + gid_y * chunk; }
+    return gid_y * chunk;
+}
+
+fn row_ok(line: u32, vertical: bool) -> bool {
+    if (vertical) { return true; }
+    return line >= op.row0 && (line - op.row0) < op.rows;
+}
+
+fn src_index(line: u32, i: u32, vertical: bool) -> u32 {
     if (vertical) { return i * op.stride + line; }
+    return (line - op.row0) * op.stride + i;
+}
+
+fn dst_index(line: u32, i: u32, vertical: bool) -> u32 {
+    if (vertical) { return (i - op.row0) * op.stride + line; }
     return line * op.stride + i;
 }
 
-fn load_src(id: u32, vertical: bool) -> vec4<f32> {
-    if (vertical) { return buf[id]; }
-    return temp[id];
+fn load_row(row: u32, col: u32) -> vec4<f32> {
+    if (row < op.row0) {
+        let base = op.row0 - op.prefix;
+        return hold[(row - base) * op.stride + col];
+    }
+    return buf[row * op.stride + col];
+}
+
+fn load_src(line: u32, i: u32, vertical: bool) -> vec4<f32> {
+    if (vertical) { return load_row(i, line); }
+    return temp[src_index(line, i, vertical)];
 }
 
 fn load_dst(id: u32, vertical: bool) -> vec4<f32> {
@@ -90,11 +126,11 @@ var<workgroup> tile: array<vec4<f32>, 2048>;
 fn gauss_line(gid: vec3<u32>, vertical: bool) {
     let nlines = select(op.height, op.width, vertical);
     let length = select(op.width, op.height, vertical);
-    let line = gid.x;
-    if (line >= nlines || length == 0u) { return; }
+    let line = line_of(gid.x, vertical);
+    if (!row_ok(line, vertical) || line >= nlines || length == 0u) { return; }
     let chunk = max(op.pad0, 1u);
     let warm = op.pad1;
-    let origin = gid.y * chunk;
+    let origin = origin_of(gid.y, chunk, vertical);
     if (origin >= length) { return; }
     let end = min(origin + chunk, length);
     var begin = 0u;
@@ -108,22 +144,21 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     var yb = vec4<f32>(0.0);
     var yp = vec4<f32>(0.0);
     if (begin == 0u) {
-        let p0 = load_src(index_of(line, 0u, vertical), vertical);
+        let p0 = load_src(line, 0u, vertical);
         let s = clamp4(p0) * keep;
         xp = s;
         yb = s * coefp;
         yp = s * coefp;
     }
     for (var i = begin; i < end; i++) {
-        let id = index_of(line, i, vertical);
-        let p = load_src(id, vertical);
+        let p = load_src(line, i, vertical);
         let xc = clamp4(p);
         let yc = (a0 * xc) + (a1 * xp) - (b1 * yp) - (b2 * yb);
         xp = xc * keep + xp * (vec4<f32>(1.0) - keep);
         yb = yp;
         yp = yc * keep + yp * (vec4<f32>(1.0) - keep);
         if (i >= origin) {
-            store_dst(id, vertical, yc * keep + p * (vec4<f32>(1.0) - keep));
+            store_dst(dst_index(line, i, vertical), vertical, yc * keep + p * (vec4<f32>(1.0) - keep));
         }
     }
 
@@ -135,7 +170,7 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     var yn = vec4<f32>(0.0);
     var ya = vec4<f32>(0.0);
     if (start == last) {
-        let pe = load_src(index_of(line, last, vertical), vertical);
+        let pe = load_src(line, last, vertical);
         let s = clamp4(pe) * keep;
         xn = s;
         xa = s;
@@ -144,8 +179,7 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     }
     var i = start;
     loop {
-        let id = index_of(line, i, vertical);
-        let p = load_src(id, vertical);
+        let p = load_src(line, i, vertical);
         let xc = clamp4(p);
         let y = (a2 * xn) + (a3 * xa) - (b1 * yn) - (b2 * ya);
         xa = xn;
@@ -153,8 +187,9 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
         ya = yn;
         yn = y * keep + yn * (vec4<f32>(1.0) - keep);
         if (i < end) {
-            let o = load_dst(id, vertical);
-            store_dst(id, vertical, o + y * keep);
+            let at = dst_index(line, i, vertical);
+            let o = load_dst(at, vertical);
+            store_dst(at, vertical, o + y * keep);
         }
         if (i == origin) { break; }
         i = i - 1u;
@@ -166,8 +201,8 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     let length = select(op.width, op.height, vertical);
     let chunk = max(op.pad0, 1u);
     let warm = op.pad1;
-    let origin = gid.y * chunk;
-    let line = gid.x;
+    let line = line_of(gid.x, vertical);
+    let origin = origin_of(gid.y, chunk, vertical);
     var end = length;
     if (origin < length) { end = min(origin + chunk, length); }
     var begin = 0u;
@@ -180,14 +215,14 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     }
     var span = 0u;
     if (length > 0u && origin < length && start >= begin) { span = start - begin + 1u; }
-    let live = line < nlines && origin < length && length > 0u;
+    let live = row_ok(line, vertical) && line < nlines && origin < length && length > 0u;
     if (span == 0u || span > 64u || chunk > 16u) {
         if (live) { gauss_line(gid, vertical); }
         return;
     }
     if (live) {
         for (var row = 0u; row < span; row++) {
-            tile[row * 32u + lid] = load_src(index_of(line, begin + row, vertical), vertical);
+            tile[row * 32u + lid] = load_src(line, begin + row, vertical);
         }
     }
     workgroupBarrier();
@@ -248,7 +283,7 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     }
     let count = end - origin;
     for (var k = 0u; k < count; k++) {
-        store_dst(index_of(line, origin + k, vertical), vertical, fwd[k]);
+        store_dst(dst_index(line, origin + k, vertical), vertical, fwd[k]);
     }
 }
 
@@ -260,4 +295,11 @@ fn gauss_v(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
 @compute @workgroup_size(32, 1, 1)
 fn gauss_h(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gauss_fast(gid, lid.x, false);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn copy_hold(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.y >= op.prefix || gid.x >= op.width) { return; }
+    let src_row = (op.row0 + op.rows) - op.prefix + gid.y;
+    hold[gid.y * op.stride + gid.x] = buf[src_row * op.stride + gid.x];
 }

@@ -33,6 +33,9 @@ fn main() {
     let mut pipe = GpuPipe::new().unwrap();
     // One full frame fits. A second copy, or idle readback scratch on top of it, does not.
     pipe.set_memory_budget(8_000_000_000);
+    // The suffix leaves these as copies until a setter turns them on. This bench
+    // times the real twins, so install the module defaults before the first run.
+    engage_defaults(&mut pipe);
     println!("adapter {}", pipe.adapter_line());
 
     for (name, path) in CORPUS {
@@ -222,6 +225,17 @@ fn rank(samples: &mut [Duration]) -> (f64, f64) {
 
 fn ms(time: Duration) -> f64 {
     time.as_secs_f64() * 1.0e3
+}
+
+fn engage_defaults(pipe: &mut GpuPipe) {
+    let cbr = lx_op_colorbalancergb::WorkProfile::linear_rec2020();
+    let rgb = lx_op_rgbcurve::WorkProfile::default();
+    pipe.set_sharpen(&lx_op_sharpen::Params::default(), 1.0, 1.0);
+    pipe.set_colorbalance(&lx_op_colorbalancergb::Params::default(), &cbr);
+    pipe.set_rgbcurve(&lx_op_rgbcurve::Params::default(), &rgb);
+    pipe.set_basecurve(&lx_op_basecurve::Params::default()).unwrap();
+    pipe.set_agx(&lx_op_agx::Params::default(), &lx_op_agx::WORK_REC2020);
+    pipe.set_colorequal(&colorequal(1.0), &WORK_REC2020, 1.0);
 }
 
 fn exposure(ev: f32) -> ExposureData {
