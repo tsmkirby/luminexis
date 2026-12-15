@@ -284,6 +284,56 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     h.key_special(Key::Escape, false);
     h.pointer_up(x + 64.0, y);
     h.wait(timeout, |h| h.ctrl.settled())?;
+
+    // P5-11: edited strips (tone and colour), then a colour-touch and a tone-touch drag on the edited photo.
+    {
+        use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
+        use lx_semantic::ControlId;
+        let mixer_at = |band, channel| mixer::index(MixerId::new(band, channel));
+        h.ctrl.control_commit(crate::controller::control_index(ControlId::Shadows), 30.0);
+        h.wait(timeout, |h| h.ctrl.settled())?;
+        h.ctrl.control_commit(crate::controller::control_index(ControlId::Highlights), -25.0);
+        h.wait(timeout, |h| h.ctrl.settled())?;
+        for (band, channel, value) in [
+            (Band::Red, MixerChannel::Hue, 40.0),
+            (Band::Yellow, MixerChannel::Hue, -30.0),
+            (Band::Yellow, MixerChannel::Lum, -20.0),
+            (Band::Green, MixerChannel::Lum, 50.0),
+            (Band::Blue, MixerChannel::Sat, 60.0),
+            (Band::Blue, MixerChannel::Hue, 25.0),
+            (Band::Magenta, MixerChannel::Sat, -45.0),
+            (Band::Orange, MixerChannel::Sat, 20.0),
+            (Band::Cyan, MixerChannel::Lum, -35.0),
+        ] {
+            h.ctrl.mixer_commit(mixer_at(band, channel), value);
+            h.wait(timeout, |h| h.ctrl.settled())?;
+        }
+        h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())?;
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-11-strip-edits.png"), &rgb, h.size)?;
+
+        h.pointer_move(x, y);
+        h.pointer_down(x, y);
+        h.pointer_move(x + 64.0, y);
+        h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current() && h.ui.get_colour_dragging())?;
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-11-colourtouch.png"), &rgb, h.size)?;
+        h.key_special(Key::Escape, true);
+        h.key_special(Key::Escape, false);
+        h.pointer_up(x + 64.0, y);
+        h.wait(timeout, |h| h.ctrl.settled())?;
+
+        h.pointer_move(x, y);
+        h.pointer_down(x, y);
+        h.pointer_move(x, y - 48.0);
+        h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current() && h.ui.get_tone_dragging())?;
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-11-tonetouch.png"), &rgb, h.size)?;
+        h.key_special(Key::Escape, true);
+        h.key_special(Key::Escape, false);
+        h.pointer_up(x, y - 48.0);
+        h.wait(timeout, |h| h.ctrl.settled())?;
+    }
     Ok(report)
 }
 

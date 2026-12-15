@@ -9,7 +9,7 @@ mod v2;
 use crate::edit::History;
 use crate::revision::{RenderReq, RevisionGate};
 use crate::worker::{Frame, FrameInfo, Msg, Paths, PhotoFrame, Req, Worker};
-use crate::{GradeHandle, MainWindow, RowData};
+use crate::{BandDot, GradeHandle, MainWindow, RowData};
 use lx_core::ImageF32;
 use lx_semantic::wb::PRESETS;
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
@@ -64,6 +64,7 @@ pub struct Controller {
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
     grade_handles: Rc<VecModel<GradeHandle>>,
+    band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
     worker: Worker,
     inner: RefCell<Inner>,
@@ -229,6 +230,7 @@ impl Controller {
         let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let mixer_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let grade_handles = Rc::new(VecModel::from(Vec::<GradeHandle>::new()));
+        let band_dots = Rc::new(VecModel::from(Vec::<BandDot>::new()));
         ui.set_touch_sample(settings::load(&touch_sample_path).size());
         let c = Rc::new(Self {
             ui: ui.as_weak(),
@@ -236,6 +238,7 @@ impl Controller {
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
             grade_handles: grade_handles.clone(),
+            band_dots: band_dots.clone(),
             touch_sample_path,
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
@@ -271,6 +274,7 @@ impl Controller {
         ui.set_rendering_rows(ModelRc::from(rendering_rows));
         ui.set_mixer_rows(ModelRc::from(mixer_rows));
         ui.set_grade_handles(ModelRc::from(grade_handles));
+        ui.set_band_dots(ModelRc::from(band_dots));
         ui.set_reduce_motion(v2::reduce_motion());
         let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
@@ -749,6 +753,14 @@ impl Controller {
     }
 
     fn show_mixer(&self, st: &SemanticState) {
+        for (n, band) in Band::ALL.into_iter().enumerate() {
+            let dot = v2::band_dot(st, band);
+            match self.band_dots.row_data(n) {
+                None => self.band_dots.push(dot),
+                Some(current) if current != dot => self.band_dots.set_row_data(n, dot),
+                _ => {}
+            }
+        }
         for (i, id) in mixer::IDS.iter().enumerate() {
             let sp = mixer::spec(*id);
             let v = st.mixer(*id);

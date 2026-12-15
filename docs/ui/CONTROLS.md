@@ -153,9 +153,21 @@ baseline and never written; it moves the nodes and therefore the weights below.
 
 | Channel | Semantic range | Neutral | Step / fine / strip | Native field | Transfer |
 |---|---|---|---|---|---|
-| Hue | −180..180 ° | 0 | 1 / 0.1 / 10 | `hue_<band>` (−180..180, default 0) | native = clamp(loaded + v, −180, 180) |
+| Hue | −100..100 (% of the way to the neighbouring node) | 0 | 1 / 0.1 / 10 | `hue_<band>` (−180..180, default 0) | native = clamp(loaded + 0.45·v, −180, 180) degrees |
 | Saturation | −100..100 | 0 | 1 / 0.1 / 25 | `sat_<band>` (0..2, default 1) | native = clamp(loaded + v/100, 0, 2) |
 | Luminance | −100..100 | 0 | 1 / 0.1 / 25 | `bright_<band>` (0..2, default 1) | native = clamp(loaded + v/100, 0, 2) |
+
+Hue is a fraction of the angular distance to the neighbouring colorequal node (`NODE_SPACING_DEG` = 45°, from
+`_get_hue_node` at `k * 360/8 + hue_shift + 20`): +100 moves the band's node all the way to the next node (red +100
+reaches orange's position), −100 all the way to the previous one (red −100 reaches magenta's). This replaces the earlier
+±degrees mapping. End-to-end calibration against the Live wheel is still to do.
+
+Colour strip (direct manipulation): drag a band's dot ↕ for luminance and ↔ for hue (direction locks after 5 px;
+±100 per band spacing), Shift+drag for saturation, mouse wheel over a band for saturation (±5 per notch, Alt ±1),
+Alt = fine, double-click = reset. The dot sits at its hue shift (dashed tether to home) and height of its luminance,
+filled with the band's resulting colour, with a saturation ring. Keyboard on a focused band: ↑/↓ = luminance,
+Ctrl+↑/↓ (or ←/→) = hue, Shift+↑/↓ = saturation; Alt = fine; Delete resets the band's luminance. There are no S/H/L
+mode buttons; "Precise values" keeps numeric entry.
 
 Semantic 0 composes no write, so the loaded render stays bit-identical. A non-zero mixer value makes `required_modules`
 include `colorequal`. The worker adds and enables the module then, and disables it again when the edit returns to

@@ -212,7 +212,9 @@ fn native_field(id: MixerId) -> &'static str {
 
 pub fn spec(id: MixerId) -> MixerSpec {
     let (min, max, step, fine, strip, units, gain, nmin, nmax, ndef) = match id.channel {
-        MixerChannel::Hue => (-180.0, 180.0, 1.0, 0.1, 10.0, "°", 1.0, -180.0, 180.0, 0.0),
+        // Hue is a fraction of the angular distance to the neighbouring node: +100 moves the band
+        // all the way to the next node, -100 all the way to the previous one (see `node_spacing_deg`).
+        MixerChannel::Hue => (-100.0, 100.0, 1.0, 0.1, 10.0, "", NODE_SPACING_DEG / 100.0, -180.0, 180.0, 0.0),
         MixerChannel::Sat | MixerChannel::Lum => (-100.0, 100.0, 1.0, 0.1, 25.0, "slider", 0.01, 0.0, 2.0, 1.0),
     };
     MixerSpec {
@@ -231,6 +233,18 @@ pub fn spec(id: MixerId) -> MixerSpec {
         native_max: nmax,
         native_default: ndef,
     }
+}
+
+/// Angular distance between neighbouring colorequal nodes, degrees. The nodes sit at
+/// `k * 360/8 + hue_shift + ANGLE_SHIFT` (`_get_hue_node`), so the spacing is 45 and does not depend on
+/// `hue_shift`. Hue +100 shifts a band's node by this much toward the next node, -100 toward the previous.
+/// Not yet calibrated end to end against the Live wheel.
+pub const NODE_SPACING_DEG: f64 = 360.0 / 8.0;
+
+/// Native `colorequal` hue shift (degrees) for a band's semantic hue value (-100..100).
+/// Positive moves toward the next node, negative toward the previous; equal to `gain * semantic`.
+pub fn hue_shift_degrees(semantic: f64) -> f64 {
+    semantic.clamp(-100.0, 100.0) / 100.0 * NODE_SPACING_DEG
 }
 
 pub fn native_value(loaded: f64, semantic: f64, spec: &MixerSpec) -> f64 {
@@ -747,6 +761,16 @@ mod tests {
         assert!((native_value(1.0, 100.0, &sat) - 2.0).abs() < 1e-12);
         assert!((native_value(1.0, -100.0, &sat) - 0.0).abs() < 1e-12);
         let hue = spec(MixerId::new(Band::Blue, MixerChannel::Hue));
-        assert!((native_value(0.0, 12.0, &hue) - 12.0).abs() < 1e-12);
+        // +100 is the full distance to the next node, -100 to the previous one.
+        assert!((native_value(0.0, 100.0, &hue) - 45.0).abs() < 1e-12);
+        assert!((native_value(0.0, -100.0, &hue) + 45.0).abs() < 1e-12);
+        assert!((native_value(0.0, 12.0, &hue) - 5.4).abs() < 1e-12);
+        assert_eq!((hue.min, hue.max), (-100.0, 100.0));
+        for k in 0..8 {
+            let next = (node_hue((k + 1) % 8, 0.0) - node_hue(k, 0.0)).rem_euclid(std::f32::consts::TAU).to_degrees();
+            let prev = (node_hue(k, 0.0) - node_hue((k + 7) % 8, 0.0)).rem_euclid(std::f32::consts::TAU).to_degrees();
+            assert!((f64::from(next) - hue_shift_degrees(100.0)).abs() < 1e-3, "node {k} next {next}");
+            assert!((f64::from(prev) + hue_shift_degrees(-100.0)).abs() < 1e-3, "node {k} prev {prev}");
+        }
     }
 }

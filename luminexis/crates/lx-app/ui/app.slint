@@ -3,8 +3,8 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, River, NumberField, GradeHandle, RiverNode, RollPhoto } from "shell.slint";
-export { GradeHandle, RiverNode, RollPhoto }
+import { Pill, StagePills, IntentHeader, LiveWheel, Ribbon, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
+export { GradeHandle, BandDot, RiverNode, RollPhoto }
 
 export struct RowData {
     label: string,
@@ -170,7 +170,7 @@ export component MainWindow inherits Window {
     in property <string> river-preview-label;
     in property <image> river-preview-image;
     in property <[RollPhoto]> roll-photos;
-    property <[color]> band-colours: [#ff6b6b, #ff9f5a, #ffd166, #7bd389, #5ec8e5, #7a8cff, #b58cff, #ff7bd0];
+    in property <[BandDot]> band-dots;
     property <[string]> character-labels: ["AgX", "Sigmoid", "Filmic", "Base curve"];
 
     callback clipping-changed();
@@ -181,6 +181,9 @@ export component MainWindow inherits Window {
     callback ribbon-release(bool);
     callback ribbon-reset(int, int, int);
     callback ribbon-nudge(int, int, int, int, bool);
+    callback band-press(int, float, float, float, bool);
+    callback band-move(float, float, bool, bool);
+    callback band-wheel(int, float, bool);
     callback grade-drag(int, float, float);
     callback grade-nudge(int, int, int, bool);
     callback grade-value(int, int, string);
@@ -876,11 +879,12 @@ export component MainWindow inherits Window {
                         }
                         if root.colour-open: HorizontalLayout {
                             height: 26px; spacing: 4px;
-                            for colour[n] in root.band-colours: Rectangle {
-                                background: colour; border-radius: Tokens.radius;
-                                opacity: root.mixer-rows[root.mixer-tab * 8 + n].changed ? 1 : 0.55;
+                            for dot[n] in root.band-dots: Rectangle {
+                                background: dot.colour; border-radius: Tokens.radius;
+                                opacity: dot.changed ? 1 : 0.55;
+                                accessible-role: text; accessible-label: dot.text;
                                 Text {
-                                    text: root.mixer-rows[root.mixer-tab * 8 + n].changed ? root.mixer-rows[root.mixer-tab * 8 + n].text : "";
+                                    text: dot.changed ? dot.short : "";
                                     color: Tokens.bg-app; font-size: 10px; font-family: Tokens.number-font;
                                     horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                                 }
@@ -1029,29 +1033,11 @@ export component MainWindow inherits Window {
                 x: root.wide ? 14px : tone.x + tone.width + 18px;
                 y: root.wide ? tone.y + tone.height + 14px : tone.y;
                 width: tone.width; height: tone.height;
-                strip: 1; density: root.hue-density; colours: root.band-colours; channel <=> root.mixer-tab;
+                strip: 1; density: root.hue-density; dots: root.band-dots;
                 marker: root.colour-marker;
                 probe-region: root.probe-visible && photo-touch.enabled ? root.colour-probe-band : -1;
-                values: [
-                    root.mixer-rows[root.mixer-tab * 8 + 0].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 0].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 1].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 1].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 2].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 2].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 3].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 3].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 4].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 4].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 5].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 5].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 6].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 6].maximum),
-                    root.mixer-rows[root.mixer-tab * 8 + 7].value / max(1, root.mixer-rows[root.mixer-tab * 8 + 7].maximum)
-                ];
-                labels: [
-                    root.mixer-rows[root.mixer-tab * 8 + 0].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 1].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 2].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 3].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 4].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 5].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 6].text,
-                    root.mixer-rows[root.mixer-tab * 8 + 7].text
-                ];
+                values: [0, 0, 0, 0, 0, 0, 0, 0];
+                labels: ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
                     vertical: root.wide; enabled: root.has-image;
                     range-hover(s, n) => { root.range-region(s, n); }
                     press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
@@ -1059,6 +1045,9 @@ export component MainWindow inherits Window {
                     release(ok) => { root.ribbon-release(ok); }
                     reset(s, n, c) => { root.ribbon-reset(s, n, c); }
                     nudge(s, n, c, dir, fine) => { root.ribbon-nudge(s, n, c, dir, fine); }
+                    band-press(n, x, y, w, shift) => { root.band-press(n, x, y, w, shift); }
+                    band-move(x, y, shift, fine) => { root.band-move(x, y, shift, fine); }
+                    band-wheel(n, d, fine) => { root.band-wheel(n, d, fine); }
             }
             river := River {
                 visible: !root.focus-mode;

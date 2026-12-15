@@ -1,6 +1,8 @@
 import { Tokens } from "tokens.slint";
 
 export struct GradeHandle { x: float, y: float, hue: string, chroma: string, luminance: string }
+// One colour-strip band: hue/sat/lum are -1..1 fractions of the +-100 range; colour is the band's resulting colour.
+export struct BandDot { hue: float, sat: float, lum: float, colour: color, text: string, short: string, changed: bool }
 export struct RiverNode {
     depth: int, cross: float, parent-depth: int, parent-cross: float,
     has-parent: bool, active: bool, branch: bool, current: bool, pinned: bool, label: string,
@@ -223,15 +225,20 @@ export component Ribbon inherits Rectangle {
     in property <[string]> readouts;
     in property <int> probe-region: -1;
     in property <float> marker;
-    in property <[color]> colours;
-    in-out property <int> channel;
+    in property <[BandDot]> dots;
     in property <bool> enabled;
+    property <int> hot-band: -1;
+    property <int> active-band: -1;
     callback range-hover(int, int);
     callback press(int, int, int, float);
     callback slide(float, bool);
     callback release(bool);
     callback reset(int, int, int);
     callback nudge(int, int, int, int, bool);
+    // Colour strip direct manipulation: band, x, y (section-local), band spacing, shift held.
+    callback band-press(int, float, float, float, bool);
+    callback band-move(float, float, bool, bool);
+    callback band-wheel(int, float, bool);
 
     Rectangle {
         x: 0px; y: root.vertical ? 0px : (root.height - 36px) / 2;
@@ -242,24 +249,10 @@ export component Ribbon inherits Rectangle {
             y: root.vertical ? 0px : 19px;
             width: self.preferred-width; text: "drag ↕"; color: Tokens.text-disabled; font-size: 11px;
         }
-        if root.strip == 1: HorizontalLayout {
-            x: root.vertical ? parent.width - 74px : 0px; y: root.vertical ? 0px : 18px;
-            width: 74px; height: 19px; spacing: 3px;
-            for mode[i] in ["S", "H", "L"]: Rectangle {
-                property <int> target: i == 0 ? 1 : i == 1 ? 0 : 2;
-                border-radius: 5px; border-width: 1px; border-color: root.channel == target ? Tokens.focus : Tokens.border-strong;
-                background: root.channel == target ? Tokens.focus-dim : Tokens.bg-panel;
-                accessible-role: button;
-                accessible-label: i == 0 ? "Saturation" : i == 1 ? "Hue" : "Luminance";
-                Text { text: mode; color: Tokens.text; font-family: Tokens.number-font; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
-                mode-focus := FocusScope {
-                    key-pressed(e) => {
-                        if (e.text == Key.Return || e.text == " ") { root.channel = parent.target; return accept; }
-                        reject
-                    }
-                }
-                TouchArea { clicked => { root.channel = parent.target; mode-focus.focus(); } }
-            }
+        if root.strip == 1: Text {
+            x: root.vertical ? parent.width - self.width : 0px;
+            y: root.vertical ? 0px : 19px;
+            width: self.preferred-width; text: "↕ L  ↔ H"; color: Tokens.text-disabled; font-size: 11px;
         }
     }
     plot := Rectangle {
@@ -290,7 +283,7 @@ export component Ribbon inherits Rectangle {
                 x: 5px; y: parent.value-y; width: max(0px, parent.width - 10px); height: 2px;
                 border-radius: 1px; background: value != 0 ? Tokens.focus : #ffffff55;
             }
-            if root.strip == 0 || value != 0: Text {
+            if root.strip == 0: Text {
                 x: 4px; y: 1px; width: parent.width - 5px; overflow: elide;
                 text: root.strip == 0 && parent.width < full-label.preferred-width + 9px ? root.short-labels[i] : root.labels[i];
                 font-size: 10px; color: value != 0 ? Tokens.focus : root.probe-region == i ? Tokens.text : Tokens.text-dim;
@@ -300,39 +293,107 @@ export component Ribbon inherits Rectangle {
                 x: 4px; y: parent.height - 14px; width: max(0px, parent.width - 5px);
                 overflow: elide; text: root.readouts[i]; color: Tokens.focus; font-size: 10px;
             }
-            if root.strip != 0: Rectangle {
-                width: root.probe-region == i ? 13px : 10px; height: self.width;
-                x: (parent.width - self.width) / 2; y: parent.value-y - self.height / 2;
-                border-radius: self.width / 2; border-color: Tokens.bg-app; border-width: 1.5px; background: root.colours[i];
-            }
             region-focus := FocusScope {
                 enabled: root.enabled;
                 key-pressed(e) => {
                     if (e.text == Key.Escape && hit.pressed) { root.release(false); return accept; }
                     if (e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.LeftArrow || e.text == Key.RightArrow) {
-                        root.nudge(root.strip, i, e.modifiers.control ? 0 : e.modifiers.shift ? 2 : root.channel,
+                        // Colour strip: arrows = luminance, Ctrl or Left/Right = hue, Shift = saturation.
+                        root.nudge(root.strip, i,
+                            root.strip == 0 ? 0 : (e.modifiers.control || e.text == Key.LeftArrow || e.text == Key.RightArrow) ? 0 : e.modifiers.shift ? 1 : 2,
                             e.text == Key.UpArrow || e.text == Key.RightArrow ? 1 : -1, e.modifiers.alt);
                         return accept;
                     }
-                    if (e.text == Key.Delete) { root.reset(root.strip, i, root.channel); return accept; }
+                    if (e.text == Key.Delete) { root.reset(root.strip, i, -1); return accept; }
                     reject
                 }
             }
             hit := TouchArea {
-                enabled: root.enabled; mouse-cursor: ns-resize;
-                property <int> drag-channel;
-                changed has-hover => { root.range-hover(root.strip, self.has-hover && !self.pressed ? i : -1); }
+                enabled: root.enabled; mouse-cursor: root.strip == 0 ? ns-resize : move;
+                changed has-hover => {
+                    if (root.strip == 1) {
+                        if (self.has-hover) { root.hot-band = i; } else if (root.hot-band == i) { root.hot-band = -1; }
+                    }
+                    root.range-hover(root.strip, self.has-hover && !self.pressed ? i : -1);
+                }
+                scroll-event(e) => {
+                    if (root.strip == 1 && e.delta-y != 0) {
+                        root.band-wheel(i, e.delta-y > 0 ? 1 : -1, e.modifiers.alt);
+                        return accept;
+                    }
+                    reject
+                }
                 pointer-event(e) => {
                     if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                        self.drag-channel = e.modifiers.control ? 0 : e.modifiers.shift ? 2 : root.channel;
                         region-focus.focus();
-                        root.press(root.strip, i, self.drag-channel, self.mouse-y / 1px);
+                        if (root.strip == 0) {
+                            root.press(0, i, 0, self.mouse-y / 1px);
+                        } else {
+                            root.active-band = i;
+                            root.band-press(i, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, e.modifiers.shift);
+                        }
                     }
-                    if (e.kind == PointerEventKind.move && self.pressed) { root.slide(self.mouse-y / 1px, e.modifiers.alt); }
-                    if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) { root.release(true); }
-                    if (e.kind == PointerEventKind.cancel) { root.release(false); }
+                    if (e.kind == PointerEventKind.move && self.pressed) {
+                        if (root.strip == 0) { root.slide(self.mouse-y / 1px, e.modifiers.alt); }
+                        else { root.band-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift, e.modifiers.alt); }
+                    }
+                    if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) { root.active-band = -1; root.release(true); }
+                    if (e.kind == PointerEventKind.cancel) { root.active-band = -1; root.release(false); }
                 }
-                double-clicked => { root.reset(root.strip, i, self.drag-channel); }
+                double-clicked => { root.reset(root.strip, i, -1); }
+            }
+        }
+        // Colour-strip dots: x = hue shift (dotted tether to home), y = luminance, fill = resulting colour,
+        // ring = saturation (clockwise bright for +, counter-clockwise grey for -).
+        for dot[i] in root.dots: Rectangle {
+            visible: root.strip == 1;
+            property <length> mid: (plot.height - 6px) / 2;
+            property <length> home-x: (i + 0.5) / 8 * plot.width;
+            property <length> dot-x: home-x + dot.hue * plot.width / 8;
+            property <length> dot-y: self.mid - dot.lum * (self.mid - 12px);
+            property <bool> hot: root.hot-band == i || root.active-band == i;
+            property <length> r: self.hot ? 6.5px : 5px;
+            property <float> frac: min(0.999, abs(dot.sat));
+            property <length> ring-r: self.r + 4px;
+            property <length> box: 2 * self.ring-r + 6px;
+            x: 0px; y: 0px; width: plot.width; height: plot.height;
+            for k in 8: Rectangle {
+                visible: dot.hue != 0;
+                width: 2px; height: 2px; border-radius: 1px; background: #ffffff55;
+                x: parent.home-x + (parent.dot-x - parent.home-x) * (k + 0.5) / 8 - 1px;
+                y: parent.mid + (parent.dot-y - parent.mid) * (k + 0.5) / 8 - 1px;
+            }
+            if dot.sat != 0 || root.active-band == i: Rectangle {
+                width: parent.ring-r * 2; height: self.width; border-radius: self.width / 2;
+                x: parent.dot-x - self.width / 2; y: parent.dot-y - self.height / 2;
+                border-width: root.active-band == i ? 2.5px : 1.75px; border-color: #ffffff24;
+            }
+            if dot.sat != 0: Path {
+                property <length> rr: parent.ring-r;
+                property <length> half: parent.box / 2;
+                property <float> f: parent.frac;
+                width: parent.box; height: parent.box;
+                x: parent.dot-x - self.width / 2; y: parent.dot-y - self.height / 2;
+                viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+                stroke: dot.sat > 0 ? #ececec : #7d7d7d;
+                stroke-width: root.active-band == i ? 2.5px : 1.75px;
+                MoveTo { x: parent.half / 1px; y: (parent.half - parent.rr) / 1px; }
+                ArcTo {
+                    radius-x: parent.rr / 1px; radius-y: parent.rr / 1px;
+                    sweep: dot.sat > 0; large-arc: parent.f > 0.5;
+                    x: (parent.half + (dot.sat > 0 ? 1 : -1) * parent.rr * Math.sin(parent.f * 1turn)) / 1px;
+                    y: (parent.half - parent.rr * Math.cos(parent.f * 1turn)) / 1px;
+                }
+            }
+            Rectangle {
+                width: parent.r * 2; height: self.width; border-radius: self.width / 2;
+                x: parent.dot-x - parent.r; y: parent.dot-y - parent.r;
+                border-color: Tokens.bg-app; border-width: 1.5px; background: dot.colour;
+            }
+            if dot.text != "" && (root.hot-band == i || root.active-band == i): Text {
+                text: dot.text; color: Tokens.text; font-size: 10.5px; font-family: Tokens.number-font;
+                x: min(parent.dot-x + 12px, plot.width - self.preferred-width - 2px);
+                y: max(2px, parent.dot-y - 22px);
             }
         }
         if root.probe-region >= 0: Rectangle {

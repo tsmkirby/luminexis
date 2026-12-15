@@ -41,9 +41,13 @@ other two are the real app (`lx-app`, Slint, rendering through darktable). Sampl
 
 ![Develop: the v2 design prototype, with the Live wheel, colour-relationship advice, and the tone and colour strips](docs/readme/develop-prototype.png)
 
-| Real app: Develop v2 shell (1920×1080) | Real app: colour touch (3×3 band mix shown at the pointer) |
-|---|---|
-| ![LUMINEXIS Develop in the Slint app](docs/readme/app-develop-1920.png) | ![Colour touch in the Slint app](docs/readme/app-colour-touch.png) |
+| Real app: edits shown on both strips | Real app: colour touch (Red saturation) | Real app: tone touch (Shadows) |
+|---|---|---|
+| ![Tone edits on the tone strip; hue, luminance and saturation edits on the colour strip dots, rings and panel blocks](docs/readme/app-strip-edits.png) | ![Colour touch in progress on the photo](docs/readme/app-colour-touch-edits.png) | ![Tone touch in progress on the photo](docs/readme/app-tone-touch.png) |
+
+The colour strip is manipulated directly: drag a band's dot up or down for luminance, left or right to move its hue
+toward the neighbouring colour, and use the wheel or Shift for saturation (the ring around the dot). Dots and the Colour
+panel's blocks show each band's resulting colour.
 
 ### 3. Touch the photo, see before you set
 Editing happens on the image as much as on sliders:
@@ -106,7 +110,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - a calm right column: the **Live wheel** plus Light, Colour, Rendering, Detail and Optics cards, each summarising what
   changed;
 - a compact **tone strip** (live histogram, five equal-width draggable zones on an even-zone EV axis) and **colour strip** (the photo's hue density, eight
-  evenly spaced draggable bands), side by side;
+  evenly spaced band dots: ↕ luminance, ↔ hue toward the neighbour, wheel saturation), side by side;
 - a full-width **edit river** (scrubbable history with pins and branches);
 - on ultrawide screens (aspect > 1.9), the strips and a **vertical** river move to a left column the same width as the
   right one, and the stage buttons sit centred over the canvas in the top bar.

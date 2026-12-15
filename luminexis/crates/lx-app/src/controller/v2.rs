@@ -4,7 +4,7 @@ use crate::instruments::{AnalysisQueue, Input};
 use crate::photo::{TONE_CONTROLS, tone_edges};
 use crate::revision::RenderReq;
 use crate::worker::{Req, VariantFrame, viewport_fit};
-use crate::{GradeHandle, RiverNode, RollPhoto};
+use crate::{BandDot, GradeHandle, RiverNode, RollPhoto};
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{GradeRange, spec};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Shell {
@@ -23,6 +23,9 @@ pub(super) struct Shell {
     pub before_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     range: Option<(i32, usize, u64)>,
     drag: Option<StripDrag>,
+    colour_drag: Option<ColourDrag>,
+    wheel_pending: Option<usize>,
+    wheel_timer: slint::Timer,
     pub river_preview: Option<RiverPreview>,
     roll: Vec<(PathBuf, Image)>,
     active_photo: Option<usize>,
@@ -66,6 +69,85 @@ struct StripDrag {
     index: usize,
     last_y: f32,
     value: f64,
+}
+
+/// Colour-strip band drag. The direction locks after [`LOCK_PX`]: vertical = luminance, horizontal = hue, and
+/// Shift (any direction) = saturation.
+struct ColourDrag {
+    band: Band,
+    x0: f32,
+    y0: f32,
+    /// One band spacing on the even axis, px. Hue +-100 = one spacing.
+    spacing: f32,
+    lock: Option<MixerChannel>,
+    start: [f64; 3],
+    value: f64,
+}
+
+pub const LOCK_PX: f32 = 5.0;
+const WHEEL_STEP: f64 = 5.0;
+const WHEEL_IDLE: Duration = Duration::from_millis(600);
+
+/// Display hues of the eight bands on the standard colour wheel (as the strip's dots and blocks draw them).
+const BAND_HUES: [f64; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 225.0, 270.0, 315.0];
+
+/// Shift of a band's displayed hue, degrees: a fraction of the way to the neighbouring band in the shift's direction.
+pub(super) fn display_hue_shift(band: usize, v: f64) -> f64 {
+    if v == 0.0 {
+        return 0.0;
+    }
+    let here = BAND_HUES[band];
+    let n = BAND_HUES[(band + if v > 0.0 { 1 } else { 7 }) % 8];
+    let d = if v > 0.0 { (n - here).rem_euclid(360.0) } else { -(here - n).rem_euclid(360.0) };
+    d * v.abs() / 100.0
+}
+
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [u8; 3] {
+    let (s, l) = (s / 100.0, l / 100.0);
+    let a = s * l.min(1.0 - l);
+    let f = |n: f64| {
+        let k = (n + h / 30.0).rem_euclid(12.0);
+        l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    };
+    [f(0.0), f(8.0), f(4.0)].map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// The band's resulting colour: hue shift, saturation and luminance applied to a mid-strength swatch.
+pub(super) fn band_colour(band: usize, hue: f64, sat: f64, lum: f64) -> [u8; 3] {
+    let h = (BAND_HUES[band] + display_hue_shift(band, hue)).rem_euclid(360.0);
+    let s = (80.0 * (1.0 + sat / 100.0)).clamp(0.0, 100.0);
+    let l = (62.0 + lum * 0.22).clamp(12.0, 88.0);
+    hsl_to_rgb(h, s, l)
+}
+
+/// The strip dot and Colour panel block for one band.
+pub(super) fn band_dot(st: &SemanticState, band: Band) -> BandDot {
+    let v = |c| st.mixer(MixerId::new(band, c));
+    let (h, s, l) = (v(MixerChannel::Hue), v(MixerChannel::Sat), v(MixerChannel::Lum));
+    let parts: Vec<String> = [("H", h), ("S", s), ("L", l)]
+        .into_iter()
+        .filter(|(_, x)| *x != 0.0)
+        .map(|(t, x)| format!("{t}{}", format_value_signed(x)))
+        .collect();
+    let [r, g, b] = band_colour(band as usize, h, s, l);
+    BandDot {
+        hue: (h / 100.0) as f32,
+        sat: (s / 100.0) as f32,
+        lum: (l / 100.0) as f32,
+        colour: slint::Color::from_rgb_u8(r, g, b),
+        text: parts.join(" ").into(),
+        short: match parts.len() {
+            0 => "".into(),
+            1 => parts[0].clone().into(),
+            _ => "●".into(),
+        },
+        changed: !parts.is_empty(),
+    }
+}
+
+fn format_value_signed(v: f64) -> String {
+    let t = super::format_mixer(v);
+    t.replace('-', "\u{2212}")
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -129,16 +211,27 @@ impl Controller {
         let c = self.clone();
         ui.on_ribbon_nudge(move |strip, index, channel, dir, fine| {
             c.strip_press(strip, index, channel, 0.0);
+            // Colour strip keys step 5, Alt 1; tone keys keep their control step, Alt a quarter.
             let step = if strip == 0 {
                 let Some(&id) = TONE_CONTROLS.get(index as usize) else {
                     return;
                 };
                 spec(id).step
             } else {
-                1.0
+                5.0
             };
-            c.adjust_strip(f64::from(dir) * step * if fine { 0.25 } else { 1.0 });
+            let fine_k = if strip == 0 { 0.25 } else { 0.2 };
+            c.adjust_strip(f64::from(dir) * step * if fine { fine_k } else { 1.0 });
             c.strip_release(true);
+        });
+        let c = self.clone();
+        ui.on_band_press(move |band, x, y, spacing, shift| c.band_press(band, x, y, spacing, shift));
+        let c = self.clone();
+        ui.on_band_move(move |x, y, shift, fine| c.band_move(x, y, shift, fine));
+        let c = self.clone();
+        ui.on_band_wheel(move |band, dir, fine| {
+            c.band_wheel(band, dir, fine);
+            c.arm_wheel_timer();
         });
         let c = self.clone();
         ui.on_ribbon_reset(move |strip, index, channel| {
@@ -146,11 +239,17 @@ impl Controller {
                 if let Some(id) = TONE_CONTROLS.get(index as usize) {
                     c.control_reset(control_index(*id));
                 }
-            } else if let Some(band) = Band::ALL.get(index as usize) {
-                c.mixer_reset(mixer::index(MixerId::new(
-                    *band,
-                    Self::ribbon_channel(channel),
-                )));
+            } else if let Some(&band) = Band::ALL.get(index as usize) {
+                if channel < 0 {
+                    // Double-click or Delete on a colour-strip band: reset all three of its channels in one edit.
+                    c.edit(|s| {
+                        for ch in MixerChannel::ALL {
+                            s.set_mixer(MixerId::new(band, ch), 0.0);
+                        }
+                    });
+                } else {
+                    c.mixer_reset(mixer::index(MixerId::new(band, Self::ribbon_channel(channel))));
+                }
             }
         });
         let c = self.clone();
@@ -423,6 +522,7 @@ impl Controller {
             || !ui.get_range_on()
             || ui.get_gesture_live()
             || self.inner.borrow().shell.drag.is_some()
+            || self.inner.borrow().shell.colour_drag.is_some()
         {
             self.clear_range();
             return;
@@ -556,7 +656,125 @@ impl Controller {
         }
     }
 
+    /// Press on a colour-strip band's dot. `spacing` is one band's width in px; Shift locks saturation at once.
+    pub fn band_press(&self, band: i32, x: f32, y: f32, spacing: f32, shift: bool) {
+        self.clear_range();
+        self.wheel_flush();
+        if !self.is_loaded() || self.inner.borrow().before_held {
+            return;
+        }
+        let Some(&band) = Band::ALL.get(band as usize) else {
+            return;
+        };
+        let st = self.state();
+        let start = MixerChannel::ALL.map(|c| st.mixer(MixerId::new(band, c)));
+        let lock = shift.then_some(MixerChannel::Sat);
+        self.inner.borrow_mut().shell.colour_drag = Some(ColourDrag {
+            band,
+            x0: x,
+            y0: y,
+            spacing: spacing.max(1.0),
+            lock,
+            start,
+            value: lock.map_or(0.0, |c| start[c as usize]),
+        });
+    }
+
+    /// Pointer move during a colour-strip drag (`x`, `y` in the same space as the press).
+    pub fn band_move(&self, x: f32, y: f32, shift: bool, fine: bool) {
+        let (idx, value) = {
+            let mut i = self.inner.borrow_mut();
+            let Some(drag) = i.shell.colour_drag.as_mut() else {
+                return;
+            };
+            let (dx, dy) = (f64::from(x - drag.x0), f64::from(drag.y0 - y));
+            if drag.lock.is_none() {
+                if dx.hypot(dy) < f64::from(LOCK_PX) {
+                    return;
+                }
+                let channel = if shift {
+                    MixerChannel::Sat
+                } else if dx.abs() > dy.abs() {
+                    MixerChannel::Hue
+                } else {
+                    MixerChannel::Lum
+                };
+                drag.lock = Some(channel);
+                drag.value = drag.start[channel as usize];
+            }
+            let channel = drag.lock.unwrap_or(MixerChannel::Lum);
+            let k = if fine { 0.25 } else { 1.0 };
+            let delta = match channel {
+                MixerChannel::Hue => dx / f64::from(drag.spacing) * 100.0,
+                MixerChannel::Sat => (dx + dy) * 1.2,
+                MixerChannel::Lum => dy * 1.4,
+            };
+            let sp = mixer::spec(MixerId::new(drag.band, channel));
+            drag.value = (drag.start[channel as usize] + delta * k).round().clamp(sp.min, sp.max);
+            (mixer::index(MixerId::new(drag.band, channel)), drag.value)
+        };
+        self.mixer_live(idx, value);
+    }
+
+    /// Mouse wheel over a band: saturation, +-5 per notch (Alt +-1). The edit commits after a short idle.
+    pub fn band_wheel(&self, band: i32, dir: f32, fine: bool) {
+        if !self.is_loaded() || self.inner.borrow().before_held || self.inner.borrow().shell.colour_drag.is_some() {
+            return;
+        }
+        let Some(&b) = Band::ALL.get(band as usize) else {
+            return;
+        };
+        if self.inner.borrow().shell.wheel_pending.is_some_and(|p| p != band as usize) {
+            self.wheel_flush();
+        }
+        let id = MixerId::new(b, MixerChannel::Sat);
+        let sp = mixer::spec(id);
+        let step = if fine { 1.0 } else { WHEEL_STEP };
+        let now = self.state().mixer(id);
+        let value = (now + f64::from(dir.signum()) * step).clamp(sp.min, sp.max);
+        self.inner.borrow_mut().shell.wheel_pending = Some(band as usize);
+        self.mixer_live(mixer::index(id), value);
+    }
+
+    /// Start (or restart) the idle timer that commits a wheel edit. Needs the shared controller.
+    pub(super) fn arm_wheel_timer(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.inner.borrow().shell.wheel_timer.start(slint::TimerMode::SingleShot, WHEEL_IDLE, move || {
+            if let Some(c) = weak.upgrade() {
+                c.wheel_flush();
+            }
+        });
+    }
+
+    /// Commit a pending wheel edit now (idle timeout, or before another gesture starts).
+    pub fn wheel_flush(&self) {
+        let pending = {
+            let mut i = self.inner.borrow_mut();
+            i.shell.wheel_timer.stop();
+            i.shell.wheel_pending.take()
+        };
+        if pending.is_some() {
+            self.commit_current();
+        }
+    }
+
     fn strip_release(&self, commit: bool) {
+        let colour = self.inner.borrow_mut().shell.colour_drag.take();
+        if let Some(drag) = colour {
+            match (commit, drag.lock) {
+                (true, Some(channel)) => {
+                    self.mixer_commit(mixer::index(MixerId::new(drag.band, channel)), drag.value)
+                }
+                (false, Some(_)) => {
+                    let state = self.inner.borrow().history.as_ref().map(|h| h.current());
+                    if let Some(state) = state {
+                        self.apply_state(state);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let drag = self.inner.borrow_mut().shell.drag.take();
         let Some(drag) = drag else {
             return;
@@ -807,5 +1025,31 @@ impl Controller {
         }
         drop(i);
         self.show_roll();
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn display_hue_moves_toward_the_neighbour_band() {
+        // Red +100 reaches orange (30 deg); red -100 reaches magenta (315 deg = -45).
+        assert!((display_hue_shift(0, 100.0) - 30.0).abs() < 1e-9);
+        assert!((display_hue_shift(0, -100.0) + 45.0).abs() < 1e-9);
+        assert!((display_hue_shift(0, 50.0) - 15.0).abs() < 1e-9);
+        assert_eq!(display_hue_shift(3, 0.0), 0.0);
+    }
+
+    #[test]
+    fn band_dot_reports_deltas_and_colour() {
+        let mut st = SemanticState::default();
+        assert!(!band_dot(&st, Band::Red).changed);
+        st.set_mixer(MixerId::new(Band::Red, MixerChannel::Hue), 20.0);
+        st.set_mixer(MixerId::new(Band::Red, MixerChannel::Sat), 35.0);
+        let d = band_dot(&st, Band::Red);
+        assert!(d.changed && d.text == "H+20 S+35" && d.short == "●");
+        assert!((d.sat - 0.35).abs() < 1e-6);
+        assert_ne!(band_colour(0, 0.0, 0.0, 0.0), band_colour(0, 0.0, 0.0, 50.0));
     }
 }
