@@ -71,10 +71,7 @@ stages.
   independent RGB.
   - The parametric curve is a **versioned LUMINEXIS stage composed into the curve LUT** before rgbcurve's own nodes.
   - With the parametric curve at neutral, rgbcurve parity with darktable is unchanged.
-- **Desaturation near clip (owner: filmic-style, 2026-12-15):**
-  - a **"Desaturation near clip" slider** on the curve panel: colour fades as tones approach pure white or black;
-  - the maths is **PORT-DT** of filmic rgb's extreme-luminance saturation formula (`filmicrgb.c:1001-1011`, with
-    `:4528-4532` for the control), checked against darktable fixtures;
-  - it is applied in the same versioned curve stage, after the curve;
-  - neutral = identity, so rgbcurve parity is unchanged;
-  - it composes with the preserve-colour norms and independent RGB.
+- **Desaturation near clip: not part of the tone curve** (owner, 2026-12-15).
+  - It stays where darktable has it: filmic rgb's saturation, available when the Filmic character is active.
+  - A dedicated home elsewhere in LUMINEXIS is to be decided later (open item).
+  - The curve panel keeps only the curve controls and the preserve-colour / RGB options.
