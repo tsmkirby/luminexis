@@ -107,4 +107,6 @@ An unfinished Codex task leaves partial edits and no result file. The fallback a
 ## Agent environment notes
 - Codex sandboxes (Luna, Sol, Terra) cannot see cargo or Python. After each Codex implementation task, a DeepSeek run
   builds and tests the result.
+- **DeepSeek in non-interactive mode can stop to ask** ("say go") or switch language. Every DeepSeek prompt must say
+  "Write and reply only in English. Do not ask for confirmation; you are authorised; implement now."
 - Cursor agents run in PowerShell. Prepend `$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"` for cargo.
