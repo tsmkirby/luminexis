@@ -1,7 +1,7 @@
 //! Display-only instruments derived from the active full-fit frame.
 use crate::photo::{HueAxis, luma, tone_position};
 use crate::worker::PhotoFrame;
-use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
+use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode, xyz_to_oklab, y_to_lstar};
 use lx_chroma::harmony::{HarmonyAnalysis, Wheel, analysis_from_arrays, measure_skin, normalized_wheel};
 use lx_semantic::mixer::{has_colour, sample_ucs};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -41,6 +41,14 @@ pub(crate) fn encoded_rgb(p: Rgba8Pixel) -> [f64; 3] {
 
 pub(crate) fn display_xyz(p: Rgba8Pixel) -> [f32; 3] {
     linear_srgb_to_xyz([p.r, p.g, p.b].map(|c| srgb_decode(f32::from(c) / 255.0)))
+}
+
+pub(crate) fn wheel_context(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> lx_semantic::wheel_map::Context {
+    lx_semantic::wheel_map::Context::from_samples(sampled_pixels(pixels).map(|p| {
+        let xyz = display_xyz(p);
+        let [_, a, b] = xyz_to_oklab(xyz);
+        (y_to_lstar(xyz[1]), [a, b])
+    }))
 }
 
 pub(crate) fn measure_harmony(

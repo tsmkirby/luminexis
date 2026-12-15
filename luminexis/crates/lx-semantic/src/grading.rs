@@ -1,7 +1,7 @@
 //! Native Color Balance RGB grading controls.
 //! darktable src/iop/colorbalancergb.c:63–74 declares the hard ranges.
 //! The slider's 0.5 soft limit (line 1914) is presentation only.
-use crate::{NativeWrite, SemanticState};
+use crate::{NativeWrite, SemanticState, wheel_map};
 
 pub(super) const MODULE: &str = "colorbalancergb";
 
@@ -49,6 +49,83 @@ impl SemanticState {
         self.grades[range as usize].unwrap_or_else(|| self.baseline_grade(range))
     }
 
+    pub fn wheel_handles(&self) -> [wheel_map::Handle; 3] {
+        self.wheel.map_or_else(
+            || {
+                wheel_map::positions(GradeRange::ALL.map(|range| self.grade(range))).map(|grade| {
+                    wheel_map::Handle {
+                        grade,
+                        clamped: false,
+                    }
+                })
+            },
+            |edit| edit.handles,
+        )
+    }
+
+    pub fn wheel_request(&self, range: GradeRange) -> Grade {
+        self.wheel.map_or_else(
+            || self.wheel_handles()[range as usize].grade,
+            |edit| edit.requested[range as usize],
+        )
+    }
+
+    pub fn set_wheel_grade(
+        &mut self,
+        range: GradeRange,
+        grade: Grade,
+        context: Option<&wheel_map::Context>,
+    ) {
+        if !grade.hue.is_finite() || !grade.chroma.is_finite() {
+            return;
+        }
+        let mut requested = GradeRange::ALL.map(|range| self.wheel_request(range));
+        requested[range as usize] = Grade {
+            hue: grade.hue.rem_euclid(360.0),
+            chroma: grade.chroma.clamp(0.0, 1.0),
+            luminance: self.grade(range).luminance,
+        };
+        let solution = wheel_map::solve(requested, context);
+        for (range, native) in GradeRange::ALL.into_iter().zip(solution.native) {
+            self.set_grade(range, native);
+        }
+        self.wheel = Some(wheel_map::WheelEdit {
+            requested,
+            handles: solution.handles,
+        });
+    }
+
+    pub fn reset_wheel_grade(&mut self, range: GradeRange, context: Option<&wheel_map::Context>) {
+        if self.wheel.is_none() {
+            self.reset_grade(range);
+            return;
+        }
+        let baseline = GradeRange::ALL.map(|range| self.baseline_grade(range));
+        let target = wheel_map::positions(baseline)[range as usize];
+        self.set_wheel_grade(range, target, context);
+        let mut native = self.grade(range);
+        native.luminance = target.luminance;
+        self.set_grade(range, native);
+        if self.wheel.is_some_and(|edit| {
+            edit.requested
+                .into_iter()
+                .zip(wheel_map::positions(baseline))
+                .all(|(a, b)| a.chroma == b.chroma && (a.chroma == 0.0 || a.hue == b.hue))
+        }) {
+            for range in GradeRange::ALL {
+                let luminance = self.grade(range).luminance;
+                self.set_grade(
+                    range,
+                    Grade {
+                        luminance,
+                        ..baseline[range as usize]
+                    },
+                );
+            }
+            self.wheel = None;
+        }
+    }
+
     pub fn set_grade(&mut self, range: GradeRange, value: Grade) {
         if [value.luminance, value.chroma, value.hue]
             .iter()
@@ -61,6 +138,13 @@ impl SemanticState {
             chroma: value.chroma.clamp(0.0, 1.0),
             hue: value.hue.clamp(0.0, 360.0),
         };
+        let current = self.grade(range);
+        if current.hue != value.hue || current.chroma != value.chroma {
+            self.wheel = None;
+        } else if let Some(edit) = &mut self.wheel {
+            edit.requested[range as usize].luminance = value.luminance;
+            edit.handles[range as usize].grade.luminance = value.luminance;
+        }
         self.store_grade(
             range,
             (value != self.baseline_grade(range)).then_some(value),
@@ -68,6 +152,7 @@ impl SemanticState {
     }
 
     pub fn reset_grade(&mut self, range: GradeRange) {
+        self.wheel = None;
         self.store_grade(range, None);
     }
 

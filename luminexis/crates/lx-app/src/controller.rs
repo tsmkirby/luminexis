@@ -841,6 +841,7 @@ impl Controller {
                         i.before_img = Some(img.clone());
                         i.live_img = Some(img);
                         i.shell.live_pixels = Some(pixels.clone());
+                        i.shell.wheel_context = Some(Arc::new(crate::instruments::wheel_context(&pixels)));
                         i.shell.before_pixels = Some(pixels);
                         i.last_hash = hash;
                         i.loaded_hash = hash;
@@ -886,6 +887,7 @@ impl Controller {
                     if self.worker.fit() == fit {
                         let mut i = self.inner.borrow_mut();
                         i.before_img = Some(Image::from_rgba8(frame.pixels.clone()));
+                        i.shell.wheel_context = Some(Arc::new(crate::instruments::wheel_context(&frame.pixels)));
                         i.shell.before_pixels = Some(frame.pixels);
                         i.before_float = Some(frame.photo);
                         drop(i);

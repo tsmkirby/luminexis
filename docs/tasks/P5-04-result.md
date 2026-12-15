@@ -144,3 +144,76 @@ $env:PYTHONPATH = 'C:/Dev/ChromaScope/.venv/Lib/site-packages'
      handles, using the measured 3×3 response (Jacobian) per hue.
   3. **Measure at a denser grid only where the residual needs it**, and run the holdout again.
 - The Z 8 RawSpeed failure is noted. The high-efficiency NEFs are already out of scope.
+
+## P5-04b
+
+The wheel work starts with the source hue transform, then fits measured residuals and solves the three zone responses jointly. The original holdout and protection gates apply.
+
+### Source dossier
+
+`colorbalancergb.c:48–50,1129–1167` defines native H as a conventional angle offset by −30° in Filmlight Ych. The grading RGB offset from neutral enters the shadow and highlight slopes and the midtone power at `colorbalancergb.c:729–751`. The opacity masks are evaluated before grading at lines 551–577 and 689–702. `common/colorspaces_inline_conversions.h:978–1011,1072–1086,1122–1132,1189–1197` supplies the source Ych → Yrg → LMS → D65 XYZ conversion. JzAzBz (lines 766–849) and UCS 22 (lines 851–907) are downstream gamut and saturation paths. The bridge residual includes those paths and the display transform. The analytic conversion uses representative CIE L* values of 20, 52.5 and 82.5 for the three baseline zones.
+
+
+### Measurements and refinement
+
+The first joint solve summed each handle's mean zone response. Its ramp holdout missed the direction bound in 268 of 360 settings. Summing in the display wheel plane with regularization reduced the worst ramp error, but most directions still missed. The current model instead sums measured opponent displacements in OKLab at 24 baseline lightness bins, then converts the resulting colors to wheel-plane coordinates. It estimates a six-variable Jacobian in three-by-three two-dimensional blocks. A photo's loaded Fit frame supplies the baseline color and luminance distribution. The grey ramp supplies the displacements.
+
+The native refinement selected 175 hue intervals using a midpoint curvature estimate. The captures are offset 43% into their intervals. Large small-radius errors also motivated a single additional native chroma ring at C=0.035 on the original hue grid. There are 607 native samples. The held-out wheel sweep uses 24 different output angles and the original five radii. The direction and monotonicity checker includes every clamped position.
+
+
+### Held-out bridge result
+
+The ±5° grey-ramp and ±10° photo gates remain open. The solver improved the direction miss count relative to v1 and reduced the worst angular error on the ramp. Photo monotonicity regressed from 57 to 67 decreasing series.
+
+- Grey ramp at 384-pixel Fit — **92/360** directions outside the bound, **3/72** decreasing series, worst error **44.78°**.
+- Seven decodable RAWs at 384-pixel Fit — **454/2,400** measurable directions outside the bound, **67/480** decreasing series, worst error **174.93°**.
+- D850 had no baseline samples above L*=70. The Z 8 failed in RawSpeed before rendering, with the same byte-stream bounds error as P5-04.
+
+The checker compares each direction miss with the original native sweep. It found a single-handle direction witness within the relevant angular bound for 59 of the 92 ramp misses and 428 of the 454 photo misses. A witness establishes the direction at a sampled native setting. It does not establish that setting's requested radius or leakage. The remaining cases lack a witness on the sampled grid. That grid does not prove physical unreachability across all three native handles. The UI marks a reduced radius as clamped when the joint fit reaches a native C=1 bound. The combined 45°/180°/135° full-radius regression exercises that condition. None of the single-handle holdout settings triggered it, and all direction misses remain in the failure count.
+
+### Measured leakage
+
+Each tuple gives the maximum displacement magnitude in measured S/M/H, in OKLab chroma units, over all held-out settings for the indicated handle. Off-diagonal values are leakage. The maxima may come from different settings. A dash indicates an empty zone.
+
+- Ramp — S handle (0.066013, 0.038175, 0.043838), M (0.067540, 0.114443, 0.038087), H (0.065063, 0.110075, 0.091422).
+- D750 — S (0.091781, 0.076595, 0.063710), M (0.105429, 0.110520, 0.029046), H (0.072314, 0.070132, 0.075466).
+- D780 — S (0.070931, 0.032723, 0.018085), M (0.127032, 0.131680, 0.132657), H (0.074744, 0.035732, 0.085421).
+- D850 — S (0.058386, 0.020465, —), M (0.084067, 0.076628, —), H (0.086996, 0.176551, —).
+- Z 5 — S (0.059562, 0.020028, 0.021107), M (0.083774, 0.112303, 0.054458), H (0.067762, 0.060206, 0.107253).
+- Z 6 II — S (0.097823, 0.079687, 0.034087), M (0.099015, 0.109217, 0.056744), H (0.103408, 0.120043, 0.074135).
+- Z 9 — S (0.102492, 0.079848, 0.074587), M (0.084164, 0.132298, 0.106751), H (0.064968, 0.099195, 0.082311).
+- Z f — S (0.114658, 0.147302, 0.048567), M (0.119248, 0.136282, 0.053931), H (0.056149, 0.050239, 0.091315).
+
+The fit targets 0.06 OKLab chroma units at a full wheel radius, weights edited zones at 1.0 and neutral zones at 0.1, and regularizes native chroma at 0.0004. The fixed target and weights are implementation choices. The measured leakage shows that the current color-and-tone model cannot fully compensate for simultaneous grading in the real pixel pipe.
+
+### Approved gates and reproduction
+
+All 63 tests in the existing offline release suite passed. The new combined-handle bound regression passed in the semantic library. The separate corpus and portrait advice tests passed at their prior settings. Advice retains its render-verified tint proposals and continues to check refitted score, neutrals, skin and pixel-identical Preview and Apply. Vectorscope parity matched all 19,198 chromatic samples with exact membership, maximum angle error 5.12e-13° and maximum chroma error 5.00e-13. All eight RAW SHA-256 values matched before and after the sweeps and against the corpus manifest. All runs were headless.
+
+The analytic transform in `lx-semantic/src/wheel_map.rs` uses the GPL-3.0-or-later darktable source registered in [THIRD_PARTY.md](../THIRD_PARTY.md). The binary profile contains LUMINEXIS measurements of the generated ramp and no photo data. Its SHA-256 is `e7fb8c59a33be13d8c25b94737f399e31b76db5fe1ca84987c9d5ff4a36b0982`.
+
+From the repository root in PowerShell, using the Python runtime shown in P5-04:
+
+```powershell
+$fitData = Join-Path (Resolve-Path luminexis/target) 'lx-app-wheel-profile-near-neutral'
+New-Item -ItemType Directory -Force $fitData | Out-Null
+$plan = Join-Path $fitData 'plan.csv'
+& $oraclePython -B tools/chroma_oracle/wheel_fit.py --near-neutral docs/tasks/P5-04-wheel-sweep.csv $plan
+$env:LX_DATA = $fitData
+$env:LX_CALIBRATION_PROFILE = '1'
+$env:LX_CALIBRATION_REFINE = $plan
+cargo test --manifest-path luminexis/Cargo.toml --offline --release -p lx-app --lib calibration_sweep -- --ignored --nocapture
+Remove-Item Env:LX_CALIBRATION_PROFILE, Env:LX_CALIBRATION_REFINE
+& $oraclePython -B tools/chroma_oracle/wheel_fit.py --profile "$fitData/wheel-calibration/tone-response.csv" luminexis/crates/lx-semantic/src/wheel_profile.bin
+
+$env:LX_DATA = Join-Path (Resolve-Path luminexis/target) 'lx-app-wheel-holdout'
+$env:LX_CALIBRATION_INVERSE = '1'
+cargo test --manifest-path luminexis/Cargo.toml --offline --release -p lx-app --lib calibration_sweep -- --ignored --nocapture
+Remove-Item Env:LX_CALIBRATION_INVERSE
+& $oraclePython -B tools/chroma_oracle/wheel_response.py --native docs/tasks/P5-04-wheel-sweep.csv "$env:LX_DATA/wheel-calibration/inverse.csv"
+& $oraclePython -B tools/chroma_oracle/wheel_display.py "$env:LX_DATA/wheel-calibration"
+Remove-Item Env:LX_DATA
+```
+
+The bridge test records the capture and RAW hashes. The separate response checker exits 1 for the failed direction and monotonicity gates. P5-04b writes regenerated native captures under the app data directory and uses the checked-in P5-04 sweep as the refinement input.
+

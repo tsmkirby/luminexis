@@ -115,10 +115,14 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     h.pointer_move(wx + 222.0, wy + 122.0);
     h.pointer_up(wx + 222.0, wy + 122.0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    let grade = lx_semantic::wheel_map::wheel_position(
-        GradeRange::Shadows, h.ctrl.state().grade(GradeRange::Shadows));
-    assert!((grade.chroma - 1.0).abs() < 1e-6);
-    assert!((grade.hue - 90.0).abs() < 1e-5);
+    let state = h.ctrl.state();
+    let requested = state.wheel_request(GradeRange::Shadows);
+    let handle = state.wheel_handles()[GradeRange::Shadows as usize];
+    assert!((requested.chroma - 1.0).abs() < 1e-6);
+    assert!((requested.hue - 90.0).abs() < 1e-5);
+    assert!(handle.grade.chroma > 0.0 && handle.grade.chroma <= requested.chroma);
+    assert_eq!(handle.clamped, handle.grade.chroma < requested.chroma);
+    assert_eq!(h.ui.get_grade_handles().row_data(0).unwrap().clamped, handle.clamped);
     assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
     h.ui.invoke_grade_value(0, 2, "-0.5".into());
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();

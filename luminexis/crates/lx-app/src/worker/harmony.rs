@@ -411,14 +411,14 @@ fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64, amoun
         if factor == 0.0 {
             continue;
         }
-        let mut grade = lx_semantic::wheel_map::wheel_position(range, target.grade(range));
+        let mut grade = lx_semantic::wheel_map::single::wheel_position(range, target.grade(range));
         let (base_x, base_y) = vector(grade.hue, grade.chroma);
         let (x, y) = (base_x + x * factor, base_y + y * factor);
         grade.chroma = x.hypot(y).min(1.0);
         if grade.chroma > 0.0 {
             grade.hue = y.atan2(x).to_degrees().rem_euclid(360.0);
         }
-        target.set_grade(range, lx_semantic::wheel_map::native_position(range, grade));
+        target.set_grade(range, lx_semantic::wheel_map::single::native_position(range, grade));
     }
 }
 

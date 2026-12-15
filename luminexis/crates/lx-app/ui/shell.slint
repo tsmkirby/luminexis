@@ -1,6 +1,6 @@
 import { Tokens } from "tokens.slint";
 
-export struct GradeHandle { x: float, y: float, hue: string, chroma: string, luminance: string }
+export struct GradeHandle { x: float, y: float, hue: string, chroma: string, luminance: string, clamped: bool }
 // One colour-strip band: hue/sat/lum are -1..1 fractions of the +-100 range; colour is the band's resulting colour.
 export struct BandDot { hue: float, sat: float, lum: float, colour: color, text: string, short: string, changed: bool }
 export struct RiverNode {
@@ -245,10 +245,10 @@ export component LiveWheel inherits Rectangle {
                 for handle[n] in root.handles: Rectangle {
                     x: handle.x * 1px - 10px; y: handle.y * 1px - 10px;
                     width: 20px; height: 20px; border-radius: 10px; border-width: 1.5px;
-                    background: Tokens.bg-bar; border-color: hand-focus.has-focus || hit.pressed ? Tokens.focus : Tokens.text-dim;
+                    background: Tokens.bg-bar; border-color: handle.clamped ? Tokens.advice : hand-focus.has-focus || hit.pressed ? Tokens.focus : Tokens.text-dim;
                     accessible-role: button;
-                    accessible-label: n == 0 ? "Shadows grading" : n == 1 ? "Midtones grading" : "Highlights grading";
-                    Text { text: n == 0 ? "S" : n == 1 ? "M" : "H"; color: Tokens.text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                    accessible-label: (n == 0 ? "Shadows grading" : n == 1 ? "Midtones grading" : "Highlights grading") + (handle.clamped ? ", clamped" : "");
+                    Text { text: (n == 0 ? "S" : n == 1 ? "M" : "H") + (handle.clamped ? "!" : ""); color: handle.clamped ? Tokens.advice : Tokens.text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
                     hand-focus := FocusScope {
                         enabled: root.enabled;
                         key-pressed(e) => {
@@ -302,6 +302,9 @@ export component LiveWheel inherits Rectangle {
                     }
                 }
             }
+        }
+        if root.handles.length == 3 && (root.handles[0].clamped || root.handles[1].clamped || root.handles[2].clamped): Text {
+            text: "! Clamped to available grading range"; color: Tokens.advice; font-size: 11px;
         }
         for row in 2: HorizontalLayout {
             spacing: 4px;

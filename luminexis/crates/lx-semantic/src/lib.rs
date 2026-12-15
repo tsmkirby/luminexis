@@ -278,6 +278,7 @@ pub struct SemanticState {
     values: [f64; 10],
     mixer: [f64; mixer::COUNT],
     grades: [Option<Grade>; 3],
+    wheel: Option<wheel_map::WheelEdit>,
     character: RenderingCharacter,
     loaded_character: RenderingCharacter,
     rendering: BTreeMap<&'static str, f64>,
@@ -295,7 +296,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
-            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], character: RenderingCharacter::default(),
+            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
             baseline: Baseline::default(), version: 0,
