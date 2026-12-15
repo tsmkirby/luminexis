@@ -19,3 +19,7 @@ Changes stayed within `ports/lx-op-colorbalancergb/`, `ports/lx-op-rgbcurve/`, a
 ## Remaining work / blocker
 
 The requested `p460` capture bin is not implemented, so plan cases have not been captured into either fixture directory. Consequently the committed piece data has not been checked against the shipped struct size/alignment, no gate-1 or zero-tolerance gate-2 fixture tests exist, and no `lx-par` thread-invariance comparison has been run. The existing image fixtures are insufficient to establish exact shipped-object parity for the listed departures. No tolerances were loosened.
+
+## Follow-up implementation
+
+Capture is the first milestone. Both dossiers and the porting guide were read before editing. One read-only git status command ran before the task file was opened. This conflicted with the task's no-git rule.

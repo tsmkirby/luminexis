@@ -207,6 +207,33 @@ gesture weights. With no coloured probe it falls back to cyan 0.5 and blue 0.5. 
 band to that value and leaves the others. `aqua` is cyan and `purple` is lavender. `sat 500` and `less saturation`
 stay Basic Saturation.
 
+## Live wheel calibration
+
+The cloud uses the sampled encoded sRGB Fit pixels shown on the canvas. The angle is the ChromaScope standard wheel,
+with red at the top and clockwise increase. The plotted radius is OKLab chroma. Manual handles and advice markers use
+the same angle convention, with radius expressed as a fraction of the available measured shift in that direction.
+
+`lx-semantic/src/wheel_map_v1.rs` stores the three measured grey-ramp meshes. Each mesh has native hue knots at 15°
+spacing and native chroma levels 0.1, 0.25, 0.5, 0.75 and 1.0, with the neutral response as the origin. Displacement
+is the paired mean wheel-plane change in the matching baseline CIE L* zone. The cuts are 35 and 70. The mapping
+interpolates each cell as two triangles above native C=0.1, with radial interpolation between neutral and the first
+measured ring. For each direction it uses the contiguous response interval from the origin,
+then inverts the requested fraction of that interval to native H/C. If multiple native settings predict the same
+result, inversion starts with the lower-chroma cells.
+
+The native semantic state and saved edits retain the full grading field ranges. The calibrated outer ring selects the
+reachable edge of the measured response for that hue. Some native full-chroma outputs collapse through the display
+transform, so the reachable edge can occur below native chroma 1.0. The grey ramp is the reference. Other mappers,
+already graded photos, and changes in a photo's hue or lightness distribution can produce a different response.
+The raw sweep and held-out gate results are recorded in [P5-04-result.md](../tasks/P5-04-result.md).
+
+Harmony advice tests bounded variants of each ranked oracle action through the normal full-Fit render path. The
+search refits the chosen relationship independently on each candidate. Auto pins its baseline best relationship for
+that comparison. Hue and selective saturation use the Color Mixer, with uniform, single-band and unequal band profiles.
+Missing-node accents and tints use the calibrated S/M/H transfer. The worker checks the reference grey ramp and the
+photo's sampled neutral and colour-based skin candidates. The card displays only a qualifying result and reuses its
+encoded frame on hover. Apply commits the same semantic values to history.
+
 ## Calibration data (P2-03, Nikon D750 NEF, Fit 1200, linear Rec.2020)
 Mean EV change of luma over a region chosen by baseline scene luminance (tap `pre:channelmixerrgb`, EV from 1.0). `scene` = the
 module gain at that tap, `display` = after sigmoid. Provisional weights unchanged; "design" = binding gains at +100.
