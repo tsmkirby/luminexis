@@ -176,5 +176,8 @@ Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its r
     ±60°. The real app's mapping to darktable (`lx-semantic` mixer → colorequal hue) must follow, calibrated like the
     wheel.
   - **App build:** queued after priority 1 (P5-09/P5-04), as one item, under the serial rule.
-  - **Open question for the owner:** on the photo, colour touch stays drag ↔ = saturation, Ctrl = hue,
-    Shift = luminance, unless the owner wants it to mirror the strip.
+  - **Photo gestures stay as they are** (owner, 2026-12-15):
+    - on the photo, drag ↕ = tone and drag ↔ = saturation, with Ctrl = hue, Shift = luminance and Shift ↕ = curve;
+    - the reason: when editing the photo directly, tone is the most frequent adjustment and saturation the next;
+    - the strip's mapping (↕ luminance, ↔ hue, wheel saturation) suits manipulating a band's position, so the two
+      deliberately differ.
