@@ -158,7 +158,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
 | colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
-| RCD demosaic | **bit-exact** (all 12 stage planes, every lane of every capture, both thread modes; shipped fast-math trees and the CPU's `rcpps` table transcribed); 69 ms vs dt 43 ms (SSE tile kernel next) |
+| RCD demosaic | **bit-exact and faster than darktable**: all stage planes and capture lanes at tolerance 0, both thread modes; SSE tile kernel reproduces the shipped vector lanes; **38.5 ms** vs darktable's best 43 ms (Sol P4-58) |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 

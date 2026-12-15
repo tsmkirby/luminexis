@@ -40,6 +40,27 @@
 
 use crate::fc;
 use crate::ppg::demosaic_ppg;
+use crate::simd::Kernel;
+
+// Each packed row body returns its starting point for the shared scalar cleanup.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! packed {
+    ($kernel:expr, $call:ident($($args:expr),*), $scalar:expr) => {
+        if let Some(kernel) = $kernel {
+            kernel.$call($($args),*)
+        } else {
+            $scalar
+        }
+    };
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+macro_rules! packed {
+    ($kernel:expr, $call:ident($($args:expr),*), $scalar:expr) => {{
+        let _ = $kernel;
+        $scalar
+    }};
+}
 
 /// `DT_RCD_TILESIZE` (common/darktable.h:265).
 pub const TILESIZE: usize = 112;
@@ -50,14 +71,14 @@ pub const MARGIN: usize = 9;
 /// `RCD_TILEVALID` (rcd.c:70).
 pub const TILEVALID: usize = TILESIZE - 2 * BORDER;
 
-const W1: usize = TILESIZE;
-const W2: usize = 2 * TILESIZE;
-const W3: usize = 3 * TILESIZE;
-const W4: usize = 4 * TILESIZE;
+pub(crate) const W1: usize = TILESIZE;
+pub(crate) const W2: usize = 2 * TILESIZE;
+pub(crate) const W3: usize = 3 * TILESIZE;
+pub(crate) const W4: usize = 4 * TILESIZE;
 /// `eps` (rcd.c:77).
-const EPS: f32 = 1e-5;
+pub(crate) const EPS: f32 = 1e-5;
 /// `epssq` (rcd.c:78).
-const EPSSQ: f32 = 1e-10;
+pub(crate) const EPSSQ: f32 = 1e-10;
 /// `DT_RCD_TILESIZE - 8`: the `bufferV` row length (rcd.c:183).
 const VBUF: usize = TILESIZE - 8;
 
@@ -289,7 +310,7 @@ fn hp7_h(c: &[f32], indx: usize, off: usize, body_cols: usize) -> f32 {
 /// stride.
 #[inline]
 fn hp7_h_group(c: &[f32], indx: usize) -> [f32; 4] {
-    debug_assert!(indx >= 3 && indx + 6 <= c.len());
+    debug_assert!(indx >= 3 && indx + 6 < c.len());
     let t0 = hp7_h_lane::<0>(
         c[indx - 3], c[indx - 2], c[indx - 1], c[indx], c[indx + 1], c[indx + 2], c[indx + 3],
     );
@@ -573,7 +594,7 @@ pub(crate) fn div(a: f32, b: f32) -> f32 {
 #[inline]
 fn div_rcp(a: f32, b: f32) -> f32 {
     debug_assert!(b > 0.0 && b.is_finite());
-    let r = crate::sse_rcp::reciprocal(b);
+    let r = crate::rcp_table::rcpss_pos(b);
     a * crate::rcp_table::newton(b, r)
 }
 
@@ -823,6 +844,7 @@ pub fn trace_one_tile(
         num_vertical,
         num_horizontal,
         &mut dump,
+        Kernel::detect(),
     );
     dump
 }
@@ -956,6 +978,7 @@ fn rcd_demosaic_tiled(
         rest = tail;
     }
 
+    let kernel = Kernel::detect();
     let workers = lx_par::threads().min(num_vertical).max(1);
     let bands = &bands;
     if workers == 1 {
@@ -963,7 +986,7 @@ fn rcd_demosaic_tiled(
         for (tv, band) in slices.iter_mut().enumerate() {
             run_band_with(
                 &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height, filters,
-                scaler, revscaler,
+                scaler, revscaler, kernel,
             );
         }
         return;
@@ -1001,7 +1024,7 @@ fn rcd_demosaic_tiled(
                     };
                     run_band_with(
                         &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height,
-                        filters, scaler, revscaler,
+                        filters, scaler, revscaler, kernel,
                     );
                 }
             });
@@ -1031,11 +1054,12 @@ fn run_band_with(
     filters: u32,
     scaler: f32,
     revscaler: f32,
+    kernel: Option<Kernel>,
 ) {
     for th in 0..num_horizontal {
         run_tile(
             s, band, band_first, input, width, height, filters, scaler, revscaler, tv, th, num_vertical,
-            num_horizontal, NoTrace,
+            num_horizontal, NoTrace, kernel,
         );
     }
 }
@@ -1062,6 +1086,7 @@ fn run_tile<T: Sink>(
     num_vertical: usize,
     num_horizontal: usize,
     mut trace: T,
+    kernel: Option<Kernel>,
 ) {
     let row_start = tv * TILEVALID;
     let row_end = (row_start + TILESIZE).min(height);
@@ -1097,7 +1122,27 @@ fn run_tile<T: Sink>(
         let c1 = fc(filters, row as i64, col_start as i64 + 1);
         let mut indx = (row - row_start) * TILESIZE;
         let mut in_indx = row * width + col_start;
-        for _col in col_start..col_end {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let written = if let Some(kernel) = kernel {
+            let planes = match (c0.min(2), c1.min(2)) {
+                (0, 1) | (1, 0) => Some((&mut s.r0, &mut s.r1)),
+                (0, 2) | (2, 0) => Some((&mut s.r0, &mut s.r2)),
+                (1, 2) | (2, 1) => Some((&mut s.r1, &mut s.r2)),
+                _ => None,
+            };
+            planes.map_or(0, |(a, b)| kernel.populate(
+                &input[in_indx..in_indx + tile_cols],
+                [&mut s.cfa[indx..], &mut a[indx..], &mut b[indx..]],
+                revscaler,
+            ))
+        } else {
+            0
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let written = 0;
+        indx += written;
+        in_indx += written;
+        for _col in col_start + written..col_end {
             let v = safe_in(input[in_indx], revscaler);
             s.cfa[indx] = v;
             // `cfa[indx] = rgb[c0][indx] = rgb[c1][indx] = _safe_in(in[in_indx], revscaler)`
@@ -1125,10 +1170,12 @@ fn run_tile<T: Sink>(
     let mut buffer_v = [[0.0f32; VBUF]; 3];
 
     // Step 1.1 (rcd.c:184-191): rows 3 and 4, `row < MIN(tileRows - 3, 5)`.
+    let vh_cols = tile_cols.saturating_sub(8);
     let step11_end = tile_rows.saturating_sub(3).min(5);
     for row in 3..step11_end {
         let base = row * TILESIZE;
-        for col in 4..tile_cols.saturating_sub(4) {
+        let written = packed!(kernel, vertical(&s.cfa, base, vh_cols, &mut buffer_v[row - 3]), 0);
+        for col in 4 + written..4 + vh_cols {
             let indx = base + col;
             buffer_v[row - 3][col - 4] = hp7_v(&s.cfa, indx);
         }
@@ -1147,7 +1194,7 @@ fn run_tile<T: Sink>(
     let (mut v0, mut v1, mut v2) = (0usize, 1usize, 2usize);
     for row in 4..tile_rows.saturating_sub(4) {
         let base = row * TILESIZE;
-        let mut col = 3usize;
+        let mut col = packed!(kernel, horizontal(&s.cfa, base, body_cols, &mut buffer_h), 0) + 3;
         while col < body_end {
             buffer_h[col - 3..col + 1].copy_from_slice(&hp7_h_group(&s.cfa, base + col));
             col += 4;
@@ -1156,11 +1203,16 @@ fn run_tile<T: Sink>(
             buffer_h[col - 3] = hp7_h(&s.cfa, base + col, col - 3, body_cols);
             col += 1;
         }
-        for col in 4..tile_cols.saturating_sub(4) {
-            let indx = (row + 1) * TILESIZE + col;
-            buffer_v[v2][col - 4] = hp7_v(&s.cfa, indx);
+        let next = (row + 1) * TILESIZE;
+        let written = packed!(kernel, vertical(&s.cfa, next, vh_cols, &mut buffer_v[v2]), 0);
+        for col in 4 + written..4 + vh_cols {
+            buffer_v[v2][col - 4] = hp7_v(&s.cfa, next + col);
         }
-        for col in 4..tile_cols.saturating_sub(4) {
+        let written = packed!(kernel, vh(
+            [&buffer_v[v0], &buffer_v[v1], &buffer_v[v2]], &buffer_h,
+            &mut s.vh[base + 4..base + 4 + vh_cols]
+        ), 0);
+        for col in 4 + written..4 + vh_cols {
             let indx = row * TILESIZE + col;
             // gcc groups the three-term sums right-nested: `V2 + (V1 + V0)` and
             // `h2 + (h3 + h4)`, not the source's left-associative `V0 + V1 + V2`
@@ -1183,8 +1235,10 @@ fn run_tile<T: Sink>(
         let mut lp = indx / 2;
         // Two cells of this row's loop take `bb 115`'s tree instead - see `lpf_epilogue_cells`.
         let (epi_first, epi_last) = lpf_epilogue_cells(tile_cols, start);
-        let mut cell = 0usize;
-        for _ in (start..tile_cols.saturating_sub(2)).step_by(2) {
+        let mut cell = packed!(kernel, low_pass(&s.cfa, indx, epi_first, &mut s.pq), 0);
+        indx += cell * 2;
+        lp += cell;
+        for _ in (start + 2 * cell..tile_cols.saturating_sub(2)).step_by(2) {
             s.pq[lp] = if cell >= epi_first && cell < epi_last {
                 lpf_epilogue(&s.cfa, indx)
             } else {
@@ -1201,8 +1255,15 @@ fn run_tile<T: Sink>(
     for row in 4..tile_rows.saturating_sub(4) {
         let start = 4 + (fc(filters, row as i64, 0) & 1);
         let mut indx = row * TILESIZE + start;
+        let written = packed!(
+            kernel,
+            green(&s.cfa, &s.pq, &s.vh, &mut s.r1, indx,
+                  tile_cols.saturating_sub(4 + start).div_ceil(2)),
+            0
+        );
+        indx += 2 * written;
         let mut lpindx = indx / 2;
-        for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
+        for _ in (start + 2 * written..tile_cols.saturating_sub(4)).step_by(2) {
             let cfai = s.cfa[indx];
             // The four cardinal gradients are gcc `.REDUC_PLUS` vectors, so they do not carry
             // the source's left-associative `eps + a + b + c + d` order (`grad4`).
@@ -1267,8 +1328,15 @@ fn run_tile<T: Sink>(
     for row in 3..tile_rows.saturating_sub(3) {
         let base = row * TILESIZE;
         let mut indx = base + 3;
+        let written = packed!(
+            kernel,
+            diagonal_hp(&s.cfa, indx, tile_cols.saturating_sub(6).div_ceil(2),
+                        &mut s.p_cd, &mut s.q_cd),
+            0
+        );
+        indx += 2 * written;
         let mut indx2 = indx / 2;
-        for _ in (3..tile_cols.saturating_sub(3)).step_by(2) {
+        for _ in (3 + 2 * written..tile_cols.saturating_sub(3)).step_by(2) {
             s.p_cd[indx2] = sqrf(hp7(
                 s.cfa[indx - W3 - 3],
                 s.cfa[indx - W1 - 1],
@@ -1307,8 +1375,11 @@ fn run_tile<T: Sink>(
         // two-cell epilogue and `bb 88`'s scalar tail pair the lower two (see `q_stat_epilogue`).
         // `P_Stat` is the same value in all three shapes, so it needs no arm.
         let body_cells = q_stat_body_cells(tile_cols, start);
-        let mut cell = 0usize;
-        for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
+        let mut cell = packed!(kernel, pq(&s.p_cd, &s.q_cd, &mut s.pq, indx, body_cells), 0);
+        indx2 += cell;
+        indx3 += cell;
+        indx4 += cell;
+        for _ in (start + 2 * cell..tile_cols.saturating_sub(4)).step_by(2) {
             let p_stat = EPSSQ.max(s.p_cd[indx3] + s.p_cd[indx2] + s.p_cd[indx4 + 1]);
             let q = if cell < body_cells {
                 q_stat_body(s.q_cd[indx3 + 1], s.q_cd[indx2], s.q_cd[indx4])
@@ -1333,10 +1404,18 @@ fn run_tile<T: Sink>(
         // one read serves the whole row.
         let c = 2 - fc(filters, row as i64, start as i64);
         let mut indx = row * TILESIZE + start;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let plane = if c == 0 { &mut s.r0 } else { &mut s.r2 };
+        let written = packed!(
+            kernel,
+            opposite(&s.pq, &s.r1, plane, indx, tile_cols.saturating_sub(4 + start).div_ceil(2)),
+            0
+        );
+        indx += 2 * written;
         let mut pqindx = indx / 2;
         let mut pqindx2 = (indx - W1 - 1) / 2;
         let mut pqindx3 = (indx + W1 - 1) / 2;
-        for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
+        for _ in (start + 2 * written..tile_cols.saturating_sub(4)).step_by(2) {
             let pq_central = s.pq[pqindx];
             // `quarter4`'s four arguments are the taps in the order the sum is paired:
             // `(a + b) + (d + c)`. gcc's tree is `(pq2+1 + pq2) + (pq3+1 + pq3)`
@@ -1404,7 +1483,14 @@ fn run_tile<T: Sink>(
     for row in 4..tile_rows.saturating_sub(4) {
         let start = 4 + (fc(filters, row as i64, 1) & 1);
         let mut indx = row * TILESIZE + start;
-        for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
+        let written = packed!(
+            kernel,
+            at_green(&s.vh, &s.r1, [&mut s.r0, &mut s.r2], indx,
+                     tile_cols.saturating_sub(4 + start).div_ceil(2)),
+            0
+        );
+        indx += 2 * written;
+        for _ in (start + 2 * written..tile_cols.saturating_sub(4)).step_by(2) {
             let vh_central = s.vh[indx];
             // gcc's tree is `(nw + ne) + (se + sw)`; `quarter4(a, b, c, d)` is `(a + b) + (d + c)`
             // (`cref/probe/forest.py --bb 65`).
@@ -1469,7 +1555,14 @@ fn run_tile<T: Sink>(
     for row in first_vertical..last_vertical {
         let o_base = (row - band_start) * width * 4;
         let t_base = (row - row_start) * TILESIZE;
-        for col in first_horizontal..last_horizontal {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let plane_start = t_base + first_horizontal - col_start;
+        let written = packed!(kernel, write(
+            [&s.r0[plane_start..], &s.r1[plane_start..], &s.r2[plane_start..]],
+            &mut band[o_base + first_horizontal * 4..o_base + last_horizontal * 4],
+            scaler
+        ), 0);
+        for col in first_horizontal + written..last_horizontal {
             let idx = t_base + col - col_start;
             let o_idx = o_base + col * 4;
             band[o_idx] = scaler * s.r0[idx].max(0.0);
@@ -1477,5 +1570,101 @@ fn run_tile<T: Sink>(
             band[o_idx + 2] = scaler * s.r2[idx].max(0.0);
             band[o_idx + 3] = 0.0;
         }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_matches_scalar_on_every_tile_lane() {
+        let Some(kernel) = Kernel::detect() else {
+            eprintln!("SSE reciprocal table differs from the oracle or SSE is unavailable");
+            return;
+        };
+
+        let filters = [0x94949494, 0x16161616, 0x61616161, 0x49494949];
+        let widths = TILESIZE - 20;
+        // All reachable last-tile widths, all Bayer phases, and bottom-edge
+        // heights. Use the configured pool so the comparison also runs on workers.
+        lx_par::par_index(filters.len() * widths, 0, |case| {
+            let filters = filters[case / widths];
+            let width = 21 + case % widths;
+            let height = if width % 2 == 0 { TILESIZE } else { width };
+            let mut seed = 0x3920_6801u32 + case as u32;
+            let input: Vec<_> = (0..width * height)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match seed & 15 {
+                        0 => -1.0,
+                        1 => -0.0,
+                        2 => 1e-12,
+                        _ => (seed >> 8) as f32 / 4194304.0,
+                    }
+                })
+                .collect();
+            let render = |backend| {
+                let mut trace = TraceDump::new();
+                let mut band = vec![0.0; width * (height - MARGIN) * 4];
+                run_tile(
+                    &mut Scratch::new(),
+                    &mut band,
+                    MARGIN,
+                    &input,
+                    width,
+                    height,
+                    filters,
+                    2.078125,
+                    1.0 / 2.078125,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &mut trace,
+                    backend,
+                );
+                (trace, band)
+            };
+            let (scalar, scalar_out) = render(None);
+            let (simd, simd_out) = render(Some(kernel));
+            let assert_plane = |plane: &str, a: &[f32], b: &[f32]| {
+                assert_eq!(a.len(), b.len(), "{plane}");
+                for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{plane} lane {i}, {width}x{height}, filters {filters:#x}: {a} vs {b}"
+                    );
+                }
+            };
+            // Compare the high pass itself, before the EPS clamp and the VH ratio.
+            let row = 4 * TILESIZE;
+            let body_cols = hp7_h_body_cols(width);
+            let mut expected = [0.0; TILESIZE];
+            let mut actual = [0.0; TILESIZE];
+            for off in (0..body_cols).step_by(4) {
+                expected[off..off + 4].copy_from_slice(&hp7_h_group(&scalar.cfa, row + off + 3));
+            }
+            kernel.horizontal(&scalar.cfa, row, body_cols, &mut actual);
+            assert_plane("horizontal high pass", &expected, &actual);
+            for (name, a, b) in [
+                ("cfa", &scalar.cfa, &simd.cfa),
+                ("vh", &scalar.vh, &simd.vh),
+                ("lpf", &scalar.lpf, &simd.lpf),
+                ("g", &scalar.g, &simd.g),
+                ("pcd", &scalar.pcd, &simd.pcd),
+                ("qcd", &scalar.qcd, &simd.qcd),
+                ("pq", &scalar.pq, &simd.pq),
+                ("r0a", &scalar.r0a, &simd.r0a),
+                ("r2a", &scalar.r2a, &simd.r2a),
+                ("r0", &scalar.r0, &simd.r0),
+                ("r1", &scalar.r1, &simd.r1),
+                ("r2", &scalar.r2, &simd.r2),
+            ] {
+                assert_plane(name, a, b);
+            }
+            assert_plane("output", &scalar_out, &simd_out);
+        });
     }
 }

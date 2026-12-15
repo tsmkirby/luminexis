@@ -6,7 +6,7 @@ Two things are known from `cref/probe/rcptable.c` (which proved them against the
 2. every `RCP` entry has exponent field 126, i.e. the table's value lies in `[0.5, 1)`.
 
 So `rcpss(x)` for a *positive normal* `x` is `mant_table[mantissa >> 12] | ((253 - exp) << 23)` -
-no branches, no sign handling, one table read. Both call sites in `rcd.c` that the shipped object
+with an underflow check for exponent fields 253 and 254. Both call sites in `rcd.c` that the shipped object
 divides with `rcpps` (`V_Stat / (V_Stat + H_Stat)` and `P_Stat / (P_Stat + Q_Stat)`) have a
 denominator that is a sum of two `fmaxf(..., epssq)` results, hence a positive normal float, so the
 fast path covers every lane those statements visit.
@@ -53,7 +53,7 @@ const MANT: [u32; 2048] = [
 '''
 
 FAST = '''
-/// `rcpss(x)` for a positive normal `x`: the instruction's estimate, branch-free.
+/// `rcpss(x)` for a positive normal `x`: including the hardware's flush to zero on underflow.
 ///
 /// Derived from [`rcpss`] rather than assumed: that function returns
 /// `RCP[mantissa >> 12] * 2^-e(x)`, and every `RCP` entry has exponent 126, so the result's
@@ -63,6 +63,9 @@ FAST = '''
 pub(crate) fn rcpss_pos(x: f32) -> f32 {
     let bits = x.to_bits();
     let exp = bits >> 23; // no sign, so no mask needed
+    if exp >= 253 {
+        return 0.0;
+    }
     let idx = ((bits >> 12) & 0x7ff) as usize;
     f32::from_bits(MANT[idx] | ((253 - exp) << 23))
 }

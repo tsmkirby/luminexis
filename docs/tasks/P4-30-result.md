@@ -1239,3 +1239,52 @@ A pool-width sweep of the tile-only `poolbench` also missed the target: among 4,
 24, 28, 32, 40 and 44 workers, 28 was fastest at 62.9 ms for the tile region (66.4 ms including
 the PPG ring); 24 workers measured 65.2 ms for tiles. The default full-call benchmark is therefore
 not just dominated by PPG or a poor choice of pool width. The remaining gap is in the tile kernel.
+
+## P4-58: RCD tile kernel in SSE
+
+Implemented and verified at tolerance 0. The scalar kernel is the reference and fallback.
+The SSE path handles the tile stages, including sample population and RGB writeback.
+The port keeps its scalar cleanup for incomplete groups and the lane-keyed epilogues.
+
+The same-session scalar baseline was 70.5 ms pooled p50 (65.6 ms minimum) and 814.6 ms
+single-thread p50. The shipped object at `17e30..17f46` runs four distinct trees and packs them
+with `unpcklps` / `movlhps`. The new kernel evaluates those trees across columns. GIMPLE bb 112
+supplies the low-pass deinterleave masks, bb 82 and 127 the ratio bodies, and bb 101, 72, 74, 65
+and 67 the interpolation trees. The packed Newton step follows `181a4..181b9`.
+
+The previous SSE check compared against a positive-normal shortcut that omitted underflow for
+exponent fields 253 and 254. The table now returns zero in those bins, in agreement with
+`cref/probe/rcptable.c`, so the Intel backend passes the exhaustive packed check. The scalar
+fallback remains table-driven. The first packed build passed the every-lane scalar comparison
+and ran in 42.8 ms pooled p50.
+
+Both release runs of `cargo test --release --offline` passed with `LX_THREADS=1` and with the
+variable unset. The two gate-2 assertions reported 0 of 8,294,400 reconstructed lanes off
+(maximum 0 ULP) and exact SHA-256 digests on 33 of 33 served fixtures. Thread invariance passed
+on 1,048,800 output lanes. The new SIMD/scalar test compares the horizontal high-pass body,
+all 12 stage planes and every output lane over 368 synthetic tile cases. It covers all four
+Bayer phases and last-tile widths from 21 through 112. The test ran serially and on pool workers.
+
+The tracepatch harness compared 30,314,340 lanes across full tiles of all nine windowed captures
+in each environment. Each of the 12 planes had zero mismatches.
+
+```
+plane             LX_THREADS=1    default
+cfa                          0          0
+VH_Dir                       0          0
+low pass                     0          0
+green at R/B                 0          0
+P_CDiff_Hpf                  0          0
+Q_CDiff_Hpf                  0          0
+PQ_Dir                       0          0
+red at blue                  0          0
+blue at red                  0          0
+final red                    0          0
+final green                  0          0
+final blue                   0          0
+```
+
+The final build measured **40.5, 38.4 and 38.2 ms pooled p50** (39.3, 36.7 and 37.0 ms minima)
+at 5976x3984, meeting the 43 ms target in all three runs. Single-thread p50 was 498.1, 479.1 and
+481.9 ms. These are Windows x86-64 timings from the existing `bench` example, using its warmup
+and five timed iterations per mode.

@@ -41,7 +41,7 @@ pub mod basics;
 pub mod ppg;
 pub mod rcd;
 #[allow(unsafe_code)]
-mod sse_rcp;
+mod simd;
 mod rcp_table;
 
 /// `DT_DEMOSAIC_XTRANS` (DM:52).

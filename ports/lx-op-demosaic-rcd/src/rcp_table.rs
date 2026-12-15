@@ -270,7 +270,7 @@ const MANT: [u32; 2048] = [
     0x004000, 0x003800, 0x003000, 0x002800, 0x002000, 0x001800, 0x001000, 0x000800,
 ];
 
-/// `rcpss(x)` for a positive normal `x`: the instruction's estimate, branch-free.
+/// `rcpss(x)` for a positive normal `x`: including the hardware's flush to zero on underflow.
 ///
 /// Derived from [`rcpss`] rather than assumed: that function returns
 /// `RCP[mantissa >> 12] * 2^-e(x)`, and every `RCP` entry has exponent 126, so the result's
@@ -280,6 +280,9 @@ const MANT: [u32; 2048] = [
 pub(crate) fn rcpss_pos(x: f32) -> f32 {
     let bits = x.to_bits();
     let exp = bits >> 23; // no sign, so no mask needed
+    if exp >= 253 {
+        return 0.0;
+    }
     let idx = ((bits >> 12) & 0x7ff) as usize;
     f32::from_bits(MANT[idx] | ((253 - exp) << 23))
 }

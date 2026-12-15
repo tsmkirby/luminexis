@@ -73,7 +73,7 @@ Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called r
 | Base curve | 55/74, exposure-fusion residual | P4-53 (DeepSeek) |
 | highlights | segmentation, guided laplacian, inpaint and LCh not ported; GPU twin on clipped images | P4-55 (DeepSeek); P4-44 (Grok) |
 | colorin, colorout | lcms2 fallback / proofing not ported; colorin Canon R6 matrix residual (4 elements) | P4-56 (Sol plan), then port |
-| RCD | 81 ms vs 43 ms; no GPU twin | P4-51 |
+| RCD | ~~81 ms vs 43 ms~~ **38.5 ms, exact (closed)**; no GPU twin yet | P4-51 GPU part |
 | channelmixerrgb, toneequal | GPU twins | P4-44 (Grok) |
 | flip, crop, gamma, finalscale, colorout, Filmic | GPU twins | after P4-54 |
 | sigmoid, colorbalancergb (CPU) | 73 ms vs 16 / 434 ms vs 18 (the GPU twins meet the bar; CPU fallback speed) | after the exact ports |
