@@ -70,3 +70,12 @@ The production UI writes canonical semantic state; the engine owns pixel operati
   so the edit can be judged on the real photo. The affected-range view is **opt-in** through a **Range** toggle (Q), and
   only when hovering a strip, never during a drag.
 - **For the Slint app:** apply the same changes to P4-08's colour touch (Shift/Alt swap, no drag mask) in the v2 rebuild.
+- **The edit river is a real river** (owner: "the edit river is supposed to be where the strips are"):
+  - **Placement:** a full-width band directly under the photo, beneath the compact tone and colour strips.
+  - **Shape:** time flows left to right along a winding channel. Each edit is a node; the path up to the current state
+    is lit; snapshots are amber pins.
+  - **Branches:** returning to an earlier point and editing forks the old path into a dashed side channel. It is kept,
+    never lost, and clicking it switches the branches.
+  - **Scrubbing** anywhere along the river previews that state on the photo, with a floating thumbnail; click returns
+    to it.
+  - The photo roll sits at the river's right end.

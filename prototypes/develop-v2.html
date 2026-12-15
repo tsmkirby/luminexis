@@ -119,8 +119,16 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .chips8{display:grid;grid-template-columns:repeat(8,1fr);gap:4px;margin-top:6px}
 .chips8 div{height:26px;border-radius:6px;display:grid;place-items:center;font:10.5px var(--num);color:#111}
 .note{color:var(--fg3);font-size:12px;padding:4px 0}
-.deck{grid-column:1;grid-row:3;display:grid;grid-template-columns:minmax(0,1fr) 392px;border-top:1px solid var(--line);background:var(--bg1)}
-.ribbons{padding:10px 14px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;border-right:1px solid var(--line);min-width:0;align-content:center}
+.deck{grid-column:1;grid-row:3;display:grid;grid-template-columns:minmax(0,1fr);border-top:1px solid var(--line);background:var(--bg1)}
+.ribbons{padding:10px 14px 8px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;min-width:0;align-content:center}
+.riverband{display:grid;grid-template-columns:92px minmax(0,1fr) auto;gap:10px;align-items:center;padding:2px 14px 10px;border-top:1px solid var(--line)}
+.rlab{display:flex;flex-direction:column;gap:2px}.rlab b{font-weight:600}.rlab span{font-size:10.5px;color:var(--fg3);line-height:1.3}
+.flow{position:relative;height:64px;cursor:pointer;min-width:0}
+.flow svg{display:block;overflow:visible}
+.rthumb{position:absolute;bottom:58px;width:132px;margin-left:-66px;padding:5px;border-radius:9px;background:rgba(14,14,14,.95);border:1px solid rgba(255,255,255,.1);box-shadow:0 10px 30px rgba(0,0,0,.5);pointer-events:none;z-index:6}
+.rthumb img{width:120px;height:80px;object-fit:cover;border-radius:5px;display:block;background:var(--bg3)}
+.rthumb span{display:block;font-size:11px;color:var(--fg2);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rollwrap{display:flex;flex-direction:column;gap:3px;align-items:flex-end}.rollwrap span{font-size:10.5px;color:var(--fg3)}
 .rib{display:grid;grid-template-columns:74px minmax(0,1fr);gap:10px;align-items:stretch}
 .quad{position:absolute;inset:52px 14px 14px;display:none;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:8px;z-index:5}
 .quad.on{display:grid}
@@ -159,7 +167,7 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,10px);padding:8px 14px;border-radius:999px;background:var(--bg3);border:1px solid var(--line2);opacity:0;transition:.16s var(--ease);font-size:12.5px;z-index:30;pointer-events:none}
 .toast.on{opacity:1;transform:translate(-50%,0)}
 .app.focus{grid-template-columns:minmax(0,1fr) 0}
-.app.focus .side{display:none}.app.focus .river{display:none}.app.focus .deck{grid-template-columns:1fr}.app.focus .ribbons{border-right:0}
+.app.focus .side{display:none}.app.focus .riverband{display:none}
 @media (max-width:900px){
   body{overflow:auto}
   .app{height:auto;grid-template-columns:1fr;grid-template-rows:auto 62vh auto auto}
@@ -223,10 +231,10 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
       <div class="rib"><div class="lab"><b>Tone</b><span>drag ↕</span></div><canvas id="toneRib" aria-label="Tone ribbon"></canvas></div>
       <div class="rib"><div class="lab"><b>Colour</b><div class="modes" id="hueModes"><button data-m="s" aria-pressed="true" title="Saturation">S</button><button data-m="h" aria-pressed="false" title="Hue (or hold Ctrl)">H</button><button data-m="l" aria-pressed="false" title="Luminance (or hold Shift)">L</button></div></div><canvas id="hueRib" aria-label="Colour ribbon"></canvas></div>
     </div>
-    <div class="river">
-      <div class="riverhead"><b>Edit river</b><span>hover previews · click returns · <span class="kbd">S</span> pins</span></div>
-      <div class="steps" id="steps"></div>
-      <div class="riverhead"><div class="roll" id="roll"></div><span id="rollinfo"></span></div>
+    <div class="riverband">
+      <div class="rlab" title="Scrub to preview a past state · click to return to it · S pins a snapshot"><b>Edit river</b><span>scrub · click · S pin</span></div>
+      <div class="flow" id="flow" aria-label="Edit history, scrub to preview"><svg id="flowsvg" width="100%" height="64"></svg><div class="rthumb" id="rthumb" hidden><img alt=""><span></span></div></div>
+      <div class="rollwrap"><div class="roll" id="roll"></div><span id="rollinfo"></span></div>
     </div>
   </section>
 </div>
@@ -311,14 +319,37 @@ function commit(label){const rec=store[P];
   rec.hist.push({st:clone(st),label,thumb:null}); rec.idx=rec.hist.length-1; const h=rec.hist[rec.idx];
   setTimeout(()=>{if(!h.thumb){h.thumb=thumb(); renderRiver();}},90); renderRiver();}
 function thumb(){const t=document.createElement("canvas"); t.width=156; t.height=104; const c=t.getContext("2d"); const s=Math.max(156/W,104/H); c.drawImage(view,(156-W*s)/2,(104-H*s)/2,W*s,H*s); return t.toDataURL("image/jpeg",0.8);}
-function renderRiver(){const rec=store[P], el=$("#steps"); el.innerHTML="";
-  rec.hist.forEach((h,k)=>{const d=document.createElement("div"); d.className="step"+(k===rec.idx?" cur":"")+(k>rec.idx?" fut":"")+(rec.pins.has(k)?" pin":""); d.title=h.label;
-    d.innerHTML=`<img alt="" ${h.thumb?`src="${h.thumb}"`:""}><span>${h.label}</span>`;
-    d.onmouseenter=()=>{preview=clone(h.st); paint(); showPrev(h.label);}; d.onmouseleave=()=>{preview=null; paint(); showPrev(null);};
-    d.onclick=()=>{rec.idx=k; st=clone(h.st); rec.st=st; preview=null; showPrev(null); renderRiver(); paint(); toast("Returned to: "+h.label);}; el.appendChild(d);});
-  if(rec.branch&&rec.branch.length){const b=rec.branch[rec.branch.length-1]; const d=document.createElement("div"); d.className="step fut"; d.title="The earlier path, kept as a branch";
-    d.innerHTML=`<img alt="" ${b.thumb?`src="${b.thumb}"`:""}><span>branch · ${rec.branch.length} steps</span>`; el.appendChild(d);}
-  el.scrollLeft=el.scrollWidth;}
+/* The edit river: time flows left to right along a winding channel; each edit is a node; branches fork off below. */
+let riverPts=[], scrubK=-1;
+function renderRiver(){const rec=store[P], flow=$("#flow"), svg=$("#flowsvg"); const w=Math.max(200,flow.getBoundingClientRect().width), H0=30;
+  const all=rec.hist.length, br=(rec.branch&&rec.branch.length)?rec.branch:[]; const total=Math.max(all+br.length,2);
+  const gap=Math.min(72,(w-24)/(total-1)); const X=k=>12+k*gap, Y=k=>H0+Math.sin(k*0.9)*5;
+  riverPts=rec.hist.map((h,k)=>({x:X(k),y:Y(k),k,h,br:false}));
+  const bp=br.map((h,j)=>({x:X(rec.idx+1+j),y:Y(rec.idx+1+j)+17,k:j,h,br:true}));
+  const path=pts=>pts.map((p,i)=>i?`C${(pts[i-1].x+p.x)/2} ${pts[i-1].y} ${(pts[i-1].x+p.x)/2} ${p.y} ${p.x} ${p.y}`:`M${p.x} ${p.y}`).join(" ");
+  const cur=riverPts.slice(0,rec.idx+1), fut=riverPts.slice(rec.idx);
+  let s=`<path d="M0 ${H0} L${w} ${H0}" stroke="#1f1f1f" stroke-width="14" stroke-linecap="round" fill="none"/>`;
+  if(bp.length){const fork=[riverPts[rec.idx]].concat(bp); s+=`<path d="${path(fork)}" stroke="#3a3a3a" stroke-width="2" stroke-dasharray="4 4" fill="none"/>`;}
+  if(fut.length>1) s+=`<path d="${path(fut)}" stroke="#3a3a3a" stroke-width="2" fill="none"/>`;
+  if(cur.length>1) s+=`<path d="${path(cur)}" stroke="#6aa8ff" stroke-width="2.5" fill="none"/>`;
+  bp.forEach(p=>{s+=`<circle cx="${p.x}" cy="${p.y}" r="3.5" fill="#2a2a2a" stroke="#555"/>`;});
+  riverPts.forEach(p=>{const isCur=p.k===rec.idx, past=p.k<rec.idx;
+    if(rec.pins.has(p.k)) s+=`<rect x="${p.x-4}" y="${p.y-17}" width="8" height="8" transform="rotate(45 ${p.x} ${p.y-13})" fill="#e9a13b"/>`;
+    s+=`<circle cx="${p.x}" cy="${p.y}" r="${isCur?6.5:4}" fill="${isCur?"#6aa8ff":past?"#cfdfff":"#2a2a2a"}" stroke="${isCur?"#0c0c0c":"#555"}" stroke-width="${isCur?2.5:1}"/>`;
+    if(p.k===scrubK) s+=`<circle cx="${p.x}" cy="${p.y}" r="9" fill="none" stroke="#ececec" stroke-width="1.5"/>`;});
+  const last=riverPts[riverPts.length-1]; if(last) s+=`<text x="${Math.min(w-4,last.x+12)}" y="${last.y+4}" fill="#6e6e6e" font-size="10.5" font-family="Geist Mono, monospace">${rec.hist.length} edit${rec.hist.length>1?"s":""}${bp.length?" · branch "+bp.length:""}</text>`;
+  svg.innerHTML=s; riverPts=riverPts.concat(bp);}
+function nearest(x){let best=null,bd=1e9; riverPts.forEach(p=>{const d=Math.abs(p.x-x); if(d<bd){bd=d;best=p;}}); return bd<40?best:null;}
+const flowEl=$("#flow"), rth=$("#rthumb");
+flowEl.onpointermove=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(e.clientX-r.left); if(!p){flowEl.onpointerleave(); return;}
+  const key=(p.br?"b":"")+p.k; if(rth.dataset.key===key) return; rth.dataset.key=key; scrubK=p.br?-1:p.k;
+  rth.hidden=false; rth.style.left=Math.max(66,Math.min(r.width-66,p.x))+"px"; const im=rth.querySelector("img"); if(p.h.thumb) im.src=p.h.thumb; else im.removeAttribute("src");
+  rth.querySelector("span").textContent=(p.br?"branch · ":"")+p.h.label; preview=clone(p.h.st); paint(); showPrev((p.br?"branch · ":"")+p.h.label); renderRiver();};
+flowEl.onpointerleave=()=>{rth.hidden=true; rth.dataset.key=""; scrubK=-1; if(preview){preview=null; paint();} showPrev(null); renderRiver();};
+flowEl.onclick=e=>{const r=flowEl.getBoundingClientRect(), p=nearest(e.clientX-r.left); if(!p) return; const rec=store[P];
+  if(p.br){const tail=rec.hist.slice(rec.idx+1), base=rec.idx; rec.hist=rec.hist.slice(0,base+1).concat(rec.branch); rec.branch=tail.length?tail:null; rec.idx=base+1+p.k;}
+  else rec.idx=p.k;
+  st=clone(rec.hist[rec.idx].st); rec.st=st; preview=null; showPrev(null); rth.hidden=true; renderRiver(); paint(); toast("Returned to: "+rec.hist[rec.idx].label);};
 function showPrev(t){const g=$("#tagPrev"); if(t){g.hidden=false; g.textContent="Previewing · "+t;} else g.hidden=true;}
 const sliders={}; let hoverKey=null;
 function card(id,title,open){const c=document.createElement("div"); c.className="card"+(open?" open":""); c.id="card-"+id;
@@ -533,7 +564,7 @@ document.addEventListener("keyup",e=>{if(e.key==="\\"&&holdBefore){holdBefore=fa
 function toggleFocus(){const a=$("#app"); a.classList.toggle("focus"); $("#focusbtn").setAttribute("aria-pressed",a.classList.contains("focus")); setTimeout(relayout,40);}
 $("#focusbtn").onclick=toggleFocus;
 let tt; function toast(t){const el=$("#toast"); el.textContent=t; el.classList.add("on"); clearTimeout(tt); tt=setTimeout(()=>el.classList.remove("on"),1700);}
-function relayout(){const rec=store[P]; if(rec&&rec.img){decode(rec.img); paint();}}
+function relayout(){const rec=store[P]; if(rec&&rec.img){decode(rec.img); paint(); renderRiver();}}
 let rz; window.addEventListener("resize",()=>{clearTimeout(rz); rz=setTimeout(relayout,140);});
 buildCards();
 PHOTOS.forEach((p,i)=>{const b=document.createElement("button"); b.title=p.name; b.innerHTML=`<img alt="${p.name}" src="${p.src}">`; b.onclick=()=>loadPhoto(i); $("#roll").appendChild(b);});
