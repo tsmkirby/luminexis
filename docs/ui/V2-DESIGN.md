@@ -1,0 +1,49 @@
+﻿# Develop V2: Field
+
+## Decision
+
+Round 1 is **rejected: too conventional**. Its three variants retained the same rails around the image, and the recommendation made the safest choice. The static wheel, proxy colour touch and filter-based preview did not prove the central idea.
+
+Field puts the photograph and two data-bearing ribbons in one workspace. The ribbons are not alternative names for a toolbar: their shapes come from the photograph, and touching either a pixel or the corresponding region edits the same named value. The right side remains an immediately recognisable, precise home for values. The image is never tinted by the surrounding chrome; black, 18% grey and white surrounds are user choices.
+
+## Why change the current editor
+
+1. A stack of equal-weight forms makes intent hard to scan.
+2. The image, its histogram and the controls that change it are separated.
+3. Colour distribution is hidden until the user knows which band to open.
+4. The wheel is too small to communicate the photograph's colour relationships.
+5. Changed values are difficult to locate across collapsed panels.
+6. Comparison reads as a separate utility rather than a decision in context.
+7. History does not show visual moments or alternative paths.
+8. The inspector competes with the photograph instead of explaining the point under the pointer.
+9. Too much persistent chrome reduces the working image.
+10. The existing prototype's approximations make it hard to judge whether direct manipulation is useful.
+
+## Anatomy
+
+At 1920×1080 the header is 56 px, the inspector 336 px, and the flexible work area occupies the remainder. The stage has a 40 px status/diagnostic bar, flexible fit image, and 120 px ribbon deck. The 96 px river and 92 px filmstrip follow below. At 2560×1440 keep the same fixed chrome and give the extra space to the image and ribbons. At 1440×900 use a 304 px inspector and 16 px work-area insets. The inspector and river scroll independently; the image fits its available rectangle without covering its status label. F retracts inspector, river and filmstrip to leave the photo, diagnostic bar and ribbons. Scope stays visible in the stage bar. Below the minimum, use a deliberate compact layout, not overlapping panels.
+
+The inspector begins with Global/mask scope and a large Live wheel. Five collapsible intent cards follow: Light, Colour, Rendering, Detail and Optics. Each summary names the changed values and count; expansion reveals familiar named controls. Looks and snapshots are accessible without owning a permanent left rail. Panel order is presentation only; semantic state and the engine determine processing order.
+
+## The linked surfaces
+
+- **Tone field:** a live luminance histogram spans the width below the photograph. Five labelled regions map to Blacks, Shadows, Exposure, Highlights and Whites. Hover shows an actual affected-pixel mask. Drag vertically; the matching panel value moves. End markers identify clipping and the diagnostic uses an icon as well as colour. Each region is focusable, arrow-adjustable and resettable; the panel supplies numeric entry.
+- **Colour field:** a continuous spectrum carries the photo's hue density, with eight named handles. Vertical drag changes saturation; Ctrl changes hue and Alt luminance. A photo sample locks its hue and weights the neighbouring bands, so a colour between two centres moves both. Near-neutral samples are rejected. The Mixer presents all eight bands in H/S/L with numeric entry. Photo selection should also mark the sampled position on the ribbon.
+- **Context lens:** on touch, a small anchored palette names the locked zone or bands and their values. Vertical motion changes tone, horizontal motion changes colour; Ctrl/Alt select the colour dimension. The mask describes the affected pixels. I opens an inspector; the production lens includes EV, clip/gamut and mask membership, and a route to relevant controls.
+- **Character carousel:** four large fit-rendered AgX, Sigmoid, Filmic and Base curve choices occupy a temporary shelf at the photograph, not a permanent tiny list. Hover/focus previews a wipe against the current render; click or Enter applies the named mapper state. Advanced exposes mapper parameters; Basic values stay independent.
+- **Edit river:** thumbnail moments, snapshot pins and labelled branches share a time axis. Hover or scrub previews a state on the main image. Selecting a past moment and editing makes a branch without destroying the future. [ and ] traverse history; S pins. The active scope and selected state remain explicit.
+- **Live wheel:** a photo-derived hue/chroma cloud sits under S/M/H grading handles. Ghost harmony targets are amber and are advice, never automatic edits. Handles are keyboard reachable, with numeric equivalents in Grading. Advice previews on focus and requires an explicit apply.
+
+## Interaction contract
+
+Every gesture has a discoverable keyboard path, numeric entry, undo and double-click reset. T then arrows adjusts the sampled tone; C then arrows adjusts colour (Ctrl hue, Alt luminance, Shift ×10). The inspector probe moves by arrows. Ribbons are individually focusable and use arrows with the same modifiers. V on a control shows five exact-value real fit renders; arrows select, Enter applies and Escape cancels. Wheel handles use Tab and arrows; advice previews before Enter applies. Ctrl+K searches controls and accepts deterministic edits such as `shadows +20`. Y cycles comparison modes; holding backslash shows before. Clip, gamut and change-map diagnostics have labelled icons. Looks preview without changing values and apply as named values. Masks show their active scope. All of these are product requirements; the result file distinguishes the prototype's coverage.
+
+## Visual specification
+
+Use a 4/8 px grid, 2–3 neutral surface steps (#171717, #1d1d1d, #292929), #383838 hairlines and #ececea text. One cool accent (#a7c6e8) identifies focus and changed values; amber (#dfb468) is reserved for advice. Semantic diagnostic colours have an accompanying icon and label. Inter or a comparable system sans uses tabular figures: 10 px uppercase metadata, 11 px supporting text, 13 px controls, 15 px lens values. Radii are 4 px controls, 8 px overlays. Small overlays may use a restrained shadow; never blur the canvas. Use consistent original 1.5 px rounded-stroke SVG icons on a 16 px grid. Animate disclosure and overlays 120–180 ms ease-out, never the image; respect reduced motion.
+
+Controls need idle, hover, keyboard focus, pressed, changed, disabled and advice states. Sliders fill from their neutral mark, display a value pill and changed dot, and accept direct numbers. Advice is a ghost mark with a reason and explicit apply. Focus is conveyed by an outline, not colour alone. Active selection and diagnostics also have text or shape.
+
+## Rendering and Slint boundary
+
+The production UI writes canonical semantic state; the engine owns pixel operations and mapper parameters. Fit previews, including drag, comparison, variation and history, must be full fit resolution, cancellable and revision-tagged. Cache and GPU processing, not reduced-resolution frames, meet the p95 ≤150 ms target. Slint 1.19 rectangles, clipping, text, paths, gradients and short transitions cover the shell. The histogram, hue density, wheel cloud, photo overlays and image presentation need custom rendering/engine integration. No continuous animation or full-screen blur belongs on the photo path.

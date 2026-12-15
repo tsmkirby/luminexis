@@ -62,10 +62,15 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sigmoid, **GPU twin** | **1.7 ms** | 16 ms (OpenCL) |
 
 ## In progress
-- **Develop UI v2 overhaul:** round 1 was rejected internally as too conventional. In round 2 Terra builds a bold
-  direction (a tone ribbon, a hue ribbon, a contextual lens at the pointer, a Character carousel, a thumbnail edit river,
-  calm intent cards) as a real-pixel interactive prototype (`prototypes/develop-v2.html`), for owner review before the
-  Slint rebuild.
+- **Develop UI v2 overhaul:** Terra's two rounds were judged too conventional. Opus built the v2 prototype
+  (`prototypes/develop-v2.html`) with real per-pixel processing:
+  - a tone ribbon (a live histogram with five draggable zones);
+  - a colour ribbon (the photo's hue density with eight draggable bands);
+  - a lens at the pointer for tone and colour touch;
+  - the Live wheel with S/M/H grading and harmony advice;
+  - Compare characters, the variation strip, an edit river with thumbnails and branches, and the command bar.
+
+  It is awaiting owner review.
 - **The GPU pipeline in the app:**
   - the router, fallback and path logging are built (Sol, under verification);
   - **live GPU frames wait on two ports:** darktable runs exposure **before** colorin and white balance (see the ADR-002
