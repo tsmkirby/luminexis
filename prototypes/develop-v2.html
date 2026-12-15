@@ -59,6 +59,8 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .app.wide.focus{grid-template-columns:0 minmax(0,1fr) 0}.app.wide.focus .deck{display:none}
 .app.wide .frame{top:50%}
 .top{position:relative}
+.setpop{position:absolute;right:52px;top:44px;width:300px;padding:12px;border-radius:12px;background:var(--bg2);border:1px solid var(--line2);box-shadow:0 18px 40px rgba(0,0,0,.5);z-index:15;display:grid;gap:6px}
+.setpop span{color:var(--fg3);font-size:12px}
 .pill{white-space:nowrap;flex-shrink:0}
 /* Wide layout: the stage pills sit in the top bar, centred over the canvas column (between the two 344 px columns). */
 .stagebar.intop{position:absolute;left:calc(344px + (100% - 688px) / 2);right:auto;top:50%;transform:translate(-50%,-50%);pointer-events:auto;gap:6px}
@@ -214,6 +216,8 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
     <button class="chip" title="Editing scope: Global"><span class="dot"></span>Global</button>
     <div class="cmd" id="cmdopen" role="button" tabindex="0"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>Type a change: shadows +20<span class="spacer"></span><kbd>Ctrl K</kbd></div>
     <div class="state"><i></i><span id="rt">render —</span></div>
+    <button class="iconbtn" id="setbtn" aria-pressed="false" title="Settings"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg></button>
+    <div class="setpop" id="setpop" hidden><b>Touch sample</b><span>The area tone touch, colour touch, the strip markers and the inspector read. Larger averages follow the tones and the mix of colours under the pointer.</span><div class="seg" id="sampseg"><button data-n="1">Pixel</button><button data-n="3">3×3</button><button data-n="5">5×5</button><button data-n="10">10×10</button></div></div>
     <button class="iconbtn" id="focusbtn" aria-pressed="false" title="Focus mode (F)"><svg class="i" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
   </header>
 
@@ -434,7 +438,7 @@ const BC=BANDS.map(b=>b.h).concat([360]);
 function hpos(h){h=((h%360)+360)%360; for(let k=0;k<8;k++){if(h>=BC[k]&&h<BC[k+1]){const t=(h-BC[k])/(BC[k+1]-BC[k]); return ((k+0.5+t)/8)%1;}} return 0.5/8;}
 function hinv(p){const u=p*8-0.5, k=Math.floor(u), t=u-k, kk=((k%8)+8)%8; return (BC[kk]+t*(BC[kk+1]-BC[kk]))%360;}
 function drawRibbons(){if(!SY) return; const s=preview||st;
-  if(probeIdx!==null&&probeIdx<N){probeEV=Math.log2(Math.max(SY[probeIdx],1e-7)/0.18); probeHue=CHR[probeIdx]>0.05?HUE[probeIdx]:null;}
+  if(probeXY&&probeXY[0]<W&&probeXY[1]<H){const sm=sampleAt(probeXY[0],probeXY[1]); probeEV=sm.ev; probeHue=sm.hue;}
   let [w,h]=ribSize(toneRib), c=toneRib.getContext("2d"); c.setTransform(2,0,0,2,0,0); c.clearRect(0,0,w,h);
   const bins=new Float32Array(224); let hi=0,lo=0;
   for(let i=0;i<N;i+=3){const x=Math.floor((Math.log2(Math.max(SY[i],1e-7)/0.18)+8)/11.2*224); if(x<0) lo++; else if(x>=224) hi++; else bins[x]++;}
@@ -489,15 +493,30 @@ function lensShow(x,y,title,val,frac){const fr=frame.getBoundingClientRect(), sr
   $("#lensT").textContent=title; $("#lensV").textContent=val; const a=Math.max(-1,Math.min(1,frac)), R=44, a0=-Math.PI/2, a1=a0+a*Math.PI*0.95;
   $("#lensArc").setAttribute("d",Math.abs(a)<0.005?"":`M${66+R*Math.cos(a0)} ${66+R*Math.sin(a0)} A${R} ${R} 0 0 ${a>0?1:0} ${66+R*Math.cos(a1)} ${66+R*Math.sin(a1)}`);}
 function pxAt(e){const r=view.getBoundingClientRect(), x=Math.round((e.clientX-r.left)/r.width*W), y=Math.round((e.clientY-r.top)/r.height*H); return [Math.max(0,Math.min(W-1,x)),Math.max(0,Math.min(H-1,y)),e.clientX-r.left,e.clientY-r.top];}
-view.onpointerdown=e=>{if(splitOn) return; const [x,y,lx,ly]=pxAt(e), i=y*W+x; view.setPointerCapture(e.pointerId);
-  const ev=Math.log2(Math.max(SY[i],1e-7)/0.18); let zi=ZONES.findIndex(z=>ev>=z.a&&ev<z.b); if(zi<0) zi=ev<-8?0:4;
-  const wts=CHR[i]>0.05?bandW(HUE[i]).filter(([,w])=>w>=0.1):null;
+view.onpointerdown=e=>{if(splitOn) return; const [x,y,lx,ly]=pxAt(e); view.setPointerCapture(e.pointerId);
+  const sm=sampleAt(x,y), ev=sm.ev; let zi=ZONES.findIndex(z=>ev>=z.a&&ev<z.b); if(zi<0) zi=ev<-8?0:4;
+  const wts=sm.wts;
   touch={x0:e.clientX,y0:e.clientY,lx,ly,zi,axis:e.ctrlKey||e.shiftKey?"x":null,mod:e.ctrlKey?"h":e.shiftKey?"l":"s",start:clone(st),wts};
-  lensShow(lx,ly,ZONES[zi].n+(wts?" · "+BANDS[wts[0][0]].n:" · neutral"),"drag ↕ tone · ↔ colour",0); e.preventDefault();};
-let probeEV=null, probeHue=null, probeIdx=null;
-function probeAt(e){const [x,y]=pxAt(e), i=y*W+x, ev=Math.log2(Math.max(SY[i],1e-7)/0.18);
-  probeIdx=i; probeEV=ev; probeHue=CHR[i]>0.05?HUE[i]:null; const z=ZONES.findIndex(q=>ev>=q.a&&ev<q.b); hoverZone=z>=0?z:(ev<-8?0:4);
-  hoverBand=probeHue===null?null:bandW(probeHue).reduce((a,b)=>b[1]>a[1]?b:a)[0]; drawRibbons();}
+  lensShow(lx,ly,ZONES[zi].n+(wts?" · "+wts.map(([b,w])=>`${BANDS[b].n} ${Math.round(w*100)}%`).join(" "):" · neutral")+sampLabel(),"drag ↕ tone · ↔ colour",0); e.preventDefault();};
+/* Touch sampling (Settings): pixel, 3×3, 5×5 or 10×10. Tone averages linear luminance, then converts to EV.
+   Colour sums each chromatic pixel's band weights, weighted by its chroma, so the bands move in the ratio of the
+   colours actually under the pointer. Neutral pixels don't vote; under 30% chromatic coverage means "no colour". */
+let SAMPLE=1; try{SAMPLE=+localStorage.getItem("lx.sample")||1;}catch(e){}
+function sampleAt(x,y){const n=SAMPLE, h0=Math.floor((n-1)/2); let ys=0,c=0,wsum=0,vx=0,vy=0,cp=0; const ws=new Float32Array(8);
+  for(let dy=-h0;dy<n-h0;dy++) for(let dx=-h0;dx<n-h0;dx++){const xx=Math.min(W-1,Math.max(0,x+dx)), yy=Math.min(H-1,Math.max(0,y+dy)), i=yy*W+xx; ys+=SY[i]; c++;
+    const ch=CHR[i]; if(ch>0.05){cp++; const g=Math.min(1,(ch-0.05)/0.12); for(const [b,w] of bandW(HUE[i])) ws[b]+=w*g; wsum+=g; const a=HUE[i]*Math.PI/180; vx+=Math.cos(a)*ch; vy+=Math.sin(a)*ch;}}
+  const ev=Math.log2(Math.max(ys/c,1e-7)/0.18); let wts=null, hue=null;
+  if(cp/c>=0.3&&wsum>0){const arr=[...ws].map((v,b)=>[b,v/wsum]).filter(([,v])=>v>=0.1); const t=arr.reduce((a,[,v])=>a+v,0);
+    wts=arr.map(([b,v])=>[b,v/t]).sort((p,q)=>q[1]-p[1]); hue=(Math.atan2(vy,vx)*180/Math.PI+360)%360;}
+  return {ev,wts,hue};}
+const sampLabel=()=>SAMPLE>1?` · ${SAMPLE}×${SAMPLE} avg`:"";
+let probeEV=null, probeHue=null, probeXY=null;
+function probeAt(e){const [x,y]=pxAt(e), sm=sampleAt(x,y);
+  probeXY=[x,y]; probeEV=sm.ev; probeHue=sm.hue; const z=ZONES.findIndex(q=>sm.ev>=q.a&&sm.ev<q.b); hoverZone=z>=0?z:(sm.ev<-8?0:4);
+  hoverBand=sm.wts?sm.wts[0][0]:null; drawRibbons();}
+document.querySelectorAll("#sampseg button").forEach(b=>{b.setAttribute("aria-pressed",+b.dataset.n===SAMPLE); b.onclick=()=>{SAMPLE=+b.dataset.n; try{localStorage.setItem("lx.sample",SAMPLE);}catch(e){}
+  document.querySelectorAll("#sampseg button").forEach(x=>x.setAttribute("aria-pressed",x===b)); toast("Touch sample: "+b.textContent);};});
+$("#setbtn").onclick=()=>{const p=$("#setpop"); p.hidden=!p.hidden; $("#setbtn").setAttribute("aria-pressed",!p.hidden);};
 view.onpointermove=e=>{if(!touch) probeAt(e); if(inspOn&&!touch) inspect(e); if(!touch) return; const dx=e.clientX-touch.x0, dy=touch.y0-e.clientY, f=e.altKey?.25:1;
   if(!touch.axis&&Math.hypot(dx,dy)>6){touch.axis=Math.abs(dy)>=Math.abs(dx)?"y":"x";}
   if(touch.axis==="y"){const z=ZONES[touch.zi]; setVal(z.k,touch.start[z.k]+(z.k==="ev"?dy*0.012:dy*0.6)*f); lensShow(touch.lx,touch.ly,z.n,fmt(z.k,st[z.k])+(z.k==="ev"?" EV":""),z.k==="ev"?st.ev/3:st[z.k]/100);}
@@ -507,14 +526,14 @@ view.onpointermove=e=>{if(!touch) probeAt(e); if(inspOn&&!touch) inspect(e); if(
     lensShow(touch.lx,touch.ly,{ms:"Saturation",mh:"Hue",ml:"Luminance"}[key],touch.wts.map(([b])=>`${BANDS[b].n} ${st[key][b]>0?"+":""}${st[key][b]}`).join(" · "),st[key][touch.wts[0][0]]/100);}};
 view.onpointerup=e=>{if(!touch) return; const t=touch; touch=null; lens.classList.remove("on"); clearMask(); probeAt(e);
   if(t.axis==="y"){const z=ZONES[t.zi]; commit(`${z.n} ${fmt(z.k,st[z.k])}`);} else if(t.axis==="x"&&t.wts){const key=t.mod==="h"?"mh":t.mod==="l"?"ml":"ms"; commit(`${BANDS[t.wts[0][0]].n} ${{ms:"sat",mh:"hue",ml:"lum"}[key]} · touch`);}};
-view.onpointerleave=()=>{$("#loupe").style.display="none"; if(!touch){probeEV=null; probeHue=null; probeIdx=null; hoverZone=null; hoverBand=null; drawRibbons();}};
+view.onpointerleave=()=>{$("#loupe").style.display="none"; if(!touch){probeEV=null; probeHue=null; probeXY=null; hoverZone=null; hoverBand=null; drawRibbons();}};
 let inspOn=false, clipOn=false, splitOn=false, splitX=.5;
 function inspect(e){const [x,y,lx,ly]=pxAt(e), i=y*W+x, lp=$("#loupe"); lp.style.display="flex"; const fr=frame.getBoundingClientRect(), sr=stage.getBoundingClientRect();
   let px=fr.left-sr.left+lx+18, py=fr.top-sr.top+ly+18; if(px>sr.width-300) px-=310; if(py>sr.height-130) py-=140; lp.style.left=px+"px"; lp.style.top=py+"px";
   const lc=$("#loupec").getContext("2d"); lc.imageSmoothingEnabled=false; lc.clearRect(0,0,96,96); lc.drawImage(view,x-6,y-6,12,12,0,0,96,96); lc.strokeStyle="#fff"; lc.strokeRect(42,42,8,8);
-  const ev=Math.log2(Math.max(SY[i],1e-7)/0.18), zi=ZONES.findIndex(z=>ev>=z.a&&ev<z.b), j=i*4, o=OUT.data, band=CHR[i]>0.05?BANDS[bandW(HUE[i])[0][0]].n:"neutral";
+  const sm=sampleAt(x,y), ev=sm.ev, zi=ZONES.findIndex(z=>ev>=z.a&&ev<z.b), j=i*4, o=OUT.data, band=sm.wts?sm.wts.map(([b,w])=>`${BANDS[b].n} ${Math.round(w*100)}%`).join(" "):"neutral";
   const clip=o[j]>=254||o[j+1]>=254||o[j+2]>=254?"△ clipped highlight":o[j]+o[j+1]+o[j+2]<6?"▽ crushed shadow":"no clipping";
-  $("#loupeTxt").innerHTML=`<b>${zi>=0?ZONES[zi].n:(ev<0?"Blacks":"Whites")} · ${ev>=0?"+":"−"}${Math.abs(ev).toFixed(2)} EV</b><span>${band} · chroma ${(CHR[i]*100).toFixed(0)}</span><span>${clip}</span><span>RGB ${o[j]} ${o[j+1]} ${o[j+2]} · Global</span>`;}
+  $("#loupeTxt").innerHTML=`<b>${zi>=0?ZONES[zi].n:(ev<0?"Blacks":"Whites")} · ${ev>=0?"+":"−"}${Math.abs(ev).toFixed(2)} EV</b><span>${band} · chroma ${(CHR[i]*100).toFixed(0)}</span><span>${clip}</span><span>RGB ${o[j]} ${o[j+1]} ${o[j+2]} · Global${sampLabel()}</span>`;}
 function drawClip(){const oc=overlay.getContext("2d"), im=oc.createImageData(W,H), d=im.data, o=OUT.data;
   for(let j=0;j<N*4;j+=4){if(o[j]>=254||o[j+1]>=254||o[j+2]>=254){d[j]=255;d[j+1]=106;d[j+2]=92;d[j+3]=220;} else if(o[j]+o[j+1]+o[j+2]<6){d[j]=79;d[j+1]=140;d[j+2]=255;d[j+3]=220;}} oc.putImageData(im,0,0);}
 function setSplit(on){splitOn=on; before.hidden=!on; $("#splitbar").hidden=!on; $("#tagL").hidden=!on; $("#tagR").hidden=!on; $("#bBA").setAttribute("aria-pressed",on); placeSplit();}
