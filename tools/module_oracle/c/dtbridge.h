@@ -81,6 +81,146 @@ DTB_API int dtb_process_direct(int32_t id, const char *module, const float *in_p
    params struct size in bytes. */
 DTB_API int dtb_module_info(const char *module, float *out);
 
+/* ---- P4-15: RAW-side capture ------------------------------------------------ */
+
+/* The pipe's buffer descriptor at a module boundary, as the pipeline itself
+   presents it. datatype: 0 = float, 1 = uint16. cst: 0 RAW, 1 LAB, 2 RGB. */
+typedef struct dtb_desc_t
+{
+  int channels;
+  int datatype;
+  unsigned int filters;
+  int cst;
+  int width, height;
+  float processed_maximum[4];
+  float temperature_coeffs[4];
+  int temperature_enabled;
+  unsigned int raw_black_level;
+  unsigned int raw_white_point;
+  int dng_gain_maps;
+  unsigned char xtrans[36];
+} dtb_desc_t;
+
+/* As dtb_render_filter, but the buffer is copied with the true bpp of the pipe's
+   output format (a 1-channel uint16 mosaic is 2 bytes/pixel, not RGBA f32), and
+   the descriptor is reported. `filter` is a "pre:<op>" tap as usual. */
+DTB_API int dtb_render_raw(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
+                           void *out_ptr, size_t out_cap, dtb_desc_t *desc,
+                           int32_t *out_w, int32_t *out_h, size_t *out_bytes);
+
+/* The decoded full-resolution mipmap buffer (the pipe's input) and its format. */
+DTB_API int dtb_raw_mipmap(int32_t id, void *out_ptr, size_t out_cap, dtb_desc_t *desc,
+                           int32_t *out_w, int32_t *out_h, size_t *out_bytes);
+
+/* How a caller-supplied buffer must be presented to a module's process(). */
+typedef struct dtb_direct_in_t
+{
+  int w, h, x, y;
+  float scale, iscale;
+  int buf_w, buf_h;
+  int work_profile, out_profile;
+  int fast_pipe;
+  int in_channels, in_datatype; /* 1/4, 0 = float, 1 = uint16 */
+  unsigned int filters;
+  unsigned char xtrans[36];
+  float processed_maximum[4];
+  float temperature_coeffs[4];
+  int temperature_enabled;
+  unsigned int raw_black_level;
+  unsigned int raw_white_point;
+  /* >= 0: reuse that saved identity (a "warm cache" repeat); < 0: a fresh one */
+  int salt_slot;
+  int in_cst; /* 0 RAW, 1 LAB, 2 RGB */
+  int pipe;   /* 0 = full/export, 1 = preview, 2 = fast */
+  /* 1: derive roi_in from the requested roi_out through the module's own
+     modify_roi_in(), exactly as _dev_pixelpipe_process_rec does. 0: the caller
+     supplies roi_in == roi_out. */
+  int derive_roi;
+} dtb_direct_in_t;
+
+/* The P4-04 direct path with an explicit input descriptor, so mosaic (1-channel)
+   buffers and the RAW-side pipe state (filters, xtrans, levels, WB) can be
+   presented exactly as the real pipeline does. `out_desc`/`in_desc` may be null. */
+DTB_API int dtb_process_direct_ex(int32_t id, const char *module, const void *in_ptr,
+                                  const dtb_direct_in_t *cfg, void *out_ptr, size_t out_cap,
+                                  dtb_desc_t *in_desc, dtb_desc_t *out_desc, int *roi_io);
+
+/* As dtb_commit_dump, with the pipe descriptor and CFA the module's commit sees,
+   plus piece->enabled and piece->process_cl_ready. */
+DTB_API int dtb_commit_dump_ex(int32_t id, const char *module, uint8_t *out, int nbytes,
+                               float *extra, const dtb_direct_in_t *cfg);
+
+/* Is a file ICC profile resolvable by name right now? 0 = yes. */
+DTB_API int dtb_profile_available(const char *filename);
+
+/* Run the module's own reload_defaults() and report what it produced: the default
+   params bytes (out_params/nbytes), the develop chroma (out_chroma, 13 doubles as
+   dtb_chroma), and whether the module ends up default-enabled. This is the only
+   oracle for temperature's WB fallback chain (_find_coeffs / _calculate_bogus_
+   daylight_wb), which lives in reload_defaults and is static elsewhere. */
+DTB_API int dtb_reload_defaults(int32_t id, const char *module, uint8_t *out_params, int nbytes,
+                                double *out_chroma, int nchr, float *flags);
+
+/* Override the camera matrices (colorin's STANDARD_MATRIX path reads
+   adobe_XYZ_to_CAM, `embedded matrix` reads d65_color_matrix). n12/n9 < 0 keeps
+   what the decoder found. */
+DTB_API int dtb_set_cam_matrix(int32_t id, const float *adobe_xyz_to_cam12, int n12,
+                               const float *d65_9, int n9);
+
+/* Override EXIF ISO (demosaic's green equilibration threshold and capture noise). */
+DTB_API int dtb_set_iso(int32_t id, float iso);
+
+/* Build the plan's matrixless input ICC (a v2.1 scnr/RGB/Lab mft2 profile) with the
+   bundled lcms2 and write it to `path`. Fixed creation time, so the bytes are
+   reproducible. matrix_shaper_out is set to cmsIsMatrixShaper of the reopened file. */
+DTB_API int dtb_write_matrixless_icc(const char *path, const char *desc, int *matrix_shaper_out,
+                                     int *size_out);
+
+/* Downscale a 1-channel mosaic exactly as the pipeline's mipmap code does
+   (dt_iop_clip_and_zoom_mosaic_half_size[_f]), for scale-0.5 ROI captures. */
+DTB_API int dtb_mosaic_half(int32_t id, const void *in, int in_w, int in_h, int in_datatype,
+                            unsigned int filters, void *out, int out_w, int out_h);
+
+/* Install `n` (0..4) synthetic DNG GainMaps in the image (variants 1..6 build the
+   rejected metadata of the rawprepare plan; 0 is the accepted set). pts_h/pts_v
+   are the map grid, values is n blocks of pts_h*pts_v floats. */
+DTB_API int dtb_set_gainmaps(int32_t id, int n, int sensor_w, int sensor_h, int pts_h, int pts_v,
+                             double spacing_h, double spacing_v, double origin_h, double origin_v,
+                             const float *values, int variant);
+
+/* Override the image's CFA (filters = 9 for X-Trans, else the packed dcraw filter)
+   and X-Trans table, in the image cache and the open develop. */
+DTB_API int dtb_set_filters(int32_t id, unsigned int filters, const unsigned char *xtrans36);
+
+/* Override the raw WB coefficients and camera identity (preset/fallback probes). */
+DTB_API int dtb_set_wb(int32_t id, double c0, double c1, double c2, double c3);
+DTB_API int dtb_set_camera(int32_t id, const char *maker, const char *model);
+
+/* Override the late-correction chroma state colorin reads. */
+DTB_API int dtb_set_late(int32_t id, int late, const double *d65, const double *as_shot);
+
+/* d->chroma after the last process: wb_coeffs[0..3], D65[0..3], as_shot[0..3],
+   late_correction. n >= 13. */
+DTB_API int dtb_chroma(int32_t id, double *out, int n);
+
+/* Raw metadata for the JSON: filters, xtrans[36], black[4], white, wb_coeffs[4],
+   d65_color_matrix[9], adobe_XYZ_to_CAM[12], width, height, p_width, p_height,
+   gain_map_count, is_raw, is_rawprepare_supported, matrix_correction_supported.
+   n >= 81. */
+DTB_API int dtb_image_raw_info(int32_t id, float *out, int n);
+DTB_API int dtb_image_strings(int32_t id, char *maker, size_t mn, char *model, size_t mdl, char *makermodel, size_t mmn);
+
+/* The pipe's Lab -> work-profile RGB conversion at the colorin boundary. */
+DTB_API int dtb_lab_to_working(int32_t id, const float *in, float *out, int w, int h,
+                               int work_profile);
+
+/* Rescan the color/in profile directory (so a newly written ICC is resolvable by
+   filename through DT_COLORSPACE_FILE). */
+DTB_API int dtb_rescan_profiles(void);
+
+/* Set a string param field (colorin's filename / filename_work). */
+DTB_API int dtb_set_param_str(int32_t id, const char *module, const char *field, const char *value);
+
 DTB_API void dtb_shutdown(void);
 DTB_API const char *dtb_last_error(void);
 

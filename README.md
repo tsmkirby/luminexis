@@ -46,7 +46,7 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | Filmic rgb | dossier and fixtures ready |
 | toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
-| RAW side: rawprepare, temperature, highlights, RCD demosaic, colorin | dossiers reviewed, fixtures being captured |
+| RAW side: rawprepare, temperature, highlights, RCD demosaic, colorin | dossiers reviewed; oracle fixtures captured (87/88 cases) |
 
 The ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -76,9 +76,9 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - **live GPU frames wait on two ports:** darktable runs exposure **before** colorin and white balance (see the ADR-002
     correction), so the GPU suffix starts after demosaic and needs **colorin (matrix)** and **channelmixerrgb** twins.
 - **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
-- **The RAW side:** darktable oracle fixture capture for rawprepare, temperature, highlights, RCD demosaic and colorin.
-- **toneequal and channelmixerrgb** (the modules behind Highlights/Shadows/Whites/Blacks and WB): Luna's dossiers and
-  fixture plans are done; Sol's review is next.
+- **The RAW side:** fixtures captured (87/88); ports next. colorin (matrix) is first, because the live GPU path needs it.
+- **toneequal and channelmixerrgb** (the modules behind Highlights/Shadows/Whites/Blacks and WB): dossiers reviewed
+  (approved with corrections); fixture capture next.
 
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.

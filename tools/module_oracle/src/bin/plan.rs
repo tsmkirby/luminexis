@@ -21,7 +21,11 @@ use std::fs;
 use std::path::PathBuf;
 
 const ROOT: &str = r"C:\Dev\LUMINEXIS";
-const LEICA: &str = r"C:\Users\tsmki\AppData\Local\Temp\claude\ff880137324c2f54\b3604184-b6e5-4642-8a0b-9a7b4f1e0e71\scratchpad\raw_dl\leica_m10.dng";
+// P4-15: the Leica lives in the S3 spike fixtures, not the scratchpad it was downloaded to.
+// Same file: SHA-256 26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e, which is
+// checked at startup below so P4-04's provenance claim stays true rather than assumed.
+const LEICA: &str = r"C:\Dev\LUMINEXIS\spikes\s3_oracle\fixtures\leica_m10.dng";
+const LEICA_SHA256: &str = "26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e";
 const Z62: &str = "C:\\Dev\\LUMINEXIS_data\\corpus\\nikon\\Nikon_-_Z_6_2_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
 const FIT: i32 = 512;
 
@@ -991,6 +995,8 @@ fn main() {
     let leica_b = fs::read(LEICA).unwrap();
     let z_b = fs::read(Z62).unwrap();
     let (hl0, hz0) = (sha256_bytes(&leica_b), sha256_bytes(&z_b));
+    // P4-15: prove the repointed fixture is the same file P4-04 used, rather than trust the path.
+    assert_eq!(hl0, LEICA_SHA256, "the Leica fixture is not the P4-04 input");
     println!("hash before leica {hl0}\nhash before z62 {hz0}");
     let images = [("leica_m10", "dng", leica_b), ("nikon_z6_2", "nef", z_b)];
     let mut copies = vec![];

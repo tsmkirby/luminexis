@@ -293,6 +293,39 @@ static int store_number(void *p, const dt_introspection_field_t *f, double value
       else if(f->header.size == 1) *(uint8_t *)p = (uint8_t)(value != 0.0);
       else return -1;
       return 0;
+    /* P4-15: the RAW-side modules declare their levels and enums as uint16_t /
+       uint8_t / unsigned int (rawprepare.c:52-55, temperature.c:68), which the
+       P1-03 setter rejected. Store by the field's own declared width, so a
+       request the module's range does not admit is still visible as the clamp
+       the commit performs rather than as a harness error. */
+    case DT_INTROSPECTION_TYPE_USHORT:
+      if(f->header.size != sizeof(unsigned short)) return -1;
+      *(unsigned short *)p = (unsigned short)fmin(fmax(value, 0.0), 65535.0);
+      return 0;
+    case DT_INTROSPECTION_TYPE_UINT8:
+      if(f->header.size != sizeof(uint8_t)) return -1;
+      *(uint8_t *)p = (uint8_t)fmin(fmax(value, 0.0), 255.0);
+      return 0;
+    case DT_INTROSPECTION_TYPE_UINT:
+      if(f->header.size != sizeof(unsigned int)) return -1;
+      *(unsigned int *)p = (unsigned int)fmin(fmax(value, 0.0), (double)UINT_MAX);
+      return 0;
+    case DT_INTROSPECTION_TYPE_SHORT:
+      if(f->header.size != sizeof(short)) return -1;
+      *(short *)p = (short)fmin(fmax(value, (double)SHRT_MIN), (double)SHRT_MAX);
+      return 0;
+    case DT_INTROSPECTION_TYPE_INT8:
+      if(f->header.size != sizeof(int8_t)) return -1;
+      *(int8_t *)p = (int8_t)fmin(fmax(value, (double)INT8_MIN), (double)INT8_MAX);
+      return 0;
+    case DT_INTROSPECTION_TYPE_LONG:
+      if(f->header.size != sizeof(long)) return -1;
+      *(long *)p = (long)value;
+      return 0;
+    case DT_INTROSPECTION_TYPE_ULONG:
+      if(f->header.size != sizeof(unsigned long)) return -1;
+      *(unsigned long *)p = (unsigned long)fmax(value, 0.0);
+      return 0;
     default:
       return -1;
   }
@@ -310,6 +343,34 @@ static int load_number(const void *p, const dt_introspection_field_t *f, double 
       if(f->header.size == sizeof(int)) *out = *(const int *)p;
       else if(f->header.size == 1) *out = *(const uint8_t *)p;
       else return -1;
+      return 0;
+    case DT_INTROSPECTION_TYPE_USHORT:
+      if(f->header.size != sizeof(unsigned short)) return -1;
+      *out = *(const unsigned short *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_UINT8:
+      if(f->header.size != sizeof(uint8_t)) return -1;
+      *out = *(const uint8_t *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_UINT:
+      if(f->header.size != sizeof(unsigned int)) return -1;
+      *out = *(const unsigned int *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_SHORT:
+      if(f->header.size != sizeof(short)) return -1;
+      *out = *(const short *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_INT8:
+      if(f->header.size != sizeof(int8_t)) return -1;
+      *out = *(const int8_t *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_LONG:
+      if(f->header.size != sizeof(long)) return -1;
+      *out = *(const long *)p;
+      return 0;
+    case DT_INTROSPECTION_TYPE_ULONG:
+      if(f->header.size != sizeof(unsigned long)) return -1;
+      *out = *(const unsigned long *)p;
       return 0;
     default:
       return -1;
@@ -753,6 +814,842 @@ DTB_API int dtb_process_direct(int32_t id, const char *module, const float *in_p
   if(m->cleanup_pipe) m->cleanup_pipe(m, pipe, piece);
   free(piece);
   free(pipe);
+  return 0;
+}
+
+/* ================= P4-15: RAW-side capture ================= */
+
+#include "common/colorspaces.h"
+#include "common/dng_opcode.h"
+#include "common/mipmap_cache.h"
+#include "develop/imageop_math.h"
+#include "develop/pixelpipe_hb.h"
+
+/* A fresh live address per capture, stashed in the pipe's profile-info pointer,
+   which is hashed into the piece hash. darktable's file-static render caches
+   (opposed.c's img_opphash & co) can then never serve one case the previous
+   case's chrominance. Never freed: the address has to stay unique. Slot >= 0
+   reuses a saved address, which is how the dossier's warm-cache repeat is
+   driven. */
+static void *g_salt[256];
+static int g_salt_n = 0;
+static void *salt_for(int slot)
+{
+  if(slot < 0)
+  {
+    void *p = malloc(64);
+    return p;
+  }
+  if(slot < 256 && g_salt[slot]) return g_salt[slot];
+  void *p = malloc(64);
+  if(slot < 256) g_salt[slot] = p;
+  g_salt_n++;
+  return p;
+}
+
+static void desc_from_dsc(const dt_iop_buffer_dsc_t *dsc, dtb_desc_t *d)
+{
+  memset(d, 0, sizeof *d);
+  d->channels = dsc->channels;
+  d->datatype = dsc->datatype == TYPE_UINT16 ? 1 : 0;
+  d->filters = dsc->filters;
+  d->cst = (int)dsc->cst;
+  for(int i = 0; i < 4; i++)
+  {
+    d->processed_maximum[i] = dsc->processed_maximum[i];
+    d->temperature_coeffs[i] = dsc->temperature.coeffs[i];
+  }
+  d->temperature_enabled = dsc->temperature.enabled;
+  d->raw_black_level = dsc->rawprepare.raw_black_level;
+  d->raw_white_point = dsc->rawprepare.raw_white_point;
+  for(int j = 0; j < 6; j++)
+    for(int i = 0; i < 6; i++) d->xtrans[j * 6 + i] = dsc->xtrans[j][i];
+}
+
+static void dsc_from_cfg(const dtb_direct_in_t *c, dt_iop_buffer_dsc_t *dsc)
+{
+  memset(dsc, 0, sizeof *dsc);
+  dsc->channels = c->in_channels;
+  dsc->datatype = c->in_datatype == 1 ? TYPE_UINT16 : TYPE_FLOAT;
+  dsc->filters = c->filters;
+  dsc->cst = (dt_iop_colorspace_type_t)c->in_cst;
+  for(int i = 0; i < 4; i++)
+  {
+    dsc->processed_maximum[i] = c->processed_maximum[i];
+    dsc->temperature.coeffs[i] = c->temperature_coeffs[i];
+  }
+  dsc->temperature.enabled = c->temperature_enabled;
+  dsc->rawprepare.raw_black_level = (uint16_t)c->raw_black_level;
+  dsc->rawprepare.raw_white_point = (uint16_t)c->raw_white_point;
+  for(int j = 0; j < 6; j++)
+    for(int i = 0; i < 6; i++) dsc->xtrans[j][i] = c->xtrans[j * 6 + i];
+}
+
+/* ---- raw taps with the true bpp of the pipe's own format ---- */
+static struct
+{
+  void *out;
+  size_t cap, bytes;
+  int w, h, err;
+  dtb_desc_t desc;
+} g_raw;
+
+static int fr_levels(dt_imageio_module_data_t *d) { (void)d; return IMAGEIO_RGB | IMAGEIO_FLOAT; }
+static int fr_bpp(dt_imageio_module_data_t *d) { (void)d; return 8 * (int)sizeof(float); }
+static int fr_write(dt_imageio_module_data_t *d, const char *fn, const void *in,
+                    dt_colorspaces_color_profile_type_t ot, const char *of, void *exif, int el,
+                    dt_imgid_t id, int n, int t, struct dt_dev_pixelpipe_t *p, const gboolean em)
+{
+  (void)fn; (void)ot; (void)of; (void)exif; (void)el; (void)id; (void)n; (void)t; (void)em;
+  const dt_iop_buffer_dsc_t *dsc = (p && p->dsc.channels) ? &p->dsc : &p->image.buf_dsc;
+  const size_t bpp = dt_iop_buffer_dsc_to_bpp(dsc);
+  g_raw.w = d->width;
+  g_raw.h = d->height;
+  g_raw.bytes = bpp * (size_t)d->width * (size_t)d->height;
+  if(!g_raw.out || g_raw.cap < g_raw.bytes)
+  {
+    g_raw.err = 2;
+    return 1;
+  }
+  memcpy(g_raw.out, in, g_raw.bytes);
+  desc_from_dsc(dsc, &g_raw.desc);
+  g_raw.desc.width = d->width;
+  g_raw.desc.height = d->height;
+  g_raw.err = 0;
+  return 0;
+}
+
+int dtb_render_raw(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
+                   void *out_ptr, size_t out_cap, dtb_desc_t *desc,
+                   int32_t *out_w, int32_t *out_h, size_t *out_bytes)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  if(g_dev_open && g_dev_id == id) dt_dev_write_history(&g_dev);
+
+  const int full = (max_w <= 0 && max_h <= 0);
+  g_raw.out = out_ptr;
+  g_raw.cap = out_cap;
+  g_raw.w = g_raw.h = 0;
+  g_raw.bytes = 0;
+  g_raw.err = 1;
+
+  dt_imageio_module_format_t fmt;
+  memset(&fmt, 0, sizeof fmt);
+  fmt.name = f_name;
+  fmt.gui_cleanup = f_noop;
+  fmt.gui_reset = f_noop;
+  fmt.init = f_noop;
+  fmt.cleanup = f_noop;
+  fmt.params_size = f_params_size;
+  fmt.get_params = f_get_params;
+  fmt.free_params = f_free_params;
+  fmt.set_params = f_set_params;
+  fmt.mime = f_mime;
+  fmt.extension = f_ext;
+  fmt.bpp = fr_bpp;
+  fmt.levels = fr_levels;
+  fmt.flags = f_flags;
+  fmt.write_image = fr_write;
+
+  dt_imageio_module_data_t *fd = fmt.get_params(&fmt);
+  fd->max_width = max_w > 0 ? max_w : 0;
+  fd->max_height = max_h > 0 ? max_h : 0;
+  dt_export_metadata_t md;
+  md.flags = dt_lib_export_metadata_default_flags();
+  md.list = NULL;
+
+  const char *use_filter = (filter && filter[0]) ? filter : NULL;
+  const gboolean bad = dt_imageio_export_with_flags(
+      id, "dtbridge.raw", &fmt, fd, TRUE, FALSE, full ? TRUE : FALSE, FALSE, FALSE, 1.0, FALSE,
+      use_filter, FALSE, FALSE, DT_COLORSPACE_LIN_REC2020, NULL, DT_INTENT_RELATIVE_COLORIMETRIC,
+      NULL, NULL, 1, 1, &md, -1);
+  fmt.free_params(&fmt, fd);
+
+  if(out_w) *out_w = g_raw.w;
+  if(out_h) *out_h = g_raw.h;
+  if(out_bytes) *out_bytes = g_raw.bytes;
+  if(desc) *desc = g_raw.desc;
+  if(g_raw.err == 2)
+  {
+    snprintf(g_err, sizeof g_err, "raw tap buffer too small: need %zu bytes for %dx%d",
+             g_raw.bytes, g_raw.w, g_raw.h);
+    return -2;
+  }
+  if(bad || g_raw.err != 0 || g_raw.w <= 0)
+  {
+    snprintf(g_err, sizeof g_err, "raw tap failed (dt=%d ctx=%d %dx%d)", bad ? 1 : 0, g_raw.err,
+             g_raw.w, g_raw.h);
+    return -1;
+  }
+  return 0;
+}
+
+int dtb_raw_mipmap(int32_t id, void *out_ptr, size_t out_cap, dtb_desc_t *desc,
+                   int32_t *out_w, int32_t *out_h, size_t *out_bytes)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  dt_mipmap_buffer_t buf;
+  dt_mipmap_cache_get(&buf, id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+  int rc = 0;
+  const dt_image_t *img = dt_image_cache_get(id, 'r');
+  if(!buf.buf || !img)
+    rc = fail("mipmap buffer unavailable");
+  else
+  {
+    const dt_iop_buffer_dsc_t *dsc = &img->buf_dsc;
+    const size_t bpp = dt_iop_buffer_dsc_to_bpp(dsc);
+    const size_t n = bpp * (size_t)buf.width * (size_t)buf.height;
+    if(out_cap < n) { rc = -2; snprintf(g_err, sizeof g_err, "mipmap needs %zu bytes", n); }
+    else
+    {
+      memcpy(out_ptr, buf.buf, n);
+      if(desc)
+      {
+        desc_from_dsc(dsc, desc);
+        desc->width = buf.width;
+        desc->height = buf.height;
+      }
+      if(out_w) *out_w = buf.width;
+      if(out_h) *out_h = buf.height;
+      if(out_bytes) *out_bytes = n;
+    }
+  }
+  if(img) dt_image_cache_read_release(img);
+  dt_mipmap_cache_release(&buf);
+  return rc;
+}
+
+/* ---- direct process with an explicit input descriptor ---- */
+/* P4-15: the RAW-side modules init_pipe() their piece data with a bare malloc
+   (colorin.c:1583, temperature.c:734, highlights.c:1106, demosaic.c:1462) and only
+   write some members in commit_params(). Every fixture hex-dumps that buffer, so
+   the unvisited bytes would otherwise be whatever the allocator last held — which
+   made two cold captures of the same case differ. Zeroing it first makes the dump
+   a function of the case alone, and lets a field commit_params never touches show
+   up as zero instead of as noise. rawprepare's own init_pipe uses calloc already. */
+static void zero_piece_data(dt_dev_pixelpipe_iop_t *piece)
+{
+  size_t n = 0;
+  if(piece->module && piece->module->so && piece->module->so->op)
+  {
+    const char *op = piece->module->so->op;
+    if(!strcmp(op, "rawprepare")) n = 88;
+    else if(!strcmp(op, "temperature")) n = 20;
+    else if(!strcmp(op, "highlights")) n = 48;
+    else if(!strcmp(op, "demosaic")) n = 152;
+    else if(!strcmp(op, "colorin")) n = 787748;
+  }
+  if(n && piece->data) memset(piece->data, 0, n);
+}
+
+static int setup_direct(int32_t id, const char *module, const dtb_direct_in_t *cfg,
+                        dt_dev_pixelpipe_t **pipe_out, dt_dev_pixelpipe_iop_t **piece_out,
+                        dt_iop_module_t **mod_out)
+{
+  if(!module || !cfg) return fail("null argument");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *hist = active_hist(module, &count);
+  if(!hist || !hist->module) return fail("module not in history");
+  dt_iop_module_t *m = hist->module;
+  if(!m->process_plain) return fail("no process_plain");
+
+  dt_dev_pixelpipe_t *pipe = calloc(1, sizeof(dt_dev_pixelpipe_t));
+  dt_dev_pixelpipe_iop_t *piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  pipe->type = cfg->pipe == 1 ? DT_DEV_PIXELPIPE_PREVIEW : DT_DEV_PIXELPIPE_FULL;
+  if(cfg->fast_pipe || cfg->pipe == 2) pipe->type |= DT_DEV_PIXELPIPE_FAST;
+  pipe->image = g_dev.image_storage;
+  /* the modules' output_format/default_colorspace helpers consult the iop order
+     list, so the scratch pipe gets the develop's own list. */
+  pipe->iop_order_list = g_dev.iop_order_list;
+  /* the piece hash includes these profile pointers, so a per-capture identity
+     keeps darktable's file-static render caches from leaking across cases. */
+  pipe->input_profile_info = salt_for(cfg->salt_slot);
+  if(cfg->work_profile >= 0)
+    pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)cfg->work_profile, "", DT_INTENT_PERCEPTUAL);
+  if(!pipe->work_profile_info)
+    pipe->work_profile_info =
+        dt_ioppr_add_profile_info_to_list(&g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
+  if(cfg->out_profile >= 0)
+    pipe->output_profile_info = dt_ioppr_add_profile_info_to_list(
+        &g_dev, (dt_colorspaces_color_profile_type_t)cfg->out_profile, "", DT_INTENT_PERCEPTUAL);
+
+  dt_iop_buffer_dsc_t dsc;
+  dsc_from_cfg(cfg, &dsc);
+  pipe->dsc = dsc;
+
+  piece->module = m;
+  piece->pipe = pipe;
+  piece->enabled = TRUE;
+  piece->colors = cfg->in_channels == 1 ? 1 : 4;
+  piece->iscale = cfg->iscale;
+  piece->iwidth = cfg->buf_w;
+  piece->iheight = cfg->buf_h;
+  piece->dsc_in = piece->dsc_out = dsc;
+  piece->buf_in.x = piece->buf_out.x = 0;
+  piece->buf_in.y = piece->buf_out.y = 0;
+  piece->buf_in.width = piece->buf_out.width = cfg->buf_w;
+  piece->buf_in.height = piece->buf_out.height = cfg->buf_h;
+  piece->buf_in.scale = piece->buf_out.scale = 1.0f;
+
+  if(m->init_pipe) m->init_pipe(m, pipe, piece);
+  if(!piece->data)
+  {
+    free(piece);
+    free(pipe);
+    return fail("no piece data");
+  }
+  zero_piece_data(piece);
+  if(m->commit_params) m->commit_params(m, hist->params, pipe, piece);
+  /* the input descriptor must survive commit (rawprepare/highlights mutate pipe->dsc
+     only in process()), so re-assert it before the CFA prep reads it. */
+  pipe->dsc = dsc;
+  piece->dsc_in = dsc;
+  m->output_format(m, pipe, piece, &piece->dsc_out);
+  *pipe_out = pipe;
+  *piece_out = piece;
+  *mod_out = m;
+  return 0;
+}
+
+static void finish_direct(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                          dt_iop_module_t *m, dtb_desc_t *out_desc)
+{
+  if(out_desc) desc_from_dsc(&pipe->dsc, out_desc);
+  if(m->cleanup_pipe) m->cleanup_pipe(m, pipe, piece);
+  free(piece);
+  free(pipe);
+}
+
+int dtb_process_direct_ex(int32_t id, const char *module, const void *in_ptr,
+                          const dtb_direct_in_t *cfg, void *out_ptr, size_t out_cap,
+                          dtb_desc_t *in_desc, dtb_desc_t *out_desc, int *roi_out_io)
+{
+  if(!in_ptr || !out_ptr) return fail("null buffer");
+  if(cfg->w <= 0 || cfg->h <= 0) return fail("empty buffer");
+  if(cfg->buf_w <= 0 || cfg->buf_h <= 0) return fail("empty full buffer");
+  dt_dev_pixelpipe_t *pipe = NULL;
+  dt_dev_pixelpipe_iop_t *piece = NULL;
+  dt_iop_module_t *m = NULL;
+  if(setup_direct(id, module, cfg, &pipe, &piece, &m)) return -1;
+  const size_t out_ch = (size_t)piece->dsc_out.channels;
+  const size_t need = (size_t)cfg->w * cfg->h * (out_ch ? out_ch : 1) * sizeof(float);
+  if(out_cap < need)
+  {
+    finish_direct(pipe, piece, m, NULL);
+    snprintf(g_err, sizeof g_err, "direct out too small: need %zu", need);
+    return -2;
+  }
+  if(in_desc) desc_from_dsc(&piece->dsc_in, in_desc);
+  dt_iop_roi_t roi_in = { cfg->x, cfg->y, cfg->w, cfg->h, cfg->scale };
+  dt_iop_roi_t roi_out = roi_in;
+  /* exactly what _dev_pixelpipe_process_rec does before a module runs:
+     derive_roi 1 = modify_roi_in from the requested output,
+     derive_roi 2 = modify_roi_out from the supplied input (a cropping module). */
+  piece->buf_in.scale = cfg->scale;
+  piece->buf_out.scale = cfg->scale;
+  if(cfg->derive_roi == 1) m->modify_roi_in(m, piece, &roi_out, &roi_in);
+  if(cfg->derive_roi == 2) m->modify_roi_out(m, piece, &roi_out, &roi_in);
+  piece->processed_roi_in = roi_in;
+  piece->processed_roi_out = roi_out;
+  dt_dev_prepare_piece_cfa(piece, &roi_in);
+  m->process_plain(m, piece, in_ptr, out_ptr, &roi_in, &roi_out);
+  if(out_desc)
+  {
+    desc_from_dsc(&pipe->dsc, out_desc);
+    out_desc->width = roi_out.width;
+    out_desc->height = roi_out.height;
+  }
+  if(roi_out_io)
+  {
+    roi_out_io[0] = roi_in.x; roi_out_io[1] = roi_in.y;
+    roi_out_io[2] = roi_in.width; roi_out_io[3] = roi_in.height;
+    roi_out_io[4] = (int)*(int32_t *)&roi_in.scale;
+    roi_out_io[5] = roi_out.x; roi_out_io[6] = roi_out.y;
+    roi_out_io[7] = roi_out.width; roi_out_io[8] = roi_out.height;
+    roi_out_io[9] = (int)*(int32_t *)&roi_out.scale;
+  }
+  finish_direct(pipe, piece, m, NULL);
+  return 0;
+}
+
+int dtb_commit_dump_ex(int32_t id, const char *module, uint8_t *out, int nbytes, float *extra,
+                       const dtb_direct_in_t *cfg)
+{
+  dt_dev_pixelpipe_t *pipe = NULL;
+  dt_dev_pixelpipe_iop_t *piece = NULL;
+  dt_iop_module_t *m = NULL;
+  if(setup_direct(id, module, cfg, &pipe, &piece, &m)) return -1;
+  memcpy(out, piece->data, nbytes);
+  if(extra)
+  {
+    extra[0] = g_dev.image_storage.exif_exposure_bias;
+    extra[1] = g_dev.image_storage.exif_highlight_preservation;
+    extra[2] = (float)m->iop_order;
+    extra[3] = m->input_colorspace ? (float)m->input_colorspace(m, pipe, piece) : -1.f;
+    extra[4] = m->output_colorspace ? (float)m->output_colorspace(m, pipe, piece) : -1.f;
+    extra[5] = piece->enabled ? 1.f : 0.f;
+    extra[6] = piece->process_cl_ready ? 1.f : 0.f;
+    extra[7] = (float)piece->colors;
+  }
+  finish_direct(pipe, piece, m, NULL);
+  return 0;
+}
+
+/* ---- synthetic DNG gain maps ---- */
+int dtb_set_gainmaps(int32_t id, int n, int sensor_w, int sensor_h, int pts_h, int pts_v,
+                     double spacing_h, double spacing_v, double origin_h, double origin_v,
+                     const float *values, int variant)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  g_list_free_full(image->dng_gain_maps, g_free);
+  image->dng_gain_maps = NULL;
+  if(sensor_w > 0 && sensor_h > 0)
+  {
+    image->width = image->p_width = sensor_w;
+    image->height = image->p_height = sensor_h;
+    g_dev.image_storage.width = g_dev.image_storage.p_width = sensor_w;
+    g_dev.image_storage.height = g_dev.image_storage.p_height = sensor_h;
+  }
+  const int phases[4][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 } };
+  for(int f = 0; f < n; f++)
+  {
+    const size_t cnt = (size_t)pts_h * pts_v;
+    dt_dng_gain_map_t *gm = g_malloc0(sizeof(dt_dng_gain_map_t) + cnt * sizeof(float));
+    gm->top = phases[f][0];
+    gm->left = phases[f][1];
+    gm->bottom = sensor_h;
+    gm->right = sensor_w;
+    gm->plane = 0;
+    gm->planes = 1;
+    gm->row_pitch = 2;
+    gm->col_pitch = 2;
+    gm->map_points_v = pts_v;
+    gm->map_points_h = pts_h;
+    gm->map_spacing_v = spacing_v;
+    gm->map_spacing_h = spacing_h;
+    gm->map_origin_v = origin_v;
+    gm->map_origin_h = origin_h;
+    gm->map_planes = 1;
+    for(size_t i = 0; i < cnt; i++) gm->map_gain[i] = values[(size_t)f * cnt + i];
+    /* rejected-metadata variants, one field each */
+    switch(variant)
+    {
+      case 2: gm->row_pitch = 1; break;                 /* wrong pitch */
+      case 3: gm->right = sensor_w - 1; break;          /* wrong right edge */
+      case 4: gm->map_spacing_h = spacing_h * 2.0; break; /* different spacing */
+      case 5: gm->map_points_h = gm->map_points_v = 1; gm->map_spacing_h = 1.0;
+              gm->map_spacing_v = 1.0; break;           /* 1x1 no-op grid */
+      case 6: gm->top = gm->left = 0; break;            /* duplicate phase */
+      default: break;
+    }
+    image->dng_gain_maps = g_list_append(image->dng_gain_maps, gm);
+  }
+  g_dev.image_storage.dng_gain_maps = image->dng_gain_maps;
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_set_filters(int32_t id, unsigned int filters, const unsigned char *xtrans36)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  for(int k = 0; k < 2; k++)
+  {
+    dt_image_t *im = k == 0 ? image : &g_dev.image_storage;
+    im->buf_dsc.filters = filters;
+    if(xtrans36)
+      for(int j = 0; j < 6; j++)
+        for(int i = 0; i < 6; i++) im->buf_dsc.xtrans[j][i] = xtrans36[j * 6 + i];
+    if(filters) im->flags |= DT_IMAGE_RAW;
+  }
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_set_wb(int32_t id, double c0, double c1, double c2, double c3)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  image->wb_coeffs[0] = (float)c0;
+  image->wb_coeffs[1] = (float)c1;
+  image->wb_coeffs[2] = (float)c2;
+  image->wb_coeffs[3] = (float)c3;
+  for(int i = 0; i < 4; i++) g_dev.image_storage.wb_coeffs[i] = image->wb_coeffs[i];
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_set_camera(int32_t id, const char *maker, const char *model)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  g_strlcpy(image->camera_maker, maker ? maker : "", sizeof image->camera_maker);
+  g_strlcpy(image->camera_model, model ? model : "", sizeof image->camera_model);
+  g_snprintf(image->camera_makermodel, sizeof image->camera_makermodel, "%s %s",
+             image->camera_maker, image->camera_model);
+  memcpy(&g_dev.image_storage.camera_maker, image->camera_maker, sizeof image->camera_maker);
+  memcpy(&g_dev.image_storage.camera_model, image->camera_model, sizeof image->camera_model);
+  memcpy(&g_dev.image_storage.camera_makermodel, image->camera_makermodel,
+         sizeof image->camera_makermodel);
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_set_late(int32_t id, int late, const double *d65, const double *as_shot)
+{
+  if(ensure_dev(id)) return -1;
+  dt_dev_chroma_t *chr = &g_dev.chroma;
+  chr->late_correction = late ? TRUE : FALSE;
+  for(int k = 0; k < 4; k++)
+  {
+    if(d65) chr->D65coeffs[k] = d65[k];
+    if(as_shot) chr->as_shot[k] = as_shot[k];
+  }
+  return 0;
+}
+
+int dtb_chroma(int32_t id, double *out, int n)
+{
+  if(n < 13) return fail("chroma buffer too small");
+  if(ensure_dev(id)) return -1;
+  dt_dev_chroma_t *chr = &g_dev.chroma;
+  for(int k = 0; k < 4; k++)
+  {
+    out[k] = chr->wb_coeffs[k];
+    out[4 + k] = chr->D65coeffs[k];
+    out[8 + k] = chr->as_shot[k];
+  }
+  out[12] = chr->late_correction ? 1.0 : 0.0;
+  return 0;
+}
+
+int dtb_image_raw_info(int32_t id, float *out, int n)
+{
+  if(n < 81) return fail("raw info buffer too small");
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  const dt_image_t *im = dt_image_cache_get(id, 'r');
+  if(!im) return fail("image cache miss");
+  memset(out, 0, sizeof(float) * n);
+  out[0] = (float)im->buf_dsc.filters;
+  for(int j = 0; j < 6; j++)
+    for(int i = 0; i < 6; i++) out[1 + j * 6 + i] = (float)im->buf_dsc.xtrans[j][i];
+  for(int k = 0; k < 4; k++) out[37 + k] = (float)im->raw_black_level_separate[k];
+  out[41] = (float)im->raw_white_point;
+  for(int k = 0; k < 4; k++) out[42 + k] = im->wb_coeffs[k];
+  for(int k = 0; k < 9; k++) out[46 + k] = im->d65_color_matrix[k];
+  for(int k = 0; k < 12; k++) out[55 + k] = im->adobe_XYZ_to_CAM[k / 3][k % 3];
+  out[67] = (float)im->width;
+  out[68] = (float)im->height;
+  out[69] = (float)im->p_width;
+  out[70] = (float)im->p_height;
+  out[71] = (float)g_list_length(im->dng_gain_maps);
+  out[72] = dt_image_is_raw(im) ? 1.f : 0.f;
+  out[73] = dt_image_is_rawprepare_supported(im) ? 1.f : 0.f;
+  out[74] = dt_image_is_matrix_correction_supported(im) ? 1.f : 0.f;
+  out[75] = (float)im->flags;
+  out[76] = im->exif_iso;
+  out[77] = (float)im->buf_dsc.channels;
+  out[78] = im->buf_dsc.datatype == TYPE_UINT16 ? 1.f : 0.f;
+  out[79] = (float)im->raw_black_level_separate[0];
+  out[80] = 0.f;
+  dt_image_cache_read_release(im);
+  return 0;
+}
+
+int dtb_image_strings(int32_t id, char *maker, size_t mn, char *model, size_t mdl,
+                      char *makermodel, size_t mmn)
+{
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  const dt_image_t *im = dt_image_cache_get(id, 'r');
+  if(!im) return fail("image cache miss");
+  if(maker && mn) g_strlcpy(maker, im->camera_maker, mn);
+  if(model && mdl) g_strlcpy(model, im->camera_model, mdl);
+  if(makermodel && mmn) g_strlcpy(makermodel, im->camera_makermodel, mmn);
+  dt_image_cache_read_release(im);
+  return 0;
+}
+
+int dtb_lab_to_working(int32_t id, const float *in, float *out, int w, int h, int work_profile)
+{
+  if(ensure_dev(id)) return -1;
+  const dt_iop_order_iccprofile_info_t *wp = dt_ioppr_add_profile_info_to_list(
+      &g_dev, (dt_colorspaces_color_profile_type_t)work_profile, "", DT_INTENT_PERCEPTUAL);
+  if(!wp) return fail("work profile unavailable");
+  dt_iop_module_t *self = NULL;
+  for(GList *l = g_dev.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_t *c = l->data;
+    if(dt_iop_module_is(c, "colorin")) { self = c; break; }
+  }
+  if(!self) return fail("colorin not found");
+  dt_iop_colorspace_type_t cst = IOP_CS_LAB;
+  memcpy(out, in, sizeof(float) * 4 * (size_t)w * (size_t)h);
+  dt_ioppr_transform_image_colorspace(self, out, out, w, h, IOP_CS_LAB, IOP_CS_RGB, &cst, wp);
+  if(cst != IOP_CS_RGB) return fail("Lab->RGB conversion did not run");
+  return 0;
+}
+
+/* Does a file-based ICC profile resolve by name? (0 = yes, negative = no.) */
+int dtb_profile_available(const char *filename)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!filename) return fail("null filename");
+  const dt_colorspaces_color_profile_t *p =
+      dt_colorspaces_get_profile(DT_COLORSPACE_FILE, filename, DT_PROFILE_DIRECTION_IN);
+  return p ? 0 : -1;
+}
+
+int dtb_reload_defaults(int32_t id, const char *module, uint8_t *out_params, int nbytes,
+                        double *out_chroma, int nchr, float *flags)
+{
+  if(ensure_dev(id)) return -1;
+  if(!module) return fail("null module");
+  dt_iop_module_t *m = NULL;
+  for(GList *l = g_dev.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_t *c = l->data;
+    if(dt_iop_module_is(c, module)) { m = c; break; }
+  }
+  if(!m || !m->reload_defaults) return fail("module has no reload_defaults");
+  if(m->params_size > (size_t)nbytes) return fail("params buffer too small");
+  /* reload_defaults rewrites default_params; keep a copy so the library's own
+     defaults survive the probe. */
+  uint8_t *saved = malloc(m->params_size);
+  memcpy(saved, m->default_params, m->params_size);
+  m->reload_defaults(m);
+  memcpy(out_params, m->default_params, m->params_size);
+  memcpy(m->default_params, saved, m->params_size);
+  free(saved);
+  if(flags)
+  {
+    flags[0] = m->default_enabled ? 1.f : 0.f;
+    flags[1] = m->hide_enable_button ? 1.f : 0.f;
+  }
+  if(out_chroma)
+  {
+    if(nchr < 13) return fail("chroma buffer too small");
+    dt_dev_chroma_t *chr = &g_dev.chroma;
+    for(int k = 0; k < 4; k++)
+    {
+      out_chroma[k] = chr->wb_coeffs[k];
+      out_chroma[4 + k] = chr->D65coeffs[k];
+      out_chroma[8 + k] = chr->as_shot[k];
+    }
+    out_chroma[12] = chr->late_correction ? 1.0 : 0.0;
+  }
+  return 0;
+}
+
+int dtb_set_cam_matrix(int32_t id, const float *a12, int n12, const float *d9, int n9)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  if(a12 && n12 >= 12)
+    for(int k = 0; k < 12; k++) image->adobe_XYZ_to_CAM[k / 3][k % 3] = a12[k];
+  if(d9 && n9 >= 9)
+    for(int k = 0; k < 9; k++) image->d65_color_matrix[k] = d9[k];
+  for(int k = 0; k < 12; k++)
+    g_dev.image_storage.adobe_XYZ_to_CAM[k / 3][k % 3] = image->adobe_XYZ_to_CAM[k / 3][k % 3];
+  for(int k = 0; k < 9; k++) g_dev.image_storage.d65_color_matrix[k] = image->d65_color_matrix[k];
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_set_iso(int32_t id, float iso)
+{
+  if(ensure_dev(id)) return -1;
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(!image) return fail("image cache miss");
+  image->exif_iso = iso;
+  g_dev.image_storage.exif_iso = iso;
+  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  return 0;
+}
+
+int dtb_write_matrixless_icc(const char *path, const char *desc, int *matrix_shaper_out,
+                             int *size_out)
+{
+  /* the fixture plan's recipe: v2.1 scnr -> Lab, mft2 A2B0 on a 2x2x2 grid with
+     identity tables, and no matrix/TRC pair, so cmsIsMatrixShaper() is FALSE */
+  cmsHPROFILE h = cmsCreateProfilePlaceholder(NULL);
+  if(!h) return fail("lcms2: no profile");
+  cmsSetProfileVersion(h, 2.1);
+  cmsSetDeviceClass(h, cmsSigInputClass);
+  cmsSetColorSpace(h, cmsSigRgbData);
+  cmsSetPCS(h, cmsSigLabData);
+  cmsSetHeaderRenderingIntent(h, INTENT_PERCEPTUAL);
+  {
+    cmsMLU *mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", desc ? desc : "LUMINEXIS P4-15 matrixless RGB");
+    cmsWriteTag(h, cmsSigProfileDescriptionTag, mlu);
+    cmsMLUfree(mlu);
+    mlu = cmsMLUalloc(NULL, 1);
+    cmsMLUsetASCII(mlu, "en", "US", "CC0 / generated by tools/module_oracle");
+    cmsWriteTag(h, cmsSigCopyrightTag, mlu);
+    cmsMLUfree(mlu);
+  }
+  {
+    cmsCIEXYZ wp = { 0.9642, 1.0, 0.8249 };
+    cmsWriteTag(h, cmsSigMediaWhitePointTag, &wp);
+  }
+  /* lcms2 has no creation-time setter, so the ICC header date and profile ID are
+     stamped after serialization below (reproducible bytes). */
+
+  const int n = 2;
+  cmsPipeline *pl = cmsPipelineAlloc(NULL, 3, 3);
+  if(!pl)
+  {
+    cmsCloseProfile(h);
+    return fail("lcms2: no pipeline");
+  }
+  cmsToneCurve *g = cmsBuildGamma(NULL, 1.0);
+  cmsToneCurve *tabs[3] = { g, g, g };
+  /* input tables: full range on each channel */
+  if(!cmsPipelineInsertStage(pl, cmsAT_BEGIN, cmsStageAllocToneCurves(NULL, 3, tabs)))
+  {
+    cmsFreeToneCurve(g);
+    cmsPipelineFree(pl);
+    cmsCloseProfile(h);
+    return fail("lcms2: input curves failed");
+  }
+  {
+    const size_t grid = (size_t)n * n * n;
+    cmsUInt16Number *tab = calloc(3 * grid, sizeof(cmsUInt16Number));
+    size_t k = 0;
+    for(int r = 0; r < n; r++)
+      for(int gg = 0; gg < n; gg++)
+        for(int b = 0; b < n; b++)
+        {
+          const int l = 8192 + 8192 * (r + gg + b);
+          const int a = 32768 + 4096 * (r - gg);
+          const int bb = 32768 + 4096 * (b - gg);
+          tab[3 * k + 0] = (cmsUInt16Number)CLAMP(l, 0, 65535);
+          tab[3 * k + 1] = (cmsUInt16Number)CLAMP(a, 0, 65535);
+          tab[3 * k + 2] = (cmsUInt16Number)CLAMP(bb, 0, 65535);
+          k++;
+        }
+    cmsStage *clut = cmsStageAllocCLut16bit(NULL, n, 3, 3, tab);
+    free(tab);
+    if(!clut || !cmsPipelineInsertStage(pl, cmsAT_END, clut))
+    {
+      cmsFreeToneCurve(g);
+      cmsPipelineFree(pl);
+      cmsCloseProfile(h);
+      return fail("lcms2: CLUT stage failed");
+    }
+  }
+  if(!cmsPipelineInsertStage(pl, cmsAT_END, cmsStageAllocToneCurves(NULL, 3, tabs)))
+  {
+    cmsFreeToneCurve(g);
+    cmsPipelineFree(pl);
+    cmsCloseProfile(h);
+    return fail("lcms2: output curves failed");
+  }
+  cmsFreeToneCurve(g);
+  const gboolean wrote = cmsWriteTag(h, cmsSigAToB0Tag, pl);
+  cmsPipelineFree(pl);
+  if(!wrote)
+  {
+    cmsCloseProfile(h);
+    return fail("lcms2: cannot write A2B0");
+  }
+
+  cmsUInt32Number size = 0;
+  if(!cmsSaveProfileToMem(h, NULL, &size) || size == 0)
+  {
+    cmsCloseProfile(h);
+    return fail("lcms2: serialize size failed");
+  }
+  void *mem = malloc(size);
+  if(!cmsSaveProfileToMem(h, mem, &size))
+  {
+    free(mem);
+    cmsCloseProfile(h);
+    return fail("lcms2: serialize failed");
+  }
+  cmsCloseProfile(h);
+
+  /* reproducible bytes: stamp the header creation date and clear the profile ID */
+  if(size >= 100)
+  {
+    uint8_t *b = mem;
+    b[24] = 0x07; b[25] = 0xEA; /* 2026 */
+    b[26] = 0x00; b[27] = 0x0C; /* December */
+    b[28] = 0x00; b[29] = 0x0E; /* 14th */
+    b[30] = b[31] = b[32] = b[33] = b[34] = b[35] = 0;
+    memset(b + 84, 0, 16);
+  }
+
+  FILE *f = fopen(path, "wb");
+  if(!f)
+  {
+    free(mem);
+    return fail("cannot write ICC");
+  }
+  fwrite(mem, 1, size, f);
+  fclose(f);
+
+  /* reopen and report cmsIsMatrixShaper, as the review's probe did */
+  cmsHPROFILE back = cmsOpenProfileFromMem(mem, size);
+  int shaper = -1;
+  if(back)
+  {
+    shaper = cmsIsMatrixShaper(back) ? 1 : 0;
+    cmsCloseProfile(back);
+  }
+  free(mem);
+  if(matrix_shaper_out) *matrix_shaper_out = shaper;
+  if(size_out) *size_out = (int)size;
+  return 0;
+}
+
+int dtb_mosaic_half(int32_t id, const void *in, int in_w, int in_h, int in_datatype,
+                    unsigned int filters, void *out, int out_w, int out_h)
+{
+  (void)id;
+  dt_iop_roi_t roi_in = { 0, 0, in_w, in_h, 1.0f };
+  dt_iop_roi_t roi_out = { 0, 0, out_w, out_h, (float)out_w / (float)in_w };
+  if(in_datatype == 1)
+    dt_iop_clip_and_zoom_mosaic_half_size((uint16_t *)out, (const uint16_t *)in, &roi_out, &roi_in,
+                                          out_w, in_w, filters);
+  else
+    dt_iop_clip_and_zoom_mosaic_half_size_f((float *)out, (const float *)in, &roi_out, &roi_in,
+                                            out_w, in_w, filters);
+  return 0;
+}
+
+int dtb_set_param_str(int32_t id, const char *module, const char *field, const char *value)
+{
+  if(!module || !field) return fail("null module or field");
+  if(ensure_dev(id)) return -1;
+  int count = 0;
+  dt_dev_history_item_t *h = active_hist(module, &count);
+  if(!h || !h->module) return fail("module not in history");
+  dt_introspection_field_t *f = find_field(h->module, field);
+  if(!f) return fail("unknown field");
+  /* char name[N] shows up as an ARRAY whose element type is CHAR */
+  const gboolean is_chars =
+      (f->header.type == DT_INTROSPECTION_TYPE_ARRAY && f->Array.type == DT_INTROSPECTION_TYPE_CHAR);
+  if(f->header.type != DT_INTROSPECTION_TYPE_CHAR && !is_chars)
+    return fail("not a char array field");
+  for(int k = 0; k < 2; k++)
+  {
+    dt_iop_params_t *p = k == 0 ? h->params : h->module->params;
+    if(!p) continue;
+    char *slot = (char *)field_ptr(h->module, p, f);
+    g_strlcpy(slot, value ? value : "", f->header.size);
+  }
+  dt_dev_write_history(&g_dev);
   return 0;
 }
 
