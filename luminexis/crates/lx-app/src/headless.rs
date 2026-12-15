@@ -362,6 +362,23 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         std::thread::sleep(std::time::Duration::from_millis(400));
         h.render();
     }
+    h.pointer_move(0.0, 0.0);
+    h.wait(timeout, |h| h.ctrl.live_instruments_current())?;
+    let rgb = h.render();
+    write_png_at(&dir.join("p5-09-harmony-auto.png"), &rgb, h.size)?;
+    // Use a fitted relationship with a previewable move when the input has one.
+    for relation in [3, 1, 2, 4, 5, 6] {
+        h.ui.invoke_harmony_select(relation);
+        if !h.ui.get_harmony_can_apply() { continue; }
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-09-harmony-pinned.png"), &rgb, h.size)?;
+        h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
+        h.wait(timeout, |h| h.ui.get_harmony_previewing())?;
+        let rgb = h.render();
+        write_png_at(&dir.join("p5-09-harmony-preview.png"), &rgb, h.size)?;
+        report.push_str(&format!("Harmony: {}\n", h.ui.get_harmony_summary()));
+        break;
+    }
     Ok(report)
 }
 

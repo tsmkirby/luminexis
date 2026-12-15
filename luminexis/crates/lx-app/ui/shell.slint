@@ -15,16 +15,18 @@ export component Pill inherits Rectangle {
     in property <bool> selected;
     in property <bool> enabled: true;
     in property <bool> rounded: true;
+    in property <bool> compact;
     callback activated();
     height: 28px;
-    preferred-width: title.preferred-width + hint.preferred-width + (root.key-label == "" ? 18px : 25px);
+    preferred-width: title.preferred-width + hint.preferred-width + (root.compact ? 12px : root.key-label == "" ? 18px : 25px);
     border-radius: root.rounded ? 14px : Tokens.radius;
     border-width: 1px;
     border-color: root.selected || button-focus.has-focus ? Tokens.focus : Tokens.border-strong;
     background: root.selected ? Tokens.focus-dim : hit.has-hover ? Tokens.bg-raised : Tokens.bg-panel;
     HorizontalLayout {
-        padding-left: 9px; padding-right: 9px; spacing: root.key-label == "" ? 0px : 7px;
-        title := Text { text: root.label; font-size: 12px; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; }
+        padding-left: root.compact ? 4px : 9px; padding-right: root.compact ? 4px : 9px;
+        spacing: root.key-label == "" ? 0px : root.compact ? 3px : 7px;
+        title := Text { text: root.label; font-size: root.compact ? 11px : 12px; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; }
         hint := Text { text: root.key-label; font-size: 10px; font-family: Tokens.number-font; color: Tokens.text-disabled; vertical-alignment: center; }
     }
     button-focus := FocusScope {
@@ -184,6 +186,19 @@ export component NumberField inherits Rectangle {
 export component LiveWheel inherits Rectangle {
     in property <image> cloud;
     in property <[GradeHandle]> handles;
+    in property <[GradeHandle]> harmony-targets;
+    in property <[float]> harmony-sectors;
+    in property <float> harmony-dominant;
+    in property <[string]> harmony-scores;
+    in property <int> harmony-selected;
+    in property <string> harmony-summary;
+    in property <string> harmony-advice;
+    in property <bool> harmony-can-apply;
+    out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
+    out property <length> advice-y: harmony-card.absolute-position.y + harmony-card.height / 2;
+    callback harmony-select(int);
+    callback harmony-hover(bool);
+    callback harmony-apply();
     in property <bool> enabled;
     out property <length> dial-x: dial.absolute-position.x;
     out property <length> dial-y: dial.absolute-position.y;
@@ -208,6 +223,25 @@ export component LiveWheel inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 width: 244px; height: 244px;
                 Image { source: root.cloud; image-fit: fill; }
+                for node in root.harmony-sectors: Path {
+                    x: 0px; y: 0px; width: 244px; height: 244px;
+                    viewbox-width: 244; viewbox-height: 244;
+                    stroke: #e9a13b90; stroke-width: 2px;
+                    MoveTo {
+                        x: 122 + 104 * Math.sin((node - 15) * 1deg);
+                        y: 122 - 104 * Math.cos((node - 15) * 1deg);
+                    }
+                    ArcTo {
+                        radius-x: 104; radius-y: 104; sweep: true;
+                        x: 122 + 104 * Math.sin((node + 15) * 1deg);
+                        y: 122 - 104 * Math.cos((node + 15) * 1deg);
+                    }
+                }
+                if root.harmony-dominant >= 0: Rectangle {
+                    x: (122 + 104 * Math.sin(root.harmony-dominant * 1deg)) * 1px - 2px;
+                    y: (122 - 104 * Math.cos(root.harmony-dominant * 1deg)) * 1px - 2px;
+                    width: 4px; height: 4px; border-radius: 2px; background: white;
+                }
                 for handle[n] in root.handles: Rectangle {
                     x: handle.x * 1px - 10px; y: handle.y * 1px - 10px;
                     width: 20px; height: 20px; border-radius: 10px; border-width: 1.5px;
@@ -245,18 +279,79 @@ export component LiveWheel inherits Rectangle {
                         double-clicked => { root.reset(n); }
                     }
                 }
+                for target[n] in root.harmony-targets: ghost := Rectangle {
+                    property <float> label-x: clamp(target.x + (n - 1) * 22, 9, 235);
+                    property <float> label-y: max(9, target.y - (n == 1 ? 31 : 22));
+                    x: 0px; y: 0px; width: 244px; height: 244px;
+                    Path {
+                        width: 244px; height: 244px; viewbox-width: 244; viewbox-height: 244;
+                        stroke: #e9a13ba0; stroke-width: 1px;
+                        MoveTo { x: target.x; y: target.y; }
+                        LineTo { x: ghost.label-x; y: ghost.label-y + 5; }
+                    }
+                    Rectangle {
+                        x: (target.x - 3) * 1px; y: (target.y - 3) * 1px;
+                        width: 6px; height: 6px; border-radius: 3px;
+                        border-width: 1.5px; border-color: Tokens.advice; background: Tokens.bg-bar;
+                    }
+                    Text {
+                        x: parent.label-x * 1px - self.preferred-width / 2;
+                        y: parent.label-y * 1px - self.preferred-height / 2;
+                        text: n == 0 ? "S" : n == 1 ? "M" : "H";
+                        color: Tokens.advice; font-size: 10px;
+                    }
+                }
             }
         }
         for row in 2: HorizontalLayout {
             spacing: 4px;
             for label[n] in (row == 0 ? ["Auto", "Complementary", "Analogous"] : ["Split-comp.", "Triadic", "Tetradic", "Square"]): Pill {
-                label: label; enabled: false; height: 24px;
+                property <int> index: row == 0 ? n : n + 3;
+                label: label; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[self.index] : "";
+                enabled: root.enabled && root.harmony-scores.length == 7;
+                selected: root.harmony-selected == self.index;
+                accessible-role: button;
+                accessible-label: label + " " + self.key-label;
+                activated => { root.harmony-select(self.index); }
             }
         }
-        Rectangle {
-            height: 33px; border-radius: Tokens.radius; border-width: 1px; border-color: #e9a13b60;
-            Text { x: 8px; text: "◇  Harmony"; color: Tokens.advice; font-size: 12px; vertical-alignment: center; }
-            Text { x: 100px; text: "Relationship fitting unavailable"; color: Tokens.text-dim; font-size: 11px; vertical-alignment: center; }
+        harmony-card := Rectangle {
+            // Hold the column steady while the asynchronous fit or preview changes.
+            height: 90px;
+            border-radius: Tokens.radius; border-width: 1px;
+            border-color: advice-focus.has-focus || (advice-hit.has-hover && root.harmony-can-apply) ? Tokens.advice : #e9a13b60;
+            background: advice-hit.has-hover && root.harmony-can-apply ? #e9a13b12 : transparent;
+            accessible-role: button;
+            accessible-label: "Harmony. " + root.harmony-summary + ". " + root.harmony-advice;
+            advice-content := VerticalLayout {
+                padding: 8px; spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Harmony"; color: Tokens.advice; font-size: 12px; }
+                    Text { text: root.harmony-summary; horizontal-stretch: 1; color: Tokens.text-dim; font-size: 11px; }
+                }
+                if root.harmony-advice != "": Text {
+                    text: root.harmony-advice; color: Tokens.text; font-size: 12px; wrap: word-wrap;
+                }
+                if root.harmony-can-apply: Text {
+                    text: "Hover to preview, click to apply"; color: Tokens.text-dim; font-size: 11px;
+                }
+            }
+            advice-focus := FocusScope {
+                enabled: root.harmony-can-apply;
+                key-pressed(e) => {
+                    if (e.text == Key.Return || e.text == " ") { root.harmony-apply(); return accept; }
+                    if (e.text == Key.Escape) { root.harmony-hover(false); return accept; }
+                    reject
+                }
+            }
+            advice-hit := TouchArea {
+                enabled: root.harmony-can-apply;
+                mouse-cursor: pointer;
+                changed has-hover => { root.harmony-hover(self.has-hover); }
+                clicked => { advice-focus.focus(); root.harmony-apply(); }
+            }
         }
         Disclosure { label: "Grading values"; open: root.values-open; reduce-motion: root.reduce-motion; activated => { root.values-open = !root.values-open; } }
         if root.values-open: VerticalLayout {

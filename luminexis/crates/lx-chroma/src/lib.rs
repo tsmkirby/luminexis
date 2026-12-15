@@ -1,6 +1,8 @@
 //! Read-only colour measurement for linear Rec.2020 previews.
 
+pub mod advice;
 pub mod analysis;
+pub mod harmony;
 pub mod colour;
 pub mod rules;
 pub mod wheel;

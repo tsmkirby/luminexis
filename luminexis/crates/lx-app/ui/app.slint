@@ -163,6 +163,20 @@ export component MainWindow inherits Window {
     in property <[string]> tone-readouts;
     in property <image> hue-density;
     in property <image> wheel-image;
+    in property <[GradeHandle]> harmony-targets;
+    in property <[float]> harmony-sectors;
+    in property <float> harmony-dominant: -1;
+    in property <[string]> harmony-scores;
+    in property <int> harmony-selected;
+    in property <string> harmony-summary: "Open a photo to measure harmony";
+    in property <string> harmony-advice;
+    in property <bool> harmony-can-apply;
+    in property <bool> harmony-previewing;
+    out property <length> harmony-x: live-wheel.advice-x;
+    out property <length> harmony-y: live-wheel.advice-y;
+    callback harmony-select(int);
+    callback harmony-hover(bool);
+    callback harmony-apply();
     in property <[GradeHandle]> grade-handles;
     in property <[RiverNode]> river-nodes;
     in property <int> river-depth;
@@ -798,7 +812,7 @@ export component MainWindow inherits Window {
                             compare: root.compare-open; range: root.range-on; surround: root.surround;
                             action(n) => { root.stage-action(n); }
                         }
-                        if root.river-preview-index >= 0: Rectangle {
+                        if root.river-preview-index >= 0 || root.harmony-previewing: Rectangle {
                             x: photo.x + 10px; y: photo.y + photo.height - 34px;
                             width: river-caption.preferred-width + 16px; height: 24px;
                             background: #0c0c0cd0; border-radius: Tokens.radius;
@@ -831,6 +845,13 @@ export component MainWindow inherits Window {
                     live-wheel := LiveWheel {
                         reduce-motion: root.reduce-motion;
                         cloud: root.wheel-image; handles: root.grade-handles; enabled: root.has-image;
+                        harmony-targets: root.harmony-targets; harmony-sectors: root.harmony-sectors;
+                        harmony-dominant: root.harmony-dominant; harmony-scores: root.harmony-scores;
+                        harmony-selected: root.harmony-selected; harmony-summary: root.harmony-summary;
+                        harmony-advice: root.harmony-advice; harmony-can-apply: root.harmony-can-apply;
+                        harmony-select(n) => { root.harmony-select(n); }
+                        harmony-hover(hovered) => { root.harmony-hover(hovered); }
+                        harmony-apply => { root.harmony-apply(); }
                         drag(n, x, y) => { root.grade-drag(n, x, y); }
                         finish(ok) => { root.grade-finish(ok); }
                         reset(n) => { root.grade-reset(n); }

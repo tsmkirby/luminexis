@@ -23,6 +23,12 @@ pub(super) struct PhotoControls {
 }
 
 
+impl PhotoControls {
+    pub(super) fn variation_open(&self) -> bool {
+        self.strip.is_some()
+    }
+}
+
 struct Gesture {
     press_x: f32,
     press_y: f32,
@@ -613,7 +619,7 @@ impl Controller {
         if self.worker.strip_rev.load(Ordering::Relaxed) != rev {
             return;
         }
-        if self.receive_river(rev, &result) { return; }
+        if self.receive_river(rev, &result) || self.receive_harmony(rev, &result) { return; }
         let mut i = self.inner.borrow_mut();
         if let Some(compare) = &mut i.compare {
             compare.batch.receive(rev, tile, result);

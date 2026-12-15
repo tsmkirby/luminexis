@@ -1,6 +1,7 @@
 //! Display-only instruments derived from the active full-fit frame.
 use crate::photo::{HueAxis, luma, tone_position};
 use crate::worker::PhotoFrame;
+use lx_chroma::harmony::{HarmonyAnalysis, Wheel, analysis_from_arrays, measure_skin, normalized_wheel};
 use lx_semantic::mixer::{has_colour, sample_ucs};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -21,7 +22,13 @@ pub struct Input {
     pub clipping: bool,
 }
 
+pub(crate) struct HarmonyMeasurement {
+    pub report: HarmonyAnalysis,
+    pub raw: Wheel,
+}
+
 pub struct Instruments {
+    pub harmony: Option<HarmonyMeasurement>,
     pub tone: SharedPixelBuffer<Rgba8Pixel>,
     pub hue: SharedPixelBuffer<Rgba8Pixel>,
     pub wheel: SharedPixelBuffer<Rgba8Pixel>,
@@ -91,7 +98,17 @@ fn analyse(input: Input) -> Instruments {
     }
 
     let mut wheel = wheel_grid();
+    let mut harmony = None;
     if let Ok(analysis) = lx_chroma::analyse_rgb(&samples) {
+        let raw = std::array::from_fn(|i| f64::from(analysis.wheel_hist[i]));
+        let counts = std::array::from_fn(|i| analysis.wheel_hist_count[i] as f64);
+        let rgb = input.pixels.as_slice().iter().step_by(stride).map(|p| {
+            [p.r, p.g, p.b].map(|channel| f64::from(channel) / 255.0)
+        });
+        let skin = measure_skin(rgb);
+        let report = analysis_from_arrays(&normalized_wheel(&raw), &raw, Some(&counts),
+                                          analysis.chromatic_fraction, Some(&skin));
+        harmony = Some(HarmonyMeasurement { report, raw });
         for point in analysis.cloud {
             // The prototype uses RGB chroma relative to peak channel for
             // radial display gain. Keep the cloud's lx-chroma wheel hue.
@@ -133,6 +150,7 @@ fn analyse(input: Input) -> Instruments {
         mask
     });
     Instruments {
+        harmony,
         tone: plot(&tone, true),
         hue: plot(&hue, false),
         wheel,

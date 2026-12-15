@@ -81,8 +81,9 @@ Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called r
 
 ## Priority 1 (owner, 2026-12-15): the Live wheel and the ChromaScope port
 These come **before** the closure board above. In order:
-1. **P5-09:** ChromaScope harmony fitting and advice in `lx-chroma` (bit-identical), wired into the app (chips with fit
-   %, advice, hover preview, apply).
+1. **P5-09:** ChromaScope harmony fitting and advice in `lx-chroma`, wired into the app. **Done:** chips with fit %,
+   advice and pinning; the oracle passes on 23 cases. **P5-09b:** route Apply and preview to the right control (hue/saturation
+   advice → Mixer, tints → grading). It currently grades the whole photo.
 2. **P5-04:** the Live wheel calibrated end to end: an accurate vectorscope, a measured `wheel_map` to darktable
    colorbalancergb at full range, and recommendations proven to raise the fit.
 3. **P5-10:** the rest of ChromaScope's analysis and advice in `lx-chroma` (scope set by a Haiku inventory).

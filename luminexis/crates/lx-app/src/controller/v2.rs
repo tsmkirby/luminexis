@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Shell {
     analysis: AnalysisQueue,
-    analysed: Weak<crate::worker::PhotoFrame>,
+    pub(super) harmony: super::harmony::HarmonyState,
+    pub(super) analysed: Weak<crate::worker::PhotoFrame>,
     pub live_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub before_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     range: Option<(i32, usize, u64)>,
@@ -150,13 +151,13 @@ fn format_value_signed(v: f64) -> String {
     t.replace('-', "\u{2212}")
 }
 
-fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+pub(super) fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
 const SHORT_ZONES: [&str; 5] = ["Blk", "Shd", "Exp", "Hi", "Wh"];
 
-fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
+pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
     let grade = state.grade(range);
     let angle = grade.hue.to_radians();
     let neutral_offset = if grade.chroma == 0.0 {
@@ -493,8 +494,10 @@ impl Controller {
             return false;
         }
         i.shell.analysed = Arc::downgrade(&done.frame);
+        i.shell.harmony.measurement = done.harmony;
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
+            self.show_harmony();
             ui.set_tone_density(Image::from_rgba8(done.tone));
             ui.set_hue_density(Image::from_rgba8(done.hue));
             ui.set_wheel_image(Image::from_rgba8(done.wheel));
@@ -926,6 +929,7 @@ impl Controller {
     }
 
     pub(super) fn clear_river(&self) {
+        self.clear_harmony_preview();
         if self.inner.borrow_mut().shell.river_preview.take().is_some() {
             self.worker.strip_rev.fetch_add(1, Ordering::Relaxed);
             if let Some(ui) = self.ui.upgrade() {

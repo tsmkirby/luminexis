@@ -1,6 +1,7 @@
 //! UI-thread controller: turns control gestures into edit state, revision-tagged
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
+mod harmony;
 mod photo_controls;
 mod rendering;
 mod settings;
@@ -310,6 +311,7 @@ impl Controller {
         self.wire_rendering(ui);
         self.wire_mixer(ui);
         self.wire_shell(ui);
+        self.wire_harmony(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
@@ -621,6 +623,7 @@ impl Controller {
     }
 
     pub fn set_before(&self, held: bool) {
+        self.clear_harmony_preview();
         self.inner.borrow_mut().before_held = held;
         self.refresh_canvas();
         self.refresh_instruments();
@@ -749,6 +752,7 @@ impl Controller {
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
+            self.show_harmony();
         }
     }
 
@@ -786,7 +790,9 @@ impl Controller {
     fn refresh_canvas(&self) {
         let i = self.inner.borrow();
         let selection = i.compare.as_ref().and_then(Compare::selection);
-        let preview = i.shell.river_preview.as_ref().and_then(|p| p.image.clone());
+        let harmony_preview = i.shell.harmony.image();
+        let harmony_visible = !i.before_held && harmony_preview.is_some();
+        let preview = harmony_preview.or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
         let img = if i.before_held { i.before_img.clone() } else { preview.or_else(|| i.live_img.clone()) };
         let before = i.before_img.clone();
         let held = i.before_held;
@@ -796,6 +802,7 @@ impl Controller {
                 ui.set_canvas_image(img);
             }
             ui.set_before_view(held);
+            ui.set_harmony_previewing(harmony_visible);
             ui.set_compare_selected(selection.map_or(-1, |n| n as i32));
             if let Some(before) = before { ui.set_before_image(before); }
         }
@@ -816,6 +823,7 @@ impl Controller {
                     let img = Image::from_rgba8(pixels.clone());
                     {
                         let mut i = self.inner.borrow_mut();
+                        i.shell.harmony.measurement = None;
                         i.state = *baseline;
                         i.photo = PhotoControls::default();
                         i.before_held = false;

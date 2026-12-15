@@ -127,6 +127,46 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
         .unwrap();
     assert!(same_edit(&h.ctrl.state(), &original_edit));
     assert!(h.ui.get_roll_photos().row_data(0).unwrap().current);
+    h.wait(WAIT, |h| h.ui.get_harmony_scores().row_count() == 7).unwrap();
+    assert!(h.ui.get_harmony_summary().contains("% fit"));
+    let before_advice = h.ctrl.state();
+    let ungraded = h.ui.get_canvas_image();
+    h.ui.invoke_harmony_select(3);
+    h.wait(WAIT, |h| h.ui.get_harmony_can_apply()).unwrap();
+    assert_eq!(h.ui.get_harmony_selected(), 3);
+    assert!(h.ui.get_harmony_summary().starts_with("Split-complementary"));
+    assert_eq!(h.ui.get_harmony_targets().row_count(), 3);
+    h.render();
+    let (ax, ay) = (h.ui.get_harmony_x(), h.ui.get_harmony_y());
+    h.pointer_move(ax, ay);
+    h.wait(WAIT, |h| h.ui.get_harmony_previewing()).unwrap();
+    let preview = h.ui.get_canvas_image();
+    assert_ne!(preview, ungraded);
+    assert_eq!(preview.size(), ungraded.size());
+    assert!(same_edit(&h.ctrl.state(), &before_advice));
+    h.pointer_move(0.0, 0.0);
+    assert!(!h.ui.get_harmony_previewing());
+    assert_eq!(h.ui.get_canvas_image(), ungraded);
+    assert!(same_edit(&h.ctrl.state(), &before_advice));
+
+    h.pointer_move(ax, ay);
+    h.wait(WAIT, |h| h.ui.get_harmony_previewing()).unwrap();
+    h.pointer_down(ax, ay);
+    h.pointer_up(ax, ay);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(!h.ui.get_harmony_previewing());
+    let applied = h.ui.get_canvas_image().to_rgba8().unwrap();
+    assert!(applied.as_slice() == preview.to_rgba8().unwrap().as_slice(), "applied pixels differ from preview");
+    let after_advice = h.ctrl.state();
+    assert!(!after_advice.same_grading(&before_advice));
+    assert_eq!(after_advice.get(ControlId::Exposure), before_advice.get(ControlId::Exposure));
+    for range in GradeRange::ALL {
+        assert_eq!(after_advice.grade(range).luminance, before_advice.grade(range).luminance);
+    }
+    h.pointer_move(0.0, 0.0);
+    h.ctrl.undo();
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(same_edit(&h.ctrl.state(), &before_advice));
     assert_eq!(Sha256::digest(std::fs::read(raw).unwrap()), original);
     assert_eq!(Sha256::digest(std::fs::read(&second).unwrap()), original);
 }
