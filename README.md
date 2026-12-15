@@ -62,8 +62,10 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | sigmoid, **GPU twin** | **1.7 ms** | 16 ms (OpenCL) |
 
 ## In progress
-- **Develop UI v2 overhaul:** Terra designs three directions and a high-fidelity interactive prototype
-  (`prototypes/develop-v2.html`, `docs/ui/V2-DESIGN.md`) for owner review before the Slint rebuild.
+- **Develop UI v2 overhaul:** round 1 was rejected internally as too conventional. In round 2 Terra builds a bold
+  direction (a tone ribbon, a hue ribbon, a contextual lens at the pointer, a Character carousel, a thumbnail edit river,
+  calm intent cards) as a real-pixel interactive prototype (`prototypes/develop-v2.html`), for owner review before the
+  Slint rebuild.
 - **The GPU pipeline in the app:** slider edits use the GPU path, with the darktable bridge as the fallback.
 - **The next GPU twins:** sharpen, colorbalancergb, colorequal, rgbcurve, AgX, Base curve.
 - **The RAW side:** darktable oracle fixture capture for rawprepare, temperature, highlights, RCD demosaic and colorin.
