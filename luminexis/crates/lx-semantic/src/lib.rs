@@ -309,6 +309,10 @@ impl SemanticState {
     pub fn mixer(&self, id: MixerId) -> f64 {
         self.mixer[mixer::index(id)]
     }
+    pub fn mixer_native(&self, id: MixerId) -> f64 {
+        let spec = mixer::spec(id);
+        mixer::native_value(self.baseline.get("colorequal", spec.field), self.mixer(id), &spec)
+    }
     pub fn hue_shift(&self) -> f32 {
         self.baseline.get("colorequal", "hue_shift") as f32
     }
@@ -511,7 +515,7 @@ impl SemanticState {
             Some(NativeWrite {
                 module: "colorequal",
                 field: spec.field,
-                value: mixer::native_value(self.baseline.get("colorequal", spec.field), semantic, &spec),
+                value: self.mixer_native(*id),
             })
         }).collect()
     }

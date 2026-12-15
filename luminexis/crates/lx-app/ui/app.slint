@@ -172,6 +172,7 @@ export component MainWindow inherits Window {
     in property <string> harmony-advice;
     in property <bool> harmony-can-apply;
     in property <bool> harmony-previewing;
+    in property <string> harmony-preview-label;
     out property <length> harmony-x: live-wheel.advice-x;
     out property <length> harmony-y: live-wheel.advice-y;
     callback harmony-select(int);
@@ -814,9 +815,12 @@ export component MainWindow inherits Window {
                         }
                         if root.river-preview-index >= 0 || root.harmony-previewing: Rectangle {
                             x: photo.x + 10px; y: photo.y + photo.height - 34px;
-                            width: river-caption.preferred-width + 16px; height: 24px;
+                            width: preview-caption.preferred-width + 16px; height: 24px;
                             background: #0c0c0cd0; border-radius: Tokens.radius;
-                            river-caption := Text { text: "Previewing · " + root.river-preview-label; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+                            preview-caption := Text {
+                                text: root.harmony-previewing ? root.harmony-preview-label : "Previewing · " + root.river-preview-label;
+                                color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
+                            }
                         }
                     }
         sidebar := Rectangle {

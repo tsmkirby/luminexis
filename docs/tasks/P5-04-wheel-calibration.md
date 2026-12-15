@@ -48,3 +48,16 @@ For each relationship (complementary, analogous, split-complementary, triadic, t
 exposed (it may need an `lx-chroma` slice-2 port of `harmony/`).
 
 **Status:** queued behind the current wave.
+
+## Addendum (Opus, 2026-12-15, from P5-09b)
+P5-09b routes advice correctly: hue and saturation moves go to the Mixer, tints to the S/M/H grade. But a direct
+conversion does not guarantee improvement. On the D750, Split-complementary "shift reds +14..+22° toward orange"
+moved the broad colorequal Red node, which also moved warm hues already contributing to the fit, and the fit fell from
+63.1% to 36.1%. Section 3 therefore requires:
+- **Verify every action on a real render before it is shown.** Refit on the rendered result (Fit resolution, cached),
+  and search the action's amount, and the band weights where several bands cover the range, to **maximise the refitted
+  score**. A small bounded search is enough: golden-section on the amount, or a coarse grid then refine.
+- **Show only actions whose verified fit rises** by a minimum margin (propose it). Otherwise fall through to the next
+  ranked action, or say "no further grading recommended" (a valid ChromaScope outcome).
+- **Report the before/after fit** in the card ("63% → 71%").
+- **Tests:** on the corpus photos, every shown action raises the refitted fit, and preview equals apply pixel for pixel.

@@ -376,7 +376,7 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
         h.wait(timeout, |h| h.ui.get_harmony_previewing())?;
         let rgb = h.render();
         write_png_at(&dir.join("p5-09-harmony-preview.png"), &rgb, h.size)?;
-        report.push_str(&format!("Harmony: {}\n", h.ui.get_harmony_summary()));
+        report.push_str(&format!("Harmony: {}\nAdvice: {}\n", h.ui.get_harmony_summary(), h.ui.get_harmony_advice()));
         break;
     }
     Ok(report)

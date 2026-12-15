@@ -1,4 +1,4 @@
-//! Fit selection and a temporary full-fit preview driven by the same grade as Apply.
+//! Fit selection and a temporary full-fit preview driven by the same edit as Apply.
 use super::v2::{grade_handle, model};
 use super::{Controller, Inner, MainWindow, SemanticState, same_edit};
 use crate::instruments::HarmonyMeasurement;
@@ -6,6 +6,7 @@ use crate::worker::{Req, VariantFrame};
 use lx_chroma::advice::{Category, Evidence, Recommendation, harmony_recommendations};
 use lx_chroma::harmony::ORDER;
 use lx_semantic::GradeRange;
+use lx_semantic::mixer::{self, MixerChannel, MixerId};
 use slint::Image;
 use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering};
@@ -50,30 +51,37 @@ fn vector(hue: f64, chroma: f64) -> (f64, f64) {
     (chroma * x, chroma * y)
 }
 
-/// Translate a hue-local recommendation into an additive tonal chroma offset.
-/// Strength is a fraction of the hard [0, 1] chroma range.
 fn target_state(state: &SemanticState, rec: &Recommendation) -> SemanticState {
     let mut target = state.clone();
-    let (x, y) = match rec.evidence {
-        Evidence::Outside {
-            mean_hue,
-            shift_lo: Some(shift),
-            ..
-        } => {
-            let (x, y) = vector(mean_hue + f64::from(shift), 0.4);
-            let (from_x, from_y) = vector(mean_hue, 0.4);
-            (x - from_x, y - from_y)
+    match (rec.category, &rec.evidence) {
+        (Category::HueShift, Evidence::Outside { shift_lo: Some(lo), shift_hi: Some(hi), .. }) => {
+            let shift = state.hue_shift();
+            let delta = (f64::from(*lo) + f64::from(*hi)) / 2.0;
+            for band in mixer::bands_covering_wheel_range(rec.hue_range, shift) {
+                let id = MixerId::new(band, MixerChannel::Hue);
+                let native_delta = mixer::wheel_hue_delta(band, shift, state.mixer_native(id), delta);
+                target.set_mixer(id, state.mixer(id) + native_delta / mixer::spec(id).gain);
+            }
         }
-        Evidence::Outside { mean_hue, .. } => vector(mean_hue + 180.0, 0.12),
-        Evidence::Missing { node, .. } => vector(
-            node,
-            if rec.category == Category::Accent {
-                0.08
-            } else {
-                0.10
-            },
-        ),
-    };
+        (Category::Saturation, Evidence::Outside { .. }) => {
+            // The oracle's selective saturation action recommends a 30–60% cut.
+            for band in mixer::bands_covering_wheel_range(rec.hue_range, state.hue_shift()) {
+                let id = MixerId::new(band, MixerChannel::Sat);
+                let native_delta = mixer::relative_saturation_delta(state.mixer_native(id), -0.45);
+                target.set_mixer(id, state.mixer(id) + native_delta / mixer::spec(id).gain);
+            }
+        }
+        (Category::Accent | Category::TonalTint, Evidence::Missing { node, .. }) => {
+            apply_tint(&mut target, rec, *node);
+        }
+        _ => {}
+    }
+    target
+}
+
+/// Add the missing-node tint on the existing hard [0, 1] chroma scale.
+fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64) {
+    let (x, y) = vector(node, if rec.category == Category::Accent { 0.08 } else { 0.10 });
     let factors = match (rec.category, rec.region.as_str()) {
         (Category::TonalTint, "highlights") => [0.0, 0.5, 1.0],
         (Category::TonalTint, _) => [1.0, 0.5, 0.0],
@@ -83,7 +91,7 @@ fn target_state(state: &SemanticState, rec: &Recommendation) -> SemanticState {
         if factor == 0.0 {
             continue;
         }
-        let mut grade = state.grade(range);
+        let mut grade = target.grade(range);
         let (base_x, base_y) = vector(grade.hue, grade.chroma);
         let (x, y) = (base_x + x * factor, base_y + y * factor);
         grade.chroma = x.hypot(y).min(1.0);
@@ -92,7 +100,6 @@ fn target_state(state: &SemanticState, rec: &Recommendation) -> SemanticState {
         }
         target.set_grade(range, grade);
     }
-    target
 }
 
 impl Inner {
@@ -140,6 +147,8 @@ impl Controller {
         }
         .to_owned();
         let mut action = String::new();
+        let mut preview_label = String::new();
+        let mut enabled = false;
         let mut targets = Vec::new();
         let mut dominant = -1.0;
         let mut sectors = Vec::new();
@@ -166,6 +175,7 @@ impl Controller {
                     relationship_label(fit.harmony),
                     fit.score
                 );
+                preview_label = format!("Previewing: {} advice", relationship_label(fit.harmony));
                 sectors = fit.nodes.iter().map(|&node| node as f32).collect();
                 dominant = report
                     .clusters
@@ -174,23 +184,24 @@ impl Controller {
                 if let Some(rec) = harmony.selected_move() {
                     let target = target_state(&inner.state, &rec);
                     action = rec.action;
-                    if !target.same_grading(&inner.state) && inner.can_apply_harmony() {
+                    enabled = !same_edit(&target, &inner.state) && inner.can_apply_harmony();
+                    if enabled && !target.same_grading(&inner.state) {
                         targets = GradeRange::ALL
                             .into_iter()
                             .map(|range| grade_handle(range, &target))
                             .collect();
                     }
                 } else {
-                    action = "No further grading recommended.".into();
+                    action = "No further harmony edits recommended.".into();
                 }
             }
         }
-        let enabled = !targets.is_empty();
         let selected = harmony.selected as i32;
         drop(inner);
         ui.set_harmony_selected(selected);
         ui.set_harmony_scores(model(scores.into_iter().map(Into::into).collect()));
         ui.set_harmony_summary(summary.into());
+        ui.set_harmony_preview_label(preview_label.into());
         ui.set_harmony_advice(action.into());
         ui.set_harmony_targets(model(targets));
         ui.set_harmony_dominant(dominant);
@@ -205,7 +216,7 @@ impl Controller {
         }
         let recommendation = inner.shell.harmony.selected_move()?;
         let target = target_state(&inner.state, &recommendation);
-        (!target.same_grading(&inner.state)).then_some(target)
+        (!same_edit(&target, &inner.state)).then_some(target)
     }
 
     fn hover_harmony(&self, hovered: bool) {
@@ -267,11 +278,7 @@ impl Controller {
         let target = self.harmony_target();
         self.clear_harmony_preview();
         if let Some(target) = target {
-            self.edit(|state| {
-                for range in GradeRange::ALL {
-                    state.set_grade(range, target.grade(range));
-                }
-            });
+            self.edit(|state| *state = target);
         }
     }
 }

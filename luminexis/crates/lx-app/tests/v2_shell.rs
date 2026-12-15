@@ -1,11 +1,22 @@
 use lx_app::controller::{control_index, same_edit};
 use lx_app::headless::Headless;
+use lx_chroma::advice::{Evidence, harmony_recommendations};
+use lx_chroma::harmony::{Harmony, Wheel, analyze_harmony, fit_at, normalized_wheel};
+use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{ControlId, GradeRange};
 use sha2::{Digest, Sha256};
 use slint::Model;
 use std::{path::Path, time::Duration};
 
 const WAIT: Duration = Duration::from_secs(180);
+
+fn wheel(h: &Headless) -> lx_chroma::Analysis {
+    let frame = h.ctrl.last_float().unwrap();
+    let stride = (frame.w as usize * frame.h as usize / 8192).max(1);
+    let samples: Vec<_> = frame.data.chunks_exact(4).step_by(stride)
+        .map(|p| [p[0], p[1], p[2]]).collect();
+    lx_chroma::analyse_rgb(&samples).unwrap()
+}
 
 #[test]
 fn v2_layout_history_and_wheel_use_the_normal_render_path() {
@@ -127,15 +138,27 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
         .unwrap();
     assert!(same_edit(&h.ctrl.state(), &original_edit));
     assert!(h.ui.get_roll_photos().row_data(0).unwrap().current);
-    h.wait(WAIT, |h| h.ui.get_harmony_scores().row_count() == 7).unwrap();
-    assert!(h.ui.get_harmony_summary().contains("% fit"));
+    h.ctrl.control_commit(exposure, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     let before_advice = h.ctrl.state();
+    let before_wheel = wheel(&h);
+    let before_analysis = analyze_harmony(&before_wheel, None);
+    let before_fit = before_analysis.fit(Harmony::Square).unwrap();
+    let before_mass: Wheel = std::array::from_fn(|i| f64::from(before_wheel.wheel_hist[i]));
     let ungraded = h.ui.get_canvas_image();
-    h.ui.invoke_harmony_select(3);
+    h.ui.invoke_harmony_select(6);
     h.wait(WAIT, |h| h.ui.get_harmony_can_apply()).unwrap();
-    assert_eq!(h.ui.get_harmony_selected(), 3);
-    assert!(h.ui.get_harmony_summary().starts_with("Split-complementary"));
-    assert_eq!(h.ui.get_harmony_targets().row_count(), 3);
+    assert_eq!(h.ui.get_harmony_selected(), 6);
+    assert!(h.ui.get_harmony_summary().starts_with("Square"));
+    assert_eq!(h.ui.get_harmony_targets().row_count(), 0);
+    let mut recommendations = harmony_recommendations(&before_mass, &before_analysis, before_fit);
+    recommendations.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.confidence.total_cmp(&a.confidence)));
+    let advice = &recommendations[0];
+    assert_eq!(h.ui.get_harmony_advice().as_str(), advice.action);
+    let Evidence::Outside { shift_lo: Some(lo), shift_hi: Some(hi), .. } = advice.evidence else {
+        panic!("expected selective hue advice");
+    };
+    assert_eq!(h.ui.get_harmony_preview_label().as_str(), "Previewing: Square advice");
     h.render();
     let (ax, ay) = (h.ui.get_harmony_x(), h.ui.get_harmony_y());
     h.pointer_move(ax, ay);
@@ -158,7 +181,32 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     let applied = h.ui.get_canvas_image().to_rgba8().unwrap();
     assert!(applied.as_slice() == preview.to_rgba8().unwrap().as_slice(), "applied pixels differ from preview");
     let after_advice = h.ctrl.state();
-    assert!(!after_advice.same_grading(&before_advice));
+    assert!(after_advice.same_grading(&before_advice));
+    let changed: Vec<_> = mixer::IDS.into_iter()
+        .filter(|&id| after_advice.mixer(id) != before_advice.mixer(id)).collect();
+    assert_eq!(changed, [MixerId::new(Band::Red, MixerChannel::Hue)]);
+    let after_wheel = wheel(&h);
+    let after_mass: Wheel = std::array::from_fn(|i| f64::from(after_wheel.wheel_hist[i]));
+    let fixed = fit_at(&normalized_wheel(&after_mass), before_fit.harmony, before_fit.rotation);
+    let after_analysis = analyze_harmony(&after_wheel, None);
+    let after_fit = after_analysis.fit(before_fit.harmony).unwrap();
+    let total: f64 = before_mass.iter().sum();
+    let delta = (f64::from(lo) + f64::from(hi)) / 2.0;
+    let [start, end] = advice.hue_range;
+    let destination = ((start + delta).ceil() as usize)..=((end + delta).floor() as usize);
+    let destination_gain = destination.map(|i| after_mass[i] - before_mass[i]).sum::<f64>() / total;
+    // The Red Mixer node has smooth shoulders. Check other hue families
+    // independently so gains and losses in their bins cannot cancel.
+    let outside_band = (50..290).map(|i| (after_mass[i] - before_mass[i]).abs()).sum::<f64>() / total;
+    let outside_sweep = (0..360).filter(|&i| (i as f64) < start + delta || (i as f64) > end)
+        .map(|i| (after_mass[i] - before_mass[i]).abs()).sum::<f64>() / total;
+    eprintln!(
+        "Square fit {:.4} -> {:.4} (fixed rotation {:.4}); destination gain {:.4}; outside band {:.4}; outside sweep {:.4}",
+        before_fit.score, after_fit.score, fixed.score, destination_gain, outside_band, outside_sweep,
+    );
+    assert!(destination_gain > 0.5, "destination gained {destination_gain:.3}");
+    assert!(outside_band < 0.005, "outside-band histogram change {outside_band:.4}");
+    assert!(after_fit.score > before_fit.score, "fit {:.4} -> {:.4}", before_fit.score, after_fit.score);
     assert_eq!(after_advice.get(ControlId::Exposure), before_advice.get(ControlId::Exposure));
     for range in GradeRange::ALL {
         assert_eq!(after_advice.grade(range).luminance, before_advice.grade(range).luminance);

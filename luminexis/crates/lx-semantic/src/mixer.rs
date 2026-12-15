@@ -247,6 +247,57 @@ pub fn hue_shift_degrees(semantic: f64) -> f64 {
     semantic.clamp(-100.0, 100.0) / 100.0 * NODE_SPACING_DEG
 }
 
+/// Project a ChromaScope wheel hue into the Mixer's UCS angle (degrees).
+/// Fix lightness and chroma so the two circular hue axes share a reference.
+fn wheel_to_ucs(wheel: f64) -> f64 {
+    let (sin, cos) = lx_chroma::wheel_to_oklab(wheel).to_radians().sin_cos();
+    let rgb = lx_chroma::colour::oklab_to_linear_rec2020([0.65, 0.12 * cos, 0.12 * sin]);
+    f64::from(sample_ucs(&rgb).hue).to_degrees()
+}
+
+/// Mixer bands whose half-node-width sections intersect the advice's clockwise
+/// wheel range. Comparing in UCS keeps the selection on the colour strip axis.
+pub fn bands_covering_wheel_range(range: [f64; 2], hue_shift: f32) -> impl Iterator<Item = Band> {
+    let start = wheel_to_ucs(range[0]);
+    let width = (wheel_to_ucs(range[1]) - start).rem_euclid(360.0);
+    let middle = start + width / 2.0;
+    Band::ALL.into_iter().filter(move |&band| {
+        let centre = f64::from(node_hue(band as usize, hue_shift)).to_degrees();
+        lx_chroma::ang_diff(centre, middle).abs() <= (width + NODE_SPACING_DEG) / 2.0
+    })
+}
+
+/// Native hue delta that moves the current band centre by the requested
+/// ChromaScope wheel angle. Solve on the same reference used for band selection.
+pub fn wheel_hue_delta(band: Band, hue_shift: f32, current: f64, delta: f64) -> f64 {
+    let centre = f64::from(node_hue(band as usize, hue_shift)).to_degrees() + current;
+    let wheel = ucs_to_wheel(centre);
+    lx_chroma::ang_diff(wheel_to_ucs(wheel + delta), centre)
+}
+
+fn ucs_to_wheel(hue: f64) -> f64 {
+    let start = wheel_to_ucs(0.0);
+    let goal = (hue - start).rem_euclid(360.0);
+    let mut lo = 0.0;
+    let mut hi = 360.0;
+    for _ in 0..26 {
+        let mid = (lo + hi) / 2.0;
+        if (wheel_to_ucs(mid) - start).rem_euclid(360.0) < goal {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Native saturation-node delta for a relative change in saturation at the
+/// centre, before darktable's gamut mapping and chroma-dependent filtering.
+pub fn relative_saturation_delta(current: f64, relative: f64) -> f64 {
+    // colorequal.c:95,1113 applies 1 + SAT_EFFECT * (node - 1) with SAT_EFFECT = 2.
+    relative * (current - 0.5).max(0.0)
+}
+
 pub fn native_value(loaded: f64, semantic: f64, spec: &MixerSpec) -> f64 {
     (loaded + spec.gain * semantic).clamp(spec.native_min, spec.native_max)
 }
@@ -596,6 +647,21 @@ fn xy_to_uv(x: f32, y: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advice_hue_delta_uses_wheel_degrees_and_the_current_node() {
+        for (band, current, delta) in [
+            (Band::Red, 18.0, 18.0),
+            (Band::Red, 0.0, -29.5),
+            (Band::Magenta, 20.0, 25.0),
+        ] {
+            let centre = f64::from(node_hue(band as usize, 0.0)).to_degrees() + current;
+            let native_delta = wheel_hue_delta(band, 0.0, current, delta);
+            let after = ucs_to_wheel(centre + native_delta);
+            assert!(lx_chroma::ang_diff(after, ucs_to_wheel(centre) + delta).abs() < 1e-3);
+        }
+        assert_eq!(bands_covering_wheel_range([350.0, 10.0], 0.0).collect::<Vec<_>>(), [Band::Red]);
+    }
 
     fn dominant(w: &[f64; 8]) -> Vec<usize> {
         let mut idx: Vec<usize> = (0..8).filter(|&i| w[i].abs() >= 0.05).collect();
