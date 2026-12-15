@@ -116,3 +116,5 @@ Requirement added (owner question): the Live wheel's S/M/H handles map to **colo
 `shadows_/midtones_/highlights_{C,H}` (and luminance) at **full range**: chroma 0..1, hard limits; darktable's UI soft
 range is 0..0.5 (`colorbalancergb.c:63-74,1914`). The wheel's outer ring is chroma 1.0. The prototype's small JS range
 was only an approximation.
+
+Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its recommendations, and how its handles adjust darktable must be calibrated end to end. See `docs/tasks/P5-04-wheel-calibration.md`: an accurate cloud (lx-chroma); a measured `wheel_map` so a handle's position equals the measured shift; and recommendations proven to raise the relationship fit without harming neutrals or skin.

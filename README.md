@@ -70,6 +70,8 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **RAW side:** rawprepare and temperature ports; fixtures for highlights, demosaic and colorin are captured.
 - **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
 - **Filmic rgb port.**
+- **Queued, Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`): an accurate vectorscope, a measured
+  handle-to-darktable map, and recommendations proven to improve the relationship fit.
 ## Where to start reading
 - `LUMINEXIS_README.md`: the product specification.
 - `docs/ui/DEVELOP-UI.md`: the Develop UI definition and its principles.
