@@ -38,3 +38,4 @@ bench/bridge_bench/target/
 *.tif
 *.tiff
 *.TIF
+prototypes/assets/
