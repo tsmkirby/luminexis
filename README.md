@@ -115,7 +115,8 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   - colorequal at full resolution (52–63 ms, target 40);
   - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed parallelised; channelmixerrgb and toneequal twins next;
   - default-on batch ported (flip, crop, gamma, finalscale, colorout); colorout's last residuals being closed;
-    dossiers for shadhi, bilat and atrous done (Sol; 4–12 days each), oracle capture next.
+    dossiers for shadhi, bilat and atrous done (Sol; 4–12 days each), oracle capture running;
+    denoiseprofile (12–17 days) and lens (10–15 days, lensfun kept as a replaceable LGPL DLL) dossiers done.
 - **Ports:**
   - Filmic rgb pixel parity;
   - highlights: the remaining modes;

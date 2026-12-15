@@ -54,3 +54,9 @@ Small owner-requested UI fixes are the exception.
 5. darktable's AI segmentation (`src/common/ai/segmentation.c`) is noted. Masks come from GreyCard (owner), so it is
    not ported.
 6. Then the remaining P1 modules in census order. P2 modules last. Deprecated modules (X) are skipped.
+
+## Lens dependency (Sol P4-49, Opus)
+Lensfun stays a separately replaceable **LGPL-3.0 DLL** (pinned 0.3.4), called rather than ported.
+- darktable's own lens.cc logic, embedded-metadata corrections, manual vignette and the interpolators are ported
+  natively.
+- Before release, verify the provenance and licence of the lensfun **database** (XML) and ship its notices.
