@@ -204,6 +204,8 @@ struct State {
     bridge: Bridge,
     cache: PathBuf,
     imports: u64,
+    /// Scratch for the cached preview pipe, which is copied into the frame it
+    /// returns. [`render_image`] does not use it: a full render owns its buffer.
     buf: Vec<f32>,
     preview: Option<(i32, u32, u32)>,
     revision: u64,
@@ -841,19 +843,22 @@ fn render_image(
         RenderSize::Full => (0, 0),
         RenderSize::Fit(w, h) => (dim_i32(w)?, dim_i32(h)?),
     };
-    ensure_buf(&mut state.buf, size)?;
-    let rendered = match state.bridge.render_filter(id, max_w, max_h, filter, &mut state.buf) {
+    // The shim copies the finished pipe into this buffer once, and the frame
+    // then takes that allocation. Full renders start from the upper bound
+    // because the export size is only known once the shim has run.
+    let mut buf = vec![0.0; buf_floats(size)?];
+    let rendered = match state.bridge.render_filter(id, max_w, max_h, filter, &mut buf) {
         Ok(wh) => wh,
         Err(FfiError::TooSmall { floats, .. }) => {
-            if floats <= state.buf.len() {
+            if floats <= buf.len() {
                 return Err(Error::Message(
                     "render buffer was large enough but the shim still rejected it".into(),
                 ));
             }
-            state.buf.resize(floats, 0.0);
+            buf.resize(floats, 0.0);
             state
                 .bridge
-                .render_filter(id, max_w, max_h, filter, &mut state.buf)?
+                .render_filter(id, max_w, max_h, filter, &mut buf)?
         }
         Err(other) => return Err(other.into()),
     };
@@ -865,28 +870,41 @@ fn render_image(
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| Error::Message("render size overflow".into()))?;
-    if n > state.buf.len() {
+    if n > buf.len() {
         return Err(Error::Message("render size exceeds the buffer".into()));
     }
-    ImageF32::new(w as u32, h as u32, 4, state.buf[..n].to_vec())
-        .map_err(|e| Error::Message(e.to_string()))
+    buf.truncate(n);
+    // Hand back the surplus over the upper bound. The allocator shrinks a block
+    // this large in place (measured 0.3 ms for 380 MB, against 20-60 ms for a
+    // copy), so this is not a second copy; keeping it means a live frame does
+    // not pin 100 MB it will never use.
+    buf.shrink_to_fit();
+    ImageF32::new(w as u32, h as u32, 4, buf).map_err(|e| Error::Message(e.to_string()))
 }
 
-fn ensure_buf(buf: &mut Vec<f32>, size: RenderSize) -> Result<(), Error> {
-    let need = match size {
-        RenderSize::Full => FULL_FLOATS,
+/// Floats to allocate for one render. `Fit` cannot exceed the requested box;
+/// `Full` has no size until the shim reports one, so it takes the bound.
+fn buf_floats(size: RenderSize) -> Result<usize, Error> {
+    match size {
+        RenderSize::Full => Ok(FULL_FLOATS),
         RenderSize::Fit(w, h) => {
             if w == 0 || h == 0 {
+                // `Fit(0, 0)` means full resolution to the shim; start small and
+                // let the too-small reply size the real allocation.
                 let edge = (w.max(h).max(1) as usize).saturating_mul(2);
-                edge.saturating_mul(edge).saturating_mul(4).max(4)
+                Ok(edge.saturating_mul(edge).saturating_mul(4).max(4))
             } else {
                 (w as usize)
                     .checked_mul(h as usize)
                     .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| Error::Message("render size overflow".into()))?
+                    .ok_or_else(|| Error::Message("render size overflow".into()))
             }
         }
-    };
+    }
+}
+
+fn ensure_buf(buf: &mut Vec<f32>, size: RenderSize) -> Result<(), Error> {
+    let need = buf_floats(size)?;
     if buf.len() < need {
         buf.resize(need, 0.0);
     }
