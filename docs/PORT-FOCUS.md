@@ -84,7 +84,9 @@ These come **before** the closure board above. In order:
 1. **P5-09:** ChromaScope harmony fitting and advice in `lx-chroma`, wired into the app. **Done:** chips with fit %,
    advice and pinning; the oracle passes on 23 cases. **P5-09b:** route Apply and preview to the right control (hue/saturation
    advice → Mixer, tints → grading). It currently grades the whole photo.
-2. **P5-04:** the Live wheel calibrated end to end: an accurate vectorscope, a measured `wheel_map` to darktable
+2. **P5-04 / P5-13:** the Live wheel. The vectorscope and verified advice are done (P5-04). The handles fail on
+   colorbalancergb's overlapping masks (P5-04b), so the **owner chose our own OKLab grading operator** (`lx-grade`,
+   P5-13) for the wheel; colorbalancergb stays for darktable-exact edits. Previously: the Live wheel calibrated end to end: an accurate vectorscope, a measured `wheel_map` to darktable
    colorbalancergb at full range, and recommendations proven to raise the fit.
 3. **P5-10:** the rest of ChromaScope's analysis and advice in `lx-chroma` (scope set by a Haiku inventory).
 
