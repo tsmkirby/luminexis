@@ -79,3 +79,14 @@ The production UI writes canonical semantic state; the engine owns pixel operati
   - **Scrubbing** anywhere along the river previews that state on the photo, with a floating thumbnail; click returns
     to it.
   - The photo roll sits at the river's right end.
+- **Harmony advice in the Live wheel** (owner: the preview was not visible, and the relationships could not be chosen):
+  - **Relationship chips:** **Auto** (best fit) plus ChromaScope's six relationships: complementary, analogous,
+    split-complementary, triadic, tetradic and square.
+  - **Fit score per chip:** the share of the photo's colour near the relationship's hues, penalised for target hues
+    that hold no colour.
+  - **The wheel** marks the dominant hue (white) and the targets (amber sectors).
+  - **The suggestion** grades highlights and midtones toward the first target and shadows toward the last, visible
+    enough to judge. It previews on hover and applies only on click, writing named grading values (advice is never an
+    edit).
+  - The prototype's fit and move are heuristics. In the app they come from `lx-chroma` (the ChromaScope port), which
+    is bit-identical to the Python oracle.

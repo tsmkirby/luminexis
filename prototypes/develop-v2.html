@@ -81,6 +81,10 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .wheelhead b{font-weight:600}.wheelhead span{font-size:11.5px;color:var(--fg3);text-align:right}
 .wheelwrap{display:grid;place-items:center}
 #wheel{width:244px;height:244px;cursor:crosshair;touch-action:none}
+.rels{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.rels button{height:24px;padding:0 8px;border-radius:999px;border:1px solid var(--line2);background:var(--bg1);color:var(--fg2);font-size:11.5px;cursor:pointer;display:flex;gap:5px;align-items:center}
+.rels button span{font:10.5px var(--num);color:var(--fg3)}
+.rels button[aria-pressed=true]{border-color:var(--advice);color:var(--fg);background:rgba(233,161,59,.1)}
 .advice{display:flex;gap:9px;align-items:flex-start;margin-top:8px;padding:8px 10px;border-radius:8px;border:1px dashed rgba(233,161,59,.45);color:var(--fg2);font-size:12px;cursor:pointer}
 .advice b{color:var(--advice);font-weight:600}.advice>span{color:var(--advice)}
 .advice:hover{background:rgba(233,161,59,.08)}
@@ -221,6 +225,7 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
       <div class="wheelcard">
         <div class="wheelhead"><b>Live wheel</b><span>this photo's colours · drag S M H to grade</span></div>
         <div class="wheelwrap"><canvas id="wheel" width="488" height="488" aria-label="Live colour wheel"></canvas></div>
+        <div class="rels" id="rels" role="group" aria-label="Colour relationship"></div>
         <div class="advice" id="advice" title="Advice previews on hover and applies only on click"><span>◇</span><div><b>Harmony</b> · <span id="advTxt">reading the photo's colours</span></div></div>
       </div>
     </div>
@@ -278,7 +283,7 @@ function render(s,out,keep){
     const m=(r+gg+b)/3; let a=r-(gg+b)/2, c2=0.8660254*(gg-b);
     const rc=Math.sqrt(a*a+c2*c2)/(Math.max(r,gg,b)+1e-6);
     if(keep){let h=Math.atan2(c2,a)*57.29578; if(h<0)h+=360; HUE[i]=h; CHR[i]=rc;}
-    if(gOn){const lm=Math.min(1,Math.max(0,(Math.log2(Math.max(Y,1e-6)/0.18)+6)/8)); const ws=Math.max(0,1-lm*2.2), wh=Math.max(0,lm*2.2-1.2), wm=Math.max(0,1-ws-wh);
+    if(gOn){const lm=Math.min(1,Math.max(0,(Math.log2(Math.max(Y,1e-6)/0.18)+7)/9)); const ws=Math.max(0,1-lm*1.8), wh=Math.max(0,lm*1.8-0.8), wm=Math.max(0,1-ws-wh);
       a+=(g.S[0]*ws+g.M[0]*wm+g.H[0]*wh)*m; c2+=(g.S[1]*ws+g.M[1]*wm+g.H[1]*wh)*m;}
     let f=sat*cp.ins, lg=1;
     if(mixOn&&rc>0.015){let h=Math.atan2(c2,a)*57.29578; if(h<0)h+=360; const gate=Math.min(1,(rc-0.015)/0.12); let dh=0,ds=0,dl=0;
@@ -505,8 +510,10 @@ function drawWheel(){if(!SY) return; const s=preview||st; wc.setTransform(2,0,0,
   wc.beginPath(); wc.moveTo(CX-R,CY); wc.lineTo(CX+R,CY); wc.moveTo(CX,CY-R); wc.lineTo(CX,CY+R); wc.stroke();
   const o=OUT.data, step=Math.max(1,Math.floor(N/3000));
   for(let i=0;i<N;i+=step){const c=CHR[i]; if(c<0.03) continue; const a=(HUE[i]-90)*Math.PI/180, r=Math.min(1,c*1.7)*R, j=i*4; wc.fillStyle=`rgba(${o[j]},${o[j+1]},${o[j+2]},.6)`; wc.fillRect(CX+r*Math.cos(a)-1.1,CY+r*Math.sin(a)-1.1,2.2,2.2);}
-  if(ghost){const a=(ghost.h-90)*Math.PI/180; wc.strokeStyle="#e9a13b"; wc.lineWidth=2; wc.beginPath(); wc.moveTo(CX+(R+3)*Math.cos(a),CY+(R+3)*Math.sin(a)); wc.lineTo(CX+(R+15)*Math.cos(a),CY+(R+15)*Math.sin(a)); wc.stroke();
-    wc.setLineDash([3,3]); wc.lineWidth=1.2; wc.beginPath(); wc.arc(CX+R*.45*Math.cos(a),CY+R*.45*Math.sin(a),9,0,7); wc.stroke(); wc.setLineDash([]); wc.lineWidth=1;}
+  if(ghost){const da=(ghost.dom-90)*Math.PI/180; wc.strokeStyle="#ececec"; wc.lineWidth=2; wc.beginPath(); wc.moveTo(CX+(R+3)*Math.cos(da),CY+(R+3)*Math.sin(da)); wc.lineTo(CX+(R+15)*Math.cos(da),CY+(R+15)*Math.sin(da)); wc.stroke();
+    wc.strokeStyle="#e9a13b"; ghost.targets.forEach(t=>{const a=(t-90)*Math.PI/180; wc.lineWidth=2; wc.beginPath(); wc.moveTo(CX+(R+3)*Math.cos(a),CY+(R+3)*Math.sin(a)); wc.lineTo(CX+(R+15)*Math.cos(a),CY+(R+15)*Math.sin(a)); wc.stroke();
+      wc.setLineDash([3,3]); wc.lineWidth=1.2; wc.beginPath(); wc.arc(CX+R*.5*Math.cos(a),CY+R*.5*Math.sin(a),9,0,7); wc.stroke(); wc.setLineDash([]);
+      wc.globalAlpha=.12; wc.fillStyle="#e9a13b"; wc.beginPath(); wc.moveTo(CX,CY); wc.arc(CX,CY,R,a-0.42,a+0.42); wc.closePath(); wc.fill(); wc.globalAlpha=1;}); wc.lineWidth=1;}
   ["S","M","H"].forEach((k,n)=>{const [gx,gy]=s.grade[k], moved=gx||gy; const x=CX+gx/GS*R+(moved?0:(n-1)*24), y=CY-gy/GS*R;
     wc.fillStyle="#141414"; wc.strokeStyle=moved?"#6aa8ff":"#9a9a9a"; wc.lineWidth=2; wc.beginPath(); wc.arc(x,y,10,0,7); wc.fill(); wc.stroke(); wc.lineWidth=1;
     wc.fillStyle="#ececec"; wc.font="600 10px 'Instrument Sans', system-ui"; wc.textAlign="center"; wc.textBaseline="middle"; wc.fillText(k,x,y+.5);}); wc.textAlign="start";}
@@ -516,14 +523,33 @@ wheel.onpointerdown=e=>{const r=wheel.getBoundingClientRect(), x=(e.clientX-r.le
 wheel.onpointermove=e=>{if(!wheelDrag) return; const r=wheel.getBoundingClientRect(); let x=(e.clientX-r.left)/r.width*244-CX, y=(e.clientY-r.top)/r.height*244-CY; const d=Math.hypot(x,y); if(d>R){x*=R/d;y*=R/d;} st.grade[wheelDrag]=[x/R*GS,-y/R*GS]; paint();};
 wheel.onpointerup=()=>{if(wheelDrag){commit("Grade · "+{S:"shadows",M:"midtones",H:"highlights"}[wheelDrag]); wheelDrag=null;}};
 wheel.ondblclick=()=>{st.grade={S:[0,0],M:[0,0],H:[0,0]}; paint(); commit("Grade reset");};
-function adviceCalc(){setTimeout(()=>{if(!CHR) return; let sx=0,sy=0; for(let i=0;i<N;i+=5){const c=CHR[i]; if(c<0.06) continue; const a=HUE[i]*Math.PI/180; sx+=Math.cos(a)*c; sy+=Math.sin(a)*c;}
-  const h=(Math.atan2(sy,sx)*180/Math.PI+360)%360, comp=(h+180)%360; ghost={h:comp}; const nm=x=>BANDS[bandW(x)[0][0]].n.toLowerCase();
-  $("#advTxt").textContent=`dominant ${nm(h)}. A touch of ${nm(comp)} in the highlights would make it complementary. Hover to preview, click to apply.`; drawWheel();},150);}
+/* ChromaScope's six colour relationships on the standard wheel, relative to the photo's dominant hue. */
+const RELS=[{id:"complementary",n:"Complementary",o:[180]},{id:"analogous",n:"Analogous",o:[-30,30]},{id:"split",n:"Split-complementary",o:[150,210]},
+            {id:"triadic",n:"Triadic",o:[120,240]},{id:"tetradic",n:"Tetradic",o:[60,180,240]},{id:"square",n:"Square",o:[90,180,270]}];
+let relSel="auto", relFits={};
+const angd=(a,b)=>{const d=Math.abs(((a-b)%360+360)%360); return d>180?360-d:d;};
+function adviceCalc(){setTimeout(()=>{if(!CHR) return; let sx=0,sy=0; const samp=[];
+  for(let i=0;i<N;i+=5){const c=CHR[i]; if(c<0.06) continue; const a=HUE[i]*Math.PI/180; sx+=Math.cos(a)*c; sy+=Math.sin(a)*c; samp.push([HUE[i],c]);}
+  const dom=(Math.atan2(sy,sx)*180/Math.PI+360)%360; let tot=0; samp.forEach(s=>tot+=s[1]);
+  RELS.forEach(r=>{const anchors=[dom].concat(r.o.map(o=>(dom+o+360)%360)); let inn=0; const per=anchors.map(()=>0);
+    samp.forEach(([h,c])=>{let bi=-1,bd=25; anchors.forEach((a,k)=>{const d=angd(h,a); if(d<=24&&d<bd){bd=d;bi=k;}}); if(bi>=0){inn+=c; per[bi]+=c;}});
+    const covered=per.filter(v=>tot&&v/tot>=0.04).length/anchors.length; relFits[r.id]=tot?(inn/tot)*Math.sqrt(covered):0;});
+  const best=RELS.reduce((a,b)=>relFits[b.id]>relFits[a.id]?b:a);
+  const rel=relSel==="auto"?best:RELS.find(r=>r.id===relSel);
+  ghost={dom,rel,targets:rel.o.map(o=>(dom+o+360)%360)};
+  $("#rels").innerHTML=`<button data-r="auto" aria-pressed="${relSel==="auto"}">Auto<span>${best.n.split("-")[0].toLowerCase()}</span></button>`+
+    RELS.map(r=>`<button data-r="${r.id}" aria-pressed="${relSel===r.id}" title="${r.n}: fit ${(relFits[r.id]*100).toFixed(0)}%">${r.n.replace("-complementary","-comp.")}<span>${(relFits[r.id]*100).toFixed(0)}%</span></button>`).join("");
+  const nm=x=>BANDS[bandW(x)[0][0]].n.toLowerCase(), t=ghost.targets;
+  const fit=(relFits[rel.id]*100).toFixed(0);
+  const move=t.length===1?`add ${nm(t[0])} to the highlights and a touch to the shadows`:`add ${nm(t[0])} to the highlights and ${nm(t[t.length-1])} to the shadows`;
+  $("#advTxt").textContent=`${rel.n} · fit ${fit}%. The photo is mostly ${nm(dom)}; ${move}. Hover to preview, click to apply.`; drawWheel();},150);}
+$("#rels").onclick=e=>{const b=e.target.closest("button"); if(!b) return; relSel=b.dataset.r; adviceCalc();};
 const adv=$("#advice");
-const advGrade=()=>{const a=ghost.h*Math.PI/180; return [Math.cos(a)*0.05,Math.sin(a)*0.05];};
-adv.onmouseenter=()=>{if(!ghost) return; preview=clone(st); preview.grade.H=advGrade(); paint(); showPrev("harmony advice");};
+function advGrade(){const g={S:[0,0],M:[0,0],H:[0,0]}; const t=ghost.targets, a1=t[0]*Math.PI/180, a2=t[t.length-1]*Math.PI/180;
+  g.H=[Math.cos(a1)*0.11,Math.sin(a1)*0.11]; g.M=[Math.cos(a1)*0.04,Math.sin(a1)*0.04]; g.S=[Math.cos(a2)*(t.length>1?0.09:0.05),Math.sin(a2)*(t.length>1?0.09:0.05)]; return g;}
+adv.onmouseenter=()=>{if(!ghost) return; preview=clone(st); preview.grade=advGrade(); paint(); showPrev(ghost.rel.n+" advice");};
 adv.onmouseleave=()=>{if(preview){preview=null; paint();} showPrev(null);};
-adv.onclick=()=>{if(!ghost) return; st.grade.H=advGrade(); preview=null; showPrev(null); paint(); commit("Harmony · highlights");};
+adv.onclick=()=>{if(!ghost) return; st.grade=advGrade(); preview=null; showPrev(null); paint(); commit("Harmony · "+ghost.rel.n);};
 const ALIAS={exp:"ev",exposure:"ev",ev:"ev",temp:"temp",temperature:"temp",tint:"tint",contrast:"contrast",highlights:"hl",shadows:"sh",whites:"wh",blacks:"bl",vibrance:"vib",saturation:"sat",sat:"sat"};
 function parseCmd(t){t=t.trim().toLowerCase(); if(!t) return null;
   const words={warmer:["temp",15],cooler:["temp",-15],brighter:["ev",0.3],darker:["ev",-0.3],punchier:["contrast",15],softer:["contrast",-15]};
