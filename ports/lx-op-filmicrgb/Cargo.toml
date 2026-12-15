@@ -1,0 +1,14 @@
+[package]
+name = "lx-op-filmicrgb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lx_op_filmicrgb"
+path = "src/lib.rs"
+
+[dependencies]
+lx-par = { path = "../lx-par" }
+
+[dev-dependencies]
+serde_json = "1"

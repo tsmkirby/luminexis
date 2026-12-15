@@ -44,7 +44,7 @@ its best (OpenCL on) at equal quality** before moving to each next phase.
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
-| Filmic rgb | dossier and fixtures ready |
+| Filmic rgb | commit data bit-exact 197/197; pixels 13/197 exact (median residual 1.8e-6, max 0.5); escalated |
 | toneequal, channelmixerrgb | dossiers and fixture plans drafted (Luna); review pending |
 | rawprepare, temperature | **bit-exact** (23/23 + 29/29; 21/21 + 30/30), identical serial and threaded |
 | RAW side: highlights, RCD demosaic, colorin | dossiers reviewed; oracle fixtures captured |
@@ -77,7 +77,7 @@ The ported kernels are multithreaded (`ports/lx-par`) without changing a single 
   frames, with channelmixerrgb.
 - **RAW side:** rawprepare and temperature are done (bit-exact); highlights and RCD demosaic ports are next.
 - **toneequal and channelmixerrgb:** dossiers reviewed; fixture capture.
-- **Filmic rgb port.**
+- **Filmic rgb:** pixel parity escalated to Grok.
 - **Queued, Live wheel calibration** (`docs/tasks/P5-04-wheel-calibration.md`): an accurate vectorscope, a measured
   handle-to-darktable map, and recommendations proven to improve the relationship fit.
 ## Where to start reading
