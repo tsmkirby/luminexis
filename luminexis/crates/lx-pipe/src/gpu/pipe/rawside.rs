@@ -31,6 +31,11 @@ const HL_REDUCE: u32 = 4;
 const HL_FOLD: u32 = 5;
 const HL_RECON: u32 = 6;
 const HL_CLEAR: u32 = 7;
+const HL_MARK: u32 = 8;
+/// 256 f32 band accumulators, then one f32 flag per 128-pixel tile.
+/// 8 MiB covers about 2.6e8 samples.
+const PARTIALS_BYTES: u64 = 8 * 1024 * 1024;
+const HL_TILE: u32 = 128;
 
 const RP: usize = 0;
 const TP: usize = 1;
@@ -267,7 +272,7 @@ pub(super) struct RawTwins {
     noop_group: wgpu::BindGroup,
     rp_params: wgpu::Buffer,
     tp_params: wgpu::Buffer,
-    hl_params: [wgpu::Buffer; 8],
+    hl_params: [wgpu::Buffer; 9],
     cin_params: wgpu::Buffer,
     gain: wgpu::Buffer,
     gain_cap: u64,
@@ -316,12 +321,12 @@ impl RawTwins {
         let lut_bytes = (LUT_FLOATS * 4) as u64;
         let mut aux = std::mem::size_of::<RpParams>() as u64
             + std::mem::size_of::<TpParams>() as u64
-            + std::mem::size_of::<HlParams>() as u64 * 8
+            + std::mem::size_of::<HlParams>() as u64 * 9
             + std::mem::size_of::<CinParams>() as u64
             + gain_cap
             + 256
             + lut_bytes
-            + 1024
+            + PARTIALS_BYTES
             + 256
             + 256;
         let _ = &mut aux;
@@ -340,7 +345,7 @@ impl RawTwins {
             gain_cap,
             xt: param_buffer(device, "cfa-xtrans", 256),
             lut: param_buffer(device, "colorin-lut", lut_bytes),
-            partials: param_buffer(device, "highlights-partials", 1024),
+            partials: param_buffer(device, "highlights-partials", PARTIALS_BYTES),
             chroma: param_buffer(device, "highlights-chroma", 256),
             dummy: param_buffer(device, "raw-dummy", 256),
             prefix: [None, None],
@@ -1010,7 +1015,12 @@ impl super::GpuPipe {
                     steps.push((HL_MASK, mw, mh));
                 }
                 steps.push((HL_DILATE, mw, mh));
-                steps.push((HL_REDUCE, 32, 1));
+                if !geom.linear && width > 0 {
+                    let tpb = (u64::from(per) * u64::from(width)).div_ceil(u64::from(HL_TILE));
+                    let nx = u32::try_from(tpb.min(65535)).unwrap_or(65535).max(1);
+                    steps.push((HL_MARK, nx, bands.max(1)));
+                }
+                steps.push((HL_REDUCE, bands, 1));
                 steps.push((HL_FOLD, 1, 1));
             }
             steps.push((HL_RECON, out_w, out_h));
@@ -1069,7 +1079,11 @@ impl super::GpuPipe {
             let (nx, ny) = if op == HL_CLEAR {
                 let span = 8192u32;
                 (span.div_ceil(32), dim_x.div_ceil(span).max(1))
-            } else if op == HL_REDUCE || op == HL_FOLD {
+            } else if op == HL_REDUCE {
+                (dim_x.max(1), 1)
+            } else if op == HL_MARK {
+                (dim_x.max(1), dim_y.max(1))
+            } else if op == HL_FOLD {
                 (1, 1)
             } else {
                 grid32(dim_x, dim_y)

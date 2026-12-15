@@ -76,3 +76,37 @@ On the M10 full frame, colorin is 11.712 / 18 = 0.65 of darktable's OpenCL modul
 
 - `cargo test -p lx-pipe --offline -- --test-threads=1`: lib 21 passed, `gpu_twin` 11 passed in 426.67 s (including `rawside_synthetics`), `live` 2 passed.
 - `rawside_synthetics` again after the three colorin fixture cases: passed, with the numbers in the tables above.
+
+## P4-38 — highlights opposed speed and the sRGB shaper
+
+Highlights opposed stays bit-exact against the CPU port, and the full-frame device time on the M10 is 2.244 ms (was 252.312). That is under the 9 ms OpenCL figure. The sRGB LUT fixture (`synthetic__proper-nonlinear-lut_late0_norm0`) is bit-exact, gpu-vs-file and gpu-vs-cpu, max abs 0. The 1e-6 target is met. The test ceiling for that file is still 6.2e-5.
+
+Chrominance is still the port's 32 bands, row-major, folded ascending with the same f32 add. A parallel mark pass writes one flag per 128-pixel tile when the dilated mask for that tile can contribute. Thread 0 of the band then adds only the hot tiles, in the port's order. A cold tile contributes nothing, which matches skipping those pixels in the port. Linear opposed is unchanged: one band, the interior rectangle, count gate 30. The partials buffer is 8 MiB so the flags fit a frame of about 2.6e8 samples; a frame that does not fit falls back to the previous in-order scan. Mask and dilation were already a full grid.
+
+The timed buffer is the same one as P4-35: a constant 0.4 with clip 1.0, so the mask is empty and every tile is cold. The same `bench_raw` path as `gpu_bench_rawside` (one warmup discarded, five device timestamps, p50, no readback), at the sizes in the tables above. Two denser opposed frames, with every 11th sample clipped, were also compared to the CPU port and were bit-exact: 96×72 and 240×180, max abs 0.
+
+Fit 1600, highlights opposed p50 (ms):
+
+| | size | opposed |
+|---|---|---:|
+| D750 | 1600×1069 | 0.213 |
+| Z6 II | 1600×1065 | 0.211 |
+| M10 | 1600×1066 | 0.213 |
+| R6 | 1599×1068 | 0.212 |
+
+Full resolution, highlights opposed p50 (ms):
+
+| | size | opposed |
+|---|---|---:|
+| D750 | 6032×4032 | 2.298 |
+| Z6 II | 6064×4040 | 2.314 |
+| M10 | 5976×3984 | 2.244 |
+| R6 | 5496×3670 | 1.909 |
+
+On the M10 full frame, opposed is 2.244 / 9 = 0.25 of darktable's OpenCL highlights module. Colorin on that same frame was remeasured at 11.494 ms. The bench path is matrix then Lab, so it does not take the unbounded shaper. The previous colorin figure was 11.712 ms.
+
+The unbounded shaper (`x ≥ 1`) is `b * powf(a*x, g)` with UCRT `powf`. The GPU side is a Cody-Waite f64 log and exp, cast back to f32: 20-term artanh after a base-2 reduction, a 19-term exponential Taylor series, the ln2 split, and round-half-even via the 2^52 trick. f64 `log2` / `exp2` are not used. Samples below 1 stay on the bit-exact lerp. `rawside_synthetics` printed max abs 0 for highlights opposed, linear opposed, and all three colorin fixtures.
+
+`cargo test -p lx-pipe --offline --test gpu_twin -- --test-threads=1`: 11 passed in 419.22 s, including `rawside_synthetics`.
+
+`ports/*`, `lx-app`, and the test ceilings were not edited. No GUI was opened. The device is the headless Vulkan adapter (RTX 4090, timestamp period 1 ns, shader f64 on).

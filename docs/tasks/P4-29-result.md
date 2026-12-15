@@ -250,3 +250,92 @@ it on a scratch pipe), while `process` ran with `chroma_before_process` (the as-
 `temperature` published) plus the Nikon Z 6 II camera matrix, which is what the `CAMERA` refresh
 re-derives from. Using one context for both is what made the `basic-wb-as-shot-camera` piece look
 unreachable for a while; with the right split it matches to the byte.
+
+## P4-36 — pixel parity closed
+
+**Status: gate 1 still passes; gate 2 passes at tolerance 0.** 17488/17488 lanes, both thread
+modes. The section above is the P4-29 measurement this work started from. Nothing in it was
+rewritten, and no tolerance was loosened.
+
+### What the shipped loop actually does
+
+`libchannelmixerrgb.dll` (installed darktable, image base `0x286020000`, built with GCC 16.2.0
+Rev4) inlines `dt_apply_transposed_color_matrix` as three `mulps` and two `addps`. Each input
+lane is broadcast with `shufps` immediates `0x55`, `0x00`, `0xaa`. There is no FMA at those
+sites. The forward sites — adaptation, MIX, the basis conversions — add
+`(M[1]·in[1] + M[0]·in[0]) + M[2]·in[2]`. For finite values that is the same bits as the
+left-associated `(a+b)+c` the source writes, which is why changing only that pairing did not
+move a lane.
+
+The final XYZ→RGB, and only that site, adds `M[0]·in[0] + (M[1]·in[1] + M[2]·in[2])`
+(clip off at `0x286026625`, clip on at `0x2860269e9`). One association cannot serve both sites.
+The rest of the residual was the same kind of reassociation further down the loop, and it
+compounds through `powf`:
+
+* gamut chromaticity sum `(X+Y)+Z`; `Δ = (du²+dv²)·Y`; uv→xy denominator `(6u+12)−16v`;
+  the return to XYZ is `X = (x·Y)/y` and `Z = ((1−(x+y))·Y)/y` (`0x286026040`), which is
+  what `-ffast-math` makes of the source's `Y·(1−x−y)/y`;
+* luma norm squares `(b²+g²)+r²` then `sqrtss` (`0x2860260c8`); channel average
+  `((g+b)+r)·(1/3)` with `1/3` = `0x3eaaaaab`; the dot is `(p2+p0)+p1` (`0x28602612e`);
+* v1/v2 take one reciprocal of the norm and multiply; v3 scales by `√3/norm`
+  (`√3` = `0x3fddb3d8`) and the compensation is `(norm·√3)/euc` with the second square sum
+  `b²+(g²+r²)` (`0x286026ad2`, `0x286026ae2`).
+
+`INVERSE_SQRT_3` stays the source literal `0.5773502691896258` (`0x3f13cd3a`). `powf` stays the
+UCRT call. Finite `fmaxf` already matched the special-pixel capture, so the NaN policy was left
+alone. Full Bradford still uses `rcpps` plus a Newton step and is still `Error::NotPorted`, as
+is `DT_ADAPTATION_LAST`.
+
+### Stage taps
+
+`tools/module_oracle/c/cmrgb_taps.c`, built by `tools/module_oracle/build_taps.sh`, records the
+four buffers the capture contract names: post-adaptation, post-mix (after the optional clip),
+post-gamut (still XYZ) and post-luma (after the optional clip, before grey or the trip back to
+RGB). This machine's gcc is 16.2.0 Rev7. Compiling the pasted loop with the module pragma and
+`-O3 -ffast-math` does not reproduce the Rev4 object — the forward matrix was already 1 ULP off
+on some pixels — so the taps file is built as strict f32 (`-fno-fast-math -ffp-contract=off`)
+and the gamut, luma and final XYZ→RGB expressions are parenthesised as the disassembly above.
+The loop itself is `noinline` and not loop-vectorised, so a later gcc cannot regroup pixels.
+
+`each_stage_matches_the_compiled_loop` loads `tools/module_oracle/bin/cmrgb_taps.dll` and, on
+every CPU pixel capture except full Bradford, checks three things at tolerance 0: the harness
+final against the captured buffer (so a miscompiled loop cannot bless its own taps), the port's
+`process_taps` final against that harness, and the three colour lanes of each stage. Lane 3 of
+an intermediate is the input alpha still sitting in the C temporary; the loop writes alpha back
+only on the way out, and that final alpha is part of the captured-buffer check. The stage test
+uses `process_context` (the as-shot white), the same context `process` uses.
+
+Rebuild the DLL with `bash tools/module_oracle/build_taps.sh` from an MSYS2 UCRT64 shell that
+can see the s4 darktable headers. The test fails if the DLL is missing or if its pixels drift
+from the captures.
+
+### Counts, both thread modes
+
+`LX_THREADS=1` and the pool (`LX_THREADS` unset) each give:
+
+| | result |
+|---|---|
+| gate 1 | 6/6 |
+| gate 2 | 10/10, including `every_cpu_capture_is_reproduced_bit_for_bit`, `active_zero_sum_grey_uses_the_fallback_denominator` and `each_stage_matches_the_compiled_loop` |
+| thread invariance | 1/1 |
+| CPU lanes | 34 cases, **17488/17488**, worst 0 ULP |
+
+### Timing
+
+`cargo run --release --example bench -- 6064 4040`, best of 5, 32 workers:
+
+| | ms |
+|---|---:|
+| `LX_THREADS=1` | 1301.85 |
+| pool | 75.30 |
+
+A repeat on the same machine was 1355.84 / 75.93. The single-thread number moves around
+(P4-29 recorded 1037.23) while the pool stays on 75 ms, which is the figure to keep. Against
+`docs/bench/BASELINE.md`: pool / 72 ms CPU ≈ 1.05×, pool / 35 ms OpenCL ≈ 2.15×. The bench's
+printed "gap vs dt best" divides the single-thread time by 35 ms. The pooled comparison is the
+two ratios above.
+
+### Still not ported
+
+Full Bradford (`rcpps` + Newton on the packed divisor). `DT_ADAPTATION_LAST`. The OpenCL and
+WGSL paths. The colour-checker, the AI white balance, and the GUI.

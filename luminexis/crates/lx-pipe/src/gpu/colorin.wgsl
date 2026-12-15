@@ -1,7 +1,9 @@
 // colorin twin. Matrix sums follow the port's association, with no fused
 // multiply-add. The cube root is the UCRT `cbrtf` polynomial (range-reduce,
 // one rational step, exponent restore), not a correctly rounded f64 cbrt.
-// `mode` is chosen once per frame: 0 copy, 1 matrix, 2 LUT then matrix.
+// The unbounded shaper uses a Cody-Waite f64 log/exp cast back to f32, which
+// matches UCRT `powf` on the sRGB fit. `mode` is chosen once per frame:
+// 0 copy, 1 matrix, 2 LUT then matrix.
 
 struct CinParams {
     width: u32,
@@ -117,6 +119,94 @@ fn row_of(which: u32, r: u32, cam0: f32, cam1: f32, cam2: f32, sum: u32) -> f32 
     return sum3(a, b, c, sum);
 }
 
+fn f64c(x: f32) -> f64 { return f64(x); }
+
+fn nearby_i(v: f64) -> i32 {
+    // 2^52. Adding it rounds a finite value to an integer, ties to even.
+    let two52 = f64(65536.0) * f64(65536.0) * f64(65536.0) * f64(16.0);
+    let s = select(-two52, two52, v >= 0.0);
+    return i32((v + s) - s);
+}
+
+fn pow2_i(n: i32) -> f64 {
+    if (n >= 1023) { return f64(1e300) * f64(1e300); }
+    if (n <= -1022) { return f64(0.0); }
+    var e = n;
+    var neg = false;
+    if (e < 0) {
+        neg = true;
+        e = -e;
+    }
+    var s = f64(1.0);
+    var p = f64(2.0);
+    for (var i = 0u; i < 10u; i = i + 1u) {
+        if ((e & 1) != 0) { s = s * p; }
+        e = e >> 1;
+        p = p * p;
+    }
+    if (neg) { s = f64(1.0) / s; }
+    return s;
+}
+
+fn ln_cw(x: f64) -> f64 {
+    // Cody-Waite ln2 split. The series is artanh on the reduced significand.
+    let ln2_hi = f64(0.69314718036912382);
+    let ln2_lo = f64(1.9082149292705877e-10);
+    let p64 = f64(65536.0) * f64(65536.0) * f64(65536.0) * f64(65536.0);
+    let p32 = f64(65536.0) * f64(65536.0);
+    let p16 = f64(65536.0);
+    var f = x;
+    var e: i32 = 0;
+    if (f >= p64) { f = f / p64; e = e + 64; }
+    if (f >= p32) { f = f / p32; e = e + 32; }
+    if (f >= p16) { f = f / p16; e = e + 16; }
+    if (f >= 256.0) { f = f / 256.0; e = e + 8; }
+    if (f >= 16.0) { f = f / 16.0; e = e + 4; }
+    if (f >= 4.0) { f = f / 4.0; e = e + 2; }
+    if (f >= 2.0) { f = f * 0.5; e = e + 1; }
+    if (f < 1.0) {
+        if (f < f64(1.0) / p64) { f = f * p64; e = e - 64; }
+        if (f < f64(1.0) / p32) { f = f * p32; e = e - 32; }
+        if (f < f64(1.0) / p16) { f = f * p16; e = e - 16; }
+        if (f < f64(1.0) / 256.0) { f = f * 256.0; e = e - 8; }
+        if (f < f64(1.0) / 16.0) { f = f * 16.0; e = e - 4; }
+        if (f < 0.25) { f = f * 4.0; e = e - 2; }
+        if (f < 1.0) { f = f * 2.0; e = e - 1; }
+    }
+    if (f > f64(1.4142135623730951)) { f = f * 0.5; e = e + 1; }
+    let s = (f - 1.0) / (f + 1.0);
+    let s2 = s * s;
+    var term = s;
+    var acc = f64(0.0);
+    for (var n = 0; n < 20; n = n + 1) {
+        acc = acc + term / f64(2 * n + 1);
+        term = term * s2;
+    }
+    let ee = f64(e);
+    return (f64(2.0) * acc + ee * ln2_hi) + ee * ln2_lo;
+}
+
+fn exp_cw(a: f64) -> f64 {
+    let ln2_hi = f64(0.69314718036912382);
+    let ln2_lo = f64(1.9082149292705877e-10);
+    let inv_ln2 = f64(1.4426950408889634);
+    let n = nearby_i(a * inv_ln2);
+    let nf = f64(n);
+    let r = (a - nf * ln2_hi) - nf * ln2_lo;
+    var term = f64(1.0);
+    var acc = f64(1.0);
+    for (var k = 1; k < 20; k = k + 1) {
+        term = term * r / f64(k);
+        acc = acc + term;
+    }
+    return acc * pow2_i(n);
+}
+
+fn pow_ucrt(base: f32, expn: f32) -> f32 {
+    if (!(base > 0.0)) { return 0.0; }
+    return f32(exp_cw(f64c(expn) * ln_cw(f64c(base))));
+}
+
 fn shaped(c: u32, v: f32) -> f32 {
     let base = c * 65536u;
     if (lut[base] < 0.0) { return v; }
@@ -133,7 +223,7 @@ fn shaped(c: u32, v: f32) -> f32 {
     let a = params.unb[c * 4u];
     let b = params.unb[c * 4u + 1u];
     let g = params.unb[c * 4u + 2u];
-    return hmul(b, pow(hmul(v, a), g));
+    return hmul(b, pow_ucrt(hmul(v, a), g));
 }
 
 fn clip01(v: f32) -> f32 {

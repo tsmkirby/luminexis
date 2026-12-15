@@ -889,22 +889,38 @@ pub fn colormatrix_transpose(src: &Matrix) -> Matrix {
     dst
 }
 
-/// `dt_apply_transposed_color_matrix` (colorspaces_inline_conversions.h:121-127):
-/// `out[r] = M[0][r]·in[0] + M[1][r]·in[1] + M[2][r]·in[2]`, left-associated as written.
+/// `dt_apply_transposed_color_matrix` as `_loop_switch` inlines it
+/// (`libchannelmixerrgb.dll` `0x2860262f4` and the other forward sites).
 ///
-/// The module builds with `-ffast-math` and `-ffp-contract=fast`, so gcc is free to re-associate
-/// and to fuse these three products into two multiply-adds. Which of those it actually picks is
-/// not recoverable from the source text, and it is not recoverable from the binary either: the
-/// emitted `mulps`/`addps` sequence for this helper is shared across adaptations through the
-/// inlined `_loop_switch`, and no single f32 association or FMA nesting reproduces all captured
-/// lanes. The port therefore evaluates the source's own expression and reports the residual — see
-/// `docs/tasks/P4-29-result.md`, which records it per case. Keeping the plain form is deliberate:
-/// it is the expression the specification states, so a reader can check it against the C.
+/// The shipped object broadcasts each input lane (`shufps` imm `0x55`, `0x00`, `0xaa`),
+/// `mulps` by matrix rows 1, 0 and 2, then `addps` twice:
+/// `(M[1]·in[1] + M[0]·in[0]) + M[2]·in[2]`. There is no FMA. The first add is commutative
+/// for finite values, so this is the per-lane result of that packed sequence. The final
+/// XYZ→RGB site uses a different pairing; see [`apply_transposed_back`].
 #[inline]
 pub fn apply_transposed(m: &Matrix, v: &[f32; 4]) -> [f32; 4] {
     let mut out = [0.0f32; 4];
     for r in 0..4 {
-        out[r] = (m[0][r] * v[0] + m[1][r] * v[1]) + m[2][r] * v[2];
+        let a = m[0][r] * v[0];
+        let b = m[1][r] * v[1];
+        let c = m[2][r] * v[2];
+        out[r] = (b + a) + c;
+    }
+    out
+}
+
+/// The final XYZ→RGB multiply only (`0x286026625` with clip off, `0x2860269e9` with clip on).
+///
+/// Same three `mulps`, but the adds are `M[0]·in[0] + (M[1]·in[1] + M[2]·in[2])`.
+/// That pairing is not the forward sites' order, and a single association cannot serve both.
+#[inline]
+fn apply_transposed_back(m: &Matrix, v: &[f32; 4]) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for r in 0..4 {
+        let a = m[0][r] * v[0];
+        let b = m[1][r] * v[1];
+        let c = m[2][r] * v[2];
+        out[r] = a + (b + c);
     }
     out
 }
@@ -1154,30 +1170,46 @@ fn upscale(v: &mut [f32; 4], scaling: f32) {
     }
 }
 
-/// `scalar_product` (common/math.h:261-275): a three-term dot product, `acc += v_1[c]·v_2[c]`
-/// for `c = 0..2`, accumulated in that order.
+/// `1/3` as the f32 gcc hoists for every `/ 3.0f` in this module (`0x3eaaaaab`).
+const ONE_THIRD: f32 = 1.0 / 3.0;
+
+/// `1 / INVERSE_SQRT_3` in f32. gcc hoists this for the v3 ratio scale (`0x3fddb3d8`, rva `0x212cc`).
+const SQRT3: f32 = 1.0 / INVERSE_SQRT_3;
+
+/// `scalar_product` as the pixel loop emits it (`0x28602612e`, and the grey dot at `0x286026266`).
 ///
-/// `-ffast-math` permits re-association, but the shipped build keeps the source's order for
-/// this expression: a harness compiling the real `common/math.h` with the module's exact flags
-/// reproduces every captured lane from this form (see `docs/tasks/P4-29-result.md`).
-/// `scalar_product` (common/math.h:261-275): a three-term dot product.
-///
-/// The source accumulates `acc += v_1[c] * v_2[c]` over `c = 0..2`. A sweep of every f32
-/// association against the captures leaves this case insensitive to the order (it scores the same
-/// for all six), so the source's own order is kept. See `docs/tasks/P4-29-result.md`.
+/// Two packed products in lanes 0 and 1, the third in a scalar, then
+/// `(p2 + p0) + p1` via `movshdup` / `addss` / `addss`. Not the source's running `acc +=`.
 #[inline]
 fn scalar_product(a: &[f32; 4], b: &[f32; 4]) -> f32 {
-    let mut acc = 0.0f32;
-    for c in 0..3 {
-        acc += a[c] * b[c];
-    }
-    acc
+    let p0 = a[0] * b[0];
+    let p1 = a[1] * b[1];
+    let p2 = a[2] * b[2];
+    (p2 + p0) + p1
 }
 
-/// `euclidean_norm` (common/math.h:336-339).
+/// Sum of squares at the first `euclidean_norm` (`0x2860260c8`): `(b² + g²) + r²`, then `sqrtss`.
+#[inline]
+fn sumsq_bgr(v: &[f32; 4]) -> f32 {
+    let r2 = v[0] * v[0];
+    let g2 = v[1] * v[1];
+    let b2 = v[2] * v[2];
+    (b2 + g2) + r2
+}
+
+/// Sum of squares at the v3 compensation norm (`0x286026ae2`): `b² + (g² + r²)`.
+#[inline]
+fn sumsq_comp(v: &[f32; 4]) -> f32 {
+    let r2 = v[0] * v[0];
+    let g2 = v[1] * v[1];
+    let b2 = v[2] * v[2];
+    b2 + (g2 + r2)
+}
+
+/// `euclidean_norm` (common/math.h:336-339) in the order `_luma_chroma`'s first call uses.
 #[inline]
 fn euclidean_norm(v: &[f32; 4]) -> f32 {
-    crt::max(crt::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), NORM_MIN)
+    crt::max(crt::sqrt(sumsq_bgr(v)), NORM_MIN)
 }
 
 /// `dt_vector_max_nan` (common/math.h:506-512): a NaN operand yields the other value, so a
@@ -1199,8 +1231,9 @@ fn xyy_to_uvy(xyy: [f32; 3]) -> [f32; 3] {
 /// `dt_uvY_to_xyY` (colorspaces_inline_conversions.h:346-358).
 #[inline]
 fn uvy_to_xyy(uvy: [f32; 3]) -> [f32; 3] {
-    let den = 6.0 * uvy[0] - 16.0 * uvy[1] + 12.0;
-    [9.0 * uvy[0] / den, 4.0 * uvy[1] / den, uvy[2]]
+    // `0x286026486`: `(6·u + 12) − 16·v`, then `(9·u) / den` and `(4·v) / den`.
+    let den = (6.0 * uvy[0] + 12.0) - 16.0 * uvy[1];
+    [(9.0 * uvy[0]) / den, (4.0 * uvy[1]) / den, uvy[2]]
 }
 
 /// `_gamut_mapping` (channelmixerrgb.c:648-702).
@@ -1220,7 +1253,8 @@ fn gamut_mapping(input: &[f32; 4], compression: f32, clip: bool) -> [f32; 4] {
     ];
     let uvy = xyy_to_uvy(xyy);
     let delta = [D50_UV[0] - uvy[0], D50_UV[1] - uvy[1]];
-    let big_delta = y * (delta[0] * delta[0] + delta[1] * delta[1]);
+    // `0x286026420`: `(du² + dv²) · Y`, then `powf(Delta, compression)`.
+    let big_delta = (delta[0] * delta[0] + delta[1] * delta[1]) * y;
     let correction = if compression == 0.0 { 0.0 } else { crt::pow(big_delta, compression) };
     let mut uv = [uvy[0], uvy[1]];
     for c in 0..2 {
@@ -1248,9 +1282,11 @@ fn gamut_mapping(input: &[f32; 4], compression: f32, clip: bool) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     } else {
         [
-            out_xyy[2] * out_xyy[0] / out_xyy[1],
+            // `0x286026040`: X = (x·Y) / y, Z = ((1 − (x+y)) · Y) / y.
+            // `-ffast-math` folds `1 - x - y` into `1 - (x+y)` before the multiply.
+            (out_xyy[0] * out_xyy[2]) / out_xyy[1],
             out_xyy[2],
-            out_xyy[2] * (1.0 - out_xyy[0] - out_xyy[1]) / out_xyy[1],
+            ((1.0 - (out_xyy[0] + out_xyy[1])) * out_xyy[2]) / out_xyy[1],
             0.0,
         ]
     }
@@ -1263,9 +1299,10 @@ fn gamut_mapping(input: &[f32; 4], compression: f32, clip: bool) -> [f32; 4] {
 /// keeps its ratios at `(1, 1, 1)`. The `avg` and `norm` floors at [`NORM_MIN`] are what make
 /// a near-black pixel take the pass-through branch.
 ///
-/// `-ffast-math` rewrites every division here as a multiply by a reciprocal (DLL
-/// `_loop_switch._omp_fn.0` at `0x286026015`-`0x286026032`: one `divss` of the reciprocal,
-/// then `mulps`), and folds `x / 3.0f` into `x * 0.33333334`. The port writes those forms.
+/// The channel sum at `0x2860260d9` is `(g + b) + r`, then a multiply by `1/3`
+/// (`0x3eaaaaab`), and the v3 ratios are `in · (√3 / norm)` rather than `in / (norm · 1/√3)`.
+/// The compensation divides by the second euclidean norm after multiplying `√3` back
+/// (`0x286026ad2`). v1/v2 share one reciprocal of the unscaled norm (`0x28602615d`).
 #[inline]
 fn luma_chroma(
     input: &[f32; 4],
@@ -1274,15 +1311,22 @@ fn luma_chroma(
     version: Version,
 ) -> [f32; 4] {
     let mut norm = euclidean_norm(input);
-    let avg = crt::max((input[0] + input[1] + input[2]) / 3.0, NORM_MIN);
+    let avg = crt::max(((input[1] + input[2]) + input[0]) * ONE_THIRD, NORM_MIN);
     let mut out = [0.0f32; 4];
     if norm > 0.0 && avg > 0.0 {
         let mix = scalar_product(input, lightness);
         if version == Version::V3 {
+            // `divss sqrt3, norm` then `mulps` the pixel. `norm * 1/√3` is kept beside it.
+            let scale = SQRT3 / norm;
+            for c in 0..3 {
+                out[c] = input[c] * scale;
+            }
             norm *= INVERSE_SQRT_3;
-        }
-        for c in 0..3 {
-            out[c] = input[c] / norm;
+        } else {
+            let inv = 1.0 / norm;
+            for c in 0..3 {
+                out[c] = input[c] * inv;
+            }
         }
         let coeff_ratio = if version == Version::V1 {
             let mut acc = 0.0f32;
@@ -1292,7 +1336,7 @@ fn luma_chroma(
             }
             acc
         } else {
-            scalar_product(&out, saturation) / 3.0
+            scalar_product(&out, saturation) * ONE_THIRD
         };
         for c in 0..3 {
             // An already invalid (negative) ratio may stay invalid: bright saturated blues
@@ -1302,8 +1346,9 @@ fn luma_chroma(
             out[c] = crt::max(output_inverse * coeff_ratio + out[c], min_ratio);
         }
         if version == Version::V3 {
-            // The interpolation above changed the ratios' norm; compensate for that.
-            norm /= euclidean_norm(&out) * INVERSE_SQRT_3;
+            // `((norm · 1/√3) · √3) / euc`, with euc's squares summed `b² + (g² + r²)`.
+            let euc = crt::max(crt::sqrt(sumsq_comp(&out)), NORM_MIN);
+            norm = (norm * SQRT3) / euc;
         }
         norm *= crt::max(1.0 + mix / avg, 0.0);
         for c in 0..3 {
@@ -1422,9 +1467,28 @@ fn adapt(t2: [f32; 4], m: &LoopMatrices, piece: &Piece) -> [f32; 4] {
     }
 }
 
+/// The four buffers the capture contract asks for, one pixel each.
+///
+/// `adapted` is the white-balanced pixel (pipeline RGB when adaptation is bypassed).
+/// `mixed` is XYZ after the 3×3 mix and the optional clip. `gamut` is XYZ after
+/// `_gamut_mapping`. `luma` is the working-basis pixel after `_luma_chroma` and the
+/// optional clip, before the grey replicate or the trip back to RGB.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelTaps {
+    pub adapted: [f32; 4],
+    pub mixed: [f32; 4],
+    pub gamut: [f32; 4],
+    pub luma: [f32; 4],
+}
+
 /// One pixel through `_loop_switch` (channelmixerrgb.c:830-981).
 #[inline]
 fn pixel(piece: &Piece, m: &LoopMatrices, px: &[f32; 4]) -> [f32; 4] {
+    pixel_tapped(piece, m, px, None)
+}
+
+#[inline]
+fn pixel_tapped(piece: &Piece, m: &LoopMatrices, px: &[f32; 4], mut taps: Option<&mut PixelTaps>) -> [f32; 4] {
     let clip = piece.clip;
     let floor = if clip { 0.0 } else { -f32::MAX };
     let input = {
@@ -1439,6 +1503,9 @@ fn pixel(piece: &Piece, m: &LoopMatrices, px: &[f32; 4]) -> [f32; 4] {
         Adaptation::Rgb | Adaptation::Last => input,
         _ => adapt(input, m, piece),
     };
+    if let Some(t) = taps.as_mut() {
+        t.adapted = adapted;
+    }
 
     // The 3D mix is always applied, in XYZ.
     let mixed = apply_transposed(&m.mix_to_xyz_t, &adapted);
@@ -1449,7 +1516,13 @@ fn pixel(piece: &Piece, m: &LoopMatrices, px: &[f32; 4]) -> [f32; 4] {
     } else {
         mixed
     };
+    if let Some(t) = taps.as_mut() {
+        t.mixed = mixed;
+    }
     let mapped = gamut_mapping(&mixed, piece.gamut, clip);
+    if let Some(t) = taps.as_mut() {
+        t.gamut = mapped;
+    }
 
     // Back to the working basis: LMS or XYZ for an adapted path, pipeline RGB otherwise.
     let basis = match kind {
@@ -1475,6 +1548,9 @@ fn pixel(piece: &Piece, m: &LoopMatrices, px: &[f32; 4]) -> [f32; 4] {
     } else {
         mixed_luma
     };
+    if let Some(t) = taps.as_mut() {
+        t.luma = mixed_luma;
+    }
 
     let mut out;
     if piece.apply_grey {
@@ -1497,7 +1573,7 @@ fn pixel(piece: &Piece, m: &LoopMatrices, px: &[f32; 4]) -> [f32; 4] {
         } else {
             xyz
         };
-        out = apply_transposed(&m.xyz_to_rgb_t, &xyz);
+        out = apply_transposed_back(&m.xyz_to_rgb_t, &xyz);
         if clip {
             max_nan(&mut out, 0.0);
         }
@@ -1555,6 +1631,23 @@ pub fn process(
         return Ok(());
     }
 
+    let eff = piece_at_process(piece, ctx);
+    let m = loop_matrices(&profiles.rgb_to_xyz, &profiles.xyz_to_rgb, &piece.mix, piece.adaptation);
+    let out = &mut output[..n];
+    let src = &input[..n];
+    par_bands_mut(out, 4, 1024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let s = (i0 + i) * 4;
+            let px = [src[s], src[s + 1], src[s + 2], src[s + 3]];
+            dst.copy_from_slice(&pixel(&eff, &m, &px));
+        }
+    });
+    Ok(())
+}
+
+/// The piece `process` actually runs: CAMERA replaces only the LMS white
+/// (channelmixerrgb.c:2200-2228).
+pub fn piece_at_process(piece: &Piece, ctx: &CommitContext) -> Piece {
     let mut eff = *piece;
     if piece.illuminant_type == Illuminant::Camera {
         let matrix_ok = ctx.image.map_or(true, |i| i.matrix_correction_supported);
@@ -1568,18 +1661,67 @@ pub fn process(
             // Otherwise keep whatever commit_params resolved, "hoping the defaults work".
         }
     }
+    eff
+}
 
-    let m = loop_matrices(&profiles.rgb_to_xyz, &profiles.xyz_to_rgb, &piece.mix, piece.adaptation);
-    let out = &mut output[..n];
-    let src = &input[..n];
-    par_bands_mut(out, 4, 1024, |i0, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let s = (i0 + i) * 4;
-            let px = [src[s], src[s + 1], src[s + 2], src[s + 3]];
-            dst.copy_from_slice(&pixel(&eff, &m, &px));
+/// One plane per stage, same length as the input (a whole number of pixels).
+#[derive(Clone, Debug)]
+pub struct StagePlanes {
+    pub adapted: Vec<f32>,
+    pub mixed: Vec<f32>,
+    pub gamut: Vec<f32>,
+    pub luma: Vec<f32>,
+}
+
+/// `process`, also writing the four stage taps. The returned planes are what
+/// `tools/module_oracle` `cmrgb_taps` records from the same loop.
+pub fn process_taps(
+    piece: &Piece,
+    ctx: &CommitContext,
+    profiles: &Profiles,
+    input: &[f32],
+) -> Result<(Vec<f32>, StagePlanes), Error> {
+    match piece.adaptation {
+        Adaptation::LinearBradford | Adaptation::Cat16 | Adaptation::Xyz | Adaptation::Rgb => {}
+        Adaptation::FullBradford => {
+            return Err(Error::NotPorted(
+                "non-linear (full) Bradford: the shipped plugin turns downscale_vector's \
+                 divides into one rcpps reciprocal plus a Newton step on the packed divisor \
+                 (libchannelmixerrgb.dll 0x2860269e8), which the source text does not express",
+            ))
         }
-    });
-    Ok(())
+        Adaptation::Last => {
+            return Err(Error::NotPorted(
+                "adaptation 5 (DT_ADAPTATION_LAST): process leaves the buffer untouched",
+            ))
+        }
+    }
+    let n = input.len() - input.len() % 4;
+    let eff = piece_at_process(piece, ctx);
+    let m = loop_matrices(&profiles.rgb_to_xyz, &profiles.xyz_to_rgb, &piece.mix, eff.adaptation);
+    let mut out = vec![0.0f32; n];
+    let mut adapted = vec![0.0f32; n];
+    let mut mixed = vec![0.0f32; n];
+    let mut gamut = vec![0.0f32; n];
+    let mut luma = vec![0.0f32; n];
+    for (i, px) in input[..n].chunks_exact(4).enumerate() {
+        let mut tap = PixelTaps {
+            adapted: [0.0; 4],
+            mixed: [0.0; 4],
+            gamut: [0.0; 4],
+            luma: [0.0; 4],
+        };
+        let px = [px[0], px[1], px[2], px[3]];
+        out[i * 4..i * 4 + 4].copy_from_slice(&pixel_tapped(&eff, &m, &px, Some(&mut tap)));
+        adapted[i * 4..i * 4 + 4].copy_from_slice(&tap.adapted);
+        mixed[i * 4..i * 4 + 4].copy_from_slice(&tap.mixed);
+        gamut[i * 4..i * 4 + 4].copy_from_slice(&tap.gamut);
+        luma[i * 4..i * 4 + 4].copy_from_slice(&tap.luma);
+    }
+    Ok((
+        out,
+        StagePlanes { adapted, mixed, gamut, luma },
+    ))
 }
 
 

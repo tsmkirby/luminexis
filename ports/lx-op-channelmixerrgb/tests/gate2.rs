@@ -26,7 +26,9 @@
 mod common;
 
 use common::{cases, ulp_delta, Case};
-use lx_op_channelmixerrgb::{process, Adaptation, CommitContext, Error, Piece};
+use lx_op_channelmixerrgb::{
+    piece_at_process, process, process_taps, Adaptation, CommitContext, Error, Piece,
+};
 
 fn run(case: &Case) -> Result<Vec<f32>, Error> {
     let piece = Piece::from_bytes(&case.commit_bytes()).expect("piece");
@@ -290,4 +292,167 @@ fn active_zero_sum_grey_uses_the_fallback_denominator() {
     // Parity, at tolerance 0, like every other capture.
     let r = residuals(&got, &case.expected());
     assert_eq!(r.differ(), 0, "{}", r.detail.join("\n    "));
+}
+
+/// Each stage the capture contract names — post-adaptation, post-mix, post-gamut, post-luma —
+/// matches a tap from `_loop_switch` built as strict f32 with the parentheses the shipped
+/// object emits (`tools/module_oracle/c/cmrgb_taps.c`). The harness final has to match the
+/// captured pixels as well, so the taps only count when the whole loop does.
+#[test]
+fn each_stage_matches_the_compiled_loop() {
+    let taps = unsafe { TapDll::load() };
+    let mut checked = 0usize;
+    for case in cases() {
+        if !case.is_pixel_case() || case.is_opencl() {
+            continue;
+        }
+        let piece = Piece::from_bytes(&case.commit_bytes()).expect("piece");
+        if matches!(piece.adaptation, Adaptation::FullBradford | Adaptation::Last) {
+            continue;
+        }
+        let ctx = case.process_context();
+        let eff = piece_at_process(&piece, &ctx);
+        let profiles = case.profiles();
+        let (rust_out, stages) = process_taps(&piece, &ctx, &profiles, &case.input()).expect("taps");
+        let oracle = unsafe { taps.run(&case, &eff) };
+        let final_vs_capture = residuals(&oracle.out, &case.expected());
+        assert_eq!(
+            final_vs_capture.differ(),
+            0,
+            "{} harness final vs capture\n    {}",
+            case.name,
+            final_vs_capture.detail.join("\n    ")
+        );
+        let final_vs_rust = residuals(&oracle.out, &rust_out);
+        assert_eq!(
+            final_vs_rust.differ(),
+            0,
+            "{} harness final vs port\n    {}",
+            case.name,
+            final_vs_rust.detail.join("\n    ")
+        );
+        // Lane 3 of an intermediate is not a computed colour: the C temps keep the
+        // input alpha until the loop writes it back at the end. The stage gate is the
+        // three colour lanes. The final buffer, alpha included, is checked above.
+        for (label, got, want) in [
+            ("adapted", &stages.adapted, &oracle.adapted),
+            ("mixed", &stages.mixed, &oracle.mixed),
+            ("gamut", &stages.gamut, &oracle.gamut),
+            ("luma", &stages.luma, &oracle.luma),
+        ] {
+            assert_color(&case.name, label, got, want);
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "no ported capture was staged");
+}
+
+struct TapDll {
+    run: unsafe extern "C" fn(
+        *const f32, *mut f32, *mut f32, *mut f32, *mut f32, *mut f32, usize,
+        *const f32, *const f32, *const f32,
+        *const f32, *const f32, *const f32, *const f32,
+        f32, f32, i32, i32, i32, i32,
+    ) -> i32,
+}
+
+impl TapDll {
+    unsafe fn load() -> Self {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+            fn GetProcAddress(module: *mut std::ffi::c_void, name: *const i8) -> *mut std::ffi::c_void;
+        }
+        let path: Vec<u16> = r"C:\Dev\LUMINEXIS\tools\module_oracle\bin\cmrgb_taps.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { LoadLibraryW(path.as_ptr()) };
+        assert!(!module.is_null(), "cmrgb_taps.dll did not load");
+        let sym = b"cmrgb_taps\0";
+        let ptr = unsafe { GetProcAddress(module, sym.as_ptr().cast()) };
+        assert!(!ptr.is_null(), "cmrgb_taps export missing");
+        Self { run: unsafe { std::mem::transmute(ptr) } }
+    }
+
+    unsafe fn run(&self, case: &Case, piece: &Piece) -> OracleTaps {
+        let profiles = case.profiles();
+        let rgb_to_xyz = profiles.rgb_to_xyz;
+        let xyz_to_rgb = profiles.xyz_to_rgb;
+        let n = case.input().len() - case.input().len() % 4;
+        let npx = n / 4;
+        let mut out = vec![0.0f32; n];
+        let mut adapted = vec![0.0f32; n];
+        let mut mixed = vec![0.0f32; n];
+        let mut gamut = vec![0.0f32; n];
+        let mut luma = vec![0.0f32; n];
+        let xyz_to_rgb = flat(&xyz_to_rgb);
+        let rgb_to_xyz = flat(&rgb_to_xyz);
+        let mix = flat(&piece.mix);
+        let rc = unsafe {
+            (self.run)(
+                case.input().as_ptr(),
+                out.as_mut_ptr(),
+                adapted.as_mut_ptr(),
+                mixed.as_mut_ptr(),
+                gamut.as_mut_ptr(),
+                luma.as_mut_ptr(),
+                npx,
+                xyz_to_rgb.as_ptr(),
+                rgb_to_xyz.as_ptr(),
+                mix.as_ptr(),
+                piece.illuminant.as_ptr(),
+                piece.saturation.as_ptr(),
+                piece.lightness.as_ptr(),
+                piece.grey.as_ptr(),
+                piece.p,
+                piece.gamut,
+                piece.clip as i32,
+                piece.apply_grey as i32,
+                piece.adaptation as i32,
+                piece.version as i32,
+            )
+        };
+        assert_eq!(rc, 0, "{} taps harness refused the call", case.name);
+        OracleTaps { out, adapted, mixed, gamut, luma }
+    }
+}
+
+struct OracleTaps {
+    out: Vec<f32>,
+    adapted: Vec<f32>,
+    mixed: Vec<f32>,
+    gamut: Vec<f32>,
+    luma: Vec<f32>,
+}
+
+fn assert_color(case: &str, label: &str, got: &[f32], want: &[f32]) {
+    let mut n = 0usize;
+    let mut lines = Vec::new();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        if i % 4 == 3 {
+            continue;
+        }
+        if g.to_bits() != w.to_bits() {
+            n += 1;
+            if lines.len() < 8 {
+                lines.push(format!(
+                    "lane {i} (pixel {}, channel {}): got {:08x} ({g}) want {:08x} ({w})",
+                    i / 4,
+                    i % 4,
+                    g.to_bits(),
+                    w.to_bits()
+                ));
+            }
+        }
+    }
+    assert_eq!(n, 0, "{case} {label}\n    {}", lines.join("\n    "));
+}
+
+fn flat(m: &[[f32; 4]; 4]) -> [f32; 16] {
+    let mut o = [0.0f32; 16];
+    for r in 0..4 {
+        o[r * 4..r * 4 + 4].copy_from_slice(&m[r]);
+    }
+    o
 }

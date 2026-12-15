@@ -83,7 +83,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
-| channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
+| channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
 | RCD demosaic | commit data exact (60/60); the shipped object reproduces every capture lane; port down to 1.2% of reconstructed lanes differing (max 20 ULP), lane-keyed transcription continuing; 67 ms vs dt 43 ms |
@@ -102,7 +102,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 | AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | **11.7** (bit-exact) | 18 (OpenCL) |
 | rawprepare / temperature | — | **0.57 / 0.33** (bit-exact) | — |
-| highlights clip / opposed | — | **0.33** / 252 (bit-exact; opposed being parallelised) | 9 (OpenCL) |
+| highlights clip / opposed | — | **0.33** / **2.2** (bit-exact; empty-mask case, clipped-image benchmark next) | 9 (OpenCL) |
 
 ## In progress
 **Focus (owner, 2026-12-15):** every darktable module ported and up to spec before new features
@@ -111,7 +111,7 @@ All ported kernels are multithreaded (`ports/lx-par`) without changing a single 
 - **UI:** stage 3 polish (colour-touch latency, harmony fitting in Rust).
 - **GPU:**
   - colorequal at full resolution (52–63 ms, target 40);
-  - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed speed next;
+  - RAW-side twins done (rawprepare, temperature, highlights, colorin, all bit-exact); highlights opposed parallelised; channelmixerrgb and toneequal twins next;
   - finalscale and colorout ports next (flip, crop, gamma done).
 - **Ports:**
   - Filmic rgb pixel parity;
