@@ -733,3 +733,52 @@ python cref/gatecost.py       # §1
 python cref/twoexe.py harness_ship.exe harness_ieee.exe
 python cref/build_real_tu_dump.cmd && python cref/probe/trees.py --sqrf
 ```
+
+## P4-42: the shipped object as the oracle, and 85% of the residual closed (DeepSeek; written up from its final report by Opus)
+
+### What landed
+
+**Phase A — the digest table is now the shipped object itself, and that part is decisive.**
+
+I found a stronger oracle than the task contemplated. `cref/build_shipped.py` uses `objcopy --globalize-symbol` to make the shipped object's own `rcd_demosaic`/`demosaic_ppg` externally visible and links a driver against those exact bytes. `cref/probe/shipbytes.py` proves the identity function by function (not just whole-`.text`, as P4-37 §1 did):
+
+| symbol | bytes | |
+|---|---:|---|
+| `rcd_demosaic._omp_fn.0` | 11,232 | identical to shipped |
+| `rcd_demosaic` | 240 | identical |
+| `demosaic_ppg._omp_fn.0` | 2,272 | identical |
+| `demosaic_ppg` | 4,704 | identical |
+
+The shipped object reproduces **0 of 12,167,930 lanes** across all 33 served fixtures at the frame phase — every lane exact, including the 4,023 that P4-37 §6 left open — and identically at `OMP_NUM_THREADS` 1, 2, 4 and 32. It needed one change: `dt_alloc_aligned` zeroes the tile scratch, because `rcd.c:139-145` never clears `PQ_Dir`/`P_CDiff_Hpf`/`Q_CDiff_Hpf` yet step 4.1 reads rows step 4.0 did not write (§4's hazard). That is recorded in the file. `tests/cref-ship.json` (33 entries) replaces `cref-ieee.json`, which I deleted; 16 `cref/*.py` scripts were retargeted; the gate's provenance is in its doc comment.
+
+**Phase B — transcription is measured, not guessed, and 84.75 % of the residual is gone.**
+
+New tooling: `forest.py` (relative-offset GIMPLE resolver), `shipbytes.py`, `score.py`, `whereat.py` + `examples/where.rs`, and five A/B harnesses that rewrite the port, score it, and restore. Every grouping below was *chosen by score*:
+
+| statement | grouping | worse alternatives |
+|---|---|---|
+| five seven-tap passes | `((a3+b3)-b1)+((6a0-a1)-3(a2+b2))` | +130,873 / +230,484 / +5.18 M |
+| step 2 low pass | far ring, near ring, centre | source order +1,342,965 |
+| step 3 gradients | `.REDUC_PLUS` `(l0+l2)+(l1+l3)` | +139,682 / +123,615 |
+| step 3/4.2 estimates, `quarter4`, `grad3_*` | hoisted `eps`, per-site pairing | 0 to +1,742 |
+
+Capture gate: **2,259,724 → 344,666 of 8,294,400** (27.24 % → 4.16 %), 98.66 % within 4 ULP.
+
+### Why it stops
+
+The horizontal high pass (`rcd.c:205`) is **lane-dependent**. `-fdump-tree-optimized` shows the SLP body gets four *different* trees (`_949`, `_2411`, `_2359`, `_1933`) stored as one `vector(4) float` into `&bufferH`, and the peeled iterations four more (`_724`, `_769`, `_365`, `_805`). The vertical sites get one tree each. So a column's rounding depends on `(col-3) % 4` and **no single expression can reproduce the statement**. `hphab.py` measured it: any one tree applied uniformly is 5.48 M lanes *worse*. Since this feeds `VH_Dir`, which step 3 and step 4.3 both read, it explains exactly what `whereat.py` reports — a residual spread evenly over every writer and concentrated deep inside the tile interior.
+
+That is a ~44-statement lane-indexed transcription, not roughly 44 statements.
+
+### Speed
+
+Unchanged in kind: pooled p50 **62.1–64.0 ms** (373–383 Mpx/s), single-thread 565–605 ms.
+
+### Compliance
+
+No tolerance loosened, no failing test deleted; `sampled_lanes_are_bit_exact`, the passthrough test, `the_replay_is_process_with_the_frame_origin` and thread invariance all pass in both thread modes. Gate 1 is 9/9. The digest gate is 0/33 bit-identical, 3.68 % of lanes off — both asserted at 0.
+
+Given the blocker is structural rather than incremental, the next step is a decision, not more transcription: either implement the lane-keyed `hp7` (large, and it hard-codes one gcc's SLP decisions), or take the shipped-object oracle at a documented ULP tolerance for the reconstructed lanes.
+
+### Opus decision (2026-12-15)
+Implement the **lane-keyed** transcription: the horizontal high pass and its dependents get one tree per lane class `(col-3) % 4`, plus the peeled iterations, exactly as the optimized GIMPLE shows. It is deterministic and verifiable, so it stays bit-exact. A ULP tolerance is **not** taken (P4-43).

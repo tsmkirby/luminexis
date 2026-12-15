@@ -15,7 +15,7 @@ import subprocess
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 CRATE = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd'
 RUST = os.path.join(CRATE, 'target', 'release', 'examples', 'dump.exe')
-TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ieee.json')))
+TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ship.json')))
 BUCKETS = [0, 1, 2, 4, 8, 16, 64, 1024, 10 ** 9]
 
 

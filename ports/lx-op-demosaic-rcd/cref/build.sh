@@ -1,24 +1,38 @@
 #!/bin/sh
-# Build the parity reference: darktable 5.6.2's own demosaicing sources, compiled unchanged.
+# Build the parity references.
 #
-# `harness.c` includes `iop/demosaicing/{basics,passthrough,ppg,rcd}.c` straight from the
-# darktable tree, so this is the reference implementation by construction - there is no copy to
-# drift. Two builds are produced:
+# The gate's oracle is the *shipped object*, not a rebuild at flags we choose:
 #
-#   harness_ship.exe   the flags `spikes/s4_dt_build/build/build.ninja` gives demosaic.c,
-#                      including `-ffast-math`. This is what produced the captures, and it is
-#                      *not* reproducible across gcc versions: it leaves 269 of 85,449 lanes
-#                      differing from `rcd-edges-and-fine-detail`, up to 8 ULP, and a different
-#                      gcc moves them again.
-#   harness_ieee.exe   `-O3 -fno-fast-math`, so every expression is evaluated in the source's
-#                      order. This is the parity target: `tests/cref-ieee.json` holds a
-#                      SHA-256 of its output per fixture, and the port must reproduce them.
+#   cref/shipped.exe   built by `python cref/build_shipped.py` from
+#                      `build/lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj`,
+#                      the object P4-37 §1 proved byte-identical to a rebuild from
+#                      `cref/build_real_tu.cmd`. `cref/make_table.py` takes the digests in
+#                      `tests/cref-ship.json` from it, so
+#                      `every_served_fixture_matches_the_reference_source` compares against the
+#                      code darktable 5.6.2 runs. This is `docs/PORTING.md`'s "The shipped
+#                      object is the oracle".
+#
+# The three harnesses below are *measurement* aids, not the gate. `harness.c` includes
+# darktable 5.6.2's own `iop/demosaicing/*.c` unchanged and compiles them three ways:
+#
+#   harness_ship.exe   the flags `build.ninja` gives demosaic.c, including `-ffast-math`. On the
+#                      windowed captures it is exact with the tile grid at the frame's phase
+#                      (`cref/phaseshift_all.py`: 0 of 11,059,200), which is the measurement
+#                      behind P4-37 §2.
+#   harness_omp.exe    the same with a real `-fopenmp`, so PPG's passes run in parallel the way
+#                      the capture did; `cref/omp.py` uses it to show a serial PPG is closer.
+#   harness_ieee.exe   `-O3 -fno-fast-math`. Every expression is evaluated in the source's order,
+#                      which is what the port did before P4-42. It is kept as the *contrast*
+#                      case: `cref/spread.py`, `cref/stack.py` and `cref/whicharith.py` measure
+#                      how far source order and the shipped lowering are apart, and
+#                      `cref/twoexe.py` compares any two builds lane for lane.
 #
 # MSYS2's UCRT64 gcc is the toolchain darktable was built with here. From this directory:
 #
 #   ./build.sh
-#   python make_table.py     # rewrites tests/cref-ieee.json from harness_ieee.exe
-#   python parity.py         # compares the port's dump.exe against that table
+#   python build_shipped.py   # cref/shipped.exe, the oracle
+#   python make_table.py      # rewrites tests/cref-ship.json from cref/shipped.exe
+#   python parity.py          # the port's dump.exe against that table
 #
 # Nothing in `tests/` runs these; the digests are committed.
 set -e
@@ -32,3 +46,4 @@ gcc -O3 -DNDEBUG -ffast-math -fno-finite-math-only -fexpensive-optimizations -st
     -DDT_HARNESS_OMP -I"$SRC" harness.c -o harness_omp.exe -lm
 gcc -O3 -DNDEBUG -fno-fast-math -std=c99 -I"$SRC" harness.c -o harness_ieee.exe -lm
 echo "built harness_ship.exe, harness_omp.exe and harness_ieee.exe"
+echo "for the gate's oracle run: python build_shipped.py && python make_table.py"

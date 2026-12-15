@@ -1,13 +1,22 @@
-"""Produce `tests/cref-ieee.json`: a SHA-256 of the reference C source's output for every
-fixture the port serves.
+"""Produce `tests/cref-ship.json`: a SHA-256 of the *shipped* build's output per fixture.
 
-The reference is `cref/harness.c`, which includes darktable 5.6.2's own
-`iop/demosaicing/{basics,ppg,rcd}.c` unchanged, compiled with `-O3 -fno-fast-math` so the
-source's expressions are evaluated in the source's order. That build is the parity target: the
-port must reproduce it bit for bit.
+The reference is no longer a rebuild of darktable's sources at flags we choose. It is the
+shipped object itself: `cref/build_shipped.py` globalizes `rcd_demosaic` and `demosaic_ppg` in
+`build/lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj` and links a
+driver straight against those bytes. P4-37 §1 established that object's `.text` is byte-identical
+to a rebuild from `build_real_tu.cmd`, so these are the functions darktable 5.6.2 runs.
 
-`cref/served.txt` lists the fixtures `lx-op-demosaic-rcd::process` serves; the rest commit a
-method the port reports as `NotPorted`, so there is nothing to compare.
+That is the point of P4-42: `docs/PORTING.md`'s "The shipped object is the oracle". A digest
+generated from `-fno-fast-math` was a gate against a build that never ships, and it is what made
+the two gate-2 assertions pin opposite arithmetics (P4-39 §4).
+
+`cref/served.txt` lists the fixtures `lx-op-demosaic-rcd::process` serves. The table covers the
+methods this driver can call - RCD (5) and PPG (0). The two passthrough methods are inlined into
+`process` in the shipped object and have no symbol to call; those two captures are covered by
+`the_passthrough_methods_are_exact_copies`, which needs no table because the method is a copy.
+
+    python cref/build_shipped.py     # writes cref/shipped.exe
+    python cref/make_table.py        # rewrites tests/cref-ship.json
 """
 
 import hashlib
@@ -18,9 +27,13 @@ import subprocess
 
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 D = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd\cref'
-REF = os.path.join(D, 'harness_ieee.exe')
-OUT = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd\tests\cref-ieee.json'
+REF = os.path.join(D, 'shipped.exe')
+OUT = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd\tests\cref-ship.json'
 SERVED = os.path.join(D, 'served.txt')
+
+# The methods `cref/shipped.exe` can dispatch to. `process` inlines the passthroughs, so they
+# have no symbol in the shipped object to call; their oracle is the capture itself.
+CALLABLE = (0, 5)
 
 
 def meta(p):
@@ -52,6 +65,9 @@ def main():
         hexs = j['commit_data_hex']
         committed = int.from_bytes(bytes.fromhex(hexs[16:24]), 'little', signed=True)
         meth = committed & ~2048
+        if meth not in CALLABLE:
+            print('%-62s method %d: not callable in the shipped object' % (name[:62], meth))
+            continue
         tmp = os.path.join(D, 'ref_tmp.f32')
         try:
             r = subprocess.run(

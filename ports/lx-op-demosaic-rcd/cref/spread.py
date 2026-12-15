@@ -18,7 +18,7 @@ import subprocess
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 CRATE = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd'
 D = os.path.join(CRATE, 'cref')
-TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ieee.json')))
+TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ship.json')))
 TMP = os.path.join(D, 'spread_tmp.f32')
 
 

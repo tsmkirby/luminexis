@@ -18,7 +18,7 @@ import sys
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 CRATE = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd'
 D = os.path.join(CRATE, 'cref')
-TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ieee.json')))
+TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ship.json')))
 TMP = os.path.join(D, 'psa_tmp.f32')
 BUF = os.path.join(D, 'psa_in.f32')
 VALID = 92

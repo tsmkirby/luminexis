@@ -26,7 +26,7 @@ import sys
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 CRATE = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd'
 D = os.path.join(CRATE, 'cref')
-TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ieee.json')))
+TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ship.json')))
 IN = os.path.join(D, 'gc_in.f32')
 OUT = os.path.join(D, 'gc_out.f32')
 RUST = os.path.join(CRATE, 'target', 'release', 'examples', 'dump.exe')

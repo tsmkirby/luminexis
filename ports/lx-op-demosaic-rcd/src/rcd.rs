@@ -93,6 +93,133 @@ fn interpolatef(a: f32, b: f32, c: f32) -> f32 {
     a * (b - c) + c
 }
 
+/// The seven-tap colour-difference high pass, in the association gcc emits.
+///
+/// `rcd.c` writes it as
+///
+/// ```text
+/// (a3 - a1 - b1 + b3) - 3*(a2 + b2) + 6*a0
+/// ```
+///
+/// with `a_k` the taps towards `-w1` and `b_k` towards `+w1`, and `-O3 -ffast-math` turns that
+/// into a different tree. `-fdump-tree-optimized` on the shipped translation unit prints, at
+/// every one of the five call sites (`rcd.c:189`, `:205`, `:209`, `:274`, `:275`):
+///
+/// ```text
+/// ((a3 + b3) - b1) + ((6*a0 - a1) - 3*(a2 + b2))
+/// ```
+///
+/// The grouping differs, so the result does: this is not a cosmetic rewrite. gcc gives all five
+/// sites the same tree, and so does the vector body and the scalar tail of each, which is why
+/// one helper expresses it (`cref/probe/trees.py --sqrf`, resolved to taps by
+/// `cref/probe/forest.py --sqrf`).
+///
+/// The operands are named to match the tree, and the intermediate `let`s are load-bearing: they
+/// pin the order so the Rust compiler cannot reassociate them back.
+#[inline]
+fn hp7(a3: f32, a1: f32, b1: f32, b3: f32, a2: f32, b2: f32, a0: f32) -> f32 {
+    let s_outer = a3 + b3;
+    let s_inner = a2 + b2;
+    let t_scale = s_inner * 3.0;
+    let t_centre = a0 * 6.0;
+    let u_centre = t_centre - a1;
+    let u_outer = s_outer - b1;
+    let v = u_centre - t_scale;
+    u_outer + v
+}
+
+/// The seven-tap high pass through `sqrf`, for a horizontal window at `indx`.
+#[inline]
+fn hp7_h(c: &[f32], indx: usize) -> f32 {
+    sqrf(hp7(
+        c[indx - 3],
+        c[indx - 1],
+        c[indx + 1],
+        c[indx + 3],
+        c[indx - 2],
+        c[indx + 2],
+        c[indx],
+    ))
+}
+
+/// The seven-tap high pass through `sqrf`, for a vertical window at `indx`.
+#[inline]
+fn hp7_v(c: &[f32], indx: usize) -> f32 {
+    sqrf(hp7(
+        c[indx - W3],
+        c[indx - W1],
+        c[indx + W1],
+        c[indx + W3],
+        c[indx - W2],
+        c[indx + W2],
+        c[indx],
+    ))
+}
+
+/// A three-term gradient sum in the shape `(|t3| + (|t1| + eps)) + |t2|`.
+///
+/// Steps 4.2 and 4.3 write `eps + |t1| + |t2| + |t3|`, and gcc keeps neither that grouping nor
+/// one fixed alternative: each call site gets one of three shapes, all of which pair `eps` with
+/// the source's first term and vary in what is left outside the inner sum
+/// (`cref/probe/forest.py --bb 67`, `--bb 74`):
+///
+/// ```text
+/// NW_Grad, SW_Grad   (|t3| + (|t1| + eps)) + |t2|      <- grad3_t2_out
+/// NE_Grad, SE_Grad   (|t3| + |t2|)         + (|t1| + eps)
+/// W_Grad (step 4.3)  (|t2| + (|t1| + eps)) + |t3|      <- grad3_t3_out
+/// N_Grad, S_Grad, E_Grad (step 4.3)  (|t3| + |t2|) + (|t1| + eps)
+/// ```
+#[inline]
+fn grad3_t2_out(t1: f32, t2: f32, t3: f32) -> f32 {
+    let scaled = t1.abs() + EPS;
+    (t3.abs() + scaled) + t2.abs()
+}
+
+/// A three-term gradient sum in the shape `(|t3| + |t2|) + (|t1| + eps)`.
+// The outer parentheses are not redundant here: they state the tree, which is the whole point of
+// the statement, so the lint is silenced rather than the grouping made implicit.
+#[allow(unused_parens)]
+#[inline]
+fn grad3_pair(t1: f32, t2: f32, t3: f32) -> f32 {
+    ((t3.abs() + t2.abs()) + (t1.abs() + EPS))
+}
+
+/// A three-term gradient sum in the shape `(|t2| + (|t1| + eps)) + |t3|`.
+#[inline]
+fn grad3_t3_out(t1: f32, t2: f32, t3: f32) -> f32 {
+    let scaled = t1.abs() + EPS;
+    (t2.abs() + scaled) + t3.abs()
+}
+
+/// A four-term cardinal gradient sum in gcc's grouping.
+///
+/// Every gradient statement in the function is `eps + |t1| + |t2| + |t3| + |t4|` over four
+/// magnitudes, and gcc reduces the four into `(|t3| + |t2|) + (|t4| + |t1|)`, then adds `eps` -
+/// not the source's left-associative `((|t1| + |t2|) + |t3|) + |t4|`. The arguments are named
+/// `t1..t4` in the source's own order so the call sites read as the C does.
+///
+/// `cref/probe/forest.py --bb 101` and `--bb 67` print the four `.REDUC_PLUS` vectors; the lane
+/// order is `{t3, t4, t2, t1}` in each, and `.REDUC_PLUS` folds a four-lane vector as
+/// `(l0 + l2) + (l1 + l3)`.
+#[inline]
+fn grad4(t1: f32, t2: f32, t3: f32, t4: f32) -> f32 {
+    let inner = t3.abs() + t2.abs();
+    let outer = t4.abs() + t1.abs();
+    inner + outer + EPS
+}
+
+/// `0.25 * (a + b + c + d)` in the association gcc emits.
+///
+/// The source writes `0.25f * (a + b + c + d)`; gcc computes `((a + b) + (d + c)) * 0.25f`,
+/// with the scale moved to the end (which is exact: multiplication is commutative) but the sum
+/// re-paired. `cref/probe/forest.py --bb 65` and `--bb 72` print it at both call sites.
+#[inline]
+fn quarter4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let lo = a + b;
+    let hi = d + c;
+    (lo + hi) * 0.25
+}
+
 /// A division as the shipped build computes it.
 ///
 /// `rcd.c` is compiled with `-O3 -ffast-math` plus a local `#pragma GCC optimize
@@ -147,8 +274,7 @@ impl Scratch {
 
     /// `rgb[c]`, as the source's `float (*rgb)[...]` indexes it.
     #[inline]
-    fn plane(&self, c: usize) -> &[f32] {
-        match c {
+    fn plane(&self, c: usize) -> &[f32] {        match c {
             0 => &self.r0,
             1 => &self.r1,
             _ => &self.r2,
@@ -467,11 +593,7 @@ fn run_tile(
         let base = row * TILESIZE;
         for col in 4..tile_cols.saturating_sub(4) {
             let indx = base + col;
-            buffer_v[row - 3][col - 4] = sqrf(
-                (s.cfa[indx - W3] - s.cfa[indx - W1] - s.cfa[indx + W1] + s.cfa[indx + W3])
-                    - 3.0 * (s.cfa[indx - W2] + s.cfa[indx + W2])
-                    + 6.0 * s.cfa[indx],
-            );
+            buffer_v[row - 3][col - 4] = hp7_v(&s.cfa, indx);
         }
     }
 
@@ -481,24 +603,20 @@ fn run_tile(
     for row in 4..tile_rows.saturating_sub(4) {
         for col in 3..tile_cols.saturating_sub(3) {
             let indx = row * TILESIZE + col;
-            buffer_h[col - 3] = sqrf(
-                (s.cfa[indx - 3] - s.cfa[indx - 1] - s.cfa[indx + 1] + s.cfa[indx + 3])
-                    - 3.0 * (s.cfa[indx - 2] + s.cfa[indx + 2])
-                    + 6.0 * s.cfa[indx],
-            );
+            buffer_h[col - 3] = hp7_h(&s.cfa, indx);
         }
         for col in 4..tile_cols.saturating_sub(4) {
             let indx = (row + 1) * TILESIZE + col;
-            buffer_v[v2][col - 4] = sqrf(
-                (s.cfa[indx - W3] - s.cfa[indx - W1] - s.cfa[indx + W1] + s.cfa[indx + W3])
-                    - 3.0 * (s.cfa[indx - W2] + s.cfa[indx + W2])
-                    + 6.0 * s.cfa[indx],
-            );
+            buffer_v[v2][col - 4] = hp7_v(&s.cfa, indx);
         }
         for col in 4..tile_cols.saturating_sub(4) {
             let indx = row * TILESIZE + col;
-            let v_stat = EPSSQ.max(buffer_v[v0][col - 4] + buffer_v[v1][col - 4] + buffer_v[v2][col - 4]);
-            let h_stat = EPSSQ.max(buffer_h[col - 4] + buffer_h[col - 3] + buffer_h[col - 2]);
+            // gcc groups the three-term sums right-nested: `V2 + (V1 + V0)` and
+            // `h2 + (h3 + h4)`, not the source's left-associative `V0 + V1 + V2`
+            // (`cref/probe/forest.py --bb 133`).
+            let v_stat =
+                EPSSQ.max(buffer_v[v2][col - 4] + (buffer_v[v1][col - 4] + buffer_v[v0][col - 4]));
+            let h_stat = EPSSQ.max(buffer_h[col - 2] + (buffer_h[col - 3] + buffer_h[col - 4]));
             s.vh[indx] = div(v_stat, v_stat + h_stat);
         }
         // `tmp = V0; V0 = V1; V1 = V2; V2 = tmp`.
@@ -512,10 +630,20 @@ fn run_tile(
         let mut indx = row * TILESIZE + start;
         let mut lp = indx / 2;
         for _ in (start..tile_cols.saturating_sub(2)).step_by(2) {
-            s.pq[lp] = s.cfa[indx]
-                + 0.5 * (s.cfa[indx - W1] + s.cfa[indx + W1] + s.cfa[indx - 1] + s.cfa[indx + 1])
-                + 0.25
-                    * (s.cfa[indx - W1 - 1] + s.cfa[indx - W1 + 1] + s.cfa[indx + W1 - 1] + s.cfa[indx + W1 + 1]);
+            // gcc computes the far ring, then the cardinal ring, then adds the centre last -
+            // not the source's `cfa + 0.5*(..) + 0.25*(..)` order - and pairs each ring's four
+            // taps its own way (`cref/probe/forest.py --bb 121`, the loop's scalar tail):
+            //
+            //   far  = (c[-w1+1] + c[-w1-1]) + (c[+w1+1] + c[+w1-1])
+            //   near = (c[+w1]   + c[-w1]  ) + (c[+1]    + c[-1]   )
+            //   lpf  = ((far * 0.25) + (near * 0.5)) + c[0]
+            let far_lo = s.cfa[indx - W1 + 1] + s.cfa[indx - W1 - 1];
+            let far_hi = s.cfa[indx + W1 + 1] + s.cfa[indx + W1 - 1];
+            let far = (far_lo + far_hi) * 0.25;
+            let near_lo = s.cfa[indx + W1] + s.cfa[indx - W1];
+            let near_hi = s.cfa[indx + 1] + s.cfa[indx - 1];
+            let near = (near_lo + near_hi) * 0.5;
+            s.pq[lp] = (far + near) + s.cfa[indx];
             indx += 2;
             lp += 1;
         }
@@ -528,39 +656,57 @@ fn run_tile(
         let mut lpindx = indx / 2;
         for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
             let cfai = s.cfa[indx];
-            let n_grad = EPS
-                + (s.cfa[indx - W1] - s.cfa[indx + W1]).abs()
-                + (cfai - s.cfa[indx - W2]).abs()
-                + (s.cfa[indx - W1] - s.cfa[indx - W3]).abs()
-                + (s.cfa[indx - W2] - s.cfa[indx - W4]).abs();
-            let s_grad = EPS
-                + (s.cfa[indx + W1] - s.cfa[indx - W1]).abs()
-                + (cfai - s.cfa[indx + W2]).abs()
-                + (s.cfa[indx + W1] - s.cfa[indx + W3]).abs()
-                + (s.cfa[indx + W2] - s.cfa[indx + W4]).abs();
-            let w_grad = EPS
-                + (s.cfa[indx - 1] - s.cfa[indx + 1]).abs()
-                + (cfai - s.cfa[indx - 2]).abs()
-                + (s.cfa[indx - 1] - s.cfa[indx - 3]).abs()
-                + (s.cfa[indx - 2] - s.cfa[indx - 4]).abs();
-            let e_grad = EPS
-                + (s.cfa[indx + 1] - s.cfa[indx - 1]).abs()
-                + (cfai - s.cfa[indx + 2]).abs()
-                + (s.cfa[indx + 1] - s.cfa[indx + 3]).abs()
-                + (s.cfa[indx + 2] - s.cfa[indx + 4]).abs();
+            // The four cardinal gradients are gcc `.REDUC_PLUS` vectors, so they do not carry
+            // the source's left-associative `eps + a + b + c + d` order (`grad4`).
+            let n_grad = grad4(
+                s.cfa[indx - W1] - s.cfa[indx + W1],
+                cfai - s.cfa[indx - W2],
+                s.cfa[indx - W1] - s.cfa[indx - W3],
+                s.cfa[indx - W2] - s.cfa[indx - W4],
+            );
+            let s_grad = grad4(
+                s.cfa[indx + W1] - s.cfa[indx - W1],
+                cfai - s.cfa[indx + W2],
+                s.cfa[indx + W1] - s.cfa[indx + W3],
+                s.cfa[indx + W2] - s.cfa[indx + W4],
+            );
+            let w_grad = grad4(
+                s.cfa[indx - 1] - s.cfa[indx + 1],
+                cfai - s.cfa[indx - 2],
+                s.cfa[indx - 1] - s.cfa[indx - 3],
+                s.cfa[indx - 2] - s.cfa[indx - 4],
+            );
+            let e_grad = grad4(
+                s.cfa[indx + 1] - s.cfa[indx - 1],
+                cfai - s.cfa[indx + 2],
+                s.cfa[indx + 1] - s.cfa[indx + 3],
+                s.cfa[indx + 2] - s.cfa[indx + 4],
+            );
 
             let lpfi = s.pq[lpindx];
-            let n_est = div(s.cfa[indx - W1] * (lpfi + lpfi), EPS + lpfi + s.pq[lpindx - W1]);
-            let s_est = div(s.cfa[indx + W1] * (lpfi + lpfi), EPS + lpfi + s.pq[lpindx + W1]);
-            let w_est = div(s.cfa[indx - 1] * (lpfi + lpfi), EPS + lpfi + s.pq[lpindx - 1]);
-            let e_est = div(s.cfa[indx + 1] * (lpfi + lpfi), EPS + lpfi + s.pq[lpindx + 1]);
+            // The four cardinal estimates. gcc keeps `(lpfi * 2) * cfa` and pairs the
+            // denominator's two non-`eps` terms in a fixed order, but only `N_Est` keeps the
+            // source's `(eps + lpfi) + lpf`; the other three put the `lpf` tap first
+            // (`cref/probe/forest.py --bb 101`).
+            let two_lpfi = lpfi + lpfi;
+            let lpf_plus_eps = lpfi + EPS;
+            let n_est = div(s.cfa[indx - W1] * two_lpfi, lpf_plus_eps + s.pq[lpindx - W1]);
+            let s_est = div(s.cfa[indx + W1] * two_lpfi, s.pq[lpindx + W1] + lpf_plus_eps);
+            let w_est = div(s.cfa[indx - 1] * two_lpfi, s.pq[lpindx - 1] + lpf_plus_eps);
+            let e_est = div(s.cfa[indx + 1] * two_lpfi, s.pq[lpindx + 1] + lpf_plus_eps);
 
             let v_est = div(s_grad * n_est + n_grad * s_est, n_grad + s_grad);
             let h_est = div(w_grad * e_est + e_grad * w_est, e_grad + w_grad);
 
             let vh_central = s.vh[indx];
-            let vh_nb = 0.25
-                * (s.vh[indx - W1 - 1] + s.vh[indx - W1 + 1] + s.vh[indx + W1 - 1] + s.vh[indx + W1 + 1]);
+            // gcc pairs the four neighbours as `(nw + ne) + (se + sw)` before scaling, not the
+            // source's left-associative `nw + ne + sw + se` (`quarter4`, `forest.py --bb 65`).
+            let vh_nb = quarter4(
+                s.vh[indx - W1 - 1],
+                s.vh[indx - W1 + 1],
+                s.vh[indx + W1 - 1],
+                s.vh[indx + W1 + 1],
+            );
             let vh_disc = if (0.5 - vh_central).abs() < (0.5 - vh_nb).abs() { vh_nb } else { vh_central };
             s.r1[indx] = interpolatef(clip01(vh_disc), h_est, v_est);
             indx += 2;
@@ -574,16 +720,24 @@ fn run_tile(
         let mut indx = base + 3;
         let mut indx2 = indx / 2;
         for _ in (3..tile_cols.saturating_sub(3)).step_by(2) {
-            s.p_cd[indx2] = sqrf(
-                (s.cfa[indx - W3 - 3] - s.cfa[indx - W1 - 1] - s.cfa[indx + W1 + 1] + s.cfa[indx + W3 + 3])
-                    - 3.0 * (s.cfa[indx - W2 - 2] + s.cfa[indx + W2 + 2])
-                    + 6.0 * s.cfa[indx],
-            );
-            s.q_cd[indx2] = sqrf(
-                (s.cfa[indx - W3 + 3] - s.cfa[indx - W1 + 1] - s.cfa[indx + W1 - 1] + s.cfa[indx + W3 - 3])
-                    - 3.0 * (s.cfa[indx - W2 + 2] + s.cfa[indx + W2 - 2])
-                    + 6.0 * s.cfa[indx],
-            );
+            s.p_cd[indx2] = sqrf(hp7(
+                s.cfa[indx - W3 - 3],
+                s.cfa[indx - W1 - 1],
+                s.cfa[indx + W1 + 1],
+                s.cfa[indx + W3 + 3],
+                s.cfa[indx - W2 - 2],
+                s.cfa[indx + W2 + 2],
+                s.cfa[indx],
+            ));
+            s.q_cd[indx2] = sqrf(hp7(
+                s.cfa[indx - W3 + 3],
+                s.cfa[indx - W1 + 1],
+                s.cfa[indx + W1 - 1],
+                s.cfa[indx + W3 - 3],
+                s.cfa[indx - W2 + 2],
+                s.cfa[indx + W2 - 2],
+                s.cfa[indx],
+            ));
             indx += 2;
             indx2 += 1;
         }
@@ -622,7 +776,15 @@ fn run_tile(
         let mut pqindx3 = (indx + W1 - 1) / 2;
         for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
             let pq_central = s.pq[pqindx];
-            let pq_nb = 0.25 * (s.pq[pqindx2] + s.pq[pqindx2 + 1] + s.pq[pqindx3] + s.pq[pqindx3 + 1]);
+            // `quarter4`'s four arguments are the taps in the order the sum is paired:
+            // `(a + b) + (d + c)`. gcc's tree is `(pq2+1 + pq2) + (pq3+1 + pq3)`
+            // (`cref/probe/forest.py --bb 72`), so the `+1` taps come first in each pair.
+            let pq_nb = quarter4(
+                s.pq[pqindx2 + 1],
+                s.pq[pqindx2],
+                s.pq[pqindx3 + 1],
+                s.pq[pqindx3],
+            );
             let pq_disc = if (0.5 - pq_central).abs() < (0.5 - pq_nb).abs() { pq_nb } else { pq_central };
 
             // The eight diagonal neighbours of the opposite colour, plus their colour
@@ -649,10 +811,14 @@ fn run_tile(
             );
             let (g_nw, g_ne, g_sw, g_se) = (s.r1[d_nw], s.r1[d_ne], s.r1[d_sw], s.r1[d_se]);
 
-            let nw_grad = EPS + (nw_c - se_c).abs() + (nw_c - far_nw).abs() + (g - g_n2).abs();
-            let ne_grad = EPS + (ne_c - sw_c).abs() + (ne_c - far_ne).abs() + (g - g_n2e).abs();
-            let sw_grad = EPS + (ne_c - sw_c).abs() + (sw_c - far_sw).abs() + (g - g_s2).abs();
-            let se_grad = EPS + (nw_c - se_c).abs() + (se_c - far_se).abs() + (g - g_s2e).abs();
+            // Each diagonal gradient is `eps + |t1| + |t2| + |t3|` in the source, and gcc gives
+            // the four sites two shapes (`cref/probe/forest.py --bb 74`, resolved to the taps):
+            // NW and SW keep `eps` with `t1` and leave `t2` outside; NE and SE pair `t2` with
+            // `t3` and keep `eps` with `t1`.
+            let nw_grad = grad3_t2_out(nw_c - se_c, nw_c - far_nw, g - g_n2);
+            let ne_grad = grad3_pair(ne_c - sw_c, ne_c - far_ne, g - g_n2e);
+            let sw_grad = grad3_t2_out(ne_c - sw_c, sw_c - far_sw, g - g_s2);
+            let se_grad = grad3_pair(nw_c - se_c, se_c - far_se, g - g_s2e);
 
             let nw_est = nw_c - g_nw;
             let ne_est = ne_c - g_ne;
@@ -677,14 +843,24 @@ fn run_tile(
         let mut indx = row * TILESIZE + start;
         for _ in (start..tile_cols.saturating_sub(4)).step_by(2) {
             let vh_central = s.vh[indx];
-            let vh_nb =
-                0.25 * (s.vh[indx - W1 - 1] + s.vh[indx - W1 + 1] + s.vh[indx + W1 - 1] + s.vh[indx + W1 + 1]);
+            // gcc's tree is `(nw + ne) + (se + sw)`; `quarter4(a, b, c, d)` is `(a + b) + (d + c)`
+            // (`cref/probe/forest.py --bb 65`).
+            let vh_nb = quarter4(
+                s.vh[indx - W1 - 1],
+                s.vh[indx - W1 + 1],
+                s.vh[indx + W1 - 1],
+                s.vh[indx + W1 + 1],
+            );
             let vh_disc = if (0.5 - vh_central).abs() < (0.5 - vh_nb).abs() { vh_nb } else { vh_central };
             let g = s.r1[indx];
-            let n1 = EPS + (g - s.r1[indx - W2]).abs();
-            let s1 = EPS + (g - s.r1[indx + W2]).abs();
-            let w1 = EPS + (g - s.r1[indx - 2]).abs();
-            let e1 = EPS + (g - s.r1[indx + 2]).abs();
+            // The source writes `N1 + SNabs + |n_c - far_n|` with `N1 = eps + |g - r1[-w2]|`;
+            // gcc pairs the two shared terms and adds the `N1` term last, and groups `W_Grad`
+            // the other way round - the only one of the four that keeps it inside
+            // (`cref/probe/forest.py --bb 67`).
+            let n1 = g - s.r1[indx - W2];
+            let s1 = g - s.r1[indx + W2];
+            let w1 = g - s.r1[indx - 2];
+            let e1 = g - s.r1[indx + 2];
             let (g_mw1, g_pw1, g_m1, g_p1) =
                 (s.r1[indx - W1], s.r1[indx + W1], s.r1[indx - 1], s.r1[indx + 1]);
 
@@ -699,12 +875,12 @@ fn run_tile(
                     s.plane(ch)[indx + 3],
                 );
 
-                let snabs = (n_c - s_c).abs();
-                let ewabs = (w_c - e_c).abs();
-                let n_grad = n1 + snabs + (n_c - far_n).abs();
-                let s_grad = s1 + snabs + (s_c - far_s).abs();
-                let w_grad = w1 + ewabs + (w_c - far_w).abs();
-                let e_grad = e1 + ewabs + (e_c - far_e).abs();
+                let snabs = n_c - s_c;
+                let ewabs = w_c - e_c;
+                let n_grad = grad3_pair(n1, snabs, n_c - far_n);
+                let s_grad = grad3_pair(s1, snabs, s_c - far_s);
+                let w_grad = grad3_t3_out(w1, ewabs, w_c - far_w);
+                let e_grad = grad3_pair(e1, ewabs, e_c - far_e);
 
                 let n_est = n_c - g_mw1;
                 let s_est = s_c - g_pw1;

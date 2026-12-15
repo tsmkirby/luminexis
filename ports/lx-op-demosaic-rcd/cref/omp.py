@@ -17,7 +17,7 @@ import subprocess
 FIX = r'C:\Dev\LUMINEXIS\ports\fixtures\demosaic'
 CRATE = r'C:\Dev\LUMINEXIS\ports\lx-op-demosaic-rcd'
 D = os.path.join(CRATE, 'cref')
-TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ieee.json')))
+TABLE = json.load(open(os.path.join(CRATE, 'tests', 'cref-ship.json')))
 TMP = os.path.join(D, 'omp_tmp.f32')
 EXES = ('harness_ship.exe', 'harness_omp.exe', 'harness_ieee.exe')
 

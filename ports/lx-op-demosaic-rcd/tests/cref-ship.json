@@ -14,7 +14,7 @@
    480
   ],
   "scaler": 1.8027344,
-  "sha256": "84db3b25217bbf691ebf39d9102f46c1252a908d342453a4a91f6c10eb5e7439"
+  "sha256": "ec9ca992fbea7522dd08c8486890faa2cedee3d4c3f1e011f8401b869a34ced8"
  },
  "leica_m10__corpus-leica-m10": {
   "buffer_wh": [
@@ -31,7 +31,7 @@
    480
   ],
   "scaler": 2.0625,
-  "sha256": "3f6fc7168808d3d99fa79ea3b0a492bf2944d064cc8e86fbe3156cae9522cda2"
+  "sha256": "d6c4c1ffc51fed08331f625c1d14e0fdeeda5e9055d55014d023adb214e77385"
  },
  "nikon_d750__corpus-nikon-d750": {
   "buffer_wh": [
@@ -48,7 +48,7 @@
    480
   ],
   "scaler": 2.078125,
-  "sha256": "203857fd7f562df31af13f49b92f96bff25819eff8c792029eb36bc3e816c971"
+  "sha256": "afb0ce773885e968d88022d985c26909a0ab1c66a9c983c809f7bf2025abf2e8"
  },
  "nikon_d780__corpus-nikon-d780": {
   "buffer_wh": [
@@ -65,7 +65,7 @@
    480
   ],
   "scaler": 1.625,
-  "sha256": "792b01512677380289d415e92bb728f43e147c25c9e0083f49b19bcc312dd0bc"
+  "sha256": "83514ff7b24234e677e5f01c5c07c898611d988993224bdba9658c2cc6e9b1e8"
  },
  "nikon_d850__corpus-nikon-d850": {
   "buffer_wh": [
@@ -82,7 +82,7 @@
    480
   ],
   "scaler": 1.9003906,
-  "sha256": "aa520d2e6b4a85f7ef90c5b414bbbd9360405eb4414a97fa64d0ed364c8c4242"
+  "sha256": "19c2e151191ef5582b0141379f8b94455a57b52ee507987f148eed3ce2ad61c7"
  },
  "nikon_z6_2__corpus-nikon-z6ii": {
   "buffer_wh": [
@@ -99,7 +99,7 @@
    480
   ],
   "scaler": 1.7265625,
-  "sha256": "0c927efd02033e6957d5fb03108e0893a0aab453a4d0ee1b2039a551d8f59278"
+  "sha256": "da5c5b67ed3a7a948dd8b51a6e9aee3e6be7504310e9e30689f454d4c6bc36b7"
  },
  "nikon_z_5__corpus-nikon-z5": {
   "buffer_wh": [
@@ -116,7 +116,7 @@
    480
   ],
   "scaler": 1.6503906,
-  "sha256": "968475b46d0c11310cefd5535017df012255f9a6a061018f3df495a0cff00665"
+  "sha256": "e49064494593a90c7f2c8e8a13ab500ea2864ef36e1a17b36c09c10cfdbb47e6"
  },
  "nikon_z_9__corpus-nikon-z9": {
   "buffer_wh": [
@@ -133,7 +133,7 @@
    480
   ],
   "scaler": 1.7109375,
-  "sha256": "bc7c53ba24f0ace7791cd1795a36f670bf42268f2f3091cf163b544460fb7569"
+  "sha256": "16ea3d6652205cb8cccce2b54e73bb1532a7450bed8705591b8b70c2445625aa"
  },
  "nikon_z_f__corpus-nikon-zf": {
   "buffer_wh": [
@@ -150,7 +150,7 @@
    480
   ],
   "scaler": 1.8652344,
-  "sha256": "a0bf7ef607c6cdc3c73c98caf225f91b7bf8e57912480f90a0d2a913c8ab94cc"
+  "sha256": "a06a00b496b6aad8a9caf02c7c8a6c2c1852922ecdf4cfcb2f851e1ac7504f6a"
  },
  "synthetic__bayer-phase-ramp_BGGR_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -167,7 +167,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "0667ba2933ae6cada5eee4679bd929dcca2da6caa54087b3a296c218e466ae52"
+  "sha256": "5619a47eab3f8b581c481ef9ecc6bd72ff3f87731c4c65f37e0447e2409cf728"
  },
  "synthetic__bayer-phase-ramp_BGGR_c0300_demosaicing_method_5": {
   "buffer_wh": [
@@ -184,7 +184,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "27c009a3cc46f917d5e808489b9d00f035a748fe784ec4d6690eb2a0d3833ede"
+  "sha256": "2429783dc9f85037147b16b8c1140575c183d328175c49ba6db015c7bd46ac70"
  },
  "synthetic__bayer-phase-ramp_BGGR_c1000_demosaicing_method_5": {
   "buffer_wh": [
@@ -201,7 +201,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "132a186127efdfcd9472c80cd0c6af4962d5ea84e32779a806c7096434fe6891"
+  "sha256": "725cc7c7ead61fc17516e961be18d014ef6939430f0e3731beafeed1f7ecf166"
  },
  "synthetic__bayer-phase-ramp_BGGR_c1320_demosaicing_method_5": {
   "buffer_wh": [
@@ -218,7 +218,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "cc10fa3a71e3b1857c90ee9dfbb2258c1206631cb0792ac07db094d16ac26063"
+  "sha256": "fb518b15bf5b5231846320a2738e370902bec81430a98065f1f0cae0b1c4dceb"
  },
  "synthetic__bayer-phase-ramp_GBRG_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -235,7 +235,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "0667ba2933ae6cada5eee4679bd929dcca2da6caa54087b3a296c218e466ae52"
+  "sha256": "5619a47eab3f8b581c481ef9ecc6bd72ff3f87731c4c65f37e0447e2409cf728"
  },
  "synthetic__bayer-phase-ramp_GBRG_c0300_demosaicing_method_5": {
   "buffer_wh": [
@@ -252,7 +252,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "27c009a3cc46f917d5e808489b9d00f035a748fe784ec4d6690eb2a0d3833ede"
+  "sha256": "2429783dc9f85037147b16b8c1140575c183d328175c49ba6db015c7bd46ac70"
  },
  "synthetic__bayer-phase-ramp_GBRG_c1000_demosaicing_method_5": {
   "buffer_wh": [
@@ -269,7 +269,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "132a186127efdfcd9472c80cd0c6af4962d5ea84e32779a806c7096434fe6891"
+  "sha256": "725cc7c7ead61fc17516e961be18d014ef6939430f0e3731beafeed1f7ecf166"
  },
  "synthetic__bayer-phase-ramp_GBRG_c1320_demosaicing_method_5": {
   "buffer_wh": [
@@ -286,7 +286,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "cc10fa3a71e3b1857c90ee9dfbb2258c1206631cb0792ac07db094d16ac26063"
+  "sha256": "fb518b15bf5b5231846320a2738e370902bec81430a98065f1f0cae0b1c4dceb"
  },
  "synthetic__bayer-phase-ramp_GRBG_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -303,7 +303,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "0667ba2933ae6cada5eee4679bd929dcca2da6caa54087b3a296c218e466ae52"
+  "sha256": "5619a47eab3f8b581c481ef9ecc6bd72ff3f87731c4c65f37e0447e2409cf728"
  },
  "synthetic__bayer-phase-ramp_GRBG_c0300_demosaicing_method_5": {
   "buffer_wh": [
@@ -320,7 +320,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "27c009a3cc46f917d5e808489b9d00f035a748fe784ec4d6690eb2a0d3833ede"
+  "sha256": "2429783dc9f85037147b16b8c1140575c183d328175c49ba6db015c7bd46ac70"
  },
  "synthetic__bayer-phase-ramp_GRBG_c1000_demosaicing_method_5": {
   "buffer_wh": [
@@ -337,7 +337,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "132a186127efdfcd9472c80cd0c6af4962d5ea84e32779a806c7096434fe6891"
+  "sha256": "725cc7c7ead61fc17516e961be18d014ef6939430f0e3731beafeed1f7ecf166"
  },
  "synthetic__bayer-phase-ramp_GRBG_c1320_demosaicing_method_5": {
   "buffer_wh": [
@@ -354,7 +354,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "cc10fa3a71e3b1857c90ee9dfbb2258c1206631cb0792ac07db094d16ac26063"
+  "sha256": "fb518b15bf5b5231846320a2738e370902bec81430a98065f1f0cae0b1c4dceb"
  },
  "synthetic__bayer-phase-ramp_RGGB_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -371,7 +371,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "0667ba2933ae6cada5eee4679bd929dcca2da6caa54087b3a296c218e466ae52"
+  "sha256": "5619a47eab3f8b581c481ef9ecc6bd72ff3f87731c4c65f37e0447e2409cf728"
  },
  "synthetic__bayer-phase-ramp_RGGB_c0300_demosaicing_method_5": {
   "buffer_wh": [
@@ -388,7 +388,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "27c009a3cc46f917d5e808489b9d00f035a748fe784ec4d6690eb2a0d3833ede"
+  "sha256": "2429783dc9f85037147b16b8c1140575c183d328175c49ba6db015c7bd46ac70"
  },
  "synthetic__bayer-phase-ramp_RGGB_c1000_demosaicing_method_5": {
   "buffer_wh": [
@@ -405,7 +405,7 @@
    213
   ],
   "scaler": 1.0,
-  "sha256": "132a186127efdfcd9472c80cd0c6af4962d5ea84e32779a806c7096434fe6891"
+  "sha256": "725cc7c7ead61fc17516e961be18d014ef6939430f0e3731beafeed1f7ecf166"
  },
  "synthetic__bayer-phase-ramp_RGGB_c1320_demosaicing_method_5": {
   "buffer_wh": [
@@ -422,7 +422,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "cc10fa3a71e3b1857c90ee9dfbb2258c1206631cb0792ac07db094d16ac26063"
+  "sha256": "fb518b15bf5b5231846320a2738e370902bec81430a98065f1f0cae0b1c4dceb"
  },
  "synthetic__preview-scale-boundaries_RGGB_c1320_base": {
   "buffer_wh": [
@@ -439,7 +439,7 @@
    210
   ],
   "scaler": 1.0,
-  "sha256": "cc10fa3a71e3b1857c90ee9dfbb2258c1206631cb0792ac07db094d16ac26063"
+  "sha256": "fb518b15bf5b5231846320a2738e370902bec81430a98065f1f0cae0b1c4dceb"
  },
  "synthetic__rcd-coloured-highlight-edges_RGGB_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -456,7 +456,7 @@
    203
   ],
   "scaler": 1.0,
-  "sha256": "b6f067e7fddb9e7f554337ea548633ca25e4b3ed251e4d6f31e646604e883052"
+  "sha256": "5ea82f61f2705805f8b6a67aa2337e88f368086e3331b922420ace528d79a0bd"
  },
  "synthetic__rcd-edges-and-fine-detail_RGGB_c1135_demosaicing_method_5": {
   "buffer_wh": [
@@ -473,7 +473,7 @@
    273
   ],
   "scaler": 1.0,
-  "sha256": "b9a835ca576b40df4b8c2d77585b3521adeb0813c5cef2c739f914c16aaf83aa"
+  "sha256": "e2f0b9f90b09be6f2b249ccb74a2f708dd071ac0a6418326d5616019f9c69059"
  },
  "synthetic__rcd-near-black-and-procmax_RGGB_c0000_pm0_demosaicing_method_5": {
   "buffer_wh": [
@@ -490,7 +490,7 @@
    117
   ],
   "scaler": 1.0,
-  "sha256": "5cd166237bbbd613fe41017334e65d25a88c8309fcdf3b8be6b7b7232b1f8848"
+  "sha256": "17718fabe3070f4078cf91c6e3ac89979969c9093fe0053bfb13682fd0969778"
  },
  "synthetic__rcd-optional-pipeline_RGGB_c0000_demosaicing_method_5": {
   "buffer_wh": [
@@ -507,7 +507,7 @@
    279
   ],
   "scaler": 1.0,
-  "sha256": "a2dc3e3145245eec46a9b4d1d5f469a71669b0de1cc9b34c147e7619c847836f"
+  "sha256": "351d9117343bceca2ca8434f92a34bbf13b7cefe181bf5fcf7d22ed8eff82f6a"
  },
  "synthetic__xtrans-passthrough-history_RGGB_c1320_demosaicing_method_1027": {
   "buffer_wh": [
@@ -524,7 +524,7 @@
    128
   ],
   "scaler": 1.0,
-  "sha256": "8397f474ef79ad6f42b57df4e8de5522e46291d55ff6f889db5748e72025666f"
+  "sha256": "8b0d99a751c46c6948bc5da21d4c1134bee1d20c2e1493865044253187732662"
  },
  "synthetic__xtrans-passthrough-history_RGGB_c1320_demosaicing_method_1029": {
   "buffer_wh": [
@@ -541,41 +541,7 @@
    128
   ],
   "scaler": 1.0,
-  "sha256": "8397f474ef79ad6f42b57df4e8de5522e46291d55ff6f889db5748e72025666f"
- },
- "synthetic__xtrans-passthrough-history_RGGB_c1320_demosaicing_method_3": {
-  "buffer_wh": [
-   140,
-   128
-  ],
-  "committed_method": 3,
-  "filters": "0x16161616",
-  "lanes": 71680,
-  "margin": 0,
-  "method": 3,
-  "output_wh": [
-   140,
-   128
-  ],
-  "scaler": 1.0,
-  "sha256": "2e534193a1a7f4fed04b80d2cdb2a6cc9c440c818a65824b3dfca37df93e0131"
- },
- "synthetic__xtrans-passthrough-history_RGGB_c1320_demosaicing_method_4": {
-  "buffer_wh": [
-   140,
-   128
-  ],
-  "committed_method": 4,
-  "filters": "0x16161616",
-  "lanes": 71680,
-  "margin": 0,
-  "method": 4,
-  "output_wh": [
-   140,
-   128
-  ],
-  "scaler": 1.0,
-  "sha256": "dce1a651497edaa01988939a6258b1dae97a354b21024bb34725f27fab9408d8"
+  "sha256": "8b0d99a751c46c6948bc5da21d4c1134bee1d20c2e1493865044253187732662"
  },
  "synthetic__xtrans-passthrough-history_RGGB_c1320_demosaicing_method_5": {
   "buffer_wh": [
@@ -592,6 +558,6 @@
    128
   ],
   "scaler": 1.0,
-  "sha256": "8397f474ef79ad6f42b57df4e8de5522e46291d55ff6f889db5748e72025666f"
+  "sha256": "8b0d99a751c46c6948bc5da21d4c1134bee1d20c2e1493865044253187732662"
  }
 }

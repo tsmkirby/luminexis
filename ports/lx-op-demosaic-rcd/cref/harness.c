@@ -68,7 +68,17 @@ static inline float interpolatef(const float a, const float b, const float c)
 
 static void *dt_alloc_align_float(size_t n)
 {
+#ifdef DT_HARNESS_ZERO_SCRATCH
+  // The shipped object's `PQ_Dir`, `P_CDiff_Hpf` and `Q_CDiff_Hpf` are allocated and never
+  // cleared (rcd.c:139-145), and a partial tile's step 4.1 reads one row above and below what
+  // step 4.0 wrote (docs/tasks/P4-30-result.md §4). Their contents are therefore whatever the
+  // allocator handed back - a property of the process's heap history, not of the input. Asking
+  // for zeroed memory makes the answer a function of the input, which is what the port does and
+  // what a committed digest table needs.
+  return _aligned_recalloc(NULL, n, sizeof(float), 64);
+#else
   return _aligned_malloc(n * sizeof(float), 64);
+#endif
 }
 static void *dt_calloc_align_float(size_t n)
 {
