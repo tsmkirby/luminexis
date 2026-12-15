@@ -168,8 +168,9 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for exposure,
   sigmoid, sharpen, colorbalancergb, colorequal, rgbcurve, Base curve and the display encode.
   - **Split point:** darktable's demosaiced image is cached once per photo.
-  - **Live GPU frames in the app** still need the channelmixerrgb (and toneequal) twins; colorin's twin is done, because darktable runs exposure before
-    colorin and white balance (the ADR-002 correction). Until then the app renders through the bridge.
+  - **Live GPU frames in the app** still need the channelmixerrgb and toneequal twins (colorin's is done). The GPU path
+    starts after demosaic because darktable runs exposure before colorin and white balance (the ADR-002 correction).
+    Until those twins land, the app renders through the bridge.
 
 ## Module port status
 
