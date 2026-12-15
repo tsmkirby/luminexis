@@ -83,7 +83,8 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorbalancergb, rgbcurve | close (~1e-5); residuals open |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
-| toneequal, channelmixerrgb | oracle fixtures captured (every planned case); ports next |
+| channelmixerrgb | commit data exact (41/41); pixels 8268/17488 lanes exact (vectorised-helper residual, being closed); 75 ms threaded vs dt CPU 72 / OpenCL 35 |
+| toneequal | oracle fixtures captured; port running |
 | RCD demosaic | dossier reviewed; fixtures captured |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
