@@ -36,6 +36,15 @@ darktable exposes about 90 modules with their own vocabularies. LUMINEXIS expose
 - **The design rule:** every UI decision must be **both innovative and intuitive**. Where an idea would cost
   intuitiveness, the UI falls back to the Lightroom convention.
 
+**Develop.** The first image is the accepted v2 design, an interactive prototype (`prototypes/develop-v2.html`); the
+other two are the real app (`lx-app`, Slint, rendering through darktable). Sample photo: Nikon D750, CC0.
+
+![Develop: the v2 design prototype, with the Live wheel, colour-relationship advice, and the tone and colour strips](docs/readme/develop-prototype.png)
+
+| Real app: Develop v2 shell (1920×1080) | Real app: colour touch (3×3 band mix shown at the pointer) |
+|---|---|
+| ![LUMINEXIS Develop in the Slint app](docs/ui/shots/p5-05-1920x1080.png) | ![Colour touch in the Slint app](docs/ui/shots/p5-05-colourtouch.png) |
+
 ### 3. Touch the photo, see before you set
 Editing happens on the image as much as on sliders:
 - tone touch, colour touch and Shift for the curve (see the gesture table below);
@@ -68,6 +77,11 @@ move through. Prototype: `prototypes/library-space.html`; ideation: `docs/librar
   - screen-reader labels and non-colour status cues.
 - **Originals are never touched:** import never moves files by default; edits, versions and snapshots live in the app's
   own store, never as sidecars beside the originals.
+
+![Library Space prototype: the Time River with burst decks, keyboard map and photo details](docs/readme/library-time-river.png)
+
+*Library Space prototype (`prototypes/library-space.html`, generated sample library, no real photos). Shown: the Time
+River view. It also offers Colour constellation, Decision lanes and Grid views.*
 
 ### 5. Colour intelligence (ChromaScope)
 ChromaScope's analysis is ported to Rust (`lx-chroma`, bit-identical to the Python oracle). It feeds:
