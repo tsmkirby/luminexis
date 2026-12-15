@@ -125,3 +125,26 @@ confirm that its CPU code is not a parity source.
    rawler decode sits behind a parity gate.
 4. The Tier 2 borrows as options, once `lx-pipe` hosts native stages: gamut compression, export resize/sharpen, LUTs,
    DCP, DNG opcodes, camera match.
+
+## Masks (owner decision, 2026-12-15): BORROW-GC
+The owner prefers GreyCard's masking over darktable's per-module blend masks. **Borrow GreyCard's masking tools and its
+AI masks** (subjects, objects, skies, people, down to eyes, lips, hair and clothing). This supersedes the P3-07c "Masks:
+BUILD" recommendation.
+
+**Conditions:**
+- **Model licences:** every model GreyCard downloads (BiRefNet MIT; SAM, DA3, LaMa and RoRem each under their own
+  licence) is checked against a public GPL-3.0 release and recorded in `THIRD_PARTY.md`.
+  - Models are downloaded on first use, after a licence prompt, as GreyCard does; never bundled unless the licence
+    allows it.
+  - Non-commercial weights stay excluded.
+- **Runtime:** ONNX Runtime (MIT) loaded as a dynamic library (`ort`). Verify that `hl-1.bin`-style blobs have stated
+  provenance before reuse.
+- **Architecture:**
+  - masks produce per-pixel weight maps (on the GPU) that drive **local adjustment layers**: each mask carries its own
+    semantic adjustments, blended through the native pipeline (the DEVELOP-UI scope header and Masks panel);
+  - not darktable's per-module blendops;
+  - global edits stay parity-checked; local layers are our own versioned stages.
+- **Privacy:** AI masks run locally, never upload, and network access is used only to fetch a model (as in GreyCard,
+  and as in ChromaScope's ADR-13).
+
+**Next:** P5-07 (Haiku) inventories GreyCard's masking, then an integration plan.
