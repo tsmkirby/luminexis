@@ -113,7 +113,7 @@ modules.
 - **Passing:** agx, channelmixerrgb, colorin, colorout, crop, demosaic-rcd, exposure, finalscale, flip, gamma,
   highlights (implemented modes), rawprepare, sharpen, sigmoid, temperature, toneequal.
 
-**Parity order, one at a time:**
+**Parity order, one at a time** (toneequal native Rust added after Base curve, 2026-12-19):
 1. colorbalancergb (P4-62);
 2. rgbcurve;
 3. colorequal;
@@ -130,3 +130,8 @@ for the parity work. Restore it with `git stash pop` when parity is done.
 fallback is 382 ms pooled (a speed item for later). Next: **rgbcurve**.
 
 **rgbcurve reached parity on 2026-12-19.** Next: **colorequal**.
+
+**Audit (Opus, 2026-12-19): C compiled into the shipping build.** `ports/lx-op-toneequal` reaches its bit-exact gates
+by compiling darktable's own C (`src/gcc/kernels.c`, `solve_like.c`, linked by `build.rs`) for the commit solve and
+the guided-filter kernels. It is **not a native Rust port**, so it is added to the parity order. No other port links C
+(colorequal's C moved to `cref/` in P4-64).
