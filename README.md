@@ -224,9 +224,9 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 4. Filmic rgb;
 5. Base curve;
 6. toneequal as native Rust (it currently links darktable's C);
-6. highlights' remaining modes;
-7. the colorin/colorout lcms2 fallbacks;
-8. the missing GPU twins and speed gates.
+7. highlights' remaining modes;
+8. the colorin/colorout lcms2 fallbacks;
+9. the missing GPU twins and speed gates.
 
 **Paused until then:**
 - the Live wheel grading operator `lx-grade` (darktable's colorbalancergb recalibrated to our measurements; it will be
