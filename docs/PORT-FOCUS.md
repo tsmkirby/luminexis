@@ -122,3 +122,6 @@ modules.
 6. highlights' remaining modes;
 7. colorin and colorout lcms2 fallbacks;
 8. the missing GPU twins and speed gates for every ported module.
+
+**Shelved:** the P5-13 `lx-grade` WIP is in `git stash@{0}` ("P5-13 lx-grade WIP (paused …)"), so the workspace builds
+for the parity work. Restore it with `git stash pop` when parity is done.
