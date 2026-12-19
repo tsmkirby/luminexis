@@ -25,7 +25,7 @@ Small owner-requested UI fixes are the exception.
 | AgX | exact | ✔ | gate met, **slow** | ✘ | P4-27 (Grok) |
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
-| Base curve | **exact 73/73 defined** | ✔ invariant 74/74 | ✔ re-gated | M10 18 ms; fusion 2.9 s pooled; dt not timed | dt timing; fusion speed |
+| Base curve | **exact 73/73 defined** | ✔ invariant 74/74 | ✔ non-fusion; fusion not twinned | ✔ off (GPU 0.69 vs dt 18 ms); ✘ fusion (CPU 2.9 s vs dt OpenCL 152 ms) | GPU fusion twin |
 | Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✔ M10 7.1 ms vs dt 22; recon 158 vs 365 ms (Vulkan) | **parity** |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
