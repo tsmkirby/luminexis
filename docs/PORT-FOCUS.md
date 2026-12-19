@@ -166,3 +166,6 @@ chain, Gaussian) transcribed from the shipped lowering; shipped toneequal and ga
 11 tests pass in both thread modes (22 commit pieces/LUTs exact, 2,030,200 RGBA lanes at tolerance 0). The C moved
 to `cref/gcc` (test-only); `build.rs` and the libgomp import/delay-load links in lx-pipe and lx-app are gone, and no
 release binary references libgomp. Next for toneequal: GPU twin and darktable timing.
+toneequal speed (P4-67 dt timing, verified by pixel diffs): darktable has no OpenCL toneequal; best is CPU 78 ms EIGF /
+74 ms guided at M10 full res. LUMINEXIS CPU pooled: 462 / 401 ms (guided/gauss passes not fully banded). Needs the
+GPU twin (≤ 78 ms) and CPU banding.
