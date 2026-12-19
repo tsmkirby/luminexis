@@ -1,4 +1,4 @@
-# P4-62: colorbalancergb to parity (Sol, medium effort): ONE module
+# P4-62: colorbalancergb to parity: ONE module, run as steps (see `P4-62-steps.md`)
 
 **Owner rule:** every already-ported module reaches parity before anything new. colorbalancergb is first.
 

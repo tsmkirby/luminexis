@@ -146,3 +146,33 @@ pass, or one runner job). Multi-step closure work (capture, then port, then tran
 
 **Owner rule (2026-12-15): serial work.** After the Live wheel and ChromaScope priority, there is one module in flight
 at a time, until parity. No parallel agent launches across modules. See `docs/PORT-FOCUS.md`.
+
+## Cost-aware routing v2 (owner, 2026-12-19)
+**The owner's direction:** Sol is over-used. Break tasks down further and use Haiku, Luna and Terra properly.
+
+**Measured and published cost (2026-12; secondary sources, so verify on OpenAI's pricing page before relying on exact
+numbers):**
+
+| Codex model | API $/M in/out | Plus messages per 5 h (official page) | Credits per message (legacy card) | Use for |
+|---|---|---|---|---|
+| gpt-6-luna | 0.10 / 0.50 | 350–3,000 | ~1 | **default worker**: one-step ports, captures, harness code, test runs, speed passes |
+| gpt-6.1-terra | 1.00 / 5.00 | ~35–285 (unofficial) | n/a | visual judgement; mid-difficulty code where Luna failed once |
+| gpt-6.2-sol | 2.00 / 10.00 | 15–150 (gpt-6-sol row) | ~5 (gpt-6-sol) | **only** shipped-object lowering analysis and decisions Luna and Terra cannot make; medium effort maximum, low by default |
+| gpt-6.3/6.2 Astra | 8 / 40 | n/a | n/a | never |
+| gpt-5.6-* | n/a | 5.6 Luna 250–2,000 | n/a | no: 5.6 Sol and Terra retire on 2026-12-23, and 6 Luna beats 5.6 Luna |
+
+Luna is about 20× cheaper per token than Sol and gets about 20× the Plus message allowance. Terra is about half of Sol.
+
+**Rules:**
+1. **One step per launch.** For example: "write the capture bin and run it", "fix departure #2 and report the
+   residual", "re-gate the twin". Each step has one acceptance check that Opus or Haiku verifies before the next.
+2. **The default worker is Luna at medium effort** (low for mechanical edits). Escalate to Terra after one Luna failure
+   on the same step, and to Sol only for evidence-heavy numerics (disassembly, GIMPLE, ablations) or after a Terra
+   failure.
+3. **Haiku (Claude) does the cheap reading and running:** inventories, finding a file:line, running test suites and
+   benchmarks, summarising logs, checking screenshots against a spec list. Its prompts stay short and its output short.
+4. **Sonnet (Claude) does focused UI work in lx-app** when the owner asks, or when a step needs fast iteration with
+   screenshots.
+5. **Opus writes the step specs, verifies by re-running the gate, commits,** and never reads raw logs.
+6. **Effort:** every Codex launch passes `-c model_reasoning_effort=low|medium` (never high).
+7. **Record the model per step** in the task result, so cost per module can be reviewed.
