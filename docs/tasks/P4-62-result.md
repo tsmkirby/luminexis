@@ -458,3 +458,92 @@ Ran `cargo test --release --offline -- --nocapture` with `LX_THREADS=1` and unse
 | white-ev-low | 6.150000000e1 | 34 | 50 |
 | zero-grey-fulcrum | 0.000000000e0 | 0 | 0 |
 | zero-mask-fulcrum | 2.365112305e-4 | 35 | 49 |
+
+## Step 6 (Sol)
+
+### Shipped translation unit and trace validation
+
+`ports/lx-op-colorbalancergb/cref/build.py` reads the exact colorbalancergb entry from the s4 `compile_commands.json` (including the forced headers, OpenMP and `-ffast-math -fno-finite-math-only`), changes only the output object path, and adds `-fdump-tree-optimized`. The original object and rebuilt object have identical extracted .text, 40,448 bytes, SHA-256 `92ad0909849a9a33272d785fef4a624ef46d57fdaf8c6ba6090e8722a7527cde`. Both sections were compared byte-for-byte. The GIMPLE dump therefore describes a build whose generated code is identical to the shipped TU. The object is linked against the CMake module's link libraries in a separate DLL.
+
+The headless `cref/driver.c` reconstructs the piece from the normalized snapshot (including the 512-float LUT and full 4x4 matrices), supplies the actual work profile through the darktable profile lookup, uses the fixture ROI dimensions and single-thread OpenMP, and invokes the DLL's process export with MXCSR 0x9fc0. Every one of the 18 Gate 2 CPU fixture buffers is byte-identical to the rebuilt DLL output, including singular and zero-fulcrum cases. Next the script generates a copy of the introspection TU and module source in cref, with volatile stage-plane stores at nine boundaries and an explicit OpenMP shared clause. The traced DLL also produces byte-identical final buffers for all 18 cases (see `cref/validation.log`). The original build tree and installed plugin were not changed.
+
+Reproduction from project root with the UCRT64 Python:
+
+    C:/msys64/ucrt64/bin/python.exe ports/lx-op-colorbalancergb/cref/build.py
+    C:/msys64/ucrt64/bin/python.exe ports/lx-op-colorbalancergb/cref/trace_port.py
+
+The second script uses a temporary Rust stage probe calling the existing port helpers with the original fixture params and profile; it writes before/after logs and restores the source and test files. The nine stages are input LMS, Yrg, Ych, opacities, gamut-checked Ych, reconstructed Yrg, reconstructed LMS, grading RGB and XYZ after the front-end grade. The retained `stages-before.log` and `stages-after.log` contain all four lanes of each stage at the Step 4 worst pixels. The C trace is independently validated by the fixture equality above.
+
+### First divergent stages and fix
+
+All seven worst-pixel input LMS vectors are exactly equal (all four lanes). Input matrix production and application are also consistent with the original optimized GIMPLE (process, lines 8110-8230 and process._omp_fn.0, lines 4830-4860). Keep the existing math.rs association edit: the input accumulation pairs the first two products and adds the third, and the measured output of that helper agrees exactly; swapping the order of the paired operands did not change prior residuals.
+
+The first unequal stage at each worst pixel is below. Values are exact IEEE-754 f32 hex bits from the validated C trace and Rust probe. The preceding traced boundaries are equal. For UCS saturation limits a normalization intermediate differs by one bit (see stages.py), but the Yrg result is equal, making the first unequal stage output the subsequent Yrg-to-LMS conversion.
+
+| Case | Pixel | First unequal stage output | Lane | C | Rust before | Rust after |
+|---|---:|---|---:|---|---|---|
+| all-wheels-and-zones | 729 | LMS to Yrg | r (1) | 3df67b25 | 3df67b21 | 3df67b25 |
+| ucs-saturation-limits | 11 | Yrg to LMS | S (2) | 00000000 | b5648ff6 | 00000000 |
+| ucs-rec709-gamut | 12 | Yrg to LMS | S (2) | 42ccb1fa | 42ccb1fb | 42ccb1fa |
+| white-ev-low | 12 | LMS to Yrg | r (1) | 3e02a292 | 3e02a290 | 3e02a292 |
+| jz-rec709-gamut | 12 | Yrg to LMS | S (2) | 42ccb1fa | 42ccb1fb | 42ccb1fa |
+| jz-saturation-limits | 12 | LMS to Yrg | r (1) | 3e02a292 | 3e02a290 | 3e02a292 |
+| jz-signed-hdr-alpha | 12 | LMS to Yrg | r (1) | 3e02a292 | 3e02a290 | 3e02a292 |
+
+The causes are directly recoverable from the byte-identical build's `real.gimple`:
+
+- LMS_to_Yrg: source `common/colorspaces_inline_conversions.h:1052-1070` LMS_to_Yrg, called at colorbalancergb.c:687, is lowered in process._omp_fn.0 (GIMPLE lines 4865-4904) as `reciptmp_1661 = 1.0e+0 / a_636` followed by `vect_iftmp.16_642.1287_1385 = vect__400.1303_1350 * _1394`. The prior Rust code divides each lane by a separately. The same reciprocal lowering is present in the second LMS_to_Yrg call (`reciptmp_1627`). Use the single rounded reciprocal and multiply each lane, preserving the zero-sum branch. `cref/stages.py` independently evaluates this lowering and the former Rust expression at each selected pixel.
+- Yrg_to_LMS: source `common/colorspaces_inline_conversions.h:1072-1095`, called at colorbalancergb.c:723, the first GIMPLE lowering at lines 5266-5320 computes `_2820 = r_413 + g_415; b_681 = 1.0e+0 - _2820`; the second call likewise uses `_2142 = _668 + _670; b_832 = 1.0e+0 - _2142`. The Rust expression was left-associated `(1-r)-g`. Change it to `1-(r+g)`. In UCS saturation limits this difference takes the reconstructed S lane from a small negative number to exact zero.
+
+The only new port arithmetic changes are these two Yrg conversions in color.rs:96-124. After them the initial divergent outputs match the trace at all seven pixels. At six of seven pixels every traced front-end boundary through XYZ also matches. The all-wheels-and-zones pixel still differs at gamut-checked Ych and final front-end XYZ; subsequent grading/perceptual/gamut residuals are outside this first-stage edit. The observed Gate 2 improvements are especially strong for Jz and UCS saturation limits. All-wheels-and-zones and UCS Rec.709 maximum absolute residuals increased, and white-ev-low is unchanged; these are still failing gates. Gate 1 remains unchanged. Thus this is a proven first-stage correction, with full bitwise module parity still outstanding.
+
+Both full release/offline runs with --nocapture exited 101 (LX_THREADS=1 and unset); all 39 Gate rows matched across modes, and the retained 1e-5 oracle test still failed. No fixture, original photo, test, or tolerance was changed. No git commands were run.
+
+### Gate 1: committed data (both thread modes)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 1.001358032e-5 | 388 | 14 |
+| defaults | 2.793967724e-9 | 379 | 178 |
+| hue-ring-minus180 | 2.384185791e-7 | 380 | 34 |
+| hue-ring-plus180 | 2.384185791e-7 | 380 | 34 |
+| jz-opencl-alpha | 5.531311035e-5 | 266 | 156 |
+| jz-rec709-gamut | 3.814697266e-5 | 254 | 185 |
+| jz-saturation-limits | 5.531311035e-5 | 266 | 156 |
+| jz-signed-hdr-alpha | 5.531311035e-5 | 266 | 156 |
+| roi-base | 2.793967724e-9 | 379 | 178 |
+| roi-offset-scale | 2.793967724e-9 | 379 | 178 |
+| singular-midtone-power | NaN | 380 | 16 |
+| special-inputs | 2.793967724e-9 | 379 | 178 |
+| ucs-opencl-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-rec709-gamut | 6.344635040e-9 | 377 | 45 |
+| ucs-saturation-limits | 2.793967724e-9 | 379 | 178 |
+| ucs-signed-hdr-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-zero-brilliance | 2.793967724e-9 | 379 | 178 |
+| white-ev-high | 2.793967724e-9 | 379 | 178 |
+| white-ev-low | 2.793967724e-9 | 379 | 178 |
+| zero-grey-fulcrum | 2.793967724e-9 | 379 | 178 |
+| zero-mask-fulcrum | 2.793967724e-9 | 379 | 178 |
+
+### Gate 2: CPU pixels (both thread modes)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 6.032588800e8 | 327 | 2918 |
+| defaults | 4.291534424e-6 | 337376 | 13658 |
+| hue-ring-minus180 | 1.192092896e-5 | 11 | 22 |
+| hue-ring-plus180 | 9.536743164e-6 | 11 | 22 |
+| jz-rec709-gamut | 3.373622894e-5 | 10 | 21 |
+| jz-saturation-limits | 1.555308700e-7 | 10 | 6 |
+| jz-signed-hdr-alpha | 3.114342690e-6 | 12 | 6 |
+| roi-base | 8.940696716e-7 | 16 | 18 |
+| roi-offset-scale | 8.940696716e-7 | 16 | 18 |
+| singular-midtone-power | 0.000000000e0 | 0 | 0 |
+| ucs-rec709-gamut | 2.400000000e2 | 18 | 48 |
+| ucs-saturation-limits | 2.000000000e0 | 11 | 18 |
+| ucs-signed-hdr-alpha | 6.055831909e-5 | 24 | 46 |
+| ucs-zero-brilliance | 9.926167351e-24 | 30 | 20 |
+| white-ev-high | 1.116991043e-4 | 30 | 46 |
+| white-ev-low | 6.150000000e1 | 31 | 50 |
+| zero-grey-fulcrum | 0.000000000e0 | 0 | 0 |
+| zero-mask-fulcrum | 6.055831909e-5 | 24 | 46 |

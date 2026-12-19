@@ -1,0 +1,78 @@
+   Compiling lx-op-colorbalancergb v0.1.0 (C:\Dev\LUMINEXIS\ports\lx-op-colorbalancergb)
+    Finished `release` profile [optimized] target(s) in 0.97s
+     Running unittests src\lib.rs (target\release\build\lx-op-colorbalancergb/2d625042548ba808\out\lx_op_colorbalancergb-2d625042548ba808.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (target\release\build\lx-op-colorbalancergb/eea967004246eae1\out\oracle-eea967004246eae1.exe)
+
+running 1 test
+all-wheels-and-zones stage 0: C [415a392f, 41834791, 40330149, 00000000] Rust [415a392f, 41834791, 40330149, 00000000]
+all-wheels-and-zones stage 1: C [4172020c, 3df67b25, 3f4ab75c, 00000000] Rust [4172020c, 3df67b25, 3f4ab75c, 00000000]
+all-wheels-and-zones stage 2: C [4172020c, 3e88b9ef, bebd2d84, 3f6de261] Rust [4172020c, 3e88b9ef, bebd2d84, 3f6de261]
+all-wheels-and-zones stage 3: C [3712b08d, 00000000, 3f800000, 00000000] Rust [3712b08d, 00000000, 3f800000, 00000000]
+all-wheels-and-zones stage 4: C [4172020c, 3e75aa4b, bebd2d84, 3f6de261] Rust [4172020c, 3e75aa49, bebd2d84, 3f6de261]
+all-wheels-and-zones stage 5: C [4172020c, 3e0581f4, 3f4442d0, 00000000] Rust [4172020c, 3e0581f4, 3f4442d0, 00000000]
+all-wheels-and-zones stage 6: C [415ca977, 4180dd53, 40545a59, 00000000] Rust [415ca977, 4180dd53, 40545a59, 00000000]
+all-wheels-and-zones stage 7: C [408a9646, 41cbba53, 405aeba9, 00000000] Rust [408a9646, 41cbba53, 405aeba9, 00000000]
+all-wheels-and-zones stage 8: C [44262bc9, 42d66371, 4540a7e3, 00000000] Rust [44262c18, 42d66363, 4540a853, 00000000]
+ucs-saturation-limits stage 0: C [41d04feb, 408ae60a, 3fb5aa93, 00000000] Rust [41d04feb, 408ae60a, 3fb5aa93, 00000000]
+ucs-saturation-limits stage 1: C [419bcf7c, 3f4cf52e, 3e1d0d3d, 00000000] Rust [419bcf7c, 3f4cf52e, 3e1d0d3d, 00000000]
+ucs-saturation-limits stage 2: C [419bcf7c, 3f335039, 3f549022, bf0ea9f0] Rust [419bcf7c, 3f335039, 3f549022, bf0ea9f0]
+ucs-saturation-limits stage 3: C [2ed9abd2, 00000000, 3f800000, 00000000] Rust [2ed9abd2, 00000000, 3f800000, 00000000]
+ucs-saturation-limits stage 4: C [419bcf7c, 3f5e7447, 3f549022, bf0ea9f0] Rust [419bcf7c, 3f5e7447, 3f549022, bf0ea9f0]
+ucs-saturation-limits stage 5: C [419bcf7c, 3f70c754, 3d738ac8, 00000000] Rust [419bcf7c, 3f70c754, 3d738ac8, 00000000]
+ucs-saturation-limits stage 6: C [41d7dd25, 401e23b2, 00000000, 00000000] Rust [41d7dd25, 401e23b2, 00000000, 00000000]
+ucs-saturation-limits stage 7: C [41dd9ef9, 3fe02a24, 00000000, 00000000] Rust [41dd9ef9, 3fe02a24, 00000000, 00000000]
+ucs-saturation-limits stage 8: C [42364aeb, 418d32ed, c0384b81, 00000000] Rust [42364aeb, 418d32ed, c0384b81, 00000000]
+ucs-rec709-gamut stage 0: C [4234c512, 42384793, 40380c12, 00000000] Rust [4234c512, 42384793, 40380c12, 00000000]
+ucs-rec709-gamut stage 1: C [423ce6f6, 3e494419, 3f459f0f, 00000000] Rust [423ce6f6, 3e494419, 3f459f0f, 00000000]
+ucs-rec709-gamut stage 2: C [423ce6f6, 3e6ada30, bdc8ac34, 3f7ec4a3] Rust [423ce6f6, 3e6ada30, bdc8ac34, 3f7ec4a3]
+ucs-rec709-gamut stage 3: C [264d4dda, 00000000, 3f800000, 00000000] Rust [264d4dda, 00000000, 3f800000, 00000000]
+ucs-rec709-gamut stage 4: C [423ce6f6, 3ec1c0ce, 3dc85150, bf7ec5c1] Rust [423ce6f6, 3ec1c0ce, 3dc85150, bf7ec5c1]
+ucs-rec709-gamut stage 5: C [423ce6f6, 3e831719, 3e2b1d6c, 00000000] Rust [423ce6f6, 3e831719, 3e2b1d6c, 00000000]
+ucs-rec709-gamut stage 6: C [42606ae3, 41c3a860, 42ccb1fa, 00000000] Rust [42606ae3, 41c3a860, 42ccb1fa, 00000000]
+ucs-rec709-gamut stage 7: C [423b5339, 41f484fe, 42d306a9, 00000000] Rust [423b5339, 41f484fe, 42d306a9, 00000000]
+ucs-rec709-gamut stage 8: C [42d27f99, 4220951c, 433056d6, 00000000] Rust [42d27f99, 4220951c, 433056d6, 00000000]
+white-ev-low stage 0: C [421e2bb5, 423fbcc2, bf7a6532, 00000000] Rust [421e2bb5, 423fbcc2, bf7a6532, 00000000]
+white-ev-low stage 1: C [422fe8a2, 3e02a292, 3f625355, 00000000] Rust [422fe8a2, 3e02a292, 3f625355, 00000000]
+white-ev-low stage 2: C [422fe8a2, 3eb47320, be84d95f, 3f773b74] Rust [422fe8a2, 3eb47320, be84d95f, 3f773b74]
+white-ev-low stage 3: C [271d480c, 00000000, 3f800000, 00000000] Rust [271d480c, 00000000, 3f800000, 00000000]
+white-ev-low stage 4: C [422fe8a2, 3eabffbf, be84d95f, 3f773b74] Rust [422fe8a2, 3eabffbf, be84d95f, 3f773b74]
+white-ev-low stage 5: C [422fe8a2, 3e07053d, 3f5e3eb0, 00000000] Rust [422fe8a2, 3e07053d, 3f5e3eb0, 00000000]
+white-ev-low stage 6: C [421eed1b, 423e3db2, 36a9589a, 00000000] Rust [421eed1b, 423e3db2, 36a9589a, 00000000]
+white-ev-low stage 7: C [413828b8, 42979050, 36ae9568, 00000000] Rust [413828b8, 42979050, 36ae9568, 00000000]
+white-ev-low stage 8: C [4120475c, 422d8497, 409823b9, 00000000] Rust [4120475c, 422d8497, 409823b9, 00000000]
+jz-rec709-gamut stage 0: C [4234c512, 42384793, 40380c12, 00000000] Rust [4234c512, 42384793, 40380c12, 00000000]
+jz-rec709-gamut stage 1: C [423ce6f6, 3e494419, 3f459f0f, 00000000] Rust [423ce6f6, 3e494419, 3f459f0f, 00000000]
+jz-rec709-gamut stage 2: C [423ce6f6, 3e6ada30, bdc8ac34, 3f7ec4a3] Rust [423ce6f6, 3e6ada30, bdc8ac34, 3f7ec4a3]
+jz-rec709-gamut stage 3: C [264d4dda, 00000000, 3f800000, 00000000] Rust [264d4dda, 00000000, 3f800000, 00000000]
+jz-rec709-gamut stage 4: C [423ce6f6, 3ec1c0ce, 3dc85150, bf7ec5c1] Rust [423ce6f6, 3ec1c0ce, 3dc85150, bf7ec5c1]
+jz-rec709-gamut stage 5: C [423ce6f6, 3e831719, 3e2b1d6c, 00000000] Rust [423ce6f6, 3e831719, 3e2b1d6c, 00000000]
+jz-rec709-gamut stage 6: C [42606ae3, 41c3a860, 42ccb1fa, 00000000] Rust [42606ae3, 41c3a860, 42ccb1fa, 00000000]
+jz-rec709-gamut stage 7: C [423b5339, 41f484fe, 42d306a9, 00000000] Rust [423b5339, 41f484fe, 42d306a9, 00000000]
+jz-rec709-gamut stage 8: C [42d27f99, 4220951c, 433056d6, 00000000] Rust [42d27f99, 4220951c, 433056d6, 00000000]
+jz-saturation-limits stage 0: C [421e2bb5, 423fbcc2, bf7a6532, 00000000] Rust [421e2bb5, 423fbcc2, bf7a6532, 00000000]
+jz-saturation-limits stage 1: C [422fe8a2, 3e02a292, 3f625355, 00000000] Rust [422fe8a2, 3e02a292, 3f625355, 00000000]
+jz-saturation-limits stage 2: C [422fe8a2, 3eb47320, be84d95f, 3f773b74] Rust [422fe8a2, 3eb47320, be84d95f, 3f773b74]
+jz-saturation-limits stage 3: C [271d480c, 00000000, 3f800000, 00000000] Rust [271d480c, 00000000, 3f800000, 00000000]
+jz-saturation-limits stage 4: C [422fe8a2, 3eabffbf, be84d95f, 3f773b74] Rust [422fe8a2, 3eabffbf, be84d95f, 3f773b74]
+jz-saturation-limits stage 5: C [422fe8a2, 3e07053d, 3f5e3eb0, 00000000] Rust [422fe8a2, 3e07053d, 3f5e3eb0, 00000000]
+jz-saturation-limits stage 6: C [421eed1b, 423e3db2, 36a9589a, 00000000] Rust [421eed1b, 423e3db2, 36a9589a, 00000000]
+jz-saturation-limits stage 7: C [413828b8, 42979050, 36ae9568, 00000000] Rust [413828b8, 42979050, 36ae9568, 00000000]
+jz-saturation-limits stage 8: C [41204770, 422d8492, 409823b0, 00000000] Rust [41204770, 422d8492, 409823b0, 00000000]
+jz-signed-hdr-alpha stage 0: C [421e2bb5, 423fbcc2, bf7a6532, 00000000] Rust [421e2bb5, 423fbcc2, bf7a6532, 00000000]
+jz-signed-hdr-alpha stage 1: C [422fe8a2, 3e02a292, 3f625355, 00000000] Rust [422fe8a2, 3e02a292, 3f625355, 00000000]
+jz-signed-hdr-alpha stage 2: C [422fe8a2, 3eb47320, be84d95f, 3f773b74] Rust [422fe8a2, 3eb47320, be84d95f, 3f773b74]
+jz-signed-hdr-alpha stage 3: C [271d480c, 00000000, 3f800000, 00000000] Rust [271d480c, 00000000, 3f800000, 00000000]
+jz-signed-hdr-alpha stage 4: C [422fe8a2, 3eabffbf, be84d95f, 3f773b74] Rust [422fe8a2, 3eabffbf, be84d95f, 3f773b74]
+jz-signed-hdr-alpha stage 5: C [422fe8a2, 3e07053d, 3f5e3eb0, 00000000] Rust [422fe8a2, 3e07053d, 3f5e3eb0, 00000000]
+jz-signed-hdr-alpha stage 6: C [421eed1b, 423e3db2, 36a9589a, 00000000] Rust [421eed1b, 423e3db2, 36a9589a, 00000000]
+jz-signed-hdr-alpha stage 7: C [413828b8, 42979050, 36ae9568, 00000000] Rust [413828b8, 42979050, 36ae9568, 00000000]
+jz-signed-hdr-alpha stage 8: C [41204770, 422d8492, 409823b0, 00000000] Rust [41204770, 422d8492, 409823b0, 00000000]
+test sol_debug_stages ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.21s
+

@@ -98,7 +98,7 @@ pub fn colormatrix_mul(m1: Mat, m2: Mat) -> Mat {
         for i in 0..4 {
             let mut sum = 0.0;
             for j in 0..3 {
-                sum = m1[k][j].mul_add(m2[j][i], sum);
+                sum = m1[k][j] * m2[j][i] + sum;
             }
             dst[k][i] = sum;
         }
@@ -119,14 +119,16 @@ pub fn colormatrix_transpose(src: Mat) -> Mat {
 }
 
 /// `dt_apply_transposed_color_matrix`. Channel 3 is written (usually 0).
-/// Multiplies are contracted the way GCC `-ffast-math` contracts this expression.
+/// The CPU process path uses packed multiplies and two packed additions: the
+/// `M[1]·v[1]` and `M[0]·v[0]` products are added first, then `M[2]·v[2]`.
 #[inline]
 pub fn apply_transposed(input: Pix, matrix: Mat) -> Pix {
     let mut out = [0.0; 4];
     for r in 0..4 {
-        let t = matrix[0][r] * input[0];
-        let t = matrix[1][r].mul_add(input[1], t);
-        out[r] = matrix[2][r].mul_add(input[2], t);
+        let a = matrix[0][r] * input[0];
+        let b = matrix[1][r] * input[1];
+        let c = matrix[2][r] * input[2];
+        out[r] = (b + a) + c;
     }
     out
 }
@@ -155,10 +157,13 @@ pub fn vector_log2(x: Pix) -> Pix {
         let mant = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
         let exp = ((bits & 0x7f80_0000) >> 23) as i32 - 127;
         // Horner form, contracted like GCC `-ffp-contract=fast`.
-        let logmant = 0.0596515482674574969533_f32.mul_add(mant, -0.465725644288844778798_f32)
-            .mul_add(mant, 1.48116647521213171641_f32)
-            .mul_add(mant, -2.52074962577807006663_f32)
-            .mul_add(mant, 2.8882704548164776201_f32);
+        let logmant = (((0.0596515482674574969533_f32 * mant - 0.465725644288844778798_f32)
+            * mant
+            + 1.48116647521213171641_f32)
+            * mant
+            - 2.52074962577807006663_f32)
+            * mant
+            + 2.8882704548164776201_f32;
         res[c] = logmant * (mant - 1.0) + exp as f32;
     }
     res
@@ -197,11 +202,12 @@ pub fn vector_exp2(input: Pix) -> Pix {
         let bits = ((127 + ip) as u32) << 23;
         let expipart = f32::from_bits(bits);
         let f = fpart[c];
-        let expfpart = 1.3534167e-2_f32
-            .mul_add(f, 5.2011464e-2_f32)
-            .mul_add(f, 2.4144275e-1_f32)
-            .mul_add(f, 6.9300383e-1_f32)
-            .mul_add(f, 1.0000026_f32);
+        let expfpart = (((1.3534167e-2_f32 * f + 5.2011464e-2_f32) * f
+            + 2.4144275e-1_f32)
+            * f
+            + 6.9300383e-1_f32)
+            * f
+            + 1.0000026_f32;
         res[c] = expipart * expfpart;
     }
     res

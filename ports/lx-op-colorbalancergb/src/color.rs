@@ -96,9 +96,11 @@ pub fn lms_to_xyz(lms: Pix) -> Pix {
 pub fn lms_to_yrg(lms: Pix) -> Pix {
     let y = 0.68990272 * lms[0] + 0.34832189 * lms[1];
     let a = lms[0] + lms[1] + lms[2];
+    // Shipped process._omp_fn.0 computes one reciprocal, then multiplies all lanes.
+    let reciprocal = if a == 0.0 { 0.0 } else { 1.0 / a };
     let mut lms_n = [0.0; 4];
     for c in 0..4 {
-        lms_n[c] = if a == 0.0 { 0.0 } else { lms[c] / a };
+        lms_n[c] = if a == 0.0 { 0.0 } else { lms[c] * reciprocal };
     }
     let rgb = lms_to_grading_rgb(lms_n);
     [y, rgb[0], rgb[1], 0.0]
@@ -108,7 +110,8 @@ pub fn yrg_to_lms(yrg: Pix) -> Pix {
     let y = yrg[0];
     let r = yrg[1];
     let g = yrg[2];
-    let b = 1.0 - r - g;
+    // Shipped process._omp_fn.0 reassociates this to one subtraction.
+    let b = 1.0 - (r + g);
     let rgb = [r, g, b, 0.0];
     let lms = grading_rgb_to_lms(rgb);
     let denom = 0.68990272 * lms[0] + 0.34832189 * lms[1];
