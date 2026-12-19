@@ -576,7 +576,7 @@ static inline void opacity_masks(const float x,
   }
 }
 
-__declspec(dllexport) volatile float trace_stages[9][4*512*512];
+__declspec(dllexport) volatile float trace_stages[13][4*512*512];
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -807,6 +807,7 @@ void process(dt_iop_module_t *self,
       // Project back to JCh, that is rotate back of -T angle
       JC[0] = MAX(SO[0] * M_rot_inv[0][0] + SO[1] * M_rot_inv[0][1], 0.f);
       JC[1] = MAX(SO[0] * M_rot_inv[1][0] + SO[1] * M_rot_inv[1][1], 0.f);
+    trace_stages[9][k+0]=JC[0]; trace_stages[9][k+1]=JC[1]; trace_stages[9][k+2]=h; trace_stages[9][k+3]=0.f;
 
       // Gamut mapping
       const float out_max_sat_h = lookup_gamut(gamut_LUT, h);
@@ -851,6 +852,7 @@ void process(dt_iop_module_t *self,
       if(LMS[2] < 0.f)
         max_C = MIN(-Iz / (AI_trans[1][2] * cos_H + AI_trans[2][2] * sin_H), max_C);
 
+      trace_stages[10][k+0]=JC[0]; trace_stages[10][k+1]=max_C*cos_H; trace_stages[10][k+2]=max_C*sin_H; trace_stages[10][k+3]=0.f;
       // Project back to JzAzBz for real
       Jab[0] = JC[0];
       Jab[1] = max_C * cos_H;
@@ -886,6 +888,7 @@ void process(dt_iop_module_t *self,
 
       HCB[1] = MAX(M_rot_inv[0][0] * P_prime + M_rot_inv[0][1] * W_prime, 0.f);
       HCB[2] = MAX(M_rot_inv[1][0] * P_prime + M_rot_inv[1][1] * W_prime, 0.f);
+      trace_stages[9][k+0]=HCB[0]; trace_stages[9][k+1]=HCB[1]; trace_stages[9][k+2]=HCB[2]; trace_stages[9][k+3]=0.f;
 
       dt_UCS_HCB_to_JCH(HCB, JCH);
 
@@ -902,13 +905,16 @@ void process(dt_iop_module_t *self,
       HSB[1] = soft_clip(HSB[1], 0.8f * HSB_gamut_boundary[1], HSB_gamut_boundary[1]);
 
       dt_UCS_HSB_to_JCH(HSB, JCH);
+      trace_stages[10][k+0]=JCH[0]; trace_stages[10][k+1]=JCH[1]; trace_stages[10][k+2]=JCH[2]; trace_stages[10][k+3]=0.f;
       dt_UCS_JCH_to_xyY(JCH, L_white, xyY);
       dt_xyY_to_XYZ(xyY, XYZ_D65);
     }
 
+    for(int trace_c=0;trace_c<4;trace_c++) trace_stages[11][k+trace_c]=XYZ_D65[trace_c];
     // Project back to D50 pipeline RGB
     dt_aligned_pixel_t pix_out;
     dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);
+    for(int trace_c=0;trace_c<4;trace_c++) trace_stages[12][k+trace_c]=pix_out[trace_c];
 
     /* The previous line is equivalent to :
       XYZ_D65_to_50(XYZ_D65, XYZ_D50);           // matrix product

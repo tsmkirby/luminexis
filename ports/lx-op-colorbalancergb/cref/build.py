@@ -45,8 +45,21 @@ body=source[start:end].replace("DT_OMP_FOR()", "DT_OMP_FOR(shared(trace_stages))
 taps=[('dt_apply_transposed_color_matrix(RGB, input_matrix_trans, LMS);','LMS',0),('LMS_to_Yrg(LMS, Yrg);','Yrg',1),('Yrg_to_Ych(Yrg, Ych);','Ych',2),('d->mask_grey_fulcrum, opacities, opacities_comp);','opacities',3),('gamut_check_Yrg(Ych);','Ych',4),('Ych_to_Yrg(Ych, Yrg);','Yrg',5),('Yrg_to_LMS(Yrg, LMS);','LMS',6),('LMS_to_gradingRGB(LMS, RGB);','RGB',7),('LMS_to_XYZ(LMS, XYZ_D65);','XYZ_D65',8)]
 for needle,var,stage in taps:
     body=body.replace(needle,needle+f'\n    for(int trace_c=0;trace_c<4;trace_c++) trace_stages[{stage}][k+trace_c]={var}[trace_c];',1)
+# Capture branch-native coordinates after adjustment and gamut mapping, then XYZ and output RGB.
+body=body.replace('JC[1] = MAX(SO[0] * M_rot_inv[1][0] + SO[1] * M_rot_inv[1][1], 0.f);',
+                  'JC[1] = MAX(SO[0] * M_rot_inv[1][0] + SO[1] * M_rot_inv[1][1], 0.f);\n    trace_stages[9][k+0]=JC[0]; trace_stages[9][k+1]=JC[1]; trace_stages[9][k+2]=h; trace_stages[9][k+3]=0.f;',1)
+body=body.replace('// Project back to JzAzBz for real',
+                  'trace_stages[10][k+0]=JC[0]; trace_stages[10][k+1]=max_C*cos_H; trace_stages[10][k+2]=max_C*sin_H; trace_stages[10][k+3]=0.f;\n      // Project back to JzAzBz for real',1)
+body=body.replace('HCB[2] = MAX(M_rot_inv[1][0] * P_prime + M_rot_inv[1][1] * W_prime, 0.f);',
+                  'HCB[2] = MAX(M_rot_inv[1][0] * P_prime + M_rot_inv[1][1] * W_prime, 0.f);\n      trace_stages[9][k+0]=HCB[0]; trace_stages[9][k+1]=HCB[1]; trace_stages[9][k+2]=HCB[2]; trace_stages[9][k+3]=0.f;',1)
+body=body.replace('dt_UCS_HSB_to_JCH(HSB, JCH);',
+                  'dt_UCS_HSB_to_JCH(HSB, JCH);\n      trace_stages[10][k+0]=JCH[0]; trace_stages[10][k+1]=JCH[1]; trace_stages[10][k+2]=JCH[2]; trace_stages[10][k+3]=0.f;',1)
+body=body.replace('// Project back to D50 pipeline RGB',
+                  'for(int trace_c=0;trace_c<4;trace_c++) trace_stages[11][k+trace_c]=XYZ_D65[trace_c];\n    // Project back to D50 pipeline RGB',1)
+body=body.replace('dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);',
+                  'dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);\n    for(int trace_c=0;trace_c<4;trace_c++) trace_stages[12][k+trace_c]=pix_out[trace_c];',1)
 trace_c=d/'trace_colorbalancergb.c'
-trace_c.write_text(source[:start]+'__declspec(dllexport) volatile float trace_stages[9][4*512*512];\n'+body+source[end:])
+trace_c.write_text(source[:start]+'__declspec(dllexport) volatile float trace_stages[13][4*512*512];\n'+body+source[end:])
 tu=d/'trace_tu.c'
 tu.write_text(pathlib.Path(entry['file']).read_text().replace(str(root/'spikes/s4_dt_build/src/src/iop/colorbalancergb.c').replace('\\','/'),trace_c.as_posix()))
 trace_args=args.copy()

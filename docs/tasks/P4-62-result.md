@@ -616,3 +616,31 @@ Ran `trace_port.py` and `cargo test --release --offline` with `LX_THREADS=1` and
 | zero-mask-fulcrum | 6.055831909e-5 | 24 | 46 |
 
 No Git commands were run.
+
+## Step 8 (Luna high)
+
+Extended `cref/build.py`, `cref/driver.c`, and `cref/trace_port.py` with the downstream process boundaries. The original nine remain stages 0–8; new stages are 9: post saturation/brilliance adjustment (UCS HCB or Jz JC), 10: post gamut mapping (UCS JCH or clipped JzAzBz coordinates), 11: final `XYZ_D65`, and 12: `pix_out` after the output matrix at `colorbalancergb.c:901`. The Rust probe derives its perceptual-stage probe from the current Rust implementation, and the driver writes all 13 planes.
+
+Before trusting the trace, reran `C:/msys64/ucrt64/bin/python.exe ports/lx-op-colorbalancergb/cref/build.py`. The rebuilt object's `.text` is still byte-identical to the shipped object (40,448 bytes; SHA-256 `92ad0909849a9a33272d785fef4a624ef46d57fdaf8c6ba6090e8722a7527cde`). Both the rebuilt and traced DLLs reproduced all 18 CPU fixture outputs byte-for-byte. The original darktable build tree and installed plugin were not modified.
+
+### First unequal boundaries
+
+After comparing every probe lane in order:
+
+| Case / pixel | First unequal boundary | C bits | Rust bits |
+|---|---|---|---|
+| UCS Rec.709 gamut / 12 | Stage 9, perceptual saturation/brilliance adjustment (HCB lane 1) | `3f86d9ec` | `3f86d9eb` |
+| White EV low / 12 | Stage 9, perceptual saturation/brilliance adjustment (HCB lane 1) | `435f0fbe` | `435f0fbd` |
+| UCS saturation limits / 4, before edit | Stage 3 opacity (midtones lane 1) | `33d3ae47` | `33d3ae48` |
+
+At the two stage-9 pixels, stages 0–8 match exactly. The next boundary also differs: stage 10 Rec.709 lane 0 is `4012dc4e` vs `4012dc4f`; stage 10 white-EV lane 0 is `449d0359` vs `449d0356`. Stage 11 and final matrix output stage 12 differ downstream as well. In UCS saturation-limits pixel 4, the opacity correction below makes stage 3 exact and stages 4–10 exact; the next mismatch is stage 11 XYZ lane 2 (`4bf2699a` vs `4bf2699b`), followed by stage 12 RGB lane 2 (`4bd821f0` vs `4bd821f1`).
+
+### Opacity lowering and retained change
+
+In the validated shipped GIMPLE, opacity gamma at `cref/real.gimple:5037-5047` is lowered as `_608 = fulcrum - x`, `_1408 = x_offset * _608`, `_611 = _1408 * (midtones_weight * 0.25)`, `_612 = expf(_611)`, `_1411 = _612 * 8`, then `reassocpow = alpha_comp * beta_comp`, `square = reassocpow * reassocpow`, and `gamma = square * _1411`. Changed `opacity_masks` to preserve that association. The specified one-ULP opacity now matches the C trace; all other probed front-end stages remain unchanged.
+
+I also checked the stage-9 lowering at `real.gimple:6245-6248, 6369-6401`: the port's `W`, `P_prime`, `W_prime`, and two HCB rotation expressions already follow those emitted operations. A local opacity dot-product reassociation attempt did not change either stage-9 vector, so it was removed. No unsupported stage-9 arithmetic change was kept.
+
+### Release gates
+
+Ran `cargo test --release --offline` from `ports/lx-op-colorbalancergb` with `LX_THREADS=1` and with `LX_THREADS` unset. Both runs exited 101 on the same three existing failing tests: Gate 1, Gate 2, and `oracle_cases_max_abs_error_le_1e_5`. The Gate 1 and Gate 2 rows are identical to Step 7 in both modes; no Gate row worsened. The opacity change does not yet alter aggregate fixture Gate 2 rows. No fixture, tolerance, or failing test changed. No Git commands were run.

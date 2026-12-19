@@ -190,7 +190,11 @@ pub fn opacity_masks(
     let beta = 1.0 / (1.0 + (-x_offset_norm * highlights_weight).exp());
     let alpha_comp = 1.0 - alpha;
     let beta_comp = 1.0 - beta;
-    let gamma = (-sqf(x_offset) * midtones_weight / 4.0).exp() * sqf(alpha_comp) * sqf(beta_comp) * 8.0;
+    // Match the shipped process GIMPLE: exp((x - fulcrum) * (fulcrum - x) * (weight * .25)) * 8,
+    // then multiply by the square of the already-multiplied opacity complements.
+    let gamma_exp = (x_offset * (mask_grey_fulcrum - x) * (midtones_weight * 0.25)).exp() * 8.0;
+    let alpha_beta_comp = alpha_comp * beta_comp;
+    let gamma = alpha_beta_comp * alpha_beta_comp * gamma_exp;
     let gamma_comp = 1.0 - gamma;
     ([alpha, gamma, beta, 0.0], [alpha_comp, gamma_comp, beta_comp, 0.0])
 }

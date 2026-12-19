@@ -54,7 +54,7 @@ int main(int argc, char **argv)
   if(!f || fwrite(out,4,count,f)!=count) return 7;
   fclose(f);
   float *trace=(float *)(void *)GetProcAddress(dll,"trace_stages");
-  if(trace) { char path[4096]; snprintf(path,sizeof path,"%s.trace",argv[4]); f=fopen(path,"wb"); for(int s=0;s<9;s++) fwrite(trace+s*4*512*512,4,count,f); fclose(f); }
+  if(trace) { char path[4096]; snprintf(path,sizeof path,"%s.trace",argv[4]); f=fopen(path,"wb"); for(int s=0;s<13;s++) fwrite(trace+s*4*512*512,4,count,f); fclose(f); }
   return 0;
 }
 
