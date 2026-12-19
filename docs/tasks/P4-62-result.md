@@ -78,3 +78,69 @@ Ran `cargo test --release --offline` twice from `ports/lx-op-colorbalancergb`: o
 | zero-mask-fulcrum | 2.542303955e3 | 39 | 54 |
 
 The P4-62 results above are unchanged between `LX_THREADS=1` and the unset thread mode. Step 2 only; no port arithmetic was changed.
+
+## Step 2b (diagnosis)
+
+Verified the Gate 1 and Gate 2 harness contracts before interpreting the residuals:
+
+- `p460_snapshot` writes 164 raw piece bytes, then `max_chroma` (4), checker fields including formula (36), checker-size/valid/padding (12), then the pointed-to 512-float LUT. Thus the normalized snapshot LUT starts at byte 216. The trailing profile type starts at 2264, `matrix_in` at 2268 and `matrix_out` at 2304. Gate 1's formula read at 200 and LUT read at 216 agree with this serialized layout; Gate 2 uses the same profile-matrix offsets. Confirmed against `tools/module_oracle/c/p460_capture.h:6-64` and `tools/module_oracle/c/p460_layout.h:2-11`.
+- LUT values are compared in original bin order and original units: the UCS table stores mean M²; the Jz table stores smoothed C/J. The capture copies the pointed-to 512 floats without a transpose, wrap, normalization or unit conversion. Gate 1 appends those 512 bins in index order.
+- Pixel buffers are `w*h*4` little-endian f32, tightly packed RGBA. `p462.rs` serializes each `Pixel([f32; 4])` channel in order, and the test reads those files as little-endian f32 and uses each case directory's own `in.f32` and `out.f32`. Dimensions are checked against the input. OpenCL and `special-inputs` remain excluded from the CPU pixel comparison for the documented backend/special-value reasons.
+- Params v5 is parsed as 32 f32 slots plus the enum at byte 128; the fixture cases' formula enum and each captured piece formula agree. The normalized piece length and profile matrix bounds are also consistent. I found no harness mismatch and made no test-code changes.
+
+The corrected/revalidated zero-tolerance residual tables are therefore the original measurements. They were reproduced by full `cargo test --release --offline -- --nocapture` runs with `LX_THREADS=1` and with `LX_THREADS` unset; P4-62 values were identical in both modes. Both runs exit 101 because Gate 1, Gate 2 and the retained `oracle_cases_max_abs_error_le_1e_5` test fail. The Gate 1 lane index is the compact committed-fields-plus-LUT comparison index; 41 committed scalar lanes precede the LUT, so subtract 41 from Gate 1 lanes within the LUT. Gate 2 lanes are flattened RGBA indices.
+
+### Gate 1: committed data (revalidated)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 8.840428665e-3 | 521 | 149 |
+| defaults | 8.840428665e-3 | 512 | 149 |
+| hue-ring-minus180 | 8.840428665e-3 | 513 | 149 |
+| hue-ring-plus180 | 8.840428665e-3 | 513 | 149 |
+| jz-opencl-alpha | 1.160015965e1 | 512 | 169 |
+| jz-rec709-gamut | 9.003994942e0 | 512 | 173 |
+| jz-saturation-limits | 1.160015965e1 | 512 | 169 |
+| jz-signed-hdr-alpha | 1.160015965e1 | 512 | 169 |
+| roi-base | 8.840428665e-3 | 512 | 149 |
+| roi-offset-scale | 8.840428665e-3 | 512 | 149 |
+| singular-midtone-power | NaN | 513 | 16 |
+| special-inputs | 8.840428665e-3 | 512 | 149 |
+| ucs-opencl-alpha | 8.840428665e-3 | 512 | 149 |
+| ucs-rec709-gamut | 9.556989186e-3 | 512 | 149 |
+| ucs-saturation-limits | 8.840428665e-3 | 512 | 149 |
+| ucs-signed-hdr-alpha | 8.840428665e-3 | 512 | 149 |
+| ucs-zero-brilliance | 8.840428665e-3 | 512 | 149 |
+| white-ev-high | 8.840428665e-3 | 512 | 149 |
+| white-ev-low | 8.840428665e-3 | 512 | 149 |
+| zero-grey-fulcrum | 8.840428665e-3 | 512 | 149 |
+| zero-mask-fulcrum | 8.840428665e-3 | 512 | 149 |
+
+### Gate 2: CPU pixels (revalidated)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 2.838026977e11 | 699 | 2918 |
+| defaults | 3.144110441e0 | 523776 | 72489 |
+| hue-ring-minus180 | 4.128000736e0 | 16 | 22 |
+| hue-ring-plus180 | 4.127996445e0 | 16 | 22 |
+| jz-rec709-gamut | 1.603512878e2 | 32 | 50 |
+| jz-saturation-limits | 2.160114288e0 | 39 | 44 |
+| jz-signed-hdr-alpha | 6.314861298e1 | 38 | 49 |
+| roi-base | 5.022162795e-1 | 18 | 21 |
+| roi-offset-scale | 5.022162795e-1 | 18 | 21 |
+| singular-midtone-power | 0 | 0 | 0 |
+| ucs-rec709-gamut | 1.998235360e8 | 37 | 48 |
+| ucs-saturation-limits | 2.884063040e8 | 34 | 44 |
+| ucs-signed-hdr-alpha | 2.542303955e3 | 39 | 54 |
+| ucs-zero-brilliance | 3.950005470e-17 | 39 | 45 |
+| white-ev-high | 1.094767761e2 | 39 | 54 |
+| white-ev-low | 6.553856000e7 | 39 | 49 |
+| zero-grey-fulcrum | 0 | 0 | 0 |
+| zero-mask-fulcrum | 2.542303955e3 | 39 | 54 |
+
+### Largest confirmed port departure
+
+The largest direct numeric departure is the Jz gamut LUT builder at `ports/lx-op-colorbalancergb/src/color.rs:459-495`, compared with the Jz sampling and 5-tap smoothing in `spikes/s4_dt_build/src/src/iop/colorbalancergb.c:1194-1236`. For the Jz fixtures, all 512 LUT bins differ; the largest residual is 11.60015965 at comparison lane 169 (LUT bin 128), where the port's LUT is 0 and the captured C LUT is 11.60016. This is a genuine port departure, not a serialization/indexing or normalization artifact. It is reported only; no port arithmetic was changed.
+
+Stopped after diagnosis as requested.
