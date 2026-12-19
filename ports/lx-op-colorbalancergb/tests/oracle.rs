@@ -72,7 +72,11 @@ fn oracle_cases_max_abs_error_le_1e_5() {
         cases += 1;
     }
     assert!(cases > 0, "fixture directory has no *.json cases");
-    assert!(failures.is_empty(), "tolerance 1e-5 exceeded:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "tolerance 1e-5 exceeded:\n{}",
+        failures.join("\n")
+    );
 }
 
 fn read_f32(p: &Path) -> Vec<f32> {
@@ -84,7 +88,10 @@ fn read_f32(p: &Path) -> Vec<f32> {
 }
 
 fn dimensions(s: &str) -> (usize, usize) {
-    (json_f64(s, "w").unwrap() as usize, json_f64(s, "h").unwrap() as usize)
+    (
+        json_f64(s, "w").unwrap() as usize,
+        json_f64(s, "h").unwrap() as usize,
+    )
 }
 
 fn json_f64(s: &str, key: &str) -> Option<f64> {
@@ -223,8 +230,12 @@ fn matrix9(s: &str, key: &str) -> Option<[[f32; 3]; 3]> {
 }
 
 fn profile_from_json(s: &str) -> WorkProfile {
-    if let (Some(matrix_in), Some(matrix_out)) = (matrix9(s, "matrix_in"), matrix9(s, "matrix_out")) {
-        return WorkProfile { matrix_in, matrix_out };
+    if let (Some(matrix_in), Some(matrix_out)) = (matrix9(s, "matrix_in"), matrix9(s, "matrix_out"))
+    {
+        return WorkProfile {
+            matrix_in,
+            matrix_out,
+        };
     }
     let named = s.contains("Rec.2020") || s.contains("REC2020") || s.contains("rec2020");
     assert!(
@@ -232,4 +243,238 @@ fn profile_from_json(s: &str) -> WorkProfile {
         "fixture JSON has no matrix_in/matrix_out and does not name linear Rec.2020"
     );
     WorkProfile::linear_rec2020()
+}
+
+const P462: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\colorbalancergb\p462";
+
+#[test]
+fn p462_gate1_committed_piece_tolerance_zero() {
+    let root = Path::new(P462);
+    let mut cases = Vec::new();
+    for entry in fs::read_dir(root).expect("p462 fixtures") {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            cases.push(path);
+        }
+    }
+    cases.sort();
+    assert!(!cases.is_empty(), "p462 fixture directory has no cases");
+    let mut failures = Vec::new();
+    for case in &cases {
+        let name = case.file_name().unwrap().to_string_lossy();
+        let params = params_from_blob(&fs::read(case.join("params.bin")).unwrap());
+        let piece = fs::read(case.join("piece.bin")).unwrap();
+        // The normalized p460 snapshot stores the LUT at 216 and the work profile
+        // immediately after it (type, matrix_in, matrix_out).
+        assert_eq!(piece.len(), 2500, "{name}: unexpected snapshot size");
+        let profile = WorkProfile {
+            matrix_in: matrix9_at(&piece, 2268),
+            matrix_out: matrix9_at(&piece, 2304),
+        };
+        let committed = lx_op_colorbalancergb::commit_params(&params, &profile);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        // C piece fields represented by Committed, in the captured struct layout.
+        for (start, values) in [
+            (0, committed.global.as_slice()),
+            (16, committed.shadows.as_slice()),
+            (32, committed.highlights.as_slice()),
+            (48, committed.midtones.as_slice()),
+            (64, std::slice::from_ref(&committed.midtones_y)),
+            (68, std::slice::from_ref(&committed.chroma_global)),
+            (72, committed.chroma.as_slice()),
+            (88, std::slice::from_ref(&committed.vibrance)),
+            (92, std::slice::from_ref(&committed.contrast)),
+            (96, std::slice::from_ref(&committed.saturation_global)),
+            (100, committed.saturation.as_slice()),
+            (116, std::slice::from_ref(&committed.brilliance_global)),
+            (120, committed.brilliance.as_slice()),
+            (136, std::slice::from_ref(&committed.hue_angle)),
+            (140, std::slice::from_ref(&committed.shadows_weight)),
+            (144, std::slice::from_ref(&committed.highlights_weight)),
+            (148, std::slice::from_ref(&committed.midtones_weight)),
+            (152, std::slice::from_ref(&committed.mask_grey_fulcrum)),
+            (156, std::slice::from_ref(&committed.white_fulcrum)),
+            (160, std::slice::from_ref(&committed.grey_fulcrum)),
+        ] {
+            for (i, value) in values.iter().enumerate() {
+                actual.push(*value);
+                expected.push(f32::from_le_bytes(
+                    piece[start + i * 4..start + i * 4 + 4].try_into().unwrap(),
+                ));
+            }
+        }
+        for (i, value) in committed.gamut_lut.iter().enumerate() {
+            actual.push(*value);
+            let at = 216 + i * 4;
+            expected.push(f32::from_le_bytes(piece[at..at + 4].try_into().unwrap()));
+        }
+        let expected_formula = i32::from_le_bytes(piece[200..204].try_into().unwrap());
+        assert_eq!(
+            committed.saturation_formula as i32, expected_formula,
+            "{name}: committed formula enum"
+        );
+        let residual = residual(&actual, &expected);
+        println!(
+            "p462 gate1 {name}: max_abs={:.9e} differing_lanes={} worst_lane={}",
+            residual.max_abs, residual.differing, residual.worst
+        );
+        if residual.max_abs != 0.0 {
+            failures.push(format!("{name}: {residual:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "p462 committed-data tolerance 0 exceeded:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn p462_gate2_pixels_tolerance_zero() {
+    let root = Path::new(P462);
+    let mut cases = Vec::new();
+    for entry in fs::read_dir(root).expect("p462 fixtures") {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            cases.push(path);
+        }
+    }
+    cases.sort();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for case in cases {
+        let name = case.file_name().unwrap().to_string_lossy().into_owned();
+        let capture = fs::read_to_string(case.join("capture.txt")).unwrap();
+        // OpenCL has separate device arithmetic/alpha semantics. The isolated special
+        // values do not define portable hue-to-bin behavior in the C oracle.
+        if capture.contains("backend=opencl") || name == "special-inputs" {
+            continue;
+        }
+        let input = read_f32(&case.join("in.f32"));
+        let expected = read_f32(&case.join("out.f32"));
+        let (w, h) = capture_dimensions(&capture);
+        assert_eq!(input.len(), w * h * 4, "{name}: input size");
+        let params = params_from_blob(&fs::read(case.join("params.bin")).unwrap());
+        let piece = fs::read(case.join("piece.bin")).unwrap();
+        let profile = WorkProfile {
+            matrix_in: matrix9_at(&piece, 2268),
+            matrix_out: matrix9_at(&piece, 2304),
+        };
+        let got = process(&input, w, h, &params, &profile);
+        let residual = residual(&got, &expected);
+        println!(
+            "p462 gate2 {name}: max_abs={:.9e} differing_lanes={} worst_lane={}",
+            residual.max_abs, residual.differing, residual.worst
+        );
+        if residual.max_abs != 0.0 {
+            failures.push(format!("{name}: {residual:?}"));
+        }
+        compared += 1;
+    }
+    assert!(compared > 0, "no CPU p462 pixel cases were compared");
+    assert!(
+        failures.is_empty(),
+        "p462 pixel tolerance 0 exceeded:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[derive(Debug)]
+struct Residual {
+    max_abs: f32,
+    differing: usize,
+    worst: usize,
+}
+
+fn residual(actual: &[f32], expected: &[f32]) -> Residual {
+    assert_eq!(actual.len(), expected.len());
+    let mut result = Residual {
+        max_abs: 0.0,
+        differing: 0,
+        worst: 0,
+    };
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        let d = (a - b).abs();
+        if d != 0.0 {
+            result.differing += 1;
+        }
+        if d > result.max_abs || d.is_nan() {
+            result.max_abs = d;
+            result.worst = i;
+        }
+    }
+    result
+}
+
+fn params_from_blob(bytes: &[u8]) -> Params {
+    assert_eq!(bytes.len(), 132);
+    let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    Params {
+        shadows_Y: f(0),
+        shadows_C: f(1),
+        shadows_H: f(2),
+        midtones_Y: f(3),
+        midtones_C: f(4),
+        midtones_H: f(5),
+        highlights_Y: f(6),
+        highlights_C: f(7),
+        highlights_H: f(8),
+        global_Y: f(9),
+        global_C: f(10),
+        global_H: f(11),
+        shadows_weight: f(12),
+        white_fulcrum: f(13),
+        highlights_weight: f(14),
+        chroma_shadows: f(15),
+        chroma_highlights: f(16),
+        chroma_global: f(17),
+        chroma_midtones: f(18),
+        saturation_global: f(19),
+        saturation_highlights: f(20),
+        saturation_midtones: f(21),
+        saturation_shadows: f(22),
+        hue_angle: f(23),
+        brilliance_global: f(24),
+        brilliance_highlights: f(25),
+        brilliance_midtones: f(26),
+        brilliance_shadows: f(27),
+        mask_grey_fulcrum: f(28),
+        vibrance: f(29),
+        grey_fulcrum: f(30),
+        contrast: f(31),
+        saturation_formula: if i32::from_le_bytes(bytes[128..132].try_into().unwrap()) == 0 {
+            SaturationFormula::JzAzBz
+        } else {
+            SaturationFormula::DtUcs
+        },
+    }
+}
+
+fn matrix9_at(bytes: &[u8], offset: usize) -> [[f32; 3]; 3] {
+    let mut m = [[0.0; 3]; 3];
+    for i in 0..9 {
+        m[i / 3][i % 3] = f32::from_le_bytes(
+            bytes[offset + i * 4..offset + i * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+    }
+    m
+}
+
+fn capture_dimensions(s: &str) -> (usize, usize) {
+    let value = |key: &str| -> usize {
+        s.lines()
+            .find_map(|line| {
+                line.trim_start_matches('+')
+                    .trim()
+                    .strip_prefix(&format!("{key}="))
+            })
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    (value("width"), value("height"))
 }
