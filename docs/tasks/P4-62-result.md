@@ -644,3 +644,19 @@ I also checked the stage-9 lowering at `real.gimple:6245-6248, 6369-6401`: the p
 ### Release gates
 
 Ran `cargo test --release --offline` from `ports/lx-op-colorbalancergb` with `LX_THREADS=1` and with `LX_THREADS` unset. Both runs exited 101 on the same three existing failing tests: Gate 1, Gate 2, and `oracle_cases_max_abs_error_le_1e_5`. The Gate 1 and Gate 2 rows are identical to Step 7 in both modes; no Gate row worsened. The opacity change does not yet alter aggregate fixture Gate 2 rows. No fixture, tolerance, or failing test changed. No Git commands were run.
+
+## Step 9 (Terra)
+
+Extended the C and Rust probes with stage 13, UCS HCB immediately after `dt_UCS_JCH_to_HCB` and **before** the saturation/brilliance adjustment. The fourth lane records `L_white`. Rebuilt with `cref/build.py`: the original `.text` remained byte-identical to the shipped object (40,448 bytes, SHA-256 `92ad0909849a9a33272d785fef4a624ef46d57fdaf8c6ba6090e8722a7527cde`); both the rebuilt DLL and this traced DLL reproduced all 18 CPU fixture outputs byte-for-byte. `cref/trace_port.py` reproduced the following stage-13 bits:
+
+| Case / pixel | C HCB (H, C, B), L_white | Rust HCB (H, C, B), L_white |
+|---|---|---|
+| UCS Rec.709 gamut / 12 | `bf3260a6 3f0174a2 402bda38 3f7cf0e2` | `bf3260a6 3f0174a1 402bda39 3f7cf0e2` |
+| White EV low / 12 | `4028aeed 435f0fbe 49bcef9d 3addca4a` | `4028aeed 435f0fbd 49bcef9b 3addca4a` |
+| UCS saturation limits / 4 | `3fc88a70 3c849189 3fa8f679 3f7cf0e2` | `3fc88a70 3c849189 3fa8f679 3f7cf0e2` |
+
+Thus the first divergence is earlier than the stage-9 adjustment: its HCB input already differs. In the C source `common/colorspaces_inline_conversions.h:1405` the HCB chroma is directly copied from JCH chroma, as it is in `src/color.rs`; the JCH chroma produced by the preceding XYZ-to-xyY-to-UCS conversion is consequently already unequal. The white-EV case's stage-9 chroma is unchanged from this input, while Rec.709's adjustment propagates the pre-existing difference. This evidence does not isolate whether the earlier cause is an operation association, a transcendental implementation, or another input to JCH; no numerical port change was made without evidence.
+
+Attempts to add multiple intermediate taps, or to record JCH directly, changed the traced DLL's all-wheels-and-zones fixture output. Those traces failed the required fixture validation and were discarded; their values were not used as evidence. The retained single HCB tap passed all 18 fixtures. A next investigation needs a less intrusive probe of `xyY_to_dt_UCS_JCH` and its `powf` inputs/results, while retaining the 18/18 validation.
+
+Ran `cargo test --release --offline -- --nocapture` with `LX_THREADS=1` and unset. Both exited 101 on the existing Gate 1, Gate 2 and `oracle_cases_max_abs_error_le_1e_5` tests. All 39 reported Gate rows agree between thread modes and with Step 7; no Gate row worsened. Logs are `cref/step9-threads1.log` and `cref/step9-threads-default.log`. No fixture, tolerance, failing test, or port arithmetic changed. No Git commands were run.

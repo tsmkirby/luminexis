@@ -10,7 +10,7 @@ color = crate / "src/color.rs"
 original = {p: p.read_bytes() for p in (lib, test, color)}
 probe = r"""
 #[doc(hidden)]
-pub fn debug_front_stages(px: &[f32], params: &Params, profile: &WorkProfile) -> [Pix;13] {
+pub fn debug_front_stages(px: &[f32], params: &Params, profile: &WorkProfile) -> [Pix;14] {
     let d=commit_params(params,profile);
     let pipe=pipe_from(&d,profile);
     let mut rgb=[px[0],px[1],px[2],px[3]];
@@ -29,13 +29,13 @@ pub fn debug_front_stages(px: &[f32], params: &Params, profile: &WorkProfile) ->
     gamut_check_yrg(&mut rotated);
     let yrg2=ych_to_yrg(rotated);
     let lms2=yrg_to_lms(yrg2);
-    let mut stages=[[0.0;4];13];
+    let mut stages=[[0.0;4];14];
     stages[0]=lms; stages[1]=yrg; stages[2]=ych; stages[3]=op; stages[4]=rotated;
     stages[5]=yrg2; stages[6]=lms2; stages[7]=lms_to_grading_rgb(lms2);
     let front=pixel_front(px,&pipe);
     stages[8]=front.xyz;
     let post=debug_perceptual_stages(front.xyz,front.opacities,&pipe);
-    stages[9..13].copy_from_slice(&post);
+    stages[9..14].copy_from_slice(&post);
     stages
 }
 """
@@ -47,8 +47,8 @@ end = source_lib.index("fn pixel_project", fn_start)
 end = source_lib.rfind("#[inline(always)]", fn_start, end)
 perceptual = source_lib[start:end]
 perceptual = perceptual.replace("fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix",
-                              "fn debug_perceptual_stages(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> [Pix;4]")
-perceptual = perceptual.replace("    let d = pipe.d;", "    let d = pipe.d;\n    let mut stages = [[0.0; 4]; 4];", 1)
+                              "fn debug_perceptual_stages(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> [Pix;5]")
+perceptual = perceptual.replace("    let d = pipe.d;", "    let d = pipe.d;\n    let mut stages = [[0.0; 4]; 5];", 1)
 perceptual = perceptual.replace("        jc[1] = maxf(so0 * sin_t + so1 * cos_t, 0.0);",
                               "        jc[1] = maxf(so0 * sin_t + so1 * cos_t, 0.0);\n        stages[0] = [jc[0], jc[1], h, 0.0];", 1)
 perceptual = perceptual.replace("        let jab_out = [jc[0], max_c * cos_hh, max_c * sin_hh, 0.0];",
@@ -56,6 +56,7 @@ perceptual = perceptual.replace("        let jab_out = [jc[0], max_c * cos_hh, m
 perceptual = perceptual.replace("        hcb[2] = maxf((-sin_t) * p_prime + cos_t * w_prime, 0.0);",
                               "        hcb[2] = maxf((-sin_t) * p_prime + cos_t * w_prime, 0.0);\n        stages[0] = hcb;", 1)
 perceptual = perceptual.replace("        jch = dt_ucs_hsb_to_jch(hsb);", "        jch = dt_ucs_hsb_to_jch(hsb);\n        stages[1] = jch;", 1)
+perceptual = perceptual.replace("        let radius = fast_hypot(hcb[1], hcb[2]);", "        stages[4] = [hcb[0], hcb[1], hcb[2], pipe.l_white];\n        let radius = fast_hypot(hcb[1], hcb[2]);", 1)
 perceptual = perceptual.replace("    xyz_d65\n}",
                               "    stages[2] = xyz_d65;\n    stages[3] = apply_transposed(xyz_d65, pipe.output_t);\n    stages\n}", 1)
 probe += "\n" + perceptual + "\n"

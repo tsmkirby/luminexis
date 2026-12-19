@@ -22,6 +22,7 @@ ucs-rec709-gamut stage 9: C [bf3260a6, 3f86d9ec, 405a21b6, 00000000] Rust [bf326
 ucs-rec709-gamut stage 10: C [4012dc4e, 3f150b05, bf3260a6, 00000000] Rust [4012dc4f, 3f150b02, bf3260a6, 00000000]
 ucs-rec709-gamut stage 11: C [4cfa0dec, 4c316d05, 4d54945c, 00000000] Rust [4cfa0de0, 4c316d05, 4d549451, 00000000]
 ucs-rec709-gamut stage 12: C [4d62628b, cbd5991c, 4d633973, 00000000] Rust [4d62627c, cbd598f2, 4d633967, 00000000]
+ucs-rec709-gamut stage 13: C [bf3260a6, 3f0174a2, 402bda38, 3f7cf0e2] Rust [bf3260a6, 3f0174a1, 402bda39, 3f7cf0e2]
 white-ev-low stage 0: C [421e2bb5, 423fbcc2, bf7a6532, 00000000] Rust [421e2bb5, 423fbcc2, bf7a6532, 00000000]
 white-ev-low stage 1: C [422fe8a2, 3e02a292, 3f625355, 00000000] Rust [422fe8a2, 3e02a292, 3f625355, 00000000]
 white-ev-low stage 2: C [422fe8a2, 3eb47320, be84d95f, 3f773b74] Rust [422fe8a2, 3eb47320, be84d95f, 3f773b74]
@@ -35,6 +36,7 @@ white-ev-low stage 9: C [4028aeed, 435f0fbe, 49bcef9d, 00000000] Rust [4028aeed,
 white-ev-low stage 10: C [449d0359, 434d3384, 4028aeed, 00000000] Rust [449d0356, 434d3385, 4028aeed, 00000000]
 white-ev-low stage 11: C [4b587637, 4c316d05, 4b1c6f33, 00000000] Rust [4b587624, 4c316d05, 4b1c6ef4, 00000000]
 white-ev-low stage 12: C [4abd6342, 4c7a0280, 4ace665a, 00000000] Rust [4abd6324, 4c7a0283, 4ace65df, 00000000]
+white-ev-low stage 13: C [4028aeed, 435f0fbe, 49bcef9d, 3addca4a] Rust [4028aeed, 435f0fbd, 49bcef9b, 3addca4a]
 ucs-saturation-limits stage 0: C [4031a838, 40166b82, 3fb070e2, 00000000] Rust [4031a838, 40166b82, 3fb070e2, 00000000]
 ucs-saturation-limits stage 1: C [402ef5ef, 3e692357, 3f0dc972, 00000000] Rust [402ef5ef, 3e692357, 3f0dc972, 00000000]
 ucs-saturation-limits stage 2: C [402ef5ef, 3c5a68ce, 3f262912, 3f42bf70] Rust [402ef5ef, 3c5a68ce, 3f262912, 3f42bf70]
@@ -48,6 +50,7 @@ ucs-saturation-limits stage 9: C [3fc88a70, 3d46d162, 4028e97a, 00000000] Rust [
 ucs-saturation-limits stage 10: C [4026004c, 3d46d163, 3fc88a70, 00000000] Rust [4026004c, 3d46d163, 3fc88a70, 00000000]
 ucs-saturation-limits stage 11: C [4c2439b4, 4c316d05, 4bf2699a, 00000000] Rust [4c2439b4, 4c316d05, 4bf2699b, 00000000]
 ucs-saturation-limits stage 12: C [4c3b3f24, 4c31e4d3, 4bd821f0, 00000000] Rust [4c3b3f24, 4c31e4d3, 4bd821f1, 00000000]
+ucs-saturation-limits stage 13: C [3fc88a70, 3c849189, 3fa8f679, 3f7cf0e2] Rust [3fc88a70, 3c849189, 3fa8f679, 3f7cf0e2]
 test sol_debug_stages ... ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s

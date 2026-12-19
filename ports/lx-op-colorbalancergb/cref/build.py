@@ -58,8 +58,11 @@ body=body.replace('// Project back to D50 pipeline RGB',
                   'for(int trace_c=0;trace_c<4;trace_c++) trace_stages[11][k+trace_c]=XYZ_D65[trace_c];\n    // Project back to D50 pipeline RGB',1)
 body=body.replace('dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);',
                   'dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);\n    for(int trace_c=0;trace_c<4;trace_c++) trace_stages[12][k+trace_c]=pix_out[trace_c];',1)
-trace_c=d/'trace_colorbalancergb.c'
-trace_c.write_text(source[:start]+'__declspec(dllexport) volatile float trace_stages[13][4*512*512];\n'+body+source[end:])
+# Fine-grained UCS adjustment inputs and intermediates.
+needle = 'dt_UCS_JCH_to_HCB(JCH, HCB);'
+body=body.replace(needle,needle+'\n'+''.join(f'trace_stages[13][k+{i}]={v}; ' for i,v in enumerate(['HCB[0]','HCB[1]','HCB[2]','L_white'])),1)
+trace_c=d/'trace_colorbalancergb.c' 
+trace_c.write_text(source[:start]+'__declspec(dllexport) volatile float trace_stages[14][4*512*512];\n'+body+source[end:])
 tu=d/'trace_tu.c'
 tu.write_text(pathlib.Path(entry['file']).read_text().replace(str(root/'spikes/s4_dt_build/src/src/iop/colorbalancergb.c').replace('\\','/'),trace_c.as_posix()))
 trace_args=args.copy()

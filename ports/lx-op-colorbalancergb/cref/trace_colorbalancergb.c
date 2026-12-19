@@ -576,7 +576,7 @@ static inline void opacity_masks(const float x,
   }
 }
 
-__declspec(dllexport) volatile float trace_stages[13][4*512*512];
+__declspec(dllexport) volatile float trace_stages[14][4*512*512];
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -866,6 +866,7 @@ void process(dt_iop_module_t *self,
       dt_D65_XYZ_to_xyY(XYZ_D65, xyY);
       xyY_to_dt_UCS_JCH(xyY, L_white, JCH);
       dt_UCS_JCH_to_HCB(JCH, HCB);
+trace_stages[13][k+0]=HCB[0]; trace_stages[13][k+1]=HCB[1]; trace_stages[13][k+2]=HCB[2]; trace_stages[13][k+3]=L_white; 
 
       const float radius = dt_fast_hypotf(HCB[1], HCB[2]);
       const float sin_T = (radius > 0.f) ? HCB[1] / radius : 0.f;
