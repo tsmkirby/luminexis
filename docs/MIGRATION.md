@@ -200,3 +200,18 @@ scale similarly: Luna gets about 20× Sol's messages.
 - **DeepSeek V4.1 Flash** (cheap, host execution) takes runner-heavy steps again: captures, test loops, speed passes.
 - **Grok** takes evidence-heavy numerics again (shipped-object lowering), in Sol's place.
 - Sol then drops to reviews and decisions only.
+
+### Routing v3 (owner-approved, 2026-12-19, after the P4-62 experience)
+**The colorbalancergb tally:** 14 steps cost about 1.26 M tokens, roughly 270 k Sol-equivalent (Luna about 960 k,
+Terra 149 k, Sol 147 k). That is cheaper in Codex terms than Sol alone. But the Opus round trips per step (Claude usage)
+and the elapsed time outweighed the saving, and Luna failed 4 of 5 detective steps.
+
+**From now on:**
+- **Investigation (find and fix hidden differences, build trace tooling): one larger job per module.** Sol at medium
+  until 2026-12-22, then **Grok**, which does not use Codex quota. The job stops only when the gate passes or a decision
+  is needed.
+- **Luna at high, for well-specified mechanical work only:** captures, gate tests, thread invariance, GPU twin
+  re-gates, speed passes and doc updates. Batch these into as few launches as possible.
+- **Terra:** visual checks, and a second opinion when an investigation stalls.
+- **Haiku:** cheap reading and runs.
+- **Opus:** writes fewer, larger specs; verifies each by re-running the gate; commits.
