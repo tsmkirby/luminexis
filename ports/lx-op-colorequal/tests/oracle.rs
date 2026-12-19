@@ -157,18 +157,23 @@ fn gate2_pixels_are_bit_exact() {
         let data = commit_params(&params(&v["params"]), Some(&WORK_REC2020));
         let input = read_f32(&meta.with_extension("in.f32"));
         let expected = read_f32(&meta.with_extension("out.f32"));
+        assert_eq!(input.len(), expected.len());
         let mut output = vec![0.0f32; input.len()];
         assert!(process(&data, Some(&WORK_REC2020), &input, &mut output, w, h, scale, false));
         let mut max_ulp = 0u32;
         let mut max_abs = 0.0f32;
         let mut worst = (0usize, 0usize);
         let mut alpha_ulp = 0u32;
+        let mut differing_lanes = 0usize;
         let n = (w * h) as usize;
         for k in 0..n {
-            for c in 0..3 {
+            for c in 0..4 {
                 let a = output[k * 4 + c];
                 let e = expected[k * 4 + c];
+                if a.to_bits() == e.to_bits() { continue; }
+                differing_lanes += 1;
                 let u = ordered(a).abs_diff(ordered(e));
+                if c == 3 { alpha_ulp = alpha_ulp.max(u); }
                 let d = (a - e).abs();
                 if u > max_ulp || (u == max_ulp && d > max_abs) {
                     max_ulp = u;
@@ -176,12 +181,11 @@ fn gate2_pixels_are_bit_exact() {
                     worst = (k, c);
                 }
             }
-            let u = ordered(output[k * 4 + 3]).abs_diff(ordered(expected[k * 4 + 3]));
-            alpha_ulp = alpha_ulp.max(u);
+
         }
         rows += 1;
-        eprintln!("{stem}: max_abs={max_abs:.6e} max_ulp={max_ulp} alpha_ulp={alpha_ulp} worst={worst:?}");
-        if max_ulp != 0 || alpha_ulp != 0 {
+        eprintln!("{stem}: max_abs={max_abs:.6e} max_ulp={max_ulp} alpha_ulp={alpha_ulp} differing_lanes={differing_lanes} worst={worst:?}");
+        if differing_lanes != 0 {
             let (k, c) = worst;
             failures.push(format!(
                 "{stem}: max_abs={max_abs:.6e} max_ulp={max_ulp} alpha_ulp={alpha_ulp} pixel {k} ch {c} expected={} actual={}",
@@ -192,3 +196,4 @@ fn gate2_pixels_are_bit_exact() {
     eprintln!("gate 2: {rows} fixtures");
     assert!(failures.is_empty(), "pixel mismatches:\n{}", failures.join("\n"));
 }
+

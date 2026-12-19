@@ -71,7 +71,7 @@ pub const M_PI_F: f32 = 3.14159265358979323846;
 pub const DT_2PI_F: f32 = 6.28318530717958647693;
 pub const LUT_ELEM: usize = 512;
 pub const NORM_MIN: f32 = 1.52587890625e-05;
-pub const FLT_MIN: f32 = f32::MIN;
+pub const FLT_MIN: f32 = f32::MIN_POSITIVE;
 pub const NODES: usize = 8;
 pub const SATSIZE: i32 = 4096;
 
@@ -106,6 +106,3 @@ pub fn clip01(x: f32) -> f32 {
 #[inline]
 pub fn sqrf(a: f32) -> f32 { a * a }
 
-/// `interpolatef` (`common/math.h:141`): `a * (b - c) + c`.
-#[inline]
-pub fn interpolate(a: f32, b: f32, c: f32) -> f32 { a * (b - c) + c }

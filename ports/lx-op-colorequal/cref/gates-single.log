@@ -1,0 +1,66 @@
+   Compiling lx-op-colorequal v0.1.0 (C:\Dev\LUMINEXIS\ports\lx-op-colorequal)
+    Finished `release` profile [optimized] target(s) in 0.83s
+     Running unittests src\lib.rs (target\release\build\lx-op-colorequal/f3b55cbf860d38ab\out\lx_op_colorequal-f3b55cbf860d38ab.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\colorequal-time.rs (target\release\build\lx-op-colorequal/850adbaff7fa5347\out\colorequal_time-850adbaff7fa5347.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (target\release\build\lx-op-colorequal/b31e0aa5fef3b79a\out\oracle-b31e0aa5fef3b79a.exe)
+
+running 2 tests
+test gate1_commit_data_is_bit_exact ... leica_m10__q01_defaults_filter: 0 field/lut diffs
+leica_m10__q02_defaults_nofilter: 0 field/lut diffs
+leica_m10__q03_nofilter_sat_red0.5_hue_blue_p45_bright_green1.5: 0 field/lut diffs
+leica_m10__q04_filter_sat_red0.5_hue_blue_p45_bright_green1.5: 0 field/lut diffs
+leica_m10__q05_nofilter_sat_all2: 0 field/lut diffs
+leica_m10__q06_nofilter_white_level4_contrast0.5: 0 field/lut diffs
+leica_m10__q07_filter_chroma_size5.5_param_size19_thr0.3: 0 field/lut diffs
+leica_m10__q08_filter_fit128_scale0.25: 0 field/lut diffs
+leica_m10__q09_nofilter_hue_shift_p23_smoothing0.05: 0 field/lut diffs
+nikon_z6_2__q01_defaults_filter: 0 field/lut diffs
+nikon_z6_2__q02_defaults_nofilter: 0 field/lut diffs
+nikon_z6_2__q03_nofilter_sat_red0.5_hue_blue_p45_bright_green1.5: 0 field/lut diffs
+nikon_z6_2__q04_filter_sat_red0.5_hue_blue_p45_bright_green1.5: 0 field/lut diffs
+nikon_z6_2__q05_nofilter_sat_all2: 0 field/lut diffs
+nikon_z6_2__q06_nofilter_white_level4_contrast0.5: 0 field/lut diffs
+nikon_z6_2__q07_filter_chroma_size5.5_param_size19_thr0.3: 0 field/lut diffs
+nikon_z6_2__q08_filter_fit128_scale0.25: 0 field/lut diffs
+nikon_z6_2__q09_nofilter_hue_shift_p23_smoothing0.05: 0 field/lut diffs
+gate 1: 18 fixtures
+ok
+test gate2_pixels_are_bit_exact ... leica_m10__q01_defaults_filter: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q02_defaults_nofilter: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q03_nofilter_sat_red0.5_hue_blue_p45_bright_green1.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q04_filter_sat_red0.5_hue_blue_p45_bright_green1.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q05_nofilter_sat_all2: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q06_nofilter_white_level4_contrast0.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q07_filter_chroma_size5.5_param_size19_thr0.3: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q08_filter_fit128_scale0.25: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+leica_m10__q09_nofilter_hue_shift_p23_smoothing0.05: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q01_defaults_filter: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q02_defaults_nofilter: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q03_nofilter_sat_red0.5_hue_blue_p45_bright_green1.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q04_filter_sat_red0.5_hue_blue_p45_bright_green1.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q05_nofilter_sat_all2: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q06_nofilter_white_level4_contrast0.5: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q07_filter_chroma_size5.5_param_size19_thr0.3: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q08_filter_fit128_scale0.25: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+nikon_z6_2__q09_nofilter_hue_shift_p23_smoothing0.05: max_abs=0.000000e0 max_ulp=0 alpha_ulp=0 differing_lanes=0 worst=(0, 0)
+gate 2: 18 fixtures
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+   Doc-tests lx_op_colorequal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

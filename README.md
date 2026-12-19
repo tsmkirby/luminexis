@@ -184,7 +184,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |
-| colorequal | commit data exact through a test-only C reference; pixel residual open |
+| colorequal | **bit-exact on the CPU**: 18/18 commit and 18/18 pixel fixtures at tolerance 0, both thread modes; native Rust commit path (no C in the build) (Sol P4-64); GPU re-gate next |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact**: 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |

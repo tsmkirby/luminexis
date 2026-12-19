@@ -16,13 +16,14 @@ fn params(sigma: f32) -> [f32; 8] {
     let ema2 = crt::exp(-2.0 * alpha);
     let b1 = -2.0 * ema;
     let b2 = ema2;
-    let k = (1.0 - ema) * (1.0 - ema) / (1.0 + (2.0 * alpha * ema) - ema2);
+    // gaussian.gimple:2444?2540, the emitted coefficient association.
+    let k = (1.0 - ema) * (1.0 - ema) / (-((-2.0 * alpha) * ema) - ema2 + 1.0);
     let a0 = k;
-    let a1 = k * (alpha - 1.0) * ema;
-    let a2 = k * (alpha + 1.0) * ema;
+    let a1 = k * ((alpha - 1.0) * ema);
+    let a2 = k * ((alpha + 1.0) * ema);
     let a3 = -k * ema2;
-    let coefp = (a0 + a1) / (1.0 + b1 + b2);
-    let coefn = (a2 + a3) / (1.0 + b1 + b2);
+    let coefp = (a0 + a1) / (b1 + (1.0 + b2));
+    let coefn = (a2 + a3) / (b1 + (1.0 + b2));
     [a0, a1, a2, a3, b1, b2, coefp, coefn]
 }
 
@@ -45,6 +46,9 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
     let [a0, a1, a2, a3, b1, b2, coefp, coefn] = params(sigma);
     let mut temp = vec![0.0f32; n];
 
+    // The four-channel vector recurrence and lane zero of the general loop
+    // pair each forward term with its feedback term; other general lanes
+    // group input and feedback sums separately (gaussian.gimple:2?2339, 2909?3680).
     for i in 0..wu {
         let mut xp = [0.0f32; 4];
         let mut yb = [0.0f32; 4];
@@ -58,7 +62,11 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
             let offset = (j * wu + i) * cu;
             for k in 0..cu {
                 let xc = clampf(buf[offset + k], -range, range);
-                let yc = (a0 * xc) + (a1 * xp[k]) - (b1 * yp[k]) - (b2 * yb[k]);
+                let yc = if cu == 4 || k == 0 {
+                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
+                } else {
+                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
+                };
                 temp[offset + k] = yc;
                 xp[k] = xc;
                 yb[k] = yp[k];
@@ -80,7 +88,11 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
             let offset = (j * wu + i) * cu;
             for k in 0..cu {
                 let xc = clampf(buf[offset + k], -range, range);
-                let yc = (a2 * xn[k]) + (a3 * xa[k]) - (b1 * yn[k]) - (b2 * ya[k]);
+                let yc = if cu == 4 || k == 0 {
+                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
+                } else {
+                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
+                };
                 xa[k] = xn[k];
                 xn[k] = xc;
                 ya[k] = yn[k];
@@ -104,7 +116,11 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
             let offset = (j * wu + i) * cu;
             for k in 0..cu {
                 let xc = clampf(temp[offset + k], -range, range);
-                let yc = (a0 * xc) + (a1 * xp[k]) - (b1 * yp[k]) - (b2 * yb[k]);
+                let yc = if cu == 4 || k == 0 {
+                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
+                } else {
+                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
+                };
                 buf[offset + k] = yc;
                 xp[k] = xc;
                 yb[k] = yp[k];
@@ -126,7 +142,11 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
             let offset = (j * wu + i) * cu;
             for k in 0..cu {
                 let xc = clampf(temp[offset + k], -range, range);
-                let yc = (a2 * xn[k]) + (a3 * xa[k]) - (b1 * yn[k]) - (b2 * ya[k]);
+                let yc = if cu == 4 || k == 0 {
+                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
+                } else {
+                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
+                };
                 xa[k] = xn[k];
                 xn[k] = xc;
                 ya[k] = yn[k];

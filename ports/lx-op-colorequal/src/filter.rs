@@ -3,7 +3,7 @@
 //! in place, the regression reads those blurred values, and the hue lane of
 //! `corrections` is left blurred for STEP 5.
 
-use crate::crt::{self, clip01, gmax, interpolate};
+use crate::crt::{self, clip01, gmax};
 use crate::gauss::mean_blur;
 use crate::lut::satweight;
 
@@ -95,10 +95,11 @@ fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Opti
         let s3 = cov[4 * k + 3] + eps;
         let det = s0 * s3 - s1 * s2;
         let (a0, a1, a2, a3) = if det.abs() > thresh {
-            let i0 = s3 / det;
-            let i1 = -s1 / det;
-            let i2 = -s2 / det;
-            let i3 = s0 / det;
+            let reciprocal = 1.0 / det;
+            let i0 = s3 * reciprocal;
+            let i1 = -(s1 * reciprocal);
+            let i2 = -(s2 * reciprocal);
+            let i3 = s0 * reciprocal;
             (q0 * i0 + q1 * i1, q0 * i2 + q1 * i3, q2 * i0 + q3 * i1, q2 * i2 + q3 * i3)
         } else {
             (0.0, 0.0, 0.0, 0.0)
@@ -117,8 +118,8 @@ fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Opti
             Some(t) => t[k],
             None => v,
         };
-        b[2 * k] = (t0 - a0 * u) - a1 * v;
-        b[2 * k + 1] = (t1 - a2 * u) - a3 * v;
+        b[2 * k] = if tu.is_none() { u * (1.0 - a0) - a1 * v } else { (t0 - a1 * v) - a0 * u };
+        b[2 * k + 1] = t1 - (a2 * u + a3 * v);
     }
     (a, b)
 }
@@ -169,11 +170,11 @@ fn apply_prefilter(uv: &mut [f32], saturation: &[f32], a: &[f32], b: &[f32], sat
     for k in 0..pixels {
         let u = uv[2 * k];
         let v = uv[2 * k + 1];
-        let cv0 = (a[4 * k] * u + a[4 * k + 1] * v) + b[2 * k];
-        let cv1 = (a[4 * k + 2] * u + a[4 * k + 3] * v) + b[2 * k + 1];
+        let delta0 = ((a[4 * k] * u + b[2 * k]) - u) + a[4 * k + 1] * v;
+        let delta1 = ((a[4 * k + 2] * u + b[2 * k + 1]) + a[4 * k + 3] * v) - v;
         let w = satweight(weights, saturation[k] - sat_shift);
-        uv[2 * k] = interpolate(w, cv0, u);
-        uv[2 * k + 1] = interpolate(w, cv1, v);
+        uv[2 * k] = delta0 * w + u;
+        uv[2 * k + 1] = delta1 * w + v;
     }
 }
 
@@ -225,9 +226,9 @@ pub fn guide(
     for k in 0..pixels {
         let u = uv[2 * k];
         let v = uv[2 * k + 1];
-        let cv0 = (a[4 * k] * u + a[4 * k + 1] * v) + b[2 * k];
+        let cv0 = (a[4 * k] * u + a[4 * k + 1] * v) + (b[2 * k] - 1.0);
         let cv1 = (a[4 * k + 2] * u + a[4 * k + 3] * v) + b[2 * k + 1];
-        corrections[2 * k + 1] = 1.0 + (cv0 - 1.0) * satweight(weights, saturation[k] - sat_shift);
+        corrections[2 * k + 1] = 1.0 + cv0 * satweight(weights, saturation[k] - sat_shift);
         let gradient_weight = 1.0 - clip01(gradients[k]);
         b_corrections[k] = (cv1 * gradient_weight) * satweight(weights, saturation[k] - bright_shift);
     }

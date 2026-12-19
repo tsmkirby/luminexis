@@ -1,6 +1,6 @@
-﻿//! CPU port of darktable 5.6.2 `colorequal` (module params v4).
+//! CPU port of darktable 5.6.2 `colorequal` (module params v4).
 //!
-//! Scalar f32 in source association order, with the s4 Release libm: UCRT
+//! Scalar f32 in shipped GCC association order, with the s4 Release libm: UCRT
 //! `expf`/`exp2f`/`powf`/`sinf`/`cosf`/`tanf`/`atan2f`/`hypotf`/`ceilf`/`roundf`/
 //! `fminf`/`fmaxf`, double `floor`/`ceil`/`exp`, and `sqrtss` for `sqrtf`. No FMA.
 //! The Scharr magnitude is `hypotf` (the colorequal object relocates it; the
@@ -21,19 +21,6 @@ mod ucs;
 pub use ucs::build_gamut_lut;
 
 use crt::{LUT_ELEM, NODES};
-
-#[repr(C)]
-struct RbfInputs {
-    saturation: [f32; NODES],
-    hue: [f32; NODES],
-    brightness: [f32; NODES],
-    hue_shift: f32,
-    smoothing_hue: f32,
-}
-
-unsafe extern "C" {
-    fn lx_colorequal_luts(p: *const RbfInputs, lut_sat: *mut f32, lut_hue: *mut f32, lut_bright: *mut f32);
-}
 
 /// Linear Rec.2020 work profile, bit patterns from `ports/fixtures/work_profile_rec2020.json`.
 /// `static` so the address is stable if a later caller keys the gamut cache on pointer identity.
@@ -114,20 +101,6 @@ pub struct Data {
     pub contrast: f32,
 }
 
-fn load_gomp() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        unsafe extern "system" {
-            fn SetDllDirectoryW(path: *const u16) -> i32;
-        }
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/native-dll");
-        let mut wide: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-        unsafe { SetDllDirectoryW(wide.as_ptr()); }
-    });
-}
-
 /// `commit_params` (`colorequal.c:1781-1847`). `profile == None` returns before the
 /// gamut build, leaving `lut_inited` false and `gamut_lut` zero. The adjustment
 /// LUTs do not depend on the profile.
@@ -156,25 +129,9 @@ pub fn commit_params(p: &Params, profile: Option<&Profile>) -> Data {
         max_brightness,
         contrast: p.contrast,
     };
-    // The three adjustment LUTs are the s4 `commit_params` lowering, compiled
-    // as one translation unit (see `src/gcc/commit_like.c`). Outlining the
-    // solve, or running it through Rust's libm, moves the tables by a few ulps.
-    let inputs = RbfInputs {
-        saturation: sat,
-        hue: p.hue,
-        brightness: bright,
-        hue_shift: p.hue_shift,
-        smoothing_hue: p.smoothing_hue,
-    };
-    load_gomp();
-    unsafe {
-        lx_colorequal_luts(
-            &inputs,
-            data.lut_saturation.as_mut_ptr(),
-            data.lut_hue.as_mut_ptr(),
-            data.lut_brightness.as_mut_ptr(),
-        );
-    }
+    data.lut_saturation = lut::interpolate_nodes(sat, None, p.hue_shift);
+    data.lut_hue = lut::interpolate_nodes(p.hue.map(|x| x * 0.01745329424738884), Some(p.smoothing_hue), p.hue_shift);
+    data.lut_brightness = lut::interpolate_nodes(bright, None, p.hue_shift);
 
     if let Some(profile) = profile {
         let input = ucs::mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
@@ -221,8 +178,8 @@ pub fn process(
     let corr_shift = max_brightness_shift * crt::gmin(5.0, data.param_size.sqrt());
     let bright_shift = sat_shift + corr_shift;
     let gradient_amp = (4.0 * data.max_brightness.sqrt()) * crt::sqrf(roi_scale);
-    let hue_sigma = (0.5 * data.chroma_size) * roi_scale;
-    let par_sigma = (0.5 * data.param_size) * roi_scale;
+    let hue_sigma = data.chroma_size * (0.5 * roi_scale);
+    let par_sigma = data.param_size * (0.5 * roi_scale);
     let sat_sigma = crt::gmax(0.5, roi_scale);
     let scharr_sigma = crt::gmax(0.5, roi_scale);
     let weights = lut::satweights(data.contrast);
@@ -253,8 +210,7 @@ pub fn process(
     for row in 0..height {
         for col in 0..width {
             let k = (row as usize) * (width as usize) + col as usize;
-            let jch = ucs::luv_to_jch(lscharr[k], white, [uv[2 * k], uv[2 * k + 1]]);
-            let hsb = ucs::jch_to_hsb(jch);
+            let (hsb, chroma) = ucs::luv_to_hsb(lscharr[k], white, [uv[2 * k], uv[2 * k + 1]], data.use_filter);
             output[k * 4] = hsb[0];
             output[k * 4 + 1] = hsb[1];
             output[k * 4 + 2] = hsb[2];
@@ -265,7 +221,7 @@ pub fn process(
                 let g = ucs::scharr(&saturation, kk, width);
                 lscharr[k] = gradient_amp * crt::sqrf(crt::gmax(0.0, g - 0.02));
             }
-            if jch[1] > crt::NORM_MIN {
+            if chroma > crt::NORM_MIN {
                 let hue = hsb[0];
                 corrections[2 * k] = ucs::lookup(&data.lut_hue, hue);
                 corrections[2 * k + 1] = ucs::lookup(&data.lut_saturation, hue);
@@ -313,3 +269,4 @@ pub fn process(
     }
     true
 }
+

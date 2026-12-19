@@ -68,13 +68,16 @@ pub fn xyy_to_uv(xyy: [f32; 3]) -> [f32; 2] {
     ]
 }
 
-/// `dt_UCS_LUV_to_JCH`. JCH = (J, C, h).
-pub fn luv_to_jch(l_star: f32, l_white: f32, uv: [f32; 2]) -> [f32; 3] {
+/// Fused LUV ? JCH ? HSB in process._omp_fn.1 (GIMPLE 8950?9300).
+pub fn luv_to_hsb(l_star: f32, l_white: f32, uv: [f32; 2], filtered: bool) -> ([f32; 3], f32) {
     let m2 = uv[0] * uv[0] + uv[1] * uv[1];
-    let j = l_star / l_white;
-    let c = ((CHROMA_SCALE * crt::pow(l_star, L_EXP)) * crt::pow(m2, M_EXP)) / l_white;
+    let recip = 1.0 / l_white;
+    let c = (crt::pow(l_star, L_EXP) * crt::pow(m2, M_EXP)) * (recip * CHROMA_SCALE);
     let h = crt::atan2(uv[1], uv[0]);
-    [j, c, h]
+    let factor = 1.0 + crt::pow(c, HK);
+    let b = if filtered { (l_star * factor) * recip } else { l_star * (recip * factor) };
+    let sat = if b > 0.0 { c / b } else { 0.0 };
+    ([h, sat, b], c)
 }
 
 pub fn jch_to_hsb(jch: [f32; 3]) -> [f32; 3] {
@@ -89,12 +92,12 @@ pub fn hsb_to_jch(hsb: [f32; 3]) -> [f32; 3] {
     [j, c, hsb[0]]
 }
 
-fn jch_to_xyy(jch: [f32; 3], l_white: f32) -> [f32; 3] {
+fn jch_to_xyz(jch: [f32; 3], l_white: f32) -> [f32; 3] {
     let l_star = clampf(jch[0] * l_white, 0.0, L_LIMIT);
-    // `-ffast-math` rewrites `x / (scale * pow)` as `(x * (1/scale)) / pow`.
+    // process._omp_fn.2 uses a negative power and folded reciprocal chroma scale.
     let m = if l_star != 0.0 {
-        let pow_l = crt::pow(l_star, L_EXP);
-        crt::pow(((jch[1] * l_white) * (1.0 / CHROMA_SCALE)) / pow_l, M_INV)
+        let pow_l = crt::pow(l_star, -L_EXP);
+        crt::pow(((l_white * (1.0 / CHROMA_SCALE)) * jch[1]) * pow_l, M_INV)
     } else {
         0.0
     };
@@ -118,30 +121,19 @@ fn jch_to_xyy(jch: [f32; 3], l_white: f32) -> [f32; 3] {
         xyd[c] = (u_factors[c] * uv[0] + v_factors[c] * uv[1]) + offsets[c];
     }
     let div = safe_div(xyd[2]);
-    [xyd[0] / div, xyd[1] / div, l_to_y(l_star)]
-}
-
-pub fn xyy_to_xyz(xyy: [f32; 3]) -> [f32; 3] {
-    let bad = xyy[1] == 0.0;
-    if bad {
-        [0.0, 0.0, 0.0]
-    } else {
-        [
-            xyy[2] * xyy[0] / xyy[1],
-            xyy[2],
-            // `-ffast-math` rewrites `1 - x - y` as `1 - (x + y)`.
-            xyy[2] * (1.0 - (xyy[0] + xyy[1])) / xyy[1],
-        ]
-    }
+    let y = xyd[1] / div;
+    if y == 0.0 { return [0.0; 3]; }
+    let luminance = l_to_y(l_star);
+    [(xyd[0] / div) * luminance / y, luminance, (1.0 - ((xyd[1] + xyd[0]) / div)) * luminance / y]
 }
 
 pub fn hsb_to_xyz(hsb: [f32; 3], l_white: f32) -> [f32; 3] {
-    xyy_to_xyz(jch_to_xyy(hsb_to_jch(hsb), l_white))
+    jch_to_xyz(hsb_to_jch(hsb), l_white)
 }
 
 /// `lookup_gamut`. `floor`/`ceil` are the double libm calls, then narrowed.
 pub fn lookup(lut: &[f32; LUT_ELEM], hue: f32) -> f32 {
-    let x_test = (LUT_ELEM as f32) * (hue + M_PI_F) / DT_2PI_F;
+    let x_test = (hue + M_PI_F) * 81.48732757568359375;
     let x_prev = crt::floor_f64(x_test as f64) as f32;
     let x_next = crt::ceil_f64(x_test as f64) as f32;
     let xi = (x_prev as i32) & (LUT_ELEM as i32 - 1);
@@ -168,9 +160,7 @@ fn soft_clip(x: f32, soft: f32, hard: f32) -> f32 {
 pub fn gamut_map(hsb: &mut [f32; 3], gamut: &[f32; LUT_ELEM], l_white: f32) {
     let jch = hsb_to_jch(*hsb);
     let max_colorfulness = lookup(gamut, jch[2]);
-    let max_chroma = ((CHROMA_SCALE * crt::pow(jch[0] * l_white, L_EXP))
-        * crt::pow(max_colorfulness, M_EXP))
-        / l_white;
+    let max_chroma = (CHROMA_SCALE / l_white) * (crt::pow(jch[0] * l_white, L_EXP) * crt::pow(max_colorfulness, M_EXP));
     let boundary = jch_to_hsb([jch[0], max_chroma, jch[2]]);
     hsb[1] = soft_clip(hsb[1], 0.8 * boundary[1], boundary[1]);
 }
@@ -187,12 +177,14 @@ fn in_unit(t: f32) -> bool {
     t >= 0.0 && t <= 1.0
 }
 
-/// `dt_UCS_22_build_gamut_LUT`. Serial accumulation in angle order, which is the
-/// OpenMP reduction at one thread. A multi-thread `reduction(+:)` reassociates
-/// bins whose samples cross a chunk boundary.
+/// `dt_UCS_22_build_gamut_LUT`. The original fixture capture uses 32 OpenMP
+/// chunks of 800 samples. Accumulate those same chunks in a fixed order
+/// independently of the current worker count.
 pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
     lut.fill(0.0);
     let mut sampler = [0.0f32; LUT_ELEM];
+    const CAPTURE_CHUNKS: usize = 32;
+    let mut partial = [[0.0f32; LUT_ELEM]; CAPTURE_CHUNKS];
     let d65 = [0.31271f64 as f32, 0.32902f64 as f32];
 
     let red = xyz_to_xyy(dot_matrix([1.0, 0.0, 0.0], input));
@@ -204,7 +196,7 @@ pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
 
     let steps = 50 * LUT_ELEM;
     for i in 0..steps {
-        let angle = -M_PI_F + (i as f32) / (steps as f32) * DT_2PI_F;
+        let angle = (i as f32) * 2.4543693871237338e-4 - M_PI_F;
         let tan_angle = crt::tan(angle);
         let t1 = delta_h(angle, h_blue) / delta_h(h_red, h_blue);
         let t2 = delta_h(angle, h_red) / delta_h(h_green, h_red);
@@ -226,7 +218,7 @@ pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
         };
         let uv = xyy_to_uv([x_t, y_t, 1.0]);
         let hue = crt::atan2(uv[1], uv[0]);
-        let mut index = crt::round((LUT_ELEM as f32 - 1.0) * (hue + M_PI_F) / DT_2PI_F) as i32;
+        let mut index = crt::round((hue + M_PI_F) * 81.3281707763671875) as i32;
         if index < 0 {
             index += LUT_ELEM as i32;
         }
@@ -234,10 +226,11 @@ pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
             index -= LUT_ELEM as i32;
         }
         let index = index as usize;
-        lut[index] += uv[0] * uv[0] + uv[1] * uv[1];
+        partial[i / (steps / CAPTURE_CHUNKS)][index] += uv[0] * uv[0] + uv[1] * uv[1];
         sampler[index] += 1.0;
     }
     for k in 0..LUT_ELEM {
+        for chunk in &partial { lut[k] += chunk[k]; }
         lut[k] /= crt::fmax(1.0, sampler[k]);
     }
 }
@@ -287,9 +280,10 @@ pub fn scharr(p: &[f32], center: usize, w: i32) -> f32 {
     let w = w as isize;
     let c = center as isize;
     let at = |d: isize| p[(c + d) as usize];
-    let gx = (47.0 / 255.0) * (((at(-w - 1) - at(-w + 1)) + at(w - 1)) - at(w + 1))
+    let gx = (47.0 / 255.0) * ((at(-w - 1) + at(w - 1)) - (at(-w + 1) + at(w + 1)))
         + (162.0 / 255.0) * (at(-1) - at(1));
-    let gy = (47.0 / 255.0) * (((at(-w - 1) - at(w - 1)) + at(-w + 1)) - at(w + 1))
+    let gy = (47.0 / 255.0) * ((at(-w - 1) + at(-w + 1)) - (at(w - 1) + at(w + 1)))
         + (162.0 / 255.0) * (at(-w) - at(w));
     crt::hypot(gx, gy)
 }
+
