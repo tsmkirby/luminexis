@@ -668,3 +668,17 @@ Read `cref/real.gimple` for the inlined `dt_D65_XYZ_to_xyY` to `xyY_to_dt_UCS_JC
 Tried those lowered float32 constants and associations in `src/color.rs` for this conversion. The requested `py -3 cref/trace_port.py` could not run: the Windows launcher reports "No installed Python found," and `python` is not on PATH. Therefore stage-13 equality for the two requested pixels was not verified in this step.
 
 Ran `cargo test --release --offline -- --nocapture` with `LX_THREADS=1` and unset. Both runs exited 101 on the pre-existing zero-tolerance Gate 1/Gate 2 and retained `oracle_cases_max_abs_error_le_1e_5` failures. Compared with Step 9, most changed Gate 2 rows improved or stayed even, but `ucs-signed-hdr-alpha` and `zero-mask-fulcrum` worsened in maximum residual (`6.055831909e-5` to `9.155273438e-5`). Per the no-worsening keep rule, reverted the conversion trial; `src/color.rs` remains unchanged. The two run logs are `cref/step10-threads1.log` and `cref/step10-threads-default.log`. No fixtures, tests, tolerances, or taps were changed. No Git commands were run.
+
+## Step 10b (Luna high)
+
+Retried the `real.gimple:6009-6196` XYZ-to-xyY-to-UCS-JCH lowering from the Step 9 source state, using `C:/msys64/ucrt64/bin/python.exe ports/lx-op-colorbalancergb/cref/trace_port.py` for every trace run. Each isolated trial was followed by `cargo test --release --offline -- --nocapture`.
+
+- Made the `(X + Y) + Z` sum and the `X/sum`, `Y/sum` divisions explicit. Neither moved stage-13 bits or Gate rows.
+- Applied the emitted float constants and separate multiply/add/offset order to UV lane 0, then lane 1, one lane per trial. Neither moved stage-13 bits or Gate rows.
+- Checked the signed `FLT_MIN` denominator guard against the emitted branch/PHI lowering; the current code already selects the same denominator for these pixels.
+- Reversed the `M²` sum to `v² + u²` and used the emitted `powf` exponents as separate trials. Neither moved stage-13 bits or Gate rows.
+- Isolated the final JCH chroma scale, `((1 / L_white) * 15.93299388885498) * (powf(L*, 0.6523997783660889) * powf(M², 0.6007556915283203))`. This moved Rec.709 stage-13 chroma from `3f0174a1` to the C value `3f0174a2`; white-EV-low chroma moved from `435f0fbd` to the C value `435f0fbe`. White-EV-low B also moved one ULP closer, while Rec.709 B was unchanged. However, Gate 2 worsened for `ucs-signed-hdr-alpha` and `zero-mask-fulcrum` from `6.055831909e-5` to `9.155273438e-5`. This isolated white-scale association is the regressing term and was rejected.
+
+Restored the pre-Step-10 arithmetic after the failed keep condition; no conversion arithmetic changes remain. The final trace again reports Step 9 stage-13 values: UCS Rec.709 pixel 12 C `bf3260a6 3f0174a2 402bda38 3f7cf0e2`, Rust `bf3260a6 3f0174a1 402bda39 3f7cf0e2`; white-EV-low pixel 12 C `4028aeed 435f0fbe 49bcef9d 3addca4a`, Rust `4028aeed 435f0fbd 49bcef9b 3addca4a`.
+
+Final `cargo test --release --offline -- --nocapture` runs with `LX_THREADS=1` and with `LX_THREADS` unset produced identical Gate 1/Gate 2 rows and exited 101 on the existing Gate 1, Gate 2, and `oracle_cases_max_abs_error_le_1e_5` failures. The final Gate 2 table matches Step 9; in particular, `ucs-signed-hdr-alpha` and `zero-mask-fulcrum` are back to `6.055831909e-5`. Logs: `cref/step10b-threads1.log` and `cref/step10b-threads-default.log`. No fixture, test, tolerance, or trace tap was changed. No Git commands were run.
