@@ -32,3 +32,25 @@ GIMPLE process._omp_fn.1 (around 8950–9300) emits reciprocal white, different 
 
 Logs: `cref/gates-single.log`, `cref/gates-default.log`, `cref/validation-final.log`. The temporary Rust probes and generated large buffers were removed after verification; `cref/build.py` rebuilds and replays the C trace. A read-only git status was inadvertently included in the opening requirements read before the no-git rule was applied; no subsequent git operations or history changes occurred. Phase C remains the separate thread-banding, GPU re-gate and timing job.
 
+
+## Phase C (Luna high)
+
+**Verdict: stopped at the first failure in G.** T passes, and the CPU exact gates remain green. The GPU twin exceeds its existing measured darktable ΔE ceiling, so S timing was not run. No gate or tolerance was changed, and no WGSL was changed.
+
+### T — thread invariance
+
+`lx-op-colorequal` now uses `lx-par::par_bands_mut` for the pixel-independent finish stage. Each band computes its pixel index from the global band start. Gaussian and guided-filter operations remain full-frame because their neighborhoods cross band boundaries; any future tiling of those stages needs the filter's required halos. Added `tests/thread_invariance.rs`, which exercises the filtered path and compares output bits for serial (`LX_THREADS=1`) and banded (unset) execution, including a repeated banded render.
+
+`cargo test --release --offline --test thread_invariance -- --test-threads=1` passed (1 test). The oracle gates were rerun serially in both modes with `cargo test --release --offline --test oracle -- --test-threads=1`: Gate 1 commit data and Gate 2 pixels passed in each mode; exactness remains unchanged.
+
+### G — GPU twin
+
+Ran the requested `cargo test -p lx-pipe --test gpu_twin --offline -- --test-threads=1 colorequal` from `luminexis/`. Fixture and corpus comparisons completed, including the unchanged LUT ceilings. The test failed at its existing aggregate ΔE assertion:
+
+`colorequal dE×100 max 4.270973e-1 > measured 3.579503e-1 + margin 5.000000e-2 (at colorequal corpus d750)`
+
+Aggregate CPU/GPU max absolute error was `1.118183136e-4`; the failing metric was aggregate ΔE versus the existing darktable measurement. The GPU-vs-darktable `dE_max_x100` corpus peak is `4.270973e-1`, while the gate's measured value is `3.579503e-1`. No ceiling was loosened. No WGSL change was attempted because this run is the stop point and the failing metric does not by itself identify an old-CPU departure.
+
+### S — timing
+
+Not run, per the stop-at-first-failure instruction. No benchmark scratch was recreated and no timing comparison against darktable's 297 ms OpenCL reference was collected.

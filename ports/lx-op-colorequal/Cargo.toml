@@ -7,6 +7,9 @@ edition = "2021"
 name = "lx_op_colorequal"
 path = "src/lib.rs"
 
+[dependencies]
+lx-par = { path = "../lx-par" }
+
 [[bin]]
 name = "colorequal-time"
 path = "src/bin/colorequal-time.rs"

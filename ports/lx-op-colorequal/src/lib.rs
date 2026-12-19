@@ -253,8 +253,15 @@ pub fn process(
         );
     }
 
-    for k in 0..npixels {
-        let mut hsb = [output[k * 4], output[k * 4 + 1], output[k * 4 + 2]];
+    // The finish stage is pixel independent. Keep its band coordinates global
+    // so each output lane indexes the matching full-frame scratch pixel. The
+    // guided filter and Gaussian passes above remain full-frame operations:
+    // their neighborhoods must be evaluated with the complete image (or with
+    // the corresponding halo if the filter is tiled in the future).
+    lx_par::par_bands_mut(output, 4, 1_024, |start, band| {
+      for (local, pixel) in band.chunks_exact_mut(4).enumerate() {
+        let k = start + local;
+        let mut hsb = [pixel[0], pixel[1], pixel[2]];
         hsb[0] += corrections[2 * k];
         let sat = hsb[1] * (1.0 + 2.0 * (corrections[2 * k + 1] - 1.0));
         let bri = hsb[2] * (1.0 + 8.0 * b_corrections[k]);
@@ -263,10 +270,11 @@ pub fn process(
         ucs::gamut_map(&mut hsb, &data.gamut_lut, white);
         let xyz = ucs::hsb_to_xyz(hsb, white);
         let rgb = ucs::dot_matrix(xyz, &output_m);
-        output[k * 4] = rgb[0];
-        output[k * 4 + 1] = rgb[1];
-        output[k * 4 + 2] = rgb[2];
-    }
+        pixel[0] = rgb[0];
+        pixel[1] = rgb[1];
+        pixel[2] = rgb[2];
+      }
+    });
     true
 }
 

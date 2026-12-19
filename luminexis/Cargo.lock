@@ -2564,6 +2564,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-channelmixerrgb"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-colorbalancergb"
 version = "0.1.0"
 dependencies = [
@@ -2573,6 +2580,9 @@ dependencies = [
 [[package]]
 name = "lx-op-colorequal"
 version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
 
 [[package]]
 name = "lx-op-colorin"
@@ -2631,6 +2641,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-toneequal"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-par"
 version = "0.1.0"
 dependencies = [
@@ -2647,6 +2664,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-op-agx",
  "lx-op-basecurve",
+ "lx-op-channelmixerrgb",
  "lx-op-colorbalancergb",
  "lx-op-colorequal",
  "lx-op-colorin",
@@ -2657,6 +2675,7 @@ dependencies = [
  "lx-op-sharpen",
  "lx-op-sigmoid",
  "lx-op-temperature",
+ "lx-op-toneequal",
  "pollster",
  "serde_json",
  "wgpu 24.0.5",
