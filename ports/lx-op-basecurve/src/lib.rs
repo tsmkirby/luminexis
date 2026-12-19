@@ -764,40 +764,33 @@ fn blur_row_h(input: &[f32], tmp_row: &mut [f32], j: usize, wd: usize, w: &[f32;
     }
 }
 
-/// Vertical pass, one column. `output` and `tmp` are the full images.
-/// Each column writes only `4 * (j * wd + i) + c`, so columns do not alias.
-unsafe fn blur_column_v(output: *mut f32, tmp: *const f32, i: usize, wd: usize, ht: usize, w: &[f32; 5]) {
-    for j in 0..2.min(ht) {
-        for jj in 0..5 {
-            let d = jj as i32 - 2;
-            let src = (-((j as i32) + d)).max((j as i32) + d) as usize;
-            let dst = 4 * (j * wd + i);
-            let s = 4 * (src * wd + i);
-            for c in 0..4 {
-                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
+/// Vertical pass, one output row. Each row reads the completed horizontal
+/// buffer and writes a disjoint output row. The five taps remain in source order.
+fn blur_row_v(tmp: &[f32], output_row: &mut [f32], j: usize, wd: usize, ht: usize, w: &[f32; 5]) {
+    for i in 0..wd {
+        for c in 0..4 {
+            let mut value = 0.0f32;
+            let segments = [
+                j < 2.min(ht),
+                (2..ht.saturating_sub(2)).contains(&j),
+                (ht.saturating_sub(2)..ht).contains(&j),
+            ];
+            for (segment, active) in segments.into_iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                for jj in 0..5 {
+                    let d = jj as i32 - 2;
+                    let v = j as i32 + d;
+                    let src = match segment {
+                        0 => (-v).max(v) as usize,
+                        1 => v as usize,
+                        _ => v.min(ht as i32 - (v - ht as i32 + 1)) as usize,
+                    };
+                    value += tmp[4 * (src * wd + i) + c] * w[jj];
+                }
             }
-        }
-    }
-    for j in 2..ht.saturating_sub(2) {
-        for jj in 0..5 {
-            let d = jj as i32 - 2;
-            let dst = 4 * (j * wd + i);
-            let s = 4 * (((j as i32 + d) as usize) * wd + i);
-            for c in 0..4 {
-                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
-            }
-        }
-    }
-    for j in ht.saturating_sub(2)..ht {
-        for jj in 0..5 {
-            let d = jj as i32 - 2;
-            let v = (j as i32) + d;
-            let src = v.min(ht as i32 - (v - ht as i32 + 1)) as usize;
-            let dst = 4 * (j * wd + i);
-            let s = 4 * (src * wd + i);
-            for c in 0..4 {
-                *output.add(dst + c) += *tmp.add(s + c) * w[jj];
-            }
+            output_row[4 * i + c] = value;
         }
     }
 }
@@ -819,13 +812,11 @@ fn gauss_blur(input: &[f32], output: &mut [f32], wd: usize, ht: usize) {
         }
     });
 
-    let n = 4 * wd * ht;
-    output[..n].fill(0.0);
-    let out_addr = output.as_mut_ptr() as usize;
-    let tmp_addr = tmp.as_ptr() as usize;
-    // Columns are disjoint. `tmp` is not written again. The two buffers do not alias.
-    lx_par::par_index(wd, 16, move |i| unsafe {
-        blur_column_v(out_addr as *mut f32, tmp_addr as *const f32, i, wd, ht, &w);
+    let row_floats = wd * 4;
+    lx_par::par_bands_mut(&mut output[..row_floats * ht], row_floats, 1, |j0, band| {
+        for (r, output_row) in band.chunks_exact_mut(row_floats).enumerate() {
+            blur_row_v(&tmp, output_row, j0 + r, wd, ht, &w);
+        }
     });
 }
 
@@ -833,18 +824,22 @@ fn gauss_blur(input: &[f32], output: &mut [f32], wd: usize, ht: usize) {
 /// samples at even-even sites, zero elsewhere, then the same blur.
 fn gauss_expand(input: &[f32], fine: &mut [f32], wd: usize, ht: usize) {
     let cw = (wd - 1) / 2 + 1;
-    for v in fine[..4 * wd * ht].iter_mut() {
-        *v = 0.0;
-    }
-    for j in (0..ht).step_by(2) {
-        for i in (0..wd).step_by(2) {
-            let dst = 4 * (j * wd + i);
-            let s = 4 * ((j / 2) * cw + i / 2);
-            for c in 0..4 {
-                fine[dst + c] = FOUR * input[s + c];
+    let row_floats = wd * 4;
+    lx_par::par_bands_mut(&mut fine[..row_floats * ht], row_floats, 1, |j0, band| {
+        for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
+            let j = j0 + r;
+            row.fill(0.0);
+            if j % 2 == 0 {
+                for i in (0..wd).step_by(2) {
+                    let dst = 4 * i;
+                    let s = 4 * ((j / 2) * cw + i / 2);
+                    for c in 0..4 {
+                        row[dst + c] = FOUR * input[s + c];
+                    }
+                }
             }
         }
-    }
+    });
     // The DLL blurs through a scratch buffer, so the input must stay intact.
     let blurred = fine.to_vec();
     gauss_blur(&blurred, fine, wd, ht);
@@ -857,21 +852,26 @@ fn gauss_reduce(input: &[f32], coarse: &mut [f32], detail: Option<&mut [f32]>, w
     let ch = (ht - 1) / 2 + 1;
     let mut blurred = vec![0.0f32; 4 * wd * ht];
     gauss_blur(input, &mut blurred, wd, ht);
-    for j in 0..ch {
-        for i in 0..cw {
-            let dst = 4 * (j * cw + i);
-            let s = 4 * (2 * j * wd + 2 * i);
-            for c in 0..4 {
-                coarse[dst + c] = blurred[s + c];
+    let coarse_row_floats = cw * 4;
+    lx_par::par_bands_mut(&mut coarse[..coarse_row_floats * ch], coarse_row_floats, 1, |j0, band| {
+        for (r, row) in band.chunks_exact_mut(coarse_row_floats).enumerate() {
+            let j = j0 + r;
+            for i in 0..cw {
+                let s = 4 * (2 * j * wd + 2 * i);
+                row[4 * i..4 * i + 4].copy_from_slice(&blurred[s..s + 4]);
             }
         }
-    }
+    });
     if let Some(detail) = detail {
         gauss_expand(coarse, detail, wd, ht);
-        let n = wd * ht * 4;
-        lx_par::zip_chunks_mut(&input[..n], &mut detail[..n], 4_096, |src, dst| {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d = *s - *d;
+        let row_floats = wd * 4;
+        lx_par::par_bands_mut(&mut detail[..row_floats * ht], row_floats, 1, |j0, band| {
+            for (r, dst_row) in band.chunks_exact_mut(row_floats).enumerate() {
+                let start = (j0 + r) * row_floats;
+                let src_row = &input[start..start + row_floats];
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = *src - *dst;
+                }
             }
         });
     }

@@ -39,4 +39,28 @@ Both Rust runs reproduce all 73 defined RGB buffers and every alpha lane on all 
 
 To repeat the detailed trace, set LX_CREF_MODE=trace, LX_TRACE_PIXEL=24799, OMP_NUM_THREADS=32, and LX_TRACE_FILE to a fresh file in cref; run replay.py fusion-1-bias-0-stops-0.01. Repeat with OMP_NUM_THREADS=1 and a separate fresh file, then run compare_trace.py <one-thread file> <32-thread file>. Trace files append records, so use new names. The 1-thread C replay deliberately exposes the historical difference; the Rust port reproduces the 32-way oracle independently of LX_THREADS.
 
-**Phase B PASS on all defined data.** No Phase C work performed.
+**Phase B PASS on all defined data.**
+
+## Phase C - threading (Luna)
+
+Threaded the remaining basecurve image passes through `lx-par`. Pointwise curve application, feature calculation, fusion weights, per-level combination/normalization, and reconstruction use pixel bands. Gaussian horizontal blur, vertical blur, reduction sampling, expansion, and Laplacian subtraction use disjoint output-row bands. The vertical blur now schedules output rows instead of columns; every output lane still reads the fixed input buffer and accumulates the same five taps in the same order. Small-height edge segments retain the source's overlapping accumulation behavior.
+
+The Phase B fusion-weight formula was not changed. Each pixel's left/right-associated norm is still selected from its pixel index in the fixed 32-logical-partition oracle schedule, independent of `LX_THREADS` and actual worker assignment. Exposure iteration and accumulation into `comb` remain serial because they are order-dependent floating-point reductions. Commit-time curve fitting and LUT construction also remain serial because their recurrences depend on earlier values.
+
+Added `tests/thread_invariance.rs`. Its single test renders all 74 fixtures once with `LX_THREADS=1` and once with `LX_THREADS` unset, then compares every output `f32::to_bits()` value. Both configurations run in the same test because `LX_THREADS` is process-wide. The existing exact oracle and alpha gates were not relaxed.
+
+Added `examples/bench.rs`, which uses the captured full-resolution fixture inputs and parameters, overriding only the fusion flag to measure both modes. It performs one warm-up and five timed runs per configuration. Results on this 32-worker host:
+
+| Full-resolution fixture | Fusion | Pooled p50 / min | `LX_THREADS=1` p50 / min |
+|---|---:|---:|---:|
+| Leica M10, 5976×3984 | off | 18.25 / 18.02 ms | 137.81 / 121.63 ms |
+| Leica M10, 5976×3984 | on | 2916.65 / 2877.29 ms | 9216.82 / 9102.93 ms |
+| Nikon Z6 II, 6064×4040 | off | 19.36 / 18.96 ms | 149.95 / 109.52 ms |
+| Nikon Z6 II, 6064×4040 | on | 2994.65 / 2972.33 ms | 9017.20 / 8884.46 ms |
+
+Acceptance runs:
+- `LX_THREADS=1 cargo test --offline --release --manifest-path ports/lx-op-basecurve/Cargo.toml -- --quiet --test-threads=1`: all 5 oracle tests and the thread-invariance test passed (`cref/thread-gate-single.log`).
+- `LX_THREADS` unset, same Cargo command: all 5 oracle tests and the thread-invariance test passed (`cref/thread-gate-default.log`).
+- `cargo run --offline --release --manifest-path ports/lx-op-basecurve/Cargo.toml --example bench`: completed for both full-resolution fixtures and both fusion settings (`cref/thread-bench.log`).
+
+**Phase C threading and invariance PASS.**
