@@ -1,8 +1,7 @@
 import sys, struct, shutil, pathlib, statistics
-sys.path.insert(0, r'C:/Users/tsmki/AppData/Local/Temp/claude/ff880137324c2f54/b3604184-b6e5-4642-8a0b-9a7b4f1e0e71/scratchpad/'); sys.path.insert(0, 'C:/Dev/LUMINEXIS/bench')
 import importlib.util
-spec = importlib.util.spec_from_file_location('h', r'C:/Users/tsmki/AppData/Local/Temp/claude/ff880137324c2f54/b3604184-b6e5-4642-8a0b-9a7b4f1e0e71/scratchpad/p465_filmic.py')
-src = open(r'C:/Users/tsmki/AppData/Local/Temp/claude/ff880137324c2f54/b3604184-b6e5-4642-8a0b-9a7b4f1e0e71/scratchpad/p465_filmic.py').read().split('make_xmp(dt_bench.XMP / OFF')[0]
+spec = importlib.util.spec_from_file_location('h', 'C:/Dev/LUMINEXIS/bench/p465_filmic.py')
+src = open('C:/Dev/LUMINEXIS/bench/p465_filmic.py').read().split('make_xmp(dt_bench.XMP / OFF')[0]
 ns = {}; exec(src, ns)
 FIELDS, make_xmp, dt_bench = ns['FIELDS'], ns['make_xmp'], ns['dt_bench']
 def blob(recon, thr):
@@ -13,7 +12,7 @@ for r in (0, 1):
     make_xmp(dt_bench.XMP / f'p465f_{r}.xmp', [('filmicrgb', 6, blob(r, THR))])
 _u = pathlib.Path.unlink
 def unlink(self, *a, **k):
-    if self.suffix == '.tif' and self.name.endswith('_0.tif'): shutil.copyfile(self, r'C:/Users/tsmki/AppData/Local/Temp/claude/ff880137324c2f54/b3604184-b6e5-4642-8a0b-9a7b4f1e0e71/scratchpad/' + self.name)
+    if self.suffix == '.tif' and self.name.endswith('_0.tif'): shutil.copyfile(self, dt_bench.OUT.parent / ('keep-' + self.name))
     return _u(self, *a, **k)
 pathlib.Path.unlink = unlink
 for ocl in (False, True):
