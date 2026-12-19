@@ -176,3 +176,27 @@ Luna is about 20× cheaper per token than Sol and gets about 20× the Plus messa
 5. **Opus writes the step specs, verifies by re-running the gate, commits,** and never reads raw logs.
 6. **Effort:** every Codex launch passes `-c model_reasoning_effort=low|medium` (never high).
 7. **Record the model per step** in the task result, so cost per module can be reviewed.
+
+### Token efficiency, measured from our own runs (2026-12-19)
+"Tokens used" per Codex run, from `docs/tasks/*.log`:
+
+| Model (effort) | Runs | Median tokens | Mean | Approx. cost per median run* |
+|---|---:|---:|---:|---:|
+| Luna (medium) | 19 | 69,520 | 74,207 | ~$0.01–0.03 |
+| Terra (medium; one at high) | 5 | 32,243 | 48,635 | ~$0.05–0.25 |
+| Sol (medium) | 24 | 195,504 | 206,342 | ~$0.60–1.20 |
+
+\*At the published API rates; most tokens are cached input, so real cost sits at the low end. Codex plan allowances
+scale similarly: Luna gets about 20× Sol's messages.
+
+- **A median Sol run costs about 40–60 median Luna runs.**
+- **Where Luna fell short was finishing, not tokens.** It stopped after the easy half of multi-step tasks (P4-59,
+  P4-60) and wrote thin dossiers (P4-32, P4-46).
+- **Owner hypothesis: Luna at high effort is where it pays.** There is no high-effort Luna run on record yet. An A/B
+  test is under way: P4-62 step 1 runs at medium, step 2 at **high**. We compare tokens, wall time and whether the
+  acceptance check passes first time. The default is set from the result.
+
+### Cursor returns on 2026-12-22
+- **DeepSeek V4.1 Flash** (cheap, host execution) takes runner-heavy steps again: captures, test loops, speed passes.
+- **Grok** takes evidence-heavy numerics again (shipped-object lowering), in Sol's place.
+- Sol then drops to reviews and decisions only.
