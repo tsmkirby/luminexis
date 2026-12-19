@@ -183,7 +183,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
 | Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
-| rgbcurve | **not exact**: its own 1e-5 gate fails; next in the parity order |
+| rgbcurve | **bit-exact on the CPU**: 30/30 committed LUT snapshots and 26/26 pixel cases at tolerance 0, both thread modes (Sol P4-63); GPU twin re-gate next |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |

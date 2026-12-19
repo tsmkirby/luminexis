@@ -14,7 +14,8 @@ pub struct Node {
     pub y: f32,
 }
 
-/// darktable `curve_type`: 0 Catmull-Rom, 1 monotone Hermite, 2 cubic spline.
+/// Port-local enum tags. Darktable history maps 0 to cubic, 1 to Catmull-Rom,
+/// and 2 to monotone Hermite. Decode history explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum CurveType {
@@ -84,9 +85,10 @@ impl Default for Params {
     }
 }
 
-/// Profile data for the linear Rec.2020 working space.
+/// Profile data for the working space. The default is the captured linear Rec.2020 profile.
 /// `luminance` corresponds to row 1 of `matrix_in`. If `input_trc` is set, each
-/// channel is linearized by its 65536-sample LUT (with the provided power fit above 1).
+/// channel is linearized by its sampled LUT (with the provided power fit above 1).
+/// A negative first sample marks a linear channel. Output TRCs use the same convention.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkProfile {
     pub luminance: [f32; 3],
@@ -94,19 +96,23 @@ pub struct WorkProfile {
     pub matrix_out: [[f32; 3]; 3],
     pub input_trc: Option<[Vec<f32>; 3]>,
     pub trc_unbounded: [[f32; 3]; 3],
+    pub output_trc: Option<[Vec<f32>; 3]>,
+    pub output_trc_unbounded: [[f32; 3]; 3],
 }
 impl Default for WorkProfile {
     fn default() -> Self {
         Self {
             // darktable's linear Rec.2020 work profile is an LCMS-built ICC profile: Rec.2020 primaries with a D65
-            // white, colorants Bradford-adapted to the D50 PCS and stored as s15.16. matrix_in is RGB -> XYZ(D50);
+            // white, colorants Bradford-adapted to the D50 PCS and captured in p463. matrix_in is RGB -> XYZ(D50);
             // dt_ioppr_get_rgb_matrix_luminance uses its row 1. (The textbook D65 row 0.2627/0.6780/0.0593 is wrong
             // here.) matrix_out is its inverse.
-            luminance: [0.279037476, 0.675338745, 0.0456085205],
-            matrix_in: [[0.673477173, 0.165664673, 0.125045776], [0.279037476, 0.675338745, 0.0456085205], [-0.00193786621, 0.0299835205, 0.796844482]],
-            matrix_out: [[1.64722973, -0.393599073, -0.235965302], [-0.682610016, 1.64761775, 0.0128156642], [0.0296910662, -0.0629534673, 1.25389395]],
+            luminance: [0.27904054522514343, 0.6753473281860352, 0.04561210051178932],
+            matrix_in: [[0.6734747886657715, 0.16567546129226685, 0.12504972517490387], [0.27904054522514343, 0.6753473281860352, 0.04561210051178932], [-0.0019327097106724977, 0.029981441795825958, 0.7968512773513794]],
+            matrix_out: [[1.6472502946853638, -0.3936258554458618, -0.2359713762998581], [-0.682616651058197, 1.6476095914840698, 0.01281304843723774], [0.029678674414753914, -0.06294584274291992, 1.2538849115371704]],
             input_trc: None,
             trc_unbounded: [[1.0, 1.0, 1.0]; 3],
+            output_trc: None,
+            output_trc_unbounded: [[1.0; 3]; 3],
         }
     }
 }
@@ -120,13 +126,17 @@ struct LutCurve {
 fn estimate_exp(x: &[f32; 4], y: &[f32; 4]) -> [f32; 3] {
     let x0 = x[3];
     let y0 = y[3];
+    let inv_x0 = 1.0 / x0;
+    let inv_y0 = 1.0 / y0;
     let mut g = 0.0f32;
     let mut cnt = 0;
     for k in 0..3 {
-        let yy = y[k] / y0;
-        let xx = x[k] / x0;
+        let yy = y[k] * inv_y0;
+        let xx = x[k] * inv_x0;
         if yy > 0.0 && xx > 0.0 {
-            g += (y[k] / y0).ln() / (x[k] / x0).ln();
+            let term = yy.ln() / xx.ln();
+            // The shipped unrolled fit assigns the first term directly, preserving -0.
+            g = if k == 0 { term } else { g + term };
             cnt += 1;
         }
     }
@@ -135,7 +145,7 @@ fn estimate_exp(x: &[f32; 4], y: &[f32; 4]) -> [f32; 3] {
     } else {
         g = 1.0;
     }
-    [1.0 / x0, y0, g]
+    [inv_x0, y0, g]
 }
 #[inline]
 fn eval_exp(c: [f32; 3], x: f32) -> f32 {
@@ -157,9 +167,9 @@ fn spline_second(x: &[f32], y: &[f32]) -> Vec<f32> {
     for i in 1..n - 1 {
         let h0 = x[i] - x[i - 1];
         let h1 = x[i + 1] - x[i];
-        lower[i] = h0 / 6.0;
-        diag[i] = (h0 + h1) / 3.0;
-        upper[i] = h1 / 6.0;
+        lower[i] = (h0 as f64 * (1.0 / 6.0)) as f32;
+        diag[i] = ((x[i + 1] - x[i - 1]) as f64 * (1.0 / 3.0)) as f32;
+        upper[i] = (h1 as f64 * (1.0 / 6.0)) as f32;
         rhs[i] = (y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0;
     }
     for i in 1..n {
@@ -193,14 +203,14 @@ fn tangents(x: &[f32], y: &[f32], ty: CurveType) -> Vec<f32> {
         m[n - 1] = d[n - 2];
         return m;
     }
-    let mut m = vec![0.0; n];
+    let mut m = vec![0.0; n + 1];
     m[0] = d[0];
     m[n - 1] = d[n - 2];
     for i in 1..n - 1 {
         m[i] = (d[i - 1] + d[i]) * 0.5;
     }
-    for i in 0..n - 1 {
-        if d[i].abs() < 1e-6 {
+    for i in 0..n {
+        if d[i].abs() < 2.0 * f32::MIN_POSITIVE {
             m[i] = 0.0;
             m[i + 1] = 0.0;
         } else {
@@ -208,9 +218,9 @@ fn tangents(x: &[f32], y: &[f32], ty: CurveType) -> Vec<f32> {
             let b = m[i + 1] / d[i];
             let tau = a * a + b * b;
             if tau > 9.0 {
-                let q = 3.0 / tau.sqrt();
-                m[i] = q * a * d[i];
-                m[i + 1] = q * b * d[i];
+                let q = 3.0 * d[i];
+                m[i] = q * a / tau.sqrt();
+                m[i + 1] = q * b / tau.sqrt();
             }
         }
     }
@@ -227,29 +237,33 @@ fn interpolate(x: &[f32], y: &[f32], t: &[f32], ty: CurveType, v: f32) -> f32 {
     }
     let h = x[i + 1] - x[i];
     let dx = v - x[i];
+    // The shipped curve_tools TU evaluates the cubic in f64 and factors
+    // the Hermite weighted sum into endpoint and tangent contributions.
     if ty == CurveType::CubicSpline {
-        y[i] + dx
-            * ((y[i + 1] - y[i]) / h - (t[i + 1] / 6.0 + t[i] / 3.0) * h
-                + dx * (0.5 * t[i] + dx * ((t[i + 1] - t[i]) / (6.0 * h))))
+        let slope = ((y[i + 1] - y[i]) / h) as f64;
+        let h = h as f64;
+        let dx = dx as f64;
+        let bend = h * (t[i] as f64 * (1.0 / 3.0) + t[i + 1] as f64 * (1.0 / 6.0));
+        let cubic = (t[i + 1] - t[i]) as f64 * (1.0 / 6.0) / h;
+        (y[i] as f64 + dx * ((dx * cubic + 0.5 * t[i] as f64) * dx - bend + slope)) as f32
     } else {
         let u = dx / h;
         let u2 = u * u;
         let u3 = u * u2;
-        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
-        let h10 = u3 - 2.0 * u2 + u;
-        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h00 = (2.0 * u3 as f64 - 3.0 * u2 as f64 + 1.0) as f32;
+        let h10 = (u3 as f64 + u as f64 - 2.0 * u2 as f64) as f32;
+        let h01 = (3.0 * u2 as f64 - 2.0 * u3 as f64) as f32;
         let h11 = u3 - u2;
-        h00 * y[i] + h10 * h * t[i] + h01 * y[i + 1] + h11 * h * t[i + 1]
+        h * (t[i] * h10 + t[i + 1] * h11) + (y[i] * h00 + y[i + 1] * h01)
     }
 }
-fn make_curve(p: &Params, ch: usize) -> LutCurve {
+fn make_curve(p: &Params, ch: usize, profile: Option<&WorkProfile>) -> LutCurve {
     let n = (p.curve_num_nodes[ch] as usize).clamp(2, MAX_NODES);
     let mut x: Vec<f32> = (0..n).map(|i| p.curve_nodes[ch][i].x).collect();
     let mut y: Vec<f32> = (0..n).map(|i| p.curve_nodes[ch][i].y).collect();
-    if p.compensate_middle_grey {
-        let profile = WorkProfile::default();
-        for v in &mut x { *v = uncompensate_middle_grey(*v, &profile); }
-        for v in &mut y { *v = uncompensate_middle_grey(*v, &profile); }
+    if let Some(profile) = profile.filter(|_| p.compensate_middle_grey) {
+        for v in &mut x { *v = uncompensate_middle_grey(*v, profile); }
+        for v in &mut y { *v = uncompensate_middle_grey(*v, profile); }
     }
     let ty = p.curve_type[ch];
     let tan = tangents(&x, &y, ty);
@@ -260,9 +274,9 @@ fn make_curve(p: &Params, ch: usize) -> LutCurve {
     let res = 1.0f32 / (LUT_SIZE as f32 - 1.0);
     let out_max = 65535.0f32;
     let first_x = (x[0] * (LUT_SIZE as f32 - 1.0)) as i32;
-    let first_y = (y[0] * out_max) as i32;
+    let first_y = (y[0] * out_max) as i32 as u16 as i32;
     let last_x = (x[n - 1] * (LUT_SIZE as f32 - 1.0)) as i32;
-    let last_y = (y[n - 1] * out_max) as i32;
+    let last_y = (y[n - 1] * out_max) as i32 as u16 as i32;
     let (min_y, max_y) = (0i32, out_max as i32);
     for i in 0..LUT_SIZE {
         let s = if (i as i32) < first_x {
@@ -270,7 +284,7 @@ fn make_curve(p: &Params, ch: usize) -> LutCurve {
         } else if (i as i32) > last_x {
             last_y
         } else {
-            let v = (interpolate(&x, &y, &tan, ty, i as f32 * res) * out_max + 0.5) as i32;
+            let v = ((interpolate(&x, &y, &tan, ty, i as f32 * res) * out_max) as f64 + 0.5) as i32;
             v.clamp(min_y, max_y)
         };
         table[i] = s as f32 * (1.0 / 65536.0);
@@ -289,10 +303,14 @@ fn make_curve(p: &Params, ch: usize) -> LutCurve {
 // darktable's middle-grey scale uses the Rec.2020 RGB -> XYZ -> Lab L* transfer.
 fn uncompensate_middle_grey(v: f32, p: &WorkProfile) -> f32 {
     // dt_Lab_to_XYZ followed by the profile's XYZ D50 -> RGB matrix.
-    let fy = (100.0 * v + 16.0) / 116.0;
-    let f = |t: f32| if t.powi(3) > 216.0 / 24389.0 { t.powi(3) } else { (116.0 * t - 16.0) / (24389.0 / 27.0) };
-    let xyz = [0.9642 * f(fy), f(fy), 0.8251 * f(fy)];
-    p.matrix_out[0][0] * xyz[0] + p.matrix_out[0][1] * xyz[1] + p.matrix_out[0][2] * xyz[2]
+    let fy = (100.0 * v + 16.0) * (1.0 / 116.0);
+    let f = if fy > 0.20689655172413796 { fy * (fy * fy) } else { (116.0 * fy - 16.0) * 0.0011070563923567533 };
+    let xyz = [0.9642 * f, f, 0.8249 * f];
+    let r = (p.matrix_out[0][0] * xyz[0] + p.matrix_out[0][1] * xyz[1]) + p.matrix_out[0][2] * xyz[2];
+    match &p.output_trc {
+        Some(luts) => apply_trc(r, &luts[0], p.output_trc_unbounded[0]),
+        None => r,
+    }
 }
 #[inline]
 fn apply(c: &LutCurve, x: f32) -> f32 {
@@ -302,25 +320,29 @@ fn apply(c: &LutCurve, x: f32) -> f32 {
         eval_exp(c.exp, x)
     }
 }
+fn apply_trc(v: f32, lut: &[f32], coeff: [f32; 3]) -> f32 {
+    if lut[0] < 0.0 { return v; }
+    if v >= 1.0 { return eval_exp(coeff, v); }
+    let ft = (v * (lut.len() - 1) as f32).clamp(0.0, (lut.len() - 1) as f32);
+    let t = (ft as usize).min(lut.len() - 2);
+    // GCC reassociates 1 - (ft - t) as t + (1 - ft).
+    lut[t] * (t as f32 + (1.0 - ft)) + lut[t + 1] * (ft - t as f32)
+}
 fn profile_luminance(rgb: &[f32], p: &WorkProfile) -> f32 {
     let mut lin = [rgb[0], rgb[1], rgb[2]];
     if let Some(luts) = &p.input_trc {
-        for c in 0..3 {
-            lin[c] = if rgb[c] < 1.0 {
-                let i = ((rgb[c] * 65535.0) as i32).clamp(0, 65535) as usize;
-                luts[c][i]
-            } else {
-                eval_exp(p.trc_unbounded[c], rgb[c])
-            };
-        }
+        for c in 0..3 { lin[c] = apply_trc(rgb[c], &luts[c], p.trc_unbounded[c]); }
     }
     p.matrix_in[1][0] * lin[0] + p.matrix_in[1][1] * lin[1] + p.matrix_in[1][2] * lin[2]
 }
-fn norm(rgb: &[f32], mode: PreserveColors, profile: &WorkProfile) -> f32 {
+fn norm(rgb: &[f32], mode: PreserveColors, profile: Option<&WorkProfile>) -> f32 {
     match mode {
-        PreserveColors::Luminance => profile_luminance(rgb, profile),
+        PreserveColors::Luminance => match profile {
+            Some(p) => profile_luminance(rgb, p),
+            None => rgb[0] * 0.2225045 + rgb[1] * 0.7168786 + rgb[2] * 0.0606169,
+        },
         PreserveColors::Max => rgb[0].max(rgb[1]).max(rgb[2]),
-        PreserveColors::Average => (rgb[0] + rgb[1] + rgb[2]) / 3.0,
+        PreserveColors::Average => (rgb[0] + rgb[1] + rgb[2]) * (1.0 / 3.0),
         PreserveColors::Sum => rgb[0] + rgb[1] + rgb[2],
         PreserveColors::Norm => (rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2]).sqrt(),
         PreserveColors::Power => {
@@ -329,7 +351,7 @@ fn norm(rgb: &[f32], mode: PreserveColors, profile: &WorkProfile) -> f32 {
             let b = rgb[2] * rgb[2];
             (rgb[0] * r + rgb[1] * g + rgb[2] * b) / (r + g + b)
         }
-        PreserveColors::None => (rgb[0] + rgb[1] + rgb[2]) / 3.0,
+        PreserveColors::None => (rgb[0] + rgb[1] + rgb[2]) * (1.0 / 3.0),
     }
 }
 
@@ -341,8 +363,12 @@ pub struct CurveSample {
 
 /// The three channel LUTs `process` builds. The GPU twin uploads these and does the lookup.
 pub fn commit_curves(p: &Params) -> [CurveSample; 3] {
+    commit_curves_with_profile(p, Some(&WorkProfile::default()))
+}
+
+pub fn commit_curves_with_profile(p: &Params, profile: Option<&WorkProfile>) -> [CurveSample; 3] {
     [0, 1, 2].map(|ch| {
-        let curve = make_curve(p, ch);
+        let curve = make_curve(p, ch, profile);
         CurveSample { table: curve.table, exp: curve.exp }
     })
 }
@@ -356,13 +382,24 @@ pub fn process(
     params: &Params,
     work_profile: &WorkProfile,
 ) -> Vec<f32> {
+    process_with_profile(input, w, h, params, Some(work_profile))
+}
+
+/// Process with an optional working profile, as in darktable?s pixelpipe.
+pub fn process_with_profile(
+    input: &[f32],
+    w: usize,
+    h: usize,
+    params: &Params,
+    work_profile: Option<&WorkProfile>,
+) -> Vec<f32> {
     if input.len() != w.saturating_mul(h).saturating_mul(4) {
         return Vec::new();
     }
     let curves = [
-        make_curve(params, 0),
-        make_curve(params, 1),
-        make_curve(params, 2),
+        make_curve(params, 0, work_profile),
+        make_curve(params, 1, work_profile),
+        make_curve(params, 2, work_profile),
     ];
     let mut out = vec![0.0; input.len()];
     lx_par::par_bands_mut(&mut out, 4, 1_024, |i0, band| {

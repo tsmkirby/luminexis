@@ -69,9 +69,9 @@ fn p463_gate1_committed_luts_tolerance_zero() {
     for case in cases {
         let name = case.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = fs::read(case.join("piece.bin")).unwrap();
-        let (start, _profile) = profile_from_piece(&bytes);
+        let (start, profile) = profile_from_piece(&bytes);
         let params = params_from_blob(&fs::read(case.join("params.bin")).unwrap());
-        let got = lx_op_rgbcurve::commit_curves(&params);
+        let got = lx_op_rgbcurve::commit_curves_with_profile(&params, profile.as_ref());
         let mut actual = Vec::new();
         let mut expected = Vec::new();
         for ch in 0..3 {
@@ -117,17 +117,12 @@ fn p463_gate2_cpu_pixels_tolerance_zero() {
         }
         let bytes = fs::read(case.join("piece.bin")).unwrap();
         let (_start, profile) = profile_from_piece(&bytes);
-        if profile.is_none() {
-            skipped.push(format!("{name} (profileless work profile unsupported by port API)"));
-            continue;
-        }
-        let profile = profile.unwrap();
         let input = read_f32(case.join("in.f32"));
         let expected = read_f32(case.join("out.f32"));
         let (w, h) = capture_dimensions(&capture);
         assert_eq!(input.len(), w * h * 4, "{name}: input size");
         let params = params_from_blob(&fs::read(case.join("params.bin")).unwrap());
-        let got = process(&input, w, h, &params, &profile);
+        let got = lx_op_rgbcurve::process_with_profile(&input, w, h, &params, profile.as_ref());
         let res = residual(&got, &expected);
         println!("p463 gate2 {name}: max_abs={:.9e} differing_lanes={} worst_lane={}", res.max_abs, res.differing, res.worst);
         if res.differing != 0 { failures.push(format!("{name}: {res:?}")); }
@@ -176,7 +171,9 @@ fn profile_from_piece(bytes: &[u8]) -> (usize, Option<WorkProfile>) {
     assert!(lutsize <= 65_536, "invalid serialized profile LUT size {lutsize}");
     let mut unbounded = [[0.0; 3]; 3];
     for m in [&mut unbounded] { for row in m.iter_mut() { for v in row.iter_mut() { *v = read_f32_at(bytes, at); at += 4; } } }
-    at += 36; // output unbounded coefficients are not used by rgbcurve input luminance.
+    let mut output_unbounded = [[0.0; 3]; 3];
+    for row in &mut output_unbounded { for v in row { *v = read_f32_at(bytes, at); at += 4; } }
+    let mut output_luts: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::new());
     let mut input_luts: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::new());
     for ch in 0..3 {
         let first = read_f32_at(bytes, at);
@@ -184,11 +181,12 @@ fn profile_from_piece(bytes: &[u8]) -> (usize, Option<WorkProfile>) {
         input_luts[ch] = (0..n).map(|i| read_f32_at(bytes, at + i * 4)).collect(); at += n * 4;
         let first = read_f32_at(bytes, at);
         let n = if first < 0.0 { 1 } else { lutsize };
-        at += n * 4; // output TRC
+        output_luts[ch] = (0..n).map(|i| read_f32_at(bytes, at + i * 4)).collect(); at += n * 4;
     }
     let profile = WorkProfile {
         luminance: matrix_in[1], matrix_in, matrix_out,
         input_trc: nonlinear.then_some(input_luts), trc_unbounded: unbounded,
+        output_trc: nonlinear.then_some(output_luts), output_trc_unbounded: output_unbounded,
     };
     (at, Some(profile))
 }
