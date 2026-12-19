@@ -47,3 +47,62 @@ Final fresh-target `cargo test --offline --release --manifest-path ports/lx-op-t
 Linkage proof (`cref/native-linkage.log`): `ar t` on the fresh release rlib lists Rust metadata and six Rust codegen objects only. `nm -A` finds zero darktable or OpenMP/bridge symbol matches. `objdump -p` on the pixel-test executable shows Windows/UCRT imports and no darktable or libgomp library. Fresh target has no Gaussian, kernels or solve_like objects, `.lib` or `.dll` artifacts. Shipping `build.rs` is absent.
 
 The original and intermediate libgomp-backed runs sometimes hung after the harness reported success. A few early hung processes remained visible because Windows denied terminating them from a later sandbox command. The final native runs terminated normally without that dependency. No git commands, GUI windows or edits outside the permitted paths were used.
+
+## Phase C - GPU twin (Sol)
+
+The existing P4-44 toneequal multi-pass implementation in `lx-pipe` provides the starting point, including stage order 24.0 and LUT bin-edge correction. The native CPU arithmetic remains untouched. Source comparison with `guided.rs` and `gauss.rs` identifies resampling weight association, variance denominator association, EIGF blending association and Gaussian coefficient/recurrence differences. GPU changes align these with the native lowering and use the existing NoContraction SPIR-V path where available.
+
+### Fixture gate
+
+The initial GPU comparison exposed the malformed zero-feathering history (max abs 0.0548887), which is sensitive to SSE packed reciprocal special cases. The twin now uploads the existing Intel RCP/RSQRT tables and selects the packed/scalar lane according to the CPU's 32 virtual OpenMP chunks. The Gaussian uses the two lane-specific shipped recurrence associations and native coefficient association. Quantization uses CPU-derived transition edges and UCRT exp2 values for sampling >= 0.01, with the arithmetic shader fallback for smaller values. The LUT application uses the GPU log2 as a seed and the existing CPU bin edges to correct the index.
+
+The remaining residual after the association and estimate fixes was 4.1389465e-4 / 13,888 ULP in `eigf-full-contrast`. Replacing native GPU f32 sqrt with f64 sqrt rounded back to f32 at the CPU scalar sqrtss sites reduced every fixture to bit equality. The source of that residual was GPU sqrt rounding amplified through EIGF's iterative variance/covariance calculation and discrete correction LUT bins. This yields a proposed fixture ceiling of **0 max abs / 0 ULP** on the verified Vulkan RTX 4090 path. The WGSL fallback uses the same operations; its independent adapter portability gate remains unmeasured. No existing test or tolerance was changed.
+
+`tests/toneequal_twin.rs` shares the CPU fixture parser, processes all 22 cases through the native CPU port and GPU, and checks both absolute and ULP ceilings. Per-fixture results (max abs / max ULP):
+
+- all-parameter-maxima: 0 / 0
+- all-parameter-minima: 0 / 0
+- bad-feathering-zero: 0 / 0
+- basic-all-bound-min: 0 / 0
+- basic-highlights-whites-max: 0 / 0
+- basic-shadows-blacks-max: 0 / 0
+- defaults: 0 / 0
+- eigf-average: 0 / 0
+- eigf-full-contrast: 0 / 0
+- guided-average: 0 / 0
+- guided-full-contrast: 0 / 0
+- legacy-v1: 0 / 0
+- lut-boundaries-and-alpha: 0 / 0
+- none-and-luminance-estimators_method0: 0 / 0
+- none-and-luminance-estimators_method1: 0 / 0
+- none-and-luminance-estimators_method2: 0 / 0
+- none-and-luminance-estimators_method3: 0 / 0
+- none-and-luminance-estimators_method4: 0 / 0
+- none-and-luminance-estimators_method5: 0 / 0
+- none-and-luminance-estimators_method6: 0 / 0
+- radius-and-iteration-extremes: 0 / 0
+- roi-tile-seam: 0 / 0
+
+Overall 22/22, 2,030,200 RGBA lanes: 0 / 0.
+
+### Performance and integration
+
+Darktable-free ignored `toneequal_fixture_timing` uses the saved full-size Leica M10 linear RGBA Filmic capture (5976x3984), matching the P4-67 timing params (+1 EV deep blacks/blacks/shadows, otherwise defaults). GPU timestamps cover every dispatch, with upload and commit outside the timed interval. RTX 4090 Vulkan, one discarded warmup plus five samples:
+
+| details | p50 ms | sorted samples ms | darktable best ms |
+| --- | ---: | --- | ---: |
+| EIGF (4) | 6.450 | 5.503, 5.522, 6.450, 6.522, 37.640 | 78 |
+| GUIDED (2) | 5.894 | 5.873, 5.885, 5.894, 6.834, 6.857 | 74 |
+| AVG_GUIDED (1) | 5.954 | 5.949, 5.951, 5.954, 6.689, 6.853 | not separately measured |
+
+The GPU stage keeps its existing iop order (24.0, after exposure and before colorin), and now has a matching `disable_toneequal` method with suffix invalidation. A new per-frame enable/disable/re-enable regression test checks that the stage is dirty on each transition and restores the prior output. `gpu_bench` includes a toneequal line for each of the three configurations; it was not executed as requested. The live app's existing working-space prefix qualification in `lx-app/worker/hybrid.rs` is separate from the `lx-pipe` graph and still restricts the app's GPU routing; this work supplies the toneequal stage for that integration.
+
+### Full lx-pipe suite
+
+`cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe -- --test-threads=1` ran all binaries: 21 unit, 3 Filmic, 16 GPU-twin, 2 live bridge, and 2 toneequal tests passed (44 total, 3 ignored benchmark tests, zero failures; doc tests 0). The live original-file hash assertions passed. The PowerShell redirected command wrapper returned status 1 while every Cargo test harness reported `ok`; the log includes the existing unused `rcpss_pos` warning as a PowerShell NativeCommandError and the Lensfun database warning. Full transcript: `luminexis/target/P4-67-lx-pipe-suite.log`. The ignored toneequal timing was run separately, yielding the results above. No git commands, original-photo writes, GUI windows or CPU port edits.
+
+## Opus verification (2026-12-19) — P4-67 PASS
+
+lx-pipe 44/44 (+3 ignored timing harnesses); toneequal 11/11. Gate is 0 abs / 0 ULP over 22 fixtures (GPU dispatch
+confirmed in eval_toneequal). gpu_bench stage GPU p50, full res, details 4/2/1: M10 5.263/5.617/6.199 ms, D750
+5.862 (d2)/5.906 (d1), Z6 II 5.412/6.432/5.934, R6 4.672/5.143/5.959. darktable best (CPU) M10 78 / 74 ms.

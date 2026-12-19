@@ -114,6 +114,21 @@ fn main() {
             base_ms.sort_by(f64::total_cmp);
             println!("  basecurve fusion=2 p50 {:.3} ms",base_ms[2]);
             pipe.set_basecurve(&lx_op_basecurve::Params::default()).unwrap();
+            for details in [lx_op_toneequal::details::EIGF, lx_op_toneequal::details::GUIDED, lx_op_toneequal::details::AVG_GUIDED] {
+                let mut tone = lx_op_toneequal::Params { details, deep_blacks: 1.0, blacks: 1.0, shadows: 1.0, ..Default::default() };
+                let mut tone_ms = Vec::new();
+                for run in 0..6 {
+                    tone.shadows = f32::from_bits(1.0f32.to_bits() - (run % 2));
+                    pipe.set_toneequal(&tone, 1.0).unwrap();
+                    let report = pipe.run().unwrap();
+                    let elapsed = ms(report.stage_gpu.iter().find(|(s,_)| *s == Stage::ToneEqual).unwrap().1);
+                    if run != 0 { tone_ms.push(elapsed); }
+                }
+                tone_ms.sort_by(f64::total_cmp);
+                println!("  toneequal details={details} p50 {:.3} ms", tone_ms[2]);
+            }
+            pipe.disable_toneequal();
+            pipe.run().unwrap();
             let peak = pipe.memory();
             pipe.reclaim_idle();
             let steady = pipe.memory();

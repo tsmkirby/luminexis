@@ -44,11 +44,18 @@ pub fn load(path: &Path) -> Value {
 pub fn f32s(p: &Path) -> Vec<f32> {
     let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     assert_eq!(bytes.len() % 4, 0, "{} is not whole floats", p.display());
-    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
 }
 
 pub fn hex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect()
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
 }
 
 pub fn f32at(b: &[u8], o: usize) -> f32 {
@@ -61,7 +68,11 @@ pub fn i32at(b: &[u8], o: usize) -> i32 {
 
 /// The committed `factors` from `commit_data_hex`'s first run.
 pub fn captured_factors(v: &Value) -> [f32; 8] {
-    let (head, _) = v["commit_data_hex"].as_str().expect("commit_data_hex").split_once('|').unwrap();
+    let (head, _) = v["commit_data_hex"]
+        .as_str()
+        .expect("commit_data_hex")
+        .split_once('|')
+        .unwrap();
     let b = hex(head);
     assert_eq!(b.len(), 32, "the factors run is 32 bytes");
     core::array::from_fn(|i| f32at(&b, i * 4))
@@ -71,7 +82,11 @@ pub fn captured_factors(v: &Value) -> [f32; 8] {
 /// `(blending, feathering, contrast_boost, exposure_boost, quantization, smoothing, scale,
 /// radius, iterations, method, details)`.
 pub fn captured_slots(v: &Value) -> [u32; 11] {
-    let (_, tail) = v["commit_data_hex"].as_str().expect("commit_data_hex").split_once('|').unwrap();
+    let (_, tail) = v["commit_data_hex"]
+        .as_str()
+        .expect("commit_data_hex")
+        .split_once('|')
+        .unwrap();
     let b = hex(tail);
     assert_eq!(b.len(), 44, "the slots run is 44 bytes");
     core::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
@@ -81,10 +96,16 @@ pub fn captured_slots(v: &Value) -> [u32; 11] {
 pub fn params_of(v: &Value) -> Params {
     let p = &v["params"];
     let f = |name: &str, default: f32| -> f32 {
-        p.get(name).and_then(Value::as_f64).map(|x| x as f32).unwrap_or(default)
+        p.get(name)
+            .and_then(Value::as_f64)
+            .map(|x| x as f32)
+            .unwrap_or(default)
     };
     let i = |name: &str, default: i32| -> i32 {
-        p.get(name).and_then(Value::as_i64).map(|x| x as i32).unwrap_or(default)
+        p.get(name)
+            .and_then(Value::as_i64)
+            .map(|x| x as i32)
+            .unwrap_or(default)
     };
     let d = Params::default();
     Params {
@@ -136,11 +157,7 @@ pub fn roi(v: &Value) -> Roi {
 pub fn ulp_delta(a: f32, b: f32) -> i64 {
     fn key(x: f32) -> i64 {
         let i = x.to_bits() as i32 as i64;
-        if i < 0 {
-            i64::MIN / 2 - i
-        } else {
-            i
-        }
+        if i < 0 { i64::MIN / 2 - i } else { i }
     }
     key(b) - key(a)
 }

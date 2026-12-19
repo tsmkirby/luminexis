@@ -4,28 +4,36 @@
 //! `divss` on the CPU are f64-rounded in the shader; the gamut power is the
 //! precise entry only when the exponent is neither 0 nor 1. Toneequal uploads
 //! the committed LUT. The guided box mean keeps the port's running sum. The
-//! variance and EIGF blend divides are the rcpps sites, so those paths are a
-//! measured ceiling. Full Bradford and adaptation Last are refused.
+//! variance and EIGF blend use the oracle Intel reciprocal/root tables and
+//! independently rounded operations. Full Bradford and adaptation Last are refused.
 
-use super::{bind_n, param_buffer, GpuPipe};
+use super::{GpuPipe, bind_n, param_buffer};
+use crate::gpu::GpuError;
 use crate::gpu::layout;
 use crate::gpu::plan::Stage;
 use crate::gpu::pool::IMAGE;
-use crate::gpu::GpuError;
 use bytemuck::Zeroable;
 use lx_op_channelmixerrgb::{
+    Adaptation, BRADFORD_LMS_TO_XYZ, CAT16_LMS_TO_XYZ, CommitContext, D50_XY, INVERSE_SQRT_3,
+    NORM_MIN, Params as CmParamsIn, Piece, Profiles, XYZ_TO_BRADFORD_LMS, XYZ_TO_CAT16_LMS,
     colormatrix_mul, colormatrix_transpose, commit_params as cm_commit, piece_at_process,
-    Adaptation, CommitContext, Params as CmParamsIn, Piece, Profiles, BRADFORD_LMS_TO_XYZ,
-    CAT16_LMS_TO_XYZ, D50_XY, INVERSE_SQRT_3, NORM_MIN, XYZ_TO_BRADFORD_LMS, XYZ_TO_CAT16_LMS,
 };
 use lx_op_toneequal::{
-    commit_params as te_commit, details, exp, exp2, method, Data as TeData, Params as TeParamsIn,
-    CONTRAST_FULCRUM, LUT_LEN, LUT_RESOLUTION, MAX_EV, MIN_EV, MIN_FLOAT,
+    CONTRAST_FULCRUM, Data as TeData, LUT_LEN, LUT_RESOLUTION, MAX_EV, MIN_EV, MIN_FLOAT,
+    Params as TeParamsIn, commit_params as te_commit, details, exp, exp2, method,
 };
 use std::{sync::OnceLock, time::Duration};
 
+#[allow(dead_code)]
+#[path = "../../../../../../ports/lx-op-filmicrgb/src/rcp_table.rs"]
+mod rcp_table;
+#[path = "../../../../../../ports/lx-op-filmicrgb/src/rsqrt_table.rs"]
+mod rsqrt_table;
+
 const CM_WGSL: &str = include_str!("../channelmixerrgb.wgsl");
 const TE_WGSL: &str = include_str!("../toneequal.wgsl");
+const QUANT_TABLE_CAPACITY: usize = 4096;
+const QUANT_TABLE_OFFSET: usize = 2 * LUT_LEN + 6144;
 const TE_MAX_ITERATIONS: i32 = 20;
 // Guided with quantization uses up to twelve passes per iteration, plus setup and apply.
 const TE_SLOTS: usize = TE_MAX_ITERATIONS as usize * 12 + 4;
@@ -138,9 +146,9 @@ struct TeGpu {
     coefp: f32,
     coefn: f32,
     gmin: f32,
-    pad1: f32,
-    pad2: f32,
-    pad3: f32,
+    scale_x: f32,
+    scale_y: f32,
+    quant_reciprocal: f32,
 }
 
 struct TonePipes {
@@ -264,13 +272,36 @@ impl CmTe {
         );
         let te_size = std::mem::size_of::<TeGpu>() as u64;
         let cm_size = std::mem::size_of::<CmGpu>() as u64;
-        let lut_bytes = (2 * LUT_LEN * std::mem::size_of::<f32>()) as u64;
+        let lut_bytes =
+            ((QUANT_TABLE_OFFSET + 2 * QUANT_TABLE_CAPACITY) * std::mem::size_of::<f32>()) as u64;
         let te_buf = (0..TE_SLOTS)
             .map(|_| param_buffer(device, "toneequal-params", te_size))
             .collect::<Vec<_>>();
         let cm_buf = param_buffer(device, "channelmixerrgb-params", cm_size);
         let lut = param_buffer(device, "toneequal-lut", lut_bytes);
-        queue.write_buffer(&lut, lut_bytes / 2, bytemuck::cast_slice(tone_lut_edges()));
+        queue.write_buffer(
+            &lut,
+            (LUT_LEN * 4) as u64,
+            bytemuck::cast_slice(tone_lut_edges()),
+        );
+        let mut estimates = Vec::with_capacity(6144);
+        for i in 0..2048 {
+            estimates.push(
+                rcp_table::rcpss(f32::from_bits(0x3f800000 | (i << 12))).to_bits() & 0x7fffff,
+            );
+        }
+        for exp in [127, 128] {
+            for i in 0..2048 {
+                let value = rsqrt_table::rsqrt(f32::from_bits((exp << 23) | (i << 12)));
+                let shift = (127 + ((exp + 1) & 1) as i32 - exp as i32) / 2;
+                estimates.push(value.to_bits().wrapping_sub((shift * 0x800000) as u32));
+            }
+        }
+        queue.write_buffer(
+            &lut,
+            (2 * LUT_LEN * 4) as u64,
+            bytemuck::cast_slice(&estimates),
+        );
         let dummy_ro = param_buffer(device, "cmte-dummy-ro", 256);
         let dummy_rw = param_buffer(device, "cmte-dummy-rw", 256);
         let dummy_dst = param_buffer(device, "cmte-dummy-dst", 256);
@@ -350,10 +381,45 @@ fn build_multi(
     let pipes = entries
         .iter()
         .map(|entry| {
+            let precise;
+            let module = if label == "toneequal"
+                && !matches!(*entry, "pack" | "mm_init")
+                && device
+                    .features()
+                    .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
+            {
+                // Gaussian only reads bounds after the atomic reduction pass.
+                // Naga cannot emit bounds-checked atomic loads in SPIR-V.
+                if matches!(*entry, "gauss_col" | "gauss_row") {
+                    let mut gauss_source = source
+                        .replace("array<atomic<u32>>", "array<u32>")
+                        .replace("atomicLoad(&mm[k * 2u])", "mm[k * 2u]")
+                        .replace("atomicLoad(&mm[k * 2u + 1u])", "mm[k * 2u + 1u]")
+                        .replace("atomicMin(&mm[k * 2u], bits);", "mm[k * 2u] = bits;")
+                        .replace(
+                            "atomicMax(&mm[k * 2u + 1u], bits);",
+                            "mm[k * 2u + 1u] = bits;",
+                        );
+                    // These stores belong to the unreachable mm_init entry point.
+                    for i in 0..8 {
+                        let value = if i % 2 == 0 { "bits" } else { "0u" };
+                        gauss_source = gauss_source.replace(
+                            &format!("atomicStore(&mm[{i}], {value});"),
+                            &format!("mm[{i}] = {value};"),
+                        );
+                    }
+                    precise = super::filmic::precise_shader(device, label, &gauss_source, entry);
+                } else {
+                    precise = super::filmic::precise_shader(device, label, source, entry);
+                }
+                &precise
+            } else {
+                &module
+            };
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
-                module: &module,
+                module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
@@ -502,12 +568,12 @@ fn gauss_zero(sigma: f32) -> [f32; 8] {
     let ema2 = exp(-2.0 * alpha);
     let b1 = -2.0 * ema;
     let b2 = ema2;
-    let k = ((1.0 - ema) * (1.0 - ema)) / (1.0 + (2.0 * alpha * ema) - ema2);
+    let k = ((1.0 - ema) * (1.0 - ema)) / (-((-2.0 * alpha) * ema) - ema2 + 1.0);
     let a0 = k;
-    let a1 = (k * (alpha - 1.0)) * ema;
-    let a2 = (k * (alpha + 1.0)) * ema;
+    let a1 = k * ((alpha - 1.0) * ema);
+    let a2 = k * ((alpha + 1.0) * ema);
     let a3 = (-k) * ema2;
-    let den = (1.0 + b1) + b2;
+    let den = b1 + (1.0 + b2);
     let coefp = (a0 + a1) / den;
     let coefn = (a2 + a3) / den;
     [a0, a1, a2, a3, b1, b2, coefp, coefn]
@@ -530,6 +596,7 @@ struct ToneGeom {
     blend: u32,
     filtered: bool,
     guided: bool,
+    quant_table: Vec<f32>,
 }
 
 fn tone_geom_from(
@@ -595,22 +662,47 @@ fn tone_geom_from(
         blend,
         filtered,
         guided,
+        quant_table: quant_table(data.quantization),
     })
 }
 
 fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
     let t = if v < hi { v } else { hi };
-    if t > lo {
-        t
-    } else {
-        lo
+    if t > lo { t } else { lo }
+}
+
+// CPU quantizer transition edges, including UCRT log2 rounding. Each pair is
+// the first f32 input and its clipped exp2 output. Tiny sampling falls back
+// to the arithmetic kernel to keep the table bounded.
+fn quant_table(sampling: f32) -> Vec<f32> {
+    if sampling < 0.01 || !sampling.is_finite() {
+        return Vec::new();
     }
+    let reciprocal = 1.0 / sampling;
+    let mut table = vec![0.0, exp2(-14.0)];
+    let mut lo = 1u32;
+    for level in ((-14.0 * reciprocal).floor() as i32 + 1)..=((2.0 * reciprocal).ceil() as i32) {
+        let mut hi = 0x7f7fffff;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if (lx_op_toneequal::log2(f32::from_bits(mid)) * reciprocal).floor() < level as f32 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        table.extend([
+            f32::from_bits(lo),
+            exp2(level as f32 * sampling).clamp(exp2(-14.0), 4.0),
+        ]);
+    }
+    table
 }
 
 fn te_base(g: &ToneGeom) -> TeGpu {
     let third = f32::from_bits(0x3eaa_aaab) * g.exposure_boost;
     TeGpu {
-        op: 0,
+        op: g.quant_table.len() as u32 / 2,
         width: g.width,
         height: g.height,
         stride: g.stride,
@@ -643,9 +735,9 @@ fn te_base(g: &ToneGeom) -> TeGpu {
         coefp: 0.0,
         coefn: 0.0,
         gmin: 10_000_000.0,
-        pad1: 0.0,
-        pad2: 0.0,
-        pad3: 0.0,
+        scale_x: 0.0,
+        scale_y: 0.0,
+        quant_reciprocal: 1.0 / g.quantization,
     }
 }
 
@@ -727,6 +819,14 @@ impl GpuPipe {
         }
         self.plan.set_key(Stage::ToneEqual, key);
         Ok(())
+    }
+
+    pub fn disable_toneequal(&mut self) {
+        if self.cmte.te_live {
+            self.cmte.te_live = false;
+            self.cmte.te = None;
+            self.plan.touch(Stage::ToneEqual);
+        }
     }
 
     pub fn eval_channelmixerrgb(
@@ -989,6 +1089,14 @@ impl GpuPipe {
         scratch: &ToneScratch,
         jobs: &mut Vec<ToneJob>,
     ) -> Result<(), GpuError> {
+        let quant = &geom.quant_table;
+        if !quant.is_empty() {
+            self.core.queue.write_buffer(
+                &self.cmte.lut,
+                (QUANT_TABLE_OFFSET * 4) as u64,
+                bytemuck::cast_slice(quant),
+            );
+        }
         let mut slot = 0usize;
         let mut base = te_base(geom);
         base.ch = 1;
@@ -1370,6 +1478,8 @@ impl GpuPipe {
         p.lut_res = 10_000.0;
         p.lut_last = (LUT_LEN - 1) as u32;
         p.gmin = 10_000_000.0;
+        p.scale_x = sw as f32 * (1.0 / dw as f32);
+        p.scale_y = sh as f32 * (1.0 / dh as f32);
         self.push(
             jobs,
             slot,
@@ -1597,7 +1707,7 @@ impl GpuPipe {
         Ok(times)
     }
 
-    /// Device time for the whole toneequal stage (one compute pass). The LUT
+    /// Device time for the whole multi-dispatch toneequal stage. The LUT
     /// upload and the job setup happen once and are not included.
     pub fn bench_toneequal(
         &mut self,

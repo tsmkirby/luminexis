@@ -169,3 +169,8 @@ release binary references libgomp. Next for toneequal: GPU twin and darktable ti
 toneequal speed (P4-67 dt timing, verified by pixel diffs): darktable has no OpenCL toneequal; best is CPU 78 ms EIGF /
 74 ms guided at M10 full res. LUMINEXIS CPU pooled: 462 / 401 ms (guided/gauss passes not fully banded). Needs the
 GPU twin (≤ 78 ms) and CPU banding.
+
+**toneequal reached parity on 2026-12-19 (P4-67).** Native Rust, CPU bit-exact and thread-invariant; GPU twin
+bit-identical to the CPU port on all 22 fixtures (2,030,200 lanes, 0 ULP); GPU full res M10 5.3 ms EIGF / 5.6 ms
+guided vs darktable's best 78 / 74 ms (CPU; no OpenCL path). Later speed item: CPU 462 ms (guided/gauss passes not
+fully banded). Next: **highlights' remaining modes**.

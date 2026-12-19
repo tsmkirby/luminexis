@@ -1,9 +1,8 @@
 // toneequal twin.
-// The LUT apply is the port's log2 → clamp → scale → round-half-away, then a
-// four-lane multiply. The guided filter's box mean uses the port's f32 running
-// sum and a divss reciprocal (f64 division rounded back to f32). Variance `a`
-// and the EIGF blend divide are the rcpps sites: plain f32 division, so those
-// stages carry a measured ceiling. The Deriche IIR is the gaussian.c association.
+// CPU LUT edges correct the native log2 seed. The guided box mean keeps the
+// port's running sum and separately rounded reciprocal. EIGF and averaged
+// guided blending follow the oracle's packed reciprocal/root and scalar-tail
+// arithmetic. Scalar sqrt uses f64 to reproduce sqrtss rounding.
 
 struct TeParams {
     op: u32,
@@ -39,9 +38,9 @@ struct TeParams {
     coefp: f32,
     coefn: f32,
     gmin: f32,
-    pad1: f32,
-    pad2: f32,
-    pad3: f32,
+    scale_x: f32,
+    scale_y: f32,
+    quant_reciprocal: f32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
@@ -53,6 +52,38 @@ struct TeParams {
 @group(0) @binding(6) var<storage, read_write> mm: array<atomic<u32>>;
 
 fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }
+
+// Oracle virtual OpenMP chunk tails use scalar SSE instead of packed estimates.
+fn packed_lane(k: u32, n: u32) -> bool {
+    let q = n / 32u;
+    let r = n % 32u;
+    let boundary = (q + 1u) * r;
+    if (k < boundary) { return (q % 2u == 1u) || (k % (q + 1u) != q); }
+    return (q % 2u == 0u) || ((k - boundary) % max(q, 1u) != q - 1u);
+}
+fn div_cpu(x: f32, d: f32, packed: bool) -> f32 {
+    if (!packed) { return hdiv(x, d); }
+    let bits = bitcast<u32>(d);
+    let exp = (bits >> 23u) & 255u;
+    let sign = bits & 0x80000000u;
+    if (exp == 255u || exp == 0u) { return bitcast<f32>(0x7fc00000u); }
+    let offset = 2u * (params.lut_last + 1u);
+    let mant = bitcast<u32>(lut[offset + ((bits >> 12u) & 2047u)]);
+    let r = bitcast<f32>(sign | (max(253u, exp) - exp) << 23u | select(mant, 0u, exp >= 253u));
+    return x * ((r + r) - (d * r) * r);
+}
+fn sqrt_cpu(x: f32, packed: bool) -> f32 {
+    if (!packed) { return f32(sqrt(f64(x))); }
+    if (x == 0.0) { return 0.0; }
+    let bits = bitcast<u32>(x);
+    let exp = i32((bits >> 23u) & 255u);
+    let parity = (exp + 1) & 1;
+    let shift = (127 + parity - exp) / 2;
+    let offset = 2u * (params.lut_last + 1u) + 2048u;
+    let r = bitcast<f32>(bitcast<u32>(lut[offset + u32(parity) * 2048u + ((bits >> 12u) & 2047u)]) + u32(shift * 0x800000));
+    let xr = x * r;
+    return (r * xr - 3.0) * (xr * -0.5);
+}
 
 fn nearby_i(v: f64) -> i32 {
     let two52 = f64(65536.0) * f64(65536.0) * f64(65536.0) * f64(16.0);
@@ -259,7 +290,7 @@ fn lum(@builtin(global_invocation_id) gid: vec3<u32>) {
         raw = ((abs(p2) + abs(p0)) + abs(p1)) * params.exposure_boost;
     } else if (m == 4u) {
         let sum = (p2 * p2 + p0 * p0) + p1 * p1;
-        raw = sqrt(sum) * params.exposure_boost;
+        raw = f32(sqrt(f64(sum))) * params.exposure_boost;
     } else if (m == 5u) {
         let a0 = abs(p0);
         let a1 = abs(p1);
@@ -304,10 +335,8 @@ fn bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width_in = params.width;
     let height_in = params.height;
     if (width_in == 0u || height_in == 0u) { return; }
-    let x_out = f32(gid.x) / f32(params.width_out);
-    let y_out = f32(gid.y) / f32(params.height_out);
-    let x_in = x_out * f32(width_in);
-    let y_in = y_out * f32(height_in);
+    let x_in = f32(gid.x) * params.scale_x;
+    let y_in = f32(gid.y) * params.scale_y;
     var x_prev = u32(floor(x_in));
     var y_prev = u32(floor(y_in));
     var x_next = x_prev + 1u;
@@ -318,9 +347,9 @@ fn bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (y_next >= height_in) { y_next = height_in - 1u; }
     let ch = params.ch;
     let dy_next = f32(y_next) - y_in;
-    let dy_prev = 1.0 - dy_next;
+    let dy_prev = (y_in + 1.0) - f32(y_next);
     let dx_next = f32(x_next) - x_in;
-    let dx_prev = 1.0 - dx_next;
+    let dx_prev = (x_in + 1.0) - f32(x_next);
     let out_i = (gid.y * params.width_out + gid.x) * ch;
     for (var c = 0u; c < ch; c = c + 1u) {
         let nw = src[(y_prev * width_in + x_prev) * ch + c];
@@ -451,8 +480,8 @@ fn var_ab(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i1 = src[b + 1u];
     let i2 = src[b + 2u];
     let i3 = src[b + 3u];
-    let d = max((i2 - i0 * i0) + params.feathering, 1e-15);
-    let a = (i3 - i0 * i1) / d;
+    let d = max((i2 + params.feathering) - i0 * i0, 1e-15);
+    let a = div_cpu(i3 - i0 * i1, d, packed_lane(i, params.width * params.height));
     let bb = i1 - a * i0;
     dst[i * 2u] = a;
     dst[i * 2u + 1u] = bb;
@@ -463,33 +492,34 @@ fn blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
     let k = gid.y * params.width + gid.x;
     let image = dst[k];
+    let packed = packed_lane(k, params.width * params.height);
     let base = k * select(2u, params.ch, params.flags == 1u);
     let s0 = src[base];
     let s1 = src[base + 1u];
     var a: f32;
     var b: f32;
+    var mixed: f32;
     if ((params.flags & 1u) != 0u) {
         let norm = max(s0 * image, 1e-6);
-        let nvar = s1 / norm;
+        let nvar = div_cpu(s1, norm, packed);
         if (params.ch == 4u) {
             let avg_m = src[base + 2u];
             let norm_m = max(avg_m * extra[k], 1e-6);
-            let covar = src[base + 3u] / sqrt(norm * norm_m);
-            a = covar / (nvar + params.feathering);
-            b = avg_m - a * s0;
+            a = div_cpu(src[base + 3u], sqrt_cpu(norm * norm_m, packed) * (nvar + params.feathering), packed);
+            mixed = (image * a + avg_m) - s0 * a;
         } else {
-            a = nvar / (nvar + params.feathering);
-            b = s0 - a * s0;
+            a = div_cpu(nvar, nvar + params.feathering, packed);
+            mixed = s0 * (1.0 - a) + image * a;
         }
     } else {
         a = s0;
         b = s1;
+        mixed = image * a + b;
     }
-    let mixed = image * a + b;
     if (params.blend == 0u) {
-        dst[k] = max(mixed, params.min_float);
+        dst[k] = select(params.min_float, mixed, mixed >= params.min_float);
     } else {
-        dst[k] = sqrt(image * max(mixed, params.min_float));
+        dst[k] = sqrt_cpu(image * select(params.min_float, mixed, mixed >= params.min_float), packed);
     }
 }
 
@@ -530,7 +560,7 @@ fn gauss_line(line: u32, vertical: bool) {
         if (!vertical) { offset = (line * width + j) * ch; }
         for (var k = 0u; k < ch; k = k + 1u) {
             let xc = clampf(src[offset + k], lower[k], upper[k]);
-            let yc = ((params.a0 * xc + params.a1 * xp[k]) - params.b1 * yp[k]) - params.b2 * yb[k];
+            let yc = select((params.a0 * xc + params.a1 * xp[k]) - (params.b1 * yp[k] + params.b2 * yb[k]), (params.a0 * xc - params.b1 * yp[k]) + (params.a1 * xp[k] - params.b2 * yb[k]), ch == 4u || k == 0u);
             dst[offset + k] = yc;
             xp[k] = xc;
             yb[k] = yp[k];
@@ -556,7 +586,7 @@ fn gauss_line(line: u32, vertical: bool) {
         if (!vertical) { offset = (line * width + j) * ch; }
         for (var k = 0u; k < ch; k = k + 1u) {
             let xc = clampf(src[offset + k], lower[k], upper[k]);
-            let yc = ((params.a2 * xn[k] + params.a3 * xa[k]) - params.b1 * yn[k]) - params.b2 * ya[k];
+            let yc = select((params.a2 * xn[k] + params.a3 * xa[k]) - (params.b1 * yn[k] + params.b2 * ya[k]), (params.a2 * xn[k] - params.b1 * yn[k]) + (params.a3 * xa[k] - params.b2 * ya[k]), ch == 4u || k == 0u);
             xa[k] = xn[k];
             xn[k] = xc;
             ya[k] = yn[k];
@@ -588,11 +618,25 @@ fn quant(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst[i] = src[i];
         return;
     }
+    if (params.op > 0u) {
+        let offset = 2u * (params.lut_last + 1u) + 6144u;
+        var lo = 0u;
+        var hi = params.op;
+        while (lo + 1u < hi) {
+            let mid = (lo + hi) / 2u;
+            if (src[i] >= lut[offset + 2u * mid]) { lo = mid; }
+            else { hi = mid; }
+        }
+        dst[i] = lut[offset + 2u * lo + 1u];
+        return;
+    }
     var q: f32;
     if (params.sampling == 1.0) {
         q = exp2(floor(log2_f(src[i])));
     } else {
-        q = exp2(floor(log2_f(src[i]) / params.sampling) * params.sampling);
+        q = exp2(floor(log2_f(src[i]) * params.quant_reciprocal) * params.sampling);
     }
     dst[i] = max(min(q, params.quant_max), params.quant_min);
 }
+
+
