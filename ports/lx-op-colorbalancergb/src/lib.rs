@@ -203,12 +203,12 @@ fn grading_from_ych(y_slider: f32, chroma: f32, hue_deg: f32, rgb_norm: Pix, kin
     let ych = make_ych(1.0, chroma, deg2radf(hue_deg + ANGLE_SHIFT));
     let rgb = ych_to_grading_rgb(ych);
     let mut out = [0.0; 4];
+    // GIMPLE 10178-10739 folds the neutral RGB offsets into the grade.
     for c in 0..4 {
-        let delta = rgb[c] - rgb_norm[c];
         out[c] = match kind {
-            0 => delta + rgb_norm[c] * y_slider,
-            1 => 1.0 + delta + y_slider,
-            _ => 1.0 / (1.0 + delta),
+            0 => rgb[c] + (rgb_norm[c] * y_slider - rgb_norm[c]),
+            1 => rgb[c] + ((y_slider + 1.0) - rgb_norm[c]),
+            _ => 1.0 / (rgb[c] + (1.0 - rgb_norm[c])),
         };
     }
     out
@@ -362,7 +362,7 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         let sin_t = t.sin();
         let cos_t = t.cos();
         let boosts = [
-            1.0 + d.brilliance_global + scalar_product(opacities, d.brilliance),
+            (1.0 + d.brilliance_global) + scalar_product(opacities, d.brilliance),
             d.saturation_global + scalar_product(opacities, d.saturation),
         ];
         let mut so0 = jc[0] * cos_t + jc[1] * sin_t;
@@ -391,7 +391,10 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         iz /= 1.0 + DD - DD * iz;
         iz = maxf(iz, 0.0);
         let izazbz = [iz, jc[1] * cos_hh, jc[1] * sin_hh, 0.0];
-        let lms_test = apply_transposed(izazbz, JZ_AI_TRANS);
+        let mut lms_test = [0.0; 4];
+        for i in 0..3 {
+            lms_test[i] = iz + (izazbz[1] * JZ_AI_TRANS[1][i] + izazbz[2] * JZ_AI_TRANS[2][i]);
+        }
         let mut max_c = jc[1];
         if lms_test[0] < 0.0 {
             max_c = minf(-iz / (JZ_AI_TRANS[1][0] * cos_hh + JZ_AI_TRANS[2][0] * sin_hh), max_c);
@@ -412,8 +415,11 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         let cos_t = if radius > 0.0 { hcb[2] / radius } else { 0.0 };
         let p = maxf(FLT_MIN, hcb[1]);
         let w = sin_t * hcb[1] + cos_t * hcb[2];
-        let mut a = maxf(1.0 + d.saturation_global + scalar_product(opacities, d.saturation), 0.0);
-        let b = maxf(1.0 + d.brilliance_global + scalar_product(opacities, d.brilliance), 0.0);
+        let saturation = scalar_product(opacities, d.saturation);
+        let mut a = if d.saturation_global + saturation > -1.0 {
+            (1.0 + d.saturation_global) + saturation
+        } else { 0.0 };
+        let b = maxf((1.0 + d.brilliance_global) + scalar_product(opacities, d.brilliance), 0.0);
         let max_a = fast_hypot(p, w) / p;
         a = soft_clip(a, 0.5 * max_a, max_a);
         let p_prime = (a - 1.0) * p;

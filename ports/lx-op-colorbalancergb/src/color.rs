@@ -212,7 +212,7 @@ pub fn xyz_to_jzazbz(xyz_d65: Pix) -> Pix {
     xyz[2] = xyz_d65[2];
     let mut lms = apply_transposed(xyz, JZ_M_TRANS);
     for i in 0..3 {
-        lms[i] = maxf(lms[i] / 10000.0, 0.0).powf(JZ_N);
+        lms[i] = fmaxf(lms[i] * 9.9999997473787516e-5, 0.0).powf(JZ_N);
         lms[i] = ((JZ_C1 + JZ_C2 * lms[i]) / (1.0 + JZ_C3 * lms[i])).powf(JZ_P);
     }
     let mut jz = apply_transposed(lms, JZ_A_TRANS);
@@ -228,7 +228,10 @@ pub fn jzazbz_to_xyz(jz: Pix) -> Pix {
     iz[0] = maxf(iz[0] / (1.0 + JZ_D - JZ_D * iz[0]), 0.0);
     iz[1] = jz[1];
     iz[2] = jz[2];
-    let mut lms = apply_transposed(iz, JZ_AI_TRANS);
+    let mut lms = [0.0; 4];
+    for i in 0..3 {
+        lms[i] = iz[0] + (iz[1] * JZ_AI_TRANS[1][i] + iz[2] * JZ_AI_TRANS[2][i]);
+    }
     clipneg(&mut lms);
     // `for_each_channel` is 4 on the vectorized x86_64 build.
     for i in 0..4 {
@@ -244,8 +247,8 @@ pub fn jzazbz_to_xyz(jz: Pix) -> Pix {
     }
     let xyz_p = apply_transposed(lms, JZ_MI_TRANS);
     let mut xyz = [0.0; 4];
-    xyz[0] = (xyz_p[0] + (JZ_B - 1.0) * xyz_p[2]) / JZ_B;
-    xyz[1] = (xyz_p[1] + (JZ_G - 1.0) * xyz[0]) / JZ_G;
+    xyz[0] = (xyz_p[0] + (JZ_B - 1.0) * xyz_p[2]) * 8.695652484893799e-1;
+    xyz[1] = (xyz_p[1] + (JZ_G - 1.0) * xyz[0]) * 1.5151515007019043;
     xyz[2] = xyz_p[2];
     xyz[3] = jz[3];
     xyz
@@ -408,7 +411,7 @@ pub fn ucs_22_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
     let h_blue = (xyy_blue[1] - d65[1]).atan2(xyy_blue[0] - d65[0]);
     let n = 50 * LUT_ELEM;
     for i in 0..n {
-        let angle = -M_PI_F + (i as f32) / (n as f32) * DT_2PI_F;
+        let angle = (i as f32) * 2.4543693871237338e-4 - M_PI_F;
         let tan_angle = angle.tan();
         let t_1 = delta_h(angle, h_blue) / delta_h(h_red, h_blue);
         let t_2 = delta_h(angle, h_red) / delta_h(h_green, h_red);
@@ -433,7 +436,7 @@ pub fn ucs_22_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
         let xyy = [x_t, y_t, 1.0, 0.0];
         let uv = xyy_to_dt_ucs_uv(xyy);
         let hue = uv[1].atan2(uv[0]);
-        let mut index = roundf_i32((LUT_ELEM - 1) as f32 * (hue + M_PI_F) / DT_2PI_F);
+        let mut index = roundf_i32((hue + M_PI_F) * 81.3281707763671875);
         if index < 0 {
             index += LUT_ELEM as i32;
         }
@@ -454,18 +457,22 @@ pub fn ucs_22_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
 /// then a 5-tap circular box average. Max-reduction is order-independent.
 pub fn jzazbz_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
     let mut sampler = vec![0.0_f32; LUT_ELEM];
-    let denom = (STEPS - 1) as f32;
+    let reciprocal = 1.0989011265337467e-2_f32;
     for r in 0..STEPS {
         for g in 0..STEPS {
             for b in 0..STEPS {
-                let rgb = [r as f32 / denom, g as f32 / denom, b as f32 / denom, 0.0];
-                let xyz = dot_product(rgb, input_matrix);
+                let rgb = [r as f32 * reciprocal, g as f32 * reciprocal, b as f32 * reciprocal, 0.0];
+                let mut xyz = [0.0; 4];
+                for i in 0..3 {
+                    xyz[i] = rgb[1] * input_matrix[i][1]
+                        + (rgb[2] * input_matrix[i][2] + rgb[0] * input_matrix[i][0]);
+                }
                 let jab = xyz_to_jzazbz(xyz);
                 let j = jab[0];
                 let c = fast_hypot(jab[2], jab[1]);
                 let hue = jab[2].atan2(jab[1]);
                 let saturation = if j > 0.0 { c / j } else { 0.0 };
-                let mut index = roundf_i32((LUT_ELEM - 1) as f32 * (hue + M_PI_F) / DT_2PI_F);
+                let mut index = roundf_i32((hue + M_PI_F) * 81.3281707763671875);
                 if index < 0 {
                     index += LUT_ELEM as i32;
                 }
@@ -479,15 +486,14 @@ pub fn jzazbz_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
     }
     let mut lut = vec![0.0_f32; LUT_ELEM];
     for k in 2..LUT_ELEM - 2 {
-        lut[k] = (sampler[k - 2] + sampler[k - 1] + sampler[k] + sampler[k + 1] + sampler[k + 2]) / 5.0;
+        lut[k] = ((sampler[k] + sampler[k + 1]) + ((sampler[k - 2] + sampler[k - 1]) + sampler[k + 2])) * 0.2;
     }
-    lut[0] = (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2]) / 5.0;
-    lut[1] = (sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2] + sampler[3]) / 5.0;
+    lut[0] = ((sampler[0] + sampler[1]) + (sampler[2] + (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1]))) * 0.2;
+    lut[1] = ((sampler[1] + sampler[2]) + (sampler[3] + (sampler[LUT_ELEM - 1] + sampler[0]))) * 0.2;
     lut[LUT_ELEM - 1] =
-        (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1]) / 5.0;
+        ((sampler[LUT_ELEM - 1] + sampler[0]) + (sampler[1] + (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2]))) * 0.2;
     lut[LUT_ELEM - 2] =
-        (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0])
-            / 5.0;
+        ((sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1]) + (sampler[0] + (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3]))) * 0.2;
     lut
 }
 

@@ -319,7 +319,7 @@ fn p462_gate1_committed_piece_tolerance_zero() {
             "p462 gate1 {name}: max_abs={:.9e} differing_lanes={} worst_lane={}",
             residual.max_abs, residual.differing, residual.worst
         );
-        if residual.max_abs != 0.0 {
+        if residual.differing != 0 {
             failures.push(format!("{name}: {residual:?}"));
         }
     }
@@ -367,7 +367,7 @@ fn p462_gate2_pixels_tolerance_zero() {
             "p462 gate2 {name}: max_abs={:.9e} differing_lanes={} worst_lane={}",
             residual.max_abs, residual.differing, residual.worst
         );
-        if residual.max_abs != 0.0 {
+        if residual.differing != 0 {
             failures.push(format!("{name}: {residual:?}"));
         }
         compared += 1;
@@ -395,16 +395,39 @@ fn residual(actual: &[f32], expected: &[f32]) -> Residual {
         worst: 0,
     };
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-        let d = (a - b).abs();
-        if d != 0.0 {
-            result.differing += 1;
+        if a.to_bits() == b.to_bits() {
+            continue;
         }
-        if d > result.max_abs || d.is_nan() {
+        result.differing += 1;
+        let d = (a - b).abs();
+        if result.differing == 1 || d > result.max_abs || d.is_nan() {
             result.max_abs = d;
             result.worst = i;
         }
     }
     result
+}
+
+#[test]
+fn zero_tolerance_residual_compares_bits() {
+    let nan = f32::from_bits(0x7fc0_0001);
+    let matching = [f32::INFINITY, f32::NEG_INFINITY, nan, -0.0];
+    let same = residual(&matching, &matching);
+    assert_eq!(same.differing, 0);
+    assert_eq!(same.max_abs, 0.0);
+
+    let signed_zero = residual(&[1.0, -0.0], &[1.0, 0.0]);
+    assert_eq!(signed_zero.differing, 1);
+    assert_eq!(signed_zero.max_abs, 0.0);
+    assert_eq!(signed_zero.worst, 1);
+
+    let different_nan = residual(&[nan], &[f32::from_bits(0x7fc0_0002)]);
+    assert_eq!(different_nan.differing, 1);
+    assert!(different_nan.max_abs.is_nan());
+
+    let different_inf = residual(&[f32::INFINITY], &[f32::NEG_INFINITY]);
+    assert_eq!(different_inf.differing, 1);
+    assert!(different_inf.max_abs.is_infinite());
 }
 
 fn params_from_blob(bytes: &[u8]) -> Params {

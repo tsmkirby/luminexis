@@ -53,7 +53,7 @@ pub fn sqf(x: f32) -> f32 {
 
 #[inline]
 pub fn deg2radf(deg: f32) -> f32 {
-    deg * M_PI_F / 180.0
+    deg * 1.745329424738884e-2
 }
 
 /// `dt_fast_hypotf` when `__FAST_MATH__` is unset.
@@ -69,7 +69,7 @@ pub fn fast_hypot(x: f32, y: f32) -> f32 {
 /// 3-channel dot, matching `scalar_product`.
 #[inline]
 pub fn scalar_product(a: Pix, b: Pix) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    (a[0] * b[0] + a[2] * b[2]) + a[1] * b[1]
 }
 
 /// `dt_vector_clipneg`: every channel, including alpha, against 0.

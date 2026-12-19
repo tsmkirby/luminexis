@@ -182,7 +182,8 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | ChromaScope core (`lx-chroma`) | matches the Python oracle: exact on discrete outputs, 1e-5° wheel / 1e-6 histogram tolerance on continuous ones |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
 | Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
-| colorbalancergb, rgbcurve | **not exact**: their own 1e-5 test gates fail (worst residuals about 5e-4); being redone from the new dossiers |
+| colorbalancergb | **bit-exact on the CPU**: 21/21 committed snapshots and 18/18 pixel fixtures at tolerance 0, both thread modes (P4-62); thread banding and GPU twin re-gate next |
+| rgbcurve | **not exact**: its own 1e-5 gate fails; next in the parity order |
 | colorequal | commit data exact through a test-only C reference; pixel residual open |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
@@ -214,10 +215,10 @@ shipped darktable, identical across threads, a GPU twin inside its gate, and at 
 one module at a time (`docs/PORT-FOCUS.md`).
 
 **Audit of every port's own tests (2026-12-15):** colorbalancergb, rgbcurve, colorequal, Filmic rgb and Base curve
-**fail**; all other ports pass.
+failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12-19).**
 
 **Parity order:**
-1. **colorbalancergb (now, P4-62);**
+1. **colorbalancergb (CPU exact; threading and GPU twin re-gate now);**
 2. rgbcurve;
 3. colorequal;
 4. Filmic rgb;

@@ -759,3 +759,35 @@ Stopped at the required non-finite comparator decision. Full parity remains open
 **Yes, correct the comparator.** A tolerance-0 gate means **bit-identical**. Compare the f32 bit patterns first, so equal
 bits pass, including matching ±inf and identical NaN payloads, and only compute residuals for unequal lanes. This is
 not a loosening. Apply it to Gate 1 and Gate 2. Then continue the investigation to parity.
+
+### P4-62b continuation
+Both gates now require zero unequal bit patterns, skipping subtraction for identical bits. Unequal signed zeros still fail even with zero absolute residual; identical infinities and NaN payloads pass. Continuing from the validated Sol arithmetic.
+
+#### Zero-tolerance gates achieved
+
+- GIMPLE 2170-2175 and 2490-2520: UCS LUT angle is a single multiplication by 2.4543693871237338e-4 followed by subtraction of pi; hue bin uses the folded multiplier 81.3281707763671875. Both UCS profiles now commit exactly.
+- GIMPLE 1590-1645, 1742-1747 and 11000-11112: Jz grid coordinates multiply by the reciprocal of 91; matrix dots sum red and blue first, then green; PQ input multiplies by 1e-4; box smoothing groups the five terms as emitted and multiplies by 0.2. The vectorized interior sum and circular edge sums are represented separately.
+- GIMPLE 9950-10740: degree conversion uses the emitted multiplier; global and lift/gain coefficients add the precomputed offset before RGB, and midtones use the folded 1-RGB_norm offset. All committed grading lanes match.
+- GIMPLE 7408-7413: inverse Jz XYZ uses the folded reciprocals of b and g. GIMPLE 6250-6320 and 6990-7000: saturation/brilliance dot sums shadow and highlight first, then midtone; add the global term before adding 1.
+- Release/offline full test runs with LX_THREADS=1 and unset both report Gate 1 PASS (21/21 snapshots, zero unequal bits) and Gate 2 PASS (18/18 CPU fixtures, zero unequal bits). Logs: cref/continuation-single.log and cref/continuation-default.log. The retained legacy test fails on four c8/c9 image cases; investigating their reference provenance.
+
+#### Retained legacy test resolved
+
+Used the already validated shipped-TU driver with the legacy input buffers and reconstructed snapshots containing the port's committed data and the legacy profile. The original 18/18 validation of the traced DLL remains applicable because no C trace build changed. The traced DLL also reproduced the uninstrumented driver's legacy c8/c9 output byte-for-byte for the two probed Leica cases.
+
+With the same committed input, the shipped C output matched both older c9 captures exactly, while the port had 4501 and 4048 differing lanes respectively. For the c8 captures, the C replay differed from the existing expected buffers by at most 5.990267e-6 (Leica) and 4.470348e-6 (Nikon); both residuals are within the older tolerance. This is evidence of a real port discrepancy, so the retained test was kept and the arithmetic fixed.
+
+- Leica c9 pixel 7276: stages 0-10 matched exactly; stage 11 XYZ differed (C 40381419 4038e25b 402ad868; Rust 40381309 4038e42f 402ad80b). GIMPLE 7150-7180 and 7250-7260 add the Az and Bz terms before adding Iz in both inverse Jz matrix applications. Transcribed this association in the gamut test and the inverse conversion. Both legacy c9 cases now have zero absolute residual.
+- Leica c8 pixel 15991: stages 0-8 and the stage-13 HCB input matched; adjusted chroma at stage 9 was C 3e24b4ab versus Rust 3e24b4aa. The earlier boost association was incomplete: GIMPLE 6277-6285 and 6318-6330 perform the sum-plus-global comparison to -1, but 6744-6765 explicitly produce the positive branch as (1 + global) + dot. The Jz brilliance expression follows the same latter association at 6967-6975. Restored that association with the emitted UCS branch condition. This fixes the remaining legacy failures while preserving both zero-tolerance gates.
+- Added a comparator regression test for matching infinities and NaN payloads, opposite signed zeros, different NaN payloads, and opposite infinities. Both gates fail on any unequal bit pattern, including a zero absolute residual from opposite zeros.
+
+#### Final verification (complete)
+
+| Test | LX_THREADS=1 | LX_THREADS unset |
+|---|---|---|
+| Gate 1 | 21/21, zero unequal bits | 21/21, zero unequal bits |
+| Gate 2 | 18/18, zero unequal bits | 18/18, zero unequal bits |
+| Retained 1e-5 oracle test | PASS | PASS |
+| Comparator regression | PASS | PASS |
+
+Both full `cargo test --release --offline -- --nocapture` runs exited 0 with four tests passed, none failed. All 39 P4-62 gate rows have maximum absolute error 0 and differing lanes 0 in both modes. Final logs: `cref/continuation-single.log` and `cref/continuation-default.log`. The legacy c8 maxima are 5.990267e-6 and 4.470348e-6; both c9 maxima are zero. No fixture, original photo, existing test tolerance, or legacy test was changed. Temporary legacy probes and their generated buffers were removed after recording the measurements. No new undefined-behaviour decision arose. A read-only git status command was issued before reading the investigation's no-git rule; no subsequent Git commands or changes to history were made.
