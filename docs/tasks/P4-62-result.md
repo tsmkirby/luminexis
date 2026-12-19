@@ -144,3 +144,58 @@ The corrected/revalidated zero-tolerance residual tables are therefore the origi
 The largest direct numeric departure is the Jz gamut LUT builder at `ports/lx-op-colorbalancergb/src/color.rs:459-495`, compared with the Jz sampling and 5-tap smoothing in `spikes/s4_dt_build/src/src/iop/colorbalancergb.c:1194-1236`. For the Jz fixtures, all 512 LUT bins differ; the largest residual is 11.60015965 at comparison lane 169 (LUT bin 128), where the port's LUT is 0 and the captured C LUT is 11.60016. This is a genuine port departure, not a serialization/indexing or normalization artifact. It is reported only; no port arithmetic was changed.
 
 Stopped after diagnosis as requested.
+
+## Step 3 (builder parity attempt)
+
+Ran the requested release suite from `ports/lx-op-colorbalancergb` with `LX_THREADS=1` and with `LX_THREADS` unset. Both commands exited 101. Gate 1 and Gate 2 remained identical to Step 2b, and the retained `oracle_cases_max_abs_error_le_1e_5` test also failed. A builder-local fast-math contraction attempt did not change the measured Gate 1 residuals and introduced an all-zero UCS/Jz LUT segment in diagnostics; that attempt and its instrumentation were removed. No faithful builder fix was established, so the requested parity target remains unresolved. No fixture, test, tolerance, or other implementation code was changed.
+
+### Gate 1: committed data (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 8.840428665e-3 | 521 | 149 |
+| defaults | 8.840428665e-3 | 512 | 149 |
+| hue-ring-minus180 | 8.840428665e-3 | 513 | 149 |
+| hue-ring-plus180 | 8.840428665e-3 | 513 | 149 |
+| jz-opencl-alpha | 1.160015965e1 | 512 | 169 |
+| jz-rec709-gamut | 9.003994942e0 | 512 | 173 |
+| jz-saturation-limits | 1.160015965e1 | 512 | 169 |
+| jz-signed-hdr-alpha | 1.160015965e1 | 512 | 169 |
+| roi-base | 8.840428665e-3 | 512 | 149 |
+| roi-offset-scale | 8.840428665e-3 | 512 | 149 |
+| singular-midtone-power | NaN | 513 | 16 |
+| special-inputs | 8.840428665e-3 | 512 | 149 |
+| ucs-opencl-alpha | 8.840428665e-3 | 512 | 149 |
+| ucs-rec709-gamut | 9.556989186e-3 | 512 | 149 |
+| ucs-saturation-limits | 8.840428665e-3 | 512 | 149 |
+| ucs-signed-hdr-alpha | 8.840428665e-3 | 512 | 149 |
+| ucs-zero-brilliance | 8.840428665e-3 | 512 | 149 |
+| white-ev-high | 8.840428665e-3 | 512 | 149 |
+| white-ev-low | 8.840428665e-3 | 512 | 149 |
+| zero-grey-fulcrum | 8.840428665e-3 | 512 | 149 |
+| zero-mask-fulcrum | 8.840428665e-3 | 512 | 149 |
+
+### Gate 2: CPU pixels (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 2.838026977e11 | 699 | 2918 |
+| defaults | 3.144110441e0 | 523776 | 72489 |
+| hue-ring-minus180 | 4.128000736e0 | 16 | 22 |
+| hue-ring-plus180 | 4.127996445e0 | 16 | 22 |
+| jz-rec709-gamut | 1.603512878e2 | 32 | 50 |
+| jz-saturation-limits | 2.160114288e0 | 39 | 44 |
+| jz-signed-hdr-alpha | 6.314861298e1 | 38 | 49 |
+| roi-base | 5.022162795e-1 | 18 | 21 |
+| roi-offset-scale | 5.022162795e-1 | 18 | 21 |
+| singular-midtone-power | 0 | 0 | 0 |
+| ucs-rec709-gamut | 1.998235360e8 | 37 | 48 |
+| ucs-saturation-limits | 2.884063040e8 | 34 | 44 |
+| ucs-signed-hdr-alpha | 2.542303955e3 | 39 | 54 |
+| ucs-zero-brilliance | 3.950005470e-17 | 39 | 45 |
+| white-ev-high | 1.094767761e2 | 39 | 54 |
+| white-ev-low | 6.553856000e7 | 39 | 49 |
+| zero-grey-fulcrum | 0 | 0 | 0 |
+| zero-mask-fulcrum | 2.542303955e3 | 39 | 54 |
+
+Stopped after the two requested thread-mode runs. No git commands were run.
