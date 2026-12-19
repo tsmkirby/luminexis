@@ -312,3 +312,33 @@ Ran `cargo test --release --offline` with `LX_THREADS=1` and with `LX_THREADS` u
 | zero-mask-fulcrum | 2.365112305e-4 | 35 | 49 |
 
 Stopped after the two requested test runs. No git commands were run.
+
+## Step 4 (diagnosis)
+
+Read each Gate 2 flattened lane as `pixel = lane / 4`, `channel = lane % 4`. The fixtures are tightly packed RGBA f32. I added temporary stage prints to the Rust path and darktable `process()`, captured the selected CPU cases, then removed the prints, temporary test, capture scratch, and restored the installed darktable plugin byte-for-byte. The original Leica DNG hash remained `26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e`.
+
+### Worst-lane pixels
+
+| Case | Lane (pixel, channel) | Input RGBA | Expected RGBA | Port RGBA |
+|---|---:|---|---|---|
+| all-wheels-and-zones | 2918 (729, 2) | `[0.84511095, 21.127773, 5.2819433, 0.625]` | `[23232831000, 0, 283882060000, 0]` | `[23278117000, 0, 284436900000, 0]` |
+| ucs-saturation-limits | 44 (11, 0) | `[64, 0.005, 0.004, -0.25]` | `[326813440, 0, 0, 0]` | `[326811620, 0, 0, 0]` |
+| ucs-rec709-gamut | 48 (12, 0) | `[0.005, 64, 0.004, 1]` | `[237381810, 0, 238262060, 0]` | `[237381600, 0, 238262020, 0]` |
+| white-ev-low | 50 (12, 2) | `[0.005, 64, 0.004, 1]` | `[6205857, 65538560, 6763309, 0]` | `[6205842, 65538572, 6763247.5, 0]` |
+| jz-rec709-gamut | 48 (12, 0) | `[0.005, 64, 0.004, 1]` | `[142.21394, 0, 160.35129, 0]` | `[142.2182, 0, 160.35194, 0]` |
+| jz-saturation-limits | 49 (12, 1) | `[0.005, 64, 0.004, 1]` | `[0, 1.3096712, 0, 0]` | `[0, 1.3095212, 0, 0]` |
+| jz-signed-hdr-alpha | 48 (12, 0) | `[0.005, 64, 0.004, 1]` | `[1.5866784, 63.148613, 1.5868831, 0]` | `[1.5843704, 63.149803, 1.5874019, 0]` |
+
+### First observed stage split
+
+At the selected pixels, input values and `clipneg` agree. The first stage at which the temporary traces showed different values was input RGB→LMS: darktable calls `dt_apply_transposed_color_matrix(RGB, input_matrix_trans, LMS)` at `spikes/s4_dt_build/src/src/iop/colorbalancergb.c:672`; the port calls `apply_transposed(rgb, pipe.input_t)` at `ports/lx-op-colorbalancergb/src/lib.rs:293`, using the explicit three-term accumulation in `ports/lx-op-colorbalancergb/src/math.rs:124-132`. The C helper is `spikes/s4_dt_build/src/src/common/colorspaces_inline_conversions.h:121-128`. The traces showed low-ULP LMS differences at that boundary, before `LMS_to_Yrg` (`colorbalancergb.c:687`, port `color.rs:96-105`), the color grade, contrast, or perceptual branch. The likely common cause is different compiler contraction/evaluation of the three-term matrix dot; the source expresses the C dot as one sum while the Rust port stages the additions explicitly.
+
+The exact shipped-oracle first divergent intermediate could not be proven from these prints: inserting `fprintf` into `process()` changed the optimized/vectorized execution. Evidence is that the instrumented C output differed from the committed fixture for `white-ev-low` (red `6205922.5` vs fixture `6205857`) and `jz-saturation-limits` (green `1.30956209` vs fixture `1.3096712`). Therefore the input matrix multiply is the first split observed in the trace build and the best common source-level cause, but not a bitwise-validated claim about the shipped build. No matrix, gamut, or perceptual stage was changed.
+
+### Outlier groups
+
+- **Shared front-end matrix drift, amplified by UCS inverse/gamut math:** `all-wheels-and-zones`, `ucs-saturation-limits`, and `ucs-rec709-gamut`. Their worst pixels enter the same input matrix stage with high or extreme channel ratios. Later UCS/JCH and xyY inversion turns small front-end changes into very large absolute RGBA values. For `all-wheels-and-zones`, the scalar trace reached UCS JCH `[1.7684404, 1.1534445, -1.2384564]` before projection; the large residual is an ill-conditioned out-of-range HDR/gamut result, not a large relative pixel change.
+- **Shared drift with low-white-fulcrum conditioning:** `white-ev-low`. Its trace reached JCH brightness around `1123.6` and HSB brightness around `1.26e3`; the subsequent UCS inverse/projection produces million-scale RGBA, so small stage differences create tens of units of absolute error.
+- **Shared drift through Jz and final projection:** `jz-rec709-gamut`, `jz-saturation-limits`, and `jz-signed-hdr-alpha`. Their worst pixels diverge at the same observed input matrix boundary; Jz conversion, gamut clipping, and output projection leave milliscale final differences (about `1.5e-4` to `4.3e-3`). The traces do not establish a separate Jz-only first cause.
+
+No fix was made. Temporary source instrumentation and the diagnostic test were removed; the installed plugin was restored to its original hash (`7a48145e2631969a99b1de1c93cb919aff143197379c7df7cec0eb6ccfbccfa0`). No git commands were run.
