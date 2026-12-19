@@ -265,36 +265,23 @@ pub fn fmaxabs(a: f32, b: f32) -> f32 {
 /// `filmic_split_v2_v3+0x21B`): `s = rsqrtss(t)`; `y = (t*s*s - 3) * (s * -0.5)`.
 #[inline]
 pub fn rsqrt_newton(t: f32) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
-        let s = unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(t))) };
-        let a = (t * s) * s;
-        let b = s * -0.5;
-        (a + -3.0) * b
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        1.0 / t.sqrt()
-    }
+    let s = rsqrt_table::rsqrt(t);
+    let a = (t * s) * s;
+    let b = s * -0.5;
+    (a + -3.0) * b
 }
+
+mod rsqrt_table;
 
 /// `rcpss` plus one Newton step, `r*(2 - t*r)`
 /// (`filmic_split_v1._omp_fn.0+0x330`: `rcpps`, `mulps`, `addps`, `subps`).
 #[inline]
 pub fn rcp_newton(t: f32) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
-        let r = unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(t))) };
-        let a = t * r;
-        r + r - a
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        1.0 / t
-    }
+    let r = rcp_table::rcpss(t);
+    rcp_table::newton(t, r)
 }
+
+mod rcp_table;
 
 /// `filmic_spline` (filmicrgb.c:936-998): Horner, affine inside the latitude
 /// bounds, `r = xi*(xi*M2 + 1)` on the rational branches.

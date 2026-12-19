@@ -5,7 +5,7 @@
 //! Where `-O3 -ffast-math` rescheduled the C the comment gives the source
 //! expression, the emitted form and the RVA of the evidence.
 
-use crate::color::{gamut_mapping, matrix_luminance, prepare_matrices, rgb_to_ych, Profile};
+use crate::color::{gamut_mapping_with_scalar_hue, matrix_luminance, prepare_matrices, rgb_to_ych, rgb_to_ych_with_scalar_hue, Profile};
 use crate::crt;
 use crate::{clamp_glib, clampf, clip01, clip_simd, fmaxabs, filmic_spline, mn, mx, sqf};
 use crate::{
@@ -278,6 +278,14 @@ fn gaussian_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state:
     }
 }
 
+// real.asm aa4-ac8: zero-masked RSQRTPS and grouped Newton sqrt.
+fn packed_sqrt(t: f32) -> f32 {
+    if t == 0.0 { return 0.0; }
+    let r = crate::rsqrt_table::rsqrt(t);
+    let tr = t * r;
+    (tr * r - 3.0) * (tr * -0.5)
+}
+
 fn poisson_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: &mut [u32; 4], out: &mut [f32; 4]) {
     let mut u1 = [0.0f32; 4];
     let mut u2 = [0.0f32; 4];
@@ -292,7 +300,7 @@ fn poisson_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: 
     }
     let mut r = [0.0f32; 4];
     for c in 0..4 {
-        r[c] = noise[c] * sigma[c] + 2.0 * crt::fmax(mu[c] + (3.0 / 8.0), 0.0).sqrt();
+        r[c] = noise[c] * sigma[c] + 2.0 * packed_sqrt(crt::fmax(mu[c] + (3.0 / 8.0), 0.0));
         out[c] = (r[c] * r[c] - sigma[c] * sigma[c]) / 4.0 - (3.0 / 8.0);
     }
 }
@@ -314,7 +322,8 @@ pub fn inpaint_noise(input: &[f32], mask: &[f32], noise_level: f32, threshold: f
     let mut out = vec![0.0f32; width * height * 4];
     // `sigma[c] = pix_in[c]*noise_level/threshold` is `pix * (noise/threshold)`
     // after `-ffast-math` (`inpaint_noise._omp_fn.0+0x67` `divss`, `+0x11F`).
-    let level_over_threshold = noise_level / threshold;
+    // Shipped GIMPLE 770, 966-971 hoists reciprocal before multiplying noise.
+    let level_over_threshold = noise_level * (1.0 / threshold);
     for i in 0..height {
         for j in 0..width {
             let mut state = [
@@ -614,6 +623,17 @@ fn restore_ratios(ratios: &mut [f32], norms: &[f32], n: usize) {
 
 // --- the five colour sciences ---
 
+#[inline]
+fn split_spline(x: f32, s: &crate::Spline, c: usize) -> f32 {
+    if c < 2 && s.curve_type[0] == crate::CURVE_RATIONAL && s.curve_type[1] == crate::CURVE_POLY_4 && x < s.latitude_min {
+        let xi = s.latitude_min - x;
+        let rat = xi * (xi * s.m2[0] + 1.0);
+        s.m4[0] - (s.m1[0] * rat) * crate::rcp_newton(rat + s.m3[0])
+    } else {
+        filmic_spline(x, s)
+    }
+}
+
 /// `filmic_split_v1` (filmicrgb.c:1391-1433), RVA 0x7530.
 fn filmic_split_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, n: usize,
                    inv_grey: f32, inv_range: f32) {
@@ -621,13 +641,26 @@ fn filmic_split_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &D
         let pix = &input[k * 4..k * 4 + 4];
         let mut temp = [0.0f32; 4];
         for c in 0..3 {
-            temp[c] = log_tonemapping_v1(pix[c], inv_grey, d.black_source, inv_range);
+            // GIMPLE 14292 and real.asm 6760-6793 use packed RCP for R/G.
+            let range = if c < 2 { crate::rcp_newton(d.dynamic_range) } else { inv_range };
+            temp[c] = log_tonemapping_v1(pix[c], inv_grey, d.black_source, range);
         }
-        let lum = matrix_luminance(work, &temp);
+        // GIMPLE 15900-15909, 16230-16237 and real.asm 674e, 67f6-680b:
+        // the linear luminance retains the scalar red log and adds R+B before G.
+        let lum = if work.is_some_and(|p| p.nonlinearlut != 0) {
+            matrix_luminance(work, &temp)
+        } else {
+            let red = log_tonemapping_v1(pix[0], inv_grey, d.black_source, inv_range);
+            let coefficients = work.map_or(
+                [0.2225045, 0.7168786, 0.0606169, 0.0],
+                |p| p.matrix_in[1],
+            );
+            (coefficients[0] * red + coefficients[2] * temp[2]) + coefficients[1] * temp[1]
+        };
         let desat = filmic_desaturate_v1(lum, d.sigma_toe, d.sigma_shoulder, d.saturation);
         let mut pix_out = [0.0f32; 4];
         for c in 0..3 {
-            pix_out[c] = filmic_spline(linear_saturation(temp[c], lum, desat), &d.spline);
+            pix_out[c] = split_spline(linear_saturation(temp[c], lum, desat), &d.spline, c);
         }
         for c in 0..4 {
             pix_out[c] = vector_clip(pix_out[c]);
@@ -656,7 +689,7 @@ fn filmic_split_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d:
         let desat = filmic_desaturate_v2(lum, d.sigma_toe, d.sigma_shoulder, d.saturation);
         let mut pix_out = [0.0f32; 4];
         for c in 0..3 {
-            pix_out[c] = filmic_spline(linear_saturation(mapped[c], lum, desat), &d.spline);
+            pix_out[c] = split_spline(linear_saturation(mapped[c], lum, desat), &d.spline, c);
         }
         for c in 0..4 {
             pix_out[c] = vector_clip(pix_out[c]);
@@ -692,7 +725,7 @@ fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &
         }
         let lum = matrix_luminance(work, &ratios);
         for c in 0..4 {
-            ratios[c] = linear_saturation(ratios[c], lum, desat) / norm;
+            ratios[c] = linear_saturation(ratios[c], lum, desat) * (1.0 / norm);
         }
         norm = crt::pow(clip_simd(filmic_spline(norm, &d.spline)), d.output_power);
         let mut pix_out = [0.0f32; 4];
@@ -750,10 +783,10 @@ fn rgb_tone_mapping_v4(pix_in: &[f32; 4], d: &Data, display_white: f32, inv_grey
     let mapped = log_tonemapping_v2(&[pix_in[0], pix_in[1], pix_in[2]], inv_grey, d.black_source, inv_range);
     let mut out = [0.0f32; 4];
     for c in 0..3 {
-        out[c] = filmic_spline(mapped[c], &d.spline);
+        out[c] = split_spline(mapped[c], &d.spline, c);
     }
     for c in 0..4 {
-        out[c] = clamp_glib(out[c], 0.0, display_white);
+        out[c] = if out[c].is_nan() { 0.0 } else { clamp_glib(out[c], 0.0, display_white) };
     }
     for c in 0..4 {
         out[c] = vector_pow(out[c], d.output_power);
@@ -775,7 +808,8 @@ fn norm_tone_mapping_v4(pix_in: &[f32; 4], variant: i32, work: Option<&Profile>,
         ratios[c] = pix_in[c] * inv_norm;
     }
     norm = log_tonemapping_v2_1ch(norm, d.grey_source, d.black_source, d.dynamic_range);
-    norm = crt::pow(clamp_glib(filmic_spline(norm, &d.spline), display_black, display_white), d.output_power);
+    let mapped = filmic_spline(norm, &d.spline);
+    norm = crt::pow(if mapped.is_nan() { display_white } else { clamp_glib(mapped, display_black, display_white) }, d.output_power);
     let mut out = [0.0f32; 4];
     for c in 0..4 {
         out[c] = ratios[c] * norm;
@@ -794,9 +828,9 @@ fn filmic_chroma_v4(input: &[f32], out: &mut [f32], work: Option<&Profile>, expo
         let pix_in = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2], input[k * 4 + 3]];
         let mut pix_out = norm_tone_mapping_v4(&pix_in, variant, work, d, norm_min, norm_max, display_black,
                                               display_white, inv_grey, inv_range);
-        let ych_orig = rgb_to_ych(&pix_in, &m.input_matrix_trans);
+        let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
-        gamut_mapping(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation);
+        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation, scalar_hue);
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
@@ -808,10 +842,10 @@ fn filmic_split_v4(input: &[f32], out: &mut [f32], work: Option<&Profile>, expor
     for k in 0..n {
         let pix_in = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2], input[k * 4 + 3]];
         let mut pix_out = rgb_tone_mapping_v4(&pix_in, d, display_white, inv_grey, inv_range);
-        let ych_orig = rgb_to_ych(&pix_in, &m.input_matrix_trans);
+        let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
         ych_final[1] = mn(ych_orig[1], ych_final[1]);
-        gamut_mapping(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation);
+        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation, scalar_hue);
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
@@ -833,10 +867,10 @@ fn filmic_v5(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Opt
             // (`filmic_v5._omp_fn.0+0xAC7` `mulps`, `+0xAE1` `addps`).
             pix_out[c] = (0.5 + d.saturation) * max_rgb[c] + (0.5 - d.saturation) * naive[c];
         }
-        let ych_orig = rgb_to_ych(&pix_in, &m.input_matrix_trans);
+        let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
         ych_final[1] = crt::fmin(ych_orig[1], ych_final[1]);
-        gamut_mapping(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, 0.0);
+        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, 0.0, scalar_hue);
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
@@ -960,3 +994,4 @@ pub fn process(d: &Data, ctx: &Ctx, input: &[f32], pixels: usize, out: &mut [f32
         }
     }
 }
+

@@ -181,7 +181,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | AgX | **bit-exact**; one case is undefined in darktable itself |
 | ChromaScope core (`lx-chroma`) | matches the Python oracle: exact on discrete outputs, 1e-5° wheel / 1e-6 histogram tolerance on continuous ones |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
-| Filmic rgb | commit data exact 197/197; pixels 28/197 exact, max residual 2.6e-3 (was 0.5); open |
+| Filmic rgb | **CPU bit-exact 197/197** (commit data and pixels, tolerance 0, 2026-12-19); threading, GPU twin and speed next |
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
@@ -221,7 +221,7 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 1. ~~colorbalancergb~~ **done (2026-12-19);**
 2. ~~rgbcurve~~ **done (2026-12-19);**
 3. ~~colorequal~~ **done (2026-12-19);**
-4. **Filmic rgb (now);**
+4. **Filmic rgb (now): CPU bit-exact; threading, GPU twin, speed in progress;**
 5. Base curve;
 6. toneequal as native Rust (it currently links darktable's C);
 7. highlights' remaining modes;

@@ -138,10 +138,10 @@ pub fn extrapolate_lut(lut: &[f32], v: f32, lutsize: usize) -> f32 {
     };
     let t = if ft < (lutsize - 2) as f32 { ft } else { (lutsize - 2) as f32 };
     let ti = t as usize;
-    let f = ft - t;
+    let f = ft - ti as f32;
     let l1 = lut[ti];
     let l2 = lut[ti + 1];
-    l1 * (1.0 - f) + l2 * f
+    l1 * (ti as f32 + (1.0 - ft)) + l2 * f
 }
 
 /// `eval_exp` (iop_profile.h:284-288).
@@ -252,10 +252,11 @@ pub fn prepare_matrices(work: Option<&Profile>, export: Option<&Profile>) -> Gam
 fn lms_to_yrg(lms: &[f32]) -> [f32; 4] {
     let y = 0.68990272 * lms[0] + 0.34832189 * lms[1];
     let a = lms[0] + lms[1] + lms[2];
-    let inv = if a == 0.0 { 0.0 } else { 1.0 / a };
     let mut n = [0.0f32; 4];
-    for c in 0..4 {
-        n[c] = lms[c] * inv;
+    // Shipped COMISS followed by JE also takes the zero branch for unordered sums.
+    if a != 0.0 && !a.is_nan() {
+        let inv = 1.0 / a;
+        for c in 0..4 { n[c] = lms[c] * inv; }
     }
     let rgb = apply(&LMS_TO_GRADING_TRANS, &n);
     [y, rgb[0], rgb[1], 0.0]
@@ -268,7 +269,8 @@ fn yrg_to_lms(yrg: &[f32; 4]) -> [f32; 4] {
     let y = yrg[0];
     let r = yrg[1];
     let g = yrg[2];
-    let b = 1.0 - r - g;
+    // Shipped GIMPLE 12255-12256 and 13465-13466 group r+g first.
+    let b = 1.0 - (r + g);
     let rgb = [r, g, b, 0.0];
     let lms = apply(&GRADING_TO_LMS_TRANS, &rgb);
     let denom = 0.68990272 * lms[0] + 0.34832189 * lms[1];
@@ -283,14 +285,22 @@ fn yrg_to_lms(yrg: &[f32; 4]) -> [f32; 4] {
 /// `Yrg_to_Ych`: polar around the D65 white point, `(cos,sin)=(1,0)` at zero
 /// chroma; `dt_fast_hypotf(g, r)` is `sqrtf(g*g + r*r)`.
 #[inline]
-fn yrg_to_ych(yrg: &[f32; 4]) -> [f32; 4] {
+fn yrg_to_ych(yrg: &[f32; 4]) -> ([f32; 4], [f32; 2]) {
     let y = yrg[0];
     let r = yrg[1] - 0.21902143;
     let g = yrg[2] - 0.54371398;
     let c = (g * g + r * r).sqrt();
-    let cos_h = if c != 0.0 { r / c } else { 1.0 };
-    let sin_h = if c != 0.0 { g / c } else { 0.0 };
-    [y, c, cos_h, sin_h]
+    // COMISS/JE at real.asm c416-c422 takes the zero-hue branch for
+    // unordered chroma too. The other branch stores the packed hue division
+    // (c435-c46b).
+    let (cos_h, sin_h) = if c != 0.0 && !c.is_nan() {
+        let reciprocal = crate::rcp_newton(c);
+        (r * reciprocal, g * reciprocal)
+    } else {
+        (1.0, 0.0)
+    };
+    let scalar_hue = if c != 0.0 && !c.is_nan() { [r / c, g / c] } else { [1.0, 0.0] };
+    ([y, c, cos_h, sin_h], scalar_hue)
 }
 
 /// `Ych_to_Yrg`.
@@ -306,7 +316,11 @@ fn ych_to_yrg(ych: &[f32; 4]) -> [f32; 4] {
 #[inline]
 pub fn rgb_to_ych(inp: &[f32], matrix_trans: &Mat) -> [f32; 4] {
     let lms = apply(matrix_trans, inp);
-    yrg_to_ych(&lms_to_yrg(&lms))
+    yrg_to_ych(&lms_to_yrg(&lms)).0
+}
+
+pub(crate) fn rgb_to_ych_with_scalar_hue(inp: &[f32], matrix_trans: &Mat) -> ([f32; 4], [f32; 2]) {
+    yrg_to_ych(&lms_to_yrg(&apply(matrix_trans, inp)))
 }
 
 /// `Ych_to_RGB` (gamut_mapping.h:137-153).
@@ -319,22 +333,18 @@ pub fn ych_to_rgb(ych: &[f32; 4], matrix_out_trans: &Mat) -> [f32; 4] {
 /// `gamut_check_Yrg` (colorspaces_inline_conversions.h:1200-1234). Chroma is
 /// clipped at constant hue and luminance by the Yrg triangle.
 #[inline]
-fn gamut_check_yrg(ych: &mut [f32; 4]) {
+fn gamut_check_yrg(ych: &mut [f32; 4], scalar_hue: [f32; 2]) {
     const D65_R: f32 = 0.21902143;
     const D65_G: f32 = 0.54371398;
-    let yrg = ych_to_yrg(ych);
+    const REMAINING: f32 = 0.23726457357406616;
     let mut max_c = ych[1];
-    let cos_h = ych[2];
-    let sin_h = ych[3];
-    if yrg[1] < 0.0 {
-        max_c = crt::fmin(-D65_R / cos_h, max_c);
-    }
-    if yrg[2] < 0.0 {
-        max_c = crt::fmin(-D65_G / sin_h, max_c);
-    }
-    if yrg[1] + yrg[2] > 1.0 {
-        max_c = crt::fmin((1.0 - D65_R - D65_G) / (cos_h + sin_h), max_c);
-    }
+    // GIMPLE 29742-29798: scalar hue products select the triangle bounds;
+    // the first two divisions use the packed hue and the third uses scalar hue.
+    let r = scalar_hue[0] * max_c;
+    let g = scalar_hue[1] * max_c;
+    if r < -D65_R { max_c = mn(-D65_R / ych[2], max_c); }
+    if g < -D65_G { max_c = mn(-D65_G / ych[3], max_c); }
+    if r + g > REMAINING { max_c = mn(REMAINING / (scalar_hue[0] + scalar_hue[1]), max_c); }
     ych[1] = max_c;
 }
 
@@ -357,7 +367,7 @@ fn clip_chroma_white_raw(coeffs: &[f32; 4], target_white: f32, y: f32, cos_h: f3
     }
     let denominator = y * denominator_y_coeff - denominator_target_term;
     let numerator = -0.427506877216495
-        * (y * (coeffs[0] + 0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2])
+        * (y * ((0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2]) + coeffs[0])
             - 0.988237752433297 * target_white);
     numerator / denominator
 }
@@ -368,7 +378,7 @@ fn clip_chroma_white(coeffs: &[f32; 4], target_white: f32, y: f32, cos_h: f32, s
     let max_y = cie_y_2006(target_white);
     let delta_y = mx(max_y - y, 0.0);
     let max_chroma = if delta_y < eps {
-        delta_y / (eps * max_y) * clip_chroma_white_raw(coeffs, target_white, (1.0 - eps) * max_y, cos_h, sin_h)
+        (delta_y * 999.99993896484375 / max_y) * clip_chroma_white_raw(coeffs, target_white, (1.0 - eps) * max_y, cos_h, sin_h)
     } else {
         clip_chroma_white_raw(coeffs, target_white, y, cos_h, sin_h)
     };
@@ -384,7 +394,7 @@ fn clip_chroma_black(coeffs: &[f32; 4], cos_h: f32, sin_h: f32) -> f32 {
         return crate::FLT_MAX;
     }
     let numerator =
-        -0.427506877216495 * (coeffs[0] + 0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2]);
+        -0.427506877216495 * ((0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2]) + coeffs[0]);
     let max_chroma = numerator / denominator;
     if max_chroma >= 0.0 { max_chroma } else { crate::FLT_MAX }
 }
@@ -455,13 +465,22 @@ fn gamut_check_rgb(
     let ych = [y, new_chroma, cos_h, sin_h];
     *rgb_out = ych_to_rgb(&ych, matrix_out_trans);
     for c in 0..3 {
-        rgb_out[c] = crate::clamp_glib(rgb_out[c], 0.0, display_white);
+        // real.asm 60f4-6101: compare white < RGB, otherwise MAXPS(RGB, zero).
+        rgb_out[c] = if rgb_out[c] > display_white { display_white } else { mx(rgb_out[c], 0.0) };
     }
 }
 
 /// `gamut_mapping` (filmicrgb.c:1692-1744).
 #[allow(clippy::too_many_arguments)]
 pub fn gamut_mapping(
+    ych_final: &mut [f32; 4], ych_original: &[f32; 4], pix_out: &mut [f32; 4],
+    m: &GamutMatrices, display_black: f32, display_white: f32, saturation: f32,
+) {
+    gamut_mapping_with_scalar_hue(ych_final, ych_original, pix_out, m, display_black, display_white,
+                                  saturation, [ych_original[2], ych_original[3]]);
+}
+
+pub(crate) fn gamut_mapping_with_scalar_hue(
     ych_final: &mut [f32; 4],
     ych_original: &[f32; 4],
     pix_out: &mut [f32; 4],
@@ -469,12 +488,13 @@ pub fn gamut_mapping(
     display_black: f32,
     display_white: f32,
     saturation: f32,
+    scalar_hue: [f32; 2],
 ) {
     ych_final[2] = ych_original[2];
     ych_final[3] = ych_original[3];
     ych_final[0] = crate::clamp_glib(ych_final[0], cie_y_2006(display_black), cie_y_2006(display_white));
     filmic_desaturate_v4(ych_original, ych_final, saturation);
-    gamut_check_yrg(ych_final);
+    gamut_check_yrg(ych_final, scalar_hue);
     if !m.use_output_profile {
         gamut_check_rgb(
             &m.input_matrix_trans,
@@ -595,7 +615,7 @@ fn srgb_trc_table(lutsize: usize) -> Vec<f32> {
     let denom = (lutsize - 1) as f32;
     (0..lutsize)
         .map(|k| {
-            let x = (k as f32) / denom;
+            let x = (k as f32) * (1.0 / denom);
             let v = x as f64;
             let y = if v >= d { (a * v + b).powf(g) } else { v * c };
             if y > 1.0 { 1.0f32 } else { y as f32 }
@@ -670,3 +690,5 @@ pub fn profile_for(enum_value: i64) -> Option<Profile> {
         _ => Some(LIN_REC2020.clone()),
     }
 }
+
+

@@ -295,10 +295,13 @@ fn gate2_pixels_are_bit_exact() {
         process(&data, &ctx, &input, pixels, &mut actual);
 
         let (mut max_abs, mut max_ulp, mut worst) = (0.0f32, 0u32, 0usize);
+        let mut differing = 0usize;
         for i in 0..pixels {
             for c in 0..3 {
                 let k = i * 4 + c;
                 let (a, b) = (actual[k], expected[k]);
+                if a.to_bits() == b.to_bits() { continue; }
+                differing += 1;
                 let u = ordered(a).abs_diff(ordered(b));
                 let e = (a - b).abs();
                 if e > max_abs || (e == max_abs && u > max_ulp) {
@@ -310,13 +313,13 @@ fn gate2_pixels_are_bit_exact() {
         }
         lanes += pixels;
         rows += 1;
-        if max_ulp != 0 {
+        if differing != 0 {
             eprintln!(
-                "{stem}: max_abs={max_abs:.9e} max_ulp={max_ulp} worst_pixel={} channel={} expected={} actual={}",
+                "{stem}: differing={differing} max_abs={max_abs:.9e} max_ulp={max_ulp} worst_pixel={} channel={} expected={} actual={}",
                 worst / 4, worst % 4, expected[worst], actual[worst]
             );
             failures.push(format!(
-                "{stem}: max_abs={max_abs:.9e} max_ulp={max_ulp} worst pixel {} channel {} expected={} actual={}",
+                "{stem}: differing={differing} max_abs={max_abs:.9e} max_ulp={max_ulp} worst pixel {} channel {} expected={} actual={}",
                 worst / 4, worst % 4, expected[worst], actual[worst]
             ));
         }
@@ -324,3 +327,4 @@ fn gate2_pixels_are_bit_exact() {
     eprintln!("gate 2: {rows} fixtures, {lanes} RGB pixels");
     assert!(failures.is_empty(), "pixel mismatches:\n{}", failures.join("\n"));
 }
+

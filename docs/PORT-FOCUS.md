@@ -26,7 +26,7 @@ Small owner-requested UI fixes are the exception.
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
 | Base curve | 55/74 | — | ✔ | — | fusion residual |
-| Filmic rgb | 28/197 | ✔ | — | — | residual; GPU twin |
+| Filmic rgb | **exact 197/197** | serial (P4-65 C) | — | — | P4-65 Phase C |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
 | channelmixerrgb | fixtures ✔ | — | — | — | **P4-29 port** |
@@ -138,3 +138,7 @@ the guided-filter kernels. It is **not a native Rust port**, so it is added to t
 
 **colorequal reached parity on 2026-12-19** (GPU 70–83 ms full, slower than the P4-23 figure on the current
 pipeline but still beating darktable's 297 ms; a speed item for later). Next: **Filmic rgb**.
+
+**Filmic rgb CPU bit-exact on 2026-12-19 (P4-65 Phase B, Sol at medium).** Gate 1 and Gate 2 197/197 at tolerance 0
+in both `LX_THREADS` modes (206,051,442 RGB lanes, zero differing bits); shipped TU rebuild `.text` byte-identical.
+`process` still runs serially, so real thread invariance, the GPU twin and timing are Phase C (Luna at high).

@@ -126,3 +126,6 @@ For `$image: highlights`, generate the specified dimensions (default 193×129). 
 3. Modern Ych gamut inverses and caps, export-space round trip, and pre-power clamp units.
 4. f32 rational singularities, f64 polynomial pivoting, and CPU built-in vector power vs scalar powf.
 5. Alpha and mask-view differences, plus CL non-atomic mask signaling and in-place image assumptions.
+
+### P4-65 Phase B hardware arithmetic
+The shipped introspection_filmicrgb object uses packed reciprocal estimates at object offsets 6760, 6c10, 7f47, 92ed, 96b6, b259, c435 and c8a5 and reciprocal-square-root estimates at aa4, 2c12, 7913, a317 and 1132d. These sites are hardware-defined. The Rust implementation uses the oracle Intel reciprocal table from P4-43 and the corresponding reciprocal-square-root table extracted by cref/rsqrt_table.c, verified across both exponent parities and all mantissas plus every normal exponent/index combination. The source-side oracle replay and trace are separately validated against the captured RGB lanes.
