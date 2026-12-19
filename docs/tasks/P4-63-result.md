@@ -141,3 +141,38 @@ Commands: `cargo test --release --offline -- --nocapture --test-threads=1` from 
 3. **OpenCL cutoff difference** (`rgbcurve.c:1904-1934` vs `color_conversion.h`): the **CPU path is the reference**.
    Our GPU twin follows the CPU semantics (cutoff at the fitted pivot), not darktable's OpenCL helper. The OpenCL
    captures are reported for information only.
+
+## Phase C (Luna high)
+
+### Thread invariance
+
+Added `serial_and_banded_processing_are_bit_exact` in `ports/lx-op-rgbcurve/src/lib.rs`. It compares the serial one-band result with the normal `lx-par` processing over 3,111 pixels, which exceeds the 1,024-pixel band threshold and exercises global source indexing across bands. Exact f32 bit patterns matched in both modes:
+
+| Mode | Result |
+|---|---|
+| `LX_THREADS=1` | 1 passed |
+| `LX_THREADS` unset (pooled; 32 workers reported) | 1 passed |
+
+The pixel Gate 2 harness was not run in Phase C; Phase B recorded all 26 CPU cases bit-exact in both modes.
+
+### GPU twin re-gate
+
+`cargo test -p lx-pipe --test gpu_twin --offline -- --test-threads=1 rgbcurve` from `luminexis/`: **passed**, 1 test, 0 failures. The test compares against the exact CPU port and retains its approved P4-17 ceiling. No WGSL change was required. The CPU strict fitted-pivot cutoff is preserved; the OpenCL short-last-anchor capture remains informational per Opus decision 3.
+
+### Timing
+
+CPU timings used the existing `ports/lx-op-rgbcurve/examples/bench.rs`, release/offline, at 5976x3984 (one warmup, five measured runs):
+
+| Kernel mode | Workers | p50 | Min |
+|---|---:|---:|---:|
+| Single (`LX_THREADS=1`) | 1 | 126.76 ms | 120.95 ms |
+| Pooled (`LX_THREADS` unset) | 32 | 25.69 ms | 24.14 ms |
+
+`docs/bench/BASELINE.md` has no per-module rgbcurve row. Its nearest M10 references are the whole darktable pipe (274 ms OpenCL, 344 ms CPU at full resolution; 104 ms OpenCL at 1600), which are not stage-equivalent to these CPU-kernel timings.
+
+The requested `cargo run -p lx-pipe --release --offline --example gpu_bench` from `luminexis/` was attempted. It detected the RTX 4090/Vulkan adapter, then exited 101 before producing Fit 1600 or full stage timings: darktable `dtb_load` failed importing `C:\Users\tsmki\AppData\Local\Temp\lx-pipe-p414-bench\cache\lx-imports\1\d750.nef`. Per the stop-at-first-failure instruction, Phase C stopped at this benchmark failure; GPU stage p50 is unavailable. No tolerance was changed and no git commands were run.
+
+### Opus: GPU timing (2026-12-19)
+`gpu_bench` failed in Phase C only because a stale darktable library was left in the benchmark's temp scratch
+(`%TEMP%/lx-pipe-p414-bench`). After clearing it, the rgbcurve GPU stage p50 was **0.024–0.030 ms at Fit 1600 and
+0.827–0.834 ms at full resolution** across the corpus frames. **rgbcurve is at parity.**

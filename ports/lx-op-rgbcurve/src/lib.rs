@@ -403,32 +403,76 @@ pub fn process_with_profile(
     ];
     let mut out = vec![0.0; input.len()];
     lx_par::par_bands_mut(&mut out, 4, 1_024, |i0, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let src = &input[(i0 + i) * 4..(i0 + i) * 4 + 4];
-            match params.curve_autoscale {
-                Autoscale::ManualRgb => {
-                    for c in 0..3 {
-                        dst[c] = apply(&curves[c], src[c]);
-                    }
-                }
-                Autoscale::AutomaticRgb if params.preserve_colors == PreserveColors::None => {
-                    for c in 0..3 {
-                        dst[c] = apply(&curves[0], src[c]);
-                    }
-                }
-                Autoscale::AutomaticRgb => {
-                    let lum = norm(src, params.preserve_colors, work_profile);
-                    let mut ratio = 1.0;
-                    if lum > 0.0 {
-                        ratio = apply(&curves[0], lum) / lum;
-                    }
-                    for c in 0..3 {
-                        dst[c] = ratio * src[c];
-                    }
-                }
-            }
-            dst[3] = src[3];
-        }
+        process_band(input, i0, band, params, work_profile, &curves)
     });
     out
+}
+
+fn process_band(
+    input: &[f32],
+    i0: usize,
+    band: &mut [f32],
+    params: &Params,
+    work_profile: Option<&WorkProfile>,
+    curves: &[LutCurve; 3],
+) {
+    for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+        let src = &input[(i0 + i) * 4..(i0 + i) * 4 + 4];
+        match params.curve_autoscale {
+            Autoscale::ManualRgb => {
+                for c in 0..3 {
+                    dst[c] = apply(&curves[c], src[c]);
+                }
+            }
+            Autoscale::AutomaticRgb if params.preserve_colors == PreserveColors::None => {
+                for c in 0..3 {
+                    dst[c] = apply(&curves[0], src[c]);
+                }
+            }
+            Autoscale::AutomaticRgb => {
+                let lum = norm(src, params.preserve_colors, work_profile);
+                let mut ratio = 1.0;
+                if lum > 0.0 {
+                    ratio = apply(&curves[0], lum) / lum;
+                }
+                for c in 0..3 {
+                    dst[c] = ratio * src[c];
+                }
+            }
+        }
+        dst[3] = src[3];
+    }
+}
+
+#[cfg(test)]
+mod thread_invariance_tests {
+    use super::*;
+
+    #[test]
+    fn serial_and_banded_processing_are_bit_exact() {
+        // More than lx-par's 1,024-pixel threshold; awkward dimensions also
+        // ensure the final partial band uses global input coordinates.
+        let (w, h) = (1_037, 3);
+        let input: Vec<f32> = (0..w * h).flat_map(|i| {
+            let x = i as f32;
+            [x * 0.0031, x * 0.0017 + 0.05, x * 0.0009 + 0.1, (i % 17) as f32 / 17.0]
+        }).collect();
+        let mut params = Params::default();
+        params.preserve_colors = PreserveColors::Average;
+        let profile = WorkProfile::default();
+        let curves = [
+            make_curve(&params, 0, Some(&profile)),
+            make_curve(&params, 1, Some(&profile)),
+            make_curve(&params, 2, Some(&profile)),
+        ];
+        let mut serial = vec![0.0; input.len()];
+        process_band(&input, 0, &mut serial, &params, Some(&profile), &curves);
+        let banded = process(&input, w, h, &params, &profile);
+        assert_eq!(
+            serial.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            banded.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "serial and banded output differ (lx-par workers: {})",
+            kernel_threads(),
+        );
+    }
 }

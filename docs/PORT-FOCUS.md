@@ -128,3 +128,5 @@ for the parity work. Restore it with `git stash pop` when parity is done.
 
 **colorbalancergb reached parity on 2026-12-19:** CPU bit-exact in both thread modes, GPU twin 0.81 ms full. The CPU
 fallback is 382 ms pooled (a speed item for later). Next: **rgbcurve**.
+
+**rgbcurve reached parity on 2026-12-19.** Next: **colorequal**.
