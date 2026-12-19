@@ -262,12 +262,12 @@ pub fn d65_xyz_to_xyy(sxyz: Pix) -> Pix {
     xyy
 }
 
-pub fn xyy_to_xyz(xyy: Pix) -> Pix {
+fn xyy_to_xyz(xyy: Pix, xy_sum: f32) -> Pix {
     let bad = xyy[1] == 0.0;
     let mut xyz = [0.0; 4];
     xyz[0] = if bad { 0.0 } else { xyy[2] * xyy[0] / xyy[1] };
     xyz[1] = if bad { 0.0 } else { xyy[2] };
-    xyz[2] = if bad { 0.0 } else { xyy[2] * (1.0 - xyy[0] - xyy[1]) / xyy[1] };
+    xyz[2] = if bad { 0.0 } else { xyy[2] * (1.0 - xy_sum) / xyy[1] };
     xyz
 }
 
@@ -306,24 +306,23 @@ pub fn xyy_to_dt_ucs_uv(xyy: Pix) -> [f32; 2] {
     ]
 }
 
-fn ucs_luv_to_jch(l_star: f32, l_white: f32, uv_star_prime: [f32; 2]) -> Pix {
-    let m2 = uv_star_prime[0] * uv_star_prime[0] + uv_star_prime[1] * uv_star_prime[1];
-    let mut jch = [0.0; 4];
-    jch[0] = l_star / l_white;
-    jch[1] = 15.932993652962535 * l_star.powf(0.6523997524738018) * m2.powf(0.6007557017508491) / l_white;
-    jch[2] = uv_star_prime[1].atan2(uv_star_prime[0]);
-    jch
-}
-
-pub fn xyy_to_dt_ucs_jch(xyy: Pix, l_white: f32) -> Pix {
+// Shipped process GIMPLE 6174-6201 keeps the white reciprocal in
+// both chroma and brightness, before rounding the latter at L*.
+pub fn xyy_to_dt_ucs_hcb(xyy: Pix, l_white: f32) -> Pix {
     let uv = xyy_to_dt_ucs_uv(xyy);
-    ucs_luv_to_jch(y_to_dt_ucs_l_star(xyy[2]), l_white, uv)
+    let l_star = y_to_dt_ucs_l_star(xyy[2]);
+    let m2 = uv[1] * uv[1] + uv[0] * uv[0];
+    let reciprocal = 1.0 / l_white;
+    let chroma = (reciprocal * 15.93299388885498)
+        * (l_star.powf(0.6523997783660889) * m2.powf(0.6007556915283203));
+    let brightness = l_star * ((chroma.powf(1.3365422487258911) + 1.0) * reciprocal);
+    [uv[1].atan2(uv[0]), chroma, brightness, 0.0]
 }
 
-pub fn dt_ucs_jch_to_xyy(jch: Pix, l_white: f32) -> Pix {
+pub fn dt_ucs_jch_to_xyz(jch: Pix, l_white: f32) -> Pix {
     let l_star = clampf(jch[0] * l_white, 0.0, UCS_L_STAR_UPPER);
     let m = if l_star != 0.0 {
-        (jch[1] * l_white / (15.932993652962535 * l_star.powf(0.6523997524738018))).powf(0.8322850678616855)
+        ((jch[1] * (l_white * 0.06276284158229828)) * l_star.powf(-0.6523997783660889)).powf(0.8322850678616855)
     } else {
         0.0
     };
@@ -347,7 +346,8 @@ pub fn dt_ucs_jch_to_xyy(jch: Pix, l_white: f32) -> Pix {
         xyd[c] = U_FACTORS[c] * uv[0] + V_FACTORS[c] * uv[1] + OFFSETS[c];
     }
     let div = if xyd[2] >= 0.0 { maxf(FLT_MIN, xyd[2]) } else { minf(-FLT_MIN, xyd[2]) };
-    [xyd[0] / div, xyd[1] / div, dt_ucs_l_star_to_y(l_star), 0.0]
+    // GIMPLE 6700-6712 sums the numerators before dividing for Z.
+    xyy_to_xyz([xyd[0] / div, xyd[1] / div, dt_ucs_l_star_to_y(l_star), 0.0], (xyd[0] + xyd[1]) / div)
 }
 
 pub fn dt_ucs_jch_to_hsb(jch: Pix) -> Pix {
@@ -364,14 +364,6 @@ pub fn dt_ucs_hsb_to_jch(hsb: Pix) -> Pix {
     jch[1] = hsb[1] * hsb[2];
     jch[0] = hsb[2] / (jch[1].powf(1.33654221029386) + 1.0);
     jch
-}
-
-pub fn dt_ucs_jch_to_hcb(jch: Pix) -> Pix {
-    let mut hcb = [0.0; 4];
-    hcb[2] = jch[0] * (jch[1].powf(1.33654221029386) + 1.0);
-    hcb[1] = jch[1];
-    hcb[0] = jch[2];
-    hcb
 }
 
 pub fn dt_ucs_hcb_to_jch(hcb: Pix) -> Pix {
@@ -501,7 +493,7 @@ pub fn jzazbz_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
 
 /// `lookup_gamut`. `floor`/`ceil` are the C double functions.
 pub fn lookup_gamut(lut: &[f32], hue: f32) -> f32 {
-    let x_test = (LUT_ELEM as f32) * (hue + M_PI_F) / DT_2PI_F;
+    let x_test = (hue + M_PI_F) * 81.4873275756836;
     let x_prev = (x_test as f64).floor() as f32;
     let x_next = (x_test as f64).ceil() as f32;
     let xi = (x_prev as i32) & (LUT_ELEM as i32 - 1);

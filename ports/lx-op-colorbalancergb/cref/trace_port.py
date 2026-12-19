@@ -23,9 +23,9 @@ pub fn debug_front_stages(px: &[f32], params: &Params, profile: &WorkProfile) ->
     rotated[0]=maxf(rotated[0],0.0);
     rotated[2]=pipe.hue_r00*ych[2]+pipe.hue_r01*ych[3];
     rotated[3]=pipe.hue_r10*ych[2]+pipe.hue_r11*ych[3];
-    let chroma_boost=d.chroma_global+scalar_product(op,d.chroma);
+    let chroma_boost=d.chroma_global+((op[0]*d.chroma[0]+op[2]*d.chroma[2])+op[1]*d.chroma[1]);
     let vibrance=d.vibrance*(1.0-rotated[1].powf(d.vibrance.abs()));
-    rotated[1]*=maxf(1.0+chroma_boost+vibrance,0.0);
+    rotated[1]*=maxf(1.0+(vibrance+chroma_boost),0.0);
     gamut_check_yrg(&mut rotated);
     let yrg2=ych_to_yrg(rotated);
     let lms2=yrg_to_lms(yrg2);
@@ -63,7 +63,7 @@ probe += "\n" + perceptual + "\n"
 test_probe = r"""
 #[test]
 fn sol_debug_stages() {
-    for (name,pixel) in [("ucs-rec709-gamut",12),("white-ev-low",12),("ucs-saturation-limits",4)] {
+    for (name,pixel) in [("all-wheels-and-zones",729),("ucs-rec709-gamut",12),("ucs-rec709-gamut",13),("white-ev-low",12),("ucs-saturation-limits",4),("ucs-saturation-limits",7),("ucs-signed-hdr-alpha",12),("white-ev-high",11),("jz-rec709-gamut",5)] {
         let case=Path::new(P462).join(name);
         let input=read_f32(&case.join("in.f32"));
         let params=params_from_blob(&fs::read(case.join("params.bin")).unwrap());

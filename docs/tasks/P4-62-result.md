@@ -682,3 +682,80 @@ Retried the `real.gimple:6009-6196` XYZ-to-xyY-to-UCS-JCH lowering from the Step
 Restored the pre-Step-10 arithmetic after the failed keep condition; no conversion arithmetic changes remain. The final trace again reports Step 9 stage-13 values: UCS Rec.709 pixel 12 C `bf3260a6 3f0174a2 402bda38 3f7cf0e2`, Rust `bf3260a6 3f0174a1 402bda39 3f7cf0e2`; white-EV-low pixel 12 C `4028aeed 435f0fbe 49bcef9d 3addca4a`, Rust `4028aeed 435f0fbd 49bcef9b 3addca4a`.
 
 Final `cargo test --release --offline -- --nocapture` runs with `LX_THREADS=1` and with `LX_THREADS` unset produced identical Gate 1/Gate 2 rows and exited 101 on the existing Gate 1, Gate 2, and `oracle_cases_max_abs_error_le_1e_5` failures. The final Gate 2 table matches Step 9; in particular, `ucs-signed-hdr-alpha` and `zero-mask-fulcrum` are back to `6.055831909e-5`. Logs: `cref/step10b-threads1.log` and `cref/step10b-threads-default.log`. No fixture, test, tolerance, or trace tap was changed. No Git commands were run.
+
+## P4-62b (Sol)
+
+Investigation started from the Step 10b source state. The shipped GIMPLE at lines 6009-6196 emits the chroma white scale together with HCB brightness as L_star * ((powf(C, 1.3365422487258911) + 1) * reciprocal_L_white). Validate the existing trace again before using its intermediate values.
+
+The rebuilt .text matched the shipped 40,448-byte object (SHA-256 92ad0909849a9a33272d785fef4a624ef46d57fdaf8c6ba6090e8722a7527cde). Both the uninstrumented and traced DLL reproduced 18/18 CPU fixtures byte for byte. See cref/p462b-validation.log.
+
+### Transcribed lowerings
+
+- color.rs/lib.rs: replaced the separate XYZ/xyY-to-JCH-to-HCB calls with the inlined HCB path from real.gimple:6174-6201. Both C and Rust stage 13 are now exactly bf3260a6 3f0174a2 402bda38 3f7cf0e2 at UCS Rec.709 pixel 12, and 4028aeed 435f0fbe 49bcef9d 3addca4a at white-EV-low pixel 12. Stage 9 also matches at both pixels.
+- real.gimple:4777-4779, 6380-6460: use the emitted multiplication for the gamut lookup coordinate and the shared reciprocal white chroma scale at the UCS gamut boundary.
+- real.gimple:6570-6712: apply the inverse chroma negative power and folded white factor, and preserve the sum of the undivided xy numerators for the inverse XYZ Z lane. Stages 10-12 now also match at those two pixels and UCS saturation-limits pixel 4, including the previous Z-lane error.
+- real.gimple:5090-5130: accumulate the chroma dot as (shadow + highlight) + midtone and add vibrance before adding 1. The all-wheels pixel 729 stage 4 now matches C exactly, with chroma 3e75aa4b. Stage 8 remains different (C 44262bc9 42d66371 4540a7e3, Rust 44262c18 42d66363 4540a853). The expanded trace probe includes the remaining worst pixels. UCS saturation-limits pixel 7 first diverges at stage 10, chroma C 3e87b00c vs Rust 3e87b00b, consistent with a remaining gamut boundary discrepancy. The LUT itself still differs.
+
+### Decision needed for the singular gate
+
+The singular-midtone-power case is a comparator issue at committed scalar lane 16, not a NaN LUT lane. The params snapshot has midtones_Y=-1 (bf800000) at byte 12. The expected committed field at byte 64 is positive infinity (7f800000). GIMPLE 10765-10768 explicitly computes 1/(midtones_Y+1). A temporary Rust evidence probe confirmed actual=7f800000 expected=7f800000, yet residual returned max_abs=NaN, differing=1. tests/oracle.rs:390-407 subtracts the equal infinities, producing NaN and forcing a failure. The probe was removed. Even a bit-identical port cannot pass this gate under its current comparator. An owner decision is needed to permit an exact equality check before subtraction for matching infinities, or otherwise specify the gate treatment of non-finite values. No tolerance or retained test was changed.
+
+### Gate measurements
+
+Both release/offline suites (LX_THREADS=1 and unset) failed the same three tests. All 39 gate rows agree. Gate 1 still has finite LUT and grading residuals. Gate 2 now passes 4/18 CPU cases, including white-EV-low and UCS-zero-brilliance, and defaults has 130 differing lanes. The retained 1e-5 test still fails on six older fixture cases. Staleness has not been established. Some maximum residuals increased despite the verified stage corrections, notably UCS signed HDR and zero-mask-fulcrum. The remaining gate rows are below. Logs: cref/p462b-single.log, cref/p462b-default.log.
+
+#### Gate 1
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 1.001358032e-5 | 388 | 14 |
+| defaults | 2.793967724e-9 | 379 | 178 |
+| hue-ring-minus180 | 2.384185791e-7 | 380 | 34 |
+| hue-ring-plus180 | 2.384185791e-7 | 380 | 34 |
+| jz-opencl-alpha | 5.531311035e-5 | 266 | 156 |
+| jz-rec709-gamut | 3.814697266e-5 | 254 | 185 |
+| jz-saturation-limits | 5.531311035e-5 | 266 | 156 |
+| jz-signed-hdr-alpha | 5.531311035e-5 | 266 | 156 |
+| roi-base | 2.793967724e-9 | 379 | 178 |
+| roi-offset-scale | 2.793967724e-9 | 379 | 178 |
+| singular-midtone-power | NaN | 380 | 16 |
+| special-inputs | 2.793967724e-9 | 379 | 178 |
+| ucs-opencl-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-rec709-gamut | 6.344635040e-9 | 377 | 45 |
+| ucs-saturation-limits | 2.793967724e-9 | 379 | 178 |
+| ucs-signed-hdr-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-zero-brilliance | 2.793967724e-9 | 379 | 178 |
+| white-ev-high | 2.793967724e-9 | 379 | 178 |
+| white-ev-low | 2.793967724e-9 | 379 | 178 |
+| zero-grey-fulcrum | 2.793967724e-9 | 379 | 178 |
+| zero-mask-fulcrum | 2.793967724e-9 | 379 | 178 |
+
+#### Gate 2
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 5.790760960e8 | 322 | 2918 |
+| defaults | 3.457069397e-6 | 130 | 564822 |
+| hue-ring-minus180 | 1.287460327e-5 | 10 | 22 |
+| hue-ring-plus180 | 7.629394531e-6 | 10 | 22 |
+| jz-rec709-gamut | 3.373622894e-5 | 8 | 21 |
+| jz-saturation-limits | 1.555308700e-7 | 10 | 6 |
+| jz-signed-hdr-alpha | 3.114342690e-6 | 12 | 6 |
+| roi-base | 6.631016731e-7 | 5 | 2 |
+| roi-offset-scale | 6.631016731e-7 | 5 | 2 |
+| singular-midtone-power | 0.000000000e0 | 0 | 0 |
+| ucs-rec709-gamut | 3.814697266e-5 | 10 | 52 |
+| ucs-saturation-limits | 3.337860107e-6 | 3 | 30 |
+| ucs-signed-hdr-alpha | 9.155273438e-5 | 12 | 49 |
+| ucs-zero-brilliance | 0.000000000e0 | 0 | 0 |
+| white-ev-high | 1.116991043e-4 | 9 | 46 |
+| white-ev-low | 0.000000000e0 | 0 | 0 |
+| zero-grey-fulcrum | 0.000000000e0 | 0 | 0 |
+| zero-mask-fulcrum | 9.155273438e-5 | 12 | 49 |
+
+Stopped at the required non-finite comparator decision. Full parity remains open. No fixture, tolerance, original photo, or retained test was changed.
+
+### Opus decision (2026-12-19)
+**Yes, correct the comparator.** A tolerance-0 gate means **bit-identical**. Compare the f32 bit patterns first, so equal
+bits pass, including matching ±inf and identical NaN payloads, and only compute residuals for unequal lanes. This is
+not a loosening. Apply it to Gate 1 and Gate 2. Then continue the investigation to parity.

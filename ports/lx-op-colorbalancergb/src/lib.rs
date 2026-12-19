@@ -312,9 +312,10 @@ fn pixel_front(px: &[f32], pipe: &Pipe<'_>) -> Front {
     ych[2] = pipe.hue_r00 * cos_h + pipe.hue_r01 * sin_h;
     ych[3] = pipe.hue_r10 * cos_h + pipe.hue_r11 * sin_h;
 
-    let chroma_boost = d.chroma_global + scalar_product(opacities, d.chroma);
+    let chroma_boost = d.chroma_global
+        + ((opacities[0] * d.chroma[0] + opacities[2] * d.chroma[2]) + opacities[1] * d.chroma[1]);
     let vibrance = d.vibrance * (1.0 - ych[1].powf(d.vibrance.abs()));
-    let chroma_factor = maxf(1.0 + chroma_boost + vibrance, 0.0);
+    let chroma_factor = maxf(1.0 + (vibrance + chroma_boost), 0.0);
     ych[1] *= chroma_factor;
     gamut_check_yrg(&mut ych);
 
@@ -405,8 +406,7 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         xyz_d65 = jzazbz_to_xyz(jab_out);
     } else {
         let xyy = d65_xyz_to_xyy(xyz_d65);
-        let mut jch = xyy_to_dt_ucs_jch(xyy, pipe.l_white);
-        let mut hcb = dt_ucs_jch_to_hcb(jch);
+        let mut hcb = xyy_to_dt_ucs_hcb(xyy, pipe.l_white);
         let radius = fast_hypot(hcb[1], hcb[2]);
         let sin_t = if radius > 0.0 { hcb[1] / radius } else { 0.0 };
         let cos_t = if radius > 0.0 { hcb[2] / radius } else { 0.0 };
@@ -420,19 +420,17 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         let w_prime = (sqf(p) * (1.0 - sqf(a)) + sqf(w)).sqrt() * b;
         hcb[1] = maxf(cos_t * p_prime + sin_t * w_prime, 0.0);
         hcb[2] = maxf((-sin_t) * p_prime + cos_t * w_prime, 0.0);
-        jch = dt_ucs_hcb_to_jch(hcb);
+        let mut jch = dt_ucs_hcb_to_jch(hcb);
 
         let max_colorfulness = lookup_gamut(&d.gamut_lut, jch[2]);
-        let max_chroma = 15.932993652962535
-            * (jch[0] * pipe.l_white).powf(0.6523997524738018)
-            * max_colorfulness.powf(0.6007557017508491)
-            / pipe.l_white;
+        let max_chroma = ((1.0 / pipe.l_white) * 15.93299388885498)
+            * ((jch[0] * pipe.l_white).powf(0.6523997524738018)
+                * max_colorfulness.powf(0.6007556915283203));
         let boundary = dt_ucs_jch_to_hsb([jch[0], max_chroma, jch[2], 0.0]);
         let mut hsb = [hcb[0], if hcb[2] > 0.0 { hcb[1] / hcb[2] } else { 0.0 }, hcb[2], 0.0];
         hsb[1] = soft_clip(hsb[1], 0.8 * boundary[1], boundary[1]);
         jch = dt_ucs_hsb_to_jch(hsb);
-        let xyy_out = dt_ucs_jch_to_xyy(jch, pipe.l_white);
-        xyz_d65 = xyy_to_xyz(xyy_out);
+        xyz_d65 = dt_ucs_jch_to_xyz(jch, pipe.l_white);
     }
     xyz_d65
 }
