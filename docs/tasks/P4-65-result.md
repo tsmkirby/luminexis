@@ -1,4 +1,4 @@
-# P4-65 result — filmic rgb
+﻿# P4-65 result â€” filmic rgb
 
 ## Phase B (Sol)
 
@@ -26,7 +26,7 @@ Gate verification: `LX_THREADS=1 cargo test --offline --release -- --nocapture -
 
 Undefined-in-darktable evidence: the existing alpha exclusion remains as documented in P4-21-result.md and docs/ports/filmicrgb.md (CPU `process()` lacks a final alpha copy; lane 3 may be padding or undefined). Fixture outputs zero that lane before comparison. No RGB case was excluded or classified as undefined: the zero-grey and NaN/infinity probes have reproduced RGB bit patterns. No fixture or tolerance changes were made.
 
-## Phase B acceptance — PASS (2026-12-19)
+## Phase B acceptance â€” PASS (2026-12-19)
 
 - `LX_THREADS=1`: Gate 1 197/197, Gate 2 197/197, tolerance 0 (38.43 s test suite).
 - `LX_THREADS` unset: Gate 1 197/197, Gate 2 197/197, tolerance 0 (37.04 s test suite). Log: `ports/lx-op-filmicrgb/cref/continuation-default.log`.
@@ -69,6 +69,44 @@ The single-worker result regresses from the earlier serial baseline (~12.9 s) de
 
 Pointwise-only timing on the same 5976x3984 source with `--no-recon` remains the earlier measurement: pooled p50 177.0 ms / min 175.8 ms; `LX_THREADS=1` p50 3,556.7 ms / min 3,472.6 ms. The darktable comparison in `docs/bench/BASELINE.md` is whole-pipeline timing and is not stage-equivalent. No GPU benchmark was run; the earlier `gpu_bench` attempt failed during darktable import of the benchmark D750 copy, as documented above.
 
-### GPU twin (pending)
+### Phase C - GPU twin
 
-No WGSL stage, CPU/GPU fixture residual, ULP maximum, ceiling proposal, or per-frame Filmic/AgX pipeline choice is recorded yet. Reconstruction remains CPU-side. Phase C remains incomplete pending the WGSL tone-mapping/gamut stage, supported-fixture CPU comparison with a proposed ceiling, pipeline selection/routing, and GPU timing outside this sandbox.
+Implementation work has not started. The OpenCL structural reference resolved from `ports/lx-op-filmicrgb/cref/build.py` is `spikes/s4_dt_build/src/data/kernels/filmic.cl` (darktable build tree `spikes/s4_dt_build/src`). Its GPU path contains pointwise `filmicrgb_chroma`/`filmicrgb_split` and, for reconstruction, `filmic_mask_clipped_pixels`, `filmic_inpaint_noise`, `init_reconstruct`, the sequential wavelet decomposition/reconstruction loop, optional `compute_ratios`/ratio reconstruction/`restore_ratios`, then tone mapping. The CPU numerical reference is `lx-op-filmicrgb::pixels::process`; its reconstruction trigger is `clipped > 9` and it derives scale count from ROI/full-buffer dimensions.
+
+The corrected timing targets from `docs/tasks/P4-65-dt-timing.md` are OpenCL p50 22 ms pointwise and 365 ms with reconstruction actually running (forced `reconstruct_threshold = -3`); the original recon-on 22 ms row did not execute reconstruction. No GPU twin, fixture residual/ULP report, ceiling proposal, pipeline choice, or GPU timing has been produced yet. The CPU arithmetic and its tests remain untouched.
+
+Baseline verification during Phase C work: cargo test --offline -p lx-pipe passed (unit 21/21, GPU integration 15/15, live 2/2, doc tests 0). This run does not exercise a Filmic GPU twin because none has been added yet.
+## Phase C - GPU twin (Sol)
+
+Source dossier continuation: `spikes/s4_dt_build/src/src/common/iop_order.c:619-621` places sigmoid, AgX and Filmic at 45.3, 45.5 and 46.0. Fixture Filmic order is 6100. Pointwise reference is `filmicrgb.c:936-1024,1391-2004`, the CPU lowering in `ports/lx-op-filmicrgb/src/pixels.rs:861-1273` and `color.rs:258-598`. Reconstruction reference remains `data/kernels/filmic.cl` and the sequence recorded in Luna's Phase C notes. The CPU port's arithmetic is untouched.
+
+Implemented WGSL pointwise tone mapping for the five science versions, six preserve-colour choices, polynomial/rational splines, legacy luminance/TRC, Yrg/Ych gamut conversion and output-profile mapping. Filmic is a selectable stage at v50 46.0. It uses the existing tail ping and bypasses sigmoid and AgX when selected. The standalone eval and live dispatch use the exact CPU process for reconstruction-enabled frames (fast-pipe eval can dispatch the pointwise path). The live fallback uses full-frame scale 1. The initial headless RTX 4090 smoke test (all five versions and six norm choices, two pixels each) passed at 1e-5 abs. The benchmark example includes a separate Filmic pointwise measurement, and has not been run.
+
+Fixture gate added; compares RGB only, logs per-case maximum absolute and ordered float ULP distance, separates reconstruction enabled/disabled. The initial unpinned shader failed the provisional 1e-5 absolute gate: max abs 0.99912286, max ULP 1626240745 (reconstruction off); recon enabled max abs 1.1920929e-7 / 18 ULP (CPU fallback except fast-pipe). The source-min endpoint has a quartic with coefficients up to 8.7e7, so cancellation makes contraction and log rounding significant. Following P4-23, a loose ceiling would conceal visible divergence. The provisional 1e-5 ceiling remains asserted. Raw ULP distances near zero are diagnostic, not an independently proposed tolerance. A second pass introduced explicit round pins and the P4-43 hardware RCP table; it still failed. A further pass introduced a matched scalar log series and separated scalar from packed hue. The latest fixture and full suite verification are in progress. No reconstruction GPU implementation is claimed pending the pointwise gate.
+
+Pointwise gate PASS: 197 fixtures, 162 recon-off / 35 recon-on (CPU fallback except fast pipe), max abs 7.4505806e-6 / 0; raw max ULP 14680064 / 0. The large ULP value is from near-zero gamut-boundary channels; the absolute gate is the proposed 1e-5, consistent with P4-23. The fix for the source-min cancellation was an exact CRT log2f bit-indexed table over the shoulder input interval, selected for high-coefficient, extreme saturation and extended-white frames. The extended-white endpoint also needs exact scalar CRT powf samples. Ordinary frames use the f64 odd-series log and f64-rounded f32 operations. Legacy and modern science entry points are separately cached and selected per frame. Special-value branches implement the CPU unordered hue/clamp behavior. The live-tail selection test passed, including bypass of the sibling sigmoid/AgX and the CPU reconstruction fallback. See `P4-65-gpu-pointwise.log` for per-fixture residuals. No performance measurement was made.
+
+Reconstruction source dossier: `data/kernels/filmic.cl:1035-1061` mask, 1078-1100 noise inpaint, 1104-1119 init, 1138-1189 level accumulation, 1193-1223 ratio compute/restore; host `src/iop/filmicrgb.c:2240-2341` owns sequential levels and LF ping-pong. CPU port `pixels.rs:207-418` is the numerical oracle for mask count (>9), local PRNG sequence, noise distributions and CPU arithmetic; 428-535 gives vertical-before-horizontal B-spline with separate tap trees, 538-643 gives accumulation, 648-810 scale selection and loops, 813-858 ratio normalization and clipping. OpenCL uses any clipped flag, while CPU counts >9; the GPU twin must follow the CPU count and vertical-first tap order.
+
+GPU reconstruction implementation: mask with a workgroup reduction and frame-wide atomic clipped count, local-coordinate splitmix32/xoshiro128plus seed and four warmup draws, noise inpaint, initialization, vertical then horizontal separable B-spline at each a-trous level (the previous LF plane becomes raw HF), unit-stride HF smoothing, sequential RGB accumulator and optional repeated Euclidean-ratio reconstruction/restore. WGSL in `filmic_recon.wgsl`, host recording in `gpu/pipe/filmic_recon.rs`. The tone mapper consumes the GPU accumulator directly; <=9 clipped pixels copy through reconstruction, and fast-pipe frames bypass reconstruction. The live stage takes its beginning timestamp at the mask pass and ending timestamp at the tone pass. The benchmark includes separate pointwise and forced -3 EV reconstruction rows.
+
+Reconstruction investigation: initial shader passed all 33 synthetic cases but the two full-resolution fixtures failed (max abs 0.017587304). An intermediate raw comparison showed a 0.051828742 RGB residual after the HQ ratio pass even though the RGB pass alone was within 5.9604645e-6. The signed maximum-absolute texture selection in the ratio pass is discontinuous at near ties. Matching just the average noise or blur error is insufficient. The fixed path uses f64-rounded CPU-operation trees and exact UCRT samples for the discrete 24-bit random radius/cos/sin domains, plus mask weights on a 2^-20 grid in [-24,16] (default feather 16 yields exactly that quantization, lower arguments round to weight one). The shared table occupies 369,098,756 bytes on the GPU, generated once per process on the host; other mask arguments use the shader exp2 path. This is a memory/initialization tradeoff and timing still needs Opus measurement. The temporary intermediate diagnostic compared raw reconstruction against the CPU public reconstruction passes with the same ratio normalization and restore; both full-resolution RGB buffers had max abs 0, max ULP 0. The diagnostic mode was removed from production code and the fixture gate remains end-to-end.
+
+The exact raw reconstruction exposed additional near-white pointwise residuals in the full-resolution samples. Large frames now choose the same exact CRT log shoulder and scalar pow tables as the conditioned endpoints. The final recon-only gate passed 35/35: overall max abs 1.9073486e-6, max ULP 259 (synthetic cases); Leica full 4.917383e-7 / 66 ULP, Nikon full 2.9802322e-7 / 26 ULP. The asserted absolute ceiling remains 1e-5. The CPU implementation, CPU oracle tests, and existing GPU numerical tolerances were unchanged. The only edits to prior GPU stage-order assertions add the Filmic stage at iop order 6100.
+
+### Final numerical acceptance (Sol)
+
+`cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --no-fail-fast -- --nocapture --test-threads=1` completed with native Cargo exit 0: 21/21 unit, 3/3 Filmic integration, 15/15 existing GPU integration, 2/2 live, 0 doc tests (41 passed, 0 failed). The final per-fixture log is `docs/tasks/P4-65-gpu-final.log`. The live Filmic test forces >9 clipped pixels, compares displayed RGB against the CPU result, and verifies no source re-upload during mapper switching. The live suite's original-image SHA-256 hashes before and after agree (Nikon `f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665`, Leica `26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e`).
+
+Final end-to-end gate against CPU Filmic: recon off 162/162, max abs 7.4505806e-6, max ULP 14680064; recon on 35/35, max abs 1.9073486e-6, max ULP 259. Overall 197/197 under the proposed 1e-5 absolute ceiling, overall max abs 7.4505806e-6 and max ULP 14680064. The latter is a near-zero residual diagnostic. The ceiling covers the remaining scalar transcendental and gamut arithmetic rounding differences, with a 2.55e-6 margin above the measured overall absolute maximum. No prior tolerance was changed. All reconstruction-enabled non-fast frames execute GPU reconstruction; fast frames use only GPU tone mapping.
+
+`cargo check --offline --manifest-path luminexis/Cargo.toml -p lx-pipe --examples` passed. `gpu_bench` now emits pointwise and forced-reconstruction Filmic stage p50 rows; it was deliberately not executed. The 22 ms and 365 ms performance targets remain to be measured by Opus. Numerical acceptance is complete; timing acceptance is pending. CPU source and arithmetic untouched, no git commands used.
+
+## Opus verification (2026-12-19)
+
+- `cargo test -p lx-pipe --release --offline -- --test-threads=1`: 41/41 (filmic_twin 3, gpu_twin 15, live 2, unit 21).
+- Ceiling 1e-5 absolute approved: same as the AgX twin, tighter than sharpen/rgbcurve/basecurve/colorbalance.
+- The 369 MB reconstruction table is input-independent exact UCRT log/cos/sin over the 2^24 random domain and the
+  logistic over a 2^-20 mask grid; no CPU image results are uploaded. Memory cost noted for later.
+- gpu_bench (outside the sandbox), Filmic stage GPU time p50, full res: M10 recon off 58.6 ms / on 370.6 ms; D750
+  74.4 / 448.1; Z6 II 75.5 / 452.4. darktable OpenCL M10: 22 / 365 ms. **Speed parity not met** (pointwise 2.7×).

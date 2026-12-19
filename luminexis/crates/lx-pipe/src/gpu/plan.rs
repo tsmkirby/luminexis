@@ -31,11 +31,12 @@ pub enum Stage {
     BaseCurve,
     Sigmoid,
     Agx,
+    Filmic,
     Display,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 15] = [
+    pub const ALL: [Stage; 16] = [
         Stage::RawPrepare,
         Stage::Temperature,
         Stage::Highlights,
@@ -50,6 +51,7 @@ impl Stage {
         Stage::BaseCurve,
         Stage::Sigmoid,
         Stage::Agx,
+        Stage::Filmic,
         Stage::Display,
     ];
 
@@ -69,6 +71,7 @@ impl Stage {
             Stage::BaseCurve => "basecurve",
             Stage::Sigmoid => "sigmoid",
             Stage::Agx => "agx",
+            Stage::Filmic => "filmicrgb",
             Stage::Display => "display",
         }
     }
@@ -90,6 +93,7 @@ impl Stage {
             Stage::BaseCurve => 44.0,
             Stage::Sigmoid => 45.3,
             Stage::Agx => 45.5,
+            Stage::Filmic => 46.0,
             Stage::Display => 80.0,
         }
     }
@@ -109,6 +113,7 @@ impl Stage {
             Stage::BaseCurve => Some(5700),
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
+            Stage::Filmic => Some(6100),
             Stage::ToneEqual | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Display => None,
         }
     }
@@ -121,13 +126,13 @@ impl Stage {
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// One key per stage except display, which has no parameters.
-    keys: [Option<u64>; 14],
+    keys: [Option<u64>; 15],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { keys: [None; 14], dirty: None }
+        Self { keys: [None; 15], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
@@ -253,7 +258,7 @@ mod tests {
         assert!(plan.take().is_empty(), "the same exposure bits are not a change");
 
         plan.set_sigmoid(3);
-        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
+        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Display]);
 
         plan.set_exposure(4);
         assert_eq!(plan.take(), from(Stage::Exposure));

@@ -14,6 +14,8 @@ mod rawside;
 
 pub use rawside::RawBench;
 mod stages;
+mod filmic;
+mod filmic_recon;
 
 use std::time::{Duration, Instant};
 
@@ -82,6 +84,7 @@ struct CopyParams {
     pad: u32,
 }
 
+#[derive(Clone)]
 struct StagePipe {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
@@ -197,6 +200,9 @@ pub struct GpuPipe {
     exposure: ExposureData,
     sigmoid: SigmoidData,
     twins: stages::Twins,
+    filmic: Option<filmic::FilmicStage>,
+    filmic_pipelines: [Option<StagePipe>; 2],
+    filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
     cmte: cmte::CmTe,
     tone_scratch: Option<cmte::ToneScratch>,
@@ -310,6 +316,9 @@ impl GpuPipe {
             exposure,
             sigmoid,
             twins,
+            filmic: None,
+            filmic_pipelines: [None,None],
+            filmic_recon: None,
             raw,
             cmte,
             tone_scratch: None,
@@ -388,6 +397,7 @@ impl GpuPipe {
     }
 
     pub fn set_sigmoid(&mut self, data: &SigmoidData) {
+        self.disable_filmic();
         let key = sigmoid_key(data);
         self.sigmoid = *data;
         self.plan.set_sigmoid(key);
@@ -594,7 +604,8 @@ impl GpuPipe {
         let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0) + self.raw.graph_bytes();
         GpuMemory {
             image_bytes,
-            auxiliary_bytes: self.aux_bytes,
+            auxiliary_bytes: self.aux_bytes + self.filmic.as_ref().map_or(0, |f| f.params.size()+f.trc.size())
+                + self.filmic_recon.as_ref().map_or(0, |r|r.auxiliary_bytes()),
             pool_bytes: self.pool.allocated(),
             steady_bytes: self.pool.steady(),
             peak_pool_bytes: self.pool.peak(),
@@ -766,9 +777,11 @@ impl GpuPipe {
             &exposure_img, &base_img, &self.twins.base_lut, &self.twins.base_params,
         ]);
         let agx_pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
-        let agx = bind_n(&self.core.device, &agx_pipe.layout, &[
+        let agx = if let Some(filmic) = &self.filmic {
+            bind_n(&self.core.device,&filmic.pipe.layout,&[&sigmoid_img,&ping,&filmic.params,&filmic.trc])
+        } else { bind_n(&self.core.device, &agx_pipe.layout, &[
             &sigmoid_img, &ping, &self.twins.agx_params,
-        ]);
+        ]) };
         self.binds = Some(Binds { sigmoid, display, colorbalance, rgbcurve, basecurve, agx });
         Ok(())
     }
@@ -784,6 +797,7 @@ impl GpuPipe {
         let copy = CopyParams { width: self.width, height: self.height, stride: self.stride, pad: 0 };
         self.core.queue.write_buffer(&self.copy_buf, 0, bytemuck::bytes_of(&copy));
         self.twins.upload(&self.core.queue, self.width, self.height, self.stride);
+        if let Some(filmic)=&self.filmic { filmic.upload(&self.core.queue,self.width,self.height,self.stride); }
     }
 
     fn encode(
@@ -845,6 +859,36 @@ impl GpuPipe {
             pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
             return;
         }
+        // Filmic and AgX share the tone-mapper output checkpoint. Only the
+        // selected mapper writes it. Keep an empty timestamped pass for the
+        // inactive stage so reporting retains the graph order.
+        if (stage == Stage::Filmic && self.filmic.is_none()) || (stage == Stage::Agx && self.filmic.is_some()) {
+            let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
+                (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &ts.set, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(e),
+                }),
+                _ => None,
+            };
+            let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(stage.name()), timestamp_writes });
+            return;
+        }
+        if stage==Stage::Filmic {
+            if let Some(filmic)=self.filmic.as_ref().filter(|f|f.reconstructs()) {
+                let images=self.images.as_ref().expect("frame");
+                let context=filmic.context(self.width,self.height);
+                let reconstructed=self.filmic_recon.as_ref().expect("reconstruction pipes").encode(
+                    &self.core.device,encoder,images.sigmoid.as_ref().expect("Filmic input"),&filmic.data,&context,self.stride,
+                    begin.zip(self.timestamps.as_ref()).map(|(index,ts)|(&ts.set,index)),
+                );
+                let group=bind_n(&self.core.device,&filmic.pipe.layout,&[&reconstructed,images.ping.as_ref().expect("Filmic output"),&filmic.params,&filmic.trc]);
+                let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label:Some("filmic tone"),timestamp_writes:end.zip(self.timestamps.as_ref()).map(|(index,ts)|wgpu::ComputePassTimestampWrites {query_set:&ts.set,beginning_of_pass_write_index:None,end_of_pass_write_index:Some(index)}),
+                });
+                pass.set_pipeline(&filmic.pipe.pipeline);pass.set_bind_group(0,&group,&[]);
+                pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);
+                return;
+            }
+        }
         if let Some((src, dst)) = self.bypass_pair(stage) {
             self.encode_copy(encoder, &src, &dst, begin, end);
             return;
@@ -860,6 +904,7 @@ impl GpuPipe {
                 let pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
                 (&pipe.pipeline, &binds.agx)
             }
+            Stage::Filmic => (&self.filmic.as_ref().expect("selected Filmic").pipe.pipeline,&binds.agx),
             Stage::Display => (&self.display_pipe.pipeline, &binds.display),
             Stage::Sharpen | Stage::ColorEqual => unreachable!(),
             Stage::ToneEqual | Stage::ChannelMixerRgb => unreachable!(),
@@ -896,7 +941,8 @@ impl GpuPipe {
             Stage::BaseCurve if !live[stages::LIVE_BASE] => {
                 Some((images.exposure.clone(), images.base.clone()?))
             }
-            Stage::Agx if !live[stages::LIVE_AGX] => {
+            Stage::Sigmoid if self.filmic.is_some() => Some((images.base.clone()?, images.sigmoid.clone()?)),
+            Stage::Agx if self.filmic.is_none() && !live[stages::LIVE_AGX] => {
                 Some((images.sigmoid.clone()?, images.ping.clone()?))
             }
             _ => None,

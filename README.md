@@ -221,7 +221,7 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 1. ~~colorbalancergb~~ **done (2026-12-19);**
 2. ~~rgbcurve~~ **done (2026-12-19);**
 3. ~~colorequal~~ **done (2026-12-19);**
-4. **Filmic rgb (now): CPU bit-exact and thread-invariant, reconstruction threaded (2.32 s full-res pooled, was 12.9 s); darktable timing and GPU twin next;**
+4. **Filmic rgb (now): CPU bit-exact and thread-invariant; GPU twin (with highlight reconstruction) inside its 1e-5 gate on 197/197; speed open: GPU 58.6 ms vs darktable 22 ms (recon 371 vs 365 ms);**
 5. Base curve;
 6. toneequal as native Rust (it currently links darktable's C);
 7. highlights' remaining modes;

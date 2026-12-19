@@ -154,7 +154,7 @@ fn slider_reruns_from_the_edited_stage_and_keeps_the_upload() {
     skewed.middle_grey_contrast = 3.0;
     pipe.set_sigmoid(&sigmoid_commit(&skewed));
     let mid = pipe.run().unwrap();
-    assert_eq!(mid.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
+    assert_eq!(mid.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Display]);
     assert_eq!(pipe.read_exposure().unwrap(), kept, "exposure intermediate stayed");
     assert_eq!(pipe.uploads(), 1);
 

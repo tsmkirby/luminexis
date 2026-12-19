@@ -215,3 +215,7 @@ and the elapsed time outweighed the saving, and Luna failed 4 of 5 detective ste
 - **Terra:** visual checks, and a second opinion when an investigation stalls.
 - **Haiku:** cheap reading and runs.
 - **Opus:** writes fewer, larger specs; verifies each by re-running the gate; commits.
+
+**Routing note (2026-12-19, P4-65):** Luna at high did Filmic threading well (two jobs) but produced no code on the
+GPU twin twice (about 128k tokens on the second try), so new multi-pass GPU twins go to Sol at medium (Grok after
+2026-12-22), with Luna kept for re-gates and timing.

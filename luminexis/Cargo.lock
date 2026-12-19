@@ -2599,6 +2599,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-filmicrgb"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-highlights"
 version = "0.1.0"
 dependencies = [
@@ -2669,6 +2676,7 @@ dependencies = [
  "lx-op-colorequal",
  "lx-op-colorin",
  "lx-op-exposure",
+ "lx-op-filmicrgb",
  "lx-op-highlights",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",

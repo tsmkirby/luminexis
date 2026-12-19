@@ -652,6 +652,7 @@ impl GpuPipe {
     }
 
     pub fn set_agx(&mut self, params: &lx_op_agx::Params, pipe_work: &'static lx_op_agx::Profile) {
+        self.disable_filmic();
         let was = self.twins.agx_precise;
         self.twins.store_agx(params, pipe_work);
         if was != self.twins.agx_precise {

@@ -77,6 +77,24 @@ fn main() {
             // Readback is not part of the frame time.
             let exp_err = max_abs_exposure(&mut pipe, &image, 0.75);
             let sig_err = max_abs_sigmoid(&mut pipe, &image, 0.75, 2.5);
+            let profile = &lx_op_filmicrgb::color::LIN_REC2020;
+            for reconstruction in [0,1] {
+                let filmic=lx_op_filmicrgb::commit_params(&lx_op_filmicrgb::Params {
+                    enable_highlight_reconstruction:reconstruction,reconstruct_threshold:-3.0,
+                    ..lx_op_filmicrgb::Params::default()
+                });
+                pipe.set_filmic(&filmic,Some(profile),Some(profile)).unwrap();
+                pipe.run().unwrap();
+                let mut filmic_ms=Vec::new();
+                for _ in 0..5 {
+                    pipe.set_filmic(&filmic,Some(profile),Some(profile)).unwrap();
+                    let report=pipe.run().unwrap();
+                    filmic_ms.push(ms(report.stage_gpu.iter().find(|(s,_)|*s==Stage::Filmic).unwrap().1));
+                }
+                filmic_ms.sort_by(f64::total_cmp);
+                println!("  filmic recon={reconstruction} p50 {:.3} ms",filmic_ms[2]);
+            }
+            pipe.disable_filmic();
             let peak = pipe.memory();
             pipe.reclaim_idle();
             let steady = pipe.memory();
@@ -151,6 +169,7 @@ fn time_colorequal(pipe: &mut GpuPipe) -> Vec<RunReport> {
                 Stage::BaseCurve,
                 Stage::Sigmoid,
                 Stage::Agx,
+                Stage::Filmic,
                 Stage::Display,
             ]
         );
@@ -182,7 +201,7 @@ fn time_sigmoid(pipe: &mut GpuPipe) -> Vec<RunReport> {
     for contrast in [1.7_f32, 1.9, 2.1, 2.3, 2.5] {
         pipe.set_sigmoid(&sigmoid(contrast));
         let report = pipe.run().unwrap();
-        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Display]);
+        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Display]);
         out.push(report);
     }
     out
