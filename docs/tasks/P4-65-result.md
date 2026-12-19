@@ -38,14 +38,37 @@ Phase B complete. The GPU twin and timing work are reserved for Phase C.
 
 ## Phase C (in progress)
 
-- Read the Phase B result and task specification before changes. Phase B arithmetic is to remain unchanged.
-- Threading boundary: highlight mask detection, noise inpainting, multiscale reconstruction, and high-quality ratio reconstruction remain serial because their stencils / accumulators depend on neighboring pixels or prior full-frame passes. The final tone-mapping/gamut stage is pointwise once its input buffer is fixed, so it can be split into contiguous whole-pixel bands without changing per-pixel arithmetic.
-- Implemented `lx_par::par_bands_mut` over whole RGBA pixels after reconstruction. The pointwise kernel receives matching input/output bands and retains its original loop/arithmetic.
-- Invariance test: `ports/lx-op-filmicrgb/tests/thread_invariance.rs` renders all 197 fixtures at `LX_THREADS=1` and unset, comparing every output f32 bit pattern (including the untouched/undefined alpha lane) fixture-by-fixture.
-- Verification after the threading edit: `cargo test --offline --release -- --nocapture --test-threads=1` with `LX_THREADS` unset passed Gate 1 197/197, Gate 2 197/197 (68,683,814 RGB pixels), and invariance. The same command with `LX_THREADS=1` passed Gate 1, Gate 2, and invariance. Both runs are exit 0; the invariance integration test also runs oracle gates because it reuses their fixture helpers.
-- CPU timing helper: `cargo run --offline --release --example bench -- leica_m10__enable_highlight_reconstruction-1_full` (six runs; one warmup, then five measured). With reconstruction enabled, the pooled (`LX_THREADS` unset, 32 workers) times were 12,619.8–13,185.98 ms (p50 12,927.28 ms). This is dominated by the serial neighborhood reconstruction path.
-- Pointwise timing on the same 5976x3984 source, with `--no-recon` (reconstruction disabled only in committed data): pooled p50 177.0 ms / min 175.8 ms; `LX_THREADS=1` p50 3,556.7 ms / min 3,472.6 ms. Thus the final pointwise stage benefits from pooling; the full reconstruction fallback remains very slow.
-- darktable comparison available in `docs/bench/BASELINE.md`: Leica M10 whole-pipeline full-resolution best is 274 ms (OpenCL on; darktable CPU 344 ms). This is not stage-equivalent to the filmic kernel timing. The 12.9 s reconstruction-on LUMINEXIS timing is much slower; no filmic-only darktable timing is recorded in the earlier baseline.
-- GPU benchmark command `cargo run -p lx-pipe --release --offline --example gpu_bench` was attempted. The RTX 4090/Vulkan adapter initialized, but darktable failed importing the benchmark D750 copy from `%TEMP%\\lx-pipe-p414-bench\\cache\\lx-imports\\1\\d750.nef`. The exact `%TEMP%\\lx-pipe-p414-bench` scratch was removed with a parent-path check and the command retried; it failed at the same import. No GPU full-resolution timing was produced.
-- **GPU twin remains unimplemented in this Phase C pass.** No WGSL stage was added, so there is no CPU/GPU fixture residual, ULP maximum, proposed ceiling, or per-frame Filmic/AgX pipeline choice to report. Reconstruction also remains CPU-only. Phase C is incomplete pending the WGSL twin, its 197-fixture CPU comparison and proposed ceiling, pipeline selection/routing, and a successful filmic GPU timing run.
+Phase B arithmetic remains unchanged.
 
+### CPU threading
+
+Every independent output pass in highlight reconstruction is banded over disjoint output rows or pixels while source buffers stay fixed for that pass:
+
+- `mask_clipped_pixels`: banded mask evaluation and exact integer clipped-count reduction.
+- `inpaint_noise`: banded by rows. Each pixel keeps its existing local-coordinate seed `(j + 1, (j + 1) * (i + 3), 1337, 666)` and the same four warm-up draws.
+- Every `blur_2d_bspline` vertical-plus-horizontal blur: banded by output rows. Each worker band owns one reusable scratch row; tap order, clamping, and per-pixel arithmetic are unchanged.
+- Every wavelet level's low-frequency blur, pointwise high-frequency subtraction, and HF blur: banded. Buffer swaps and levels remain sequential because each level consumes the completed preceding level.
+- `init_reconstruct`, `wavelets_reconstruct_rgb`, and `wavelets_reconstruct_ratios`: banded by pixels. Per-pixel accumulator additions retain their order within each level; levels remain sequential.
+- High-quality ratios: norm calculation and ratio output are computed together in one banded pixel pass. Every ratio wavelet pass and `restore_ratios` are also banded.
+- Final tone-mapping/gamut: banded by whole pixels after reconstruction.
+
+No floating-point reduction is used in reconstruction. Serial sequencing is limited to dependent wavelet levels, RGB then optional ratio reconstruction, and each pixel's unchanged arithmetic sequence. The mask count is an exact integer reduction. The C reference TU at `ports/lx-op-filmicrgb/cref/trace_filmicrgb.c:1283-1388` shows distinct LF/HF buffers and sequential scale completion. The in-place high-frequency subtraction reads and writes only its own element and reads LF from a separate fixed buffer, so it needs no copy.
+
+`lx_par::par_bands_mut` provides output bands; `lx_par::par_bands_mut_count` adds the exact integer reduction used by mask detection; `lx_par::par_pixels2_mut` bands one scalar norm output alongside one RGBA ratio output.
+
+### Verification and CPU timing
+
+`cargo test --offline --release --test thread_invariance -- --nocapture --test-threads=1` passed 3/3 tests with `LX_THREADS` unset and 3/3 with `LX_THREADS=1`. Both runs include Gate 1 197/197, Gate 2 197/197 (68,683,814 RGB pixels), and fixture-by-fixture output bit invariance.
+
+`cargo run --offline --release --example bench -- leica_m10__enable_highlight_reconstruction-1_full` (six runs, first is warmup):
+
+- Pooled, `LX_THREADS` unset, 32 workers: measured runs 2,316.5, 2,310.2, 2,362.7, 2,324.6, and 2,316.7 ms; p50 2,316.7 ms.
+- `LX_THREADS=1`: measured runs 18,232.7, 18,757.4, 17,828.0, 17,833.9, and 18,828.6 ms; p50 18,232.7 ms.
+
+The single-worker result regresses from the earlier serial baseline (~12.9 s) despite a large pooled gain. This needs profiling and optimization before claiming an improvement in single-worker mode.
+
+Pointwise-only timing on the same 5976x3984 source with `--no-recon` remains the earlier measurement: pooled p50 177.0 ms / min 175.8 ms; `LX_THREADS=1` p50 3,556.7 ms / min 3,472.6 ms. The darktable comparison in `docs/bench/BASELINE.md` is whole-pipeline timing and is not stage-equivalent. No GPU benchmark was run; the earlier `gpu_bench` attempt failed during darktable import of the benchmark D750 copy, as documented above.
+
+### GPU twin (pending)
+
+No WGSL stage, CPU/GPU fixture residual, ULP maximum, ceiling proposal, or per-frame Filmic/AgX pipeline choice is recorded yet. Reconstruction remains CPU-side. Phase C remains incomplete pending the WGSL tone-mapping/gamut stage, supported-fixture CPU comparison with a proposed ceiling, pipeline selection/routing, and GPU timing outside this sandbox.

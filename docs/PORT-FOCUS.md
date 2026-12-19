@@ -26,7 +26,7 @@ Small owner-requested UI fixes are the exception.
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
 | Base curve | 55/74 | — | ✔ | — | fusion residual |
-| Filmic rgb | **exact 197/197** | pointwise ✔ (invariant 197/197); reconstruction serial | — | ✘ recon 12.9 s | thread recon; GPU twin |
+| Filmic rgb | **exact 197/197** | ✔ invariant 197/197 (recon banded) | — | recon 2.32 s pooled; dt filmic not yet timed | dt timing; GPU twin |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
 | channelmixerrgb | fixtures ✔ | — | — | — | **P4-29 port** |

@@ -117,11 +117,19 @@ fn expected(v: &Value) -> Data {
     }
 }
 
-fn bits(x: f32) -> String { format!("0x{:08x}", x.to_bits()) }
+fn bits(x: f32) -> String {
+    format!("0x{:08x}", x.to_bits())
+}
 
 fn diff_f32(name: &str, a: f32, b: f32, out: &mut Vec<String>) {
     if a.to_bits() != b.to_bits() {
-        out.push(format!("{name}: actual={} {} expected={} {}", bits(a), a, bits(b), b));
+        out.push(format!(
+            "{name}: actual={} {} expected={} {}",
+            bits(a),
+            a,
+            bits(b),
+            b
+        ));
     }
 }
 
@@ -134,12 +142,36 @@ fn diff_i32(name: &str, a: i32, b: i32, out: &mut Vec<String>) {
 fn diff_data(a: &Data, e: &Data, out: &mut Vec<String>) {
     diff_f32("grey_source", a.grey_source, e.grey_source, out);
     diff_f32("black_source", a.black_source, e.black_source, out);
-    diff_f32("reconstruct_threshold", a.reconstruct_threshold, e.reconstruct_threshold, out);
-    diff_f32("reconstruct_feather", a.reconstruct_feather, e.reconstruct_feather, out);
-    diff_f32("reconstruct_bloom_vs_details", a.reconstruct_bloom_vs_details, e.reconstruct_bloom_vs_details, out);
-    diff_f32("reconstruct_grey_vs_color", a.reconstruct_grey_vs_color, e.reconstruct_grey_vs_color, out);
-    diff_f32("reconstruct_structure_vs_texture", a.reconstruct_structure_vs_texture,
-             e.reconstruct_structure_vs_texture, out);
+    diff_f32(
+        "reconstruct_threshold",
+        a.reconstruct_threshold,
+        e.reconstruct_threshold,
+        out,
+    );
+    diff_f32(
+        "reconstruct_feather",
+        a.reconstruct_feather,
+        e.reconstruct_feather,
+        out,
+    );
+    diff_f32(
+        "reconstruct_bloom_vs_details",
+        a.reconstruct_bloom_vs_details,
+        e.reconstruct_bloom_vs_details,
+        out,
+    );
+    diff_f32(
+        "reconstruct_grey_vs_color",
+        a.reconstruct_grey_vs_color,
+        e.reconstruct_grey_vs_color,
+        out,
+    );
+    diff_f32(
+        "reconstruct_structure_vs_texture",
+        a.reconstruct_structure_vs_texture,
+        e.reconstruct_structure_vs_texture,
+        out,
+    );
     diff_f32("normalize", a.normalize, e.normalize, out);
     diff_f32("dynamic_range", a.dynamic_range, e.dynamic_range, out);
     diff_f32("saturation", a.saturation, e.saturation, out);
@@ -151,16 +183,55 @@ fn diff_data(a: &Data, e: &Data, out: &mut Vec<String>) {
     diff_i32("preserve_color", a.preserve_color, e.preserve_color, out);
     diff_i32("version", a.version, e.version, out);
     diff_i32("spline_version", a.spline_version, e.spline_version, out);
-    diff_i32("high_quality_reconstruction", a.high_quality_reconstruction, e.high_quality_reconstruction, out);
-    diff_i32("noise_distribution", a.noise_distribution, e.noise_distribution, out);
-    diff_i32("enable_highlight_reconstruction", a.enable_highlight_reconstruction,
-             e.enable_highlight_reconstruction, out);
+    diff_i32(
+        "high_quality_reconstruction",
+        a.high_quality_reconstruction,
+        e.high_quality_reconstruction,
+        out,
+    );
+    diff_i32(
+        "noise_distribution",
+        a.noise_distribution,
+        e.noise_distribution,
+        out,
+    );
+    diff_i32(
+        "enable_highlight_reconstruction",
+        a.enable_highlight_reconstruction,
+        e.enable_highlight_reconstruction,
+        out,
+    );
     for k in 0..4 {
-        diff_f32(&format!("spline.M1[{k}]"), a.spline.m1[k], e.spline.m1[k], out);
-        diff_f32(&format!("spline.M2[{k}]"), a.spline.m2[k], e.spline.m2[k], out);
-        diff_f32(&format!("spline.M3[{k}]"), a.spline.m3[k], e.spline.m3[k], out);
-        diff_f32(&format!("spline.M4[{k}]"), a.spline.m4[k], e.spline.m4[k], out);
-        diff_f32(&format!("spline.M5[{k}]"), a.spline.m5[k], e.spline.m5[k], out);
+        diff_f32(
+            &format!("spline.M1[{k}]"),
+            a.spline.m1[k],
+            e.spline.m1[k],
+            out,
+        );
+        diff_f32(
+            &format!("spline.M2[{k}]"),
+            a.spline.m2[k],
+            e.spline.m2[k],
+            out,
+        );
+        diff_f32(
+            &format!("spline.M3[{k}]"),
+            a.spline.m3[k],
+            e.spline.m3[k],
+            out,
+        );
+        diff_f32(
+            &format!("spline.M4[{k}]"),
+            a.spline.m4[k],
+            e.spline.m4[k],
+            out,
+        );
+        diff_f32(
+            &format!("spline.M5[{k}]"),
+            a.spline.m5[k],
+            e.spline.m5[k],
+            out,
+        );
     }
     // `spline.latitude_min` / `spline.latitude_max` in the JSON are NOT the
     // spline fields: `plan.rs:619` emits them from `fl(20)`/`fl(21)`, i.e. data
@@ -173,14 +244,26 @@ fn diff_data(a: &Data, e: &Data, out: &mut Vec<String>) {
         diff_f32(&format!("spline.x[{k}]"), a.spline.x[k], e.spline.x[k], out);
         diff_f32(&format!("spline.y[{k}]"), a.spline.y[k], e.spline.y[k], out);
     }
-    diff_i32("spline.type[0]", a.spline.curve_type[0], e.spline.curve_type[0], out);
-    diff_i32("spline.type[1]", a.spline.curve_type[1], e.spline.curve_type[1], out);
+    diff_i32(
+        "spline.type[0]",
+        a.spline.curve_type[0],
+        e.spline.curve_type[0],
+        out,
+    );
+    diff_i32(
+        "spline.type[1]",
+        a.spline.curve_type[1],
+        e.spline.curve_type[1],
+        out,
+    );
     // Fields the fixture records but `commit_params` never writes.
     let _ = (&a.max_grad, &a.white_source);
 }
 
 pub fn meta_paths() -> Vec<PathBuf> {
-    let mut metas = fs::read_dir(FIXTURES).unwrap().map(|e| e.unwrap().path())
+    let mut metas = fs::read_dir(FIXTURES)
+        .unwrap()
+        .map(|e| e.unwrap().path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
         .collect::<Vec<_>>();
     metas.sort();
@@ -205,18 +288,28 @@ fn gate1_commit_data_is_bit_exact() {
         }
     }
     eprintln!("gate 1: {rows} fixtures, {} with diffs", failures.len());
-    assert!(failures.is_empty(), "commit_data mismatches:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "commit_data mismatches:\n{}",
+        failures.join("\n")
+    );
 }
 
 fn ordered(x: f32) -> u32 {
     let b = x.to_bits();
-    if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 }
+    if b & 0x8000_0000 != 0 {
+        !b
+    } else {
+        b | 0x8000_0000
+    }
 }
 
 pub fn read_f32(p: &std::path::Path) -> Vec<f32> {
     let b = fs::read(p).unwrap();
     assert_eq!(b.len() % 4, 0);
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 pub fn num_or(v: &Value, name: &str, default: f32) -> f32 {
@@ -300,7 +393,9 @@ fn gate2_pixels_are_bit_exact() {
             for c in 0..3 {
                 let k = i * 4 + c;
                 let (a, b) = (actual[k], expected[k]);
-                if a.to_bits() == b.to_bits() { continue; }
+                if a.to_bits() == b.to_bits() {
+                    continue;
+                }
                 differing += 1;
                 let u = ordered(a).abs_diff(ordered(b));
                 let e = (a - b).abs();
@@ -325,6 +420,9 @@ fn gate2_pixels_are_bit_exact() {
         }
     }
     eprintln!("gate 2: {rows} fixtures, {lanes} RGB pixels");
-    assert!(failures.is_empty(), "pixel mismatches:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "pixel mismatches:\n{}",
+        failures.join("\n")
+    );
 }
-

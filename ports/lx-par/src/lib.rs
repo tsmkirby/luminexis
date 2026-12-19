@@ -25,7 +25,10 @@ use rayon::prelude::*;
 use std::sync::OnceLock;
 
 fn machine_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
 }
 
 fn env_width() -> Option<usize> {
@@ -101,7 +104,53 @@ where
         return;
     };
     let chunk = per * group;
-    data.par_chunks_mut(chunk).enumerate().for_each(|(c, band)| f(c * per, band));
+    data.par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(c, band)| f(c * per, band));
+}
+
+/// Mutating bands with an exact integer count reduction. Integer addition is
+/// associative and does not change the per-element arithmetic in each band.
+pub fn par_bands_mut_count<T, F>(data: &mut [T], group: usize, min_groups: usize, f: F) -> usize
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) -> usize + Sync + Send,
+{
+    if group == 0 || data.is_empty() {
+        return 0;
+    }
+    let groups = data.len() / group;
+    if groups == 0 {
+        return 0;
+    }
+    let data = &mut data[..groups * group];
+    let Some(per) = band_len(groups, min_groups) else {
+        return f(0, data);
+    };
+    let chunk = per * group;
+    data.par_chunks_mut(chunk)
+        .enumerate()
+        .map(|(c, band)| f(c * per, band))
+        .sum()
+}
+
+/// Band one scalar output per pixel alongside one RGBA output per pixel.
+pub fn par_pixels2_mut<F>(scalar: &mut [f32], rgba: &mut [f32], min_pixels: usize, f: F)
+where
+    F: Fn(usize, &mut [f32], &mut [f32]) + Sync + Send,
+{
+    let pixels = scalar.len().min(rgba.len() / 4);
+    let scalar = &mut scalar[..pixels];
+    let rgba = &mut rgba[..pixels * 4];
+    let Some(per) = band_len(pixels, min_pixels) else {
+        f(0, scalar, rgba);
+        return;
+    };
+    scalar
+        .par_chunks_mut(per)
+        .zip(rgba.par_chunks_mut(per * 4))
+        .enumerate()
+        .for_each(|(c, (s, r))| f(c * per, s, r));
 }
 
 /// Same split as [`par_bands_mut`], over equal-length slices.
@@ -125,6 +174,37 @@ where
         .par_chunks_mut(per)
         .zip(input.par_chunks(per))
         .for_each(|(o, i)| f(i, o));
+}
+
+/// Same split as [`zip_chunks_mut`], with two independent output slices.
+pub fn zip_chunks2_mut<T, U, V, F>(
+    input: &[T],
+    first: &mut [U],
+    second: &mut [V],
+    min_chunk: usize,
+    f: F,
+) where
+    T: Sync,
+    U: Send,
+    V: Send,
+    F: Fn(&[T], &mut [U], &mut [V]) + Sync + Send,
+{
+    let n = input.len().min(first.len()).min(second.len());
+    let input = &input[..n];
+    let first = &mut first[..n];
+    let second = &mut second[..n];
+    if n == 0 {
+        return;
+    }
+    let Some(per) = band_len(n, min_chunk) else {
+        f(input, first, second);
+        return;
+    };
+    first
+        .par_chunks_mut(per)
+        .zip(second.par_chunks_mut(per))
+        .zip(input.par_chunks(per))
+        .for_each(|((a, b), i)| f(i, a, b));
 }
 
 /// `f(i)` for `i` in `0..n`. Bands of indices, so a column loop does not

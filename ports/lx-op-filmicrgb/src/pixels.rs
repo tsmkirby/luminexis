@@ -5,12 +5,16 @@
 //! Where `-O3 -ffast-math` rescheduled the C the comment gives the source
 //! expression, the emitted form and the RVA of the evidence.
 
-use crate::color::{gamut_mapping_with_scalar_hue, matrix_luminance, prepare_matrices, rgb_to_ych, rgb_to_ych_with_scalar_hue, Profile};
+use crate::color::{
+    gamut_mapping_with_scalar_hue, matrix_luminance, prepare_matrices, rgb_to_ych,
+    rgb_to_ych_with_scalar_hue, Profile,
+};
 use crate::crt;
-use crate::{clamp_glib, clampf, clip01, clip_simd, fmaxabs, filmic_spline, mn, mx, sqf};
+use crate::{clamp_glib, clampf, clip01, clip_simd, filmic_spline, fmaxabs, mn, mx, sqf};
 use crate::{
-    method, COLORSSCIENCE_V1, COLORSSCIENCE_V2, COLORSSCIENCE_V3, COLORSSCIENCE_V4, COLORSSCIENCE_V5,
-    Data, MAX_NUM_SCALES, METHOD_EUCLIDEAN_NORM_V1, METHOD_NONE, NOISE_GAUSSIAN, NOISE_POISSONIAN, NORM_MIN,
+    method, Data, COLORSSCIENCE_V1, COLORSSCIENCE_V2, COLORSSCIENCE_V3, COLORSSCIENCE_V4,
+    COLORSSCIENCE_V5, MAX_NUM_SCALES, METHOD_EUCLIDEAN_NORM_V1, METHOD_NONE, NOISE_GAUSSIAN,
+    NOISE_POISSONIAN, NORM_MIN,
 };
 
 const INVERSE_SQRT_3: f32 = 0.5773502691896258;
@@ -26,7 +30,7 @@ pub const RECONSTRUCT_RATIOS: i32 = 1;
 fn vector_round(x: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        use core::arch::x86_64::{_mm_cvtps_epi32, _mm_cvtss_f32, _mm_cvtepi32_ps, _mm_set_ss};
+        use core::arch::x86_64::{_mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_cvtss_f32, _mm_set_ss};
         unsafe {
             let i = _mm_cvtps_epi32(_mm_set_ss(x));
             _mm_cvtss_f32(_mm_cvtepi32_ps(i))
@@ -48,8 +52,7 @@ fn vector_log2(x: f32) -> f32 {
     let mant = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
     let exp = (((bits & 0x7f80_0000) >> 23) as i32 - 127) as f32;
     // `dt_vector_log2`'s degree-5 minimax fit, in the emitted Horner order.
-    let logmant = (0.0596515482674574969533f32 * mant - 0.465725644288844778798)
-        * mant
+    let logmant = (0.0596515482674574969533f32 * mant - 0.465725644288844778798) * mant
         + 1.48116647521213171641;
     let logmant = logmant * mant - 2.52074962577807006663;
     let logmant = logmant * mant + 2.8882704548164776201;
@@ -83,7 +86,11 @@ fn vector_pow(x: f32, power: f32) -> f32 {
 #[inline]
 fn vector_clip(x: f32) -> f32 {
     let a = if x > 0.0 { x } else { 0.0 };
-    if a < 1.0 { a } else { 1.0 }
+    if a < 1.0 {
+        a
+    } else {
+        1.0
+    }
 }
 
 /// `pixel_rgb_norm_power` (filmicrgb.c:826-844).
@@ -208,17 +215,19 @@ pub fn mask_clipped_pixels(
 ) -> (Vec<f32>, i32) {
     let n = width * height;
     let mut mask = vec![0.0f32; n];
-    let mut clipped = 0i32;
-    for i in 0..n {
-        let k = 4 * i;
-        let pix_max = (sqf(input[k]) + sqf(input[k + 1]) + sqf(input[k + 2])).sqrt();
-        let argument = -pix_max * normalize + feathering;
-        mask[i] = 1.0 / (1.0 + crt::exp2(argument));
-        if 4.0 > argument {
-            clipped += 1;
+    let clipped = lx_par::par_bands_mut_count(&mut mask, 1, 1_024, |start, band| {
+        let mut clipped = 0usize;
+        for (local, weight) in band.iter_mut().enumerate() {
+            let i = start + local;
+            let k = 4 * i;
+            let pix_max = (sqf(input[k]) + sqf(input[k + 1]) + sqf(input[k + 2])).sqrt();
+            let argument = -pix_max * normalize + feathering;
+            *weight = 1.0 / (1.0 + crt::exp2(argument));
+            clipped += usize::from(argument < 4.0);
         }
-    }
-    (mask, clipped)
+        clipped
+    });
+    (mask, clipped as i32)
 }
 
 // --- noise (develop/noise_generator.h) ---
@@ -253,13 +262,24 @@ fn xoshiro128plus(state: &mut [u32; 4]) -> f32 {
 fn uniform_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], state: &mut [u32; 4], out: &mut [f32; 4]) {
     // `dt_aligned_pixel_t noise = { xoshiro, xoshiro, xoshiro }` zero-fills the
     // fourth lane, and `for_each_channel` still visits it.
-    let noise = [xoshiro128plus(state), xoshiro128plus(state), xoshiro128plus(state), 0.0];
+    let noise = [
+        xoshiro128plus(state),
+        xoshiro128plus(state),
+        xoshiro128plus(state),
+        0.0,
+    ];
     for c in 0..4 {
         out[c] = mu[c] + 2.0 * (noise[c] - 0.5) * sigma[c];
     }
 }
 
-fn gaussian_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: &mut [u32; 4], out: &mut [f32; 4]) {
+fn gaussian_noise_simd(
+    mu: &[f32; 4],
+    sigma: &[f32; 4],
+    flip: &[bool; 4],
+    state: &mut [u32; 4],
+    out: &mut [f32; 4],
+) {
     let mut u1 = [0.0f32; 4];
     let mut u2 = [0.0f32; 4];
     for c in 0..3 {
@@ -271,7 +291,11 @@ fn gaussian_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state:
     let mut noise = [0.0f32; 4];
     for c in 0..4 {
         let s = (-2.0 * crt::log(u1[c])).sqrt();
-        noise[c] = if flip[c] { s * crt::cos(DT_2PI_F * u2[c]) } else { s * crt::sin(DT_2PI_F * u2[c]) };
+        noise[c] = if flip[c] {
+            s * crt::cos(DT_2PI_F * u2[c])
+        } else {
+            s * crt::sin(DT_2PI_F * u2[c])
+        };
     }
     for c in 0..4 {
         out[c] = noise[c] * sigma[c] + mu[c];
@@ -280,13 +304,21 @@ fn gaussian_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state:
 
 // real.asm aa4-ac8: zero-masked RSQRTPS and grouped Newton sqrt.
 fn packed_sqrt(t: f32) -> f32 {
-    if t == 0.0 { return 0.0; }
+    if t == 0.0 {
+        return 0.0;
+    }
     let r = crate::rsqrt_table::rsqrt(t);
     let tr = t * r;
     (tr * r - 3.0) * (tr * -0.5)
 }
 
-fn poisson_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: &mut [u32; 4], out: &mut [f32; 4]) {
+fn poisson_noise_simd(
+    mu: &[f32; 4],
+    sigma: &[f32; 4],
+    flip: &[bool; 4],
+    state: &mut [u32; 4],
+    out: &mut [f32; 4],
+) {
     let mut u1 = [0.0f32; 4];
     let mut u2 = [0.0f32; 4];
     for c in 0..3 {
@@ -296,7 +328,11 @@ fn poisson_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: 
     let mut noise = [0.0f32; 4];
     for c in 0..4 {
         let s = (-2.0 * crt::log(u1[c])).sqrt();
-        noise[c] = if flip[c] { s * crt::cos(DT_2PI_F * u2[c]) } else { s * crt::sin(DT_2PI_F * u2[c]) };
+        noise[c] = if flip[c] {
+            s * crt::cos(DT_2PI_F * u2[c])
+        } else {
+            s * crt::sin(DT_2PI_F * u2[c])
+        };
     }
     let mut r = [0.0f32; 4];
     for c in 0..4 {
@@ -306,8 +342,14 @@ fn poisson_noise_simd(mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4], state: 
 }
 
 /// `dt_noise_generator_simd` (noise_generator.h:232-267).
-fn noise_generator_simd(distribution: i32, mu: &[f32; 4], sigma: &[f32; 4], flip: &[bool; 4],
-                        state: &mut [u32; 4], out: &mut [f32; 4]) {
+fn noise_generator_simd(
+    distribution: i32,
+    mu: &[f32; 4],
+    sigma: &[f32; 4],
+    flip: &[bool; 4],
+    state: &mut [u32; 4],
+    out: &mut [f32; 4],
+) {
     match distribution {
         NOISE_GAUSSIAN => gaussian_noise_simd(mu, sigma, flip, state, out),
         NOISE_POISSONIAN => poisson_noise_simd(mu, sigma, flip, state, out),
@@ -317,60 +359,62 @@ fn noise_generator_simd(distribution: i32, mu: &[f32; 4], sigma: &[f32; 4], flip
 
 /// `inpaint_noise` (filmicrgb.c:1072-1115), RVA 0x0590. Seeding uses the
 /// **local** ROI coordinates, so a crop re-seeds its overlapping pixels.
-pub fn inpaint_noise(input: &[f32], mask: &[f32], noise_level: f32, threshold: f32,
-                    distribution: i32, width: usize, height: usize) -> Vec<f32> {
+pub fn inpaint_noise(
+    input: &[f32],
+    mask: &[f32],
+    noise_level: f32,
+    threshold: f32,
+    distribution: i32,
+    width: usize,
+    height: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; width * height * 4];
     // `sigma[c] = pix_in[c]*noise_level/threshold` is `pix * (noise/threshold)`
     // after `-ffast-math` (`inpaint_noise._omp_fn.0+0x67` `divss`, `+0x11F`).
     // Shipped GIMPLE 770, 966-971 hoists reciprocal before multiplying noise.
     let level_over_threshold = noise_level * (1.0 / threshold);
-    for i in 0..height {
-        for j in 0..width {
-            let mut state = [
-                splitmix32((j + 1) as u64),
-                splitmix32(((j + 1) * (i + 3)) as u64),
-                splitmix32(1337),
-                splitmix32(666),
-            ];
-            xoshiro128plus(&mut state);
-            xoshiro128plus(&mut state);
-            xoshiro128plus(&mut state);
-            xoshiro128plus(&mut state);
-            let idx = i * width + j;
-            let index = idx * 4;
-            let weight = mask[idx];
-            let pix_in = [input[index], input[index + 1], input[index + 2], input[index + 3]];
-            let mut noise = [0.0f32; 4];
-            let mut sigma = [0.0f32; 4];
-            let flip = [true, false, true, false];
-            for c in 0..4 {
-                sigma[c] = pix_in[c] * level_over_threshold;
-            }
-            noise_generator_simd(distribution, &pix_in, &sigma, &flip, &mut state, &mut noise);
-            for c in 0..4 {
-                out[index + c] = mx(pix_in[c] * (1.0 - weight) + weight * noise[c], 0.0);
+    lx_par::par_bands_mut(&mut out, width * 4, 1_024, |start_row, band| {
+        for (local_row, row) in band.chunks_exact_mut(width * 4).enumerate() {
+            let i = start_row + local_row;
+            for j in 0..width {
+                let mut state = [
+                    splitmix32((j + 1) as u64),
+                    splitmix32(((j + 1) * (i + 3)) as u64),
+                    splitmix32(1337),
+                    splitmix32(666),
+                ];
+                xoshiro128plus(&mut state);
+                xoshiro128plus(&mut state);
+                xoshiro128plus(&mut state);
+                xoshiro128plus(&mut state);
+                let idx = i * width + j;
+                let index = idx * 4;
+                let weight = mask[idx];
+                let pix_in = [
+                    input[index],
+                    input[index + 1],
+                    input[index + 2],
+                    input[index + 3],
+                ];
+                let mut noise = [0.0f32; 4];
+                let mut sigma = [0.0f32; 4];
+                let flip = [true, false, true, false];
+                for c in 0..4 {
+                    sigma[c] = pix_in[c] * level_over_threshold;
+                }
+                noise_generator_simd(distribution, &pix_in, &sigma, &flip, &mut state, &mut noise);
+                for c in 0..4 {
+                    row[j * 4 + c] = mx(pix_in[c] * (1.0 - weight) + weight * noise[c], 0.0);
+                }
             }
         }
-    }
+    });
     out
 }
 
 // --- wavelet reconstruction (filmicrgb.c:1034-1388, common/bspline.h) ---
 
 /// `dwt_interleave_rows` (dwt.h:87-98).
-fn dwt_interleave_rows(rowid: usize, height: usize, stride: usize) -> usize {
-    if height <= stride {
-        return rowid;
-    }
-    let per_pass = (height + stride - 1) / stride;
-    let long_passes = height % stride;
-    if long_passes == 0 || rowid < long_passes * per_pass {
-        return (rowid / per_pass) + stride * (rowid % per_pass);
-    }
-    let rowid2 = rowid - long_passes * per_pass;
-    long_passes + (rowid2 / (per_pass - 1)) + stride * (rowid2 % (per_pass - 1))
-}
-
 /// `sparse_scalar_product` (bspline.h:69-103). The taps are
 /// `{1/16, 4/16, 6/16, 4/16, 1/16}` (.rdata 0x2574 = 0.0625, 0x2430 = 0.25,
 /// 0x2410 = 0.375). `-ffast-math` does not use one tree for both passes.
@@ -381,7 +425,13 @@ fn dwt_interleave_rows(rowid: usize, height: usize, stride: usize) -> usize {
 /// `((far_right*0.0625 + near_right*0.25) + center*0.375) + (near_left*0.25 + far_left*0.0625)`.
 /// `idx` is `[far_lo, near_lo, center, near_hi, far_hi]`.
 #[inline]
-fn bspline_accum(buf: &[f32], idx: [usize; BSPLINE_FSIZE], c: usize, clip_neg: bool, horizontal: bool) -> f32 {
+fn bspline_accum(
+    buf: &[f32],
+    idx: [usize; BSPLINE_FSIZE],
+    c: usize,
+    clip_neg: bool,
+    horizontal: bool,
+) -> f32 {
     const EDGE: f32 = 0.0625;
     const NEAR: f32 = 0.25;
     const MID: f32 = 0.375;
@@ -395,131 +445,202 @@ fn bspline_accum(buf: &[f32], idx: [usize; BSPLINE_FSIZE], c: usize, clip_neg: b
     } else {
         ((n0 + e0) + e1) + (n1 + mid)
     };
-    if clip_neg { if v > 0.0 { v } else { 0.0 } } else { v }
+    if clip_neg {
+        if v > 0.0 {
+            v
+        } else {
+            0.0
+        }
+    } else {
+        v
+    }
 }
 
 /// `blur_2D_Bspline` (bspline.h:142-176): a vertical then a horizontal five-tap
 /// convolution at stride `mult`, edges clamped, negatives clipped after each
 /// pass when asked. Rows are visited in `dwt_interleave_rows` order, which does
 /// not change the result because each row writes only its own scanline.
-fn blur_2d_bspline(input: &[f32], out: &mut [f32], width: usize, height: usize, mult: usize, clip_neg: bool) {
-    let mut temp = vec![0.0f32; width * 4];
+fn blur_2d_bspline(
+    input: &[f32],
+    out: &mut [f32],
+    width: usize,
+    height: usize,
+    mult: usize,
+    clip_neg: bool,
+) {
     let m = mult as i64;
     // Vertical taps clamp to the last row (`bspline.h:113-116`); horizontal taps
     // clamp to the last column (`bspline.h:131-135`). Those limits differ.
     let down = |v: i64| if v < 0 { 0usize } else { v as usize };
     let up_row = |v: i64| {
         let h = height as i64 - 1;
-        if v > h { h as usize } else { v as usize }
+        if v > h {
+            h as usize
+        } else {
+            v as usize
+        }
     };
     let up_col = |v: i64| {
         let w = width as i64 - 1;
-        if v > w { w as usize } else { v as usize }
+        if v > w {
+            w as usize
+        } else {
+            v as usize
+        }
     };
-    for row in 0..height {
-        let i = dwt_interleave_rows(row, height, mult);
-        let ii = i as i64;
-        let rows = [
-            4 * width * down(ii - 2 * m),
-            4 * width * down(ii - m),
-            4 * width * i,
-            4 * width * up_row(ii + m),
-            4 * width * up_row(ii + 2 * m),
-        ];
-        for j in 0..width {
-            let base = j * 4;
-            for c in 0..4 {
-                let idx = [
-                    rows[0] + base,
-                    rows[1] + base,
-                    rows[2] + base,
-                    rows[3] + base,
-                    rows[4] + base,
+    lx_par::par_bands_mut(out, width * 4, 1, |start_row, band| {
+        // One scratch row per worker band, reused for each output row.
+        let mut temp = vec![0.0f32; width * 4];
+        for (local_row, dst_row) in band.chunks_exact_mut(width * 4).enumerate() {
+            let row = start_row + local_row;
+            // The original scan order permutes which physical row is visited next,
+            // but each row's taps use its physical index and write that same row.
+            let i = row;
+            let ii = i as i64;
+            let rows = [
+                4 * width * down(ii - 2 * m),
+                4 * width * down(ii - m),
+                4 * width * i,
+                4 * width * up_row(ii + m),
+                4 * width * up_row(ii + 2 * m),
+            ];
+            for j in 0..width {
+                let base = j * 4;
+                for c in 0..4 {
+                    let idx = [
+                        rows[0] + base,
+                        rows[1] + base,
+                        rows[2] + base,
+                        rows[3] + base,
+                        rows[4] + base,
+                    ];
+                    temp[base + c] = bspline_accum(input, idx, c, clip_neg, false);
+                }
+            }
+            for j in 0..width {
+                let jj = j as i64;
+                let cols = [
+                    4 * down(jj - 2 * m),
+                    4 * down(jj - m),
+                    4 * j,
+                    4 * up_col(jj + m),
+                    4 * up_col(jj + 2 * m),
                 ];
-                temp[base + c] = bspline_accum(input, idx, c, clip_neg, false);
+                for c in 0..4 {
+                    dst_row[j * 4 + c] = bspline_accum(&temp, cols, c, clip_neg, true);
+                }
             }
         }
-        let dst = i * width * 4;
-        for j in 0..width {
-            let jj = j as i64;
-            let cols = [4 * down(jj - 2 * m), 4 * down(jj - m), 4 * j, 4 * up_col(jj + m), 4 * up_col(jj + 2 * m)];
-            for c in 0..4 {
-                out[dst + j * 4 + c] = bspline_accum(&temp, cols, c, clip_neg, true);
-            }
-        }
-    }
+    });
 }
 
 /// `init_reconstruct` (filmicrgb.c:1240-1257).
-fn init_reconstruct(input: &[f32], mask: &[f32], reconstructed: &mut [f32], n: usize) {
-    for k in 0..n {
-        for c in 0..4 {
-            reconstructed[4 * k + c] = mx(input[4 * k + c] * (1.0 - mask[k]), 0.0);
+fn init_reconstruct(input: &[f32], mask: &[f32], reconstructed: &mut [f32], _n: usize) {
+    lx_par::par_bands_mut(reconstructed, 4, 1_024, |start, dst| {
+        for (p, out) in dst.chunks_exact_mut(4).enumerate() {
+            let k = start + p;
+            for c in 0..4 {
+                out[c] = mx(input[4 * k + c] * (1.0 - mask[k]), 0.0);
+            }
         }
-    }
+    });
 }
 
 /// `wavelets_reconstruct_RGB` (filmicrgb.c:1117-1168), RVA 0x5ea0.
 #[allow(clippy::too_many_arguments)]
-fn wavelets_reconstruct_rgb(hf: &[f32], lf: &[f32], texture: &[f32], mask: &[f32], reconstructed: &mut [f32],
-                            n: usize, gamma: f32, gamma_comp: f32, beta: f32, beta_comp: f32, delta: f32,
-                            s: usize, scales: usize) {
+fn wavelets_reconstruct_rgb(
+    hf: &[f32],
+    lf: &[f32],
+    texture: &[f32],
+    mask: &[f32],
+    reconstructed: &mut [f32],
+    _n: usize,
+    gamma: f32,
+    gamma_comp: f32,
+    beta: f32,
+    beta_comp: f32,
+    delta: f32,
+    s: usize,
+    scales: usize,
+) {
     // `1/3` is the .rdata constant 0x3eaaaaab. gcc premultiplies it into the
     // grey weights (`wavelets_reconstruct_RGB._omp_fn.0+0x1F4`, `+0x304`).
     let inv3 = 1.0 / 3.0;
     let grey_k = gamma_comp * inv3;
     let resid_k = beta_comp * inv3;
-    for k in 0..n {
-        let alpha = mask[k];
-        let hfc = &hf[k * 4..k * 4 + 4];
-        let lfc = &lf[k * 4..k * 4 + 4];
-        let ttc = &texture[k * 4..k * 4 + 4];
-        let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
-        // `(HF[1] + HF[0]) + HF[2]` (`+0x1F3`..`+0x1F7`).
-        let grey_details = ((hfc[1] + hfc[0]) + hfc[2]) * grey_k;
-        let grey_hf = (grey_details + gamma * grey_texture) * beta_comp;
-        let grey_residual = if s == scales - 1 {
-            ((lfc[0] + lfc[1]) + lfc[2]) * resid_k
-        } else {
-            0.0
-        };
-        for c in 0..4 {
-            // `(gamma*TT + gamma_comp*HF)*beta + grey_HF` (`+0x200`..`+0x223`).
-            let details = (gamma * ttc[c] + gamma_comp * hfc[c]) * beta + grey_hf;
-            let residual = if s == scales - 1 { grey_residual + lfc[c] * beta } else { 0.0 };
-            // `(details*delta + residual)*alpha` is added onto the accumulator
-            // as `update + reconstructed` (`+0x246` `mulps`, `+0x267` `addps`).
-            let update = (details * delta + residual) * alpha;
-            reconstructed[k * 4 + c] = update + reconstructed[k * 4 + c];
+    lx_par::par_bands_mut(reconstructed, 4, 1_024, |start, band| {
+        for (p, dst) in band.chunks_exact_mut(4).enumerate() {
+            let k = start + p;
+            let alpha = mask[k];
+            let hfc = &hf[k * 4..k * 4 + 4];
+            let lfc = &lf[k * 4..k * 4 + 4];
+            let ttc = &texture[k * 4..k * 4 + 4];
+            let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
+            // `(HF[1] + HF[0]) + HF[2]` (`+0x1F3`..`+0x1F7`).
+            let grey_details = ((hfc[1] + hfc[0]) + hfc[2]) * grey_k;
+            let grey_hf = (grey_details + gamma * grey_texture) * beta_comp;
+            let grey_residual = if s == scales - 1 {
+                ((lfc[0] + lfc[1]) + lfc[2]) * resid_k
+            } else {
+                0.0
+            };
+            for c in 0..4 {
+                // `(gamma*TT + gamma_comp*HF)*beta + grey_HF` (`+0x200`..`+0x223`).
+                let details = (gamma * ttc[c] + gamma_comp * hfc[c]) * beta + grey_hf;
+                let residual = if s == scales - 1 {
+                    grey_residual + lfc[c] * beta
+                } else {
+                    0.0
+                };
+                // `(details*delta + residual)*alpha` is added onto the accumulator
+                // as `update + reconstructed` (`+0x246` `mulps`, `+0x267` `addps`).
+                let update = (details * delta + residual) * alpha;
+                dst[c] = update + dst[c];
+            }
         }
-    }
+    });
 }
 
 /// `wavelets_reconstruct_ratios` (filmicrgb.c:1170-1237), RVA 0x5c00.
 #[allow(clippy::too_many_arguments)]
-fn wavelets_reconstruct_ratios(hf: &[f32], lf: &[f32], texture: &[f32], mask: &[f32], reconstructed: &mut [f32],
-                               n: usize, gamma: f32, gamma_comp: f32, _beta: f32, _beta_comp: f32,
-                               delta: f32, s: usize, scales: usize) {
+fn wavelets_reconstruct_ratios(
+    hf: &[f32],
+    lf: &[f32],
+    texture: &[f32],
+    mask: &[f32],
+    reconstructed: &mut [f32],
+    _n: usize,
+    gamma: f32,
+    gamma_comp: f32,
+    _beta: f32,
+    _beta_comp: f32,
+    delta: f32,
+    s: usize,
+    scales: usize,
+) {
     // Same `1/3`, premultiplied the other way (`+0x183` `mulss` of the
     // constant by `gamma_comp`). The channel sum is `HF[2] + (HF[0] + HF[1])`
     // (`+0x1D9`).
     let grey_k = (1.0 / 3.0) * gamma_comp;
-    for k in 0..n {
-        let alpha = mask[k];
-        let hfc = &hf[k * 4..k * 4 + 4];
-        let lfc = &lf[k * 4..k * 4 + 4];
-        let ttc = &texture[k * 4..k * 4 + 4];
-        let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
-        let grey_details = (hfc[2] + (hfc[0] + hfc[1])) * grey_k;
-        let grey_hf = grey_details + gamma * grey_texture;
-        for c in 0..4 {
-            // `((gamma_comp*HF + gamma*TT) + grey_HF) * 0.5` (`+0x27C`..`+0x284`).
-            let details = ((gamma_comp * hfc[c] + gamma * ttc[c]) + grey_hf) * 0.5;
-            let residual = if s == scales - 1 { lfc[c] } else { 0.0 };
-            let update = (details * delta + residual) * alpha;
-            reconstructed[k * 4 + c] = update + reconstructed[k * 4 + c];
+    lx_par::par_bands_mut(reconstructed, 4, 1_024, |start, band| {
+        for (p, dst) in band.chunks_exact_mut(4).enumerate() {
+            let k = start + p;
+            let alpha = mask[k];
+            let hfc = &hf[k * 4..k * 4 + 4];
+            let lfc = &lf[k * 4..k * 4 + 4];
+            let ttc = &texture[k * 4..k * 4 + 4];
+            let grey_texture = fmaxabs(fmaxabs(ttc[0], ttc[1]), ttc[2]);
+            let grey_details = (hfc[2] + (hfc[0] + hfc[1])) * grey_k;
+            let grey_hf = grey_details + gamma * grey_texture;
+            for c in 0..4 {
+                // `((gamma_comp*HF + gamma*TT) + grey_HF) * 0.5` (`+0x27C`..`+0x284`).
+                let details = ((gamma_comp * hfc[c] + gamma * ttc[c]) + grey_hf) * 0.5;
+                let residual = if s == scales - 1 { lfc[c] } else { 0.0 };
+                let update = (details * delta + residual) * alpha;
+                dst[c] = update + dst[c];
+            }
         }
-    }
+    });
 }
 
 /// `get_scales` (filmicrgb.c:1259-1275). `size` is the f32 max of the full
@@ -534,8 +655,16 @@ pub fn get_scales(roi_scale: f32, iscale: f32, buf_w: u32, buf_h: u32) -> i32 {
 
 /// `reconstruct_highlights` (filmicrgb.c:1277-1388). The CPU path always has
 /// enough memory for a ROI this size, so the `success` gate is not modelled.
-pub fn reconstruct_highlights(input: &[f32], mask: &[f32], reconstructed: &mut [f32], variant: i32,
-                              data: &Data, scales: i32, width: usize, height: usize) {
+pub fn reconstruct_highlights(
+    input: &[f32],
+    mask: &[f32],
+    reconstructed: &mut [f32],
+    variant: i32,
+    data: &Data,
+    scales: i32,
+    width: usize,
+    height: usize,
+) {
     let n = width * height;
     let mut lf_even = vec![0.0f32; 4 * n];
     let mut lf_odd = vec![0.0f32; 4 * n];
@@ -555,77 +684,186 @@ pub fn reconstruct_highlights(input: &[f32], mask: &[f32], reconstructed: &mut [
         // `LF` the low-pass destination, and the third buffer holds the raw HF.
         if s == 0 {
             blur_2d_bspline(input, &mut lf_odd, width, height, mult, true);
-            for k in 0..n * 4 {
-                lf_even[k] = input[k] - lf_odd[k];
-            }
+            lx_par::par_bands_mut(&mut lf_even, 1, 4_096, |start, dst| {
+                for (p, out) in dst.iter_mut().enumerate() {
+                    *out = input[start + p] - lf_odd[start + p];
+                }
+            });
             blur_2d_bspline(&lf_even, &mut hf_rgb, width, height, 1, true);
             if variant == RECONSTRUCT_RGB {
-                wavelets_reconstruct_rgb(&hf_rgb, &lf_odd, &lf_even, mask, reconstructed, n, gamma, gamma_comp,
-                                         beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_rgb(
+                    &hf_rgb,
+                    &lf_odd,
+                    &lf_even,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             } else {
-                wavelets_reconstruct_ratios(&hf_rgb, &lf_odd, &lf_even, mask, reconstructed, n, gamma,
-                                            gamma_comp, beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_ratios(
+                    &hf_rgb,
+                    &lf_odd,
+                    &lf_even,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             }
         } else if s % 2 != 0 {
             blur_2d_bspline(&lf_odd, &mut lf_even, width, height, mult, true);
-            for k in 0..n * 4 {
-                lf_odd[k] -= lf_even[k];
-            }
+            lx_par::par_bands_mut(&mut lf_odd, 1, 4_096, |start, dst| {
+                for (p, out) in dst.iter_mut().enumerate() {
+                    *out -= lf_even[start + p];
+                }
+            });
             blur_2d_bspline(&lf_odd, &mut hf_rgb, width, height, 1, true);
             if variant == RECONSTRUCT_RGB {
-                wavelets_reconstruct_rgb(&hf_rgb, &lf_even, &lf_odd, mask, reconstructed, n, gamma, gamma_comp,
-                                         beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_rgb(
+                    &hf_rgb,
+                    &lf_even,
+                    &lf_odd,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             } else {
-                wavelets_reconstruct_ratios(&hf_rgb, &lf_even, &lf_odd, mask, reconstructed, n, gamma,
-                                            gamma_comp, beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_ratios(
+                    &hf_rgb,
+                    &lf_even,
+                    &lf_odd,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             }
         } else {
             blur_2d_bspline(&lf_even, &mut lf_odd, width, height, mult, true);
-            for k in 0..n * 4 {
-                lf_even[k] -= lf_odd[k];
-            }
+            lx_par::par_bands_mut(&mut lf_even, 1, 4_096, |start, dst| {
+                for (p, out) in dst.iter_mut().enumerate() {
+                    *out -= lf_odd[start + p];
+                }
+            });
             blur_2d_bspline(&lf_even, &mut hf_rgb, width, height, 1, true);
             if variant == RECONSTRUCT_RGB {
-                wavelets_reconstruct_rgb(&hf_rgb, &lf_odd, &lf_even, mask, reconstructed, n, gamma, gamma_comp,
-                                         beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_rgb(
+                    &hf_rgb,
+                    &lf_odd,
+                    &lf_even,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             } else {
-                wavelets_reconstruct_ratios(&hf_rgb, &lf_odd, &lf_even, mask, reconstructed, n, gamma,
-                                            gamma_comp, beta, beta_comp, delta, s, scales as usize);
+                wavelets_reconstruct_ratios(
+                    &hf_rgb,
+                    &lf_odd,
+                    &lf_even,
+                    mask,
+                    reconstructed,
+                    n,
+                    gamma,
+                    gamma_comp,
+                    beta,
+                    beta_comp,
+                    delta,
+                    s,
+                    scales as usize,
+                );
             }
         }
     }
 }
 
 /// `compute_ratios` (filmicrgb.c:2024-2043), RVA 0x25d0.
-fn compute_ratios(input: &[f32], norms: &mut [f32], ratios: &mut [f32], work: Option<&Profile>,
-                  variant: i32, n: usize) {
-    for k in 0..n {
-        let px = [input[4 * k], input[4 * k + 1], input[4 * k + 2], input[4 * k + 3]];
-        let norm = mx(get_pixel_norm(&px, variant, work), NORM_MIN);
-        norms[k] = norm;
-        // `1/norm` then multiply, the same lowering as the tone-mapping ratios
-        // (`filmic_chroma_v1._omp_fn.0+0x242` `divss`, `+0x24C` `mulps`).
-        let inv_norm = 1.0 / norm;
-        for c in 0..4 {
-            ratios[4 * k + c] = px[c] * inv_norm;
+fn compute_ratios(
+    input: &[f32],
+    norms: &mut [f32],
+    ratios: &mut [f32],
+    work: Option<&Profile>,
+    variant: i32,
+    _n: usize,
+) {
+    lx_par::par_pixels2_mut(norms, ratios, 1_024, |start, norm_band, ratio_band| {
+        for (p, (norm_out, ratio)) in norm_band
+            .iter_mut()
+            .zip(ratio_band.chunks_exact_mut(4))
+            .enumerate()
+        {
+            let k = start + p;
+            let px = [
+                input[4 * k],
+                input[4 * k + 1],
+                input[4 * k + 2],
+                input[4 * k + 3],
+            ];
+            let norm = mx(get_pixel_norm(&px, variant, work), NORM_MIN);
+            *norm_out = norm;
+            // `1/norm` then multiply, the same lowering as the tone-mapping ratios
+            // (`filmic_chroma_v1._omp_fn.0+0x242` `divss`, `+0x24C` `mulps`).
+            let inv_norm = 1.0 / norm;
+            for c in 0..4 {
+                ratio[c] = px[c] * inv_norm;
+            }
         }
-    }
+    });
 }
 
 /// `restore_ratios` (filmicrgb.c:2046-2057), RVA 0x2870.
-fn restore_ratios(ratios: &mut [f32], norms: &[f32], n: usize) {
-    for k in 0..n {
-        for c in 0..4 {
-            ratios[4 * k + c] = clip_simd(ratios[4 * k + c]) * norms[k];
+fn restore_ratios(ratios: &mut [f32], norms: &[f32], _n: usize) {
+    lx_par::par_bands_mut(ratios, 4, 1_024, |start, band| {
+        for (p, px) in band.chunks_exact_mut(4).enumerate() {
+            let k = start + p;
+            for c in 0..4 {
+                px[c] = clip_simd(px[c]) * norms[k];
+            }
         }
-    }
+    });
 }
 
 // --- the five colour sciences ---
 
 #[inline]
 fn split_spline(x: f32, s: &crate::Spline, c: usize) -> f32 {
-    if c < 2 && s.curve_type[0] == crate::CURVE_RATIONAL && s.curve_type[1] == crate::CURVE_POLY_4 && x < s.latitude_min {
+    if c < 2
+        && s.curve_type[0] == crate::CURVE_RATIONAL
+        && s.curve_type[1] == crate::CURVE_POLY_4
+        && x < s.latitude_min
+    {
         let xi = s.latitude_min - x;
         let rat = xi * (xi * s.m2[0] + 1.0);
         s.m4[0] - (s.m1[0] * rat) * crate::rcp_newton(rat + s.m3[0])
@@ -635,14 +873,25 @@ fn split_spline(x: f32, s: &crate::Spline, c: usize) -> f32 {
 }
 
 /// `filmic_split_v1` (filmicrgb.c:1391-1433), RVA 0x7530.
-fn filmic_split_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, n: usize,
-                   inv_grey: f32, inv_range: f32) {
+fn filmic_split_v1(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    d: &Data,
+    n: usize,
+    inv_grey: f32,
+    inv_range: f32,
+) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut temp = [0.0f32; 4];
         for c in 0..3 {
             // GIMPLE 14292 and real.asm 6760-6793 use packed RCP for R/G.
-            let range = if c < 2 { crate::rcp_newton(d.dynamic_range) } else { inv_range };
+            let range = if c < 2 {
+                crate::rcp_newton(d.dynamic_range)
+            } else {
+                inv_range
+            };
             temp[c] = log_tonemapping_v1(pix[c], inv_grey, d.black_source, range);
         }
         // GIMPLE 15900-15909, 16230-16237 and real.asm 674e, 67f6-680b:
@@ -651,10 +900,8 @@ fn filmic_split_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &D
             matrix_luminance(work, &temp)
         } else {
             let red = log_tonemapping_v1(pix[0], inv_grey, d.black_source, inv_range);
-            let coefficients = work.map_or(
-                [0.2225045, 0.7168786, 0.0606169, 0.0],
-                |p| p.matrix_in[1],
-            );
+            let coefficients =
+                work.map_or([0.2225045, 0.7168786, 0.0606169, 0.0], |p| p.matrix_in[1]);
             (coefficients[0] * red + coefficients[2] * temp[2]) + coefficients[1] * temp[1]
         };
         let desat = filmic_desaturate_v1(lum, d.sigma_toe, d.sigma_shoulder, d.saturation);
@@ -675,8 +922,15 @@ fn filmic_split_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &D
 /// `filmic_split_v2_v3` (filmicrgb.c:1436-1481), RVA 0x88c0. The source says
 /// "DO NOT REPLACE THE FOLLOWING BY DT_OMP_FOR_SIMD"; the emitted code keeps
 /// three scalar `log2f` calls and one scalar `powf` per channel.
-fn filmic_split_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, n: usize,
-                      inv_grey: f32, inv_range: f32) {
+fn filmic_split_v2_v3(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    d: &Data,
+    n: usize,
+    inv_grey: f32,
+    inv_range: f32,
+) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut temp = [0.0f32; 3];
@@ -702,8 +956,16 @@ fn filmic_split_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d:
 }
 
 /// `filmic_chroma_v1` (filmicrgb.c:1484-1537), RVA 0xb870.
-fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, variant: i32, n: usize,
-                    _inv_grey: f32, _inv_range: f32) {
+fn filmic_chroma_v1(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    d: &Data,
+    variant: i32,
+    n: usize,
+    _inv_grey: f32,
+    _inv_range: f32,
+) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut ratios = [0.0f32; 4];
@@ -737,8 +999,17 @@ fn filmic_chroma_v1(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &
 }
 
 /// `filmic_chroma_v2_v3` (filmicrgb.c:1540-1611), RVA 0xb2f0.
-fn filmic_chroma_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d: &Data, variant: i32,
-                       n: usize, colourscience: i32, _inv_grey: f32, _inv_range: f32) {
+fn filmic_chroma_v2_v3(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    d: &Data,
+    variant: i32,
+    n: usize,
+    colourscience: i32,
+    _inv_grey: f32,
+    _inv_range: f32,
+) {
     for k in 0..n {
         let pix = &input[k * 4..k * 4 + 4];
         let mut norm = mx(get_pixel_norm(pix, variant, work), NORM_MIN);
@@ -779,14 +1050,29 @@ fn filmic_chroma_v2_v3(input: &[f32], out: &mut [f32], work: Option<&Profile>, d
 
 /// `RGB_tone_mapping_v4` (filmicrgb.c:1816-1837).
 #[inline]
-fn rgb_tone_mapping_v4(pix_in: &[f32; 4], d: &Data, display_white: f32, inv_grey: f32, inv_range: f32) -> [f32; 4] {
-    let mapped = log_tonemapping_v2(&[pix_in[0], pix_in[1], pix_in[2]], inv_grey, d.black_source, inv_range);
+fn rgb_tone_mapping_v4(
+    pix_in: &[f32; 4],
+    d: &Data,
+    display_white: f32,
+    inv_grey: f32,
+    inv_range: f32,
+) -> [f32; 4] {
+    let mapped = log_tonemapping_v2(
+        &[pix_in[0], pix_in[1], pix_in[2]],
+        inv_grey,
+        d.black_source,
+        inv_range,
+    );
     let mut out = [0.0f32; 4];
     for c in 0..3 {
         out[c] = split_spline(mapped[c], &d.spline, c);
     }
     for c in 0..4 {
-        out[c] = if out[c].is_nan() { 0.0 } else { clamp_glib(out[c], 0.0, display_white) };
+        out[c] = if out[c].is_nan() {
+            0.0
+        } else {
+            clamp_glib(out[c], 0.0, display_white)
+        };
     }
     for c in 0..4 {
         out[c] = vector_pow(out[c], d.output_power);
@@ -796,9 +1082,18 @@ fn rgb_tone_mapping_v4(pix_in: &[f32; 4], d: &Data, display_white: f32, inv_grey
 
 /// `norm_tone_mapping_v4` (filmicrgb.c:1777-1813).
 #[allow(clippy::too_many_arguments)]
-fn norm_tone_mapping_v4(pix_in: &[f32; 4], variant: i32, work: Option<&Profile>, d: &Data,
-                        norm_min: f32, norm_max: f32, display_black: f32, display_white: f32,
-                        _inv_grey: f32, _inv_range: f32) -> [f32; 4] {
+fn norm_tone_mapping_v4(
+    pix_in: &[f32; 4],
+    variant: i32,
+    work: Option<&Profile>,
+    d: &Data,
+    norm_min: f32,
+    norm_max: f32,
+    display_black: f32,
+    display_white: f32,
+    _inv_grey: f32,
+    _inv_range: f32,
+) -> [f32; 4] {
     let mut norm = clampf(get_pixel_norm(pix_in, variant, work), norm_min, norm_max);
     // `1/norm` once, then `pixel * recip` (`filmic_v5._omp_fn.0+0xC25A` `divss`,
     // `+0xC267` `mulps`). `pixel / norm` is a different rounding.
@@ -809,7 +1104,14 @@ fn norm_tone_mapping_v4(pix_in: &[f32; 4], variant: i32, work: Option<&Profile>,
     }
     norm = log_tonemapping_v2_1ch(norm, d.grey_source, d.black_source, d.dynamic_range);
     let mapped = filmic_spline(norm, &d.spline);
-    norm = crt::pow(if mapped.is_nan() { display_white } else { clamp_glib(mapped, display_black, display_white) }, d.output_power);
+    norm = crt::pow(
+        if mapped.is_nan() {
+            display_white
+        } else {
+            clamp_glib(mapped, display_black, display_white)
+        },
+        d.output_power,
+    );
     let mut out = [0.0f32; 4];
     for c in 0..4 {
         out[c] = ratios[c] * norm;
@@ -818,49 +1120,132 @@ fn norm_tone_mapping_v4(pix_in: &[f32; 4], variant: i32, work: Option<&Profile>,
 }
 
 /// `filmic_chroma_v4` (filmicrgb.c:1839-1890), RVA 0xc040.
-fn filmic_chroma_v4(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Option<&Profile>,
-                    d: &Data, variant: i32, n: usize, display_black: f32, display_white: f32,
-                    inv_grey: f32, inv_range: f32) {
+fn filmic_chroma_v4(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    export: Option<&Profile>,
+    d: &Data,
+    variant: i32,
+    n: usize,
+    display_black: f32,
+    display_white: f32,
+    inv_grey: f32,
+    inv_range: f32,
+) {
     let m = prepare_matrices(work, export);
     let norm_min = exp_tonemapping_v2(0.0, d.grey_source, d.black_source, d.dynamic_range);
     let norm_max = exp_tonemapping_v2(1.0, d.grey_source, d.black_source, d.dynamic_range);
     for k in 0..n {
-        let pix_in = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2], input[k * 4 + 3]];
-        let mut pix_out = norm_tone_mapping_v4(&pix_in, variant, work, d, norm_min, norm_max, display_black,
-                                              display_white, inv_grey, inv_range);
+        let pix_in = [
+            input[k * 4],
+            input[k * 4 + 1],
+            input[k * 4 + 2],
+            input[k * 4 + 3],
+        ];
+        let mut pix_out = norm_tone_mapping_v4(
+            &pix_in,
+            variant,
+            work,
+            d,
+            norm_min,
+            norm_max,
+            display_black,
+            display_white,
+            inv_grey,
+            inv_range,
+        );
         let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
-        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation, scalar_hue);
+        gamut_mapping_with_scalar_hue(
+            &mut ych_final,
+            &ych_orig,
+            &mut pix_out,
+            &m,
+            display_black,
+            display_white,
+            d.saturation,
+            scalar_hue,
+        );
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
 
 /// `filmic_split_v4` (filmicrgb.c:1892-1943), RVA 0x9b40.
-fn filmic_split_v4(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Option<&Profile>,
-                   d: &Data, n: usize, display_black: f32, display_white: f32, inv_grey: f32, inv_range: f32) {
+fn filmic_split_v4(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    export: Option<&Profile>,
+    d: &Data,
+    n: usize,
+    display_black: f32,
+    display_white: f32,
+    inv_grey: f32,
+    inv_range: f32,
+) {
     let m = prepare_matrices(work, export);
     for k in 0..n {
-        let pix_in = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2], input[k * 4 + 3]];
+        let pix_in = [
+            input[k * 4],
+            input[k * 4 + 1],
+            input[k * 4 + 2],
+            input[k * 4 + 3],
+        ];
         let mut pix_out = rgb_tone_mapping_v4(&pix_in, d, display_white, inv_grey, inv_range);
         let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
         ych_final[1] = mn(ych_orig[1], ych_final[1]);
-        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, d.saturation, scalar_hue);
+        gamut_mapping_with_scalar_hue(
+            &mut ych_final,
+            &ych_orig,
+            &mut pix_out,
+            &m,
+            display_black,
+            display_white,
+            d.saturation,
+            scalar_hue,
+        );
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
 
 /// `filmic_v5` (filmicrgb.c:1946-2004), RVA 0xcb70.
-fn filmic_v5(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Option<&Profile>, d: &Data,
-             n: usize, display_black: f32, display_white: f32, inv_grey: f32, inv_range: f32) {
+fn filmic_v5(
+    input: &[f32],
+    out: &mut [f32],
+    work: Option<&Profile>,
+    export: Option<&Profile>,
+    d: &Data,
+    n: usize,
+    display_black: f32,
+    display_white: f32,
+    inv_grey: f32,
+    inv_range: f32,
+) {
     let m = prepare_matrices(work, export);
     let norm_min = exp_tonemapping_v2(0.0, d.grey_source, d.black_source, d.dynamic_range);
     let norm_max = exp_tonemapping_v2(1.0, d.grey_source, d.black_source, d.dynamic_range);
     for k in 0..n {
-        let pix_in = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2], input[k * 4 + 3]];
+        let pix_in = [
+            input[k * 4],
+            input[k * 4 + 1],
+            input[k * 4 + 2],
+            input[k * 4 + 3],
+        ];
         let naive = rgb_tone_mapping_v4(&pix_in, d, display_white, inv_grey, inv_range);
-        let max_rgb = norm_tone_mapping_v4(&pix_in, method::MAX_RGB, work, d, norm_min, norm_max, display_black,
-                                          display_white, inv_grey, inv_range);
+        let max_rgb = norm_tone_mapping_v4(
+            &pix_in,
+            method::MAX_RGB,
+            work,
+            d,
+            norm_min,
+            norm_max,
+            display_black,
+            display_white,
+            inv_grey,
+            inv_range,
+        );
         let mut pix_out = [0.0f32; 4];
         for c in 0..4 {
             // `(0.5+sat)*max_rgb` first, then add `(0.5-sat)*naive`
@@ -870,7 +1255,16 @@ fn filmic_v5(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Opt
         let (ych_orig, scalar_hue) = rgb_to_ych_with_scalar_hue(&pix_in, &m.input_matrix_trans);
         let mut ych_final = rgb_to_ych(&pix_out, &m.input_matrix_trans);
         ych_final[1] = crt::fmin(ych_orig[1], ych_final[1]);
-        gamut_mapping_with_scalar_hue(&mut ych_final, &ych_orig, &mut pix_out, &m, display_black, display_white, 0.0, scalar_hue);
+        gamut_mapping_with_scalar_hue(
+            &mut ych_final,
+            &ych_orig,
+            &mut pix_out,
+            &m,
+            display_black,
+            display_white,
+            0.0,
+            scalar_hue,
+        );
         out[k * 4..k * 4 + 4].copy_from_slice(&pix_out);
     }
 }
@@ -879,15 +1273,31 @@ fn filmic_v5(input: &[f32], out: &mut [f32], work: Option<&Profile>, export: Opt
 
 /// Intermediate values of the v6/v7 path for one pixel, for the oracle test's
 /// diagnostics. Not used by [`process`].
-pub fn debug_v5_pixel(d: &Data, work: Option<&Profile>, export: Option<&Profile>, px: &[f32; 4],
-                      display_black: f32, display_white: f32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+pub fn debug_v5_pixel(
+    d: &Data,
+    work: Option<&Profile>,
+    export: Option<&Profile>,
+    px: &[f32; 4],
+    display_black: f32,
+    display_white: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     let inv_grey = 1.0 / d.grey_source;
     let inv_range = 1.0 / d.dynamic_range;
     let naive = rgb_tone_mapping_v4(px, d, display_white, inv_grey, inv_range);
     let norm_min = exp_tonemapping_v2(0.0, d.grey_source, d.black_source, d.dynamic_range);
     let norm_max = exp_tonemapping_v2(1.0, d.grey_source, d.black_source, d.dynamic_range);
-    let max_rgb = norm_tone_mapping_v4(px, method::MAX_RGB, work, d, norm_min, norm_max, display_black,
-                                       display_white, inv_grey, inv_range);
+    let max_rgb = norm_tone_mapping_v4(
+        px,
+        method::MAX_RGB,
+        work,
+        d,
+        norm_min,
+        norm_max,
+        display_black,
+        display_white,
+        inv_grey,
+        inv_range,
+    );
     let mut pix_out = [0.0f32; 4];
     for c in 0..4 {
         pix_out[c] = (0.5 + d.saturation) * max_rgb[c] + (0.5 - d.saturation) * naive[c];
@@ -930,23 +1340,54 @@ pub fn process(d: &Data, ctx: &Ctx, input: &[f32], pixels: usize, out: &mut [f32
     let run_fast = ctx.fast_pipe;
     let mut tone_input: Option<Vec<f32>> = None;
     if d.enable_highlight_reconstruction != 0 {
-        let (mask, clipped) = mask_clipped_pixels(input, d.normalize, d.reconstruct_feather, width, height);
+        let (mask, clipped) =
+            mask_clipped_pixels(input, d.normalize, d.reconstruct_feather, width, height);
         // The GUI mask view returns early; no capture has a GUI, so the only
         // consumers left are the reconstruction and the tone map.
         if !run_fast && clipped > 9 {
-            let inpainted = inpaint_noise(input, &mask, d.noise_level / scale, d.reconstruct_threshold,
-                                          d.noise_distribution, width, height);
+            let inpainted = inpaint_noise(
+                input,
+                &mask,
+                d.noise_level / scale,
+                d.reconstruct_threshold,
+                d.noise_distribution,
+                width,
+                height,
+            );
             let scales = get_scales(ctx.roi_scale, ctx.iscale, ctx.buf_w, ctx.buf_h);
             let mut recon = vec![0.0f32; n];
-            reconstruct_highlights(&inpainted, &mask, &mut recon, RECONSTRUCT_RGB, d, scales, width, height);
+            reconstruct_highlights(
+                &inpainted,
+                &mask,
+                &mut recon,
+                RECONSTRUCT_RGB,
+                d,
+                scales,
+                width,
+                height,
+            );
             if d.high_quality_reconstruction > 0 {
                 let mut norms = vec![0.0f32; width * height];
                 let mut ratios = vec![0.0f32; n];
                 for _ in 0..d.high_quality_reconstruction {
-                    compute_ratios(&recon, &mut norms, &mut ratios, ctx.work, METHOD_EUCLIDEAN_NORM_V1,
-                                   width * height);
-                    reconstruct_highlights(&ratios, &mask, &mut recon, RECONSTRUCT_RATIOS, d, scales, width,
-                                           height);
+                    compute_ratios(
+                        &recon,
+                        &mut norms,
+                        &mut ratios,
+                        ctx.work,
+                        METHOD_EUCLIDEAN_NORM_V1,
+                        width * height,
+                    );
+                    reconstruct_highlights(
+                        &ratios,
+                        &mask,
+                        &mut recon,
+                        RECONSTRUCT_RATIOS,
+                        d,
+                        scales,
+                        width,
+                        height,
+                    );
                     // `restore_ratios(reconstructed, norms, ...)`
                     // (filmicrgb.c:2170) — the accumulator, not `ratios`.
                     restore_ratios(&mut recon, &norms, width * height);
@@ -974,29 +1415,90 @@ pub fn process(d: &Data, ctx: &Ctx, input: &[f32], pixels: usize, out: &mut [f32
         let band_input = &inbuf[start..start + band.len()];
         let band_pixels = band.len() / 4;
         if d.version == COLORSSCIENCE_V5 {
-            filmic_v5(band_input, band, ctx.work, ctx.export, d, band_pixels, black_display, white_display,
-                      inv_grey, inv_range);
+            filmic_v5(
+                band_input,
+                band,
+                ctx.work,
+                ctx.export,
+                d,
+                band_pixels,
+                black_display,
+                white_display,
+                inv_grey,
+                inv_range,
+            );
         } else if d.preserve_color == METHOD_NONE {
             match d.version {
-                COLORSSCIENCE_V1 => filmic_split_v1(band_input, band, ctx.work, d, band_pixels, inv_grey, inv_range),
-                COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => {
-                    filmic_split_v2_v3(band_input, band, ctx.work, d, band_pixels, inv_grey, inv_range)
-                }
-                COLORSSCIENCE_V4 => filmic_split_v4(band_input, band, ctx.work, ctx.export, d, band_pixels,
-                                                    black_display, white_display, inv_grey, inv_range),
+                COLORSSCIENCE_V1 => filmic_split_v1(
+                    band_input,
+                    band,
+                    ctx.work,
+                    d,
+                    band_pixels,
+                    inv_grey,
+                    inv_range,
+                ),
+                COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => filmic_split_v2_v3(
+                    band_input,
+                    band,
+                    ctx.work,
+                    d,
+                    band_pixels,
+                    inv_grey,
+                    inv_range,
+                ),
+                COLORSSCIENCE_V4 => filmic_split_v4(
+                    band_input,
+                    band,
+                    ctx.work,
+                    ctx.export,
+                    d,
+                    band_pixels,
+                    black_display,
+                    white_display,
+                    inv_grey,
+                    inv_range,
+                ),
                 _ => {}
             }
         } else {
             match d.version {
-                COLORSSCIENCE_V1 => filmic_chroma_v1(band_input, band, ctx.work, d, d.preserve_color, band_pixels,
-                                                     inv_grey, inv_range),
+                COLORSSCIENCE_V1 => filmic_chroma_v1(
+                    band_input,
+                    band,
+                    ctx.work,
+                    d,
+                    d.preserve_color,
+                    band_pixels,
+                    inv_grey,
+                    inv_range,
+                ),
                 COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => filmic_chroma_v2_v3(
-                    band_input, band, ctx.work, d, d.preserve_color, band_pixels, d.version, inv_grey, inv_range),
-                COLORSSCIENCE_V4 => filmic_chroma_v4(band_input, band, ctx.work, ctx.export, d, d.preserve_color,
-                                                     band_pixels, black_display, white_display, inv_grey, inv_range),
+                    band_input,
+                    band,
+                    ctx.work,
+                    d,
+                    d.preserve_color,
+                    band_pixels,
+                    d.version,
+                    inv_grey,
+                    inv_range,
+                ),
+                COLORSSCIENCE_V4 => filmic_chroma_v4(
+                    band_input,
+                    band,
+                    ctx.work,
+                    ctx.export,
+                    d,
+                    d.preserve_color,
+                    band_pixels,
+                    black_display,
+                    white_display,
+                    inv_grey,
+                    inv_range,
+                ),
                 _ => {}
             }
         }
     });
 }
-

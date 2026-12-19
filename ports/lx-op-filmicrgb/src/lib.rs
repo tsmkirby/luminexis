@@ -30,28 +30,50 @@ pub mod crt {
         fn atan2f(y: f32, x: f32) -> f32;
     }
     #[inline]
-    pub fn exp(x: f32) -> f32 { unsafe { expf(x) } }
+    pub fn exp(x: f32) -> f32 {
+        unsafe { expf(x) }
+    }
     #[inline]
-    pub fn exp2(x: f32) -> f32 { unsafe { exp2f(x) } }
+    pub fn exp2(x: f32) -> f32 {
+        unsafe { exp2f(x) }
+    }
     #[inline]
-    pub fn log(x: f32) -> f32 { unsafe { logf(x) } }
+    pub fn log(x: f32) -> f32 {
+        unsafe { logf(x) }
+    }
     #[inline]
-    pub fn log2(x: f32) -> f32 { unsafe { log2f(x) } }
+    pub fn log2(x: f32) -> f32 {
+        unsafe { log2f(x) }
+    }
     #[inline]
-    pub fn pow(x: f32, y: f32) -> f32 { unsafe { powf(x, y) } }
+    pub fn pow(x: f32, y: f32) -> f32 {
+        unsafe { powf(x, y) }
+    }
     #[inline]
-    pub fn fmax(x: f32, y: f32) -> f32 { unsafe { fmaxf(x, y) } }
+    pub fn fmax(x: f32, y: f32) -> f32 {
+        unsafe { fmaxf(x, y) }
+    }
     #[inline]
-    pub fn fmin(x: f32, y: f32) -> f32 { unsafe { fminf(x, y) } }
+    pub fn fmin(x: f32, y: f32) -> f32 {
+        unsafe { fminf(x, y) }
+    }
     #[inline]
-    pub fn sin(x: f32) -> f32 { unsafe { sinf(x) } }
+    pub fn sin(x: f32) -> f32 {
+        unsafe { sinf(x) }
+    }
     #[inline]
-    pub fn cos(x: f32) -> f32 { unsafe { cosf(x) } }
+    pub fn cos(x: f32) -> f32 {
+        unsafe { cosf(x) }
+    }
     #[inline]
-    pub fn atan2(y: f32, x: f32) -> f32 { unsafe { atan2f(y, x) } }
+    pub fn atan2(y: f32, x: f32) -> f32 {
+        unsafe { atan2f(y, x) }
+    }
 }
 
-const fn fb(bits: u32) -> f32 { f32::from_bits(bits) }
+const fn fb(bits: u32) -> f32 {
+    f32::from_bits(bits)
+}
 
 pub const MAX_NUM_SCALES: i32 = 10;
 /// `NORM_MIN` (common/math.h:30), 2^-16.
@@ -71,9 +93,9 @@ pub mod method {
     pub const EUCLIDEAN_NORM_V2: i32 = 5;
 }
 
-pub use method::NONE as METHOD_NONE;
-pub use method::MAX_RGB as METHOD_MAX_RGB;
 pub use method::EUCLIDEAN_NORM_V1 as METHOD_EUCLIDEAN_NORM_V1;
+pub use method::MAX_RGB as METHOD_MAX_RGB;
+pub use method::NONE as METHOD_NONE;
 
 pub const CURVE_POLY_4: i32 = 0;
 pub const CURVE_POLY_3: i32 = 1;
@@ -230,34 +252,80 @@ pub struct Data {
 
 /// `MAX(a,b)` is glib's `((a) > (b) ? (a) : (b))`, emitted as `maxss`.
 #[inline]
-pub fn mx(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn mx(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
 /// `MIN(a,b)` is glib's `((a) < (b) ? (a) : (b))`, emitted as `minss`.
 #[inline]
-pub fn mn(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn mn(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
 /// `CLAMP(x, low, high)` (glib/gmacros.h:984): tests `high` first, then `low`.
 #[inline]
 pub fn clamp_glib(x: f32, low: f32, high: f32) -> f32 {
-    if x > high { high } else if x < low { low } else { x }
+    if x > high {
+        high
+    } else if x < low {
+        low
+    } else {
+        x
+    }
 }
 /// `CLAMPF(a,mn,mx)` (common/math.h:80): NaN-safe, tests `low` first.
 #[inline]
 pub fn clampf(x: f32, low: f32, high: f32) -> f32 {
-    if x >= low { if x <= high { x } else { high } } else { low }
+    if x >= low {
+        if x <= high {
+            x
+        } else {
+            high
+        }
+    } else {
+        low
+    }
 }
 /// `CLIP(x)` (common/math.h:73): `(x >= 0) ? ((x <= 1) ? x : 1) : 0`.
 #[inline]
-pub fn clip01(x: f32) -> f32 { if x >= 0.0 { if x <= 1.0 { x } else { 1.0 } } else { 0.0 } }
+pub fn clip01(x: f32) -> f32 {
+    if x >= 0.0 {
+        if x <= 1.0 {
+            x
+        } else {
+            1.0
+        }
+    } else {
+        0.0
+    }
+}
 /// `clamp_simd` (openmp_maths.h:84): `fminf(fmaxf(x, 0), 1)`.
 #[inline]
-pub fn clip_simd(x: f32) -> f32 { crt::fmin(crt::fmax(x, 0.0), 1.0) }
+pub fn clip_simd(x: f32) -> f32 {
+    crt::fmin(crt::fmax(x, 0.0), 1.0)
+}
 
 #[inline]
-pub fn sqf(x: f32) -> f32 { x * x }
+pub fn sqf(x: f32) -> f32 {
+    x * x
+}
 
 /// `fmaxabsf` (openmp_maths.h:68): the larger magnitude, keeping its sign.
 #[inline]
 pub fn fmaxabs(a: f32, b: f32) -> f32 {
-    if a.abs() > b.abs() { a } else if b.is_nan() { 0.0 } else { b }
+    if a.abs() > b.abs() {
+        a
+    } else if b.is_nan() {
+        0.0
+    } else {
+        b
+    }
 }
 
 /// `rsqrtss` plus one Newton-Raphson step, the way gcc folds
@@ -422,7 +490,10 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
         };
         (
             crt::pow(b * 0.01, inv_power),
-            crt::pow(mx(p.white_point_target, p.grey_point_target) * 0.01, inv_power),
+            crt::pow(
+                mx(p.white_point_target, p.grey_point_target) * 0.01,
+                inv_power,
+            ),
         )
     };
 
@@ -472,7 +543,10 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
         let latitude = clamp_glib(p.latitude, 0.0, 100.0) * 0.01;
         let slope = (p.contrast * dynamic_range) / 8.0;
         let mut min_contrast = 1.0;
-        min_contrast = mx(min_contrast, (white_display - grey_display) / (1.0 - grey_log));
+        min_contrast = mx(
+            min_contrast,
+            (white_display - grey_display) / (1.0 - grey_log),
+        );
         min_contrast = mx(min_contrast, (grey_display - black_display) / grey_log);
         min_contrast += SAFETY_MARGIN;
         contrast = slope / (hardness * crt::pow(grey_display, hardness - 1.0));
@@ -481,8 +555,10 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
         contrast = clamped;
 
         let intercept = grey_display - contrast * grey_log;
-        let xmin = ((black_display + SAFETY_MARGIN * (white_display - black_display)) - intercept) / contrast;
-        let xmax = ((white_display - SAFETY_MARGIN * (white_display - black_display)) - intercept) / contrast;
+        let xmin = ((black_display + SAFETY_MARGIN * (white_display - black_display)) - intercept)
+            / contrast;
+        let xmax = ((white_display - SAFETY_MARGIN * (white_display - black_display)) - intercept)
+            / contrast;
         toe_log = (1.0 - latitude) * grey_log + latitude * xmin;
         shoulder_log = (1.0 - latitude) * grey_log + latitude * xmax;
         let balance_correction = if balance > 0.0 {
@@ -500,7 +576,13 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
 
     let mut s = Spline::default();
     s.x = [0.0, toe_log, grey_log, shoulder_log, 1.0];
-    s.y = [black_display, toe_display, grey_display, shoulder_display, white_display];
+    s.y = [
+        black_display,
+        toe_display,
+        grey_display,
+        shoulder_display,
+        white_display,
+    ];
     s.latitude_min = s.x[1];
     s.latitude_max = s.x[3];
     s.curve_type = [p.shadows, p.highlights];
@@ -520,11 +602,31 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
     // toe
     if p.shadows == CURVE_POLY_4 {
         let mut a = [
-            0.0, 0.0, 0.0, 0.0, 1.0,
-            0.0, 0.0, 0.0, 1.0, 0.0,
-            tl4, tl3, tl2, tl, 1.0,
-            4.0 * tl3, 3.0 * tl2, 2.0 * tl, 1.0, 0.0,
-            12.0 * tl2, 6.0 * tl, 2.0, 0.0, 0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            tl4,
+            tl3,
+            tl2,
+            tl,
+            1.0,
+            4.0 * tl3,
+            3.0 * tl2,
+            2.0 * tl,
+            1.0,
+            0.0,
+            12.0 * tl2,
+            6.0 * tl,
+            2.0,
+            0.0,
+            0.0,
         ];
         let mut b = [s.y[0] as f64, 0.0, s.y[1] as f64, s.m2[2] as f64, 0.0];
         gauss_solve(&mut a, &mut b, ORDER_4);
@@ -535,10 +637,22 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
         s.m1[0] = b[4] as f32;
     } else if p.shadows == CURVE_POLY_3 {
         let mut a = [
-            0.0, 0.0, 0.0, 1.0,
-            tl3, tl2, tl, 1.0,
-            3.0 * tl2, 2.0 * tl, 1.0, 0.0,
-            6.0 * tl, 2.0, 0.0, 0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            tl3,
+            tl2,
+            tl,
+            1.0,
+            3.0 * tl2,
+            2.0 * tl,
+            1.0,
+            0.0,
+            6.0 * tl,
+            2.0,
+            0.0,
+            0.0,
         ];
         let mut b = [s.y[0] as f64, s.y[1] as f64, s.m2[2] as f64, 0.0];
         gauss_solve(&mut a, &mut b, ORDER_3);
@@ -568,10 +682,22 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
     // shoulder
     if p.highlights == CURVE_POLY_3 {
         let mut a = [
-            1.0, 1.0, 1.0, 1.0,
-            sl3, sl2, sl, 1.0,
-            3.0 * sl2, 2.0 * sl, 1.0, 0.0,
-            6.0 * sl, 2.0, 0.0, 0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            sl3,
+            sl2,
+            sl,
+            1.0,
+            3.0 * sl2,
+            2.0 * sl,
+            1.0,
+            0.0,
+            6.0 * sl,
+            2.0,
+            0.0,
+            0.0,
         ];
         let mut b = [s.y[4] as f64, s.y[3] as f64, s.m2[2] as f64, 0.0];
         gauss_solve(&mut a, &mut b, ORDER_3);
@@ -582,11 +708,31 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
         s.m1[1] = b[3] as f32;
     } else if p.highlights == CURVE_POLY_4 {
         let mut a = [
-            1.0, 1.0, 1.0, 1.0, 1.0,
-            4.0, 3.0, 2.0, 1.0, 0.0,
-            sl4, sl3, sl2, sl, 1.0,
-            4.0 * sl3, 3.0 * sl2, 2.0 * sl, 1.0, 0.0,
-            12.0 * sl2, 6.0 * sl, 2.0, 0.0, 0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            4.0,
+            3.0,
+            2.0,
+            1.0,
+            0.0,
+            sl4,
+            sl3,
+            sl2,
+            sl,
+            1.0,
+            4.0 * sl3,
+            3.0 * sl2,
+            2.0 * sl,
+            1.0,
+            0.0,
+            12.0 * sl2,
+            6.0 * sl,
+            2.0,
+            0.0,
+            0.0,
         ];
         let mut b = [s.y[4] as f64, 0.0, s.y[3] as f64, s.m2[2] as f64, 0.0];
         gauss_solve(&mut a, &mut b, ORDER_4);
@@ -614,7 +760,9 @@ pub fn compute_spline(p: &Params) -> (Spline, bool) {
 }
 
 #[inline]
-fn sqrtf(x: f32) -> f32 { x.sqrt() }
+fn sqrtf(x: f32) -> f32 {
+    x.sqrt()
+}
 
 const ONE_THIRD: f32 = fb(0x3eaa_aaab);
 
@@ -622,7 +770,11 @@ const ONE_THIRD: f32 = fb(0x3eaa_aaab);
 pub fn commit_params(p: &Params) -> Data {
     let inv_power = 1.0 / p.output_power;
     // +0x1E0: custom_grey takes `grey_point_source/100`, otherwise 0.1845f.
-    let grey_source = if p.custom_grey != 0 { p.grey_point_source * 0.01 } else { 0.1845 };
+    let grey_source = if p.custom_grey != 0 {
+        p.grey_point_source * 0.01
+    } else {
+        0.1845
+    };
     let grey_display = if p.custom_grey != 0 {
         crt::pow(p.grey_point_target * 0.01, inv_power)
     } else {

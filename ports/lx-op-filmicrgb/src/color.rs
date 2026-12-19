@@ -4,11 +4,13 @@
 //! only `[0..3][0..3]` meaningful, rows as stored.
 
 use crate::crt;
-use crate::{mx, mn};
+use crate::{mn, mx};
 
 pub type Mat = [[f32; 4]; 4];
 
-const fn fb(bits: u32) -> f32 { f32::from_bits(bits) }
+const fn fb(bits: u32) -> f32 {
+    f32::from_bits(bits)
+}
 
 /// `dt_colormatrix_mul` (dttypes.h:205-217): `dst[k][i] = ((m1[k][0]*m2[0][i] +
 /// m1[k][1]*m2[1][i]) + m1[k][2]*m2[2][i])`, the accumulator starting at 0 and
@@ -136,7 +138,11 @@ pub fn extrapolate_lut(lut: &[f32], v: f32, lutsize: usize) -> f32 {
     } else {
         v * hi
     };
-    let t = if ft < (lutsize - 2) as f32 { ft } else { (lutsize - 2) as f32 };
+    let t = if ft < (lutsize - 2) as f32 {
+        ft
+    } else {
+        (lutsize - 2) as f32
+    };
     let ti = t as usize;
     let f = ft - ti as f32;
     let l1 = lut[ti];
@@ -256,7 +262,9 @@ fn lms_to_yrg(lms: &[f32]) -> [f32; 4] {
     // Shipped COMISS followed by JE also takes the zero branch for unordered sums.
     if a != 0.0 && !a.is_nan() {
         let inv = 1.0 / a;
-        for c in 0..4 { n[c] = lms[c] * inv; }
+        for c in 0..4 {
+            n[c] = lms[c] * inv;
+        }
     }
     let rgb = apply(&LMS_TO_GRADING_TRANS, &n);
     [y, rgb[0], rgb[1], 0.0]
@@ -299,7 +307,11 @@ fn yrg_to_ych(yrg: &[f32; 4]) -> ([f32; 4], [f32; 2]) {
     } else {
         (1.0, 0.0)
     };
-    let scalar_hue = if c != 0.0 && !c.is_nan() { [r / c, g / c] } else { [1.0, 0.0] };
+    let scalar_hue = if c != 0.0 && !c.is_nan() {
+        [r / c, g / c]
+    } else {
+        [1.0, 0.0]
+    };
     ([y, c, cos_h, sin_h], scalar_hue)
 }
 
@@ -342,22 +354,37 @@ fn gamut_check_yrg(ych: &mut [f32; 4], scalar_hue: [f32; 2]) {
     // the first two divisions use the packed hue and the third uses scalar hue.
     let r = scalar_hue[0] * max_c;
     let g = scalar_hue[1] * max_c;
-    if r < -D65_R { max_c = mn(-D65_R / ych[2], max_c); }
-    if g < -D65_G { max_c = mn(-D65_G / ych[3], max_c); }
-    if r + g > REMAINING { max_c = mn(REMAINING / (scalar_hue[0] + scalar_hue[1]), max_c); }
+    if r < -D65_R {
+        max_c = mn(-D65_R / ych[2], max_c);
+    }
+    if g < -D65_G {
+        max_c = mn(-D65_G / ych[3], max_c);
+    }
+    if r + g > REMAINING {
+        max_c = mn(REMAINING / (scalar_hue[0] + scalar_hue[1]), max_c);
+    }
     ych[1] = max_c;
 }
 
 /// `CIE_Y_1931_to_CIE_Y_2006` (gamut_mapping.h:31).
 #[inline]
-fn cie_y_2006(x: f32) -> f32 { 1.05785528 * x }
+fn cie_y_2006(x: f32) -> f32 {
+    1.05785528 * x
+}
 
 /// `_clip_chroma_white_raw` (gamut_mapping.h:34-61).
-fn clip_chroma_white_raw(coeffs: &[f32; 4], target_white: f32, y: f32, cos_h: f32, sin_h: f32) -> f32 {
+fn clip_chroma_white_raw(
+    coeffs: &[f32; 4],
+    target_white: f32,
+    y: f32,
+    cos_h: f32,
+    sin_h: f32,
+) -> f32 {
     let denominator_y_coeff = coeffs[0] * (0.979381443298969 * cos_h + 0.391752577319588 * sin_h)
         + coeffs[1] * (0.0206185567010309 * cos_h + 0.608247422680412 * sin_h)
         - coeffs[2] * (cos_h + sin_h);
-    let denominator_target_term = target_white * (0.68285981628866 * cos_h + 0.482137060515464 * sin_h);
+    let denominator_target_term =
+        target_white * (0.68285981628866 * cos_h + 0.482137060515464 * sin_h);
     if denominator_y_coeff == 0.0 {
         return crate::FLT_MAX;
     }
@@ -378,11 +405,16 @@ fn clip_chroma_white(coeffs: &[f32; 4], target_white: f32, y: f32, cos_h: f32, s
     let max_y = cie_y_2006(target_white);
     let delta_y = mx(max_y - y, 0.0);
     let max_chroma = if delta_y < eps {
-        (delta_y * 999.99993896484375 / max_y) * clip_chroma_white_raw(coeffs, target_white, (1.0 - eps) * max_y, cos_h, sin_h)
+        (delta_y * 999.99993896484375 / max_y)
+            * clip_chroma_white_raw(coeffs, target_white, (1.0 - eps) * max_y, cos_h, sin_h)
     } else {
         clip_chroma_white_raw(coeffs, target_white, y, cos_h, sin_h)
     };
-    if max_chroma >= 0.0 { max_chroma } else { crate::FLT_MAX }
+    if max_chroma >= 0.0 {
+        max_chroma
+    } else {
+        crate::FLT_MAX
+    }
 }
 
 /// `_clip_chroma_black` (gamut_mapping.h:87-106).
@@ -393,10 +425,14 @@ fn clip_chroma_black(coeffs: &[f32; 4], cos_h: f32, sin_h: f32) -> f32 {
     if denominator == 0.0 {
         return crate::FLT_MAX;
     }
-    let numerator =
-        -0.427506877216495 * ((0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2]) + coeffs[0]);
+    let numerator = -0.427506877216495
+        * ((0.856492345150334 * coeffs[1] + 0.554995960637719 * coeffs[2]) + coeffs[0]);
     let max_chroma = numerator / denominator;
-    if max_chroma >= 0.0 { max_chroma } else { crate::FLT_MAX }
+    if max_chroma >= 0.0 {
+        max_chroma
+    } else {
+        crate::FLT_MAX
+    }
 }
 
 /// `Ych_max_chroma_without_negatives` (gamut_mapping.h:108-116).
@@ -461,23 +497,43 @@ fn gamut_check_rgb(
     );
     let cos_h = ych_in[2];
     let sin_h = ych_in[3];
-    let new_chroma = mn(ych_in[1], ych_max_chroma(matrix_out, display_white, y, cos_h, sin_h));
+    let new_chroma = mn(
+        ych_in[1],
+        ych_max_chroma(matrix_out, display_white, y, cos_h, sin_h),
+    );
     let ych = [y, new_chroma, cos_h, sin_h];
     *rgb_out = ych_to_rgb(&ych, matrix_out_trans);
     for c in 0..3 {
         // real.asm 60f4-6101: compare white < RGB, otherwise MAXPS(RGB, zero).
-        rgb_out[c] = if rgb_out[c] > display_white { display_white } else { mx(rgb_out[c], 0.0) };
+        rgb_out[c] = if rgb_out[c] > display_white {
+            display_white
+        } else {
+            mx(rgb_out[c], 0.0)
+        };
     }
 }
 
 /// `gamut_mapping` (filmicrgb.c:1692-1744).
 #[allow(clippy::too_many_arguments)]
 pub fn gamut_mapping(
-    ych_final: &mut [f32; 4], ych_original: &[f32; 4], pix_out: &mut [f32; 4],
-    m: &GamutMatrices, display_black: f32, display_white: f32, saturation: f32,
+    ych_final: &mut [f32; 4],
+    ych_original: &[f32; 4],
+    pix_out: &mut [f32; 4],
+    m: &GamutMatrices,
+    display_black: f32,
+    display_white: f32,
+    saturation: f32,
 ) {
-    gamut_mapping_with_scalar_hue(ych_final, ych_original, pix_out, m, display_black, display_white,
-                                  saturation, [ych_original[2], ych_original[3]]);
+    gamut_mapping_with_scalar_hue(
+        ych_final,
+        ych_original,
+        pix_out,
+        m,
+        display_black,
+        display_white,
+        saturation,
+        [ych_original[2], ych_original[3]],
+    );
 }
 
 pub(crate) fn gamut_mapping_with_scalar_hue(
@@ -492,7 +548,11 @@ pub(crate) fn gamut_mapping_with_scalar_hue(
 ) {
     ych_final[2] = ych_original[2];
     ych_final[3] = ych_original[3];
-    ych_final[0] = crate::clamp_glib(ych_final[0], cie_y_2006(display_black), cie_y_2006(display_white));
+    ych_final[0] = crate::clamp_glib(
+        ych_final[0],
+        cie_y_2006(display_black),
+        cie_y_2006(display_white),
+    );
     filmic_desaturate_v4(ych_original, ych_final, saturation);
     gamut_check_yrg(ych_final, scalar_hue);
     if !m.use_output_profile {
@@ -618,7 +678,11 @@ fn srgb_trc_table(lutsize: usize) -> Vec<f32> {
             let x = (k as f32) * (1.0 / denom);
             let v = x as f64;
             let y = if v >= d { (a * v + b).powf(g) } else { v * c };
-            if y > 1.0 { 1.0f32 } else { y as f32 }
+            if y > 1.0 {
+                1.0f32
+            } else {
+                y as f32
+            }
         })
         .collect()
 }
@@ -690,5 +754,3 @@ pub fn profile_for(enum_value: i64) -> Option<Profile> {
         _ => Some(LIN_REC2020.clone()),
     }
 }
-
-
