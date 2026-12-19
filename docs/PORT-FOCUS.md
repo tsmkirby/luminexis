@@ -136,5 +136,5 @@ by compiling darktable's own C (`src/gcc/kernels.c`, `solve_like.c`, linked by `
 the guided-filter kernels. It is **not a native Rust port**, so it is added to the parity order. No other port links C
 (colorequal's C moved to `cref/` in P4-64).
 
-**colorequal reached parity on 2026-12-19** (GPU 70–83 ms full, slower than the P4-23 70% figure on the current
+**colorequal reached parity on 2026-12-19** (GPU 70–83 ms full, slower than the P4-23 figure on the current
 pipeline but still beating darktable's 297 ms; a speed item for later). Next: **Filmic rgb**.
