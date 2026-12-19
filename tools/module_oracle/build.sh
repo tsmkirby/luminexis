@@ -10,5 +10,6 @@ INC="$INC -isystem /ucrt64/include/GraphicsMagick"
 gcc -DHAVE_CONFIG_H -DHAVE_OPENCL -DUSE_LUA -D_USE_MATH_DEFINES -D__USE_MINGW_ANSI_STDIO=1 \
   -DGDK_DISABLE_DEPRECATED -DBTB_BUILD -std=gnu99 -O2 -shared \
   $INC c/dtbridge.c -o bin/dtbridge.dll \
-  -L$B/build/bin -ldarktable -llcms2 $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0)
+  -L$B/build/bin -L/ucrt64/lib -ldarktable -llcms2 -lsqlite3 \
+  $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0)
 ls -l bin/dtbridge.dll

@@ -1,0 +1,96 @@
+# P4-63 result
+
+## Phase A (Luna high)
+
+### Capture
+
+- Captured: **30/30** plan cases to `ports/fixtures/rgbcurve/p463/`; one cold worker process per case. All three OpenCL plan cases and the `special-inputs` CPU-isolated diagnostic captured successfully. No cases failed or were skipped during capture.
+- Cases: `defaults`, `cubic-offset-endpoints`, `catmull-rom-offset-endpoints`, `monotone-offset-endpoints`, `short-last-anchor-opencl`, `manual-channel-pivots`, `manual-channel-pivots-opencl`, `linked-none`, `linked-luminance`, `linked-max`, `linked-average`, `linked-sum`, `linked-norm`, `linked-power`, `norm-opencl`, `profileless-luminance`, `profileless-compensation`, `luminance-linear-rec-2020`, `compensation-linear-rec-2020`, `luminance-linear-rec-709`, `compensation-linear-rec-709`, `luminance-srgb`, `compensation-srgb`, `monotone-plateau-near-flat`, `clipping-zero-tail`, `clipping-flat-white`, `twenty-knots`, `special-inputs`, `roi-base`, `roi-offset-scale`.
+- Original source: `spikes/s3_oracle/fixtures/leica_m10.dng`, SHA-256 before and after capture: `26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e` (unchanged). Each capture metadata file records the same source hash; the runner checked it before and after every worker.
+- Struct assertions passed in `p463`: `ParamsV1` size 516; offsets `counts=480`, `types=492`, `autoscale=504`, `compensate_middle_grey=508`, `preserve_colors=512`. `PieceV1` size `0xc0458`, alignment 8; offsets `params=0xc0000`, `curves=0xc0208`, `unbounded_coeffs=0xc0220`, `changed=0xc0244`, `profile_type=0xc0250`, `filename=0xc0254`. These match `tools/module_oracle/c/p460_layout_check.c`.
+- Capture command: `cargo run --release --offline --bin p463 -- --threads 1` from `tools/module_oracle`; completed successfully.
+
+### Gate definitions
+
+- **Gate 1:** bit-pattern-first, tolerance 0 over the three committed exponent triplets and all three channel LUTs (captured `uint16` samples converted to `sample / 65536`). Lanes flatten the 9 exponent values followed by three 65,536-entry LUTs.
+- **Gate 2:** bit-pattern-first, tolerance 0 over captured CPU pixels with captured work-profile matrices/TRCs. `worst lane` is flattened RGBA (`pixel * 4 + channel`).
+- Gate 1 has no case skips. Gate 2 skips `manual-channel-pivots-opencl`, `norm-opencl`, and `short-last-anchor-opencl` (OpenCL reference), `special-inputs` (non-finite diagnostic), plus `profileless-luminance` and `profileless-compensation` (unsupported by the port API). Gate 2 compared 24 CPU cases.
+
+### Gate 1 residuals
+
+Both release/offline runs produced identical rows (`LX_THREADS=1` and unset).
+
+| Case | Max abs (threads=1) | Differing lanes (threads=1) | Worst lane (threads=1) | Max abs (unset) | Differing lanes (unset) | Worst lane (unset) |
+|---|---:|---:|---:|---:|---:|---:|
+| catmull-rom-offset-endpoints | 1.525878906e-5 | 61 | 12009 | 1.525878906e-5 | 61 | 12009 |
+| clipping-flat-white | 1.525878906e-5 | 44 | 4518 | 1.525878906e-5 | 44 | 4518 |
+| clipping-zero-tail | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| compensation-linear-rec-2020 | 6.771087646e-5 | 47787 | 2 | 6.771087646e-5 | 47787 | 2 |
+| compensation-linear-rec-709 | 6.753206253e-5 | 47690 | 2 | 6.753206253e-5 | 47690 | 2 |
+| compensation-srgb | 4.422618151e-1 | 65551 | 0 | 4.422618151e-1 | 65551 | 0 |
+| cubic-offset-endpoints | 1.525878906e-5 | 37 | 9604 | 1.525878906e-5 | 37 | 9604 |
+| defaults | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-average | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-luminance | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-max | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-none | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-norm | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-power | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| linked-sum | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| luminance-linear-rec-2020 | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| luminance-linear-rec-709 | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| luminance-srgb | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| manual-channel-pivots | 1.525878906e-5 | 185 | 4246 | 1.525878906e-5 | 185 | 4246 |
+| manual-channel-pivots-opencl | 1.525878906e-5 | 185 | 4246 | 1.525878906e-5 | 185 | 4246 |
+| monotone-offset-endpoints | 1.525878906e-5 | 77 | 11403 | 1.525878906e-5 | 77 | 11403 |
+| monotone-plateau-near-flat | 1.525878906e-5 | 37 | 47268 | 1.525878906e-5 | 37 | 47268 |
+| norm-opencl | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| profileless-compensation | 2.905120850e-1 | 65548 | 25210 | 2.905120850e-1 | 65548 | 25210 |
+| profileless-luminance | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| roi-base | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| roi-offset-scale | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| short-last-anchor-opencl | 1.525878906e-5 | 77 | 11403 | 1.525878906e-5 | 77 | 11403 |
+| special-inputs | 1.525878906e-5 | 79 | 11427 | 1.525878906e-5 | 79 | 11427 |
+| twenty-knots | 1.525878906e-5 | 6 | 34460 | 1.525878906e-5 | 6 | 34460 |
+
+### Gate 2 residuals
+
+Both release/offline runs produced identical rows (`LX_THREADS=1` and unset).
+
+| Case | Max abs (threads=1) | Differing lanes (threads=1) | Worst lane (threads=1) | Max abs (unset) | Differing lanes (unset) | Worst lane (unset) |
+|---|---:|---:|---:|---:|---:|---:|
+| catmull-rom-offset-endpoints | 5.722045898e-6 | 9 | 82 | 5.722045898e-6 | 9 | 82 |
+| clipping-flat-white | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| clipping-zero-tail | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| compensation-linear-rec-2020 | 6.246566772e-4 | 54 | 82 | 6.246566772e-4 | 54 | 82 |
+| compensation-linear-rec-709 | 6.227493286e-4 | 51 | 82 | 6.227493286e-4 | 51 | 82 |
+| compensation-srgb | 7.716271281e-1 | 63 | 12 | 7.716271281e-1 | 63 | 12 |
+| cubic-offset-endpoints | 7.629394531e-6 | 3 | 82 | 7.629394531e-6 | 3 | 82 |
+| defaults | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-average | 2.384185791e-7 | 5 | 26 | 2.384185791e-7 | 5 | 26 |
+| linked-luminance | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-max | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-none | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-norm | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-power | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| linked-sum | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| luminance-linear-rec-2020 | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| luminance-linear-rec-709 | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| luminance-srgb | 1.549720764e-5 | 6 | 14 | 1.549720764e-5 | 6 | 14 |
+| manual-channel-pivots | 4.768371582e-6 | 4 | 85 | 4.768371582e-6 | 4 | 85 |
+| monotone-offset-endpoints | 3.814697266e-6 | 6 | 82 | 3.814697266e-6 | 6 | 82 |
+| monotone-plateau-near-flat | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| roi-base | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| roi-offset-scale | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+| twenty-knots | 0.000000000e0 | 0 | 0 | 0.000000000e0 | 0 | 0 |
+
+### Test run outcome
+
+| Command | Result |
+|---|---|
+| `LX_THREADS=1 cargo test --release --offline -- --nocapture --test-threads=1` | **Failed**, 0 passed / 3 failed: Gate 1, Gate 2, and retained `fixture_cases_match_darktable` 1e-5 test. |
+| `LX_THREADS` unset, same command | **Failed**, 0 passed / 3 failed; same failures and identical Gate 1/Gate 2 rows. |
+
+Run logs: [threads=1](../../tools/module_oracle/work/p463-threads1.log) and [threads unset](../../tools/module_oracle/work/p463-threads-default.log). No port implementation or tolerance was changed. No Git commands were run.
+
+The capture and both gates are in place. The mismatches remain for Phase B investigation; this Phase A did not modify the port.
