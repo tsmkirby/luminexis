@@ -180,7 +180,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | exposure, sharpen, sigmoid, rawprepare, temperature, colorin (matrix paths) | **bit-exact** |
 | AgX | **bit-exact**; one case is undefined in darktable itself |
 | ChromaScope core (`lx-chroma`) | matches the Python oracle: exact on discrete outputs, 1e-5° wheel / 1e-6 histogram tolerance on continuous ones |
-| Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
+| Base curve | **CPU bit-exact** on all 73 defined pixel cases and all 74 alpha buffers, both thread modes (one case is undefined in darktable itself: duplicate curve nodes); threading and timing next (P4-66) |
 | Filmic rgb | **parity**: bit-exact on the CPU (197/197 commit and pixels, both thread modes, highlight reconstruction threaded); GPU twin incl. reconstruction passes its 1e-5 gate at 7.1 ms full resolution vs darktable's 22 ms OpenCL, 158 vs 365 ms with reconstruction (P4-65; fast path on Vulkan) |
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |

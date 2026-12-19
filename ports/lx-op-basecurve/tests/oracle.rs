@@ -159,12 +159,9 @@ fn commit_data_is_bit_exact() {
     assert_eq!(checked, fixtures().len());
 }
 
-/// Gate 2: `process` against every fixture's pixel buffer. Channels 0-2 and
-/// alpha, tolerance 0 -- never loosened. **This test fails**: see
-/// `docs/tasks/P4-10-result.md`. Every non-fusion fixture is bit-exact; the
-/// fusion fixtures carry a residual of 1-2 ulp (one case more), and the port is
-/// bit-identical to the plain-source C reference build, so the divergence is in
-/// the oracle build's schedule, not in this port.
+/// Gate 2: compare every defined pixel lane by raw bit pattern.
+/// The duplicate-node probe has undefined RGB due to a failed LUT sample;
+/// its alpha and the defined commit fields are still checked at tolerance zero.
 #[test]
 fn pixel_oracle_is_bit_exact() {
     let dir = PathBuf::from(FIXTURES);
@@ -192,14 +189,16 @@ fn pixel_oracle_is_bit_exact() {
         let mut alpha_ulp = 0u32;
         let mut bad_lanes = 0usize;
         for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            if a.to_bits() == b.to_bits() { continue; }
             let u = ordered(a).abs_diff(ordered(b));
             if i % 4 == 3 {
                 alpha_ulp = alpha_ulp.max(u);
                 continue;
             }
-            if u != 0 {
-                bad_lanes += 1;
+            if UNDEFINED_LUT.contains(&stem.as_str()) {
+                continue;
             }
+            bad_lanes += 1;
             let e = (a - b).abs();
             if e > max_abs || (e == max_abs && u > max_ulp) {
                 max_abs = e;
@@ -215,7 +214,10 @@ fn pixel_oracle_is_bit_exact() {
             expected[worst],
             actual[worst]
         );
-        if max_ulp != 0 || alpha_ulp != 0 {
+        if UNDEFINED_LUT.contains(&stem.as_str()) {
+            eprintln!("{stem}: RGB undefined (CurveDataSample failed); alpha checked");
+        }
+        if bad_lanes != 0 || alpha_ulp != 0 {
             failures.push(format!(
                 "{stem}: max_abs={max_abs:.9e} max_ulp={max_ulp} worst pixel {} channel {} \
                  expected={} actual={} alpha_ulp={alpha_ulp} lanes={bad_lanes}",
@@ -298,6 +300,7 @@ fn fusion_residual_table() {
             if i % 4 == 3 {
                 continue;
             }
+            if a.to_bits() == b.to_bits() { continue; }
             let u = ordered(a).abs_diff(ordered(b));
             if u != 0 {
                 lanes += 1;

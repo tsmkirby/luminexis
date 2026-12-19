@@ -1,0 +1,5 @@
+*.bin
+*.obj
+*.asm
+*.out
+*.params

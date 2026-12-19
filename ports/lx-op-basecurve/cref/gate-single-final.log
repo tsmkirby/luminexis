@@ -1,0 +1,249 @@
+   Compiling lx-op-basecurve v0.1.0 (C:\Dev\LUMINEXIS\ports\lx-op-basecurve)
+    Finished `release` profile [optimized] target(s) in 0.79s
+     Running unittests src\lib.rs (ports\lx-op-basecurve\target\release\build\lx-op-basecurve/b382979560471b66\out\lx_op_basecurve-b382979560471b66.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (ports\lx-op-basecurve\target\release\build\lx-op-basecurve/036e6ef3ee1ba6c4\out\oracle-036e6ef3ee1ba6c4.exe)
+
+running 5 tests
+test alpha_lane_is_bit_exact ... ok
+test commit_data_is_bit_exact ... leica_m10__anchor-maxima-0: 0 field diffs
+leica_m10__anchor-maxima-1: 0 field diffs
+leica_m10__anchor-maxima-2: 0 field diffs
+leica_m10__black-y0-extrapolation: 0 field diffs
+leica_m10__curve-type-0-nodes-2: 0 field diffs
+leica_m10__curve-type-0-nodes-20: 0 field diffs
+leica_m10__curve-type-0-nodes-6: 0 field diffs
+leica_m10__curve-type-1-nodes-2: 0 field diffs
+leica_m10__curve-type-1-nodes-20: 0 field diffs
+leica_m10__curve-type-1-nodes-6: 0 field diffs
+leica_m10__curve-type-2-nodes-2: 0 field diffs
+leica_m10__curve-type-2-nodes-20: 0 field diffs
+leica_m10__curve-type-2-nodes-6: 0 field diffs
+leica_m10__defaults: 0 field diffs
+leica_m10__norm-1-fusion-1_full: 0 field diffs
+nikon_z6_2__anchor-maxima-0: 0 field diffs
+nikon_z6_2__anchor-maxima-1: 0 field diffs
+nikon_z6_2__anchor-maxima-2: 0 field diffs
+nikon_z6_2__black-y0-extrapolation: 0 field diffs
+nikon_z6_2__curve-type-0-nodes-2: 0 field diffs
+nikon_z6_2__curve-type-0-nodes-20: 0 field diffs
+nikon_z6_2__curve-type-0-nodes-6: 0 field diffs
+nikon_z6_2__curve-type-1-nodes-2: 0 field diffs
+nikon_z6_2__curve-type-1-nodes-20: 0 field diffs
+nikon_z6_2__curve-type-1-nodes-6: 0 field diffs
+nikon_z6_2__curve-type-2-nodes-2: 0 field diffs
+nikon_z6_2__curve-type-2-nodes-20: 0 field diffs
+nikon_z6_2__curve-type-2-nodes-6: 0 field diffs
+nikon_z6_2__defaults: 0 field diffs
+nikon_z6_2__norm-1-fusion-1_full: 0 field diffs
+synthetic__camera-fallback-luma: 0 field diffs
+synthetic__duplicate-node-diagnostic: 0 field diffs (coeffs and table skipped: not written by the source)
+synthetic__fusion-1-bias--1-stops-0.01: 0 field diffs
+synthetic__fusion-1-bias--1-stops-4: 0 field diffs
+synthetic__fusion-1-bias-0-stops-0.01: 0 field diffs
+synthetic__fusion-1-bias-0-stops-4: 0 field diffs
+synthetic__fusion-1-bias-1-stops-0.01: 0 field diffs
+synthetic__fusion-1-bias-1-stops-4: 0 field diffs
+synthetic__fusion-2-bias--1-stops-0.01: 0 field diffs
+synthetic__fusion-2-bias--1-stops-4: 0 field diffs
+synthetic__fusion-2-bias-0-stops-0.01: 0 field diffs
+synthetic__fusion-2-bias-0-stops-4: 0 field diffs
+synthetic__fusion-2-bias-1-stops-0.01: 0 field diffs
+synthetic__fusion-2-bias-1-stops-4: 0 field diffs
+synthetic__fusion-scale-0.125: 0 field diffs
+synthetic__fusion-scale-0.5: 0 field diffs
+synthetic__fusion-scale-1: 0 field diffs
+synthetic__lut-bins: 0 field diffs
+synthetic__norm-0-fusion-0: 0 field diffs
+synthetic__norm-0-fusion-1: 0 field diffs
+synthetic__norm-0-fusion-2: 0 field diffs
+synthetic__norm-1-fusion-0: 0 field diffs
+synthetic__norm-1-fusion-1: 0 field diffs
+synthetic__norm-1-fusion-2: 0 field diffs
+synthetic__norm-2-fusion-0: 0 field diffs
+synthetic__norm-2-fusion-1: 0 field diffs
+synthetic__norm-2-fusion-2: 0 field diffs
+synthetic__norm-3-fusion-0: 0 field diffs
+synthetic__norm-3-fusion-1: 0 field diffs
+synthetic__norm-3-fusion-2: 0 field diffs
+synthetic__norm-4-fusion-0: 0 field diffs
+synthetic__norm-4-fusion-1: 0 field diffs
+synthetic__norm-4-fusion-2: 0 field diffs
+synthetic__norm-5-fusion-0: 0 field diffs
+synthetic__norm-5-fusion-1: 0 field diffs
+synthetic__norm-5-fusion-2: 0 field diffs
+synthetic__norm-6-fusion-0: 0 field diffs
+synthetic__norm-6-fusion-1: 0 field diffs
+synthetic__norm-6-fusion-2: 0 field diffs
+synthetic__profile-trc-luma: 0 field diffs
+synthetic__small-fusion-7x7: 0 field diffs
+synthetic__special-values: 0 field diffs
+synthetic__special-values-legacy: 0 field diffs
+synthetic__truncated-endpoints: 0 field diffs
+ok
+test fusion_residual_table ... RESIDUAL leica_m10__anchor-maxima-0 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__anchor-maxima-1 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__anchor-maxima-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__black-y0-extrapolation fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-0-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-0-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-0-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-1-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-1-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-1-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-2-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-2-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__curve-type-2-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__defaults fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL leica_m10__norm-1-fusion-1_full fusion=1 max_ulp=0 lanes=0 of 71425152
+RESIDUAL nikon_z6_2__anchor-maxima-0 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__anchor-maxima-1 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__anchor-maxima-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__black-y0-extrapolation fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-0-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-0-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-0-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-1-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-1-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-1-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-2-nodes-2 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-2-nodes-20 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__curve-type-2-nodes-6 fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__defaults fusion=0 max_ulp=0 lanes=0 of 523776
+RESIDUAL nikon_z6_2__norm-1-fusion-1_full fusion=1 max_ulp=0 lanes=0 of 73495680
+RESIDUAL synthetic__camera-fallback-luma fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__duplicate-node-diagnostic fusion=0 max_ulp=1113042246 lanes=3024 of 3084
+RESIDUAL synthetic__fusion-1-bias--1-stops-0.01 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-1-bias--1-stops-4 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-1-bias-0-stops-0.01 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-1-bias-0-stops-4 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-1-bias-1-stops-0.01 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-1-bias-1-stops-4 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias--1-stops-0.01 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias--1-stops-4 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias-0-stops-0.01 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias-0-stops-4 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias-1-stops-0.01 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-2-bias-1-stops-4 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-scale-0.125 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-scale-0.5 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__fusion-scale-1 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__lut-bins fusion=0 max_ulp=0 lanes=0 of 12
+RESIDUAL synthetic__norm-0-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-0-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-0-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-1-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-1-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-1-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-2-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-2-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-2-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-3-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-3-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-3-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-4-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-4-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-4-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-5-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-5-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-5-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-6-fusion-0 fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__norm-6-fusion-1 fusion=1 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__norm-6-fusion-2 fusion=2 max_ulp=0 lanes=0 of 148803
+RESIDUAL synthetic__profile-trc-luma fusion=0 max_ulp=0 lanes=0 of 60
+RESIDUAL synthetic__small-fusion-7x7 fusion=1 max_ulp=0 lanes=0 of 147
+RESIDUAL synthetic__special-values fusion=0 max_ulp=0 lanes=0 of 12
+RESIDUAL synthetic__special-values-legacy fusion=0 max_ulp=0 lanes=0 of 12
+RESIDUAL synthetic__truncated-endpoints fusion=0 max_ulp=0 lanes=0 of 9
+RESIDUAL SUMMARY exact 73 / 74
+ok
+test pixel_oracle_is_bit_exact ... leica_m10__anchor-maxima-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=32.503124 actual=32.503124 alpha_ulp=0 lanes=0
+leica_m10__anchor-maxima-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=3.1450012 actual=3.1450012 alpha_ulp=0 lanes=0
+leica_m10__anchor-maxima-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=4.1149316 actual=4.1149316 alpha_ulp=0 lanes=0
+leica_m10__black-y0-extrapolation: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+leica_m10__curve-type-0-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.5409424 actual=1.5409424 alpha_ulp=0 lanes=0
+leica_m10__curve-type-0-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.4546733 actual=1.4546733 alpha_ulp=0 lanes=0
+leica_m10__curve-type-0-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.1628655 actual=1.1628655 alpha_ulp=0 lanes=0
+leica_m10__curve-type-1-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.5409185 actual=1.5409185 alpha_ulp=0 lanes=0
+leica_m10__curve-type-1-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.4547086 actual=1.4547086 alpha_ulp=0 lanes=0
+leica_m10__curve-type-1-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.1682582 actual=1.1682582 alpha_ulp=0 lanes=0
+leica_m10__curve-type-2-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.5409185 actual=1.5409185 alpha_ulp=0 lanes=0
+leica_m10__curve-type-2-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.4547086 actual=1.4547086 alpha_ulp=0 lanes=0
+leica_m10__curve-type-2-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.1637146 actual=1.1637146 alpha_ulp=0 lanes=0
+leica_m10__defaults: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.8705246 actual=1.8705246 alpha_ulp=0 lanes=0
+leica_m10__norm-1-fusion-1_full: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=1.3045452 actual=1.3045452 alpha_ulp=0 lanes=0
+nikon_z6_2__anchor-maxima-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.8505781 actual=0.8505781 alpha_ulp=0 lanes=0
+nikon_z6_2__anchor-maxima-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.8552799 actual=0.8552799 alpha_ulp=0 lanes=0
+nikon_z6_2__anchor-maxima-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.862739 actual=0.862739 alpha_ulp=0 lanes=0
+nikon_z6_2__black-y0-extrapolation: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.08988953 actual=0.08988953 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-0-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.13781829 actual=0.13781829 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-0-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.12232629 actual=0.12232629 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-0-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0124637345 actual=0.0124637345 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-1-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.13781829 actual=0.13781829 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-1-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.12151344 actual=0.12151344 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-1-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0072359787 actual=0.0072359787 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-2-nodes-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.13781829 actual=0.13781829 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-2-nodes-20: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.12151344 actual=0.12151344 alpha_ulp=0 lanes=0
+nikon_z6_2__curve-type-2-nodes-6: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.010519263 actual=0.010519263 alpha_ulp=0 lanes=0
+nikon_z6_2__defaults: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.041710477 actual=0.041710477 alpha_ulp=0 lanes=0
+nikon_z6_2__norm-1-fusion-1_full: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.02154177 actual=0.02154177 alpha_ulp=0 lanes=0
+synthetic__camera-fallback-luma: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__duplicate-node-diagnostic: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.005126953 actual=0 alpha_ulp=0 lanes=0
+synthetic__duplicate-node-diagnostic: RGB undefined (CurveDataSample failed); alpha checked
+synthetic__fusion-1-bias--1-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018041134 actual=0.0018041134 alpha_ulp=0 lanes=0
+synthetic__fusion-1-bias--1-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-1-bias-0-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018149018 actual=0.0018149018 alpha_ulp=0 lanes=0
+synthetic__fusion-1-bias-0-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-1-bias-1-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018150806 actual=0.0018150806 alpha_ulp=0 lanes=0
+synthetic__fusion-1-bias-1-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias--1-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018011928 actual=0.0018011928 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias--1-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias-0-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018084049 actual=0.0018084049 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias-0-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias-1-stops-0.01: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0018230081 actual=0.0018230081 alpha_ulp=0 lanes=0
+synthetic__fusion-2-bias-1-stops-4: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.40941238 actual=0.40941238 alpha_ulp=0 lanes=0
+synthetic__fusion-scale-0.125: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-scale-0.5: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__fusion-scale-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__lut-bins: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-0-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-0-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0073781013 actual=0.0073781013 alpha_ulp=0 lanes=0
+synthetic__norm-0-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.007190287 actual=0.007190287 alpha_ulp=0 lanes=0
+synthetic__norm-1-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-1-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.012828112 actual=0.012828112 alpha_ulp=0 lanes=0
+synthetic__norm-1-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-2-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-2-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.009107411 actual=0.009107411 alpha_ulp=0 lanes=0
+synthetic__norm-2-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0039479733 actual=0.0039479733 alpha_ulp=0 lanes=0
+synthetic__norm-3-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-3-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.013798118 actual=0.013798118 alpha_ulp=0 lanes=0
+synthetic__norm-3-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-4-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-4-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.00050991774 actual=0.00050991774 alpha_ulp=0 lanes=0
+synthetic__norm-4-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-5-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-5-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.006636262 actual=0.006636262 alpha_ulp=0 lanes=0
+synthetic__norm-5-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0054093003 actual=0.0054093003 alpha_ulp=0 lanes=0
+synthetic__norm-6-fusion-0: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__norm-6-fusion-1: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.011122197 actual=0.011122197 alpha_ulp=0 lanes=0
+synthetic__norm-6-fusion-2: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0021330118 actual=0.0021330118 alpha_ulp=0 lanes=0
+synthetic__profile-trc-luma: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__small-fusion-7x7: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.0063688755 actual=0.0063688755 alpha_ulp=0 lanes=0
+synthetic__special-values: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__special-values-legacy: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0 actual=0 alpha_ulp=0 lanes=0
+synthetic__truncated-endpoints: max_abs=0.000000000e0 max_ulp=0 worst_pixel=0 channel=0 expected=0.000015258789 actual=0.000015258789 alpha_ulp=0 lanes=0
+ok
+test undefined_lut_case_still_copies_alpha ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 68.97s
+
+   Doc-tests lx_op_basecurve
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

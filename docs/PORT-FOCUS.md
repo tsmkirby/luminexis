@@ -25,7 +25,7 @@ Small owner-requested UI fixes are the exception.
 | AgX | exact | ✔ | gate met, **slow** | ✘ | P4-27 (Grok) |
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
-| Base curve | 55/74 | — | ✔ | — | fusion residual |
+| Base curve | **exact 73/73 defined** | — (P4-66 C) | ✔ re-gated | — | threading; dt timing |
 | Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✔ M10 7.1 ms vs dt 22; recon 158 vs 365 ms (Vulkan) | **parity** |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
@@ -148,3 +148,10 @@ in both `LX_THREADS` modes (206,051,442 RGB lanes, zero differing bits); shipped
 reconstruction vs darktable OpenCL 22 / 365 ms (D750 17.3/164, Z6 II 16.4/165, R6 11.9/134). The fast path needs
 Vulkan SPIR-V passthrough (NoContraction); other backends fall back to the f64-rounded WGSL (correct, ~58 ms). Memory:
 ~370 MB reconstruction tables, a later trim. Next: **Base curve**.
+
+**Base curve CPU bit-exact on 2026-12-19 (P4-66 Phase B, Sol at medium).** Shipped TU `.text` byte-identical. The
+residual was darktable's own OpenMP schedule: the first scalar tail pixel of each of the 32 static partitions uses a
+right-associated `r²+(g²+b²)`; the port reproduces the 32-way reference partition regardless of `LX_THREADS`.
+**darktable's own Base-curve fusion output therefore depends on its thread count** (1/2/4/8/16 threads differ from the
+32-thread captures). The duplicate-node fixture's RGB is undefined in darktable (CurveDataSample fails, the caller reads
+the unwritten table); its alpha and defined fields stay checked.

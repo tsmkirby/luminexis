@@ -950,13 +950,34 @@ pub fn process_fusion_tapped(
             if let Some(taps) = taps.as_deref_mut() { taps.push(FusionTap { name: "laplacian".into(), exposure: e as usize, level: 0, width: wd, height: ht, pixels: out[..npixels * 4].to_vec() }); }
         }
         // Weight times the Laplacian magnitude: `.1f + sqrtf(r^2 + g^2 + b^2)`
-        // in source order. Pixels are independent; exposures stay in order outside.
+        // GCC uses two addition trees according to the oracle OpenMP partition.
         {
             let lap = &out[..npixels * 4];
             lx_par::par_bands_mut(&mut col[0][..npixels * 4], 4, 256, |k0, band| {
                 for (i, px) in band.chunks_exact_mut(4).enumerate() {
                     let x = (k0 + i) * 4;
-                    let l = ((lap[x] * lap[x] + lap[x + 1] * lap[x + 1]) + lap[x + 2] * lap[x + 2]).sqrt();
+                    let pixel = k0 + i;
+                    // GIMPLE process_fusion._omp_fn.0: packed groups of four
+                    // use (r²+g²)+b²; only the first scalar tail lane uses r²+(g²+b²).
+                    // Preserve the 32-way static partition of the fixture oracle
+                    // independently of the Rust execution worker count.
+                    let base = npixels / 32;
+                    let extra = npixels % 32;
+                    let long_end = (base + 1) * extra;
+                    let (local, count) = if pixel < long_end {
+                        (pixel % (base + 1), base + 1)
+                    } else {
+                        ((pixel - long_end) % base, base)
+                    };
+                    let r2 = lap[x] * lap[x];
+                    let g2 = lap[x + 1] * lap[x + 1];
+                    let b2 = lap[x + 2] * lap[x + 2];
+                    let packed_end = (count - 1) / 4 * 4;
+                    let l = if packed_end == 0 || local != packed_end {
+                        (r2 + g2) + b2
+                    } else {
+                        r2 + (g2 + b2)
+                    }.sqrt();
                     px[3] *= C0_1 + l;
                 }
             });
