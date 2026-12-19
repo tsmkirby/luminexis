@@ -28,6 +28,7 @@ lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
 lx-dtbridge = { path = "../lx-dtbridge" }

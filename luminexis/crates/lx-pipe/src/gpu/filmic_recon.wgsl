@@ -16,15 +16,17 @@ struct ReconParams {
 @group(0) @binding(7) var<storage,read> p:ReconParams;
 @group(0) @binding(8) var<storage,read> math_table:array<f32>;
 const random_size=16777216u;
+// Enabled only for the validated SPIR-V variant decorated NoContraction.
+const native_rounding = false;
 var<workgroup> local_count:atomic<u32>;
 fn outside(id:vec3<u32>)->bool {return id.x>=p.width || id.y>=p.height;}
 fn index(id:vec3<u32>)->u32 {return id.y*p.stride+id.x;}
 fn recover()->bool {return atomicLoad(&count)>9u;}
-fn add(a0:f32,b0:f32)->f32 {return f32(f64(a0)+f64(b0));}
-fn mul(a0:f32,b0:f32)->f32 {return f32(f64(a0)*f64(b0));}
+fn add(a0:f32,b0:f32)->f32 {if native_rounding {return a0+b0;} return f32(f64(a0)+f64(b0));}
+fn mul(a0:f32,b0:f32)->f32 {if native_rounding {return a0*b0;} return f32(f64(a0)*f64(b0));}
 fn div(a0:f32,b0:f32)->f32 {return f32(f64(a0)/f64(b0));}
-fn add4(a0:vec4<f32>,b0:vec4<f32>)->vec4<f32> {return vec4<f32>(vec4<f64>(a0)+vec4<f64>(b0));}
-fn mul4(a0:vec4<f32>,b0:vec4<f32>)->vec4<f32> {return vec4<f32>(vec4<f64>(a0)*vec4<f64>(b0));}
+fn add4(a0:vec4<f32>,b0:vec4<f32>)->vec4<f32> {if native_rounding {return a0+b0;} return vec4<f32>(vec4<f64>(a0)+vec4<f64>(b0));}
+fn mul4(a0:vec4<f32>,b0:vec4<f32>)->vec4<f32> {if native_rounding {return a0*b0;} return vec4<f32>(vec4<f64>(a0)*vec4<f64>(b0));}
 fn scale4(a0:vec4<f32>,b0:f32)->vec4<f32> {return mul4(a0,vec4<f32>(b0));}
 fn sum3(x:vec3<f32>)->f32 {return add(add(x.x,x.y),x.z);}
 fn norm(x:vec3<f32>)->f32 {return f32(sqrt(f64(add(add(mul(x.x,x.x),mul(x.y,x.y)),mul(x.z,x.z)))));}
@@ -36,7 +38,14 @@ fn clipped_mask(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invo
         let i=index(id);
         let arg=add(mul(-norm(a[i].xyz),p.normalize),p.feather);
         let scaled=arg*1048576.0;
-        if arg<= -24.0 {mask[i]=1.0;} else if arg<=16.0 && scaled==round(scaled) {mask[i]=math_table[3u*random_size+u32(i32(scaled)+25165824)];} else {mask[i]=div(1.0,add(1.0,exp2(arg)));}
+        if arg<= -24.0 {mask[i]=1.0;}
+        else if arg<=16.0 && scaled==round(scaled) {
+            // The f32 spacing on [-24,-16) is 2^-19; odd 2^-20 grid
+            // indices are impossible. The remaining interval uses 2^-20.
+            let k=i32(scaled);
+            let offset=select(4194304u+u32(k+16777216),u32(k+25165824)/2u,arg< -16.0);
+            mask[i]=math_table[3u*random_size+offset];
+        } else {mask[i]=div(1.0,add(1.0,exp2(arg)));}
         if arg<4.0 {atomicAdd(&local_count,1u);}
     }
     workgroupBarrier();

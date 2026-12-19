@@ -26,7 +26,7 @@ Small owner-requested UI fixes are the exception.
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
 | Base curve | 55/74 | — | ✔ | — | fusion residual |
-| Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✘ GPU 58.6 ms vs dt 22; recon 370.6 vs 365 ms | GPU pointwise speed |
+| Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✔ M10 7.1 ms vs dt 22; recon 158 vs 365 ms (Vulkan) | **parity** |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
 | channelmixerrgb | fixtures ✔ | — | — | — | **P4-29 port** |
@@ -142,3 +142,9 @@ pipeline but still beating darktable's 297 ms; a speed item for later). Next: **
 **Filmic rgb CPU bit-exact on 2026-12-19 (P4-65 Phase B, Sol at medium).** Gate 1 and Gate 2 197/197 at tolerance 0
 in both `LX_THREADS` modes (206,051,442 RGB lanes, zero differing bits); shipped TU rebuild `.text` byte-identical.
 `process` still runs serially, so real thread invariance, the GPU twin and timing are Phase C (Luna at high).
+
+**Filmic rgb reached parity on 2026-12-19.** CPU bit-exact 197/197 and thread-invariant (reconstruction banded,
+2.32 s pooled); GPU twin incl. reconstruction 197/197 within 1e-5; GPU full res M10 7.1 ms / 158 ms with
+reconstruction vs darktable OpenCL 22 / 365 ms (D750 17.3/164, Z6 II 16.4/165, R6 11.9/134). The fast path needs
+Vulkan SPIR-V passthrough (NoContraction); other backends fall back to the f64-rounded WGSL (correct, ~58 ms). Memory:
+~370 MB reconstruction tables, a later trim. Next: **Base curve**.

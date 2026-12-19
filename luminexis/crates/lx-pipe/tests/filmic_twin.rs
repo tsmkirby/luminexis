@@ -303,3 +303,67 @@ fn filmic_selected_in_live_tail() {
     pipe.run().unwrap();
     assert_eq!(pipe.uploads(), 1);
 }
+
+/// Full-resolution GPU stage timing without RAW import or CPU oracle rendering.
+#[test]
+#[ignore = "full-resolution GPU benchmark"]
+fn filmic_fixture_timing() {
+    use lx_pipe::gpu::Stage;
+    let names = ["leica_m10", "nikon_z6_2"];
+    let selected = std::env::var("LX_FILMIC_TIMING_FIXTURE").ok();
+    assert!(selected.as_deref().is_none_or(|name| names.contains(&name)));
+    // Measure all pointwise cases before allocating the reconstruction planes.
+    for reconstruction in [0, 1] {
+        for name in names {
+            if selected.as_deref().is_some_and(|value| value != name) {
+                continue;
+            }
+            let meta = PathBuf::from(FIXTURES).join(format!(
+                "{name}__enable_highlight_reconstruction-1_full.json"
+            ));
+            let v: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            let input = read_f32(&meta.with_extension("in.f32"));
+            let w = v["w"].as_u64().unwrap() as u32;
+            let h = v["h"].as_u64().unwrap() as u32;
+            let mut pipe = GpuPipe::new().unwrap();
+            pipe.upload_rgba(&input, w, h).unwrap();
+            let d = commit_params(&Params {
+                enable_highlight_reconstruction: reconstruction,
+                reconstruct_threshold: -3.0,
+                ..Params::default()
+            });
+            if reconstruction != 0 {
+                let (_, clips) = lx_op_filmicrgb::pixels::mask_clipped_pixels(
+                    &input,
+                    d.normalize,
+                    d.reconstruct_feather,
+                    w as usize,
+                    h as usize,
+                );
+                assert!(clips > 9, "benchmark must execute reconstruction");
+            }
+            let mut runs = Vec::new();
+            for run in 0..6 {
+                pipe.set_filmic(&d, Some(&LIN_REC2020), Some(&LIN_REC2020))
+                    .unwrap();
+                let report = pipe.run().unwrap();
+                let ms = report
+                    .stage_gpu
+                    .iter()
+                    .find(|(s, _)| *s == Stage::Filmic)
+                    .unwrap()
+                    .1
+                    .as_secs_f64()
+                    * 1000.0;
+                if run != 0 {
+                    runs.push(ms);
+                }
+            }
+            runs.sort_by(f64::total_cmp);
+            println!(
+                "{name} {w}x{h} recon={reconstruction}: p50 {:.3} ms, samples {runs:?}",
+                runs[2]
+            );
+        }
+    }
+}

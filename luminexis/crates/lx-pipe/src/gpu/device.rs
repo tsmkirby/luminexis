@@ -32,6 +32,9 @@ impl Core {
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
+        if adapter.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
+            features |= wgpu::Features::SPIRV_SHADER_PASSTHROUGH;
+        }
         if shader_f64 {
             features |= wgpu::Features::SHADER_F64;
         }

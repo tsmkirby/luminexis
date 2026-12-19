@@ -37,12 +37,27 @@ fn rcp(x:f32)->f32 {
     let r=bitcast<f32>(bitcast<u32>(trc[idx])|(u32(253-e)<<23u)|(b&0x80000000u));
     return sub(add(r,r),mul(mul(x,r),r));
 }
+// Enabled only for the validated SPIR-V variant decorated NoContraction.
+const native_rounding = false;
 const norm_floor = 0.0000152587890625;
 const largest = 3.402823466e38;
-fn mul(a:f32,b:f32)->f32 {return f32(f64(a)*f64(b));}
-fn add(a:f32,b:f32)->f32 {return f32(f64(a)+f64(b));}
-fn sub(a:f32,b:f32)->f32 {return f32(f64(a)-f64(b));}
-fn div(a:f32,b:f32)->f32 {return f32(f64(a)/f64(b));}
+fn mul(a:f32,b:f32)->f32 {if native_rounding {return a*b;} return f32(f64(a)*f64(b));}
+fn add(a:f32,b:f32)->f32 {if native_rounding {return a+b;} return f32(f64(a)+f64(b));}
+fn sub(a:f32,b:f32)->f32 {if native_rounding {return a-b;} return f32(f64(a)-f64(b));}
+fn div(a:f32,b:f32)->f32 {
+    if native_rounding {return div_corrected(a,b);}
+    return f32(f64(a)/f64(b));
+}
+fn div_corrected(a:f32,b:f32)->f32 {
+    let r=1.0/b;
+    let q=a*r;
+    // The fused residual corrects the reciprocal's rounding error. Keep
+    // double precision for exceptional and underflow/overflow inputs.
+    if abs(q)<1.17549435e-38 || abs(q)>3.402823466e38 || !(abs(r)>=1.17549435e-38 && abs(r)<=3.402823466e38) {
+        return f32(f64(a)/f64(b));
+    }
+    return fma(fma(-q,b,a),r,q);
+}
 fn mx(a: f32,b: f32)->f32 { return select(b,a,a>b); }
 fn mn(a: f32,b: f32)->f32 { return select(b,a,a<b); }
 fn clip(x:f32)->f32 { if (bitcast<u32>(x)&0x7fffffffu)>0x7f800000u {return 0.0;} return mn(mx(x,0.0),1.0); }
@@ -108,8 +123,8 @@ fn spline_channel(x:f32, channel:u32)->f32 {
     if kind==0u {tail=add(tail,mul(x,p.m5[c]));}
     return add(p.m1[c],mul(x,add(p.m2[c],mul(x,add(p.m3[c],mul(x,tail))))));
 }
-// Scalar UCRT log2f on the CPU: normalize by exponent then evaluate log
-// with the convergent odd series in f64. No driver f64 transcendental calls.
+// Scalar UCRT log2f approximation using f64 range reduction and a small
+// log1p series. Sensitive shoulder inputs use exact CRT samples.
 fn spline(x:f32)->f32 {return spline_channel(x,3u);}
 fn log64(x:f32)->f64 {
     let b=bitcast<u32>(x);
@@ -118,12 +133,24 @@ fn log64(x:f32)->f64 {
     if b==0x7f800000u {return f64(x); }
     let e=i32((b>>23u)&255u)-127;
     let f=f64(bitcast<f32>((b&0x7fffffu)|0x3f800000u));
-    let z=(f-1.0)/(f+1.0);
-    let z2=z*z;
-    var term=z;
-    var total=z;
-    for(var i=3u;i<=31u;i+=2u){term*=z2;total+=term/f64(i);}
-    return f64(e)+total*2.8853900817779268;
+    // Reduce the mantissa using 128 exact binary anchors. The table holds
+    // double-precision log2(anchor) and 1/anchor as pairs of f32 values.
+    let j=(b&0x7fffffu)>>16u;
+    let offset=2048u+3u*p.lutsize+p.log_count+p.pow_count+4u*j;
+    let anchor=1.0+f64(j)*0.0078125;
+    let base=f64(trc[offset])+f64(trc[offset+1u]);
+    let inv=f64(trc[offset+2u])+f64(trc[offset+3u]);
+    let r=(f-anchor)*inv;
+    // log1p Taylor series, 0 <= r < 1/128. Degree seven bounds
+    // the omitted term by (1/128)^8 / 8.
+    var q=f64(0.142857142857142857);
+    q=-0.166666666666666667+r*q;
+    q=0.2+r*q;
+    q=-0.25+r*q;
+    q=0.333333333333333333+r*q;
+    q=-0.5+r*q;
+    q=1.0+r*q;
+    return f64(e)+base+(r*q)*1.4426950408889634;
 }
 fn log_matched(x:f32)->f32 {
     let b=bitcast<u32>(x);
@@ -144,9 +171,25 @@ fn scalar_pow(x:f32,y:f32)->f32 {
     if n< -126 {return 0.0;}
     if n>127 {return bitcast<f32>(0x7f800000u);}
     let r=(v-f64(n))*0.6931471805599453094;
-    var term=f64(1.0);
-    var total=f64(1.0);
-    for(var k=1u;k<=16u;k++){term=term*r/f64(k);total+=term;}
+    // Horner evaluation of the same degree-16 exponential series,
+    // with reciprocal factorials folded to avoid per-pixel f64 division.
+    var total=f64(4.7794773323873853e-14);
+    total=7.6471637318198164e-13+r*total;
+    total=1.1470745597729725e-11+r*total;
+    total=1.6059043836821613e-10+r*total;
+    total=2.0876756987868099e-9+r*total;
+    total=2.505210838544172e-8+r*total;
+    total=2.7557319223985893e-7+r*total;
+    total=2.7557319223985893e-6+r*total;
+    total=2.4801587301587302e-5+r*total;
+    total=0.00019841269841269841+r*total;
+    total=0.0013888888888888889+r*total;
+    total=0.0083333333333333333+r*total;
+    total=0.041666666666666667+r*total;
+    total=0.16666666666666667+r*total;
+    total=0.5+r*total;
+    total=1.0+r*total;
+    total=1.0+r*total;
     return f32(total*f64(bitcast<f32>(u32(n+127)<<23u)));
 }
 fn logmap(x:f32)->f32 {

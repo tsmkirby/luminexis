@@ -1333,6 +1333,10 @@ fn rgba_bytes(rgba: &[f32], width: u32, height: u32) -> Result<u64, GpuError> {
 }
 
 fn build_stage(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)]) -> StagePipe {
+    build_stage_with_rounding(device, label, source, entry, bindings, false)
+}
+
+fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool) -> StagePipe {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
@@ -1350,10 +1354,14 @@ fn build_stage(device: &wgpu::Device, label: &str, source: &str, entry: &str, bi
         label: Some(label),
         entries: &entries,
     });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let module = if precise && device.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
+        filmic::precise_shader(device, label, source, entry)
+    } else {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    };
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[&layout],

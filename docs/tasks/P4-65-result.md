@@ -110,3 +110,47 @@ Final end-to-end gate against CPU Filmic: recon off 162/162, max abs 7.4505806e-
   logistic over a 2^-20 mask grid; no CPU image results are uploaded. Memory cost noted for later.
 - gpu_bench (outside the sandbox), Filmic stage GPU time p50, full res: M10 recon off 58.6 ms / on 370.6 ms; D750
   74.4 / 448.1; Z6 II 75.5 / 452.4. darktable OpenCL M10: 22 / 365 ms. **Speed parity not met** (pointwise 2.7×).
+
+## Phase C - GPU speed (Sol)
+
+### Fixture timestamp harness and measurements (RTX 4090, Vulkan)
+
+`cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test filmic_twin filmic_fixture_timing -- --ignored --nocapture --test-threads=1` uses the existing pre-Filmic full-resolution `.in.f32` captures. It uploads each fixture once per variant, selects the same default Filmic parameters as `gpu_bench` (forced -3 EV for reconstruction), asserts that reconstruction has more than nine clipped pixels, warms up once, and prints the median and all five measured Filmic stage GPU timestamp durations. Input upload, LUT generation, CPU mask count, pipeline construction and display are outside the timed interval. The pointwise variant uses the same scene with reconstruction disabled. No RAW import is needed. Set `LX_FILMIC_TIMING_FIXTURE` to `leica_m10` or `nikon_z6_2` to measure one camera in an independent process.
+
+These are fixture timings, so they are directly comparable within this experiment; Opus's original `gpu_bench` used different upstream image processing. The fixture baseline on the unchanged shader was M10 65.883/433.956 ms and Z6 II 73.932/450.440 ms (pointwise/reconstruction). The M10 target is 22/365 ms. Scaling by the pixel count gives Z6 II targets of 22.64/375.5 ms. There is no full-resolution D750 Filmic fixture, so the D750 needs a later `gpu_bench` run outside the RAW-import-restricted sandbox.
+
+| Change | M10 pointwise (ms) | M10 recon (ms) | Z6 II pointwise (ms) | Z6 II recon (ms) |
+|---|---:|---:|---:|---:|
+| Fixture baseline | 65.883 | 433.956 | 73.932 | 450.440 |
+| Pointwise native f32 + SPIR-V NoContraction | 15.631 | 382.131 | 46.036 | 399.799 |
+| Reconstruction native f32 + NoContraction | 15.615 | 166.407 | 24.056 | 179.013 |
+| Reduced odd log series and Horner exp series | 13.932 | 163.828 | 46.175 | 172.245 |
+| FMA-corrected pointwise division | 6.604 | 157.113 | 34.272 | 164.545 |
+| 128-anchor reduced log1p series | 5.611 | 156.862 | 32.394 | 163.551 |
+| Same shader, independent Z6 II process | - | - | 9.227 | 163.572 |
+| Compact mask table and explicit native-rounding variant; pointwise cases first | **5.436** | **157.002** | **9.524** | **162.984** |
+
+The earlier Z6 II pointwise rows ran after M10 reconstruction and show a repeatable order effect. The same anchor shader measured 32.394 ms after M10 reconstruction and 9.227 ms in a fresh Z6 II process. The final harness runs both pointwise cases before any reconstruction allocations. Final sorted samples (ms): M10 off 5.432, 5.432, 5.436, 6.196, 6.333; M10 on 156.408, 156.655, 157.002, 157.277, 157.539; Z6 II off 8.848, 9.513, 9.524, 9.616, 9.723; Z6 II on 162.348, 162.905, 162.984, 163.340, 164.370.
+
+### Pointwise profile and changes
+
+Controlled shader substitutions identify the widespread f64 round pins as the primary cost. Unconstrained native f32 arithmetic (including an explicit fma multiply) failed the 1e-5 gate, with near-white residuals up to at least 8.9e-5. The accepted Vulkan variant validates WGSL with Naga, emits SPIR-V with bounds checks, and decorates OpFAdd, OpFSub and OpFMul results with NoContraction. This preserves the independently rounded CPU expression trees while executing normal f32 ALU operations. The existing f64 rounding helpers remain available through the standard WGSL path when SPIR-V passthrough is unavailable. No other GPU stage opts into this path. The initial pointwise-only change retained all 197 gate cases at exactly the prior aggregate residuals, and cut M10 pointwise by 50.252 ms.
+
+For the remaining transcendental cost, the log and exp loops were replaced by range reduction and Horner polynomials, eliminating the repeated f64 divisions. Direct native log2/pow substitution failed the gate and was discarded. The final log range reduction uses 128 binary mantissa anchors, with log2(anchor) and reciprocal stored as two f32 limbs each (2 KiB appended to the existing pointwise table). The residual log1p is evaluated to degree seven on [0,1/128); its truncation error is bounded by (1/128)^8/8. The scalar exponential retains the degree-16 series with precomputed reciprocal factorials. The exact UCRT shoulder and scalar pow tables remain in use. The pointwise division computes a reciprocal and quotient, then corrects the residual with fused multiply-add; the f64 division fallback handles exceptional/underflow/overflow cases. The gate passed after each accepted change.
+
+### Reconstruction and memory
+
+Applying NoContraction to the reconstruction stage's scalar and vector f32 operation trees reduced M10 reconstruction from 382.131 to 166.407 ms, with the existing RGB/ratio wavelet order, buffers, taps and PRNG sequence. This exceeded the requested speed improvement without pass fusion or shared-memory retiling, so those more invasive changes were unnecessary. The final reconstruction math table skips impossible odd 2^-20 mask-grid entries on [-24,-16), where the f32 spacing is 2^-19. It retains all representable UCRT samples used by the original table and all exact random radius/cos/sin entries. Size: 352,321,540 bytes (down 16,777,216 bytes / 4.55% from 369,098,756). Further lossy compression or transcendental approximations would risk the documented discontinuous near-tie texture selection; the exact random tables are retained.
+
+The final M10 times meet the 22/365 ms ceilings by 4.05x/2.32x. The Z6 II also meets its pixel-count-scaled ceilings. These measurements cover GPU stage timestamps only, with the exact CPU arithmetic untouched. A separate gate run forcing the standard WGSL code path on Vulkan also passed 197/197 at the same residual maxima (`P4-65-speed-fallback.log`); the fallback has not been speed-qualified on DX12.
+
+### Final verification
+
+`cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --no-fail-fast -- --nocapture --test-threads=1` finished with native Cargo exit 0. Unit 21/21, Filmic 3/3 (one explicitly ignored timing harness, separately passed), GPU integration 15/15, live 2/2, doc tests 0. The full Filmic fixture gate remains 197/197 (162 recon off, 35 on), max absolute residuals 7.4505806e-6 and 1.9073486e-6 respectively, exactly the pre-optimization aggregate maxima. The 1e-5 ceiling and all existing tests were retained. Live-test original RAW hashes before and after agree for both Nikon D750 and Leica M10, as in the previous acceptance run. Full log `P4-65-speed-final.log`. CPU port source untouched. No git commands or GUI windows used.
+
+## Opus verification of GPU speed (2026-12-19) — P4-65 PASS
+
+`cargo test -p lx-pipe --release --offline -- --test-threads=1`: 41/41 pass (+1 ignored timing harness); 1e-5 ceiling
+unchanged. gpu_bench (stage GPU timestamps, p50, full res, recon off / on): M10 7.065 / 158.338 ms, D750 17.322 /
+163.695, Z6 II 16.405 / 165.247, R6 11.852 / 134.100. darktable OpenCL M10: 22 / 365 ms. Fast path requires
+SPIRV_SHADER_PASSTHROUGH (Vulkan); otherwise the f64-rounded WGSL path runs (correct, slower).

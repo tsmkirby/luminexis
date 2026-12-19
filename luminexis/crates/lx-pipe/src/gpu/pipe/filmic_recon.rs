@@ -1,4 +1,4 @@
-use super::{build_stage, StagePipe};
+use super::{build_stage_with_rounding, StagePipe};
 use bytemuck::{Pod, Zeroable};
 use lx_op_filmicrgb::{
     pixels::{get_scales, Ctx},
@@ -29,7 +29,8 @@ struct Params {
 
 // Exact UCRT math over the discrete input domains used by reconstruction.
 const RANDOM_SIZE: usize = 1 << 24;
-const MASK_SIZE: usize = 40 * (1 << 20) + 1;
+const MASK_LOW_SIZE: usize = 8 * (1 << 19);
+const MASK_SIZE: usize = MASK_LOW_SIZE + 32 * (1 << 20) + 1;
 fn reconstruction_table() -> &'static [f32] {
     static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -49,8 +50,13 @@ fn reconstruction_table() -> &'static [f32] {
                         } else if i < 3 * RANDOM_SIZE {
                             lx_op_filmicrgb::crt::sin(6.283185307179586f32 * u)
                         } else {
-                            let arg = (i as i64 - (3 * RANDOM_SIZE) as i64 - 24 * (1 << 20)) as f32
-                                * (1.0 / (1 << 20) as f32);
+                            let offset = i - 3 * RANDOM_SIZE;
+                            let arg = if offset < MASK_LOW_SIZE {
+                                -24.0 + offset as f32 * (1.0 / (1 << 19) as f32)
+                            } else {
+                                (offset as i64 - MASK_LOW_SIZE as i64 - 16 * (1 << 20)) as f32
+                                    * (1.0 / (1 << 20) as f32)
+                            };
                             1.0 / (1.0 + lx_op_filmicrgb::crt::exp2(arg))
                         };
                     }
@@ -80,7 +86,9 @@ impl ReconPipes {
     }
     pub fn new(device: &wgpu::Device) -> Self {
         let code = include_str!("../filmic_recon.wgsl");
-        let make = |name, bindings: &[(u32, bool)]| build_stage(device, name, code, name, bindings);
+        let make = |name, bindings: &[(u32, bool)]| {
+            build_stage_with_rounding(device, name, code, name, bindings, true)
+        };
         let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("filmic reconstruction math"),
             contents: bytemuck::cast_slice(reconstruction_table()),

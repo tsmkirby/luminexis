@@ -181,7 +181,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | AgX | **bit-exact**; one case is undefined in darktable itself |
 | ChromaScope core (`lx-chroma`) | matches the Python oracle: exact on discrete outputs, 1e-5° wheel / 1e-6 histogram tolerance on continuous ones |
 | Base curve | commit data exact; 55/74 pixel cases exact (exposure-fusion residual ≤ 2.4e-7, open) |
-| Filmic rgb | **CPU bit-exact 197/197** (commit data and pixels, tolerance 0, 2026-12-19); threading, GPU twin and speed next |
+| Filmic rgb | **parity**: bit-exact on the CPU (197/197 commit and pixels, both thread modes, highlight reconstruction threaded); GPU twin incl. reconstruction passes its 1e-5 gate at 7.1 ms full resolution vs darktable's 22 ms OpenCL, 158 vs 365 ms with reconstruction (P4-65; fast path on Vulkan) |
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
@@ -221,8 +221,8 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 1. ~~colorbalancergb~~ **done (2026-12-19);**
 2. ~~rgbcurve~~ **done (2026-12-19);**
 3. ~~colorequal~~ **done (2026-12-19);**
-4. **Filmic rgb (now): CPU bit-exact and thread-invariant; GPU twin (with highlight reconstruction) inside its 1e-5 gate on 197/197; speed open: GPU 58.6 ms vs darktable 22 ms (recon 371 vs 365 ms);**
-5. Base curve;
+4. ~~Filmic rgb~~ **done (2026-12-19): GPU 7.1 ms vs darktable 22 ms, with reconstruction 158 vs 365 ms;**
+5. **Base curve (now);**
 6. toneequal as native Rust (it currently links darktable's C);
 7. highlights' remaining modes;
 8. the colorin/colorout lcms2 fallbacks;

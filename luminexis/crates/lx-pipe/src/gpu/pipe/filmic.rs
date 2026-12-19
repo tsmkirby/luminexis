@@ -1,4 +1,4 @@
-use super::{bind_n, build_stage, param_buffer, GpuError, GpuPipe};
+use super::{bind_n, build_stage_with_rounding, param_buffer, GpuError, GpuPipe};
 use bytemuck::{Pod, Zeroable};
 use lx_op_filmicrgb::{color, crt, pixels::Ctx, Data};
 
@@ -152,6 +152,15 @@ fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32) -> (FilmicGpu, Vec<f32>) {
             lut.extend((base..base + count).map(|b| crt::pow(f32::from_bits(b), d.output_power)));
         }
     }
+    // Exact binary anchors for the shader's reduced log1p series. Splitting
+    // each f64 value keeps the storage buffer's existing f32 layout.
+    for i in 0..128 {
+        let anchor = 1.0 + f64::from(i) / 128.0;
+        for value in [anchor.log2(), 1.0 / anchor] {
+            let high = value as f32;
+            lut.extend([high, (value - f64::from(high)) as f32]);
+        }
+    }
     (gpu, lut)
 }
 
@@ -230,12 +239,13 @@ impl GpuPipe {
         self.filmic_pipelines[index]
             .get_or_insert_with(|| {
                 let entry = if index == 0 { "legacy_cs" } else { "modern_cs" };
-                build_stage(
+                build_stage_with_rounding(
                     &self.core.device,
                     "filmic",
                     include_str!("../filmic.wgsl"),
                     entry,
                     &[(0, true), (1, false), (2, true), (3, true)],
+                    true,
                 )
             })
             .clone()
@@ -348,5 +358,72 @@ impl GpuPipe {
             super::dispatch(&self.core, &stage.pipe.pipeline, &group, width, height);
         }
         self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+}
+
+/// Vulkan can keep the CPU's separate rounding points using SPIR-V's
+/// NoContraction decoration instead of promoting every operation to f64.
+pub(super) fn precise_shader(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entry: &str,
+) -> wgpu::ShaderModule {
+    let source = source.replacen(
+        "const native_rounding = false;",
+        "const native_rounding = true;",
+        1,
+    );
+    let module = naga::front::wgsl::parse_str(&source).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy::ReadZeroSkipWrite};
+    let options = naga::back::spv::Options {
+        bounds_check_policies: BoundsCheckPolicies {
+            index: ReadZeroSkipWrite,
+            buffer: ReadZeroSkipWrite,
+            image_load: ReadZeroSkipWrite,
+            binding_array: ReadZeroSkipWrite,
+        },
+        ..Default::default()
+    };
+    let mut words = naga::back::spv::write_vec(
+        &module,
+        &info,
+        &options,
+        Some(&naga::back::spv::PipelineOptions {
+            shader_stage: naga::ShaderStage::Compute,
+            entry_point: entry.into(),
+        }),
+    )
+    .unwrap();
+    // SPIR-V logical layout places annotations before types and constants.
+    // OpFAdd/FSub/FMul results are independently rounded on the CPU.
+    let mut annotations = Vec::new();
+    let mut insertion = None;
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+        if (19..=39).contains(&opcode) {
+            insertion.get_or_insert(i);
+        } // OpType*
+        if matches!(opcode, 129 | 131 | 133) {
+            annotations.extend([(3 << 16) | 71, words[i + 2], 42]); // OpDecorate NoContraction
+        }
+        i += count;
+    }
+    words.splice(insertion.unwrap()..insertion.unwrap(), annotations);
+    // SAFETY: Naga validated the WGSL and emits bounds-checked SPIR-V. The
+    // added decorations only constrain floating-point contraction.
+    unsafe {
+        device.create_shader_module_spirv(&wgpu::ShaderModuleDescriptorSpirV {
+            label: Some(label),
+            source: words.into(),
+        })
     }
 }
