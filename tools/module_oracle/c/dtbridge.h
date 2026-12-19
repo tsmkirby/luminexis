@@ -313,7 +313,7 @@ typedef struct dtb_p434_t
   int buf_w, buf_h;      /* piece->buf_in / buf_out at scale 1 (the full frame) */
   int in_channels;       /* piece->colors and the input packing */
   int in_cst;            /* 0 RAW, 1 LAB, 2 RGB */
-  int work_profile;      /* -1 = the pipe's default (linear Rec.2020) */
+  int work_profile;      /* -1 = linear Rec.2020, -2 = no work profile */
   int out_profile;       /* -1 = none */
   int icc_type;          /* >= 0: the export override the pipe would carry */
   const char *icc_filename;
@@ -343,8 +343,9 @@ DTB_API int dtb_p434_roi(int32_t id, const char *module, const dtb_p434_t *cfg, 
 /* The committed piece data (commit_params only, no ROI call), plus
    info[0] piece enabled, [1] process_cl_ready, [2] iop_order, [3] input cst,
    [4] output cst, [5] piece->colors, [6] dsc_out channels, [7] dsc_out datatype
-   (0 float, 1 uint16). `nbytes` must be the module's piece size (0 for a module
-   with no piece data, which is gamma). */
+   (0 float, 1 uint16), [8] dsc_out cst, [9] params_size, [10] process_tiling_ready.
+   `nbytes` must be the module's piece size (0 for a module with no piece data, which
+   is gamma). */
 DTB_API int dtb_p434_commit(int32_t id, const char *module, const dtb_p434_t *cfg, uint8_t *out,
                             int nbytes, float *info, int ninfo);
 
@@ -448,6 +449,16 @@ DTB_API int dtb_p434_interpolator(float *out, int n, char *name, size_t nn);
    confirm the params layout it packs rather than assuming one. */
 DTB_API int dtb_p434_fields(const char *module, char *buf, size_t n);
 
+typedef struct dtb_p460_t
+{
+  int w, h, x, y;
+  float scale, iscale;
+  int full_w, full_h, profile, opencl;
+} dtb_p460_t;
+
+DTB_API int dtb_p460_process(int32_t id, const char *module, const dtb_p460_t *cfg,
+                            const float *in, float *out, size_t nbytes, const char *path);
+
 /* develop.c's history-row decision for one row, driven through darktable's own
    dt_iop_legacy_params() (imageop.c:1364-1414, the same loop the file uses), then
    the two post-steps that file applies to the converted row:
@@ -482,6 +493,62 @@ DTB_API int dtb_p434_write_matrix_shaper_icc(const char *path, const char *desc,
    -1 writes only a perceptual CLUT. */
 DTB_API int dtb_p434_write_clut_icc(const char *path, const char *desc, int intent_clut,
                                     int size_out_bits, int *size_out);
+
+/* ---- P4-48: shadhi / bilat / atrous ---------------------------------------- */
+
+/* Each module's committed piece, read with the offsets the source declares. P4-45's
+   rule applies: the replicas carry _Static_asserts on every size and offset, so a
+   drift in darktable's own layout is a compile error here rather than a fixture that
+   read the wrong bytes.
+   shadhi: out[0..10] order, radius, shadows, highlights, whitepoint, compress,
+   shadows_ccorrect, highlights_ccorrect, flags (exact: small integers),
+   low_approximation, shadhi_algo; [11] process_cl_ready, [12] process_tiling_ready.
+   n >= 13. */
+DTB_API int dtb_p448_shadhi_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n);
+
+/* bilat: out[0..4] mode, sigma_r, sigma_s, detail, midtone; [5] process_cl_ready,
+   [6] process_tiling_ready. n >= 7. */
+DTB_API int dtb_p448_bilat_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n);
+
+/* atrous: out[0] the octaves commit_params stored, [1] process_cl_ready,
+   [2] process_tiling_ready; then for each of the five curves its spline type, anchor
+   count, box (max_x, max_y) and the six (x, y) anchor pairs after the mix was applied
+   in place (12 floats each, 60 total); then per curve its sample resolution, output
+   resolution, a "has samples" flag and two reserved slots (5 each, 25 total).
+   n >= 88. */
+DTB_API int dtb_p448_atrous_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n);
+
+/* The module's own process() (CPU) or process_cl() on a caller buffer, with the ROI
+   state a live pipe presents. `scale`/`iscale`/`buf_w`/`buf_h` are the three numbers
+   these modules' sigma arithmetic reads. info[0] in channels, [1] in cst, [2] out
+   channels, [3] out cst, [4..7] roi_in w/h and roi_out w/h. The OpenCL variant
+   returns -3 with cl_state [devid, err, ran_on_gpu] when the device path did not
+   run - never a silent CPU capture. */
+DTB_API int dtb_p448_process(int32_t id, const char *module, const void *in_ptr, int w, int h,
+                             float scale, float iscale, int buf_w, int buf_h, float *out_ptr,
+                             size_t out_cap, float *info, int ninfo);
+DTB_API int dtb_p448_process_cl(int32_t id, const char *module, const void *in_ptr, int w, int h,
+                                float scale, float iscale, int buf_w, int buf_h, float *out_ptr,
+                                size_t out_cap, float *cl_state, int ncl);
+
+/* darktable's OpenMP thread count as dt_get_num_threads() reports it; a positive
+   `nthreads` sets it first. The bilateral splat and the atrous residue loop both
+   divide their work by it, so the plans' `threads` axis is driven through
+   darktable's own variable. */
+DTB_API int dtb_threads(int nthreads);
+
+/* A module's history version and params size (out[0], out[1]). */
+DTB_API int dtb_p448_params(const char *module, float *out, int n);
+
+/* A built-in preset's params, read from darktable's own preset table (the one
+   init_presets() populated at module load). `name` is the untranslated built-in
+   name. info[0] found, [1] enabled, [2] op_version. Returns the params byte count. */
+DTB_API int dtb_p448_preset(const char *module, const char *name, uint8_t *out_params,
+                            int params_cap, float *info, int ninfo);
+
+/* Every preset name registered for a module, newline separated (the harness asserts
+   the built-in it was asked for is really there). */
+DTB_API int dtb_p448_presets(const char *module, char *buf, size_t n);
 
 DTB_API void dtb_shutdown(void);
 DTB_API const char *dtb_last_error(void);

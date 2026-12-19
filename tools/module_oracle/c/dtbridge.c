@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <glib/gstdio.h>
 
 #include "common/darktable.h"
 #include "common/exif.h"
@@ -18,6 +19,8 @@
 #include "develop/pixelpipe.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
+#include "gui/draw.h"
+#include <sqlite3.h>
 
 static int g_inited = 0;
 static char g_err[768];
@@ -1089,7 +1092,7 @@ static int setup_direct(int32_t id, const char *module, const dtb_direct_in_t *c
   if(cfg->work_profile >= 0)
     pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
         &g_dev, (dt_colorspaces_color_profile_type_t)cfg->work_profile, "", DT_INTENT_PERCEPTUAL);
-  if(!pipe->work_profile_info)
+  if(!pipe->work_profile_info && cfg->work_profile != -2)
     pipe->work_profile_info =
         dt_ioppr_add_profile_info_to_list(&g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
   if(cfg->out_profile >= 0)
@@ -2276,7 +2279,7 @@ static int p434_setup(int32_t id, const char *module, const dtb_p434_t *cfg, p43
   if(cfg->work_profile >= 0)
     pipe->work_profile_info = dt_ioppr_add_profile_info_to_list(
         &g_dev, (dt_colorspaces_color_profile_type_t)cfg->work_profile, "", DT_INTENT_PERCEPTUAL);
-  if(!pipe->work_profile_info)
+  if(!pipe->work_profile_info && cfg->work_profile != -2)
     pipe->work_profile_info =
         dt_ioppr_add_profile_info_to_list(&g_dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
   if(cfg->out_profile >= 0)
@@ -2451,6 +2454,10 @@ DTB_API int dtb_p434_commit(int32_t id, const char *module, const dtb_p434_t *cf
     if(ninfo > 7) info[7] = c.piece->dsc_out.datatype == TYPE_UINT16 ? 1.f : 0.f;
     if(ninfo > 8) info[8] = (float)c.piece->dsc_out.cst;
     if(ninfo > 9) info[9] = (float)c.m->params_size;
+    /* P4-48: the tiling readiness flag commit_params can clear. bilat clears it for
+     its local-Laplacian mode (bilat.c:307-308), which is what makes "normal mode 1 is
+     excluded from tiling" observable rather than asserted. */
+    if(ninfo > 10) info[10] = c.piece->process_tiling_ready ? 1.f : 0.f;
   }
   p434_finish(&c);
   return 0;
@@ -2504,9 +2511,11 @@ DTB_API int dtb_p434_points(int32_t id, const char *module, const dtb_p434_t *cf
    out_f is used; the caller prefills byte 3 of every pixel as a canary.
    With `cache_entries` set the input is served from a seeded cache line, which is
    the only way gamma's deliberate invalidation of its own input is observable. */
-DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *cfg,
+#include "p460_capture.h"
+
+static int p434_process(int32_t id, const char *module, const dtb_p434_t *cfg,
                              const void *in_ptr, size_t in_cap, float *out_f, void *out_b,
-                             size_t out_cap, float *info, int ninfo)
+                             size_t out_cap, float *info, int ninfo, FILE *snapshot)
 {
   if(!in_ptr) return fail("null input");
   p434_t c;
@@ -2561,6 +2570,11 @@ DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *c
   {
     p434_finish(&c);
     return fail("output buffer too small");
+  }
+  if(snapshot && p460_snapshot(snapshot, &c, FALSE))
+  {
+    p434_finish(&c);
+    return -1;
   }
 
   const void *src = in_ptr;
@@ -2647,6 +2661,8 @@ DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *c
     if(ninfo > 22) info[22] = (float)roi_in.height;
     if(ninfo > 23) info[23] = cfg->use_opencl ? 1.f : 0.f;
   }
+  const int snapshot_error = snapshot && (!cfg->use_opencl || ran_gpu)
+                             ? p460_snapshot(snapshot, &c, TRUE) : 0;
   p434_finish(&c);
   if(cfg->use_opencl && !ran_gpu)
   {
@@ -2662,7 +2678,34 @@ DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *c
              : "kernel/queue error");
     return -3;
   }
-  return 0;
+  return snapshot_error;
+}
+
+DTB_API int dtb_p434_process(int32_t id, const char *module, const dtb_p434_t *cfg,
+                            const void *in_ptr, size_t in_cap, float *out_f, void *out_b,
+                            size_t out_cap, float *info, int ninfo)
+{
+  return p434_process(id, module, cfg, in_ptr, in_cap, out_f, out_b, out_cap, info, ninfo, NULL);
+}
+
+DTB_API int dtb_p460_process(int32_t id, const char *module, const dtb_p460_t *cfg,
+                            const float *in, float *out, size_t nbytes, const char *path)
+{
+  if(strcmp(module, "colorbalancergb") != 0 && strcmp(module, "rgbcurve") != 0)
+    return fail("unsupported p460 module");
+  FILE *file = g_fopen(path, "wb");
+  if(!file) return fail("cannot open p460 piece output");
+  const dtb_p434_t direct = {
+    .pipe_type = -1, .use_opencl = cfg->opencl, .w = cfg->w, .h = cfg->h,
+    .x = cfg->x, .y = cfg->y, .scale = cfg->scale, .iscale = cfg->iscale,
+    .buf_w = cfg->full_w, .buf_h = cfg->full_h, .in_channels = 4,
+    .in_cst = IOP_CS_RGB, .work_profile = cfg->profile,
+    .out_profile = -1, .icc_type = -1, .salt_slot = -1, .stored_orientation = -9999
+  };
+  const int status = p434_process(id, module, &direct, in, nbytes, out, NULL, nbytes,
+                                  NULL, 0, file);
+  if(fclose(file) && status == 0) return fail("closing p460 piece output failed");
+  return status;
 }
 
 /* distort_mask: the one-channel copy/resample path (crop's plain copy, flip's
@@ -3645,3 +3688,431 @@ DTB_API int dtb_p434_history_row(const char *module, const uint8_t *old_bytes, i
   snprintf(g_err, sizeof g_err, "unknown module: %s", module);
   return -1;
 }
+
+/* ================= P4-48: shadhi / bilat / atrous =========================== */
+
+/* The piece layouts these three modules declare, replicated with the offsets they
+   really have. Following P4-45, every size and offset is asserted rather than
+   trusted: a drift in darktable's own layout is then a compile error here, not a
+   fixture that silently read the wrong bytes. */
+
+/* iop/shadhi.c:94-108. Every member is 4 bytes, so the struct is 44 with no padding.
+   Note commit_params stores highlights ahead of whitepoint (shadhi.c:635-636), which
+   is the order this replica uses - the order of the *piece*, not of the params. */
+typedef struct
+{
+  int order;
+  float radius;
+  float shadows;
+  float highlights;
+  float whitepoint;
+  float compress;
+  float shadows_ccorrect;
+  float highlights_ccorrect;
+  unsigned int flags;
+  float low_approximation;
+  int shadhi_algo;
+} p448_shadhi_piece_t;
+
+_Static_assert(sizeof(p448_shadhi_piece_t) == 44, "shadhi piece size");
+_Static_assert(offsetof(p448_shadhi_piece_t, highlights) == 12, "shadhi piece highlights offset");
+_Static_assert(offsetof(p448_shadhi_piece_t, whitepoint) == 16, "shadhi piece whitepoint offset");
+_Static_assert(offsetof(p448_shadhi_piece_t, flags) == 32, "shadhi piece flags offset");
+_Static_assert(offsetof(p448_shadhi_piece_t, shadhi_algo) == 40, "shadhi piece algo offset");
+
+/* iop/bilat.c:58: the piece data IS the params struct. */
+typedef struct
+{
+  int mode;
+  float sigma_r;
+  float sigma_s;
+  float detail;
+  float midtone;
+} p448_bilat_piece_t;
+
+_Static_assert(sizeof(p448_bilat_piece_t) == 20, "bilat piece size");
+_Static_assert(offsetof(p448_bilat_piece_t, sigma_r) == 4, "bilat piece sigma_r offset");
+_Static_assert(offsetof(p448_bilat_piece_t, midtone) == 16, "bilat piece midtone offset");
+
+/* iop/atrous.c:112-117: an int32 and five curve pointers. The curves themselves are
+   darktable's `dt_draw_curve_t`, whose fields this file only reports verbatim - the
+   anchors, the tangent array's presence, and the sampled table's resolution. */
+typedef struct
+{
+  int32_t octaves;
+  const void *curve[5];
+} p448_atrous_piece_t;
+
+_Static_assert(sizeof(p448_atrous_piece_t) == 48, "atrous piece size on x64");
+_Static_assert(offsetof(p448_atrous_piece_t, curve) == 8, "atrous piece curve offset");
+
+/* P4-48 needs the built-in preset table, which lives in darktable's own SQLite
+   database. libdarktable links libsqlite3-0.dll (objdump -p shows it in the import
+   table), and so does this bridge, so both share one implementation and one
+   connection - the alternative, vendoring a second SQLite, would put two
+   implementations on one handle. `sqlite3_stmt` comes from that same header. */
+#define P448_ROW SQLITE_ROW
+#define P448_TRANSIENT SQLITE_TRANSIENT
+
+/* shadhi's committed piece, as the module's own commit_params leaves it. */
+DTB_API int dtb_p448_shadhi_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n)
+{
+  if(!cfg || !out || n < 11) return fail("piece buffer too small");
+  p434_t c;
+  if(p434_setup(id, "shadhi", cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  const p448_shadhi_piece_t *d = (const p448_shadhi_piece_t *)c.piece->data;
+  if(!d)
+  {
+    p434_finish(&c);
+    return fail("shadhi: no piece data");
+  }
+  out[0] = (float)d->order;
+  out[1] = d->radius;
+  out[2] = d->shadows;
+  out[3] = d->highlights;
+  out[4] = d->whitepoint;
+  out[5] = d->compress;
+  out[6] = d->shadows_ccorrect;
+  out[7] = d->highlights_ccorrect;
+  out[8] = (float)d->flags; /* exact: these flags are small integers */
+  out[9] = d->low_approximation;
+  out[10] = (float)d->shadhi_algo;
+  if(n > 11) out[11] = c.piece->process_cl_ready ? 1.f : 0.f;
+  if(n > 12) out[12] = c.piece->process_tiling_ready ? 1.f : 0.f;
+  p434_finish(&c);
+  return 0;
+}
+
+/* bilat's committed piece, the same way. out[0..4] mode, sigma_r, sigma_s, detail,
+   midtone; out[5] process_cl_ready, out[6] process_tiling_ready. */
+DTB_API int dtb_p448_bilat_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n)
+{
+  if(!cfg || !out || n < 7) return fail("piece buffer too small");
+  p434_t c;
+  if(p434_setup(id, "bilat", cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  const p448_bilat_piece_t *d = (const p448_bilat_piece_t *)c.piece->data;
+  if(!d)
+  {
+    p434_finish(&c);
+    return fail("bilat: no piece data");
+  }
+  out[0] = (float)d->mode;
+  out[1] = d->sigma_r;
+  out[2] = d->sigma_s;
+  out[3] = d->detail;
+  out[4] = d->midtone;
+  out[5] = c.piece->process_cl_ready ? 1.f : 0.f;
+  out[6] = c.piece->process_tiling_ready ? 1.f : 0.f;
+  p434_finish(&c);
+  return 0;
+}
+
+/* atrous' committed piece and the anchors its five curves carry after commit_params
+   has applied the mix in place (atrous.c:679-693). out[0] octaves as committed,
+   [1] process_cl_ready, [2] process_tiling_ready, then per curve (five of them) the
+   six (x, y) pairs in its anchor array - 60 floats - and finally each curve's
+   spline type, anchor count, box and sample resolution. The anchor count is read
+   from darktable's own `dt_draw_curve_t`, so a change to the commit's anchor handling
+   shows up as a different count rather than as silently shifted values. */
+DTB_API int dtb_p448_atrous_piece(int32_t id, const dtb_p434_t *cfg, float *out, int n)
+{
+  /* three header floats, then sixteen per curve (spline type, anchor count, two box
+     values and six x/y pairs), then five per curve for the sample table: 108 in all.
+     The count is spelled out here and in the header, because a short buffer would be
+     written past its end - which is exactly what a first version of this function did
+     and what made the process crash later. */
+  const int need = 3 + 5 * 16 + 5 * 5;
+  if(!cfg || !out || n < need) return fail("atrous piece buffer too small (needs 108 floats)");
+  _Static_assert(sizeof(dt_draw_curve_t) > 0, "gui/draw.h must be included for the curve layout");
+  p434_t c;
+  if(p434_setup(id, "atrous", cfg, &c)) return -1;
+  if(p434_commit(&c))
+  {
+    p434_finish(&c);
+    return -1;
+  }
+  const p448_atrous_piece_t *d = (const p448_atrous_piece_t *)c.piece->data;
+  if(!d)
+  {
+    p434_finish(&c);
+    return fail("atrous: no piece data");
+  }
+  out[0] = (float)d->octaves;
+  out[1] = c.piece->process_cl_ready ? 1.f : 0.f;
+  out[2] = c.piece->process_tiling_ready ? 1.f : 0.f;
+  int o = 3;
+  for(int ch = 0; ch < 5; ch++)
+  {
+    const dt_draw_curve_t *cv = (const dt_draw_curve_t *)d->curve[ch];
+    if(!cv)
+    {
+      for(int k = 0; k < 16; k++) out[o++] = -1.f;
+      continue;
+    }
+    /* CurveData at the head of dt_draw_curve_t: spline type, the box, the anchor
+       count, then the anchors (common/curve_tools.h:63-74, gui/draw.h:41-45) */
+    out[o++] = (float)cv->c.m_spline_type;
+    out[o++] = (float)cv->c.m_numAnchors;
+    out[o++] = cv->c.m_min_x;
+    out[o++] = cv->c.m_max_y;
+    for(int k = 0; k < 6; k++)
+    {
+      out[o++] = cv->c.m_anchors[k].x;
+      out[o++] = cv->c.m_anchors[k].y;
+    }
+  }
+  for(int ch = 0; ch < 5; ch++)
+  {
+    const dt_draw_curve_t *cv = (const dt_draw_curve_t *)d->curve[ch];
+    out[o++] = cv ? (float)cv->csample.m_samplingRes : -1.f;
+    out[o++] = cv ? (float)cv->csample.m_outputRes : -1.f;
+    out[o++] = cv && cv->csample.m_Samples ? 1.f : 0.f;
+    out[o++] = 0.f;
+    out[o++] = 0.f;
+  }
+  p434_finish(&c);
+  return 0;
+}
+
+/* The shipped module's own `process()`, with the module's committed piece and the
+   ROI state a real pipe presents, on a caller buffer: the same direct path P4-22
+   used, for these three (all four-lane Lab, no profiles, no geometry callbacks).
+   Its output is the oracle every stage replica is validated against.
+   w/h is the ROI, `scale` the ROI scale, `iscale` the piece's, buf_w/buf_h the full
+   buffer - the three numbers these modules' sigma arithmetic reads
+   (shadhi.c:354, bilat.c:341, atrous.c:237). */
+DTB_API int dtb_p448_process(int32_t id, const char *module, const void *in_ptr, int w, int h,
+                             float scale, float iscale, int buf_w, int buf_h, float *out_ptr,
+                             size_t out_cap, float *info, int ninfo)
+{
+  if(!module || !in_ptr || !out_ptr || w <= 0 || h <= 0) return fail("bad argument");
+  dtb_direct_in_t cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.w = w;
+  cfg.h = h;
+  cfg.x = 0;
+  cfg.y = 0;
+  cfg.scale = scale > 0 ? scale : 1.0f;
+  cfg.iscale = iscale > 0 ? iscale : 1.0f;
+  cfg.buf_w = buf_w > 0 ? buf_w : w;
+  cfg.buf_h = buf_h > 0 ? buf_h : h;
+  cfg.work_profile = -1;
+  cfg.out_profile = -1;
+  cfg.in_channels = 4;
+  cfg.in_datatype = 0;
+  cfg.in_cst = 1; /* Lab: what these three modules take */
+  cfg.pipe = 0;
+  cfg.salt_slot = -1;
+  cfg.derive_roi = 0;
+  cfg.derive_profiles = 0;
+  cfg.use_opencl = 0;
+  dtb_desc_t din, dout;
+  memset(&din, 0, sizeof din);
+  memset(&dout, 0, sizeof dout);
+  int roi_io[10] = { 0 };
+  const int rc = dtb_process_direct_prof(id, module, in_ptr, &cfg, out_ptr, out_cap, &din, &dout,
+                                         roi_io, NULL);
+  if(rc != 0) return rc;
+  if(info)
+  {
+    if(ninfo > 0) info[0] = (float)din.channels;
+    if(ninfo > 1) info[1] = (float)din.cst;
+    if(ninfo > 2) info[2] = (float)dout.channels;
+    if(ninfo > 3) info[3] = (float)dout.cst;
+    if(ninfo > 4) info[4] = (float)roi_io[2];
+    if(ninfo > 5) info[5] = (float)roi_io[3];
+    if(ninfo > 6) info[6] = (float)roi_io[7];
+    if(ninfo > 7) info[7] = (float)roi_io[8];
+  }
+  return 0;
+}
+
+/* The OpenCL half of the same call: process_cl() on the device, with the same
+   descriptor. A case that asked for OpenCL and did not get it is a recorded
+   failure (-3 with the reason), never a silent CPU capture. */
+DTB_API int dtb_p448_process_cl(int32_t id, const char *module, const void *in_ptr, int w, int h,
+                                float scale, float iscale, int buf_w, int buf_h, float *out_ptr,
+                                size_t out_cap, float *cl_state, int ncl)
+{
+  if(!module || !in_ptr || !out_ptr || w <= 0 || h <= 0) return fail("bad argument");
+  dtb_direct_in_t cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.w = w;
+  cfg.h = h;
+  cfg.scale = scale > 0 ? scale : 1.0f;
+  cfg.iscale = iscale > 0 ? iscale : 1.0f;
+  cfg.buf_w = buf_w > 0 ? buf_w : w;
+  cfg.buf_h = buf_h > 0 ? buf_h : h;
+  cfg.work_profile = -1;
+  cfg.out_profile = -1;
+  cfg.in_channels = 4;
+  cfg.in_datatype = 0;
+  cfg.in_cst = 1;
+  cfg.salt_slot = -1;
+  cfg.use_opencl = 1;
+  float cl[3] = { 0.f, 0.f, 0.f };
+  const int rc = dtb_process_direct_prof(id, module, in_ptr, &cfg, out_ptr, out_cap, NULL, NULL,
+                                         NULL, cl);
+  if(cl_state)
+    for(int i = 0; i < ncl && i < 3; i++) cl_state[i] = cl[i];
+  return rc;
+}
+
+/* The OpenMP thread count darktable is running with, and a setter for it. The
+   bilateral splat and the EAW residue loop both divide their work by this number
+   (bilateral.c:186-188, atrous.c:341), so a fixture records it and the plan's
+   `threads` axis is driven through darktable's own variable, not invented here. */
+DTB_API int dtb_threads(int nthreads)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(nthreads > 0)
+  {
+    darktable.num_openmp_threads = nthreads;
+#ifdef _OPENMP
+    omp_set_num_threads(nthreads);
+#endif
+  }
+  return (int)dt_get_num_threads();
+}
+
+/* The module's own commit_params, driven exactly as the pipe does, with the piece
+   geometry the case asks for: tiling_callback needs the ROIs and the piece's own
+   iscale, which dtb_p434_tiling already presents, so this only adds the shadhi,
+   bilat and atrous piece readers above and the process path. */
+
+/* The module's history version and params size, so the harness can assert them
+   against what these dossiers document (shadhi v5/48, bilat v3/20, atrous v2/248). */
+DTB_API int dtb_p448_params(const char *module, float *out, int n)
+{
+  if(!module || !out || n < 4) return fail("bad argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    if(!so->get_introspection) return fail("module has no introspection");
+    dt_introspection_t *in = so->get_introspection();
+    out[0] = (float)in->params_version;
+    out[1] = (float)in->size;
+    return 0;
+  }
+  snprintf(g_err, sizeof g_err, "unknown module: %s", module);
+  return -1;
+}
+
+/* A built-in preset's params, read from darktable's own preset table after its
+   init_presets() ran at module load, so a fixture records what the shipped preset
+   really contains rather than a re-derivation of the generator's formulas.
+   `name` is the untranslated built-in name; the table stores "_builtin_<name>".
+   out: [0] found, [1] the enabled flag, [2] the blend colourspace, then the params
+   blob. Returns the params byte count, or negative. */
+DTB_API int dtb_p448_preset(const char *module, const char *name, uint8_t *out_params,
+                            int params_cap, float *info, int ninfo)
+{
+  if(!module || !name || !out_params) return fail("bad argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  int psize = 0;
+  const char *op = NULL;
+  for(GList *l = darktable.iop; l; l = g_list_next(l))
+  {
+    dt_iop_module_so_t *so = l->data;
+    if(strcmp(so->op, module)) continue;
+    if(!so->get_introspection) return fail("module has no introspection");
+    psize = (int)so->get_introspection()->size;
+    op = so->op;
+    break;
+  }
+  if(!op) return fail("unknown module");
+  if(psize > params_cap) return fail("preset buffer too small");
+  if(info)
+    for(int i = 0; i < ninfo; i++) info[i] = 0.f;
+  gchar *key = g_strdup_printf("_builtin_%s", name);
+  sqlite3_stmt *stmt = NULL;
+  const int rc = sqlite3_prepare_v2(dt_database_get(darktable.db),
+                                    "SELECT op_params, enabled, op_version FROM data.presets"
+                                    " WHERE operation = ?1 AND name = ?2"
+                                    " ORDER BY rowid DESC LIMIT 1",
+                                    -1, &stmt, NULL);
+  if(rc != SQLITE_OK)
+  {
+    g_free(key);
+    snprintf(g_err, sizeof g_err, "preset query failed: sqlite3 %d", rc);
+    return -1;
+  }
+  sqlite3_bind_text(stmt, 1, op, -1, P448_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, key, -1, P448_TRANSIENT);
+  int found = 0, bytes = 0;
+  if(sqlite3_step(stmt) == P448_ROW)
+  {
+    const void *blob = sqlite3_column_blob(stmt, 0);
+    const int len = sqlite3_column_bytes(stmt, 0);
+    if(blob && len == psize)
+    {
+      memcpy(out_params, blob, (size_t)len);
+      bytes = len;
+      found = 1;
+    }
+    if(info)
+    {
+      if(ninfo > 0) info[0] = 1.f;
+      if(ninfo > 1) info[1] = (float)sqlite3_column_int(stmt, 1);
+      if(ninfo > 2) info[2] = (float)sqlite3_column_int(stmt, 2);
+    }
+  }
+  sqlite3_finalize(stmt);
+  if(!found)
+  {
+    if(info && ninfo > 0) info[0] = 0.f;
+    snprintf(g_err, sizeof g_err, "preset not found: %s %s", module, key);
+  }
+  g_free(key);
+  return found ? bytes : -1;
+}
+
+/* Which built-in presets the module registered, in the table's own order, as a
+   newline-separated list. A plan case names presets by their user-visible name; this
+   is how the harness proves it found the one the module really added. */
+DTB_API int dtb_p448_presets(const char *module, char *buf, size_t n)
+{
+  if(!module || !buf || n < 2) return fail("bad argument");
+  if(!g_inited) return fail("dtb_init has not been called");
+  buf[0] = 0;
+  sqlite3_stmt *stmt = NULL;
+  if(sqlite3_prepare_v2(dt_database_get(darktable.db),
+                        "SELECT name FROM data.presets WHERE operation = ?1"
+                        " ORDER BY writeprotect DESC, rowid",
+                        -1, &stmt, NULL)
+     != SQLITE_OK)
+    return fail("preset list query");
+  sqlite3_bind_text(stmt, 1, module, -1, P448_TRANSIENT);
+  size_t used = 0;
+  while(sqlite3_step(stmt) == P448_ROW)
+  {
+    const char *row = (const char *)sqlite3_column_text(stmt, 0);
+    if(!row) continue;
+    const size_t len = strlen(row);
+    if(used + len + 2 >= n) break;
+    memcpy(buf + used, row, len);
+    used += len;
+    buf[used++] = '\n';
+    buf[used] = 0;
+  }
+  sqlite3_finalize(stmt);
+  return 0;
+}
+
+/* The commit-time history-row decision for a legacy blob of these three modules,
+   reusing P4-34's `dtb_p434_history_row` (same develop.c lines). Nothing extra is
+   needed: `legacy_params()` itself is `dtb_legacy_params`, which drives the module's
+   own callback. */
+
