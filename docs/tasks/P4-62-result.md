@@ -1,4 +1,4 @@
-# P4-62 result
+﻿# P4-62 result
 
 ## Step 1 (Luna)
 
@@ -791,3 +791,19 @@ With the same committed input, the shipped C output matched both older c9 captur
 | Comparator regression | PASS | PASS |
 
 Both full `cargo test --release --offline -- --nocapture` runs exited 0 with four tests passed, none failed. All 39 P4-62 gate rows have maximum absolute error 0 and differing lanes 0 in both modes. Final logs: `cref/continuation-single.log` and `cref/continuation-default.log`. The legacy c8 maxima are 5.990267e-6 and 4.470348e-6; both c9 maxima are zero. No fixture, original photo, existing test tolerance, or legacy test was changed. Temporary legacy probes and their generated buffers were removed after recording the measurements. No new undefined-behaviour decision arose. A read-only git status command was issued before reading the investigation's no-git rule; no subsequent Git commands or changes to history were made.
+
+## Mechanical batch (Luna high)
+
+- **T:** PASS (reported by the preceding batch step).
+- **G:** PASS. Ran `cargo test -p lx-pipe --test gpu_twin --offline -- --test-threads=1 colorbalance` from `luminexis/`; 1 passed, 0 failed (14 filtered out). Approved gate and tolerance unchanged; no WGSL correction was needed.
+- **S CPU:** Ran `cargo run --release --offline --example bench -- 5976 3984` from `ports/lx-op-colorbalancergb/`. At 5976x3984, pooled (32 threads) p50/min was **381.85/373.70 ms**; single-thread p50/min was **6553.85/6541.55 ms**. The existing darktable CPU single-threaded comparison is 6717.8 ms p50 in `docs/bench/BASELINE.md`.
+- **S GPU:** Ran `cargo run -p lx-pipe --release --offline --example gpu_bench` from `luminexis/`, headless on the RTX 4090 (Vulkan, timestamps enabled). The stage colorbalancergb GPU p50s are:
+
+| Corpus frame | Fit 1600 dimensions / p50 | Full dimensions / p50 |
+|---|---:|---:|
+| D750 | 1600x1069 / 0.063 ms | 6032x4032 / 0.832 ms |
+| Z6 II | 1600x1065 / 0.063 ms | 6064x4040 / 0.836 ms |
+| Leica M10 | 1600x1066 / 0.062 ms | 5976x3984 / 0.813 ms |
+| Canon R6 | 1599x1068 / 0.047 ms | 5496x3670 / 0.690 ms |
+
+The M10 comparison against darktable OpenCL at 18 ms is 290x faster at Fit 1600 and 22x faster at full resolution (GPU stage p50). The initial run using the benchmark's pre-existing system-temp scratch path failed at D750 import; rerunning with an isolated workspace scratch path completed all four frames. No source changes, tolerance changes, fixture changes, or Git commands were made.
