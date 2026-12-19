@@ -1,5 +1,5 @@
 // colorequal twin: pointwise UCS, the guided-filter regression, and the finish.
-// The IIR blur is gauss.wgsl. LUTs are the native Rust solve plus the port's gamut table.
+// The IIR blur is gauss.wgsl. LUTs come from the exact CPU commit path, including its gamut table.
 // Saturation weights are the CPU logistic table.
 
 struct CeParams {
@@ -139,7 +139,7 @@ fn sat_of(r: f32, g: f32, b: f32) -> f32 {
 }
 
 fn lookup(base: u32, hue: f32) -> f32 {
-    let x_test = 512.0 * (hue + M_PI) / DT_2PI;
+    let x_test = (hue + M_PI) * 81.48732757568359375;
     let x_prev = floor(x_test);
     let x_next = ceil(x_test);
     let xi = i32(x_prev) & 511;
@@ -190,10 +190,11 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let alpha = p.z;
     let u = uv[i];
     let m2 = u.x * u.x + u.y * u.y;
-    let j = p.y / params.white;
-    let c = ((CHROMA * pow(p.y, L_EXP)) * pow(m2, M_EXP)) / params.white;
+    let recip = 1.0 / params.white;
+    let c = (pow(p.y, L_EXP) * pow(m2, M_EXP)) * (recip * CHROMA);
     let h = atan2(u.y, u.x);
-    let bri = j * (pow(c, HK) + 1.0);
+    let factor = 1.0 + pow(c, HK);
+    let bri = select(p.y * (recip * factor), (p.y * factor) * recip, params.use_filter != 0u);
     var s = 0.0;
     if (bri > 0.0) { s = c / bri; }
     var ch = 0.0;
@@ -222,8 +223,8 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c20 = scharr_at(row + 1, col - 1);
         let c21 = scharr_at(row + 1, col);
         let c22 = scharr_at(row + 1, col + 1);
-        let gx = (47.0 / 255.0) * (((c00 - c02) + c20) - c22) + (162.0 / 255.0) * (c10 - c12);
-        let gy = (47.0 / 255.0) * (((c00 - c20) + c02) - c22) + (162.0 / 255.0) * (c01 - c21);
+        let gx = (47.0 / 255.0) * ((c00 + c20) - (c02 + c22)) + (162.0 / 255.0) * (c10 - c12);
+        let gy = (47.0 / 255.0) * ((c00 + c02) - (c20 + c22)) + (162.0 / 255.0) * (c01 - c21);
         let g = sqrt(gx * gx + gy * gy);
         grad = params.gradient_amp * sq(gmax(0.0, g - 0.02));
     }
@@ -252,7 +253,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jch_j = br / (pow(jch_c, HK) + 1.0);
     let max_color = lookup(1536u, hue);
     let lstar_j = jch_j * params.white;
-    let max_chroma = ((CHROMA * pow(lstar_j, L_EXP)) * pow(max_color, M_EXP)) / params.white;
+    let max_chroma = (CHROMA / params.white) * (pow(lstar_j, L_EXP) * pow(max_color, M_EXP));
     let boundary_b = jch_j * (pow(max_chroma, HK) + 1.0);
     var boundary_s = 0.0;
     if (boundary_b > 0.0) { boundary_s = max_chroma / boundary_b; }
@@ -267,8 +268,8 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l_star = clampf(j2 * params.white, 0.0, L_LIMIT);
     var m = 0.0;
     if (l_star != 0.0) {
-        let pow_l = pow(l_star, L_EXP);
-        m = pow(((c2 * params.white) * (1.0 / CHROMA)) / pow_l, M_INV);
+        let pow_l = pow(l_star, -L_EXP);
+        m = pow(((params.white * (1.0 / CHROMA)) * c2) * pow_l, M_INV);
     }
     let uu = m * cos(hue);
     let vv = m * sin(hue);
@@ -288,7 +289,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (yy != 0.0) {
         Y = yv;
         X = yv * xy / yy;
-        Z = yv * (1.0 - (xy + yy)) / yy;
+        Z = (1.0 - ((x1 + x0) / x2)) * yv / yy;
     }
     let rgb = apply_out(X, Y, Z);
     image[i] = vec4<f32>(rgb.x, rgb.y, rgb.z, hsb.w);
@@ -336,10 +337,11 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a2 = 0.0;
     var a3 = 0.0;
     if (abs(det) > 4.0 * bitcast<f32>(0x34000000u)) {
-        let i0 = s3 / det;
-        let i1 = -s1 / det;
-        let i2 = -s2 / det;
-        let i3 = s0 / det;
+        let reciprocal = 1.0 / det;
+        let i0 = s3 * reciprocal;
+        let i1 = -(s1 * reciprocal);
+        let i2 = -(s2 * reciprocal);
+        let i3 = s0 * reciprocal;
         a0 = q.x * i0 + q.y * i1;
         a1 = q.x * i2 + q.y * i3;
         a2 = q.z * i0 + q.w * i1;
@@ -356,7 +358,8 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
     // `a` replaces the covariance and `b` replaces the copied coefficient.
     // Both were read into registers above, and nothing later reads the old values.
     cov[i] = vec4<f32>(a0, a1, a2, a3);
-    coeff[i] = vec4<f32>((t0 - a0 * u) - a1 * v, (t1 - a2 * u) - a3 * v, 0.0, 0.0);
+    let b0 = select(u * (1.0 - a0) - a1 * v, (t0 - a1 * v) - a0 * u, dim.flags != 0u);
+    coeff[i] = vec4<f32>(b0, t1 - (a2 * u + a3 * v), 0.0, 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -367,10 +370,10 @@ fn pre_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = uv[i].y;
     let a = abuf[i];
     let b = bbuf[i];
-    let cv0 = (a.x * u + a.y * v) + b.x;
-    let cv1 = (a.z * u + a.w * v) + b.y;
+    let delta0 = ((a.x * u + b.x) - u) + a.y * v;
+    let delta1 = ((a.z * u + b.y) + a.w * v) - v;
     let w = satweight(pack[i].x - params.sat_shift);
-    uv[i] = vec4<f32>(w * (cv0 - u) + u, w * (cv1 - v) + v, 0.0, 0.0);
+    uv[i] = vec4<f32>(delta0 * w + u, delta1 * w + v, 0.0, 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -404,11 +407,11 @@ fn guide_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = uv[i].y;
     let a = abuf[i];
     let b = bbuf[i];
-    let cv0 = (a.x * u + a.y * v) + b.x;
+    let cv0 = (a.x * u + a.y * v) + (b.x - 1.0);
     let cv1 = (a.z * u + a.w * v) + b.y;
     let sat = pack[i].x;
     let c = corr[i];
-    let wy = 1.0 + (cv0 - 1.0) * satweight(sat - params.sat_shift);
+    let wy = 1.0 + cv0 * satweight(sat - params.sat_shift);
     var grad = pack[i].w;
     if (grad >= 0.0) { if (grad > 1.0) { grad = 1.0; } } else { grad = 0.0; }
     let bz = (cv1 * (1.0 - grad)) * satweight(sat - params.bright_shift);

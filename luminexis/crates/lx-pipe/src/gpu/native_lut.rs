@@ -1,11 +1,6 @@
-//! Serial native-Rust adjustment LUTs for colorequal.
-//!
-//! The port's `commit_params` calls the compiled-C `lx_colorequal_luts` (OpenMP
-//! inlined into one translation unit). ADR-002 keeps that binary test-only.
-//! This is the same radial-basis solve transcribed as a serial loop: Cholesky
-//! of A'A, then the cosine kernel. The OpenMP outlining is what moves the
-//! tables by about a ulp; the pixel twin uploads these tables.
-
+//! Legacy serial adjustment LUT reference, retained for the historical delta gate.
+//! The GPU uploads the CPU port's exact native commit tables.
+//! Gaussian coefficients and saturation weights follow the Phase B arithmetic.
 const NODES: usize = 8;
 const LUT_ELEM: usize = 512;
 const M_PI_F: f32 = 3.14159265358979323846;
@@ -25,11 +20,9 @@ fn expf_r(x: f32) -> f32 { unsafe { expf(x) } }
 #[link(name = "ucrt")]
 unsafe extern "C" {
     fn powf(x: f32, y: f32) -> f32;
-    fn exp2f(x: f32) -> f32;
 }
 
 pub fn powf_ucrt(x: f32, y: f32) -> f32 { unsafe { powf(x, y) } }
-pub fn exp2f_ucrt(x: f32) -> f32 { unsafe { exp2f(x) } }
 fn cosf_r(x: f32) -> f32 { unsafe { cosf(x) } }
 fn sqrtf_r(x: f32) -> f32 { unsafe { sqrtf(x) } }
 fn ceilf_r(x: f32) -> f32 { unsafe { ceilf(x) } }
@@ -195,13 +188,13 @@ pub fn gauss_coeffs(sigma: f32) -> [f32; 8] {
     let ema2 = expf_r(-2.0 * alpha);
     let b1 = -2.0 * ema;
     let b2 = ema2;
-    let k = (1.0 - ema) * (1.0 - ema) / (1.0 + (2.0 * alpha * ema) - ema2);
+    let k = (1.0 - ema) * (1.0 - ema) / (-((-2.0 * alpha) * ema) - ema2 + 1.0);
     let a0 = k;
-    let a1 = k * (alpha - 1.0) * ema;
-    let a2 = k * (alpha + 1.0) * ema;
+    let a1 = k * ((alpha - 1.0) * ema);
+    let a2 = k * ((alpha + 1.0) * ema);
     let a3 = -k * ema2;
-    let coefp = (a0 + a1) / (1.0 + b1 + b2);
-    let coefn = (a2 + a3) / (1.0 + b1 + b2);
+    let coefp = (a0 + a1) / (b1 + (1.0 + b2));
+    let coefn = (a2 + a3) / (b1 + (1.0 + b2));
     [a0, a1, a2, a3, b1, b2, coefp, coefn]
 }
 
@@ -214,10 +207,10 @@ pub fn satweights(contrast: f32) -> Vec<f32> {
     const SAT: i32 = 4096;
     let n = (2 * SAT + 1) as usize;
     let mut w = vec![0.0f32; n];
-    let factor = -60.0 - 40.0 * (contrast as f64);
+    let factor = (-60.0 - 40.0 * (contrast as f64)) * (0.5 / SAT as f64);
     for i in -SAT..=SAT {
-        let val = 0.5 / (SAT as f64) * (i as f64);
-        w[(i + SAT) as usize] = (1.0 / (1.0 + unsafe { exp(factor * val) })) as f32;
+        let val = factor * i as f64;
+        w[(i + SAT) as usize] = (1.0 / (1.0 + unsafe { exp(val) })) as f32;
     }
     w
 }

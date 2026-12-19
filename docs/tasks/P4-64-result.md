@@ -54,3 +54,37 @@ Aggregate CPU/GPU max absolute error was `1.118183136e-4`; the failing metric wa
 ### S — timing
 
 Not run, per the stop-at-first-failure instruction. No benchmark scratch was recreated and no timing comparison against darktable's 297 ms OpenCL reference was collected.
+
+## Phase G (Sol)
+
+**Verdict: GPU parity passes (15/15 twins); speed preserved against the current-pipeline shader baseline.** The historical P4-23 absolute timings were not reproduced on the current pipeline, including with the old shaders.
+
+### Arithmetic port
+
+- The twin now uploads the native CPU commit's three adjustment tables and its deterministic 32-chunk gamut reduction. The duplicate synthetic commit is removed. The existing independent legacy LUT comparison remains in place with its original ceilings.
+- WGSL follows the CPU's reciprocal white and filtered/unfiltered brightness associations, folded hue coordinate, inverse lightness power, gamut boundary chroma association and XYZ reconstruction from the sum of unnormalised xy numerators.
+- Guided regression uses the determinant reciprocal and the distinct prefilter/guide intercepts and blend associations; Scharr pairs corners before subtraction. Scaled radii, Gaussian coefficients and saturation weights follow Phase B.
+- Both shared-memory and global-memory Gaussian loops pair input with feedback for the four-channel recurrence and first general lane. The second general lane groups its input and feedback sums. The chunk, warmup and band schedule is unchanged. GPU transcendental intrinsics and the existing approximate chunk warmup remain in use.
+
+### Parity
+
+- Requested targeted command: cargo test -p lx-pipe --test gpu_twin --offline -- --test-threads=1 colorequal — PASS (1/1).
+- Full command: cargo test -p lx-pipe --test gpu_twin --offline -- --test-threads=1 --nocapture — PASS (15/15, 408.90 s). No test or ceiling edits.
+- CPU/GPU aggregate max absolute error 1.118183136e-4, p99.9 1.823902130e-5, dE×100 max 0.3794951141 (Canon R6 corpus), p99.9 zero. The original maximum ceiling is 0.35795033 + 0.05 = 0.40795033; Phase C had measured 0.4270973 on D750.
+- GPU versus darktable fixture aggregate dE×100 max 0.3579503298, p99.9 zero. Max absolute error 1.118183136e-4.
+- The historical independent LUT comparison gives sat 2.294779e-6, hue 5.602837e-6 and brightness 1.072884e-6, inside its original limits. Shipping uploads use the exact CPU commit tables.
+
+### Timing
+
+RTX 4090, Vulkan, GPU timestamp p50 for the five colour-touch runs of cargo run -p lx-pipe --release --offline --example gpu_bench. The first invocation failed to import D750 using the existing temporary scratch; retrying with fresh scratch under target succeeded. A second corrected run and an A/B comparison were completed. For the A/B only the old WGSL arithmetic was temporarily restored; the current CPU commit, Gaussian coefficients, and pipeline were held fixed. The corrected shaders were restored and rebuilt for the final timing.
+
+| Camera | P4-23 Fit / full (ms) | Old WGSL, current pipe Fit / full (ms) | Phase G final Fit / full (ms) |
+|---|---:|---:|---:|
+| D750 | 4.082 / 62.782 | 8.266 / 80.464 | 8.701 / 82.229 |
+| Z6 II | 4.065 / 63.037 | 8.194 / 82.358 | 8.063 / 82.524 |
+| Leica M10 | 4.314 / 60.932 | 8.095 / 81.079 | 8.201 / 79.374 |
+| Canon R6 | 4.084 / 51.510 | 8.139 / 68.772 | 8.022 / 69.936 |
+
+The first corrected run measured 7.850–8.422 ms Fit and 69.704–82.294 ms full. The final run is comparable to the old shaders on the current pipeline. Full-resolution colorequal is approximately 3.6–4.2× faster than the 297 ms darktable OpenCL reference. The absolute historical 4.1 ms and 52–63 ms figures remain unmet by both shader versions on this pipeline.
+
+Logs: P4-64-gpu-twin.log, P4-64-gpu-bench.log (initial failure), P4-64-gpu-bench-retry.log, P4-64-gpu-bench-baseline.log, P4-64-gpu-bench-final.log. The four benchmark corpus copies have identical SHA-256 before the full suite and after the benchmarks. Original photographs were not opened or modified. All Cargo invocations were offline; no git operations were performed.

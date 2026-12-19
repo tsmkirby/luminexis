@@ -153,7 +153,11 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     for (var i = begin; i < end; i++) {
         let p = load_src(line, i, vertical);
         let xc = clamp4(p);
-        let yc = (a0 * xc) + (a1 * xp) - (b1 * yp) - (b2 * yb);
+        var yc = (a0 * xc - b1 * yp) + (a1 * xp - b2 * yb);
+        // Lane one of the general two-channel CPU recurrence groups sums.
+        if (op.chan_mask == 3u) {
+            yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
+        }
         xp = xc * keep + xp * (vec4<f32>(1.0) - keep);
         yb = yp;
         yp = yc * keep + yp * (vec4<f32>(1.0) - keep);
@@ -181,7 +185,10 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     loop {
         let p = load_src(line, i, vertical);
         let xc = clamp4(p);
-        let y = (a2 * xn) + (a3 * xa) - (b1 * yn) - (b2 * ya);
+        var y = (a2 * xn - b1 * yn) + (a3 * xa - b2 * ya);
+        if (op.chan_mask == 3u) {
+            y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
+        }
         xa = xn;
         xn = xc * keep + xn * (vec4<f32>(1.0) - keep);
         ya = yn;
@@ -245,7 +252,11 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     for (var i = begin; i < end; i++) {
         let p = tile[(i - begin) * 32u + lid];
         let xc = clamp4(p);
-        let yc = (a0 * xc) + (a1 * xp) - (b1 * yp) - (b2 * yb);
+        var yc = (a0 * xc - b1 * yp) + (a1 * xp - b2 * yb);
+        // Lane one of the general two-channel CPU recurrence groups sums.
+        if (op.chan_mask == 3u) {
+            yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
+        }
         xp = xc * keep + xp * (vec4<f32>(1.0) - keep);
         yb = yp;
         yp = yc * keep + yp * (vec4<f32>(1.0) - keep);
@@ -269,7 +280,10 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     loop {
         let p = tile[(i - begin) * 32u + lid];
         let xc = clamp4(p);
-        let y = (a2 * xn) + (a3 * xa) - (b1 * yn) - (b2 * ya);
+        var y = (a2 * xn - b1 * yn) + (a3 * xa - b2 * ya);
+        if (op.chan_mask == 3u) {
+            y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
+        }
         xa = xn;
         xn = xc * keep + xn * (vec4<f32>(1.0) - keep);
         ya = yn;

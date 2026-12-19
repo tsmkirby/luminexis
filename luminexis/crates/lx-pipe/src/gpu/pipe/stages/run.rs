@@ -2,7 +2,7 @@ use super::{AgxGpu, CbrGpu, CeGpu, DimGpu};
 use crate::gpu::pipe::GpuPipe;
 use lx_op_agx::{base_profile_of, create_matrices, Data as AgxData, Profile as AgxProfile};
 use lx_op_colorbalancergb::{Committed, Params as CbrParams, WorkProfile as CbrProfile};
-use lx_op_colorequal::{Data as CeData, Params as CeParams, Profile as CeProfile};
+use lx_op_colorequal::{Data as CeData, Profile as CeProfile};
 use lx_op_rgbcurve::WorkProfile as RgbProfile;
 
 const CAT_D50_TO_D65: [[f32; 4]; 4] = [
@@ -111,35 +111,6 @@ pub(super) fn pack_agx(data: &AgxData, pipe_work: &'static AgxProfile) -> AgxGpu
     }
 }
 
-pub(super) fn synthetic_ce(p: &CeParams, _profile: &CeProfile) -> CeData {
-    let mut max_brightness = 1.0f32;
-    for c in p.brightness {
-        max_brightness = if max_brightness > c { max_brightness } else { c };
-    }
-    let t = 5.0 * p.threshold;
-    CeData {
-        lut_saturation: [0.0; 512],
-        lut_hue: [0.0; 512],
-        lut_brightness: [0.0; 512],
-        gamut_lut: [0.0; 512],
-        lut_inited: false,
-        white_level: super::super::super::native_lut::exp2f_ucrt(p.white_level),
-        chroma_size: p.chroma_size,
-        chroma_feathering: super::super::super::native_lut::powf_ucrt(10.0, -5.0),
-        param_size: p.param_size,
-        param_feathering: super::super::super::native_lut::powf_ucrt(10.0, -6.0),
-        use_filter: p.use_filter != 0,
-        hue_shift: p.hue_shift,
-        threshold: -0.015 + 0.3 * (t * t),
-        max_brightness,
-        contrast: p.contrast,
-    }
-}
-
-pub(super) fn cat_input(matrix_in: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    mat_mul(&CAT_D50_TO_D65, matrix_in)
-}
-
 pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
     let input = mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
     let output = mat_mul(&profile.matrix_out, &CAT_D65_TO_D50);
@@ -159,8 +130,8 @@ pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
 }
 
 pub(super) fn ce_sigmas(data: &CeData, roi: f32) -> [f32; 5] {
-    let hue_sigma = (0.5 * data.chroma_size) * roi;
-    let par_sigma = (0.5 * data.param_size) * roi;
+    let hue_sigma = data.chroma_size * (0.5 * roi);
+    let par_sigma = data.param_size * (0.5 * roi);
     let sat_sigma = super::gmax(0.5, roi);
     let scharr_sigma = super::gmax(0.5, roi);
     let pre_scale = get_scaling(hue_sigma);
@@ -696,7 +667,7 @@ impl GpuPipe {
         self.plan.set_key(StageKey::ColorEqual, self.twins.keys[1]);
     }
 
-    /// Max abs of the three 512-entry adjustment tables, native serial solve versus the compiled-C LUTs.
+    /// Max abs of the three 512-entry adjustment tables, legacy serial solve versus the exact native commit LUTs. The GPU now uploads the latter.
     pub fn colorequal_lut_delta(params: &lx_op_colorequal::Params) -> [f32; 3] {
         let native = super::super::super::native_lut::native_adjustment_luts(
             params.saturation, params.hue, params.brightness, params.hue_shift, params.smoothing_hue,

@@ -4,14 +4,14 @@ pub(super) mod run;
 // What the CPU commit computes (LUTs, matrices, IIR coefficients) is uploaded.
 // The shaders do the per-pixel work and colorequal's guided filter.
 
-use super::super::native_lut::{self, native_adjustment_luts};
+use super::super::native_lut;
 use super::{build_stage, param_buffer, StagePipe};
 use crate::gpu::plan::{Plan, Stage};
 use bytemuck::Zeroable;
 use lx_op_agx::{commit_params as agx_commit, Params as AgxParamsIn, WORK_REC2020 as AGX_2020};
 use lx_op_basecurve::{commit_params as base_commit, Params as BaseParamsIn, NORM_NONE};
 use lx_op_colorbalancergb::{commit_params as cbr_commit, Params as CbrParamsIn, WorkProfile as CbrProfile};
-use lx_op_colorequal::{build_gamut_lut, Params as CeParamsIn, Profile as CeProfile, WORK_REC2020 as CE_2020};
+use lx_op_colorequal::{commit_params as ce_commit, Params as CeParamsIn, Profile as CeProfile, WORK_REC2020 as CE_2020};
 use lx_op_rgbcurve::{commit_curves, Params as RgbParamsIn, WorkProfile as RgbProfile};
 use lx_op_sharpen::{commit as sharpen_commit, Params as SharpParamsIn, MAXR};
 
@@ -517,15 +517,11 @@ impl Twins {
     }
 
     fn store_ce(&mut self, params: &CeParamsIn, profile: &CeProfile, roi: f32) {
-        let native = native_adjustment_luts(params.saturation, params.hue, params.brightness, params.hue_shift, params.smoothing_hue);
-        let mut data = run::synthetic_ce(params, profile);
-        let input = run::cat_input(&profile.matrix_in);
-        build_gamut_lut(&input, &mut data.gamut_lut);
-        data.lut_inited = true;
+        let data = ce_commit(params, Some(profile));
         let mut table = Vec::with_capacity(2048);
-        table.extend_from_slice(&native[0]);
-        table.extend_from_slice(&native[1]);
-        table.extend_from_slice(&native[2]);
+        table.extend_from_slice(&data.lut_saturation);
+        table.extend_from_slice(&data.lut_hue);
+        table.extend_from_slice(&data.lut_brightness);
         table.extend_from_slice(&data.gamut_lut);
         self.ce_table = table;
         self.ce_weight = native_lut::satweights(data.contrast);
@@ -534,8 +530,8 @@ impl Twins {
         self.ce_sigma = run::ce_sigmas(&data, roi);
         self.eps_pre = data.chroma_feathering;
         self.eps_guide = data.param_feathering;
-        self.hue_sigma = (0.5 * data.chroma_size) * roi;
-        self.par_sigma = (0.5 * data.param_size) * roi;
+        self.hue_sigma = data.chroma_size * (0.5 * roi);
+        self.par_sigma = data.param_size * (0.5 * roi);
         let mut parts = vec![
             params.threshold.to_bits(),
             params.smoothing_hue.to_bits(),
