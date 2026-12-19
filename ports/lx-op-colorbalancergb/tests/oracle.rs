@@ -268,8 +268,8 @@ fn p462_gate1_committed_piece_tolerance_zero() {
         // immediately after it (type, matrix_in, matrix_out).
         assert_eq!(piece.len(), 2500, "{name}: unexpected snapshot size");
         let profile = WorkProfile {
-            matrix_in: matrix9_at(&piece, 2268),
-            matrix_out: matrix9_at(&piece, 2304),
+            matrix_in: matrix9_at(&piece, 2268, 16),
+            matrix_out: matrix9_at(&piece, 2332, 16),
         };
         let committed = lx_op_colorbalancergb::commit_params(&params, &profile);
         let mut actual = Vec::new();
@@ -358,8 +358,8 @@ fn p462_gate2_pixels_tolerance_zero() {
         let params = params_from_blob(&fs::read(case.join("params.bin")).unwrap());
         let piece = fs::read(case.join("piece.bin")).unwrap();
         let profile = WorkProfile {
-            matrix_in: matrix9_at(&piece, 2268),
-            matrix_out: matrix9_at(&piece, 2304),
+            matrix_in: matrix9_at(&piece, 2268, 16),
+            matrix_out: matrix9_at(&piece, 2332, 16),
         };
         let got = process(&input, w, h, &params, &profile);
         let residual = residual(&got, &expected);
@@ -451,14 +451,15 @@ fn params_from_blob(bytes: &[u8]) -> Params {
     }
 }
 
-fn matrix9_at(bytes: &[u8], offset: usize) -> [[f32; 3]; 3] {
+fn matrix9_at(bytes: &[u8], offset: usize, row_stride: usize) -> [[f32; 3]; 3] {
     let mut m = [[0.0; 3]; 3];
-    for i in 0..9 {
-        m[i / 3][i % 3] = f32::from_le_bytes(
-            bytes[offset + i * 4..offset + i * 4 + 4]
-                .try_into()
-                .unwrap(),
-        );
+    for row in 0..3 {
+        for col in 0..3 {
+            let at = offset + row * row_stride + col * 4;
+            m[row][col] = f32::from_le_bytes(
+                bytes[at..at + 4].try_into().unwrap(),
+            );
+        }
     }
     m
 }

@@ -1,4 +1,4 @@
-﻿# P4-62 result
+# P4-62 result
 
 ## Step 1 (Luna)
 
@@ -256,3 +256,59 @@ A temporary LUT dump compared the port and fixture at byte 216. With the existin
 | zero-grey-fulcrum | 0 | 0 | 0 |
 | zero-mask-fulcrum | 2.542303955e3 | 39 | 54 |
 
+## Step 3b (profile decoder correction)
+
+Corrected only the P4-62 test harness profile decoder in `tests/oracle.rs`. The normalized snapshot stores each profile matrix as a 4x4 `f32` array: `matrix_in` begins at byte 2268 and `matrix_out` at byte 2332. The decoder now reads the top-left 3x3 with a 16-byte row stride for both matrices. No port source or tolerance changed.
+
+Ran `cargo test --release --offline` with `LX_THREADS=1` and with `LX_THREADS` unset. Both runs reported identical P4-62 Gate 1 and Gate 2 results and exited 101: both zero-tolerance P4-62 gates fail, as does the retained `oracle_cases_max_abs_error_le_1e_5` test.
+
+### Gate 1: committed data (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 1.001358032e-5 | 388 | 14 |
+| defaults | 2.793967724e-9 | 379 | 178 |
+| hue-ring-minus180 | 2.384185791e-7 | 380 | 34 |
+| hue-ring-plus180 | 2.384185791e-7 | 380 | 34 |
+| jz-opencl-alpha | 5.531311035e-5 | 266 | 156 |
+| jz-rec709-gamut | 3.814697266e-5 | 254 | 185 |
+| jz-saturation-limits | 5.531311035e-5 | 266 | 156 |
+| jz-signed-hdr-alpha | 5.531311035e-5 | 266 | 156 |
+| roi-base | 2.793967724e-9 | 379 | 178 |
+| roi-offset-scale | 2.793967724e-9 | 379 | 178 |
+| singular-midtone-power | NaN | 380 | 16 |
+| special-inputs | 2.793967724e-9 | 379 | 178 |
+| ucs-opencl-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-rec709-gamut | 6.344635040e-9 | 377 | 45 |
+| ucs-saturation-limits | 2.793967724e-9 | 379 | 178 |
+| ucs-signed-hdr-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-zero-brilliance | 2.793967724e-9 | 379 | 178 |
+| white-ev-high | 2.793967724e-9 | 379 | 178 |
+| white-ev-low | 2.793967724e-9 | 379 | 178 |
+| zero-grey-fulcrum | 2.793967724e-9 | 379 | 178 |
+| zero-mask-fulcrum | 2.793967724e-9 | 379 | 178 |
+
+### Gate 2: CPU pixels (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 5.548277760e8 | 326 | 2918 |
+| defaults | 2.145767212e-5 | 441072 | 29134 |
+| hue-ring-minus180 | 3.814697266e-6 | 12 | 22 |
+| hue-ring-plus180 | 3.814697266e-6 | 12 | 22 |
+| jz-rec709-gamut | 4.257202148e-3 | 12 | 48 |
+| jz-saturation-limits | 1.499652863e-4 | 24 | 49 |
+| jz-signed-hdr-alpha | 2.308011055e-3 | 18 | 48 |
+| roi-base | 1.490116119e-6 | 16 | 14 |
+| roi-offset-scale | 1.490116119e-6 | 16 | 14 |
+| singular-midtone-power | 0 | 0 | 0 |
+| ucs-rec709-gamut | 2.080000000e2 | 23 | 48 |
+| ucs-saturation-limits | 1.824000000e3 | 17 | 44 |
+| ucs-signed-hdr-alpha | 2.365112305e-4 | 35 | 49 |
+| ucs-zero-brilliance | 2.549693248e-19 | 34 | 42 |
+| white-ev-high | 3.051757812e-4 | 31 | 44 |
+| white-ev-low | 6.150000000e1 | 34 | 50 |
+| zero-grey-fulcrum | 0 | 0 | 0 |
+| zero-mask-fulcrum | 2.365112305e-4 | 35 | 49 |
+
+Stopped after the two requested test runs. No git commands were run.
