@@ -1,4 +1,4 @@
-// Base curve twin, exposure fusion off. The LUT and the unbounded fit are the CPU commit.
+// Base curve pointwise and exposure-bracket stages. The LUT and unbounded fit are the CPU commit.
 
 struct BaseParams {
     width: u32,
@@ -6,7 +6,7 @@ struct BaseParams {
     stride: u32,
     preserve: u32,
     legacy: u32,
-    pad0: u32,
+    mul: f32,
     y0: f32,
     y1: f32,
     y2: f32,
@@ -89,4 +89,36 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         ratio = curve_of(lum) / lum;
     }
     dst[i] = vec4<f32>(fmax0(ratio * p.x), fmax0(ratio * p.y), fmax0(ratio * p.z), p.w);
+}
+
+// Refine the hardware quotient: its approximation can move a feature weight
+// across a fast-exponential bit boundary. The residual is computed by FMA.
+fn fusion_div(a: f32,b: f32) -> f32 {
+    let q = a/b;
+    return q + fma(-q,b,a)/b;
+}
+
+// Fusion uses the same committed curve with a bracket multiplier and stores
+// the saturation/exposure feature in the fourth lane (basecurve.cl:40-135).
+@compute @workgroup_size(16, 16, 1)
+fn fusion_curve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    let p = src[gid.y * params.stride + gid.x];
+    let mul = params.mul;
+    var rgb: vec3<f32>;
+    if (params.legacy != 0u) {
+        rgb = vec3<f32>(fmax0(curve_of(mul*p.x)), fmax0(curve_of(mul*p.y)), fmax0(curve_of(mul*p.z)));
+    } else {
+        let lum = mul * rgb_norm(p);
+        var ratio = 1.0;
+        if (lum > 0.0) { ratio = fusion_div(mul * curve_of(lum),lum); }
+        rgb = vec3<f32>(fmax0(ratio*p.x),fmax0(ratio*p.y),fmax0(ratio*p.z));
+    }
+    let hi = max(rgb.x, max(rgb.y, rgb.z));
+    let lo = min(rgb.x, min(rgb.y, rgb.z));
+    let sat = 0.1 + fusion_div(0.1 * (hi-lo),max(0.0001, hi));
+    let d = abs(rgb - vec3<f32>(0.54));
+    let v = max(d.x, max(d.y, d.z));
+    let e = 0.2 + bitcast<f32>(max(0, f2i((-v*v / 0.25) * 11401300.0 + 1065353216.0)));
+    dst[gid.y * params.width + gid.x] = vec4<f32>(rgb, sat*e);
 }

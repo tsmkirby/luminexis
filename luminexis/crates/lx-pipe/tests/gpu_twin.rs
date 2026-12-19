@@ -577,27 +577,55 @@ fn basecurve_twin_on_fixtures_and_corpus() {
     let mut agg = Agg::new();
     let mut vs = Agg::new();
     let mut pipe = pipe();
-    let mut skipped = 0u32;
+    let mut fusion_max = 0.0f32;
+    let mut fusion_ulp = 0u32;
+    let mut fusion_count = 0;
+    let mut fusion_worst = String::new();
     for meta in jsons("basecurve") {
         let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
         let params = base_params(&v["params"]);
-        if params.exposure_fusion != 0 {
-            skipped += 1;
-            continue;
-        }
         let (w, h) = (v["w"].as_u64().unwrap() as u32, v["h"].as_u64().unwrap() as u32);
         let input = read_f32(&sidecar(&meta, "in.f32"));
         let data = base_commit(&params);
         let mut cpu = vec![0.0; input.len()];
-        base_process(&data, &input, w as usize, h as usize, 1.0, 1.0, Some(&lx_op_basecurve::rec2020_profile()), &mut cpu);
-        let gpu = pipe.eval_basecurve(&input, w, h, &params).unwrap();
+        let scale = fnum(&v["roi_scale"]);
+        let iscale = fnum(&v["iscale"]);
+        base_process(&data, &input, w as usize, h as usize, scale, iscale, Some(&lx_op_basecurve::rec2020_profile()), &mut cpu);
+        let gpu = pipe.eval_basecurve_with_scale(&input, w, h, &params, scale, iscale).unwrap();
         let stem = meta.file_stem().unwrap().to_string_lossy().to_string();
+        if params.exposure_fusion != 0 {
+            let (mut abs, mut ulp) = (0.0f32, 0u32);
+            assert_eq!(cpu.len(), gpu.len());
+            for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
+                if i % 4 == 3 { assert_eq!(a.to_bits(), b.to_bits(), "{stem} alpha at {i}"); }
+                else {
+                    assert!(a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0, "{stem} RGB at {i}: {a} {b}");
+                    abs = abs.max((a-b).abs());
+                    let a_bits = if a == 0.0 { 0 } else { a.to_bits() };
+                    let b_bits = if b == 0.0 { 0 } else { b.to_bits() };
+                    ulp = ulp.max(a_bits.abs_diff(b_bits));
+                }
+            }
+            eprintln!("basecurve fusion {stem}: max_abs={abs:.9e} max_ulp={ulp}");
+            if abs > fusion_max {
+                fusion_max = abs;
+                fusion_worst = stem;
+            }
+            fusion_ulp = fusion_ulp.max(ulp);
+            fusion_count += 1;
+            continue;
+        }
         agg.fold(&format!("basecurve {stem}"), &compare_linear(&cpu, &gpu));
         if stem != "synthetic__duplicate-node-diagnostic" {
             vs.fold(&format!("basecurve vs-dt {stem}"), &compare_linear(&read_f32(&sidecar(&meta, "out.f32")), &gpu));
         }
     }
-    eprintln!("[lx-pipe gpu] basecurve skipped {skipped} exposure-fusion fixtures");
+    eprintln!("basecurve fusion aggregate {fusion_count} fixtures: max_abs={fusion_max:.9e} max_ulp={fusion_ulp} (worst abs {fusion_worst})");
+    assert!(fusion_count > 0);
+    // Proposed fusion-only ceiling: the refined GPU quotient still leaves
+    // native pow and feature-exp bit quantization errors through the pyramids.
+    // Near-zero cancellation makes maximum ULP unsuitable as an absolute gate.
+    assert!(fusion_max <= 2.0e-5, "basecurve fusion ceiling: {fusion_max:.9e}");
     let params = BaseParams::default();
     let data = base_commit(&params);
     for (name, image) in corpus_taps() {
@@ -608,6 +636,61 @@ fn basecurve_twin_on_fixtures_and_corpus() {
     }
     p417_ceiling(&agg, "basecurve", 3.051757812e-4, 7.629394531e-5, 3.693996966e-1, 0.0, 1.0e-5, 0.05);
     p417_ceiling(&vs, "basecurve vs darktable", 3.051757812e-4, 7.629394531e-5, 3.693996966e-1, 0.0, 1.0e-5, 0.05);
+}
+
+#[test]
+fn basecurve_fusion_graph_switches_and_updates() {
+    let meta = jsons("basecurve").into_iter().find(|p| p.file_stem().unwrap() == "synthetic__fusion-scale-0.125").unwrap();
+    let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+    let mut params = base_params(&v["params"]);
+    let (w,h) = (v["w"].as_u64().unwrap() as u32, v["h"].as_u64().unwrap() as u32);
+    let input = read_f32(&sidecar(&meta,"in.f32"));
+    let mut pipe = GpuPipe::new().unwrap();
+    pipe.upload_rgba(&input,w,h).unwrap();
+    for (fusion, stops, bias, scale) in [
+        (2,1.0,1.0,1.0), (2,0.5,1.0,1.0), (2,0.5,0.0,1.0),
+        (2,0.5,0.0,0.125), (0,0.5,0.0,0.125), (1,1.0,1.0,1.0),
+    ] {
+        params.exposure_fusion = fusion;
+        params.exposure_stops = stops;
+        params.exposure_bias = bias;
+        pipe.set_basecurve_with_scale(&params, scale, 1.0).unwrap();
+        assert!(pipe.run().unwrap().stages.contains(&Stage::BaseCurve));
+        let graph = pipe.read_basecurve().unwrap();
+        let expected = pipe.eval_basecurve_with_scale(&input,w,h,&params,scale,1.0).unwrap();
+        assert_same_bits("basecurve graph and standalone", &graph, &expected);
+    }
+}
+
+#[test]
+#[ignore = "full-resolution GPU timing harness"]
+fn basecurve_fixture_timing() {
+    use lx_pipe::gpu::Stage;
+    for meta in jsons("basecurve") {
+        let v: Value = serde_json::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        if v["full_resolution"].as_bool() != Some(true) { continue; }
+        let mut params = base_params(&v["params"]);
+        assert!(params.exposure_fusion > 0);
+        let (w,h) = (v["w"].as_u64().unwrap() as u32, v["h"].as_u64().unwrap() as u32);
+        let input = read_f32(&sidecar(&meta,"in.f32"));
+        let mut pipe = GpuPipe::new().unwrap();
+        pipe.set_memory_budget(8_000_000_000);
+        pipe.upload_rgba(&input,w,h).unwrap();
+        for fusion in [1,2] {
+            params.exposure_fusion = fusion;
+            let mut runs = Vec::new();
+            for run in 0..6 {
+                // Dirty the stage using alternating bias by one f32 ULP.
+                params.exposure_bias = f32::from_bits(1.0f32.to_bits() - (run%2));
+                pipe.set_basecurve(&params).unwrap();
+                let report = pipe.run().unwrap();
+                let ms = report.stage_gpu.iter().find(|(s,_)| *s == Stage::BaseCurve).unwrap().1.as_secs_f64()*1000.0;
+                if run != 0 { runs.push(ms); }
+            }
+            runs.sort_by(f64::total_cmp);
+            println!("{} {w}x{h} fusion={fusion}: p50 {:.3} ms, samples {runs:?}",meta.file_stem().unwrap().to_string_lossy(),runs[2]);
+        }
+    }
 }
 
 #[test]

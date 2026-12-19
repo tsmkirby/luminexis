@@ -95,6 +95,25 @@ fn main() {
                 println!("  filmic recon={reconstruction} p50 {:.3} ms",filmic_ms[2]);
             }
             pipe.disable_filmic();
+            let mut base = lx_op_basecurve::Params::default();
+            // Match the nonidentity neutral preset in P4-66-dt-timing.md.
+            base.basecurve_nodes[0] = 6;
+            for (node, (x,y)) in base.basecurve[0].iter_mut().zip([
+                (0.0,0.0),(0.005,0.0025),(0.15,0.3),(0.4,0.7),(0.75,0.95),(1.0,1.0),
+            ]) { *node = lx_op_basecurve::Node { x,y }; }
+            base.exposure_fusion = 2;
+            base.exposure_stops = 1.0;
+            let mut base_ms = Vec::new();
+            for run in 0..6 {
+                base.exposure_bias = f32::from_bits(1.0f32.to_bits() - (run%2));
+                pipe.set_basecurve(&base).unwrap();
+                let report = pipe.run().unwrap();
+                let elapsed = ms(report.stage_gpu.iter().find(|(s,_)| *s == Stage::BaseCurve).unwrap().1);
+                if run != 0 { base_ms.push(elapsed); }
+            }
+            base_ms.sort_by(f64::total_cmp);
+            println!("  basecurve fusion=2 p50 {:.3} ms",base_ms[2]);
+            pipe.set_basecurve(&lx_op_basecurve::Params::default()).unwrap();
             let peak = pipe.memory();
             pipe.reclaim_idle();
             let steady = pipe.memory();

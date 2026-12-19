@@ -25,7 +25,7 @@ Small owner-requested UI fixes are the exception.
 | AgX | exact | ✔ | gate met, **slow** | ✘ | P4-27 (Grok) |
 | colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
 | colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
-| Base curve | **exact 73/73 defined** | ✔ invariant 74/74 | ✔ non-fusion; fusion not twinned | ✔ off (GPU 0.69 vs dt 18 ms); ✘ fusion (CPU 2.9 s vs dt OpenCL 152 ms) | GPU fusion twin |
+| Base curve | **exact 73/73 defined** | ✔ invariant 74/74 | ✔ incl. fusion (≤ 2e-5) | ✔ GPU 0.69 vs dt 18 ms; fusion 19.7 vs 152 ms | **parity** |
 | Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✔ M10 7.1 ms vs dt 22; recon 158 vs 365 ms (Vulkan) | **parity** |
 | highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
 | toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
@@ -155,3 +155,8 @@ right-associated `r²+(g²+b²)`; the port reproduces the 32-way reference parti
 **darktable's own Base-curve fusion output therefore depends on its thread count** (1/2/4/8/16 threads differ from the
 32-thread captures). The duplicate-node fixture's RGB is undefined in darktable (CurveDataSample fails, the caller reads
 the unwritten table); its alpha and defined fields stay checked.
+
+**Base curve reached parity on 2026-12-19 (P4-66).** CPU bit-exact on all defined data and thread-invariant; GPU twin
+now covers exposure fusion (32 fixtures within a fusion-only 2e-5 absolute ceiling, error source: native pow and the
+quantised feature exponent propagating through the pyramids; alpha exact). GPU full res M10 fusion 19.7 ms vs
+darktable OpenCL 152 ms (D750 20.0, Z6 II 20.1, R6 16.7). Next: **toneequal as native Rust**.

@@ -605,7 +605,8 @@ impl GpuPipe {
         GpuMemory {
             image_bytes,
             auxiliary_bytes: self.aux_bytes + self.filmic.as_ref().map_or(0, |f| f.params.size()+f.trc.size())
-                + self.filmic_recon.as_ref().map_or(0, |r|r.auxiliary_bytes()),
+                + self.filmic_recon.as_ref().map_or(0, |r|r.auxiliary_bytes())
+                + self.twins.base_fusion_bytes(),
             pool_bytes: self.pool.allocated(),
             steady_bytes: self.pool.steady(),
             peak_pool_bytes: self.pool.peak(),
@@ -627,6 +628,7 @@ impl GpuPipe {
     /// Destroy idle buffers and wait until the device has released them.
     pub fn reclaim_idle(&mut self) {
         self.pool.drop_idle();
+        self.twins.release_base_fusion_workspace();
         self.core.wait();
         let _ = self.pool.poll_if_dropped();
     }
@@ -708,6 +710,7 @@ impl GpuPipe {
             return Ok(());
         }
         if let Some(old) = self.images.take() {
+            self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
         }
@@ -892,6 +895,11 @@ impl GpuPipe {
         if let Some((src, dst)) = self.bypass_pair(stage) {
             self.encode_copy(encoder, &src, &dst, begin, end);
             return;
+        }
+        if stage == Stage::BaseCurve {
+            let images = self.images.as_ref().expect("frame");
+            if self.twins.encode_base_fusion(&self.core.device,encoder,&images.exposure,images.base.as_ref().expect("basecurve output"),self.width,self.height,self.stride,
+                begin.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i)),end.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i))) { return; }
         }
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {

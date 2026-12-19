@@ -642,10 +642,13 @@ impl GpuPipe {
     }
 
     pub fn set_basecurve(&mut self, params: &lx_op_basecurve::Params) -> Result<(), crate::gpu::GpuError> {
-        if params.exposure_fusion != 0 {
-            return Err(crate::gpu::GpuError::Message("basecurve exposure fusion has no twin yet".into()));
-        }
-        self.twins.store_base(params);
+        self.set_basecurve_with_scale(params, 1.0, 1.0)
+    }
+
+    /// Set base curve using the scaled ROI geometry for the fusion pyramid.
+    pub fn set_basecurve_with_scale(&mut self, params: &lx_op_basecurve::Params, scale: f32, iscale: f32) -> Result<(), crate::gpu::GpuError> {
+        self.twins.store_base(params, scale, iscale);
+        self.twins.prepare_base_fusion(&self.core.device);
         self.engage(super::LIVE_BASE, StageKey::BaseCurve);
         self.plan.set_key(StageKey::BaseCurve, self.twins.keys[4]);
         Ok(())
@@ -736,12 +739,23 @@ impl GpuPipe {
     pub fn eval_basecurve(
         &mut self, rgba: &[f32], width: u32, height: u32, params: &lx_op_basecurve::Params,
     ) -> Result<Vec<f32>, crate::gpu::GpuError> {
-        if params.exposure_fusion != 0 {
-            return Err(crate::gpu::GpuError::Message("basecurve exposure fusion has no twin yet".into()));
-        }
-        self.twins.store_base(params);
+        self.eval_basecurve_with_scale(rgba, width, height, params, 1.0, 1.0)
+    }
+
+    /// Evaluate base curve with the fixture's ROI and input scales.
+    pub fn eval_basecurve_with_scale(
+        &mut self, rgba: &[f32], width: u32, height: u32, params: &lx_op_basecurve::Params, scale: f32, iscale: f32,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_base(params, scale, iscale);
+        self.twins.prepare_base_fusion(&self.core.device);
         let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
         self.twins.upload(&self.core.queue, width, height, stride);
+        if params.exposure_fusion != 0 {
+            let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("basecurve fusion eval") });
+            self.twins.encode_base_fusion(&self.core.device,&mut encoder,&src,&dst,width,height,stride,None,None);
+            self.core.queue.submit([encoder.finish()]);
+            return self.take_scratch(src,dst,bytes,width,height,stride);
+        }
         let group = bind_at(self.core.device.as_ref(), &self.twins.base.layout, &[
             (0, &src), (1, &dst), (2, &self.twins.base_lut), (3, &self.twins.base_params),
         ]);

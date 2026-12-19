@@ -1,3 +1,4 @@
+mod basecurve_fusion;
 pub(super) mod run;
 
 // WGSL twins for sharpen, colorequal, colorbalancergb, rgbcurve, basecurve and AgX.
@@ -75,7 +76,7 @@ struct BaseGpu {
     stride: u32,
     preserve: u32,
     legacy: u32,
-    pad0: u32,
+    mul: f32,
     y0: f32,
     y1: f32,
     y2: f32,
@@ -259,6 +260,9 @@ pub(super) struct Twins {
     rgb_gpu: RgbGpu,
     rgb_table: Vec<f32>,
     base_gpu: BaseGpu,
+    fusion: Option<basecurve_fusion::Fusion>,
+    multipliers: Vec<f32>,
+    base_radius: u32,
     base_table: Vec<f32>,
     agx_gpu: AgxGpu,
     ce_gpu: CeGpu,
@@ -358,6 +362,9 @@ impl Twins {
             rgb_gpu: RgbGpu::zeroed(),
             rgb_table,
             base_gpu: BaseGpu::zeroed(),
+            fusion: None,
+            multipliers: Vec::new(),
+            base_radius: 256,
             base_table,
             agx_gpu: AgxGpu::zeroed(),
             ce_gpu: CeGpu::zeroed(),
@@ -376,7 +383,7 @@ impl Twins {
         twins.store_sharpen(&SharpParamsIn::default(), 1.0, 1.0);
         twins.store_cbr(&CbrParamsIn::default(), &CbrProfile::linear_rec2020());
         twins.store_rgb(&RgbParamsIn::default(), &RgbProfile::default());
-        twins.store_base(&BaseParamsIn::default());
+        twins.store_base(&BaseParamsIn::default(), 1.0, 1.0);
         twins.store_agx(&AgxParamsIn::default(), AGX_2020);
         twins.store_ce(&default_ce(), &CE_2020, 1.0);
         twins.aux_bytes = aux;
@@ -490,7 +497,8 @@ impl Twins {
         ]);
     }
 
-    fn store_base(&mut self, params: &BaseParamsIn) {
+    fn store_base(&mut self, params: &BaseParamsIn, scale: f32, iscale: f32) {
+        self.base_radius = (256.0 * scale / iscale).ceil() as u32;
         let data = base_commit(params);
         self.base_table.clear();
         self.base_table.extend_from_slice(data.table.as_ref());
@@ -499,14 +507,47 @@ impl Twins {
             width: 0, height: 0, stride: 0,
             preserve: data.preserve_colors as u32,
             legacy: u32::from(data.preserve_colors == NORM_NONE),
-            pad0: 0,
+            mul: 1.0,
             y0: y[0], y1: y[1], y2: y[2],
             e0: data.unbounded_coeffs[0],
             e1: data.unbounded_coeffs[1],
             e2: data.unbounded_coeffs[2],
         };
-        self.keys[4] = mix(&[data.preserve_colors as u32, data.exposure_fusion as u32, data.unbounded_coeffs[0].to_bits()]);
-        let _ = data;
+        let mut key = vec![data.preserve_colors as u32, data.exposure_fusion as u32,
+            data.exposure_stops.to_bits(), data.exposure_bias.to_bits(), self.base_radius];
+        key.extend(data.unbounded_coeffs.map(f32::to_bits));
+        key.extend(data.table.iter().map(|v| v.to_bits()));
+        self.keys[4] = mix(&key);
+        self.multipliers.clear();
+        if data.exposure_fusion != 0 {
+            #[link(name = "ucrt")]
+            unsafe extern "C" { fn exp2f(x: f32) -> f32; }
+            let offset = (data.exposure_bias-1.0)*0.5*data.exposure_fusion as f32;
+            self.multipliers.extend((0..=data.exposure_fusion).map(|e| unsafe { exp2f((offset+e as f32)*data.exposure_stops) }));
+        }
+    }
+
+    pub(super) fn base_fusion_bytes(&self) -> u64 {
+        self.fusion.as_ref().map_or(0, |f| f.workspace_bytes())
+    }
+
+    pub(super) fn release_base_fusion_workspace(&self) {
+        if let Some(fusion) = &self.fusion { fusion.release_workspace(); }
+    }
+
+    pub(super) fn prepare_base_fusion(&mut self, device: &wgpu::Device) {
+        if self.multipliers.is_empty() { self.fusion = None; }
+        else if self.fusion.is_none() { self.fusion = Some(basecurve_fusion::Fusion::new(device)); }
+    }
+
+    pub(super) fn encode_base_fusion(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Buffer, dst: &wgpu::Buffer, width: u32, height: u32, stride: u32,
+        start: Option<(&wgpu::QuerySet,u32)>, end: Option<(&wgpu::QuerySet,u32)>) -> bool {
+        let Some(fusion) = &self.fusion else { return false; };
+        let mut base = self.base_gpu;
+        base.width=width; base.height=height; base.stride=stride;
+        fusion.encode(device,encoder,src,dst,&self.base_lut,base,&self.multipliers,self.base_radius,start,end);
+        true
     }
 
     fn store_agx(&mut self, params: &AgxParamsIn, pipe_work: &'static lx_op_agx::Profile) {
