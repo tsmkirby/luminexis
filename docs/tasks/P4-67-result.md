@@ -1,0 +1,49 @@
+﻿# P4-67 result — toneequal
+
+## Phase B (in progress)
+
+Baseline before source edits: `cargo test --offline --release -- --test-threads=1` with `LX_THREADS=1` passed 11/11 (oracle 4, oracle_pixels 3, residual 1, stability 1, thread_invariance 2). With LX_THREADS unset, oracle 4/4, oracle_pixels 3/3 and residual 1/1 reported PASS, but residual hung during process exit; retry reached oracle 4/4 and hung on exit. This is consistent with the existing load_gomp documentation about DLL detach. Logs are in the crate target directory. No tolerance or test changes.
+
+Shipped TU proof: `cref/build.py` reads the exact compile_commands.json entries, changes only output paths and adds optimized GIMPLE dumping. Toneequal `.text` byte-identical, 98,784 bytes SHA-256 `a64aaf88b4986746117c41b1c56f2b0e3e9374517983ced239e2d5423687ba23`. Gaussian `.text` also byte-identical, 30,688 bytes SHA-256 `c14c20ff09f6b1bef9fa63269c886ea2acc5868a616fdfa223d1e18dfe39f891`. Disassembly and GIMPLE under `cref/`.
+
+Swap 1 — `compute_correction_lut` / `lx_toneequal_correction_lut`: native Rust in `lut.rs`. Shipped GIMPLE 8087–8257 proves the reciprocal, folded offsets, distinct first exponent, and pairwise reduction; 29875–29897 proves sigma squared before doubling. The LX_THREADS=1 suite passed all 11 tests, exit 0. Unset: oracle 4/4, oracle_pixels 3/3, residual 1/1 reported PASS (residual exit hung); stability 1/1 and thread_invariance 2/2 passed in separate Cargo invocations, exit 0. The initial link attempt hit a locked baseline executable; a separate target directory resolved this. C remains linked for later functions.
+
+Baseline unset remaining tests were subsequently run directly from the original binaries, stability 1/1 and thread_invariance 2/2 both reported PASS. The latter hung after reporting its result. Thus all 11 baseline test bodies passed in both modes, but only the single-worker invocation returned normally.
+
+Swap 2 — `build_interpolation_matrix` public entry point: native Rust. Shipped commit GIMPLE 29761–29835 documents reciprocal `0.5/(sigma*sigma)`, opposite signed distances, first entry folded to 1.0. Both modes ran all 11 test bodies successfully (individual binaries used after Cargo exit hung); residual and stability binaries sometimes hang on exit. The C solve still builds its own matrix until the next swap.
+
+Swap 3 — `lx_toneequal_factors` (matrix + pseudo_solve, Cholesky and triangular passes) native. GIMPLE 9310–9425, 9858–9969 and 9548–9778 specify separate four-column, two-column and scalar-tail normal-equation trees; 10904–11210 and 11344–11352 specify horizontal four-lane reductions in decomposition/descent; object 7def–7dfc and 815b–816b confirm the `(0+2)+(1+3)` tree. Gate 1 passed all four tests. Both modes passed all 11 test bodies in `cref/gates.py native-phase-b3 solve`; stability (1) and residual (unset) reported success before an exit timeout, all others exited zero. Remaining C is the filter chain and Gaussian.
+
+Swap 4 — `fast_surface_blur`: native Rust orchestration (FGF:267–343 and shipped process GIMPLE 22762–23261), using the existing primitive entry points. Both modes passed all 11 test bodies, all binaries exit 0 (`fgf` logs). Primitive guided and EIGF calls still link C.
+
+Swap 5 — `quantize` native (GIMPLE 2381–2625, scalar log2/exp2 and hoisted reciprocal). Both modes 11/11, every test binary exit 0 (`quantize` logs).
+
+Swap 6 — `apply_linear_blending` native (GIMPLE 3395–3639, multiply/add then SSE max). Both modes 11/11; single-mode oracle_pixels reported PASS before an exit timeout, remaining binaries exited zero.
+
+Swap 7 — `apply_linear_blending_w_geomean` native (object 33d9–33ef, 3430–344a, scalar tail 3542). Intel Filmic RSQRT table, masked zero, exact Newton tree, 32 virtual OpenMP chunks. Both modes 11/11 all exits zero.
+
+Swap 8 — `interpolate_bilinear` native from specialized GIMPLE 12203–13550, reciprocal scale product hoisted and `(coord+1)-next` weight. All 11 test bodies pass both modes; unset residual pending exit at log collection.
+
+Swap 9 — `variance_analyse` native (GIMPLE 2908–3393; object 2abc–2ad7), existing Rust box mean plus packed reciprocal from Filmic/P4-43 table and scalar tail. Both modes 11/11, all exits zero.
+
+Swap 10 — `fast_eigf_surface_blur` native orchestration (EIGF:231–303 and GIMPLE 13571–14327). Temporarily exposed the C variance stages for separate swaps. Both modes 11/11, single-worker stability exit timed out after PASS; others exit zero.
+
+Swap 11 — masked `eigf_blending` native. Object 200–2b4 and 60d–697 show packed norm reciprocal, sqrt Newton, denominator product, packed reciprocal and `(image*a+avg_m)-avg_g*a`. Both modes 11/11; single stability exit timeout after PASS.
+
+Swap 12 — `eigf_blending_no_mask` native, object ec5–f3d and scalar GIMPLE 1313–2380, both reciprocal operations, `avg_g*(1-a)+image*a` and packed/scalar root. Both modes 11/11 all exits zero.
+
+Swap 13 — Gaussian mean blur native, adapted repository GPL-3.0-or-later colorequal `gauss.rs` with explicit per-lane bounds for EIGF. Gaussian TU identity established above. Coefficients and distinct general-lane/4c recurrences follow GIMPLE 2–2339, 2340–2540, 2909–3680. Both modes 11/11, unset stability exit timeout after PASS. Reused file and originating GPL license recorded here because edit scope excludes docs/THIRD_PARTY.md.
+
+Swap 14 — masked `eigf_variance_analysis` native, GIMPLE 3953–5098 (pack four statistics, min/max bounds, blur then variance and covariance subtraction). Both modes 11/11 all exits zero.
+
+Swap 15 — `eigf_variance_analysis_no_mask` native, GIMPLE 5099–5521 and 5521 onward, two-lane pack, bounds, blur and variance subtraction. Both modes 11/11 all exits zero. All arithmetic call sites are now Rust; remaining DLL setup and linkage removal next.
+
+## Phase B acceptance — PASS
+
+C reference moved from `src/gcc` to `cref/gcc`. The former build script is retained as historical reference in `cref/legacy-build.rs`, outside Cargo's build-script location. The C ABI declarations, box-mean bridge and OpenMP DLL setup have been removed. No existing test requires compilation of the reference. EIGF sigma and downsample geometry now use the actual scalar division in shipped GIMPLE 13643–13744. The native table helpers reuse `lx-op-filmicrgb/src/rcp_table.rs` (P4-43 Intel RCD table) and `rsqrt_table.rs` under the repository GPL-3.0-or-later license. The virtual 32-way partition preserves the oracle's vector/scalar lane selection independently of the Rust worker pool. UCRT math imports remain for exact scalar transcendental functions.
+
+Final fresh-target `cargo test --offline --release --manifest-path ports/lx-op-toneequal/Cargo.toml -- --nocapture --test-threads=1` returned exit 0 in each mode after C-link removal and formatting. Both runs: oracle 4/4, oracle_pixels 3/3, residual 1/1, stability 1/1, thread_invariance 2/2 (11/11). Gate 1 22/22 committed pieces and 80,001-entry LUTs at tolerance zero. Gate 2 22/22 captures, 2,030,200 RGBA lanes, tolerance zero. Zero-feathering residual 0/198,404 differing lanes in each mode; repeated stability and thread-invariance tests pass. The final logs are `cref/final-1.log` and `cref/final-unset.log`. No test source or tolerance changed.
+
+Linkage proof (`cref/native-linkage.log`): `ar t` on the fresh release rlib lists Rust metadata and six Rust codegen objects only. `nm -A` finds zero darktable or OpenMP/bridge symbol matches. `objdump -p` on the pixel-test executable shows Windows/UCRT imports and no darktable or libgomp library. Fresh target has no Gaussian, kernels or solve_like objects, `.lib` or `.dll` artifacts. Shipping `build.rs` is absent.
+
+The original and intermediate libgomp-backed runs sometimes hung after the harness reported success. A few early hung processes remained visible because Windows denied terminating them from a later sandbox command. The final native runs terminated normally without that dependency. No git commands, GUI windows or edits outside the permitted paths were used.

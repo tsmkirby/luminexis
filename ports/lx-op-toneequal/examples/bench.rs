@@ -1,4 +1,4 @@
-//! Timing for `lx-op-toneequal`.
+﻿//! Timing for `lx-op-toneequal`.
 //!
 //!     cargo run --release --example bench
 //!     cargo run --release --example bench -- 5976 3984
@@ -9,9 +9,8 @@
 //!
 //! One warm-up, then five timed runs; p50 of five is the middle sample.
 //!
-//! `LX_THREADS=1` forces the Rust kernels onto the caller. The compiled filter chain keeps
-//! darktable's own OpenMP team, so `OMP_NUM_THREADS` is the knob for that half; the default is the
-//! logical CPU count (see `native::load_gomp`).
+//! `LX_THREADS=1` forces the banded Rust kernels onto the caller. Guided filtering
+//! reproduces the capture's 32 virtual chunks independently of worker count.
 //!
 //! The case is the default EIGF parameters with a non-trivial curve (`midtones`/`highlights`/
 //! `blacks` moved), which is the expensive path: the estimator, the mask quantiser, the EIGF
@@ -109,3 +108,4 @@ fn main() {
         time_case("eigf", &eigf, 5976, 3984);
     }
 }
+

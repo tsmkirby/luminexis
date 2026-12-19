@@ -24,9 +24,7 @@
 //!
 //! No `rcpps` appears in any `box_mean` or `blur_vertical` body of the shipped object: the
 //! reciprocal is a real `divss`. So this function has an exact expression in Rust, and it is
-//! written here rather than compiled. That is the dividing line this port uses throughout —
-//! compiled where the compiler chose an approximation (`variance_analyse`, `eigf.h`), Rust where
-//! it did not.
+//! implemented here using that exact operation order.
 //!
 //! # The running sum
 //!
@@ -59,33 +57,6 @@ pub fn box_mean(buf: &mut [f32], height: usize, width: usize, ch: usize, radius:
         horizontal_pass(buf, height, width, ch, radius);
         vertical_pass(buf, height, width, ch, radius);
     }
-}
-
-/// The C-ABI `dt_box_mean`, so the compiled `variance_analyse` uses *this* implementation rather
-/// than a second copy compiled from `box_filters.cc`. `src/gcc/kernels.c` declares it and does not
-/// link the vendored `box_filters.cc`, which keeps one box mean in the build and makes the guided
-/// filter's input exactly the values this module's tests pin.
-///
-/// # Safety
-///
-/// `buf` must point at `width * height * ch` writable floats.
-#[no_mangle]
-pub unsafe extern "C" fn lx_te_dt_box_mean(
-    buf: *mut f32,
-    height: usize,
-    width: usize,
-    ch: u32,
-    radius: usize,
-    iterations: u32,
-) {
-    if buf.is_null() {
-        return;
-    }
-    let n = width * height * ch as usize;
-    // SAFETY: the caller guarantees `buf` has `n` writable floats, which the doc comment states
-    // and `src/gcc/kernels.c` passes straight through from darktable's own signature.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
-    box_mean(slice, height, width, ch as usize, radius, iterations);
 }
 
 /// `_store_scaled` as the shipped object lowers it: one scalar reciprocal, then a multiply per

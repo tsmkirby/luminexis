@@ -10,7 +10,7 @@
 //! - `fminf`/`fmaxf` are `minss`/`maxss`, whose unordered-result rule (return the second
 //!   operand) is *not* `f32::min`/`f32::max`, so [`minss`]/[`maxss`] spell it out;
 //! - `floorf` in `quantize` is inlined as truncate-then-step-down; it lives in
-//!   `guided.rs` because only the filters use it, and the filters are compiled from source.
+//!   `guided.rs` because only the filters use it.
 //!
 //! `expf`, `exp2f`, `log2f` and `powf` are called straight out of UCRT: Rust's `f32::exp`
 //! is a different polynomial and does not agree to the last bit, which the correction LUT would

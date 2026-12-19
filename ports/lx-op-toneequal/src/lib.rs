@@ -13,35 +13,13 @@
 //! capture stores the 320,128-byte committed piece, its 80,001-entry LUT, the RGBA input and the
 //! RGBA output.
 //!
-//! Before any Rust was written, every kernel on the path was read back from that DLL's
-//! disassembly and the constants were taken from its `.rdata`. The findings that changed the
-//! design are recorded at each module, and the two that decided the architecture are:
-//!
-//! 1. **The filter kernels divide through SSE approximations.** `rcpps` and `rsqrtps` appear at
-//!    `variance_analyse._omp_fn.0` `0x1f0ff3dac`, `eigf_blending._omp_fn.0` `0x1f0ff14f0` and
-//!    `:152d`, and `apply_linear_blending_w_geomean` `0x1f0ff46c9`. Those instructions are
-//!    12-bit approximations with no IEEE-defined result, so no Rust expression denotes what they
-//!    compute. `common/box_filters.cc`, `common/gaussian.c`, `common/fast_guided_filter.h` and
-//!    `common/eigf.h` are therefore compiled from the darktable source in one translation unit
-//!    with the same flags (`src/gcc/`), and called from Rust. This is the second use of that
-//!    pattern in the repo; `docs/tasks/P4-11-result.md` records the first and the measurement
-//!    that forced it.
-//! 2. **Everything whose arithmetic *is* exact is Rust.** The parameter block and its
-//!    introspection defaults, `legacy_params`, `commit_params`'s scalar assignments, the band
-//!    gains, `modify_roi_in`, the seven luminance estimators, the LUT lookup with its inlined
-//!    `roundf`, the mask-display path and the whole dispatch are Rust, so the module's logic is
-//!    readable and unit-testable independent of the compiler.
-//!
-//! # Thread invariance
-//!
-//! The compiled kernels keep darktable's own OpenMP structure, so their reduction order follows
-//! the OpenMP team width — darktable's own behaviour. The Rust kernels partition by geometry
-//! (`lx-par` bands), and no Rust kernel's arithmetic depends on which band a row lands in. The
-//! `thread_invariance` test pins the Rust half; the compiled half is compared against the same
-//! fixtures in both modes, which is the invariant that matters for parity.
+//! The native port follows the shipped lowering: GIMPLE and disassembly were
+//! recovered after proving byte-identical `.text` for the toneequal and Gaussian
+//! translation units. See `docs/tasks/P4-67-result.md` for the evidence and gates.
+//! Approximate SSE operations use the Intel hardware tables; virtual 32-worker
+//! chunks preserve the oracle's packed versus scalar remainder paths regardless
+//! of `LX_THREADS`. The original C reference is retained under `cref/gcc`.
 
-// `unsafe` is confined to `native.rs` (the C-ABI declarations for the compiled source) and to the
-// handful of call sites in `guided.rs`/`lut.rs`. Every other module is safe Rust.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod apply;
@@ -50,7 +28,8 @@ mod crt;
 pub mod guided;
 pub mod lut;
 pub mod mask;
-pub mod native;
+mod native;
+mod gauss;
 
 pub use apply::{apply_toneequalizer, display_luminance_mask, round_half_away};
 pub use boxfilter::box_mean;
@@ -363,8 +342,7 @@ impl Data {
 ///
 /// The scalar assignments are the DLL's own arithmetic: `blending / 100.0f` becomes a multiply by
 /// `0.01f` (`0x1f100dbd0`), `1.f / feathering` stays a `divss`, and both boosts are UCRT
-/// `exp2f` calls (`0x1f1005850-0x1f1005920`). The solve and the LUT are the compiled source, see
-/// `src/gcc/solve_like.c`.
+/// `exp2f` calls (`0x1f1005850-0x1f1005920`). The solve and LUT follow the shipped lowering in `lut.rs`.
 pub fn commit_params(p: &Params) -> Data {
     let mut d = Data::zeroed();
     d.method = p.method;
@@ -473,3 +451,4 @@ pub fn process(d: &Data, input: &[f32], output: &mut [f32], roi: &Roi) -> Result
     apply::apply_toneequalizer(input, &luminance, output, num_elem, &d.correction_lut);
     Ok(())
 }
+

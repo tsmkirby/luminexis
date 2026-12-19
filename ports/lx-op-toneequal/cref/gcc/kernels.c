@@ -130,3 +130,15 @@ void lx_te_gaussian_mean_blur(float *buf, int width, int height, int ch, float s
 {
   dt_gaussian_mean_blur(buf, width, height, ch, sigma);
 }
+
+/* Temporary primitive entry points while replacing the EIGF orchestration. */
+void lx_te_eigf_variance(const float *guide, const float *mask, float *out,
+                         size_t width, size_t height, float sigma)
+{
+  eigf_variance_analysis(guide, mask, out, width, height, sigma);
+}
+void lx_te_eigf_variance_no_mask(const float *guide, float *out,
+                                 size_t width, size_t height, float sigma)
+{
+  eigf_variance_analysis_no_mask(guide, out, width, height, sigma);
+}

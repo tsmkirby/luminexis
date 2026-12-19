@@ -25,11 +25,6 @@
 //! `linear_contrast` (`LUM:71-76`) is `MAX((pixel - fulcrum) * contrast + fulcrum, MIN_FLOAT)`,
 //! which the DLL spells as `subss; mulss; addss; maxss`, so a NaN becomes `MIN_FLOAT`.
 //!
-//! These functions are Rust rather than compiled source because every operation in them *is*
-//! exact — `sqrtss` is correctly rounded, the divisions are real `divss`, and `cbrtf` is a UCRT
-//! call — so there is no lowering to reproduce. That is the dividing line this port uses: source
-//! compiled where the compiler chose an approximation, Rust everywhere else.
-
 use crate::crt;
 use crate::{details, method, Error};
 use lx_par::par_bands_mut;

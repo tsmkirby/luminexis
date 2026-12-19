@@ -160,3 +160,9 @@ the unwritten table); its alpha and defined fields stay checked.
 now covers exposure fusion (32 fixtures within a fusion-only 2e-5 absolute ceiling, error source: native pow and the
 quantised feature exponent propagating through the pyramids; alpha exact). GPU full res M10 fusion 19.7 ms vs
 darktable OpenCL 152 ms (D750 20.0, Z6 II 20.1, R6 16.7). Next: **toneequal as native Rust**.
+
+**toneequal native Rust on 2026-12-19 (P4-67 Phase B, Sol at medium).** Every C function (commit solve, guided-filter
+chain, Gaussian) transcribed from the shipped lowering; shipped toneequal and gaussian TUs rebuild byte-identical; all
+11 tests pass in both thread modes (22 commit pieces/LUTs exact, 2,030,200 RGBA lanes at tolerance 0). The C moved
+to `cref/gcc` (test-only); `build.rs` and the libgomp import/delay-load links in lx-pipe and lx-app are gone, and no
+release binary references libgomp. Next for toneequal: GPU twin and darktable timing.

@@ -1,57 +1,17 @@
-//! The filter chain, called through to darktable's own sources.
+//! Native guided and exposure-independent guided filters from the shipped GCC lowering.
 //!
-//! # Why these are compiled and not written in Rust
-//!
-//! Every function here divides, and the s4 build turns those divisions into the SSE
-//! *approximations* with a single Newton step. The DLL shows it:
-//!
-//! | site | approximation | refinement |
-//! |---|---|---|
-//! | `variance_analyse._omp_fn.0` `0x1f0ff3dac` | `rcpps` | `(r + r) - r * (x * r)` |
-//! | `eigf_blending._omp_fn.0` `0x1f0ff14f0` | `rcpps` | same |
-//! | `eigf_blending._omp_fn.0` `0x1f0ff152d` | `rsqrtps` | `x*r`, `x*r*y`, `+3`, `*r`, `*0.5` |
-//! | `apply_linear_blending_w_geomean` `0x1f0ff46c9` | `rsqrtps` | same shape |
-//!
-//! `rcpps` and `rsqrtps` are documented to about 12 bits of mantissa. Their result is not an
-//! IEEE operation: it is a specific instruction's table lookup and interpolation on a specific
-//! microarchitecture, and the Newton step then amplifies whatever they returned, so the composed
-//! value depends on them bit for bit. Rust cannot emit either instruction on stable, and no Rust
-//! expression denotes their output. Transcribing would mean shipping a kernel that is close and
-//! claiming parity — the exact failure P4-11 recorded for `colorequal`, where a faithful
-//! transcription of `process` left every fixture differing in the last bits across the whole
-//! image.
-//!
-//! So the filters are not transcribed. The sources are copied under `src/gcc/`, compiled in one
-//! translation unit with the s4 flags (`src/gcc/kernels.c`, `build.rs`), and called from here. The
-//! wrappers in `src/gcc/kernels.c` add no arithmetic; they only give Rust a C-ABI name.
-//!
-//! The one filter primitive whose lowering *is* exact is `dt_box_mean`: the shipped object keeps a
-//! real `divss` reciprocal there rather than `rcpps`, so it lives in Rust (`src/boxfilter.rs`) and
-//! this module re-exports it. [`fast_clamp`] and [`quantize`]'s no-op branch are Rust for the same
-//! reason — `minss`/`maxss` and a copy are both exactly expressible.
-//!
-//! # Geometry the caller must respect
-//!
-//! Both surface blurs downsample by a fixed factor (`FGF:284-287`, `EIGF:242-249`); a height or
-//! width below it leaves a zero-sized temporary that the C then indexes. The Rust callers check
-//! that first and return `Error::DegenerateGeometry` (`docs/ports/toneequal.md`, hazard 1).
+//! The scalar and packed reciprocal/root paths retain the oracle's 32 static
+//! chunks. Packed lanes use the proven Intel lookup tables in `native.rs`.
+//! Box mean uses the separately rounded scalar reciprocal from `box_filters.cc`.
+//! Both fixed-downsample filters reject geometries that would produce empty buffers.
 
-use crate::native::{self, load_gomp};
+use crate::native::{oracle_chunks, packed_div, packed_sqrt};
 
 /// `dt_iop_guided_filter_blending_t` (`FGF:42-46`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blending {
     Linear,
     Geomean,
-}
-
-impl Blending {
-    fn code(self) -> i32 {
-        match self {
-            Blending::Linear => 0,
-            Blending::Geomean => 1,
-        }
-    }
 }
 
 /// `fast_clamp` (`FGF:85-91`): `fmaxf(fminf(value, top), bottom)`.
@@ -61,24 +21,46 @@ pub fn fast_clamp(value: f32, bottom: f32, top: f32) -> f32 {
 }
 
 /// `quantize` (`FGF:233-265`). `sampling == 0` is a copy; `1` is the whole-EV fast track.
-pub fn quantize(image: &[f32], out: &mut [f32], num_elem: usize, sampling: f32, clip_min: f32, clip_max: f32) {
+pub fn quantize(
+    image: &[f32],
+    out: &mut [f32],
+    num_elem: usize,
+    sampling: f32,
+    clip_min: f32,
+    clip_max: f32,
+) {
     if num_elem == 0 || image.len() < num_elem || out.len() < num_elem {
         return;
     }
     if sampling == 0.0 {
-        // The source copies; doing it here keeps the no-op path off the FFI boundary.
+        // The zero-sampling branch copies the input.
         out[..num_elem].copy_from_slice(&image[..num_elem]);
         return;
     }
-    load_gomp();
-    unsafe {
-        native::lx_te_quantize(image.as_ptr(), out.as_mut_ptr(), num_elem, sampling, clip_min, clip_max);
+    let reciprocal = 1.0 / sampling;
+    for k in 0..num_elem {
+        let log = crate::crt::log2(image[k]);
+        let exponent = if sampling == 1.0 {
+            log.floor()
+        } else {
+            (log * reciprocal).floor() * sampling
+        };
+        out[k] = crate::crt::maxss(
+            clip_min,
+            crate::crt::minss(clip_max, crate::crt::exp2(exponent)),
+        );
     }
 }
-
 /// `dt_box_mean` (`BOX:603-630`): the box mean the variance analysis uses, from this crate rather
 /// than a second compiled copy. See `boxfilter.rs` for why that is exact here.
-pub fn box_mean(buf: &mut [f32], height: usize, width: usize, ch: usize, radius: usize, iterations: u32) {
+pub fn box_mean(
+    buf: &mut [f32],
+    height: usize,
+    width: usize,
+    ch: usize,
+    radius: usize,
+    iterations: u32,
+) {
     crate::boxfilter::box_mean(buf, height, width, ch, radius, iterations);
 }
 
@@ -90,8 +72,7 @@ pub fn gaussian_mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sig
     if buf.len() < (width as usize * height as usize * ch as usize) {
         return;
     }
-    load_gomp();
-    unsafe { native::lx_te_gaussian_mean_blur(buf.as_mut_ptr(), width, height, ch, sigma) };
+    crate::gauss::blur(buf, width, height, ch, sigma, &[-1e9; 4], &[1e9; 4]);
 }
 
 /// `interpolate_bilinear` (`FGF:94-153`), `ch` lanes per pixel.
@@ -111,20 +92,32 @@ pub fn interpolate_bilinear(
     if input.len() < width_in * height_in * ch || output.len() < width_out * height_out * ch {
         return;
     }
-    load_gomp();
-    unsafe {
-        native::lx_te_interpolate_bilinear(
-            input.as_ptr(),
-            width_in,
-            height_in,
-            output.as_mut_ptr(),
-            width_out,
-            height_out,
-            ch,
-        );
+    // Shipped specialized resamplers, GIMPLE 12203–13550.
+    let scale_x = width_in as f32 * (1.0 / width_out as f32);
+    let scale_y = height_in as f32 * (1.0 / height_out as f32);
+    for i in 0..height_out {
+        let y = i as f32 * scale_y;
+        let yp = (y as usize).min(height_in - 1);
+        let yn = (y as usize + 1).min(height_in - 1);
+        let dy_next = yn as f32 - y;
+        let dy_prev = (y + 1.0) - yn as f32;
+        for j in 0..width_out {
+            let x = j as f32 * scale_x;
+            let xp = (x as usize).min(width_in - 1);
+            let xn = (x as usize + 1).min(width_in - 1);
+            let dx_next = xn as f32 - x;
+            let dx_prev = (x + 1.0) - xn as f32;
+            for c in 0..ch {
+                let nw = input[(yp * width_in + xp) * ch + c];
+                let ne = input[(yp * width_in + xn) * ch + c];
+                let sw = input[(yn * width_in + xp) * ch + c];
+                let se = input[(yn * width_in + xn) * ch + c];
+                output[(i * width_out + j) * ch + c] = dy_prev * (sw * dx_next + se * dx_prev)
+                    + dy_next * (nw * dx_next + ne * dx_prev);
+            }
+        }
     }
 }
-
 /// `variance_analyse` (`FGF:155-202`): the patch statistics behind `a` and `b`.
 pub fn variance_analyse(
     guide: &[f32],
@@ -138,27 +131,44 @@ pub fn variance_analyse(
     if width == 0 || height == 0 || ab.len() < width * height * 2 {
         return;
     }
-    load_gomp();
-    unsafe {
-        native::lx_te_variance_analyse(
-            guide.as_ptr(),
-            mask.as_ptr(),
-            ab.as_mut_ptr(),
-            width,
-            height,
-            radius as i32,
-            feathering,
-        );
+    let n = width * height;
+    if guide.len() < n || mask.len() < n {
+        return;
+    }
+    let mut input = vec![0.0; n * 4];
+    for k in 0..n {
+        let g = guide[k];
+        let m = mask[k];
+        input[4 * k..4 * k + 4].copy_from_slice(&[g, m, g * g, g * m]);
+    }
+    box_mean(&mut input, height, width, 4, radius, 1);
+    // GIMPLE 2908–3393, object 2abc–2ad7: packed Newton division,
+    // scalar final lane uses divss.
+    for range in oracle_chunks(n) {
+        let packed = range.len() / 2 * 2;
+        for (lane, k) in range.enumerate() {
+            let g = input[4 * k];
+            let m = input[4 * k + 1];
+            let d = crate::crt::maxss((input[4 * k + 2] + feathering) - g * g, 1e-15);
+            let cov = input[4 * k + 3] - g * m;
+            let a = if lane < packed {
+                packed_div(cov, d)
+            } else {
+                cov / d
+            };
+            ab[2 * k] = a;
+            ab[2 * k + 1] = m - a * g;
+        }
     }
 }
-
 /// `apply_linear_blending` (`FGF:206-216`).
 pub fn apply_linear_blending(image: &mut [f32], ab: &[f32], num_elem: usize) {
     if num_elem == 0 || image.len() < num_elem || ab.len() < num_elem * 2 {
         return;
     }
-    load_gomp();
-    unsafe { native::lx_te_apply_linear_blending(image.as_mut_ptr(), ab.as_ptr(), num_elem) };
+    for k in 0..num_elem {
+        image[k] = crate::crt::maxss(image[k] * ab[2 * k] + ab[2 * k + 1], crate::MIN_FLOAT);
+    }
 }
 
 /// `apply_linear_blending_w_geomean` (`FGF:220-232`).
@@ -166,8 +176,18 @@ pub fn apply_linear_blending_w_geomean(image: &mut [f32], ab: &[f32], num_elem: 
     if num_elem == 0 || image.len() < num_elem || ab.len() < num_elem * 2 {
         return;
     }
-    load_gomp();
-    unsafe { native::lx_te_apply_linear_blending_w_geomean(image.as_mut_ptr(), ab.as_ptr(), num_elem) };
+    for range in oracle_chunks(num_elem) {
+        let packed = range.len() / 2 * 2;
+        for (lane, k) in range.enumerate() {
+            let x = image[k]
+                * crate::crt::maxss(image[k] * ab[2 * k] + ab[2 * k + 1], crate::MIN_FLOAT);
+            image[k] = if lane < packed {
+                packed_sqrt(x)
+            } else {
+                x.sqrt()
+            };
+        }
+    }
 }
 
 /// `fast_surface_blur` (`FGF:267-343`), in place on a one-channel image.
@@ -183,7 +203,7 @@ pub fn fast_surface_blur(
     feathering: f32,
     iterations: i32,
     filter: Blending,
-    scale: f32,
+    _scale: f32,
     quantization: f32,
     quantize_min: f32,
     quantize_max: f32,
@@ -191,21 +211,37 @@ pub fn fast_surface_blur(
     if width < 4 || height < 4 || image.len() < width * height || iterations < 1 {
         return false;
     }
-    load_gomp();
-    unsafe {
-        native::lx_te_fast_surface_blur(
-            image.as_mut_ptr(),
-            width,
-            height,
-            radius as i32,
-            feathering,
-            iterations,
-            filter.code(),
-            scale,
+    // Shipped process GIMPLE 22762–23261.
+    let ds_width = (width as f32 * 0.25) as usize;
+    let ds_height = (height as f32 * 0.25) as usize;
+    let ds_radius = ((radius as f32 * 0.25) as usize).max(1);
+    let n = ds_width * ds_height;
+    let mut ds_image = vec![0.0; n];
+    let mut ds_mask = vec![0.0; n];
+    let mut ds_ab = vec![0.0; n * 2];
+    let mut ab = vec![0.0; width * height * 2];
+    interpolate_bilinear(image, width, height, &mut ds_image, ds_width, ds_height, 1);
+    for i in 0..iterations {
+        quantize(
+            &ds_image,
+            &mut ds_mask,
+            n,
             quantization,
             quantize_min,
             quantize_max,
         );
+        variance_analyse(
+            &ds_mask, &ds_image, &mut ds_ab, ds_width, ds_height, ds_radius, feathering,
+        );
+        box_mean(&mut ds_ab, ds_height, ds_width, 2, ds_radius, 1);
+        if i != iterations - 1 {
+            apply_linear_blending(&mut ds_image, &ds_ab, n);
+        }
+    }
+    interpolate_bilinear(&ds_ab, ds_width, ds_height, &mut ab, width, height, 2);
+    match filter {
+        Blending::Linear => apply_linear_blending(image, &ab, width * height),
+        Blending::Geomean => apply_linear_blending_w_geomean(image, &ab, width * height),
     }
     true
 }
@@ -224,7 +260,7 @@ pub fn fast_eigf_surface_blur(
     feathering: f32,
     iterations: i32,
     filter: Blending,
-    scale: f32,
+    _scale: f32,
     quantization: f32,
     quantize_min: f32,
     quantize_max: f32,
@@ -236,21 +272,154 @@ pub fn fast_eigf_surface_blur(
     if (height as f32) < scaling || (width as f32) < scaling {
         return false;
     }
-    load_gomp();
-    unsafe {
-        native::lx_te_fast_eigf_surface_blur(
-            image.as_mut_ptr(),
-            width,
-            height,
-            sigma,
-            feathering,
-            iterations,
-            filter.code(),
-            scale,
-            quantization,
-            quantize_min,
-            quantize_max,
-        );
+    let ds_sigma = crate::crt::maxss(sigma / scaling, 1.0);
+    let ds_width = (width as f32 / scaling) as usize;
+    let ds_height = (height as f32 / scaling) as usize;
+    let n = width * height;
+    let nd = ds_width * ds_height;
+    let mut mask = vec![0.0; n];
+    let mut ds_image = vec![0.0; nd];
+    let mut ds_mask = vec![0.0; nd];
+    let mut ds_av = vec![0.0; nd * 4];
+    let mut av = vec![0.0; n * 4];
+    for i in 0..iterations {
+        let blend = if i == iterations - 1 {
+            filter
+        } else {
+            Blending::Linear
+        };
+        interpolate_bilinear(image, width, height, &mut ds_image, ds_width, ds_height, 1);
+        if quantization != 0.0 {
+            quantize(
+                image,
+                &mut mask,
+                n,
+                quantization,
+                quantize_min,
+                quantize_max,
+            );
+            interpolate_bilinear(&mask, width, height, &mut ds_mask, ds_width, ds_height, 1);
+            eigf_variance(
+                &ds_mask, &ds_image, &mut ds_av, ds_width, ds_height, ds_sigma,
+            );
+            interpolate_bilinear(&ds_av, ds_width, ds_height, &mut av, width, height, 4);
+            eigf_blending(image, &mask, &av, n, blend, feathering);
+        } else {
+            eigf_variance_no_mask(&ds_image, &mut ds_av, ds_width, ds_height, ds_sigma);
+            interpolate_bilinear(&ds_av, ds_width, ds_height, &mut av, width, height, 2);
+            eigf_blending_no_mask(image, &av, n, blend, feathering);
+        }
     }
     true
+}
+
+fn eigf_blending(
+    image: &mut [f32],
+    mask: &[f32],
+    av: &[f32],
+    n: usize,
+    filter: Blending,
+    feathering: f32,
+) {
+    // Shipped eigf_blending._omp_fn.0, object 200–2b4 and 60d–697.
+    for range in oracle_chunks(n) {
+        let packed = range.len() / 2 * 2;
+        for (lane, k) in range.enumerate() {
+            let g = av[k * 4];
+            let m = av[k * 4 + 2];
+            let ng = crate::crt::maxss(g * image[k], 1e-6);
+            let nm = crate::crt::maxss(m * mask[k], 1e-6);
+            let a = if lane < packed {
+                packed_div(
+                    av[k * 4 + 3],
+                    packed_sqrt(ng * nm) * (packed_div(av[k * 4 + 1], ng) + feathering),
+                )
+            } else {
+                av[k * 4 + 3] / ((ng * nm).sqrt() * (av[k * 4 + 1] / ng + feathering))
+            };
+            let value = crate::crt::maxss((image[k] * a + m) - g * a, crate::MIN_FLOAT);
+            image[k] = match filter {
+                Blending::Linear => value,
+                Blending::Geomean if lane < packed => packed_sqrt(image[k] * value),
+                Blending::Geomean => (image[k] * value).sqrt(),
+            };
+        }
+    }
+}
+
+fn eigf_blending_no_mask(
+    image: &mut [f32],
+    av: &[f32],
+    n: usize,
+    filter: Blending,
+    feathering: f32,
+) {
+    // Shipped eigf_blending_no_mask._omp_fn.0, object ec5–f3d.
+    for range in oracle_chunks(n) {
+        let packed = range.len() / 2 * 2;
+        for (lane, k) in range.enumerate() {
+            let g = av[k * 2];
+            let ng = crate::crt::maxss(g * image[k], 1e-6);
+            let a = if lane < packed {
+                let v = packed_div(av[k * 2 + 1], ng);
+                packed_div(v, v + feathering)
+            } else {
+                let v = av[k * 2 + 1] / ng;
+                v / (v + feathering)
+            };
+            let value = crate::crt::maxss(g * (1.0 - a) + image[k] * a, crate::MIN_FLOAT);
+            image[k] = match filter {
+                Blending::Linear => value,
+                Blending::Geomean if lane < packed => packed_sqrt(image[k] * value),
+                Blending::Geomean => (image[k] * value).sqrt(),
+            };
+        }
+    }
+}
+
+fn eigf_variance(
+    guide: &[f32],
+    mask: &[f32],
+    out: &mut [f32],
+    width: usize,
+    height: usize,
+    sigma: f32,
+) {
+    let n = width * height;
+    let mut min = [1e7; 4];
+    let mut max = [0.0; 4];
+    for k in 0..n {
+        let g = guide[k];
+        let m = mask[k];
+        let values = [g, g * g, m, g * m];
+        out[4 * k..4 * k + 4].copy_from_slice(&values);
+        for c in 0..4 {
+            min[c] = crate::crt::minss(min[c], values[c]);
+            max[c] = crate::crt::maxss(max[c], values[c]);
+        }
+    }
+    crate::gauss::blur(out, width as i32, height as i32, 4, sigma, &min, &max);
+    for k in 0..n {
+        out[4 * k + 1] -= out[4 * k] * out[4 * k];
+        out[4 * k + 3] -= out[4 * k] * out[4 * k + 2];
+    }
+}
+
+fn eigf_variance_no_mask(guide: &[f32], out: &mut [f32], width: usize, height: usize, sigma: f32) {
+    let n = width * height;
+    let mut min = [1e7; 4];
+    let mut max = [0.0; 4];
+    for k in 0..n {
+        let g = guide[k];
+        let values = [g, g * g];
+        out[2 * k..2 * k + 2].copy_from_slice(&values);
+        for c in 0..2 {
+            min[c] = crate::crt::minss(min[c], values[c]);
+            max[c] = crate::crt::maxss(max[c], values[c]);
+        }
+    }
+    crate::gauss::blur(out, width as i32, height as i32, 2, sigma, &min, &max);
+    for k in 0..n {
+        out[2 * k + 1] -= out[2 * k] * out[2 * k];
+    }
 }

@@ -1,0 +1,23 @@
+﻿Archive: liblx_op_toneequal-7b45b1aeac2755c0.rlib Archive members:
+lib.rmeta
+lib.rmeta-link
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.0.rcgu.o
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.1.rcgu.o
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.2.rcgu.o
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.3.rcgu.o
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.4.rcgu.o
+lx_op_toneequal-7b45b1aeac2755c0.lx_op_toneequal.cbdb23543e39889b-cgu.5.rcgu.o
+Pixel-test imports:
+	DLL Name: bcryptprimitives.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: api-ms-win-crt-math-l1-1-0.dll
+	DLL Name: api-ms-win-crt-string-l1-1-0.dll
+	DLL Name: ntdll.dll
+	DLL Name: USERENV.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: VCRUNTIME140.dll
+	DLL Name: api-ms-win-crt-runtime-l1-1-0.dll
+	DLL Name: api-ms-win-crt-stdio-l1-1-0.dll
+	DLL Name: api-ms-win-crt-locale-l1-1-0.dll
+	DLL Name: api-ms-win-crt-heap-l1-1-0.dll
+Darktable/OpenMP symbol matches: 0 Native C build artifacts: 0

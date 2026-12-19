@@ -1,0 +1,145 @@
+﻿cargo :     Finished `release` profile [optimized] target(s) in 0.07s
+At line:2 char:311
++ ... LX_THREADS; cargo test --offline --release --manifest-path ports/lx-o ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.07s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+     Running unittests src\lib.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/641c7dd79f5f
+dd8e\out\lx_op_toneequal-641c7dd79f5fdd8e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\oracle.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/3d3a99e8c9787615\
+out\oracle-3d3a99e8c9787615.exe)
+
+running 4 tests
+test defaults_are_the_introspection_values ... defaults: nine zero bands, blending 5, smoothing sqrt(2), EIGF, NORM_2, one iteration
+ok
+test every_captured_piece_round_trips_the_ports_layout ... layout: 22 captured pieces round trip through the port's 320,128-byte layout
+ok
+test gate1_committed_piece_and_lut_are_bit_exact ... gate 1: 22/22 committed pieces and LUTs exact at tolerance 0
+  all-parameter-maxima: 8 factors + 10 slots + LUT(80001) exact | details 4 method 6 iterations 20 | blending 1 feathering 0.0001
+  all-parameter-minima: 8 factors + 10 slots + LUT(80001) exact | details 0 method 0 iterations 1 | blending 0.0001 feathering 100
+  bad-feathering-zero: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 1 | blending 0.049999997 feathering inf
+  basic-all-bound-min: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 1 | blending 0.049999997 feathering 1
+  basic-highlights-whites-max: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 1 | blending 0.049999997 feathering 1
+  basic-shadows-blacks-max: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 1 | blending 0.049999997 feathering 1
+  defaults: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 1 | blending 0.049999997 feathering 1
+  eigf-average: 8 factors + 10 slots + LUT(80001) exact | details 3 method 4 iterations 1 | blending 0.049999997 feathering 1
+  eigf-full-contrast: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 3 | blending 0.049999997 feathering 1
+  guided-average: 8 factors + 10 slots + LUT(80001) exact | details 1 method 4 iterations 1 | blending 0.049999997 feathering 1
+  guided-full-contrast: 8 factors + 10 slots + LUT(80001) exact | details 2 method 4 iterations 1 | blending 0.049999997 feathering 1
+  legacy-v1: no full_buffer_wh, so the captured radius 5 is only compared through the migration probe
+  legacy-v1: 8 factors + 10 slots + LUT(80001) exact | details 3 method 6 iterations 2 | blending 0.049999997 feathering 1
+  lut-boundaries-and-alpha: 8 factors + 10 slots + LUT(80001) exact | details 0 method 0 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method0: 8 factors + 10 slots + LUT(80001) exact | details 0 method 0 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method1: 8 factors + 10 slots + LUT(80001) exact | details 0 method 1 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method2: 8 factors + 10 slots + LUT(80001) exact | details 0 method 2 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method3: 8 factors + 10 slots + LUT(80001) exact | details 0 method 3 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method4: 8 factors + 10 slots + LUT(80001) exact | details 0 method 4 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method5: 8 factors + 10 slots + LUT(80001) exact | details 0 method 5 iterations 1 | blending 0.049999997 feathering 1
+  none-and-luminance-estimators_method6: 8 factors + 10 slots + LUT(80001) exact | details 0 method 6 iterations 1 | blending 0.049999997 feathering 1
+  radius-and-iteration-extremes: 8 factors + 10 slots + LUT(80001) exact | details 4 method 4 iterations 20 | blending 1 feathering 100
+  roi-tile-seam: 8 factors + 10 slots + LUT(80001) exact | details 2 method 4 iterations 3 | blending 0.099999994 feathering 0.1
+ok
+test legacy_v1_migrates_to_the_captured_v2_blob ... legacy: v1 -> v2 migration is byte exact and its commit reproduces the capture
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests\oracle_pixels.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/6ac011c488
+39dc17\out\oracle_pixels-6ac011c48839dc17.exe)
+
+running 3 tests
+test gate2_pixels_are_bit_exact ... gate 2: 22 captures, 2030200 RGBA lanes, tolerance 0
+  all-parameter-maxima: 257x193 details 4 method 6 iterations 20 radius 128 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  all-parameter-minima: 257x4 details 0 method 0 iterations 1 radius 0 | exact 4112 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 115 zero lanes of 4112
+  bad-feathering-zero: 257x193 details 4 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  basic-all-bound-min: 257x193 details 4 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  basic-highlights-whites-max: 257x193 details 4 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  basic-shadows-blacks-max: 257x193 details 4 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  defaults: 257x4 details 4 method 4 iterations 1 radius 5 | exact 4112 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 115 zero lanes of 4112
+  eigf-average: 257x193 details 3 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  eigf-full-contrast: 257x193 details 4 method 4 iterations 3 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  guided-average: 257x193 details 1 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  guided-full-contrast: 257x193 details 2 method 4 iterations 1 radius 5 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  legacy-v1: 257x4 details 3 method 6 iterations 2 radius 5 | exact 4112 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 115 zero lanes of 4112
+  lut-boundaries-and-alpha: 8x1 details 0 method 0 iterations 1 radius 0 | exact 32 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 4 zero lanes of 32
+  none-and-luminance-estimators_method0: 9x1 details 0 method 0 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method1: 9x1 details 0 method 1 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method2: 9x1 details 0 method 2 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method3: 9x1 details 0 method 3 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method4: 9x1 details 0 method 4 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method5: 9x1 details 0 method 5 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  none-and-luminance-estimators_method6: 9x1 details 0 method 6 iterations 1 radius 0 | exact 36 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 12 zero lanes of 36
+  radius-and-iteration-extremes: 257x193 details 4 method 4 iterations 20 radius 31 | exact 198404 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 5533 zero lanes of 198404
+  roi-tile-seam: 129x65 details 2 method 4 iterations 3 radius 5 | exact 33540 ulp<=1 0 ulp<=8 0 ulp>8 0 nonfinite-mismatch 0 | max 0 ULP, |d| 0.000e0
+      oracle holds 0 non-finite and 932 zero lanes of 33540
+ok
+test the_seam_hazard_is_structural_not_a_port_defect ... seam: full frame radius 5, a 48x32 window radius 1 — the same pixel cannot match, which is what the capture measured
+ok
+test the_tile_capture_is_the_full_frame_rectangle ... tile: the 32x16 rectangle at (33,19) is bit exact inside the 129x65 frame, and the port reproduces that frame; 12 halo runs recorded, 0 bitwise equal
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests\residual.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/e21b0d64ef777c0
+2\out\residual-e21b0d64ef777c02.exe)
+
+running 1 test
+test the_zero_feathering_residual_per_lane ... 0 of 198404 lanes differ; OMP_NUM_THREADS=None
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\stability.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/1160ef6b7bc6db
+f7\out\stability-1160ef6b7bc6dbf7.exe)
+
+running 1 test
+test the_feathering_zero_path_is_stable_across_repeats ... feathering-zero: 0 lane changes over 7 repeats of 198404 lanes, regulariser inf
+(the s4 libdarktable.dll is present; the fixtures are the reference)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\thread_invariance.rs (ports\lx-op-toneequal\target\final-native\release\build\lx-op-toneequal/3f919f
+0d24b671bb\out\thread_invariance-3f919f0d24b671bb.exe)
+
+running 2 tests
+test a_band_boundary_cannot_move_a_row ... bands: row values are a pure function of the ROI-relative coordinate
+ok
+test every_rust_kernel_is_identical_serial_and_banded ... thread invariance: 7 estimators x 102637 lanes, 102637 lookup pixels and 2345742 box-mean lanes identical serial vs banded; all seven estimators distinct
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+   Doc-tests lx_op_toneequal
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

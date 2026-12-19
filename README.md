@@ -187,7 +187,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
-| toneequal | **bit-exact, but by compiling darktable's C** (commit solve and filter kernels) into the crate, so it is **not yet native Rust** (queued in the parity order): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, all modes; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; GPU twin and speed next; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
 | colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
@@ -223,7 +223,7 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 3. ~~colorequal~~ **done (2026-12-19);**
 4. ~~Filmic rgb~~ **done (2026-12-19): GPU 7.1 ms vs darktable 22 ms, with reconstruction 158 vs 365 ms;**
 5. ~~Base curve~~ **done (2026-12-19);**
-6. **toneequal as native Rust (now)** (it currently links darktable's C);
+6. **toneequal (now): native Rust done (2026-12-19); GPU twin and speed next;**
 7. highlights' remaining modes;
 8. the colorin/colorout lcms2 fallbacks;
 9. the missing GPU twins and speed gates.
