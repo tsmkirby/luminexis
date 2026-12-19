@@ -966,32 +966,37 @@ pub fn process(d: &Data, ctx: &Ctx, input: &[f32], pixels: usize, out: &mut [f32
     let inv_grey = 1.0 / d.grey_source;
     let inv_range = 1.0 / d.dynamic_range;
 
-    if d.version == COLORSSCIENCE_V5 {
-        filmic_v5(inbuf, out, ctx.work, ctx.export, d, pixels, black_display, white_display, inv_grey,
-                  inv_range);
-    } else if d.preserve_color == METHOD_NONE {
-        match d.version {
-            COLORSSCIENCE_V1 => {
-                filmic_split_v1(inbuf, out, ctx.work, d, pixels, inv_grey, inv_range)
+    // The reconstruction above is a full-frame, neighborhood-dependent pass.
+    // Once `inbuf` is fixed, each tone-mapping pixel is independent. Preserve
+    // every existing per-pixel operation and split only the output into bands.
+    lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+        let start = i0 * 4;
+        let band_input = &inbuf[start..start + band.len()];
+        let band_pixels = band.len() / 4;
+        if d.version == COLORSSCIENCE_V5 {
+            filmic_v5(band_input, band, ctx.work, ctx.export, d, band_pixels, black_display, white_display,
+                      inv_grey, inv_range);
+        } else if d.preserve_color == METHOD_NONE {
+            match d.version {
+                COLORSSCIENCE_V1 => filmic_split_v1(band_input, band, ctx.work, d, band_pixels, inv_grey, inv_range),
+                COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => {
+                    filmic_split_v2_v3(band_input, band, ctx.work, d, band_pixels, inv_grey, inv_range)
+                }
+                COLORSSCIENCE_V4 => filmic_split_v4(band_input, band, ctx.work, ctx.export, d, band_pixels,
+                                                    black_display, white_display, inv_grey, inv_range),
+                _ => {}
             }
-            COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => {
-                filmic_split_v2_v3(inbuf, out, ctx.work, d, pixels, inv_grey, inv_range)
+        } else {
+            match d.version {
+                COLORSSCIENCE_V1 => filmic_chroma_v1(band_input, band, ctx.work, d, d.preserve_color, band_pixels,
+                                                     inv_grey, inv_range),
+                COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => filmic_chroma_v2_v3(
+                    band_input, band, ctx.work, d, d.preserve_color, band_pixels, d.version, inv_grey, inv_range),
+                COLORSSCIENCE_V4 => filmic_chroma_v4(band_input, band, ctx.work, ctx.export, d, d.preserve_color,
+                                                     band_pixels, black_display, white_display, inv_grey, inv_range),
+                _ => {}
             }
-            COLORSSCIENCE_V4 => filmic_split_v4(inbuf, out, ctx.work, ctx.export, d, pixels, black_display,
-                                                white_display, inv_grey, inv_range),
-            _ => {}
         }
-    } else {
-        match d.version {
-            COLORSSCIENCE_V1 => {
-                filmic_chroma_v1(inbuf, out, ctx.work, d, d.preserve_color, pixels, inv_grey, inv_range)
-            }
-            COLORSSCIENCE_V2 | COLORSSCIENCE_V3 => filmic_chroma_v2_v3(
-                inbuf, out, ctx.work, d, d.preserve_color, pixels, d.version, inv_grey, inv_range),
-            COLORSSCIENCE_V4 => filmic_chroma_v4(inbuf, out, ctx.work, ctx.export, d, d.preserve_color, pixels,
-                                                 black_display, white_display, inv_grey, inv_range),
-            _ => {}
-        }
-    }
+    });
 }
 

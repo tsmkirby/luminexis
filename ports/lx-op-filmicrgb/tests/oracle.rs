@@ -24,7 +24,7 @@ fn inum(v: &Value) -> i32 {
     fnum(v) as i32
 }
 
-fn params(v: &Value) -> Params {
+pub fn params(v: &Value) -> Params {
     let c = |n: &str| fnum(&v[n]);
     let i = |n: &str| inum(&v[n]);
     Params {
@@ -179,7 +179,7 @@ fn diff_data(a: &Data, e: &Data, out: &mut Vec<String>) {
     let _ = (&a.max_grad, &a.white_source);
 }
 
-fn meta_paths() -> Vec<PathBuf> {
+pub fn meta_paths() -> Vec<PathBuf> {
     let mut metas = fs::read_dir(FIXTURES).unwrap().map(|e| e.unwrap().path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
         .collect::<Vec<_>>();
@@ -213,13 +213,13 @@ fn ordered(x: f32) -> u32 {
     if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 }
 }
 
-fn read_f32(p: &std::path::Path) -> Vec<f32> {
+pub fn read_f32(p: &std::path::Path) -> Vec<f32> {
     let b = fs::read(p).unwrap();
     assert_eq!(b.len() % 4, 0);
     b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
-fn num_or(v: &Value, name: &str, default: f32) -> f32 {
+pub fn num_or(v: &Value, name: &str, default: f32) -> f32 {
     match v.get(name) {
         Some(x) if x.is_object() => fnum(x),
         Some(x) => x.as_f64().unwrap() as f32,
@@ -230,7 +230,7 @@ fn num_or(v: &Value, name: &str, default: f32) -> f32 {
 /// Work-profile key. `-1` means "the pipe's own", which every capture set to
 /// linear Rec.2020; `-2` means no profile at all; `>= 0` is a darktable
 /// profile type.
-fn work_profile(v: &Value) -> Option<lx_op_filmicrgb::color::Profile> {
+pub fn work_profile(v: &Value) -> Option<lx_op_filmicrgb::color::Profile> {
     match v.as_i64() {
         Some(-2) => None,
         Some(e) if e >= 0 => lx_op_filmicrgb::color::profile_for(e),
@@ -244,7 +244,7 @@ fn work_profile(v: &Value) -> Option<lx_op_filmicrgb::color::Profile> {
 /// fixtures do not record the key at all but come from that same pipe, so they
 /// default to it too. `$outputProfile: null` captures as `-1` and means no
 /// output profile (`export_profile == NULL`).
-fn out_profile(v: &Value) -> Option<lx_op_filmicrgb::color::Profile> {
+pub fn out_profile(v: &Value) -> Option<lx_op_filmicrgb::color::Profile> {
     match v.as_i64() {
         None => lx_op_filmicrgb::color::profile_for(4),
         Some(-1) | Some(-2) => None,

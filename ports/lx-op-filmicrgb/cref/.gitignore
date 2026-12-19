@@ -1,0 +1,6 @@
+*.trace.bin
+*.obj
+*.asm
+trace.out
+trace.params
+replay.out
