@@ -149,18 +149,19 @@ pub fn ych_to_grading_rgb(ych: Pix) -> Pix {
 
 /// `gamut_check_Yrg`: clip chroma in place at constant Y and hue.
 pub fn gamut_check_yrg(ych: &mut Pix) {
-    let yrg = ych_to_yrg(*ych);
     let mut max_c = ych[1];
     let cos_h = ych[2];
     let sin_h = ych[3];
-    if yrg[1] < 0.0 {
+    let r_offset = cos_h * max_c;
+    let g_offset = sin_h * max_c;
+    if r_offset < -D65_R {
         max_c = fminf(-D65_R / cos_h, max_c);
     }
-    if yrg[2] < 0.0 {
+    if g_offset < -D65_G {
         max_c = fminf(-D65_G / sin_h, max_c);
     }
-    if yrg[1] + yrg[2] > 1.0 {
-        max_c = fminf((1.0 - D65_R - D65_G) / (cos_h + sin_h), max_c);
+    if r_offset + g_offset > 2.37264573574066162109375e-1 {
+        max_c = fminf(2.37264573574066162109375e-1 / (cos_h + sin_h), max_c);
     }
     ych[1] = max_c;
 }

@@ -1,5 +1,5 @@
    Compiling lx-op-colorbalancergb v0.1.0 (C:\Dev\LUMINEXIS\ports\lx-op-colorbalancergb)
-    Finished `release` profile [optimized] target(s) in 0.98s
+    Finished `release` profile [optimized] target(s) in 0.99s
      Running unittests src\lib.rs (target\release\build\lx-op-colorbalancergb/2d625042548ba808\out\lx_op_colorbalancergb-2d625042548ba808.exe)
 
 running 0 tests

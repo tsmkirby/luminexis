@@ -41,3 +41,6 @@ bench/bridge_bench/target/
 prototypes/assets/
 ports/lx-op-colorin/tools/*.exe
 ports/lx-op-colorin/tools/*.pdb
+ports/lx-op-colorbalancergb/cref/*.out
+ports/lx-op-colorbalancergb/cref/*.traced
+ports/lx-op-colorbalancergb/cref/*.traced.trace

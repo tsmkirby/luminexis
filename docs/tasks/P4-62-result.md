@@ -547,3 +547,72 @@ Both full release/offline runs with --nocapture exited 101 (LX_THREADS=1 and uns
 | white-ev-low | 6.150000000e1 | 31 | 50 |
 | zero-grey-fulcrum | 0.000000000e0 | 0 | 0 |
 | zero-mask-fulcrum | 6.055831909e-5 | 24 | 46 |
+
+## Step 7 (Luna high)
+
+Rebuilt the shipped-TU C reference with `cref/build.py`; `real.text` and `shipped.text` both hashed to `92ad0909849a9a33272d785fef4a624ef46d57fdaf8c6ba6090e8722a7527cde`. The traced DLL remained byte-identical to all 18 CPU fixture outputs. Replayed `cref/trace_port.py` and probed the requested Gate 2 pixels (flattened lane / 4): all-wheels-and-zones pixel 729, UCS Rec.709 gamut pixel 12, white EV low pixel 12, and UCS saturation limits pixel 4.
+
+### Traced boundaries
+
+The nine boundaries are input LMS, Yrg, Ych, opacities, gamut-checked Ych, reconstructed Yrg, reconstructed LMS, grading RGB, and XYZ after the front-end grade. At all-wheels-and-zones pixel 729, the first unequal boundary is stage 4, gamut-checked Ych: `C [4172020c, 3e75aa4b, bebd2d84, 3f6de261]`, Rust before `[..., 3e75aa49, bebd2d87, ...]`. After the edit below, the cos-h lane matches (`bebd2d84`), while chroma still differs (`3e75aa4b` vs `3e75aa49`).
+
+At UCS Rec.709 gamut pixel 12 and white EV low pixel 12, all nine boundaries match lane-for-lane. The current trace therefore does not reach either first divergence. The next boundary needed is `XYZ_D65` after the perceptual color-adjustment/gamut-mapping branch and before the final output matrix at `colorbalancergb.c:901` (`dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out)`). If that boundary matches, add the post-output-matrix `pix_out` boundary to isolate the final conversion.
+
+The batch probe also reports a first unequal value for UCS saturation limits pixel 4 at stage 3 (opacities lane 1: C `33d3ae47`, Rust `33d3ae48`). Per the stop condition, no additional stage lowering was attempted after UCS Rec.709 exposed a divergence beyond the existing trace.
+
+### One stage transcription
+
+Changed only `gamut_check_yrg` in `src/color.rs`. In the shipped GIMPLE, `process._omp_fn.0` forms the chroma offsets as `_699 = _105 * _124` (line 7514) and `_701 = _109 * _124` (line 7518), tests `_699 < -2.1902142465114593505859375e-1` (line 7543) and `_701 < -5.43713986873626708984375e-1` (line 5194), then tests `_699 + _701 > 2.37264573574066162109375e-1` (lines 5209-5210). The clipping bounds use the same folded upper constant and `fminf` (lines 5217-5219). Rust now tests those offsets directly instead of reconstructing Yrg and adding the D65 offsets before comparing. The gamut-checked Ych stage still has a two-ULP chroma residual at the all-wheels pixel, so that stage remains the first divergence there.
+
+Ran `trace_port.py` and `cargo test --release --offline` with `LX_THREADS=1` and with `LX_THREADS` unset after the edit. Both release test runs exited 101 on the same three retained failing tests (Gate 1, Gate 2, and the existing 1e-5 oracle test). Gate rows were identical across thread modes and no Gate row worsened relative to Step 6; all Gate values are unchanged. The full tables follow.
+
+### Gate 1: committed data (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 1.001358032e-5 | 388 | 14 |
+| defaults | 2.793967724e-9 | 379 | 178 |
+| hue-ring-minus180 | 2.384185791e-7 | 380 | 34 |
+| hue-ring-plus180 | 2.384185791e-7 | 380 | 34 |
+| jz-opencl-alpha | 5.531311035e-5 | 266 | 156 |
+| jz-rec709-gamut | 3.814697266e-5 | 254 | 185 |
+| jz-saturation-limits | 5.531311035e-5 | 266 | 156 |
+| jz-signed-hdr-alpha | 5.531311035e-5 | 266 | 156 |
+| roi-base | 2.793967724e-9 | 379 | 178 |
+| roi-offset-scale | 2.793967724e-9 | 379 | 178 |
+| singular-midtone-power | NaN | 380 | 16 |
+| special-inputs | 2.793967724e-9 | 379 | 178 |
+| ucs-opencl-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-rec709-gamut | 6.344635040e-9 | 377 | 45 |
+| ucs-saturation-limits | 2.793967724e-9 | 379 | 178 |
+| ucs-signed-hdr-alpha | 2.793967724e-9 | 379 | 178 |
+| ucs-zero-brilliance | 2.793967724e-9 | 379 | 178 |
+| white-ev-high | 2.793967724e-9 | 379 | 178 |
+| white-ev-low | 2.793967724e-9 | 379 | 178 |
+| zero-grey-fulcrum | 2.793967724e-9 | 379 | 178 |
+| zero-mask-fulcrum | 2.793967724e-9 | 379 | 178 |
+
+### Gate 2: CPU pixels (LX_THREADS=1 and unset)
+
+| Case | Max abs | Differing lanes | Worst lane |
+|---|---:|---:|---:|
+| all-wheels-and-zones | 6.032588800e8 | 327 | 2918 |
+| defaults | 4.291534424e-6 | 337376 | 13658 |
+| hue-ring-minus180 | 1.192092896e-5 | 11 | 22 |
+| hue-ring-plus180 | 9.536743164e-6 | 11 | 22 |
+| jz-rec709-gamut | 3.373622894e-5 | 10 | 21 |
+| jz-saturation-limits | 1.555308700e-7 | 10 | 6 |
+| jz-signed-hdr-alpha | 3.114342690e-6 | 12 | 6 |
+| roi-base | 8.940696716e-7 | 16 | 18 |
+| roi-offset-scale | 8.940696716e-7 | 16 | 18 |
+| singular-midtone-power | 0 | 0 | 0 |
+| ucs-rec709-gamut | 2.400000000e2 | 18 | 48 |
+| ucs-saturation-limits | 2.000000000e0 | 11 | 18 |
+| ucs-signed-hdr-alpha | 6.055831909e-5 | 24 | 46 |
+| ucs-zero-brilliance | 9.926167351e-24 | 30 | 20 |
+| white-ev-high | 1.116991043e-4 | 30 | 46 |
+| white-ev-low | 6.150000000e1 | 31 | 50 |
+| zero-grey-fulcrum | 0 | 0 | 0 |
+| zero-mask-fulcrum | 6.055831909e-5 | 24 | 46 |
+
+No Git commands were run.
