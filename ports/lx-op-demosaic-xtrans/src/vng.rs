@@ -158,6 +158,99 @@ pub(super) fn linear_pixel(
     })
 }
 
+struct LinearPhase {
+    color: usize,
+    neighbors: [Vec<(i32, f32)>; 3],
+    weights: [f32; 3],
+}
+
+pub(super) struct LinearInterpolation<'a, const BOX: bool> {
+    pattern: &'a XTrans,
+    width: i32,
+    height: i32,
+    phases: [[LinearPhase; 6]; 6],
+}
+
+impl<'a, const BOX: bool> LinearInterpolation<'a, BOX> {
+    pub(super) fn new(pattern: &'a XTrans, width: i32, height: i32) -> Self {
+        let phases = std::array::from_fn(|row| {
+            std::array::from_fn(|col| {
+                let color = pattern[row][col] as usize;
+                let mut neighbors = std::array::from_fn(|_| Vec::new());
+                let mut weights = [0.0; 3];
+                for y in -1..=1 {
+                    for x in -1..=1 {
+                        let c = fc(pattern, row as i32 + y, col as i32 + x);
+                        if BOX || c != color {
+                            let weight = if !BOX && (y == 0 || x == 0) { 2.0 } else { 1.0 };
+                            neighbors[c].push((y * width + x, weight));
+                            weights[c] += weight;
+                        }
+                    }
+                }
+                LinearPhase {
+                    color,
+                    neighbors,
+                    weights,
+                }
+            })
+        });
+        Self {
+            pattern,
+            width,
+            height,
+            phases,
+        }
+    }
+
+    pub(super) fn pixel(&self, input: &[f32], row: i32, col: i32) -> [f32; 3] {
+        if row == 0 || row == self.height - 1 || col == 0 || col == self.width - 1 {
+            if BOX {
+                let mut sums = [0.0; 3];
+                let mut counts = [0; 3];
+                for y in (row - 1).max(0)..=(row + 1).min(self.height - 1) {
+                    for x in (col - 1).max(0)..=(col + 1).min(self.width - 1) {
+                        let c = fc(self.pattern, y, x);
+                        sums[c] += input[(y * self.width + x) as usize].max(0.0);
+                        counts[c] += 1;
+                    }
+                }
+                return std::array::from_fn(|c| sums[c] * box_reciprocal(counts[c]));
+            }
+            return linear_pixel(input, self.width, self.height, self.pattern, row, col);
+        }
+        let p = row * self.width + col;
+        let phase = &self.phases[row as usize % 6][col as usize % 6];
+        std::array::from_fn(|c| {
+            if !BOX && c == phase.color {
+                input[p as usize].max(0.0)
+            } else {
+                let sum = phase.neighbors[c]
+                    .iter()
+                    .fold(0.0, |sum, &(offset, weight)| {
+                        sum + input[(p + offset) as usize].max(0.0) * weight
+                    });
+                if BOX {
+                    sum * box_reciprocal(phase.weights[c] as usize)
+                } else {
+                    (sum / phase.weights[c]).max(0.0)
+                }
+            }
+        })
+    }
+}
+
+fn box_reciprocal(count: usize) -> f32 {
+    // demosaic_box3._omp_fn.0:0x1cea uses rcpps with the Newton step
+    // 2*r - (count*r)*r. The RCD Intel table supplies r for integer counts 1..=9.
+    // A color absent from a clipped window uses the same scale as count one.
+    const RECIP: [u32; 10] = [
+        0x3f7fffff, 0x3f7fffff, 0x3effffff, 0x3eaaaaaa, 0x3e7fffff, 0x3e4ccccc, 0x3e2aaaaa,
+        0x3e124924, 0x3dffffff, 0x3de38e38,
+    ];
+    f32::from_bits(RECIP[count])
+}
+
 /// Full-resolution X-Trans VNG. The CFA matrix is phased to the image origin.
 /// Width and height must be at least 24. The fourth lane is set to zero.
 pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern: &XTrans) {
@@ -165,6 +258,7 @@ pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern:
     assert_eq!(input.len(), width * height);
     assert_eq!(out.len(), width * height * 4);
     let (w, h) = (width as i32, height as i32);
+    let interpolate = LinearInterpolation::<false>::new(pattern, w, h);
     let phases: [[Phase; 6]; 6] = std::array::from_fn(|y| {
         std::array::from_fn(|x| Phase::new(pattern, y as i32, x as i32, w))
     });
@@ -179,7 +273,7 @@ pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern:
         let mut linear = Vec::with_capacity((last - first) as usize * width);
         for row in first..last {
             for col in 0..w {
-                linear.push(linear_pixel(input, w, h, pattern, row, col));
+                linear.push(interpolate.pixel(input, row, col));
             }
         }
         for (y, line) in band.chunks_exact_mut(row_size).enumerate() {

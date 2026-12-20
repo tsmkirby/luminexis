@@ -17,6 +17,21 @@ fn vng_oracle_outputs_have_the_pinned_digests() {
     check_digests(include_str!("cref-vng.sha256"), 44);
 }
 
+#[test]
+fn fdc_single_thread_oracles_have_the_pinned_digests() {
+    check_digests(include_str!("cref-fdc-hybrid.sha256"), 45);
+    check_digests(include_str!("cref-fdc-pure.sha256"), 45);
+}
+
+#[test]
+fn passthrough_and_dual_oracles_have_the_pinned_digests() {
+    check_digests(include_str!("cref-monochrome.sha256"), 45);
+    check_digests(include_str!("cref-photosite.sha256"), 45);
+    check_digests(include_str!("cref-box3.sha256"), 45);
+    check_digests(include_str!("cref-dual.sha256"), 45);
+    check_digests(include_str!("cref-dual-mask.sha256"), 45);
+}
+
 fn check_digests(manifest: &str, expected_count: usize) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/cref/fixtures");
     let mut count = 0;

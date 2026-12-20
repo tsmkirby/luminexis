@@ -1,4 +1,7 @@
-use lx_op_demosaic_xtrans::{markesteijn_1pass, markesteijn_3pass, vng, XTrans};
+use lx_op_demosaic_xtrans::{
+    fdc_hybrid, fdc_pure, markesteijn_1pass, markesteijn_3pass, markesteijn_3pass_dual,
+    mask_preview_box3, monochrome, photosite_color, vng, DualOptions, XTrans,
+};
 
 #[test]
 fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
@@ -31,6 +34,34 @@ fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
         (markesteijn_1pass as Demosaic, "Markesteijn 1-pass", 5),
         (markesteijn_3pass as Demosaic, "Markesteijn 3-pass", 6),
         (vng as Demosaic, "VNG", 17),
+        (fdc_hybrid as Demosaic, "FDC hybrid", 5),
+        (fdc_pure as Demosaic, "FDC pure", 5),
+        (monochrome as Demosaic, "monochrome passthrough", H),
+        (photosite_color as Demosaic, "color passthrough", H),
+        (mask_preview_box3 as Demosaic, "box3 mask preview", H),
+        (
+            |o, i, w, h, p| markesteijn_3pass_dual(o, i, w, h, p, DualOptions::default()),
+            "dual blend",
+            6,
+        ),
+        (
+            |o, i, w, h, p| {
+                markesteijn_3pass_dual(
+                    o,
+                    i,
+                    w,
+                    h,
+                    p,
+                    DualOptions {
+                        show_mask: true,
+                        white_balance: Some([2.2, 1.0, 1.6]),
+                        ..DualOptions::default()
+                    },
+                )
+            },
+            "dual mask",
+            6,
+        ),
     ] {
         let run = |threads: &str| {
             std::env::set_var("LX_THREADS", threads);
@@ -51,7 +82,14 @@ fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
         };
         assert_eq!(mismatches(&parallel, &serial), 0);
         assert_eq!(mismatches(&parallel, &again), 0);
-        assert!(parallel.chunks_exact(4).filter(|p| p[0] != p[1]).count() > W * H / 10);
+        if name == "monochrome passthrough" {
+            assert!(parallel
+                .chunks_exact(4)
+                .zip(&input)
+                .all(|(p, &v)| p == [v, v, v, 0.0]));
+        } else {
+            assert!(parallel.chunks_exact(4).filter(|p| p[0] != p[1]).count() > W * H / 10);
+        }
         println!(
             "{name}: {} lanes identical with one and {workers} workers, including {full_bands} complete bands and partial tail",
             parallel.len()

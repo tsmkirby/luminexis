@@ -1,4 +1,7 @@
-use lx_op_demosaic_xtrans::{markesteijn_1pass, markesteijn_3pass, vng, XTrans};
+use lx_op_demosaic_xtrans::{
+    fdc_hybrid, fdc_pure, markesteijn_1pass, markesteijn_3pass, markesteijn_3pass_dual,
+    mask_preview_box3, monochrome, photosite_color, vng, DualOptions, XTrans,
+};
 use std::{fs, path::PathBuf};
 const CASES: [(&str, usize, usize, usize, usize); 7] = [
     ("flat", 36, 36, 0, 0),
@@ -47,6 +50,56 @@ fn markesteijn_3pass_shipped_pixels_are_bit_exact() {
 #[test]
 fn vng_shipped_pixels_are_bit_exact() {
     compare_with_shipped("vng", 2, vng, Some(EXTREME));
+}
+
+#[test]
+fn fdc_hybrid_shipped_pixels_are_bit_exact() {
+    compare_with_shipped("fdc-hybrid", 13, fdc_hybrid, Some(EXTREME));
+}
+
+#[test]
+fn fdc_pure_shipped_pixels_are_bit_exact() {
+    compare_with_shipped("fdc-pure", 13, fdc_pure, Some(EXTREME));
+}
+
+#[test]
+fn passthrough_shipped_pixels_are_bit_exact() {
+    compare_with_shipped("monochrome", 0, monochrome, Some(EXTREME));
+    compare_with_shipped("photosite", 0, photosite_color, Some(EXTREME));
+    compare_with_shipped("box3", 1, mask_preview_box3, Some(EXTREME));
+}
+
+#[test]
+fn dual_blend_shipped_pixels_are_bit_exact() {
+    compare_with_shipped(
+        "dual",
+        17,
+        |o, i, w, h, p| markesteijn_3pass_dual(o, i, w, h, p, DualOptions::default()),
+        Some(EXTREME),
+    );
+}
+
+#[test]
+fn dual_mask_shipped_pixels_are_bit_exact() {
+    compare_with_shipped(
+        "dual-mask",
+        17,
+        |o, i, w, h, p| {
+            markesteijn_3pass_dual(
+                o,
+                i,
+                w,
+                h,
+                p,
+                DualOptions {
+                    white_balance: Some([2.2, 1.0, 1.6]),
+                    show_mask: true,
+                    ..DualOptions::default()
+                },
+            )
+        },
+        Some(EXTREME),
+    );
 }
 
 fn compare_with_shipped(

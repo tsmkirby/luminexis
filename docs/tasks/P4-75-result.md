@@ -84,3 +84,61 @@ foreach ($mode in @('fdc-hybrid', 'fdc-pure')) {
 ### Next
 
 Choose one fixed FDC reference before the Rust parity gate. The shipped one- and eight-worker results cannot both be the target for a thread-invariant port. Then port FDC, both passthrough modes and Markesteijn 3-pass dual in that order. Full-frame CPU benchmarks and the external darktable-cli commands and XMPs follow the per-mode parity and threading gates.
+
+## Phase 3
+
+- FDC uses the single-thread shipped worker as its reference. The fixture generator only permits other FDC thread counts in probe directories. With one vs. eight OpenMP threads, hybrid differs by 44/136/38/152 lanes and pure by 104/310/165/224 on seam/multi/X-T5/extreme, respectively. Each fixed count repeats exactly. The first differences are at row 96, or row 192 on multi. The final chroma median reads across the interior boundary where homogeneity-sum scratch aliases previous tile data. The Rust implementation must preserve single-worker tile order at this dependency.
+- Both Rust FDC variants passed the single-thread shipped comparison over 650,704 lanes per variant (44 fixtures) and the one/eight-worker test over 950,292 lanes per variant. Shipped GIMPLE and a tile scratch comparison identified the solitary-green selection arithmetic, the green-block operation order, the independent 13-tap reduction on each convolution row, and the inverse matrix's shared real-valued expressions.
+- Monochrome and photosite passthrough use the shipped OpenMP workers for the oracle. Both Rust paths matched all 650,704 lanes. Their shipped oracle output digests agree at one and eight threads.
+- Dual mode 3074 uses Markesteijn 3-pass as high detail and linear-only VNG with two 3×3 red/blue color-difference median passes as low detail. The high image supplies the Scharr mask from square-root intensity after optionally undoing upstream WB. The mask uses a sigmoid with contrast `0.005 * slider^1.1`, then a 9×9 Gaussian at sigma 2. The blend evaluates `low + mask * (high - low)`. The diagnostic mask route writes it to lane 3 and leaves high-detail RGB in place. The oracle runs the shipped demosaic workers and shipped DLL functions for Scharr, sigmoid and Gaussian, with a version-pinned worker context. Both default-threshold blend and mask with WB gains `[2.2, 1.0, 1.6]` matched all 650,704 lanes.
+- `DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU` selects the separate CFA box-average kernel in `rcd.c:86–116`. The X-Trans version is exposed as `MaskPreviewBox3` and matches the shipped worker across all 44 fixtures. The worker uses `rcpps` and one Newton step on integer neighborhood counts. The Rust table contains the nine refined Intel reciprocals derived from the existing RCD table and the shipped box-worker instruction order.
+- `DemosaicMode::ALL` lists the full-resolution CPU routes. `demosaic` takes a CFA phased to the supplied mosaic and writes interleaved camera RGB in a four-lane buffer. Initialize lane 3 to zero before a call. The dual mask option returns the mask in that lane. The enum exposes both FDC variants so the pipeline can apply the ISO crossover. True monochrome sRAW is an RGBA copy in darktable. Reduced-scale preview, ROI/strip selection, and optional pipeline post-processing remain pipeline concerns.
+
+### Reproduce Phase 3
+
+From the worktree root, generate the Phase 1 inputs and the Phase 2 VNG/3-pass references as above if absent. Then run:
+
+```powershell
+$env:CARGO_BUILD_JOBS = '8'
+$env:LX_THREADS = '8'
+$p = 'C:/msys64/ucrt64/bin/python.exe'
+$port = 'ports/lx-op-demosaic-xtrans'
+& $p "$port/cref/build_shipped.py"
+foreach ($mode in @('fdc-hybrid', 'fdc-pure', 'monochrome', 'photosite', 'box3', 'dual', 'dual-mask')) {
+    & $p "$port/cref/phase2_fixtures.py" $mode --threads 1
+}
+cargo test --offline --manifest-path "$port/Cargo.toml"
+cargo test --offline --release --manifest-path "$port/Cargo.toml"
+& $p "$port/cref/full_frame.py"
+& $p "$port/cref/bench.py"
+& $p "$port/cref/darktable_bench.py"
+```
+
+The decoded 7872×5196 full-sensor mosaic uses CFA `110112112110201021112110110112021201`, black level 1020 and white level 16383. `target/bench/xt5.f32` has SHA-256 `1f67f705e8cfcfa9993577c183d653c40339e4d40948438484e85c88b08f9982`. The benchmark times five kernel calls per mode and thread count in a fresh process. Input decoding, file I/O and the caller's initial output clear are outside the timer. Each kernel's allocations and thread dispatch are included. The comparison is against the isolated shipped darktable CPU workers with identical input and CFA. FDC's shipped timings use one worker to preserve the chosen reference bits.
+
+`target/bench/darktable` contains eight XMPs and `run.ps1`, which gives the CPU and OpenCL darktable-cli commands for the selectable methods. For example, outside the sandbox, run `& "$port/target/bench/darktable/run.ps1" -Mode dual,fdc-hybrid -Backend CPU,OpenCL -Threads 1,6,16,32 -Repeat 5`. The runner uses a fresh configuration and cache under its export directory, disables sidecar writes, and saves per-export `perf` and `opencl` logs. The FDC XMPs share method ID 1028; the runner sets the crossover by mode and forces one worker. Darktable marks FDC CPU-only, so the OpenCL-enabled command can only time its CPU fallback. Dual-mask and box-preview display are transient pixelpipe states controlled by the GUI, so they are benchmarked by the isolated workers. No darktable-cli exports were run in the sandbox.
+
+### Full-frame CPU timing
+
+Milliseconds per kernel call, median of five. Each sequence is in thread order 1, 6, 16, 32.
+
+- **VNG** Rust `5147.509, 973.837, 399.977, 273.945`. Shipped `2846, 1096, 940, 1268`.
+- **Monochrome passthrough** Rust `101.328, 32.974, 26.609, 25.239`. Shipped `52, 30, 26, 24`.
+- **Photosite color passthrough** Rust `94.846, 33.581, 27.769, 25.223`. Shipped `89, 33, 26, 24`.
+- **Box mask preview** Rust `728.777, 138.444, 55.672, 36.285`. Shipped `1073, 193, 76, 49`.
+- **FDC hybrid** Rust `8659.168, 4785.796, 4662.498, 4562.644`. Shipped single-thread `22000`.
+- **FDC pure** Rust `7502.814, 4650.500, 4652.266, 4514.925`. Shipped single-thread `20970`.
+- **Markesteijn 1-pass** Rust `3894.543, 792.544, 325.185, 244.500`. Shipped `1886, 464, 258, 171`.
+- **Markesteijn 3-pass** Rust `10793.358, 1974.865, 858.600, 639.601`. Shipped `4928, 1333, 615, 413`.
+- **Markesteijn dual blend** Rust `15007.159, 2916.461, 1364.214, 1035.114`. Shipped `8467, 2634, 1469, 1184`.
+- **Dual mask display** Rust `12787.312, 2507.640, 1092.934, 809.098`. Shipped `8230, 1771, 857, 685`.
+
+The FDC timings include the serial scratch preparation and parallel AVX convolution. Markesteijn reuses tile buffers, builds homogeneity across contiguous derivative rows and uses rolling integer sums for its 5×5 window. The final linear border pass visits only the edge strips. VNG, the dual low-detail image and box preview reuse interpolation taps cached by CFA phase. Dual smoothing uses fixed comparators for its 3×3 median. The unchanged monochrome kernel ranged from 47.093 to 101.328 ms across the two single-thread Rust runs. Use the sample logs under `target/bench` when comparing across runs.
+
+Both FDC variants and box mask preview beat their shipped references at one thread. VNG and the dual blend beat the shipped references at 16 and 32 threads. Markesteijn 1-pass, Markesteijn 3-pass and dual mask display remain slower than the shipped worker at the measured thread counts.
+
+### Final verification
+
+- The full X-T5 frame matches the shipped single-thread FDC worker in all **163,611,648 output lanes per variant**. This comparison used a fresh 32-worker Rust process and compared the output bit patterns directly. The fixture suite also checks the one/eight-worker comparison and repeated eight-worker run for every CPU route, including both diagnostic mask paths.
+- Final debug and release offline tests passed. Regenerating the full-frame mosaic produced the same digest. The eight XMP parameter blobs decode to their source method IDs, and the generated PowerShell runner parses successfully.
+- The original RAF, shipped object and DLL SHA-256 values agreed before and after. The inspected demosaic and mask sources tracked at the start of the port also retained their hashes. No build path was denied, no command hung, and all generated binaries and exports stayed under ignored worktree paths.

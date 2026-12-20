@@ -1,4 +1,4 @@
-"""Run a shipped Phase 2 mode against the pinned Phase 1 mosaics."""
+"""Run a shipped CPU mode against the pinned X-Trans mosaics."""
 import argparse
 import hashlib
 import os
@@ -8,19 +8,27 @@ import sys
 
 sys.dont_write_bytecode = True
 from fixtures import BIN, CASES, PATTERN, WORK
+from build_shipped import LIBRARY, LIBRARY_SHA256
 
 EXTREME = ('extreme', 141, 127, 1, 4)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['markesteijn-3', 'vng', 'fdc-hybrid', 'fdc-pure'])
+    parser.add_argument('mode', choices=['markesteijn-3', 'vng', 'fdc-hybrid', 'fdc-pure',
+                                         'monochrome', 'photosite', 'dual', 'dual-mask', 'box3'])
     parser.add_argument('--threads', type=int, default=1)
     parser.add_argument('--probe', action='store_true',
                         help='keep output separately by mode and thread count under target/cref')
     args = parser.parse_args()
+    if args.mode.startswith('fdc-') and args.threads != 1 and not args.probe:
+        parser.error('the pinned FDC oracle uses one OpenMP thread; use --probe to compare other counts')
     env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), OMP_DYNAMIC='FALSE',
                PATH=str(BIN) + ';' + os.environ['PATH'])
+    if args.mode.startswith('dual'):
+        if hashlib.sha256(LIBRARY.read_bytes()).hexdigest() != LIBRARY_SHA256:
+            raise ValueError('unexpected shipped libdarktable.dll')
+        env['LX_CREF_DARKTABLE_DLL'] = str(LIBRARY)
     dest = WORK / 'fixtures'
     output_dir = WORK / f'{args.mode}-omp{args.threads}' if args.probe else dest
     output_dir.mkdir(exist_ok=True)
