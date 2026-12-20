@@ -30,6 +30,7 @@ mod pool;
 
 pub use device::Core;
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
+pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
 pub use metrics::{compare_display, compare_linear, ErrorStats};
 pub use pipe::{GpuMemory, GpuPipe, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
 pub use plan::Stage;

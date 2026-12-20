@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 pub type Wheel = [f64; 360];
 pub const SECTOR_HALF: f64 = 15.0;
-pub(crate) const COVERAGE_FLOOR: f64 = 0.05;
+pub const COVERAGE_FLOOR: f64 = 0.05;
 pub(crate) const CB_SCALE: f64 = 0.564;
 pub(crate) const CR_SCALE: f64 = 0.713;
-const DEV_SCALE: f64 = 45.0;
+pub const DEV_SCALE: f64 = 45.0;
 const SCORE_TIE: f64 = 1e-9;
 const DEVIATION_TIE: f64 = 1e-9;
 

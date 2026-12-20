@@ -1,0 +1,649 @@
+//! GPU-resident box-filtered checkpoints and batched colour measurements.
+//! The readback contains histograms and fit scores.
+
+use super::{
+    Core, EncodeLut, GpuError, GpuPipe, ImageF32, SigmoidData, StagePipe, bind_n,
+    build_stage_cached, grade_params, luma_cut, pack_display, pack_sigmoid, readback_buffer,
+    rgba_bytes,
+};
+use lx_chroma::analysis::CHROMATIC_C;
+use lx_chroma::colour::{D65, rgb_to_xyz_matrix, srgb_decode};
+use lx_chroma::harmony::{COVERAGE_FLOOR, DEV_SCALE, ORDER, sector_distance};
+use lx_grade::GradeV1;
+pub use lx_op_colorequal::Params as AnalysisMixerParams;
+use lx_op_colorequal::WORK_REC2020;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{sync::mpsc, time::Duration};
+use wgpu::util::DeviceExt;
+use wgpu::{Buffer, BufferUsages as Usage, CommandEncoder};
+
+const MAX_LONG_EDGE: u32 = 512;
+const MAX_BATCH: usize = 12;
+const BINS: usize = 360;
+const HISTOGRAM_BYTES: u64 = (BINS * 2 * size_of::<u32>()) as u64;
+const SCORE_BYTES: u64 = (ORDER.len() * size_of::<f32>()) as u64;
+
+pub struct AnalysisImage {
+    buffer: Buffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl AnalysisImage {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+pub struct AnalysisMeasurement {
+    pub weights: [f64; BINS],
+    pub counts: [u32; BINS],
+    /// Indexed by `lx_chroma::harmony::ORDER`.
+    pub fits: [f32; ORDER.len()],
+}
+
+/// Only the node values changed by colour advice. The source profile,
+/// brightness controls and spatial filter settings are shared by the batch.
+#[derive(Clone, Copy)]
+pub struct AnalysisMixerEdit {
+    pub saturation: [f32; 8],
+    pub hue: [f32; 8],
+}
+
+pub struct AnalysisGpu {
+    core: Core,
+    area: StagePipe,
+    grade: StagePipe,
+    sigmoid: StagePipe,
+    display: StagePipe,
+    histogram: StagePipe,
+    fit: StagePipe,
+    lut: Buffer,
+    measure_params: Buffer,
+    knots: [f32; 1440],
+    mixer: Option<GpuPipe>,
+    faulted: AtomicBool,
+}
+
+impl AnalysisGpu {
+    pub fn new(core: Core) -> Result<Self, GpuError> {
+        let stage = |label, source, entry, bindings: &[(u32, bool)], precise| {
+            build_stage_cached(
+                &core.device,
+                label,
+                source,
+                entry,
+                bindings,
+                precise,
+                core.pipeline_cache.clone(),
+            )
+        };
+        let measurement_shader = include_str!("../analysis_fit.wgsl");
+        let scope = core.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let area = stage(
+            "analysis area average",
+            include_str!("../area_downsample.wgsl"),
+            "cs",
+            &[(0, true), (1, false), (2, true)],
+            false,
+        );
+        let grade = stage(
+            "analysis native grade",
+            include_str!("../grade.wgsl"),
+            "live_grade",
+            &[(0, true), (1, false), (2, true)],
+            true,
+        );
+        let display = stage(
+            "analysis display",
+            super::DISPLAY_WGSL,
+            "cs",
+            &[(0, true), (1, false), (2, true), (3, true)],
+            false,
+        );
+        let sigmoid = stage(
+            "analysis sigmoid",
+            super::SIGMOID_WGSL,
+            "cs",
+            &[(0, true), (1, false), (2, true)],
+            false,
+        );
+        let histogram = stage(
+            "analysis histogram",
+            measurement_shader,
+            "histogram",
+            &[(0, true), (1, true), (2, false)],
+            false,
+        );
+        let fit = stage(
+            "analysis fit",
+            measurement_shader,
+            "fit",
+            &[(1, true), (2, false), (3, false)],
+            false,
+        );
+        for stage in [&area, &grade, &display, &histogram, &fit, &sigmoid] {
+            let _ = &*stage.pipeline;
+        }
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(GpuError::Message(error.to_string()));
+        }
+        let knots = lx_chroma::wheel::wheel_knot_bases();
+        let matrix = rgb_to_xyz_matrix([[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]], D65);
+        let mut params = Vec::new();
+        params.extend(
+            matrix
+                .iter()
+                .flatten()
+                .map(|&value| (value as f32).to_bits()),
+        );
+        params.extend([CHROMATIC_C, COVERAGE_FLOOR as f32, DEV_SCALE as f32].map(f32::to_bits));
+        params.extend((0..256).map(|code| srgb_decode(code as f32 / 255.0).to_bits()));
+        params.extend(knots.map(f32::to_bits));
+        for relationship in ORDER {
+            let (distances, nodes, _) = sector_distance(relationship, 0.0);
+            params.extend(
+                distances
+                    .into_iter()
+                    .zip(nodes)
+                    .map(|(d, node)| ((d as u32) << 2) | node as u32),
+            );
+        }
+        let lut = data_buffer(&core, "analysis sRGB LUT", &EncodeLut::new().gpu_table());
+        let measure_params = data_buffer(&core, "analysis wheel geometry", &params);
+        Ok(Self {
+            core,
+            area,
+            grade,
+            sigmoid,
+            display,
+            histogram,
+            fit,
+            lut,
+            measure_params,
+            knots,
+            mixer: None,
+            faulted: AtomicBool::new(false),
+        })
+    }
+
+    pub fn default_mixer_params() -> AnalysisMixerParams {
+        super::stages::default_ce()
+    }
+
+    /// Upload a bridge checkpoint once. GPU checkpoints can go straight to
+    /// `downsample_buffer` with their existing row stride.
+    pub fn downsample(&self, source: &ImageF32, long_edge: u32) -> Result<AnalysisImage, GpuError> {
+        self.check_device()?;
+        let size = rgba_bytes(&source.data, source.w, source.h)?;
+        if source.channels != 4 {
+            return Err(GpuError::Message(
+                "analysis needs a four-channel checkpoint".into(),
+            ));
+        }
+        if size > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message(
+                "analysis checkpoint exceeds the storage binding limit".into(),
+            ));
+        }
+        let buffer = data_buffer(&self.core, "analysis Fit checkpoint", &source.data);
+        self.downsample_buffer(&buffer, source.w, source.h, source.w, long_edge)
+    }
+
+    pub(super) fn downsample_buffer(
+        &self,
+        source: &Buffer,
+        width: u32,
+        height: u32,
+        stride: u32,
+        long_edge: u32,
+    ) -> Result<AnalysisImage, GpuError> {
+        self.check_device()?;
+        let source_edge = width.max(height);
+        let edge = long_edge.min(source_edge);
+        if width == 0
+            || height == 0
+            || edge == 0
+            || long_edge > MAX_LONG_EDGE
+            || edge * 64 < source_edge
+            || width > stride
+            || u64::from(stride) * u64::from(height) * 16 > source.size()
+        {
+            return Err(GpuError::Message(
+                "unsupported analysis checkpoint dimensions".into(),
+            ));
+        }
+        let scaled = |size: u32| ((size * edge + source_edge / 2) / source_edge).max(1);
+        let (w, h) = (scaled(width), scaled(height));
+        if width > w * 64 || height > h * 64 {
+            return Err(GpuError::Message("analysis reduction exceeds 64:1".into()));
+        }
+        let dst_stride = crate::gpu::layout::row_stride(w);
+        let buffer = empty_buffer(
+            &self.core,
+            "analysis checkpoint",
+            u64::from(dst_stride * h) * 16,
+            Usage::STORAGE | Usage::COPY_SRC,
+        );
+        let params = data_buffer(
+            &self.core,
+            "analysis box dimensions",
+            &[width, height, stride, w, h, dst_stride],
+        );
+        let mut encoder = self.encoder();
+        let group = bind_n(
+            &self.core.device,
+            &self.area.layout,
+            &[source, &buffer, &params],
+        );
+        dispatch(
+            &mut encoder,
+            &self.area,
+            &group,
+            w.div_ceil(8),
+            h.div_ceil(8),
+        );
+        let submission = self.core.queue.submit([encoder.finish()]);
+        self.wait(submission)?;
+        Ok(AnalysisImage {
+            buffer,
+            width: w,
+            height: h,
+            stride: dst_stride,
+        })
+    }
+
+    pub fn measure_grades(
+        &self,
+        source: &AnalysisImage,
+        grades: &[GradeV1],
+    ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
+        self.check_device()?;
+        let mut result = Vec::with_capacity(grades.len());
+        for batch in grades.chunks(MAX_BATCH) {
+            result.extend(self.measure_batch(source, batch)?);
+        }
+        Ok(result)
+    }
+
+    /// Replay the existing colorequal and sigmoid twins from a checkpoint in
+    /// the Rec.2020 working space before colorequal. `None` bypasses the Mixer
+    /// for a state in which the module is disabled.
+    pub fn measure_mixer(
+        &mut self,
+        source: &AnalysisImage,
+        params: AnalysisMixerParams,
+        roi: f32,
+        sigmoid: &SigmoidData,
+        edits: &[(Option<AnalysisMixerEdit>, GradeV1)],
+    ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
+        self.check_device()?;
+        if edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (w, h) = source.dimensions();
+        if w < 3 || h < 3 || !roi.is_finite() || !(0.0..=1.0).contains(&roi) {
+            return Err(GpuError::Message(
+                "unsupported colorequal analysis ROI".into(),
+            ));
+        }
+        let mut pipe = match self.mixer.take() {
+            Some(pipe) => pipe,
+            None => GpuPipe::with_core(self.core.clone())?,
+        };
+        pipe.ensure_images(w, h)?;
+        pipe.set_colorequal(&params, &WORK_REC2020, roi);
+        pipe.alloc_ce()?;
+        pipe.twins.upload_ce(&self.core.queue, w, h, source.stride);
+        let mixer_plane = &pipe.images.as_ref().expect("colorequal plane").exposure;
+        let size = mixer_plane.size();
+        let sig_params = data_buffer(
+            &self.core,
+            "analysis sigmoid parameters",
+            &[pack_sigmoid(sigmoid, w, h, source.stride, luma_cut())],
+        );
+        let mut results = Vec::with_capacity(edits.len());
+        for batch in edits.chunks(MAX_BATCH) {
+            results.extend(self.measure_outputs(source, batch.len(), |encoder, index| {
+                let (edit, grade) = &batch[index];
+                let working = if let Some(edit) = edit {
+                    let adjusted = AnalysisMixerParams {
+                        hue: edit.hue,
+                        saturation: edit.saturation,
+                        ..params
+                    };
+                    let data = lx_op_colorequal::commit_params(&adjusted, None);
+                    let tables = [data.lut_saturation, data.lut_hue];
+                    let upload =
+                        self.core
+                            .device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("analysis Mixer node LUT"),
+                                contents: bytemuck::cast_slice(tables.as_flattened()),
+                                usage: Usage::COPY_SRC,
+                            });
+                    encoder.copy_buffer_to_buffer(
+                        &upload,
+                        0,
+                        &pipe.twins.ce_luts,
+                        0,
+                        upload.size(),
+                    );
+                    encoder.copy_buffer_to_buffer(&source.buffer, 0, mixer_plane, 0, size);
+                    pipe.encode_colorequal(encoder, None, None);
+                    mixer_plane
+                } else {
+                    &source.buffer
+                };
+                let mapped =
+                    empty_buffer(&self.core, "analysis sigmoid output", size, Usage::STORAGE);
+                let group = bind_n(
+                    &self.core.device,
+                    &self.sigmoid.layout,
+                    &[working, &mapped, &sig_params],
+                );
+                dispatch(
+                    encoder,
+                    &self.sigmoid,
+                    &group,
+                    w.div_ceil(16),
+                    h.div_ceil(16),
+                );
+                self.encode_grade(encoder, source, &mapped, grade)
+            })?);
+        }
+        self.mixer = Some(pipe);
+        Ok(results)
+    }
+
+    fn measure_batch(
+        &self,
+        source: &AnalysisImage,
+        grades: &[GradeV1],
+    ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
+        self.measure_outputs(source, grades.len(), |encoder, index| {
+            self.encode_grade(encoder, source, &source.buffer, &grades[index])
+        })
+    }
+
+    fn encode_grade(
+        &self,
+        encoder: &mut CommandEncoder,
+        source: &AnalysisImage,
+        input: &Buffer,
+        grade: &GradeV1,
+    ) -> Buffer {
+        let (w, h) = source.dimensions();
+        if grade.is_identity() {
+            return input.clone();
+        }
+        let buffer = empty_buffer(
+            &self.core,
+            "analysis grade output",
+            u64::from(source.stride * h) * 16,
+            Usage::STORAGE,
+        );
+        let mut params = Vec::from(grade_params(grade, w, h, source.stride));
+        params.extend(self.knots.map(f32::to_bits));
+        let params = data_buffer(&self.core, "analysis grade parameters", &params);
+        let group = bind_n(
+            &self.core.device,
+            &self.grade.layout,
+            &[input, &buffer, &params],
+        );
+        dispatch(encoder, &self.grade, &group, w.div_ceil(16), h.div_ceil(16));
+        buffer
+    }
+
+    fn measure_outputs(
+        &self,
+        source: &AnalysisImage,
+        count: usize,
+        mut render: impl FnMut(&mut CommandEncoder, usize) -> Buffer,
+    ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
+        let (w, h) = source.dimensions();
+        let len = w * h;
+        let groups = (w.div_ceil(16), h.div_ceil(16));
+        let display_params = data_buffer(
+            &self.core,
+            "analysis display dimensions",
+            &[pack_display(w, h, source.stride)],
+        );
+        let output_bytes = HISTOGRAM_BYTES + SCORE_BYTES;
+        let staging = readback_buffer(&self.core, output_bytes * count as u64);
+        let mut encoder = self.encoder();
+        for index in 0..count {
+            let graded = render(&mut encoder, index);
+            let pixels = empty_buffer(
+                &self.core,
+                "analysis encoded pixels",
+                u64::from(len) * 4,
+                Usage::STORAGE,
+            );
+            let group = bind_n(
+                &self.core.device,
+                &self.display.layout,
+                &[&graded, &pixels, &self.lut, &display_params],
+            );
+            dispatch(&mut encoder, &self.display, &group, groups.0, groups.1);
+
+            let bins = empty_buffer(
+                &self.core,
+                "analysis wheel bins",
+                HISTOGRAM_BYTES,
+                Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+            );
+            encoder.clear_buffer(&bins, 0, None);
+            let group = bind_n(
+                &self.core.device,
+                &self.histogram.layout,
+                &[&pixels, &self.measure_params, &bins],
+            );
+            dispatch(
+                &mut encoder,
+                &self.histogram,
+                &group,
+                len.div_ceil((len / 8192).max(1)).div_ceil(128),
+                1,
+            );
+            let scores = empty_buffer(
+                &self.core,
+                "analysis fit scores",
+                SCORE_BYTES,
+                Usage::STORAGE | Usage::COPY_SRC,
+            );
+            let group = super::stages::run::bind_at(
+                &self.core.device,
+                &self.fit.layout,
+                &[(1, &self.measure_params), (2, &bins), (3, &scores)],
+            );
+            dispatch(&mut encoder, &self.fit, &group, ORDER.len() as u32, 1);
+            let offset = output_bytes * index as u64;
+            encoder.copy_buffer_to_buffer(&bins, 0, &staging, offset, HISTOGRAM_BYTES);
+            encoder.copy_buffer_to_buffer(
+                &scores,
+                0,
+                &staging,
+                offset + HISTOGRAM_BYTES,
+                SCORE_BYTES,
+            );
+        }
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        let submission = self.core.queue.submit([encoder.finish()]);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.wait(submission)?;
+        rx.recv_timeout(Duration::from_secs(1))
+            .map_err(|error| GpuError::Message(error.to_string()))?
+            .map_err(|error| GpuError::Message(error.to_string()))?;
+        let view = slice
+            .get_mapped_range()
+            .map_err(|error| GpuError::Message(error.to_string()))?;
+        let values: &[u32] = bytemuck::cast_slice(&view);
+        Ok(values
+            .chunks_exact(BINS * 2 + ORDER.len())
+            .map(|item| AnalysisMeasurement {
+                weights: std::array::from_fn(|i| f64::from(item[i]) / 131072.0),
+                counts: std::array::from_fn(|i| item[BINS + i]),
+                fits: std::array::from_fn(|i| f32::from_bits(item[BINS * 2 + i])),
+            })
+            .collect())
+    }
+
+    fn encoder(&self) -> CommandEncoder {
+        self.core
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("colour analysis"),
+            })
+    }
+
+    fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<(), GpuError> {
+        self.core
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(3)),
+            })
+            .map_err(|error| {
+                self.faulted.store(true, Ordering::Relaxed);
+                GpuError::Message(format!("analysis GPU submission failed: {error}"))
+            })?;
+        Ok(())
+    }
+
+    fn check_device(&self) -> Result<(), GpuError> {
+        if self.faulted.load(Ordering::Relaxed) {
+            return Err(GpuError::Message(
+                "analysis GPU stopped after a submission failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn data_buffer<T: bytemuck::Pod>(core: &Core, label: &str, content: &[T]) -> Buffer {
+    core.device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(content),
+            usage: Usage::STORAGE,
+        })
+}
+
+fn empty_buffer(core: &Core, label: &str, size: u64, usage: Usage) -> Buffer {
+    core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+fn dispatch(
+    encoder: &mut CommandEncoder,
+    stage: &StagePipe,
+    group: &wgpu::BindGroup,
+    x: u32,
+    y: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(&stage.pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.dispatch_workgroups(x, y, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lx_chroma::colour::linear_srgb_to_xyz;
+    use lx_chroma::harmony::{fit_relationship, normalized_wheel};
+
+    #[test]
+    fn analysis_shaders_validate_without_device() {
+        for source in [
+            include_str!("../area_downsample.wgsl"),
+            include_str!("../analysis_fit.wgsl"),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit GPU safety probe on two tiny analysis images"]
+    fn analysis_tiny_gpu_gate() {
+        let gpu = AnalysisGpu::new(Core::headless().unwrap()).unwrap();
+        let image = ImageF32 {
+            w: 3,
+            h: 2,
+            channels: 4,
+            data: vec![
+                0.10, 0.20, 0.55, 1.0, 0.85, 0.50, 0.10, 1.0, 0.45, 0.04, 0.20, 1.0, 0.04, 0.20,
+                0.65, 1.0, 0.20, 0.54, 0.16, 1.0, 0.30, 0.02, 0.10, 1.0,
+            ],
+        };
+        let checkpoint = gpu.downsample(&image, 2).unwrap();
+        assert_eq!(checkpoint.dimensions(), (2, 1));
+        let expected: Vec<f32> = [[2.0, 1.0, 0.0], [0.0, 1.0, 2.0]]
+            .into_iter()
+            .flat_map(|weights| {
+                let data = &image.data;
+                (0..4).map(move |channel| {
+                    (0..6)
+                        .map(|i| data[i * 4 + channel] * weights[i % 3])
+                        .sum::<f32>()
+                        / 6.0
+                })
+            })
+            .collect();
+        let raw = super::super::read_bytes(&gpu.core, &checkpoint.buffer, 32).unwrap();
+        for (actual, expected) in bytemuck::cast_slice::<u8, f32>(&raw).iter().zip(&expected) {
+            assert!((actual - expected).abs() <= 1e-7);
+        }
+        let mut grade = GradeV1::default();
+        grade.handles[1] = lx_grade::Handle {
+            hue: 40.0,
+            radius: 0.4,
+            luminance: 0.0,
+        };
+        let grades = [GradeV1::default(), grade];
+        let results = gpu.measure_grades(&checkpoint, &grades).unwrap();
+        for (grade, result) in grades.iter().zip(results) {
+            let mut graded = vec![0.0; expected.len()];
+            lx_grade::process(&expected, &mut graded, grade);
+            let mut bytes = vec![0; graded.len()];
+            crate::gpu::encode_rgba8(&graded, &EncodeLut::new(), &mut bytes);
+            let analysis = lx_chroma::analysis::analyse_xyz(bytes.chunks_exact(4).map(|p| {
+                linear_srgb_to_xyz(std::array::from_fn(|i| {
+                    srgb_decode(f32::from(p[i]) / 255.0)
+                }))
+            }))
+            .unwrap();
+            assert!(
+                result
+                    .counts
+                    .into_iter()
+                    .map(u64::from)
+                    .eq(analysis.wheel_hist_count)
+            );
+            let wheel =
+                normalized_wheel(&std::array::from_fn(|i| f64::from(analysis.wheel_hist[i])));
+            for (relationship, score) in ORDER.into_iter().zip(result.fits) {
+                let expected = fit_relationship(&wheel, relationship).score;
+                assert!(
+                    (f64::from(score) - expected).abs() <= 0.01,
+                    "{relationship:?}: {score} vs {expected}"
+                );
+            }
+        }
+    }
+}

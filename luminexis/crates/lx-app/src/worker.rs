@@ -1017,3 +1017,6 @@ mod tests {
 
 #[cfg(test)]
 mod calibration;
+
+#[cfg(test)]
+mod advice_audit;
