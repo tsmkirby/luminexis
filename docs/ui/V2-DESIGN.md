@@ -333,3 +333,35 @@ The advice is solved, not searched.
 - Wheel grading shifts colour by brightness zone, not by hue, so the grade alone may not reach the ideal.
 - **Planned extension:** an **"Auto" in the colour mixer and colour strip**, driven by the relationship selected in the
   Live wheel, using the same solver with per-hue-band controls.
+
+## Sharpening, Lightroom-style (owner MUST, 2026-12-20)
+
+Sharpening gets Lightroom's four controls and previews, built on exact ports underneath.
+
+| Control | Behaviour | Underneath |
+|---|---|---|
+| **Amount** | strength, luminance only | darktable `sharpen` amount, ported exactly |
+| **Radius** | size of the edge detail sharpened | darktable `sharpen` radius, ported exactly |
+| **Detail** | low suppresses halos; high brings out fine texture (deconvolution-like) | **a blend of two engines:** darktable's halo-suppressed unsharp mask at low Detail, moving towards **deconvolution capture sharpening** (GreyCard's RawTherapee-derived RL deconvolution) at high Detail |
+| **Masking** (0-100) | 0 sharpens everything; higher values limit sharpening to edges and protect smooth areas (skin, sky) | darktable's **details mask** (edge mask with threshold) from `blend.c`, ported exactly with the masks work |
+
+**The Detail blend:**
+- It is a continuous, documented mix. It must have no visible step anywhere along the slider, and it must be monotonic in
+  perceived fine detail.
+- At its extremes it reproduces each engine exactly: pure darktable USM at the low end, pure capture sharpening at the
+  high end.
+- The mix law (linear, or weighted by frequency band) is chosen by measurement on the corpus, at 100% in the Loupe.
+
+**Previews (as in Lightroom):**
+- Holding **Alt** while dragging a slider shows a greyscale preview:
+  - **Amount** shows the luminance being sharpened;
+  - **Radius** and **Detail** show the edges and detail affected;
+  - **Masking** shows white where sharpening applies and black where it's blocked.
+- The previews show on the photo and inside the **Loupe at 100%**.
+
+**Other rules:**
+- **Local use:** sharpening and its Masking slider are available inside local adjustment layers ("sharpen only the
+  subject").
+- **Speed:** every slider updates live at Fit and in the Loupe, with GPU versions for every engine. Each engine is first
+  ported exactly and checked against its source (darktable for sharpen and the details mask, GreyCard and RawTherapee
+  for capture sharpening).
