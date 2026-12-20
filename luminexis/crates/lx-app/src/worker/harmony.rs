@@ -397,7 +397,7 @@ fn target_state(
 }
 
 fn vector(hue: f64, radius: f64) -> (f64, f64) {
-    let (y, x) = hue.to_radians().sin_cos();
+    let (y, x) = lx_chroma::wheel::wheel_to_oklab(hue).to_radians().sin_cos();
     (radius * x, radius * y)
 }
 
@@ -412,14 +412,14 @@ fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64, amoun
         if factor == 0.0 {
             continue;
         }
-        let mut grade = lx_semantic::wheel_map::single::wheel_position(range, target.grade(range));
+        let mut grade = target.live_wheel_request(range);
         let (base_x, base_y) = vector(grade.hue, grade.chroma);
         let (x, y) = (base_x + x * factor, base_y + y * factor);
         grade.chroma = x.hypot(y).min(1.0);
         if grade.chroma > 0.0 {
-            grade.hue = y.atan2(x).to_degrees().rem_euclid(360.0);
+            grade.hue = lx_chroma::wheel::oklab_to_wheel(y.atan2(x).to_degrees());
         }
-        target.set_grade(range, lx_semantic::wheel_map::single::native_position(range, grade));
+        target.set_live_wheel_grade(range, grade);
     }
 }
 

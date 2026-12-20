@@ -12,6 +12,7 @@
 //! - exposure (`iop_order` 2500)
 //! - colorin (`iop_order` 3300)
 //! - sigmoid (`iop_order` 5900)
+//! - native display-referred lx-grade (after all tone mappers)
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
 

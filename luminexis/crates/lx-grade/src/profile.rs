@@ -1,8 +1,4 @@
-//! Stored Live parameters and the measured v1 calibration.
-
-mod coefficients {
-    include!("profile_v1.in");
-}
+//! Stored native display-referred Live parameters.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Handle {
@@ -11,7 +7,7 @@ pub struct Handle {
     pub luminance: f32,
 }
 
-/// Mask pivots in scene-referred Filmlight Y raised to the stock mask exponent.
+/// Mask pivots in OKLab L.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossovers {
     shadow: f32,
@@ -21,7 +17,7 @@ pub struct Crossovers {
 
 impl Default for Crossovers {
     fn default() -> Self {
-        let [shadow, highlight, half_width] = coefficients::CROSSOVERS;
+        let [shadow, highlight, half_width] = [0.43, 0.77, 0.035];
         Self {
             shadow,
             highlight,
@@ -48,7 +44,7 @@ impl Crossovers {
     }
 
     pub fn weights(self, y: f32) -> [f32; 3] {
-        let x = y.max(0.0).powf(super::MASK_GAMMA);
+        let x = y;
         let s = 1.0
             - smoothstep(
                 self.shadow - self.half_width,
@@ -82,39 +78,4 @@ impl GradeV1 {
 pub(super) fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
     let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-fn fourier<const N: usize>(coeff: &[f32; N], theta: f32) -> f32 {
-    let mut result = coeff[0];
-    for (index, pair) in coeff[1..].chunks_exact(2).enumerate() {
-        let (s, c) = (theta * (index + 1) as f32).sin_cos();
-        result += pair[0] * c + pair[1] * s;
-    }
-    result
-}
-
-fn response_curve(coeff: &[[f32; 13]; 3], theta: f32, radius: f32) -> f32 {
-    let r = radius.clamp(0.0, 1.0) - 0.5;
-    fourier(&coeff[0], theta)
-        + r * (fourier(&coeff[1], theta) + r * fourier(&coeff[2], theta))
-}
-
-pub(super) fn ych(zone: usize, handle: Handle, step: super::CalibrationStep) -> (f32, f32) {
-    let theta = if coefficients::OKLAB_BASIS {
-        lx_chroma::wheel::wheel_to_oklab(f64::from(handle.hue)).to_radians() as f32
-    } else {
-        handle.hue.to_radians()
-    };
-    let angle = if step == super::CalibrationStep::Stock {
-        super::deg2radf(handle.hue - 30.0)
-    } else {
-        theta + response_curve(&coefficients::HUE[zone], theta, handle.radius)
-    };
-    let gain = if step >= super::CalibrationStep::HueGain {
-        response_curve(&coefficients::GAIN[zone], theta, handle.radius).exp()
-    } else {
-        1.0
-    };
-    let chroma = handle.radius.clamp(0.0, 1.0) * gain;
-    (angle, chroma.min(1.0))
 }

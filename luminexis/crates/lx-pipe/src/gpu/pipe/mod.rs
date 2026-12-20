@@ -28,6 +28,16 @@ use lx_core::ImageF32;
 use lx_op_exposure::{black_scale, Data as ExposureData};
 use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidParams};
 
+fn grade_params(grade: &lx_grade::GradeV1, width: u32, height: u32, stride: u32) -> [u32; 18] {
+    let mut packed = [0; 18];
+    packed[..4].copy_from_slice(&[width, height, stride, u32::from(grade.is_identity())]);
+    packed[4..7].copy_from_slice(&grade.crossovers.values().map(f32::to_bits));
+    for (index, value) in lx_grade::commit(grade).into_iter().flatten().enumerate() {
+        packed[7 + index] = value.to_bits();
+    }
+    packed
+}
+
 const EXPOSURE_WGSL: &str = include_str!("../exposure.wgsl");
 const SIGMOID_WGSL: &str = include_str!("../sigmoid.wgsl");
 const DISPLAY_WGSL: &str = include_str!("../display.wgsl");
@@ -183,6 +193,9 @@ pub struct GpuPipe {
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
     display_pipe: StagePipe,
+    grade_pipe: StagePipe,
+    grade_buf: wgpu::Buffer,
+    grade: lx_grade::GradeV1,
     copy_pipe: StagePipe,
     copy_buf: wgpu::Buffer,
     exp_buf: wgpu::Buffer,
@@ -234,6 +247,8 @@ impl GpuPipe {
         let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
+        let grade_pipe = build_stage(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)]);
+        let grade_buf = param_buffer(device, "grade-params", 72);
         let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);
         let raw = rawside::RawTwins::new(device);
@@ -256,17 +271,17 @@ impl GpuPipe {
                 set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("lx-pipe timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 32,
+                    count: 34,
                 }),
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("lx-pipe timestamp resolve"),
-                    size: 256,
+                    size: 272,
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
                 staging: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("lx-pipe timestamp read"),
-                    size: 256,
+                    size: 272,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
@@ -278,9 +293,9 @@ impl GpuPipe {
             + std::mem::size_of::<SigParams>() as u64
             + std::mem::size_of::<DispParams>() as u64
             + std::mem::size_of::<CopyParams>() as u64
-            + lut_bytes;
+            + lut_bytes + 72;
         if timestamps.is_some() {
-            aux += 512;
+            aux += 544;
         }
 
         let exposure = ExposureData::from_committed(0.0, 0.0, 50.0, -4.0, false);
@@ -301,6 +316,9 @@ impl GpuPipe {
             exposure_pipe,
             sigmoid_pipe,
             display_pipe,
+            grade_pipe,
+            grade_buf,
+            grade: Default::default(),
             copy_pipe,
             copy_buf,
             exp_buf,
@@ -401,6 +419,14 @@ impl GpuPipe {
         let key = sigmoid_key(data);
         self.sigmoid = *data;
         self.plan.set_sigmoid(key);
+    }
+
+    /// The mapper output is transient, so changing grade replays the last mapper.
+    pub fn set_grade(&mut self, grade: lx_grade::GradeV1) {
+        if self.grade != grade {
+            self.grade = grade;
+            self.plan.touch(Stage::Agx);
+        }
     }
 
     /// Dispatch dirty stages. Does not read the image back.
@@ -504,6 +530,68 @@ impl GpuPipe {
     }
 
     fn submit(&self, work: &[Stage], timed: &[Stage]) -> Result<(Duration, Vec<(Stage, Duration)>), GpuError> {
+        if !self.grade.is_identity() {
+            if let Some(at) = work.iter().position(|&stage| stage == Stage::Grade) {
+                let (mut wall, mut times) = self.submit_batch(&work[..at], timed)?;
+                let started = Instant::now();
+                let images = self.images.as_ref().expect("frame");
+                let ping = images.ping.as_ref().expect("mapper output");
+                let group = stages::run::grade_bind(&self.core.device, &self.grade_pipe.layout, ping, &self.grade_buf);
+                let rows = (16_384 / self.width).max(1);
+                let mut params = grade_params(&self.grade, self.width, self.height, self.stride);
+                let mut gpu_time = self.timestamps.as_ref().map(|_| Duration::ZERO);
+                for row in (0..self.height).step_by(rows as usize) {
+                    let count = rows.min(self.height - row);
+                    params[16] = row;
+                    params[17] = count;
+                    self.core.queue.write_buffer(&self.grade_buf, 0, bytemuck::cast_slice(&params));
+                    let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("lx-grade band"),
+                    });
+                    {
+                        let timestamp_writes = self.timestamps.as_ref().map(|ts| wgpu::ComputePassTimestampWrites {
+                            query_set: &ts.set,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: Some(1),
+                        });
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("lx-grade"), timestamp_writes,
+                        });
+                        pass.set_pipeline(&self.grade_pipe.pipeline);
+                        pass.set_bind_group(0, &group, &[]);
+                        pass.dispatch_workgroups(self.width.div_ceil(16), count, 1);
+                    }
+                    if let Some(ts) = self.timestamps.as_ref() {
+                        encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
+                        encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
+                    }
+                    let tile_started = Instant::now();
+                    self.core.queue.submit([encoder.finish()]);
+                    self.core.wait();
+                    let waited = tile_started.elapsed();
+                    let tile_times = self.read_timestamps(&[Stage::Grade], 2)?;
+                    let elapsed = tile_times.first().map(|(_, duration)| *duration);
+                    if elapsed.unwrap_or(waited) >= Duration::from_millis(100) || waited >= Duration::from_millis(100) {
+                        return Err(GpuError::Message("Live grading tile exceeded 100 ms".into()));
+                    }
+                    gpu_time = gpu_time.zip(elapsed).map(|(total, duration)| total + duration);
+                }
+                if timed.contains(&Stage::Grade) {
+                    if let Some(duration) = gpu_time {
+                        times.push((Stage::Grade, duration));
+                    }
+                }
+                wall += started.elapsed();
+                let (part, tail) = self.submit_batch(&work[at + 1..], timed)?;
+                wall += part;
+                times.extend(tail);
+                return Ok((wall, times));
+            }
+        }
+        self.submit_batch(work, timed)
+    }
+
+    fn submit_batch(&self, work: &[Stage], timed: &[Stage]) -> Result<(Duration, Vec<(Stage, Duration)>), GpuError> {
         if work.is_empty() {
             return Ok((Duration::ZERO, Vec::new()));
         }
@@ -865,7 +953,7 @@ impl GpuPipe {
         // Filmic and AgX share the tone-mapper output checkpoint. Only the
         // selected mapper writes it. Keep an empty timestamped pass for the
         // inactive stage so reporting retains the graph order.
-        if (stage == Stage::Filmic && self.filmic.is_none()) || (stage == Stage::Agx && self.filmic.is_some()) {
+        if stage == Stage::Grade || (stage == Stage::Filmic && self.filmic.is_none()) || (stage == Stage::Agx && self.filmic.is_some()) {
             let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
                 (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
                     query_set: &ts.set, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(e),
@@ -903,6 +991,7 @@ impl GpuPipe {
         }
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
+            Stage::Grade => unreachable!(),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),

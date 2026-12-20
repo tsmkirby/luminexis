@@ -81,13 +81,6 @@ fn calibration_sweep() {
     let eng = Engine::start(paths.runtime, data.join("config"), data.join("cache")).unwrap();
     let lut = EncodeLut::new();
     let live = std::env::var_os("LX_CALIBRATION_LIVE").is_some();
-    let step = match std::env::var("LX_CALIBRATION_STEP").as_deref() {
-        Ok("stock") => lx_grade::CalibrationStep::Stock,
-        Ok("hue") => lx_grade::CalibrationStep::Hue,
-        Ok("gain") => lx_grade::CalibrationStep::HueGain,
-        Ok("v1") | Err(_) => lx_grade::CalibrationStep::V1,
-        Ok(value) => panic!("unknown calibration step {value}"),
-    };
     let training_grid = std::env::var_os("LX_CALIBRATION_TRAINING").is_some();
     let inverse = live || std::env::var_os("LX_CALIBRATION_INVERSE").is_some();
     let capture_only = std::env::var_os("LX_CALIBRATION_CAPTURE").is_some();
@@ -119,7 +112,15 @@ fn calibration_sweep() {
     } else {
         ("native_hue", "native_chroma")
     };
-    writeln!(out, "image,handle,{angle},{radius},zone,count,dx,dy,achieved_radius,clamped,s_h,s_c,m_h,m_c,h_h,h_c").unwrap();
+    let header = format!("image,handle,{angle},{radius},zone,count,dx,dy,achieved_radius,clamped,s_h,s_c,m_h,m_c,h_h,h_c");
+    writeln!(out, "{header}").unwrap();
+    // Preserve the original wheel-plane displacement capture. For native grading,
+    // also measure the mean OKLab displacement and map its direction to the wheel.
+    let mut oklab_csv = live.then(|| {
+        let mut file = BufWriter::new(std::fs::File::create(data.join("live-oklab-delta.csv")).unwrap());
+        writeln!(file, "{header}").unwrap();
+        file
+    });
     let mut settings: Vec<(usize, f64, f64)> = if refine.is_none() || profile {
         (0..3)
             .flat_map(|range| {
@@ -235,7 +236,7 @@ fn calibration_sweep() {
             let [s, m, h] = GradeRange::ALL.map(|range| trial.grade(range));
             applier.apply(&eng, id, &trial).unwrap();
             let rendered = if live {
-                super::hybrid::render_graded_step(&eng, id, &trial, bounds, step)
+                super::hybrid::render_graded(&eng, id, &trial, bounds)
             } else {
                 render_at_fit(&eng, id, bounds)
             };
@@ -243,6 +244,7 @@ fn calibration_sweep() {
             assert_eq!(original.len(), shifted.len(), "Fit sample count changed");
             let mut deltas = [(0, 0.0, 0.0); 3];
             let mut shifts = [[0.0; 2]; TONES];
+            let mut lab_deltas = [[0.0; 2]; 3];
             for (&(zone, x, y, tone, ab), &(_, tx, ty, _, tab)) in original.iter().zip(&shifted) {
                 let (n, dx, dy) = &mut deltas[zone];
                 *n += 1;
@@ -250,6 +252,7 @@ fn calibration_sweep() {
                 *dy += ty - y;
                 for i in 0..2 {
                     shifts[tone][i] += tab[i] - ab[i];
+                    lab_deltas[zone][i] += tab[i] - ab[i];
                 }
             }
             if let Some(file) = &mut tone_csv {
@@ -276,10 +279,25 @@ fn calibration_sweep() {
                             s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma,
                         )
                         .unwrap();
+                if let Some(file) = &mut oklab_csv {
+                    let [a, b] = lab_deltas[zone].map(|v| v / denom);
+                    let magnitude = a.hypot(b);
+                    let theta = oklab_to_wheel(b.atan2(a).to_degrees()).to_radians();
+                    let (dy, dx) = theta.sin_cos();
+                    writeln!(
+                        file,
+                        "{},{handle},{hue},{chroma},{zone},{n},{:.9},{:.9},{achieved:.9},{clamped},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}",
+                        path.file_stem().unwrap().to_string_lossy(),
+                        dx * magnitude,
+                        dy * magnitude,
+                        s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma,
+                    ).unwrap();
+                }
             }
         }
         applier.apply(&eng, id, &baseline).unwrap();
         out.flush().unwrap();
+        if let Some(file) = &mut oklab_csv { file.flush().unwrap(); }
         if let Some(file) = &mut tone_csv {
             file.flush().unwrap();
         }

@@ -2547,7 +2547,6 @@ name = "lx-grade"
 version = "0.1.0"
 dependencies = [
  "lx-chroma",
- "lx-op-colorbalancergb",
  "lx-par",
 ]
 

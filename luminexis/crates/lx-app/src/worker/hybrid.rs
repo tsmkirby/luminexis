@@ -289,41 +289,25 @@ impl Hybrid {
     }
 }
 
-/// Insert Live grading at the first active stage after color balance. The
-/// bridge continues with the original module and owns the remainder of the pipe.
+/// Apply native grade to the linear working pixels immediately before colorout.
 pub(super) fn render_graded(
     engine: &Engine,
     id: ImageId,
     state: &SemanticState,
     fit: FitBounds,
 ) -> Result<ImageF32, String> {
-    render_graded_step(engine, id, state, fit, lx_grade::CalibrationStep::V1)
-}
-
-pub(super) fn render_graded_step(
-    engine: &Engine,
-    id: ImageId,
-    state: &SemanticState,
-    fit: FitBounds,
-    step: lx_grade::CalibrationStep,
-) -> Result<ImageF32, String> {
     let grade = state.live_grade();
     if grade.is_identity() {
         return render_at_fit(engine, id, fit);
     }
-    let history = engine.history(id).map_err(|error| error.to_string())?;
-    let enabled = enabled_modules(&history);
-    let anchor = ["rgbcurve", "rgblevels", state.character().module()]
-        .into_iter()
-        .find(|module| enabled.contains(module))
-        .ok_or("no enabled bridge stage after Live grading")?;
+    let anchor = "colorout";
     let applied = Arc::new(AtomicBool::new(false));
     let called = applied.clone();
     engine.swap_process(anchor, Box::new(move |args| {
         if args.channels != 4 || args.roi_in != args.roi_out || args.input.is_empty() {
             return ProcessOutcome::FallBackToStock;
         }
-        lx_grade::process_calibration(args.input, args.output, &grade, step);
+        lx_grade::process_colorout_lab(args.input, args.output, &grade);
         called.store(true, Ordering::Relaxed);
         ProcessOutcome::ContinueWithOutput
     })).map_err(|error| error.to_string())?;

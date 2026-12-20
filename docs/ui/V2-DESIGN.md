@@ -112,12 +112,13 @@ The production UI writes canonical semantic state; the engine owns pixel operati
 ## Status: accepted as the current iteration (owner, 2026-12-14)
 `prototypes/develop-v2.html` (published as "LUMINEXIS Develop", version 5) is the reference for the Slint rebuild.
 
-Requirement added (owner question): the Live wheel's S/M/H handles map to **colorbalancergb**
-`shadows_/midtones_/highlights_{C,H}` (and luminance) at **full range**: chroma 0..1, hard limits; darktable's UI soft
-range is 0..0.5 (`colorbalancergb.c:63-74,1914`). The wheel's outer ring is chroma 1.0. The prototype's small JS range
-was only an approximation.
-
-Calibration requirement (owner, 2026-12-14): the Live wheel's vectorscope, its recommendations, and how its handles adjust darktable must be calibrated end to end. See `docs/tasks/P5-04-wheel-calibration.md`: an accurate cloud (lx-chroma); a measured `wheel_map` so a handle's position equals the measured shift; and recommendations proven to raise the relationship fit without harming neutrals or skin.
+P5-14 owner decision (2026-12-19) supersedes the colorbalancergb wheel calibration. Live S/M/H
+handles write native lx-grade v1 in display-linear Rec.2020 after the selected mapper and before
+display encoding. Hue is mapped through lx-chroma into OKLab; full radius represents a 0.035
+OKLab chroma offset before tonal weighting and protection. Darktable colorbalancergb parameters
+remain separate for imported edits. Advice tint moves use the same native vectors and retain
+the full-Fit render verification against relationship fit and neutral/skin checks.
+See [P5-14 result](../tasks/P5-14-result.md) for the measured gates.
 - **Hovering the photo highlights the strips** (owner, 2026-12-14):
   - **Tone strip:** moving over the canvas lights the zone the pixel belongs to, with a white marker at the pixel's
     exact EV.
