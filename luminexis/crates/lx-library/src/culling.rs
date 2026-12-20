@@ -123,44 +123,99 @@ pub enum CullCommand {
 pub struct Culler {
     pub selected: Option<PhotoId>,
     pub filter: Filter,
-    undo: Vec<(PhotoId, Decision, Decision)>,
-    redo: Vec<(PhotoId, Decision, Decision)>,
+    undo: Vec<Vec<(PhotoId, Decision, Decision)>>,
+    redo: Vec<Vec<(PhotoId, Decision, Decision)>>,
     order: Vec<PhotoId>,
     unrated: Vec<usize>,
-    last_changed: Option<PhotoId>,
+    last_changed: Vec<PhotoId>,
 }
 impl Culler {
     /// Photo whose persisted decision changed in the most recent command.
     pub fn last_changed(&self) -> Option<PhotoId> {
-        self.last_changed
+        self.last_changed.first().copied()
+    }
+    pub fn changed_ids(&self) -> &[PhotoId] {
+        &self.last_changed
+    }
+    pub fn discard_missing(&mut self, present: impl Fn(PhotoId) -> bool) {
+        for history in [&mut self.undo, &mut self.redo] {
+            for batch in history.iter_mut() {
+                batch.retain(|(id, _, _)| present(*id));
+            }
+            history.retain(|batch| !batch.is_empty());
+        }
+    }
+    pub fn execute_batch(
+        &mut self,
+        c: &Catalogue,
+        ids: &[PhotoId],
+        command: &CullCommand,
+    ) -> Result<()> {
+        self.last_changed.clear();
+        let tx = c.db.unchecked_transaction()?;
+        let mut changes = Vec::new();
+        for id in ids {
+            let before = c.decision(*id)?;
+            let mut after = before.clone();
+            match command {
+                CullCommand::Rate(n) => after.rating = *n,
+                CullCommand::Flag(f) => after.flag = *f,
+                CullCommand::Label(l) => after.label = l.clone(),
+                _ => return Err("Expected a decision command".into()),
+            }
+            if after != before {
+                c.set_decision(*id, &after)?;
+                changes.push((*id, before, after));
+            }
+        }
+        tx.commit()?;
+        if !changes.is_empty() {
+            self.last_changed
+                .extend(changes.iter().map(|(id, _, _)| *id));
+            self.undo.push(changes);
+            self.redo.clear();
+        }
+        Ok(())
     }
     pub fn refresh(&mut self, c: &Catalogue) -> Result<()> {
-        let old_pos = self
-            .selected
-            .and_then(|id| self.order.iter().position(|p| *p == id))
-            .unwrap_or(0);
-        self.order = c.query(&self.filter)?;
+        let order = c.query(&self.filter)?;
         let mut statement =
             c.db.prepare_cached("SELECT id FROM photos WHERE present=1 AND rating=0")?;
         let unrated: std::collections::HashSet<PhotoId> = statement
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        self.unrated = self
-            .order
+        let unrated = order
             .iter()
             .enumerate()
             .filter_map(|(i, id)| unrated.contains(id).then_some(i))
             .collect();
+        self.replace_order(order, unrated);
+        Ok(())
+    }
+    pub fn replace_order(&mut self, order: Vec<PhotoId>, unrated: Vec<usize>) {
+        let old_pos = self
+            .selected
+            .and_then(|id| self.order.iter().position(|p| *p == id))
+            .unwrap_or(0);
+        self.order = order;
+        self.unrated = unrated;
         if !self.selected.is_some_and(|id| self.order.contains(&id)) {
             self.selected = self
                 .order
                 .get(old_pos.min(self.order.len().saturating_sub(1)))
                 .copied();
         }
-        Ok(())
     }
     pub fn execute(&mut self, c: &Catalogue, command: CullCommand) -> Result<Option<PhotoId>> {
-        self.last_changed = None;
+        self.execute_indexed(c, command, true)
+    }
+    pub fn execute_indexed(
+        &mut self,
+        c: &Catalogue,
+        command: CullCommand,
+        refresh: bool,
+    ) -> Result<Option<PhotoId>> {
+        self.last_changed.clear();
         match command {
             CullCommand::Undo | CullCommand::Redo => {
                 let (from, to) = if matches!(command, CullCommand::Undo) {
@@ -168,20 +223,26 @@ impl Culler {
                 } else {
                     (&mut self.redo, &mut self.undo)
                 };
-                if let Some((id, before, after)) = from.last() {
-                    c.set_decision(
-                        *id,
-                        if matches!(command, CullCommand::Undo) {
-                            before
-                        } else {
-                            after
-                        },
-                    )?;
-                    self.selected = Some(*id);
-                    self.last_changed = Some(*id);
+                if let Some(batch) = from.last() {
+                    let tx = c.db.unchecked_transaction()?;
+                    for (id, before, after) in batch {
+                        c.set_decision(
+                            *id,
+                            if matches!(command, CullCommand::Undo) {
+                                before
+                            } else {
+                                after
+                            },
+                        )?;
+                    }
+                    tx.commit()?;
+                    self.selected = batch.first().map(|(id, _, _)| *id);
+                    self.last_changed.extend(batch.iter().map(|(id, _, _)| *id));
                     to.push(from.pop().unwrap());
                 }
-                self.refresh(c)?;
+                if refresh {
+                    self.refresh(c)?;
+                }
             }
             CullCommand::Next | CullCommand::Previous | CullCommand::NextUnrated => {
                 let pos = self
@@ -207,19 +268,8 @@ impl Culler {
             }
             _ => {
                 if let Some(id) = self.selected {
-                    let before = c.decision(id)?;
-                    let mut after = before.clone();
-                    match command {
-                        CullCommand::Rate(n) => after.rating = n,
-                        CullCommand::Flag(f) => after.flag = f,
-                        CullCommand::Label(l) => after.label = l,
-                        _ => unreachable!(),
-                    };
-                    if after != before {
-                        c.set_decision(id, &after)?;
-                        self.last_changed = Some(id);
-                        self.undo.push((id, before, after));
-                        self.redo.clear();
+                    self.execute_batch(c, &[id], &command)?;
+                    if refresh && !self.last_changed.is_empty() {
                         self.refresh(c)?;
                     }
                 }

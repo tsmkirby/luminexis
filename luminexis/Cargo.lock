@@ -2745,9 +2745,11 @@ dependencies = [
  "image",
  "lx-chroma",
  "lx-dtbridge",
+ "roxmltree",
  "rusqlite",
  "tempfile",
  "walkdir",
+ "windows",
 ]
 
 [[package]]

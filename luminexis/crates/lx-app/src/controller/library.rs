@@ -1,6 +1,6 @@
 use super::*;
 use crate::library::{LibraryModel, View};
-use crate::{LibraryState, LibraryTile, LibraryTributary};
+use crate::{FilterChoice, LibraryState, LibraryTile, LibraryTributary};
 use lx_library::{
     Catalogue, Exiv2, Flag, PhotoId, Thumbnail, ThumbnailCache, ThumbnailRenderer,
     ThumbnailRequest, ThumbnailSize,
@@ -99,6 +99,10 @@ pub(super) struct LibraryController {
     cancel: Option<Arc<AtomicBool>>,
     choosing: bool,
     summary_revision: Option<u64>,
+    removal_plan: Option<(lx_library::RemovalPlan, lx_library::RemovalMode)>,
+    removal_confirmed: Option<bool>,
+    removal_undo: Vec<lx_library::RemovalUndo>,
+    filter_edit_pending: Option<std::time::Instant>,
 }
 
 impl LibraryController {
@@ -127,10 +131,18 @@ impl LibraryController {
             cancel: None,
             choosing: false,
             summary_revision: None,
+            removal_plan: None,
+            removal_confirmed: None,
+            removal_undo: Vec::new(),
+            filter_edit_pending: None,
         })
     }
     fn request_visible(&mut self) {
-        if self.busy || !self.request_pending || self.cancel.is_some() {
+        if self.busy
+            || !self.request_pending
+            || self.cancel.is_some()
+            || self.removal_confirmed.is_some()
+        {
             return;
         }
         self.request_pending = false;
@@ -248,6 +260,233 @@ impl LibraryController {
             let _ = tx.send(Event::Folder(result));
         });
     }
+    fn filter_options(&self, ui: &MainWindow) -> lx_library::Result<()> {
+        use lx_library::{Chip, Comparison, Facet};
+        let state = ui.global::<LibraryState>();
+        let facets = [
+            Facet::Rating,
+            Facet::Flag,
+            Facet::Label,
+            Facet::Camera,
+            Facet::Lens,
+            Facet::Date,
+            Facet::Iso,
+            Facet::Aperture,
+            Facet::Shutter,
+            Facet::Focal,
+            Facet::Kind,
+            Facet::Edited,
+            Facet::Keyword,
+            Facet::Folder,
+        ];
+        let facet = facets
+            .get(state.get_facet() as usize)
+            .copied()
+            .unwrap_or(Facet::Rating);
+        let base = self.model.base_chips()?;
+        let counts = self
+            .model
+            .index
+            .counts_with_base(&self.model.chips, &base)?;
+        let mut values = counts.get(&facet).cloned().unwrap_or_default();
+        let fixed: &[&str] = match facet {
+            Facet::Rating => &["0", "1", "2", "3", "4", "5"],
+            Facet::Flag => &["none", "pick", "reject"],
+            Facet::Label => &["none", "red", "yellow", "green", "blue", "purple"],
+            Facet::Kind => &["raw", "jpeg", "tiff"],
+            Facet::Edited => &["yes", "no"],
+            _ => &[],
+        };
+        for value in fixed {
+            values.entry((*value).into()).or_insert(0);
+        }
+        let max_count = values.values().copied().max().unwrap_or(1).max(1);
+        let options: Vec<_> = values
+            .into_iter()
+            .map(|(value, count)| {
+                let chip = Chip {
+                    facet,
+                    comparison: Comparison::Equal,
+                    value: value.clone(),
+                    negated: false,
+                };
+                let selected = self.model.chips.iter().find(|c| {
+                    c.facet == facet && c.comparison == Comparison::Equal && c.value == value
+                });
+                FilterChoice {
+                    term: chip.term().into(),
+                    label: value.into(),
+                    count: count as i32,
+                    density: count as f32 / max_count as f32,
+                    selected: selected.is_some(),
+                    negated: selected.is_some_and(|c| c.negated),
+                }
+            })
+            .collect();
+        state.set_facet_options(ModelRc::new(VecModel::from(options)));
+        let choices: Vec<_> = self
+            .model
+            .chips
+            .iter()
+            .map(|chip| {
+                let mut positive = chip.clone();
+                positive.negated = false;
+                let mut chips: Vec<_> = self
+                    .model
+                    .chips
+                    .iter()
+                    .filter(|c| c.facet != chip.facet)
+                    .cloned()
+                    .collect();
+                chips.push(chip.clone());
+                let count = self
+                    .model
+                    .index
+                    .count(&chips, &base)
+                    .unwrap_or(self.model.order.len());
+                FilterChoice {
+                    term: positive.term().into(),
+                    label: positive.term().into(),
+                    count: count as i32,
+                    density: 0.,
+                    selected: true,
+                    negated: chip.negated,
+                }
+            })
+            .collect();
+        state.set_filter_chips(ModelRc::new(VecModel::from(choices)));
+        state.set_shown_count(
+            format!(
+                "{} / {} shown",
+                self.model.order.len(),
+                self.model.photos.len()
+            )
+            .into(),
+        );
+        state.set_sort(match self.model.sort {
+            lx_library::Sort::Capture => 0,
+            lx_library::Sort::Newest => 1,
+            lx_library::Sort::Path => 2,
+            lx_library::Sort::Rating => 3,
+        });
+        let mut funnel = Vec::new();
+        for term in [
+            "",
+            "rating:0 flag:none",
+            "flag:pick",
+            "rating>=3",
+            "flag:reject",
+        ] {
+            funnel.push(
+                self.model
+                    .index
+                    .count(&self.model.chips, &Chip::parse(term)?)? as i32,
+            );
+        }
+        state.set_funnel_counts(ModelRc::new(VecModel::from(funnel)));
+        Ok(())
+    }
+    fn filter_presets(&self, ui: &MainWindow) -> lx_library::Result<()> {
+        let state = ui.global::<LibraryState>();
+        state.set_saved_filters(ModelRc::new(VecModel::from(
+            self.model
+                .catalogue
+                .saved_filters()?
+                .into_iter()
+                .map(|(name, _)| name.into())
+                .collect::<Vec<slint::SharedString>>(),
+        )));
+        state.set_recent_filters(ModelRc::new(VecModel::from(
+            self.model
+                .catalogue
+                .recent_filters()?
+                .into_iter()
+                .map(|f| {
+                    format!(
+                        "{} | {}",
+                        ["All", "Unreviewed", "Picked", "3+", "Rejected"][f.decision as usize],
+                        f.query
+                    )
+                    .into()
+                })
+                .collect::<Vec<slint::SharedString>>(),
+        )));
+        Ok(())
+    }
+    fn finish_removal(&mut self, ui: &MainWindow) {
+        if self.busy {
+            return;
+        }
+        let Some(include_related) = self.removal_confirmed.take() else {
+            return;
+        };
+        let state = ui.global::<LibraryState>();
+        if let Some((plan, mode)) = self.removal_plan.take() {
+            match self
+                .model
+                .catalogue
+                .execute_removal(&plan, mode, include_related)
+            {
+                Ok(undo) => {
+                    if let Some(undo) = undo {
+                        self.removal_undo.push(undo);
+                    }
+                    state.set_message("Removal completed.".into());
+                }
+                Err(e) => state.set_message(e.to_string().into()),
+            }
+            self.model.selection.clear();
+            if let Err(e) = self.model.reload() {
+                state.set_message(e.to_string().into());
+            }
+            self.images.clear();
+            self.thumbnail_paths.clear();
+            self.attempted.clear();
+            self.show(ui, true);
+        }
+        state.set_delete_open(false);
+        ui.invoke_focus_keys();
+    }
+    fn describe_removal(&self, ui: &MainWindow) {
+        let Some((plan, mode)) = &self.removal_plan else {
+            return;
+        };
+        let state = ui.global::<LibraryState>();
+        let include = state.get_include_related();
+        let count = plan.photos(include).count();
+        state.set_delete_summary(
+            format!(
+                "{count} photos - {:.2} MiB",
+                plan.total_size(include) as f64 / 1_048_576.
+            )
+            .into(),
+        );
+        state.set_delete_folders(if *mode == lx_library::RemovalMode::Library {
+            "Original files will stay on disk.".into()
+        } else {
+            plan.folders(include)
+                .iter()
+                .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into()
+        });
+        state.set_delete_related(
+            plan.related
+                .iter()
+                .map(|p| {
+                    p.file
+                        .path
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+        );
+        state.set_related_count(plan.related.len() as i32);
+    }
     fn show(&mut self, ui: &MainWindow, request: bool) {
         let started = self
             .motion_pending
@@ -306,7 +545,8 @@ impl LibraryController {
                     status: short_decision(photo),
                     detail: decision(photo),
                     group: group.into(),
-                    selected: selected == Some(tile.id),
+                    selected: self.model.selection.contains(tile.id)
+                        || (self.model.selection.ids().is_empty() && selected == Some(tile.id)),
                     rejected: photo.decision.flag == Flag::Reject,
                     image: self.images.get(&tile.id).cloned().unwrap_or_default(),
                     tint: tint(photo),
@@ -323,20 +563,39 @@ impl LibraryController {
             View::Grid => 3,
         });
         state.set_filter(self.model.filter as i32);
+        state.set_selection_count(
+            self.model
+                .selection
+                .ids()
+                .len()
+                .max(usize::from(selected.is_some())) as i32,
+        );
         let len = self.model.order.len();
         state.set_position(self.model.centre as f32 / len.saturating_sub(1).max(1) as f32);
         state.set_extent((self.model.zoom as f32 / len.max(1) as f32).min(1.));
         if self.summary_revision != Some(self.model.summary_revision) {
             self.summary_revision = Some(self.model.summary_revision);
-            let mut reviewed = 0;
-            let mut picks = 0;
-            let mut rejects = 0;
-            for photo in self.model.photos.values() {
-                let d = &photo.decision;
-                reviewed += usize::from(d.rating > 0 || d.flag != Flag::None);
-                picks += usize::from(d.flag == Flag::Pick || d.rating >= 3);
-                rejects += usize::from(d.flag == Flag::Reject);
+            if let Err(e) = self.filter_options(ui).and_then(|_| {
+                if self.filter_edit_pending.is_none() {
+                    self.filter_presets(ui)
+                } else {
+                    Ok(())
+                }
+            }) {
+                state.set_message(e.to_string().into());
             }
+            let total = |query: &str| -> usize {
+                lx_library::Chip::parse(query)
+                    .and_then(|chips| self.model.index.count(&chips, &[]))
+                    .unwrap_or_default()
+            };
+            let reviewed = self
+                .model
+                .photos
+                .len()
+                .saturating_sub(total("rating:0 flag:none"));
+            let picks = total("flag:pick") + total("rating>=3") - total("flag:pick rating>=3");
+            let rejects = total("flag:reject");
             state.set_progress(
                 format!(
                     "{reviewed} / {} reviewed  ·  {picks} keepers  ·  {rejects} rejected",
@@ -354,10 +613,13 @@ impl LibraryController {
             )));
             state.set_colour_pending(
                 self.model
-                    .order
-                    .iter()
-                    .filter(|id| self.model.photos[*id].colour.is_none())
-                    .count() as i32,
+                    .base_chips()
+                    .and_then(|base| {
+                        self.model
+                            .index
+                            .pending_colour_count(&self.model.chips, &base)
+                    })
+                    .unwrap_or_default() as i32,
             );
         }
         self.inspect(ui, selected);
@@ -630,7 +892,10 @@ impl Controller {
         *self.library.borrow_mut() =
             Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
         if let Some(ui) = self.ui.upgrade() {
-            ui.global::<LibraryState>().set_search_text("".into());
+            if let Some(lib) = self.library.borrow().as_ref() {
+                ui.global::<LibraryState>()
+                    .set_search_text(lib.model.query_text().into());
+            }
         }
         Ok(())
     }
@@ -677,15 +942,227 @@ impl Controller {
         state.on_key(move |key| {
             c.library_action(|lib| {
                 lib.model.key(key.as_str())?;
+                if key.starts_with("alt:") {
+                    if let Some(ui) = c.ui.upgrade() {
+                        ui.global::<LibraryState>()
+                            .set_search_text(lib.model.query_text().into());
+                    }
+                }
                 Ok(())
             })
+        });
+        let c = self.clone();
+        state.on_request_delete(move |mode| {
+            let mut binding = c.library.borrow_mut();
+            let (Some(ui), Some(lib)) = (c.ui.upgrade(), binding.as_mut()) else {
+                return;
+            };
+            if lib.cancel.is_some() {
+                return;
+            }
+            let state = ui.global::<LibraryState>();
+            let mut ids: Vec<_> = lib.model.selection.ids().iter().copied().collect();
+            if ids.is_empty() {
+                ids.extend(lib.model.culler.selected);
+            }
+            if ids.is_empty() {
+                return;
+            }
+            let mode = match mode {
+                1 => lx_library::RemovalMode::Recycle,
+                2 => lx_library::RemovalMode::Permanent,
+                _ => lx_library::RemovalMode::Library,
+            };
+            match lib.model.catalogue.removal_plan(ids) {
+                Ok(plan) => {
+                    lib.removal_plan = Some((plan, mode));
+                    state.set_delete_mode(if mode == lx_library::RemovalMode::Permanent {
+                        2
+                    } else if mode == lx_library::RemovalMode::Recycle {
+                        1
+                    } else {
+                        0
+                    });
+                    state.set_include_related(false);
+                    state.set_permanent_ack(false);
+                    lib.describe_removal(&ui);
+                    state.set_delete_open(true);
+                }
+                Err(e) => state.set_message(e.to_string().into()),
+            }
+        });
+        let c = self.clone();
+        state.on_delete_include(move || {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow().as_ref()) {
+                lib.describe_removal(&ui);
+            }
+        });
+        let c = self.clone();
+        state.on_delete_cancel(move || {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow_mut().as_mut()) {
+                lib.removal_plan = None;
+                lib.removal_confirmed = None;
+                ui.global::<LibraryState>().set_delete_open(false);
+                ui.invoke_focus_keys();
+            }
+        });
+        let c = self.clone();
+        state.on_delete_confirm(move || {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow_mut().as_mut()) {
+                let state = ui.global::<LibraryState>();
+                if state.get_delete_mode() == 2 && !state.get_permanent_ack() {
+                    return;
+                }
+                lib.cancel_batch();
+                lib.removal_confirmed = Some(state.get_include_related());
+                lib.finish_removal(&ui);
+            }
+        });
+        let c = self.clone();
+        state.on_undo_removal(move || {
+            c.library_action(|lib| {
+                if let Some(undo) = lib.removal_undo.last() {
+                    lib.model.catalogue.undo_removal(undo)?;
+                    lib.removal_undo.pop();
+                    lib.model.reload()?;
+                }
+                Ok(())
+            });
         });
         let c = self.clone();
         state.on_filter_by(move |filter| {
             c.library_action(|lib| lib.model.set_filter(filter as usize))
         });
         let c = self.clone();
-        state.on_search(move |text| c.library_action(|lib| lib.model.search(text.as_str())));
+        state.on_search(move |text| {
+            c.library_action(|lib| {
+                lib.model.search(text.as_str())?;
+                lib.filter_edit_pending = None;
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<LibraryState>().set_message("".into());
+                    ui.global::<LibraryState>()
+                        .set_search_text(lib.model.query_text().into());
+                }
+                Ok(())
+            })
+        });
+        let c = self.clone();
+        state.on_search_edited(move |text| {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow_mut().as_mut()) {
+                if lib.cancel.is_some() {
+                    return;
+                }
+                match lib.model.preview_search(text.as_str()) {
+                    Ok(()) => {
+                        lib.filter_edit_pending = Some(std::time::Instant::now());
+                        ui.global::<LibraryState>().set_message("".into());
+                        lib.show(&ui, true);
+                    }
+                    Err(e) => ui
+                        .global::<LibraryState>()
+                        .set_message(e.to_string().into()),
+                }
+            }
+        });
+        let c = self.clone();
+        state.on_filter_facet(move |_| {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow().as_ref()) {
+                if let Err(e) = lib.filter_options(&ui) {
+                    ui.global::<LibraryState>()
+                        .set_message(e.to_string().into());
+                }
+            }
+        });
+        let c = self.clone();
+        state.on_find_facet(move |term| {
+            if let (Some(ui), Some(lib)) = (c.ui.upgrade(), c.library.borrow().as_ref()) {
+                let term = term.to_ascii_lowercase();
+                let names = [
+                    "rating",
+                    "flag",
+                    "label",
+                    "camera",
+                    "lens",
+                    "date",
+                    "iso",
+                    "aperture",
+                    "shutter",
+                    "focal length",
+                    "file kind",
+                    "edited",
+                    "keyword",
+                    "folder",
+                ];
+                if let Some(i) = names.iter().position(|name| name.starts_with(&term)) {
+                    ui.global::<LibraryState>().set_facet(i as i32);
+                    let _ = lib.filter_options(&ui);
+                }
+            }
+        });
+        let c = self.clone();
+        state.on_date_range(move |a, b| {
+            c.library_action(|lib| {
+                lib.model.date_range(a, b)?;
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<LibraryState>()
+                        .set_search_text(lib.model.query_text().into());
+                }
+                Ok(())
+            })
+        });
+        let c = self.clone();
+        state.on_toggle_chip(move |term, negated| {
+            c.library_action(|lib| {
+                lib.model.toggle_chip(term.as_str(), negated)?;
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<LibraryState>()
+                        .set_search_text(lib.model.query_text().into());
+                }
+                Ok(())
+            })
+        });
+        let c = self.clone();
+        state.on_sort_by(move |sort| c.library_action(|lib| lib.model.sort_by(sort)));
+        let c = self.clone();
+        state.on_save_filter(move |name| {
+            c.library_action(|lib| {
+                lib.model
+                    .catalogue
+                    .save_filter(name.as_str(), &lib.model.snapshot_filter())?;
+                if let Some(ui) = c.ui.upgrade() {
+                    lib.filter_presets(&ui)?;
+                }
+                Ok(())
+            })
+        });
+        let c = self.clone();
+        state.on_open_filter(move |index, recent| {
+            c.library_action(|lib| {
+                let filter = if recent {
+                    lib.model
+                        .catalogue
+                        .recent_filters()?
+                        .get(index as usize)
+                        .cloned()
+                } else {
+                    lib.model
+                        .catalogue
+                        .saved_filters()?
+                        .get(index as usize)
+                        .map(|(_, f)| f.clone())
+                };
+                if let Some(filter) = filter {
+                    lib.model.apply_saved(&filter)?;
+                    lib.model.remember_filter()?;
+                    if let Some(ui) = c.ui.upgrade() {
+                        let state = ui.global::<LibraryState>();
+                        state.set_search_text(lib.model.query_text().into());
+                        state.set_saved_open(false);
+                    }
+                }
+                Ok(())
+            })
+        });
         let c = self.clone();
         state.on_scrub(move |fraction| c.library_motion(|model| model.scrub(fraction)));
         let c = self.clone();
@@ -695,6 +1172,15 @@ impl Controller {
             c.library_action(|lib| {
                 if let Some(id) = lib.visible.get(index as usize).copied() {
                     lib.model.select(id);
+                }
+                Ok(())
+            })
+        });
+        let c = self.clone();
+        state.on_select_modified(move |index, shift, control| {
+            c.library_action(|lib| {
+                if let Some(id) = lib.visible.get(index as usize).copied() {
+                    lib.model.select_modified(id, shift, control);
                 }
                 Ok(())
             })
@@ -835,6 +1321,19 @@ impl Controller {
         };
         let state = ui.global::<LibraryState>();
         let mut changed = false;
+        if lib
+            .filter_edit_pending
+            .is_some_and(|started| started.elapsed() >= std::time::Duration::from_millis(300))
+        {
+            lib.filter_edit_pending = None;
+            if let Err(e) = lib
+                .model
+                .remember_filter()
+                .and_then(|_| lib.filter_presets(&ui))
+            {
+                state.set_message(e.to_string().into());
+            }
+        }
         while let Ok(event) = lib.rx.try_recv() {
             match event {
                 Event::Progress(n) => {
@@ -907,6 +1406,7 @@ impl Controller {
                 }
             }
         }
+        lib.finish_removal(&ui);
         if (changed || lib.motion_pending.is_some()) && lib.model.active {
             lib.show(&ui, lib.motion_pending.is_some());
         } else if changed {

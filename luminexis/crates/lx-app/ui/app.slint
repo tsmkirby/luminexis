@@ -527,11 +527,23 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (root.library-mode && LibraryState.delete-open) {
+                if (e.text == Key.Escape || e.text == Key.Return) { LibraryState.delete-cancel(); return accept; }
+                return reject;
+            }
             if (e.text == Key.F2) { root.toggle-library(); return accept; }
             if (root.library-mode) {
                 if (e.text == Key.Tab || e.text == Key.Alt) { return reject; }
+                if (e.text == "/") { LibraryState.focus-search = true; return accept; }
+                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F")) { LibraryState.filter-open = !LibraryState.filter-open; LibraryState.filter-facet(LibraryState.facet); return accept; }
+                if (e.modifiers.control && (e.modifiers.shift || e.modifiers.alt) && (e.text == "f" || e.text == "F" || e.text == "\u{6}")) { LibraryState.saved-open = !LibraryState.saved-open; return accept; }
+                if (e.modifiers.alt && !e.modifiers.control) { LibraryState.key("alt:" + e.text); return accept; }
+                if (e.text == Key.Delete) { LibraryState.request-delete(e.modifiers.shift ? 2 : e.modifiers.control ? 1 : 0); return accept; }
                 if (e.text == Key.Return) { LibraryState.open-photo(); return accept; }
-                LibraryState.key(e.text == Key.LeftArrow || e.text == Key.UpArrow ? "previous" :
+                LibraryState.key(e.modifiers.control && (e.text == "a" || e.text == "A" || e.text == "\u{1}") ? "select-all" :
+                    e.modifiers.shift && (e.text == Key.LeftArrow || e.text == Key.UpArrow) ? "range-previous" :
+                    e.modifiers.shift && (e.text == Key.RightArrow || e.text == Key.DownArrow) ? "range-next" :
+                    e.text == Key.LeftArrow || e.text == Key.UpArrow ? "previous" :
                     e.text == Key.RightArrow || e.text == Key.DownArrow ? "next" :
                     e.text == Key.Home ? "home" : e.text == Key.End ? "end" :
                     e.text == Key.PageUp ? "previous-session" : e.text == Key.PageDown ? "next-session" :

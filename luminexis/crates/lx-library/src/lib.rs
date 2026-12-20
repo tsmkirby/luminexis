@@ -7,13 +7,23 @@ use std::{
 };
 
 mod culling;
+mod filter_index;
 mod metadata;
+mod removal;
+mod saved_filters;
+mod selection;
 mod thumbnails;
 mod timeline;
+mod xmp;
 pub use culling::*;
+pub use filter_index::*;
 pub use metadata::*;
+pub use removal::*;
+pub use saved_filters::*;
+pub use selection::*;
 pub use thumbnails::*;
 pub use timeline::*;
+pub use xmp::*;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type PhotoId = i64;
@@ -124,6 +134,7 @@ impl Catalogue {
             tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS filters(name TEXT PRIMARY KEY,query TEXT NOT NULL,sort TEXT NOT NULL,view TEXT,decision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS recent_filters(id INTEGER PRIMARY KEY,query TEXT NOT NULL,sort TEXT NOT NULL,view TEXT,decision INTEGER NOT NULL);")?;
         Ok(Self { db, store })
     }
     pub fn store(&self) -> &Path {
@@ -254,6 +265,12 @@ fn root_id(db: &Connection, root: &Path) -> Result<i64> {
 }
 fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
     let m = &f.metadata;
+    let existing: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM photos WHERE path=?)",
+        [path_text(&f.path)?],
+        |r| r.get(0),
+    )?;
+
     let mut statement = db.prepare_cached(
         "INSERT INTO photos(root_id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,
            exposure,aperture,iso,focal_length,width,height,orientation)
@@ -268,7 +285,7 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
            b=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN b END
          RETURNING id"
     )?;
-    Ok(statement.query_row(
+    let id = statement.query_row(
         params![
             root,
             path_text(&f.path)?,
@@ -288,7 +305,13 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
             m.orientation
         ],
         |r| r.get(0),
-    )?)
+    )?;
+    if !existing {
+        if let Some(xmp) = ImportedXmp::sidecar(&f.path)? {
+            xmp.apply(db, id)?;
+        }
+    }
+    Ok(id)
 }
 pub fn hash_file(path: &Path) -> Result<blake3::Hash> {
     let mut file = fs::File::open(path)?;
@@ -406,7 +429,12 @@ impl Catalogue {
             } else {
                 report.added += 1;
             }
-            upsert(&tx, rid, &record)?;
+            let id = upsert(&tx, rid, &record)?;
+            if matches.len() != 1 && ImportedXmp::sidecar(&record.path)?.is_none() {
+                if let Some(xmp) = reader.xmp(&record.path)? {
+                    xmp.apply(&tx, id)?;
+                }
+            }
         }
         for (_, (id, _, _, _, present)) in old {
             if present {
