@@ -1,0 +1,10 @@
+[package]
+name = "lx-lensfun"
+version = "0.3.4"
+edition = "2021"
+license = "LGPL-3.0-only"
+publish = false
+
+[dependencies]
+regex = "1.13.2"
+roxmltree = "0.21.3"
