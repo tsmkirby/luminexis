@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 const WHEEL: u32 = 244;
 const RADIUS: f32 = 100.0;
+// ChromaScope's harmony-wheel probe uses 0.25 OKLab chroma as full scale.
+// Keep its normalized chroma term for the scatter, without the probe-marker inset.
+const CLOUD_CHROMA_FULL_SCALE: f32 = 0.25;
 const BINS: usize = 1024;
 const BAND_PIXELS: usize = 32_768;
 pub(crate) type PlotSizes = [(u32, u32); 2];
@@ -76,7 +79,7 @@ pub(crate) fn wheel_image(
     let samples: Vec<_> = sampled_pixels(pixels).collect();
     for point in cloud {
         let angle = (point.wheel_hue as f32).to_radians() - FRAC_PI_2;
-        let radius = point.chroma * RADIUS;
+        let radius = (point.chroma / CLOUD_CHROMA_FULL_SCALE).min(1.0) * RADIUS;
         let x = (122.0 + angle.cos() * radius).round() as usize;
         let y = (122.0 + angle.sin() * radius).round() as usize;
         let colour = samples[point.pixel_index];
