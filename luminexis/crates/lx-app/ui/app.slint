@@ -1,3 +1,4 @@
+import { NavigatorMap } from "navigator.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
 import "fonts/InstrumentSans.ttf";
@@ -142,8 +143,15 @@ export component MainWindow inherits Window {
     property <bool> pending-anchor;
     property <length> stage-center-y: (canvas.height + (root.wide ? 0px : 36px)) / 2;
     property <length> stage-content-height: canvas.height - (root.wide ? 0px : 36px);
-    out property <length> navigator-x: canvas.absolute-position.x + canvas.width - 164px;
-    out property <length> navigator-y: canvas.absolute-position.y + canvas.height - 124px;
+    property <bool> navigator-available: root.has-image && !root.library-mode && !root.compare-open && !root.strip-open;
+    out property <bool> navigator-active: root.navigator-available && root.zoomed;
+    in-out property <int> navigator-size: 188;
+    callback navigator-size-selected(int);
+    out property <length> navigator-x: navigator-map.absolute-position.x;
+    out property <length> navigator-y: navigator-map.absolute-position.y;
+    out property <length> navigator-width: navigator-map.width;
+    out property <length> navigator-height: navigator-map.height;
+    out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
     out property <bool> zoom-input-active: !root.library-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
@@ -995,49 +1003,64 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        if root.has-image && !root.compare-open: Rectangle {
-                            x: canvas.width - 84px; y: root.wide ? 12px : 48px; width: 72px; height: 26px; background: #222222ee; border-radius: 4px;
-                            Text { text: root.zoomed ? round(root.actual-zoom * 100) + "%" : "Fit"; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.zoom-menu = !root.zoom-menu; } }
-                            if root.zoom-menu: Rectangle {
-                                y: parent.height + 3px; width: 72px; height: 112px; background: #222222; border-radius: 4px;
-                                VerticalLayout { spacing: 0px;
-                                    for label[i] in ["Fit", "Fill", "100%", "200%"]: Rectangle {
-                                        height: 28px; background: item.has-hover ? #444444 : #222222;
-                                        Text { text: label; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
-                                        item := TouchArea { clicked => { root.zoom-to(i == 0 ? 0 : i == 1 ? -1 : i == 2 ? 1 : 2, canvas.width / 2 / 1px, canvas.height / 2 / 1px); root.zoom-menu = false; keys.focus(); } }
-                                    }
+                        navigator := Rectangle {
+                            x: canvas.width - self.width - 12px; y: canvas.height - self.height - 12px;
+                            width: min(root.navigator-size * 1px, canvas.width - 24px);
+                            height: navigator-map.height + 36px;
+                            background: #181818; border-color: #5e5e5e; border-width: 1px; border-radius: 5px;
+                            drop-shadow-color: #00000059; drop-shadow-blur: 5px; drop-shadow-offset-y: 3px;
+                            opacity: root.navigator-active ? 1.0 : 0.0;
+                            animate opacity { duration: root.reduce-motion ? 0ms : 150ms; }
+                            visible: root.navigator-available && self.opacity > 0;
+
+                            navigator-map := NavigatorMap {
+                                y: 6px; x: (parent.width - self.width) / 2;
+                                width: min(parent.width - 12px, self.height-limit * self.aspect);
+                                height: self.width / self.aspect;
+                                property <length> height-limit: max(1px, min(parent.width * 0.70, root.stage-content-height - 70px));
+                                property <float> aspect: max(0.01, photo.aspect);
+                                overview: root.canvas-image;
+                                view-u: clamp(-photo.x / photo.width, 0, 1);
+                                view-v: clamp(((root.wide ? 0px : 36px) - photo.y) / photo.height, 0, 1);
+                                view-w: min(1, canvas.width / photo.width);
+                                view-h: min(1, root.stage-content-height / photo.height);
+                                center-u: root.bound-x(root.zoom-center-x);
+                                center-v: root.bound-y(root.zoom-center-y);
+                                interactive: root.navigator-active && root.detail-width > 0;
+                                pan(u, v) => {
+                                    root.zoom-center-x = u;
+                                    root.zoom-center-y = v;
+                                    root.pan-by(0, 0);
                                 }
                             }
+                            Rectangle { x: 1px; y: parent.height - 30px; width: parent.width - 2px; height: 1px; background: #353535; }
                         }
-                        if root.zoomed && !root.compare-open && !root.strip-open: Rectangle {
-                            width: 152px; height: 112px; x: canvas.width - self.width - 12px; y: canvas.height - self.height - 12px;
-                            background: #181818ed; border-color: #777777; border-width: 1px; border-radius: 4px;
-                            nav := Rectangle {
-                                width: min(140px, 100px * photo.aspect); height: self.width / photo.aspect; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; clip: true;
-                                Image { width: parent.width; height: parent.height; source: root.canvas-image; image-fit: fill; }
-                                viewport := Rectangle {
-                                    x: clamp(-photo.x / photo.width, 0, 1) * nav.width; y: clamp(((root.wide ? 0px : 36px) - photo.y) / photo.height, 0, 1) * nav.height;
-                                    width: min(1, canvas.width / photo.width) * nav.width; height: min(1, root.stage-content-height / photo.height) * nav.height;
-                                    border-color: #ffffff; border-width: 1.5px; background: #ffffff15;
-                                }
-                                TouchArea {
-                                    mouse-cursor: self.pressed ? grabbing : grab;
-                                    property <float> offset-x;
-                                    property <float> offset-y;
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down) {
-                                            let x = self.mouse-x / nav.width;
-                                            let y = self.mouse-y / nav.height;
-                                            let inside = x >= viewport.x / nav.width && x <= (viewport.x + viewport.width) / nav.width && y >= viewport.y / nav.height && y <= (viewport.y + viewport.height) / nav.height;
-                                            self.offset-x = inside ? root.zoom-center-x - x : 0;
-                                            self.offset-y = inside ? root.zoom-center-y - y : 0;
-                                        }
-                                        if (e.kind == PointerEventKind.down || (self.pressed && e.kind == PointerEventKind.move)) {
-                                            root.zoom-center-x = self.mouse-x / nav.width + self.offset-x;
-                                            root.zoom-center-y = self.mouse-y / nav.height + self.offset-y;
-                                            root.pan-by(0, 0);
-                                        }
+                        if root.has-image && !root.compare-open: Rectangle {
+                            x: root.navigator-active ? navigator.x + (navigator.width - self.width) / 2 : canvas.width - 84px;
+                            y: root.navigator-active ? canvas.height - 40px : (root.wide ? 12px : 48px);
+                            width: 72px; height: 26px; border-radius: 4px;
+                            opacity: root.navigator-active ? navigator.opacity : 1;
+                            background: zoom-toggle.has-hover ? #393939 : (root.navigator-active ? transparent : #222222ee);
+                            Text {
+                                x: 0; width: parent.width - 12px;
+                                text: root.zoomed ? round(root.actual-zoom * 100) + "%" : "Fit";
+                                color: Tokens.text; font-family: Tokens.number-font;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            Chevron {
+                                x: parent.width - 20px; y: (parent.height - self.height) / 2;
+                                open: true; tint: Tokens.text-dim; reduce-motion: true;
+                            }
+                            zoom-toggle := TouchArea { mouse-cursor: pointer; clicked => { root.zoom-menu = !root.zoom-menu; } }
+                            if root.zoom-menu: Rectangle {
+                                y: root.navigator-active ? -self.height - 3px : parent.height + 3px;
+                                width: 72px; height: 114px; background: #222222; border-radius: 4px;
+                                border-width: 1px; border-color: #5e5e5e;
+                                VerticalLayout { padding: 1px; spacing: 0px;
+                                    for label[i] in ["Fit", "Fill", "100%", "200%"]: Rectangle {
+                                        height: 28px; background: item.has-hover ? #444444 : transparent;
+                                        Text { text: label; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+                                        item := TouchArea { clicked => { root.zoom-to(i == 0 ? 0 : i == 1 ? -1 : i == 2 ? 1 : 2, canvas.width / 2 / 1px, canvas.height / 2 / 1px); root.zoom-menu = false; keys.focus(); } }
                                     }
                                 }
                             }
@@ -1621,6 +1644,14 @@ export component MainWindow inherits Window {
                 for size in [320, 480, 640, 800]: Pill {
                     label: "" + size; selected: root.loupe-size == size;
                     activated => { root.loupe-size-selected(size); }
+                }
+            }
+            Text { text: "Navigator width (px)"; color: Tokens.text; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 5px;
+                for size in [152, 188, 224, 260]: Pill {
+                    label: "" + size; selected: root.navigator-size == size;
+                    activated => { root.navigator-size-selected(size); }
                 }
             }
             Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }

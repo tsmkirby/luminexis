@@ -1,0 +1,66 @@
+export component NavigatorMap inherits Rectangle {
+    in property <image> overview;
+    in property <float> view-u;
+    in property <float> view-v;
+    in property <float> view-w;
+    in property <float> view-h;
+    in property <float> center-u;
+    in property <float> center-v;
+    in property <bool> interactive;
+    callback pan(float, float);
+
+    property <length> marker-size: 18px;
+    out property <bool> shows-marker: min(viewport.width, viewport.height) < 14px;
+    clip: true;
+
+    Image { width: parent.width; height: parent.height; source: root.overview; image-fit: fill; }
+
+    // These four bands stop at the true visible region, even in marker mode.
+    property <brush> dim: #00000083;
+    Rectangle { x: 0px; y: 0px; height: viewport.y; background: root.dim; }
+    Rectangle { x: 0px; y: viewport.y + viewport.height; height: parent.height - self.y; background: root.dim; }
+    Rectangle { x: 0px; y: viewport.y; height: viewport.height; width: viewport.x; background: root.dim; }
+    Rectangle { x: viewport.x + viewport.width; y: viewport.y; width: parent.width - self.x; height: viewport.height; background: root.dim; }
+
+    viewport := Rectangle {
+        x: root.view-u * parent.width; y: root.view-v * parent.height;
+        width: root.view-w * parent.width; height: root.view-h * parent.height;
+        if !root.shows-marker: Rectangle {
+            x: -1px; y: -1px; width: parent.width + 2px; height: parent.height + 2px;
+            border-width: 1px; border-color: #111111;
+        }
+        if !root.shows-marker: Rectangle { border-width: 2px; border-color: #fcfcfc; }
+    }
+
+    if root.shows-marker: Rectangle {
+        width: root.marker-size; height: self.width;
+        x: viewport.x + (viewport.width - self.width) / 2;
+        y: viewport.y + (viewport.height - self.height) / 2;
+        Rectangle { x: (parent.width - self.width) / 2; width: 5px; background: #111111; }
+        Rectangle { y: (parent.height - self.height) / 2; height: 5px; background: #111111; }
+        Rectangle { x: (parent.width - self.width) / 2; y: 1px; width: 2px; height: parent.height - 2px; background: #fcfcfc; }
+        Rectangle { x: 1px; y: (parent.height - self.height) / 2; width: parent.width - 2px; height: 2px; background: #fcfcfc; }
+    }
+
+    TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: self.pressed ? grabbing : grab;
+        property <float> offset-u;
+        property <float> offset-v;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                let hit-w = root.shows-marker ? max(viewport.width, root.marker-size) : viewport.width;
+                let hit-h = root.shows-marker ? max(viewport.height, root.marker-size) : viewport.height;
+                let dx = self.mouse-x - viewport.x - viewport.width / 2;
+                let dy = self.mouse-y - viewport.y - viewport.height / 2;
+                let inside = dx >= -hit-w / 2 && dx <= hit-w / 2 && dy >= -hit-h / 2 && dy <= hit-h / 2;
+                self.offset-u = inside ? root.center-u - self.mouse-x / root.width : 0;
+                self.offset-v = inside ? root.center-v - self.mouse-y / root.height : 0;
+                root.pan(self.mouse-x / root.width + self.offset-u, self.mouse-y / root.height + self.offset-v);
+            }
+            if (self.pressed && e.kind == PointerEventKind.move) {
+                root.pan(self.mouse-x / root.width + self.offset-u, self.mouse-y / root.height + self.offset-v);
+            }
+        }
+    }
+}
