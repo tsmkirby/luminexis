@@ -366,3 +366,29 @@ Sharpening gets Lightroom's four controls and previews, built on exact ports und
 - **Speed:** every slider updates live at Fit and in the Loupe, with GPU versions for every engine. Each engine is first
   ported exactly and checked against its source (darktable for sharpen and the details mask, GreyCard and RawTherapee
   for capture sharpening).
+
+## Workspaces and the system menu (owner direction, 2026-12-20; details to confirm)
+
+**Top-bar workspaces** (today Library and Develop work; "Colour" and "Export" are inert placeholders):
+- **Library, Develop:** as built.
+- **Colour workspace (ChromaScope):** the former "Colour" placeholder becomes a full-screen colour workspace built on
+  ChromaScope. It brings over the ChromaScope features that make sense inside an editor:
+  - large analysis wheel, palette and the six relationships compared;
+  - colour comparison and matching against a reference image or an earlier version;
+  - series consistency across a shoot, linked to the Library's Color Constellation.
+
+  ChromaScope features that don't fit an editor are dropped. The tab name ("Color" or "ChromaScope") is still to be
+  decided.
+- **Export:** a real export workflow (formats, profiles, size, sharpening for output, metadata, presets and a queue).
+  This is the priority gap.
+- **Considered, after Lightroom (Map, Book, Slideshow, Print, Web):** each to be confirmed:
+  - **Print** (darktable has a colour-managed print view; it fits our soft proofing);
+  - **Map** (darktable has one; GPS and geotagging);
+  - **Slideshow**;
+  - **Book** and **Web**, which are lower value (Lightroom's Web module is largely legacy).
+
+**A real system menu bar:** File, Edit, Library, Develop, Photo, Settings, Tools, View, Window, Help.
+- Menus are context-aware, so Library and Develop show their own items.
+- Every menu command is also reachable from the command bar (Ctrl+K) and has a keyboard shortcut where one exists.
+- The menus use Slint's menu bar (native on each platform where Slint supports it).
+- The workspace tabs stay as the primary navigation.
