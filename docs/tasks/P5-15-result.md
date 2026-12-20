@@ -41,3 +41,43 @@ The production presentation renderer meets a 60 Hz frame budget at p95 in both r
 - [After restart](../readme/panels-restarted.png) — Colour, Rendering, Light, Detail, Optics; Rendering restored expanded.
 
 The offscreen screenshots were visually reviewed. The existing Lensfun database warning and Filmic unused-function warning appeared during verification.
+
+## P5-15 owner follow-up: release build
+
+The Live wheel remains the fixed first instrument in the inspector. Only Light, Colour, Rendering, Detail and Optics occupy reorderable positions. The pointer test now checks that the wheel stays above every card and retains its geometry throughout the drag and subsequent pointer/keyboard reordering. Restart and reset also verify that the wheel precedes the card stack.
+
+- Cached the five committed card tops as Slint properties dependent on committed ranks and card heights. Pointer-dependent preview calculations reuse them. Height lookup now reads the existing card directly without constructing a temporary model.
+- Audited the move path. The Slint pointer handler updates preview geometry and provisional rank, and its edge-scroll timer adjusts the scroll offset as needed. Rust order/model updates, announcement and persistence run on drop or keyboard reorder. The integration test asserts unchanged committed ranks, unchanged settings bytes and modification time, unchanged wheel/photo geometry, and a settled photo controller with no new shown render during the pointer moves. The original semantic-state and bit-identical fresh-render assertions remain in place.
+
+Release benchmark: `cargo test --offline --release -p lx-app --test panels -- --nocapture` with `LX_PANEL_GPU=1`, `CARGO_BUILD_JOBS=8`, `LX_THREADS=8`, `LX_QUIET_CRASH=1` and the single worktree-local `luminexis/target`. Edit, restart, reset and offscreen GPU processes passed.
+
+1920x1080 full-window offscreen presentation, RTX 4090 / Vulkan, real D750 RAW loaded, 60 pointer samples across the same outward/return path as the development benchmark. Includes controller polling and waiting for GPU completion.
+
+| Per-frame stage | Median (ms) | p95 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| Input to completed frame | 1.738 | 2.799 | 4.005 |
+| Slint pointer dispatch + drag handler | 0.042 | 0.050 | 0.060 |
+| Rust controller pump | 0.002 | 0.002 | 0.004 |
+| Slint timers and animation | 0.001 | 0.002 | 0.108 |
+| Inspector layout probe | 0.016 | 0.018 | 0.026 |
+| Slint render and submit | 1.236 | 1.705 | 2.849 |
+| GPU completion wait | 0.428 | 1.078 | 1.561 |
+
+Slint evaluates bindings lazily. The layout probe reads the wheel and card geometry and provisional target after the animation tick. Any further layout work performed during rendering is included in render/submit. The Slint pointer dispatch figure includes the application drag handler. Per-stage percentiles are calculated independently. No Rust panel mutation callback runs during a pointer move.
+
+The release GPU p95 of **2.799 ms** meets the owner's 8 ms target with 5.201 ms of headroom. Compared with the previous development build's 16.49 ms p95, this is about 5.9x faster. The result combines the optimized build and cached geometry changes, whose individual contributions have not been isolated. The software fallback measured 5.42 ms median, 10.75 ms p95 and 11.34 ms max over 20 samples. The GPU timing excludes OS compositor and physical input latency.
+A repeat GPU run of the same 60-frame collapsed-card workload also passed:
+
+| Per-frame stage | Median (ms) | p95 (ms) | Max (ms) |
+| --- | ---: | ---: | ---: |
+| Input to completed frame | 1.025 | 1.188 | 1.689 |
+| Slint pointer dispatch + drag handler | 0.027 | 0.032 | 0.038 |
+| Rust controller pump | 0.001 | 0.002 | 0.003 |
+| Slint timers and animation | 0.001 | 0.001 | 0.002 |
+| Inspector layout probe | 0.009 | 0.010 | 0.011 |
+| Slint render and submit | 0.787 | 0.909 | 1.356 |
+| GPU completion wait | 0.190 | 0.293 | 0.309 |
+
+The repeat software measurement was 3.34 ms median, 4.28 ms p95 and 4.39 ms max. Both release GPU measurements exceed the 120 Hz target. The more conservative measured GPU p95 is 2.799 ms.
+
+Full lx-app verification: `cargo test --offline --release -p lx-app -- --test-threads=1` completed successfully (38 passed, 0 failures, 8 previously ignored). This includes all 26 enabled library unit tests, all 12 enabled integration tests, and the panel test's edit/restart/reset subprocesses. The suite's software panel drag measured 4.20 ms median, 4.52 ms p95 and 4.61 ms max. Existing Lensfun and Filmic warnings persisted. No GUI windows were created and no git commands were run.

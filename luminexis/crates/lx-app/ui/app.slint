@@ -171,17 +171,37 @@ export component MainWindow inherits Window {
     property <bool> panel-dragging: root.panel-drag-id >= 0 && abs(root.panel-pointer - root.panel-start) > 5px;
     out property <bool> panel-drag-active: root.panel-dragging;
     out property <int> panel-drop-rank: root.panel-target();
+    out property <length> live-wheel-top: live-wheel.absolute-position.y;
+    out property <length> live-wheel-bottom: live-wheel.absolute-position.y + live-wheel.height;
     out property <[float]> panel-handle-xs: [light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, optics-card.handle-x / 1px];
     out property <[float]> panel-handle-ys: [light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, optics-card.handle-y / 1px];
-    function panel-top(id: int) -> length {
+    // Cache committed geometry independently of pointer position. Preview
+    // bindings only read these values, even while neighboring cards animate.
+    property <length> light-top: root.committed-panel-top(0);
+    property <length> colour-top: root.committed-panel-top(1);
+    property <length> rendering-top: root.committed-panel-top(2);
+    property <length> detail-top: root.committed-panel-top(3);
+    property <length> optics-top: root.committed-panel-top(4);
+    function committed-panel-top(id: int) -> length {
         (root.panel-ranks[0] < root.panel-ranks[id] ? light-card.height + 8px : 0px)
         + (root.panel-ranks[1] < root.panel-ranks[id] ? colour-card.height + 8px : 0px)
         + (root.panel-ranks[2] < root.panel-ranks[id] ? rendering-header.height + 8px : 0px)
         + (root.panel-ranks[3] < root.panel-ranks[id] ? detail-card.height + 8px : 0px)
         + (root.panel-ranks[4] < root.panel-ranks[id] ? optics-card.height + 8px : 0px)
     }
+    function panel-top(id: int) -> length {
+        if (id == 0) { return root.light-top; }
+        if (id == 1) { return root.colour-top; }
+        if (id == 2) { return root.rendering-top; }
+        if (id == 3) { return root.detail-top; }
+        root.optics-top
+    }
     function panel-height(id: int) -> length {
-        [light-card.height, colour-card.height, rendering-header.height, detail-card.height, optics-card.height][id]
+        if (id == 0) { return light-card.height; }
+        if (id == 1) { return colour-card.height; }
+        if (id == 2) { return rendering-header.height; }
+        if (id == 3) { return detail-card.height; }
+        optics-card.height
     }
     // Keep the original header geometry as the hit-test reference while the
     // surrounding cards animate into their provisional positions.
