@@ -1,0 +1,11 @@
+[package]
+name = "lx-op-lens"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+lx-lensfun = { path = "../lx-lensfun" }
+lx-op-finalscale = { path = "../lx-op-finalscale" }
+rawler = "=0.8.0"
+lx-par = { path = "../lx-par" }
