@@ -69,3 +69,30 @@ Reuse the P5-13 holdout tooling and data (`docs/tasks/P5-13-calibration/`, `tool
 - Python at `C:/msys64/ucrt64/bin/python.exe`.
 - **GPU safety:** bounded loops, short submissions, small inputs first, stop on a fault.
 - Report in `docs/tasks/P5-14-result.md`, written as you go.
+
+## Owner decision, 2026-12-19: grade on ChromaScope's wheel (supersedes "add an OKLab offset")
+
+**Finding (P5-14 result):** ChromaScope's wheel is warped (`lx-chroma` wheel mapping), so a constant OKLab offset
+moves colours in different directions on the plotted wheel. One example gives a 55° miss with no gamut or mask
+involved. No additive-OKLab grade can pass the direction gate.
+
+**Decision:** the grade operates **in ChromaScope's wheel plane**.
+- For each pixel, compute OKLab, then the wheel point `W = C·(cos wheel(h), sin wheel(h))`.
+- Add the zone-weighted handle offset `r·k·(cos θ, sin θ)` in that plane.
+- Invert back: wheel angle to OKLab hue through the inverse wheel mapping; radius to chroma. Keep L.
+- Every pixel then moves on the plotted wheel exactly in the handle's direction, matching what the Live wheel shows.
+
+**Keep the rest of the design:**
+- the partition-of-unity zones;
+- neutral protection at the L endpoints;
+- gamut compression after the move;
+- identity at zero;
+- versioning;
+- advice. Advice now combines tint vectors in the wheel plane analytically, and render verification stays.
+
+**The P5-13 direction checker and its gates stay unchanged:** ±5° on the ramp and ±10° on photos, on held-out
+directions. Leakage must stay within the proposed bound. Report the residual sources (gamut compression,
+quantisation at small r).
+
+**Precision:** the wheel mapping and its inverse must be exact enough that identity round-trips at r = 0, and GPU vs
+CPU stays at or below 1e-5. Use the same knot table in WGSL.
