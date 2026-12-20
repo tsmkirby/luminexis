@@ -348,11 +348,15 @@ impl MetadataLens {
         )
     }
 
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.count != 0 && self.corrections.bits() != 0
     }
 
-    fn geometry(&self, pipe: Pipe, roi_scale: f32) -> Geometry {
+    pub(crate) fn has_vignette(&self) -> bool {
+        self.corrections.bits() & 2 != 0
+    }
+
+    pub(crate) fn geometry(&self, pipe: Pipe, roi_scale: f32) -> Geometry {
         let center = scaled_size(pipe, roi_scale).map(|extent| 0.5 * extent);
         Geometry {
             center,
@@ -459,17 +463,17 @@ impl MetadataLens {
         let passthrough = pipe.mask_display == 128;
         let mut corrected;
         let source = if !passthrough && self.corrections.bits() & 2 != 0 {
+            let vignette = PreparedSpline::new(&self.vignette_knots[..self.count], &self.vignette);
             corrected = input.to_vec();
             let stride = roi_in.width as usize * 4;
             par_bands_mut(&mut corrected, stride, 16, |first, band| {
                 for (row_index, row) in band.chunks_exact_mut(stride).enumerate() {
                     let y = first + row_index;
+                    let cy = (roi_in.y + y as i32) as f32 - g.center[1];
                     for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let cx = (roi_in.x + x as i32) as f32 - g.center[0];
-                        let cy = (roi_in.y + y as i32) as f32 - g.center[1];
                         let radius = g.normalizing_radius * cx.hypot(cy);
-                        let value =
-                            spline(&self.vignette_knots[..self.count], &self.vignette, radius);
+                        let value = vignette.sample(spline_position(vignette.knots, radius));
                         let inv = 1.0 / f64::from(value).max(1e-4);
                         for sample in pixel {
                             *sample = (f64::from(*sample) * inv) as f32;
@@ -529,6 +533,8 @@ impl MetadataLens {
         use_green: bool,
     ) {
         let sample = Sampler::new(pipe.interpolation, input, channels, roi_in);
+        let knots = &self.distortion_knots[..self.count];
+        let rgb = self.rgb.each_ref().map(|values| PreparedSpline::new(knots, values));
         let offset = [
             geometry.center[0] - roi_in.x as f32,
             geometry.center[1] - roi_in.y as f32,
@@ -541,15 +547,28 @@ impl MetadataLens {
                 for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
                     let (relative, radius) = geometry
                         .relative([(roi_out.x + x as i32) as f32, (roi_out.y + y as i32) as f32]);
+                    let position = spline_position(knots, radius);
+                    let green = rgb[1].sample(position);
+                    if channels == 4 {
+                        let coords = |factor| {
+                            let [x, y] = add_offset(relative, factor, offset);
+                            [x.clamp(0.0, limit_x), y.clamp(0.0, limit_y)]
+                        };
+                        let green = coords(green);
+                        let (red, blue) = if use_green {
+                            (green, green)
+                        } else {
+                            (coords(rgb[0].sample(position)), coords(rgb[2].sample(position)))
+                        };
+                        pixel.copy_from_slice(&sample.rgba([red, green, blue, green]));
+                        continue;
+                    }
                     for (channel, out) in pixel.iter_mut().enumerate() {
-                        let factor = self.distortion(
-                            if use_green || channel == 3 {
-                                1
-                            } else {
-                                channel
-                            },
-                            radius,
-                        );
+                        let factor = if use_green || channel == 1 || channel == 3 {
+                            green
+                        } else {
+                            rgb[channel].sample(position)
+                        };
                         let [sx, sy] = add_offset(relative, factor, offset);
                         let value =
                             sample.at(sx.clamp(0.0, limit_x), sy.clamp(0.0, limit_y), channel);
@@ -565,10 +584,53 @@ impl MetadataLens {
     }
 }
 
-struct Geometry {
-    center: [f32; 2],
-    normalizing_radius: f32,
-    inverse_scale: f32,
+struct PreparedSpline<'a> {
+    knots: &'a [f32],
+    values: &'a [f32; KNOTS],
+    slopes: [f32; KNOTS - 1],
+}
+
+impl<'a> PreparedSpline<'a> {
+    fn new(knots: &'a [f32], values: &'a [f32; KNOTS]) -> Self {
+        let mut slopes = [0.0; KNOTS - 1];
+        for (i, pair) in knots.windows(2).enumerate() {
+            slopes[i] = (values[i + 1] - values[i]) / (pair[1] - pair[0]);
+        }
+        Self { knots, values, slopes }
+    }
+
+    #[inline]
+    fn sample(&self, position: SplinePosition) -> f32 {
+        match position {
+            SplinePosition::Knot(i) => self.values[i],
+            SplinePosition::Segment(i, offset) => self.values[i] + offset * self.slopes[i],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SplinePosition {
+    Knot(usize),
+    Segment(usize, f32),
+}
+
+#[inline]
+fn spline_position(knots: &[f32], radius: f32) -> SplinePosition {
+    if radius < knots[0] {
+        return SplinePosition::Knot(0);
+    }
+    for (i, pair) in knots.windows(2).enumerate() {
+        if radius >= pair[0] && radius <= pair[1] {
+            return SplinePosition::Segment(i, radius - pair[0]);
+        }
+    }
+    SplinePosition::Knot(knots.len() - 1)
+}
+
+pub(crate) struct Geometry {
+    pub(crate) center: [f32; 2],
+    pub(crate) normalizing_radius: f32,
+    pub(crate) inverse_scale: f32,
 }
 
 impl Geometry {
@@ -583,7 +645,7 @@ fn add_offset([x, y]: [f32; 2], scale: f32, [dx, dy]: [f32; 2]) -> [f32; 2] {
     [x * scale + dx, y * scale + dy]
 }
 
-fn spline(knots: &[f32], values: &[f32], radius: f32) -> f32 {
+pub(crate) fn spline(knots: &[f32], values: &[f32], radius: f32) -> f32 {
     if knots.is_empty() {
         return 0.0;
     }

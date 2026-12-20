@@ -25,10 +25,21 @@ const CORPUS: &[(&str, &str)] = &[
 
 mod highlights_timing;
 mod lab_timing;
+mod lens_raw;
 mod xtrans_raw;
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--lens") {
+        if let Some(case) = args.get(index + 1) {
+            lens_raw::benchmark(case.to_str().expect("lens benchmark name"));
+        } else {
+            for case in lens_raw::CASES {
+                lens_raw::benchmark(case);
+            }
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--soft-proof") {
         lab_timing::soft_proof();
         return;

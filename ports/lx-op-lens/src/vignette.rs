@@ -38,6 +38,10 @@ impl Default for VignetteSpline {
 }
 
 impl VignetteSpline {
+    pub(crate) fn values(&self) -> &[f32] {
+        &self.values
+    }
+
     pub fn update(&mut self, params: VignetteParams) {
         let hash = params
             .radius
@@ -100,7 +104,7 @@ impl VignetteSpline {
         Ok(output)
     }
 
-    fn sample(&self, radius: f32) -> f32 {
+    pub(crate) fn sample(&self, radius: f32) -> f32 {
         if radius >= 1.0 {
             return self.values[LUT_SIZE - 1];
         }

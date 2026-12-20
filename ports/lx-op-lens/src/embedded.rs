@@ -402,4 +402,5 @@ fn dng_opcodes(bytes: &[u8]) -> Option<DngCorrection> {
 
 #[path = "embedded_math.rs"]
 mod math;
+pub(crate) use math::{spline, Geometry};
 pub use math::{MetadataCoefficients, MetadataLens, MetadataParams, MetadataVersion};

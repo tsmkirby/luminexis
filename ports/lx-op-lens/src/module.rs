@@ -45,9 +45,9 @@ pub struct VignetteDisplay {
 
 pub struct LensCorrection {
     method: Method,
-    lensfun: Lensfun,
-    metadata: MetadataLens,
-    vignette: VignetteParams,
+    pub(crate) lensfun: Lensfun,
+    pub(crate) metadata: MetadataLens,
+    pub(crate) vignette: VignetteParams,
     spline: VignetteSpline,
 }
 

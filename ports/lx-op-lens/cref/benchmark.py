@@ -28,6 +28,7 @@ benchmarks = {
     "nikon-z62": ("nikon", "*Z_6_2*.NEF", 1, "Nikon Z 6_2", "Nikkor Z 24-200mm f/4-6.3 VR", 70.0, 6.0),
     "fuji-xt5": ("fujifilm", "*X-T5*.RAF", 0, "X-T5", "XF18mmF2 R", 18.0, 4.0),
     "sony-a7r5": ("sony", "*7RM5*.ARW", 0, "ILCE-7RM5", "FE 50mm f/1.2 GM", 50.0, 1.2),
+    "nikon-vignette": ("nikon", "*Z_6_2*.NEF", 2, "Nikon Z 6_2", "Nikkor Z 24-200mm f/4-6.3 VR", 70.0, 6.0),
 }
 
 
@@ -52,7 +53,8 @@ def prepare_cli():
     make_xmp(out / "embedded.xmp", [("lens", 10, lens_params(0).hex())])
     make_xmp(out / "vignette.xmp", [("lens", 10, lens_params(2, explicit=True, vignette=0.65).hex())])
     for name, (_, _, method, camera, lens, focal, aperture) in benchmarks.items():
-        params = lens_params(method, camera=camera, lens=lens, focal=focal, aperture=aperture, explicit=True)
+        params = lens_params(method, camera=camera, lens=lens, focal=focal, aperture=aperture,
+                             explicit=True, vignette=0.65 if method == 2 else 0.0)
         make_xmp(out / f"{name}-native.xmp", [("lens", 10, params.hex())])
     images = sorted({
         file for directory in [root / "bench/work/corpus", extended]
@@ -73,6 +75,10 @@ def prepare_cli():
     lines += [
         ")",
         "$devices = if ($OpenCL -eq 'both') { 'off', 'on' } else { $OpenCL }",
+        "$selected = @($images | Where-Object { $_.Raw -like $Filter })",
+        "if ($selected.Count -eq 0) { throw ('No RAWs match ' + $Filter) }",
+        "$before = Get-FileHash -LiteralPath @($selected.Raw)",
+        "try {",
         "foreach ($device in $devices) {",
         "    $run = Join-Path $PSScriptRoot ('darktable-' + $device + '-' + $Threads)",
         "    $cfg = (New-Item -ItemType Directory -Force (Join-Path $run 'config')).FullName",
@@ -86,7 +92,7 @@ def prepare_cli():
         "        '--conf', 'write_sidecar_files=never', '--conf', 'plugins/lighttable/export/pixel_interpolator_warp=bicubic')",
         "    if ($device -eq 'off') { $argsCore += '--disable-opencl' }",
         "    else { $argsCore += @('--conf', 'opencl=TRUE') }",
-        "    foreach ($image in $images | Where-Object { $_.Raw -like $Filter }) {",
+        "    foreach ($image in $selected) {",
         "        foreach ($mode in $Modes) {",
         "            $file = Join-Path $run ($image.Key + '-' + $mode + '.tif')",
         "            $log = Join-Path $run ($image.Key + '-' + $mode + '.log')",
@@ -95,6 +101,10 @@ def prepare_cli():
         "            if ($LASTEXITCODE -ne 0) { throw ('darktable-cli failed with status ' + $LASTEXITCODE + ' see ' + $log) }",
         "        }",
         "    }",
+        "}",
+        "} finally {",
+        "    $after = Get-FileHash -LiteralPath @($selected.Raw)",
+        "    if (Compare-Object $before $after -Property Path,Hash) { throw 'A RAW original changed' }",
         "}",
     ]
     (out / "run-darktable.ps1").write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
@@ -112,10 +122,12 @@ def native(name, threads, runs):
     before = digest(raw)
     env = dict(os.environ, PATH=os.pathsep.join([str(runtime), str(msys), os.environ["PATH"]]))
     reference_exe = crate / "target/cref/shipped.exe"
-    rust_exe = crate / "target/release/examples/full_frame.exe"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve()
+    rust_exe = target / "release/examples/full_frame.exe"
     ppm = out / f"{name}.ppm"
     params = out / f"{name}-params.bin"
-    data = lens_params(method, camera=camera, lens=lens, focal=focal, aperture=aperture, explicit=True)
+    data = lens_params(method, camera=camera, lens=lens, focal=focal, aperture=aperture,
+                       explicit=True, vignette=0.65 if method == 2 else 0.0)
     try:
         with ppm.open("wb") as stream:
             subprocess.run([str(msys / "dcraw_emu.exe"), "-4", "-q", "0", "-o", "0", "-t", "0",

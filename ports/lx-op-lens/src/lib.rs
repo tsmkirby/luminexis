@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod embedded;
+pub mod gpu;
 mod module;
 mod params;
 mod vignette;
@@ -553,6 +554,20 @@ impl Lensfun {
                     .apply_subpixel_geometry_distortion(origin, row_coords.len(), 1, row_coords)
                     .expect("coordinate row sized to the output");
                 for (pixel, coords) in row.chunks_exact_mut(channels).zip(row_coords.iter()) {
+                    if samples == 4 {
+                        let local = |[x, y]: [f32; 2]| {
+                            if check && !(x.is_finite() && y.is_finite()) {
+                                return [f32::NAN; 2];
+                            }
+                            [
+                                (x - roi_in.x as f32).min(roi_in.width as f32 - 1.0).max(0.0),
+                                (y - roi_in.y as f32).min(roi_in.height as f32 - 1.0).max(0.0),
+                            ]
+                        };
+                        let [red, green, blue] = coords.map(local);
+                        pixel.copy_from_slice(&sampler.rgba([red, green, blue, green]));
+                        continue;
+                    }
                     for (channel, out) in pixel[..samples].iter_mut().enumerate() {
                         let [x, y] = coords[if mask || channel == 3 { 1 } else { channel }];
                         if check && !(x.is_finite() && y.is_finite()) {

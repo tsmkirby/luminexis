@@ -18,9 +18,6 @@ if ((Get-FileHash -LiteralPath (Join-Path $dllPath 'liblensfun.dll')).Hash -ne $
 $build = (New-Item -ItemType Directory -Force (Join-Path $crate 'target/oracle')).FullName
 $temp = (New-Item -ItemType Directory -Force (Join-Path $build 'tmp')).FullName
 $environment = @{
-    TMP = $temp
-    TEMP = $temp
-    TMPDIR = $temp
     PATH = "$(Join-Path $Msys 'bin');$env:PATH"
     CARGO_BUILD_JOBS = '8'
     LENSFUN_DATABASE = $databasePath
@@ -37,9 +34,20 @@ try {
     }
 
     $gpp = Join-Path $Msys 'bin/g++.exe'
-    foreach ($source in @('database', 'modifier')) {
-        & $gpp -std=c++17 -O2 -Wno-deprecated-declarations -I (Join-Path $Msys 'include') (Join-Path $PSScriptRoot "$source.cpp") -L (Join-Path $Msys 'lib') -llensfun -o (Join-Path $build "$source.exe")
-        if ($LASTEXITCODE -ne 0) { throw "g++ failed to build $source.cpp." }
+    $tempSaved = @{}
+    try {
+        foreach ($name in @('TMP', 'TEMP', 'TMPDIR')) {
+            $tempSaved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, $temp, 'Process')
+        }
+        foreach ($source in @('database', 'modifier')) {
+            & $gpp -std=c++17 -O2 -Wno-deprecated-declarations -I (Join-Path $Msys 'include') (Join-Path $PSScriptRoot "$source.cpp") -L (Join-Path $Msys 'lib') -llensfun -o (Join-Path $build "$source.exe")
+            if ($LASTEXITCODE -ne 0) { throw "g++ failed to build $source.cpp." }
+        }
+    } finally {
+        foreach ($name in $tempSaved.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $tempSaved[$name], 'Process')
+        }
     }
 
     $manifest = Join-Path $crate 'Cargo.toml'

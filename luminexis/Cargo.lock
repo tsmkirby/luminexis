@@ -3055,6 +3055,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-lensfun"
+version = "0.3.4"
+dependencies = [
+ "regex",
+ "roxmltree",
+]
+
+[[package]]
 name = "lx-library"
 version = "0.1.0"
 dependencies = [
@@ -3201,6 +3209,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-lens"
+version = "0.1.0"
+dependencies = [
+ "lx-lensfun",
+ "lx-op-finalscale",
+ "lx-par",
+ "rawler",
+]
+
+[[package]]
 name = "lx-op-rawprepare"
 version = "0.1.0"
 dependencies = [
@@ -3267,6 +3285,7 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
+ "lx-lensfun",
  "lx-op-agx",
  "lx-op-basecurve",
  "lx-op-bilat",
@@ -3284,6 +3303,7 @@ dependencies = [
  "lx-op-flip",
  "lx-op-gamma",
  "lx-op-highlights",
+ "lx-op-lens",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",
  "lx-op-shadhi",
