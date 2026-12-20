@@ -143,6 +143,12 @@ pub(super) struct Hybrid {
     gpu_peak_bytes: u64,
 }
 
+impl Drop for Hybrid {
+    fn drop(&mut self) {
+        if let Some(task) = self.preparing.take() { let _ = task.join(); }
+    }
+}
+
 impl Hybrid {
     pub(super) fn new() -> Self {
         Self {
@@ -228,7 +234,17 @@ impl Hybrid {
             let eligible = !self.incompatible_split && gpu_eligible(state, &enabled);
             if self.prefix.as_ref().is_none_or(|prefix| prefix.key != key) {
                 self.taps += 1;
-                let source = tap(engine, id, key, enabled.contains(&"exposure"))?.map(Arc::new);
+                // The RAW camera-space checkpoint precedes colorin and CAT/WB
+                // in the pinned pipe (ADR-002). The current GPU suffix starts
+                // in Rec.2020, so this split is incompatible regardless of
+                // image pixels. Record the failed qualification for this key
+                // without exporting a prefix that cannot be used.
+                let source = if enabled.contains(&"demosaic") && enabled.contains(&"colorin") {
+                    self.incompatible_split = true;
+                    Err("RAW camera-space prefix precedes input colour conversion".into())
+                } else {
+                    tap(engine, id, key, enabled.contains(&"exposure"))?.map(Arc::new)
+                };
                 if let Err(err) = &source {
                     eprintln!(
                         "rev={} prefix_tap={} path=bridge reason={err}",
@@ -327,11 +343,39 @@ impl Hybrid {
         Ok(frame)
     }
 
+    pub(super) fn start_grade() -> Option<std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>> {
+        if std::env::var("LX_GPU").as_deref() == Ok("off") { return None; }
+        Some(std::thread::spawn(|| {
+            let start = Instant::now();
+            let shared = crate::library_viewport::engine_core();
+            let has_shared = shared.is_some();
+            let mut core = match shared { Some(core) => core, None => lx_pipe::gpu::Core::headless()? };
+            let cache = crate::pipeline_cache::Cache::open(&core);
+            core.pipeline_cache = cache.as_ref().map(|cache| cache.gpu.clone());
+            let pipe = GpuPipe::with_core(core.clone()).and_then(|pipe| {
+                pipe.warm_advice()?;
+                Ok(pipe)
+            });
+            if has_shared { crate::loupe::prepare_renderers(core); }
+            if pipe.is_ok() {
+                if let Some(cache) = cache { cache.save(); }
+            }
+            if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+                eprintln!("P522 GPU startup and pipelines {:?}", start.elapsed());
+            }
+            pipe
+        }))
+    }
+
+    pub(super) fn adopt_grade(&mut self, task: std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>) {
+        if self.enabled && self.pipe.is_none() && self.preparing.is_none() && self.gpu_fault.is_none() {
+            self.preparing = Some(task);
+        }
+    }
+
     pub(super) fn prepare_grade(&mut self) {
         if self.enabled && self.pipe.is_none() && self.preparing.is_none() && self.gpu_fault.is_none() {
-            self.preparing = Some(std::thread::spawn(|| {
-                crate::library_viewport::engine_core().map_or_else(GpuPipe::new, GpuPipe::with_core)
-            }));
+            self.preparing = Self::start_grade();
         }
     }
 

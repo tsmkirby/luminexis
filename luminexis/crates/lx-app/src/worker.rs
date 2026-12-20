@@ -7,7 +7,7 @@ use crate::display::{encode_rgba8, EncodeLut};
 use crate::photo::{luma, tone_control};
 use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
-use lx_dtbridge::{Engine, ImageId, RenderSize};
+use lx_dtbridge::{Engine, ImageId, PreparedRuntime, RenderSize};
 use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -54,6 +54,7 @@ fn lx_fit_px_explicitly_overrides_the_viewport() {
     assert_eq!(fit_bounds(1536.0, 814.0, Some("1600")), (1600, 1600));
 }
 
+#[derive(Clone)]
 pub struct Paths {
     pub runtime: PathBuf,
     pub config: PathBuf,
@@ -61,7 +62,8 @@ pub struct Paths {
 }
 
 pub enum Req {
-    Load { raw: PathBuf },
+    PrepareGrade(std::thread::JoinHandle<Result<lx_pipe::gpu::GpuPipe, lx_pipe::gpu::GpuError>>),
+    Load { raw: PathBuf, initial_harmony: Option<(u64, usize)> },
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
@@ -106,6 +108,7 @@ impl RenderPath {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameInfo {
     pub path: RenderPath,
+    /// Prefix qualification attempts, including structural rejections before an export.
     pub prefix_taps: u64,
     pub prefix_uploads: u64,
     pub gpu_resident_bytes: u64,
@@ -125,7 +128,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// `baseline`: a default `SemanticState` with the loaded native values captured.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String },
+    Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize)> },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     Frame(Frame),
@@ -158,6 +161,9 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(paths: Paths) -> Self {
+        // Windows DLL directories and PATH are process-wide. Set them before
+        // either the engine or the renderer starts loading DLLs in parallel.
+        let prepared = Engine::prepare_runtime(&paths.runtime);
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let strip_rev = Arc::new(AtomicU64::new(0));
@@ -170,10 +176,26 @@ impl Worker {
         let worker_fit = fit.clone();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, wrx, wtx, worker_rev, range, advice, worker_fit))
+            .spawn(move || run(paths, prepared, wrx, wtx, worker_rev, range, advice, worker_fit))
             .expect("spawn worker");
         Self { tx, rx, strip_rev, range_rev, harmony_rev, fit, join: Some(join) }
     }
+    /// Start preparation after the application's shared device has been installed.
+    /// The costly GPU work runs independently of engine initialization and the UI.
+    pub fn prepare_grade(&self) {
+        if let Some(task) = Hybrid::start_grade() {
+            let _ = self.tx.send(Req::PrepareGrade(task));
+        } else if let Some(mut core) = crate::library_viewport::engine_core() {
+            // Loupe and zoom still use the shared renderer with LX_GPU=off.
+            std::thread::spawn(move || {
+                let cache = crate::pipeline_cache::Cache::open(&core);
+                core.pipeline_cache = cache.as_ref().map(|cache| cache.gpu.clone());
+                crate::loupe::prepare_renderers(core);
+                if let Some(cache) = cache { cache.save(); }
+            });
+        }
+    }
+
     pub(crate) fn set_fit(&self, fit: FitBounds) -> bool {
         let packed = pack_fit(fit);
         self.fit.swap(packed, Ordering::Relaxed) != packed
@@ -495,10 +517,27 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
-    let mut engine: Option<Engine> = None;
+    let startup = Instant::now();
+    let start_engine = || -> Result<Engine, lx_dtbridge::Error> {
+        let prepared = prepared.as_ref().map_err(|error| lx_dtbridge::Error::Message(error.to_string()))?;
+        let eng = Engine::start_prepared(prepared, &paths.config, &paths.cache)?;
+        lx_pipe::apply_swap(&eng)?;
+        Ok(eng)
+    };
+    let mut engine = match start_engine() {
+        Ok(eng) => Some(eng),
+        Err(error) => {
+            eprintln!("Engine startup: {error}");
+            None // The existing request path can retry initialization.
+        }
+    };
+    let mut startup_ms = startup.elapsed().as_secs_f64() * 1e3;
+    if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+        eprintln!("P522 engine startup={startup_ms:.2} ms");
+    }
     let mut image: Option<ImageId> = None;
     let mut applier = Applier::default();
     let mut hybrid = Hybrid::new();
@@ -530,6 +569,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
         for r in batch {
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
+                Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = detail_job.take() { let _ = job.join(); }
                     return;
@@ -537,9 +577,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 Req::LibraryThumbnail { path, edge, reply } => {
                     let result = (|| -> lx_library::Result<image::DynamicImage> {
                         if engine.is_none() {
-                            let eng = Engine::start(&paths.runtime, &paths.config, &paths.cache)?;
-                            lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
-                            engine = Some(eng);
+                            engine = Some(start_engine()?);
                         }
                         lx_library::ThumbnailRenderer::render(engine.as_ref().unwrap(), &path, edge)
                     })();
@@ -654,18 +692,15 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                         }
                     }
                 }
-                Req::Load { raw } => {
+                Req::Load { raw, initial_harmony } => {
+                    let mut early_request = None;
                     hybrid.prepare_grade();
                     let t0 = Instant::now();
                     let res = (|| {
                         if engine.is_none() {
-                            let eng = Engine::start(&paths.runtime, &paths.config, &paths.cache)
-                                .map_err(|e| e.to_string())?;
-                            // Every preview pipe starts with the existing LX_SWAP selection.
-                            lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
-                            engine = Some(eng);
+                            engine = Some(start_engine().map_err(|e| e.to_string())?);
                         }
-                        let init_ms = t0.elapsed().as_secs_f64() * 1e3;
+                        let init_ms = std::mem::take(&mut startup_ms) + t0.elapsed().as_secs_f64() * 1e3;
                         let eng = engine.as_ref().expect("started engine");
                         let swapped = lx_pipe::swap_report();
                         let t1 = Instant::now();
@@ -673,15 +708,50 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                             applier.apply(eng, previous, &baseline_state)?;
                             main_state = baseline_state.clone();
                         }
+                        let imported = Instant::now();
                         let id = eng.load(&raw).map_err(|e| e.to_string())?;
+                        let prepared_at = Instant::now();
                         let (prepared, baseline) = Applier::prepare(eng, id)?;
                         hybrid.reset_image();
-                        let frame = hybrid.render_canvas(eng, id, &baseline, RenderReq { rev: 0, full: true }, &lut, bounds)?;
+                        let fit_at = Instant::now();
+                        let trace = std::env::var_os("LX_ADVICE_MODULE_TRACE").is_some();
+                        if trace { eng.preview_trace(true).map_err(|error| error.to_string())?; }
+                        let frame = hybrid.render_canvas(eng, id, &baseline, RenderReq { rev: 0, full: true }, &lut, bounds);
+                        if trace { eng.preview_trace(false).map_err(|error| error.to_string())?; }
+                        let frame = frame?;
+                        if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+                            eprintln!("P522 worker import={:?} prepare={:?} fit={:?} init_ms={init_ms:.2}", prepared_at.duration_since(imported), fit_at.duration_since(prepared_at), fit_at.elapsed());
+                        }
                         image = Some(id);
                         applier = prepared;
                         main_state = baseline.clone();
                         baseline_state = baseline.clone();
                         before_fit = bounds;
+                        // The bridge frame contains the exact displayed pixels. Start
+                        // verification immediately, without waiting for presentation or
+                        // histogram plots. Zero-copy GPU baselines use the normal path
+                        // because they require a separate actual GPU readback.
+                        if let Some((rev, selected)) = initial_harmony.filter(|(rev, _)|
+                            harmony_rev.load(Ordering::Relaxed) == *rev && !frame.pixels.as_bytes().is_empty()) {
+                            if let Some(measurement) = crate::instruments::measure_harmony(&frame.pixels) {
+                                use lx_chroma::harmony::ORDER;
+                                let relationship = if selected == 0 {
+                                    measurement.report.best().map(|fit| fit.harmony)
+                                } else {
+                                    ORDER.get(selected - 1).copied()
+                                };
+                                if let Some(relationship) = relationship {
+                                    early_request = Some(HarmonySearch {
+                                        rev, relationship, baseline: baseline.clone(), measurement,
+                                        pixels: frame.pixels.clone(), verify_baseline: false,
+                                    });
+                                }
+                            }
+                        }
+                        let early_harmony = early_request.as_ref().map(|request| (
+                            request.rev,
+                            lx_chroma::harmony::ORDER.iter().position(|&rel| rel == request.relationship).unwrap(),
+                        ));
                         Ok(Msg::Loaded {
                             baseline: Box::new(baseline),
                             fit: bounds,
@@ -690,9 +760,13 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                             load_ms: t1.elapsed().as_secs_f64() * 1e3,
                             swapped,
                             camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
+                            early_harmony,
                         })
                     })();
                     let _ = tx.send(res.unwrap_or_else(Msg::LoadFailed));
+                    if let Some(request) = early_request {
+                        pending.push(Req::Harmony(Box::new(request)));
+                    }
                 }
                 Req::Loupe { token, state } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };

@@ -1,4 +1,4 @@
-﻿//! One thread owns the darktable singleton. `Engine` is `Send + Sync`.
+//! One thread owns the darktable singleton. `Engine` is `Send + Sync`.
 
 use crate::ffi::{self, Bridge, CRoi, FfiError};
 use lx_core::ImageF32;
@@ -242,6 +242,14 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+/// Validated runtime with its process-global Windows DLL search path installed.
+/// The application can establish this before it starts its independent GPU and
+/// darktable initialization threads.
+pub struct PreparedRuntime {
+    dll: PathBuf,
+    datadir: String,
+}
+
 impl Engine {
     /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
     /// Imports are copied under `cache_dir` before darktable sees them.
@@ -250,9 +258,14 @@ impl Engine {
         config_dir: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<Self, Error> {
+        let prepared = Self::prepare_runtime(runtime_dir)?;
+        Self::start_prepared(&prepared, config_dir, cache_dir)
+    }
+
+    /// Configure the process loader before concurrent subsystem initialization.
+    /// No darktable DLL is loaded and no engine thread is started here.
+    pub fn prepare_runtime(runtime_dir: impl AsRef<Path>) -> Result<PreparedRuntime, Error> {
         let runtime = abs_path(runtime_dir.as_ref());
-        let config = abs_path(config_dir.as_ref());
-        let cache = abs_path(cache_dir.as_ref());
         let bin = runtime.join("bin");
         let dll = bin.join("dtbridge.dll");
         let lib = bin.join("libdarktable.dll");
@@ -281,11 +294,23 @@ impl Engine {
                 modules.display()
             )));
         }
+        let datadir = path_str(&datadir)?;
+        ffi::prepare_dll_search(&bin)?;
+        Ok(PreparedRuntime { dll, datadir })
+    }
+
+    /// Start the engine without changing process-wide DLL search directories or PATH.
+    pub fn start_prepared(
+        prepared: &PreparedRuntime,
+        config_dir: impl AsRef<Path>,
+        cache_dir: impl AsRef<Path>,
+    ) -> Result<Self, Error> {
+        let config = abs_path(config_dir.as_ref());
+        let cache = abs_path(cache_dir.as_ref());
         fs::create_dir_all(&config)?;
         fs::create_dir_all(cache.join("lx-imports"))?;
-        ffi::prepare_dll_search(&bin)?;
-
-        let datadir_s = path_str(&datadir)?;
+        let dll = prepared.dll.clone();
+        let datadir_s = prepared.datadir.clone();
         let config_s = path_str(&config)?;
         let cache_s = path_str(&cache)?;
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -770,9 +795,11 @@ fn preview_render(state: &mut State, id: i32, size: RenderSize) -> Result<ImageF
         RenderSize::Fit(w, h) if w > 0 && h > 0 => (w, h),
         _ => return Err(Error::Message("preview_render needs a Fit size with both axes > 0".into())),
     };
+    let start = std::time::Instant::now();
     if state.preview != Some((id, w, h)) {
         preview_open(state, id, w, h)?;
     }
+    let opened = std::time::Instant::now();
     ensure_buf(&mut state.buf, size)?;
     state.revision += 1;
     let rev = state.revision as i64;
@@ -787,6 +814,9 @@ fn preview_render(state: &mut State, id: i32, size: RenderSize) -> Result<ImageF
         }
         Err(other) => return Err(other.into()),
     };
+    if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+        eprintln!("P522 bridge preview_open={:?} render={:?}", opened.duration_since(start), opened.elapsed());
+    }
     if ow <= 0 || oh <= 0 {
         return Err(Error::Message(format!("preview returned non-positive size {ow}x{oh}")));
     }
@@ -807,9 +837,14 @@ fn flatten<T>(result: thread::Result<Result<T, Error>>) -> Result<T, Error> {
 }
 
 fn import_and_load(state: &mut State, src: &Path) -> Result<ImageId, Error> {
+    let start = std::time::Instant::now();
     let dst = copy_into_cache(state, src)?;
+    let copied = std::time::Instant::now();
     let text = path_str(&dst)?;
     let id = state.bridge.load_image(&text)?;
+    if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+        eprintln!("P522 bridge copy={:?} import={:?}", copied.duration_since(start), copied.elapsed());
+    }
     Ok(ImageId(id))
 }
 

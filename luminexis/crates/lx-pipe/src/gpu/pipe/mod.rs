@@ -295,10 +295,10 @@ impl GpuPipe {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
-        let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
-        let grade_pipe = build_stage_with_rounding(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true);
+        let display_pipe = build_stage_cached(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)], false, core.pipeline_cache.clone());
+        let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
         let grade_buf = grade_param_buffer(device, &core.queue);
-        let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
+        let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let twins = stages::Twins::new(device);
         let raw = rawside::RawTwins::new(device);
         let cmte = cmte::CmTe::new(device, &core.queue);
@@ -793,12 +793,23 @@ impl GpuPipe {
         Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
     }
 
-    /// Snapshot the packed display into a GPU-only texture owned by the caller.
-    /// A fresh texture keeps earlier frames immutable while subsequent edits run.
-    pub fn display_texture(&self) -> Result<wgpu::Texture, GpuError> {
-        let (display, width, height) = self.display_plane()?;
+    /// Compile only the pipelines needed for the native grade and presentation.
+    /// No image allocations or GPU dispatches are needed during startup.
+    pub fn warm_advice(&self) -> Result<(), GpuError> {
+        let scope = self.core.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = &*self.copy_pipe.pipeline;
+        let _ = &*self.grade_pipe.pipeline;
+        let _ = &*self.display_pipe.pipeline;
+        let _ = self.presentation_pipeline();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(GpuError::Message(error.to_string()));
+        }
+        Ok(())
+    }
+
+    fn presentation_pipeline(&self) -> &wgpu::ComputePipeline {
         let device = &self.core.device;
-        let pipeline = self.presentation_pipeline.get_or_init(|| {
+        self.presentation_pipeline.get_or_init(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("display texture"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("../present.wgsl").into()),
@@ -809,9 +820,17 @@ impl GpuPipe {
                 module: &shader,
                 entry_point: Some("cs"),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: self.core.pipeline_cache.as_ref(),
             })
-        });
+        })
+    }
+
+    /// Snapshot the packed display into a GPU-only texture owned by the caller.
+    /// A fresh texture keeps earlier frames immutable while subsequent edits run.
+    pub fn display_texture(&self) -> Result<wgpu::Texture, GpuError> {
+        let (display, width, height) = self.display_plane()?;
+        let device = &self.core.device;
+        let pipeline = self.presentation_pipeline();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("photo canvas"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1647,6 +1666,10 @@ fn build_stage(device: &wgpu::Device, label: &str, source: &str, entry: &str, bi
 }
 
 fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool) -> StagePipe {
+    build_stage_cached(device, label, source, entry, bindings, precise, None)
+}
+
+fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool, cache: Option<wgpu::PipelineCache>) -> StagePipe {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
@@ -1691,7 +1714,7 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
             module: &module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            cache: None,
+            cache: cache.as_ref(),
         })
     });
     StagePipe { layout, pipeline }

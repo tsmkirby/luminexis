@@ -120,7 +120,7 @@ impl Controller {
                     source.height()
                 );
                 if l.renderer.is_none() {
-                    l.renderer = crate::library_viewport::engine_core().map(lens::Renderer::new);
+                    l.renderer = lens::prepared_loupe();
                 }
                 let frame = FullFrame {
                     token,
@@ -263,10 +263,8 @@ impl Controller {
                 (ui.get_loupe_stage_h() * scale).round().max(1.) as u32,
             ];
             if l.zoom_renderer.is_none() {
-                let Some(core) = crate::library_viewport::engine_core() else {
-                    return;
-                };
-                l.zoom_renderer = Some(lens::Renderer::zoom(core));
+                let Some(renderer) = lens::prepared_zoom() else { return; };
+                l.zoom_renderer = Some(renderer);
             }
             let clipping = ui.get_clipping_on() && !ui.get_before_view();
             let key = (token, rect, size, clipping);
@@ -331,10 +329,8 @@ impl Controller {
             return;
         }
         if l.renderer.is_none() {
-            let Some(core) = crate::library_viewport::engine_core() else {
-                return;
-            };
-            l.renderer = Some(lens::Renderer::new(core));
+            let Some(renderer) = lens::prepared_loupe() else { return; };
+            l.renderer = Some(renderer);
         }
         match l
             .renderer

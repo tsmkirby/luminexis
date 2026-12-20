@@ -10,6 +10,7 @@ pub struct Core {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pub info: wgpu::AdapterInfo,
+    pub pipeline_cache: Option<wgpu::PipelineCache>,
     pub timestamps: bool,
     /// Nanoseconds per timestamp tick. Zero when the device has no timestamp queries.
     pub timestamp_period: f32,
@@ -34,6 +35,9 @@ impl Core {
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let shader_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
         let mut features = wgpu::Features::empty();
+        if info.backend == wgpu::Backend::Vulkan {
+            features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        }
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
@@ -72,6 +76,7 @@ impl Core {
             device: Arc::new(device),
             queue: Arc::new(queue),
             info,
+            pipeline_cache: None,
             timestamps,
             timestamp_period,
         }

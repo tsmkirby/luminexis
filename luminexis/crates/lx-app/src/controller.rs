@@ -215,17 +215,23 @@ fn round3(v: f64) -> f64 {
 
 impl Controller {
     pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
-        let touch_sample_path = settings::user_path(&paths.config);
-        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path, false)
+        let worker = Worker::spawn(paths.clone());
+        worker.prepare_grade();
+        Self::new_started(ui, paths, worker, log_path)
     }
 
-    pub(crate) fn new_offscreen(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
+    pub fn new_started(ui: &MainWindow, paths: Paths, worker: Worker, log_path: Option<PathBuf>) -> Rc<Self> {
+        let touch_sample_path = settings::user_path(&paths.config);
+        Self::with_touch_sample_path(ui, paths, worker, log_path, touch_sample_path, false)
+    }
+
+    pub(crate) fn new_offscreen(ui: &MainWindow, paths: Paths, worker: Worker, log_path: Option<PathBuf>) -> Rc<Self> {
         let touch_sample_path = paths.config.join("touch-sample");
-        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path, true)
+        Self::with_touch_sample_path(ui, paths, worker, log_path, touch_sample_path, true)
     }
 
     fn with_touch_sample_path(
-        ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>, touch_sample_path: PathBuf, offscreen: bool,
+        ui: &MainWindow, paths: Paths, worker: Worker, log_path: Option<PathBuf>, touch_sample_path: PathBuf, offscreen: bool,
     ) -> Rc<Self> {
         let log = log_path.and_then(|p| {
             if let Some(d) = p.parent() {
@@ -252,7 +258,7 @@ impl Controller {
             library: RefCell::new(None),
             library_store: (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")),
             offscreen,
-            worker: Worker::spawn(paths),
+            worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -382,7 +388,14 @@ impl Controller {
             ui.set_has_image(false);
             ui.set_render_state("Loading".into());
         }
-        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf() });
+        let initial_harmony = {
+            let inner = self.inner.borrow();
+            (!inner.shell.pending_has_history()).then(|| (
+                self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
+                inner.shell.harmony.initial_selection(),
+            ))
+        };
+        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony });
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -883,13 +896,15 @@ impl Controller {
             any = true;
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
-                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera } => {
+                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera, early_harmony } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {
                         let mut i = self.inner.borrow_mut();
                         i.shell.harmony.measurement = None;
                         i.shell.harmony.active_wheel = None;
+                        i.shell.harmony.initial_pending(early_harmony.filter(|(rev, _)|
+                            *rev == self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed)));
                         i.state = *baseline;
                         i.photo = PhotoControls::default();
                         i.before_held = false;
