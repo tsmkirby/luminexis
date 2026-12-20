@@ -833,8 +833,7 @@ impl Controller {
             match msg {
                 Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
-                    let pixels = frame.pixels;
-                    let img = Image::from_rgba8(pixels.clone());
+                    let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {
                         let mut i = self.inner.borrow_mut();
                         i.shell.harmony.measurement = None;
@@ -848,8 +847,8 @@ impl Controller {
                         i.before_float = Some(frame.photo.clone());
                         i.before_img = Some(img.clone());
                         i.live_img = Some(img);
-                        i.shell.live_pixels = Some(pixels.clone());
-                        i.shell.before_pixels = Some(pixels);
+                        i.shell.live_pixels = pixels.clone();
+                        i.shell.before_pixels = pixels;
                         i.last_hash = hash;
                         i.loaded_hash = hash;
                         i.last_float = Some(frame.photo);
@@ -893,8 +892,9 @@ impl Controller {
                 Msg::Before { fit, frame } => {
                     if self.worker.fit() == fit {
                         let mut i = self.inner.borrow_mut();
-                        i.before_img = Some(Image::from_rgba8(frame.pixels.clone()));
-                        i.shell.before_pixels = Some(frame.pixels);
+                        let (img, pixels) = canvas_image(frame.texture, frame.pixels);
+                        i.before_img = Some(img);
+                        i.shell.before_pixels = pixels;
                         i.before_float = Some(frame.photo);
                         drop(i);
                         self.refresh_canvas();
@@ -968,13 +968,12 @@ impl Controller {
         self.invalidate_harmony();
         let (full, px) = (f.full, f.px);
         let handoff_start = Instant::now();
-        let pixels = f.pixels;
-        let img = Image::from_rgba8(pixels.clone());
+        let (img, pixels) = canvas_image(f.texture, f.pixels);
         {
             let mut i = self.inner.borrow_mut();
             let old_px = i.last_frame_px;
             i.live_img = Some(img);
-            i.shell.live_pixels = Some(pixels);
+            i.shell.live_pixels = pixels;
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
@@ -1021,5 +1020,13 @@ impl Controller {
             ms.map(|m| format!("{m:.1}")).unwrap_or_else(|| "-".into()),
             f.render_ms
         ));
+    }
+}
+
+fn canvas_image(texture: Option<slint::wgpu_30::wgpu::Texture>, pixels: slint::SharedPixelBuffer<slint::Rgba8Pixel>) -> (Image, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>) {
+    if let Some(texture) = texture {
+        (Image::try_from(texture).expect("shared canvas texture"), None)
+    } else {
+        (Image::from_rgba8(pixels.clone()), Some(pixels))
     }
 }

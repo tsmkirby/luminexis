@@ -110,8 +110,8 @@ River view. It also offers Colour constellation, Decision lanes and Grid views.*
   - the Time River, burst decks, decision funnel, Grid and Colour Constellation;
   - folder import with cancel.
   - The river is drawn by our own wgpu renderer (ADR-003) and shown in Slint.
-  - **Next:** the engine-wide move to wgpu 30, for zero-copy display (input to frame is 22–24 ms today because of a
-    GPU-to-CPU copy), and closer fidelity to the prototype.
+  - **Speed:** input to presented frame at 50,000 photos is **4.1 ms** (wgpu 30, zero copy).
+  - **Next:** closer fidelity to the prototype.
 
 ![LUMINEXIS Library: the Time River in the app](docs/readme/library-river.png)
 
@@ -176,7 +176,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
     - held-out direction gates: photos 1/2,400 misses, grey ramp 0/360;
     - zone leakage 44/44 within bound;
     - GPU twin within 1.9e-6;
-    - handle to displayed frame 8.2 ms at Fit (40 ms at full resolution until the wgpu 30 zero-copy step);
+    - handle to presented frame on a real RAW **3.9 ms at Fit, 12.9 ms at full resolution** (wgpu 30, zero copy);
   - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
     before → after, previewed on hover and applied on click.
 
@@ -190,7 +190,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 
 ## Engine status
 - **Live swaps** (`lx-pipe`): Rust exposure and sharpen run inside darktable's own pixelpipe, **bit-identical** to stock.
-- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for rawprepare,
+- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu 30; one GPU device shared with the Slint UI, so frames reach the screen with no CPU copy, ADR-003): twins with approved accuracy gates for rawprepare,
   temperature, highlights (clip, opposed), colorin, exposure, toneequal, colorbalancergb, colorequal, rgbcurve, sharpen,
   sigmoid, AgX, Filmic rgb (with highlight reconstruction), Base curve (with exposure fusion) and the display encode.
   - **Split point:** darktable's demosaiced image is cached once per photo.
@@ -260,7 +260,7 @@ those modes had been untested.
 5. ~~Base curve~~ **done (2026-12-19);**
 6. ~~toneequal as native Rust~~ **done (2026-12-19): GPU 5.3 ms vs darktable 78 ms;**
 7. ~~highlights' remaining modes~~ **done (2026-12-19): all modes exact, GPU twins faster than darktable;**
-8. **colorin/colorout ICC fallbacks (now):** through the pure-Rust **moxcms**, gated against lcms2 in tests (ΔE00 ≤ 0.1; owner-approved exception to bit-exact for non-matrix profiles only);
+8. **colorin/colorout ICC paths (now):** lcms2 2.20 (darktable's own version) behind a single wrapper crate, `lx-cms`, the one sanctioned C dependency, for LUT profiles, black-point compensation, soft proofing and gamut checking, bit-exact with darktable; a full native port is a later task;
 9. the missing GPU twins and speed gates.
 
 **Paused until then:**

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::GpuError;
 
+#[derive(Clone)]
 pub struct Core {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
@@ -22,12 +23,13 @@ impl Core {
     pub(super) async fn open() -> Result<Self, GpuError> {
         quiet_crashes_if_requested();
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN },
-            flags: if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() },
-            ..Default::default()
+            flags: (if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() })
+                - wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = pick_adapter(&instance).ok_or(GpuError::NoAdapter)?;
+        let adapter = pick_adapter(&instance).await.ok_or(GpuError::NoAdapter)?;
         let info = adapter.get_info();
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let shader_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
@@ -35,8 +37,8 @@ impl Core {
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        if adapter.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
-            features |= wgpu::Features::SPIRV_SHADER_PASSTHROUGH;
+        if info.backend == wgpu::Backend::Vulkan && adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
         if shader_f64 {
             features |= wgpu::Features::SHADER_F64;
@@ -49,27 +51,44 @@ impl Core {
                     required_features: features,
                     required_limits: limits,
                     memory_hints: wgpu::MemoryHints::Performance,
+                    ..Default::default()
                 },
-                None,
             )
             .await
             .map_err(|err| GpuError::Message(err.to_string()))?;
+        Ok(Self::from_device(device, queue, info))
+    }
+
+    /// Borrow the renderer's device and queue, with the same timestamp convention.
+    pub fn from_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Self {
+        let timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let shader_f64 = device.features().contains(wgpu::Features::SHADER_F64);
         let timestamp_period = if timestamps { queue.get_timestamp_period() } else { 0.0 };
         eprintln!(
             "[lx-pipe gpu] {} {:?} backend={:?} timestamps={timestamps} shader_f64={shader_f64} period_ns={timestamp_period}",
             info.name, info.device_type, info.backend
         );
-        Ok(Self {
+        Self {
             device: Arc::new(device),
             queue: Arc::new(queue),
             info,
             timestamps,
             timestamp_period,
-        })
+        }
     }
 
     pub fn wait(&self) {
-        self.device.poll(wgpu::Maintain::Wait);
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(5)),
+        }).expect("GPU poll failed");
+    }
+
+    pub(super) fn wait_submission(&self, submission: wgpu::SubmissionIndex) {
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(5)),
+        }).expect("GPU poll failed");
     }
 }
 
@@ -184,8 +203,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         });
         let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("pow-probe"),
@@ -250,7 +269,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
         core.wait();
         rx.recv().unwrap().unwrap();
-        let view = slice.get_mapped_range();
+        let view = slice.get_mapped_range().unwrap();
         let out: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
         drop(view);
         let mut worst = 0.0f32;
@@ -272,12 +291,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+async fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
     let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
     let adapters: Vec<wgpu::Adapter> = instance
         .enumerate_adapters(if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN })
-        .into_iter()
-        .collect();
+        .await;
     // LX_GPU_ADAPTER=warp selects a CPU (software) adapter such as DX12 WARP, so new
     // shaders can be tested without any risk of hanging or resetting the real GPU.
     if warp {

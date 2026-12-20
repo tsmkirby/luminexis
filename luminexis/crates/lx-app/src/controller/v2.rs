@@ -470,7 +470,7 @@ impl Controller {
         } else {
             (i.last_float.clone(), i.shell.live_pixels.clone())
         };
-        if let (Some(frame), Some(pixels)) = (frame, pixels) {
+        if let Some(frame) = frame {
             let hue_shift = i.state.hue_shift();
             i.shell.analysis.submit(Input {
                 frame,
@@ -504,6 +504,12 @@ impl Controller {
             || i.state.hue_shift() != done.hue_shift
         {
             return false;
+        }
+        if i.last_float.as_ref().is_some_and(|f| Arc::ptr_eq(f, &done.frame)) {
+            i.shell.live_pixels = Some(done.pixels.clone());
+        }
+        if i.before_float.as_ref().is_some_and(|f| Arc::ptr_eq(f, &done.frame)) {
+            i.shell.before_pixels = Some(done.pixels.clone());
         }
         i.shell.analysed = Arc::downgrade(&done.frame);
         i.shell.harmony.measurement = done.harmony;

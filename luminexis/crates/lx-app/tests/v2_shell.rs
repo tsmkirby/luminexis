@@ -437,3 +437,32 @@ fn live_wheel_presentation_baseline() {
     }
     assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
 }
+
+#[test]
+#[ignore = "explicit shared-device Live-wheel presentation on a staged RAW"]
+fn live_wheel_gpu_presentation() {
+    use std::time::Instant;
+    let raw = std::path::PathBuf::from(std::env::var_os("LX_GRADE_BENCH_RAW").expect("staged RAW path"));
+    let hash = Sha256::digest(std::fs::read(&raw).unwrap());
+    let h = lx_app::headless::GpuHeadless::new().unwrap();
+    h.load_and_wait(&raw, WAIT).unwrap();
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_grade_drag(0, 0.3, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.repaint().unwrap();
+    let uploads = h.ctrl.last_frame_info().prefix_uploads;
+    for y in [-0.1, -0.2, -0.3, -0.4, -0.5] {
+        let before = h.ui.get_canvas_image();
+        let start = Instant::now();
+        h.ui.invoke_grade_drag(0, 0.3, y);
+        h.wait(WAIT, |h| h.ui.get_canvas_image() != before).unwrap();
+        let ready = start.elapsed();
+        let paint = h.repaint_timed().unwrap();
+        let info = h.ctrl.last_frame_info();
+        assert_eq!(info.path, lx_app::worker::RenderPath::Gpu);
+        assert_eq!(info.readback_bytes, 0);
+        assert_eq!(info.prefix_uploads, uploads);
+        eprintln!("Live wheel GPU {:?}: ready {ready:?}, presented {:?}, {paint:?}, {info:?}", h.ctrl.last_frame_px(), start.elapsed());
+    }
+    assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
+}

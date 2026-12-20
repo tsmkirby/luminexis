@@ -415,3 +415,31 @@ fn offscreen_library_modes_and_import() {
     }
     assert!(h.ui.global::<LibraryState>().get_expanded());
 }
+
+#[test]
+#[ignore = "explicit headless shared-device 50k presentation timing"]
+fn library_gpu_presentation_50k() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut scale = Catalogue::open(temp.path()).unwrap();
+    let records: Vec<_> = (0..50_000).map(|i| record(Path::new("synthetic"), i)).collect();
+    scale.import_records(Path::new("synthetic"), &records).unwrap();
+    scale.regroup().unwrap();
+    let h = lx_app::headless::GpuHeadless::new().unwrap();
+    h.ctrl.install_library(scale).unwrap();
+    let key = |text: slint::SharedString| {
+        h.ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        h.ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+    };
+    key(Key::F2.into());
+    key("z".into());
+    let state = h.ui.global::<LibraryState>();
+    assert!(state.get_progress().contains("50000"));
+    for i in 0..10 {
+        let start = Instant::now();
+        state.invoke_scrub(i as f32 / 9.0);
+        h.wait(Duration::from_secs(15), |_| state.get_requested_generation() == state.get_stage_generation()).unwrap();
+        let ready = start.elapsed();
+        let paint = h.repaint_timed().unwrap();
+        eprintln!("50k shared GPU input ready {ready:?}, presented offscreen {:?}, {paint:?}", start.elapsed());
+    }
+}
