@@ -1,4 +1,4 @@
-﻿# Develop V2: Field
+# Develop V2: Field
 
 ## Decision
 
@@ -114,8 +114,8 @@ The production UI writes canonical semantic state; the engine owns pixel operati
 
 P5-14 owner decision (2026-12-19) supersedes the colorbalancergb wheel calibration. Live S/M/H
 handles write native lx-grade v1 in display-linear Rec.2020 after the selected mapper and before
-display encoding. Hue is mapped through lx-chroma into OKLab; full radius represents a 0.035
-OKLab chroma offset before tonal weighting and protection. Darktable colorbalancergb parameters
+display encoding. Each pixel is mapped to ChromaScope's wheel plane, shifted by the handle vector and mapped back through lx-chroma into OKLab; full radius represents a 0.035
+wheel-plane chroma offset before tonal weighting and protection. Darktable colorbalancergb parameters
 remain separate for imported edits. Advice tint moves use the same native vectors and retain
 the full-Fit render verification against relationship fit and neutral/skin checks.
 See [P5-14 result](../tasks/P5-14-result.md) for the measured gates.

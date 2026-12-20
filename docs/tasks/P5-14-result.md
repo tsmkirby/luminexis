@@ -1,5 +1,9 @@
 # P5-14 result
 
+**Latest continuation (owner wheel-plane decision):** CPU wheel-plane implementation and advice wiring are complete. Release CPU regression and shader validation pass; the full held-out capture improves photo direction to 1/2,400 misses, with 30/360 ramp misses and two empirical leakage failures. Tiny GPU parity passes; Fit fails narrowly at 1.2278557e-5 against 1e-5. Full-resolution and graph GPU testing stopped at Fit. See the continuation section for complete current evidence.
+
+## Historical additive-OKLab implementation (before the wheel-plane decision)
+
 The native operator, GPU graph stage, CPU bridge integration, Live wheel and advice wiring are implemented. The radius and identity gates pass. The held-out direction and display leakage gates fail, and GPU Fit parity failed before the endpoint repair. Full-resolution GPU testing is suspended. P5-13 evidence was read before changes. The native operator now uses the lx-chroma wheel conversion and its D65 XYZ/OKLab matrices combined with Rec.2020 primaries. A full handle radius is 0.035 OKLab chroma. The smoothstep crossovers are 0.43 and 0.77 OKLab L with half width 0.035; the complement is the midtone mask. Neutral fade smoothly rises from 0 to 0.15 and falls from 0.85 to 1.0. Adjacent masks share a crossover (each is 0.5 at its pivot); the two outer masks never overlap. Gamut compression uses a fixed 20-iteration sRGB ray boundary search and a rational soft knee at 90% of the boundary with constant L and hue. GreyCard's implementation was not found lifted in the crates.
 
 The native GPU graph places the grade after Filmic/AgX and before display encoding. It uses row-band submissions of at most 16,384 logical pixels for typical frame widths and waits per submission. A grade edit replays the final mapper because its output is transient. The bridge taps colorout, whose immediate input is D50 Lab (docs/ports/colorout.md, docs/ports/gamma.md). It reconstructs linear Rec.2020 with the pinned working profile, applies grade, converts back to Lab, and lets the original colorout continue. Identity bypasses every conversion.
@@ -65,3 +69,108 @@ After the last test, SHA-256 hashes of all eight original RAWs and all eight sta
 - Direction and empirical leakage remain failed on the original P5-13 measurement. The mathematical counterexample establishes a discrepancy between the specified additive OKLab model and the legacy warped-wheel chord. The supplementary ramp/D750 diagnostic maps the mean OKLab displacement and still has 29 ramp and 15 D750 direction misses. In the diagnostic, 14 of the ramp misses are at r=0.1 and 6 at r=0.25. The native grade is therefore provisional pending a decision on the direction metric and the remaining sampled deviations. The existing checker was retained unchanged.
 - Repeat the isolated GPU tiny gate followed by Fit only when the owner resumes GPU testing. The 0.7712734 initial Fit maximum is retained. The endpoint correction is tested on CPU and validated offline; the actual hardware discrepancy after the change is unmeasured. The new persistent graph GPU gate must also pass before enabling the active-grade GPU route in the app. Full-resolution parity and timing against the 18 ms OpenCL full-resolution baseline remain unmeasured.
 - The gamut operator uses a 20-step boundary search at constant L and hue. With boundary scale s, the knee is 0.9s, span is 0.1s, and above the knee the scale is knee + span*(1-knee)/(span+1-knee). The grade and compression both fade at L endpoints, so wide-gamut source values can still reach the final display clamp near those endpoints.
+
+## Owner decision continuation: wheel-plane grade (2026-12-19)
+
+The CPU operator now maps each chromatic point through lx-chroma's wheel, adds the weighted handle vector in the wheel plane, and inverts to OKLab at the original L (plus any explicit luminance adjustment). The existing endpoint fade, compression, masks, v1 state and bit-exact identity bypass remain. Advice combines wheel vectors directly and still uses render verification. Release CPU tests pass (6/6), including the existing full-radius/radius monotonicity test with the expected inverse of the wheel sum and its original 3e-6 tolerances, and a colored-pixel regression for the owner's counterexample. The blue-fold envelope has sub-f32 knot spacing; inversion to encoded RGB can lose its plotted angle. The fresh full holdout is running on the staged corpus after confirming all original and staged RAW hashes against the preceding run.
+
+The GPU shader uses the exact wheel's 1,440 float32 knot bases uploaded from lx-chroma, with the same 1e-9-degree per-index ramp reconstructed separately to retain the blue-fold ordering in the bounded 11-step binary search. The inverse interpolates adjacent knots directly. Both existing 16,384-pixel isolated tiles and the row-band graph submission limit remain in place. Offline shader validation and hardware gates are pending completion of the CPU capture to avoid overlapping heavy tasks.
+
+Intermediate completed samples: ramp 30/360 direction misses (worst 21.96 degrees); D750 0/360 (5.90 degrees); D780 0/360 (2.88 degrees). The complete unchanged checker will be run once the capture has closed.
+
+The ramp misses are concentrated at small radii: 19 at 0.1, seven at 0.25, four at 0.5 and none at 0.75 or 1.0. They cluster around the steep green/blue sectors (112.5 and 217.5 degrees account for six each), consistent with 8-bit display quantization and wheel warping amplifying small hue errors. The grade operates on the unquantized wheel point before the gamut and output transforms; the measured display chord can still differ after those steps.
+
+### Fresh held-out capture
+
+Completed in 525.39 seconds (8,640 rows, seven photos plus ramp; Z8 failed to render as in the earlier capture). All eight original and eight staged RAW SHA-256 hashes matched before and after. [Wheel-plane capture](P5-14-calibration/wheel-plane-holdout.csv), SHA-256 F991A4D5B2A51995199E61B730FB10FEDA9956C27C3593991EFBDDAD6F1D9665. The unchanged checker exits 1 at the existing 5-degree ramp, 10-degree photo and 0.25 leakage gates.
+
+Photo direction improved from 1,054/2,400 misses to 1/2,400 (D850, worst 10.57 degrees). Ramp 30/360 misses (worst 21.96 degrees). No decreasing radius series in the ramp (0/72) or photos (0/480). D850 still has no highlight-zone samples. Two of 44 measured leakage ratios exceed 0.25: D780 M->H 0.475311 and Z9 M->H 0.314699. The established OKLab mask crossovers and CIE L* sample-band mismatch account for residual cross-zone influence; gamut compression can additionally change the plotted chord. The original 0.25 empirical bound is retained.
+
+Per-image results (direction misses, worst degrees, peak S/M/H responses by handle and each measurable leakage ratio):
+    ramp: 30/360 outside ±5°, worst 21.96°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.031566 / 0.000442 / 0.000000
+        M leakage ratio 0.013988
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.000882 / 0.034823 / 0.004294
+        S leakage ratio 0.025314
+        H leakage ratio 0.123303
+      H handle max response in S/M/H: 0.000000 / 0.000000 / 0.028939
+        S leakage ratio 0.000000
+        M leakage ratio 0.000000
+    Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2): 0/360 outside ±10°, worst 5.90°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.034171 / 0.000323 / 0.000000
+        M leakage ratio 0.009463
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.000191 / 0.034819 / 0.006332
+        S leakage ratio 0.005472
+        H leakage ratio 0.181862
+      H handle max response in S/M/H: 0.000000 / 0.000007 / 0.022598
+        S leakage ratio 0.000000
+        M leakage ratio 0.000307
+    Nikon_-_D780_-_14bit_14bit_compressed_(Lossless)_(3x2): 0/360 outside ±10°, worst 2.88°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.032544 / 0.000529 / 0.000000
+        M leakage ratio 0.016268
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.002441 / 0.034524 / 0.016409
+        S leakage ratio 0.070713
+        H leakage ratio 0.475311
+      H handle max response in S/M/H: 0.000000 / 0.000003 / 0.018175
+        S leakage ratio 0.000000
+        M leakage ratio 0.000159
+    Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2): 1/240 outside ±10°, worst 10.57°, 0/48 nonmonotonic, empty zones [2], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.034905 / 0.000045 / 0.000000
+        M leakage ratio 0.001291
+      M handle max response in S/M/H: 0.000102 / 0.038281 / 0.000000
+        S leakage ratio 0.002665
+      H handle max response in S/M/H: 0.000000 / 0.000000 / 0.000000
+        leakage ratio undefined (empty or zero on-zone response)
+    Nikon_-_Z_5_-_14bit_14bit_compressed_(Lossless)_(3x2): 0/360 outside ±10°, worst 3.67°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.033684 / 0.000359 / 0.000000
+        M leakage ratio 0.010651
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.001058 / 0.034648 / 0.008205
+        S leakage ratio 0.030531
+        H leakage ratio 0.236805
+      H handle max response in S/M/H: 0.000000 / 0.000005 / 0.025334
+        S leakage ratio 0.000000
+        M leakage ratio 0.000195
+    Nikon_-_Z_6_2_-_14bit_14bit_compressed_(Lossless)_(3x2): 0/360 outside ±10°, worst 6.02°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.030129 / 0.000539 / 0.000000
+        M leakage ratio 0.017904
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.004662 / 0.034490 / 0.004604
+        S leakage ratio 0.135163
+        H leakage ratio 0.133495
+      H handle max response in S/M/H: 0.000000 / 0.000005 / 0.022357
+        S leakage ratio 0.000000
+        M leakage ratio 0.000222
+    Nikon_-_Z_9_-_8bit_8bit_compressed_(3x2): 0/360 outside ±10°, worst 8.83°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.034011 / 0.000424 / 0.000000
+        M leakage ratio 0.012457
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.000977 / 0.034802 / 0.010952
+        S leakage ratio 0.028061
+        H leakage ratio 0.314699
+      H handle max response in S/M/H: 0.000000 / 0.000004 / 0.023025
+        S leakage ratio 0.000000
+        M leakage ratio 0.000165
+    Nikon_-_Z_f_-_14bit_14bit_compressed_(3x2): 0/360 outside ±10°, worst 6.02°, 0/72 nonmonotonic, empty zones [], 0 clamped (0 direction misses)
+      S handle max response in S/M/H: 0.033398 / 0.000501 / 0.000000
+        M leakage ratio 0.014988
+        H leakage ratio 0.000000
+      M handle max response in S/M/H: 0.001645 / 0.034523 / 0.002311
+        S leakage ratio 0.047655
+        H leakage ratio 0.066938
+      H handle max response in S/M/H: 0.000000 / 0.000003 / 0.032879
+        S leakage ratio 0.000000
+        M leakage ratio 0.000080
+
+### GPU resumption
+
+Offline Naga shader validation passed. RTX 4090 Vulkan tiny gate passed: identity max abs 0, stage 2.4 us, longest wait 397.6 us; active max abs 7.1525574e-7, stage 4.16 us, longest wait 145.2 us. Fit gate follows.
+
+Fit 1600x1066 **failed** at max abs 1.2278557e-5 (ceiling 1e-5), lane 3823694. Worst input [0.29235008, 0.30087394, 0.2873432, 0], CPU blue 0.33770037, GPU blue 0.33771265. Summed GPU stage 1.231328 ms, isolated wall 67.2623 ms, longest submission wait 710.4 us. No device fault or TDR occurred; the numerical gate failure ends GPU submissions under the owner's safety instruction. The former near-white 0.7712734 error does not recur on this Fit fixture: the maximum over all lanes is now 1.2278557e-5. The endpoint lane itself was not separately logged, so its exact error is unknown. Full-resolution timing and the persistent graph test were not reached. The Fit stage is below the recorded 18 ms full-resolution OpenCL duration, but resolutions differ and no same-size speed ratio is established. The active-grade app route remains CPU bridge. Offscreen screenshots from the previous implementation have not been regenerated in this continuation.
+
+The remaining GPU discrepancy is consistent with f32 matrix/cube-root/trigonometric rounding amplified by the nonlinear hue mapping when the incoming chroma is small. This is a hypothesis based on the worst pixel and shader arithmetic; the individual operation causing the maximum was not isolated because further GPU submissions stopped at the failed gate. No test thresholds were changed.
+
+The worst Fit pixel has approximately OKLab L=0.667109, a=-0.005195, b=0.003972, C=0.006539, hue 142.598 degrees using the shared matrix literals in double arithmetic. It is near neutral, where small rounding changes in a and b are amplified by hue extraction and the wheel interpolation. This supports the suspected residual source but does not prove which GPU operation dominates.

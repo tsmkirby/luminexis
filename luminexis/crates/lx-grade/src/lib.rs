@@ -33,7 +33,7 @@ const TO_SRGB: [[f32; 3]; 3] = [
 
 pub fn commit(grade: &GradeV1) -> [[f32; 3]; 3] {
     grade.handles.map(|h| {
-        let theta = lx_chroma::wheel::wheel_to_oklab(f64::from(h.hue)).to_radians();
+        let theta = f64::from(h.hue).to_radians();
         let r = h.radius.clamp(0.0, 1.0) * FULL_RADIUS_CHROMA;
         [r * theta.cos() as f32, r * theta.sin() as f32, h.luminance]
     })
@@ -70,6 +70,12 @@ fn compress(lab: [f32; 3]) -> [f32; 3] {
     let excess = 1.0 - knee;
     ray(knee + span * excess / (span + excess))
 }
+fn wheel_point(lab: [f32; 3]) -> [f32; 2] {
+    let [_, chroma, hue] = lx_chroma::colour::lab_to_lch(lab);
+    let theta = lx_chroma::wheel::oklab_to_wheel(f64::from(hue)).to_radians();
+    [chroma * theta.cos() as f32, chroma * theta.sin() as f32]
+}
+
 fn grade_pixel(px: [f32; 4], grade: &GradeV1, offsets: &[[f32; 3]; 3]) -> [f32; 4] {
     let mut lab = transform(
         TO_LAB,
@@ -84,8 +90,15 @@ fn grade_pixel(px: [f32; 4], grade: &GradeV1, offsets: &[[f32; 3]; 3]) -> [f32; 
         return px;
     }
     lab[0] = (l + delta[2] * fade).clamp(0.0, 1.0);
-    lab[1] += delta[0] * fade;
-    lab[2] += delta[1] * fade;
+    if delta[0] != 0.0 || delta[1] != 0.0 {
+        let [x, y] = wheel_point(lab);
+        let x = x + delta[0] * fade;
+        let y = y + delta[1] * fade;
+        let chroma = x.hypot(y);
+        let hue = lx_chroma::wheel::wheel_to_oklab(f64::from(y.atan2(x).to_degrees())).to_radians();
+        lab[1] = chroma * hue.cos() as f32;
+        lab[2] = chroma * hue.sin() as f32;
+    }
     let compressed = compress(lab);
     // Fade the compression as well to preserve continuity near the endpoints
     // even when incoming display-linear Rec.2020 is outside sRGB.
@@ -123,13 +136,13 @@ mod tests {
         assert_eq!(input.map(f32::to_bits), out.map(f32::to_bits));
     }
     #[test]
-    fn full_radius_is_an_oklab_vector_and_radius_is_monotonic() {
+    fn full_radius_matches_inverse_wheel_sum_and_radius_is_monotonic() {
         let before = [0.166375, 0.166375, 0.166375, 0.25];
         let baseline =
             lx_chroma::colour::linear_rec2020_to_oklab([before[0], before[1], before[2]]);
         for hue in (0..360).step_by(15) {
             let hue = hue as f32 + 7.5;
-            let theta = lx_chroma::wheel::wheel_to_oklab(f64::from(hue)).to_radians();
+            let theta = f64::from(hue).to_radians();
             let mut previous = 0.0;
             for radius in [0.1, 0.25, 0.5, 0.75, 1.0] {
                 let mut grade = GradeV1::default();
@@ -142,16 +155,37 @@ mod tests {
                 process(&before, &mut after, &grade);
                 let lab =
                     lx_chroma::colour::linear_rec2020_to_oklab([after[0], after[1], after[2]]);
+                let [x, y] = wheel_point(baseline);
+                let x = x + FULL_RADIUS_CHROMA * radius * theta.cos() as f32;
+                let y = y + FULL_RADIUS_CHROMA * radius * theta.sin() as f32;
+                let expected_hue = lx_chroma::wheel::wheel_to_oklab(f64::from(y.atan2(x).to_degrees())).to_radians();
+                let expected_chroma = x.hypot(y);
                 let a = lab[1] - baseline[1];
                 let b = lab[2] - baseline[2];
                 let magnitude = a.hypot(b);
                 assert!(magnitude > previous);
-                assert!((a - FULL_RADIUS_CHROMA * radius * theta.cos() as f32).abs() < 3e-6);
-                assert!((b - FULL_RADIUS_CHROMA * radius * theta.sin() as f32).abs() < 3e-6);
+                assert!((lab[1] - expected_chroma * expected_hue.cos() as f32).abs() < 3e-6, "hue {hue} radius {radius} a {a} b {b}");
+                assert!((lab[2] - expected_chroma * expected_hue.sin() as f32).abs() < 3e-6);
                 assert_eq!(after[3].to_bits(), before[3].to_bits());
                 previous = magnitude;
             }
         }
+    }
+
+    #[test]
+    fn colored_pixel_moves_in_wheel_plane() {
+        let hue = lx_chroma::wheel::wheel_to_oklab(180.0).to_radians();
+        let rgb = transform(TO_REC, lab_lms([0.55, 0.05 * hue.cos() as f32, 0.05 * hue.sin() as f32]));
+        let before = [rgb[0], rgb[1], rgb[2], 1.0];
+        let mut grade = GradeV1::default();
+        grade.handles[1] = Handle { hue: 90.0, radius: 1.0, luminance: 0.0 };
+        let mut after = [0.0; 4];
+        process(&before, &mut after, &grade);
+        let point = |p: [f32; 4]| wheel_point(lx_chroma::colour::linear_rec2020_to_oklab([p[0], p[1], p[2]]));
+        let base = point(before);
+        let target = point(after);
+        assert!((target[0] - base[0]).abs() < 3e-6);
+        assert!((target[1] - base[1] - FULL_RADIUS_CHROMA).abs() < 3e-6);
     }
 
     #[test]

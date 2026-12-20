@@ -158,7 +158,7 @@ impl Protection {
             (change > MAX_NEUTRAL_DELTA_E).then_some((i, change))
         }) {
             if trace {
-                eprintln!("    neutral sample {i} ΔE {change:.3}");
+                eprintln!("    neutral sample {i} Î”E {change:.3}");
             }
             return false;
         }
@@ -397,7 +397,7 @@ fn target_state(
 }
 
 fn vector(hue: f64, radius: f64) -> (f64, f64) {
-    let (y, x) = lx_chroma::wheel::wheel_to_oklab(hue).to_radians().sin_cos();
+    let (y, x) = hue.to_radians().sin_cos();
     (radius * x, radius * y)
 }
 
@@ -417,7 +417,7 @@ fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64, amoun
         let (x, y) = (base_x + x * factor, base_y + y * factor);
         grade.chroma = x.hypot(y).min(1.0);
         if grade.chroma > 0.0 {
-            grade.hue = lx_chroma::wheel::oklab_to_wheel(y.atan2(x).to_degrees());
+            grade.hue = y.atan2(x).to_degrees().rem_euclid(360.0);
         }
         target.set_live_wheel_grade(range, grade);
     }

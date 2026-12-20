@@ -726,7 +726,7 @@ impl GpuPipe {
             &self.core.device, "lx-grade", include_str!("../../grade.wgsl"),
             "live_grade", &super::rw(&[0, 1, 2], &[1]),
         );
-        let params = super::super::param_buffer(&self.core.device, "grade-params", 72);
+        let params = super::super::grade_param_buffer(&self.core.device, &self.core.queue);
         let mut output = Vec::with_capacity(rgba.len());
         let mut gpu_total = self.timestamps.as_ref().map(|_| Duration::ZERO);
         let mut longest_wait = Duration::ZERO;

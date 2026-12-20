@@ -28,6 +28,13 @@ use lx_core::ImageF32;
 use lx_op_exposure::{black_scale, Data as ExposureData};
 use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidParams};
 
+fn grade_param_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
+    let knots = lx_chroma::wheel::wheel_knot_bases();
+    let buffer = param_buffer(device, "grade-params", 72 + std::mem::size_of_val(&knots) as u64);
+    queue.write_buffer(&buffer, 72, bytemuck::cast_slice(&knots));
+    buffer
+}
+
 fn grade_params(grade: &lx_grade::GradeV1, width: u32, height: u32, stride: u32) -> [u32; 18] {
     let mut packed = [0; 18];
     packed[..4].copy_from_slice(&[width, height, stride, u32::from(grade.is_identity())]);
@@ -248,7 +255,7 @@ impl GpuPipe {
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
         let grade_pipe = build_stage(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)]);
-        let grade_buf = param_buffer(device, "grade-params", 72);
+        let grade_buf = grade_param_buffer(device, &core.queue);
         let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);
         let raw = rawside::RawTwins::new(device);

@@ -3,6 +3,7 @@ struct Params {
     width: u32, height: u32, stride: u32, identity: u32,
     pivots: array<f32,3>, offsets: array<f32,9>,
     row_start: u32, row_count: u32,
+    knots: array<f32,1440>,
 }
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
@@ -51,6 +52,40 @@ fn grade_smooth(lo: f32,hi: f32,x: f32) -> f32 {
     let t=clamp((x-lo)/(hi-lo),0.0,1.0);
     return t*t*(3.0-2.0*t);
 }
+fn wrap_degrees(angle: f32) -> f32 {
+    return angle - floor(angle / 360.0) * 360.0;
+}
+fn knot_base(i: u32) -> f32 {
+    if i == 1440u { return p.knots[0] + 360.0; }
+    return p.knots[i];
+}
+fn knot_ramp(i: u32) -> f32 {
+    if i == 1440u { return 0.0; }
+    return f32(i) * 1e-9;
+}
+fn oklab_to_wheel(hue: f32) -> f32 {
+    var h = wrap_degrees(hue);
+    if h < p.knots[0] { h += 360.0; }
+    var lo = 0u;
+    var hi = 1440u;
+    // Compare the small fold ramp separately rather than rounding it away.
+    for (var i = 0u; i < 11u; i++) {
+        if hi - lo <= 1u { break; }
+        let mid = (lo + hi) / 2u;
+        if h - knot_base(mid) >= knot_ramp(mid) { lo = mid; }
+        else { hi = mid; }
+    }
+    let span = (knot_base(hi) - knot_base(lo)) + (knot_ramp(hi) - knot_ramp(lo));
+    return (f32(lo) + (h - knot_base(lo) - knot_ramp(lo)) / span) * 0.25;
+}
+fn wheel_to_oklab(angle: f32) -> f32 {
+    let w = wrap_degrees(angle) * 4.0;
+    let lo = min(u32(w), 1439u);
+    let hi = lo + 1u;
+    let t = w - f32(lo);
+    return knot_base(lo) + t * (knot_base(hi) - knot_base(lo))
+        + mix(knot_ramp(lo), knot_ramp(hi), t);
+}
 fn grade_pixel(px: vec4<f32>) -> vec4<f32> {
     if p.identity!=0u { return px; }
     let lms=to_lms(px.rgb);
@@ -64,7 +99,22 @@ fn grade_pixel(px: vec4<f32>) -> vec4<f32> {
     let delta=s*vec3<f32>(p.offsets[0],p.offsets[1],p.offsets[2])+m*vec3<f32>(p.offsets[3],p.offsets[4],p.offsets[5])+h*vec3<f32>(p.offsets[6],p.offsets[7],p.offsets[8]);
     let fade=grade_smooth(0.0,0.15,l)*grade_smooth(0.0,0.15,1.0-l);
     if all(delta==vec3<f32>(0.0)) || fade==0.0 { return px; }
-    lab=vec3<f32>(clamp(l+delta.z*fade,0.0,1.0),lab.yz+delta.xy*fade);
+    lab.x=clamp(l+delta.z*fade,0.0,1.0);
+    if any(delta.xy != vec2<f32>(0.0)) {
+        let chroma = length(lab.yz);
+        var point = delta.xy * fade;
+        if chroma > 0.0 {
+            let wheel = oklab_to_wheel(atan2(lab.z,lab.y)*57.295779513) * 0.0174532925199433;
+            point += chroma * vec2<f32>(cos(wheel),sin(wheel));
+        }
+        let target_chroma = length(point);
+        lab.y = 0.0;
+        lab.z = 0.0;
+        if target_chroma > 0.0 {
+            let hue = wheel_to_oklab(atan2(point.y,point.x)*57.295779513) * 0.0174532925199433;
+            lab = vec3<f32>(lab.x, target_chroma*vec2<f32>(cos(hue),sin(hue)));
+        }
+    }
     let compressed=compress(lab);
     lab=vec3<f32>(lab.x, lab.yz+(compressed.yz-lab.yz)*fade);
     return vec4<f32>(to_rec(lab_lms(lab)),px.a);

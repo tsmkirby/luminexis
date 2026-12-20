@@ -213,7 +213,7 @@ The cloud uses the sampled encoded sRGB Fit pixels shown on the canvas. Red is a
 increases clockwise on ChromaScope's standard wheel. Plotted radius is OKLab chroma.
 
 The Live S/M/H handles write versioned native lx-grade parameters after the selected tone mapper.
-Wheel hue maps through lx-chroma's wheel mapping into OKLab; full radius adds 0.035 OKLab chroma
+The grade adds the handle vector on ChromaScope's wheel plane and inverts through lx-chroma into OKLab; full radius adds 0.035 wheel-plane chroma
 before the tonal weights, endpoint protection and gamut compression. Luminance is an additive OKLab
 L adjustment, weighted and faded in the same way. Smooth shadow and highlight pivots are 0.43
 and 0.77 OKLab L, with half-width 0.035; midtone weight is their complement.
@@ -223,7 +223,7 @@ P5-14 validation and empirical limitations are recorded in [P5-14-result.md](../
 Harmony advice tests bounded variants of each ranked oracle action through the normal full-Fit render path. The
 search refits the chosen relationship independently on each candidate. Auto pins its baseline best relationship for
 that comparison. Hue and selective saturation use the Color Mixer, with uniform, single-band and unequal band profiles.
-Missing-node accents and tints add native S/M/H vectors in OKLab. The worker checks the reference grey ramp and the
+Missing-node accents and tints add native S/M/H vectors in the wheel plane. The worker checks the reference grey ramp and the
 photo's sampled neutral and colour-based skin candidates. The card displays only a qualifying result and reuses its
 encoded frame on hover. Apply commits the same semantic values to history.
 
