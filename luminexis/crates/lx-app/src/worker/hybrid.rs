@@ -130,6 +130,7 @@ impl MappedKey {
 pub(super) struct Hybrid {
     enabled: bool,
     gpu_fault: Option<String>,
+    present_texture: bool,
     pipe: Option<GpuPipe>,
     prefix: Option<Prefix>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
@@ -145,6 +146,7 @@ impl Hybrid {
         Self {
             enabled: std::env::var("LX_GPU").as_deref() != Ok("off"),
             gpu_fault: None,
+            present_texture: false,
             pipe: None,
             prefix: None,
             mapped: None,
@@ -162,6 +164,16 @@ impl Hybrid {
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
+    }
+
+    pub(super) fn render_canvas(
+        &mut self, engine: &Engine, id: ImageId, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        self.present_texture = crate::library_viewport::has_shared_device();
+        let result = self.render(engine, id, state, q, lut, fit);
+        self.present_texture = false;
+        result
     }
 
     pub(super) fn render(
@@ -279,6 +291,7 @@ impl Hybrid {
             full: q.full,
             px: (image.w, image.h),
             pixels: encoded.pixels,
+            texture: None,
             render_ms,
             hash: encoded.hash,
             photo: Arc::new(PhotoFrame::bridge(image)),
@@ -299,7 +312,7 @@ impl Hybrid {
 
     fn ensure_pipe(&mut self) -> Result<bool, String> {
         if self.pipe.is_none() {
-            match GpuPipe::new() {
+            match crate::library_viewport::engine_core().map_or_else(GpuPipe::new, GpuPipe::with_core) {
                 Ok(pipe) => self.pipe = Some(pipe),
                 Err(lx_pipe::gpu::GpuError::NoAdapter) => self.enabled = false,
                 Err(err) => return self.stop_gpu(err.to_string()),
@@ -380,18 +393,28 @@ impl Hybrid {
     }
 
     fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>) -> Result<Frame, String> {
+        crate::library_viewport::check_shared_device()?;
         let pipe = self.pipe.as_mut().expect("GPU initialized");
         let gpu_start = Instant::now();
         let report = pipe.run().map_err(|e| e.to_string())?;
         let gpu_ms = gpu_start.elapsed().as_secs_f64() * 1e3;
-        let copy_start = Instant::now();
-        let pixels = pipe.with_display_readback(|bytes| {
-            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(bytes, photo.w, photo.h)
-        }).map_err(|e| e.to_string())?;
-        let readback_ms = copy_start.elapsed().as_secs_f64() * 1e3;
-        let hash_start = Instant::now();
-        let hash = display_hash(pixels.as_bytes());
-        let hash_ms = hash_start.elapsed().as_secs_f64() * 1e3;
+        let mut texture_submit_ms = 0.0;
+        let (pixels, texture, hash, readback_ms, hash_ms) = if self.present_texture {
+            let start = Instant::now();
+            let texture = pipe.display_texture().map_err(|e| e.to_string())?;
+            texture_submit_ms = start.elapsed().as_secs_f64() * 1e3;
+            (SharedPixelBuffer::new(0, 0), Some(texture), 0, 0.0, 0.0)
+        } else {
+            let copy_start = Instant::now();
+            let pixels = pipe.with_display_readback(|bytes| {
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(bytes, photo.w, photo.h)
+            }).map_err(|e| e.to_string())?;
+            let readback_ms = copy_start.elapsed().as_secs_f64() * 1e3;
+            let hash_start = Instant::now();
+            let hash = display_hash(pixels.as_bytes());
+            (pixels, None, hash, readback_ms, hash_start.elapsed().as_secs_f64() * 1e3)
+        };
+        crate::library_viewport::check_shared_device()?;
         let memory = pipe.memory();
         self.gpu_resident_bytes = memory.pool_bytes + memory.auxiliary_bytes;
         self.gpu_peak_bytes = memory.peak_pool_bytes + memory.auxiliary_bytes;
@@ -399,6 +422,7 @@ impl Hybrid {
             gpu_ms,
             gpu_stage_ms: report.gpu_total.map(|d| d.as_secs_f64() * 1e3),
             grade_stage_ms: report.stage_gpu.iter().find(|(stage, _)| *stage == lx_pipe::gpu::Stage::Grade).map(|(_, d)| d.as_secs_f64() * 1e3),
+            texture_submit_ms,
             readback_ms,
             hash_ms,
             ..self.info(RenderPath::Gpu, pixels.as_bytes().len() as u64)
@@ -408,6 +432,7 @@ impl Hybrid {
             full: q.full,
             px: (photo.w, photo.h),
             pixels,
+            texture,
             render_ms: 0.0,
             hash,
             photo,
@@ -715,6 +740,43 @@ mod tests {
             let repaint_start = Instant::now();
             headless.repaint();
             eprintln!("synthetic app {w}x{h} hue={hue}: {:?}, handoff {image_ms:?}, repaint {:?}, total {:?}", frame.info, repaint_start.elapsed(), start.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic GPU presentation timing; tiny before Fit and full"]
+    fn mapped_gpu_texture_presentation() {
+        let headless = crate::headless::GpuHeadless::new().unwrap();
+        let core = headless.core.clone();
+        let ui = &headless.ui;
+        let (w, h) = match std::env::var("LX_GRADE_GPU_SIZE").as_deref() {
+            Ok("fit") => (1600, 1069),
+            Ok("full") => (6016, 4021),
+            _ => (8, 8),
+        };
+        let data = (0..w*h).flat_map(|i| {
+            let x = 0.01 + (i % 64) as f32 / 100.0;
+            [x, x * 0.8, x * 0.6, 0.0]
+        }).collect();
+        let source = Arc::new(ImageF32::new(w, h, 4, data).unwrap());
+        let mut hybrid = Hybrid::new();
+        hybrid.pipe = Some(GpuPipe::with_core(core.clone()).unwrap());
+        hybrid.present_texture = true;
+        hybrid.pipe.as_mut().unwrap().upload_mapped_image(&source).unwrap();
+        ui.set_has_image(true);
+        ui.set_photo_width(w as i32);
+        ui.set_photo_height(h as i32);
+        let mut grade = lx_grade::GradeV1::default();
+        for (rev, hue) in [90.0, 120.0, 150.0, 180.0, 210.0, 240.0].into_iter().enumerate() {
+            grade.handles[0].hue = hue;
+            grade.handles[0].radius = 0.5;
+            let start = Instant::now();
+            let frame = hybrid.render_mapped(RenderReq { rev: rev as u64, full: false }, source.clone(), grade, start).unwrap();
+            assert_eq!(frame.info.readback_bytes, 0);
+            ui.set_canvas_image(slint::Image::try_from(frame.texture.unwrap()).unwrap());
+            let paint_start = Instant::now();
+            let paint = headless.repaint_timed().unwrap();
+            eprintln!("GPU Slint synthetic {w}x{h} hue={hue}: {:?}, paint {:?}, total {:?}, {paint:?}", frame.info, paint_start.elapsed(), start.elapsed());
         }
     }
 

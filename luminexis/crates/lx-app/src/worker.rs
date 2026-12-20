@@ -76,8 +76,9 @@ pub struct Frame {
     pub full: bool,
     pub px: (u32, u32),
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+    pub texture: Option<slint::wgpu_30::wgpu::Texture>,
     pub render_ms: f64,
-    /// Render fingerprint for this path.
+    /// Render fingerprint for CPU-visible frames; zero for GPU-only textures.
     pub hash: u64,
     pub(crate) photo: Arc<PhotoFrame>,
     pub info: FrameInfo,
@@ -110,6 +111,7 @@ pub struct FrameInfo {
     pub gpu_ms: f64,
     pub gpu_stage_ms: Option<f64>,
     pub grade_stage_ms: Option<f64>,
+    pub texture_submit_ms: f64,
     pub readback_ms: f64,
     pub hash_ms: f64,
     pub render_ms: f64,
@@ -571,7 +573,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                         let id = eng.load(&raw).map_err(|e| e.to_string())?;
                         let (prepared, baseline) = Applier::prepare(eng, id)?;
                         hybrid.reset_image();
-                        let frame = hybrid.render(eng, id, &baseline, RenderReq { rev: 0, full: true }, &lut, bounds)?;
+                        let frame = hybrid.render_canvas(eng, id, &baseline, RenderReq { rev: 0, full: true }, &lut, bounds)?;
                         image = Some(id);
                         applier = prepared;
                         main_state = baseline.clone();
@@ -597,12 +599,12 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     let res = (|| {
                         if before_fit != bounds {
                             applier.apply(eng, id, &baseline_state)?;
-                            let frame = hybrid.render(eng, id, &baseline_state, q, &lut, bounds)?;
+                            let frame = hybrid.render_canvas(eng, id, &baseline_state, q, &lut, bounds)?;
                             before_fit = bounds;
                             let _ = tx.send(Msg::Before { fit: bounds, frame });
                         }
                         applier.apply(eng, id, &state)?;
-                        hybrid.render(eng, id, &state, q, &lut, bounds)
+                        hybrid.render_canvas(eng, id, &state, q, &lut, bounds)
                     })();
                     if res.is_ok() {
                         main_state = *state;

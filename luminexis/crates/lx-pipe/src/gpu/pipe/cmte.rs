@@ -375,6 +375,7 @@ fn build_multi(
         let label = label.to_owned();
         let source = source.to_owned();
         let entry = (*entry).to_owned();
+        let bindings = bindings.to_vec();
         super::LazyPipeline::new(move || {
             let (device, label, source, entry) = (&device, label.as_str(), source.as_str(), entry.as_str());
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -383,15 +384,15 @@ fn build_multi(
             });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             let precise;
             let module = if label == "toneequal"
                 && !matches!(entry, "pack" | "mm_init")
                 && device
                     .features()
-                    .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
+                    .contains(wgpu::Features::PASSTHROUGH_SHADERS)
             {
                 // Gaussian only reads bounds after the atomic reduction pass.
                 // Naga cannot emit bounds-checked atomic loads in SPIR-V.
@@ -413,9 +414,9 @@ fn build_multi(
                             &format!("mm[{i}] = {value};"),
                         );
                     }
-                    precise = super::filmic::precise_shader(device, label, &gauss_source, entry);
+                    precise = super::filmic::precise_shader(device, label, &gauss_source, entry, &bindings);
                 } else {
-                    precise = super::filmic::precise_shader(device, label, source, entry);
+                    precise = super::filmic::precise_shader(device, label, source, entry, &bindings);
                 }
                 &precise
             } else {
