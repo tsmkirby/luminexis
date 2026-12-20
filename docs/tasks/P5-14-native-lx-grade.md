@@ -96,3 +96,12 @@ quantisation at small r).
 
 **Precision:** the wheel mapping and its inverse must be exact enough that identity round-trips at r = 0, and GPU vs
 CPU stays at or below 1e-5. Use the same knot table in WGSL.
+
+## Owner decision, 2026-12-19: grey-ramp direction is judged at float precision
+
+- **The ramp direction gate (±5°) is evaluated on float (or 16-bit) output.**
+  - At 8-bit the smallest handle movements are about one code value, so the measured direction is rounding, not the
+    grade.
+  - The 8-bit ramp figure stays reported alongside.
+  - Result at decision time: float 0/360 misses (worst 1.77°); 8-bit 27/360.
+- **Photos stay at 8-bit** (±10°): 1/2,400 misses.
