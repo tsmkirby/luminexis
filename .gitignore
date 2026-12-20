@@ -55,3 +55,5 @@ ports/lx-op-colorbalancergb/cref/*.obj
 
 # third-party source fetched for the lensfun port (LGPL-3), not committed
 spikes/lensfun/
+# third-party source fetched for the libjpeg-turbo port (IJG/BSD-style), not committed
+spikes/libjpeg-turbo/
