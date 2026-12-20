@@ -105,10 +105,12 @@ impl Catalogue {
     pub fn photo(&self, id: PhotoId) -> Result<Option<Photo>> {
         Ok(self
             .db
-            .query_row(
+            .prepare_cached(
                 "SELECT id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,exposure,
                     aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
                     l,a,b,day,session,burst,bracket FROM photos WHERE id=?",
+            )?
+            .query_row(
                 [id],
                 |r| {
                     let hash: Vec<u8> = r.get(2)?;

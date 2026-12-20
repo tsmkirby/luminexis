@@ -1,4 +1,4 @@
-﻿use lx_app::controller::{control_index, same_edit};
+use lx_app::controller::{control_index, same_edit};
 use lx_app::headless::Headless;
 use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
 use lx_chroma::harmony::{ORDER, analyze_harmony};
@@ -20,7 +20,8 @@ fn wheel(h: &Headless) -> lx_chroma::Analysis {
 
 #[test]
 fn v2_layout_history_and_wheel_use_the_normal_render_path() {
-    let raw = Path::new(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path();
     let original = Sha256::digest(std::fs::read(raw).unwrap());
     let mut h = Headless::new().unwrap();
     h.load_and_wait(raw, WAIT).unwrap();
@@ -279,6 +280,8 @@ fn corpus_harmony() {
     let mut h = Headless::new().unwrap();
     let mut winners = 0;
     for raw in &raws {
+        let fixture = common::CopiedRaw::new(raw);
+        let raw = fixture.path();
         let name = raw.file_name().unwrap().to_string_lossy();
         h.ctrl.load(raw);
         h.wait(WAIT, |h| (h.ctrl.is_loaded() && h.ctrl.settled())
@@ -350,7 +353,8 @@ fn verify_synthetic_harmonies(h: &mut Headless) {
 fn portrait_harmony_preserves_face_skin() {
     use lx_chroma::harmony::{is_skin_candidate, measure_skin_where, skin_check};
 
-    let path = Path::new(r"C:\Dev\ChromaScope\tests\data\astronaut.png");
+    let fixture = common::CopiedRaw::new(r"C:\Dev\ChromaScope\tests\data\astronaut.png");
+    let path = fixture.path();
     let hash = Sha256::digest(std::fs::read(path).unwrap());
     let mut h = Headless::new().unwrap();
     h.load_and_wait(path, WAIT).unwrap();
@@ -390,3 +394,5 @@ fn portrait_harmony_preserves_face_skin() {
     assert_eq!(Sha256::digest(std::fs::read(path).unwrap()), hash);
 }
 
+
+mod common;

@@ -27,7 +27,7 @@ fn char_key(h: &Headless, k: &str) {
 }
 
 fn capture(h: &mut Headless, name: &str) {
-    let shots = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");
+    let shots = lx_app::data_dir().join("shots");
     write_png(&shots.join(format!("p4-06-{name}.png")), &h.render()).unwrap();
 }
 
@@ -47,7 +47,8 @@ fn luminance(img: &ImageF32) -> Vec<f64> {
 
 #[test]
 fn rendering_characters_at_full_fit() {
-    let raw = Path::new(DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(DEFAULT_RAW);
+    let raw = fixture.path();
     let original = hash(raw);
     let mut h = Headless::new().unwrap();
     h.load_and_wait(raw, Duration::from_secs(180)).unwrap();
@@ -177,6 +178,8 @@ fn rendering_characters_at_full_fit() {
     drop(h);
     let after = hash(raw);
     assert_eq!(original, after);
-    assert!(!raw.with_extension("xmp").exists() && !PathBuf::from(format!("{DEFAULT_RAW}.xmp")).exists());
+    assert!(!raw.with_extension("xmp").exists() && !PathBuf::from(format!("{}.xmp", raw.display())).exists());
     eprintln!("RAW SHA-256 unchanged: {}", after.iter().map(|b| format!("{b:02x}")).collect::<String>());
 }
+
+mod common;

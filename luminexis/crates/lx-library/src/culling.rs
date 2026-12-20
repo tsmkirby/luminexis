@@ -38,6 +38,7 @@ pub struct Filter {
     pub label: Option<String>,
     pub camera: Option<String>,
     pub lens: Option<String>,
+    pub path_contains: Option<String>,
     pub from_us: Option<i64>,
     pub until_us: Option<i64>,
     pub collapse_bursts: bool,
@@ -61,6 +62,10 @@ impl Catalogue {
         condition!("label = ", f.label.clone());
         condition!("camera = ", f.camera.clone());
         condition!("lens = ", f.lens.clone());
+        if let Some(text) = &f.path_contains {
+            sql.push_str(" AND instr(lower(path), lower(?)) > 0");
+            values.push(text.clone().into());
+        }
         condition!("capture_us >= ", f.from_us);
         condition!("capture_us < ", f.until_us);
         if f.collapse_bursts {
@@ -122,8 +127,13 @@ pub struct Culler {
     redo: Vec<(PhotoId, Decision, Decision)>,
     order: Vec<PhotoId>,
     unrated: Vec<usize>,
+    last_changed: Option<PhotoId>,
 }
 impl Culler {
+    /// Photo whose persisted decision changed in the most recent command.
+    pub fn last_changed(&self) -> Option<PhotoId> {
+        self.last_changed
+    }
     pub fn refresh(&mut self, c: &Catalogue) -> Result<()> {
         let old_pos = self
             .selected
@@ -150,6 +160,7 @@ impl Culler {
         Ok(())
     }
     pub fn execute(&mut self, c: &Catalogue, command: CullCommand) -> Result<Option<PhotoId>> {
+        self.last_changed = None;
         match command {
             CullCommand::Undo | CullCommand::Redo => {
                 let (from, to) = if matches!(command, CullCommand::Undo) {
@@ -167,6 +178,7 @@ impl Culler {
                         },
                     )?;
                     self.selected = Some(*id);
+                    self.last_changed = Some(*id);
                     to.push(from.pop().unwrap());
                 }
                 self.refresh(c)?;
@@ -205,6 +217,7 @@ impl Culler {
                     };
                     if after != before {
                         c.set_decision(id, &after)?;
+                        self.last_changed = Some(id);
                         self.undo.push((id, before, after));
                         self.redo.clear();
                         self.refresh(c)?;

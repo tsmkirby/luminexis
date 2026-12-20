@@ -2,6 +2,7 @@
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
 mod harmony;
+mod library;
 mod photo_controls;
 mod rendering;
 mod settings;
@@ -67,6 +68,9 @@ pub struct Controller {
     grade_handles: Rc<VecModel<GradeHandle>>,
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
+    library: RefCell<Option<library::LibraryController>>,
+    library_store: Option<PathBuf>,
+    offscreen: bool,
     worker: Worker,
     inner: RefCell<Inner>,
 }
@@ -210,16 +214,16 @@ fn round3(v: f64) -> f64 {
 impl Controller {
     pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
         let touch_sample_path = settings::user_path(&paths.config);
-        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path)
+        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path, false)
     }
 
     pub(crate) fn new_offscreen(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
         let touch_sample_path = paths.config.join("touch-sample");
-        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path)
+        Self::with_touch_sample_path(ui, paths, log_path, touch_sample_path, true)
     }
 
     fn with_touch_sample_path(
-        ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>, touch_sample_path: PathBuf,
+        ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>, touch_sample_path: PathBuf, offscreen: bool,
     ) -> Rc<Self> {
         let log = log_path.and_then(|p| {
             if let Some(d) = p.parent() {
@@ -240,7 +244,10 @@ impl Controller {
             mixer_rows: mixer_rows.clone(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
-            touch_sample_path,
+            touch_sample_path: touch_sample_path.clone(),
+            library: RefCell::new(None),
+            library_store: (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")),
+            offscreen,
             worker: Worker::spawn(paths),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -312,6 +319,7 @@ impl Controller {
         self.wire_mixer(ui);
         self.wire_shell(ui);
         self.wire_harmony(ui);
+        self.wire_library(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
@@ -818,7 +826,7 @@ impl Controller {
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
-        let mut any = false;
+        let mut any = self.pump_library();
         if self.is_loaded() { self.update_fit(); }
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;

@@ -61,6 +61,7 @@ pub struct Paths {
 
 pub enum Req {
     Load { raw: PathBuf },
+    LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Variants { rev: u64, states: Vec<SemanticState> },
@@ -467,6 +468,17 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
                 Req::Quit => return,
+                Req::LibraryThumbnail { path, edge, reply } => {
+                    let result = (|| -> lx_library::Result<image::DynamicImage> {
+                        if engine.is_none() {
+                            let eng = Engine::start(&paths.runtime, &paths.config, &paths.cache)?;
+                            lx_pipe::apply_swap(&eng).map_err(|e| format!("apply_swap: {e}"))?;
+                            engine = Some(eng);
+                        }
+                        lx_library::ThumbnailRenderer::render(engine.as_ref().unwrap(), &path, edge)
+                    })();
+                    let _ = reply.send(result);
+                }
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
                     let _ = tx.send(Msg::ToneMask { rev, pixels: tone_mask(&frame.linear(), control) });
                 }
@@ -628,7 +640,12 @@ mod tests {
         paths.config = data.join("config");
         paths.cache = data.join("cache");
         let engine = Engine::start(paths.runtime, paths.config, paths.cache).unwrap();
-        let id = engine.load(crate::DEFAULT_RAW).unwrap();
+        let original = std::path::Path::new(crate::DEFAULT_RAW);
+        let before = lx_library::hash_file(original).unwrap();
+        let scratch = tempfile::tempdir_in(data).unwrap();
+        let copy = scratch.path().join(original.file_name().unwrap());
+        std::fs::copy(original, &copy).unwrap();
+        let id = engine.load(&copy).unwrap();
         let loaded_img = render_pipe(&engine, id).unwrap();
         let loaded = fnv(&loaded_img.data);
         let exposure = engine.get_param(id, "exposure", "exposure").unwrap();
@@ -683,6 +700,8 @@ mod tests {
                 assert_eq!(flag, Some(if character == c { "1" } else { "0" }), "{history}");
             }
         }
+        assert_eq!(lx_library::hash_file(original).unwrap(), before);
+        assert_eq!(lx_library::hash_file(&copy).unwrap(), before);
     }
 }
 

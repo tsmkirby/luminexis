@@ -11,6 +11,9 @@ name = "lx-app"
 path = "src/main.rs"
 
 [dependencies]
+lx-library = { path = "../lx-library" }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 lx-chroma = { path = "../lx-chroma" }
 lx-core = { path = "../lx-core" }
 lx-dtbridge = { path = "../lx-dtbridge" }
@@ -25,4 +28,6 @@ png = "0.17"
 slint-build = "1.19"
 
 [dev-dependencies]
+tempfile = "3.27"
+blake3 = "1.8.7"
 sha2 = "0.10"

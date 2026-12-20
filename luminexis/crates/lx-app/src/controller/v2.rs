@@ -30,6 +30,7 @@ pub(super) struct Shell {
     wheel_timer: slint::Timer,
     pub river_preview: Option<RiverPreview>,
     roll: Vec<(PathBuf, Image)>,
+    roll_visible: Option<Vec<usize>>,
     active_photo: Option<usize>,
     pending_photo: Option<usize>,
     photo_histories: HashMap<usize, History<SemanticState>>,
@@ -974,7 +975,37 @@ impl Controller {
         }
     }
 
+    pub(super) fn add_library_roll(&self, deck: Vec<(PathBuf, Image)>) {
+        let mut inner = self.inner.borrow_mut();
+        let mut visible = Vec::new();
+        for (path, image) in deck {
+            if let Some(index) = inner.shell.roll.iter().position(|(p, _)| *p == path) {
+                if image.size().width > 0 { inner.shell.roll[index].1 = image; }
+                visible.push(index);
+            } else {
+                visible.push(inner.shell.roll.len());
+                inner.shell.roll.push((path, image));
+            }
+        }
+        inner.shell.roll_visible = Some(visible);
+        drop(inner);
+        self.show_roll();
+    }
+
+    pub(super) fn refresh_library_roll(&self, photos: Vec<(PathBuf, Image)>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            for (path, image) in photos {
+                if let Some(entry) = inner.shell.roll.iter_mut().find(|(p, _)| *p == path) {
+                    if image.size().width > 0 { entry.1 = image; }
+                }
+            }
+        }
+        self.show_roll();
+    }
+
     pub fn set_photo_roll(&self, paths: Vec<PathBuf>) {
+        self.inner.borrow_mut().shell.roll_visible = None;
         self.inner.borrow_mut().shell.roll =
             paths.into_iter().map(|p| (p, Image::default())).collect();
         self.show_roll();
@@ -983,6 +1014,10 @@ impl Controller {
     fn select_photo(&self, n: usize) {
         let path = {
             let i = self.inner.borrow();
+            let n = match &i.shell.roll_visible {
+                Some(visible) => match visible.get(n) { Some(n) => *n, None => return },
+                None => n,
+            };
             if i.shell.active_photo == Some(n) {
                 return;
             }
@@ -996,12 +1031,13 @@ impl Controller {
     pub(super) fn show_roll(&self) {
         let i = self.inner.borrow();
         if let Some(ui) = self.ui.upgrade() {
+            let visible = i.shell.roll_visible.clone().unwrap_or_else(|| (0..i.shell.roll.len()).collect());
+            ui.set_roll_burst(i.shell.roll_visible.is_some() && visible.len() > 1);
             ui.set_roll_photos(model(
-                i.shell
-                    .roll
-                    .iter()
-                    .enumerate()
-                    .map(|(n, (p, img))| RollPhoto {
+                visible.into_iter()
+                    .map(|n| {
+                        let (p, img) = &i.shell.roll[n];
+                        RollPhoto {
                         title: p
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -1009,7 +1045,7 @@ impl Controller {
                             .into(),
                         image: img.clone(),
                         current: i.shell.active_photo == Some(n),
-                    })
+                    }})
                     .collect(),
             ));
         }

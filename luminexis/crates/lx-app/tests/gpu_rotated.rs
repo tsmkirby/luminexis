@@ -28,6 +28,8 @@ fn gpu_suffix_at_fit_on_rotated_bridge_working_buffer() {
         },
         std::path::PathBuf::from,
     );
+    let fixture = common::CopiedRaw::new(if raw.is_file() { raw } else { std::path::PathBuf::from(lx_app::DEFAULT_RAW) });
+    let raw = fixture.path().to_owned();
     let hash = || Sha256::digest(std::fs::read(&raw).unwrap());
     let before = hash();
     let dir = lx_app::data_dir().join("p4-16-rotated");
@@ -127,3 +129,5 @@ fn gpu_suffix_at_fit_on_rotated_bridge_working_buffer() {
     drop(engine);
     assert_eq!(before, hash(), "source RAW changed");
 }
+
+mod common;

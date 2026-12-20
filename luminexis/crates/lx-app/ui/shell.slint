@@ -602,6 +602,7 @@ export component River inherits Rectangle {
     in property <int> depth;
     in property <float> extent;
     in property <[RollPhoto]> photos;
+    in property <bool> burst;
     in property <int> preview-index: -1;
     in property <string> preview-label;
     in property <image> preview-image;
@@ -609,6 +610,7 @@ export component River inherits Rectangle {
     callback nearest(float, float, float, float) -> int;
     callback restore(int);
     callback select-photo(int);
+    callback visible-photos(int, int);
 
     Text { x: 14px; y: root.vertical ? 10px : 19px; text: "Edit river"; color: Tokens.text; font-weight: 600; }
     Text { x: root.vertical ? 78px : 14px; y: root.vertical ? 12px : 37px; text: "scrub · click · S pin"; font-size: 10px; color: Tokens.text-disabled; }
@@ -621,6 +623,10 @@ export component River inherits Rectangle {
             x: 0px; y: 0px; height: 32px;
             content-width: max(self.width, root.photos.length * 53px - 5px);
             content-height: self.height;
+            changed content-x => {
+                root.visible-photos(max(0, floor(-self.content-x / 53px)),
+                    max(0, ceil((self.width - self.content-x) / 53px) - floor(-self.content-x / 53px)));
+            }
             HorizontalLayout {
                 width: parent.content-width; height: parent.height; spacing: 5px;
                 for item[n] in root.photos: Rectangle {
@@ -640,7 +646,7 @@ export component River inherits Rectangle {
                 }
             }
         }
-        Text { x: 0px; y: 33px; text: root.photos.length == 1 ? "1 photo" : root.photos.length + " photos"; color: Tokens.text-disabled; font-size: 10px; }
+        Text { x: 0px; y: 33px; text: root.burst ? "Burst · " + root.photos.length + " frames" : root.photos.length == 1 ? "1 photo" : root.photos.length + " photos"; color: Tokens.text-disabled; font-size: 10px; }
     }
     flow := Rectangle {
         x: root.vertical ? 14px : 110px;

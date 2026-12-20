@@ -4,7 +4,7 @@ use lx_core::ImageF32;
 use lx_semantic::{ControlId, WbPreset};
 use sha2::{Digest, Sha256};
 use slint::{Model, platform::Key};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(120);
@@ -57,7 +57,8 @@ fn find_pixel(frame: &ImageF32, luma_range: std::ops::Range<f32>) -> (u32, u32) 
 
 #[test]
 fn photo_interactions_use_the_full_fit_preview() {
-    let raw = PathBuf::from(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path().to_owned();
     let original = sha(&raw);
     let mut h = Headless::new().expect("headless");
     h.load_and_wait(&raw, T).expect("load");
@@ -70,7 +71,7 @@ fn photo_interactions_use_the_full_fit_preview() {
     h.ui.set_touch_sample(1);
     let shadows = find_pixel(&frame, 0.04..0.1);
     let bright = find_pixel(&frame, 0.36..1.0);
-    let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");
+    let shots = lx_app::data_dir().join("shots");
     let capture = |h: &mut Headless, name: &str| {
         write_png(&shots.join(format!("p3-06-{name}.png")), &h.render()).unwrap();
     };
@@ -270,3 +271,5 @@ fn photo_interactions_use_the_full_fit_preview() {
     }
     assert_eq!(sha(&raw), original, "source RAW changed");
 }
+
+mod common;

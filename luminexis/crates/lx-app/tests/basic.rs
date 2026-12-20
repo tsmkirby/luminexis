@@ -9,7 +9,7 @@ use lx_core::ImageF32;
 use lx_semantic::{spec, ControlId, WbPreset};
 use sha2::{Digest, Sha256};
 use slint::Model;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -89,7 +89,8 @@ fn settle(h: &mut Headless) {
 
 #[test]
 fn basic_controls_bound_through_semantic_layer() {
-    let raw = PathBuf::from(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing");
     let raw_sha = sha(&raw);
     let mut h = Headless::new().expect("headless");
@@ -286,7 +287,7 @@ fn basic_controls_bound_through_semantic_layer() {
     h.ui.set_cmd_open(false);
 
     // ---- screenshots at fit size
-    let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");
+    let shots = lx_app::data_dir().join("shots");
     for (id, v) in [
         (ControlId::Exposure, 0.5),
         (ControlId::Contrast, 20.0),
@@ -312,3 +313,5 @@ fn basic_controls_bound_through_semantic_layer() {
 
     assert_eq!(raw_sha, sha(&raw), "source RAW changed");
 }
+
+mod common;
