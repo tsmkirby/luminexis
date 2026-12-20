@@ -118,7 +118,7 @@ fn migrates_v1_catalogue() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -148,6 +148,8 @@ fn camera_and_lens_are_stored_as_text() {
     db.execute_batch(
         "DROP TRIGGER photos_metadata_text_insert;
         DROP TRIGGER photos_metadata_text_update;
+        DROP TABLE edit_heads;
+        DROP TABLE edit_steps;
         PRAGMA user_version=2;
         UPDATE photos SET camera=X'4E696B6F6EFF',lens=X'3530206D6D';",
     )

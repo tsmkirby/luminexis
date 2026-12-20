@@ -33,7 +33,7 @@ pub(super) struct Shell {
     roll_visible: Option<Vec<usize>>,
     active_photo: Option<usize>,
     pending_photo: Option<usize>,
-    photo_histories: HashMap<usize, History<SemanticState>>,
+    session_pins: HashMap<usize, Vec<i64>>,
 }
 
 impl Shell {
@@ -41,9 +41,6 @@ impl Shell {
         self.pending_photo.is_some()
     }
 
-    pub(super) fn pending_has_history(&self) -> bool {
-        self.pending_photo.is_some_and(|n| self.photo_histories.contains_key(&n))
-    }
 }
 
 pub(super) fn reduce_motion() -> bool {
@@ -953,7 +950,7 @@ impl Controller {
                 self.clear_river();
                 return;
             };
-            (node.state.clone(), node.label.clone())
+            ((*node.state).clone(), node.label.clone())
         };
         self.clear_river();
         self.clear_range();
@@ -1014,6 +1011,7 @@ impl Controller {
     }
 
     fn restore_river(&self, id: i32) {
+        if !self.is_loaded() { return; }
         let state = self
             .inner
             .borrow_mut()
@@ -1021,6 +1019,7 @@ impl Controller {
             .as_mut()
             .and_then(|h| h.restore(id as usize));
         if let Some(state) = state {
+            self.save_history_cursor();
             self.apply_state(state);
         }
     }
@@ -1121,17 +1120,19 @@ impl Controller {
         true
     }
 
-    pub(super) fn finish_photo_load(&self) -> Option<SemanticState> {
+    pub(super) fn finish_photo_load(&self, previous: Option<History<SemanticState>>) {
         let mut i = self.inner.borrow_mut();
-        let n = i.shell.pending_photo.take()?;
+        let Some(n) = i.shell.pending_photo.take() else { return; };
         if let (Some(old), Some(history)) = (i.shell.active_photo, i.history.take()) {
-            i.shell.photo_histories.insert(old, history);
+            let pins = history.pinned_ids();
+            if !pins.is_empty() { i.shell.session_pins.insert(old, pins); }
         }
-        let previous = i.shell.photo_histories.remove(&n);
-        let restored = previous.as_ref().map(|history| history.current());
-        i.history = Some(previous.unwrap_or_else(|| History::new(i.state.clone(), same_edit)));
+        let mut history = previous.unwrap_or_else(|| History::new(i.state.clone(), same_edit));
+        if let Some(pins) = i.shell.session_pins.remove(&n) {
+            history.restore_pins(&pins);
+        }
+        i.history = Some(history);
         i.shell.active_photo = Some(n);
-        restored
     }
 
     pub(super) fn cancel_photo_load(&self) {
@@ -1153,7 +1154,7 @@ impl Controller {
 
     pub(super) fn show_roll_image(&self) {
         let mut i = self.inner.borrow_mut();
-        if let (Some(n), Some(image)) = (i.shell.active_photo, i.before_img.clone()) {
+        if let (Some(n), Some(image)) = (i.shell.active_photo, i.live_img.clone()) {
             i.shell.roll[n].1 = image;
         }
         drop(i);

@@ -1,0 +1,257 @@
+use lx_library::*;
+use rusqlite::Connection;
+use std::{fs, path::Path};
+
+fn step(id: i64, parent: Option<i64>, state: &[u8]) -> EditStep<&[u8]> {
+    EditStep {
+        id,
+        parent,
+        state,
+        label: format!("step {id}"),
+        timestamp_us: 1_760_000_000_000_000 + id,
+    }
+}
+
+fn setup(temp: &Path) -> (Catalogue, PhotoId, FileRecord) {
+    let folder = temp.join("sources");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("test.nef");
+    fs::write(&path, b"disposable original for catalogue tests").unwrap();
+    let file = FileRecord {
+        hash: hash_file(&path).unwrap(),
+        size: fs::metadata(&path).unwrap().len() as i64,
+        path,
+        mtime_ns: 0,
+        metadata: PhotoMetadata::default(),
+    };
+    let mut cat = Catalogue::open(temp.join("store")).unwrap();
+    let id = cat.import_records(&folder, &[file.clone()]).unwrap()[0];
+    (cat, id, file)
+}
+
+fn load(catalogue: &Catalogue, id: PhotoId) -> SavedHistory<String> {
+    catalogue
+        .load_edit_history(id, |bytes, _| Ok(std::str::from_utf8(bytes)?.into()))
+        .unwrap()
+}
+
+fn edited(catalogue: &Catalogue) -> Vec<PhotoId> {
+    FilterIndex::load(catalogue)
+        .unwrap()
+        .matching(&Chip::parse("edited:yes").unwrap())
+        .unwrap()
+}
+
+#[test]
+fn migration_from_empty_v3_and_future_version_read_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("catalogue.sqlite3");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE photos ADD COLUMN bracket INTEGER NOT NULL DEFAULT 0;
+                      PRAGMA user_version=3;",
+    )
+    .unwrap();
+    drop(db);
+    let mut catalogue = Catalogue::open(temp.path()).unwrap();
+    assert!(catalogue.query(&Filter::default()).unwrap().is_empty());
+    assert!(catalogue.saved_filters().unwrap().is_empty());
+    let db = Connection::open(&db_path).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    drop(catalogue);
+    db.pragma_update(None, "user_version", 5).unwrap();
+    drop(db);
+    let hash = hash_file(&db_path).unwrap();
+    catalogue = Catalogue::open(temp.path()).unwrap();
+    assert!(catalogue.read_only_message().unwrap().contains("version 5"));
+    assert!(catalogue.query(&Filter::default()).unwrap().is_empty());
+    assert!(
+        catalogue
+            .save_edit(Some((1, temp.path())), None, 0, 0, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("read-only")
+    );
+    drop(catalogue);
+    assert_eq!(hash_file(&db_path).unwrap(), hash);
+}
+
+#[test]
+fn truncated_wal_recovers_at_transaction_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cat, id, file) = setup(temp.path());
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        0,
+        1,
+        &[step(0, None, b"root"), step(1, Some(0), b"first")],
+    )
+    .unwrap();
+    let db = Connection::open(cat.store().join("catalogue.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        1,
+        2,
+        &[step(2, Some(1), b"second")],
+    )
+    .unwrap();
+    let crash = temp.path().join("crash-copy");
+    fs::create_dir(&crash).unwrap();
+    fs::copy(
+        cat.store().join("catalogue.sqlite3"),
+        crash.join("catalogue.sqlite3"),
+    )
+    .unwrap();
+    let mut wal = fs::read(cat.store().join("catalogue.sqlite3-wal")).unwrap();
+    assert!(wal.len() > 64);
+    wal.truncate(wal.len() - 17);
+    fs::write(crash.join("catalogue.sqlite3-wal"), wal).unwrap();
+    let recovered = Catalogue::open(crash).unwrap();
+    let history = load(&recovered, id);
+    assert_eq!(history.cursor, 1);
+    assert_eq!(history.steps.last().unwrap().state, "first");
+    assert_eq!(history.revision, 1);
+    assert_eq!(hash_file(&file.path).unwrap(), file.hash);
+}
+
+#[test]
+fn corrupt_tail_recovers_parent_preserves_branch_and_accepts_new_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cat, id, file) = setup(temp.path());
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        0,
+        1,
+        &[step(0, None, b"root"), step(1, Some(0), b"one")],
+    )
+    .unwrap();
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        1,
+        2,
+        &[step(2, Some(1), b"two")],
+    )
+    .unwrap();
+    cat.save_edit(Some((id, &file.path)), None, 2, 1, &[])
+        .unwrap();
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        3,
+        3,
+        &[step(3, Some(1), b"other branch")],
+    )
+    .unwrap();
+    assert!(
+        cat.save_edit(Some((id, &file.path)), None, 3, 2, &[])
+            .is_err()
+    );
+    let db = Connection::open(cat.store().join("catalogue.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE edit_steps SET state=substr(state,1,2) WHERE step=3",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let saved = load(&cat, id);
+    assert!(saved.recovered);
+    assert_eq!(saved.cursor, 1);
+    assert_eq!(
+        saved.steps.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        saved.revision,
+        saved.next_id,
+        &[step(saved.next_id, Some(1), b"recovered edit")],
+    )
+    .unwrap();
+    let saved = load(&cat, id);
+    assert_eq!(saved.cursor, 4);
+    assert_eq!(saved.preferred[&1], 4);
+    assert_eq!(
+        saved.steps.last().unwrap().timestamp_us,
+        1_760_000_000_000_004
+    );
+    assert_eq!(saved.steps.last().unwrap().label, "step 4");
+    let db = Connection::open(cat.store().join("catalogue.sqlite3")).unwrap();
+    db.execute("UPDATE edit_heads SET cursor=2 WHERE photo_id=?", [id])
+        .unwrap();
+    let saved = load(&cat, id);
+    assert!(saved.recovered);
+    assert_eq!(
+        saved.cursor, 4,
+        "a damaged cursor cannot silently select another valid step"
+    );
+}
+
+#[test]
+fn edited_facet_removal_undo_and_cascade() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cat, id, file) = setup(temp.path());
+    assert!(edited(&cat).is_empty());
+    cat.save_edit(
+        Some((id, &file.path)),
+        None,
+        0,
+        1,
+        &[step(0, None, b"root"), step(1, Some(0), b"one")],
+    )
+    .unwrap();
+    assert_eq!(edited(&cat), [id]);
+    cat.save_edit(Some((id, &file.path)), None, 1, 0, &[])
+        .unwrap();
+    assert!(edited(&cat).is_empty());
+    cat.save_edit(Some((id, &file.path)), None, 2, 1, &[])
+        .unwrap();
+    let plan = cat.removal_plan([id]).unwrap();
+    let undo = cat
+        .execute_removal(&plan, RemovalMode::Library, false)
+        .unwrap()
+        .unwrap();
+    assert!(load(&cat, id).steps.is_empty());
+    assert!(edited(&cat).is_empty());
+    assert_eq!(hash_file(&file.path).unwrap(), file.hash);
+    assert_eq!(
+        fs::read_dir(file.path.parent().unwrap()).unwrap().count(),
+        1
+    );
+    cat.undo_removal(&undo).unwrap();
+    assert_eq!(load(&cat, id).steps.len(), 2);
+    assert_eq!(edited(&cat), [id]);
+    #[cfg(windows)]
+    if recycle_bin_count(&file.path).is_ok() {
+        cat.execute_removal(&plan, RemovalMode::Recycle, false)
+            .unwrap();
+    } else {
+        assert!(
+            cat.execute_removal(&plan, RemovalMode::Recycle, false)
+                .is_err()
+        );
+        assert_eq!(load(&cat, id).steps.len(), 2);
+        cat.execute_removal(&plan, RemovalMode::Permanent, false)
+            .unwrap();
+    }
+    #[cfg(not(windows))]
+    cat.execute_removal(&plan, RemovalMode::Permanent, false)
+        .unwrap();
+    assert!(!file.path.exists());
+    assert!(load(&cat, id).steps.is_empty());
+    assert!(edited(&cat).is_empty());
+    let db = Connection::open(cat.store().join("catalogue.sqlite3")).unwrap();
+    let remaining: i64 = db
+        .query_row("SELECT count(*) FROM edit_steps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+}

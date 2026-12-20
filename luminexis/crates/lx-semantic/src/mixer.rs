@@ -135,6 +135,10 @@ pub fn index(id: MixerId) -> usize {
     id.channel as usize * 8 + id.band as usize
 }
 
+pub(super) fn key(id: MixerId) -> &'static str {
+    KEYS[index(id)]
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MixerSpec {
     pub id: MixerId,

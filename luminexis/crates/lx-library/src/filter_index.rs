@@ -225,7 +225,8 @@ pub struct FilterIndex {
 impl FilterIndex {
     pub fn load(catalogue: &Catalogue) -> Result<Self> {
         let mut stmt = catalogue.db.prepare("SELECT id,rating,flag,label,camera,lens,capture_us,iso,aperture,exposure,focal_length,path,
-            EXISTS(SELECT 1 FROM edits WHERE photo_id=photos.id),
+            EXISTS(SELECT 1 FROM edits WHERE photo_id=photos.id)
+              OR EXISTS(SELECT 1 FROM edit_heads WHERE photo_id=photos.id AND cursor>0),
             (SELECT group_concat(tag,' ') FROM tags WHERE photo_id=photos.id), l IS NULL
             FROM photos WHERE present=1 ORDER BY capture_us IS NULL,capture_us,id")?;
         let mut rows = stmt.query([])?;
@@ -633,6 +634,16 @@ impl FilterIndex {
         if let Some(&i) = self.positions.get(&id) {
             self.pending_colour[i / 64] &= !(1 << (i % 64));
         }
+    }
+    pub fn update_edited(&mut self, id: PhotoId, edited: bool) {
+        let Some(&i) = self.positions.get(&id) else { return; };
+        self.mask_cache.get_mut().retain(|(chip, _)| chip.facet != Facet::Edited);
+        let values = self.categories.entry(Facet::Edited).or_default();
+        let (selected, cleared) = if edited { ("yes", "no") } else { ("no", "yes") };
+        if let Some(bits) = values.get_mut(cleared) {
+            bits[i / 64] &= !(1 << (i % 64));
+        }
+        set(values.entry(selected.into()).or_insert_with(|| vec![0; self.all.len()]), i);
     }
     pub fn update_decision(&mut self, id: PhotoId, decision: &Decision) {
         self.mask_cache

@@ -1,0 +1,201 @@
+//! Versioned catalogue representation. Sparse named controls use V1's
+//! zero neutral. A null native baseline refers to the immutable root step.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Serialize, Deserialize)]
+enum EditFormat {
+    #[serde(rename = "luminexis.semantic-edit.v1")]
+    V1,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EditV1<'a> {
+    format: EditFormat,
+    mapping_version: u32,
+    state_version: u64,
+    controls: BTreeMap<ControlId, f64>,
+    #[serde(borrow)]
+    mixer: BTreeMap<&'a str, f64>,
+    native_grades_shadows_midtones_highlights: [Option<Grade>; 3],
+    legacy_wheel: Option<wheel_map::WheelEdit>,
+    live_grade: Option<StoredLiveGrade>,
+    character: RenderingCharacter,
+    loaded_character: RenderingCharacter,
+    #[serde(borrow)]
+    rendering: BTreeMap<&'a str, f64>,
+    wb_preset: WbPreset,
+    as_shot_xy: (f64, f64),
+    auto_xy: Option<(f64, f64)>,
+    #[serde(borrow)]
+    native_baseline: Option<StoredBaseline<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredBaseline<'a> {
+    exposure: f64,
+    #[serde(borrow)]
+    module_parameters: Vec<(&'a str, &'a str, f64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum StoredLiveGrade {
+    V1 {
+        shadows: LiveHandle,
+        midtones: LiveHandle,
+        highlights: LiveHandle,
+        shadow_pivot: f32,
+        highlight_pivot: f32,
+        crossover_half_width: f32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LiveHandle {
+    hue: f32,
+    radius: f32,
+    luminance: f32,
+}
+
+impl SemanticState {
+    pub fn encode_edit(&self, root: Option<&Self>) -> Result<Vec<u8>> {
+        let live_grade = self.live.map(|grading::LiveGrade::V1(grade)| {
+            let [shadows, midtones, highlights] = grade.handles.map(|h| LiveHandle {
+                hue: h.hue,
+                radius: h.radius,
+                luminance: h.luminance,
+            });
+            let [shadow_pivot, highlight_pivot, crossover_half_width] = grade.crossovers.values();
+            StoredLiveGrade::V1 {
+                shadows,
+                midtones,
+                highlights,
+                shadow_pivot,
+                highlight_pivot,
+                crossover_half_width,
+            }
+        });
+        let edit = EditV1 {
+            format: EditFormat::V1,
+            mapping_version: MAPPING_VERSION,
+            state_version: self.version,
+            controls: ALL
+                .into_iter()
+                .map(|id| (id, self.get(id)))
+                .filter(|(_, v)| *v != 0.0)
+                .collect(),
+            mixer: mixer::IDS
+                .into_iter()
+                .filter_map(|id| {
+                    let v = self.mixer(id);
+                    (v != 0.0).then(|| (mixer::key(id), v))
+                })
+                .collect(),
+            native_grades_shadows_midtones_highlights: self.grades,
+            legacy_wheel: self.wheel,
+            live_grade,
+            character: self.character,
+            loaded_character: self.loaded_character,
+            rendering: self.rendering.clone(),
+            wb_preset: self.wb_preset,
+            as_shot_xy: self.as_shot_xy,
+            auto_xy: self.auto_xy,
+            native_baseline: (!root.is_some_and(|root| root.baseline == self.baseline)).then(
+                || StoredBaseline {
+                    exposure: self.baseline.exposure,
+                    module_parameters: self.baseline.other.clone(),
+                },
+            ),
+        };
+        Ok(serde_json::to_vec(&edit)?)
+    }
+
+    pub fn decode_edit(bytes: &[u8], root: Option<&Self>) -> Result<Self> {
+        let edit: EditV1<'_> = serde_json::from_slice(bytes)?;
+        if edit.mapping_version != MAPPING_VERSION {
+            return Err(format!(
+                "Unsupported semantic mapping version {}",
+                edit.mapping_version
+            )
+            .into());
+        }
+        let baseline = match edit.native_baseline {
+            Some(saved) => {
+                let mut baseline = Baseline::default();
+                if saved.module_parameters.len() != baseline.other.len() {
+                    return Err("Incomplete native edit baseline".into());
+                }
+                let mut parameters: BTreeMap<_, _> = saved
+                    .module_parameters
+                    .into_iter()
+                    .map(|(m, p, v)| ((m, p), v))
+                    .collect();
+                for (m, p, v) in &mut baseline.other {
+                    *v = parameters
+                        .remove(&(*m, *p))
+                        .ok_or("Unknown or missing native edit parameter")?;
+                }
+                baseline.exposure = saved.exposure;
+                baseline
+            }
+            None => root.ok_or("Missing root edit baseline")?.baseline.clone(),
+        };
+        let mut state = Self {
+            baseline,
+            grades: edit.native_grades_shadows_midtones_highlights,
+            wheel: edit.legacy_wheel,
+            character: edit.character,
+            loaded_character: edit.loaded_character,
+            wb_preset: edit.wb_preset,
+            as_shot_xy: edit.as_shot_xy,
+            auto_xy: edit.auto_xy,
+            values: [0.0; 10],
+            mixer: [0.0; mixer::COUNT],
+            live: None,
+            rendering: BTreeMap::new(),
+            version: edit.state_version,
+        };
+        for (id, value) in edit.controls {
+            state.values[idx(id)] = value;
+        }
+        for (key, value) in edit.mixer {
+            let id = mixer::IDS
+                .into_iter()
+                .find(|&id| mixer::key(id) == key)
+                .ok_or("Unknown mixer parameter in saved edit")?;
+            state.mixer[mixer::index(id)] = value;
+        }
+        for (key, value) in edit.rendering {
+            let parameter = RenderingCharacter::ALL
+                .into_iter()
+                .flat_map(|c| c.params())
+                .find(|p| p.key == key)
+                .ok_or("Unknown rendering parameter in saved edit")?;
+            state.rendering.insert(parameter.key, value);
+        }
+        if let Some(StoredLiveGrade::V1 {
+            shadows,
+            midtones,
+            highlights,
+            shadow_pivot,
+            highlight_pivot,
+            crossover_half_width,
+        }) = edit.live_grade
+        {
+            let crossovers =
+                lx_grade::Crossovers::new(shadow_pivot, highlight_pivot, crossover_half_width)
+                    .ok_or("Invalid Live grading crossovers")?;
+            state.live = Some(grading::LiveGrade::V1(lx_grade::GradeV1 {
+                handles: [shadows, midtones, highlights].map(|h| lx_grade::Handle {
+                    hue: h.hue,
+                    radius: h.radius,
+                    luminance: h.luminance,
+                }),
+                crossovers,
+            }));
+        }
+        Ok(state)
+    }
+}

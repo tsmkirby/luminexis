@@ -86,12 +86,17 @@ impl ThumbnailCache {
             renderer,
         }
     }
+    pub fn path_for(&self, request: &ThumbnailRequest) -> PathBuf {
+        self.store.join(request.size.edge().to_string()).join(format!(
+            "{}-{}.jpg", request.file.hash, request.file.metadata.orientation
+        ))
+    }
     pub fn generate(&self, request: &ThumbnailRequest) -> Result<Thumbnail> {
         let f = &request.file;
         let edge = request.size.edge();
         let dir = self.store.join(edge.to_string());
         fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}-{}.jpg", f.hash, f.metadata.orientation));
+        let path = self.path_for(request);
         let thumb = if let Ok(img) = image::open(&path) {
             img
         } else {

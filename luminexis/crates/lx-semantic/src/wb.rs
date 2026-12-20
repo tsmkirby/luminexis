@@ -5,7 +5,7 @@
 
 use crate::NativeWrite;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum WbPreset {
     AsShot,
     Auto,
