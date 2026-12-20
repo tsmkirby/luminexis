@@ -16,6 +16,12 @@ fn coordinates(h: &GpuHeadless, p: LogicalPosition) -> [f32; 2] {
         (p.y - h.ui.get_photo_y()) / h.ui.get_photo_h(),
     ]
 }
+fn navigator_point(h: &GpuHeadless, u: f32, v: f32) -> LogicalPosition {
+    LogicalPosition::new(
+        h.ui.get_navigator_x() + h.ui.get_navigator_width() * u,
+        h.ui.get_navigator_y() + h.ui.get_navigator_height() * v,
+    )
+}
 fn move_to(h: &GpuHeadless, p: LogicalPosition) {
     h.ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position: p });
@@ -55,6 +61,7 @@ fn zoom_inputs_mapping_overlays_and_session_restore() {
     h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
     h.repaint().unwrap();
     assert!(!h.ui.get_zoomed());
+    assert!(!h.ui.get_navigator_active());
     // Exercise the actual readout menu and Fill geometry.
     let readout = LogicalPosition::new(
         h.ui.get_stage_left() + h.ui.get_loupe_stage_w() - 48.,
@@ -81,6 +88,8 @@ fn zoom_inputs_mapping_overlays_and_session_restore() {
     key(&h, &ctrl, false);
     h.wait(timeout, |h| h.ui.get_zoom_ready()).unwrap();
     close(h.ui.get_actual_zoom(), 1.0);
+    assert!(h.ui.get_navigator_active());
+    assert!(!h.ui.get_navigator_marker());
     key(&h, &ctrl, true);
     key(&h, "=", true);
     key(&h, "=", false);
@@ -122,15 +131,57 @@ fn zoom_inputs_mapping_overlays_and_session_restore() {
     key(&h, " ", false);
     close(h.ui.get_photo_x(), old + 25.);
     assert!(!h.ui.get_gesture_live());
-    let nav = LogicalPosition::new(h.ui.get_navigator_x() + 124., h.ui.get_navigator_y() + 40.);
+    let nav = navigator_point(&h, 0.82, 0.36);
     press(&h, nav, true);
     press(&h, nav, false);
     assert!(h.ui.get_zoom_center_x() > 0.65);
+    close(h.ui.get_zoom_center_x(), 0.82);
+    close(h.ui.get_zoom_center_y(), 0.36);
     let nav_drag = LogicalPosition::new(nav.x - 15., nav.y);
     press(&h, nav, true);
     move_to(&h, nav_drag);
     press(&h, nav_drag, false);
     assert!(h.ui.get_zoom_center_x() < 0.8);
+    close(h.ui.get_zoom_center_x(), 0.82 - 15. / h.ui.get_navigator_width());
+
+    let stage_width = h.ui.get_loupe_stage_w();
+    let stage_height = h.ui.get_loupe_stage_h();
+    let content_height = stage_height - 36.;
+    let viewport_at_100 = (stage_width * h.ui.get_navigator_width() / h.ui.get_detail_width() as f32)
+        .min(content_height * h.ui.get_navigator_height() / h.ui.get_detail_height() as f32);
+    for (short_side, marker) in [(14.1, false), (13.9, true), (4., true)] {
+        h.ui.invoke_zoom_to(viewport_at_100 / short_side, stage_width / 2., stage_height / 2.);
+        assert_eq!(h.ui.get_navigator_marker(), marker, "viewport short side {short_side}px");
+    }
+
+    // Grabbing the crosshair just outside the real viewport keeps the drag offset.
+    let (u, v) = (h.ui.get_zoom_center_x(), h.ui.get_zoom_center_y());
+    let width = h.ui.get_navigator_width();
+    let height = h.ui.get_navigator_height();
+    let mark = navigator_point(&h, u, v);
+    let grip = LogicalPosition::new(mark.x + 7., mark.y);
+    press(&h, grip, true);
+    close(h.ui.get_zoom_center_x(), u);
+    close(h.ui.get_zoom_center_y(), v);
+    let dragged = LogicalPosition::new(grip.x - 12., grip.y + 8.);
+    move_to(&h, dragged);
+    press(&h, dragged, false);
+    close(h.ui.get_zoom_center_x(), u - 12. / width);
+    close(h.ui.get_zoom_center_y(), v + 8. / height);
+    let edge = navigator_point(&h, 0.01, 0.99);
+    press(&h, edge, true);
+    press(&h, edge, false);
+    close(h.ui.get_photo_x(), h.ui.get_stage_left());
+    close(h.ui.get_photo_y() + h.ui.get_photo_h(), h.ui.get_stage_top() + stage_height);
+
+    let attached = LogicalPosition::new(navigator_point(&h, 0.5, 0.).x,
+        h.ui.get_stage_top() + stage_height - 26.);
+    press(&h, attached, true);
+    press(&h, attached, false);
+    let twice = LogicalPosition::new(attached.x, attached.y - 31.);
+    press(&h, twice, true);
+    press(&h, twice, false);
+    close(h.ui.get_actual_zoom(), 2.);
 
     // Plain pointer press samples source texels at every scale. Fit retains
     // the established viewport-sized sampling; zoom uses the full export.

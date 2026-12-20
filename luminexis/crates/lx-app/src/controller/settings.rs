@@ -140,11 +140,21 @@ fn panel_settings_migrate_and_round_trip() {
 }
 
 pub(super) fn load_loupe(path: &Path) -> u32 {
-    fs::read_to_string(path).ok().and_then(|v| v.trim().parse().ok())
-        .filter(|v| crate::loupe::SIZES.contains(v)).unwrap_or(crate::loupe::DEFAULT_SIZE)
+    load_size(path, &crate::loupe::SIZES, crate::loupe::DEFAULT_SIZE)
 }
 
-pub(super) fn save_loupe(path: &Path, size: u32) -> io::Result<()> {
+pub(super) const NAVIGATOR_SIZES: [u32; 4] = [152, 188, 224, 260];
+
+pub(super) fn load_navigator(path: &Path) -> u32 {
+    load_size(path, &NAVIGATOR_SIZES, 188)
+}
+
+fn load_size(path: &Path, choices: &[u32], default: u32) -> u32 {
+    fs::read_to_string(path).ok().and_then(|v| v.trim().parse().ok())
+        .filter(|v| choices.contains(v)).unwrap_or(default)
+}
+
+pub(super) fn save_size(path: &Path, size: u32) -> io::Result<()> {
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
     let pending = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&pending, format!("{size}\n"))?;
@@ -159,7 +169,24 @@ fn loupe_size_persists() {
     let path = dir.path().join("loupe-size");
     assert_eq!(load_loupe(&path), 640);
     for size in crate::loupe::SIZES {
-        save_loupe(&path, size).unwrap();
+        save_size(&path, size).unwrap();
         assert_eq!(load_loupe(&path), size);
     }
+}
+
+#[test]
+fn navigator_size_persists_and_invalid_values_default() {
+    let parent = crate::data_dir();
+    fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::tempdir_in(parent).unwrap();
+    let path = dir.path().join("navigator-size");
+    assert_eq!(load_navigator(&path), 188);
+    for size in NAVIGATOR_SIZES {
+        save_size(&path, size).unwrap();
+        assert_eq!(load_navigator(&path), size);
+    }
+    save_size(&path, 640).unwrap();
+    assert_eq!(load_navigator(&path), 188);
+    fs::write(&path, "invalid\n").unwrap();
+    assert_eq!(load_navigator(&path), 188);
 }

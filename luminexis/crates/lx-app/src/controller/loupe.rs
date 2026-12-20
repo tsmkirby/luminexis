@@ -48,7 +48,7 @@ impl Controller {
             }
             if let Some(ui) = weak.upgrade() {
                 ui.set_loupe_size(size);
-                if let Err(error) = settings::save_loupe(&path, size as u32) {
+                if let Err(error) = settings::save_size(&path, size as u32) {
                     ui.set_settings_message(format!("Loupe settings: {error}").into());
                 }
                 c.update_loupe();
@@ -58,6 +58,21 @@ impl Controller {
         ui.on_loupe_update(move || c.update_loupe());
         let c = self.clone();
         ui.on_zoom_update(move || c.update_loupe());
+
+        let path = self.touch_sample_path.with_file_name("navigator-size");
+        ui.set_navigator_size(settings::load_navigator(&path) as i32);
+        let weak = ui.as_weak();
+        ui.on_navigator_size_selected(move |size| {
+            if !settings::NAVIGATOR_SIZES.contains(&(size as u32)) {
+                return;
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_navigator_size(size);
+                if let Err(error) = settings::save_size(&path, size as u32) {
+                    ui.set_settings_message(format!("Navigator settings: {error}").into());
+                }
+            }
+        });
     }
 
     pub(super) fn reset_loupe(&self, raw: &std::path::Path) {
