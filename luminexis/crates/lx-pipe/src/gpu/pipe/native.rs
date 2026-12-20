@@ -1,7 +1,8 @@
-//! Native Bayer graph. Keep the source mosaic and graph intermediates on the
+//! Native RAW graph. Keep the source mosaic and graph intermediates on the
 //! shared device; the existing RGBA graph supplies the colour operations.
 use super::{
     GpuError, GpuPipe, IMAGE, RunReport, Stage, bind_n, build_stage, pack_display, param_buffer,
+    XTrans, XTransMode,
 };
 use lx_op_finalscale::{Interpolator, Roi};
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ pub(super) struct NativeInput {
     pub(super) height: u32,
     pub(super) filters: u32,
     pub(super) scaler: f32,
+    pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
 }
@@ -71,6 +73,36 @@ impl GpuPipe {
         self.uploads += 1;
         Ok(())
     }
+
+    /// Upload a post-highlights X-Trans mosaic with a CFA phased to its origin.
+    pub fn upload_native_xtrans(
+        &mut self,
+        mosaic: &[f32],
+        width: u32,
+        height: u32,
+        cfa: XTrans,
+        options: NativeOptions,
+    ) -> Result<(), GpuError> {
+        let buffer = self.upload_xtrans_mosaic(mosaic, width, height, &cfa)?;
+        self.install_native_mosaic(buffer, width, height, 9, 1.0, options);
+        self.native.as_mut().unwrap().xtrans = Some((cfa, XTransMode::default()));
+        self.uploads += 1;
+        Ok(())
+    }
+
+    /// Translate the demosaic module's version-6 method parameter.
+    pub fn set_native_demosaicing_method(&mut self, method: i32) -> Result<(), GpuError> {
+        let mode = XTransMode::from_method(method)
+            .ok_or_else(|| GpuError::Message(format!("unsupported X-Trans demosaic method {method}")))?;
+        let (_, current) = self.native.as_mut().and_then(|input| input.xtrans.as_mut())
+            .ok_or_else(|| GpuError::Message("upload an X-Trans mosaic first".into()))?;
+        if *current != mode {
+            *current = mode;
+            self.plan.touch(Stage::Demosaic);
+        }
+        Ok(())
+    }
+
     pub(super) fn install_native_mosaic(
         &mut self,
         mosaic: wgpu::Buffer,
@@ -87,6 +119,7 @@ impl GpuPipe {
             height,
             filters,
             scaler,
+            xtrans: None,
             options,
             raw: None,
         });
@@ -97,7 +130,7 @@ impl GpuPipe {
         let native = self
             .native
             .as_mut()
-            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
         native.options = options;
         self.plan.touch(Stage::Flip);
         Ok(())
@@ -172,13 +205,11 @@ impl GpuPipe {
         } else {
             None
         };
-        let rgba = self.rcd_buffer(
-            prepared.as_ref().unwrap_or(&native.mosaic),
-            w,
-            h,
-            native.filters,
-            native.scaler,
-        );
+        let input = prepared.as_ref().unwrap_or(&native.mosaic);
+        let rgba = match &native.xtrans {
+            Some((cfa, mode)) => self.xtrans_buffer(input, w, h, cfa, *mode),
+            None => self.rcd_buffer(input, w, h, native.filters, native.scaler),
+        };
         if let Some(buf) = prepared {
             let size = buf.size();
             self.pool.recycle(buf, size, IMAGE);

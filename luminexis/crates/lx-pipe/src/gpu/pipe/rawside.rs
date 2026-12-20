@@ -1029,6 +1029,11 @@ impl super::GpuPipe {
             if !geom.passthru && matches!(geom.reconstruction,mode::LAPLACIAN | mode::SEGMENTS) { return Err(GpuError::Message("native RAW requires a fully GPU highlights mode".into())); }
             let native = self.native.as_mut().unwrap();
             if native.filters != ctx.filters { return Err(GpuError::Message("highlights CFA differs from native source".into())); }
+            if let Some((cfa, _)) = &native.xtrans {
+                if !cfa.iter().flatten().copied().map(u32::from).eq(geom.xt) {
+                    return Err(GpuError::Message("highlights CFA differs from native source".into()));
+                }
+            }
             let raw = native.raw.as_mut().ok_or_else(|| GpuError::Message("highlights edit requires the native RAW source".into()))?;
             raw.highlights=geom;
             native.scaler=ctx.processed_maximum[..3].iter().copied().fold(1.0f32,f32::max);
@@ -2468,7 +2473,7 @@ fn colorin_zeros() -> CinParams {
     params
 }
 
-/// Committed raw-side uniforms for a native Bayer source. The original raw
+/// Committed raw-side uniforms for a native mosaic source. The original raw
 /// buffer remains resident and this state is replayed before demosaicing.
 pub(super) struct NativeRawState {
     call: Call,
@@ -2482,7 +2487,7 @@ pub(super) struct NativeRawState {
 impl super::GpuPipe {
     /// Upload a linearized integer RAW mosaic (u16 values converted exactly to
     /// f32), with the rawprepare call describing its actual packed input and
-    /// output geometry. Bayer filters are the post-rawprepare pattern.
+    /// output geometry. The highlights context supplies the post-rawprepare CFA.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_native_raw(
         &mut self, input: &[f32], data: &RpData, call: &Call, ctx: &RpCtx<'_>,
@@ -2493,10 +2498,17 @@ impl super::GpuPipe {
         let rows=readable_rows(call,input.len(),1).min(call.height);
         let width=call.width as u32; let height=rows as u32;
         let filters=highlights_ctx.filters;
-        if width==0 || height==0 || !super::rcd::standard_bayer(filters) || !scaler.is_finite() || scaler<=0.0 || rows!=call.height {
-            return Err(GpuError::Message("invalid native rawprepare geometry or Bayer context".into()));
-        }
         let geom=classify_highlights(highlights,highlights_ctx)?;
+        let xtrans = (filters == 9).then(|| {
+            std::array::from_fn(|y| std::array::from_fn(|x| geom.xt[y * 6 + x] as u8))
+        });
+        let supported_cfa = xtrans.as_ref().map_or_else(
+            || super::rcd::standard_bayer(filters),
+            super::xtrans::valid_cfa,
+        );
+        if width==0 || height==0 || !supported_cfa || !scaler.is_finite() || scaler<=0.0 || rows!=call.height {
+            return Err(GpuError::Message("invalid native rawprepare geometry or CFA context".into()));
+        }
         if !geom.passthru && matches!(geom.reconstruction,mode::LAPLACIAN | mode::SEGMENTS) {
             return Err(GpuError::Message("native RAW requires a fully GPU highlights mode".into()));
         }
@@ -2507,7 +2519,9 @@ impl super::GpuPipe {
         let src=self.pooled("native RAW source",bytes);
         self.core.queue.write_buffer(&src,0,bytemuck::cast_slice(input));
         self.install_native_mosaic(src,width,height,filters,scaler,options);
-        self.native.as_mut().unwrap().raw=Some(NativeRawState {call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom});
+        let native = self.native.as_mut().unwrap();
+        native.xtrans = xtrans.map(|cfa| (cfa, super::XTransMode::default()));
+        native.raw=Some(NativeRawState {call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom});
         self.plan.touch(Stage::RawPrepare);
         self.uploads+=1;
         Ok(())
@@ -2522,8 +2536,11 @@ impl super::GpuPipe {
         let group=bind_n(&self.core.device,&pipe.layout,&[src,&a,&self.raw.rp_params,&self.raw.gain]);
         let (nx,ny)=grid32(width,height);
         let t1=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
-        let tp=tp_params(width,height,width,0,[0,0],filters,state.temperature.coeffs);
+        let tp=tp_params(width,height,width,u32::from(filters == 9),[0,0],filters,state.temperature.coeffs);
         self.core.queue.write_buffer(&self.raw.tp_params,0,bytemuck::bytes_of(&tp));
+        if filters == 9 {
+            self.core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&state.highlights.xt));
+        }
         let pipe=self.raw.tp.clone();
         let group=bind_n(&self.core.device,&pipe.layout,&[&a,&b,&self.raw.tp_params,&self.raw.xt]);
         let t2=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));

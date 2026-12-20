@@ -15,6 +15,8 @@ mod geometry;
 mod gamma;
 mod finalscale;
 mod rcd;
+mod xtrans;
+pub use xtrans::{XTrans, XTransMode};
 mod native;
 pub use native::NativeOptions;
 
@@ -257,6 +259,7 @@ pub struct GpuPipe {
     gamma: Option<StagePipe>,
     finalscale: Option<StagePipe>,
     rcd: Option<(StagePipe, StagePipe)>,
+    xtrans: xtrans::Pipelines,
     last_twin_time: Duration,
     native: Option<native::NativeInput>,
     native_display: Option<native::NativeDisplay>,
@@ -393,6 +396,7 @@ impl GpuPipe {
             gamma: None,
             finalscale: None,
             rcd: None,
+            xtrans: xtrans::Pipelines::default(),
             last_twin_time: Duration::ZERO,
             native: None,
             native_display: None,

@@ -30,10 +30,11 @@ pub struct Roi {
     pub scale: f32,
 }
 
-/// Arguments for a swapped CPU process. Slices are packed
-/// `width * height * channels` floats. `data` is the module's committed
+/// Arguments for a swapped process. Slices are packed
+/// `width * height * channels` floats. The X-Trans hook has one input
+/// channel and four output channels. Ordinarily `data` is the module's committed
 /// `piece->data`; its length is the allocator block size, which may be
-/// larger than the struct.
+/// larger than the struct. X-Trans receives a native i32 method and 36 CFA bytes.
 ///
 /// The callback runs inside darktable's process call. It must not call
 /// back into [`Engine`]: that thread is blocked in the pipe, and the swap
@@ -180,7 +181,7 @@ enum Req {
     Swap {
         op: String,
         func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
-        reply: Sender<Result<(), Error>>,
+        reply: Sender<Result<bool, Error>>,
     },
     Unswap {
         op: String,
@@ -431,7 +432,21 @@ impl Engine {
     ) -> Result<(), Error> {
         let op = op.to_string();
         let func = Arc::from(process);
-        self.call(|reply| Req::Swap { op, func, reply })
+        if self.call(|reply| Req::Swap { op, func, reply })? {
+            Ok(())
+        } else {
+            Err(Error::Message("this bridge does not support the X-Trans swap".into()))
+        }
+    }
+
+    /// Install the optional one-channel X-Trans to RGBA hook. Older staged
+    /// runtimes return false and continue with their stock demosaic.
+    pub fn swap_xtrans(
+        &self,
+        process: Box<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
+    ) -> Result<bool, Error> {
+        let func = Arc::from(process);
+        self.call(|reply| Req::Swap { op: "demosaic".into(), func, reply })
     }
 
     /// Restore `op`'s CPU process. Does nothing if `op` is not swapped.
@@ -664,21 +679,22 @@ fn install_swap(
     state: &mut State,
     op: &str,
     func: Arc<dyn for<'a> Fn(ProcessArgs<'a>) -> ProcessOutcome + Send + Sync>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     if let Some(hook) = state.hooks.get(op) {
         *hook.func.write().unwrap_or_else(|err| err.into_inner()) = func;
         let hook_ref: &Hook = hook;
         let user = (hook_ref as *const Hook) as *mut c_void;
-        state.bridge.swap_process(op, process_trampoline, user)?;
-        return Ok(());
+        return Ok(state.bridge.swap_process(op, process_trampoline, user)?);
     }
     let hook = Box::new(Hook {
         func: RwLock::new(func),
     });
     let user = (&*hook as *const Hook) as *mut c_void;
-    state.bridge.swap_process(op, process_trampoline, user)?;
+    if !state.bridge.swap_process(op, process_trampoline, user)? {
+        return Ok(false);
+    }
     state.hooks.insert(op.to_string(), hook);
-    Ok(())
+    Ok(true)
 }
 
 fn remove_swap(state: &mut State, op: &str) -> Result<(), Error> {
@@ -743,10 +759,11 @@ unsafe extern "C" fn process_trampoline(
     let hook = unsafe { &*(user as *const Hook) };
     let ri = unsafe { &*roi_in };
     let ro = unsafe { &*roi_out };
-    let Some(in_n) = plane_len(ri.width, ri.height, channels) else {
+    let (in_channels, out_channels) = if channels == -1 { (1, 4) } else { (channels, channels) };
+    let Some(in_n) = plane_len(ri.width, ri.height, in_channels) else {
         return 1;
     };
-    let Some(out_n) = plane_len(ro.width, ro.height, channels) else {
+    let Some(out_n) = plane_len(ro.width, ro.height, out_channels) else {
         return 1;
     };
     if (in_n > 0 && in_ptr.is_null()) || (out_n > 0 && out_ptr.is_null()) {
@@ -784,7 +801,7 @@ unsafe extern "C" fn process_trampoline(
             roi_in: roi_from(ri),
             roi_out: roi_from(ro),
             iscale,
-            channels,
+            channels: in_channels,
             data: bytes,
             pipe_state: pipe,
         })

@@ -100,6 +100,7 @@ pub(crate) struct Bridge {
     preview_stats: PreviewStatsFn,
     trace_pipe: TraceFn,
     swap_process: SwapFn,
+    swap_xtrans: Option<SwapFn>,
     unswap_process: UnswapFn,
     shutdown: ShutdownFn,
     last_error: LastErrFn,
@@ -203,6 +204,7 @@ impl Bridge {
             let preview_stats = symbol(module, "dtb_preview_stats")?;
             let trace_pipe = symbol(module, "dtb_trace_pipe")?;
             let swap_process = symbol(module, "dtb_swap_process")?;
+            let swap_xtrans = symbol(module, "dtb_swap_xtrans").ok();
             let unswap_process = symbol(module, "dtb_unswap_process")?;
             let shutdown = symbol(module, "dtb_shutdown")?;
             let last_error = symbol(module, "dtb_last_error")?;
@@ -224,6 +226,7 @@ impl Bridge {
                 preview_stats,
                 trace_pipe,
                 swap_process,
+                swap_xtrans,
                 unswap_process,
                 shutdown,
                 last_error,
@@ -403,13 +406,19 @@ impl Bridge {
         unsafe { (self.trace_pipe)(if on { 1 } else { 0 }) }
     }
 
-    pub(crate) fn swap_process(&self, op: &str, cb: ProcessCb, user: *mut c_void) -> Result<(), FfiError> {
+    pub(crate) fn swap_process(&self, op: &str, cb: ProcessCb, user: *mut c_void) -> Result<bool, FfiError> {
+        let swap = if op == "demosaic" {
+            let Some(swap) = self.swap_xtrans else { return Ok(false); };
+            swap
+        } else {
+            self.swap_process
+        };
         let op = cstr(op)?;
-        let rc = unsafe { (self.swap_process)(op.as_ptr(), cb, user) };
+        let rc = unsafe { swap(op.as_ptr(), cb, user) };
         if rc != 0 {
             return Err(self.fail("dtb_swap_process", rc));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn unswap_process(&self, op: &str) -> Result<(), FfiError> {

@@ -10,7 +10,7 @@ use lx_dtbridge::{Engine, RenderSize};
 use lx_op_colorequal::{Params as CeParams, WORK_REC2020};
 use lx_op_exposure::{process as exposure_process, Data as ExposureData};
 use lx_op_sigmoid::{commit_params, process as sigmoid_process, Params as SigmoidParams};
-use lx_pipe::gpu::{GpuPipe, RunReport, Stage};
+use lx_pipe::gpu::{GpuPipe, RunReport, Stage, XTransMode};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,8 +24,23 @@ const CORPUS: &[(&str, &str)] = &[
 ];
 
 mod highlights_timing;
+mod xtrans_raw;
 
 fn main() {
+    let args: Vec<_> = std::env::args_os().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--xtrans") {
+        let raw = args.get(index + 1).cloned().unwrap_or_else(|| xtrans_raw::XT5.into());
+        let (input, width, height, cfa) = xtrans_raw::decode(std::path::Path::new(&raw));
+        let mut pipe = GpuPipe::new().expect("headless wgpu device");
+        println!("{} {width}x{height} {}", raw.to_string_lossy(), pipe.adapter_line());
+        for mode in XTransMode::ALL {
+            let mut times = pipe.bench_xtrans(&input, width, height, &cfa, mode, 6).unwrap();
+            times.remove(0);
+            times.sort_unstable();
+            println!("{mode:?} p50 {:.3} ms (n={})", ms(times[times.len() / 2]), times.len());
+        }
+        return;
+    }
     // Standalone raw-mosaic timing avoids the darktable bridge and requires
     // explicit opt-in after the small parity and submission safety gates.
     if std::env::args().any(|arg| arg == "--highlights") {
