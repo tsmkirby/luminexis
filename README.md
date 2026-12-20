@@ -260,7 +260,7 @@ those modes had been untested.
 5. ~~Base curve~~ **done (2026-12-19);**
 6. ~~toneequal as native Rust~~ **done (2026-12-19): GPU 5.3 ms vs darktable 78 ms;**
 7. ~~highlights' remaining modes~~ **done (2026-12-19): all modes exact, GPU twins faster than darktable;**
-8. **the colorin/colorout lcms2 fallbacks (next);**
+8. **colorin/colorout ICC fallbacks (now):** through the pure-Rust **moxcms**, gated against lcms2 in tests (ΔE00 ≤ 0.1; owner-approved exception to bit-exact for non-matrix profiles only);
 9. the missing GPU twins and speed gates.
 
 **Paused until then:**
