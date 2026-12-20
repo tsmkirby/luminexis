@@ -135,6 +135,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
   - X-Trans demosaic for Fujifilm (the default method, exact on the CPU);
   - geometry and output scaling.
 - **The Develop interface:** touch editing, the strips, the Live wheel and the editing panels.
+- **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
+  survive restarts, and nothing is written next to your photos.
 - **The Library:** the catalogue engine and its first interface.
 
 **In progress:**

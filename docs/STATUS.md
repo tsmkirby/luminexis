@@ -73,6 +73,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   launch. When a chosen relationship has no safe suggestion, the search can still take 1.7–2.1 s to conclude that
   (Leica M10 with Square), because each rejected candidate is rendered and measured.
 
+- **Edit history save queue:** saves are written in the background (0.7 ms each). If the app is killed while several
+  steps are still queued, those queued steps can be lost; completed writes always survive.
+
 ## The one C dependency
 
 `luminexis/crates/lx-cms` wraps Little CMS 2.20 (the version darktable uses) for ICC colour management: lookup-table
