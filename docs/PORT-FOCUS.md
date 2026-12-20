@@ -174,3 +174,7 @@ GPU twin (≤ 78 ms) and CPU banding.
 bit-identical to the CPU port on all 22 fixtures (2,030,200 lanes, 0 ULP); GPU full res M10 5.3 ms EIGF / 5.6 ms
 guided vs darktable's best 78 / 74 ms (CPU; no OpenCL path). Later speed item: CPU 462 ms (guided/gauss passes not
 fully banded). Next: **highlights' remaining modes**.
+
+**toneequal CPU speed (2026-12-19, Sol at medium, in parallel with P4-68):** full res M10 pooled 66 ms EIGF / 70 ms
+guided / 72 ms averaged guided (was 462 / 401) vs darktable CPU 78 / 74 ms; parallel resampling, banded blend, blocked
+transposes, fewer allocations; 11/11 both thread modes; GPU twin still 0 ULP vs CPU.

@@ -37,7 +37,10 @@ use crate::{crt, LUT_RESOLUTION};
 /// `fast_clamp(log2f(luminance), -8.0f, 0.0f)`, in the DLL's order.
 #[inline]
 fn lut_exposure(luminance: f32) -> f32 {
-    crt::maxss(crt::minss(crt::log2(luminance), crate::MAX_EV), crate::MIN_EV)
+    crt::maxss(
+        crt::minss(crt::log2(luminance), crate::MAX_EV),
+        crate::MIN_EV,
+    )
 }
 
 /// `roundf` as GCC inlines it under `-ffast-math`: magnitude plus `0x3effffff`, truncate, sign
@@ -72,14 +75,25 @@ pub fn lut_index(luminance: f32) -> usize {
 /// The source spells the loop as `DT_OMP_FOR()`, so the port bands it the same way. Every output
 /// lane is a pure function of its own pixel, so the band boundary cannot change a value — which
 /// `thread_invariance` pins by comparing `LX_THREADS=1` against the pool over this exact function.
-pub fn apply_toneequalizer(input: &[f32], luminance: &[f32], output: &mut [f32], npixels: usize, lut: &[f32]) {
+pub fn apply_toneequalizer(
+    input: &[f32],
+    luminance: &[f32],
+    output: &mut [f32],
+    npixels: usize,
+    lut: &[f32],
+) {
+    let _pass = crate::profile::Pass::new("lut");
     // One group is one RGBA pixel, so a band is always a whole image row at worst.
     lx_par::par_bands_mut(&mut output[..npixels * 4], 4, 8, |k0, band| {
-        for (i, px) in band.chunks_mut(4).enumerate() {
-            let k = k0 + i;
-            let correction = lut[lut_index(luminance[k]).min(crate::LUT_LEN - 1)];
+        let n = band.len() / 4;
+        for ((px, src), &lum) in band
+            .chunks_exact_mut(4)
+            .zip(input[k0 * 4..(k0 + n) * 4].chunks_exact(4))
+            .zip(&luminance[k0..k0 + n])
+        {
+            let correction = lut[lut_index(lum).min(crate::LUT_LEN - 1)];
             for c in 0..4 {
-                px[c] = correction * input[k * 4 + c];
+                px[c] = correction * src[c];
             }
         }
     });
@@ -97,8 +111,16 @@ pub fn display_luminance_mask(
     roi_in: &crate::Roi,
     roi_out: &crate::Roi,
 ) {
-    let offset_x = if roi_in.x < roi_out.x { (-roi_in.x + roi_out.x) as usize } else { 0 };
-    let offset_y = if roi_in.y < roi_out.y { (-roi_in.y + roi_out.y) as usize } else { 0 };
+    let offset_x = if roi_in.x < roi_out.x {
+        (-roi_in.x + roi_out.x) as usize
+    } else {
+        0
+    };
+    let offset_y = if roi_in.y < roi_out.y {
+        (-roi_in.y + roi_out.y) as usize
+    } else {
+        0
+    };
     let in_width = roi_in.width.max(0) as usize;
     let out_width = roi_in.width.min(roi_out.width).max(0) as usize;
     let out_height = roi_in.height.min(roi_out.height).max(0) as usize;

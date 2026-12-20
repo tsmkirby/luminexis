@@ -188,7 +188,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
 | highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; LCh, inpaint colour, segmentation and guided Laplacian are being ported (P4-68; the shipped fixtures for those modes never clip, so they are validated on clipped probes replayed through the byte-identical shipped code) |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
-| toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); the CPU path (462 ms pooled vs darktable's CPU 78 ms) is being sped up; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); the CPU path is also faster than darktable's CPU (66 ms EIGF / 70 ms guided vs 78 / 74 ms); one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
 | colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
@@ -211,7 +211,7 @@ darktable's per-module times are verified to have actually run, by pixel diffs):
 | Filmic rgb, highlight reconstruction | 2,320 | **158** | 365 (OpenCL) |
 | Base curve | 18 | **0.7** | 18 (OpenCL) |
 | Base curve, exposure fusion | 2,900 | **19.7** | 152 (OpenCL) |
-| toneequal (EIGF) | 462 (being sped up) | **5.3** | 78 (CPU; no OpenCL path) |
+| toneequal (EIGF) | **66** | **5.3** | 78 (CPU; no OpenCL path) |
 | RCD demosaic | **38.5** | — | 43 (CPU) |
 | AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | **11.7** (bit-exact) | 18 (OpenCL) |

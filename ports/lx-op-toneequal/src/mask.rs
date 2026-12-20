@@ -106,6 +106,7 @@ pub fn luminance_mask(
     contrast_boost: f32,
     output: &mut [f32],
 ) -> bool {
+    let _pass = crate::profile::Pass::new("estimator");
     let n = width * height;
     if output.len() < n || input.len() < n * 4 {
         return false;
@@ -116,15 +117,16 @@ pub fn luminance_mask(
     // Rows are independent and every value is a pure function of its own pixel, so a band
     // boundary cannot change a result.
     par_bands_mut(&mut output[..n], width.max(1), 8, |j0, band| {
-        for (r, row) in band.chunks_mut(width.max(1)).enumerate() {
-            let j = j0 + r;
-            if j >= height {
-                break;
+        let start = j0 * width;
+        let pixels = &input[start * 4..(start + band.len()) * 4];
+        if m == method::NORM_2 {
+            for (p, lum) in pixels.chunks_exact(4).zip(band) {
+                let sum = (p[2] * p[2] + p[0] * p[0]) + p[1] * p[1];
+                *lum = linear_contrast(sum.sqrt() * exposure_boost, fulcrum, contrast_boost);
             }
-            for (i, lum) in row.iter_mut().enumerate() {
-                let k = j * width + i;
-                let p = [input[4 * k], input[4 * k + 1], input[4 * k + 2], input[4 * k + 3]];
-                if let Some(raw) = estimator(m, p, exposure_boost) {
+        } else {
+            for (p, lum) in pixels.chunks_exact(4).zip(band) {
+                if let Some(raw) = estimator(m, [p[0], p[1], p[2], p[3]], exposure_boost) {
                     *lum = linear_contrast(raw, fulcrum, contrast_boost);
                 }
             }
@@ -151,7 +153,16 @@ pub fn compute_luminance_mask(
     let quantize_min = crate::exp2(-14.0);
     let quantize_max = 4.0f32;
     let unbuffered = |lum: &mut [f32]| -> Result<(), Error> {
-        if luminance_mask(input, width, height, d.method, d.exposure_boost, 0.0, 1.0, lum) {
+        if luminance_mask(
+            input,
+            width,
+            height,
+            d.method,
+            d.exposure_boost,
+            0.0,
+            1.0,
+            lum,
+        ) {
             Ok(())
         } else {
             Err(Error::NotPorted("luminance estimator outside 0..6"))

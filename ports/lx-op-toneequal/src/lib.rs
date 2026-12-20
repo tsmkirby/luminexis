@@ -29,6 +29,7 @@ pub mod guided;
 pub mod lut;
 pub mod mask;
 mod native;
+mod profile;
 mod gauss;
 
 pub use apply::{apply_toneequalizer, display_luminance_mask, round_half_away};

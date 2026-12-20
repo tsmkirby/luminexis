@@ -53,6 +53,7 @@ pub fn blur(
     min: &[f32; 4],
     max: &[f32; 4],
 ) {
+    let _pass = crate::profile::Pass::new("gaussian");
     if width <= 0 || height <= 0 || ch <= 0 {
         return;
     }
@@ -66,115 +67,98 @@ pub fn blur(
     }
 
     let [a0, a1, a2, a3, b1, b2, coefp, coefn] = params(sigma);
-    let mut temp = vec![0.0f32; n];
 
     // The four-channel vector recurrence and lane zero of the general loop
     // pair each forward term with its feedback term; other general lanes
     // group input and feedback sums separately (gaussian.gimple:2–2339, 2909–3680).
-    for i in 0..wu {
-        let mut xp = [0.0f32; 4];
-        let mut yb = [0.0f32; 4];
-        let mut yp = [0.0f32; 4];
-        for k in 0..cu {
-            xp[k] = clampf(buf[i * cu + k], min[k], max[k]);
-            yb[k] = xp[k] * coefp;
-            yp[k] = yb[k];
-        }
-        for j in 0..hu {
-            let offset = (j * wu + i) * cu;
-            for k in 0..cu {
-                let xc = clampf(buf[offset + k], min[k], max[k]);
-                let yc = if cu == 4 || k == 0 {
-                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
-                } else {
-                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
-                };
-                temp[offset + k] = yc;
-                xp[k] = xc;
-                yb[k] = yp[k];
-                yp[k] = yc;
-            }
-        }
-        let mut xn = [0.0f32; 4];
-        let mut xa = [0.0f32; 4];
-        let mut yn = [0.0f32; 4];
-        let mut ya = [0.0f32; 4];
-        let edge = ((hu - 1) * wu + i) * cu;
-        for k in 0..cu {
-            xn[k] = clampf(buf[edge + k], min[k], max[k]);
-            xa[k] = xn[k];
-            yn[k] = xn[k] * coefn;
-            ya[k] = yn[k];
-        }
-        for j in (0..hu).rev() {
-            let offset = (j * wu + i) * cu;
-            for k in 0..cu {
-                let xc = clampf(buf[offset + k], min[k], max[k]);
-                let yc = if cu == 4 || k == 0 {
-                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
-                } else {
-                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
-                };
-                xa[k] = xn[k];
-                xn[k] = xc;
-                ya[k] = yn[k];
-                yn[k] = yc;
-                temp[offset + k] += yc;
-            }
-        }
-    }
+    let mut transposed = vec![0.0; n];
+    crate::boxfilter::transpose(buf, &mut transposed, wu, hu, cu);
+    let mut vertical = vec![0.0; n];
+    scan(
+        &transposed,
+        &mut vertical,
+        hu,
+        cu,
+        min,
+        max,
+        [a0, a1, a2, a3, b1, b2, coefp, coefn],
+    );
+    crate::boxfilter::transpose(&vertical, &mut transposed, hu, wu, cu);
+    scan(
+        &transposed,
+        &mut buf[..n],
+        wu,
+        cu,
+        min,
+        max,
+        [a0, a1, a2, a3, b1, b2, coefp, coefn],
+    );
+}
 
-    for j in 0..hu {
-        let mut xp = [0.0f32; 4];
-        let mut yb = [0.0f32; 4];
-        let mut yp = [0.0f32; 4];
-        let row0 = j * wu * cu;
-        for k in 0..cu {
-            xp[k] = clampf(temp[row0 + k], min[k], max[k]);
-            yb[k] = xp[k] * coefp;
-            yp[k] = yb[k];
-        }
-        for i in 0..wu {
-            let offset = (j * wu + i) * cu;
+fn scan(
+    input: &[f32],
+    output: &mut [f32],
+    wu: usize,
+    cu: usize,
+    min: &[f32; 4],
+    max: &[f32; 4],
+    coeffs: [f32; 8],
+) {
+    let [a0, a1, a2, a3, b1, b2, coefp, coefn] = coeffs;
+    lx_par::par_bands_mut(output, wu * cu, 8, |start, band| {
+        for (local, row) in band.chunks_exact_mut(wu * cu).enumerate() {
+            let j = start + local;
+            let mut xp = [0.0f32; 4];
+            let mut yb = [0.0f32; 4];
+            let mut yp = [0.0f32; 4];
+            let row0 = j * wu * cu;
             for k in 0..cu {
-                let xc = clampf(temp[offset + k], min[k], max[k]);
-                let yc = if cu == 4 || k == 0 {
-                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
-                } else {
-                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
-                };
-                buf[offset + k] = yc;
-                xp[k] = xc;
-                yb[k] = yp[k];
-                yp[k] = yc;
+                xp[k] = clampf(input[row0 + k], min[k], max[k]);
+                yb[k] = xp[k] * coefp;
+                yp[k] = yb[k];
             }
-        }
-        let mut xn = [0.0f32; 4];
-        let mut xa = [0.0f32; 4];
-        let mut yn = [0.0f32; 4];
-        let mut ya = [0.0f32; 4];
-        let edge = ((j + 1) * wu - 1) * cu;
-        for k in 0..cu {
-            xn[k] = clampf(temp[edge + k], min[k], max[k]);
-            xa[k] = xn[k];
-            yn[k] = xn[k] * coefn;
-            ya[k] = yn[k];
-        }
-        for i in (0..wu).rev() {
-            let offset = (j * wu + i) * cu;
+            for i in 0..wu {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(input[offset + k], min[k], max[k]);
+                    let yc = if cu == 4 || k == 0 {
+                        (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
+                    } else {
+                        (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
+                    };
+                    row[i * cu + k] = yc;
+                    xp[k] = xc;
+                    yb[k] = yp[k];
+                    yp[k] = yc;
+                }
+            }
+            let mut xn = [0.0f32; 4];
+            let mut xa = [0.0f32; 4];
+            let mut yn = [0.0f32; 4];
+            let mut ya = [0.0f32; 4];
+            let edge = ((j + 1) * wu - 1) * cu;
             for k in 0..cu {
-                let xc = clampf(temp[offset + k], min[k], max[k]);
-                let yc = if cu == 4 || k == 0 {
-                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
-                } else {
-                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
-                };
+                xn[k] = clampf(input[edge + k], min[k], max[k]);
                 xa[k] = xn[k];
-                xn[k] = xc;
+                yn[k] = xn[k] * coefn;
                 ya[k] = yn[k];
-                yn[k] = yc;
-                buf[offset + k] += yc;
+            }
+            for i in (0..wu).rev() {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(input[offset + k], min[k], max[k]);
+                    let yc = if cu == 4 || k == 0 {
+                        (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
+                    } else {
+                        (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
+                    };
+                    xa[k] = xn[k];
+                    xn[k] = xc;
+                    ya[k] = yn[k];
+                    yn[k] = yc;
+                    row[i * cu + k] += yc;
+                }
             }
         }
-    }
+    });
 }

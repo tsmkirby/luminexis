@@ -106,3 +106,50 @@ The GPU stage keeps its existing iop order (24.0, after exposure and before colo
 lx-pipe 44/44 (+3 ignored timing harnesses); toneequal 11/11. Gate is 0 abs / 0 ULP over 22 fixtures (GPU dispatch
 confirmed in eval_toneequal). gpu_bench stage GPU p50, full res, details 4/2/1: M10 5.263/5.617/6.199 ms, D750
 5.862 (d2)/5.906 (d1), Z6 II 5.412/6.432/5.934, R6 4.672/5.143/5.959. darktable best (CPU) M10 78 / 74 ms.
+
+## CPU speed (Sol)
+
+### Profiling and changes
+
+Instrumented the existing synthetic benchmark at 5976x3984 (radius 148, method 4, one iteration, zero quantization). LX_TONEEQUAL_PROFILE=1 prints per-call elapsed milliseconds, including nested statistics and filters. Each figure below is the median of five runs after one warmup. Total includes allocation, iteration control, and temporary release; statistics are inclusive of the nested box/Gaussian timing. The benchmark originally timed GUIDED (2), so the pre-edit per-pass profile is for GUIDED and EIGF; AVG_GUIDED (1) was added during optimization. Owner's earlier pooled totals were 462 / 401 ms.
+
+| Pass | GUIDED before / after pooled ms | GUIDED before / after 1 ms | EIGF before / after pooled ms | EIGF before / after 1 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Estimator | 10.19 / 9.75 | 43.00 / 32.13 | 9.74 / 9.50 | 43.11 / 36.97 |
+| Downscale | 11.37 / 1.18 | 11.25 / 4.23 | 11.34 / 1.10 | 11.01 / 3.79 |
+| Quantizer (zero) | 0.81 / skipped | 0.81 / skipped | skipped | skipped |
+| First box | 18.33 / 7.14 | 28.46 / 26.50 | - | - |
+| Gaussian | - | - | 25.92 / 5.89 | 26.71 / 38.47 |
+| Statistics inclusive | 25.93 / 11.29 | 36.19 / 34.12 | 28.70 / 10.24 | 29.53 / 42.54 |
+| Second box | 14.11 / 3.40 | 20.66 / 15.73 | - | - |
+| Upscale | 196.38 / 7.82 | 198.20 / 73.22 | 197.70 / 7.18 | 196.82 / 73.97 |
+| Blend | 12.55 / 6.39 | 13.25 / 15.57 | 96.15 / 7.48 | 94.79 / 98.09 |
+| LUT apply | 19.68 / 20.04 | 174.09 / 153.06 | 20.24 / 20.17 | 174.82 / 170.35 |
+| Total p50 | 300.16 / 71.66 | 502.52 / 337.57 | 373.73 / 68.03 | 556.73 / 436.07 |
+
+There is one diffusion iteration in these benchmark configurations. Its constituent passes are shown above; there is no intermediate blend in the single-iteration guided path. AVG_GUIDED final pooled / single pass medians: estimator 9.28 / 33.07; downscale 1.33 / 3.60; first box 6.93 / 25.75; statistics inclusive 10.93 / 33.43; second box 3.29 / 15.62; upscale 7.31 / 74.47; geomean blend 6.72 / 59.93; LUT 20.22 / 152.98. Total 72.50 / 388.96 ms.
+
+- Pass 1: banded resampling with cached horizontal weights, independent quantizer and blends; intersect physical bands with the 32 virtual chunks for the exact packed/scalar tails. Reduced EIGF / GUIDED pooled p50 to 89.32 / 104.83 ms.
+- Pass 2: parallel blocked transposes for box and Gaussian; Gaussian scans share the unchanged forward/backward recurrence on contiguous independent lines. EIGF / GUIDED 70.55 / 75.68 ms.
+- Pass 3: banded statistic packing, specialized default estimator loop, contiguous LUT input/output iteration; EIGF / GUIDED / AVG_GUIDED 69.57 / 72.96 / 72.96 ms.
+- Final: specialize resampling channel counts, reuse Gaussian transpose allocation, omit unused full-resolution mask and unused AV lanes on unquantized EIGF, alias the downscaled image for zero quantization in guided. Keep min/max bound reductions serial in their original order. No fast-math, FMA, change to the reciprocal/root tables, or changes to tests/tolerances.
+
+### Full-resolution Leica capture
+
+The benchmark now accepts a third argument, a read-only little-endian RGBA f32 capture. With the saved M10 input used by the GPU timing harness and the +1 EV deep blacks/blacks/shadows parameters from the darktable timing, final p50 (min) ms:
+
+| configuration | 32 workers | LX_THREADS=1 | darktable CPU p50 |
+| --- | ---: | ---: | ---: |
+| NONE | 33.08 (32.55) | 217.12 (203.02) | - |
+| GUIDED (2) | 72.59 (70.24) | 359.52 (341.81) | 74 |
+| AVG_GUIDED (1) | 72.10 (70.99) | 390.55 (386.26) | 74 target |
+| EIGF (4) | 69.78 (66.62) | 405.27 (396.06) | 78 |
+
+The 74 ms darktable measurement is GUIDED (2), as established in P4-67-dt-timing.md. Both guided variants meet that target. Serial Gaussian is slower with staging; overall single-worker time improves on the comparable pre-edit synthetic benchmarks. The timing margin for guided is small and varies by run; LUT application and memory traffic remain substantial. Logs in the crate target directory (speed-before-*, speed-pass1/2/3-pool, speed-final-*, speed-final-real-*). PowerShell's stderr redirection reports NativeCommandError for timing messages; the benchmark completed the printed cases.
+
+Reproduce from repository root with `cargo run --release --offline --manifest-path ports/lx-op-toneequal/Cargo.toml --example bench -- 5976 3984 ports/fixtures/filmicrgb/leica_m10__enable_highlight_reconstruction-1_full.in.f32`. Enable profiling via LX_TONEEQUAL_PROFILE=1 and repeat with LX_THREADS=1 and unset.
+
+
+### Final gates
+
+Final release offline toneequal suite with LX_THREADS=1 and unset: 11/11 passed in each mode, exit 0. Oracle 4/4, oracle_pixels 3/3, residual 1/1, stability 1/1, thread_invariance 2/2. The existing exact fixture and LUT gates are unchanged. From luminexis/, cargo test -p lx-pipe --release --offline --test toneequal_twin: 2 passed, 1 ignored timing harness, exit 0 (22 fixtures, 0 abs / 0 ULP). No git commands, changes to highlights source, GUI windows, or original photograph writes.

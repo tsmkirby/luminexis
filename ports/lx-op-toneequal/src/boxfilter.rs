@@ -46,7 +46,14 @@ use lx_par::par_bands_mut;
 ///
 /// `ch` is 1, 2 or 4 (`BOX:605-630`); `iterations` is the outer repeat count. The source's Kahan
 /// variants (`ch | BOXFILTER_KAHAN_SUM`) are not reachable from toneequal and are not ported.
-pub fn box_mean(buf: &mut [f32], height: usize, width: usize, ch: usize, radius: usize, iterations: u32) {
+pub fn box_mean(
+    buf: &mut [f32],
+    height: usize,
+    width: usize,
+    ch: usize,
+    radius: usize,
+    iterations: u32,
+) {
     if !matches!(ch, 1 | 2 | 4) || width == 0 || height == 0 {
         return;
     }
@@ -70,7 +77,14 @@ fn store_scaled(out: &mut [f32], acc: &[f32; 4], hits: usize, ch: usize) {
 }
 
 /// `_blur_horizontal` (`BOX:185-239`) over one row of `width` pixels and `ch` lanes.
-fn blur_horizontal(buf: &[f32], width: usize, radius: usize, ch: usize, scratch: &mut [f32], out: &mut [f32]) {
+fn blur_horizontal(
+    buf: &[f32],
+    width: usize,
+    radius: usize,
+    ch: usize,
+    scratch: &mut [f32],
+    out: &mut [f32],
+) {
     let mut l = [0.0f32; 4];
     let mut hits: usize = 0;
     let wide = radius.min(width);
@@ -218,13 +232,7 @@ fn vertical_pass(buf: &mut [f32], height: usize, width: usize, ch: usize, radius
     let stride = width * ch;
     // Column-major staging: `colmajor[(x * height + y) * ch + c]`.
     let mut colmajor = vec![0.0f32; stride * height];
-    for y in 0..height {
-        for x in 0..width {
-            for c in 0..ch {
-                colmajor[(x * height + y) * ch + c] = buf[y * stride + x * ch + c];
-            }
-        }
-    }
+    transpose(buf, &mut colmajor, width, height, ch);
     let line = height * ch;
     // One column is `line` floats, so the group size is `line` and a band is a run of whole
     // columns. Every column's accumulator is its own, so a band boundary cannot change a value.
@@ -233,11 +241,24 @@ fn vertical_pass(buf: &mut [f32], height: usize, width: usize, ch: usize, radius
             blur_vertical(seg, height, ch, radius);
         }
     });
-    for y in 0..height {
-        for x in 0..width {
-            for c in 0..ch {
-                buf[y * stride + x * ch + c] = colmajor[(x * height + y) * ch + c];
+    transpose(&colmajor, buf, height, width, ch);
+}
+
+/// Blocked transpose of interleaved pixels. Each worker owns whole output columns.
+pub(crate) fn transpose(input: &[f32], output: &mut [f32], width: usize, height: usize, ch: usize) {
+    let line = height * ch;
+    par_bands_mut(&mut output[..width * line], line, 8, |start, band| {
+        let columns = band.len() / line;
+        for x0 in (0..columns).step_by(16) {
+            for y0 in (0..height).step_by(32) {
+                for x in x0..(x0 + 16).min(columns) {
+                    for y in y0..(y0 + 32).min(height) {
+                        let src = (y * width + start + x) * ch;
+                        let dst = (x * height + y) * ch;
+                        band[dst..dst + ch].copy_from_slice(&input[src..src + ch]);
+                    }
+                }
             }
         }
-    }
+    });
 }
