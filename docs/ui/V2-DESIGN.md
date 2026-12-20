@@ -204,3 +204,4 @@ See [P5-14 result](../tasks/P5-14-result.md) for the measured gates.
 - **Presentation only:** reordering changes only the display. Processing order is darktable's fixed pipeline order and
   is never affected (see "Panel order is presentation only" above).
 - **Feel:** dragging must feel instant (premium UX). Never reflow the photo canvas while dragging.
+- **Live wheel exception (owner, 2026-12-20):** the Live wheel card stays fixed at the top of the inspector as its anchor. Only the module cards below it reorder.
