@@ -448,6 +448,7 @@ macro_rules! register_families {
 register_families! {
     dng,
     panasonic,
+    raf,
 }
 
 pub fn open<'a>(
