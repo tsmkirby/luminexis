@@ -22,7 +22,7 @@ Neither is the default.
 | Denoise | both: darktable's profiled denoise and AI denoise, as two options |
 | Local contrast | darktable's, ported exactly; CPU and GPU already beat darktable's best |
 | Soft proof and gamut warning | darktable's, ported exactly, with an interactive GPU preview |
-| Masks and local adjustments | GreyCard's masks, as local adjustment layers (see `MASKS.md`). darktable's AI segmentation is not used, because it isn't intuitive. |
+| Masks and local adjustments | Local adjustment layers carrying **GreyCard's masks and darktable's drawn and parametric masks** (ported exactly). darktable's AI segmentation is not used, because it isn't intuitive. See `MASKS.md`. |
 
 **To weigh:** both projects implement these, and each needs a side-by-side comparison.
 

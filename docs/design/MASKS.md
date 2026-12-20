@@ -4,8 +4,13 @@ Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: 
 **Confirmed (owner, 2026-12-20):**
 - Masks use **GreyCard's implementation, as local adjustment layers**.
 - **darktable's AI segmentation is not used**, because its implementation isn't intuitive.
-- darktable's drawn, parametric and raster masks are not ported for the LUMINEXIS interface either. GreyCard's linear,
-  radial, brush, luminance and colour masks cover them.
+- **darktable's drawn and parametric masks are included** (owner correction, 2026-12-20), ported exactly as mask types
+  inside the same local adjustment layers, alongside GreyCard's mask kinds:
+  - drawn shapes: path, brush, circle, ellipse and gradient, with feathering;
+  - parametric ranges on darktable's channels, with feathering and the details mask;
+  - combining them with darktable's mask operations.
+- darktable's **raster masks** (reusing another module's mask) are undecided. In the layer model they could become
+  "reuse this layer's mask".
 
 ## What we lift (BORROW-GC)
 - **Mask geometry and composition** (`greycard-edit/src/mask.rs`, `brush.rs`):
