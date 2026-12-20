@@ -9,7 +9,8 @@ use lx_op_exposure::Data as Exposure;
 use lx_op_sigmoid::{Data as Sigmoid, Params as SigmoidParams};
 use lx_pipe::gpu::{ErrorStats, GpuPipe, compare_display};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState, WbPreset};
-use slint::SharedPixelBuffer;
+use slint::{Rgba8Pixel, SharedPixelBuffer};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -20,7 +21,7 @@ pub struct PhotoFrame {
     pub w: u32,
     pub h: u32,
     linear: OnceLock<Arc<ImageF32>>,
-    source: Option<(Arc<ImageF32>, Exposure, Sigmoid)>,
+    source: Option<(Arc<ImageF32>, Option<(Exposure, Sigmoid)>, lx_grade::GradeV1)>,
 }
 
 impl PhotoFrame {
@@ -33,13 +34,17 @@ impl PhotoFrame {
         }
     }
 
-    fn gpu(source: Arc<ImageF32>, exposure: Exposure, sigmoid: Sigmoid) -> Self {
+    fn gpu(source: Arc<ImageF32>, exposure: Exposure, sigmoid: Sigmoid, grade: lx_grade::GradeV1) -> Self {
         Self {
             w: source.w,
             h: source.h,
             linear: OnceLock::new(),
-            source: Some((source, exposure, sigmoid)),
+            source: Some((source, Some((exposure, sigmoid)), grade)),
         }
+    }
+
+    fn mapped(source: Arc<ImageF32>, grade: lx_grade::GradeV1) -> Self {
+        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)) }
     }
 
     pub(crate) fn rgb(&self, at: (u32, u32)) -> [f32; 3] {
@@ -47,30 +52,39 @@ impl PhotoFrame {
             let p = crate::photo::pixel(image, at);
             return [p[0], p[1], p[2]];
         }
-        let (source, exposure, sigmoid) = self.source.as_ref().expect("GPU photo source");
+        let (source, mapper, grade) = self.source.as_ref().expect("GPU photo source");
         let offset = (at.1 as usize * self.w as usize + at.0 as usize) * 4;
         let mut exposed = [0.0; 4];
         let mut mapped = [0.0; 4];
-        lx_op_exposure::process(
-            exposure,
-            &source.data[offset..offset + 4],
-            1,
-            4,
-            &mut exposed,
-        );
-        lx_op_sigmoid::process(sigmoid, &exposed, 1, &mut mapped);
-        [mapped[0], mapped[1], mapped[2]]
+        if let Some((exposure, sigmoid)) = mapper {
+            lx_op_exposure::process(exposure, &source.data[offset..offset + 4], 1, 4, &mut exposed);
+            lx_op_sigmoid::process(sigmoid, &exposed, 1, &mut mapped);
+        } else {
+            mapped.copy_from_slice(&source.data[offset..offset + 4]);
+        }
+        lx_grade::process(&mapped, &mut exposed, grade);
+        [exposed[0], exposed[1], exposed[2]]
     }
 
     pub(crate) fn linear(&self) -> Arc<ImageF32> {
         self.linear
             .get_or_init(|| {
-                let (source, exposure, sigmoid) = self.source.as_ref().expect("GPU photo source");
+                let (source, mapper, grade) = self.source.as_ref().expect("GPU photo source");
+                if mapper.is_none() {
+                    let mut data = vec![0.0; source.data.len()];
+                    lx_grade::process(&source.data, &mut data, grade);
+                    return Arc::new(ImageF32 { w: source.w, h: source.h, channels: 4, data });
+                }
+                let (exposure, sigmoid) = mapper.as_ref().unwrap();
                 let mut exposed = vec![0.0; source.data.len()];
                 let mut mapped = vec![0.0; source.data.len()];
                 let pixels = source.data.len() / 4;
                 lx_op_exposure::process(exposure, &source.data, pixels, 4, &mut exposed);
                 lx_op_sigmoid::process(sigmoid, &exposed, pixels, &mut mapped);
+                if !grade.is_identity() {
+                    lx_grade::process(&mapped, &mut exposed, grade);
+                    mapped = exposed;
+                }
                 Arc::new(ImageF32 {
                     w: source.w,
                     h: source.h,
@@ -99,10 +113,26 @@ struct Prefix {
     checked: bool,
 }
 
+#[derive(PartialEq)]
+struct MappedKey {
+    fit: FitBounds,
+    character: RenderingCharacter,
+    writes: Vec<lx_semantic::NativeWrite>,
+    modules: Vec<&'static str>,
+}
+
+impl MappedKey {
+    fn new(state: &SemanticState, fit: FitBounds) -> Self {
+        Self { fit, character: state.character(), writes: state.compose_all(), modules: state.required_modules() }
+    }
+}
+
 pub(super) struct Hybrid {
     enabled: bool,
+    gpu_fault: Option<String>,
     pipe: Option<GpuPipe>,
     prefix: Option<Prefix>,
+    mapped: Option<(MappedKey, Arc<ImageF32>)>,
     incompatible_split: bool,
     taps: u64,
     uploads: u64,
@@ -114,8 +144,10 @@ impl Hybrid {
     pub(super) fn new() -> Self {
         Self {
             enabled: std::env::var("LX_GPU").as_deref() != Ok("off"),
+            gpu_fault: None,
             pipe: None,
             prefix: None,
+            mapped: None,
             incompatible_split: false,
             taps: 0,
             uploads: 0,
@@ -126,6 +158,7 @@ impl Hybrid {
 
     pub(super) fn reset_image(&mut self) {
         self.prefix = None;
+        self.mapped = None;
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
@@ -140,9 +173,17 @@ impl Hybrid {
         lut: &EncodeLut,
         fit: FitBounds,
     ) -> Result<Frame, String> {
+        if let Some(error) = &self.gpu_fault {
+            return Err(error.clone());
+        }
         let start = Instant::now();
+        let grade = state.live_grade();
+        let mapped_key = (!grade.is_identity() && self.enabled).then(|| MappedKey::new(state, fit));
+        if let Some((_, source)) = self.mapped.as_ref().filter(|(key, _)| Some(key) == mapped_key.as_ref()) {
+            return self.render_mapped(q, source.clone(), grade, start);
+        }
         let mut bridge = None;
-        if self.enabled && state.live_grade().is_identity() {
+        if self.enabled {
             let history = engine.history(id).map_err(|err| err.to_string())?;
             let enabled = enabled_modules(&history);
             let flip = engine
@@ -189,35 +230,87 @@ impl Hybrid {
                 }
             }
             if eligible && self.prefix.as_ref().is_some_and(|p| p.source.is_ok()) {
-                match self.gpu_frame(engine, id, state, q, lut, &enabled, &mut bridge) {
-                    Ok(mut frame) => {
-                        frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
-                        return Ok(frame);
-                    }
-                    Err(err) => {
-                        eprintln!("rev={} path=bridge reason={err}", q.rev);
-                        if let Some(prefix) = self.prefix.as_mut() {
-                            prefix.source = Err(err);
+                if self.ensure_pipe()? {
+                    match self.gpu_frame(engine, id, state, q, lut, &enabled, &mut bridge) {
+                        Ok(Some(mut frame)) => {
+                            frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
+                            frame.info.render_ms = frame.render_ms;
+                            return Ok(frame);
                         }
+                        Ok(None) => {
+                            if let Some(prefix) = self.prefix.as_mut() {
+                                prefix.source = Err("early GPU split rejected".into());
+                            }
+                        }
+                        Err(err) => return self.stop_gpu(err),
                     }
                 }
             }
         }
+        // Some imported histories cannot use the early exposure/sigmoid
+        // split. Their bridge output is already linear Rec.2020, so retain
+        // that mapped checkpoint and run only the native GPU grade suffix.
+        if let Some(key) = mapped_key.filter(|_| self.enabled) {
+            if self.ensure_pipe()? {
+                let image = match bridge.take() {
+                    Some(image) => image,
+                    None => render_at_fit(engine, id, fit)?,
+                };
+                let source = Arc::new(image);
+                if let Err(err) = self.pipe.as_mut().unwrap().upload_mapped_image(&source) {
+                    return self.stop_gpu(err.to_string());
+                }
+                self.uploads += 1;
+                if let Some(prefix) = self.prefix.as_mut() {
+                    prefix.uploaded = false;
+                }
+                self.mapped = Some((key, source.clone()));
+                return self.render_mapped(q, source, grade, start);
+            }
+        }
         let image = match bridge {
-            Some(image) => image,
-            None => render_graded(engine, id, state, fit)?,
+            Some(image) if state.live_grade().is_identity() => image,
+            _ => render_graded(engine, id, state, fit)?,
         };
         let encoded = encode_frame(&image, lut);
+        let render_ms = start.elapsed().as_secs_f64() * 1e3;
         Ok(Frame {
             rev: q.rev,
             full: q.full,
             px: (image.w, image.h),
             pixels: encoded.pixels,
-            render_ms: start.elapsed().as_secs_f64() * 1e3,
+            render_ms,
             hash: encoded.hash,
             photo: Arc::new(PhotoFrame::bridge(image)),
-            info: self.info(RenderPath::Bridge, 0),
+            info: FrameInfo { render_ms, ..self.info(RenderPath::Bridge, 0) },
         })
+    }
+
+    fn render_mapped(&mut self, q: RenderReq, source: Arc<ImageF32>, grade: lx_grade::GradeV1, start: Instant) -> Result<Frame, String> {
+        self.pipe.as_mut().unwrap().set_grade(grade);
+        let mut frame = match self.finish_gpu_frame(q, Arc::new(PhotoFrame::mapped(source, grade))) {
+            Ok(frame) => frame,
+            Err(err) => return self.stop_gpu(err),
+        };
+        frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
+        frame.info.render_ms = frame.render_ms;
+        Ok(frame)
+    }
+
+    fn ensure_pipe(&mut self) -> Result<bool, String> {
+        if self.pipe.is_none() {
+            match GpuPipe::new() {
+                Ok(pipe) => self.pipe = Some(pipe),
+                Err(lx_pipe::gpu::GpuError::NoAdapter) => self.enabled = false,
+                Err(err) => return self.stop_gpu(err.to_string()),
+            }
+        }
+        Ok(self.enabled)
+    }
+
+    fn stop_gpu<T>(&mut self, error: String) -> Result<T, String> {
+        self.gpu_fault = Some(error.clone());
+        Err(error)
     }
 
     fn info(&self, path: RenderPath, readback_bytes: u64) -> FrameInfo {
@@ -228,6 +321,7 @@ impl Hybrid {
             readback_bytes,
             gpu_resident_bytes: self.gpu_resident_bytes,
             gpu_peak_bytes: self.gpu_peak_bytes,
+            ..FrameInfo::default()
         }
     }
 
@@ -240,16 +334,17 @@ impl Hybrid {
         lut: &EncodeLut,
         enabled: &[&str],
         bridge: &mut Option<ImageF32>,
-    ) -> Result<Frame, String> {
-        let exposure = exposure_data(engine, id, enabled.contains(&"exposure"))?;
+    ) -> Result<Option<Frame>, String> {
+        let exposure = match exposure_data(engine, id, enabled.contains(&"exposure")) {
+            Ok(data) => data,
+            Err(err) => { eprintln!("early GPU split rejected: {err}"); return Ok(None); }
+        };
         let sigmoid = sigmoid_data(state);
         let prefix = self.prefix.as_mut().expect("prefix prepared");
         let source = prefix.source.as_ref().map_err(Clone::clone)?.clone();
-        if self.pipe.is_none() {
-            self.pipe = Some(GpuPipe::new().map_err(|e| e.to_string())?);
-        }
         let pipe = self.pipe.as_mut().expect("GPU initialized");
         if !prefix.uploaded {
+            self.mapped = None;
             pipe.upload_image(&source).map_err(|e| e.to_string())?;
             let memory = pipe.memory();
             self.gpu_resident_bytes = memory.pool_bytes + memory.auxiliary_bytes;
@@ -257,36 +352,89 @@ impl Hybrid {
             prefix.uploaded = true;
             self.uploads += 1;
         }
-        let bytes = render_suffix(pipe, &exposure, &sigmoid)?;
+        let grade = state.live_grade();
+        pipe.set_exposure(&exposure).map_err(|e| e.to_string())?;
+        pipe.set_sigmoid(&sigmoid);
         if !prefix.checked {
+            // Qualify the existing bridge split at identity even when the
+            // first request at this size already has an active Live grade.
+            pipe.set_grade(lx_grade::GradeV1::default());
+            pipe.run().map_err(|e| e.to_string())?;
+            let bytes = pipe.read_display().map_err(|e| e.to_string())?;
             let reference = bridge.insert(render_at_fit(engine, id, prefix.key.fit)?);
             if (reference.w, reference.h) != (source.w, source.h) {
-                return Err("GPU and bridge Fit geometry differ".into());
+                eprintln!("GPU and bridge Fit geometry differ");
+                return Ok(None);
             }
             let encoded = encode_frame(reference, lut);
             let errors = compare_display(encoded.pixels.as_bytes(), &bytes);
             errors.log("app split qualification");
             if bytes.len() != encoded.pixels.as_bytes().len() || !passes_display_gate(&errors) {
-                return Err("GPU and bridge display exceed the approved gate".into());
+                eprintln!("GPU and bridge display exceed the approved gate");
+                return Ok(None);
             }
             prefix.checked = true;
         }
-        let mut pixels = SharedPixelBuffer::new(source.w, source.h);
-        pixels.make_mut_bytes().copy_from_slice(&bytes);
-        let hash = bytes.iter().fold(0xcbf29ce484222325_u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
+        pipe.set_grade(grade);
+        self.finish_gpu_frame(q, Arc::new(PhotoFrame::gpu(source, exposure, sigmoid, grade))).map(Some)
+    }
+
+    fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>) -> Result<Frame, String> {
+        let pipe = self.pipe.as_mut().expect("GPU initialized");
+        let gpu_start = Instant::now();
+        let report = pipe.run().map_err(|e| e.to_string())?;
+        let gpu_ms = gpu_start.elapsed().as_secs_f64() * 1e3;
+        let copy_start = Instant::now();
+        let pixels = pipe.with_display_readback(|bytes| {
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(bytes, photo.w, photo.h)
+        }).map_err(|e| e.to_string())?;
+        let readback_ms = copy_start.elapsed().as_secs_f64() * 1e3;
+        let hash_start = Instant::now();
+        let hash = display_hash(pixels.as_bytes());
+        let hash_ms = hash_start.elapsed().as_secs_f64() * 1e3;
+        let memory = pipe.memory();
+        self.gpu_resident_bytes = memory.pool_bytes + memory.auxiliary_bytes;
+        self.gpu_peak_bytes = memory.peak_pool_bytes + memory.auxiliary_bytes;
+        let info = FrameInfo {
+            gpu_ms,
+            gpu_stage_ms: report.gpu_total.map(|d| d.as_secs_f64() * 1e3),
+            grade_stage_ms: report.stage_gpu.iter().find(|(stage, _)| *stage == lx_pipe::gpu::Stage::Grade).map(|(_, d)| d.as_secs_f64() * 1e3),
+            readback_ms,
+            hash_ms,
+            ..self.info(RenderPath::Gpu, pixels.as_bytes().len() as u64)
+        };
         Ok(Frame {
             rev: q.rev,
             full: q.full,
-            px: (source.w, source.h),
+            px: (photo.w, photo.h),
             pixels,
             render_ms: 0.0,
             hash,
-            photo: Arc::new(PhotoFrame::gpu(source, exposure, sigmoid)),
-            info: self.info(RenderPath::Gpu, bytes.len() as u64),
+            photo,
+            info,
         })
     }
+}
+
+/// A fixed block decomposition preserves the fingerprint regardless of the
+/// number of workers available. Full-res frames can hash on the port pool.
+fn display_hash(bytes: &[u8]) -> u64 {
+    const BLOCK: usize = 1024 * 1024;
+    let mut hashes = vec![0u64; bytes.len().div_ceil(BLOCK)];
+    lx_par::par_bands_mut(&mut hashes, 1, 8, |start, band| {
+        for (i, hash) in band.iter_mut().enumerate() {
+            let offset = (start + i) * BLOCK;
+            let mut hasher = DefaultHasher::new();
+            hasher.write(&bytes[offset..(offset + BLOCK).min(bytes.len())]);
+            *hash = hasher.finish();
+        }
+    });
+    let mut hasher = DefaultHasher::new();
+    hasher.write_usize(bytes.len());
+    for hash in hashes {
+        hasher.write_u64(hash);
+    }
+    hasher.finish()
 }
 
 /// Apply native grade to the linear working pixels immediately before colorout.
@@ -502,17 +650,6 @@ fn sigmoid_data(state: &SemanticState) -> Sigmoid {
     })
 }
 
-fn render_suffix(
-    pipe: &mut GpuPipe,
-    exposure: &Exposure,
-    sigmoid: &Sigmoid,
-) -> Result<Vec<u8>, String> {
-    pipe.set_exposure(exposure).map_err(|e| e.to_string())?;
-    pipe.set_sigmoid(sigmoid);
-    pipe.run().map_err(|e| e.to_string())?;
-    pipe.read_display().map_err(|e| e.to_string())
-}
-
 fn passes_display_gate(diff: &ErrorStats) -> bool {
     diff.max_abs <= 1.0 && diff.p999 == 0.0 && diff.de_max_x100 <= 0.5 && diff.de_p999_x100 <= 0.1
 }
@@ -520,6 +657,66 @@ fn passes_display_gate(diff: &ErrorStats) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_checkpoint_is_keyed_by_upstream_edits() {
+        let mut state = SemanticState::default();
+        let initial = MappedKey::new(&state, (1600, 1600));
+        let mut grade = lx_grade::GradeV1::default();
+        grade.handles[0].radius = 0.5;
+        state.set_live_grade(grade);
+        assert!(initial == MappedKey::new(&state, (1600, 1600)));
+        assert!(initial != MappedKey::new(&state, (6016, 6016)));
+        state.set(ControlId::Exposure, 0.5);
+        assert!(initial != MappedKey::new(&state, (1600, 1600)));
+    }
+
+    #[test]
+    fn mapped_inspector_and_materialized_image_include_grade() {
+        let source = Arc::new(ImageF32::new(1, 1, 4, vec![0.1, 0.1, 0.1, 0.0]).unwrap());
+        let mut grade = lx_grade::GradeV1::default();
+        grade.handles[1].radius = 0.5;
+        let frame = PhotoFrame::mapped(source.clone(), grade);
+        let rgb = frame.rgb((0, 0));
+        assert_ne!(rgb, [0.1; 3]);
+        assert_eq!(rgb, frame.linear().data[..3]);
+        assert_eq!(source.data, [0.1, 0.1, 0.1, 0.0]);
+    }
+
+    #[test]
+    #[ignore = "explicit offscreen synthetic presentation timing; tiny before Fit and full"]
+    fn mapped_gpu_software_presentation() {
+        let (w, h) = match std::env::var("LX_GRADE_GPU_SIZE").as_deref() {
+            Ok("fit") => (1600, 1069),
+            Ok("full") => (6016, 4021),
+            _ => (8, 8),
+        };
+        let data = (0..w*h).flat_map(|i| {
+            let x = 0.01 + (i % 64) as f32 / 100.0;
+            [x, x * 0.8, x * 0.6, 0.0]
+        }).collect();
+        let source = Arc::new(ImageF32::new(w, h, 4, data).unwrap());
+        let mut hybrid = Hybrid::new();
+        assert!(hybrid.ensure_pipe().unwrap());
+        hybrid.pipe.as_mut().unwrap().upload_mapped_image(&source).unwrap();
+        let mut headless = crate::headless::Headless::new().unwrap();
+        headless.ui.set_has_image(true);
+        headless.ui.set_photo_width(w as i32);
+        headless.ui.set_photo_height(h as i32);
+        let mut grade = lx_grade::GradeV1::default();
+        for (rev, hue) in [90.0, 120.0, 150.0, 180.0, 210.0, 240.0].into_iter().enumerate() {
+            grade.handles[0].hue = hue;
+            grade.handles[0].radius = 0.5;
+            let start = Instant::now();
+            let frame = hybrid.render_mapped(RenderReq { rev: rev as u64, full: false }, source.clone(), grade, start).unwrap();
+            let image_start = Instant::now();
+            headless.ui.set_canvas_image(slint::Image::from_rgba8(frame.pixels));
+            let image_ms = image_start.elapsed();
+            let repaint_start = Instant::now();
+            headless.repaint();
+            eprintln!("synthetic app {w}x{h} hue={hue}: {:?}, handoff {image_ms:?}, repaint {:?}, total {:?}", frame.info, repaint_start.elapsed(), start.elapsed());
+        }
+    }
 
     #[test]
     fn flip_orientation_uses_darktable_input_axis_bits() {

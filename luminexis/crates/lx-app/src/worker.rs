@@ -106,6 +106,14 @@ pub struct FrameInfo {
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
     pub readback_bytes: u64,
+    pub gpu_ms: f64,
+    pub gpu_stage_ms: Option<f64>,
+    pub grade_stage_ms: Option<f64>,
+    pub readback_ms: f64,
+    pub hash_ms: f64,
+    pub render_ms: f64,
+    pub image_handoff_ms: f64,
+    pub ui_ms: f64,
 }
 
 pub enum Msg {

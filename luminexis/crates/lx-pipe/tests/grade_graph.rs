@@ -35,6 +35,41 @@ fn grade_persistent_graph_gpu_gate() {
 }
 
 #[test]
+#[ignore = "explicit tiny GPU gate for the app's mapped checkpoint"]
+fn mapped_grade_gpu_gate() {
+    let (w, h) = match std::env::var("LX_GRADE_GPU_SIZE").as_deref() {
+        Ok("fit") => (1600, 1069),
+        Ok("full") => (6016, 4021),
+        _ => (8, 8),
+    };
+    let data: Vec<f32> = (0..w * h).flat_map(|i| {
+        let x = 0.01 + (i % 64) as f32 / 100.0;
+        [x, x * 0.8, x * 0.6, 0.0]
+    }).collect();
+    let image = lx_core::ImageF32::new(w, h, 4, data).unwrap();
+    let mut pipe = GpuPipe::new().unwrap();
+    pipe.upload_mapped_image(&image).unwrap();
+    let mut grade = GradeV1::default();
+    for radius in [0.0, 0.5, 1.0, 0.0] {
+        let start = std::time::Instant::now();
+        grade.handles[1] = Handle { hue: 90.0, radius, luminance: 0.0 };
+        pipe.set_grade(grade);
+        let report = pipe.run().unwrap();
+        let ready = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut display = vec![0; image.data.len()];
+        pipe.read_display_into(&mut display).unwrap();
+        eprintln!("mapped {w}x{h} radius={radius}: GPU ready {ready:?}, GPU {:?}, readback {:?}", report.gpu_total, start.elapsed());
+        let mut linear = vec![0.0; image.data.len()];
+        lx_grade::process(&image.data, &mut linear, &grade);
+        let mut expected = vec![0; image.data.len()];
+        encode_rgba8(&linear, &EncodeLut::new(), &mut expected);
+        assert!(display.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1));
+        assert_eq!(pipe.uploads(), 1);
+    }
+}
+
+#[test]
 #[ignore = "explicit resident latency probe; run tiny, then fit, then full"]
 fn grade_resident_latency() {
     use std::time::Instant;

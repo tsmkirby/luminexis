@@ -210,6 +210,7 @@ pub struct GpuPipe {
     disp_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
+    display_readback: Option<wgpu::Buffer>,
     images: Option<Images>,
     binds: Option<Binds>,
     width: u32,
@@ -334,6 +335,7 @@ impl GpuPipe {
             disp_buf,
             lut_buf,
             timestamps,
+            display_readback: None,
             images: None,
             binds: None,
             width: 0,
@@ -382,6 +384,29 @@ impl GpuPipe {
             )));
         }
         self.upload_rgba(&image.data, image.w, image.h)
+    }
+
+    /// Seed the existing post-sigmoid checkpoint with an already mapped
+    /// linear Rec.2020 image. The grade/display suffix can then run without
+    /// replaying the bridge's upstream modules.
+    pub fn upload_mapped_image(&mut self, image: &ImageF32) -> Result<(), GpuError> {
+        if image.channels != 4 {
+            return Err(GpuError::Message("mapped image must be RGBA".into()));
+        }
+        rgba_bytes(&image.data, image.w, image.h)?;
+        self.ensure_images(image.w, image.h)?;
+        self.disable_filmic();
+        self.twins.live[stages::LIVE_AGX] = false;
+        self.alloc_tail()?;
+        let padded = super::layout::pad_rows(&image.data, image.w, image.h, self.stride);
+        let mapped = self.images.as_ref().unwrap().sigmoid.as_ref().unwrap();
+        self.core.queue.write_buffer(mapped, 0, bytemuck::cast_slice(&padded));
+        // Older mapper parameter keys are retained, but all upstream stages
+        // are already represented in this checkpoint.
+        self.plan.take();
+        self.plan.touch(Stage::Agx);
+        self.uploads += 1;
+        Ok(())
     }
 
     pub fn upload_rgba(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<(), GpuError> {
@@ -705,11 +730,32 @@ impl GpuPipe {
         read_bytes(&self.core, display, images.u8_bytes)
     }
 
+    /// Copy the packed display directly into the caller's pixel buffer.
+    pub fn read_display_into(&mut self, out: &mut [u8]) -> Result<(), GpuError> {
+        if self.images.as_ref().is_none_or(|images| out.len() as u64 != images.u8_bytes) {
+            return Err(GpuError::Message("display readback size mismatch".into()));
+        }
+        self.with_display_readback(|view| out.copy_from_slice(view))
+    }
+
+    /// Consume the mapped RGBA8 pixels before unmapping the reusable staging
+    /// buffer. A caller can construct its own pixel buffer in one allocation.
+    pub fn with_display_readback<T>(&mut self, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
+        let display = images.display.as_ref().ok_or_else(|| GpuError::Message("display output is not resident".into()))?;
+        let bytes = images.u8_bytes;
+        if self.display_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
+            self.display_readback = Some(readback_buffer(&self.core, bytes));
+        }
+        let staging = self.display_readback.as_ref().unwrap();
+        copy_readback(&self.core, display, staging, bytes, copy)
+    }
+
     pub fn memory(&self) -> GpuMemory {
         let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0) + self.raw.graph_bytes();
         GpuMemory {
             image_bytes,
-            auxiliary_bytes: self.aux_bytes + self.filmic.as_ref().map_or(0, |f| f.params.size()+f.trc.size())
+            auxiliary_bytes: self.aux_bytes + self.display_readback.as_ref().map_or(0, |b| b.size()) + self.filmic.as_ref().map_or(0, |f| f.params.size()+f.trc.size())
                 + self.filmic_recon.as_ref().map_or(0, |r|r.auxiliary_bytes())
                 + self.twins.base_fusion_bytes(),
             pool_bytes: self.pool.allocated(),
@@ -815,6 +861,7 @@ impl GpuPipe {
             return Ok(());
         }
         if let Some(old) = self.images.take() {
+            self.display_readback = None;
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
@@ -1647,16 +1694,28 @@ fn allocator_bytes(device: &wgpu::Device) -> Option<u64> {
 }
 
 fn read_bytes(core: &Core, src: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, GpuError> {
-    let staging = core.device.create_buffer(&wgpu::BufferDescriptor {
+    with_readback(core, src, bytes, |view| view.to_vec())
+}
+
+fn with_readback<T>(core: &Core, src: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
+    let staging = readback_buffer(core, bytes);
+    copy_readback(core, src, &staging, bytes, copy)
+}
+
+fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
+    core.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lx-pipe readback"),
         size: bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    });
+    })
+}
+
+fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
     let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lx-pipe readback"),
     });
-    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, bytes);
+    encoder.copy_buffer_to_buffer(src, 0, staging, 0, bytes);
     core.queue.submit([encoder.finish()]);
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1668,7 +1727,7 @@ fn read_bytes(core: &Core, src: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, Gp
         .map_err(|_| GpuError::Message("readback map closed".into()))?
         .map_err(|err| GpuError::Message(err.to_string()))?;
     let view = slice.get_mapped_range();
-    let out = view.to_vec();
+    let out = copy(&view);
     drop(view);
     staging.unmap();
     Ok(out)

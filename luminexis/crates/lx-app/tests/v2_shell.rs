@@ -414,15 +414,21 @@ fn live_wheel_presentation_baseline() {
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     h.ui.invoke_grade_drag(0, 0.3, 0.0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    h.render();
+    h.repaint();
+    let uploads = h.ctrl.last_frame_info().prefix_uploads;
     for y in [-0.1, -0.2, -0.3, -0.4, -0.5] {
         let before = h.ui.get_canvas_image();
         let start = Instant::now();
         h.ui.invoke_grade_drag(0, 0.3, y);
         h.wait(WAIT, |h| h.ui.get_canvas_image() != before).unwrap();
         let frame_ready = start.elapsed();
-        h.render();
-        eprintln!("Live wheel {:?} {:?}: frame ready {frame_ready:?}, software presentation {:?}", h.ctrl.last_frame_info().path, h.ctrl.last_frame_px(), start.elapsed());
+        h.repaint();
+        let info = h.ctrl.last_frame_info();
+        eprintln!("Live wheel {:?} {:?}: frame ready {frame_ready:?}, software presentation {:?}, breakdown {info:?}", info.path, h.ctrl.last_frame_px(), start.elapsed());
+        if std::env::var("LX_GRADE_BENCH_GPU").as_deref() == Ok("1") {
+            assert_eq!(info.path, lx_app::worker::RenderPath::Gpu);
+            assert_eq!(info.prefix_uploads, uploads);
+        }
     }
     assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
 }
