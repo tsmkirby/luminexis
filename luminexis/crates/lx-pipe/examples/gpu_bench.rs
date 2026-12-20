@@ -255,6 +255,9 @@ fn print_runs(label: &str, runs: &[RunReport]) {
     let (p50, min) = rank(&mut wall);
     let gpu = p50_gpu(runs);
     println!("{label}  wall p50/min {p50:.3}/{min:.3} ms  gpu p50/min {gpu}");
+    if runs.first().is_some_and(|run| run.stages.contains(&Stage::Exposure)) {
+        println!("    highlights off (outside this pre:exposure GPU suffix)");
+    }
     let stages: Vec<Stage> = runs.first().map(|r| r.stages.clone()).unwrap_or_default();
     for stage in stages {
         let mut samples = Vec::new();
@@ -264,6 +267,13 @@ fn print_runs(label: &str, runs: &[RunReport]) {
             }
         }
         if samples.is_empty() {
+            continue;
+        }
+        // A timestamp-floor no-op is not a stage timing. The suffix runs below
+        // intentionally leave these stages disabled; don't turn the timestamp
+        // query's ~1 us floor into a plausible-looking GPU measurement.
+        if samples.iter().all(|time| time.as_nanos() <= 1_500) {
+            println!("    {} off", stage.name());
             continue;
         }
         let (p50, min) = rank(&mut samples);
