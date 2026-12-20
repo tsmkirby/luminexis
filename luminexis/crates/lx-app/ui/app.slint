@@ -417,6 +417,7 @@ export component MainWindow inherits Window {
     in property <string> harmony-advice;
     in property <string> harmony-detail;
     in property <bool> harmony-can-apply;
+    in property <bool> harmony-stale;
     in property <bool> harmony-previewing;
     in property <string> harmony-preview-label;
     out property <length> amount-start: live-wheel.amount-start;
@@ -1286,6 +1287,7 @@ export component MainWindow inherits Window {
                         harmony-dominant: root.harmony-dominant; harmony-scores: root.harmony-scores;
                         harmony-selected: root.harmony-selected; harmony-summary: root.harmony-summary;
                         harmony-advice: root.harmony-advice; harmony-can-apply: root.harmony-can-apply;
+                        harmony-stale: root.harmony-stale;
                         harmony-detail: root.harmony-detail;
                         harmony-select(n) => { root.harmony-select(n); }
                         harmony-hover(hovered) => { root.harmony-hover(hovered); }

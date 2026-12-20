@@ -92,7 +92,7 @@ pub struct SkinMetrics {
     pub skin_count: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SkinToneCheck {
     pub detected: bool,
     pub share: f64,

@@ -236,6 +236,7 @@ component GradeSlider inherits HorizontalLayout {
     in property <int> maximum;
     in property <int> value;
     in property <int> best: -1;
+    in property <int> threshold: -1;
     in property <bool> percent;
     out property <length> track-start: track.absolute-position.x + 6px;
     out property <length> track-span: track.span;
@@ -251,6 +252,10 @@ component GradeSlider inherits HorizontalLayout {
         property <length> mark: 6px + self.span * (root.best - root.minimum) / (root.maximum - root.minimum);
         Rectangle { x: 6px; width: track.span; height: 3px; background: Tokens.border; }
         Rectangle { x: 6px; width: track.pos - 6px; height: 3px; background: Tokens.advice; }
+        if root.threshold >= root.minimum: Rectangle {
+            x: 6px + track.span * (root.threshold - root.minimum) / (root.maximum - root.minimum);
+            y: -2px; width: 1px; height: 9px; background: Tokens.text-dim;
+        }
         Rectangle { x: track.pos - 5px; width: 10px; height: 10px; border-radius: 5px; background: Tokens.text; border-width: keys.has-focus ? 2px : 0px; border-color: Tokens.advice; }
         if root.best >= 0: Rectangle { x: track.mark - 2px; y: 1px; width: 4px; height: 7px; border-radius: 2px; background: Tokens.advice; }
         keys := FocusScope {
@@ -296,6 +301,7 @@ export component LiveWheel inherits Rectangle {
     in property <string> harmony-advice;
     in property <string> harmony-detail;
     in property <bool> harmony-can-apply;
+    in property <bool> harmony-stale;
     out property <length> amount-start: amount-slider.track-start;
     out property <length> amount-span: amount-slider.track-span;
     out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
@@ -447,12 +453,13 @@ export component LiveWheel inherits Rectangle {
                     spacing: 8px;
                     Text { text: "Harmony"; color: Tokens.advice; font-size: 12px; }
                     Text { text: root.harmony-summary; horizontal-stretch: 1; color: Tokens.text-dim; font-size: 11px; }
+                    if root.harmony-stale: Text { text: "Out of date"; color: Tokens.advice; font-size: 11px; }
                 }
                 if root.harmony-advice != "": Text {
                     text: root.harmony-advice; color: Tokens.text; font-size: 12px; wrap: word-wrap;
                 }
                 if root.harmony-can-apply: Text {
-                    text: !root.amount-ready ? "Measuring fit…" : "Hover or focus to preview · click or Enter to apply"; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+                    text: root.amount > 100 ? "Skin is no longer protected" : !root.amount-ready ? "Measuring fit…" : "Hover to preview · click to apply"; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
                 }
                 if root.harmony-detail != "": Text {
                     text: root.harmony-detail; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
@@ -473,9 +480,9 @@ export component LiveWheel inherits Rectangle {
                 clicked => { if (root.amount-ready) { root.harmony-apply(); } }
             }
             amount-slider := GradeSlider {
-                visible: root.harmony-can-apply;
+                visible: root.best-amount >= 0;
                 x: 8px; y: 89px; width: parent.width - 16px;
-                label: "Amount"; maximum: 200; value: root.amount; best: root.best-amount; percent: true;
+                label: "Amount"; maximum: 200; value: root.amount; best: root.best-amount; threshold: 100; percent: true;
                 adjust(v) => { root.amount-change(v); }
                 preview(on) => { root.harmony-hover(on); }
             }

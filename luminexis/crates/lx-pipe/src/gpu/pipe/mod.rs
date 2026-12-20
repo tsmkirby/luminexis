@@ -833,6 +833,10 @@ impl GpuPipe {
         Ok(())
     }
 
+    pub fn analysis(&self) -> Result<AnalysisGpu, GpuError> {
+        AnalysisGpu::new(self.core.clone())
+    }
+
     fn presentation_pipeline(&self) -> &wgpu::ComputePipeline {
         let device = &self.core.device;
         self.presentation_pipeline.get_or_init(|| {

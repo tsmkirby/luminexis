@@ -1,21 +1,34 @@
 use super::*;
 use crate::instruments::{
-    HarmonyMeasurement, display_xyz, encoded_rgb, sampled_pixels, wheel_image,
+    HarmonyMeasurement, display_xyz, sampled_pixels, wheel_image,
 };
+#[cfg(test)]
 use lx_chroma::advice::{Category, Evidence, Recommendation, harmony_recommendations};
+#[cfg(test)]
 use lx_chroma::colour::{D65, lab_to_lch, xyz_to_cielab, xyz_to_oklab};
 use lx_chroma::harmony::{
-    Harmony, fit_relationship, is_skin_candidate, measure_skin_where, normalized_wheel, skin_check,
+    Harmony, fit_relationship, normalized_wheel,
 };
+#[cfg(test)]
+use lx_chroma::harmony::{is_skin_candidate, measure_skin_where, skin_check};
 use lx_semantic::GradeRange;
-use lx_semantic::mixer::{self, MixerChannel, MixerId};
+#[cfg(test)]
+use lx_semantic::mixer::{MixerChannel, MixerId};
+use lx_semantic::mixer;
+#[cfg(test)]
 use std::path::Path;
+
+#[cfg(test)]
+use crate::instruments::encoded_rgb;
 
 /// HarmonyFit scores are percentages.
 pub const MIN_HARMONY_GAIN: f64 = 0.5;
+#[cfg(test)]
 const MAX_NEUTRAL_DELTA_E: f32 = 2.0;
+#[cfg(test)]
 const RAMP_FIT: FitBounds = (256, 64);
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 enum BandProfile {
     Uniform,
@@ -23,6 +36,7 @@ enum BandProfile {
     Blended(usize),
 }
 
+#[cfg(test)]
 impl BandProfile {
     fn amount(self, band: usize, amount: f64) -> Option<f64> {
         match self {
@@ -33,6 +47,7 @@ impl BandProfile {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_ramp(path: &Path) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
     let mut png = png::Encoder::new(file, RAMP_FIT.0, RAMP_FIT.1);
@@ -45,12 +60,14 @@ pub(super) fn write_ramp(path: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 pub(super) struct GreyRamp {
     id: ImageId,
     applier: Applier,
     defaults: SemanticState,
 }
 
+#[cfg(test)]
 impl GreyRamp {
     pub(super) fn load(engine: &Engine, config: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(config).map_err(|error| error.to_string())?;
@@ -89,14 +106,17 @@ impl GreyRamp {
     }
 }
 
+#[cfg(test)]
 fn lab(pixel: Rgba8Pixel) -> [f32; 3] {
     xyz_to_cielab(display_xyz(pixel), D65)
 }
 
+#[cfg(test)]
 fn delta_e(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
 }
 
+#[cfg(test)]
 pub(super) fn preserves_ramp(
     baseline: &SharedPixelBuffer<Rgba8Pixel>,
     trial: &SharedPixelBuffer<Rgba8Pixel>,
@@ -125,24 +145,37 @@ pub struct AmountRequest {
     pub target: SemanticState,
     pub relationship: Harmony,
     pub before: f64,
+    pub(crate) skin: Option<Arc<lx_chroma::solve::Screen>>,
 }
 
 impl AmountRequest {
     pub(super) fn measure(self, frame: Frame) -> Result<VerifiedHarmony, String> {
+        measure_preview(self.relationship, self.before, self.target, frame.pixels)
+    }
+}
+
+fn measure_preview(
+    relationship: Harmony,
+    before: f64,
+    target: SemanticState,
+    pixels: SharedPixelBuffer<Rgba8Pixel>,
+) -> Result<VerifiedHarmony, String> {
         let measured =
-            lx_chroma::analysis::analyse_xyz(sampled_pixels(&frame.pixels).map(display_xyz))
+            lx_chroma::analysis::analyse_xyz(sampled_pixels(&pixels).map(display_xyz))
                 .map_err(|_| "Cannot measure this Amount")?;
         let raw = std::array::from_fn(|i| f64::from(measured.wheel_hist[i]));
-        let after = fit_relationship(&normalized_wheel(&raw), self.relationship).score;
+        let after = fit_relationship(&normalized_wheel(&raw), relationship).score;
         Ok(VerifiedHarmony {
-            target: self.target,
-            before: self.before,
+            target,
+            before,
             after,
             action: String::new(),
-            wheel: wheel_image(&frame.pixels, &measured.cloud),
-            pixels: frame.pixels,
+            wheel: wheel_image(&pixels, &measured.cloud),
+            pixels,
+            solved: None,
+            previews: Default::default(),
+            skin: None,
         })
-    }
 }
 
 /// Scale the displacement in the wheel plane, including across hue zero.
@@ -190,8 +223,293 @@ pub struct VerifiedHarmony {
     pub after: f64,
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub wheel: SharedPixelBuffer<Rgba8Pixel>,
+    pub(super) solved: Option<Arc<lx_chroma::solve::ScoredAmount>>,
+    previews: std::collections::BTreeMap<i32, VerifiedHarmony>,
+    pub(crate) skin: Option<Arc<lx_chroma::solve::Screen>>,
 }
 
+impl VerifiedHarmony {
+    pub(crate) fn solved_amount(&self) -> Option<&lx_chroma::solve::ScoredAmount> {
+        self.solved.as_deref()
+    }
+
+    pub(crate) fn at_amount(&self, base: &SemanticState, amount: i32) -> SemanticState {
+        self.solved_amount().map_or_else(
+            || scaled_target(base, &self.target, amount),
+            |solution| state_with_grade(base, solution.grade(amount)),
+        )
+    }
+
+    pub(crate) fn amount_preview(&self, amount: i32) -> Option<&Self> {
+        self.previews.get(&amount)
+    }
+}
+
+fn grade_from(state: &SemanticState) -> lx_chroma::solve::Grade {
+    let native = state.live_grade();
+    let [blending, balance] = native.crossovers.controls().map(f64::from);
+    lx_chroma::solve::Grade {
+        offsets: native.handles.map(|handle| {
+            let (x, y) = vector(
+                f64::from(handle.hue),
+                f64::from(handle.radius) * lx_chroma::solve::MAX_OFFSET,
+            );
+            [x, y]
+        }),
+        blending,
+        balance,
+    }
+}
+
+fn native_grade(base: &SemanticState, grade: lx_chroma::solve::Grade) -> lx_grade::GradeV1 {
+    let mut result = base.live_grade();
+    if grade == grade_from(base) {
+        return result;
+    }
+    for (handle, [x, y]) in result.handles.iter_mut().zip(grade.offsets) {
+        handle.radius = (x.hypot(y) / lx_chroma::solve::MAX_OFFSET).min(1.) as f32;
+        if handle.radius > 0. {
+            handle.hue = y.atan2(x).to_degrees().rem_euclid(360.) as f32;
+        }
+    }
+    result.crossovers = lx_grade::Crossovers::from_controls(grade.blending as f32, grade.balance as f32);
+    result
+}
+
+fn state_with_grade(base: &SemanticState, grade: lx_chroma::solve::Grade) -> SemanticState {
+    let mut target = base.clone();
+    target.set_live_grade(native_grade(base, grade));
+    target
+}
+
+pub(super) fn solve(
+    request: &HarmonySearch,
+    source: &ImageF32,
+    gpu: Option<&lx_pipe::gpu::AnalysisGpu>,
+    lut: &EncodeLut,
+    current: impl Fn() -> bool,
+    mut render: impl FnMut(&SemanticState) -> Result<Frame, String>,
+) -> Result<Option<VerifiedHarmony>, String> {
+    use lx_chroma::solve::{Sample, Screen, Solver};
+    if !request.measurement.report.enough_colour {
+        return Ok(None);
+    }
+    let baseline_fit = request.measurement.report.fit(request.relationship).ok_or("Missing Fit score")?.score;
+    if baseline_fit + MIN_HARMONY_GAIN > 100.0 {
+        return Ok(None);
+    }
+    if source.channels != 4 || (source.w, source.h) != (request.pixels.width(), request.pixels.height()) {
+        return Err("Advice checkpoint does not match Fit".into());
+    }
+    let input: &[[f32; 4]] = source.data.as_chunks::<4>().0;
+    let displayed: Vec<_> = request.pixels.as_slice().iter().map(|p| [p.r, p.g, p.b]).collect();
+    let width = source.w as usize;
+    let height = source.h as usize;
+    let span = (input.len() / 8192).max(1);
+    let fit_samples: Vec<_> = input.iter().step_by(span).copied().collect();
+    let state = &request.baseline;
+    let luminance = state.live_grade().handles.map(|h| h.luminance);
+    let samples = fit_samples.iter().map(|&[r, g, b, _]| Sample::from_rec2020([r, g, b], luminance))
+        .collect::<Option<Vec<_>>>().ok_or("Invalid Fit colour sample")?;
+    let make_screen = || Screen::skin_only(&displayed, width, height).ok_or("Invalid Fit skin screen");
+    let screen = Arc::new(make_screen()?);
+    let solver = Solver::with_skin_screen(&samples, grade_from(state), input, &displayed, (*screen).clone())
+        .map_err(|e| e.to_string())?;
+    let checkpoint = gpu.map(|gpu| gpu.fit_samples(&fit_samples)).transpose().map_err(|e| e.to_string())?;
+    let mut verified = None;
+    let mut solution = solver.solve_scored(
+        request.relationship,
+        |grades, verify| -> Result<Vec<f64>, String> {
+            if !current() {
+                return Err("Superseded advice".into());
+            }
+            let mut distinct = Vec::new();
+            let indices: Vec<_> = grades.iter().map(|&grade| {
+                let native = native_grade(state, grade);
+                distinct.iter().position(|&item| item == native).unwrap_or_else(|| {
+                    distinct.push(native);
+                    distinct.len() - 1
+                })
+            }).collect();
+            let expand = |scores: Vec<f64>| indices.iter().map(|&i| scores[i]).collect();
+            if let (Some(gpu), Some(checkpoint)) = (gpu, &checkpoint) {
+                if verify {
+                    let pixels = gpu.encoded_grades(checkpoint, &distinct).map_err(|e| e.to_string())?;
+                    let mut scores = vec![Ok(0.); pixels.len()];
+                    lx_par::par_bands_mut(&mut scores, 1, 1, |start, band| {
+                        for (slot, row) in band.iter_mut().zip(&pixels[start..]) {
+                            *slot = fit_pixels(row.iter().map(|p| [p[0], p[1], p[2]]), request.relationship);
+                        }
+                    });
+                    return scores.into_iter().collect::<Result<Vec<_>, _>>().map(expand);
+                }
+                return gpu.measure_grade_fits(checkpoint, &distinct, request.relationship)
+                    .map(expand)
+                    .map_err(|e| e.to_string());
+            }
+            // The software canvas uses the same Fit sampling lattice.
+            let mut linear = vec![0.; fit_samples.len() * 4];
+            let mut bytes = vec![0; linear.len()];
+            let input = fit_samples.as_flattened();
+            distinct.iter().map(|grade| {
+                lx_grade::process(input, &mut linear, grade);
+                crate::display::encode_pixels(&linear, 4, lut, &mut bytes);
+                fit_pixels(bytes.chunks_exact(4).map(|p| [p[0], p[1], p[2]]), request.relationship)
+            }).collect::<Result<Vec<_>, _>>().map(expand)
+        },
+        |grade| {
+            if !current() {
+                return Err("Superseded advice".into());
+            }
+            let target = state_with_grade(state, grade);
+            let frame = render(&target)?;
+            let pixels = frame.pixels.as_slice();
+            if !screen.accepts_skin(pixels.len(), |i| {
+                let p = pixels[i];
+                [p.r, p.g, p.b]
+            }) {
+                return Ok(false);
+            }
+            let proposal = verify_amount(request, target, frame, baseline_fit)?;
+            if proposal.after < baseline_fit {
+                return Ok(false);
+            }
+            verified = Some(proposal);
+            Ok(true)
+        },
+    )?;
+    let protected_target = state_with_grade(state, solution.grade(100));
+    if !current() {
+        return Ok(None);
+    }
+    let mut verified = match verified {
+        Some(verified) => verified,
+        None => VerifiedHarmony {
+            target: protected_target,
+            action: String::new(),
+            before: baseline_fit,
+            after: baseline_fit,
+            pixels: request.pixels.clone(),
+            wheel: wheel_image(&request.pixels, &request.measurement.cloud),
+            solved: None,
+            previews: Default::default(),
+            skin: None,
+        },
+    };
+    let baseline = VerifiedHarmony {
+        target: state.clone(),
+        action: String::new(),
+        before: baseline_fit,
+        after: baseline_fit,
+        pixels: request.pixels.clone(),
+        wheel: wheel_image(&request.pixels, &request.measurement.cloud),
+        solved: None,
+        previews: Default::default(),
+        skin: None,
+    };
+    let mut previews = std::collections::BTreeMap::from([(0, baseline)]);
+    let targets = [25, 50, 75, 125, 150, 175, 200]
+        .map(|amount| (amount, state_with_grade(state, solution.grade(amount))));
+    let mut missing = Vec::new();
+    for (_, target) in &targets {
+        let grade = target.live_grade();
+        if grade != verified.target.live_grade() && grade != state.live_grade() && !missing.contains(&grade) {
+            missing.push(grade);
+        }
+    }
+    let mut gpu_previews = match gpu.filter(|_| !missing.is_empty()) {
+        Some(gpu) => {
+            let checkpoint = gpu.fit_image(source).map_err(|e| e.to_string())?;
+            let encoded = gpu.encoded_grades(&checkpoint, &missing).map_err(|e| e.to_string())?;
+            missing.into_iter().zip(encoded).collect::<Vec<_>>()
+        }
+        None => Vec::new(),
+    };
+    let mut confirmed = std::collections::BTreeMap::new();
+    for (amount, target) in targets {
+        if !current() {
+            return Ok(None);
+        }
+        let cached = std::iter::once(&verified).chain(previews.values())
+            .chain(confirmed.values().filter(|_| amount >= 100))
+            .find(|v| crate::controller::same_edit(&v.target, &target));
+        let preview = if let Some(preview) = cached {
+            VerifiedHarmony {
+                target,
+                action: String::new(),
+                before: preview.before,
+                after: preview.after,
+                pixels: preview.pixels.clone(),
+                wheel: preview.wheel.clone(),
+                solved: None,
+                previews: Default::default(),
+                skin: None,
+            }
+        } else {
+            let grade = target.live_grade();
+            let pixels = if let Some(index) = gpu_previews.iter().position(|(item, _)| *item == grade) {
+                let (_, pixels) = gpu_previews.swap_remove(index);
+                SharedPixelBuffer::clone_from_slice(pixels.as_flattened(), source.w, source.h)
+            } else {
+                render(&target)?.pixels
+            };
+            let preview = measure_preview(request.relationship, baseline_fit, target.clone(), pixels)?;
+            if amount < 100 && !accepts_skin(&screen, &preview.pixels) {
+                confirmed.insert(amount, preview);
+                let baseline = &previews[&0];
+                VerifiedHarmony {
+                    target: state.clone(), action: String::new(), before: baseline_fit, after: baseline_fit,
+                    pixels: baseline.pixels.clone(), wheel: baseline.wheel.clone(), solved: None,
+                    previews: Default::default(), skin: None,
+                }
+            } else {
+                preview
+            }
+        };
+        previews.insert(amount, preview);
+    }
+    let (best_amount, best_fit) = previews.iter()
+        .fold((100, verified.after), |best, (&amount, preview)| {
+            if preview.after > best.1 { (amount, preview.after) } else { best }
+        });
+    solution.best_amount = best_amount;
+    solution.reachable_fit = best_fit;
+    solution.current_fit = baseline_fit;
+    verified.action = "Apply solved grade".into();
+    verified.solved = Some(Arc::new(solution));
+    verified.previews = previews;
+    verified.skin = Some(screen);
+    Ok(Some(verified))
+}
+
+pub(super) fn accepts_skin(screen: &lx_chroma::solve::Screen, pixels: &SharedPixelBuffer<Rgba8Pixel>) -> bool {
+    let pixels = pixels.as_slice();
+    screen.accepts_skin(pixels.len(), |i| {
+        let p = pixels[i];
+        [p.r, p.g, p.b]
+    })
+}
+
+fn fit_pixels(
+    pixels: impl Iterator<Item = [u8; 3]>,
+    relationship: Harmony,
+) -> Result<f64, String> {
+    let measured = lx_chroma::analysis::wheel_histogram(pixels.map(lx_chroma::solve::display_xyz))
+        .map_err(|_| "Cannot measure Fit colour")?;
+    let raw = measured.map(f64::from);
+    Ok(fit_relationship(&normalized_wheel(&raw), relationship).score)
+}
+
+fn verify_amount(
+    request: &HarmonySearch,
+    target: SemanticState,
+    frame: Frame,
+    before: f64,
+) -> Result<VerifiedHarmony, String> {
+    measure_preview(request.relationship, before, target, frame.pixels)
+}
+
+#[cfg(test)]
 struct Protection {
     neutrals: Vec<(usize, [f32; 3])>,
     skin_mask: Vec<bool>,
@@ -199,6 +517,7 @@ struct Protection {
     skin_regions: Vec<SkinRegion>,
 }
 
+#[cfg(test)]
 struct SkinRegion {
     indices: Vec<usize>,
     mask: Vec<bool>,
@@ -208,6 +527,7 @@ struct SkinRegion {
 /// A global median can hide a change on a face among other warm objects.
 /// Check overlapping, densely skin-coloured patches that are already on the
 /// skin line with the same fixed-candidate test as the global measurement.
+#[cfg(test)]
 fn skin_regions(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Vec<SkinRegion> {
     let (width, height) = (pixels.width() as usize, pixels.height() as usize);
     const EDGE: usize = 20;
@@ -247,6 +567,7 @@ fn skin_regions(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Vec<SkinRegion> {
     regions
 }
 
+#[cfg(test)]
 fn skin_preserved(
     before: &lx_chroma::harmony::SkinToneCheck,
     trial: &lx_chroma::harmony::SkinToneCheck,
@@ -263,6 +584,7 @@ fn skin_preserved(
             || trial.saturation_verdict == "ok")
 }
 
+#[cfg(test)]
 impl Protection {
     fn new(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Self {
         let mut neutrals = Vec::new();
@@ -331,6 +653,7 @@ impl Protection {
     }
 }
 
+#[cfg(test)]
 pub(super) fn search(
     request: &HarmonySearch,
     current: impl Fn() -> bool,
@@ -451,6 +774,9 @@ pub(super) fn search(
                     after,
                     wheel: wheel_image(&frame.pixels, &measured.cloud),
                     pixels: frame.pixels,
+                    solved: None,
+                    previews: Default::default(),
+                    skin: None,
                 }))
             };
             // Return the first render that meets every gate. Try gentler edits too:
@@ -490,6 +816,7 @@ pub(super) fn search(
     Ok(None)
 }
 
+#[cfg(test)]
 fn accent_in_range(
     rec: &Recommendation,
     request: &HarmonySearch,
@@ -520,6 +847,7 @@ fn accent_in_range(
     total > 0.0 && (1.10..=1.25).contains(&(changed / total))
 }
 
+#[cfg(test)]
 fn target_state(
     state: &SemanticState,
     rec: &Recommendation,
@@ -576,6 +904,7 @@ fn vector(hue: f64, radius: f64) -> (f64, f64) {
     (radius * x, radius * y)
 }
 
+#[cfg(test)]
 fn apply_tint(
     target: &mut SemanticState,
     rec: &Recommendation,

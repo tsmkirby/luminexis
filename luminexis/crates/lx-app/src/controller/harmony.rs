@@ -2,17 +2,17 @@
 use super::v2::{grade_handle, model};
 use super::{Controller, Inner, MainWindow, same_edit};
 use crate::instruments::HarmonyMeasurement;
-use crate::worker::{AmountRequest, HarmonySearch, Req, VerifiedHarmony, scaled_target};
+use crate::worker::{AmountRequest, HarmonySearch, Req, VerifiedHarmony};
 use lx_chroma::harmony::{Harmony, ORDER};
 use lx_semantic::GradeRange;
 use slint::Image;
 use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering};
-use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct HarmonyState {
-    pub measurement: Option<HarmonyMeasurement>,
+    measurement: Option<HarmonyMeasurement>,
+    measurement_frame: std::sync::Weak<crate::worker::PhotoFrame>,
     selected: usize,
     preview: Option<Image>,
     pub(super) active_wheel: Option<Image>,
@@ -21,10 +21,10 @@ pub(super) struct HarmonyState {
     pub(super) eligible: bool,
     amount: Option<i32>,
     measuring: Option<(u64, i32)>,
-    sweep_after: Option<Instant>,
     samples: std::collections::BTreeMap<i32, Result<VerifiedHarmony, String>>,
+    best_observed: Option<(i32, f64)>,
     hovering: bool,
-    best_sample: Option<i32>,
+    dragging: bool,
 }
 
 fn relation_index(relationship: Harmony) -> usize {
@@ -36,13 +36,23 @@ fn relation_index(relationship: Harmony) -> usize {
 
 impl HarmonyState {
     pub(super) fn initial_selection(&self) -> usize { self.selected }
+    pub(super) fn dragging(&self) -> bool { self.dragging }
     pub(super) fn measuring_advice(&self) -> bool {
-        self.pending.is_some() || self.measuring.is_some() || self.sweep_after.is_some()
+        self.pending.is_some() || self.measuring.is_some()
     }
 
 
     pub(super) fn initial_pending(&mut self, pending: Option<(u64, usize)>) {
         self.pending = pending;
+    }
+
+    pub(super) fn set_measurement(
+        &mut self,
+        frame: &Arc<crate::worker::PhotoFrame>,
+        measurement: Option<HarmonyMeasurement>,
+    ) {
+        self.measurement = measurement;
+        self.measurement_frame = Arc::downgrade(frame);
     }
 
     pub(super) fn image(&self) -> Option<Image> {
@@ -61,22 +71,25 @@ impl HarmonyState {
     fn reset_amount(&mut self) {
         self.amount = None;
         self.measuring = None;
-        self.sweep_after = None;
         self.samples.clear();
-        self.best_sample = None;
+        self.best_observed = None;
         self.hovering = false;
     }
 
     fn selected_verified(&self) -> Option<&VerifiedHarmony> {
         match self.amount.unwrap_or(100) {
             100 => self.suggestion(),
-            n => self.samples.get(&n)?.as_ref().ok(),
+            n => self.samples.get(&n).and_then(|v| v.as_ref().ok())
+                .or_else(|| self.suggestion()?.amount_preview(n)),
         }
     }
 
     // During fast drags, present the closest completed real frame while
     // the exact trial is pending. Scores and Apply only use exact matches.
     fn preview_sample(&self) -> Option<&VerifiedHarmony> {
+        if let Some(exact) = self.selected_verified() {
+            return Some(exact);
+        }
         let n = self.amount.unwrap_or(100);
         self.samples
             .iter()
@@ -98,6 +111,7 @@ impl HarmonyState {
 impl Inner {
     fn can_apply_harmony(&self) -> bool {
         !self.before_held
+            && !self.shell.harmony.dragging
             && !self.shell.loading()
             && self.gate.settled()
             && self.compare.is_none()
@@ -106,7 +120,7 @@ impl Inner {
             && self
                 .last_float
                 .as_ref()
-                .is_some_and(|f| self.shell.analysed.ptr_eq(&Arc::downgrade(f)))
+                .is_some_and(|f| self.shell.harmony.measurement_frame.ptr_eq(&Arc::downgrade(f)))
             && self
                 .shown_state
                 .as_ref()
@@ -157,6 +171,13 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else { return };
         let mut inner = self.inner.borrow_mut();
         let current = inner.can_apply_harmony();
+        if inner.shell.harmony.dragging {
+            drop(inner);
+            ui.set_harmony_stale(true);
+            ui.set_harmony_can_apply(false);
+            ui.set_amount_ready(false);
+            return;
+        }
         let state = inner.state.clone();
         let pixels = inner.shell.live_pixels.clone();
         let verify_baseline = inner.last_frame_info.path == crate::worker::RenderPath::Gpu
@@ -213,7 +234,10 @@ impl Controller {
                     match &harmony.verified[slot] {
                         Some(Ok(Some(verified))) => {
                             action = verified.action.clone();
-                            let target = scaled_target(&state, &verified.target, amount);
+                            let target = harmony.selected_verified().map_or_else(
+                                || verified.at_amount(&state, amount),
+                                |v| v.target.clone(),
+                            );
                             let score = harmony
                                 .selected_verified()
                                 .map(|v| format!("{:.1}%", v.after))
@@ -226,46 +250,42 @@ impl Controller {
                                 });
                             summary = format!(
                                 "{} {:.1}% → {} at {}%",
-                                relationship_label(relationship),
-                                verified.before,
-                                score,
-                                amount
+                                relationship_label(relationship), verified.before, score, amount,
                             );
-                            enabled = true;
+                            if let Some(solved) = verified.solved_amount() {
+                                let (best, reachable_fit) = harmony.best_observed
+                                    .unwrap_or((solved.best_amount, solved.reachable_fit));
+                                best_amount = best;
+                                detail = format!(
+                                    "Ideal {:.1}% · Reachable {:.1}% · Current {}",
+                                    solved.ideal_fit, reachable_fit, score,
+                                );
+                            }
+                            enabled = amount != 100
+                                || verified.after - verified.before >= crate::worker::MIN_HARMONY_GAIN;
+                            if !enabled {
+                                action = "No further grading recommended".into();
+                            }
                             targets = GradeRange::ALL
                                 .into_iter()
                                 .map(|range| grade_handle(range, &target))
                                 .collect();
-                            // Each sweep request yields to user input.
-                            let sweep = [150, 200, 50, 125, 175, 75, 25, 0];
-                            let next = std::iter::once(amount)
-                                .chain(sweep)
-                                .find(|&n| n != 100 && !harmony.samples.contains_key(&n));
-                            if sweep.iter().all(|n| harmony.samples.contains_key(n)) {
-                                best_amount = harmony.best_sample.unwrap_or(100);
-                                harmony.sweep_after = None;
-                            }
-                            if let Some(n) = next.filter(|_| harmony.measuring.is_none()) {
-                                // Give foreground input time to supersede a newly
-                                // offered suggestion before starting its optional
-                                // amount sweep. A requested amount goes immediately.
-                                let sweep_after = *harmony.sweep_after.get_or_insert_with(
-                                    || Instant::now() + Duration::from_millis(180),
-                                );
-                                if harmony.amount == Some(n) || Instant::now() >= sweep_after {
-                                    let rev =
-                                        self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let request = AmountRequest {
-                                        rev,
-                                        amount: n,
-                                        relationship,
-                                        before: verified.before,
-                                        baseline: state.clone(),
-                                        target: scaled_target(&state, &verified.target, n),
-                                    };
-                                    if self.worker.tx.send(Req::Amount(Box::new(request))).is_ok() {
-                                        harmony.measuring = Some((rev, n));
-                                    }
+                            if amount != 100 && harmony.measuring.is_none()
+                                && !harmony.samples.contains_key(&amount)
+                                && verified.amount_preview(amount).is_none()
+                            {
+                                let rev = self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                                let request = AmountRequest {
+                                    rev,
+                                    amount,
+                                    relationship,
+                                    before: verified.before,
+                                    baseline: state.clone(),
+                                    target,
+                                    skin: (amount <= 100).then(|| verified.skin.clone()).flatten(),
+                                };
+                                if self.worker.tx.send(Req::Amount(Box::new(request))).is_ok() {
+                                    harmony.measuring = Some((rev, amount));
                                 }
                             }
                         }
@@ -274,7 +294,7 @@ impl Controller {
                             detail = if fit.score + crate::worker::MIN_HARMONY_GAIN > 100.0 {
                                 "This relationship is already close to a perfect fit."
                             } else {
-                                "No verified gain that preserves skin and neutrals."
+                                "There is too little colour to solve this relationship."
                             }
                             .into();
                         }
@@ -308,9 +328,10 @@ impl Controller {
                 }
             }
         }
-        let ready = enabled && harmony.selected_verified().is_some();
+        let ready = current && harmony.selected_verified().is_some();
         let selected = harmony.selected as i32;
         drop(inner);
+        ui.set_harmony_stale(false);
         ui.set_amount_ready(ready);
         ui.set_amount(amount);
         ui.set_best_amount(best_amount);
@@ -330,11 +351,8 @@ impl Controller {
         let inner = self.inner.borrow();
         let current = inner.can_apply_harmony();
         let changed = current != inner.shell.harmony.eligible;
-        let harmony = &inner.shell.harmony;
-        let sweep_due = current && harmony.measuring.is_none()
-            && harmony.sweep_after.is_some_and(|due| Instant::now() >= due);
         drop(inner);
-        if changed || sweep_due {
+        if changed {
             if !current {
                 self.clear_harmony_preview();
             }
@@ -378,20 +396,14 @@ impl Controller {
         }
         h.measuring = None;
         let selected = h.amount;
-        let peak = h
-            .best_sample
-            .and_then(|n| h.samples.get(&n)?.as_ref().ok())
-            .or_else(|| h.suggestion())
-            .map(|v| v.after);
-        if result
-            .as_ref()
-            .is_ok_and(|v| peak.is_some_and(|score| v.after > score))
-        {
-            h.best_sample = Some(amount);
+        let peak = h.best_observed.map(|(_, fit)| fit)
+            .or_else(|| h.suggestion()?.solved_amount().map(|v| v.reachable_fit));
+        if let Ok(sample) = &result {
+            if peak.is_some_and(|fit| sample.after > fit) {
+                h.best_observed = Some((amount, sample.after));
+            }
         }
-        let best = h.best_sample;
-        h.samples
-            .retain(|&n, _| n % 25 == 0 || Some(n) == selected || Some(n) == best);
+        h.samples.retain(|&at, _| h.best_observed.is_some_and(|(best, _)| at == best));
         h.samples.insert(amount, result);
         let preview = h.hovering && selected == Some(amount);
         drop(inner);
@@ -424,6 +436,7 @@ impl Controller {
         self.clear_harmony_preview();
         self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed);
         let mut inner = self.inner.borrow_mut();
+        inner.shell.harmony.dragging = false;
         inner.shell.harmony.pending = None;
         inner.shell.harmony.reset_amount();
         inner.shell.harmony.verified = Default::default();
@@ -434,6 +447,24 @@ impl Controller {
             ui.set_harmony_detail("".into());
             ui.set_harmony_targets(model(Vec::new()));
         }
+    }
+
+    pub(super) fn stale_harmony(&self) {
+        let mut inner = self.inner.borrow_mut();
+        let h = &mut inner.shell.harmony;
+        if h.dragging {
+            return;
+        }
+        h.dragging = true;
+        h.pending = None;
+        h.measuring = None;
+        drop(inner);
+        self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed);
+        self.clear_harmony_preview();
+    }
+
+    pub(super) fn harmony_dragging(&self) -> bool {
+        self.inner.borrow().shell.harmony.dragging
     }
 
     pub(super) fn clear_harmony_preview(&self) {
@@ -450,6 +481,9 @@ impl Controller {
         }
     }
     fn apply_harmony(&self) {
+        if !self.ui.upgrade().is_some_and(|ui| ui.get_harmony_can_apply()) {
+            return;
+        }
         let target = {
             let inner = self.inner.borrow();
             inner

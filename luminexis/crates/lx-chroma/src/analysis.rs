@@ -136,6 +136,28 @@ pub fn analyse_rgba(pixels: &[[f32; 4]]) -> Result<Analysis, AnalysisError> {
     analyse_xyz(pixels.iter().map(|&[r, g, b, _]| linear_rec2020_to_xyz([r, g, b])))
 }
 
+/// The same wheel histogram as `analyse_xyz`, without the display instruments.
+pub fn wheel_histogram(pixels: impl IntoIterator<Item = Triple>) -> Result<[f32; 360], AnalysisError> {
+    let mut weights = [0.0_f64; 360];
+    for (pixel_index, xyz) in pixels.into_iter().enumerate() {
+        let [l, a, b] = xyz_to_oklab(xyz);
+        let c = chroma(a, b);
+        if ![l, a, b, c].into_iter().all(f32::is_finite) {
+            return Err(AnalysisError { pixel_index });
+        }
+        if c >= CHROMATIC_C {
+            let (_, bin) = wheel_position(hue_deg(a, b));
+            weights[bin] += f64::from(c);
+        }
+    }
+    Ok(weights.map(|v| v as f32))
+}
+
+fn wheel_position(hue: f32) -> (f64, usize) {
+    let wheel = oklab_to_wheel(f64::from(hue));
+    (wheel, wheel as usize % 360)
+}
+
 #[derive(Default)]
 struct TintSum {
     count: usize,
@@ -214,8 +236,7 @@ pub fn analyse_xyz(pixels: impl IntoIterator<Item = Triple>) -> Result<Analysis,
         }
         if c >= CHROMATIC_C {
             let hue = hue_deg(a, b);
-            let wheel = oklab_to_wheel(f64::from(hue));
-            let bin = wheel as usize % 360;
+            let (wheel, bin) = wheel_position(hue);
             let weight = f64::from(c);
             hue_hist[((hue / 5.0) as usize).min(71)] += weight;
             wheel_hist[bin] += weight;

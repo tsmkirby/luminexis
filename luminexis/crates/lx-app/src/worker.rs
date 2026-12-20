@@ -22,7 +22,8 @@ mod hybrid;
 mod harmony;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
-pub(crate) use harmony::scaled_target;
+#[cfg(test)]
+use harmony::scaled_target;
 pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
 
 pub const FIT: u32 = 1600;
@@ -61,8 +62,13 @@ pub struct Paths {
     pub cache: PathBuf,
 }
 
+type PreparedGrade = JoinHandle<Result<(
+    lx_pipe::gpu::GpuPipe,
+    Result<lx_pipe::gpu::AnalysisGpu, lx_pipe::gpu::GpuError>,
+), lx_pipe::gpu::GpuError>>;
+
 pub enum Req {
-    PrepareGrade(std::thread::JoinHandle<Result<lx_pipe::gpu::GpuPipe, lx_pipe::gpu::GpuError>>),
+    PrepareGrade(PreparedGrade),
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
@@ -130,7 +136,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     Frame(Frame),
@@ -570,7 +576,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
     let mut image: Option<ImageId> = None;
     let mut applier = Applier::default();
     let mut hybrid = Hybrid::new();
-    let mut grey_ramp = None;
+    let mut main_photo: Option<Arc<PhotoFrame>> = None;
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut before_fit = None;
@@ -645,7 +651,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     }
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
-                Req::Amount(request) => {
+                Req::Amount(mut request) => {
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
                     let started = Instant::now();
@@ -654,11 +660,13 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         if !crate::controller::same_edit(&main_state, &request.baseline) {
                             return Err("Stale advice".into());
                         }
-                        let trial = applier.apply(eng, id, &request.target).and_then(|_| {
-                            hybrid.render(eng, id, &request.target, RenderReq { rev, full: true }, &lut, bounds)
-                        });
-                        applier.apply(eng, id, &main_state)?;
-                        request.measure(trial?)
+                        let q = RenderReq { rev, full: true };
+                        let mut frame = hybrid.render(eng, id, &request.target, q, &lut, bounds)?;
+                        if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
+                            request.target = request.baseline.clone();
+                            frame = hybrid.render(eng, id, &request.target, q, &lut, bounds)?;
+                        }
+                        request.measure(frame)
                     })();
                     if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
                         eprintln!("P481 amount {amount} completed in {:?}", started.elapsed());
@@ -693,29 +701,23 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             continue;
                         }
                     }
-                    let mut touched = false;
-                    let mut reference = None;
-                    let result = harmony::search(&request, current, |state| {
-                        touched = true;
-                        applier.apply(eng, id, state)?;
-                        hybrid.render(eng, id, state, RenderReq { rev, full: true }, &lut, bounds)
-                    }, |state| {
-                        if grey_ramp.is_none() {
-                            grey_ramp = Some(harmony::GreyRamp::load(eng, &paths.config)?);
-                        }
-                        let ramp = grey_ramp.as_mut().expect("ramp loaded");
-                        if reference.is_none() {
-                            reference = Some(ramp.render(eng, &lut, &request.baseline)?);
-                        }
-                        let trial = ramp.render(eng, &lut, state)?;
-                        Ok(harmony::preserves_ramp(reference.as_ref().expect("baseline ramp"), &trial))
-                    });
-                    let restored = if touched { applier.apply(eng, id, &main_state) } else { Ok(()) };
+                    let started = Instant::now();
+                    let result = (|| {
+                        let photo = main_photo.as_ref().ok_or("No Fit checkpoint")?;
+                        let source = match photo.grade_input(request.baseline.live_grade()) {
+                            Some(input) => input,
+                            None => Arc::new(render_at_fit(eng, id, bounds)?),
+                        };
+                        let gpu = hybrid.advice_gpu()?;
+                        harmony::solve(&request, &source, gpu.as_deref(), &lut, current, |state| {
+                            hybrid.render(eng, id, state, RenderReq { rev, full: true }, &lut, bounds)
+                        })
+                    })();
                     if current() {
-                        let result = restored.and(result);
+                        if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+                            eprintln!("P526 solved advice and Amount sweep {:?} in {:?}", request.relationship, started.elapsed());
+                        }
                         let _ = tx.send(Msg::Harmony { rev, result });
-                    } else if let Err(error) = restored {
-                        let _ = tx.send(Msg::Failed(format!("restore after advice search: {error}")));
                     }
                 }
                 Req::Variants { rev, states } => {
@@ -784,6 +786,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                                 t0.duration_since(requested), imported.duration_since(t1),
                                 prepared_at.duration_since(imported), fit_at.duration_since(prepared_at), fit_at.elapsed());
                         }
+                        main_photo = Some(frame.photo.clone());
                         image = Some(id);
                         applier = prepared;
                         main_state = selected.clone();
@@ -813,6 +816,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         let early_harmony = early_request.as_ref().map(|request| (
                             request.rev,
                             lx_chroma::harmony::ORDER.iter().position(|&rel| rel == request.relationship).unwrap(),
+                            request.measurement.clone(),
                         ));
                         Ok(Msg::Loaded {
                             state: Box::new(selected),
@@ -906,7 +910,8 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         applier.apply(eng, id, &state)?;
                         hybrid.render_canvas(eng, id, &state, q, &lut, bounds)
                     })();
-                    if res.is_ok() {
+                    if let Ok(frame) = &res {
+                        main_photo = Some(frame.photo.clone());
                         main_state = *state;
                     }
                     let _ = tx.send(match res {

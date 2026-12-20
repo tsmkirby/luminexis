@@ -118,13 +118,26 @@ pub struct AnalysisQueue {
 }
 
 impl AnalysisQueue {
-    pub fn submit(&mut self, input: Input) {
+    pub fn expedite(&mut self) {
+        if let Some((ready, _)) = &mut self.pending {
+            *ready = Instant::now();
+        }
+        if self.active.is_none() {
+            self.start();
+        }
+    }
+
+    pub fn submit(&mut self, input: Input, immediate: bool) {
         // Keep the first pending deadline when newer edits replace it, so
         // rapid GPU frames cannot perpetually postpone measurement.
-        let ready = self.pending.as_ref().map_or_else(
-            || Instant::now() + PRESENTATION_HEAD_START,
-            |(ready, _)| *ready,
-        );
+        let ready = if immediate {
+            Instant::now()
+        } else {
+            self.pending.as_ref().map_or_else(
+                || Instant::now() + PRESENTATION_HEAD_START,
+                |(ready, _)| *ready,
+            )
+        };
         self.pending = Some((ready, input));
     }
 
