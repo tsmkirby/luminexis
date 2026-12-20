@@ -292,6 +292,7 @@ export component MainWindow inherits Window {
     in property <int> harmony-selected;
     in property <string> harmony-summary: "Open a photo to measure harmony";
     in property <string> harmony-advice;
+    in property <string> harmony-detail;
     in property <bool> harmony-can-apply;
     in property <bool> harmony-previewing;
     in property <string> harmony-preview-label;
@@ -1002,6 +1003,7 @@ export component MainWindow inherits Window {
                         harmony-dominant: root.harmony-dominant; harmony-scores: root.harmony-scores;
                         harmony-selected: root.harmony-selected; harmony-summary: root.harmony-summary;
                         harmony-advice: root.harmony-advice; harmony-can-apply: root.harmony-can-apply;
+                        harmony-detail: root.harmony-detail;
                         harmony-select(n) => { root.harmony-select(n); }
                         harmony-hover(hovered) => { root.harmony-hover(hovered); }
                         harmony-apply => { root.harmony-apply(); }

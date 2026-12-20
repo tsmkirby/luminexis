@@ -675,6 +675,7 @@ impl Controller {
         self.inner.borrow_mut().before_held = held;
         self.refresh_canvas();
         self.refresh_instruments();
+        self.show_harmony();
     }
 
     fn preview_command(&self, text: &str) {
@@ -733,7 +734,13 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
-        self.invalidate_harmony();
+        let unchanged = {
+            let inner = self.inner.borrow();
+            inner.shown_state.as_ref().is_some_and(|shown| same_edit(shown, &inner.state))
+        };
+        if !unchanged {
+            self.invalidate_harmony();
+        }
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -970,7 +977,9 @@ impl Controller {
                 Msg::Failed(error) => self.show_error(&error),
             }
         }
-        self.poll_instruments() || any
+        let instruments = self.poll_instruments();
+        self.refresh_harmony_eligibility();
+        instruments || any
     }
 
     fn show_error(&self, error: &str) {

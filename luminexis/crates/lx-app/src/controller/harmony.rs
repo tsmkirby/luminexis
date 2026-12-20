@@ -16,7 +16,8 @@ pub(super) struct HarmonyState {
     preview: Option<Image>,
     pub(super) active_wheel: Option<Image>,
     pending: Option<(u64, usize)>,
-    verified: [Option<Option<VerifiedHarmony>>; 6],
+    verified: [Option<Result<Option<VerifiedHarmony>, String>>; 6],
+    eligible: bool,
 }
 
 fn relation_index(relationship: Harmony) -> usize {
@@ -46,7 +47,7 @@ impl HarmonyState {
         } else {
             self.selected - 1
         };
-        self.verified[slot].as_ref()?.as_ref()
+        self.verified[slot].as_ref()?.as_ref().ok()?.as_ref()
     }
 }
 impl Inner {
@@ -96,7 +97,10 @@ impl Controller {
         let current = inner.can_apply_harmony();
         let state = inner.state.clone();
         let pixels = inner.shell.live_pixels.clone();
+        let verify_baseline = inner.last_frame_info.path == crate::worker::RenderPath::Gpu
+            && inner.last_frame_info.readback_bytes == 0;
         let harmony = &mut inner.shell.harmony;
+        harmony.eligible = current;
         let mut summary = if ui.get_has_image() {
             "Measuring colour…"
         } else {
@@ -104,6 +108,7 @@ impl Controller {
         }
         .to_owned();
         let mut action = String::new();
+        let mut detail = String::new();
         let mut preview_label = String::new();
         let mut enabled = false;
         let mut targets = Vec::new();
@@ -142,7 +147,7 @@ impl Controller {
                     let relationship = fit.harmony;
                     let slot = relation_index(relationship);
                     match &harmony.verified[slot] {
-                        Some(Some(verified)) => {
+                        Some(Ok(Some(verified))) => {
                             action = verified.action.clone();
                             summary = format!(
                                 "{} · {:.1}% → {:.1}%",
@@ -151,14 +156,20 @@ impl Controller {
                                 verified.after
                             );
                             enabled = true;
-                            if !verified.target.same_grading(&state) {
-                                targets = GradeRange::ALL
-                                    .into_iter()
-                                    .map(|range| grade_handle(range, &verified.target))
-                                    .collect();
-                            }
+                            targets = GradeRange::ALL
+                                .into_iter()
+                                .map(|range| grade_handle(range, &verified.target))
+                                .collect();
                         }
-                        Some(None) => action = "No further grading recommended".into(),
+                        Some(Ok(None)) => {
+                            action = "No further grading recommended".into();
+                            detail = if fit.score + crate::worker::MIN_HARMONY_GAIN > 100.0 {
+                                "This relationship is already close to a perfect fit."
+                            } else {
+                                "No verified gain that preserves skin and neutrals."
+                            }.into();
+                        }
+                        Some(Err(_)) => action = "Advice verification unavailable".into(),
                         None => {
                             action = "Verifying advice…".into();
                             if harmony.pending.is_none() {
@@ -171,8 +182,12 @@ impl Controller {
                                     baseline: state.clone(),
                                     measurement: measurement.clone(),
                                     pixels: pixels.clone().expect("analysed live frame"),
+                                    verify_baseline,
                                 };
-                                let _ = self.worker.tx.send(Req::Harmony(Box::new(request)));
+                                if self.worker.tx.send(Req::Harmony(Box::new(request))).is_err() {
+                                    harmony.pending = None;
+                                    action = "Advice verification unavailable".into();
+                                }
                             }
                         }
                     }
@@ -186,10 +201,24 @@ impl Controller {
         ui.set_harmony_summary(summary.into());
         ui.set_harmony_preview_label(preview_label.into());
         ui.set_harmony_advice(action.into());
+        ui.set_harmony_detail(detail.into());
         ui.set_harmony_targets(model(targets));
         ui.set_harmony_dominant(dominant);
         ui.set_harmony_sectors(model(sectors));
         ui.set_harmony_can_apply(enabled);
+    }
+
+    pub(super) fn refresh_harmony_eligibility(&self) {
+        let inner = self.inner.borrow();
+        let current = inner.can_apply_harmony();
+        let changed = current != inner.shell.harmony.eligible;
+        drop(inner);
+        if changed {
+            if !current {
+                self.clear_harmony_preview();
+            }
+            self.show_harmony();
+        }
     }
 
     fn hover_harmony(&self, hovered: bool) {
@@ -220,10 +249,10 @@ impl Controller {
         if let Some((pending, slot)) = harmony.pending.filter(|(pending, _)| *pending == rev) {
             debug_assert_eq!(rev, pending);
             harmony.pending = None;
-            harmony.verified[slot] = Some(result.unwrap_or_else(|error| {
+            if let Err(error) = &result {
                 eprintln!("harmony verification failed: {error}");
-                None
-            }));
+            }
+            harmony.verified[slot] = Some(result);
             drop(inner);
             self.show_harmony();
         }
@@ -239,6 +268,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_harmony_can_apply(false);
             ui.set_harmony_advice("".into());
+            ui.set_harmony_detail("".into());
             ui.set_harmony_targets(model(Vec::new()));
         }
     }

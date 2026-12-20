@@ -11,6 +11,10 @@ const WAIT: Duration = Duration::from_secs(180);
 
 fn wheel(h: &Headless) -> lx_chroma::Analysis {
     let display = h.ui.get_canvas_image().to_rgba8().unwrap();
+    wheel_of_pixels(&display)
+}
+
+fn wheel_of_pixels(display: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) -> lx_chroma::Analysis {
     let stride = (display.as_slice().len() / 8192).max(1);
     let xyz = display.as_slice().iter().step_by(stride).map(|p| {
         linear_srgb_to_xyz([p.r, p.g, p.b].map(|c| srgb_decode(f32::from(c) / 255.0)))
@@ -136,10 +140,15 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
     assert_eq!(state.live_grade().handles[0].radius, 1.0);
     assert_eq!(state.grade(GradeRange::Shadows), original_edit.grade(GradeRange::Shadows));
+    h.wait(WAIT, |h| h.ctrl.live_instruments_current() && h.ui.get_wheel_image() != before_grade_wheel).unwrap();
     if let Some(path) = std::env::var_os("LX_GRADE_SCREENSHOT") {
-        h.wait(WAIT, |h| h.ui.get_instruments_ready() && h.ui.get_wheel_image() != before_grade_wheel).unwrap();
         lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
     }
+    // The dragged handle owns keyboard focus and accepts the corresponding arrow.
+    h.key_special(slint::platform::Key::DownArrow, true);
+    h.key_special(slint::platform::Key::DownArrow, false);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(h.ctrl.state().wheel_request(GradeRange::Shadows).chroma < requested.chroma);
     h.ui.invoke_grade_value(0, 2, "-0.5".into());
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     assert_eq!(h.ctrl.state().wheel_request(GradeRange::Shadows).luminance, -0.5);
@@ -222,6 +231,11 @@ fn verify_harmony_selections(
     let mut winners = 0;
     for selection in selections {
         h.ui.invoke_harmony_select(selection);
+        // Refresh the display instruments while the render verification is pending.
+        // This must neither discard the candidate nor leave the card verifying.
+        h.ui.set_clipping_on(true);
+        h.ctrl.pump();
+        h.ui.set_clipping_on(false);
         h.wait(WAIT, |h| {
             let text = h.ui.get_harmony_advice();
             h.ui.get_harmony_can_apply() || text == "No further grading recommended"
@@ -239,7 +253,10 @@ fn verify_harmony_selections(
         let before_fit = before.fit(relationship).unwrap();
         assert!(h.ui.get_harmony_summary().contains('→'));
         let ghost = h.ui.get_harmony_targets();
-        h.ui.invoke_harmony_hover(true);
+        assert_eq!(ghost.row_count(), 3);
+        assert!(h.ui.get_harmony_sectors().row_count() > 0);
+        assert!(h.ui.get_harmony_dominant() >= 0.0);
+        h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
         assert!(h.ui.get_harmony_previewing());
         let preview = h.ui.get_canvas_image().to_rgba8().unwrap();
         assert_eq!((preview.width(), preview.height()), (ungraded.width(), ungraded.height()));
@@ -250,11 +267,26 @@ fn verify_harmony_selections(
                 lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
             }
         }
-        h.ui.invoke_harmony_hover(false);
+        h.pointer_move(0.0, 0.0);
         assert!(!h.ui.get_harmony_previewing());
         assert!(h.ui.get_canvas_image().to_rgba8().unwrap().as_slice() == ungraded.as_slice());
-        h.ui.invoke_harmony_hover(true);
-        h.ui.invoke_harmony_apply();
+        // The real Tab path must preview the same frame without changing history.
+        h.ui.invoke_focus_keys();
+        for _ in 0..128 {
+            h.key_special(slint::platform::Key::Tab, true);
+            h.key_special(slint::platform::Key::Tab, false);
+            if h.ui.get_harmony_previewing() { break; }
+        }
+        assert!(h.ui.get_harmony_previewing(), "advice must preview when focused");
+        assert!(same_edit(&h.ctrl.state(), &before_state));
+        h.key_special(slint::platform::Key::Tab, true);
+        h.key_special(slint::platform::Key::Tab, false);
+        h.repaint();
+        assert!(!h.ui.get_harmony_previewing(), "leaving advice focus must restore the photo");
+        h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
+        h.pointer_down(h.ui.get_harmony_x(), h.ui.get_harmony_y());
+        h.pointer_up(h.ui.get_harmony_x(), h.ui.get_harmony_y());
+        h.pointer_move(0.0, 0.0);
         h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
         assert!(!h.ui.get_harmony_previewing());
         let applied = h.ui.get_canvas_image().to_rgba8().unwrap();
@@ -274,11 +306,9 @@ fn verify_harmony_selections(
         for range in GradeRange::ALL {
             assert_eq!(after_state.grade(range).luminance, before_state.grade(range).luminance);
         }
-        if ghost.row_count() > 0 {
-            let handles = h.ui.get_grade_handles();
-            for i in 0..3 {
-                assert_eq!(ghost.row_data(i), handles.row_data(i));
-            }
+        let handles = h.ui.get_grade_handles();
+        for i in 0..3 {
+            assert_eq!(ghost.row_data(i), handles.row_data(i));
         }
         h.ctrl.undo();
         h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
@@ -473,4 +503,179 @@ fn live_wheel_gpu_presentation() {
         eprintln!("Live wheel GPU {:?}: ready {ready:?}, presented {:?}, {paint:?}, {info:?}", h.ctrl.last_frame_px(), start.elapsed());
     }
     assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
+}
+
+/// Explicit corpus audit at normal Fit. Run alone with --ignored --nocapture.
+#[test]
+#[ignore = "offscreen P5-18 corpus advice audit"]
+fn live_wheel_advice_audit() {
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus");
+    let raws: Vec<_> = std::env::var_os("LX_WHEEL_ADVICE_RAW_LIST")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_else(|| ["d750.nef", "z62.nef", "leica.dng", "canon.cr3"].map(|name| corpus.join(name)).to_vec());
+    let output = std::env::var_os("LX_WHEEL_ADVICE_SHOTS").map(std::path::PathBuf::from);
+    let initial = std::env::var("LX_WHEEL_ADVICE_INITIAL_SELECTION").ok()
+        .and_then(|value| value.parse::<i32>().ok()).filter(|value| (0..=6).contains(value)).unwrap_or(0);
+    let mut h = Headless::new().unwrap();
+    let mut winners = 0;
+    for raw in raws {
+        let name = raw.file_name().unwrap().to_string_lossy();
+        let original = Sha256::digest(std::fs::read(&raw).unwrap());
+        let fixture = common::CopiedRaw::new(&raw);
+        eprintln!("{name} original SHA-256 before: {original:x}");
+        h.ui.invoke_harmony_select(initial);
+        let start = std::time::Instant::now();
+        h.ctrl.load(fixture.path());
+        h.wait(WAIT, |h| h.ctrl.is_loaded()).unwrap();
+        let loaded = start.elapsed();
+        let last = std::cell::RefCell::new(String::new());
+        h.ui.invoke_harmony_select(initial);
+        h.wait(WAIT, |h| {
+            let text = h.ui.get_harmony_advice();
+            if text.as_str() != last.borrow().as_str() {
+                eprintln!("{name} {:?}: {text}", start.elapsed());
+                *last.borrow_mut() = text.to_string();
+            }
+            h.ctrl.live_instruments_current() && (h.ui.get_harmony_can_apply()
+                || text == "No further grading recommended"
+                || h.ui.get_harmony_summary() == "Too little colour to judge")
+        }).unwrap();
+        let resolved = start.elapsed();
+        h.repaint();
+        let presented = start.elapsed();
+        eprintln!("{name} loaded={loaded:?} initial_selection={initial} resolved={:?}, cloud={} sectors={} ghosts={} dominant={} scores={:?} {}",
+            resolved, wheel(&h).cloud.len(), h.ui.get_harmony_sectors().row_count(),
+            h.ui.get_harmony_targets().row_count(), h.ui.get_harmony_dominant(),
+            h.ui.get_harmony_scores().iter().collect::<Vec<_>>(), h.ui.get_harmony_summary());
+        eprintln!("{name} initial advice presented {presented:?}");
+        assert!(h.ui.get_wheel_image().size().width > 0);
+        assert_eq!(h.ui.get_harmony_scores().row_count(), 7);
+        assert!(h.ui.get_harmony_dominant() >= 0.0);
+        assert!(h.ui.get_harmony_sectors().row_count() > 0);
+        for selection in std::iter::once(initial).chain((0..=6).filter(|&selection| selection != initial)) {
+            let selected = std::time::Instant::now();
+            h.ui.invoke_harmony_select(selection);
+            h.wait(WAIT, |h| h.ui.get_harmony_can_apply()
+                || h.ui.get_harmony_advice() == "No further grading recommended").unwrap();
+            eprintln!("{name} selection {selection} resolved {:?}: {}", selected.elapsed(), h.ui.get_harmony_advice());
+            if !h.ui.get_harmony_can_apply() { continue; }
+            eprintln!("{name} first verified advice since load {:?}", start.elapsed());
+            let before = h.ctrl.state();
+            let before_report = analyze_harmony(&wheel(&h), None);
+            let relationship = if selection == 0 { before_report.best().unwrap().harmony } else { ORDER[selection as usize - 1] };
+            let baseline = before_report.fit(relationship).unwrap().score;
+            let ghost = h.ui.get_harmony_targets();
+            assert_eq!(ghost.row_count(), 3);
+            eprintln!("{name} ghost positions {:?}", ghost.iter().map(|g| (g.x, g.y)).collect::<Vec<_>>());
+            if let Some(dir) = &output {
+                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-before.png")), &h.render()).unwrap();
+            }
+            let hover_start = std::time::Instant::now();
+            h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
+            h.wait(WAIT, |h| h.ui.get_harmony_previewing()).unwrap();
+            eprintln!("{name} hover ready {:?}", hover_start.elapsed());
+            h.repaint();
+            eprintln!("{name} hover presented {:?}", hover_start.elapsed());
+            assert!(same_edit(&before, &h.ctrl.state()));
+            let preview = h.ui.get_canvas_image().to_rgba8().unwrap();
+            if let Some(dir) = &output {
+                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-preview.png")), &h.render()).unwrap();
+            }
+            h.ui.invoke_harmony_apply();
+            h.pointer_move(0.0, 0.0);
+            h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+            assert_eq!(preview.as_slice(), h.ui.get_canvas_image().to_rgba8().unwrap().as_slice());
+            let after = analyze_harmony(&wheel(&h), None).fit(relationship).unwrap().score;
+            assert!(after - baseline >= lx_app::worker::MIN_HARMONY_GAIN);
+            assert!(ghost.iter().eq(h.ui.get_grade_handles().iter()));
+            eprintln!("{name} actual fit {baseline:.3} -> {after:.3}");
+            h.wait(WAIT, |h| h.ctrl.live_instruments_current() && (h.ui.get_harmony_can_apply()
+                || h.ui.get_harmony_advice() == "No further grading recommended"
+                || h.ui.get_harmony_summary() == "Too little colour to judge")).unwrap();
+            eprintln!("{name} post-apply advice resolved: {}", h.ui.get_harmony_advice());
+            if let Some(dir) = &output {
+                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-after.png")), &h.render()).unwrap();
+            }
+            winners += 1;
+            break;
+        }
+        let after = Sha256::digest(std::fs::read(&raw).unwrap());
+        eprintln!("{name} original SHA-256 after: {after:x}");
+        assert_eq!(original, after);
+    }
+    assert!(winners > 0);
+}
+
+/// Read the actual immutable canvas texture only in this explicit test. The
+/// normal app presentation continues to use zero-copy textures.
+fn gpu_canvas_pixels(h: &lx_app::headless::GpuHeadless) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    use slint::wgpu_30::wgpu;
+    let image = h.ui.get_canvas_image();
+    if let Some(pixels) = image.to_rgba8() { return pixels; }
+    let texture = image.to_wgpu_30_texture().expect("GPU-backed photo");
+    let size = texture.size();
+    let stride = (size.width * 4).div_ceil(256) * 256;
+    let staging = h.core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("P5-18 canvas verification"),
+        size: u64::from(stride) * u64::from(size.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = h.core.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo {
+        buffer: &staging,
+        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(size.height) },
+    }, size);
+    h.core.queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+    h.core.wait();
+    rx.recv_timeout(WAIT).unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let bytes: Vec<_> = mapped.chunks_exact(stride as usize)
+        .flat_map(|row| row[..(size.width * 4) as usize].iter().copied()).collect();
+    slint::SharedPixelBuffer::clone_from_slice(&bytes, size.width, size.height)
+}
+
+#[test]
+#[ignore = "explicit shared-device GPU advice verification after tiny safety gate"]
+fn live_wheel_gpu_advice_verification() {
+    let data = lx_app::data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let path = data.join("gpu-advice-chart.png");
+    synthetic_chart(&path, &[90.0, 120.0, 150.0, 90.0, 120.0, 150.0, 240.0]);
+    let h = lx_app::headless::GpuHeadless::new().unwrap();
+    h.load_and_wait(&path, WAIT).unwrap();
+    h.ui.invoke_grade_drag(0, 0.01, 0.0);
+    h.ui.invoke_grade_finish(true);
+    h.wait(WAIT, |h| h.ctrl.settled() && h.ctrl.live_instruments_current()).unwrap();
+    assert_eq!(h.ctrl.last_frame_info().path, lx_app::worker::RenderPath::Gpu);
+    assert_eq!(h.ctrl.last_frame_info().readback_bytes, 0);
+    let baseline = gpu_canvas_pixels(&h);
+    let before = analyze_harmony(&wheel_of_pixels(&baseline), None);
+    for selection in 0..=6 {
+        h.ui.invoke_harmony_select(selection);
+        h.wait(WAIT, |h| h.ui.get_harmony_can_apply()
+            || h.ui.get_harmony_advice() == "No further grading recommended").unwrap();
+        if !h.ui.get_harmony_can_apply() { continue; }
+        let relationship = if selection == 0 { before.best().unwrap().harmony } else { ORDER[selection as usize - 1] };
+        let before_score = before.fit(relationship).unwrap().score;
+        let before_state = h.ctrl.state();
+        let ghost = h.ui.get_harmony_targets();
+        assert_eq!(ghost.row_count(), 3);
+        h.ui.invoke_harmony_hover(true);
+        assert!(same_edit(&before_state, &h.ctrl.state()));
+        let preview = gpu_canvas_pixels(&h);
+        h.ui.invoke_harmony_apply();
+        h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+        let applied = gpu_canvas_pixels(&h);
+        assert_eq!(preview.as_slice(), applied.as_slice());
+        assert!(ghost.iter().eq(h.ui.get_grade_handles().iter()));
+        let after = analyze_harmony(&wheel_of_pixels(&applied), None).fit(relationship).unwrap().score;
+        assert!(after - before_score >= lx_app::worker::MIN_HARMONY_GAIN);
+        eprintln!("actual GPU canvas {relationship:?}: {before_score:.3} -> {after:.3}");
+        return;
+    }
+    panic!("no verified advice on the GPU chart");
 }
