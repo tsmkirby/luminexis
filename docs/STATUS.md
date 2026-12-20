@@ -34,7 +34,7 @@ A module is at parity when it meets all four of these:
 | RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
 | flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
 | finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
-| X-Trans demosaic: Markesteijn 1-pass | bit-exact (43 fixtures incl. a real X-T5 crop) | not yet | not yet measured; 3-pass, VNG and FDC still to port |
+| X-Trans demosaic: Markesteijn 1-pass and 3-pass, VNG | bit-exact (44 fixtures incl. a real X-T5 crop) | not yet | not yet measured; FDC, passthrough and dual still to port |
 | local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU **77** vs 309 (darktable CPU) and 82 (OpenCL); bilateral **31** vs 65 / 34 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral **52** vs 136 / 56 |
 
@@ -47,6 +47,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   how many threads darktable used. The ports reproduce darktable's 32-thread results.
 - **A race:** darktable's multi-threaded highlight segmentation recovery has a data race. The port matches its
   deterministic single-thread result.
+- **X-Trans FDC:** darktable's Frequency Domain Chroma gives different output at different thread counts, because
+  each worker reuses scratch memory across tile rows. As with highlight segmentation, the port will follow darktable's
+  single-thread result.
 
 ## Open items
 
@@ -55,8 +58,8 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   raw mosaics.
 - **Soft proofing:** it is exact, but takes about 390 ms on the CPU. A GPU preview path is planned for interactive
   use.
-- **X-Trans demosaic:** Markesteijn 1-pass (darktable's default) is exact on the CPU. The 3-pass, VNG and FDC modes,
-  the pipeline integration and the GPU version remain.
+- **X-Trans demosaic:** Markesteijn 1-pass (darktable's default), 3-pass and VNG are exact on the CPU. FDC, passthrough,
+  dual demosaic, speed measurements, the pipeline integration and the GPU version remain.
 - **Local contrast and shadows and highlights:** exact on the CPU. Both bilateral modes now share one parallel grid
   (`ports/lx-bilateral-grid`) and beat darktable's CPU. Local Laplacian on the CPU now matches darktable's OpenCL time.
   GPU versions are still needed for the other modes to match darktable's OpenCL times.
