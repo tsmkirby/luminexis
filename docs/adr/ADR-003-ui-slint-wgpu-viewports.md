@@ -37,3 +37,18 @@ The owner's criteria were speed, platform support and power/flexibility.
 - **If Slint lacks a capability,** we contribute upstream or keep a minimal, documented patch. We do not switch
   toolkits.
 - **UI quality bar:** match the HTML prototypes' refinement (owner, P5-12).
+
+## Amendment (owner, 2026-12-19): the engine moves to wgpu 30
+
+- **Problem:** Slint 1.19.1 imports GPU textures only from wgpu 29/30, while `lx-pipe` and every GPU twin use
+  wgpu 24. The Library's first wgpu viewport therefore ran a second device and copied each frame through the CPU
+  (2.7–35 ms).
+- **Decision:** upgrade the whole workspace to **wgpu 30**, the version Slint uses (GreyCard uses it too), so there
+  is one device and zero-copy display for the photo canvas and the Library.
+- **Order:**
+  - Run after the in-flight highlights GPU (P4-68) and `lx-grade` (P5-14) work lands.
+  - Do it on its own branch.
+  - Merge only when every GPU twin gate re-passes unchanged: gpu_twin, Filmic, Base-curve fusion, toneequal,
+    highlights modes, colorequal and `lx-grade`.
+- **Precise path:** the precise SPIR-V path (NoContraction insertion over naga's output) must be re-validated on the
+  new naga.
