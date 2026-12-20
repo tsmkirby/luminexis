@@ -319,6 +319,16 @@ The advice is solved, not searched.
    - Past 100%, the slider and card make it visible that skin and neutrals are no longer protected, for example with a
      subtle marker at 100% and a short note. They do not block it.
 
+6. **Recompute on upstream edits** (owner, 2026-12-20):
+   - White balance strongly affects the grade's result. When a white-balance edit is **released**, the Live wheel
+     recomputes everything: the analysis image, the ideal targets, the solved grades, the Amount sweep and the
+     best-fit marker.
+   - The same applies to any edit upstream of the grade: exposure, tone, Rendering character, the mixer and the
+     colour strip.
+   - It recomputes on release, not on every drag frame. During a drag the previous options stay visible and are
+     marked as out of date.
+   - With GPU-batched analysis the recompute should take well under 100 ms.
+
 **Known limitation, accepted:**
 - Wheel grading shifts colour by brightness zone, not by hue, so the grade alone may not reach the ideal.
 - **Planned extension:** an **"Auto" in the colour mixer and colour strip**, driven by the relationship selected in the
