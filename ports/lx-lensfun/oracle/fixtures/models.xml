@@ -1,0 +1,311 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lensdatabase version="1">
+  <mount><name>Oracle A</name><name lang="en">Oracle &amp; A</name><compat>Oracle B</compat></mount>
+  <mount><name>Oracle B</name></mount>
+  <camera><maker>Oracle</maker><model>Stra&#223;e 12</model><model lang="de">Stra&#223;e 12</model><variant>x</variant><mount>Oracle A</mount><cropfactor>1.2</cropfactor></camera>
+  <camera><maker>Oracle</maker><model>STRASSE 12</model><variant>y</variant><mount>Oracle A</mount><cropfactor>1.4</cropfactor></camera>
+  <lens>
+    <maker>Oracle</maker><model>20-52mm f/2.8 Test 1</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>rectilinear</type><center x="0.02" y="-0.13"/>
+    <focal min="20" max="52"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="43" model="poly3" k1="-0.04"/>
+      <tca focal="43" model="linear" kr="1.002" kb="0.999"/>
+      <vignetting focal="43" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="43" mode="crop_rectangle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="43" fov="90"/>
+      <real-focal-length focal="43" real-focal="43"/>
+      <distortion focal="20" model="poly3" k1="-0.038"/>
+      <tca focal="20" model="linear" kr="1.003" kb="0.997"/>
+      <vignetting focal="20" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="20" mode="crop_rectangle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="20" fov="81"/>
+      <real-focal-length focal="20" real-focal="19.963"/>
+      <distortion focal="32" model="poly3" k1="-0.036000000000000004"/>
+      <tca focal="32" model="linear" kr="1.004" kb="0.995"/>
+      <vignetting focal="32" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="32" mode="crop_rectangle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="32" fov="72"/>
+      <real-focal-length focal="32" real-focal="31.926"/>
+      <distortion focal="53" model="poly3" k1="-0.034"/>
+      <tca focal="53" model="linear" kr="1.005" kb="0.993"/>
+      <vignetting focal="53" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="53" mode="crop_rectangle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="53" fov="63"/>
+      <real-focal-length focal="53" real-focal="52.889"/>
+      <distortion focal="27" model="poly3" k1="-0.032"/>
+      <tca focal="27" model="linear" kr="1.006" kb="0.991"/>
+      <vignetting focal="27" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="27" mode="crop_rectangle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="27" fov="54"/>
+      <real-focal-length focal="27" real-focal="26.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>21-53mm f/2.8 Test 2</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>fisheye</type><center x="0.02" y="-0.13"/>
+    <focal min="21" max="53"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="44" model="poly5" k1="-0.04" k2="0.013"/>
+      <tca focal="44" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="44" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="44" mode="crop_circle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="44" fov="90"/>
+      <real-focal-length focal="44" real-focal="44"/>
+      <distortion focal="21" model="poly5" k1="-0.038" k2="0.013"/>
+      <tca focal="21" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="21" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="21" mode="crop_circle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="21" fov="81"/>
+      <real-focal-length focal="21" real-focal="20.963"/>
+      <distortion focal="33" model="poly5" k1="-0.036000000000000004" k2="0.013"/>
+      <tca focal="33" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="33" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="33" mode="crop_circle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="33" fov="72"/>
+      <real-focal-length focal="33" real-focal="32.926"/>
+      <distortion focal="54" model="poly5" k1="-0.034" k2="0.013"/>
+      <tca focal="54" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="54" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="54" mode="crop_circle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="54" fov="63"/>
+      <real-focal-length focal="54" real-focal="53.889"/>
+      <distortion focal="28" model="poly5" k1="-0.032" k2="0.013"/>
+      <tca focal="28" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="28" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="28" mode="crop_circle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="28" fov="54"/>
+      <real-focal-length focal="28" real-focal="27.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>22-54mm f/2.8 Test 3</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>panoramic</type><center x="0.02" y="-0.13"/>
+    <focal min="22" max="54"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="45" model="ptlens" a="0.0003" b="-0.07" c="0.021"/>
+      <tca focal="45" model="linear" kr="1.002" kb="0.999"/>
+      <vignetting focal="45" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="45" mode="crop_rectangle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="45" fov="90"/>
+      <real-focal-length focal="45" real-focal="45"/>
+      <distortion focal="22" model="ptlens" a="0.0003" b="-0.067" c="0.021"/>
+      <tca focal="22" model="linear" kr="1.003" kb="0.997"/>
+      <vignetting focal="22" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="22" mode="crop_rectangle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="22" fov="81"/>
+      <real-focal-length focal="22" real-focal="21.963"/>
+      <distortion focal="34" model="ptlens" a="0.0003" b="-0.064" c="0.021"/>
+      <tca focal="34" model="linear" kr="1.004" kb="0.995"/>
+      <vignetting focal="34" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="34" mode="crop_rectangle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="34" fov="72"/>
+      <real-focal-length focal="34" real-focal="33.926"/>
+      <distortion focal="55" model="ptlens" a="0.0003" b="-0.061000000000000006" c="0.021"/>
+      <tca focal="55" model="linear" kr="1.005" kb="0.993"/>
+      <vignetting focal="55" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="55" mode="crop_rectangle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="55" fov="63"/>
+      <real-focal-length focal="55" real-focal="54.889"/>
+      <distortion focal="29" model="ptlens" a="0.0003" b="-0.05800000000000001" c="0.021"/>
+      <tca focal="29" model="linear" kr="1.006" kb="0.991"/>
+      <vignetting focal="29" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="29" mode="crop_rectangle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="29" fov="54"/>
+      <real-focal-length focal="29" real-focal="28.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>23-55mm f/2.8 Test 4</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>equirectangular</type><center x="0.02" y="-0.13"/>
+    <focal min="23" max="55"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="46" model="poly3" k1="-0.04"/>
+      <tca focal="46" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="46" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="46" mode="crop_circle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="46" fov="90"/>
+      <real-focal-length focal="46" real-focal="46"/>
+      <distortion focal="23" model="poly3" k1="-0.038"/>
+      <tca focal="23" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="23" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="23" mode="crop_circle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="23" fov="81"/>
+      <real-focal-length focal="23" real-focal="22.963"/>
+      <distortion focal="35" model="poly3" k1="-0.036000000000000004"/>
+      <tca focal="35" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="35" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="35" mode="crop_circle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="35" fov="72"/>
+      <real-focal-length focal="35" real-focal="34.926"/>
+      <distortion focal="56" model="poly3" k1="-0.034"/>
+      <tca focal="56" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="56" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="56" mode="crop_circle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="56" fov="63"/>
+      <real-focal-length focal="56" real-focal="55.889"/>
+      <distortion focal="30" model="poly3" k1="-0.032"/>
+      <tca focal="30" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="30" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="30" mode="crop_circle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="30" fov="54"/>
+      <real-focal-length focal="30" real-focal="29.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>24-56mm f/2.8 Test 5</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>orthographic</type><center x="0.02" y="-0.13"/>
+    <focal min="24" max="56"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="47" model="poly5" k1="-0.04" k2="0.013"/>
+      <tca focal="47" model="linear" kr="1.002" kb="0.999"/>
+      <vignetting focal="47" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="47" mode="crop_rectangle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="47" fov="90"/>
+      <real-focal-length focal="47" real-focal="47"/>
+      <distortion focal="24" model="poly5" k1="-0.038" k2="0.013"/>
+      <tca focal="24" model="linear" kr="1.003" kb="0.997"/>
+      <vignetting focal="24" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="24" mode="crop_rectangle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="24" fov="81"/>
+      <real-focal-length focal="24" real-focal="23.963"/>
+      <distortion focal="36" model="poly5" k1="-0.036000000000000004" k2="0.013"/>
+      <tca focal="36" model="linear" kr="1.004" kb="0.995"/>
+      <vignetting focal="36" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="36" mode="crop_rectangle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="36" fov="72"/>
+      <real-focal-length focal="36" real-focal="35.926"/>
+      <distortion focal="57" model="poly5" k1="-0.034" k2="0.013"/>
+      <tca focal="57" model="linear" kr="1.005" kb="0.993"/>
+      <vignetting focal="57" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="57" mode="crop_rectangle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="57" fov="63"/>
+      <real-focal-length focal="57" real-focal="56.889"/>
+      <distortion focal="31" model="poly5" k1="-0.032" k2="0.013"/>
+      <tca focal="31" model="linear" kr="1.006" kb="0.991"/>
+      <vignetting focal="31" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="31" mode="crop_rectangle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="31" fov="54"/>
+      <real-focal-length focal="31" real-focal="30.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>25-57mm f/2.8 Test 6</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>stereographic</type><center x="0.02" y="-0.13"/>
+    <focal min="25" max="57"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="48" model="ptlens" a="0.0003" b="-0.07" c="0.021"/>
+      <tca focal="48" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="48" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="48" mode="crop_circle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="48" fov="90"/>
+      <real-focal-length focal="48" real-focal="48"/>
+      <distortion focal="25" model="ptlens" a="0.0003" b="-0.067" c="0.021"/>
+      <tca focal="25" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="25" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="25" mode="crop_circle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="25" fov="81"/>
+      <real-focal-length focal="25" real-focal="24.963"/>
+      <distortion focal="37" model="ptlens" a="0.0003" b="-0.064" c="0.021"/>
+      <tca focal="37" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="37" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="37" mode="crop_circle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="37" fov="72"/>
+      <real-focal-length focal="37" real-focal="36.926"/>
+      <distortion focal="58" model="ptlens" a="0.0003" b="-0.061000000000000006" c="0.021"/>
+      <tca focal="58" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="58" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="58" mode="crop_circle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="58" fov="63"/>
+      <real-focal-length focal="58" real-focal="57.889"/>
+      <distortion focal="32" model="ptlens" a="0.0003" b="-0.05800000000000001" c="0.021"/>
+      <tca focal="32" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="32" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="32" mode="crop_circle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="32" fov="54"/>
+      <real-focal-length focal="32" real-focal="31.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>26-58mm f/2.8 Test 7</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>equisolid</type><center x="0.02" y="-0.13"/>
+    <focal min="26" max="58"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="49" model="poly3" k1="-0.04"/>
+      <tca focal="49" model="linear" kr="1.002" kb="0.999"/>
+      <vignetting focal="49" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="49" mode="crop_rectangle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="49" fov="90"/>
+      <real-focal-length focal="49" real-focal="49"/>
+      <distortion focal="26" model="poly3" k1="-0.038"/>
+      <tca focal="26" model="linear" kr="1.003" kb="0.997"/>
+      <vignetting focal="26" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="26" mode="crop_rectangle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="26" fov="81"/>
+      <real-focal-length focal="26" real-focal="25.963"/>
+      <distortion focal="38" model="poly3" k1="-0.036000000000000004"/>
+      <tca focal="38" model="linear" kr="1.004" kb="0.995"/>
+      <vignetting focal="38" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="38" mode="crop_rectangle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="38" fov="72"/>
+      <real-focal-length focal="38" real-focal="37.926"/>
+      <distortion focal="59" model="poly3" k1="-0.034"/>
+      <tca focal="59" model="linear" kr="1.005" kb="0.993"/>
+      <vignetting focal="59" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="59" mode="crop_rectangle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="59" fov="63"/>
+      <real-focal-length focal="59" real-focal="58.889"/>
+      <distortion focal="33" model="poly3" k1="-0.032"/>
+      <tca focal="33" model="linear" kr="1.006" kb="0.991"/>
+      <vignetting focal="33" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="33" mode="crop_rectangle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="33" fov="54"/>
+      <real-focal-length focal="33" real-focal="32.852"/>
+    </calibration>
+  </lens>
+  <lens>
+    <maker>Oracle</maker><model>27-59mm f/2.8 Test 8</model>
+    <mount>Oracle B</mount><cropfactor>1.1</cropfactor><aspect-ratio>4:3</aspect-ratio>
+    <type>fisheye_thoby</type><center x="0.02" y="-0.13"/>
+    <focal min="27" max="59"/><aperture min="2.8" max="16"/>
+    <calibration>
+      <distortion focal="50" model="poly5" k1="-0.04" k2="0.013"/>
+      <tca focal="50" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="50" aperture="2.8" distance="0.8" model="pa" k1="-0.21" k2="0.04" k3="-0.018"/>
+      <crop focal="50" mode="crop_circle" left="0" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="50" fov="90"/>
+      <real-focal-length focal="50" real-focal="50"/>
+      <distortion focal="27" model="poly5" k1="-0.038" k2="0.013"/>
+      <tca focal="27" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="27" aperture="3.8" distance="1.8" model="pa" k1="-0.19999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="27" mode="crop_circle" left="0.01" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="27" fov="81"/>
+      <real-focal-length focal="27" real-focal="26.963"/>
+      <distortion focal="39" model="poly5" k1="-0.036000000000000004" k2="0.013"/>
+      <tca focal="39" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="39" aperture="4.8" distance="2.8" model="pa" k1="-0.19" k2="0.04" k3="-0.018"/>
+      <crop focal="39" mode="crop_circle" left="0.02" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="39" fov="72"/>
+      <real-focal-length focal="39" real-focal="38.926"/>
+      <distortion focal="60" model="poly5" k1="-0.034" k2="0.013"/>
+      <tca focal="60" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="60" aperture="5.8" distance="3.8" model="pa" k1="-0.18" k2="0.04" k3="-0.018"/>
+      <crop focal="60" mode="crop_circle" left="0.03" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="60" fov="63"/>
+      <real-focal-length focal="60" real-focal="59.889"/>
+      <distortion focal="34" model="poly5" k1="-0.032" k2="0.013"/>
+      <tca focal="34" model="poly3" vr="1.001" vb="0.995" cr="0.003" cb="-0.013" br="-0.002" bb="0.001"/>
+      <vignetting focal="34" aperture="6.8" distance="4.8" model="pa" k1="-0.16999999999999998" k2="0.04" k3="-0.018"/>
+      <crop focal="34" mode="crop_circle" left="0.04" right="0.99" top="0.03" bottom="1.05"/>
+      <field_of_view focal="34" fov="54"/>
+      <real-focal-length focal="34" real-focal="33.852"/>
+    </calibration>
+  </lens>
+</lensdatabase>
