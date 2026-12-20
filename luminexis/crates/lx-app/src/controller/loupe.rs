@@ -16,6 +16,7 @@ struct FullFrame {
 #[derive(Default)]
 pub(super) struct Loupe {
     serial: u64,
+    idle_since: Option<std::time::Instant>,
     pending: Option<(u64, SemanticState)>,
     source: Option<FullFrame>,
     baseline: Option<FullFrame>,
@@ -27,7 +28,7 @@ pub(super) struct Loupe {
     before_draw: Option<(u64, [f32; 4], [u32; 2])>,
     views: std::collections::HashMap<std::path::PathBuf, (f32, f32, f32, i32, i32)>,
     path: Option<std::path::PathBuf>,
-    draw: Option<(u64, [f32; 2], u32, bool)>,
+    draw: Option<(u64, [f32; 2], u32, bool, i32)>,
 }
 
 impl Controller {
@@ -81,6 +82,7 @@ impl Controller {
         }
         let mut l = self.loupe.borrow_mut();
         l.serial += 1;
+        l.idle_since = None;
         l.pending = None;
         l.source = None;
         l.baseline = None;
@@ -117,6 +119,9 @@ impl Controller {
                     source.width(),
                     source.height()
                 );
+                if l.renderer.is_none() {
+                    l.renderer = crate::library_viewport::engine_core().map(lens::Renderer::new);
+                }
                 let frame = FullFrame {
                     token,
                     state,
@@ -158,9 +163,11 @@ impl Controller {
 
     pub(super) fn update_loupe(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let prefetch = ui.get_detail_width() == 0
-            && ui.get_has_image()
-            && crate::library_viewport::has_shared_device();
+        // A restored zoom view may already have dimensions but no texture.
+        // Give the Fit analysis and foreground edits first use of the bridge.
+        let prefetch = ui.get_has_image() && crate::library_viewport::has_shared_device()
+            && (ui.get_detail_width() == 0 || self.loupe.try_borrow()
+                .is_ok_and(|l| l.baseline.is_none() && l.source.is_none()));
         if !ui.get_loupe_active() && !ui.get_zoomed() && !prefetch {
             return;
         }
@@ -169,6 +176,15 @@ impl Controller {
         };
         if inner.history.is_none() || inner.shell.loading() {
             return;
+        }
+        if !ui.get_loupe_active() && !ui.get_zoomed() {
+            let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
+            if !inner.gate.settled() || !inner.shell.harmony.eligible || ui.get_harmony_previewing() {
+                l.idle_since = None;
+                return;
+            }
+            if l.idle_since.get_or_insert_with(std::time::Instant::now).elapsed()
+                < std::time::Duration::from_millis(180) { return; }
         }
         let baseline = inner.history.as_ref().map(|h| h.initial());
         let state = if ui.get_before_view() {
@@ -309,7 +325,7 @@ impl Controller {
         let Some(placement) = placement else { return };
         let at = [ui.get_loupe_photo_x(), ui.get_loupe_photo_y()];
         let clipping = ui.get_clipping_on() && !ui.get_before_view();
-        let key = (token, at, placement.diameter, clipping);
+        let key = (token, at, placement.diameter, clipping, ui.get_surround());
         if l.draw == Some(key) {
             ui.set_loupe_ready(true);
             return;
@@ -324,7 +340,7 @@ impl Controller {
             .renderer
             .as_ref()
             .unwrap()
-            .render(&source, at, placement.diameter, clipping)
+            .render(&source, at, placement.diameter, clipping, ui.get_surround())
             .and_then(|texture| slint::Image::try_from(texture).map_err(|e| format!("{e:?}")))
         {
             Ok(image) => {

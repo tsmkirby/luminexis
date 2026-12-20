@@ -50,7 +50,10 @@ fn mapped_grade_gpu_gate() {
     let mut pipe = GpuPipe::new().unwrap();
     pipe.upload_mapped_image(&image).unwrap();
     let mut grade = GradeV1::default();
-    for radius in [0.0, 0.5, 1.0, 0.0] {
+    for radius in [0.0, 0.5, 1.0, 0.0, 0.75] {
+        if radius == 0.75 {
+            grade.crossovers = lx_grade::Crossovers::from_controls(85., -70.);
+        }
         let start = std::time::Instant::now();
         grade.handles[1] = Handle { hue: 90.0, radius, luminance: 0.0 };
         pipe.set_grade(grade);

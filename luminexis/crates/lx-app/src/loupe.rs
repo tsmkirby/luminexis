@@ -130,13 +130,14 @@ impl Renderer {
         Self { core, pipeline }
     }
 
-    pub fn render(&self, source: &wgpu::Texture, at: [f32; 2], diameter: u32, clipping: bool) -> Result<wgpu::Texture, String> {
+    pub fn render(&self, source: &wgpu::Texture, at: [f32; 2], diameter: u32, clipping: bool, surround: i32) -> Result<wgpu::Texture, String> {
         crate::library_viewport::check_shared_device()?;
         let size = extent(diameter);
         let params = [
             (at[0] * source.width() as f32).floor().clamp(0., source.width() as f32 - 1.),
             (at[1] * source.height() as f32).floor().clamp(0., source.height() as f32 - 1.),
             diameter as f32, if clipping { 1.0 } else { 0.0 },
+            match surround { 0 => 5., 2 => 244., _ => 119. } / 255., 0., 0., 0.,
         ];
         self.draw(source, [size, size], &params)
     }
@@ -224,7 +225,7 @@ mod tests {
         core.queue.write_texture(source.as_image_copy(), &pattern,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1024), rows_per_image: Some(256) }, dimensions);
         let renderer = Renderer::new(core.clone());
-        let target = renderer.render(&source, [0.5, 0.25], 64, false).unwrap();
+        let target = renderer.render(&source, [0.5, 0.25], 64, false, 1).unwrap();
         let pixels = readback(&core, &target).unwrap();
         let center = extent(64) / 2;
         for (dx, dy) in [(0, 0), (1, 1), (-10, 9), (10, -9), (11, 10)] {
@@ -236,6 +237,13 @@ mod tests {
             assert_eq!(&pixels[index..index+4], &[sx, sy, sx ^ sy, 255]);
         }
         assert!(pixels[3] < 8, "transparent outside circle");
+
+        for (mode, level) in [(0, 5), (1, 119), (2, 244)] {
+            let edge = renderer.render(&source, [0., 0.], 64, true, mode).unwrap();
+            let rgba = readback(&core, &edge).unwrap();
+            let i = ((center - 10) * extent(64) + center - 10) as usize * 4;
+            assert_eq!(&rgba[i..i+4], &[level, level, level, 255]);
+        }
 
         // Tiny viewport gate: validate the full-source shader before real RAWs.
         let zoom = Renderer::zoom(core.clone());

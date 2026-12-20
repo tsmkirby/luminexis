@@ -97,23 +97,25 @@ fn grade_fixture_gpu_gate() {
         ],
         ..Default::default()
     };
-    let mut cpu = vec![0.0; input.len()];
-    lx_grade::process(&input, &mut cpu, &grade);
-    let mut pipe = lx_pipe::gpu::GpuPipe::new().unwrap();
-    let start = Instant::now();
-    let (gpu, stage, longest) = pipe.eval_grade_timed(&input, width, height, &grade).unwrap();
-    let wall = start.elapsed();
-    let mut maximum = 0.0f32;
-    let mut worst = 0;
-    for (index, (a, b)) in cpu.iter().zip(gpu.iter()).enumerate() {
-        assert!(a.is_finite() && b.is_finite(), "nonfinite lane {index}");
-        let error = (a - b).abs();
-        if error > maximum {
-            maximum = error;
-            worst = index;
+    for grade in [grade, GradeV1 { crossovers: lx_grade::Crossovers::from_controls(90., 65.), ..grade }] {
+        let mut cpu = vec![0.0; input.len()];
+        lx_grade::process(&input, &mut cpu, &grade);
+        let mut pipe = lx_pipe::gpu::GpuPipe::new().unwrap();
+        let start = Instant::now();
+        let (gpu, stage, longest) = pipe.eval_grade_timed(&input, width, height, &grade).unwrap();
+        let wall = start.elapsed();
+        let mut maximum = 0.0f32;
+        let mut worst = 0;
+        for (index, (a, b)) in cpu.iter().zip(gpu.iter()).enumerate() {
+            assert!(a.is_finite() && b.is_finite(), "nonfinite lane {index}");
+            let error = (a - b).abs();
+            if error > maximum {
+                maximum = error;
+                worst = index;
+            }
         }
+        eprintln!("{width}x{height}: max abs {maximum:e} at lane {worst}, GPU {stage:?}, wall {wall:?}, longest submission wait {longest:?}");
+        eprintln!("worst input {:?}, CPU {}, GPU {}", &input[worst / 4 * 4..worst / 4 * 4 + 4], cpu[worst], gpu[worst]);
+        assert!(maximum <= 1e-5, "max abs: {maximum:e}");
     }
-    eprintln!("{width}x{height}: max abs {maximum:e} at lane {worst}, GPU {stage:?}, wall {wall:?}, longest submission wait {longest:?}");
-    eprintln!("worst input {:?}, CPU {}, GPU {}", &input[worst / 4 * 4..worst / 4 * 4 + 4], cpu[worst], gpu[worst]);
-    assert!(maximum <= 1e-5, "max abs: {maximum:e}");
 }

@@ -201,6 +201,7 @@ impl SemanticState {
 
     pub fn grading_edit_count(&self) -> i32 {
         self.grades.iter().flatten().count() as i32
+            + i32::from(self.live_grade().crossovers != lx_grade::Crossovers::default())
             + self.live_grade().handles.iter().filter(|h| h.radius != 0.0 || h.luminance != 0.0).count() as i32
     }
 

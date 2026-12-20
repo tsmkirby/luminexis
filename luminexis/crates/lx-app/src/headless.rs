@@ -302,6 +302,9 @@ pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, Strin
     let key = |down| h.ui.window().dispatch_event(if down {
         WindowEvent::KeyPressed { text: "z".into() }
     } else { WindowEvent::KeyReleased { text: "z".into() } });
+    let warming = Instant::now();
+    h.wait(Duration::from_secs(180), |h| h.ui.get_detail_width() > 0)?;
+    eprintln!("Background full frame ready after {:?}", warming.elapsed());
     pointer(0.48, 0.45);
     let start = Instant::now();
     key(true);

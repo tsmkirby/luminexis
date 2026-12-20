@@ -419,8 +419,18 @@ export component MainWindow inherits Window {
     in property <bool> harmony-can-apply;
     in property <bool> harmony-previewing;
     in property <string> harmony-preview-label;
+    out property <length> amount-start: live-wheel.amount-start;
+    out property <length> amount-span: live-wheel.amount-span;
     out property <length> harmony-x: live-wheel.advice-x;
     out property <length> harmony-y: live-wheel.advice-y;
+    in-out property <bool> grading-open;
+    in property <int> amount: 100;
+    in property <bool> amount-ready;
+    in property <int> best-amount: -1;
+    in property <int> blending: 50;
+    in property <int> balance;
+    callback amount-change(int);
+    callback zones-change(int, int);
     callback harmony-select(int);
     callback harmony-hover(bool);
     callback harmony-apply();
@@ -513,7 +523,8 @@ export component MainWindow inherits Window {
     out property <length> photo-w: photo.width;
     out property <length> photo-h: photo.height;
     in-out property <int> photo-mode; // 0 browse, 1 inspect, 2 tone touch, 3 colour touch
-    property <int> surround: 1;
+    in-out property <int> surround: 1;
+    changed surround => { root.loupe-update(); }
     in property <float> probe-x: 0.5;
     in property <float> probe-y: 0.5;
     in property <string> probe-tone;
@@ -1250,6 +1261,12 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: start; padding: 10px; padding-bottom: 24px; spacing: 8px;
                     live-wheel := LiveWheel {
+                        amount-ready: root.amount-ready;
+                        amount: root.amount; best-amount: root.best-amount;
+                        blending: root.blending; balance: root.balance;
+                        values-open <=> root.grading-open;
+                        amount-change(v) => { root.amount-change(v); }
+                        zones-change(b, v) => { root.zones-change(b, v); }
                         reduce-motion: root.reduce-motion;
                         cloud: root.wheel-image;
                         handles: root.harmony-previewing && root.harmony-targets.length == 3 ? root.harmony-targets : root.grade-handles;
