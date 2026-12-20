@@ -1,8 +1,9 @@
 //! CPU port of darktable 5.6.2 shadows and highlights.
 //! Arithmetic grouping follows verified shipped GCC lowering.
 
-mod bilateral;
 mod gaussian;
+
+use lx_bilateral_grid::{FloatMode, Grid, Oracle};
 
 pub const GAUSSIAN: i32 = 0;
 pub const BILATERAL: i32 = 1;
@@ -128,39 +129,6 @@ pub fn commit(p: &Params) -> Data {
 
 // Darktable's shipped CPU uses FTZ/DAZ. Each worker restores its caller's
 // MXCSR even during unwinding. The exact subnormal gate is x86/x86_64.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-struct FloatMode(u32);
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl FloatMode {
-    fn enter() -> Self {
-        let mut previous = 0u32;
-        unsafe {
-            std::arch::asm!("stmxcsr [{ptr}]", ptr = in(reg) &mut previous, options(nostack, preserves_flags));
-            let mode = previous | 0x8040;
-            std::arch::asm!("ldmxcsr [{ptr}]", ptr = in(reg) &mode, options(nostack, preserves_flags));
-        }
-        Self(previous)
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl Drop for FloatMode {
-    fn drop(&mut self) {
-        unsafe {
-            std::arch::asm!("ldmxcsr [{ptr}]", ptr = in(reg) &self.0, options(nostack, preserves_flags));
-        }
-    }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-struct FloatMode;
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-impl FloatMode {
-    fn enter() -> Self {
-        Self
-    }
-}
 fn sign(x: f32) -> f32 {
     if x < 0.0 {
         -1.0
@@ -178,7 +146,7 @@ fn clamp(x: f32, min: f32, max: f32) -> f32 {
 }
 
 /// Four-channel Lab, with Gaussian-filtered lane 3 or copied bilateral lane 3.
-/// Bilateral accumulation uses a single reference slice in this baseline.
+/// Bilateral accumulation uses a single reference slice.
 pub fn process(
     d: &Data,
     input: &[f32],
@@ -201,12 +169,6 @@ pub fn process(
     }
     let unbound = (d.shadhi_algo == GAUSSIAN && d.flags & UNBOUND_GAUSSIAN != 0)
         || (d.shadhi_algo == BILATERAL && d.flags & UNBOUND_BILATERAL != 0);
-    if d.shadhi_algo == GAUSSIAN {
-        gaussian::blur(input, output, width, height, sigma, d.order, unbound);
-    } else {
-        bilateral::blur(input, output, width, height, sigma);
-    }
-
     let shadows = 2.0 * (d.shadows * 0.01).clamp(-1.0, 1.0);
     let highlights = 2.0 * (d.highlights * 0.01).clamp(-1.0, 1.0);
     let whitepoint = (1.0 - d.whitepoint * 0.01).max(0.01);
@@ -214,8 +176,31 @@ pub fn process(
     let correction = |value: f32, strength: f32| {
         (((value * 0.01).clamp(0.0, 1.0) as f64 - 0.5) * sign(strength) as f64 + 0.5) as f32
     };
-    let sc = correction(d.shadows_ccorrect, shadows);
-    let hc = correction(d.highlights_ccorrect, -highlights);
+    let mixer = Mixer {
+        d,
+        unbound,
+        shadows,
+        highlights,
+        inv_whitepoint: 1.0 / whitepoint,
+        compress,
+        inv_compress: 1.0 / (compress - 1.0),
+        sc: correction(d.shadows_ccorrect, shadows),
+        hc: correction(d.highlights_ccorrect, -highlights),
+    };
+    if d.shadhi_algo != GAUSSIAN {
+        let grid = Grid::new(
+            input,
+            width,
+            height,
+            sigma,
+            100.0,
+            Oracle::ShadowsHighlights,
+        );
+        grid.slice(input, output, -1.0, |pixel, l| mixer.apply(pixel, l));
+        return;
+    }
+
+    gaussian::blur(input, output, width, height, sigma, d.order, unbound);
     lx_par::par_bands_mut(output, width * 4, 2, |y0, band| {
         let _float_mode = FloatMode::enter();
         let start = y0 * width * 4;
@@ -223,24 +208,61 @@ pub fn process(
             .chunks_exact(4)
             .zip(band.chunks_exact_mut(4))
         {
-            let mut a = [src[0] * 0.01, src[1] / 128.0, src[2] / 128.0];
-            let mut mask = (100.0 - dst[0]) * 0.01;
-            if a[0] > 0.0 {
-                a[0] *= 1.0 / whitepoint;
-            }
-            if mask > 0.0 {
-                mask *= 1.0 / whitepoint;
-            }
-            let inv_compress = 1.0 / (compress - 1.0);
-            let hx = clamp(1.0 + mask * inv_compress, 0.0, 1.0);
-            let sx = clamp(inv_compress * (compress - mask), 0.0, 1.0);
-            overlay(&mut a, mask, -highlights, hx, 1.0 - hc, hc, d, unbound, 3);
-            overlay(&mut a, mask, shadows, sx, sc, 1.0 - sc, d, unbound, 0);
-            dst[0] = a[0] * 100.0;
-            dst[1] = a[1] * 128.0;
-            dst[2] = a[2] * 128.0;
+            let pixel = [src[0], src[1], src[2], dst[3]];
+            dst.copy_from_slice(&mixer.apply(pixel, dst[0]));
         }
     });
+}
+
+struct Mixer<'a> {
+    d: &'a Data,
+    unbound: bool,
+    shadows: f32,
+    highlights: f32,
+    inv_whitepoint: f32,
+    compress: f32,
+    inv_compress: f32,
+    sc: f32,
+    hc: f32,
+}
+
+impl Mixer<'_> {
+    #[inline]
+    fn apply(&self, pixel: [f32; 4], l: f32) -> [f32; 4] {
+        let mut a = [pixel[0] * 0.01, pixel[1] / 128.0, pixel[2] / 128.0];
+        let mut mask = (100.0 - l) * 0.01;
+        if a[0] > 0.0 {
+            a[0] *= self.inv_whitepoint;
+        }
+        if mask > 0.0 {
+            mask *= self.inv_whitepoint;
+        }
+        let hx = clamp(1.0 + mask * self.inv_compress, 0.0, 1.0);
+        let sx = clamp(self.inv_compress * (self.compress - mask), 0.0, 1.0);
+        overlay(
+            &mut a,
+            mask,
+            -self.highlights,
+            hx,
+            1.0 - self.hc,
+            self.hc,
+            self.d,
+            self.unbound,
+            3,
+        );
+        overlay(
+            &mut a,
+            mask,
+            self.shadows,
+            sx,
+            self.sc,
+            1.0 - self.sc,
+            self.d,
+            self.unbound,
+            0,
+        );
+        [a[0] * 100.0, a[1] * 128.0, a[2] * 128.0, pixel[3]]
+    }
 }
 
 fn overlay(
@@ -304,4 +326,3 @@ fn overlay(
         }
     }
 }
-
