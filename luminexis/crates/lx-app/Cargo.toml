@@ -21,8 +21,10 @@ lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
 lx-semantic = { path = "../lx-semantic" }
 lx-pipe = { path = "../lx-pipe" }
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "software-renderer-systemfonts"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
 
 [build-dependencies]
 slint-build = "1.19"
@@ -31,3 +33,4 @@ slint-build = "1.19"
 tempfile = "3.27"
 blake3 = "1.8.7"
 sha2 = "0.10"
+

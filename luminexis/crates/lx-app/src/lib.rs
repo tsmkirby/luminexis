@@ -37,3 +37,4 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub mod library;
+pub mod library_viewport;

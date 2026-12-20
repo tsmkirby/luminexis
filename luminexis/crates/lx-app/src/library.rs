@@ -24,6 +24,8 @@ pub struct LibraryModel {
     pub filter: usize,
     pub summary_revision: u64,
     hashes: HashMap<[u8; 32], Vec<PhotoId>>,
+    decks: HashMap<PhotoId, Vec<PhotoId>>,
+    colour_cells: std::cell::RefCell<Option<(u64, Vec<Tile>)>>,
     pan_remainder: f32,
 }
 
@@ -43,7 +45,7 @@ impl LibraryModel {
             culler: Culler::default(),
             view: View::River,
             active: false,
-            zoom: 24,
+            zoom: 48,
             expanded: None,
             order: Vec::new(),
             photos: HashMap::new(),
@@ -51,6 +53,8 @@ impl LibraryModel {
             filter: 0,
             summary_revision: 0,
             hashes: HashMap::new(),
+            decks: HashMap::new(),
+            colour_cells: Default::default(),
             pan_remainder: 0.,
         };
         model.reload()?;
@@ -59,12 +63,16 @@ impl LibraryModel {
     pub fn reload(&mut self) -> Result<()> {
         self.photos.clear();
         self.hashes.clear();
+        self.decks.clear();
         for id in self.catalogue.query(&Filter::default())? {
             if let Some(photo) = self.catalogue.photo(id)? {
                 self.hashes
                     .entry(*photo.file.hash.as_bytes())
                     .or_default()
                     .push(id);
+                if let Some(burst) = photo.burst {
+                    self.decks.entry(burst).or_default().push(id);
+                }
                 self.photos.insert(id, photo);
             }
         }
@@ -104,7 +112,11 @@ impl LibraryModel {
         let index =
             (fraction.clamp(0., 1.) * self.order.len().saturating_sub(1) as f32).round() as usize;
         if let Some(id) = self.order.get(index) {
-            self.select(*id);
+            self.culler.selected = Some(*id);
+            self.centre = index;
+            if self.expanded.is_some() {
+                self.frame_selection();
+            }
         }
     }
     pub fn pan(&mut self, fraction: f32) {
@@ -160,8 +172,14 @@ impl LibraryModel {
     }
     pub fn deck(&self) -> Vec<PhotoId> {
         self.selected()
-            .and_then(|p| p.burst)
-            .and_then(|burst| self.catalogue.deck(burst).ok())
+            .and_then(|photo| photo.burst)
+            .map(|burst| self.deck_members(burst).to_vec())
+            .unwrap_or_default()
+    }
+    pub fn deck_members(&self, burst: PhotoId) -> &[PhotoId] {
+        self.decks
+            .get(&burst)
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
     pub fn filtered_deck_count(&self) -> usize {
@@ -284,43 +302,49 @@ impl LibraryModel {
     pub fn tiles(&self) -> Vec<Tile> {
         let len = self.order.len();
         if self.view == View::Colour {
-            // One representative per projected colour cell. The selected photo
-            // takes precedence within its cell. Unmeasured photos occupy a
-            // separate bottom band until a visible thumbnail supplies OKLab.
-            let mut cells = std::collections::BTreeMap::<(i32, i32), (PhotoId, usize)>::new();
-            for id in &self.order {
-                let photo = &self.photos[id];
-                let cell = if let Some([l, a, b]) = photo.colour {
-                    let x = (0.5 + a * 3.2).clamp(0., 0.999);
-                    let y = (0.45 - b * 2.8 - (l - 0.5) * 0.6).clamp(0., 0.999);
-                    ((x * 12.) as i32, (y * 5.) as i32)
-                } else {
-                    ((id.rem_euclid(12)) as i32, 5)
-                };
-                let entry = cells.entry(cell).or_insert((*id, 0));
-                if Some(*id) == self.culler.selected {
-                    entry.0 = *id;
+            let mut cache = self.colour_cells.borrow_mut();
+            if cache.as_ref().map(|(revision, _)| *revision) != Some(self.summary_revision) {
+                let mut cells = std::collections::BTreeMap::<(i32, i32), (PhotoId, usize)>::new();
+                for id in &self.order {
+                    let entry = cells
+                        .entry(colour_cell(&self.photos[id]))
+                        .or_insert((*id, 0));
+                    entry.1 += 1;
                 }
-                entry.1 += 1;
+                let tiles = cells
+                    .into_iter()
+                    .map(|((x, y), (id, count))| Tile {
+                        id,
+                        x: (x as f32 + 0.25) / 12.,
+                        y: (y as f32 + 0.25) / 6.,
+                        count,
+                        stack: false,
+                    })
+                    .collect();
+                *cache = Some((self.summary_revision, tiles));
             }
-            return cells
-                .into_iter()
-                .map(|((x, y), (id, count))| Tile {
-                    id,
-                    x: (x as f32 + 0.25) / 12.,
-                    y: (y as f32 + 0.25) / 6.,
-                    count,
-                    stack: false,
-                })
-                .collect();
+            let mut tiles = cache.as_ref().unwrap().1.clone();
+            if let Some(selected) = self.culler.selected {
+                let cell = colour_cell(&self.photos[&selected]);
+                if let Some(tile) = tiles
+                    .iter_mut()
+                    .find(|tile| colour_cell(&self.photos[&tile.id]) == cell)
+                {
+                    tile.id = selected;
+                }
+            }
+            return tiles;
         }
         if self.view == View::River && self.expanded.is_some() {
-            let deck: Vec<_> = self
-                .order
-                .iter()
-                .copied()
-                .filter(|id| self.photos[id].burst == self.expanded)
-                .collect();
+            let mut begin = self.centre;
+            while begin > 0 && self.photos[&self.order[begin - 1]].burst == self.expanded {
+                begin -= 1;
+            }
+            let mut end = self.centre;
+            while end < self.order.len() && self.photos[&self.order[end]].burst == self.expanded {
+                end += 1;
+            }
+            let deck = &self.order[begin..end];
             if self.selected().and_then(|p| p.burst) == self.expanded && deck.len() > 1 {
                 let start = deck
                     .iter()
@@ -368,10 +392,11 @@ impl LibraryModel {
             let photo = &self.photos[&id];
             let mut stack = false;
             if self.view == View::River
-                && stride == 1
+                && span <= 56
                 && photo.burst.is_some()
                 && photo.burst != self.expanded
             {
+                next = cursor + 1;
                 while next < end && self.photos[&self.order[next]].burst == photo.burst {
                     next += 1;
                 }
@@ -395,7 +420,7 @@ impl LibraryModel {
                         };
                     (
                         (cursor - start) as f32 / span.max(1) as f32,
-                        0.56 + bank * 0.15 - lift,
+                        0.52 + bank * 0.08 - lift * 0.75,
                     )
                 }
                 View::Colour => unreachable!(),
@@ -426,5 +451,15 @@ impl LibraryModel {
             cursor = next;
         }
         tiles
+    }
+}
+
+fn colour_cell(photo: &Photo) -> (i32, i32) {
+    if let Some([l, a, b]) = photo.colour {
+        let x = (0.5 + a * 3.2).clamp(0., 0.999);
+        let y = (0.45 - b * 2.8 - (l - 0.5) * 0.6).clamp(0., 0.999);
+        ((x * 12.) as i32, (y * 5.) as i32)
+    } else {
+        (photo.id.rem_euclid(12) as i32, 5)
     }
 }

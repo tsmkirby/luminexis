@@ -1,0 +1,622 @@
+use slint::wgpu_30::{WGPUConfiguration, wgpu};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
+    time::Instant,
+};
+use wgpu::util::DeviceExt;
+
+#[derive(Clone)]
+struct Device {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    fault: Arc<Mutex<Option<String>>>,
+}
+impl Device {
+    fn check(&self) -> Result<(), String> {
+        match self.fault.lock().unwrap().as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+}
+static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
+
+fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .map_err(|e| e.to_string())?;
+    let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Library viewport"),
+        required_features: features,
+        ..Default::default()
+    }))
+    .map_err(|e| e.to_string())?;
+    let fault = Arc::new(Mutex::new(None));
+    let errors = fault.clone();
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        eprintln!("Library GPU fault: {error}");
+        *errors.lock().unwrap() = Some(error.to_string());
+    }));
+    let lost = fault.clone();
+    device.set_device_lost_callback(move |reason, message| {
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            let error = format!("Device lost: {reason:?}: {message}");
+            eprintln!("Library GPU fault: {error}");
+            *lost.lock().unwrap() = Some(error);
+        }
+    });
+    eprintln!("Library GPU: {:?}, {:?}", adapter.get_info(), features);
+    Ok((
+        instance,
+        adapter,
+        Device {
+            device,
+            queue,
+            fault,
+        },
+    ))
+}
+
+pub fn select_gui_backend() -> Result<(), String> {
+    let (instance, adapter, gpu) = open_device()?;
+    slint::BackendSelector::new()
+        .require_wgpu_30(WGPUConfiguration::Manual {
+            instance,
+            adapter,
+            device: gpu.device.clone(),
+            queue: gpu.queue.clone(),
+        })
+        .select()
+        .map_err(|e| e.to_string())?;
+    GUI_DEVICE
+        .set(gpu)
+        .map_err(|_| "Library device already installed".to_owned())
+}
+
+#[derive(Clone)]
+pub(crate) struct Card {
+    pub rect: [f32; 4],
+    pub tint: [f32; 4],
+    pub thumbnail: Option<(PathBuf, Arc<Vec<u8>>)>,
+    pub count: usize,
+    pub stacked: bool,
+    pub selected: bool,
+    pub rejected: bool,
+}
+
+pub(crate) struct Scene {
+    pub size: [u32; 2],
+    pub cards: Vec<Card>,
+    pub river: bool,
+    pub generation: i32,
+    pub started: Instant,
+}
+
+pub(crate) enum Pixels {
+    Texture(wgpu::Texture),
+    Rgba(Vec<u8>, [u32; 2]),
+}
+
+pub(crate) struct Frame {
+    pub generation: i32,
+    pub pixels: Pixels,
+    pub gpu_ms: Option<f64>,
+    pub elapsed: std::time::Duration,
+}
+
+type Mailbox = (Mutex<Option<Scene>>, Condvar);
+
+pub(crate) struct Viewport {
+    pending: Arc<Mailbox>,
+    pub results: mpsc::Receiver<Result<Frame, String>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Viewport {
+    pub fn new() -> Self {
+        let pending = Arc::new((Mutex::new(None), Condvar::new()));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, results) = mpsc::channel();
+        let (input, stop) = (pending.clone(), stopped.clone());
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let shared = GUI_DEVICE.get().cloned();
+                let readback = shared.is_none();
+                let gpu = match shared {
+                    Some(gpu) => gpu,
+                    None => open_device()?.2,
+                };
+                let mut renderer = Renderer::new(gpu);
+                renderer.gpu.check()?;
+                loop {
+                    let mut next = input.0.lock().unwrap();
+                    while next.is_none() && !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        next = input.1.wait(next).unwrap();
+                    }
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let scene = next.take().unwrap();
+                    drop(next);
+                    let frame = renderer.render(scene, readback)?;
+                    if tx.send(Ok(frame)).is_err() {
+                        return Ok(());
+                    }
+                }
+            })();
+            if let Err(error) = result {
+                let _ = tx.send(Err(error));
+            }
+        });
+        Self {
+            pending,
+            results,
+            stopped,
+        }
+    }
+    pub fn submit(&self, scene: Scene) {
+        *self.pending.0.lock().unwrap() = Some(scene);
+        self.pending.1.notify_one();
+    }
+}
+impl Drop for Viewport {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _guard = self.pending.0.lock().unwrap();
+        self.pending.1.notify_one();
+    }
+}
+
+pub(crate) fn decode_thumbnail(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+    let image = image::open(path).ok()?;
+    Some(Arc::new(
+        image
+            .resize_to_fill(CELL_W, CELL_H, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+            .into_raw(),
+    ))
+}
+
+const CELL_W: u32 = 128;
+const CELL_H: u32 = 96;
+const COLS: u32 = 16;
+const SLOTS: u32 = 128;
+const ATLAS_W: u32 = CELL_W * COLS;
+const ATLAS_H: u32 = CELL_H * (SLOTS / COLS);
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Quad {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    colour: [f32; 4],
+    sample: [f32; 4],
+}
+
+struct Renderer {
+    gpu: Device,
+    atlas: wgpu::Texture,
+    slots: HashMap<PathBuf, u32>,
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+}
+impl Renderer {
+    fn new(gpu: Device) -> Self {
+        let d = &gpu.device;
+        let atlas = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Library thumbnail atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Library instances"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("library_viewport.wgsl").into()),
+        });
+        let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Library instanced quads"), layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader, entry_point: Some("vs"), compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Quad>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
+            multiview_mask: None, cache: None,
+        });
+        let view = atlas.create_view(&Default::default());
+        let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            gpu,
+            atlas,
+            slots: HashMap::new(),
+            pipeline,
+            bind,
+        }
+    }
+
+    fn render(&mut self, scene: Scene, readback: bool) -> Result<Frame, String> {
+        self.gpu.check()?;
+        let size = scene.size;
+        let [w, h] = size;
+        let current: std::collections::HashSet<_> = scene
+            .cards
+            .iter()
+            .filter_map(|c| c.thumbnail.as_ref().map(|(path, _)| path))
+            .collect();
+
+        let mut used = [false; SLOTS as usize];
+        for slot in self.slots.values() {
+            used[*slot as usize] = true;
+        }
+        for (path, pixels) in scene.cards.iter().filter_map(|c| c.thumbnail.as_ref()) {
+            if self.slots.contains_key(path) {
+                continue;
+            }
+            let slot = if let Some(slot) = used.iter().position(|x| !x) {
+                slot as u32
+            } else {
+                let Some((evicted, slot)) = self
+                    .slots
+                    .iter()
+                    .find(|(path, _)| !current.contains(path))
+                    .map(|(path, slot)| (path.clone(), *slot))
+                else {
+                    break;
+                };
+                self.slots.remove(&evicted);
+                slot
+            };
+            self.gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: slot % COLS * CELL_W,
+                        y: slot / COLS * CELL_H,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(CELL_W * 4),
+                    rows_per_image: Some(CELL_H),
+                },
+                wgpu::Extent3d {
+                    width: CELL_W,
+                    height: CELL_H,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.slots.insert(path.clone(), slot);
+            used[slot as usize] = true;
+        }
+        let mut quads = Vec::new();
+        let mut quad = |rect: [f32; 4], colour, slot: Option<u32>, brightness: f32| {
+            let uv = slot
+                .map(|s| {
+                    [
+                        (s % COLS * CELL_W) as f32 / ATLAS_W as f32,
+                        (s / COLS * CELL_H) as f32 / ATLAS_H as f32,
+                        CELL_W as f32 / ATLAS_W as f32,
+                        CELL_H as f32 / ATLAS_H as f32,
+                    ]
+                })
+                .unwrap_or_default();
+            quads.push(Quad {
+                rect: [
+                    rect[0] / w as f32,
+                    rect[1] / h as f32,
+                    rect[2] / w as f32,
+                    rect[3] / h as f32,
+                ],
+                uv,
+                colour,
+                sample: [if slot.is_some() { 1. } else { 0. }, brightness, 0., 0.],
+            });
+        };
+        if scene.river {
+            quad(
+                [0., h as f32 * 0.62, w as f32, 1.],
+                [0.16, 0.19, 0.22, 1.],
+                None,
+                1.,
+            );
+        }
+        for card in scene
+            .cards
+            .iter()
+            .filter(|c| !c.selected)
+            .chain(scene.cards.iter().filter(|c| c.selected))
+        {
+            let [x, y, cw, ch] = card.rect;
+            let slot = card
+                .thumbnail
+                .as_ref()
+                .and_then(|(path, _)| self.slots.get(path))
+                .copied();
+            let brightness = if card.rejected { 0.24 } else { 1. };
+            let copies = if card.stacked { card.count.min(7) } else { 1 };
+            for i in (1..copies).rev() {
+                let offset = i as f32 * 6.;
+                quad(
+                    [x - offset * 0.45, y - offset, cw, ch],
+                    [0.25, 0.27, 0.29, 1.],
+                    None,
+                    1.,
+                );
+                quad(
+                    [x - offset * 0.45 + 1., y - offset + 1., cw - 2., ch - 2.],
+                    card.tint,
+                    slot,
+                    brightness * 0.83,
+                );
+            }
+            let border = if card.selected {
+                [0.88, 0.70, 0.36, 1.]
+            } else {
+                [0.20, 0.23, 0.27, 1.]
+            };
+            quad(card.rect, border, None, 1.);
+            quad(
+                [x + 1., y + 1., cw - 2., ch - 2.],
+                card.tint,
+                slot,
+                brightness,
+            );
+        }
+        let d = &self.gpu.device;
+        let q = &self.gpu.queue;
+        let texture = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Library stage"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let data = if quads.is_empty() {
+            vec![Quad {
+                rect: [0.; 4],
+                uv: [0.; 4],
+                colour: [0.; 4],
+                sample: [0.; 4],
+            }]
+        } else {
+            quads
+        };
+        let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&data),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let timestamps = d.features().contains(wgpu::Features::TIMESTAMP_QUERY) && readback;
+        let query = timestamps.then(|| {
+            d.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            })
+        });
+        let resolve = timestamps.then(|| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        let stride = (w * 4).div_ceil(256) * 256;
+        let bytes = u64::from(stride) * u64::from(h);
+        let out = readback.then(|| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes + 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
+        let mut encoder = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 13. / 255.,
+                            g: 15. / 255.,
+                            b: 18. / 255.,
+                            a: 1.,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: query
+                    .as_ref()
+                    .map(|query_set| wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..6, 0..data.len() as u32);
+        }
+        if let Some(out) = &out {
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: out,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(h),
+                    },
+                },
+                texture.size(),
+            );
+            if let (Some(query), Some(resolve)) = (&query, &resolve) {
+                encoder.resolve_query_set(query, 0..2, resolve, 0);
+                encoder.copy_buffer_to_buffer(resolve, 0, out, bytes, 16);
+            }
+        }
+        self.gpu.check()?;
+        let submission = q.submit([encoder.finish()]);
+        let mut gpu_ms = None;
+        let pixels = if let Some(out) = out {
+            let (tx, rx) = mpsc::channel();
+            out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            d.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .map_err(|e| e.to_string())?;
+            rx.recv()
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let mapped = out
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| e.to_string())?;
+            if timestamps {
+                let t = bytemuck::cast_slice::<u8, u64>(&mapped[bytes as usize..]);
+                gpu_ms =
+                    Some(t[1].saturating_sub(t[0]) as f64 * q.get_timestamp_period() as f64 / 1e6);
+            }
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for row in mapped[..bytes as usize].chunks_exact(stride as usize) {
+                pixels.extend_from_slice(&row[..(w * 4) as usize]);
+            }
+            Pixels::Rgba(pixels, size)
+        } else {
+            d.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .map_err(|e| e.to_string())?;
+            Pixels::Texture(texture)
+        };
+        self.gpu.check()?;
+        Ok(Frame {
+            generation: scene.generation,
+            pixels,
+            gpu_ms,
+            elapsed: scene.started.elapsed(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_offscreen_viewport() {
+        let mut renderer = Renderer::new(open_device().unwrap().2);
+        let frame = renderer
+            .render(
+                Scene {
+                    size: [128, 96],
+                    cards: vec![Card {
+                        rect: [12., 12., 64., 48.],
+                        tint: [0.8, 0.3, 0.2, 1.],
+                        thumbnail: None,
+                        count: 4,
+                        stacked: true,
+                        selected: true,
+                        rejected: false,
+                    }],
+                    river: true,
+                    generation: 1,
+                    started: Instant::now(),
+                },
+                true,
+            )
+            .unwrap();
+        eprintln!(
+            "small GPU {:?}, end to end {:?}",
+            frame.gpu_ms, frame.elapsed
+        );
+        let Pixels::Rgba(bytes, _) = frame.pixels else {
+            panic!("expected readback")
+        };
+        assert!(bytes.chunks_exact(4).any(|p| p[0] > 150));
+        // Verify the very same offscreen renderer's texture can be imported
+        // by Slint's wgpu 30 API, without opening a surface or OS window.
+        let frame = renderer
+            .render(
+                Scene {
+                    size: [128, 96],
+                    cards: vec![],
+                    river: true,
+                    generation: 2,
+                    started: Instant::now(),
+                },
+                false,
+            )
+            .unwrap();
+        let Pixels::Texture(texture) = frame.pixels else {
+            panic!("expected GPU texture")
+        };
+        let image = slint::Image::try_from(texture).unwrap();
+        assert_eq!(image.size().width, 128);
+        assert_eq!(image.size().height, 96);
+    }
+}

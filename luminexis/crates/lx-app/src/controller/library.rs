@@ -15,7 +15,7 @@ enum Event {
     Progress(usize),
     Imported(Result<String, String>),
     Folder(Result<Option<PathBuf>, String>),
-    Thumbnail(Thumbnail),
+    Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>),
     ThumbnailsDone { ids: Vec<PhotoId>, cancelled: bool },
 }
 
@@ -48,6 +48,12 @@ fn exiv2() -> Exiv2 {
 pub(super) struct LibraryController {
     pub model: LibraryModel,
     images: HashMap<PhotoId, Image>,
+    thumbnail_paths: HashMap<PhotoId, (PathBuf, Arc<Vec<u8>>)>,
+    viewport: Option<crate::library_viewport::Viewport>,
+    generation: i32,
+    viewport_size: [u32; 2],
+    viewport_failed: bool,
+    motion_pending: bool,
     attempted: std::collections::HashSet<PhotoId>,
     visible: Vec<PhotoId>,
     filmstrip: Vec<PhotoId>,
@@ -70,6 +76,12 @@ impl LibraryController {
         Ok(Self {
             model: LibraryModel::new(catalogue)?,
             images: HashMap::new(),
+            thumbnail_paths: HashMap::new(),
+            viewport: None,
+            generation: 0,
+            viewport_size: [0; 2],
+            viewport_failed: false,
+            motion_pending: false,
             attempted: Default::default(),
             visible: Vec::new(),
             filmstrip: Vec::new(),
@@ -127,7 +139,8 @@ impl LibraryController {
                 .take_while(|_| !cancel.load(Ordering::Relaxed));
             cache.visible_first(visible, [], 2, 4, |result| {
                 if let Ok(thumbnail) = result {
-                    let _ = tx.send(Event::Thumbnail(thumbnail));
+                    let pixels = crate::library_viewport::decode_thumbnail(&thumbnail.path);
+                    let _ = tx.send(Event::Thumbnail(thumbnail, pixels));
                 }
             });
             let _ = tx.send(Event::ThumbnailsDone {
@@ -204,6 +217,8 @@ impl LibraryController {
         });
     }
     fn show(&mut self, ui: &MainWindow, request: bool) {
+        self.motion_pending = false;
+        let started = std::time::Instant::now();
         let state = ui.global::<LibraryState>();
         let tiles = self.model.tiles();
         let visible = tiles.iter().map(|tile| tile.id).collect::<Vec<_>>();
@@ -213,6 +228,8 @@ impl LibraryController {
         self.visible = visible;
         let selected = self.model.culler.selected;
         // Retain only the current viewport's decoded images.
+        self.thumbnail_paths
+            .retain(|id, _| self.visible.contains(id) || Some(*id) == selected);
         self.images
             .retain(|id, _| self.visible.contains(id) || Some(*id) == selected);
         self.attempted
@@ -262,6 +279,7 @@ impl LibraryController {
                 }
             })
             .collect::<Vec<_>>();
+        self.submit_viewport(ui, &items, started);
         state.set_tiles(ModelRc::new(VecModel::from(items)));
         state.set_tributaries(ModelRc::new(VecModel::from(tributaries)));
         state.set_view(match self.model.view {
@@ -314,6 +332,147 @@ impl LibraryController {
         self.request_pending |= request;
         self.request_visible();
     }
+    fn submit_viewport(
+        &mut self,
+        ui: &MainWindow,
+        items: &[LibraryTile],
+        started: std::time::Instant,
+    ) {
+        use crate::library_viewport::{Card, Scene, Viewport};
+        if self.viewport_failed {
+            return;
+        }
+        let state = ui.global::<LibraryState>();
+        let size = ui.window().size();
+        let w = if state.get_stage_width() > 0. {
+            state.get_stage_width()
+        } else {
+            (size.width as f32 - 358.).max(1.)
+        };
+        let h = if state.get_stage_height() > 0. {
+            state.get_stage_height()
+        } else {
+            (size.height as f32 - 216.).max(100.)
+        };
+        let size = [w.round() as u32, h.round() as u32];
+        if size[0] > 4096 || size[1] > 2160 {
+            return;
+        }
+        self.viewport_size = size;
+        let n = items.len().max(1) as f32;
+        let expanded = self.model.expanded.is_some();
+        let cw = match self.model.view {
+            View::Grid => 220f32.min((w / 6. - 14.).min(((h - 90.) / 5. - 28.) / 0.67)),
+            View::Colour => 100f32.min(w / 13.),
+            _ if expanded => 320f32.min(w / n - 24.),
+            _ => 48f32.max(142f32.min((w - 80.) / n * 0.9)),
+        }
+        .max(4.);
+        let cards = items
+            .iter()
+            .map(|tile| {
+                let x = if expanded {
+                    tile.x * w - cw / 2.
+                } else {
+                    (tile.x * w).min(w - cw)
+                };
+                let y = tile.y * (h - 90.);
+                let tint = [
+                    tile.tint.red() as f32 / 255.,
+                    tile.tint.green() as f32 / 255.,
+                    tile.tint.blue() as f32 / 255.,
+                    1.,
+                ];
+                Card {
+                    rect: [x, y, cw, cw * 0.67],
+                    tint,
+                    thumbnail: self
+                        .visible
+                        .get(tile.index as usize)
+                        .and_then(|id| self.thumbnail_paths.get(id))
+                        .cloned(),
+                    count: tile.count.max(1) as usize,
+                    stacked: tile.stacked,
+                    selected: tile.selected,
+                    rejected: tile.rejected,
+                }
+            })
+            .collect();
+        self.generation = self.generation.wrapping_add(1);
+        state.set_requested_generation(self.generation);
+        self.viewport
+            .get_or_insert_with(Viewport::new)
+            .submit(Scene {
+                size,
+                cards,
+                river: self.model.view == View::River && !expanded,
+                generation: self.generation,
+                started,
+            });
+    }
+    fn pump_viewport(&mut self, ui: &MainWindow) -> bool {
+        use crate::library_viewport::Pixels;
+        let Some(viewport) = &self.viewport else {
+            return false;
+        };
+        let state = ui.global::<LibraryState>();
+        let mut changed = false;
+        loop {
+            let result = match viewport.results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if !self.viewport_failed {
+                        eprintln!("Library viewport worker stopped");
+                        state.set_message("Library viewport worker stopped".into());
+                        self.viewport_failed = true;
+                    }
+                    break;
+                }
+            };
+            match result {
+                Ok(frame) => {
+                    if !self.model.active || frame.generation != self.generation {
+                        continue;
+                    }
+                    let image = match frame.pixels {
+                        Pixels::Texture(texture) => {
+                            Image::try_from(texture).map_err(|e| format!("{e:?}"))
+                        }
+                        Pixels::Rgba(bytes, [w, h]) => Ok(Image::from_rgba8(
+                            slint::SharedPixelBuffer::clone_from_slice(&bytes, w, h),
+                        )),
+                    };
+                    match image {
+                        Ok(image) => {
+                            state.set_stage_image(image);
+                            state.set_stage_generation(frame.generation);
+                            if let Some(ms) = frame.gpu_ms {
+                                eprintln!(
+                                    "Library GPU frame {ms:.3} ms, input to texture {:?}",
+                                    frame.elapsed
+                                );
+                            }
+                            changed = true;
+                        }
+                        Err(error) => {
+                            state.set_message(error.into());
+                            self.viewport_failed = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Library GPU fault: {error}");
+                    state.set_message(error.into());
+                    self.viewport_failed = true;
+                }
+            }
+        }
+        if self.viewport_failed {
+            self.viewport = None;
+        }
+        changed
+    }
     fn inspect(&self, ui: &MainWindow, id: Option<PhotoId>) {
         let state = ui.global::<LibraryState>();
         if let Some(photo) = id.and_then(|id| self.model.photos.get(&id)) {
@@ -327,7 +486,7 @@ impl LibraryController {
                 .unwrap_or_else(|| "Unknown capture time".into());
             let deck = photo
                 .burst
-                .and_then(|id| self.model.catalogue.deck(id).ok())
+                .map(|id| self.model.deck_members(id))
                 .unwrap_or_default();
             let burst = if deck.len() > 1 {
                 format!(
@@ -489,19 +648,9 @@ impl Controller {
         let c = self.clone();
         state.on_search(move |text| c.library_action(|lib| lib.model.search(text.as_str())));
         let c = self.clone();
-        state.on_scrub(move |fraction| {
-            c.library_action(|lib| {
-                lib.model.scrub(fraction);
-                Ok(())
-            })
-        });
+        state.on_scrub(move |fraction| c.library_motion(|model| model.scrub(fraction)));
         let c = self.clone();
-        state.on_pan(move |fraction| {
-            c.library_action(|lib| {
-                lib.model.pan(fraction);
-                Ok(())
-            })
-        });
+        state.on_pan(move |fraction| c.library_motion(|model| model.pan(fraction)));
         let c = self.clone();
         state.on_select(move |index| {
             c.library_action(|lib| {
@@ -607,6 +756,20 @@ impl Controller {
             }
         });
     }
+    fn library_motion(&self, action: impl FnOnce(&mut LibraryModel)) {
+        if let (Some(ui), Some(lib)) = (self.ui.upgrade(), self.library.borrow_mut().as_mut()) {
+            if lib.cancel.is_some() {
+                return;
+            }
+            action(&mut lib.model);
+            lib.motion_pending = true;
+            let state = ui.global::<LibraryState>();
+            state.set_position(
+                lib.model.centre as f32 / lib.model.order.len().saturating_sub(1).max(1) as f32,
+            );
+            ui.invoke_focus_keys();
+        }
+    }
     fn library_action(
         &self,
         action: impl FnOnce(&mut LibraryController) -> lx_library::Result<()>,
@@ -656,10 +819,11 @@ impl Controller {
                     }
                     lib.attempted.clear();
                     lib.images.clear();
+                    lib.thumbnail_paths.clear();
                     lib.request_pending = true;
                     changed = true;
                 }
-                Event::Thumbnail(thumb) => {
+                Event::Thumbnail(thumb, pixels) => {
                     // Scan owns a write transaction. Avoid blocking the UI
                     // on that transaction. Cache hits will restore signatures
                     // after import completes.
@@ -679,6 +843,10 @@ impl Controller {
                             if let Some(photo) = lib.model.photos.get(&id) {
                                 if photo.file.hash == thumb.hash {
                                     lib.images.insert(id, image.clone());
+                                    if let Some(pixels) = &pixels {
+                                        lib.thumbnail_paths
+                                            .insert(id, (thumb.path.clone(), pixels.clone()));
+                                    }
                                 }
                             }
                         }
@@ -695,12 +863,12 @@ impl Controller {
                             }
                         }
                     }
-                    changed = true;
+                    lib.request_visible();
                 }
             }
         }
-        if changed && lib.model.active {
-            lib.show(&ui, false);
+        if (changed || lib.motion_pending) && lib.model.active {
+            lib.show(&ui, lib.motion_pending);
         } else if changed {
             let photos = lib
                 .filmstrip_visible
@@ -717,6 +885,17 @@ impl Controller {
             }
             lib.request_visible();
         }
-        changed
+        if lib.model.active
+            && state.get_stage_width() > 0.
+            && state.get_stage_height() > 0.
+            && lib.viewport_size
+                != [
+                    state.get_stage_width().round() as u32,
+                    state.get_stage_height().round() as u32,
+                ]
+        {
+            lib.show(&ui, false);
+        }
+        lib.pump_viewport(&ui) || changed
     }
 }

@@ -188,10 +188,12 @@ fn press(h: &Headless, key: &str) {
 fn capture(h: &mut Headless, name: &str) {
     h.wait(Duration::from_secs(30), |h| {
         let state = h.ui.global::<LibraryState>();
-        state
-            .get_tiles()
-            .iter()
-            .all(|tile| tile.image.size().width > 0)
+        state.get_stage_generation() == state.get_requested_generation()
+            && state.get_stage_image().size().width > 0
+            && state
+                .get_tiles()
+                .iter()
+                .all(|tile| tile.image.size().width > 0)
     })
     .unwrap();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/readme");
@@ -379,6 +381,12 @@ fn offscreen_library_modes_and_import() {
         let input = Instant::now();
         h.ui.global::<LibraryState>().invoke_scrub(i as f32 / 9.);
         input_time += input.elapsed();
+        h.wait(Duration::from_secs(15), |h| {
+            let state = h.ui.global::<LibraryState>();
+            state.get_requested_generation() == state.get_stage_generation()
+        })
+        .unwrap();
+        eprintln!("50k input to displayed texture: {:?}", input.elapsed());
         h.render();
     }
     eprintln!("50k Slint scrub input only, mean: {:?}", input_time / 10);
@@ -386,4 +394,20 @@ fn offscreen_library_modes_and_import() {
         "50k Slint scrub + software frame, mean: {:?}",
         start.elapsed() / 10
     );
+    // Exercise the other wgpu views on the same 50k catalogue, after the small
+    // and River gates have passed. Zoom in to one burst for comparison.
+    for key in ["c", "r", "+", "+", "+", "+", "+", "+", "+", "+", "+", " "] {
+        let input = Instant::now();
+        press(&h, key);
+        h.wait(Duration::from_secs(15), |h| {
+            let state = h.ui.global::<LibraryState>();
+            state.get_requested_generation() == state.get_stage_generation()
+        })
+        .unwrap();
+        eprintln!(
+            "50k view/zoom {key:?} input to displayed texture: {:?}",
+            input.elapsed()
+        );
+    }
+    assert!(h.ui.global::<LibraryState>().get_expanded());
 }
