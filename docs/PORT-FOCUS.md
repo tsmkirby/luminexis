@@ -21,8 +21,8 @@ Small owner-requested UI fixes are the exception.
 |---|---|---|---|---|---|
 | exposure, sharpen, sigmoid | exact | ✔ | ✔ | ✔ 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 ms | **parity** |
 | rawprepare, temperature | exact | ✔ | ✔ (bit-exact) | ✔ 0.58 / 0.34 vs 4 / 3 ms | **parity** (bench them in gpu_bench) |
-| colorin | exact (matrix) | ✔ | ✔ (bit-exact) | ✔ 11.3 vs 18 ms | lcms2 path (P4-69, lx-cms) |
-| colorout | exact (matrix/LUT) | ✔ | display encode twin | — | lcms2 path (P4-69); confirm twin speed |
+| colorin | exact (matrix + lcms2 LUT path via lx-cms) | ✔ | ✔ matrix (bit-exact) | ✔ 11.3 vs 18 ms; LUT 150 vs 220 ms | **parity** |
+| colorout | exact (matrix + lcms2 LUT/proof/gamut via lx-cms) | ✔ | display encode twin | ✔ LUT 149 vs 167 ms | **parity**; GPU path for interactive soft proof (~390 ms CPU) |
 | AgX | exact | ✔ | ✔ | ✔ 0.81 vs 17 ms | **parity** |
 | channelmixerrgb | exact | ✔ | ✔ | ✔ 18.2 vs 35 ms | **parity** (engage in gpu_bench) |
 | colorbalancergb, rgbcurve, colorequal | exact | ✔ | ✔ | ✔ (colorequal 87.6 vs 297 ms) | **parity** |

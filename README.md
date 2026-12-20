@@ -273,8 +273,8 @@ those modes had been untested.
 5. ~~Base curve~~ **done (2026-12-19);**
 6. ~~toneequal as native Rust~~ **done (2026-12-19): GPU 5.3 ms vs darktable 78 ms;**
 7. ~~highlights' remaining modes~~ **done (2026-12-19): all modes exact, GPU twins faster than darktable;**
-8. **colorin/colorout ICC paths (now):** lcms2 2.20 (darktable's own version) behind a single wrapper crate, `lx-cms`, the one sanctioned C dependency, for LUT profiles, black-point compensation, soft proofing and gamut checking, bit-exact with darktable; a full native port is a later task;
-9. the missing GPU twins and speed gates.
+8. ~~colorin/colorout ICC paths~~ **done (2026-12-20):** lcms2 2.20 behind the single wrapper crate `lx-cms` (the one sanctioned C dependency): LUT profiles, black-point compensation, soft proofing and gamut checking, 155 fixtures bit-exact in both thread modes, and faster than darktable (M10 LUT in 150 vs 220 ms, out 149 vs 167 ms; 61 MP 375 vs 504, 367 vs 398 ms). A full native port is a later task;
+9. **the missing GPU twins and speed gates (now):** RCD demosaic, flip, crop, gamma, finalscale; a GPU path for interactive soft proofing (~390 ms on the CPU); confirm highlights opposed at the default threshold; X-Trans demosaic for Fujifilm.
 
 **Paused until then:**
 - the rest of ChromaScope;
