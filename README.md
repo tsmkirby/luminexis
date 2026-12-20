@@ -38,6 +38,8 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 - **Rendering characters:** darktable's tone mappers (AgX, Sigmoid, Filmic, Base curve) appear as looks you compare
   side by side, not as parameter sheets.
 - **Your layout:** reorder the editing panels however you like, and they stay that way.
+- **Loupe:** hold Z (or press Shift+Z to keep it on) for a circular 100% view under the pointer, large enough to judge
+  noise and sharpening. It is rendered from the full-resolution image and never covers the surrounding panels.
 
 | Edits shown on both strips | Adjusting a colour's saturation |
 |---|---|

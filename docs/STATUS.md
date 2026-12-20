@@ -54,6 +54,15 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   use.
 - **X-Trans demosaic:** not yet ported. Fujifilm X-Trans files need it.
 
+## Known issues
+
+- **Intermittent GraphicsMagick crash:** an access violation inside darktable's bundled GraphicsMagick occasionally
+  crashes a headless test process. It has been seen in the Library, panel-restart and screenshot tests. Reruns pass,
+  and the root cause is not yet identified.
+- **Slow first loupe:** the first loupe after opening a photo waits for the full-resolution render (0.6 s at 24 MP,
+  3.2 s at 61 MP). Later loupes appear in about 1.4 ms.
+- **Slow colour advice:** it appears 1.35–1.9 s after a photo opens (target: under 1 s).
+
 ## The one C dependency
 
 `luminexis/crates/lx-cms` wraps Little CMS 2.20 (the version darktable uses) for ICC colour management: lookup-table
