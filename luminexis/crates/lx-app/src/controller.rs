@@ -237,6 +237,8 @@ impl Controller {
         let grade_handles = Rc::new(VecModel::from(Vec::<GradeHandle>::new()));
         let band_dots = Rc::new(VecModel::from(Vec::<BandDot>::new()));
         ui.set_touch_sample(settings::load(&touch_sample_path).size());
+        let panel_path = touch_sample_path.with_file_name("panels");
+        settings::PanelSettings::load(&panel_path).restore(ui);
         let c = Rc::new(Self {
             ui: ui.as_weak(),
             rows: rows.clone(),
@@ -288,6 +290,43 @@ impl Controller {
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
         c.wire(ui);
+        let weak = ui.as_weak();
+        let path = panel_path.clone();
+        ui.on_panel_save_open(move || {
+            if let Some(ui) = weak.upgrade() {
+                if let Err(error) = settings::PanelSettings::from_ui(&ui).save(&path) {
+                    ui.set_settings_message(format!("Panel settings: {error}").into());
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        let path = panel_path.clone();
+        ui.on_panel_move(move |id, rank| {
+            if let Some(ui) = weak.upgrade() {
+                let mut panels = settings::PanelSettings::from_ui(&ui);
+                panels.move_to(id as usize, rank as usize);
+                panels.apply_order(&ui);
+                if let Some(position) = panels.order.iter().position(|&panel| panel == id as usize) {
+                    ui.set_panel_announcement(format!("{} moved to {} of {}", settings::PANELS[id as usize],
+                        position + 1, settings::PANELS.len()).into());
+                }
+                if let Err(error) = panels.save(&path) {
+                    ui.set_settings_message(format!("Panel settings: {error}").into());
+                }
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_reset_panel_order(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut panels = settings::PanelSettings::from_ui(&ui);
+                panels.order = settings::PanelSettings::default().order;
+                panels.apply_order(&ui);
+                ui.set_panel_announcement("Panel order reset".into());
+                if let Err(error) = panels.save(&panel_path) {
+                    ui.set_settings_message(format!("Panel settings: {error}").into());
+                }
+            }
+        });
         c
     }
 

@@ -85,16 +85,28 @@ export component Card inherits Rectangle {
     in property <bool> open;
     in property <bool> enabled: true;
     in property <bool> reduce-motion;
+    in property <int> position;
+    in property <int> panel-count: 5;
+    in property <bool> dragging;
     callback activated();
+    callback move-panel(int);
+    callback drag-panel(int, length);
+    callback cancel-panel-drag();
+    out property <length> handle-x: grip.absolute-position.x + grip.width / 2;
+    out property <length> handle-y: grip.absolute-position.y + grip.height / 2;
     property <length> body-h: root.open && root.enabled ? body-content.preferred-height + 12px : 0px;
     height: head.height + body.height + 2px;
     border-radius: 12px;
     border-width: 1px;
     border-color: Tokens.border;
     background: Tokens.bg-panel;
-    opacity: root.enabled ? 1.0 : 0.55;
+    opacity: root.dragging ? 0.0 : 1.0;
     head := Rectangle {
         y: 0px; height: 56px;
+        accessible-role: button;
+        accessible-label: root.label + ", position " + (root.position + 1) + " of " + root.panel-count
+            + (root.open ? ", expanded" : ", collapsed") + ". Alt Up or Down to move.";
+        accessible-action-default => { if (root.enabled) { root.activated(); } }
         border-radius: 12px;
         background: hit.has-hover && root.enabled ? #ffffff08 : transparent;
         border-width: header-focus.has-focus ? 2px : 0px;
@@ -102,24 +114,59 @@ export component Card inherits Rectangle {
         Chevron {
             x: 12px; y: 13px; open: root.open && root.enabled; reduce-motion: root.reduce-motion;
         }
-        Text { x: 38px; y: 9px; text: root.label; color: Tokens.text; font-weight: 600; font-size: 13.5px; }
+        Text { x: 38px; y: 9px; text: root.label; color: root.enabled ? Tokens.text : Tokens.text-dim; font-weight: 600; font-size: 13.5px; }
         Text {
-            x: 38px; y: 31px; width: parent.width - 50px; text: root.summary;
+            x: 38px; y: 31px; width: parent.width - 84px; text: root.summary;
             color: root.count > 0 ? Tokens.text-dim : Tokens.text-disabled;
             font-family: Tokens.number-font; font-size: 11.5px; overflow: elide;
         }
         if root.count > 0: Text {
-            x: parent.width - self.width - 12px; y: 11px; width: self.preferred-width;
+            x: parent.width - self.width - 38px; y: 11px; width: self.preferred-width;
             text: root.count; font-family: Tokens.number-font; font-size: 11px; color: Tokens.focus;
         }
         header-focus := FocusScope {
-            enabled: root.enabled;
             key-pressed(e) => {
-                if (e.text == Key.Return || e.text == " ") { root.activated(); return accept; }
+                if (e.modifiers.alt && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
+                    root.move-panel(e.text == Key.UpArrow ? -1 : 1); return accept;
+                }
+                if (e.text == Key.Escape && root.dragging) { root.cancel-panel-drag(); return accept; }
+                if (root.enabled && (e.text == Key.Return || e.text == " ")) { root.activated(); return accept; }
                 reject
             }
         }
-        hit := TouchArea { enabled: root.enabled; clicked => { header-focus.focus(); root.activated(); } }
+        hit := TouchArea {
+            width: parent.width - 32px;
+            clicked => { header-focus.focus(); if (root.enabled) { root.activated(); } }
+        }
+        grip := Rectangle {
+            x: parent.width - 32px; y: 5px; width: 28px; height: 46px;
+            border-radius: Tokens.radius;
+            background: handle.has-hover || root.dragging ? Tokens.bg-input : transparent;
+            for row in 3: Rectangle {
+                x: 10px; y: 15px + row * 6px; width: 3px; height: 3px;
+                border-radius: 1.5px; background: Tokens.text-dim;
+            }
+            for row in 3: Rectangle {
+                x: 16px; y: 15px + row * 6px; width: 3px; height: 3px;
+                border-radius: 1.5px; background: Tokens.text-dim;
+            }
+            handle := TouchArea {
+                mouse-cursor: grab;
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        header-focus.focus();
+                        root.drag-panel(0, self.absolute-position.y + self.mouse-y);
+                    }
+                    if (e.kind == PointerEventKind.move && self.pressed) {
+                        root.drag-panel(1, self.absolute-position.y + self.mouse-y);
+                    }
+                    if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                        root.drag-panel(2, self.absolute-position.y + self.mouse-y);
+                    }
+                    if (e.kind == PointerEventKind.cancel) { root.cancel-panel-drag(); }
+                }
+            }
+        }
     }
     body := Rectangle {
         y: head.height; height: root.body-h; clip: true;

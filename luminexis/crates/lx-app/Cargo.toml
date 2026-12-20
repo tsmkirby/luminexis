@@ -10,6 +10,11 @@ description = "LUMINEXIS Develop shell (Slint UI over the lx-dtbridge engine)"
 name = "lx-app"
 path = "src/main.rs"
 
+[features]
+# Enable Slint's native AccessKit bridge when its dependencies are available
+# in the offline Cargo cache.
+accessibility = ["slint/accessibility"]
+
 [dependencies]
 lx-library = { path = "../lx-library" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
