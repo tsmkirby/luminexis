@@ -191,3 +191,9 @@ segmentation 426 (CPU), inpaint opposed 15 (OpenCL).
 highlights threading (P4-68 C, Luna high): all modes banded where safe (inpaint scans ordered per line, segmentation
 coarse writes and flood fill serial); invariance over 68 synthetic windows + 53 active probes, both thread modes. CPU
 pooled on a fully clipped 6000x4000 input: clip 5 ms, LCh 18, opposed 106, inpaint 348, segments 502, Laplacian 5981.
+
+**highlights reached parity on 2026-12-19 (P4-68).** All modes bit-exact on the CPU and thread-invariant; GPU twins
+for LCh, inpaint colour, guided Laplacian and segmentation (bit-exact; inpaint 1 ULP; proposed 1e-6 ceilings approved),
+faster than darktable's best at M10 full res with clip 0.5: clip 0.36 / opposed 10.7 / LCh 0.77 / inpaint 18.4 /
+segmentation 401 / Laplacian 687 ms (darktable 3 / 15 / 3 / 40 / 426 / 1,085). GPU stages create pipelines lazily;
+`LX_GPU_ADAPTER=warp` can open the pipe for shader checks. Next: **colorin/colorout lcms2 fallbacks**.

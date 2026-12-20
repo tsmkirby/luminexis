@@ -186,7 +186,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
-| highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; **every mode now ported**: LCh, inpaint colour, segmentation and guided Laplacian are bit-exact in both thread modes (P4-68). Their shipped fixtures never clip, so they are validated on clipped probes replayed through the byte-identical shipped code. darktable's multi-threaded segmentation recovery is nondeterministic (concurrent writes to one coarse cell), so it is gated against darktable's single-thread output; threading, GPU twins and timing next |
+| highlights | **parity**: every reconstruction mode (clip, opposed, linear, LCh, inpaint colour, segmentation, guided Laplacian) bit-exact on the CPU in both thread modes; GPU twins bit-exact (inpaint ≤ 1 ULP) and faster than darktable's best at full resolution: LCh 0.77 vs 3 ms, inpaint 18 vs 40, segmentation 401 vs 426, Laplacian 687 vs 1,085, opposed 10.7 vs 15 (P4-68). The shipped fixtures for the new modes never clip, so they are validated on clipped probes through the byte-identical shipped code; darktable's multi-threaded segmentation recovery races, so it is gated against its single-thread output |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); the CPU path is also faster than darktable's CPU (66 ms EIGF / 70 ms guided vs 78 / 74 ms); one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
@@ -216,7 +216,7 @@ darktable's per-module times are verified to have actually run, by pixel diffs):
 | AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | **11.7** (bit-exact) | 18 (OpenCL) |
 | rawprepare / temperature | — | **0.57 / 0.33** (bit-exact) | — |
-| highlights clip / opposed | — | **0.33** / **2.2** (bit-exact; empty-mask case, clipped-image benchmark next) | 9 (OpenCL) |
+| highlights (clip 0.5, M10) | — | **0.36** clip / **10.7** opposed / **0.77** LCh / **18** inpaint / **401** segments / **687** Laplacian | 3 / 15 / 3 / 40 / 426 / 1,085 |
 
 ## In progress
 **Rule (owner):** every already-ported module reaches parity before anything new. Parity means exact against the
@@ -235,8 +235,8 @@ those modes had been untested.
 4. ~~Filmic rgb~~ **done (2026-12-19): GPU 7.1 ms vs darktable 22 ms, with reconstruction 158 vs 365 ms;**
 5. ~~Base curve~~ **done (2026-12-19);**
 6. ~~toneequal as native Rust~~ **done (2026-12-19): GPU 5.3 ms vs darktable 78 ms;**
-7. **highlights' remaining modes (now);**
-8. the colorin/colorout lcms2 fallbacks;
+7. ~~highlights' remaining modes~~ **done (2026-12-19): all modes exact, GPU twins faster than darktable;**
+8. **the colorin/colorout lcms2 fallbacks (next);**
 9. the missing GPU twins and speed gates.
 
 **Paused until then:**
