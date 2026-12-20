@@ -7,7 +7,10 @@ import hashlib
 D = pathlib.Path(__file__).resolve().parent
 WORK = D.parent / 'target' / 'cref'
 BIN = pathlib.Path('C:/msys64/ucrt64/bin')
-SHIPPED = pathlib.Path('C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj')
+BUILD = pathlib.Path('C:/Dev/LUMINEXIS/spikes/s4_dt_build/build')
+SHIPPED = BUILD / 'lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj'
+LIBRARY = BUILD / 'bin/libdarktable.dll'
+LIBRARY_SHA256 = 'ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456'
 
 
 def run(tool, *args):
@@ -24,6 +27,12 @@ def main():
     print('shipped object sha256:', digest)
     run('objcopy', '--globalize-symbol=xtrans_markesteijn_interpolate._omp_fn.0',
         '--globalize-symbol=xtrans_fdc_interpolate._omp_fn.0',
+        '--globalize-symbol=demosaic_box3',
+        '--globalize-symbol=passthrough_monochrome._omp_fn.0',
+        '--globalize-symbol=passthrough_color._omp_fn.0',
+        '--globalize-symbol=color_smoothing._omp_fn.0',
+        '--globalize-symbol=dual_demosaic._omp_fn.0',
+        '--globalize-symbol=dual_demosaic._omp_fn.1',
         '--globalize-symbol=_vng_lininterpolate', '--globalize-symbol=vng_interpolate',
         SHIPPED, obj)
     # Reuse RCD's generated binding list. Its dummy dt_iop_image_copy is replaced

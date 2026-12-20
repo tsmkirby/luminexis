@@ -1,11 +1,14 @@
-//! Produce a real CFA crop for the isolated demosaic kernel oracle.
+//! Decode a crop or a full CFA frame for the isolated demosaic kernels.
 use std::{
     fs::File,
     io::{BufWriter, Write},
 };
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    assert_eq!(args.len(), 3, "usage: xtrans-rawcrop RAW crop.in.f32");
+    assert!(
+        args.len() == 3 || (args.len() == 4 && args[3] == "--full"),
+        "usage: xtrans-rawcrop RAW out.f32 [--full]"
+    );
     let raw = rawler::decode_file(&args[1]).expect("decode RAF");
     let rawler::RawImageData::Integer(data) = &raw.data else {
         panic!("integer mosaic required")
@@ -13,7 +16,11 @@ fn main() {
     assert_eq!(raw.cpp, 1);
     let cfa = &raw.camera.cfa;
     assert_eq!((cfa.width, cfa.height), (6, 6));
-    let (x0, y0, w, h) = (raw.width / 2 - 64, raw.height / 2 - 64, 128, 128);
+    let (x0, y0, w, h) = if args.len() == 4 {
+        (0, 0, raw.width, raw.height)
+    } else {
+        (raw.width / 2 - 64, raw.height / 2 - 64, 128, 128)
+    };
     let black = &raw.blacklevel;
     assert_eq!(black.cpp, 1);
     let white = raw.whitelevel.0[0] as f32;
