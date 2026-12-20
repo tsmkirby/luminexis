@@ -2802,6 +2802,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-crop"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-demosaic-rcd"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-exposure"
 version = "0.1.0"
 dependencies = [
@@ -2810,6 +2824,27 @@ dependencies = [
 
 [[package]]
 name = "lx-op-filmicrgb"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-finalscale"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-flip"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-gamma"
 version = "0.1.0"
 dependencies = [
  "lx-par",
@@ -2886,8 +2921,13 @@ dependencies = [
  "lx-op-colorbalancergb",
  "lx-op-colorequal",
  "lx-op-colorin",
+ "lx-op-crop",
+ "lx-op-demosaic-rcd",
  "lx-op-exposure",
  "lx-op-filmicrgb",
+ "lx-op-finalscale",
+ "lx-op-flip",
+ "lx-op-gamma",
  "lx-op-highlights",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",

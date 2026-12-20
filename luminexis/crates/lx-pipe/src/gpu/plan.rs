@@ -18,10 +18,13 @@ pub enum Stage {
     RawPrepare,
     Temperature,
     Highlights,
+    Demosaic,
+    Flip,
     Exposure,
     /// Tone equalizer, v50 24.0. No runtime fixture integer was recorded; 2400
     /// would sit before exposure's 2500 and fail the monotonic fixture check.
     ToneEqual,
+    Crop,
     ColorIn,
     /// channelmixerrgb, fixture 3400, immediately after colorin.
     ChannelMixerRgb,
@@ -34,6 +37,9 @@ pub enum Stage {
     Agx,
     Filmic,
     Grade,
+    Finalscale,
+    ColorOut,
+    Gamma,
     Display,
 }
 
@@ -58,13 +64,25 @@ impl Stage {
         Stage::Display,
     ];
 
+    /// Native RAW graph order. ALL remains the compatible pre-exposure RGBA suffix.
+    pub const NATIVE_ALL: [Stage; 23] = [
+        Stage::RawPrepare, Stage::Temperature, Stage::Highlights, Stage::Demosaic,
+        Stage::Flip, Stage::Exposure, Stage::ToneEqual, Stage::Crop, Stage::ColorIn,
+        Stage::ChannelMixerRgb, Stage::Sharpen, Stage::ColorEqual, Stage::ColorBalanceRgb,
+        Stage::RgbCurve, Stage::BaseCurve, Stage::Sigmoid, Stage::Agx, Stage::Filmic,
+        Stage::Grade, Stage::Finalscale, Stage::ColorOut, Stage::Gamma, Stage::Display,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Stage::RawPrepare => "rawprepare",
             Stage::Temperature => "temperature",
             Stage::Highlights => "highlights",
+            Stage::Demosaic => "demosaic",
+            Stage::Flip => "flip",
             Stage::Exposure => "exposure",
             Stage::ToneEqual => "toneequal",
+            Stage::Crop => "crop",
             Stage::ColorIn => "colorin",
             Stage::ChannelMixerRgb => "channelmixerrgb",
             Stage::Sharpen => "sharpen",
@@ -76,6 +94,9 @@ impl Stage {
             Stage::Agx => "agx",
             Stage::Filmic => "filmicrgb",
             Stage::Grade => "lx-grade",
+            Stage::Finalscale => "finalscale",
+            Stage::ColorOut => "colorout",
+            Stage::Gamma => "gamma",
             Stage::Display => "display",
         }
     }
@@ -86,8 +107,11 @@ impl Stage {
             Stage::RawPrepare => 1.0,
             Stage::Temperature => 3.0,
             Stage::Highlights => 4.0,
+            Stage::Demosaic => 8.0,
+            Stage::Flip => 15.0,
             Stage::Exposure => 21.0,
             Stage::ToneEqual => 24.0,
+            Stage::Crop => 25.0,
             Stage::ColorIn => 28.0,
             Stage::ChannelMixerRgb => 28.5,
             Stage::Sharpen => 35.0,
@@ -98,7 +122,10 @@ impl Stage {
             Stage::Sigmoid => 45.3,
             Stage::Agx => 45.5,
             Stage::Filmic => 46.0,
-            Stage::Grade => 69.0,
+            Stage::Grade => 68.0,
+            Stage::Finalscale => 69.0,
+            Stage::ColorOut => 70.0,
+            Stage::Gamma => 79.0,
             Stage::Display => 80.0,
         }
     }
@@ -110,6 +137,8 @@ impl Stage {
             Stage::RawPrepare => Some(100),
             Stage::Temperature => Some(300),
             Stage::Highlights => Some(500),
+            Stage::Demosaic => Some(900),
+            Stage::Flip => Some(1800),
             Stage::Exposure => Some(2500),
             Stage::ColorIn => Some(3300),
             Stage::ChannelMixerRgb => Some(3400),
@@ -119,7 +148,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::ToneEqual | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Grade | Stage::Display => None,
+            Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
         }
     }
 
@@ -131,13 +160,13 @@ impl Stage {
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// One key per stage except display, which has no parameters.
-    keys: [Option<u64>; 16],
+    keys: [Option<u64>; Stage::Display as usize],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { keys: [None; 16], dirty: None }
+        Self { keys: [None; Stage::Display as usize], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
@@ -250,6 +279,14 @@ mod tests {
         assert_eq!(Stage::ToneEqual.fixture_iop(), None);
         assert_eq!(Stage::ChannelMixerRgb.iop_v50(), 28.5);
         assert_eq!(Stage::ChannelMixerRgb.fixture_iop(), Some(3400));
+    }
+
+    #[test]
+    fn native_order_matches_the_raw_census() {
+        assert!(Stage::NATIVE_ALL.windows(2).all(|pair| pair[0] < pair[1] && pair[0].iop_v50() < pair[1].iop_v50()));
+        assert!(Stage::Highlights < Stage::Demosaic && Stage::Demosaic < Stage::Flip);
+        assert!(Stage::Flip < Stage::Exposure && Stage::ToneEqual < Stage::Crop && Stage::Crop < Stage::ColorIn);
+        assert!(Stage::Grade < Stage::Finalscale && Stage::Finalscale < Stage::ColorOut && Stage::ColorOut < Stage::Gamma);
     }
 
     #[test]

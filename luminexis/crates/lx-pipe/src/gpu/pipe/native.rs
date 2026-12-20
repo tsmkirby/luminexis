@@ -1,0 +1,338 @@
+//! Native Bayer graph. Keep the source mosaic and graph intermediates on the
+//! shared device; the existing RGBA graph supplies the colour operations.
+use super::{
+    GpuError, GpuPipe, IMAGE, RunReport, Stage, bind_n, build_stage, pack_display, param_buffer,
+};
+use lx_op_finalscale::{Interpolator, Roi};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct NativeOptions {
+    pub orientation: i32,
+    /// Crop coordinates in the oriented, full-resolution image.
+    pub crop: Option<lx_op_crop::Roi>,
+    /// Optional late scale (output ROI and interpolation algorithm).
+    pub finalscale: Option<(Roi, Interpolator)>,
+    pub gamma: lx_op_gamma::Ctx,
+}
+impl Default for NativeOptions {
+    fn default() -> Self {
+        Self {
+            orientation: 0,
+            crop: None,
+            finalscale: None,
+            gamma: Default::default(),
+        }
+    }
+}
+pub(super) struct NativeInput {
+    pub(super) mosaic: wgpu::Buffer,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) filters: u32,
+    pub(super) scaler: f32,
+    pub(super) options: NativeOptions,
+    pub(super) raw: Option<super::rawside::NativeRawState>,
+}
+pub(super) struct NativeDisplay {
+    pub(super) buf: wgpu::Buffer,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+impl GpuPipe {
+    /// Upload the full-resolution Bayer mosaic at the post-highlights tap.
+    /// Repeated edits replay from this device-resident checkpoint.
+    pub fn upload_native_bayer(
+        &mut self,
+        mosaic: &[f32],
+        width: u32,
+        height: u32,
+        filters: u32,
+        scaler: f32,
+        options: NativeOptions,
+    ) -> Result<(), GpuError> {
+        let n = u64::from(width) * u64::from(height);
+        if n == 0
+            || mosaic.len() as u64 != n
+            || !super::rcd::standard_bayer(filters)
+            || !scaler.is_finite()
+            || scaler <= 0.0
+            || n * 16 > u64::from(self.core.device.limits().max_storage_buffer_binding_size)
+        {
+            return Err(GpuError::Message(
+                "invalid full-resolution Bayer mosaic".into(),
+            ));
+        }
+        let buffer = self.pooled("native mosaic", n * 4);
+        self.core
+            .queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(mosaic));
+        self.install_native_mosaic(buffer, width, height, filters, scaler, options);
+        self.uploads += 1;
+        Ok(())
+    }
+    pub(super) fn install_native_mosaic(
+        &mut self,
+        mosaic: wgpu::Buffer,
+        width: u32,
+        height: u32,
+        filters: u32,
+        scaler: f32,
+        options: NativeOptions,
+    ) {
+        self.clear_native();
+        self.native = Some(NativeInput {
+            mosaic,
+            width,
+            height,
+            filters,
+            scaler,
+            options,
+            raw: None,
+        });
+        self.plan.touch(Stage::Demosaic);
+    }
+    /// Update geometry and display parameters without uploading the source.
+    pub fn set_native_options(&mut self, options: NativeOptions) -> Result<(), GpuError> {
+        let native = self
+            .native
+            .as_mut()
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        native.options = options;
+        self.plan.touch(Stage::Flip);
+        Ok(())
+    }
+    pub(super) fn clear_native(&mut self) {
+        if let Some(input) = self.native.take() {
+            let size = input.mosaic.size();
+            self.pool.recycle(input.mosaic, size, IMAGE);
+        }
+        if let Some(display) = self.native_display.take() {
+            let size = display.buf.size();
+            self.pool.recycle(display.buf, size, IMAGE);
+        }
+    }
+    fn replace_graph_source(
+        &mut self,
+        source: wgpu::Buffer,
+        w: u32,
+        h: u32,
+    ) -> Result<(), GpuError> {
+        self.ensure_images(w, h)?;
+        let images = self.images.as_mut().unwrap();
+        let old = images.source.replace(source);
+        images.source_cpu = Vec::new();
+        let bytes = images.f32_bytes;
+        if let Some(old) = old {
+            self.pool.recycle(old, bytes, IMAGE);
+        }
+        self.binds = None;
+        Ok(())
+    }
+    pub(super) fn restore_native_exposure(&self) {
+        let images = self.images.as_ref().unwrap();
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            images.source.as_ref().unwrap(),
+            0,
+            &images.exposure,
+            0,
+            images.f32_bytes,
+        );
+        self.core.queue.submit([encoder.finish()]);
+        self.core.wait();
+    }
+    pub(super) fn run_native(&mut self) -> Result<RunReport, GpuError> {
+        if self.plan.take().is_empty() && self.native_display.is_some() {
+            return Ok(RunReport {
+                stages: Vec::new(),
+                wall: Duration::ZERO,
+                gpu_total: None,
+                stage_gpu: Vec::new(),
+            });
+        }
+        let native = self.native.take().expect("native source");
+        self.native_running = true;
+        let result = self.run_native_inner(&native);
+        self.native_running = false;
+        self.native = Some(native);
+        if result.is_err() {
+            self.plan.touch(Stage::Demosaic);
+        }
+        result
+    }
+    fn run_native_inner(&mut self, native: &NativeInput) -> Result<RunReport, GpuError> {
+        let started = Instant::now();
+        let mut times = Vec::new();
+        let (w, h) = (native.width, native.height);
+        let prepared = if let Some(raw) = &native.raw {
+            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters)?;
+            times.extend(prefix);
+            Some(buf)
+        } else {
+            None
+        };
+        let rgba = self.rcd_buffer(
+            prepared.as_ref().unwrap_or(&native.mosaic),
+            w,
+            h,
+            native.filters,
+            native.scaler,
+        );
+        if let Some(buf) = prepared {
+            let size = buf.size();
+            self.pool.recycle(buf, size, IMAGE);
+        }
+        let rgba = rgba?;
+        times.push((Stage::Demosaic, self.last_twin_time));
+        let o = native.options.orientation;
+        let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
+        let stride = super::super::layout::row_stride(fw);
+        let flipped = self.geometry_buffer(&rgba, [w, h, fw, fh, 4, o as u32, 0, 0], w, stride);
+        self.pool
+            .recycle(rgba, u64::from(w) * u64::from(h) * 16, IMAGE);
+        times.push((Stage::Flip, self.last_twin_time));
+        self.replace_graph_source(flipped?, fw, fh)?;
+        self.prepare_cmte(&[Stage::Exposure, Stage::ToneEqual])?;
+        let (_, prefix) = self.submit(
+            &[Stage::Exposure, Stage::ToneEqual],
+            &[Stage::Exposure, Stage::ToneEqual],
+        )?;
+        times.extend(prefix);
+        self.finish_cmte();
+        let exposed = self.colorin_source();
+        let crop = native
+            .options
+            .crop
+            .unwrap_or(lx_op_crop::Roi::new(0, 0, fw as i32, fh as i32));
+        if crop.width <= 0 || crop.height <= 0 {
+            return Err(GpuError::Message("empty native crop".into()));
+        }
+        let (cw, ch) = (crop.width as u32, crop.height as u32);
+        let (dx, dy) = if cw == fw && ch == fh {
+            (0, 0)
+        } else {
+            (crop.x, crop.y)
+        };
+        let cs = super::super::layout::row_stride(cw);
+        let cropped = self.geometry_buffer(
+            &exposed,
+            [fw, fh, cw, ch, 4, 0, dx as u32, dy as u32],
+            stride,
+            cs,
+        )?;
+        times.push((Stage::Crop, self.last_twin_time));
+        drop(exposed);
+        self.replace_graph_source(cropped, cw, ch)?;
+        // The cropped toneequal output is the input to colorin. Remove the
+        // full-frame tone checkpoint even if crop kept the same dimensions.
+        if let Some(tone) = self.images.as_mut().unwrap().tone.take() {
+            let size = tone.size();
+            self.pool.recycle(tone, size, IMAGE);
+        }
+        self.restore_native_exposure();
+        self.plan.take();
+        self.plan.touch(Stage::ColorIn);
+        let report = self.run_graph()?;
+        times.extend(
+            report
+                .stage_gpu
+                .into_iter()
+                .filter(|(s, _)| *s != Stage::Display),
+        );
+        let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
+        let (ro, k) = native.options.finalscale.unwrap_or((
+            Roi::new(0, 0, cw as i32, ch as i32, 1.0),
+            Interpolator::Bilinear,
+        ));
+        let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
+        let scaled = self.finalscale_buffer(&mapped, ri, ro, k, 4, cs)?;
+        times.push((Stage::Finalscale, self.last_twin_time));
+        let (ow, oh) = (ro.width as u32, ro.height as u32);
+        let encoded = self.native_colorout_buffer(&scaled, ow, oh)?;
+        times.push((Stage::ColorOut, self.last_twin_time));
+        let display = self.gamma_buffer(&encoded, ow, oh, ow, &native.options.gamma, 255, true)?;
+        times.push((Stage::Gamma, self.last_twin_time));
+        let bytes = scaled.size();
+        self.pool.recycle(scaled, bytes, IMAGE);
+        let bytes = encoded.size();
+        self.pool.recycle(encoded, bytes, IMAGE);
+        if let Some(old) = self.native_display.take() {
+            let bytes = old.buf.size();
+            self.pool.recycle(old.buf, bytes, IMAGE);
+        }
+        self.native_display = Some(NativeDisplay {
+            buf: display,
+            width: ow,
+            height: oh,
+        });
+        self.free_ping();
+        let first = if native.raw.is_some() {
+            Stage::RawPrepare
+        } else {
+            Stage::Demosaic
+        };
+        let stages = Stage::NATIVE_ALL
+            .into_iter()
+            .filter(|s| *s >= first && *s <= Stage::Gamma)
+            .collect();
+        let gpu_total = self
+            .core
+            .timestamps
+            .then(|| times.iter().map(|(_, d)| *d).sum());
+        if !self.core.timestamps {
+            times.clear();
+        }
+        Ok(RunReport {
+            stages,
+            wall: started.elapsed(),
+            gpu_total,
+            stage_gpu: times,
+        })
+    }
+    fn native_colorout_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        w: u32,
+        h: u32,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let pipe = self
+            .native_colorout
+            .get_or_insert_with(|| {
+                build_stage(
+                    &self.core.device,
+                    "native colorout",
+                    include_str!("../native_colorout.wgsl"),
+                    "cs",
+                    &[(0, true), (1, false), (2, true), (3, true)],
+                )
+            })
+            .clone();
+        let dst = self.pooled("native colorout", u64::from(w) * u64::from(h) * 16);
+        let params = param_buffer(
+            &self.core.device,
+            "native colorout parameters",
+            std::mem::size_of::<super::DispParams>() as u64,
+        );
+        self.core
+            .queue
+            .write_buffer(&params, 0, bytemuck::bytes_of(&pack_display(w, h, w)));
+        let group = bind_n(
+            &self.core.device,
+            &pipe.layout,
+            &[src, &dst, &self.lut_buf, &params],
+        );
+        self.last_twin_time = self.time_encoder(|this, encoder| {
+            this.record(
+                encoder,
+                &pipe.pipeline,
+                &group,
+                w.div_ceil(16),
+                h.div_ceil(16),
+                Some(0),
+                Some(1),
+            )
+        });
+        Ok(dst)
+    }
+}
