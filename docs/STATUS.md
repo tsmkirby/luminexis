@@ -56,9 +56,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
 
 ## Known issues
 
-- **Intermittent GraphicsMagick crash:** an access violation inside darktable's bundled GraphicsMagick occasionally
-  crashes a headless test process. It has been seen in the Library, panel-restart and screenshot tests. Reruns pass,
-  and the root cause is not yet identified.
+- **Intermittent headless access violation:** GraphicsMagick has reported crashes in Library, panel-restart and
+  screenshot tests. Its process-wide handler can report faults in other modules. [P6-04](tasks/P6-04-result.md)
+  fixed headless worker teardown and concurrent darktable initialization. The original fault site remains unconfirmed.
 - **Colour advice on a cold start:** advice appears in 0.86–0.88 s on a warm load, but takes 1.3 s on the first photo
   after launch (target: under 1 s).
 

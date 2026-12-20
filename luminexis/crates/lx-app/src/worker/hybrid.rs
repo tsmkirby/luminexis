@@ -143,6 +143,16 @@ pub(super) struct Hybrid {
     gpu_peak_bytes: u64,
 }
 
+impl Drop for Hybrid {
+    fn drop(&mut self) {
+        // A bridge-only image may never call ensure_pipe. Do not detach
+        // device initialization while the worker tears down the runtime.
+        if let Some(task) = self.preparing.take() {
+            let _ = task.join();
+        }
+    }
+}
+
 impl Hybrid {
     pub(super) fn new() -> Self {
         Self {

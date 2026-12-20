@@ -245,6 +245,8 @@ pub struct Engine {
 impl Engine {
     /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
     /// Imports are copied under `cache_dir` before darktable sees them.
+    /// While an engine is starting, running or shutting down, another start
+    /// returns an error. Clone the existing engine to share it.
     pub fn start(
         runtime_dir: impl AsRef<Path>,
         config_dir: impl AsRef<Path>,
@@ -283,7 +285,6 @@ impl Engine {
         }
         fs::create_dir_all(&config)?;
         fs::create_dir_all(cache.join("lx-imports"))?;
-        ffi::prepare_dll_search(&bin)?;
 
         let datadir_s = path_str(&datadir)?;
         let config_s = path_str(&config)?;
@@ -292,7 +293,7 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("lx-dtbridge".into())
-            .spawn(move || engine_main(dll, datadir_s, config_s, cache_s, cache, rx, ready_tx))
+            .spawn(move || engine_main(bin, datadir_s, config_s, cache_s, cache, rx, ready_tx))
             .map_err(|e| Error::Message(format!("failed to spawn the engine thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -458,7 +459,7 @@ impl Engine {
 }
 
 fn engine_main(
-    dll: PathBuf,
+    bin: PathBuf,
     datadir: String,
     config: String,
     cache_s: String,
@@ -466,7 +467,23 @@ fn engine_main(
     rx: Receiver<Req>,
     ready: Sender<Result<(), Error>>,
 ) {
-    let mut bridge = match Bridge::open(&dll) {
+    // The shim mutates static argv and darktable globals before setting
+    // g_inited. Claim ownership before DLL setup and keep it through Bridge
+    // drop (dt_cleanup + FreeLibrary), including early returns and unwinding.
+    // Waiting here would deadlock callers that already hold an Engine.
+    static OWNER: Mutex<()> = Mutex::new(());
+    let _owner = match OWNER.try_lock() {
+        Ok(owner) => owner,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _ = ready.send(Err(Error::Message("darktable engine already active".into())));
+            return;
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            let _ = ready.send(Err(Error::Message("darktable engine previously panicked".into())));
+            return;
+        }
+    };
+    let mut bridge = match ffi::prepare_dll_search(&bin).and_then(|()| Bridge::open(&bin.join("dtbridge.dll"))) {
         Ok(b) => b,
         Err(e) => {
             let _ = ready.send(Err(e.into()));
