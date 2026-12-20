@@ -185,3 +185,6 @@ byte-identical. The shipped fixtures for these modes are inert (inputs below cli
 clip) are replayed through the shipped TU as the oracle. darktable's 32-thread segmentation recovery is a data race
 (segbased.c:589-609, several raw sites write one coarse cell; output hashes vary run to run); the port matches its
 deterministic single-thread output. 33/33 tests in both thread modes. Next: Phase C (threading, GPU twins, timing).
+highlights darktable timing (P4-68, M10 full res, clip 0.5 so every mode works, verified by pixel diffs), best per mode:
+clip 3 ms (OpenCL), LCh 3 (OpenCL), inpaint colour 40 (CPU), guided Laplacian 1085 (OpenCL on, ran on CPU),
+segmentation 426 (CPU), inpaint opposed 15 (OpenCL).
