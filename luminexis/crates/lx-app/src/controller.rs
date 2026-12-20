@@ -2,6 +2,7 @@
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
 mod harmony;
+mod loupe;
 mod library;
 mod photo_controls;
 mod rendering;
@@ -72,6 +73,7 @@ pub struct Controller {
     library_store: Option<PathBuf>,
     offscreen: bool,
     worker: Worker,
+    loupe: RefCell<loupe::Loupe>,
     inner: RefCell<Inner>,
 }
 
@@ -251,6 +253,7 @@ impl Controller {
             library_store: (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")),
             offscreen,
             worker: Worker::spawn(paths),
+            loupe: RefCell::new(loupe::Loupe::default()),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
                 history: None,
@@ -290,6 +293,7 @@ impl Controller {
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
         c.wire(ui);
+        c.wire_loupe(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
         ui.on_panel_save_open(move || {
@@ -369,6 +373,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.reset_loupe();
         self.invalidate_harmony();
         self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
@@ -877,6 +882,7 @@ impl Controller {
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;
             match msg {
+                Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -977,6 +983,7 @@ impl Controller {
                 Msg::Failed(error) => self.show_error(&error),
             }
         }
+        self.update_loupe();
         let instruments = self.poll_instruments();
         self.refresh_harmony_eligibility();
         instruments || any

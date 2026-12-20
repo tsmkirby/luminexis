@@ -64,6 +64,7 @@ pub enum Req {
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
+    Loupe { token: u64, state: Box<SemanticState> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
@@ -124,6 +125,7 @@ pub enum Msg {
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
     Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String },
     LoadFailed(String),
+    Loupe { token: u64, result: Result<slint::wgpu_30::wgpu::Texture, String> },
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
@@ -626,6 +628,21 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                         })
                     })();
                     let _ = tx.send(res.unwrap_or_else(Msg::LoadFailed));
+                }
+                Req::Loupe { token, state } => {
+                    let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
+                    let result = (|| {
+                        let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
+                        crate::library_viewport::check_shared_device()?;
+                        let result = applier.apply(eng, id, &state).and_then(|_| {
+                            hybrid::render_graded_with(eng, &state, || {
+                                eng.render(id, RenderSize::Full).map_err(|e| e.to_string())
+                            })
+                        });
+                        applier.apply(eng, id, &main_state)?;
+                        crate::loupe::upload(&core, &result?, &lut)
+                    })();
+                    let _ = tx.send(Msg::Loupe { token, result });
                 }
                 Req::Render(q, state) => {
                     if Some(q) != newest {

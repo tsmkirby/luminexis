@@ -469,9 +469,13 @@ pub(super) fn render_graded(
     state: &SemanticState,
     fit: FitBounds,
 ) -> Result<ImageF32, String> {
+    render_graded_with(engine, state, || render_at_fit(engine, id, fit))
+}
+
+pub(super) fn render_graded_with(engine: &Engine, state: &SemanticState, render: impl FnOnce() -> Result<ImageF32, String>) -> Result<ImageF32, String> {
     let grade = state.live_grade();
     if grade.is_identity() {
-        return render_at_fit(engine, id, fit);
+        return render();
     }
     let anchor = "colorout";
     let applied = Arc::new(AtomicBool::new(false));
@@ -484,7 +488,7 @@ pub(super) fn render_graded(
         called.store(true, Ordering::Relaxed);
         ProcessOutcome::ContinueWithOutput
     })).map_err(|error| error.to_string())?;
-    let result = render_at_fit(engine, id, fit);
+    let result = render();
     engine.unswap_process(anchor).map_err(|error| error.to_string())?;
     let image = result?;
     if !applied.load(Ordering::Relaxed) {

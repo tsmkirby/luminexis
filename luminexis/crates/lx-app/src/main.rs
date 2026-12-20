@@ -30,6 +30,11 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_v2_screenshots(&dir, &raw_of(2))?);
             Ok(())
         }
+        Some("--bench-loupe") => {
+            let shots = args.get(2).map(PathBuf::from);
+            print!("{}", headless::run_loupe_bench(&raw_of(1), shots.as_deref())?);
+            Ok(())
+        }
         Some("--bench-strips") => {
             print!("{}", headless::run_strip_bench(&raw_of(1))?);
             Ok(())

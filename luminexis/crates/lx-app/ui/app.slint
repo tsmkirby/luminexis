@@ -135,6 +135,29 @@ export component MainWindow inherits Window {
     in-out property <bool> focus-mode;
     out property <bool> split-active: root.split;
     in property <bool> reduce-motion;
+    in-out property <int> loupe-size: 640;
+    callback loupe-size-selected(int);
+    property <bool> loupe-held;
+    property <bool> loupe-latched;
+    property <bool> loupe-key-down;
+    out property <bool> loupe-active: (root.loupe-held || root.loupe-latched) && photo-touch.on-photo
+        && (photo-touch.has-hover || root.gesture-live) && root.has-image && !root.library-mode
+        && !root.compare-open && !root.strip-open && !root.settings-open && !root.cmd-open && !root.split
+        && root.river-preview-index < 0 && !root.harmony-previewing;
+    out property <float> loupe-pointer-x: photo-touch.mouse-x / 1px;
+    out property <float> loupe-pointer-y: photo-touch.mouse-y / 1px;
+    out property <float> loupe-photo-x: photo-touch.px;
+    out property <float> loupe-photo-y: photo-touch.py;
+    out property <float> loupe-stage-w: canvas.width / 1px;
+    out property <float> loupe-stage-h: canvas.height / 1px;
+    in property <image> loupe-image;
+    in property <bool> loupe-ready;
+    in property <string> loupe-status: "Loading detail?";
+    in property <float> loupe-x;
+    in property <float> loupe-y;
+    in property <float> loupe-extent;
+    callback loupe-update();
+    changed loupe-active => { root.loupe-update(); }
     in property <float> device-scale: 1.0;
     out property <bool> wide: self.width >= 2200px && self.width / max(1px, self.height) > 1.9;
     out property <length> fit-width: max(1px, center-width - 40px);
@@ -541,6 +564,15 @@ export component MainWindow inherits Window {
                     e.modifiers.control && (e.text == "y" || e.text == "Y" || e.text == "\u{19}") ? "]" : e.text);
                 return accept;
             }
+            if (!e.modifiers.control && !e.modifiers.alt && (e.text == "z" || e.text == "Z")) {
+                if (!root.loupe-key-down) {
+                    root.loupe-key-down = true;
+                    if (e.modifiers.shift) { root.loupe-latched = !root.loupe-latched; }
+                    else { root.loupe-held = true; }
+                }
+                root.loupe-update();
+                return accept;
+            }
             if (root.settings-open && e.text == Key.Escape) { root.settings-open = false; return accept; }
             if (e.text == Key.Alt) { return accept; }
             if (root.compare-open) {
@@ -616,6 +648,12 @@ export component MainWindow inherits Window {
             reject
         }
         key-released(e) => {
+            if (e.text == "z" || e.text == "Z") {
+                root.loupe-key-down = false;
+                root.loupe-held = false;
+                root.loupe-update();
+                return accept;
+            }
             if (e.text == Key.Alt) { return accept; }
             if (e.text == "\\") { root.before-key(false); return accept; }
             reject
@@ -758,6 +796,9 @@ export component MainWindow inherits Window {
                                 if (!self.has-hover && !root.gesture-live) { root.probe-leave(); }
                             }
                             pointer-event(e) => {
+                                if (e.kind == PointerEventKind.move && (root.loupe-held || root.loupe-latched)) {
+                                    root.loupe-update();
+                                }
                                 if (e.kind == PointerEventKind.move && !root.gesture-live && !root.mini-open) {
                                     if (self.on-photo) {
                                         root.probe-keyboard = false;
@@ -786,7 +827,28 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        if root.has-image && root.photo-mode == 1 && !root.strip-open && !root.compare-open && !root.mini-open
+                        Rectangle {
+                            x: root.loupe-x * 1px; y: root.loupe-y * 1px;
+                            width: root.loupe-extent * 1px; height: self.width;
+                            opacity: root.loupe-active ? 1.0 : 0.0;
+                            animate opacity { duration: root.reduce-motion ? 0ms : 150ms; }
+                            visible: self.opacity > 0;
+                            Image { source: root.loupe-image; image-fit: fill; visible: root.loupe-ready; }
+                            if !root.loupe-ready: Rectangle {
+                                x: 12px / root.device-scale; y: self.x;
+                                width: parent.width - 2 * self.x; height: self.width;
+                                border-radius: self.width / 2; background: #191919ec;
+                                border-color: #666666; border-width: 1px;
+                                Text { text: root.loupe-status; color: Tokens.text-dim; horizontal-alignment: center; vertical-alignment: center; font-size: 12px; }
+                            }
+                            Rectangle {
+                                width: 46px; height: 19px; x: (parent.width - self.width) / 2;
+                                y: parent.height - 12px / root.device-scale - self.height - 5px;
+                                background: #181818de; border-radius: 4px;
+                                Text { text: "100%"; color: Tokens.text; font-size: 11px; font-family: Tokens.number-font; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        if root.has-image && root.photo-mode == 1 && !root.loupe-active && !root.strip-open && !root.compare-open && !root.mini-open
                             && (root.probe-keyboard || (photo-touch.has-hover && photo-touch.on-photo)): Rectangle {
                             width: 292px; height: probe-card.preferred-height;
                             property <length> ax: photo.x + photo.width * root.probe-x;
@@ -1330,6 +1392,14 @@ export component MainWindow inherits Window {
                     property <int> size: n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 5 : 10;
                     label: label; selected: root.touch-sample == self.size;
                     activated => { root.touch-sample-selected(self.size); }
+                }
+            }
+            Text { text: "Loupe diameter (px)"; color: Tokens.text; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 5px;
+                for size in [320, 480, 640, 800]: Pill {
+                    label: "" + size; selected: root.loupe-size == size;
+                    activated => { root.loupe-size-selected(size); }
                 }
             }
             Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }

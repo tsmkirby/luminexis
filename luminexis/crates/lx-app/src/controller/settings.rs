@@ -138,3 +138,28 @@ fn panel_settings_migrate_and_round_trip() {
     defaults.save(&path).unwrap();
     assert_eq!(PanelSettings::load(&path), defaults);
 }
+
+pub(super) fn load_loupe(path: &Path) -> u32 {
+    fs::read_to_string(path).ok().and_then(|v| v.trim().parse().ok())
+        .filter(|v| crate::loupe::SIZES.contains(v)).unwrap_or(crate::loupe::DEFAULT_SIZE)
+}
+
+pub(super) fn save_loupe(path: &Path, size: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&pending, format!("{size}\n"))?;
+    fs::rename(pending, path)
+}
+
+#[test]
+fn loupe_size_persists() {
+    let parent = crate::data_dir();
+    fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::tempdir_in(parent).unwrap();
+    let path = dir.path().join("loupe-size");
+    assert_eq!(load_loupe(&path), 640);
+    for size in crate::loupe::SIZES {
+        save_loupe(&path, size).unwrap();
+        assert_eq!(load_loupe(&path), size);
+    }
+}
