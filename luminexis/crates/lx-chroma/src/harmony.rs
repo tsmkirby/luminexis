@@ -159,7 +159,7 @@ pub fn sector_distance(harmony: Harmony, rotation: f64) -> (Wheel, [usize; 360],
     (dist, nearest, nodes)
 }
 
-fn nearest_node(angle: f64, nodes: &[f64]) -> (f64, usize) {
+pub(crate) fn nearest_node(angle: f64, nodes: &[f64]) -> (f64, usize) {
     let (i, distance) = nodes
         .iter()
         .enumerate()
@@ -257,16 +257,35 @@ pub fn fit_relationships(weights: &Wheel) -> Vec<HarmonyFit> {
 /// Refit one pinned relationship using the same tie-breaking as Auto.
 pub fn fit_relationship(weights: &Wheel, harmony: Harmony) -> HarmonyFit {
     let lookup = lookup(harmony);
-    (0..360)
-        .map(|alpha| integer_fit(weights, harmony, alpha, &lookup))
-        .min_by_key(|fit| {
+    let period = match harmony {
+        Harmony::Complementary | Harmony::Tetradic => 180,
+        Harmony::Triadic => 120,
+        Harmony::Square => 90,
+        _ => 360,
+    };
+    let occupied: Vec<_> = weights.iter().copied().enumerate().filter(|&(_, w)| w != 0.).collect();
+    let doubled: [(f64, usize); 720] = std::array::from_fn(|i| lookup[i % 360]);
+    let rotation = (0..period)
+        .min_by_key(|&alpha| {
+            let rotated = &doubled[360 - alpha..720 - alpha];
+            let mut mean = 0.;
+            let mut shares = [0.; 4];
+            for &(bin, weight) in &occupied {
+                let (dist, nearest) = rotated[bin];
+                mean += weight * dist;
+                if dist <= 1e-6 {
+                    shares[nearest] += weight;
+                }
+            }
+            let score = score(mean, &shares[..harmony.offsets().len()], harmony == Harmony::Analogous);
             (
-                -(fit.score / SCORE_TIE).round_ties_even() as i64,
-                (fit.mean_deviation / DEVIATION_TIE).round_ties_even() as i64,
-                fit.rotation as usize,
+                -(score / SCORE_TIE).round_ties_even() as i64,
+                (mean / DEVIATION_TIE).round_ties_even() as i64,
+                alpha,
             )
         })
-        .unwrap()
+        .unwrap();
+    integer_fit(weights, harmony, rotation, &lookup)
 }
 
 pub(crate) fn smooth(weights: &Wheel) -> Wheel {
@@ -569,6 +588,37 @@ pub fn measure_skin_where(
         metrics.skin_sat_median = Some(percentile(&saturations, 0.50));
     }
     metrics
+}
+
+/// The two medians used when checking an already registered skin mask.
+/// Like the full measurement, unwrap vector angles around their circular
+/// mean before selecting the median.
+pub(crate) fn skin_gate_medians(rgb: impl IntoIterator<Item = [f64; 3]>) -> (f64, f64) {
+    let mut angles = Vec::new();
+    let mut saturations = Vec::new();
+    for [r, g, b] in rgb {
+        let value = r.max(g).max(b);
+        let delta = value - r.min(g).min(b);
+        saturations.push(if value == 0. { 0. } else { delta / value });
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        angles.push((CR_SCALE * (r - y)).atan2(CB_SCALE * (b - y)).to_degrees());
+    }
+    let (mean, _) = circular_mean_deg(angles.iter().map(|&angle| (angle, 1.)));
+    let mean = mean.unwrap();
+    for angle in &mut angles {
+        *angle = (*angle - mean + 180.).rem_euclid(360.) - 180.;
+    }
+    let median = |values: &mut [f64]| {
+        let n = values.len();
+        let (lower, high, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+        if n % 2 == 1 {
+            *high
+        } else {
+            let low = lower.iter().copied().max_by(f64::total_cmp).unwrap();
+            low + (*high - low) * 0.5
+        }
+    };
+    ((mean + median(&mut angles)).rem_euclid(360.), median(&mut saturations))
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {

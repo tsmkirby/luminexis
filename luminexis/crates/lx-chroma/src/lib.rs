@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod harmony;
 pub mod colour;
 pub mod rules;
+pub mod solve;
 pub mod wheel;
 
 pub use analysis::{Analysis, AnalysisError, analyse_rgb, analyse_rgba};

@@ -3017,6 +3017,11 @@ dependencies = [
 name = "lx-chroma"
 version = "0.1.0"
 dependencies = [
+ "lx-dtbridge",
+ "lx-grade",
+ "lx-par",
+ "lx-semantic",
+ "png 0.17.16",
  "serde",
  "serde_json",
 ]
