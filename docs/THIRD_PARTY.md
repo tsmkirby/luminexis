@@ -51,6 +51,11 @@ The P4-67 toneequal GPU twin reuses `ports/lx-op-filmicrgb/src/rcp_table.rs` and
 - P4-68 LCh and inpaint GPU shader (`luminexis/crates/lx-pipe/src/gpu/highlights_modes.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 highlights reconstruction C and the in-repo CPU port; LCh structural comparison uses `data/kernels/basic.cl`.
 P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and introspection_colorbalancergb.c under ports/lx-op-colorbalancergb/cref using build.py. These are from the pinned s4 darktable build (GPL-3.0-or-later), with trace-only additions. Generated objects, DLLs, and source copies are local research artifacts. The original LUMINEXIS driver and scripts are GPL-3.0-or-later.
 
+- **RAW decoder corpus (2026-12-20), CC0-1.0 from raw.pixls.us:** 88 files (about 1.9 GB) across ten format families
+  (Nikon, Sony/Minolta, Fujifilm, Canon CR2/CRW, DNG, Panasonic/Leica, Olympus/OM, Pentax, Samsung/Phase One/Leaf,
+  Hasselblad/Kodak/Epson/Sinar), for the rawspeed port. They are stored outside the repo, read-only, and SHA-256
+  verified against the site's published checksums. Manifests are in
+  `C:\Dev\LUMINEXIS_data\corpusawspeed\<family>\manifest.json`.
 - **High-resolution corpus (2026-12-20), CC0-1.0 from raw.pixls.us** (stored outside the repo, read-only, SHA-256
   verified against the site's published checksums). Manifests are in `C:\Dev\LUMINEXIS_data\corpus\<maker>\manifest.json`:
   - Sony ILCE-7RM5 (61.2 MP, 14-bit compressed ARW);
