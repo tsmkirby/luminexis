@@ -59,8 +59,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
 - **Intermittent GraphicsMagick crash:** an access violation inside darktable's bundled GraphicsMagick occasionally
   crashes a headless test process. It has been seen in the Library, panel-restart and screenshot tests. Reruns pass,
   and the root cause is not yet identified.
-- **Colour advice on a cold start:** advice appears in 0.86–0.88 s on a warm load, but takes 1.3 s on the first photo
-  after launch (target: under 1 s).
+- **Slow "no advice" searches:** advice appears 0.4–0.8 s after opening a photo, including the first photo after
+  launch. When a chosen relationship has no safe suggestion, the search can still take 1.7–2.1 s to conclude that
+  (Leica M10 with Square), because each rejected candidate is rendered and measured.
 
 ## The one C dependency
 
