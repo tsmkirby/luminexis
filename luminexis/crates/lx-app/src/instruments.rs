@@ -20,7 +20,7 @@ const PRESENTATION_HEAD_START: Duration = Duration::from_millis(24);
 
 pub struct Input {
     pub frame: Arc<PhotoFrame>,
-    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+    pub pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub hue_shift: f32,
     pub clipping: bool,
 }
@@ -91,6 +91,7 @@ pub(crate) fn wheel_image(
 }
 
 pub struct Instruments {
+    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub harmony: Option<HarmonyMeasurement>,
     pub tone: SharedPixelBuffer<Rgba8Pixel>,
     pub hue: SharedPixelBuffer<Rgba8Pixel>,
@@ -142,6 +143,11 @@ impl AnalysisQueue {
 
 fn analyse(input: Input) -> Instruments {
     let frame = &input.frame;
+    let pixels = input.pixels.unwrap_or_else(|| {
+        let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
+        crate::display::encode_rgba8(&frame.linear(), &crate::display::EncodeLut::new(), pixels.make_mut_bytes());
+        pixels
+    });
     let count = (frame.w as usize) * (frame.h as usize);
     let stride = (count / 8192).max(1);
     let mut tone = [0.0_f32; BINS];
@@ -158,9 +164,9 @@ fn analyse(input: Input) -> Instruments {
         }
     }
 
-    let (harmony, wheel) = match measure_harmony(&input.pixels) {
+    let (harmony, wheel) = match measure_harmony(&pixels) {
         Some(measurement) => {
-            let wheel = wheel_image(&input.pixels, &measurement.cloud);
+            let wheel = wheel_image(&pixels, &measurement.cloud);
             (Some(measurement), wheel)
         }
         None => (None, wheel_grid()),
@@ -171,7 +177,7 @@ fn analyse(input: Input) -> Instruments {
         for (out, src) in mask
             .make_mut_slice()
             .iter_mut()
-            .zip(input.pixels.as_slice())
+            .zip(pixels.as_slice())
         {
             *out = if src.r.max(src.g).max(src.b) >= 254 {
                 rgba(255, 106, 92, 215)
@@ -184,6 +190,7 @@ fn analyse(input: Input) -> Instruments {
         mask
     });
     Instruments {
+        pixels,
         harmony,
         tone: plot(&tone, true),
         hue: plot(&hue, false),

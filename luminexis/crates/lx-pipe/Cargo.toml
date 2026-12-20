@@ -28,8 +28,8 @@ lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
 lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
-wgpu = "24"
-naga = { version = "24", features = ["wgsl-in", "spv-out"] }
+wgpu = "30"
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
 lx-dtbridge = { path = "../lx-dtbridge" }

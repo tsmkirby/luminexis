@@ -12,6 +12,7 @@ struct Device {
     device: wgpu::Device,
     queue: wgpu::Queue,
     fault: Arc<Mutex<Option<String>>>,
+    info: wgpu::AdapterInfo,
 }
 impl Device {
     fn check(&self) -> Result<(), String> {
@@ -32,11 +33,16 @@ fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| e.to_string())?;
-    let features = adapter.features()
-        & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    let info = adapter.get_info();
+    let mut requested = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::SHADER_F64;
+    if info.backend == wgpu::Backend::Vulkan {
+        requested |= wgpu::Features::PASSTHROUGH_SHADERS;
+    }
+    let features = adapter.features() & requested;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("Library viewport"),
         required_features: features,
+        required_limits: adapter.limits(),
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
@@ -62,8 +68,28 @@ fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
             device,
             queue,
             fault,
+            info,
         },
     ))
+}
+
+pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), String> {
+    let (instance, _, gpu) = open_device()?;
+    let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone());
+    GUI_DEVICE.set(gpu).map_err(|_| "shared device already installed".to_owned())?;
+    Ok((instance, core))
+}
+
+pub(crate) fn check_shared_device() -> Result<(), String> {
+    GUI_DEVICE.get().map_or(Ok(()), Device::check)
+}
+
+pub(crate) fn has_shared_device() -> bool {
+    GUI_DEVICE.get().is_some()
+}
+
+pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
+    GUI_DEVICE.get().map(|gpu| lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()))
 }
 
 pub fn select_gui_backend() -> Result<(), String> {
@@ -455,11 +481,11 @@ impl Renderer {
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let timestamps = d.features().contains(wgpu::Features::TIMESTAMP_QUERY) && readback;
+        let timestamps = d.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let encoder_timestamps = timestamps
             && d.features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let query_count = if encoder_timestamps { 3 } else { 2 };
+        let query_count = if encoder_timestamps && readback { 3 } else { 2 };
         let query_bytes = u64::from(query_count) * 8;
         let query = timestamps.then(|| {
             d.create_query_set(&wgpu::QuerySetDescriptor {
@@ -477,8 +503,8 @@ impl Renderer {
             })
         });
         let stride = (w * 4).div_ceil(256) * 256;
-        let bytes = u64::from(stride) * u64::from(h);
-        let out = readback.then(|| {
+        let bytes = if readback { u64::from(stride) * u64::from(h) } else { 0 };
+        let out = (readback || timestamps).then(|| {
             d.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: bytes + query_bytes,
@@ -525,7 +551,8 @@ impl Renderer {
             encoder.write_timestamp(query.as_ref().unwrap(), 1);
         }
         if let Some(out) = &out {
-            encoder.copy_texture_to_buffer(
+            if readback {
+                encoder.copy_texture_to_buffer(
                 texture.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
                     buffer: out,
@@ -536,9 +563,10 @@ impl Renderer {
                     },
                 },
                 texture.size(),
-            );
+                );
+            }
             if let (Some(query), Some(resolve)) = (&query, &resolve) {
-                if encoder_timestamps {
+                if encoder_timestamps && readback {
                     encoder.write_timestamp(query, 2);
                 }
                 encoder.resolve_query_set(query, 0..query_count, resolve, 0);
@@ -573,18 +601,22 @@ impl Renderer {
                     return Err(format!("Invalid GPU timestamps: {t:?}, period {period}"));
                 }
                 gpu_ms = Some((t[1] - t[0]) as f64 * period / 1e6);
-                if encoder_timestamps {
+                if encoder_timestamps && readback {
                     if t[2] < t[1] {
                         return Err(format!("Invalid GPU readback timestamps: {t:?}"));
                     }
                     gpu_readback_ms = Some((t[2] - t[0]) as f64 * period / 1e6);
                 }
             }
-            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-            for row in mapped[..bytes as usize].chunks_exact(stride as usize) {
-                pixels.extend_from_slice(&row[..(w * 4) as usize]);
+            if readback {
+                let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+                for row in mapped[..bytes as usize].chunks_exact(stride as usize) {
+                    pixels.extend_from_slice(&row[..(w * 4) as usize]);
+                }
+                Pixels::Rgba(pixels, size)
+            } else {
+                Pixels::Texture(texture)
             }
-            Pixels::Rgba(pixels, size)
         } else {
             d.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),

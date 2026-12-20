@@ -114,6 +114,102 @@ impl Headless {
     }
 }
 
+/// GPU offscreen presentation harness. The engine, Library and Slint share
+/// the same device and the final window is rendered into a texture.
+pub struct GpuHeadless {
+    pub ui: MainWindow,
+    pub ctrl: Rc<Controller>,
+    pub core: lx_pipe::gpu::Core,
+    window: Rc<GpuWindow>,
+    output: slint::wgpu_30::wgpu::Texture,
+}
+
+/// CPU time spent preparing/submitting the Slint frame and the additional
+/// completion wait imposed by the offscreen benchmark. No pixels are captured.
+#[derive(Debug)]
+pub struct GpuPaintTiming {
+    pub timers: Duration,
+    pub render_and_submit: Duration,
+    pub completion_wait: Duration,
+}
+
+struct GpuWindow {
+    window: slint::Window,
+    renderer: slint::platform::femtovg_renderer::FemtoVGWGPURenderer,
+}
+impl WindowAdapter for GpuWindow {
+    fn window(&self) -> &slint::Window { &self.window }
+    fn size(&self) -> PhysicalSize { PhysicalSize::new(W, H) }
+    fn renderer(&self) -> &dyn slint::platform::Renderer { &self.renderer }
+}
+struct GpuPlatform(Rc<GpuWindow>);
+impl Platform for GpuPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+impl GpuHeadless {
+    /// Explicit benchmark harness. Like Headless, this creates no OS window.
+    pub fn new() -> Result<Self, String> {
+        use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
+        use slint::wgpu_30::wgpu;
+        let (instance, core) = crate::library_viewport::offscreen_core()?;
+        let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
+            .map_err(|e| e.to_string())?;
+        let window = Rc::new_cyclic(|weak| GpuWindow {
+            window: slint::Window::new(weak.clone() as _), renderer,
+        });
+        slint::platform::set_platform(Box::new(GpuPlatform(window.clone()))).map_err(|e| e.to_string())?;
+        let ui = MainWindow::new().map_err(|e| e.to_string())?;
+        ui.show().map_err(|e| e.to_string())?;
+        let ctrl = Controller::new_offscreen(&ui, default_paths(), Some(data_dir().join("gpu-latency.log")));
+        ui.invoke_focus_keys();
+        let output = core.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen Slint presentation"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Ok(Self { ui, ctrl, core, window, output })
+    }
+
+    pub fn load_and_wait(&self, raw: &Path, timeout: Duration) -> Result<(), String> {
+        self.ctrl.load(raw);
+        self.wait(timeout, |h| h.ctrl.is_loaded())
+    }
+
+    pub fn wait(&self, timeout: Duration, done: impl Fn(&Self) -> bool) -> Result<(), String> {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            self.ctrl.pump();
+            crate::library_viewport::check_shared_device()?;
+            if done(self) { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err("timed out waiting for GPU frame".into())
+    }
+
+    pub fn repaint(&self) -> Result<(), String> {
+        self.repaint_timed().map(|_| ())
+    }
+
+    pub fn repaint_timed(&self) -> Result<GpuPaintTiming, String> {
+        let start = Instant::now();
+        slint::platform::update_timers_and_animations();
+        let timers = start.elapsed();
+        let start = Instant::now();
+        self.window.renderer.render_to_texture(&self.output).map_err(|e| e.to_string())?;
+        let render_and_submit = start.elapsed();
+        let start = Instant::now();
+        self.core.wait();
+        let completion_wait = start.elapsed();
+        crate::library_viewport::check_shared_device()?;
+        Ok(GpuPaintTiming { timers, render_and_submit, completion_wait })
+    }
+}
+
 /// Synthetic input for tests (Slint's testing path: events go to the window).
 impl Headless {
     fn pos(x: f32, y: f32) -> slint::LogicalPosition {

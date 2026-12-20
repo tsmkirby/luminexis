@@ -232,6 +232,7 @@ pub struct GpuPipe {
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
     display_readback: Option<wgpu::Buffer>,
+    presentation_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     images: Option<Images>,
     binds: Option<Binds>,
     width: u32,
@@ -267,13 +268,16 @@ struct Binds {
 
 impl GpuPipe {
     pub fn new() -> Result<Self, GpuError> {
-        pollster::block_on(Self::open())
+        Self::with_core(Core::headless()?)
     }
 
-    async fn open() -> Result<Self, GpuError> {
-        let core = Core::open().await?;
+    pub fn with_core(core: Core) -> Result<Self, GpuError> {
+        pollster::block_on(Self::open(core))
+    }
+
+    async fn open(core: Core) -> Result<Self, GpuError> {
         let device = &core.device;
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
@@ -283,7 +287,7 @@ impl GpuPipe {
         let twins = stages::Twins::new(device);
         let raw = rawside::RawTwins::new(device);
         let cmte = cmte::CmTe::new(device, &core.queue);
-        if let Some(err) = device.pop_error_scope().await {
+        if let Some(err) = scope.pop().await {
             return Err(GpuError::Message(err.to_string()));
         }
 
@@ -357,6 +361,7 @@ impl GpuPipe {
             lut_buf,
             timestamps,
             display_readback: None,
+            presentation_pipeline: Default::default(),
             images: None,
             binds: None,
             width: 0,
@@ -638,11 +643,11 @@ impl GpuPipe {
                         encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
                     }
                     let tile_started = Instant::now();
-                    self.core.queue.submit([encoder.finish()]);
+                    let submission = self.core.queue.submit([encoder.finish()]);
                     let tile_times = if self.timestamps.is_some() {
-                        self.read_timestamps(&[Stage::Grade], 2)?
+                        self.read_timestamps(&[Stage::Grade], 2, submission)?
                     } else {
-                        self.core.wait();
+                        self.core.wait_submission(submission);
                         Vec::new()
                     };
                     let waited = tile_started.elapsed();
@@ -697,10 +702,9 @@ impl GpuPipe {
             }
         }
         let t0 = Instant::now();
-        self.core.queue.submit([encoder.finish()]);
-        self.core.wait();
+        let submission = self.core.queue.submit([encoder.finish()]);
+        let stage_gpu = self.read_timestamps(&timed_here, query_index, submission)?;
         let wall = t0.elapsed();
-        let stage_gpu = self.read_timestamps(&timed_here, query_index)?;
         Ok((wall, stage_gpu))
     }
 
@@ -754,6 +758,56 @@ impl GpuPipe {
         };
         let raw = f32_from_bytes(&read_bytes(&self.core, buf, images.f32_bytes)?);
         Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
+    }
+
+    /// Snapshot the packed display into a GPU-only texture owned by the caller.
+    /// A fresh texture keeps earlier frames immutable while subsequent edits run.
+    pub fn display_texture(&self) -> Result<wgpu::Texture, GpuError> {
+        let display = self.images.as_ref().and_then(|images| images.display.as_ref())
+            .ok_or_else(|| GpuError::Message("display output is not resident".into()))?;
+        let device = &self.core.device;
+        let pipeline = self.presentation_pipeline.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("display texture"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../present.wgsl").into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("display texture"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("cs"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("photo canvas"),
+            size: wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display texture"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: display.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+        }
+        self.core.queue.submit([encoder.finish()]);
+        Ok(texture)
     }
 
     pub fn read_display(&self) -> Result<Vec<u8>, GpuError> {
@@ -1180,11 +1234,13 @@ impl GpuPipe {
         );
     }
 
-    fn read_timestamps(&self, stages: &[Stage], queries: u32) -> Result<Vec<(Stage, Duration)>, GpuError> {
+    fn read_timestamps(&self, stages: &[Stage], queries: u32, submission: wgpu::SubmissionIndex) -> Result<Vec<(Stage, Duration)>, GpuError> {
         if queries == 0 || self.core.timestamp_period <= 0.0 {
+            self.core.wait_submission(submission);
             return Ok(Vec::new());
         }
         let Some(ts) = self.timestamps.as_ref() else {
+            self.core.wait_submission(submission);
             return Ok(Vec::new());
         };
         let slice = ts.staging.slice(..);
@@ -1192,11 +1248,11 @@ impl GpuPipe {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.core.wait();
+        self.core.wait_submission(submission);
         rx.recv()
             .map_err(|_| GpuError::Message("timestamp map closed".into()))?
             .map_err(|err| GpuError::Message(err.to_string()))?;
-        let view = slice.get_mapped_range();
+        let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
         let mut out = Vec::with_capacity(stages.len());
         for (i, stage) in stages.iter().enumerate() {
             let at = i * 16;
@@ -1570,10 +1626,11 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
     let source = source.to_owned();
     let entry = entry.to_owned();
     let bind_layout = layout.clone();
+    let bindings = bindings.to_vec();
     let pipeline = LazyPipeline::new(move || {
         let (device, label, source, entry, layout) = (&device, label.as_str(), source.as_str(), entry.as_str(), &bind_layout);
-        let module = if precise && device.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
-            filmic::precise_shader(device, label, source, entry)
+        let module = if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            filmic::precise_shader(device, label, source, entry, &bindings)
         } else {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -1582,8 +1639,8 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
         };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
-            bind_group_layouts: &[layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
         });
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -1768,7 +1825,7 @@ fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, byt
     rx.recv()
         .map_err(|_| GpuError::Message("readback map closed".into()))?
         .map_err(|err| GpuError::Message(err.to_string()))?;
-    let view = slice.get_mapped_range();
+    let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
     let out = copy(&view);
     drop(view);
     staging.unmap();
@@ -1778,6 +1835,42 @@ fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, byt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_texture_matches_packed_pixels() {
+        let mut pipe = GpuPipe::new().unwrap();
+        let (width, height) = (17, 5);
+        let input: Vec<f32> = (0..width * height).flat_map(|i| {
+            let value = i as f32 / (width * height) as f32;
+            [value, value * 0.5, 0.1, 1.0]
+        }).collect();
+        pipe.upload_rgba(&input, width, height).unwrap();
+        pipe.run().unwrap();
+        let expected = pipe.read_display().unwrap();
+        let texture = pipe.display_texture().unwrap();
+        // The saved frame must survive a subsequent edit of the shared packed buffer.
+        let mut grade = lx_grade::GradeV1::default();
+        grade.handles[0] = lx_grade::Handle { hue: 90.0, radius: 0.5, luminance: 0.0 };
+        pipe.set_grade(grade);
+        pipe.run().unwrap();
+        assert_ne!(pipe.read_display().unwrap(), expected);
+        let stride = 256;
+        let staging = readback_buffer(&pipe.core, u64::from(stride * height));
+        let mut encoder = pipe.core.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(height) },
+        }, texture.size());
+        pipe.core.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        pipe.core.wait();
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let actual: Vec<_> = mapped.chunks_exact(stride as usize).flat_map(|row| row[..(width * 4) as usize].iter().copied()).collect();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn luma_cut_matches_the_f64_compare() {

@@ -370,20 +370,26 @@ pub(super) fn precise_shader(
     label: &str,
     source: &str,
     entry: &str,
+    bindings: &[(u32, bool)],
 ) -> wgpu::ShaderModule {
-    let words = precise_spirv(source, entry);
+    let words = precise_spirv_mapped(source, entry, bindings);
     // SAFETY: Naga validated the WGSL and emits bounds-checked SPIR-V. The
     // added decorations only constrain floating-point contraction.
     unsafe {
-        device.create_shader_module_spirv(&wgpu::ShaderModuleDescriptorSpirV {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some(label),
-            source: words.into(),
+            spirv: Some(words.into()),
+            entry_points: vec![wgpu::PassthroughShaderEntryPoint {
+                name: entry.into(),
+                workgroup_size: (0, 0, 0), // Vulkan reads the execution mode from SPIR-V.
+            }].into(),
+            ..Default::default()
         })
     }
 }
 
 #[inline(never)]
-fn precise_spirv(source: &str, entry: &str) -> Vec<u32> {
+fn precise_spirv_mapped(source: &str, entry: &str, bindings: &[(u32, bool)]) -> Vec<u32> {
     let source = source.replacen(
         "const native_rounding = false;",
         "const native_rounding = true;",
@@ -397,7 +403,18 @@ fn precise_spirv(source: &str, entry: &str) -> Vec<u32> {
     .validate(&module)
     .unwrap();
     use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy::ReadZeroSkipWrite};
+    // wgpu 30's Vulkan HAL assigns consecutive descriptor bindings in
+    // ascending logical binding order. Native SPIR-V bypasses that remapping.
+    let mut logical_bindings: Vec<_> = bindings.iter().map(|&(binding, _)| binding).collect();
+    logical_bindings.sort_unstable();
+    let binding_map = logical_bindings.into_iter().enumerate().map(|(index, binding)| {
+        (naga::ResourceBinding { group: 0, binding }, naga::back::spv::BindingInfo {
+            descriptor_set: 0, binding: index as u32, binding_array_size: None,
+        })
+    }).collect();
     let options = naga::back::spv::Options {
+        binding_map,
+        fake_missing_bindings: bindings.is_empty(),
         bounds_check_policies: BoundsCheckPolicies {
             index: ReadZeroSkipWrite,
             buffer: ReadZeroSkipWrite,
@@ -444,7 +461,7 @@ fn precise_filmic_spirv_validates() {
         (include_str!("../filmic.wgsl"), "modern_cs", "spv1.0"),
         (include_str!("../highlights_modes.wgsl"), "inpaint", "vulkan1.0"),
     ] {
-        let words = precise_spirv(source, entry);
+        let words = precise_spirv_mapped(source, entry, &[]);
         // Verify every decorated arithmetic result and the annotation section.
         let mut results = std::collections::BTreeSet::new();
         let mut decorations = std::collections::BTreeSet::new();
@@ -473,5 +490,29 @@ fn precise_filmic_spirv_validates() {
             std::fs::remove_file(path).unwrap();
             assert!(output.status.success(), "{entry}: {}", String::from_utf8_lossy(&output.stderr));
         }
+    }
+}
+#[cfg(test)]
+#[test]
+fn precise_sparse_vulkan_bindings_validate() {
+    let words = precise_spirv_mapped(include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)]);
+    let mut bindings = std::collections::BTreeSet::new();
+    let mut cursor = 5;
+    while cursor < words.len() {
+        let count = (words[cursor] >> 16) as usize;
+        assert!(count > 0 && cursor + count <= words.len());
+        if words[cursor] & 0xffff == 71 && count == 4 && words[cursor + 2] == 33 {
+            bindings.insert(words[cursor + 3]); // OpDecorate Binding
+        }
+        cursor += count;
+    }
+    assert_eq!(bindings, [0, 1].into_iter().collect());
+    if let Some(validator) = std::env::var_os("LX_SPIRV_VAL") {
+        let path = std::env::temp_dir().join(format!("lx-precise-{}-sparse.spv", std::process::id()));
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let output = std::process::Command::new(validator).args(["--target-env", "vulkan1.0"]).arg(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }

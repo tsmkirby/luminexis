@@ -735,7 +735,6 @@ impl GpuPipe {
         let mut upload = Duration::ZERO;
         let mut cpu_encode = Duration::ZERO;
         let mut submit_wait = Duration::ZERO;
-        let mut timestamp_read = Duration::ZERO;
         let mut readback = Duration::ZERO;
         for chunk in rgba.chunks(16_384 * 4) {
             let pixels = (chunk.len() / 4) as u32;
@@ -773,14 +772,11 @@ impl GpuPipe {
             let command = encoder.finish();
             cpu_encode += started.elapsed();
             let started = Instant::now();
-            self.core.queue.submit([command]);
-            self.core.wait();
+            let submission = self.core.queue.submit([command]);
+            let times = self.read_timestamps(&[super::super::Stage::Grade], 2, submission)?;
             let waited = started.elapsed();
             submit_wait += waited;
             longest_wait = longest_wait.max(waited);
-            let started = Instant::now();
-            let times = self.read_timestamps(&[super::super::Stage::Grade], 2)?;
-            timestamp_read += started.elapsed();
             let elapsed = times.first().map(|(_, time)| *time);
             gpu_total = gpu_total.zip(elapsed).map(|(total, time)| total + time);
             if elapsed.unwrap_or(waited) >= Duration::from_millis(100) || waited >= Duration::from_millis(100) {
@@ -791,7 +787,7 @@ impl GpuPipe {
             readback += started.elapsed();
         }
         if std::env::var_os("LX_GRADE_GPU_PROFILE").is_some() {
-            eprintln!("grade profile: setup {setup:?}, upload preparation {upload:?}, CPU encode {cpu_encode:?}, submit + wait {submit_wait:?}, timestamp read {timestamp_read:?}, pixel readback + copy {readback:?}");
+            eprintln!("grade profile: setup {setup:?}, upload preparation {upload:?}, CPU encode {cpu_encode:?}, submit + wait + timestamp read {submit_wait:?}, pixel readback + copy {readback:?}");
         }
         Ok((output, gpu_total, longest_wait))
     }
