@@ -59,3 +59,14 @@ The owner wants every UI decision to be both innovative and intuitive. Match the
 - No GPU twin work. If the app's GPU preview path runs in tests, keep it as is.
 - Python at `C:/msys64/ucrt64/bin/python.exe`.
 - Report in `docs/tasks/P6-02-result.md`, written as you go.
+
+## Owner decision, 2026-12-19 (ADR-003): this governs the views
+
+- **Our own wgpu code renders** the Time River, the Colour Constellation and burst-deck comparison: instanced
+  thumbnails, level of detail and our display encode.
+- **Slint shows the result** as a GPU texture and owns the chrome (panels, controls, filter bar, input, focus,
+  accessibility).
+- **Do not build these views from thousands of Slint elements.**
+- **Check texture sharing first:** wgpu texture sharing with Slint at our pinned wgpu version, without forking Slint.
+  Report frame time at 50k items.
+- **GPU safety:** bounded shader loops, short submissions, small tests first, stop on any fault.
