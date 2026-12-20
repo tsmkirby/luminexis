@@ -71,6 +71,13 @@ impl Rectangle {
             && point.y < end.y
     }
 
+    pub fn contains_inclusive(self, point: Point) -> bool {
+        let x = i64::from(point.x) - i64::from(self.position.x);
+        let y = i64::from(point.y) - i64::from(self.position.y);
+        (0..=i64::from(self.dimensions.x)).contains(&x)
+            && (0..=i64::from(self.dimensions.y)).contains(&y)
+    }
+
     pub fn overlap(self, other: Self) -> Self {
         let a = self.bottom_right();
         let b = other.bottom_right();
@@ -164,6 +171,66 @@ impl<S> Array2D<S> {
     }
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    pub fn as_contiguous<T>(&self) -> Option<&[T]>
+    where
+        S: AsRef<[T]>,
+    {
+        if self.height == 1 || self.width == self.stride {
+            self.storage
+                .as_ref()
+                .get(..self.width.checked_mul(self.height)?)
+        } else {
+            None
+        }
+    }
+
+    pub fn crop<T>(&self, rect: Rectangle) -> Option<Array2D<&[T]>>
+    where
+        S: AsRef<[T]>,
+    {
+        let (span, width, height) = self.crop_span(rect)?;
+        Array2D::new(self.storage.as_ref().get(span)?, width, height, self.stride)
+    }
+
+    pub fn crop_mut<T>(&mut self, rect: Rectangle) -> Option<Array2D<&mut [T]>>
+    where
+        S: AsMut<[T]>,
+        S: AsRef<[T]>,
+    {
+        let (span, width, height) = self.crop_span(rect)?;
+        Array2D::new(
+            self.storage.as_mut().get_mut(span)?,
+            width,
+            height,
+            self.stride,
+        )
+    }
+
+    fn crop_span(&self, rect: Rectangle) -> Option<(Range<usize>, usize, usize)> {
+        let x = usize::try_from(rect.position.x).ok()?;
+        let y = usize::try_from(rect.position.y).ok()?;
+        let width = usize::try_from(rect.dimensions.x).ok()?;
+        let height = usize::try_from(rect.dimensions.y).ok()?;
+        if x.checked_add(width)? > self.width
+            || y.checked_add(height)? > self.height
+            || (width == 0) != (height == 0)
+        {
+            return None;
+        }
+        if width == 0 {
+            return Some((0..0, width, height));
+        }
+        let start = y.checked_mul(self.stride)?.checked_add(x)?;
+        let end = start
+            .checked_add((height - 1).checked_mul(self.stride)?)?
+            .checked_add(width)?;
+        Some((start..end, width, height))
     }
 
     fn row_range(&self, y: usize) -> Option<Range<usize>> {

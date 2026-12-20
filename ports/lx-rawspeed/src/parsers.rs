@@ -4,7 +4,7 @@
 // Copyright (C) 2017-2025 Roman Lebedev
 
 use crate::io::{Buffer, ByteStream, Endianness};
-use crate::tiff::{TiffEntry, TiffIfd, TiffRoot, TiffTag, TiffType};
+use crate::tiff::{IfdCount, TiffEntry, TiffIfd, TiffRoot, TiffTag, TiffType};
 use crate::{Error, ErrorKind, Result};
 
 /// Parse the ordinary TIFF and the additional Fuji directories in a RAF file.
@@ -20,10 +20,16 @@ pub fn parse_fiff(file: Buffer<'_>) -> Result<TiffRoot<'_>> {
     let third = stream.get::<u32>()?;
     stream.skip(4)?;
     let second = stream.get::<u32>()?;
-    let mut root = TiffRoot::parse(file.tail(first)?)?;
+    let mut count = IfdCount::default();
+    let mut root = TiffRoot::parse_counted(file.tail(first)?, &mut count, None)?;
+    count.reserve_child()?;
     let mut extra = TiffIfd::default();
     if file.is_valid(second, 1) {
-        match TiffRoot::parse(file.tail(second)?) {
+        match TiffRoot::parse_counted(
+            file.tail(second)?,
+            &mut IfdCount::default(),
+            Some(&mut count),
+        ) {
             Ok(raw) => root.ifd.push_child(raw.ifd),
             Err(error) if error.kind == ErrorKind::TiffParser => {
                 if second <= first {

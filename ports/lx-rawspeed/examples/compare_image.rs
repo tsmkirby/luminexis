@@ -37,17 +37,31 @@ fn dump(mut out: impl Write, input: &Path) -> std::io::Result<()> {
     oracle::write_image(&mut out, &state.image, state.no_samples)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [raw, expected, actual] = args.as_slice() else {
-        return Err("usage: compare_image input.raw archive.lxrs rust.lxrs".into());
-    };
+fn write_dump(raw: &Path, actual: &Path) -> std::io::Result<()> {
     let mut out = BufWriter::new(File::create(actual)?);
-    dump(&mut out, Path::new(raw))?;
-    out.flush()?;
+    dump(&mut out, raw)?;
+    out.flush()
+}
+
+fn compare(expected: &Path, actual: &Path) -> std::io::Result<()> {
     oracle::compare(
         BufReader::new(File::open(expected)?),
         BufReader::new(File::open(actual)?),
-    )?;
+    )
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [mode, raw, actual] if mode == "--dump" => write_dump(Path::new(raw), Path::new(actual))?,
+        [mode, expected, actual] if mode == "--compare" => {
+            compare(Path::new(expected), Path::new(actual))?
+        }
+        [raw, expected, actual] => {
+            write_dump(Path::new(raw), Path::new(actual))?;
+            compare(Path::new(expected), Path::new(actual))?;
+        }
+        _ => return Err("usage: compare_image input.raw archive.lxrs rust.lxrs".into()),
+    }
     Ok(())
 }

@@ -415,6 +415,14 @@ pub struct TiffRoot<'a> {
 
 impl<'a> TiffRoot<'a> {
     pub fn parse(buffer: Buffer<'a>) -> Result<Self> {
+        Self::parse_counted(buffer, &mut IfdCount::default(), None)
+    }
+
+    pub(crate) fn parse_counted(
+        buffer: Buffer<'a>,
+        count: &mut IfdCount,
+        parent: Option<&mut IfdCount>,
+    ) -> Result<Self> {
         let mut stream = ByteStream::new(buffer, Endianness::Unknown);
         stream.set_byte_order(byte_order(stream, 0, "TIFF header")?);
         stream.skip(2)?;
@@ -424,6 +432,26 @@ impl<'a> TiffRoot<'a> {
         let data = stream_data(stream);
         let mut root = TiffIfd::default();
         let mut state = ParseState::new(buffer);
+        let mut parent = parent;
+        if let Some(parent) = parent.as_deref_mut() {
+            parent.reserve_child()?;
+            state.ancestors.insert(0, *parent);
+        }
+        let parsed = Self::parse_root_ifds(stream, data, &mut root, &mut state);
+        *count = *state.ancestors.last().expect("synthetic root");
+        if let Some(parent) = parent {
+            *parent = state.ancestors[0];
+        }
+        parsed?;
+        Ok(Self { ifd: root, data })
+    }
+
+    fn parse_root_ifds(
+        mut stream: ByteStream<'a>,
+        data: DataBuffer<'a>,
+        root: &mut TiffIfd<'a>,
+        state: &mut ParseState<'a>,
+    ) -> Result<()> {
         let mut offset = stream.get()?;
         while offset != 0 {
             let result = state.parse_ifd(stream, data, offset, "");
@@ -434,7 +462,7 @@ impl<'a> TiffRoot<'a> {
             offset = ifd.next_ifd;
             root.sub_ifds.push(ifd);
         }
-        Ok(Self { ifd: root, data })
+        Ok(())
     }
 
     pub fn camera_id(&self) -> Result<(Cow<'_, str>, Cow<'_, str>)> {
@@ -463,10 +491,29 @@ pub(crate) fn trim_spaces(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-#[derive(Debug, Default)]
-struct IfdCount {
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IfdCount {
     direct: u8,
     recursive: u8,
+}
+
+impl IfdCount {
+    pub(crate) fn reserve_child(&mut self) -> Result<()> {
+        self.check_headroom()?;
+        self.direct += 1;
+        self.recursive += 1;
+        Ok(())
+    }
+
+    fn check_headroom(self) -> Result<()> {
+        if self.direct >= 10 {
+            return Err(tiff_error("TIFF IFD has 11 SubIFDs"));
+        }
+        if self.recursive >= 28 {
+            return Err(tiff_error("TIFF IFD file has 29 SubIFDs (recursively)"));
+        }
+        Ok(())
+    }
 }
 
 struct ParseState<'a> {

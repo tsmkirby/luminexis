@@ -225,7 +225,18 @@ impl<'a> ByteStream<'a> {
 }
 
 pub fn read_file(path: impl AsRef<Path>) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path).map_err(file_error)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+    let file = options.open(path).map_err(file_error)?;
     let size = file.metadata().map_err(file_error)?.len();
     if size == 0 {
         return Err(Error::new(ErrorKind::FileIo, "File is 0 bytes."));
