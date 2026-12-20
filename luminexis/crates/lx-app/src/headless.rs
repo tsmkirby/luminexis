@@ -129,6 +129,7 @@ pub struct GpuHeadless {
 #[derive(Debug)]
 pub struct GpuPaintTiming {
     pub timers: Duration,
+    pub layout_probe: Duration,
     pub render_and_submit: Duration,
     pub completion_wait: Duration,
 }
@@ -196,9 +197,18 @@ impl GpuHeadless {
     }
 
     pub fn repaint_timed(&self) -> Result<GpuPaintTiming, String> {
+        self.repaint_timed_with_layout(|| {})
+    }
+
+    /// Evaluate the caller's layout probes after animation ticks and before
+    /// rendering. Any remaining lazy Slint layout work is part of render/submit.
+    pub fn repaint_timed_with_layout(&self, probe: impl FnOnce()) -> Result<GpuPaintTiming, String> {
         let start = Instant::now();
         slint::platform::update_timers_and_animations();
         let timers = start.elapsed();
+        let start = Instant::now();
+        probe();
+        let layout_probe = start.elapsed();
         let start = Instant::now();
         self.window.renderer.render_to_texture(&self.output).map_err(|e| e.to_string())?;
         let render_and_submit = start.elapsed();
@@ -206,7 +216,7 @@ impl GpuHeadless {
         self.core.wait();
         let completion_wait = start.elapsed();
         crate::library_viewport::check_shared_device()?;
-        Ok(GpuPaintTiming { timers, render_and_submit, completion_wait })
+        Ok(GpuPaintTiming { timers, layout_probe, render_and_submit, completion_wait })
     }
 }
 

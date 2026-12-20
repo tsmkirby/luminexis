@@ -37,3 +37,104 @@ fn touch_sample_persists_and_missing_settings_default_to_three() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+pub(super) const PANELS: [&str; 5] = ["Light", "Colour", "Rendering", "Detail", "Optics"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PanelSettings {
+    pub order: Vec<usize>,
+    pub open: [bool; PANELS.len()],
+}
+
+impl Default for PanelSettings {
+    fn default() -> Self {
+        Self { order: (0..PANELS.len()).collect(), open: [true, true, false, false, false] }
+    }
+}
+
+impl PanelSettings {
+    fn parse(text: &str) -> Self {
+        let mut result = Self::default();
+        result.order.clear();
+        for line in text.lines() {
+            let Some((name, value)) = line.split_once('=') else { continue };
+            let Some(id) = PANELS.iter().position(|&panel| panel == name) else { continue };
+            if result.order.contains(&id) { continue; }
+            result.order.push(id);
+            match value {
+                "open" => result.open[id] = true,
+                "closed" => result.open[id] = false,
+                _ => {}
+            }
+        }
+        for id in 0..PANELS.len() {
+            if !result.order.contains(&id) { result.order.push(id); }
+        }
+        result
+    }
+
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path).map(|text| Self::parse(&text)).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+        let text: String = self.order.iter().map(|&id| {
+            format!("{}={}\n", PANELS[id], if self.open[id] { "open" } else { "closed" })
+        }).collect();
+        fs::write(&pending, text)?;
+        fs::rename(pending, path)
+    }
+
+    pub fn from_ui(ui: &crate::MainWindow) -> Self {
+        use slint::Model;
+        let ranks = ui.get_panel_ranks();
+        let mut order: Vec<_> = (0..PANELS.len()).collect();
+        order.sort_by_key(|&id| ranks.row_data(id).unwrap_or(id as i32));
+        Self { order, open: [
+            ui.get_light_open(), ui.get_colour_open(), ui.get_rendering_open(),
+            ui.get_detail_open(), ui.get_optics_open(),
+        ] }
+    }
+
+    pub fn apply_order(&self, ui: &crate::MainWindow) {
+        let mut ranks = vec![0; PANELS.len()];
+        for (rank, &id) in self.order.iter().enumerate() { ranks[id] = rank as i32; }
+        ui.set_panel_ranks(slint::ModelRc::new(slint::VecModel::from(ranks)));
+    }
+
+    pub fn restore(&self, ui: &crate::MainWindow) {
+        self.apply_order(ui);
+        ui.set_light_open(self.open[0]);
+        ui.set_colour_open(self.open[1]);
+        ui.set_rendering_open(self.open[2]);
+        ui.set_detail_open(self.open[3]);
+        ui.set_optics_open(self.open[4]);
+    }
+
+    pub fn move_to(&mut self, id: usize, rank: usize) {
+        if let Some(old) = self.order.iter().position(|&panel| panel == id) {
+            self.order.remove(old);
+            self.order.insert(rank.min(self.order.len()), id);
+        }
+    }
+}
+
+#[test]
+fn panel_settings_migrate_and_round_trip() {
+    let mut settings = PanelSettings::parse("Optics=closed\nRemoved=open\nColour=closed\nOptics=open\n");
+    assert_eq!(settings.order, [4, 1, 0, 2, 3]);
+    assert_eq!(settings.open, [true, false, false, false, false]);
+    settings.move_to(3, 0);
+    assert_eq!(settings.order, [3, 4, 1, 0, 2]);
+    let parent = crate::data_dir();
+    fs::create_dir_all(&parent).unwrap();
+    let dir = tempfile::tempdir_in(parent).unwrap();
+    let path = dir.path().join("panels");
+    settings.save(&path).unwrap();
+    assert_eq!(PanelSettings::load(&path), settings);
+    let defaults = PanelSettings::default();
+    defaults.save(&path).unwrap();
+    assert_eq!(PanelSettings::load(&path), defaults);
+}
