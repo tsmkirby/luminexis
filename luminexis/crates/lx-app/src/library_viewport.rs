@@ -24,19 +24,30 @@ impl Device {
 }
 static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
 
-fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+fn request_adapter(backends: wgpu::Backends) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-    desc.flags
-        .remove(wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION);
+    desc.backends = backends;
+    desc.flags.remove(wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION);
     let instance = wgpu::Instance::new(desc);
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .map_err(|e| e.to_string())?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .map_err(|e| e.to_string())?;
+    Ok((instance, adapter))
+}
+
+fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+    let start = Instant::now();
+    // Vulkan is the preferred discrete GPU path (and supports the persistent
+    // pipeline cache). Avoid initializing the unused DX12 backend on this path.
+    // Retain the original combined selection for systems without discrete Vulkan.
+    let (instance, adapter) = match request_adapter(wgpu::Backends::VULKAN) {
+        Ok((instance, adapter)) if adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu => (instance, adapter),
+        _ => request_adapter(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)?,
+    };
+    let selected = Instant::now();
     let info = adapter.get_info();
     let mut requested = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::SHADER_F64;
     if info.backend == wgpu::Backend::Vulkan {
-        requested |= wgpu::Features::PASSTHROUGH_SHADERS;
+        requested |= wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::PIPELINE_CACHE;
     }
     let features = adapter.features() & requested;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -46,6 +57,9 @@ fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
         ..Default::default()
     }))
     .map_err(|e| e.to_string())?;
+    if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+        eprintln!("P522 shared GPU adapter={:?} device={:?}", selected.duration_since(start), selected.elapsed());
+    }
     let fault = Arc::new(Mutex::new(None));
     let errors = fault.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {

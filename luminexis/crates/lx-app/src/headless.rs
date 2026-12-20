@@ -46,11 +46,14 @@ impl Headless {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;
+        let paths = default_paths();
+        let worker = crate::worker::Worker::spawn(paths.clone());
+        worker.prepare_grade();
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         window.set_size(PhysicalSize::new(width, height));
         ui.show().map_err(|e| e.to_string())?;
         let log = data_dir().join("latency.log");
-        let ctrl = Controller::new_offscreen(&ui, default_paths(), Some(log));
+        let ctrl = Controller::new_offscreen(&ui, paths, worker, Some(log));
         ui.invoke_focus_keys();
         let buf = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
         Ok(Self { ui, ctrl, window, buf, size: (width, height) })
@@ -154,6 +157,8 @@ impl GpuHeadless {
     pub fn new() -> Result<Self, String> {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
         use slint::wgpu_30::wgpu;
+        let paths = default_paths();
+        let worker = crate::worker::Worker::spawn(paths.clone());
         let (instance, core) = crate::library_viewport::offscreen_core()?;
         let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
             .map_err(|e| e.to_string())?;
@@ -163,7 +168,8 @@ impl GpuHeadless {
         slint::platform::set_platform(Box::new(GpuPlatform(window.clone()))).map_err(|e| e.to_string())?;
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         ui.show().map_err(|e| e.to_string())?;
-        let ctrl = Controller::new_offscreen(&ui, default_paths(), Some(data_dir().join("gpu-latency.log")));
+        worker.prepare_grade();
+        let ctrl = Controller::new_offscreen(&ui, paths, worker, Some(data_dir().join("gpu-latency.log")));
         ui.invoke_focus_keys();
         let output = core.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen Slint presentation"),

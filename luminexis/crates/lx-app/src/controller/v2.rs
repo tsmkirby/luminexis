@@ -40,6 +40,10 @@ impl Shell {
     pub fn loading(&self) -> bool {
         self.pending_photo.is_some()
     }
+
+    pub(super) fn pending_has_history(&self) -> bool {
+        self.pending_photo.is_some_and(|n| self.photo_histories.contains_key(&n))
+    }
 }
 
 pub(super) fn reduce_motion() -> bool {

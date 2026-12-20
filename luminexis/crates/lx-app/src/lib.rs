@@ -2,6 +2,7 @@
 //! pixel algorithms; the darktable engine renders on a worker thread.
 
 mod camera;
+mod pipeline_cache;
 pub mod controller;
 pub mod display;
 pub mod edit;

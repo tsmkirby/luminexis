@@ -606,6 +606,104 @@ fn live_wheel_advice_audit() {
     assert!(winners > 0);
 }
 
+/// Reproducible open-to-presented-advice profile, with a fresh process per invocation.
+#[test]
+#[ignore = "explicit P5-22 launch and corpus profile"]
+fn advice_launch_profile() {
+    let raw = std::path::PathBuf::from(std::env::var_os("LX_PROFILE_RAW").expect("staged RAW path"));
+    let selection: i32 = std::env::var("LX_PROFILE_SELECTION").unwrap_or_else(|_| "6".into()).parse().unwrap();
+    let delay: u64 = std::env::var("LX_PROFILE_WINDOW_DELAY_MS").unwrap_or_else(|_| "0".into()).parse().unwrap();
+    let copies: Vec<_> = (0..3).map(|_| common::CopiedRaw::new(&raw)).collect();
+    let launch = std::time::Instant::now();
+    let mut h = Headless::new().unwrap();
+    h.ui.invoke_harmony_select(selection);
+    if delay > 0 {
+        h.repaint();
+        let window = std::time::Instant::now();
+        while window.elapsed() < Duration::from_millis(delay) {
+            h.ctrl.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        let start = if index == 0 && delay == 0 { launch } else { std::time::Instant::now() };
+        h.ctrl.load(copy.path());
+        h.wait(WAIT, |h| h.ctrl.is_loaded()).unwrap();
+        h.repaint();
+        let fit = start.elapsed();
+        h.wait(WAIT, |h| h.ctrl.live_instruments_current() && (h.ui.get_harmony_can_apply()
+            || h.ui.get_harmony_advice() == "No further grading recommended"
+            || h.ui.get_harmony_summary() == "Too little colour to judge")).unwrap();
+        h.repaint();
+        let advice = start.elapsed();
+        let scores = h.ui.get_harmony_scores().iter().collect::<Vec<_>>();
+        let action = h.ui.get_harmony_advice();
+        let detail = h.ui.get_harmony_detail();
+        let report = analyze_harmony(&wheel(&h), None);
+        let relationship = if selection == 0 { report.best().unwrap().harmony } else { ORDER[selection as usize - 1] };
+        let baseline = report.fit(relationship).unwrap().score;
+        let mut verified = None;
+        if h.ui.get_harmony_can_apply() {
+            h.ui.invoke_harmony_hover(true);
+            let pixels = h.ui.get_canvas_image().to_rgba8().unwrap();
+            let score = analyze_harmony(&wheel_of_pixels(&pixels), None).fit(relationship).unwrap().score;
+            assert!(score - baseline >= lx_app::worker::MIN_HARMONY_GAIN);
+            verified = Some((score.to_bits(), format!("{:x}", Sha256::digest(pixels.as_bytes()))));
+            h.ui.invoke_harmony_hover(false);
+        }
+        eprintln!("P522 {} delay={delay} load={index} fit={fit:?} advice={advice:?} px={:?} action={action:?} detail={detail:?} scores={scores:?} baseline_bits={} verified={verified:?}", raw.display(), h.ctrl.last_frame_px(), baseline.to_bits());
+    }
+}
+/// Same launch boundary with the production shared GPU renderer and a completed
+/// Slint presentation. Run alone, after the small numerical GPU gate.
+#[test]
+#[ignore = "explicit P5-22 shared-device launch profile"]
+fn advice_gpu_launch_profile() {
+    use lx_app::headless::GpuHeadless;
+    let raw = std::path::PathBuf::from(std::env::var_os("LX_PROFILE_RAW").expect("staged RAW path"));
+    let selection: i32 = std::env::var("LX_PROFILE_SELECTION").unwrap_or_else(|_| "6".into()).parse().unwrap();
+    let delay: u64 = std::env::var("LX_PROFILE_WINDOW_DELAY_MS").unwrap_or_else(|_| "0".into()).parse().unwrap();
+    let copies: Vec<_> = (0..3).map(|_| common::CopiedRaw::new(&raw)).collect();
+    let launch = std::time::Instant::now();
+    let h = GpuHeadless::new().unwrap();
+    h.ui.invoke_harmony_select(selection);
+    if delay > 0 {
+        h.repaint().unwrap();
+        let window = std::time::Instant::now();
+        while window.elapsed() < Duration::from_millis(delay) {
+            h.ctrl.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        let start = if index == 0 && delay == 0 { launch } else { std::time::Instant::now() };
+        h.ctrl.load(copy.path());
+        if index == 0 && delay == 0 {
+            eprintln!("P522 GPU loading paint {:?}", h.repaint_timed().unwrap());
+        }
+        h.wait(WAIT, |h| h.ctrl.is_loaded()).unwrap();
+        let fit_paint = h.repaint_timed().unwrap();
+        let fit = start.elapsed();
+        h.wait(WAIT, |h| h.ctrl.live_instruments_current() && (h.ui.get_harmony_can_apply()
+            || h.ui.get_harmony_advice() == "No further grading recommended"
+            || h.ui.get_harmony_summary() == "Too little colour to judge")).unwrap();
+        let advice_paint = h.repaint_timed().unwrap();
+        let advice = start.elapsed();
+        eprintln!("P522 GPU {} delay={delay} load={index} fit={fit:?} advice={advice:?} px={:?} action={:?} fit_paint={fit_paint:?} advice_paint={advice_paint:?}", raw.display(), h.ctrl.last_frame_px(), h.ui.get_harmony_advice());
+        if h.ui.get_harmony_can_apply() {
+            let baseline = analyze_harmony(&wheel_of_pixels(&gpu_canvas_pixels(&h)), None);
+            let relationship = if selection == 0 { baseline.best().unwrap().harmony } else { ORDER[selection as usize - 1] };
+            let score = baseline.fit(relationship).unwrap().score;
+            h.ui.invoke_harmony_hover(true);
+            let preview = gpu_canvas_pixels(&h);
+            let verified = analyze_harmony(&wheel_of_pixels(&preview), None).fit(relationship).unwrap().score;
+            assert!(verified - score >= lx_app::worker::MIN_HARMONY_GAIN);
+            eprintln!("P522 GPU fit bits {} -> {} preview={:x}", score.to_bits(), verified.to_bits(), Sha256::digest(preview.as_bytes()));
+            h.ui.invoke_harmony_hover(false);
+        }
+    }
+}
+
 /// Read the actual immutable canvas texture only in this explicit test. The
 /// normal app presentation continues to use zero-copy textures.
 fn gpu_canvas_pixels(h: &lx_app::headless::GpuHeadless) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {

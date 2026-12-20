@@ -33,6 +33,12 @@ fn relation_index(relationship: Harmony) -> usize {
 }
 
 impl HarmonyState {
+    pub(super) fn initial_selection(&self) -> usize { self.selected }
+
+    pub(super) fn initial_pending(&mut self, pending: Option<(u64, usize)>) {
+        self.pending = pending;
+    }
+
     pub(super) fn image(&self) -> Option<Image> {
         self.preview.clone()
     }

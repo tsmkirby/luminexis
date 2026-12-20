@@ -99,10 +99,22 @@ pub(crate) fn upload(core: &Core, image: &lx_core::ImageF32, lut: &crate::displa
     Ok(texture)
 }
 
+#[derive(Clone)]
 pub(crate) struct Renderer {
     core: Core,
     pipeline: wgpu::RenderPipeline,
 }
+
+static LOUPE_RENDERER: std::sync::OnceLock<Renderer> = std::sync::OnceLock::new();
+static ZOOM_RENDERER: std::sync::OnceLock<Renderer> = std::sync::OnceLock::new();
+
+pub(crate) fn prepare_renderers(core: Core) {
+    LOUPE_RENDERER.get_or_init(|| Renderer::new(core.clone()));
+    ZOOM_RENDERER.get_or_init(|| Renderer::zoom(core));
+}
+
+pub(crate) fn prepared_loupe() -> Option<Renderer> { LOUPE_RENDERER.get().cloned() }
+pub(crate) fn prepared_zoom() -> Option<Renderer> { ZOOM_RENDERER.get().cloned() }
 
 impl Renderer {
     pub fn new(core: Core) -> Self {
@@ -125,7 +137,7 @@ impl Renderer {
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-            multiview_mask: None, cache: None,
+            multiview_mask: None, cache: core.pipeline_cache.as_ref(),
         });
         Self { core, pipeline }
     }

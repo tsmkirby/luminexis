@@ -20,7 +20,7 @@ fn pipe() -> MutexGuard<'static, ()> {
 // The Leica M10 working copy in the shared bench corpus (same bytes as
 // spikes/s3_oracle/fixtures/leica_m10.dng); the test hashes it before and after.
 const LEICA: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\corpus\leica.dng");
-const NIKON: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
+const NIKON: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\corpus\d750.nef");
 
 struct Raw {
     name: &'static str,

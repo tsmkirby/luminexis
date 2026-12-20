@@ -15,6 +15,6 @@ mod engine;
 mod ffi;
 
 #[cfg(windows)]
-pub use engine::{Engine, Error, ImageId, PreviewStats, ProcessArgs, ProcessOutcome, RenderSize, Roi};
+pub use engine::{Engine, Error, ImageId, PreparedRuntime, PreviewStats, ProcessArgs, ProcessOutcome, RenderSize, Roi};
 #[cfg(windows)]
 pub use lx_core::ImageF32;
