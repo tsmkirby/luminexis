@@ -1,0 +1,11 @@
+[package]
+name = "p469-icc-gate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+lcms2 = "6.3"
+lcms2-sys = "4.2"
+moxcms = { version = "=0.8.2", features = ["any_to_any", "options", "extended_range"] }
+lx-par = { path = "../../ports/lx-par" }
