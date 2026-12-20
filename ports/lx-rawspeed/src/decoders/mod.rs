@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+﻿// SPDX-License-Identifier: LGPL-2.1-or-later
 // Derived from RawSpeed decoders/{RawDecoder,AbstractTiffDecoder,SimpleTiffDecoder}
 // and parsers/{RawParser,TiffParser}.
 // Copyright (C) 2009-2014 Klaus Post
@@ -447,6 +447,7 @@ macro_rules! register_families {
 
 register_families! {
     dng,
+    panasonic,
 }
 
 pub fn open<'a>(
@@ -626,3 +627,4 @@ mod tests {
         assert_eq!(state.image.white_point, Some(4095));
     }
 }
+
