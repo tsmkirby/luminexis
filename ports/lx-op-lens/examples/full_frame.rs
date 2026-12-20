@@ -16,13 +16,16 @@ use std::{
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     assert!(
-        args.len() == 5,
-        "usage: full_frame DATABASE PARAMS PPM RAW RUNS"
+        args.len() == 5 || args.len() == 6,
+        "usage: full_frame DATABASE PARAMS PPM RAW RUNS [FLAGS]"
     );
     let mut db = Database::default();
     assert!(db.load_directory(&args[0]));
     let params = fs::read(&args[1]).unwrap();
-    let params = LensParams::from_bytes(&params[..PARAM_BYTES]).unwrap();
+    let mut params = LensParams::from_bytes(&params[..PARAM_BYTES]).unwrap();
+    if let Some(flags) = args.get(5) {
+        params.modify_flags = flags.parse().unwrap();
+    }
     let mut file = BufReader::new(File::open(&args[2]).unwrap());
     let mut line = String::new();
     file.read_line(&mut line).unwrap();
@@ -75,6 +78,16 @@ fn main() {
         pipe.dimensions,
         false,
     );
+    if args.len() == 6 {
+        let start = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(committed.modify_roi_in(pipe, roi));
+        }
+        println!(
+            "ROI planning: {:.3} ms",
+            start.elapsed().as_secs_f64() * 10.0
+        );
+    }
     println!(
         "Rust corrections: {}",
         committed

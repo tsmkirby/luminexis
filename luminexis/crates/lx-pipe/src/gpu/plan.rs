@@ -19,6 +19,7 @@ pub enum Stage {
     Temperature,
     Highlights,
     Demosaic,
+    Lens,
     Flip,
     Exposure,
     /// Tone equalizer, v50 24.0. No runtime fixture integer was recorded; 2400
@@ -67,8 +68,8 @@ impl Stage {
     ];
 
     /// Native RAW graph order. ALL remains the compatible pre-exposure RGBA suffix.
-    pub const NATIVE_ALL: [Stage; 25] = [
-        Stage::RawPrepare, Stage::Temperature, Stage::Highlights, Stage::Demosaic,
+    pub const NATIVE_ALL: [Stage; 26] = [
+        Stage::RawPrepare, Stage::Temperature, Stage::Highlights, Stage::Demosaic, Stage::Lens,
         Stage::Flip, Stage::Exposure, Stage::ToneEqual, Stage::Crop, Stage::ColorIn,
         Stage::ChannelMixerRgb, Stage::Sharpen, Stage::ColorEqual, Stage::ColorBalanceRgb,
         Stage::RgbCurve, Stage::BaseCurve, Stage::Sigmoid, Stage::Agx, Stage::Filmic,
@@ -81,6 +82,7 @@ impl Stage {
             Stage::Temperature => "temperature",
             Stage::Highlights => "highlights",
             Stage::Demosaic => "demosaic",
+            Stage::Lens => "lens",
             Stage::Flip => "flip",
             Stage::Exposure => "exposure",
             Stage::ToneEqual => "toneequal",
@@ -112,6 +114,7 @@ impl Stage {
             Stage::Temperature => 3.0,
             Stage::Highlights => 4.0,
             Stage::Demosaic => 8.0,
+            Stage::Lens => 13.0,
             Stage::Flip => 15.0,
             Stage::Exposure => 21.0,
             Stage::ToneEqual => 24.0,
@@ -154,7 +157,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
+            Stage::Lens | Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
         }
     }
 

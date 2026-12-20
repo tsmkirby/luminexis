@@ -37,6 +37,7 @@ pub(super) struct NativeInput {
     pub(super) raw: Option<super::rawside::NativeRawState>,
     pub(super) shadhi: Option<super::native_lab::Shadhi>,
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
+    pub(super) lens: Option<super::native_lens::NativeLens>,
 }
 #[derive(Clone)]
 pub(super) struct NativeDisplay {
@@ -133,6 +134,7 @@ impl GpuPipe {
             raw: None,
             shadhi: None,
             local_contrast: None,
+            lens: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -244,6 +246,7 @@ impl GpuPipe {
         }
         let rgba = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
+        let rgba = self.run_native_lens(rgba, native, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         let stride = super::super::layout::row_stride(fw);

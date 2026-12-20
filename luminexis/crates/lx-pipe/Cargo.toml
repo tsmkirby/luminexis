@@ -34,6 +34,8 @@ lx-op-crop = { path = "../../../ports/lx-op-crop" }
 lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
 lx-op-demosaic-xtrans = { path = "../../../ports/lx-op-demosaic-xtrans" }
+lx-op-lens = { path = "../../../ports/lx-op-lens" }
+lx-lensfun = { path = "../../../ports/lx-lensfun" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "30"

@@ -23,6 +23,8 @@ pub use native::NativeOptions;
 pub use rawside::RawBench;
 mod stages;
 mod shadhi;
+mod lens;
+mod native_lens;
 mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
@@ -271,6 +273,7 @@ pub struct GpuPipe {
     native_running: bool,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
+    lens: lens::Pipelines,
     bilateral_grid: bilateral_grid::Pipelines,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
@@ -414,6 +417,7 @@ impl GpuPipe {
             native_running: false,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
+            lens: Default::default(),
             bilateral_grid: Default::default(),
             native_lab: Default::default(),
             local_laplacian: Default::default(),
@@ -1245,7 +1249,7 @@ impl GpuPipe {
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Grade => unreachable!(),
-            Stage::Demosaic | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
+            Stage::Demosaic | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),
