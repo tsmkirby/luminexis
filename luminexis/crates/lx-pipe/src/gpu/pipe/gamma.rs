@@ -37,6 +37,36 @@ impl GpuPipe {
         result
     }
 
+    /// Time the real resident gamma dispatch, with one upload and no readback.
+    pub fn bench_gamma(&mut self, input: &[f32], width: u32, height: u32, repeats: usize)
+        -> Result<Vec<std::time::Duration>, GpuError>
+    {
+        let bytes = u64::from(width) * u64::from(height) * 16;
+        if bytes == 0 || input.len() as u64 * 4 != bytes ||
+            bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message("invalid gamma benchmark extent".into()));
+        }
+        let src = self.pooled("gamma timing input", bytes);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
+        self.core.queue.submit([]);
+        self.core.wait();
+        let mut samples = Vec::with_capacity(repeats);
+        let ctx = lx_op_gamma::Ctx::default();
+        for _ in 0..repeats {
+            let dst = match self.gamma_buffer(&src, width, height, width, &ctx, 255, false) {
+                Ok(dst) => dst,
+                Err(err) => {
+                    self.pool.recycle(src, bytes, IMAGE);
+                    return Err(err);
+                }
+            };
+            samples.push(self.last_twin_time);
+            self.pool.recycle(dst, bytes / 4, IMAGE);
+        }
+        self.pool.recycle(src, bytes, IMAGE);
+        Ok(samples)
+    }
+
     /// Exact shape/format guards and caller-owned fourth bytes, as in the CPU
     /// port. The normal image graph always enters with four equal-size lanes.
     pub fn eval_gamma_into(
@@ -163,8 +193,8 @@ impl GpuPipe {
                 encoder,
                 &pipe.pipeline,
                 &group,
-                width.div_ceil(16),
-                height.div_ceil(16),
+                width.div_ceil(32),
+                height.div_ceil(8),
                 Some(0),
                 Some(1),
             )

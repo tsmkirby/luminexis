@@ -1,8 +1,7 @@
 //! Finalscale shares the CPU port's precomputed interpolation plans. The
 //! horizontal and vertical accumulators run on the device in CPU tap order.
 use super::{
-    GpuError, GpuPipe, IMAGE, bind_n, build_stage_with_rounding, f32_from_bytes, param_buffer,
-    read_bytes,
+    GpuError, GpuPipe, IMAGE, bind_n, build_stage_with_rounding, f32_from_bytes, param_buffer, read_bytes,
 };
 use lx_op_finalscale::{AxisPlan, Interpolator, Roi, Sampling, prepare_plan};
 
@@ -101,6 +100,38 @@ impl GpuPipe {
         let result = read_bytes(&self.core, &dst, dst_bytes).map(|b| f32_from_bytes(&b));
         self.pool.recycle(dst, dst_bytes, IMAGE);
         result
+    }
+
+    /// Time both resident resampling passes after a single upload.
+    pub fn bench_finalscale(&mut self, input: &[f32], ri: Roi, ro: Roi,
+        kernel: Interpolator, repeats: usize) -> Result<Vec<std::time::Duration>, GpuError>
+    {
+        let width = ri.width.max(0) as u32;
+        let height = ri.height.max(0) as u32;
+        let bytes = u64::from(width) * u64::from(height) * 16;
+        if bytes == 0 || input.len() as u64 * 4 != bytes ||
+            bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message("invalid finalscale benchmark extent".into()));
+        }
+        let src = self.pooled("finalscale timing input", bytes);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
+        self.core.queue.submit([]);
+        self.core.wait();
+        let mut samples = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let dst = match self.finalscale_buffer(&src, ri, ro.without_origin(), kernel, 4, width) {
+                Ok(dst) => dst,
+                Err(err) => {
+                    self.pool.recycle(src, bytes, IMAGE);
+                    return Err(err);
+                }
+            };
+            samples.push(self.last_twin_time);
+            let size = dst.size();
+            self.pool.recycle(dst, size, IMAGE);
+        }
+        self.pool.recycle(src, bytes, IMAGE);
+        Ok(samples)
     }
 
     pub(super) fn finalscale_buffer(
@@ -228,6 +259,9 @@ impl GpuPipe {
                     )
                 });
                 self.last_twin_time += elapsed;
+                if std::env::var_os("LX_P474_PROFILE").is_some() {
+                    eprintln!("finalscale pass {} max taps {}: {:.3} ms", band[5], max_taps, elapsed.as_secs_f64()*1000.0);
+                }
             }
         }
         self.pool.recycle(tmp, temp_bytes, IMAGE);

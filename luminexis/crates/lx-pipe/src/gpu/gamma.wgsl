@@ -81,7 +81,7 @@ fn false_rgb(v: f32) -> vec3<f32> {
         default: { return vec3<f32>(v); }
     }
 }
-@compute @workgroup_size(16,16)
+@compute @workgroup_size(32,8)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.width || id.y >= p.height) { return; }
     let i = id.y*p.width+id.x;
