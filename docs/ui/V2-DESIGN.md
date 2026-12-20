@@ -224,8 +224,15 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
   - It updates live while editing, sampled from the GPU-resident full-resolution frame (ADR-003, no CPU copy).
 - **Presentation:**
   - A crisp 1 px frame and a subtle shadow.
-  - Positioned so it does not cover the pixel being examined: the loupe is centred on the pointer, with the pointer
-    marked inside it.
+  - **Position:** it sits just **diagonally off the pointer**, by default below and to the right, with a small gap.
+    It never covers the pointer, and it shows the region centred on the pointer's pixel.
+  - **Bounds:** it **never overlaps the surrounding UI**: the left and right columns, the top bar, or the bottom
+    strips and river.
+    - It stays inside the photo stage area.
+    - As the pointer nears a boundary and the loupe would clip, it **flips** to the diagonal quadrant that has room
+      (below-left, above-right or above-left).
+    - The flip is smooth and immediate, without jitter at the threshold (small hysteresis).
+    - If no quadrant fits fully, it takes the one with the most room and is clamped inside the stage.
   - It shows on the photo only, and hides when the pointer leaves the canvas.
   - Reduced motion is respected.
 - **Interplay:**
