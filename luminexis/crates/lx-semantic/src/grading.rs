@@ -28,7 +28,7 @@ pub(super) fn fields() -> impl Iterator<Item = &'static str> {
     GradeRange::ALL.into_iter().flat_map(GradeRange::fields)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Grade {
     pub luminance: f64,
     pub chroma: f64,

@@ -2952,6 +2952,8 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

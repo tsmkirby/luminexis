@@ -112,7 +112,9 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
         }
         EventResult::Propagate
     });
-    ui.run().map_err(|e| e.to_string())
+    let result = ui.run().map_err(|e| e.to_string());
+    ctrl.flush_history()?;
+    result
 }
 
 

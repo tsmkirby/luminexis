@@ -229,12 +229,16 @@ impl Drop for Viewport {
 
 pub(crate) fn decode_thumbnail(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
     let image = image::open(path).ok()?;
-    Some(Arc::new(
+    Some(thumbnail_pixels(image))
+}
+
+pub(crate) fn thumbnail_pixels(image: image::DynamicImage) -> Arc<Vec<u8>> {
+    Arc::new(
         image
             .resize_to_fill(CELL_W, CELL_H, image::imageops::FilterType::Triangle)
             .to_rgba8()
             .into_raw(),
-    ))
+    )
 }
 
 const CELL_W: u32 = 128;

@@ -92,7 +92,7 @@ impl LibraryModel {
             .discard_missing(|id| self.photos.contains_key(&id));
         self.refresh()
     }
-    fn refresh(&mut self) -> Result<()> {
+    pub(crate) fn refresh(&mut self) -> Result<()> {
         let (order, unrated) = self
             .index
             .order(&self.chips, &self.base_chips()?, self.sort)?;
@@ -458,8 +458,7 @@ impl LibraryModel {
         self.frame_selection();
         Ok(true)
     }
-    pub fn signature(&mut self, thumbnail: &lx_library::Thumbnail) -> Result<()> {
-        self.catalogue.save_signature(thumbnail)?;
+    pub(crate) fn apply_signature(&mut self, thumbnail: &lx_library::Thumbnail) {
         if let Some(ids) = self.hashes.get(thumbnail.hash.as_bytes()) {
             for id in ids {
                 if let Some(photo) = self.photos.get_mut(id) {
@@ -471,7 +470,6 @@ impl LibraryModel {
                 }
             }
         }
-        Ok(())
     }
     /// Bounded visible representatives, with counts for zoomed-out clusters.
     pub fn tiles(&self) -> Vec<Tile> {

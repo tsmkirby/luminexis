@@ -3,13 +3,14 @@
 
 mod harmony;
 mod loupe;
-mod library;
+pub(crate) mod library;
 mod photo_controls;
 mod rendering;
 mod settings;
 mod v2;
 
 use crate::edit::History;
+use crate::edit_storage::{EditStorage, Event as EditEvent};
 use crate::revision::{RenderReq, RevisionGate};
 use crate::worker::{Frame, FrameInfo, Msg, Paths, PhotoFrame, Req, Worker};
 use crate::{BandDot, GradeHandle, MainWindow, RowData};
@@ -18,7 +19,7 @@ use lx_semantic::wb::PRESETS;
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{parse_command, spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ struct Inner {
     first_frame_times: (f64, f64, f64),
     last_shown_input: Option<Instant>,
     before_img: Option<Image>,
+    before_pending: bool,
     live_img: Option<Image>,
     before_held: bool,
     /// input -> image-set milliseconds
@@ -70,7 +72,11 @@ pub struct Controller {
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
     library: RefCell<Option<library::LibraryController>>,
-    library_store: Option<PathBuf>,
+    library_store: RefCell<Option<PathBuf>>,
+    edit_storage: RefCell<EditStorage>,
+    edit_key: Cell<u64>,
+    active_edit_key: Cell<Option<u64>>,
+    edit_save_error: RefCell<Option<String>>,
     offscreen: bool,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
@@ -256,7 +262,13 @@ impl Controller {
             band_dots: band_dots.clone(),
             touch_sample_path: touch_sample_path.clone(),
             library: RefCell::new(None),
-            library_store: (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")),
+            library_store: RefCell::new(std::env::var_os("LX_LIBRARY_STORE").map(PathBuf::from)
+                .or_else(|| (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")))
+                .or_else(|| lx_library::Catalogue::default_store().ok())),
+            edit_storage: RefCell::new(EditStorage::new()),
+            edit_key: Cell::new(0),
+            active_edit_key: Cell::new(None),
+            edit_save_error: RefCell::new(None),
             offscreen,
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
@@ -281,6 +293,7 @@ impl Controller {
                 last_frame_px: (0, 0),
                 last_shown_input: None,
                 before_img: None,
+                before_pending: false,
                 live_img: None,
                 before_held: false,
                 latencies: Vec::new(),
@@ -388,14 +401,33 @@ impl Controller {
             ui.set_has_image(false);
             ui.set_render_state("Loading".into());
         }
-        let initial_harmony = {
-            let inner = self.inner.borrow();
-            (!inner.shell.pending_has_history()).then(|| (
-                self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
-                inner.shell.harmony.initial_selection(),
-            ))
+        let key = self.edit_key.get() + 1;
+        self.edit_key.set(key);
+        let saved_history = match self.library_store.borrow().as_ref() {
+            Some(store) => self.edit_storage.borrow().open(key, store.clone(), raw),
+            None => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = tx.send(crate::edit_storage::Opened {
+                    warning: Some("No catalogue directory for saving edits. Set LX_LIBRARY_STORE.".into()),
+                    ..Default::default()
+                });
+                rx
+            }
         };
-        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony });
+        let initial_harmony = Some((
+            self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
+            self.inner.borrow().shell.harmony.initial_selection(),
+        ));
+        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history });
+    }
+
+    pub fn flush_history(&self) -> Result<(), String> {
+        self.edit_storage.borrow().flush(std::time::Duration::from_secs(30))?;
+        self.pump_edit_storage();
+        match self.edit_save_error.borrow_mut().take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -669,6 +701,7 @@ impl Controller {
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
         if let Some(s) = s {
+            self.save_history_cursor();
             self.apply_state(s);
         }
     }
@@ -677,6 +710,7 @@ impl Controller {
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
         if let Some(s) = s {
+            self.save_history_cursor();
             self.apply_state(s);
         }
     }
@@ -688,12 +722,30 @@ impl Controller {
         self.show_river();
     }
 
+    fn save_history_cursor(&self) {
+        if let (Some(key), Some(history)) = (self.active_edit_key.get(), self.inner.borrow().history.as_ref()) {
+            if history.len() > 1 {
+                self.edit_storage.borrow_mut().select(key, history.stored_cursor());
+            }
+        }
+    }
+
     pub fn set_before(&self, held: bool) {
         self.clear_harmony_preview();
         self.inner.borrow_mut().before_held = held;
+        if held {
+            self.request_before();
+        }
         self.refresh_canvas();
         self.refresh_instruments();
         self.show_harmony();
+    }
+
+    fn request_before(&self) {
+        let mut i = self.inner.borrow_mut();
+        if !i.shell.loading() && i.history.is_some() && i.before_img.is_none() && !i.before_pending {
+            i.before_pending = self.worker.tx.send(Req::Before).is_ok();
+        }
     }
 
     fn preview_command(&self, text: &str) {
@@ -743,7 +795,11 @@ impl Controller {
         let st = i.state.clone();
         if let Some(h) = i.history.as_mut() {
             let label = v2::edit_label(&h.current(), &st);
-            h.push_named(st, label);
+            if h.push_named(st, label) {
+                if let Some(key) = self.active_edit_key.get() {
+                    self.edit_storage.borrow_mut().append(key, h);
+                }
+            }
         }
         drop(i);
         self.sync_render(true, Instant::now());
@@ -868,7 +924,8 @@ impl Controller {
         let wheel = i.shell.harmony.wheel();
         let harmony_visible = !i.before_held && harmony_preview.is_some();
         let preview = harmony_preview.or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
-        let img = if i.before_held { i.before_img.clone() } else { preview.or_else(|| i.live_img.clone()) };
+        let img = if i.before_held { i.before_img.clone().or_else(|| i.live_img.clone()) }
+            else { preview.or_else(|| i.live_img.clone()) };
         let before = i.before_img.clone();
         let held = i.before_held;
         drop(i);
@@ -882,7 +939,8 @@ impl Controller {
                 ui.set_wheel_image(wheel);
             }
             ui.set_compare_selected(selection.map_or(-1, |n| n as i32));
-            if let Some(before) = before { ui.set_before_image(before); }
+            ui.set_before_ready(before.is_some());
+            ui.set_before_image(before.unwrap_or_default());
         }
         self.refresh_probe();
     }
@@ -890,13 +948,17 @@ impl Controller {
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
-        let mut any = self.pump_library();
+        let mut any = self.pump_edit_storage();
+        any |= self.pump_library();
         if self.is_loaded() { self.update_fit(); }
+        if self.ui.upgrade().is_some_and(|ui| ui.get_split_active() || ui.get_before_view()) {
+            self.request_before();
+        }
         while let Ok(msg) = self.worker.rx.try_recv() {
             any = true;
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
-                Msg::Loaded { baseline, fit, frame, init_ms, load_ms, swapped, camera, early_harmony } => {
+                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history } => {
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {
@@ -905,17 +967,18 @@ impl Controller {
                         i.shell.harmony.active_wheel = None;
                         i.shell.harmony.initial_pending(early_harmony.filter(|(rev, _)|
                             *rev == self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed)));
-                        i.state = *baseline;
+                        i.state = *state;
                         i.photo = PhotoControls::default();
                         i.before_held = false;
                         i.last_sent = Some(i.state.clone());
                         i.shown_state = Some(i.state.clone());
                         i.last_frame_px = frame.px;
-                        i.before_float = Some(frame.photo.clone());
-                        i.before_img = Some(img.clone());
+                        i.before_pending = false;
+                        i.before_float = frame_is_before.then(|| frame.photo.clone());
+                        i.before_img = frame_is_before.then(|| img.clone());
+                        i.shell.before_pixels = if frame_is_before { pixels.clone() } else { None };
                         i.live_img = Some(img);
-                        i.shell.live_pixels = pixels.clone();
-                        i.shell.before_pixels = pixels;
+                        i.shell.live_pixels = pixels;
                         i.last_hash = hash;
                         i.loaded_hash = hash;
                         i.last_float = Some(frame.photo);
@@ -930,15 +993,18 @@ impl Controller {
                         ui.set_latency_text(format!("render {render_ms:.0} ms").into());
                         ui.set_render_state("Ready".into());
                         ui.set_message("".into());
+                        ui.set_history_message(saved_history.warning.unwrap_or_default().into());
                     }
-                    let restored = self.finish_photo_load();
+                    let key = saved_history.writable.then_some(self.edit_key.get());
+                    if let Some(old) = self.active_edit_key.replace(key) {
+                        self.edit_storage.borrow().release(old);
+                    }
+                    self.finish_photo_load(saved_history.history);
                     self.show_all();
                     self.refresh_canvas();
                     self.show_river();
                     self.refresh_instruments();
                     self.show_roll_image();
-                    // Reapply the selected photo's canonical snapshot at the current viewport size.
-                    if let Some(state) = restored { self.apply_state(state); }
                     if self.worker.fit() != fit {
                         self.worker.set_fit(fit);
                         self.update_fit();
@@ -950,6 +1016,7 @@ impl Controller {
                     ));
                 }
                 Msg::LoadFailed(error) => {
+                    self.edit_storage.borrow().release(self.edit_key.get());
                     self.cancel_photo_load();
                     self.show_error(&error);
                 }
@@ -957,6 +1024,7 @@ impl Controller {
                     if self.is_loaded() { self.on_frame(f); }
                 }
                 Msg::Before { fit, frame } => {
+                    self.inner.borrow_mut().before_pending = false;
                     if self.worker.fit() == fit {
                         let mut i = self.inner.borrow_mut();
                         let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -965,6 +1033,7 @@ impl Controller {
                         i.before_float = Some(frame.photo);
                         drop(i);
                         self.refresh_canvas();
+                        self.refresh_instruments();
                     }
                 }
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
@@ -1002,6 +1071,35 @@ impl Controller {
         let instruments = self.poll_instruments();
         self.refresh_harmony_eligibility();
         instruments || any
+    }
+
+    fn pump_edit_storage(&self) -> bool {
+        let mut changed = false;
+        let mut storage = self.edit_storage.borrow_mut();
+        while let Ok(event) = storage.events.try_recv() {
+            changed = true;
+            storage.finished();
+            match event {
+                EditEvent::Saved { store, id, edited } => self.library_edit_saved(&store, id, edited),
+                EditEvent::Failed { key, error } => {
+                    let message = format!("Edits could not be saved. {error}");
+                    *self.edit_save_error.borrow_mut() = Some(message.clone());
+                    let active = self.active_edit_key.get() == Some(key);
+                    if active {
+                        self.active_edit_key.set(None);
+                    }
+                    if let Some(ui) = self.ui.upgrade() {
+                        if active {
+                            ui.set_history_message(message.into());
+                        } else {
+                            ui.global::<crate::LibraryState>().set_message(message.into());
+                        }
+                    }
+                }
+                EditEvent::Skipped => {}
+            }
+        }
+        changed
     }
 
     fn show_error(&self, error: &str) {

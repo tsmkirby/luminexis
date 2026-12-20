@@ -3,6 +3,7 @@
 //! Numbers here are product-specific starting points, not equivalent to any other editor's sliders.
 
 mod command;
+mod stored_edit;
 pub mod grading;
 pub mod wheel_map;
 pub mod mixer;
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 /// 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
 pub const MAPPING_VERSION: u32 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ControlId {
     Temp,
     Tint,

@@ -15,7 +15,9 @@ enum Event {
     Progress(usize),
     Imported(Result<String, String>),
     Folder(Result<Option<PathBuf>, String>),
-    Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>),
+    Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>, Vec<(PhotoId, u64)>),
+    EditedThumbnail { id: PhotoId, epoch: u64, key: PathBuf, size: [u32; 2],
+        rgba: Vec<u8>, pixels: Arc<Vec<u8>> },
     ThumbnailsDone { ids: Vec<PhotoId>, cancelled: bool },
 }
 
@@ -41,9 +43,37 @@ impl ThumbnailRenderer for Renderer {
             path: source.to_owned(),
             edge,
             reply,
-        })?;
+        }).map_err(|_| "Render worker stopped")?;
         result.recv()?
     }
+}
+
+fn edited_thumbnail(
+    catalogue: &Catalogue, worker: &mpsc::Sender<Req>, id: PhotoId,
+    epoch: u64, request: &ThumbnailRequest,
+) -> lx_library::Result<Option<Event>> {
+    if !catalogue.is_edited(id)? {
+        return Ok(None);
+    }
+    let history = catalogue.load_edit_history(id, SemanticState::decode_edit)?;
+    let Some(step) = history.steps.into_iter().find(|s| s.id == history.cursor && s.id > 0) else {
+        return Ok(None);
+    };
+    if lx_library::hash_file(&request.file.path)? != request.file.hash {
+        return Err("Source changed before rendering the edited thumbnail".into());
+    }
+    let (reply, result) = mpsc::channel();
+    worker.send(Req::EditedThumbnail {
+        path: request.file.path.clone(), edge: request.size.edge(), state: Box::new(step.state), reply,
+    }).map_err(|_| "Render worker stopped")?;
+    let image = result.recv()??;
+    let size = [image.width(), image.height()];
+    let pixels = crate::library_viewport::thumbnail_pixels(image::DynamicImage::ImageRgba8(image.clone()));
+    // The atlas uses a path as its cache key. Edited tiles are held in memory.
+    let key = catalogue.store().join("edited-tiles").join(format!(
+        "{id}-{}-{}-{}-{epoch}", request.file.hash, history.revision, history.cursor
+    ));
+    Ok(Some(Event::EditedThumbnail { id, epoch, key, size, rgba: image.into_raw(), pixels }))
 }
 
 #[cfg(test)]
@@ -69,7 +99,7 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
     });
 }
 
-fn exiv2() -> Exiv2 {
+pub(crate) fn exiv2() -> Exiv2 {
     Exiv2::new(
         std::env::var_os("LX_EXIV2")
             .map(PathBuf::from)
@@ -91,6 +121,10 @@ pub(super) struct LibraryController {
     filmstrip: Vec<PhotoId>,
     filmstrip_visible: Vec<PhotoId>,
     cache: ThumbnailCache,
+    worker: mpsc::Sender<Req>,
+    edit_epochs: HashMap<PhotoId, u64>,
+    edits_changed: bool,
+    catalogue_changed: bool,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     busy: bool,
@@ -107,7 +141,7 @@ pub(super) struct LibraryController {
 
 impl LibraryController {
     fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
-        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker }));
+        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone() }));
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             model: LibraryModel::new(catalogue)?,
@@ -123,6 +157,10 @@ impl LibraryController {
             filmstrip: Vec::new(),
             filmstrip_visible: Vec::new(),
             cache,
+            worker,
+            edit_epochs: HashMap::new(),
+            edits_changed: false,
+            catalogue_changed: false,
             tx,
             rx,
             busy: false,
@@ -136,6 +174,21 @@ impl LibraryController {
             removal_undo: Vec::new(),
             filter_edit_pending: None,
         })
+    }
+    fn refresh_saved_edits(&mut self, ui: &MainWindow) -> bool {
+        let reload = std::mem::take(&mut self.catalogue_changed);
+        let refresh = std::mem::take(&mut self.edits_changed);
+        let result = if reload {
+            self.model.reload()
+        } else if refresh {
+            self.model.refresh()
+        } else {
+            return false;
+        };
+        if let Err(error) = result {
+            ui.global::<LibraryState>().set_message(error.to_string().into());
+        }
+        true
     }
     fn request_visible(&mut self) {
         if self.busy
@@ -162,10 +215,11 @@ impl LibraryController {
             if self.attempted.insert(id) {
                 if let Some(photo) = self.model.photos.get(&id) {
                     requested.push(id);
-                    requests.push(ThumbnailRequest {
+                    let epoch = self.edit_epochs.get(&id).copied().unwrap_or(0);
+                    requests.push((id, epoch, ThumbnailRequest {
                         file: photo.file.clone(),
                         size: ThumbnailSize::Grid,
-                    });
+                    }));
                 }
             }
         }
@@ -177,14 +231,32 @@ impl LibraryController {
         self.batch_cancel = Some(cancel.clone());
         let cache = self.cache.clone();
         let tx = self.tx.clone();
+        let worker = self.worker.clone();
+        let store = self.model.catalogue.store().to_owned();
         std::thread::spawn(move || {
-            let visible = requests
-                .into_iter()
-                .take_while(|_| !cancel.load(Ordering::Relaxed));
+            let catalogue = Catalogue::open(&store).ok();
+            let mut visible = Vec::new();
+            let mut targets: HashMap<PathBuf, Vec<_>> = HashMap::new();
+            for (id, epoch, request) in requests.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed)) {
+                if let Some(event) = catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, &worker, id, epoch, &request).ok().flatten()) {
+                    let _ = tx.send(event);
+                    continue;
+                }
+                let ids = targets.entry(cache.path_for(&request)).or_default();
+                if ids.is_empty() {
+                    visible.push(request);
+                }
+                ids.push((id, epoch));
+            }
+            let visible = visible.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed));
             cache.visible_first(visible, [], 2, 4, |result| {
                 if let Ok(thumbnail) = result {
+                    if let Some(catalogue) = &catalogue {
+                        let _ = catalogue.save_signature(&thumbnail);
+                    }
                     let pixels = crate::library_viewport::decode_thumbnail(&thumbnail.path);
-                    let _ = tx.send(Event::Thumbnail(thumbnail, pixels));
+                    let ids = targets.remove(&thumbnail.path).unwrap_or_default();
+                    let _ = tx.send(Event::Thumbnail(thumbnail, pixels, ids));
                 }
             });
             let _ = tx.send(Event::ThumbnailsDone {
@@ -889,12 +961,17 @@ fn tint(photo: &lx_library::Photo) -> Color {
 
 impl Controller {
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
+        let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
             Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
+        *self.library_store.borrow_mut() = Some(store);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(lib) = self.library.borrow().as_ref() {
                 ui.global::<LibraryState>()
                     .set_search_text(lib.model.query_text().into());
+                if let Some(message) = lib.model.catalogue.read_only_message() {
+                    ui.global::<LibraryState>().set_message(message.into());
+                }
             }
         }
         Ok(())
@@ -913,7 +990,8 @@ impl Controller {
             }
         } else {
             if self.library.borrow().is_none() {
-                let catalogue = match &self.library_store {
+                let store = self.library_store.borrow().clone();
+                let catalogue = match &store {
                     Some(path) => Catalogue::open(path),
                     None => Catalogue::open_default(),
                 };
@@ -925,11 +1003,31 @@ impl Controller {
             ui.set_library_mode(true);
             if let Some(lib) = self.library.borrow_mut().as_mut() {
                 lib.model.active = true;
+                lib.refresh_saved_edits(&ui);
                 lib.cancel_batch();
                 lib.show(&ui, true);
             }
         }
         ui.invoke_focus_keys();
+    }
+
+    pub(super) fn library_edit_saved(&self, store: &Path, id: PhotoId, edited: bool) {
+        if let Some(lib) = self.library.borrow_mut().as_mut() {
+            if lib.model.catalogue.store() != store {
+                return;
+            }
+            if lib.model.photos.contains_key(&id) {
+                lib.model.index.update_edited(id, edited);
+                lib.edits_changed = true;
+                *lib.edit_epochs.entry(id).or_default() += 1;
+                lib.attempted.remove(&id);
+                lib.images.remove(&id);
+                lib.thumbnail_paths.remove(&id);
+                lib.request_pending |= lib.model.active;
+            } else {
+                lib.catalogue_changed = true;
+            }
+        }
     }
     pub(super) fn wire_library(self: &Rc<Self>, ui: &MainWindow) {
         let state = ui.global::<LibraryState>();
@@ -1015,7 +1113,9 @@ impl Controller {
                 }
                 lib.cancel_batch();
                 lib.removal_confirmed = Some(state.get_include_related());
-                lib.finish_removal(&ui);
+                if c.edit_storage.borrow().is_idle() {
+                    lib.finish_removal(&ui);
+                }
             }
         });
         let c = self.clone();
@@ -1362,23 +1462,13 @@ impl Controller {
                     lib.request_pending = true;
                     changed = true;
                 }
-                Event::Thumbnail(thumb, pixels) => {
-                    // Scan owns a write transaction. Avoid blocking the UI
-                    // on that transaction. Cache hits will restore signatures
-                    // after import completes.
-                    if lib.cancel.is_none() {
-                        if let Err(error) = lib.model.signature(&thumb) {
-                            state.set_message(error.to_string().into());
-                        }
-                    }
+                Event::Thumbnail(thumb, pixels, targets) => {
+                    lib.model.apply_signature(&thumb);
                     if let Ok(image) = Image::load_from_path(&thumb.path) {
-                        for id in lib
-                            .visible
-                            .iter()
-                            .copied()
-                            .chain(lib.model.culler.selected)
-                            .chain(lib.filmstrip_visible.iter().copied())
-                        {
+                        for (id, epoch) in targets {
+                            if lib.edit_epochs.get(&id).copied().unwrap_or(0) != epoch {
+                                continue;
+                            }
                             if let Some(photo) = lib.model.photos.get(&id) {
                                 if photo.file.hash == thumb.hash {
                                     lib.images.insert(id, image.clone());
@@ -1391,6 +1481,15 @@ impl Controller {
                         }
                     }
                     changed = true;
+                }
+                Event::EditedThumbnail { id, epoch, key, size: [w, h], rgba, pixels } => {
+                    if lib.edit_epochs.get(&id).copied().unwrap_or(0) == epoch && lib.model.photos.contains_key(&id) {
+                        lib.images.insert(id, Image::from_rgba8(
+                            slint::SharedPixelBuffer::clone_from_slice(&rgba, w, h),
+                        ));
+                        lib.thumbnail_paths.insert(id, (key, pixels));
+                        changed = true;
+                    }
                 }
                 Event::ThumbnailsDone { ids, cancelled } => {
                     lib.busy = false;
@@ -1406,7 +1505,12 @@ impl Controller {
                 }
             }
         }
-        lib.finish_removal(&ui);
+        if self.edit_storage.borrow().is_idle() {
+            lib.finish_removal(&ui);
+        }
+        if lib.model.active {
+            changed |= lib.refresh_saved_edits(&ui);
+        }
         if (changed || lib.motion_pending.is_some()) && lib.model.active {
             lib.show(&ui, lib.motion_pending.is_some());
         } else if changed {
@@ -1425,6 +1529,7 @@ impl Controller {
             }
             lib.request_visible();
         }
+        lib.request_visible();
         if lib.model.active
             && state.get_stage_width() > 0.
             && state.get_stage_height() > 0.

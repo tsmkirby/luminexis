@@ -1,11 +1,17 @@
 //! Branch-preserving history of canonical edit snapshots.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[derive(Debug)]
 pub struct Node<T> {
-    pub state: T,
+    pub state: Arc<T>,
     pub parent: Option<usize>,
     pub pinned: bool,
     pub label: String,
+    pub timestamp_us: i64,
+    id: i64,
     next: Option<usize>,
 }
 
@@ -14,21 +20,85 @@ pub struct History<T> {
     nodes: Vec<Node<T>>,
     cursor: usize,
     same: fn(&T, &T) -> bool,
+    next_id: i64,
+}
+
+fn timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
 }
 
 impl<T: Clone> History<T> {
     pub fn new(initial: T, same: fn(&T, &T) -> bool) -> Self {
         let root = Node {
-            state: initial,
+            state: Arc::new(initial),
             parent: None,
             next: None,
             pinned: false,
             label: "Opened".into(),
+            timestamp_us: timestamp(),
+            id: 0,
         };
         Self {
             nodes: vec![root],
             cursor: 0,
             same,
+            next_id: 1,
+        }
+    }
+
+    pub(crate) fn from_saved(
+        saved: lx_library::SavedHistory<T>,
+        same: fn(&T, &T) -> bool,
+    ) -> Option<Self> {
+        if saved.steps.is_empty() {
+            return None;
+        }
+        let indices: HashMap<_, _> = saved
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let nodes = saved
+            .steps
+            .into_iter()
+            .map(|step| Node {
+                state: Arc::new(step.state),
+                parent: step.parent.and_then(|id| indices.get(&id).copied()),
+                next: saved
+                    .preferred
+                    .get(&step.id)
+                    .and_then(|id| indices.get(id).copied()),
+                pinned: false,
+                label: step.label,
+                timestamp_us: step.timestamp_us,
+                id: step.id,
+            })
+            .collect();
+        let mut history = Self {
+            nodes,
+            cursor: 0,
+            same,
+            next_id: saved.next_id,
+        };
+        history.restore(*indices.get(&saved.cursor)?)?;
+        Some(history)
+    }
+
+    pub(crate) fn stored_cursor(&self) -> i64 {
+        self.nodes[self.cursor].id
+    }
+
+    pub(crate) fn stored_step(&self, index: usize) -> lx_library::EditStep<Arc<T>> {
+        let node = &self.nodes[index];
+        lx_library::EditStep {
+            id: node.id,
+            parent: node.parent.map(|i| self.nodes[i].id),
+            label: node.label.clone(),
+            timestamp_us: node.timestamp_us,
+            state: node.state.clone(),
         }
     }
 
@@ -39,10 +109,10 @@ impl<T: Clone> History<T> {
         self.cursor
     }
     pub fn current(&self) -> T {
-        self.nodes[self.cursor].state.clone()
+        (*self.nodes[self.cursor].state).clone()
     }
     pub fn initial(&self) -> T {
-        self.nodes[0].state.clone()
+        (*self.nodes[0].state).clone()
     }
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -62,8 +132,22 @@ impl<T: Clone> History<T> {
         node.pinned = !node.pinned;
     }
 
+    pub(crate) fn pinned_ids(&self) -> Vec<i64> {
+        self.nodes
+            .iter()
+            .filter(|node| node.pinned)
+            .map(|node| node.id)
+            .collect()
+    }
+
+    pub(crate) fn restore_pins(&mut self, pins: &[i64]) {
+        for node in &mut self.nodes {
+            node.pinned = pins.binary_search(&node.id).is_ok();
+        }
+    }
+
     pub fn restore(&mut self, id: usize) -> Option<T> {
-        let state = self.nodes.get(id)?.state.clone();
+        let state = (*self.nodes.get(id)?.state).clone();
         self.cursor = id;
         let mut child = id;
         while let Some(parent) = self.nodes[child].parent {
@@ -84,12 +168,15 @@ impl<T: Clone> History<T> {
         let id = self.nodes.len();
         self.nodes[self.cursor].next = Some(id);
         self.nodes.push(Node {
-            state,
+            state: Arc::new(state),
             label,
             parent: Some(self.cursor),
             next: None,
             pinned: false,
+            timestamp_us: timestamp(),
+            id: self.next_id,
         });
+        self.next_id += 1;
         self.cursor = id;
         true
     }

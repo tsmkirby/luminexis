@@ -37,6 +37,26 @@ struct RemovedRow {
     values: Vec<Value>,
     tags: Vec<String>,
     edits: Vec<(String, i64)>,
+    edit_steps: Vec<Vec<Value>>,
+    edit_head: Vec<Vec<Value>>,
+}
+
+fn edit_rows(db: &Connection, table: &str, id: PhotoId) -> Result<Vec<Vec<Value>>> {
+    let mut stmt = db.prepare(&format!("SELECT * FROM {table} WHERE photo_id=?"))?;
+    let columns = stmt.column_count();
+    Ok(stmt.query_map([id], |row| (0..columns).map(|column| row.get(column)).collect())?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn restore_edit_rows(db: &Connection, table: &str, rows: &[Vec<Value>]) -> Result<()> {
+    for row in rows {
+        let placeholders = vec!["?"; row.len()].join(",");
+        db.execute(
+            &format!("INSERT INTO {table} VALUES ({placeholders})"),
+            rusqlite::params_from_iter(row),
+        )?;
+    }
+    Ok(())
 }
 pub struct RemovalUndo {
     rows: Vec<RemovedRow>,
@@ -105,6 +125,8 @@ impl Catalogue {
             values,
             tags: self.tags(photo.id)?,
             edits: self.edits(photo.id)?,
+            edit_steps: edit_rows(&self.db, "edit_steps", photo.id)?,
+            edit_head: edit_rows(&self.db, "edit_heads", photo.id)?,
         })
     }
     fn drop_record(db: &Connection, id: PhotoId) -> Result<()> {
@@ -146,7 +168,11 @@ impl Catalogue {
         mode: RemovalMode,
         include_related: bool,
     ) -> Result<Option<RemovalUndo>> {
+        self.require_writable()?;
         let photos: Vec<_> = plan.photos(include_related).collect();
+        let library_tx = (mode == RemovalMode::Library)
+            .then(|| rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate))
+            .transpose()?;
         let mut snapshots = Vec::new();
         for photo in &photos {
             let current = self.photo(photo.id)?.ok_or("Photo no longer exists")?;
@@ -173,8 +199,7 @@ impl Catalogue {
                 }
             }
         }
-        if mode == RemovalMode::Library {
-            let tx = self.db.unchecked_transaction()?;
+        if let Some(tx) = library_tx {
             for photo in &photos {
                 Self::drop_record(&tx, photo.id)?;
             }
@@ -220,6 +245,8 @@ impl Catalogue {
                     params![id, history, node],
                 )?;
             }
+            restore_edit_rows(&tx, "edit_steps", &row.edit_steps)?;
+            restore_edit_rows(&tx, "edit_heads", &row.edit_head)?;
         }
         tx.commit()?;
         Ok(())

@@ -7,6 +7,7 @@ use std::{
 };
 
 mod culling;
+mod edit_history;
 mod filter_index;
 mod metadata;
 mod removal;
@@ -16,6 +17,7 @@ mod thumbnails;
 mod timeline;
 mod xmp;
 pub use culling::*;
+pub use edit_history::*;
 pub use filter_index::*;
 pub use metadata::*;
 pub use removal::*;
@@ -67,30 +69,50 @@ pub struct Photo {
 pub struct Catalogue {
     pub(crate) db: Connection,
     store: PathBuf,
+    newer_version: Option<i64>,
 }
+const SCHEMA_VERSION: i64 = 4;
+
 impl Catalogue {
-    pub fn open_default() -> Result<Self> {
-        let path = std::env::var_os("LX_LIBRARY_STORE")
+    pub fn default_store() -> Result<PathBuf> {
+        std::env::var_os("LX_LIBRARY_STORE")
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("LUMINEXIS/library"))
             })
-            .ok_or("No application data directory; set LX_LIBRARY_STORE")?;
-        Self::open(path)
+            .ok_or_else(|| "No application data directory; set LX_LIBRARY_STORE".into())
+    }
+    pub fn open_default() -> Result<Self> {
+        Self::open(Self::default_store()?)
     }
     pub fn open(store: impl AsRef<Path>) -> Result<Self> {
         fs::create_dir_all(store.as_ref())?;
         let store = fs::canonicalize(store)?;
-        let mut db = Connection::open(store.join("catalogue.sqlite3"))?;
+        let path = store.join("catalogue.sqlite3");
+        if path.exists() {
+            let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version > SCHEMA_VERSION {
+                return Ok(Self { db, store, newer_version: Some(version) });
+            }
+        }
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let tx = db.transaction()?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == SCHEMA_VERSION {
+            return Ok(Self { db, store, newer_version: None });
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            drop(tx);
+            return Self::open(store);
+        }
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "user_version", 1)?;
-        } else if version > 3 {
-            return Err(format!("Unsupported catalogue version {version}").into());
         }
         if version < 2 {
             tx.execute_batch("ALTER TABLE photos ADD COLUMN bracket INTEGER NOT NULL DEFAULT 0;")?;
@@ -133,9 +155,23 @@ impl Catalogue {
             )?;
             tx.pragma_update(None, "user_version", 3)?;
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("edit_history.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         tx.commit()?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS filters(name TEXT PRIMARY KEY,query TEXT NOT NULL,sort TEXT NOT NULL,view TEXT,decision INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS recent_filters(id INTEGER PRIMARY KEY,query TEXT NOT NULL,sort TEXT NOT NULL,view TEXT,decision INTEGER NOT NULL);")?;
-        Ok(Self { db, store })
+        Ok(Self { db, store, newer_version: None })
+    }
+    pub fn read_only_message(&self) -> Option<String> {
+        self.newer_version.map(|version| format!(
+            "Catalogue version {version} is newer than this app supports (version {SCHEMA_VERSION}). Opened read-only."
+        ))
+    }
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        match self.read_only_message() {
+            Some(message) => Err(message.into()),
+            None => Ok(()),
+        }
     }
     pub fn store(&self) -> &Path {
         &self.store
@@ -343,6 +379,7 @@ impl Catalogue {
         reader: &impl MetadataReader,
         mut progress: impl FnMut(usize, &Path) -> bool,
     ) -> Result<ScanReport> {
+        self.require_writable()?;
         let root = fs::canonicalize(root)?;
         if self.store.starts_with(&root) || root.starts_with(&self.store) {
             return Err("Catalogue store and source root must be separate".into());

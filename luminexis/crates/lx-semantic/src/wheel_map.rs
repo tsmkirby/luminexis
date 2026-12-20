@@ -18,7 +18,7 @@ type Vector = [f64; 6];
 const TONES: usize = 24;
 type ToneResponse = [Plane; TONES];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Handle {
     pub grade: Grade,
     pub clamped: bool,
@@ -29,7 +29,7 @@ pub struct Solution {
     pub handles: [Handle; 3],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WheelEdit {
     pub requested: [Grade; 3],
     pub handles: [Handle; 3],
