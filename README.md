@@ -70,7 +70,7 @@ Editing happens on the image as much as on sliders:
 
 **Every preview is a real, full-resolution render: never a reduced-resolution proxy.**
 
-### 4. The Library: a place, not a grid (design stage)
+### 4. The Library: a place, not a grid (engine and first UI built)
 The Library is built here, not ported. darktable's lighttable is a grid; LUMINEXIS treats the catalogue as a space you
 move through. Prototype: `prototypes/library-space.html`; ideation: `docs/library-ideation-terra.txt`.
 - **Time River (default):** shoots flow left to right as a timeline that you scrub and drag. Days and sessions form
@@ -95,6 +95,25 @@ move through. Prototype: `prototypes/library-space.html`; ideation: `docs/librar
 
 *Library Space prototype (`prototypes/library-space.html`, generated sample library, no real photos). Shown: the Time
 River view. It also offers Colour constellation, Decision lanes and Grid views.*
+
+**Built (2026-12-19):**
+- **`lx-library` engine (P6-01):**
+  - SQLite catalogue with migrations;
+  - read-only import with move detection by content hash;
+  - embedded-preview thumbnails cached in the app's own store;
+  - day / session / burst / bracket grouping;
+  - the keyboard culling model with undo;
+  - OKLab colour signatures.
+  - At 50,000 photos a filter takes 25–51 ms and next-unrated takes microseconds.
+- **Library UI (P6-02):**
+  - Library/Develop modes (F2);
+  - the Time River, burst decks, decision funnel, Grid and Colour Constellation;
+  - folder import with cancel.
+  - The river is drawn by our own wgpu renderer (ADR-003) and shown in Slint.
+  - **Next:** the engine-wide move to wgpu 30, for zero-copy display (input to frame is 22–24 ms today because of a
+    GPU-to-CPU copy), and closer fidelity to the prototype.
+
+![LUMINEXIS Library: the Time River in the app](docs/readme/library-river.png)
 
 ### 5. Colour intelligence (ChromaScope)
 ChromaScope's analysis is ported to Rust (`lx-chroma`; it matches the Python oracle exactly on discrete outputs and within f64 tolerances such as 1e-5° on the wheel for continuous ones). It feeds:
