@@ -106,10 +106,18 @@ pub(crate) struct Renderer {
 
 impl Renderer {
     pub fn new(core: Core) -> Self {
+        Self::with_shader(core, include_str!("loupe.wgsl"))
+    }
+
+    pub fn zoom(core: Core) -> Self {
+        Self::with_shader(core, include_str!("zoom.wgsl"))
+    }
+
+    fn with_shader(core: Core, shader_source: &str) -> Self {
         let device = &core.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Develop loupe"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("loupe.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Develop loupe"), layout: None,
@@ -124,19 +132,30 @@ impl Renderer {
 
     pub fn render(&self, source: &wgpu::Texture, at: [f32; 2], diameter: u32, clipping: bool) -> Result<wgpu::Texture, String> {
         crate::library_viewport::check_shared_device()?;
-        let device = &self.core.device;
         let size = extent(diameter);
         let params = [
             (at[0] * source.width() as f32).floor().clamp(0., source.width() as f32 - 1.),
             (at[1] * source.height() as f32).floor().clamp(0., source.height() as f32 - 1.),
             diameter as f32, if clipping { 1.0 } else { 0.0 },
         ];
+        self.draw(source, [size, size], &params)
+    }
+
+    pub fn render_zoom(&self, source: &wgpu::Texture, size: [u32; 2], rect: [f32; 4], clipping: bool) -> Result<wgpu::Texture, String> {
+        self.draw(source, size, &[rect[0], rect[1], rect[2], rect[3], if clipping { 1. } else { 0. }, 0., 0., 0.])
+    }
+
+    fn draw(&self, source: &wgpu::Texture, size: [u32; 2], params: &[f32]) -> Result<wgpu::Texture, String> {
+        crate::library_viewport::check_shared_device()?;
+        let device = &self.core.device;
+        let max = device.limits().max_texture_dimension_2d;
+        if size[0] == 0 || size[1] == 0 || size[0] > max || size[1] > max { return Err("Viewport texture exceeds GPU limits".into()); }
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Loupe sample"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            label: Some("Loupe sample"), contents: bytemuck::cast_slice(params), usage: wgpu::BufferUsages::UNIFORM,
         });
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Loupe presentation"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
@@ -217,6 +236,24 @@ mod tests {
             assert_eq!(&pixels[index..index+4], &[sx, sy, sx ^ sy, 255]);
         }
         assert!(pixels[3] < 8, "transparent outside circle");
+
+        // Tiny viewport gate: validate the full-source shader before real RAWs.
+        let zoom = Renderer::zoom(core.clone());
+        let target = zoom.render_zoom(&source, [32, 32], [-128., -64., 256., 256.], false).unwrap();
+        let pixels = readback(&core, &target).unwrap();
+        assert_eq!(&pixels[..4], &[128, 64, 192, 255]);
+        let target = zoom.render_zoom(&source, [32, 32], [-512., -256., 1024., 1024.], false).unwrap();
+        let pixels = readback(&core, &target).unwrap();
+        assert_eq!(&pixels[..4], &[128, 64, 192, 255]);
+        assert_eq!(&pixels[12..16], &[128, 64, 192, 255]);
+        assert_eq!(&pixels[16..20], &[129, 64, 193, 255]);
+        let target = zoom.render_zoom(&source, [32, 32], [0., 0., 128., 128.], false).unwrap();
+        let pixels = readback(&core, &target).unwrap();
+        assert!((pixels[4] as i32 - 3).abs() <= 1);
+        assert!((pixels[5] as i32 - 1).abs() <= 1);
+        let target = zoom.render_zoom(&source, [32, 32], [0., 0., 256., 256.], true).unwrap();
+        let pixels = readback(&core, &target).unwrap();
+        assert!(pixels[2] > pixels[0], "shadow clipping is blue");
     }
 
 }

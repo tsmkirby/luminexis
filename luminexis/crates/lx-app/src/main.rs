@@ -30,6 +30,11 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_v2_screenshots(&dir, &raw_of(2))?);
             Ok(())
         }
+        Some("--bench-zoom") => {
+            let shots = args.get(2).map(PathBuf::from);
+            print!("{}", headless::run_zoom_bench(&raw_of(1), shots.as_deref())?);
+            Ok(())
+        }
         Some("--bench-loupe") => {
             let shots = args.get(2).map(PathBuf::from);
             print!("{}", headless::run_loupe_bench(&raw_of(1), shots.as_deref())?);
@@ -66,6 +71,82 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
         });
     }
     ui.invoke_focus_keys();
+    use slint::winit_030::{WinitWindowAccessor, EventResult, winit::event::{WindowEvent, MouseScrollDelta, TouchPhase}};
+    let weak = ui.as_weak();
+    let mut control = false;
+    let mut phased_scroll = false;
+    ui.window().on_winit_window_event(move |_, event| {
+        let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        if matches!(event, WindowEvent::Focused(false)) { ui.invoke_cancel_pan(); control = false; phased_scroll = false; }
+        if let WindowEvent::ModifiersChanged(modifiers) = event { control = modifiers.state().control_key(); }
+        if let WindowEvent::MouseWheel { phase, .. } = event {
+            if *phase == TouchPhase::Started { phased_scroll = true; }
+            if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) { phased_scroll = false; }
+        }
+        if ui.get_zoom_input_active() {
+            match event {
+                WindowEvent::MouseWheel { delta: MouseScrollDelta::PixelDelta(delta), .. } => {
+                    let scale = ui.get_device_scale() as f64;
+                    ui.invoke_native_scroll((delta.x / scale) as f32, (delta.y / scale) as f32);
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(x, y), .. } => {
+                    // Windows exposes precision scrolling through fractional wheel
+                    // deltas and horizontal messages. Ctrl-wheel is its pinch fallback.
+                    if line_scroll_pans(*x, *y, phased_scroll, control, windows_touchpad()) {
+                        ui.invoke_native_scroll(*x * 60., *y * 60.);
+                    } else {
+                        ui.invoke_native_pinch(1.15_f32.powf(*y));
+                    }
+                    return EventResult::PreventDefault;
+                }
+                WindowEvent::PinchGesture { delta, .. } => {
+                    if delta.is_finite() { ui.invoke_native_pinch(delta.exp() as f32); }
+                    return EventResult::PreventDefault;
+                }
+                _ => {}
+            }
+        }
+        EventResult::Propagate
+    });
     ui.run().map_err(|e| e.to_string())
 }
 
+
+
+/// Winit preserves pixel-vs-line on macOS but Windows maps both devices to
+/// WM_MOUSEWHEEL. During native dispatch, query the original message source.
+#[cfg(windows)]
+fn windows_touchpad() -> Option<bool> {
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE, IMDT_MOUSE, IMDT_TOUCHPAD};
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    // SAFETY: the API writes a single initialized structure synchronously.
+    if unsafe { GetCurrentInputMessageSource(&mut source) } == 0 { return None; }
+    match source.deviceType {
+        IMDT_TOUCHPAD => Some(true),
+        IMDT_MOUSE => Some(false),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+fn windows_touchpad() -> Option<bool> { None }
+
+fn line_scroll_pans(x: f32, y: f32, phased: bool, control: bool, touchpad: Option<bool>) -> bool {
+    !control && (phased || x != 0.0 || touchpad.unwrap_or(y.fract().abs() > 0.001))
+}
+
+#[cfg(test)]
+mod zoom_input_tests {
+    use super::*;
+    #[test]
+    fn scroll_source_and_pinch_fallback() {
+        assert!(line_scroll_pans(0., 1., false, false, Some(true)));
+        assert!(!line_scroll_pans(0., 1., false, false, Some(false)));
+        assert!(!line_scroll_pans(0., 0.2, false, false, Some(false)));
+        assert!(line_scroll_pans(0., 0.2, false, false, None));
+        assert!(line_scroll_pans(0., 1., true, false, None));
+        assert!(line_scroll_pans(1., 0., false, false, None));
+        assert!(!line_scroll_pans(0., 1., true, true, Some(true)));
+        assert!(!line_scroll_pans(0., 1., false, false, None));
+    }
+}

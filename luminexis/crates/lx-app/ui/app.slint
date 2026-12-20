@@ -124,6 +124,106 @@ export component MainWindow inherits Window {
     default-font-family: Tokens.ui-font;
 
     // state from the controller
+    in-out property <float> zoom-level: 0;
+    in-out property <float> zoom-center-x: 0.5;
+    in-out property <float> zoom-center-y: 0.5;
+    in-out property <int> detail-width: 0;
+    in-out property <int> detail-height: 0;
+    in property <image> zoom-image;
+    in property <image> zoom-before-image;
+    in property <bool> zoom-ready;
+    in property <bool> zoom-before-ready;
+    property <bool> zoom-menu;
+    property <float> pending-relative;
+    property <float> pending-u: 0.5;
+    property <float> pending-v: 0.5;
+    property <float> pending-x;
+    property <float> pending-y;
+    property <bool> pending-anchor;
+    property <length> stage-center-y: (canvas.height + (root.wide ? 0px : 36px)) / 2;
+    property <length> stage-content-height: canvas.height - (root.wide ? 0px : 36px);
+    out property <length> navigator-x: canvas.absolute-position.x + canvas.width - 164px;
+    out property <length> navigator-y: canvas.absolute-position.y + canvas.height - 124px;
+    property <bool> space-held;
+    property <bool> pan-live;
+    out property <bool> zoom-input-active: !root.library-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
+    out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
+    out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
+    out property <bool> zoomed: root.zoom-level != 0 && !root.compare-open && !root.harmony-previewing && root.river-preview-index < 0 && (root.detail-width == 0 || root.actual-zoom > root.fit-scale + 0.0001);
+    out property <float> stage-left: canvas.absolute-position.x / 1px;
+    out property <float> stage-top: canvas.absolute-position.y / 1px;
+    callback zoom-update();
+    changed before-view => { root.zoom-update(); }
+    // Centre bounds keep the image inside the stage when it fits, and cover
+    // the available axis when it is larger. Both input and overlays use photo.
+    function bound-x(value: float) -> float {
+        let edge = canvas.width / photo.width / 2;
+        return clamp(value, min(edge, 1 - edge), max(edge, 1 - edge));
+    }
+    function bound-y(value: float) -> float {
+        let edge = root.stage-content-height / photo.height / 2;
+        return clamp(value, min(edge, 1 - edge), max(edge, 1 - edge));
+    }
+    public function refresh-zoom-pointer() {
+        root.zoom-update();
+        if (photo-touch.has-hover && !root.gesture-live && !root.mini-open) {
+            if (photo-touch.on-photo && (!root.zoomed || root.zoom-ready)) { root.probe-hover(photo-touch.px, photo-touch.py); }
+            else { root.probe-leave(); }
+        }
+    }
+    public function pan-by(dx: float, dy: float) {
+        if (!root.zoomed || root.detail-width == 0) { return; }
+        root.zoom-center-x = root.bound-x(root.zoom-center-x - dx / max(1, photo.width / 1px));
+        root.zoom-center-y = root.bound-y(root.zoom-center-y - dy / max(1, photo.height / 1px));
+        root.refresh-zoom-pointer();
+    }
+    function anchor-at(u: float, v: float, x: float, y: float) {
+        root.zoom-center-x = root.bound-x(u + (canvas.width / 2 - x * 1px) / photo.width);
+        root.zoom-center-y = root.bound-y(v + (root.stage-center-y - y * 1px) / photo.height);
+    }
+    public function zoom-to(z: float, x: float, y: float) {
+        if (!root.has-image) { return; }
+        let u = (x * 1px - photo.x) / photo.width;
+        let v = (y * 1px - photo.y) / photo.height;
+        root.pending-relative = 0;
+        root.zoom-level = z >= 0 && z <= root.fit-scale && root.detail-width > 0 ? 0 : clamp(z, -1, 16);
+        if (root.zoom-level == 0) {
+            root.zoom-center-x = 0.5; root.zoom-center-y = 0.5; root.pending-anchor = false;
+        } else if (root.detail-width > 0) { root.anchor-at(u, v, x, y); }
+        else {
+            root.pending-anchor = true; root.pending-u = u; root.pending-v = v; root.pending-x = x; root.pending-y = y;
+        }
+        root.refresh-zoom-pointer();
+    }
+    public function restore-view(z: float, x: float, y: float, w: int, h: int) {
+        root.pending-anchor = false; root.pending-relative = 0;
+        root.space-held = false; root.pan-live = false; root.zoom-menu = false;
+        root.zoom-level = z; root.zoom-center-x = x; root.zoom-center-y = y;
+        root.detail-width = w; root.detail-height = h;
+    }
+    public function detail-arrived(w: int, h: int) {
+        root.detail-width = w; root.detail-height = h;
+        if (root.pending-anchor) {
+            if (root.pending-relative > 0) { root.zoom-level = min(16, root.fit-scale * root.pending-relative); }
+            root.anchor-at(root.pending-u, root.pending-v, root.pending-x, root.pending-y);
+            root.pending-anchor = false; root.pending-relative = 0;
+        }
+    }
+    public function zoom-step(factor: float, x: float, y: float) {
+        if (root.detail-width == 0) {
+            let relative = max(1, (root.pending-relative > 0 ? root.pending-relative : 1) * factor);
+            root.zoom-to(relative == 1 ? 0 : 0.2 * relative, x, y);
+            root.pending-relative = relative;
+        } else {
+            let old = root.actual-zoom;
+            let next = clamp(old * factor, root.fit-scale, 16);
+            let snapped = ((old < 1 && next >= 1) || (old > 1 && next <= 1)) ? 1 : ((old < 2 && next >= 2) || (old > 2 && next <= 2)) ? 2 : next;
+            root.zoom-to(snapped, x, y);
+        }
+    }
+    public function cancel-pan() { root.space-held = false; root.pan-live = false; }
+    public function native-scroll(dx: float, dy: float) { root.pan-by(dx, dy); }
+    public function native-pinch(factor: float) { root.zoom-step(factor, root.loupe-pointer-x, root.loupe-pointer-y); }
     in property <image> canvas-image;
     in property <image> before-image;
     property <bool> split;
@@ -362,7 +462,7 @@ export component MainWindow inherits Window {
     callback roll-visible(int, int);
     callback character-selected(int);
 
-    changed clipping-on => { root.clipping-changed(); }
+    changed clipping-on => { root.clipping-changed(); root.zoom-update(); }
     property <int> hovered-strip;
     property <int> hovered-region: -1;
     changed range-on => {
@@ -564,6 +664,12 @@ export component MainWindow inherits Window {
                     e.modifiers.control && (e.text == "y" || e.text == "Y" || e.text == "\u{19}") ? "]" : e.text);
                 return accept;
             }
+            if (e.text == " " && !e.modifiers.control && !root.gesture-live) { root.space-held = true; return accept; }
+            if (e.modifiers.control && (e.text == "0" || e.text == "1" || e.text == "=" || e.text == "+" || e.text == "-")) {
+                if (e.text == "0" || e.text == "1") { root.zoom-to(e.text == "0" ? 0 : 1, canvas.width / 2 / 1px, canvas.height / 2 / 1px); }
+                else { root.zoom-step(e.text == "-" ? 0.8 : 1.25, canvas.width / 2 / 1px, canvas.height / 2 / 1px); }
+                return accept;
+            }
             if (!e.modifiers.control && !e.modifiers.alt && (e.text == "z" || e.text == "Z")) {
                 if (!root.loupe-key-down) {
                     root.loupe-key-down = true;
@@ -648,6 +754,7 @@ export component MainWindow inherits Window {
             reject
         }
         key-released(e) => {
+            if (e.text == " ") { root.space-held = false; return accept; }
             if (e.text == "z" || e.text == "Z") {
                 root.loupe-key-down = false;
                 root.loupe-held = false;
@@ -750,26 +857,38 @@ export component MainWindow inherits Window {
                         background: root.surround == 0 ? #050505 : (root.surround == 2 ? #f4f4f4 : Tokens.canvas-surround);
                         clip: true;
                         photo := Image {
-                            property <float> aspect: root.photo-width / max(1, root.photo-height);
-                            width: max(1px, min(root.fit-width, root.fit-height * self.aspect, root.photo-width * 1px / root.device-scale));
+                            property <float> aspect: root.detail-width > 0 && root.zoomed ? root.detail-width / max(1, root.detail-height) : root.photo-width / max(1, root.photo-height);
+                            width: root.zoomed && root.detail-width > 0 ? root.detail-width * 1px * root.actual-zoom / root.device-scale : max(1px, min(root.fit-width, root.fit-height * self.aspect, root.photo-width * 1px / root.device-scale));
                             height: self.width / self.aspect;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2 + (root.wide ? 0px : 18px);
-                            visible: root.has-image && !root.compare-open;
+                            x: root.zoomed ? parent.width / 2 - self.width * root.bound-x(root.zoom-center-x) : (parent.width - self.width) / 2;
+                            y: root.zoomed ? root.stage-center-y - self.height * root.bound-y(root.zoom-center-y) : (parent.height - self.height) / 2 + (root.wide ? 0px : 18px);
+                            visible: root.has-image && !root.compare-open && !root.zoomed;
                             source: root.canvas-image;
                             image-fit: fill;
                         }
-                        if root.split && !root.before-view && !root.compare-open: Rectangle {
+                        if root.zoomed && !root.compare-open: Image {
+                            width: canvas.width; height: canvas.height; source: root.zoom-image; image-fit: fill; visible: root.zoom-ready;
+                        }
+                        if root.zoomed && !root.zoom-ready && !root.compare-open: Text {
+                            text: root.loupe-status; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        if root.zoomed && root.split && !root.before-view: Rectangle {
+                            x: max(0px, photo.x); y: 0px; width: max(0px, min(canvas.width, photo.x + photo.width * root.split-point) - self.x); height: canvas.height; clip: true;
+                            Image { x: -parent.x; width: canvas.width; height: canvas.height; source: root.zoom-before-image; image-fit: fill; visible: root.zoom-before-ready; }
+                            if !root.zoom-before-ready: Rectangle { background: Tokens.canvas-surround; Text { text: "Loading before?"; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; } }
+                        }
+                        if !root.zoomed && root.split && !root.before-view && !root.compare-open: Rectangle {
                             x: photo.x; y: photo.y; width: photo.width * root.split-point; height: photo.height; clip: true;
                             Image { width: photo.width; height: photo.height; source: root.before-image; image-fit: fill; }
                         }
-                        if root.clipping-on && !root.before-view && !root.compare-open: Image {
+                        if !root.zoomed && root.clipping-on && !root.before-view && !root.compare-open: Image {
                             x: photo.x; y: photo.y; width: photo.width; height: photo.height;
                             source: root.clipping-mask; image-fit: fill;
                         }
-                        if root.range-on && !root.gesture-live && !root.before-view && !root.compare-open: Image {
-                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
-                            source: root.range-mask; image-fit: fill;
+                        if root.range-on && !root.gesture-live && !root.before-view && !root.compare-open && (!root.zoomed || root.zoom-ready): Rectangle {
+                            x: root.split ? photo.x + photo.width * root.split-point : photo.x;
+                            y: photo.y; width: photo.x + photo.width - self.x; height: photo.height; clip: true;
+                            Image { x: photo.x - parent.x; width: photo.width; height: photo.height; source: root.range-mask; image-fit: fill; }
                         }
                         if !root.has-image: Text {
                             text: root.message == "" ? "Loading..." : root.message;
@@ -787,7 +906,16 @@ export component MainWindow inherits Window {
                             bt := Text { text: "BEFORE"; color: #ffffff; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         photo-touch := TouchArea {
-                            enabled: !root.strip-open && !root.compare-open && !root.split && root.river-preview-index < 0 && root.has-image;
+                            enabled: !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
+                            mouse-cursor: root.pan-live ? grabbing : root.space-held ? grab : default;
+                            property <length> last-x;
+                            property <length> last-y;
+                            scroll-event(e) => {
+                                if (!self.on-photo || root.gesture-live) { return reject; }
+                                if (abs(e.delta-x / 1px) > 0 || abs(e.delta-y / 1px) < 40) { root.pan-by(e.delta-x / 1px, e.delta-y / 1px); }
+                                else { root.zoom-step(e.delta-y > 0px ? 1.15 : 1 / 1.15, self.mouse-x / 1px, self.mouse-y / 1px); }
+                                return accept;
+                            }
                             property <bool> on-photo: self.mouse-x >= photo.x && self.mouse-x < photo.x + photo.width
                                 && self.mouse-y >= photo.y && self.mouse-y < photo.y + photo.height;
                             property <float> px: (self.mouse-x - photo.x) / photo.width;
@@ -799,21 +927,27 @@ export component MainWindow inherits Window {
                                 if (e.kind == PointerEventKind.move && (root.loupe-held || root.loupe-latched)) {
                                     root.loupe-update();
                                 }
-                                if (e.kind == PointerEventKind.move && !root.gesture-live && !root.mini-open) {
-                                    if (self.on-photo) {
+                                if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open) {
+                                    if (self.on-photo && (!root.zoomed || root.zoom-ready)) {
                                         root.probe-keyboard = false;
                                         root.probe-hover(self.px, self.py);
                                     } else { root.probe-leave(); }
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
-                                    if (self.on-photo && root.photo-mode != 1) {
+                                    if (root.space-held && self.on-photo) { root.pan-live = true; self.last-x = self.mouse-x; self.last-y = self.mouse-y; }
+                                    else if (self.on-photo && (!root.zoomed || root.zoom-ready) && !root.split && root.photo-mode != 1) {
                                         root.gesture-live = true;
                                         root.canvas-press(self.px, self.py, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
-                                    } else if (self.on-photo && root.photo-mode == 1) {
+                                    } else if (self.on-photo && (!root.zoomed || root.zoom-ready) && !root.split && root.photo-mode == 1) {
                                         root.probe-open(self.px, self.py);
                                     }
                                 }
+                                if (root.pan-live && e.kind == PointerEventKind.move) {
+                                    root.pan-by((self.mouse-x - self.last-x) / 1px, (self.mouse-y - self.last-y) / 1px);
+                                    self.last-x = self.mouse-x; self.last-y = self.mouse-y;
+                                }
+                                if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.pan-live = false; }
                                 if (root.gesture-live && e.kind == PointerEventKind.move) {
                                     root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                                 }
@@ -824,6 +958,53 @@ export component MainWindow inherits Window {
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.cancel) {
                                     root.canvas-release(false); root.probe-leave();
+                                }
+                            }
+                        }
+                        if root.has-image && !root.compare-open: Rectangle {
+                            x: canvas.width - 84px; y: root.wide ? 12px : 48px; width: 72px; height: 26px; background: #222222ee; border-radius: 4px;
+                            Text { text: root.zoomed ? round(root.actual-zoom * 100) + "%" : "Fit"; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.zoom-menu = !root.zoom-menu; } }
+                            if root.zoom-menu: Rectangle {
+                                y: parent.height + 3px; width: 72px; height: 112px; background: #222222; border-radius: 4px;
+                                VerticalLayout { spacing: 0px;
+                                    for label[i] in ["Fit", "Fill", "100%", "200%"]: Rectangle {
+                                        height: 28px; background: item.has-hover ? #444444 : #222222;
+                                        Text { text: label; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+                                        item := TouchArea { clicked => { root.zoom-to(i == 0 ? 0 : i == 1 ? -1 : i == 2 ? 1 : 2, canvas.width / 2 / 1px, canvas.height / 2 / 1px); root.zoom-menu = false; keys.focus(); } }
+                                    }
+                                }
+                            }
+                        }
+                        if root.zoomed && !root.compare-open && !root.strip-open: Rectangle {
+                            width: 152px; height: 112px; x: canvas.width - self.width - 12px; y: canvas.height - self.height - 12px;
+                            background: #181818ed; border-color: #777777; border-width: 1px; border-radius: 4px;
+                            nav := Rectangle {
+                                width: min(140px, 100px * photo.aspect); height: self.width / photo.aspect; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; clip: true;
+                                Image { width: parent.width; height: parent.height; source: root.canvas-image; image-fit: fill; }
+                                viewport := Rectangle {
+                                    x: clamp(-photo.x / photo.width, 0, 1) * nav.width; y: clamp(((root.wide ? 0px : 36px) - photo.y) / photo.height, 0, 1) * nav.height;
+                                    width: min(1, canvas.width / photo.width) * nav.width; height: min(1, root.stage-content-height / photo.height) * nav.height;
+                                    border-color: #ffffff; border-width: 1.5px; background: #ffffff15;
+                                }
+                                TouchArea {
+                                    mouse-cursor: self.pressed ? grabbing : grab;
+                                    property <float> offset-x;
+                                    property <float> offset-y;
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down) {
+                                            let x = self.mouse-x / nav.width;
+                                            let y = self.mouse-y / nav.height;
+                                            let inside = x >= viewport.x / nav.width && x <= (viewport.x + viewport.width) / nav.width && y >= viewport.y / nav.height && y <= (viewport.y + viewport.height) / nav.height;
+                                            self.offset-x = inside ? root.zoom-center-x - x : 0;
+                                            self.offset-y = inside ? root.zoom-center-y - y : 0;
+                                        }
+                                        if (e.kind == PointerEventKind.down || (self.pressed && e.kind == PointerEventKind.move)) {
+                                            root.zoom-center-x = self.mouse-x / nav.width + self.offset-x;
+                                            root.zoom-center-y = self.mouse-y / nav.height + self.offset-y;
+                                            root.pan-by(0, 0);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -866,18 +1047,18 @@ export component MainWindow inherits Window {
                             }
                         }
                         if root.split && !root.before-view && !root.compare-open: Rectangle {
-                            x: photo.x + 10px; y: photo.y + 10px; width: 60px; height: 22px;
+                            x: max(10px, photo.x + 10px); y: max(root.wide ? 10px : 80px, photo.y + 10px); width: 60px; visible: photo.x + photo.width * root.split-point > self.x + self.width; height: 22px;
                             background: #0c0c0cb8; border-radius: 4px;
                             Text { text: "Before"; color: Tokens.text; font-size: 11px; font-family: Tokens.number-font; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         if root.split && !root.before-view && !root.compare-open: Rectangle {
-                            x: photo.x + photo.width - self.width - 10px; y: photo.y + 10px; width: 54px; height: 22px;
+                            x: min(canvas.width - self.width - 10px, photo.x + photo.width - self.width - 10px); y: max(root.wide ? 10px : 80px, photo.y + 10px); width: 54px; visible: photo.x + photo.width * root.split-point < self.x; height: 22px;
                             background: #0c0c0cb8; border-radius: 4px;
                             Text { text: "After"; color: Tokens.text; font-size: 11px; font-family: Tokens.number-font; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         if root.split && !root.before-view && !root.compare-open: Rectangle {
-                            x: photo.x + photo.width * root.split-point - 1px; y: photo.y;
-                            width: 2px; height: photo.height; background: white;
+                            x: photo.x + photo.width * root.split-point - 1px; y: max(0px, photo.y);
+                            width: 2px; height: max(0px, min(canvas.height, photo.y + photo.height) - self.y); background: white;
                             Rectangle { x: -8px; y: (parent.height - self.height) / 2; width: 18px; height: 34px; border-radius: 9px; background: white; }
                             TouchArea {
                                 x: -10px; width: 22px; mouse-cursor: ew-resize;

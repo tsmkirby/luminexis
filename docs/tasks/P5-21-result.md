@@ -1,0 +1,38 @@
+# P5-21 Canvas zoom and pan
+
+Read the zoom and Loupe specifications, P5-19 results and ADR-003. The existing full-resolution worker export and shared GPU texture cache are the basis for zoom. Offline release build started with eight jobs in this worktree's target directory.
+
+## Implementation progress
+
+- Slint uses one photo rectangle for normalized pointer mapping, overlays, Navigator viewport, and stage rendering. Zoom state stores physical-pixel scale and normalized centre, saved by photo path for the session. Fit keeps the original viewport render. The full-resolution source is requested asynchronously through the existing Loupe worker and cached for the current edit and baseline; the initial request is prefetched when a shared GPU is available.
+- The new wgpu shader renders a stage-sized texture, using exact texel selection at 100% and above, and area integration below 100%. GPU texture import into Slint is zero-copy. Clipping is computed on the sampled texels using the established display thresholds. The worker's existing linear full export is retained for exact touch/inspector sampling and Range requests, with no display readback. The small known-pattern GPU gate passed on the RTX 4090 Vulkan device, including 100%, 400%, 50% and clipping.
+- Native GUI input intercepts Winit events before Slint converts line deltas to 60 logical pixels. Pixel deltas and phased sequences pan; notched line deltas zoom; native pinch magnification zooms. Winit on Windows 0.30 forwards WM_MOUSEWHEEL as LineDelta with Moved phase for both devices. Horizontal or fractional line deltas are treated as pan on that platform, and Ctrl-wheel is the Windows pinch fallback. If a touchpad driver emits indistinguishable integral vertical line deltas, they are treated as wheel zoom. Offscreen synthetic Slint scroll uses the normalized delta convention.
+- Release compilation and the targeted small GPU gate have passed. The new end-to-end zoom test is running before the complete app suite and real-photo benchmarks.
+
+## First release end-to-end gate and M10 timing
+
+The initial zoom integration test passed, including Ctrl+1/Fit, wheel anchor, 100%/200%/1600% stops, native scroll/pinch, Space drag, Navigator jump/drag, four zoom mappings, Loupe, clipping, before/current and per-photo restore. The first real M10 run (5976×3984) measured first 100% 993.15 ms, wheel p50/p95/min/max 1.5/1.8/1.4/2.4 ms and pan 1.4/1.5/1.4/1.7 ms (60 completed presentations each). Source SHA256 before and after matched `26BE5E06DFB53A2938DAB3CA8F06024533A9C0DD0C652938F39EB48BC325F95E`.
+
+Inspected all three initial offscreen images. The Navigator thumbnail inherited its intrinsic image dimensions and extended far outside the intended 152×112 panel. Corrected it to explicitly fill the small clipped overview rectangle. The final timing harness additionally asserts that each measured input changes the view and presents a ready texture. Added Windows GetCurrentInputMessageSource classification for native touchpad messages, tests for that classification, exact source sampling on zoomed touch edits, and a worker-side GPU upload for full-resolution Range masks. The complete release suite is running.
+
+## Verification and final results before the mandated stop
+
+- Complete offline release `cargo test --offline --release -p lx-app -- --test-threads=1`: **50 passed, 0 failed, 10 pre-existing ignored**. This includes the small GPU pattern gate and all existing app, Loupe, photo, touch and shell tests.
+- After that suite, the final refinements added actual Fill menu interaction and split-view pan tests, focus-loss pan cancellation, active-photo view restore on failed loads, viewport GPU dimension validation, after-only split Range clipping, and near-Fit timing coverage. The final-build targeted zoom integration test passed (one test, 7.85 s). A second complete suite was not run because the Sony benchmark rerun triggered the stop condition below.
+- The final test checks Ctrl+0/1/=/-, wheel anchor invariance, snap crossings, maximum, Fill menu, native pinch and two-finger scroll, Space drag, Navigator jump/drag, full-source touch and Loupe coordinates at Fit/mid/100%/400%, actual tone edit, full-resolution Range mask, clipping, before/current and split crops while panning, and per-photo restore. Native line/pixel classification is covered separately, including Windows source detection. Physical touchpad testing was not performed because GUI windows were prohibited.
+- Corrected offscreen screenshots were inspected after the last M10 run: [100% with Navigator](../readme/zoom-100.png), [400%](../readme/zoom-400.png), [60%](../readme/zoom-mid.png). The overview is contained in its 152?112 stage panel, shows the matching photo, and never extends into the strips or panels.
+
+### Release timings
+
+RTX 4090, Vulkan, 1920?1080 offscreen Slint rendering, reduced motion. 60 individual input events per group, each followed by a GPU Slint render and completion wait. No screenshot readback in timed samples. Each event is checked to change the displayed geometry with a ready texture. Wheel samples alternate adjacent levels around 100% and, in the last harness, close to Fit. Pan is Space-drag at 200%. Values are min / p50 / p95 / max, in milliseconds.
+
+- **M10, 5976?3984, last build:** first 100% 1125.97 ms; wheel near 100% **1.3 / 1.6 / 1.8 / 1.9**; wheel near Fit **1.9 / 2.2 / 2.6 / 2.9**; pan **1.3 / 1.6 / 2.5 / 3.1**.
+- **Sony ILCE-7RM5, 9568?6376 (61 MP), preceding full-suite build:** first 100% 3635.65 ms; wheel near 100% **1.2 / 1.3 / 1.6 / 1.8**; pan **1.2 / 1.3 / 2.3 / 2.4**. Both measured input paths are within one 16.67 ms display frame. The source/viewport GPU renderer was identical except for the final GPU dimension limit check.
+- The cold first 100% times are the bridge full export and upload, while the UI presents a loading state. All resident-source timings measured actual completed frames; there is no UI-side completion wait in the application.
+- Original SHA256 before/after matched on the successful runs: M10 `26BE5E06DFB53A2938DAB3CA8F06024533A9C0DD0C652938F39EB48BC325F95E`; Sony `92D962578ABE59F686AE57016E87D5F81E03F17404BD1959AA9628BD5A52CA91`. Only copied RAWs under the worktree target were opened by the engine.
+
+### Native input detail and stop condition
+
+Winit's Windows backend loses the original device type in its line-wheel event. The application now queries `GetCurrentInputMessageSource` for `IMDT_TOUCHPAD` versus `IMDT_MOUSE` during native dispatch. Pixel deltas and phased scroll still pan, and fractional/horizontal line deltas are used as fallback when the native message source is unavailable. Ctrl-wheel is treated as Windows pinch magnification. Drivers that expose only identical integral vertical line messages and no device source remain indistinguishable. Native pinch events on supported platforms use the same anchored zoom as the wheel.
+
+The last Sony invocation using `luminexis/target/zoom-bench-sony-final` reported `error: Access is denied. (os error 5)` immediately after bridge startup, without a specific path. The command remained running and was interrupted through its own execution session. A process-information query was also denied. Per the owner's stop rule, no retry or further build/test was performed. Final-build Sony near-Fit timing and the repeat complete suite are therefore unverified; the earlier successful Sony and complete suite results above stand. No GPU validation or device fault was reported. No GUI windows or git commands were used, one worktree target directory was used, and the other agents' working directories and read-only junctions were not modified.

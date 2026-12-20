@@ -231,6 +231,62 @@ impl GpuHeadless {
     }
 }
 
+/// Measure complete offscreen UI presentation with a resident full-size photo.
+pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
+    use slint::platform::PointerEventButton;
+    let h = GpuHeadless::new()?;
+    h.ui.set_reduce_motion(true);
+    let timeout = Duration::from_secs(180);
+    h.load_and_wait(raw, timeout)?;
+    let pos = slint::LogicalPosition::new(h.ui.get_stage_left() + h.ui.get_loupe_stage_w() * 0.45,
+        h.ui.get_stage_top() + h.ui.get_loupe_stage_h() * 0.45);
+    let stage = [pos.x - h.ui.get_stage_left(), pos.y - h.ui.get_stage_top()];
+    h.ui.window().dispatch_event(WindowEvent::PointerMoved { position: pos });
+    let start = Instant::now();
+    h.ui.invoke_zoom_to(1., stage[0], stage[1]);
+    h.wait(timeout, |h| h.ui.get_zoom_ready())?;
+    h.repaint()?;
+    let first = start.elapsed().as_secs_f64() * 1000.;
+    if let Some(dir) = shots {
+        for (name, zoom) in [("100", 1.), ("400", 4.), ("mid", (1. + h.ui.get_fit_scale()) / 2.)] {
+            h.ui.invoke_zoom_to(zoom, stage[0], stage[1]);
+            h.screenshot(&dir.join(format!("zoom-{name}.png")))?;
+        }
+    }
+    h.ui.invoke_zoom_to(1., stage[0], stage[1]);
+    h.repaint()?;
+    let mut wheel_reports = Vec::new();
+    for (label, zoom) in [("100%", 1.), ("near Fit", h.ui.get_fit_scale() * 1.2)] {
+        h.ui.invoke_zoom_to(zoom, stage[0], stage[1]);
+        h.repaint()?;
+        let mut wheel = Vec::new();
+        for i in 0..60 {
+            let old_zoom = h.ui.get_actual_zoom();
+            let start = Instant::now();
+            h.ui.window().dispatch_event(WindowEvent::PointerScrolled { position: pos, delta_x: 0., delta_y: if i % 2 == 0 { 60. } else { -60. } });
+            h.repaint()?;
+            wheel.push(start.elapsed().as_secs_f64() * 1000.);
+            if h.ui.get_actual_zoom() == old_zoom || !h.ui.get_zoom_ready() { return Err(format!("wheel step {i} at {label} did not present a changed zoom")); }
+        }
+        wheel_reports.push(format!("{label}: {}", stats(&wheel)));
+    }
+    h.ui.invoke_zoom_to(2., stage[0], stage[1]);
+    h.ui.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    h.ui.window().dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Left });
+    let mut pan = Vec::new();
+    for i in 0..60 {
+        let old_x = h.ui.get_photo_x();
+        let start = Instant::now();
+        h.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(pos.x + if i % 2 == 0 { 8. } else { 0. }, pos.y) });
+        h.repaint()?;
+        pan.push(start.elapsed().as_secs_f64() * 1000.);
+        if h.ui.get_photo_x() == old_x || !h.ui.get_zoom_ready() { return Err(format!("pan step {i} did not present a changed position")); }
+    }
+    h.ui.window().dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Left });
+    h.ui.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    Ok(format!("{} {}x{} first 100% {:.2} ms; wheel to presented (n=60): {}; pan to presented (n=60): {}\n", raw.display(), h.ui.get_detail_width(), h.ui.get_detail_height(), first, wheel_reports.join("; "), stats(&pan)))
+}
+
 pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
     let h = GpuHeadless::new()?;
     h.ui.set_reduce_motion(true);
