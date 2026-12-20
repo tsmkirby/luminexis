@@ -362,3 +362,13 @@ already the porting oracle, so only designs, not code, are needed here; the Libr
 - Should the Decision funnel remain a separate row (as built) or fold into the chip strip? (Recommendation: first chip group.)
 - Keyboard keys for filter toggles: `Alt` combos proposed to avoid collisions with rating/flag/label keys.
 - Is reading existing XMP for ratings and keywords on import acceptable under the "no sidecars" rule? (Reading is, writing is not.)
+
+## 8. Owner decisions (2026-12-20)
+
+- **Non-matching photos in the Time River are hidden**, not ghosted. The river closes up around the matches. This is
+  the owner's choice, overriding the ghosting recommendation.
+- **The decision funnel becomes the first chip group** of the unified filter strip.
+- **Existing XMP files are read at import, read-only:** ratings, labels and keywords. Nothing is ever written beside
+  originals.
+- **Filter toggles use Alt + key** (for example Alt+1..5 for rating, Alt+P/X for flag). The plain keys stay for
+  culling.
