@@ -1,9 +1,9 @@
 //! Offscreen end-to-end: loads the corpus RAW through darktable, renders the
 //! whole window with Slint's software renderer, writes the screenshots to
-//! docs/ui/shots, and checks the source file is byte-identical afterwards.
+//! the test scratch directory, and checks the source file is byte-identical afterwards.
 
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn sha(p: &Path) -> String {
     let mut h = Sha256::new();
@@ -17,11 +17,12 @@ fn mean(rgb: &[u8]) -> f64 {
 
 #[test]
 fn offscreen_screenshots_and_source_immutability() {
-    let raw = PathBuf::from(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing: {}", raw.display());
     let before = sha(&raw);
 
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots/p2-01.png");
+    let out = lx_app::data_dir().join("shots/p2-01.png");
     let shots = lx_app::headless::run_screenshots(&out, &raw).expect("screenshots");
 
     for p in [&shots.loaded, &shots.plus_one, &shots.before] {
@@ -42,3 +43,5 @@ fn offscreen_screenshots_and_source_immutability() {
 
     assert_eq!(before, sha(&raw), "source RAW changed");
 }
+
+mod common;

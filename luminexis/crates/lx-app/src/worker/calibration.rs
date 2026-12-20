@@ -75,6 +75,7 @@ fn calibration_sweep() {
     let before: Vec<_> = raws.iter().map(hash).collect();
     let data = crate::data_dir().join("wheel-calibration");
     std::fs::create_dir_all(&data).unwrap();
+    let scratch = tempfile::tempdir_in(&data).unwrap();
     let ramp = data.join("ramp.png");
     harmony::write_ramp(&ramp).unwrap();
     let paths = crate::default_paths();
@@ -143,7 +144,14 @@ fn calibration_sweep() {
     }
     export_oracle_samples(&data, "patches".as_ref(), &pixels);
     for path in std::iter::once(&ramp).chain(raws.iter().filter(|_| !ramp_only)) {
-        let id = match eng.load(path) {
+        let copy = if path == &ramp {
+            path.clone()
+        } else {
+            let copy = scratch.path().join(path.file_name().unwrap());
+            std::fs::copy(path, &copy).unwrap();
+            copy
+        };
+        let id = match eng.load(&copy) {
             Ok(id) => id,
             Err(error) if path != &ramp => {
                 eprintln!("cannot load {}: {error}", path.display());

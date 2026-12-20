@@ -43,6 +43,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
+    lx_app::library_viewport::select_gui_backend()?;
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     let ctrl = Controller::new(&ui, default_paths(), Some(data_dir().join("latency.log")));
     let first = raws[0].clone();
@@ -58,3 +59,4 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     ui.invoke_focus_keys();
     ui.run().map_err(|e| e.to_string())
 }
+

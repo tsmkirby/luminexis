@@ -35,3 +35,6 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/lx-app"))
 }
+
+pub mod library;
+pub mod library_viewport;

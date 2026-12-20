@@ -1,0 +1,421 @@
+//! Headless catalogue. Source files are opened for reading only.
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+mod culling;
+mod metadata;
+mod thumbnails;
+mod timeline;
+pub use culling::*;
+pub use metadata::*;
+pub use thumbnails::*;
+pub use timeline::*;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type PhotoId = i64;
+
+#[derive(Clone, Debug, Default)]
+pub struct PhotoMetadata {
+    pub camera: String,
+    pub lens: String,
+    /// UTC microseconds if offset known; otherwise naive wall-clock microseconds.
+    pub capture_us: Option<i64>,
+    pub offset_minutes: Option<i32>,
+    pub exposure: Option<f64>,
+    pub aperture: Option<f64>,
+    pub iso: Option<f64>,
+    pub focal_length: Option<f64>,
+    pub width: u32,
+    pub height: u32,
+    pub orientation: u8,
+}
+#[derive(Clone, Debug)]
+pub struct FileRecord {
+    pub path: PathBuf,
+    pub hash: blake3::Hash,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub metadata: PhotoMetadata,
+}
+#[derive(Clone, Debug)]
+pub struct Photo {
+    pub id: PhotoId,
+    pub file: FileRecord,
+    pub present: bool,
+    pub decision: Decision,
+    pub colour: Option<[f64; 3]>,
+    pub day: Option<i64>,
+    pub session: Option<i64>,
+    pub burst: Option<i64>,
+    pub bracket: bool,
+}
+
+pub struct Catalogue {
+    pub(crate) db: Connection,
+    store: PathBuf,
+}
+impl Catalogue {
+    pub fn open_default() -> Result<Self> {
+        let path = std::env::var_os("LX_LIBRARY_STORE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("LUMINEXIS/library"))
+            })
+            .ok_or("No application data directory; set LX_LIBRARY_STORE")?;
+        Self::open(path)
+    }
+    pub fn open(store: impl AsRef<Path>) -> Result<Self> {
+        fs::create_dir_all(store.as_ref())?;
+        let store = fs::canonicalize(store)?;
+        let mut db = Connection::open(store.join("catalogue.sqlite3"))?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let tx = db.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "user_version", 1)?;
+        } else if version > 3 {
+            return Err(format!("Unsupported catalogue version {version}").into());
+        }
+        if version < 2 {
+            tx.execute_batch("ALTER TABLE photos ADD COLUMN bracket INTEGER NOT NULL DEFAULT 0;")?;
+            tx.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            // SQLite TEXT affinity permits BLOB values. Recover legacy metadata
+            // written as bytes, including malformed EXIF strings, as UTF-8 text.
+            let rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, CAST(camera AS BLOB), CAST(lens AS BLOB) FROM photos
+                     WHERE typeof(camera) != 'text' OR typeof(lens) != 'text'",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, camera, lens) in rows {
+                tx.execute(
+                    "UPDATE photos SET camera=?,lens=? WHERE id=?",
+                    params![
+                        String::from_utf8_lossy(&camera).as_ref(),
+                        String::from_utf8_lossy(&lens).as_ref(),
+                        id
+                    ],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE TRIGGER photos_metadata_text_insert BEFORE INSERT ON photos
+                 WHEN typeof(NEW.camera) != 'text' OR typeof(NEW.lens) != 'text'
+                 BEGIN SELECT RAISE(ABORT, 'Camera and lens must be text'); END;
+                 CREATE TRIGGER photos_metadata_text_update BEFORE UPDATE OF camera,lens ON photos
+                 WHEN typeof(NEW.camera) != 'text' OR typeof(NEW.lens) != 'text'
+                 BEGIN SELECT RAISE(ABORT, 'Camera and lens must be text'); END;",
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
+        }
+        tx.commit()?;
+        Ok(Self { db, store })
+    }
+    pub fn store(&self) -> &Path {
+        &self.store
+    }
+    pub fn import_records(&mut self, root: &Path, records: &[FileRecord]) -> Result<Vec<PhotoId>> {
+        let tx = self.db.transaction()?;
+        let root_id = root_id(&tx, root)?;
+        let mut ids = Vec::with_capacity(records.len());
+        for record in records {
+            ids.push(upsert(&tx, root_id, record)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+    pub fn photo(&self, id: PhotoId) -> Result<Option<Photo>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,exposure,
+                    aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
+                    l,a,b,day,session,burst,bracket FROM photos WHERE id=?",
+            )?
+            .query_row([id], |r| {
+                let hash: Vec<u8> = r.get(2)?;
+                let hash = blake3::Hash::from_bytes(
+                    hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                );
+                let metadata = PhotoMetadata {
+                    camera: r.get(5)?,
+                    lens: r.get(6)?,
+                    capture_us: r.get(7)?,
+                    offset_minutes: r.get(8)?,
+                    exposure: r.get(9)?,
+                    aperture: r.get(10)?,
+                    iso: r.get(11)?,
+                    focal_length: r.get(12)?,
+                    width: r.get(13)?,
+                    height: r.get(14)?,
+                    orientation: r.get(15)?,
+                };
+                let file = FileRecord {
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    hash,
+                    size: r.get(3)?,
+                    mtime_ns: r.get(4)?,
+                    metadata,
+                };
+                let decision = Decision {
+                    rating: r.get(17)?,
+                    flag: Flag::from_db(r.get(18)?),
+                    label: r.get(19)?,
+                };
+                let colour = match r.get::<_, Option<f64>>(20)? {
+                    Some(l) => Some([l, r.get(21)?, r.get(22)?]),
+                    None => None,
+                };
+                Ok(Photo {
+                    id: r.get(0)?,
+                    file,
+                    present: r.get(16)?,
+                    decision,
+                    colour,
+                    day: r.get(23)?,
+                    session: r.get(24)?,
+                    burst: r.get(25)?,
+                    bracket: r.get(26)?,
+                })
+            })
+            .optional()?)
+    }
+    pub fn roots(&self) -> Result<Vec<PathBuf>> {
+        let mut s = self.db.prepare("SELECT path FROM roots ORDER BY path")?;
+        Ok(
+            s.query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+    pub fn deck(&self, burst: PhotoId) -> Result<Vec<PhotoId>> {
+        let mut s = self
+            .db
+            .prepare("SELECT id FROM photos WHERE present=1 AND burst=? ORDER BY capture_us,id")?;
+        Ok(s.query_map([burst], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn set_tag(&self, id: PhotoId, tag: &str, enabled: bool) -> Result<()> {
+        if enabled {
+            self.db
+                .execute("INSERT OR IGNORE INTO tags VALUES (?,?)", params![id, tag])?;
+        } else {
+            self.db.execute(
+                "DELETE FROM tags WHERE photo_id=? AND tag=?",
+                params![id, tag],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn tags(&self, id: PhotoId) -> Result<Vec<String>> {
+        let mut s = self
+            .db
+            .prepare("SELECT tag FROM tags WHERE photo_id=? ORDER BY tag")?;
+        Ok(s.query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    /// Store identity and History::nodes() index, supplied by the edit-store owner.
+    pub fn link_edit(&self, id: PhotoId, history: &str, node: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO edits VALUES (?,?,?)",
+            params![id, history, node],
+        )?;
+        Ok(())
+    }
+    pub fn edits(&self, id: PhotoId) -> Result<Vec<(String, i64)>> {
+        let mut s = self
+            .db
+            .prepare("SELECT history,node FROM edits WHERE photo_id=? ORDER BY history,node")?;
+        Ok(s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| "Non-Unicode file path".into())
+}
+fn root_id(db: &Connection, root: &Path) -> Result<i64> {
+    let path = path_text(root)?;
+    db.execute("INSERT OR IGNORE INTO roots(path) VALUES (?)", [path])?;
+    Ok(db.query_row("SELECT id FROM roots WHERE path=?", [path], |r| r.get(0))?)
+}
+fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
+    let m = &f.metadata;
+    let mut statement = db.prepare_cached(
+        "INSERT INTO photos(root_id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,
+           exposure,aperture,iso,focal_length,width,height,orientation)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id,hash=excluded.hash,
+           size=excluded.size,mtime_ns=excluded.mtime_ns,camera=excluded.camera,lens=excluded.lens,
+           capture_us=excluded.capture_us,offset_minutes=excluded.offset_minutes,exposure=excluded.exposure,
+           aperture=excluded.aperture,iso=excluded.iso,focal_length=excluded.focal_length,
+           width=excluded.width,height=excluded.height,orientation=excluded.orientation,present=1,
+           l=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN l END,
+           a=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN a END,
+           b=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN b END
+         RETURNING id"
+    )?;
+    Ok(statement.query_row(
+        params![
+            root,
+            path_text(&f.path)?,
+            f.hash.as_bytes().as_slice(),
+            f.size,
+            f.mtime_ns,
+            m.camera.as_str(),
+            m.lens.as_str(),
+            m.capture_us,
+            m.offset_minutes,
+            m.exposure,
+            m.aperture,
+            m.iso,
+            m.focal_length,
+            m.width,
+            m.height,
+            m.orientation
+        ],
+        |r| r.get(0),
+    )?)
+}
+pub fn hash_file(path: &Path) -> Result<blake3::Hash> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize())
+}
+fn stamp(m: &fs::Metadata) -> Result<i64> {
+    let time = m.modified()?;
+    Ok(match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos())?,
+        Err(e) => -i64::try_from(e.duration().as_nanos())?,
+    })
+}
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ScanReport {
+    pub added: usize,
+    pub removed: usize,
+    pub modified: usize,
+    pub moved: usize,
+    pub unchanged: usize,
+    pub cancelled: bool,
+}
+impl Catalogue {
+    /// Progress callback returns false to cancel; cancelled scans roll back entirely.
+    pub fn scan(
+        &mut self,
+        root: &Path,
+        reader: &impl MetadataReader,
+        mut progress: impl FnMut(usize, &Path) -> bool,
+    ) -> Result<ScanReport> {
+        let root = fs::canonicalize(root)?;
+        if self.store.starts_with(&root) || root.starts_with(&self.store) {
+            return Err("Catalogue store and source root must be separate".into());
+        }
+        let tx = self.db.transaction()?;
+        let rid = root_id(&tx, &root)?;
+        let mut old = {
+            let mut s = tx
+                .prepare("SELECT path,id,hash,size,mtime_ns,present FROM photos WHERE root_id=?")?;
+            let rows = s.query_map([rid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?
+        };
+        let mut report = ScanReport::default();
+        let mut pending = Vec::new();
+        for entry in walkdir::WalkDir::new(&root)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = entry?;
+            if !entry.file_type().is_file() || !supported(entry.path()) {
+                continue;
+            }
+            let path = entry.path();
+            if !progress(report.unchanged + pending.len() + report.modified, path) {
+                return Ok(ScanReport {
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let stat = entry.metadata()?;
+            let mtime = stamp(&stat)?;
+            let prior = old.remove(path_text(path)?);
+            if let Some((id, _, size, mt, _)) = &prior {
+                if *size == i64::try_from(stat.len())? && *mt == mtime {
+                    tx.execute("UPDATE photos SET present=1 WHERE id=?", [id])?;
+                    report.unchanged += 1;
+                    continue;
+                }
+            }
+            let hash = hash_file(path)?;
+            let metadata = reader.read(path)?;
+            let after = fs::metadata(path)?;
+            if after.len() != stat.len() || stamp(&after)? != mtime {
+                return Err("File changed during scan".into());
+            }
+            let record = FileRecord {
+                path: path.into(),
+                hash,
+                size: i64::try_from(stat.len())?,
+                mtime_ns: mtime,
+                metadata,
+            };
+            if prior.is_some() {
+                upsert(&tx, rid, &record)?;
+                report.modified += 1;
+            } else {
+                pending.push(record);
+            }
+        }
+        for record in pending {
+            let matches: Vec<_> = old
+                .iter()
+                .filter(|(_, (_, hash, _, _, _))| hash.as_slice() == record.hash.as_bytes())
+                .map(|(p, _)| p.clone())
+                .collect();
+            if matches.len() == 1 {
+                let (_, (id, _, _, _, _)) = old.remove_entry(&matches[0]).unwrap();
+                tx.execute(
+                    "UPDATE photos SET path=? WHERE id=?",
+                    params![path_text(&record.path)?, id],
+                )?;
+                report.moved += 1;
+            } else {
+                report.added += 1;
+            }
+            upsert(&tx, rid, &record)?;
+        }
+        for (_, (id, _, _, _, present)) in old {
+            if present {
+                tx.execute("UPDATE photos SET present=0 WHERE id=?", [id])?;
+                report.removed += 1;
+            }
+        }
+        timeline::regroup_db(&tx)?;
+        tx.commit()?;
+        Ok(report)
+    }
+}

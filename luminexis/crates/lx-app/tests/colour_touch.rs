@@ -11,7 +11,7 @@ use lx_semantic::mixer::{
 };
 use sha2::{Digest, Sha256};
 use slint::platform::Key;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(180);
@@ -77,7 +77,8 @@ fn pct(samples: &[f64], p: f64) -> f64 {
 
 #[test]
 fn colour_touch_uses_the_full_fit_preview() {
-    let raw = PathBuf::from(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path().to_owned();
     let original = sha(&raw);
     let mut h = Headless::new().expect("headless");
     // This suite checks the calibrated single-pixel Mixer response.
@@ -88,7 +89,7 @@ fn colour_touch_uses_the_full_fit_preview() {
     assert!(frame.w as f32 + 1.0 >= h.ui.get_photo_w());
     assert_eq!(h.ctrl.last_frame_px(), (frame.w, frame.h));
     let shift = h.ctrl.state().hue_shift();
-    let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ui/shots");
+    let shots = lx_app::data_dir().join("shots");
 
     #[derive(Clone, Copy)]
     struct Hit {
@@ -684,3 +685,5 @@ fn colour_touch_uses_the_full_fit_preview() {
     assert_eq!(sha(&raw), original, "source RAW changed");
     assert!(!raw.with_extension("xmp").exists());
 }
+
+mod common;

@@ -1,3 +1,5 @@
+import { LibrarySpace, LibraryState } from "library.slint";
+export { LibraryState }
 import "fonts/InstrumentSans.ttf";
 import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
@@ -110,7 +112,9 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: "LUMINEXIS - Develop";
+    title: root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    in-out property <bool> library-mode;
+    callback toggle-library();
     preferred-width: 1920px;
     preferred-height: 1080px;
     min-width: 1100px;
@@ -186,6 +190,7 @@ export component MainWindow inherits Window {
     in property <string> river-preview-label;
     in property <image> river-preview-image;
     in property <[RollPhoto]> roll-photos;
+    in property <bool> roll-burst;
     in property <[BandDot]> band-dots;
     in property <int> strip-active: -1;
     in property <int> sat-active: -1;
@@ -212,6 +217,7 @@ export component MainWindow inherits Window {
     callback river-restore(int);
     callback river-pin();
     callback roll-selected(int);
+    callback roll-visible(int, int);
     callback character-selected(int);
 
     changed clipping-on => { root.clipping-changed(); }
@@ -401,6 +407,19 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (e.text == Key.F2) { root.toggle-library(); return accept; }
+            if (root.library-mode) {
+                if (e.text == Key.Tab || e.text == Key.Alt) { return reject; }
+                if (e.text == Key.Return) { LibraryState.open-photo(); return accept; }
+                LibraryState.key(e.text == Key.LeftArrow || e.text == Key.UpArrow ? "previous" :
+                    e.text == Key.RightArrow || e.text == Key.DownArrow ? "next" :
+                    e.text == Key.Home ? "home" : e.text == Key.End ? "end" :
+                    e.text == Key.PageUp ? "previous-session" : e.text == Key.PageDown ? "next-session" :
+                    e.text == Key.Escape ? "escape" :
+                    e.modifiers.control && (e.text == "z" || e.text == "Z" || e.text == "\u{1a}") ? (e.modifiers.shift ? "]" : "[") :
+                    e.modifiers.control && (e.text == "y" || e.text == "Y" || e.text == "\u{19}") ? "]" : e.text);
+                return accept;
+            }
             if (root.settings-open && e.text == Key.Escape) { root.settings-open = false; return accept; }
             if (e.text == Key.Alt) { return accept; }
             if (root.compare-open) {
@@ -481,6 +500,7 @@ export component MainWindow inherits Window {
             reject
         }
         top-bar := Rectangle {
+            visible: !root.library-mode;
             x: 0px; y: 0px; width: root.width;
             height: Tokens.top-h; background: Tokens.bg-bar;
             property <length> command-width: root.width < 1400px ? 170px : 276px;
@@ -502,7 +522,8 @@ export component MainWindow inherits Window {
                 }
                 for label[n] in ["Library", "Develop", "Colour", "Export"]: Rectangle {
                     width: tab.preferred-width + 12px;
-                    tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; }
+                    tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; accessible-role: button; accessible-label: label; }
+                    if n == 0: TouchArea { clicked => { root.toggle-library(); } }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -563,6 +584,7 @@ export component MainWindow inherits Window {
             }
         }
                     canvas := Rectangle {
+                        visible: !root.library-mode;
                         x: root.left-width; y: Tokens.top-h;
                         width: root.center-width; height: root.stage-height;
                         animate background { duration: root.reduce-motion ? 0ms : Tokens.surround-motion; }
@@ -824,7 +846,7 @@ export component MainWindow inherits Window {
                         }
                     }
         sidebar := Rectangle {
-            visible: !root.focus-mode;
+            visible: !root.focus-mode && !root.library-mode;
             x: root.width - Tokens.right-w; y: Tokens.top-h;
             width: Tokens.right-w; height: root.height - Tokens.top-h;
             background: Tokens.bg-bar;
@@ -1045,7 +1067,7 @@ export component MainWindow inherits Window {
         instruments := Rectangle {
             x: 0px; y: root.wide ? Tokens.top-h : Tokens.top-h + root.stage-height;
             width: root.wide ? Tokens.left-w : root.center-width;
-            height: root.deck-height; visible: !root.wide || !root.focus-mode;
+            height: root.deck-height; visible: !root.library-mode && (!root.wide || !root.focus-mode);
             background: Tokens.bg-bar;
             Rectangle {
                 x: root.wide ? parent.width - 1px : 0px; width: root.wide ? 1px : parent.width;
@@ -1093,17 +1115,20 @@ export component MainWindow inherits Window {
                 y: root.wide ? 236px : 69px; height: max(0px, parent.height - self.y);
                 vertical: root.wide;
                 nodes: root.river-nodes; depth: root.river-depth; extent: root.river-extent; photos: root.roll-photos;
+                burst: root.roll-burst;
                 preview-index: root.river-preview-index; preview-label: root.river-preview-label; preview-image: root.river-preview-image;
                 hover(n) => { root.river-hover(n); }
                 nearest(a, b, pitch, scale) => { root.river-nearest(a, b, pitch, scale) }
                 restore(n) => { root.river-restore(n); keys.focus(); }
                 select-photo(n) => { root.roll-selected(n); keys.focus(); }
+                visible-photos(first, count) => { root.roll-visible(first, count); }
                 Rectangle { y: 0px; height: 1px; background: Tokens.border; }
             }
         }
+        if root.library-mode: LibrarySpace { x: 0px; y: 0px; width: root.width; height: root.height; z: 100; }
     }
 
-    if root.settings-open: Rectangle {
+    if root.settings-open && !root.library-mode: Rectangle {
         x: root.width - self.width - 92px; y: Tokens.top-h;
         width: 294px; height: settings-content.preferred-height;
         background: Tokens.bg-raised; border-radius: Tokens.overlay-radius;
@@ -1124,11 +1149,11 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.cmd-open: Rectangle {
+    if root.cmd-open && !root.library-mode: Rectangle {
         background: #00000073; z: 9;
         TouchArea { clicked => { root.cmd-open = false; keys.focus(); } }
     }
-    if root.cmd-open: Rectangle {
+    if root.cmd-open && !root.library-mode: Rectangle {
         x: (root.width - 520px) / 2; y: root.height * 0.14;
         width: 520px; height: 85px;
         background: Tokens.bg-raised;

@@ -5,7 +5,6 @@
 //! can be set once per process.
 
 use lx_app::headless::Headless;
-use std::path::PathBuf;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(120);
@@ -16,7 +15,8 @@ fn near(a: f64, b: f64, tol: f64, what: &str) {
 
 #[test]
 fn slider_pointer_and_keyboard() {
-    let raw = PathBuf::from(lx_app::DEFAULT_RAW);
+    let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing");
     let mut h = Headless::new().expect("headless");
     h.load_and_wait(&raw, T).expect("load");
@@ -92,3 +92,5 @@ fn slider_pointer_and_keyboard() {
     settle(&mut h);
     near(h.ctrl.current_exposure().unwrap(), d, 1e-6, "double-click reset");
 }
+
+mod common;

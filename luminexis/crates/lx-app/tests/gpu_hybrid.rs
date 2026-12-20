@@ -23,6 +23,8 @@ fn settle(h: &mut Headless) -> u64 {
 #[test]
 fn pinned_runtime_preserves_bridge_previews_when_the_split_is_incompatible() {
     let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");
+    let fixture = common::CopiedRaw::new(if raw.is_file() { raw } else { std::path::PathBuf::from(lx_app::DEFAULT_RAW) });
+    let raw = fixture.path().to_owned();
     let hash = || Sha256::digest(std::fs::read(&raw).unwrap());
     let before = hash();
     let mut h = Headless::new().unwrap();
@@ -69,3 +71,5 @@ fn pinned_runtime_preserves_bridge_previews_when_the_split_is_incompatible() {
     drop(h);
     assert_eq!(before, hash(), "source RAW changed");
 }
+
+mod common;
