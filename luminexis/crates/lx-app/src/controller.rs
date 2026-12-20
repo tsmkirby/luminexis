@@ -418,7 +418,7 @@ impl Controller {
             self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
             self.inner.borrow().shell.harmony.initial_selection(),
         ));
-        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history });
+        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history, requested: Instant::now() });
     }
 
     pub fn flush_history(&self) -> Result<(), String> {
@@ -958,7 +958,8 @@ impl Controller {
             any = true;
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
-                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history } => {
+                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history, prefetch_full } => {
+                    self.set_loupe_prefetch(prefetch_full);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {

@@ -1,6 +1,6 @@
 // GPL-3.0-or-later. FDC tables from darktable xtrans.c:539–1062.
 
-pub(super) const MODULATION: [[[[f32; 2]; 8]; 6]; 6] = [
+pub const MODULATION: [[[[f32; 2]; 8]; 6]; 6] = [
     [
         [
             [1.000000e+00, 0.000000e+00],
@@ -374,7 +374,7 @@ pub(super) const MODULATION: [[[[f32; 2]; 8]; 6]; 6] = [
         ],
     ],
 ];
-pub(super) const KERNELS: [[[[f32; 2]; 13]; 13]; 4] = [
+pub const KERNELS: [[[[f32; 2]; 13]; 13]; 4] = [
     [
         [
             [1.326343e-03, -1.299441e-18],

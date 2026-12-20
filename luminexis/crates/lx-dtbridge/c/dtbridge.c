@@ -693,6 +693,14 @@ int dtb_preview_stats(int32_t id, int64_t *hits, int64_t *tests, int64_t *runs, 
   return 0;
 }
 
+int dtb_preview_source_size(int32_t id, int32_t *width, int32_t *height)
+{
+  if(!g_prev.built || g_prev_id != id) return -1;
+  *width = g_prev.mbuf.width;
+  *height = g_prev.mbuf.height;
+  return 0;
+}
+
 /* Debug aid: darktable's own per-module pipe trace on stderr. */
 void dtb_trace_pipe(int on)
 {
@@ -960,6 +968,10 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
     struct {
       int32_t method;
       uint8_t cfa[6][6];
+      int32_t pure_fdc;
+      float dual_threshold;
+      float white_balance[3];
+      int32_t scaled;
     } payload;
     struct demosaic_data d;
     int done = 0;
@@ -968,7 +980,11 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
        && dt_pipe_no_mask_display(piece->pipe) && !self->dev->gui_attached)
     {
       memcpy(&d, piece->data, sizeof(d));
-      if(d.method >= 1024 && d.method <= 1026 && !d.cs_enabled && !d.color_smoothing)
+      const int basic = d.method >= 1024 && d.method <= 1026;
+      const int fdc = d.method == 1028;
+      const int dual = d.method == 3074;
+      if((basic || ((fdc || dual) && dt_pipe_is_export(piece->pipe) && !dt_pipe_is_fast(piece->pipe)))
+         && !d.cs_enabled && !d.color_smoothing)
       {
         const int direct = roi_out->width == roi_in->width && roi_out->height == roi_in->height
                            && fabsf(roi_out->scale - roi_in->scale) < 1e-8f;
@@ -977,6 +993,13 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
         {
           payload.method = d.method;
           memcpy(payload.cfa, piece->xtrans, sizeof(payload.cfa));
+          payload.pure_fdc = fdc && (int)self->dev->image_storage.exif_iso
+            > dt_conf_get_int("plugins/darkroom/demosaic/fdc_xover_iso");
+          payload.dual_threshold = d.dual_thrs;
+          payload.scaled = !direct;
+          for(int c = 0; c < 3; ++c)
+            payload.white_balance[c] = piece->pipe->dsc.temperature.enabled
+              ? piece->pipe->dsc.temperature.coeffs[c] : 1.0f;
           done = slot->fn(ivoid, full, &in_roi, &in_roi, piece->iscale, -1, &payload, sizeof(payload),
                           piece->pipe->dsc.processed_maximum, slot->user) == 0;
           if(done)

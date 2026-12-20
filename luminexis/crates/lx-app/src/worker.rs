@@ -63,7 +63,7 @@ pub struct Paths {
 
 pub enum Req {
     PrepareGrade(std::thread::JoinHandle<Result<lx_pipe::gpu::GpuPipe, lx_pipe::gpu::GpuError>>),
-    Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened> },
+    Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
     /// A render of an absolute semantic state (never a delta).
@@ -130,7 +130,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize)>, saved_history: crate::edit_storage::Opened },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     Frame(Frame),
@@ -528,7 +528,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
         let eng = Engine::start_prepared(prepared, &paths.config, &paths.cache)?;
         lx_pipe::apply_swap(&eng)?;
         if std::env::var("LX_GPU").as_deref() != Ok("off") {
-            lx_pipe::install_xtrans(&eng, crate::library_viewport::engine_core)?;
+            lx_pipe::install_xtrans_for_develop(&eng, crate::library_viewport::engine_core)?;
         }
         Ok(eng)
     };
@@ -624,6 +624,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 Req::Amount(request) => {
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
+                    let started = Instant::now();
                     let result = (|| {
                         let (Some(eng), Some(id)) = (engine.as_ref(), image) else { return Err("No photo".into()); };
                         if !crate::controller::same_edit(&main_state, &request.baseline) {
@@ -635,6 +636,9 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         applier.apply(eng, id, &main_state)?;
                         request.measure(trial?)
                     })();
+                    if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+                        eprintln!("P481 amount {amount} completed in {:?}", started.elapsed());
+                    }
                     let _ = tx.send(Msg::Amount { rev, amount, result });
                 }
                 Req::Harmony(request) => {
@@ -715,7 +719,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         }
                     }
                 }
-                Req::Load { raw, initial_harmony, saved_history } => {
+                Req::Load { raw, initial_harmony, saved_history, requested } => {
                     let mut early_request = None;
                     hybrid.prepare_grade();
                     let t0 = Instant::now();
@@ -752,7 +756,9 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         if trace { eng.preview_trace(false).map_err(|error| error.to_string())?; }
                         let frame = frame?;
                         if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
-                            eprintln!("P522 worker import={:?} prepare={:?} fit={:?} init_ms={init_ms:.2}", prepared_at.duration_since(imported), fit_at.duration_since(prepared_at), fit_at.elapsed());
+                            eprintln!("P522 worker queued={:?} previous={:?} import={:?} prepare={:?} fit={:?} init_ms={init_ms:.2}",
+                                t0.duration_since(requested), imported.duration_since(t1),
+                                prepared_at.duration_since(imported), fit_at.duration_since(prepared_at), fit_at.elapsed());
                         }
                         image = Some(id);
                         applier = prepared;
@@ -795,6 +801,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
                             early_harmony,
                             saved_history,
+                            prefetch_full: eng.can_prefetch_full(id).unwrap_or(true),
                         })
                     })();
                     let _ = tx.send(res.unwrap_or_else(Msg::LoadFailed));
@@ -822,6 +829,11 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
                     if state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                        let started = Instant::now();
+                        let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
+                        if profile {
+                            eprintln!("P481 detail {token} queued");
+                        }
                         if let Some(job) = detail_job.take() { let _ = job.join(); }
                         let export = eng.enqueue_full(id);
                         let reply = tx.clone();
@@ -829,6 +841,9 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             let result = (|| {
                                 let image = export.map_err(|e| e.to_string())?.recv()
                                     .map_err(|_| "Full export stopped")?.map_err(|e| e.to_string())?;
+                                if profile {
+                                    eprintln!("P481 detail {token} exported in {:?}", started.elapsed());
+                                }
                                 let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                                 let texture = crate::loupe::upload(&core, &image, &EncodeLut::new())?;
                                 Ok((texture, Arc::new(PhotoFrame::bridge(image))))

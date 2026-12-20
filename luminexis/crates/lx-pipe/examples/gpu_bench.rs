@@ -34,10 +34,13 @@ fn main() {
         let mut pipe = GpuPipe::new().expect("headless wgpu device");
         println!("{} {width}x{height} {}", raw.to_string_lossy(), pipe.adapter_line());
         for mode in XTransMode::ALL {
-            let mut times = pipe.bench_xtrans(&input, width, height, &cfa, mode, 6).unwrap();
-            times.remove(0);
+            pipe.bench_xtrans(&input, width, height, &cfa, mode, 1).unwrap();
+            let start = Instant::now();
+            let mut times = pipe.bench_xtrans(&input, width, height, &cfa, mode, 5).unwrap();
+            let average_wall = start.elapsed() / times.len() as u32;
             times.sort_unstable();
-            println!("{mode:?} p50 {:.3} ms (n={})", ms(times[times.len() / 2]), times.len());
+            println!("{mode:?} GPU p50 {:.3} ms, wall mean {:.3} ms (n={})",
+                ms(times[times.len() / 2]), ms(average_wall), times.len());
         }
         return;
     }

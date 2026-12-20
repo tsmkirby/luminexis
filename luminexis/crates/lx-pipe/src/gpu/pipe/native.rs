@@ -94,6 +94,12 @@ impl GpuPipe {
     pub fn set_native_demosaicing_method(&mut self, method: i32) -> Result<(), GpuError> {
         let mode = XTransMode::from_method(method)
             .ok_or_else(|| GpuError::Message(format!("unsupported X-Trans demosaic method {method}")))?;
+        self.set_native_xtrans_mode(mode)
+    }
+
+    /// Select an X-Trans mode after applying image-specific settings such as
+    /// the ISO crossover that distinguishes the two FDC variants.
+    pub fn set_native_xtrans_mode(&mut self, mode: XTransMode) -> Result<(), GpuError> {
         let (_, current) = self.native.as_mut().and_then(|input| input.xtrans.as_mut())
             .ok_or_else(|| GpuError::Message("upload an X-Trans mosaic first".into()))?;
         if *current != mode {

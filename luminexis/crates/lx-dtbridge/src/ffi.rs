@@ -37,6 +37,7 @@ type PreviewOpenFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
 type PreviewRenderFn = unsafe extern "C" fn(i32, *mut f32, usize, *mut i32, *mut i32, i64) -> i32;
 type PreviewCloseFn = unsafe extern "C" fn(i32) -> i32;
 type PreviewStatsFn = unsafe extern "C" fn(i32, *mut i64, *mut i64, *mut i64, *mut i64) -> i32;
+type PreviewSourceSizeFn = unsafe extern "C" fn(i32, *mut i32, *mut i32) -> i32;
 type TraceFn = unsafe extern "C" fn(i32);
 type HistoryFn = unsafe extern "C" fn(i32, *mut c_char, usize) -> i32;
 type ShutdownFn = unsafe extern "C" fn();
@@ -98,6 +99,7 @@ pub(crate) struct Bridge {
     preview_render: PreviewRenderFn,
     preview_close: PreviewCloseFn,
     preview_stats: PreviewStatsFn,
+    preview_source_size: Option<PreviewSourceSizeFn>,
     trace_pipe: TraceFn,
     swap_process: SwapFn,
     swap_xtrans: Option<SwapFn>,
@@ -202,6 +204,7 @@ impl Bridge {
             let preview_render = symbol(module, "dtb_preview_render")?;
             let preview_close = symbol(module, "dtb_preview_close")?;
             let preview_stats = symbol(module, "dtb_preview_stats")?;
+            let preview_source_size = symbol(module, "dtb_preview_source_size").ok();
             let trace_pipe = symbol(module, "dtb_trace_pipe")?;
             let swap_process = symbol(module, "dtb_swap_process")?;
             let swap_xtrans = symbol(module, "dtb_swap_xtrans").ok();
@@ -224,6 +227,7 @@ impl Bridge {
                 preview_render,
                 preview_close,
                 preview_stats,
+                preview_source_size,
                 trace_pipe,
                 swap_process,
                 swap_xtrans,
@@ -391,6 +395,14 @@ impl Bridge {
             return Err(self.fail("dtb_preview_close", rc));
         }
         Ok(())
+    }
+
+    pub(crate) fn preview_source_floats(&self, id: i32) -> Option<usize> {
+        let query = self.preview_source_size?;
+        let (mut w, mut h) = (0, 0);
+        let rc = unsafe { query(id, &mut w, &mut h) };
+        if rc != 0 || w <= 0 || h <= 0 { return None; }
+        (w as usize).checked_mul(h as usize)?.checked_mul(4)
     }
 
     pub(crate) fn preview_stats(&self, id: i32) -> Result<(i64, i64, i64, i64), FfiError> {
