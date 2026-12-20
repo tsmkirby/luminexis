@@ -191,3 +191,16 @@ See [P5-14 result](../tasks/P5-14-result.md) for the measured gates.
   - **numbers are never permanent.** Hovering a strip dot or a panel block shows that band's values
     ("H+20 S+35 L−10"), as does an active drag or wheel. Absolute values are under "Precise values" (owner: keep the
     hover values).
+
+## Owner requirement (2026-12-20): the right-side modules are reorderable, and the order persists. A MUST.
+
+- **Reordering:** the user can reorder the inspector's modules (the intent cards Light, Colour, Rendering, Detail,
+  Optics, and any later module card) however they like.
+  - **By mouse:** a drag handle on each card header, with a clear insertion indicator and smooth animated movement.
+  - **By keyboard:** with the card header focused, move up or down (for example Alt+↑/↓), announced to screen readers.
+- **Persistence:** the chosen order **persists** across sessions and restarts, per user, in the app's own settings
+  store, never beside photos. It is restored exactly on launch. A "Reset panel order" action restores the default.
+  Collapsed or expanded state also persists per card.
+- **Presentation only:** reordering changes only the display. Processing order is darktable's fixed pipeline order and
+  is never affected (see "Panel order is presentation only" above).
+- **Feel:** dragging must feel instant (premium UX). Never reflow the photo canvas while dragging.
