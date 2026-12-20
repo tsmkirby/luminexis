@@ -215,15 +215,20 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
   - **Hold Z** to show the loupe while held.
   - **Shift+Z** toggles it on and off (latched).
   - Ctrl+Z stays Undo.
-- **Size:**
-  - **640×640 px** by default.
+- **Shape and size:** a **circular** loupe, **640 px in diameter** by default.
   - The size is set in **Settings**, not by the mouse wheel. The mouse wheel over the photo remains the canvas zoom.
 - **Content:**
   - It is the real full-resolution render of the current edit, never an upscaled or reduced preview.
   - It follows the pointer with no visible lag (target: one display frame), and keeps tracking at the photo edges.
   - It updates live while editing, sampled from the GPU-resident full-resolution frame (ADR-003, no CPU copy).
-- **Presentation:**
-  - A crisp 1 px frame and a subtle shadow.
+- **Presentation (graphically refined):**
+  - A perfect circle with an anti-aliased edge: a thin neutral ring (1–1.5 px, matching the UI's hairline colour)
+    with a faint inner highlight.
+  - A soft, restrained drop shadow, so it reads as a lens floating over the photo. The canvas itself is never
+    blurred.
+  - A minimal centre marker at the examined pixel (a small, subtle crosshair or dot that adapts to the image), and
+    the zoom shown as a small "100%" label on the ring.
+  - A 120–180 ms fade in and out, and none with reduced motion.
   - **Position:** it sits just **diagonally off the pointer**, by default below and to the right, with a small gap.
     It never covers the pointer, and it shows the region centred on the pointer's pixel.
   - **Bounds:** it **never overlaps the surrounding UI**: the left and right columns, the top bar, or the bottom
