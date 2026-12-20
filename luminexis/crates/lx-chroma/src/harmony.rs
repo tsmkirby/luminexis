@@ -249,24 +249,24 @@ pub fn fit_at(weights: &Wheel, harmony: Harmony, rotation: f64) -> HarmonyFit {
 }
 
 pub fn fit_relationships(weights: &Wheel) -> Vec<HarmonyFit> {
-    let mut fits: Vec<_> = ORDER
-        .into_iter()
-        .map(|harmony| {
-            let lookup = lookup(harmony);
-            (0..360)
-                .map(|alpha| integer_fit(weights, harmony, alpha, &lookup))
-                .min_by_key(|fit| {
-                    (
-                        -(fit.score / SCORE_TIE).round_ties_even() as i64,
-                        (fit.mean_deviation / DEVIATION_TIE).round_ties_even() as i64,
-                        fit.rotation as usize,
-                    )
-                })
-                .unwrap()
-        })
-        .collect();
+    let mut fits: Vec<_> = ORDER.into_iter().map(|harmony| fit_relationship(weights, harmony)).collect();
     fits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.harmony.cmp(&b.harmony)));
     fits
+}
+
+/// Refit one pinned relationship using the same tie-breaking as Auto.
+pub fn fit_relationship(weights: &Wheel, harmony: Harmony) -> HarmonyFit {
+    let lookup = lookup(harmony);
+    (0..360)
+        .map(|alpha| integer_fit(weights, harmony, alpha, &lookup))
+        .min_by_key(|fit| {
+            (
+                -(fit.score / SCORE_TIE).round_ties_even() as i64,
+                (fit.mean_deviation / DEVIATION_TIE).round_ties_even() as i64,
+                fit.rotation as usize,
+            )
+        })
+        .unwrap()
 }
 
 pub(crate) fn smooth(weights: &Wheel) -> Wheel {

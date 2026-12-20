@@ -164,25 +164,33 @@ impl AnalysisQueue {
 struct Measurement {
     frame: std::sync::Weak<PhotoFrame>,
     hue_shift: f32,
+    pixels: SharedPixelBuffer<Rgba8Pixel>,
+    harmony: Option<HarmonyMeasurement>,
+    wheel: SharedPixelBuffer<Rgba8Pixel>,
     tone: Histogram,
     hue: Histogram,
 }
 
 fn analyse(input: Input, cached: Option<Arc<Measurement>>) -> Instruments {
     let frame = &input.frame;
-    let pixels = input.pixels.unwrap_or_else(|| {
-        let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
-        crate::display::encode_rgba8(&frame.linear(), &crate::display::EncodeLut::new(), pixels.make_mut_bytes());
-        pixels
-    });
     let start = Instant::now();
     let measurement = cached.filter(|m| {
         m.frame.ptr_eq(&Arc::downgrade(frame)) && m.hue_shift == input.hue_shift
     }).unwrap_or_else(|| {
+        let pixels = input.pixels.unwrap_or_else(|| {
+            let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
+            crate::display::encode_rgba8(&frame.linear(), &crate::display::EncodeLut::new(), pixels.make_mut_bytes());
+            pixels
+        });
         let (tone, hue) = measure(&frame.linear(), input.hue_shift);
+        let harmony = measure_harmony(&pixels);
+        let wheel = harmony.as_ref().map_or_else(wheel_grid, |harmony| wheel_image(&pixels, &harmony.cloud));
         Arc::new(Measurement {
             frame: Arc::downgrade(frame),
             hue_shift: input.hue_shift,
+            pixels,
+            harmony,
+            wheel,
             tone,
             hue,
         })
@@ -193,13 +201,11 @@ fn analyse(input: Input, cached: Option<Arc<Measurement>>) -> Instruments {
     let hue = plot(&measurement.hue, false, input.sizes[1]);
     let plot_ms = start.elapsed().as_secs_f64() * 1e3;
 
-    let (harmony, wheel) = match measure_harmony(&pixels) {
-        Some(measurement) => {
-            let wheel = wheel_image(&pixels, &measurement.cloud);
-            (Some(measurement), wheel)
-        }
-        None => (None, wheel_grid()),
-    };
+    // Plot resizing and clipping refreshes reuse the measurement for this
+    // immutable photo frame, including the wheel cloud and all fitted scores.
+    let pixels = measurement.pixels.clone();
+    let harmony = measurement.harmony.clone();
+    let wheel = measurement.wheel.clone();
 
     let clipping = input.clipping.then(|| {
         let mut mask = SharedPixelBuffer::new(frame.w, frame.h);

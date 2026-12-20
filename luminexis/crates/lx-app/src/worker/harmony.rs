@@ -1,10 +1,12 @@
 use super::*;
 use crate::instruments::{
-    HarmonyMeasurement, display_xyz, encoded_rgb, measure_harmony, sampled_pixels, wheel_image,
+    HarmonyMeasurement, display_xyz, encoded_rgb, sampled_pixels, wheel_image,
 };
 use lx_chroma::advice::{Category, Evidence, Recommendation, harmony_recommendations};
 use lx_chroma::colour::{D65, lab_to_lch, xyz_to_cielab, xyz_to_oklab};
-use lx_chroma::harmony::{Harmony, is_skin_candidate, measure_skin_where, skin_check};
+use lx_chroma::harmony::{
+    Harmony, fit_relationship, is_skin_candidate, measure_skin_where, normalized_wheel, skin_check,
+};
 use lx_semantic::GradeRange;
 use lx_semantic::mixer::{self, MixerChannel, MixerId};
 use std::path::Path;
@@ -79,7 +81,11 @@ impl GreyRamp {
             state.set_mixer(id, photo.mixer(id));
         }
         self.applier.apply(engine, self.id, &state)?;
-        Ok(encode_frame(&super::hybrid::render_graded(engine, self.id, &state, RAMP_FIT)?, lut).pixels)
+        Ok(encode_frame(
+            &super::hybrid::render_graded(engine, self.id, &state, RAMP_FIT)?,
+            lut,
+        )
+        .pixels)
     }
 }
 
@@ -109,6 +115,7 @@ pub struct HarmonySearch {
     pub baseline: SemanticState,
     pub measurement: HarmonyMeasurement,
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+    pub verify_baseline: bool,
 }
 
 pub struct VerifiedHarmony {
@@ -124,6 +131,71 @@ struct Protection {
     neutrals: Vec<(usize, [f32; 3])>,
     skin_mask: Vec<bool>,
     skin: lx_chroma::harmony::SkinToneCheck,
+    skin_regions: Vec<SkinRegion>,
+}
+
+struct SkinRegion {
+    indices: Vec<usize>,
+    mask: Vec<bool>,
+    baseline: lx_chroma::harmony::SkinToneCheck,
+}
+
+/// A global median can hide a change on a face among other warm objects.
+/// Check overlapping, densely skin-coloured patches that are already on the
+/// skin line with the same fixed-candidate test as the global measurement.
+fn skin_regions(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Vec<SkinRegion> {
+    let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+    const EDGE: usize = 20;
+    if width < 8 * EDGE || height < 8 * EDGE {
+        return Vec::new();
+    }
+    let mut regions = Vec::new();
+    for row in 0..15 {
+        for col in 0..15 {
+            let (left, top) = (col * width / 16, row * height / 16);
+            let (w, h) = ((col + 2) * width / 16 - left, (row + 2) * height / 16 - top);
+            let indices: Vec<_> = (0..EDGE)
+                .flat_map(|y| {
+                    (0..EDGE).map(move |x| (top + y * h / EDGE) * width + left + x * w / EDGE)
+                })
+                .collect();
+            let mask: Vec<_> = indices
+                .iter()
+                .map(|&i| is_skin_candidate(encoded_rgb(pixels.as_slice()[i])))
+                .collect();
+            if mask.iter().filter(|&&keep| keep).count() < EDGE * EDGE * 3 / 4 {
+                continue;
+            }
+            let baseline = skin_check(&measure_skin_where(
+                indices.iter().map(|&i| encoded_rgb(pixels.as_slice()[i])),
+                |i, _| mask[i],
+            ));
+            if baseline.detected && baseline.verdict == "on_line" {
+                regions.push(SkinRegion {
+                    indices,
+                    mask,
+                    baseline,
+                });
+            }
+        }
+    }
+    regions
+}
+
+fn skin_preserved(
+    before: &lx_chroma::harmony::SkinToneCheck,
+    trial: &lx_chroma::harmony::SkinToneCheck,
+) -> bool {
+    let hue_severity = |s: &str| match s {
+        "on_line" => 0,
+        "slightly_red" | "slightly_yellow" => 1,
+        _ => 2,
+    };
+    trial.detected
+        && hue_severity(&trial.verdict) <= hue_severity(&before.verdict)
+        && trial.deviation.unwrap().abs() <= before.deviation.unwrap().abs()
+        && (trial.saturation_verdict == before.saturation_verdict
+            || trial.saturation_verdict == "ok")
 }
 
 impl Protection {
@@ -145,6 +217,7 @@ impl Protection {
             neutrals,
             skin_mask,
             skin,
+            skin_regions: skin_regions(pixels),
         }
     }
 
@@ -162,32 +235,34 @@ impl Protection {
             }
             return false;
         }
-        if !self.skin.detected {
-            return true;
+        if self.skin.detected {
+            let trial = skin_check(&measure_skin_where(
+                samples.into_iter().map(encoded_rgb),
+                |i, _| self.skin_mask[i],
+            ));
+            if trace {
+                eprintln!(
+                    "    skin {:?} -> {:?}, {} -> {}",
+                    self.skin.deviation,
+                    trial.deviation,
+                    self.skin.saturation_verdict,
+                    trial.saturation_verdict
+                );
+            }
+            if !skin_preserved(&self.skin, &trial) {
+                return false;
+            }
         }
-        let trial = skin_check(&measure_skin_where(
-            samples.into_iter().map(encoded_rgb),
-            |i, _| self.skin_mask[i],
-        ));
-        if trace {
-            eprintln!(
-                "    skin {:?} -> {:?}, {} -> {}",
-                self.skin.deviation,
-                trial.deviation,
-                self.skin.saturation_verdict,
-                trial.saturation_verdict
-            );
-        }
-        let hue_severity = |s: &str| match s {
-            "on_line" => 0,
-            "slightly_red" | "slightly_yellow" => 1,
-            _ => 2,
-        };
-        trial.detected
-            && hue_severity(&trial.verdict) <= hue_severity(&self.skin.verdict)
-            && trial.deviation.unwrap().abs() <= self.skin.deviation.unwrap().abs()
-            && (trial.saturation_verdict == self.skin.saturation_verdict
-                || trial.saturation_verdict == "ok")
+        self.skin_regions.iter().all(|region| {
+            let trial = skin_check(&measure_skin_where(
+                region
+                    .indices
+                    .iter()
+                    .map(|&i| encoded_rgb(pixels.as_slice()[i])),
+                |i, _| region.mask[i],
+            ));
+            skin_preserved(&region.baseline, &trial)
+        })
     }
 }
 
@@ -198,9 +273,15 @@ pub(super) fn search(
     mut preserves_neutrals: impl FnMut(&SemanticState) -> Result<bool, String>,
 ) -> Result<Option<VerifiedHarmony>, String> {
     let state = &request.baseline;
+    if !request.measurement.report.enough_colour {
+        return Ok(None);
+    }
     let Some(fit) = request.measurement.report.fit(request.relationship) else {
         return Ok(None);
     };
+    if fit.score + MIN_HARMONY_GAIN > 100.0 {
+        return Ok(None);
+    }
     let mut recs =
         harmony_recommendations(&request.measurement.raw, &request.measurement.report, fit);
     recs.sort_by(|a, b| {
@@ -217,102 +298,121 @@ pub(super) fn search(
             recs.len()
         );
     }
+    if recs.is_empty() {
+        return Ok(None);
+    }
     let protection = Protection::new(&request.pixels);
-    for rec in recs {
-        let bands = match rec.category {
-            Category::HueShift | Category::Saturation => {
-                mixer::bands_covering_wheel_range(rec.hue_range, state.hue_shift()).collect()
-            }
-            _ => Vec::new(),
-        };
-        let mut best: Option<VerifiedHarmony> = None;
-        let mut best_amount = 0.5;
-        let mut best_profile = BandProfile::Uniform;
-        let mut seen = Vec::new();
-        let mut probe =
-            |amount, profile, best: &mut Option<VerifiedHarmony>| -> Result<bool, String> {
-                if !current() {
-                    return Ok(false);
+    let mut seen_by_rec = vec![Vec::new(); recs.len()];
+    let mut promising = vec![false; recs.len()];
+    // The quick pass tries each ranked action at a few conservative strengths.
+    // Only a search without a verified result needs the slower band profiles.
+    for quick in [true, false] {
+        for ((rec, seen), promising) in recs.iter().zip(&mut seen_by_rec).zip(&mut promising) {
+            let bands = match rec.category {
+                Category::HueShift | Category::Saturation => {
+                    mixer::bands_covering_wheel_range(rec.hue_range, state.hue_shift()).collect()
                 }
-                let target = target_state(state, &rec, amount, &bands, profile);
+                _ => Vec::new(),
+            };
+            let refine = *promising || rec.category == Category::Accent;
+            let mut probe = |amount,
+                             profile,
+                             strength|
+             -> Result<Option<VerifiedHarmony>, String> {
+                if !current() {
+                    return Ok(None);
+                }
+                let target = target_state(state, rec, amount, &bands, profile, strength);
                 if crate::controller::same_edit(&target, state)
                     || seen
                         .iter()
                         .any(|old| crate::controller::same_edit(old, &target))
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 seen.push(target.clone());
                 let frame = render(&target)?;
                 if request.pixels.width() != frame.pixels.width()
                     || request.pixels.height() != frame.pixels.height()
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let Some(measured) = measure_harmony(&frame.pixels) else {
-                    return Ok(false);
+                let Ok(measured) = lx_chroma::analysis::analyse_xyz(
+                    sampled_pixels(&frame.pixels).map(display_xyz),
+                ) else {
+                    return Ok(None);
                 };
-                let Some(after) = measured
-                    .report
-                    .fit(request.relationship)
-                    .map(|fit| fit.score)
-                else {
-                    return Ok(false);
-                };
+                if measured.chromatic_fraction < 0.05 {
+                    return Ok(None);
+                }
+                let raw = std::array::from_fn(|i| f64::from(measured.wheel_hist[i]));
+                let after = fit_relationship(&normalized_wheel(&raw), request.relationship).score;
+                if after <= fit.score || !current() {
+                    return Ok(None);
+                }
                 let protected = protection.accepts(&frame.pixels, trace);
+                if quick && protected {
+                    *promising = true;
+                }
                 if trace {
                     eprintln!(
-                        "  {} {amount:.2} {profile:?}: {after:.3} (photo protection {})",
+                        "  {} {amount:.2} x {strength:.2} {profile:?}: {after:.3} (photo protection {})",
                         rec.id, protected
                     );
                 }
-                if after <= best.as_ref().map_or(fit.score, |best| best.after)
+                if after - fit.score < MIN_HARMONY_GAIN
                     || !current()
                     || !protected
-                    || !accent_in_range(&rec, request, &frame.pixels)
+                    || !accent_in_range(rec, request, &frame.pixels)
                     || !preserves_neutrals(&target)?
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                *best = Some(VerifiedHarmony {
+                Ok(Some(VerifiedHarmony {
                     target,
-                    action: rec.action.clone(),
+                    action: if strength < 1.0 {
+                        format!("{} (gentler adjustment).", rec.title)
+                    } else {
+                        rec.action.clone()
+                    },
                     before: fit.score,
                     after,
                     wheel: wheel_image(&frame.pixels, &measured.cloud),
                     pixels: frame.pixels,
-                });
-                Ok(true)
+                }))
             };
-        // Uniform edits and one-band profiles cover the overlapping native nodes.
-        // Refine the amount locally around the best viable profile.
-        let profiles = std::iter::once(BandProfile::Uniform).chain(
-            (0..bands.len())
-                .filter(|_| bands.len() > 1)
-                .flat_map(|band| [BandProfile::Single(band), BandProfile::Blended(band)]),
-        );
-        for profile in profiles {
-            for amount in [0.5, 0.0, 1.0] {
-                if probe(amount, profile, &mut best)? {
-                    best_amount = amount;
-                    best_profile = profile;
+            // Return the first render that meets every gate. Try gentler edits too:
+            // an oracle interval can be larger than the native operator can safely apply.
+            let profiles = std::iter::once(BandProfile::Uniform).chain(
+                (0..bands.len())
+                    .filter(|_| bands.len() > 1)
+                    .flat_map(|band| [BandProfile::Single(band), BandProfile::Blended(band)]),
+            );
+            for profile in
+                profiles.filter(|profile| !quick || matches!(profile, BandProfile::Uniform))
+            {
+                let amounts: &[(f64, f64)] = match profile {
+                    BandProfile::Uniform if quick => &[(0.5, 0.25), (0.5, 0.5), (0.5, 1.0)],
+                    BandProfile::Uniform if refine => {
+                        &[(0.0, 1.0), (1.0, 1.0), (0.25, 1.0), (0.75, 1.0)]
+                    }
+                    BandProfile::Uniform => &[],
+                    BandProfile::Single(_) if refine => {
+                        &[(0.5, 0.5), (0.5, 1.0), (0.0, 1.0), (1.0, 1.0)]
+                    }
+                    BandProfile::Single(_) => &[(0.5, 0.5), (0.5, 1.0)],
+                    BandProfile::Blended(_) if refine => &[(0.5, 1.0), (0.0, 1.0), (1.0, 1.0)],
+                    BandProfile::Blended(_) => &[(0.5, 1.0)],
+                };
+                for &(amount, strength) in amounts {
+                    if !current() {
+                        return Ok(None);
+                    }
+                    if let Some(verified) = probe(amount, profile, strength)? {
+                        return Ok(Some(verified));
+                    }
                 }
             }
-        }
-        let center = best_amount;
-        for amount in [center - 0.25, center + 0.25] {
-            if (0.0..=1.0).contains(&amount) {
-                probe(amount, best_profile, &mut best)?;
-            }
-        }
-        if !current() {
-            return Ok(None);
-        }
-        if best
-            .as_ref()
-            .is_some_and(|b| b.after - b.before >= MIN_HARMONY_GAIN)
-        {
-            return Ok(best);
         }
     }
     Ok(None)
@@ -354,6 +454,7 @@ fn target_state(
     amount: f64,
     bands: &[mixer::Band],
     profile: BandProfile,
+    strength: f64,
 ) -> SemanticState {
     let mut target = state.clone();
     match (rec.category, &rec.evidence) {
@@ -370,7 +471,7 @@ fn target_state(
                 let Some(amount) = profile.amount(i, amount) else {
                     continue;
                 };
-                let delta = f64::from(*lo) + amount * f64::from(*hi - *lo);
+                let delta = strength * (f64::from(*lo) + amount * f64::from(*hi - *lo));
                 let id = MixerId::new(band, MixerChannel::Hue);
                 let native_delta =
                     mixer::wheel_hue_delta(band, shift, state.mixer_native(id), delta);
@@ -383,13 +484,15 @@ fn target_state(
                     continue;
                 };
                 let id = MixerId::new(band, MixerChannel::Sat);
-                let native_delta =
-                    mixer::relative_saturation_delta(state.mixer_native(id), -0.30 - 0.30 * amount);
+                let native_delta = mixer::relative_saturation_delta(
+                    state.mixer_native(id),
+                    strength * (-0.30 - 0.30 * amount),
+                );
                 target.set_mixer(id, state.mixer(id) + native_delta / mixer::spec(id).gain);
             }
         }
         (Category::Accent | Category::TonalTint, Evidence::Missing { node, .. }) => {
-            apply_tint(&mut target, rec, *node, amount);
+            apply_tint(&mut target, rec, *node, amount, strength);
         }
         _ => {}
     }
@@ -401,13 +504,19 @@ fn vector(hue: f64, radius: f64) -> (f64, f64) {
     (radius * x, radius * y)
 }
 
-fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64, amount: f64) {
+fn apply_tint(
+    target: &mut SemanticState,
+    rec: &Recommendation,
+    node: f64,
+    amount: f64,
+    strength: f64,
+) {
     let (radius, factors) = match (rec.category, rec.region.as_str()) {
         (Category::TonalTint, "highlights") => (0.05 + 0.10 * amount, [0.0, 0.5, 1.0]),
         (Category::TonalTint, _) => (0.05 + 0.10 * amount, [1.0, 0.5, 0.0]),
         _ => (0.05 + 0.10 * amount, [0.65, 1.0, 0.8]),
     };
-    let (x, y) = vector(node, radius);
+    let (x, y) = vector(node, radius * strength);
     for (range, factor) in GradeRange::ALL.into_iter().zip(factors) {
         if factor == 0.0 {
             continue;
@@ -449,6 +558,35 @@ mod tests {
         assert!(protection.accepts(&baseline, false));
         let trial = patch(176, 60, 120);
         assert!(!is_skin_candidate(encoded_rgb(trial.as_slice()[0])));
+        assert!(!protection.accepts(&trial, false));
+    }
+
+    #[test]
+    fn skin_protection_recognizes_local_drift_hidden_by_the_global_median() {
+        let mut baseline = SharedPixelBuffer::new(320, 320);
+        baseline.make_mut_slice().fill(Rgba8Pixel {
+            r: 176,
+            g: 121,
+            b: 90,
+            a: 255,
+        });
+        let protection = Protection::new(&baseline);
+        assert!(!protection.skin_regions.is_empty());
+        assert!(protection.accepts(&baseline, false));
+        let mut trial = baseline.clone();
+        for (i, pixel) in trial.make_mut_slice().iter_mut().enumerate() {
+            let (x, y) = (i % 320, i / 320);
+            pixel.g = if (120..200).contains(&x) && (120..200).contains(&y) {
+                118
+            } else {
+                123
+            };
+        }
+        let global = skin_check(&measure_skin_where(
+            sampled_pixels(&trial).map(encoded_rgb),
+            |i, _| protection.skin_mask[i],
+        ));
+        assert!(skin_preserved(&protection.skin, &global));
         assert!(!protection.accepts(&trial, false));
     }
 }

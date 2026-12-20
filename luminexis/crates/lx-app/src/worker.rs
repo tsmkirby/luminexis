@@ -215,7 +215,8 @@ fn fnv(data: &[f32]) -> u64 {
 #[derive(Default)]
 struct Applier {
     applied: Vec<(&'static str, &'static str)>,
-    added: Vec<&'static str>,
+    written: Vec<lx_semantic::NativeWrite>,
+    added: Vec<(&'static str, Option<bool>)>,
     loaded_enabled: Vec<&'static str>,
     active_mapper: Option<RenderingCharacter>,
 }
@@ -273,18 +274,31 @@ impl Applier {
             if self.loaded_enabled.contains(&m) {
                 continue;
             }
-            if req.contains(&m) {
-                eng.add_module(id, m).map_err(|e| format!("add {m}: {e}"))?;
-                eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
-                if !self.added.contains(&m) {
-                    self.added.push(m);
+            let enable = req.contains(&m);
+            if let Some((_, enabled)) = self.added.iter_mut().find(|(module, _)| *module == m) {
+                if *enabled != Some(enable) {
+                    *enabled = None;
+                    eng.set_enabled(id, m, enable).map_err(|e| format!("enable {m}: {e}"))?;
+                    *enabled = Some(enable);
                 }
-            } else if self.added.contains(&m) {
-                eng.set_enabled(id, m, false).map_err(|e| format!("disable {m}: {e}"))?;
+            } else if enable {
+                eng.add_module(id, m).map_err(|e| format!("add {m}: {e}"))?;
+                self.added.push((m, None));
+                eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
+                self.added.last_mut().expect("added module").1 = Some(true);
             }
         }
         for w in st.compose_restoring(&mut self.applied) {
+            let previous = self.written.iter().position(|old| old.module == w.module && old.field == w.field);
+            if previous.is_some_and(|index| self.written[index].value == w.value) {
+                continue;
+            }
+            // On failure forget the cached value; the next restore must write it again.
+            if let Some(index) = previous {
+                self.written.swap_remove(index);
+            }
             eng.set_param(id, w.module, w.field, w.value).map_err(|e| format!("{}.{}: {e}", w.module, w.field))?;
+            self.written.push(w);
         }
         Ok(())
     }
@@ -497,11 +511,33 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
                 Req::Harmony(request) => {
-                    let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     let rev = request.rev;
+                    let (Some(eng), Some(id)) = (engine.as_ref(), image) else {
+                        let _ = tx.send(Msg::Harmony { rev, result: Err("no loaded image".into()) });
+                        continue;
+                    };
                     let current = || harmony_rev.load(Ordering::Relaxed) == rev
                         && unpack_fit(fit.load(Ordering::Relaxed)) == bounds;
                     if !current() { continue; }
+                    if !crate::controller::same_edit(&main_state, &request.baseline) {
+                        let _ = tx.send(Msg::Harmony { rev, result: Err("stale baseline".into()) });
+                        continue;
+                    }
+                    let mut request = *request;
+                    if request.verify_baseline {
+                        let actual = hybrid.render(eng, id, &request.baseline, RenderReq { rev, full: true }, &lut, bounds)
+                            .and_then(|frame| {
+                                let measurement = crate::instruments::measure_harmony(&frame.pixels)
+                                    .ok_or("could not measure the baseline render")?;
+                                request.pixels = frame.pixels;
+                                request.measurement = measurement;
+                                Ok(())
+                            });
+                        if let Err(error) = actual {
+                            let _ = tx.send(Msg::Harmony { rev, result: Err(error) });
+                            continue;
+                        }
+                    }
                     let mut touched = false;
                     let mut reference = None;
                     let result = harmony::search(&request, current, |state| {

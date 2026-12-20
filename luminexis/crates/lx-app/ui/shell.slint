@@ -240,6 +240,7 @@ export component LiveWheel inherits Rectangle {
     in property <int> harmony-selected;
     in property <string> harmony-summary;
     in property <string> harmony-advice;
+    in property <string> harmony-detail;
     in property <bool> harmony-can-apply;
     out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
     out property <length> advice-y: harmony-card.absolute-position.y + harmony-card.height / 2;
@@ -273,7 +274,7 @@ export component LiveWheel inherits Rectangle {
                 for node in root.harmony-sectors: Path {
                     x: 0px; y: 0px; width: 244px; height: 244px;
                     viewbox-width: 244; viewbox-height: 244;
-                    stroke: #e9a13b90; stroke-width: 2px;
+                    stroke: Tokens.advice; stroke-width: 2.5px;
                     MoveTo {
                         x: 122 + 104 * Math.sin((node - 15) * 1deg);
                         y: 122 - 104 * Math.cos((node - 15) * 1deg);
@@ -332,13 +333,13 @@ export component LiveWheel inherits Rectangle {
                     x: 0px; y: 0px; width: 244px; height: 244px;
                     Path {
                         width: 244px; height: 244px; viewbox-width: 244; viewbox-height: 244;
-                        stroke: #e9a13ba0; stroke-width: 1px;
+                        stroke: Tokens.advice; stroke-width: 1px;
                         MoveTo { x: target.x; y: target.y; }
                         LineTo { x: ghost.label-x; y: ghost.label-y + 5; }
                     }
                     Rectangle {
-                        x: (target.x - 3) * 1px; y: (target.y - 3) * 1px;
-                        width: 6px; height: 6px; border-radius: 3px;
+                        x: (target.x - 4) * 1px; y: (target.y - 4) * 1px;
+                        width: 8px; height: 8px; border-radius: 4px;
                         border-width: 1.5px; border-color: Tokens.advice; background: Tokens.bg-bar;
                     }
                     Text {
@@ -367,6 +368,8 @@ export component LiveWheel inherits Rectangle {
             }
         }
         harmony-card := Rectangle {
+            property <bool> preview-requested: root.harmony-can-apply && (advice-focus.has-focus || advice-hit.has-hover);
+            changed preview-requested => { root.harmony-hover(self.preview-requested); }
             // Hold the column steady while the asynchronous fit or preview changes.
             height: 90px;
             border-radius: Tokens.radius; border-width: 1px;
@@ -385,7 +388,10 @@ export component LiveWheel inherits Rectangle {
                     text: root.harmony-advice; color: Tokens.text; font-size: 12px; wrap: word-wrap;
                 }
                 if root.harmony-can-apply: Text {
-                    text: "Hover to preview, click to apply"; color: Tokens.text-dim; font-size: 11px;
+                    text: "Hover or focus to preview · click or Enter to apply"; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+                }
+                if root.harmony-detail != "": Text {
+                    text: root.harmony-detail; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
                 }
             }
             advice-focus := FocusScope {
@@ -399,8 +405,7 @@ export component LiveWheel inherits Rectangle {
             advice-hit := TouchArea {
                 enabled: root.harmony-can-apply;
                 mouse-cursor: pointer;
-                changed has-hover => { root.harmony-hover(self.has-hover); }
-                clicked => { advice-focus.focus(); root.harmony-apply(); }
+                clicked => { root.harmony-apply(); }
             }
         }
         Disclosure { label: "Grading values"; open: root.values-open; reduce-motion: root.reduce-motion; activated => { root.values-open = !root.values-open; } }
