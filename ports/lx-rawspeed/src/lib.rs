@@ -15,6 +15,7 @@ pub mod common;
 mod common_bad_pixels;
 mod common_levels;
 pub mod decoders;
+pub mod dng_opcodes;
 pub mod interpolators;
 pub mod ljpeg;
 pub mod lookup;

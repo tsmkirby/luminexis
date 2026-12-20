@@ -21,3 +21,13 @@
 - Complete the remaining common source equivalents, including DNG opcodes and remaining LUT/spline and utility classes, plus the remaining ADT APIs and mmap semantics.
 - Expand native parity tests across the metadata loader, additional JPEG layouts, special uncompressed packings, parser edge cases and FIFF directory limits. Review error classification where upstream C++ asserts or uses unchecked offsets.
 - Populate the empty family registry through the independent ports. Successful full-file Rust corpus parity remains open. The 99-case corpus result compares the archive and the shipped DLL.
+
+## P4-85b shared-core checkpoint
+
+- Added the stage-independent DNG opcode parser and executor for RawSpeed's nine implemented IDs. Archive comparisons cover integer and float arithmetic, polynomial and table maps, trim bounds, bad-pixel positions, plane and pitch selection, the tested warning messages, and truncated-list error classification. DNG calls it for List1 and only reaches List2 after lossy decode. The vendored DNG decoder has no List3 call site.
+- Added `lookup::SimpleLut`, `lookup::Spline`, inclusive rectangle containment, and borrowed pitched array crops. A native header probe matched both full 65,536-entry spline curves (u16 and binary32), saturated 12-bit LUT reads, and mutated cropped-view samples. The native and Rust probe dumps had the same SHA-256, `a43c84b9cd1ef1b5caa565e6b4c0bf6e0bc763cba90d75bdc84501ccb194925b`.
+- Updated the shared FIFF parser to charge both TIFF trees and the synthesized child to the first root's IFD budget. Six native FIFF boundary cases matched parse success or TIFF-parser rejection.
+- Matched the Windows FileReader open mode and sequential-scan hint. The vendored reader uses owned buffered reads on the target platform. There is no vendored mmap behavior to port.
+- Expanded file-level parity to additional lossless JPEG component layouts, short and partial slices, early-DNG diff-16, all packed integer depths in DNG, and typed rejection fixtures. The DNG gate passed 11 corpus files and 76 synthetic files in both worker settings. See the [DNG result](P4-87-dng-result.md).
+
+Remaining shared work includes utility and ADT APIs beyond those listed, special non-DNG packings, broader camera XML parse-error and malformed-parser parity, and performance. The shared API additions are documented in the [dossier](../ports/rawspeed.md).

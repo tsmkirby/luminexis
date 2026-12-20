@@ -16,7 +16,7 @@ P4-85 targets the entire RawSpeed decoder shipped in darktable 5.6.2. The Rust c
 - `tiff`, `ciff`, and `parsers` implement the container structures, directory limits, maker-note offsets and FIFF strip synthesis. Decoder selection is in `decoders`.
 - `uncompressed` handles fixed bit orders, narrow floats, 8-bit lookup, 12-bit control bytes and left-aligned samples. `ljpeg` handles shared JPEG markers, predictor-one scans and restarts. `interpolators` implements Canon sRAW 4:2:2 and 4:2:0 reconstruction.
 
-The crate uses safe Rust and the cached `roxmltree` dependency. It represents the RawSpeed views with borrowed slices and the image with owned, typed buffers. Pitch is the release build's 16-byte row stride. Rust's typed allocation does not expose an aligned raw pointer. The scalar Rust scaling path reproduces the vendored x86-64 SSE2 arithmetic without calling SIMD intrinsics.
+The crate uses safe Rust, `roxmltree` for camera XML, and `flate2` for DNG zlib streams. It represents the RawSpeed views with borrowed slices and the image with owned, typed buffers. Pitch is the release build's 16-byte row stride. Rust's typed allocation does not expose an aligned raw pointer. The scalar Rust scaling path reproduces the vendored x86-64 SSE2 arithmetic without calling SIMD intrinsics.
 
 ## Reproduce the corpus gate
 
@@ -62,4 +62,31 @@ foreach ($case in 'uncompressed','ljpeg','sraw420','scale') {
 
 ## Open Phase 0 work
 
-The crate is a partial port. Shared equivalents for DNG opcodes, the remaining common LUT/spline and utility classes, and remaining ADT APIs are open. I/O uses an owned file read in place of the C++ mmap path. Exact malformed-input behavior, some FIFF cross-tree resource limits, exhaustive packing coverage, camera XML parse-error parity and shared-path performance remain to be verified. No Rust family decoder is registered yet, so successful corpus decode parity currently applies to the two native paths. See the [task record](../tasks/P4-85-result.md) for the verified checkpoints.
+The crate is a partial port. The DNG family is registered. Remaining utility and ADT equivalents, metadata loader error parity, special unpackers, additional malformed TIFF/JPEG cases, and exhaustive FIFF coverage remain open. See the [shared task record](../tasks/P4-85-result.md) and [DNG task record](../tasks/P4-87-dng-result.md).
+
+## Shared API additions in P4-85b
+
+- `dng_opcodes::DngOpcodes::parse` takes the current `RawImage` and a `ByteStream`. It validates the entire list, tracks the effective crop across TrimBounds, and returns a list for `apply`. The DNG family invokes it for List1. RawSpeed dispatches List2 only for corrected lossy DNG and never invokes List3.
+- `lookup::SimpleLut` builds a clamped-index power-of-two table for widths up to 16. `lookup::Spline` exposes natural cubic segments plus unsigned 16-bit and binary32 curves over the full 16-bit input domain.
+- `adt::Rectangle::contains_inclusive` includes the bottom and right boundaries. `adt::Array2D` exposes stride, contiguous flattening, and borrowed immutable or mutable cropped views. Crops preserve pitch.
+- `io::read_file` opens Windows files with read-only sharing and the sequential-scan hint. Vendored `io/FileReader.cpp:50–129` reads into an owned allocation on both Unix and Windows. The Windows oracle uses `ReadFile`; its source has no mmap path.
+- FIFF now reserves the synthetic child and shares TIFF directory count and depth limits with the embedded second TIFF. Ordinary TIFF entry points and the existing family registration contract remain available.
+
+`oracle/compare_dng.py all` generates the synthetic fixtures under `target/p487`, checks full dumps and typed failures, hashes each input before and after, and records process CPU and wall times. It expects the existing archive executable and a release build of the `compare_image` example.
+
+## P4-85b and P4-87 source trace
+
+References are relative to the vendored `src/librawspeed` directory.
+
+- `common/DngOpcodes.cpp:672` validates the entire big-endian list before constructing operations, then applies setup and pixel mutation sequentially. Codes 4–8 and 10–13 are implemented. Trim changes the coordinates for later operations. Bad-pixel lists refer to uncropped coordinates. Integer offsets use a 65535 binary32 scale, integer gains use a 1024 binary32 scale and round with +512, and polynomial maps build a binary64 table before truncation.
+- `decoders/DngDecoder.cpp:62–366` selects the first eligible compression IFD, establishes CFA phase relative to ActiveArea, and computes nominal tile geometry. `decodeData` and `decodeRawInternal` (lines 369–537) validate sample format, precision and tile spans before handing off to `decompressors/AbstractDngDecompressor.cpp:51–244`. The uncompressed path uses nominal tile row pitch and visible output bounds. Lossless JPEG receives both dimensions and the pre-1.1 diff-16 flag.
+- `DngDecoder.cpp:536–642` applies ActiveArea, default crop and aspect ratio, followed by List1, linearization and black levels. Lossy DNG alone applies List2 after scaling and resets its levels. The vendored decoder never invokes List3. Lines 644 onward resolve WB, D65 matrix, identity and black-level tags.
+- Corpus comparison uses complete dumps at one and eight workers. Synthetic fixtures exercise the operation IDs, list validation, trimmed coordinates, tile boundaries, error stage and sample formats independently of the camera files.
+
+### Shared lookup curve source
+
+`common/SimpleLUT.h:49–65` evaluates the supplied generator once per index and saturates signed indexing to the table width. `common/Spline.h:67–103` computes a natural spline in binary64 using a tridiagonal forward pass and a reverse substitution. `calculateCurve` (lines 145–171) writes all 65,536 entries and writes shared endpoints again from the next segment. Use the original term order, saturate unsigned output before truncation, and carry unclamped values into floating-point output. VC-5 uses the 12-bit LUT for its inverse logarithm.
+
+### FIFF directory budgets
+
+`parsers/FiffParser.cpp:56–114` parses the first TIFF, constructs the synthetic child, and then parses the embedded second TIFF with the first root as parent. The synthetic child consumes a slot before the second root is constructed. In `tiff/TiffIFD.cpp:254–300`, each construction checks its ancestors and counts the attempt before parsing entries. Directory byte-range overlap tracking remains local to each TIFF parse.
