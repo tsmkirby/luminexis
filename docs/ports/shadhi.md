@@ -1,4 +1,4 @@
-# Darktable 5.6.2 shadhi source dossier
+﻿# Darktable 5.6.2 shadhi source dossier
 
 Paths are relative to `spikes/s4_dt_build/src/src`. Kernel paths are relative to `spikes/s4_dt_build/src`. The module processes four-lane Lab with no work ICC/TRC or geometry callbacks. The pipe handles blending separately. [`iop/shadhi.c:120–145,335–351,585–622`]
 
@@ -39,3 +39,86 @@ The CL host uses input dimensions and the same controls, then dispatches to the 
 Tiling uses align=1, overhead=0, overlap=ceilf(4*sigma) (before bilateral grid adjustment). Each factor is 2+max(1,estimated scratch bytes/base); maxbuf=max(1,single buffer/base). Gaussian CPU scratch equals base, CL factor uses two scratch images padded by BLOCKSIZE=64 in each dimension; CL-enabled single-buffer estimate also pads. Bilateral estimates use shared grid sizes. Tiled Gaussian re-seeds IIR state at tile boundaries, so finite halo controls error but cannot remove the theoretical infinite tail. Bilateral crop changes local grid phase and may change effective sigma. CPU per-pixel arithmetic and Gaussian independent lines have no cross-pixel reduction order; bilateral thread count affects splat reduction. [`iop/shadhi.c:585–622`, `common/gaussian.c:25–27,127–154`, `common/bilateral.c:86–136,173–290`, `develop/tiling.c:653–806`]
 
 Use `shadhi-fixtures.json` for the capture plan. Pin shipped CPU and thread count, capture coefficients and each pass before attributing a residual to the mixer. Capture final lane 3 separately from blend/display. The source resolves CPU/CL flag, sign and lane behavior; exact fast-math lowering, exceptional divisions and device/tile residuals remain capture work. No tolerance was measured or changed. [s4 `build/compile_commands.json`, `common/bilateral.c:19–25`]
+
+## Phase 1 implementation and lowering evidence (2026-12-20)
+
+The existing source dossier above was checked against the darktable C sources. The Rust baseline
+and the shipped-object gate are in ports/lx-op-shadhi. The actual v5 introspection default
+is BILATERAL (1); Gaussian is 0. The parameter history decoder accepts v1-v5 little-endian
+blocks of their exact layout. The CPU committed data matches the 44-byte field order.
+
+The oracle driver links the read-only original introspection_shadhi.c.obj, gaussian.c.obj and
+bilateral.c.obj. It sets one OpenMP thread/slice and MXCSR 0x9fc0, uses aligned input and output,
+and provides the allocation and input-format entry points required by the CPU path.
+Unreachable GUI/CL calls abort if reached. All binaries, generated stubs, GIMPLE and captures
+are written to the crate target/cref directory. No compilation takes place in spikes.
+
+The optimized GIMPLE was regenerated using each exact command in the original build's
+compile_commands.json, changing only the output path and adding -fdump-tree-optimized.
+The extracted .text of every reconstruction exactly matched the shipped object:
+
+- Gaussian SHA256 c14c20ff09f6b1bef9fa63269c886ea2acc5868a616fdfa223d1e18dfe39f891.
+- Bilateral SHA256 8e763c584eb4a65965afd04b4a0a4653ca867ede0800dca81c587b4abac6e4f5.
+- Shadhi SHA256 d4e3678cf927b235aef3958a82f62b70af4dfc1c418a65a717533beffea03968.
+
+Reproducible with cref/lowering.py. Key lowerings recovered:
+
+- gaussian.gimple:2413-2555, _compute_gauss_params: order-zero denominator
+  (2*alpha*ema - ema2)+1; regroup a1/a2 products; order-two numerator and denominator
+  use ema cubed and three_ema times (1 +/- ema). The boundary denominator is b1+(b2+1).
+- gaussian.gimple:3130-3237 and 3560-3600, dt_gaussian_blur_4c workers:
+  recurrence is (a0*xc-b1*yp)+(a1*xp-b2*yb), with the analogous reverse pair.
+- introspection_shadhi.gimple:2350-2528, process: percentages multiply by .01f.
+  process._omp_fn.0:454-582 and 1818-1837: normalize L by multiplication, multiply
+  positive L by reciprocal whitepoint, use reciprocal of compress-1 and
+  shadows transform (compress-mask)*reciprocal. Bounded input-L branches use mask
+  or 1-mask directly (1190-1306); chroma factor multiplies reference and correction
+  first, and chroma update multiplies opacity and chroma first (763-783,1434-1451).
+- bilateral.gimple:198-202,330-453: splat complement is (1-coordinate)+integer,
+  form Y contributions with 100 first, multiply by reciprocal of sigma_s squared,
+  then multiply by X weights. slice:877-968: nested trilinear interpolation along
+  X then Y then Z. blur_line:1504-1634: asymmetric grouping at endpoints:
+  center+(near+far) at the outer samples, (center+far)+near one sample in, and
+  (center+near)+far inside. Z derivative uses the source grouping.
+
+The initial 140 synthetic comparisons had 112 failures, then 85 after Gaussian
+lowering, 33 after the mixer grouping, six after bilateral grouping, and zero
+after the bounded-mask branch lowering. Expanded release gate: 436 exact cases,
+all four lanes, zero tolerance. Both normal and FTZ/DAZ oracle modes passed the
+initial finite fixtures. The current oracle uses FTZ/DAZ. Cases cover flat, ramp,
+edge, deterministic noise, signed/out-of-range L, 1x1, 1x9 and 9x1 Gaussian,
+odd and larger sizes, all three Gaussian orders, both algorithms, radius/ROI and
+iscale variations, both strengths' signs, zero strengths, compression, colour
+controls, whitepoint, low approximation, all 64 low-six-bit flag combinations
+and mask flags. Two real photo crops use the existing Leica 512-fit pre-sharpen
+Lab capture and a full-resolution pre-shadhi Lab tap from bench/work/corpus/leica.dng.
+
+Threading uses lx-par for independent Gaussian columns and rows (scratch is
+column-major), pixel mixing and bilateral slicing. The grid splat and blur stay
+serial, preserving the canonical single-slice reference order regardless of
+worker count. Thread-invariance gate compares one and six workers for both
+algorithms and all orders. Darktable's bilateral results at other slice counts
+can differ because its splat sums are regrouped; this is an explicit oracle
+choice requiring owner acceptance before claiming complete darktable parity.
+
+Remaining corner cases: very narrow bilateral grids (where source blur_line
+assumes four samples, even if an adjusted axis has only two or three), invalid
+scale/radius, nonfinite/denormal inputs and the very-small-sigma order-two
+denominator. Rust currently uses safe zero-boundary filtering for short grid
+lines; isolated shipped captures are necessary to decide their valid domain.
+The history test verifies field values and layouts against source and links
+the shipped legacy_params callback for bytewise migration comparison.
+Tiling callbacks and blend integration are outside this standalone process API.
+
+
+### Final gate extension
+
+612 shipped-process cases now pass at zero bit difference, including radius 0.01 (clamped
+to 0.1), radius 0.1, radius 500, preview scale 0.125, scale 2, and order 3 fallback.
+Five cases for order 1/radius 0.1 initially differed in seven subnormal lane-3 values
+each (maximum absolute difference 2e-44). The shipped oracle uses FTZ/DAZ.
+The Rust process and worker bands use scoped MXCSR FTZ/DAZ on x86/x86_64, restoring
+the caller's prior mode on exit. All expanded gates pass; exact subnormal behavior on
+non-x86 is unverified. Sixteen shipped legacy_params captures also match all 48
+migrated bytes and status, size and version. Remaining exceptional case scope is
+recorded in the result file.
