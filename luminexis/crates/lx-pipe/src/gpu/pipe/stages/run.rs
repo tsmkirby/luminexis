@@ -722,6 +722,7 @@ impl GpuPipe {
     ) -> Result<(Vec<f32>, Option<std::time::Duration>, std::time::Duration), crate::gpu::GpuError> {
         use std::time::{Duration, Instant};
         super::super::rgba_bytes(rgba, width, height)?;
+        let setup_start = Instant::now();
         let stage = super::super::build_stage_with_rounding(
             &self.core.device, "lx-grade", include_str!("../../grade.wgsl"),
             "live_grade", &super::rw(&[0, 1, 2], &[1]), true,
@@ -730,11 +731,20 @@ impl GpuPipe {
         let mut output = Vec::with_capacity(rgba.len());
         let mut gpu_total = self.timestamps.as_ref().map(|_| Duration::ZERO);
         let mut longest_wait = Duration::ZERO;
+        let setup = setup_start.elapsed();
+        let mut upload = Duration::ZERO;
+        let mut cpu_encode = Duration::ZERO;
+        let mut submit_wait = Duration::ZERO;
+        let mut timestamp_read = Duration::ZERO;
+        let mut readback = Duration::ZERO;
         for chunk in rgba.chunks(16_384 * 4) {
             let pixels = (chunk.len() / 4) as u32;
             // Full tiles occupy 128x128; the final partial tile is one row.
             let (w, h) = if pixels == 16_384 { (128, 128) } else { (pixels, 1) };
+            let started = Instant::now();
             let (src, dst, bytes, stride) = self.scratch_pair(chunk, w, h)?;
+            upload += started.elapsed();
+            let started = Instant::now();
             let packed = super::super::grade_params(grade, w, h, stride);
             self.core.queue.write_buffer(&params, 0, bytemuck::cast_slice(&packed));
             let group = bind_at(&self.core.device, &stage.layout, &[
@@ -760,18 +770,28 @@ impl GpuPipe {
                 encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
                 encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
             }
+            let command = encoder.finish();
+            cpu_encode += started.elapsed();
             let started = Instant::now();
-            self.core.queue.submit([encoder.finish()]);
+            self.core.queue.submit([command]);
             self.core.wait();
             let waited = started.elapsed();
+            submit_wait += waited;
             longest_wait = longest_wait.max(waited);
+            let started = Instant::now();
             let times = self.read_timestamps(&[super::super::Stage::Grade], 2)?;
+            timestamp_read += started.elapsed();
             let elapsed = times.first().map(|(_, time)| *time);
             gpu_total = gpu_total.zip(elapsed).map(|(total, time)| total + time);
             if elapsed.unwrap_or(waited) >= Duration::from_millis(100) || waited >= Duration::from_millis(100) {
                 return Err(crate::gpu::GpuError::Message("Live grading tile exceeded the 100 ms submission limit".into()));
             }
+            let started = Instant::now();
             output.extend(self.take_scratch(src, dst, bytes, w, h, stride)?);
+            readback += started.elapsed();
+        }
+        if std::env::var_os("LX_GRADE_GPU_PROFILE").is_some() {
+            eprintln!("grade profile: setup {setup:?}, upload preparation {upload:?}, CPU encode {cpu_encode:?}, submit + wait {submit_wait:?}, timestamp read {timestamp_read:?}, pixel readback + copy {readback:?}");
         }
         Ok((output, gpu_total, longest_wait))
     }

@@ -402,3 +402,27 @@ fn portrait_harmony_preserves_face_skin() {
     assert_eq!(Sha256::digest(std::fs::read(path).unwrap()), hash);
 }
 
+
+#[test]
+#[ignore = "explicit headless Live-wheel presentation baseline on a staged RAW"]
+fn live_wheel_presentation_baseline() {
+    use std::time::Instant;
+    let raw = std::path::PathBuf::from(std::env::var_os("LX_GRADE_BENCH_RAW").expect("staged RAW path"));
+    let hash = Sha256::digest(std::fs::read(&raw).unwrap());
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(&raw, WAIT).unwrap();
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_grade_drag(0, 0.3, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.render();
+    for y in [-0.1, -0.2, -0.3, -0.4, -0.5] {
+        let before = h.ui.get_canvas_image();
+        let start = Instant::now();
+        h.ui.invoke_grade_drag(0, 0.3, y);
+        h.wait(WAIT, |h| h.ui.get_canvas_image() != before).unwrap();
+        let frame_ready = start.elapsed();
+        h.render();
+        eprintln!("Live wheel {:?} {:?}: frame ready {frame_ready:?}, software presentation {:?}", h.ctrl.last_frame_info().path, h.ctrl.last_frame_px(), start.elapsed());
+    }
+    assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
+}

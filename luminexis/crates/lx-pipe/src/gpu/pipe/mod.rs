@@ -240,6 +240,7 @@ struct Binds {
     rgbcurve: wgpu::BindGroup,
     basecurve: wgpu::BindGroup,
     agx: wgpu::BindGroup,
+    grade: wgpu::BindGroup,
 }
 
 impl GpuPipe {
@@ -467,7 +468,9 @@ impl GpuPipe {
             }
         }
         work.extend_from_slice(&stages);
-        self.binds = None;
+        if work.first().is_some_and(|stage| *stage < Stage::Agx) {
+            self.binds = None;
+        }
         if let Err(err) = self.prepare_cmte(&work) {
             self.plan.touch(stages[0]);
             return Err(err);
@@ -526,7 +529,10 @@ impl GpuPipe {
             let (part, _) = self.submit(&[Stage::Exposure], &[])?;
             wall += part;
         }
-        self.free_ping();
+        // Keep the tail allocation warm across active wheel edits.
+        if self.grade.is_identity() {
+            self.free_ping();
+        }
         self.finish_cmte();
         let gpu_total = if stage_gpu.is_empty() {
             None
@@ -541,10 +547,10 @@ impl GpuPipe {
             if let Some(at) = work.iter().position(|&stage| stage == Stage::Grade) {
                 let (mut wall, mut times) = self.submit_batch(&work[..at], timed)?;
                 let started = Instant::now();
-                let images = self.images.as_ref().expect("frame");
-                let ping = images.ping.as_ref().expect("mapper output");
-                let group = stages::run::grade_bind(&self.core.device, &self.grade_pipe.layout, ping, &self.grade_buf);
-                let rows = (16_384 / self.width).max(1);
+                let group = &self.binds.as_ref().expect("grade bound").grade;
+                // Bound each submission to 64 former tiles. Even full frames
+                // are broken into short bands, with the existing 100 ms guard.
+                let rows = (1_048_576 / self.width).max(1);
                 let mut params = grade_params(&self.grade, self.width, self.height, self.stride);
                 let mut gpu_time = self.timestamps.as_ref().map(|_| Duration::ZERO);
                 for row in (0..self.height).step_by(rows as usize) {
@@ -565,7 +571,7 @@ impl GpuPipe {
                             label: Some("lx-grade"), timestamp_writes,
                         });
                         pass.set_pipeline(&self.grade_pipe.pipeline);
-                        pass.set_bind_group(0, &group, &[]);
+                        pass.set_bind_group(0, group, &[]);
                         pass.dispatch_workgroups(self.width.div_ceil(16), count, 1);
                     }
                     if let Some(ts) = self.timestamps.as_ref() {
@@ -574,9 +580,13 @@ impl GpuPipe {
                     }
                     let tile_started = Instant::now();
                     self.core.queue.submit([encoder.finish()]);
-                    self.core.wait();
+                    let tile_times = if self.timestamps.is_some() {
+                        self.read_timestamps(&[Stage::Grade], 2)?
+                    } else {
+                        self.core.wait();
+                        Vec::new()
+                    };
                     let waited = tile_started.elapsed();
-                    let tile_times = self.read_timestamps(&[Stage::Grade], 2)?;
                     let elapsed = tile_times.first().map(|(_, duration)| *duration);
                     if elapsed.unwrap_or(waited) >= Duration::from_millis(100) || waited >= Duration::from_millis(100) {
                         return Err(GpuError::Message("Live grading tile exceeded 100 ms".into()));
@@ -602,7 +612,7 @@ impl GpuPipe {
         if work.is_empty() {
             return Ok((Duration::ZERO, Vec::new()));
         }
-        self.write_params();
+        self.write_params(work);
         let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("lx-pipe frame"),
         });
@@ -880,11 +890,27 @@ impl GpuPipe {
         } else { bind_n(&self.core.device, &agx_pipe.layout, &[
             &sigmoid_img, &ping, &self.twins.agx_params,
         ]) };
-        self.binds = Some(Binds { sigmoid, display, colorbalance, rgbcurve, basecurve, agx });
+        let grade = stages::run::grade_bind(&self.core.device, &self.grade_pipe.layout, &ping, &self.grade_buf);
+        self.binds = Some(Binds { sigmoid, display, colorbalance, rgbcurve, basecurve, agx, grade });
         Ok(())
     }
 
-    fn write_params(&self) {
+    fn write_params(&self, work: &[Stage]) {
+        // Wheel edits only replay the mapper and display. Avoid uploading the
+        // unrelated sharpening and color-profile LUTs for those submissions.
+        if work.first().is_some_and(|stage| *stage >= Stage::Agx) {
+            let disp = pack_display(self.width, self.height, self.stride);
+            self.core.queue.write_buffer(&self.disp_buf, 0, bytemuck::bytes_of(&disp));
+            if work.contains(&Stage::Agx) || work.contains(&Stage::Filmic) {
+                let copy = CopyParams { width: self.width, height: self.height, stride: self.stride, pad: 0 };
+                self.core.queue.write_buffer(&self.copy_buf, 0, bytemuck::bytes_of(&copy));
+                self.twins.upload_agx(&self.core.queue, self.width, self.height, self.stride);
+                if let Some(filmic) = &self.filmic {
+                    filmic.upload(&self.core.queue, self.width, self.height, self.stride);
+                }
+            }
+            return;
+        }
         let (black, scale) = black_scale(&self.exposure);
         let exp = ExpParams { black, scale, width: self.width, height: self.height, stride: self.stride, pad: 0 };
         self.core.queue.write_buffer(&self.exp_buf, 0, bytemuck::bytes_of(&exp));
