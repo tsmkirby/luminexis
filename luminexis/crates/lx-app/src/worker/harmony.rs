@@ -74,11 +74,12 @@ impl GreyRamp {
         for range in GradeRange::ALL {
             state.set_grade(range, photo.grade(range));
         }
+        state.set_live_grade(photo.live_grade());
         for id in mixer::IDS {
             state.set_mixer(id, photo.mixer(id));
         }
         self.applier.apply(engine, self.id, &state)?;
-        Ok(encode_frame(&render_at_fit(engine, self.id, RAMP_FIT)?, lut).pixels)
+        Ok(encode_frame(&super::hybrid::render_graded(engine, self.id, &state, RAMP_FIT)?, lut).pixels)
     }
 }
 

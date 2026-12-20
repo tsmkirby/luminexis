@@ -1,4 +1,4 @@
-﻿use lx_app::controller::{control_index, same_edit};
+use lx_app::controller::{control_index, same_edit};
 use lx_app::headless::Headless;
 use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
 use lx_chroma::harmony::{ORDER, analyze_harmony};
@@ -126,7 +126,7 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
     h.ui.invoke_grade_value(0, 2, "-0.5".into());
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    assert_eq!(h.ctrl.state().grade(GradeRange::Shadows).luminance, -0.5);
+    assert_eq!(h.ctrl.state().wheel_request(GradeRange::Shadows).luminance, -0.5);
     h.ui.invoke_grade_reset(0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     assert!(same_edit(&h.ctrl.state(), &original_edit));

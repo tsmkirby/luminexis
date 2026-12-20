@@ -60,6 +60,8 @@ pub enum ProcessOutcome {
     /// instead, exactly as if the module were not swapped. This is the only
     /// fallback to the stock process.
     FallBackToStock,
+    /// Feed the callback's same-size float output to the original module.
+    ContinueWithOutput,
 }
 
 /// Full resolution uses darktable's high-quality export. `Fit` is the early
@@ -737,6 +739,7 @@ unsafe extern "C" fn process_trampoline(
     match panic::catch_unwind(AssertUnwindSafe(run)) {
         Ok(ProcessOutcome::Done) => 0,
         Ok(ProcessOutcome::FallBackToStock) => 1,
+        Ok(ProcessOutcome::ContinueWithOutput) => 2,
         Err(_) => {
             // A panicking op must not leave a half-written buffer behind; the
             // stock process is the only safe result.

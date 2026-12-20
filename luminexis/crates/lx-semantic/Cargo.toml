@@ -8,6 +8,7 @@ description = "Semantic control registry and composition into darktable native p
 
 [dependencies]
 lx-chroma = { path = "../lx-chroma" }
+lx-grade = { path = "../lx-grade" }
 
 [dev-dependencies]
 lx-core = { path = "../lx-core" }

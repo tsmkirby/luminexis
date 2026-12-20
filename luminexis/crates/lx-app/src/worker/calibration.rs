@@ -80,7 +80,16 @@ fn calibration_sweep() {
     let paths = crate::default_paths();
     let eng = Engine::start(paths.runtime, data.join("config"), data.join("cache")).unwrap();
     let lut = EncodeLut::new();
-    let inverse = std::env::var_os("LX_CALIBRATION_INVERSE").is_some();
+    let live = std::env::var_os("LX_CALIBRATION_LIVE").is_some();
+    let step = match std::env::var("LX_CALIBRATION_STEP").as_deref() {
+        Ok("stock") => lx_grade::CalibrationStep::Stock,
+        Ok("hue") => lx_grade::CalibrationStep::Hue,
+        Ok("gain") => lx_grade::CalibrationStep::HueGain,
+        Ok("v1") | Err(_) => lx_grade::CalibrationStep::V1,
+        Ok(value) => panic!("unknown calibration step {value}"),
+    };
+    let training_grid = std::env::var_os("LX_CALIBRATION_TRAINING").is_some();
+    let inverse = live || std::env::var_os("LX_CALIBRATION_INVERSE").is_some();
     let capture_only = std::env::var_os("LX_CALIBRATION_CAPTURE").is_some();
     let refine = std::env::var_os("LX_CALIBRATION_REFINE");
     let profile = std::env::var_os("LX_CALIBRATION_PROFILE").is_some();
@@ -95,6 +104,8 @@ fn calibration_sweep() {
     });
     let csv = if capture_only {
         data.join("capture.csv")
+    } else if live {
+        data.join("live.csv")
     } else if inverse {
         data.join("inverse.csv")
     } else if refine.is_some() {
@@ -113,7 +124,7 @@ fn calibration_sweep() {
         (0..3)
             .flat_map(|range| {
                 (0..360).step_by(15).flat_map(move |hue| {
-                    let hue = f64::from(hue) + if inverse { 7.5 } else { 0.0 };
+                    let hue = f64::from(hue) + if inverse && !training_grid { 7.5 } else { 0.0 };
                     [0.1, 0.25, 0.5, 0.75, 1.0].map(|chroma| (range, hue, chroma))
                 })
             })
@@ -161,7 +172,7 @@ fn calibration_sweep() {
                 }
                 (
                     coordinates(&display),
-                    (path != &ramp && inverse).then(|| wheel_context(&display)),
+                    (path != &ramp && inverse && !live).then(|| wheel_context(&display)),
                 )
             }
             Err(error) if path != &ramp => {
@@ -201,9 +212,21 @@ fn calibration_sweep() {
                 hue,
                 ..baseline.grade(range)
             };
-            let (achieved, clamped) = if inverse {
-                trial.set_wheel_grade(range, grade, context.as_ref());
-                let result = trial.wheel_handles()[handle];
+            let (achieved, clamped) = if live {
+                let mut live_grade = trial.live_grade();
+                live_grade.handles[handle] = lx_grade::Handle {
+                    hue: hue as f32, radius: chroma as f32, luminance: 0.0,
+                };
+                trial.set_live_grade(live_grade);
+                (chroma, false)
+            } else if inverse {
+                let mut requested = lx_semantic::wheel_map::positions(GradeRange::ALL.map(|r| baseline.grade(r)));
+                requested[handle] = grade;
+                let solution = lx_semantic::wheel_map::solve(requested, context.as_ref());
+                for (range, native) in GradeRange::ALL.into_iter().zip(solution.native) {
+                    trial.set_grade(range, native);
+                }
+                let result = solution.handles[handle];
                 (result.grade.chroma, result.clamped)
             } else {
                 trial.set_grade(range, grade);
@@ -211,8 +234,12 @@ fn calibration_sweep() {
             };
             let [s, m, h] = GradeRange::ALL.map(|range| trial.grade(range));
             applier.apply(&eng, id, &trial).unwrap();
-            let shifted =
-                coordinates(&encode_frame(&render_at_fit(&eng, id, bounds).unwrap(), &lut).pixels);
+            let rendered = if live {
+                super::hybrid::render_graded_step(&eng, id, &trial, bounds, step)
+            } else {
+                render_at_fit(&eng, id, bounds)
+            };
+            let shifted = coordinates(&encode_frame(&rendered.unwrap(), &lut).pixels);
             assert_eq!(original.len(), shifted.len(), "Fit sample count changed");
             let mut deltas = [(0, 0.0, 0.0); 3];
             let mut shifts = [[0.0; 2]; TONES];

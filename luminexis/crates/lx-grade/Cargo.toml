@@ -1,0 +1,11 @@
+[package]
+name = "lx-grade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lx-chroma = { path = "../lx-chroma" }
+lx-op-colorbalancergb = { path = "../../../ports/lx-op-colorbalancergb" }
+lx-par = { path = "../../../ports/lx-par" }

@@ -74,3 +74,7 @@ reported leakage), identity at zero, the CPU reference plus WGSL twin (≤ 1e-6)
 wiring and screenshots, and the rules.
 - The stock colorbalancergb module and its exact parity port stay untouched and supported.
 - `lx-grade` is a separate stage, so a darktable-imported colorbalancergb edit still renders exactly.
+
+**Owner decision (2026-12-19): GPU twin ceiling 1e-5 max abs** (as Filmic/AgX), replacing the 1e-6 written for the
+earlier OKLab design; the colorbalancergb maths needs pow and colour-space conversions that the GPU rounds differently.
+The error source must be stated in the result.

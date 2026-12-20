@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Rust pixelpipe ops swapped into darktable's process_plain"
 
 [dependencies]
+lx-grade = { path = "../lx-grade" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
 lx-chroma = { path = "../lx-chroma" }

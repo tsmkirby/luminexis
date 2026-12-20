@@ -2512,6 +2512,7 @@ dependencies = [
  "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-grade",
  "lx-op-exposure",
  "lx-op-sigmoid",
  "lx-pipe",
@@ -2539,6 +2540,15 @@ name = "lx-dtbridge"
 version = "0.1.0"
 dependencies = [
  "lx-core",
+]
+
+[[package]]
+name = "lx-grade"
+version = "0.1.0"
+dependencies = [
+ "lx-chroma",
+ "lx-op-colorbalancergb",
+ "lx-par",
 ]
 
 [[package]]
@@ -2669,6 +2679,7 @@ dependencies = [
  "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-grade",
  "lx-op-agx",
  "lx-op-basecurve",
  "lx-op-channelmixerrgb",
@@ -2697,6 +2708,7 @@ dependencies = [
  "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-grade",
 ]
 
 [[package]]

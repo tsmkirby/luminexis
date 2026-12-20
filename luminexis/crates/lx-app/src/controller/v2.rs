@@ -22,7 +22,6 @@ pub(super) struct Shell {
     pub(super) analysed: Weak<crate::worker::PhotoFrame>,
     pub live_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub before_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    pub(super) wheel_context: Option<Arc<lx_semantic::wheel_map::Context>>,
     range: Option<(i32, usize, u64)>,
     drag: Option<StripDrag>,
     colour_drag: Option<ColourDrag>,
@@ -308,7 +307,9 @@ impl Controller {
                 if grade.chroma > 0.0 {
                     grade.hue = x.atan2(-y).to_degrees().rem_euclid(360.0);
                 }
-                i.state.set_wheel_grade(range, grade, i.shell.wheel_context.as_deref());
+                let context = i.shell.before_pixels.as_ref().or(i.shell.live_pixels.as_ref())
+                    .map(crate::instruments::wheel_context);
+                i.state.set_wheel_grade_with_context(range, grade, context.as_ref());
                 drop(inner);
                 c.sync_render(false, Instant::now());
                 c.show_all();
@@ -328,8 +329,7 @@ impl Controller {
         let c = self.clone();
         ui.on_grade_reset(move |idx| {
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
-                c.edit(|s| s.reset_wheel_grade(range, context.as_deref()));
+                c.edit(|s| s.reset_wheel_grade(range));
             }
         });
         let c = self.clone();
@@ -338,12 +338,16 @@ impl Controller {
                 GradeRange::ALL.get(idx as usize),
                 text.trim().parse::<f64>(),
             ) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
+                let context = {
+                    let i = c.inner.borrow();
+                    i.shell.before_pixels.as_ref().or(i.shell.live_pixels.as_ref())
+                        .map(crate::instruments::wheel_context)
+                };
                 c.edit(|s| {
                     if field == 2 {
-                        let mut g = s.grade(range);
+                        let mut g = s.wheel_request(range);
                         g.luminance = value;
-                        s.set_grade(range, g);
+                        s.set_wheel_grade_with_context(range, g, context.as_ref());
                     } else {
                         let mut g = s.wheel_request(range);
                         if field == 0 {
@@ -351,7 +355,7 @@ impl Controller {
                         } else {
                             g.chroma = value.clamp(0.0, 1.0);
                         }
-                        s.set_wheel_grade(range, g, context.as_deref());
+                        s.set_wheel_grade_with_context(range, g, context.as_ref());
                     }
                 });
             }
@@ -360,17 +364,21 @@ impl Controller {
         let c = self.clone();
         ui.on_grade_nudge(move |idx, dx, dy, luminance| {
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
+                let context = {
+                    let i = c.inner.borrow();
+                    i.shell.before_pixels.as_ref().or(i.shell.live_pixels.as_ref())
+                        .map(crate::instruments::wheel_context)
+                };
                 c.edit(|s| {
                     if luminance {
-                        let mut g = s.grade(range);
+                        let mut g = s.wheel_request(range);
                         g.luminance += f64::from(dy) * 0.01;
-                        s.set_grade(range, g);
+                        s.set_wheel_grade_with_context(range, g, context.as_ref());
                     } else {
                         let mut g = s.wheel_request(range);
                         g.hue = (g.hue + f64::from(dx)).rem_euclid(360.0);
                         g.chroma = (g.chroma + f64::from(dy) * 0.01).clamp(0.0, 1.0);
-                        s.set_wheel_grade(range, g, context.as_deref());
+                        s.set_wheel_grade_with_context(range, g, context.as_ref());
                     }
                 });
             }

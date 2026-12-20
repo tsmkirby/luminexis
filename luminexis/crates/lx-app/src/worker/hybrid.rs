@@ -4,13 +4,14 @@ use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
 use lx_core::ImageF32;
-use lx_dtbridge::{Engine, ImageId, RenderSize};
+use lx_dtbridge::{Engine, ImageId, ProcessOutcome, RenderSize};
 use lx_op_exposure::Data as Exposure;
 use lx_op_sigmoid::{Data as Sigmoid, Params as SigmoidParams};
 use lx_pipe::gpu::{ErrorStats, GpuPipe, compare_display};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState, WbPreset};
 use slint::SharedPixelBuffer;
 use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// The inspector samples linear values. On the GPU path, evaluate the CPU twins
@@ -141,7 +142,7 @@ impl Hybrid {
     ) -> Result<Frame, String> {
         let start = Instant::now();
         let mut bridge = None;
-        if self.enabled {
+        if self.enabled && state.live_grade().is_identity() {
             let history = engine.history(id).map_err(|err| err.to_string())?;
             let enabled = enabled_modules(&history);
             let flip = engine
@@ -204,7 +205,7 @@ impl Hybrid {
         }
         let image = match bridge {
             Some(image) => image,
-            None => render_at_fit(engine, id, fit)?,
+            None => render_graded(engine, id, state, fit)?,
         };
         let encoded = encode_frame(&image, lut);
         Ok(Frame {
@@ -286,6 +287,53 @@ impl Hybrid {
             info: self.info(RenderPath::Gpu, bytes.len() as u64),
         })
     }
+}
+
+/// Insert Live grading at the first active stage after color balance. The
+/// bridge continues with the original module and owns the remainder of the pipe.
+pub(super) fn render_graded(
+    engine: &Engine,
+    id: ImageId,
+    state: &SemanticState,
+    fit: FitBounds,
+) -> Result<ImageF32, String> {
+    render_graded_step(engine, id, state, fit, lx_grade::CalibrationStep::V1)
+}
+
+pub(super) fn render_graded_step(
+    engine: &Engine,
+    id: ImageId,
+    state: &SemanticState,
+    fit: FitBounds,
+    step: lx_grade::CalibrationStep,
+) -> Result<ImageF32, String> {
+    let grade = state.live_grade();
+    if grade.is_identity() {
+        return render_at_fit(engine, id, fit);
+    }
+    let history = engine.history(id).map_err(|error| error.to_string())?;
+    let enabled = enabled_modules(&history);
+    let anchor = ["rgbcurve", "rgblevels", state.character().module()]
+        .into_iter()
+        .find(|module| enabled.contains(module))
+        .ok_or("no enabled bridge stage after Live grading")?;
+    let applied = Arc::new(AtomicBool::new(false));
+    let called = applied.clone();
+    engine.swap_process(anchor, Box::new(move |args| {
+        if args.channels != 4 || args.roi_in != args.roi_out || args.input.is_empty() {
+            return ProcessOutcome::FallBackToStock;
+        }
+        lx_grade::process_calibration(args.input, args.output, &grade, step);
+        called.store(true, Ordering::Relaxed);
+        ProcessOutcome::ContinueWithOutput
+    })).map_err(|error| error.to_string())?;
+    let result = render_at_fit(engine, id, fit);
+    engine.unswap_process(anchor).map_err(|error| error.to_string())?;
+    let image = result?;
+    if !applied.load(Ordering::Relaxed) {
+        return Err(format!("Live grading stage did not process the input to {anchor}"));
+    }
+    Ok(image)
 }
 
 fn enabled_modules(history: &str) -> Vec<&str> {

@@ -279,6 +279,7 @@ pub struct SemanticState {
     mixer: [f64; mixer::COUNT],
     grades: [Option<Grade>; 3],
     wheel: Option<wheel_map::WheelEdit>,
+    live: Option<grading::LiveGrade>,
     character: RenderingCharacter,
     loaded_character: RenderingCharacter,
     rendering: BTreeMap<&'static str, f64>,
@@ -296,7 +297,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
-            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, character: RenderingCharacter::default(),
+            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
             baseline: Baseline::default(), version: 0,
@@ -428,6 +429,7 @@ impl SemanticState {
         }
         self.set_preset(WbPreset::AsShot);
         for range in GradeRange::ALL { self.reset_grade(range); }
+        self.set_live_grade(Default::default());
     }
     pub fn is_neutral(&self) -> bool {
         ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)

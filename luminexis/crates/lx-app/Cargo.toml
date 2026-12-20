@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 lx-chroma = { path = "../lx-chroma" }
+lx-grade = { path = "../lx-grade" }
 lx-core = { path = "../lx-core" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
