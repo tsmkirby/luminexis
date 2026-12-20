@@ -1,10 +1,10 @@
-# LUMINEXIS — engineering status
+# LUMINEXIS â€” engineering status
 
 This page holds the detailed engineering status that used to live in the README: how closely each ported module matches
 darktable, how fast it runs, and what remains. The README gives the short version.
 
 **Reference:** darktable 5.6.2 (the shipped Windows build). **Test machine:** i9-13900K, RTX 4090.
-**Timing image:** Leica M10 at full resolution (5976×3984) unless noted. Times are milliseconds, median of several runs.
+**Timing image:** Leica M10 at full resolution (5976Ã—3984) unless noted. Times are milliseconds, median of several runs.
 
 ## What "parity" means
 
@@ -18,27 +18,28 @@ A module is at parity when it meets all four of these:
 
 | Module | Exact on the CPU | GPU version | Speed vs darktable's best |
 |---|---|---|---|
-| exposure, sharpen, sigmoid | bit-exact | ✔ | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
-| rawprepare, temperature | bit-exact | ✔ bit-exact | 0.58 / 0.34 vs 4 / 3 |
-| colorin (matrix and ICC paths) | bit-exact | ✔ matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |
+| exposure, sharpen, sigmoid | bit-exact | âœ” | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
+| rawprepare, temperature | bit-exact | âœ” bit-exact | 0.58 / 0.34 vs 4 / 3 |
+| colorin (matrix and ICC paths) | bit-exact | âœ” matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |
 | colorout (matrix, LUT, ICC, soft proof, gamut check) | bit-exact | display encode | ICC lookup-table path 149 vs 167 |
-| AgX | bit-exact (one case undefined in darktable) | ✔ | 0.81 vs 17 |
-| channelmixerrgb | bit-exact | ✔ | 18.2 vs 35 |
-| colorbalancergb | bit-exact | ✔ | 0.8 vs 18 |
-| rgbcurve | bit-exact | ✔ | 0.8 |
-| colorequal | bit-exact | ✔ | 87.6 vs 297 |
-| Filmic rgb (incl. highlight reconstruction) | bit-exact | ✔ | 7.1 vs 22; reconstruction 158 vs 365 |
-| Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | ✔ | 0.7 vs 18; fusion 19.7 vs 152 |
-| toneequal | bit-exact, native Rust | ✔ bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
-| highlights (all seven modes) | bit-exact | ✔ | opposed (default) 7.3 vs 9; clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
-| RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
-| flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
-| finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
-| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
+| AgX | bit-exact (one case undefined in darktable) | âœ” | 0.81 vs 17 |
+| channelmixerrgb | bit-exact | âœ” | 18.2 vs 35 |
+| colorbalancergb | bit-exact | âœ” | 0.8 vs 18 |
+| rgbcurve | bit-exact | âœ” | 0.8 |
+| colorequal | bit-exact | âœ” | 87.6 vs 297 |
+| Filmic rgb (incl. highlight reconstruction) | bit-exact | âœ” | 7.1 vs 22; reconstruction 158 vs 365 |
+| Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | âœ” | 0.7 vs 18; fusion 19.7 vs 152 |
+| toneequal | bit-exact, native Rust | âœ” bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
+| highlights (all seven modes) | bit-exact | âœ” | opposed (default) 7.3 vs 9; clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
+| RCD demosaic | bit-exact | âœ” bit-exact | 19.3 vs 43 |
+| flip, crop, gamma | bit-exact | âœ” bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
+| finalscale (4 resampling filters) | bit-exact | âœ” bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
+| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | âœ” every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
 | lensfun 0.3.4 library (foundation for lens correction) | bit-exact vs the shipped DLL (full database, every model) | n/a (library) | geometry + subpixel at 1080p 14.9 vs 27.3 (DLL) |
-| lens correction (lensfun, embedded metadata, manual vignette) | bit-exact (incl. native reading of camera correction data) | ✔ (embedded and vignette bit-exact; lensfun within 1e-5) | CPU 32 threads: 247 vs 255 (Nikon), 406 vs 563 (X-T5), 755 vs 881 (61 MP Sony); runs in the native pipeline |
-| local contrast (local Laplacian, bilateral) | bit-exact | ✔ bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
-| shadows and highlights (Gaussian, bilateral) | bit-exact | ✔ bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
+| lens correction (lensfun, embedded metadata, manual vignette) | bit-exact (incl. native reading of camera correction data) | âœ” (embedded and vignette bit-exact; lensfun within 1e-5) | CPU 32 threads: 247 vs 255 (Nikon), 406 vs 563 (X-T5), 755 vs 881 (61 MP Sony); runs in the native pipeline |
+| RAW decoding: rawspeed (darktable's own decoder) | in progress: DNG, Nikon, Canon CR2/CRW, Fujifilm, Panasonic/Leica, Sony/Minolta exact on every corpus file (pixels and metadata); wave 2 (Olympus, Pentax, Samsung/Phase One/Leaf, Kodak/Hasselblad/Epson/Sinar, CHDK headerless) next; lossy DNG open | n/a | single-threaded for now: 1.2-6.5x darktable's CPU time |
+| local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
+| shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
 
 Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -73,8 +74,8 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   test process. It has been seen in the Library, panel-restart, screenshot and semantic-bridge tests. Two real causes
   were fixed (concurrent darktable initialisation, and offscreen windows keeping render workers alive), which made it
   rarer but did not remove it. Reruns pass; the root cause is still open.
-- **Slow "no advice" searches:** advice appears 0.4–0.8 s after opening a photo, including the first photo after
-  launch. When a chosen relationship has no safe suggestion, the search can still take 1.7–2.1 s to conclude that
+- **Slow "no advice" searches:** advice appears 0.4â€“0.8 s after opening a photo, including the first photo after
+  launch. When a chosen relationship has no safe suggestion, the search can still take 1.7â€“2.1 s to conclude that
   (Leica M10 with Square), because each rejected candidate is rendered and measured.
 
 - **Edit history save queue:** saves are written in the background (0.7 ms each). If the app is killed while several
