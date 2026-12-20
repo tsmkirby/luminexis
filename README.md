@@ -181,6 +181,14 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
     before → after, previewed on hover and applied on click.
 
 **In the Slint app** (`lx-app`): the v2 shell, stage 2 (P5-05, verified by DeepSeek P5-05v):
+- **Reorderable inspector (P5-15, owner requirement):**
+  - drag any module card (Light, Colour, Rendering, Detail, Optics) by its handle, or press Alt+↑/↓;
+  - the order and the collapsed state persist across restarts;
+  - the Live wheel stays pinned at the top;
+  - reordering is presentation only, and the render stays bit-identical;
+  - dragging takes 1.2–2.8 ms p95 per frame.
+
+  ![Inspector cards reordered by the user, kept after a restart](docs/readme/panels-restarted.png)
 - **Added:** hover markers on the strips; Touch sample (3×3 default) in Settings; 344 px side columns; centred stage
   controls on wide screens; and the camera title.
 - **Photo area:** 48% of a 1920×1080 window, 56% at 3440×1440.
