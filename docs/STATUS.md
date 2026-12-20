@@ -1,0 +1,73 @@
+# LUMINEXIS — engineering status
+
+This page holds the detailed engineering status that used to live in the README: how closely each ported module matches
+darktable, how fast it runs, and what remains. The README gives the short version.
+
+**Reference:** darktable 5.6.2 (the shipped Windows build). **Test machine:** i9-13900K, RTX 4090.
+**Timing image:** Leica M10 at full resolution (5976×3984) unless noted. Times are milliseconds, median of several runs.
+
+## What "parity" means
+
+A module is at parity when it meets all four of these:
+1. its output is **identical** to darktable's shipped build (bit for bit, wherever darktable's own output is defined);
+2. it gives identical output **at any thread count**;
+3. it has a **GPU version** inside an agreed accuracy limit;
+4. it runs **at least as fast as darktable at its best** (OpenCL where darktable has it).
+
+## Module status
+
+| Module | Exact on the CPU | GPU version | Speed vs darktable's best |
+|---|---|---|---|
+| exposure, sharpen, sigmoid | bit-exact | ✔ | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
+| rawprepare, temperature | bit-exact | ✔ bit-exact | 0.58 / 0.34 vs 4 / 3 |
+| colorin (matrix and ICC paths) | bit-exact | ✔ matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |
+| colorout (matrix, LUT, ICC, soft proof, gamut check) | bit-exact | display encode | ICC lookup-table path 149 vs 167 |
+| AgX | bit-exact (one case undefined in darktable) | ✔ | 0.81 vs 17 |
+| channelmixerrgb | bit-exact | ✔ | 18.2 vs 35 |
+| colorbalancergb | bit-exact | ✔ | 0.8 vs 18 |
+| rgbcurve | bit-exact | ✔ | 0.8 |
+| colorequal | bit-exact | ✔ | 87.6 vs 297 |
+| Filmic rgb (incl. highlight reconstruction) | bit-exact | ✔ | 7.1 vs 22; reconstruction 158 vs 365 |
+| Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | ✔ | 0.7 vs 18; fusion 19.7 vs 152 |
+| toneequal | bit-exact, native Rust | ✔ bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
+| highlights (all seven modes) | bit-exact | ✔ | clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
+| RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
+| flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
+| finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | faster except Lanczos3 at 61 MP |
+
+Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
+
+**Notes on darktable's own behaviour found while porting:**
+- **Undefined cases:** a few darktable cases are undefined. For example, Base curve with two curve nodes at the same
+  x reads an unwritten table. These cases are documented and excluded with evidence.
+- **Thread-count dependence:** darktable's Base curve exposure fusion and toneequal's zero-feathering case depend on
+  how many threads darktable used. The ports reproduce darktable's 32-thread results.
+- **A race:** darktable's multi-threaded highlight segmentation recovery has a data race. The port matches its
+  deterministic single-thread result.
+
+## Open items
+
+- **Speed:**
+  - finalscale with Lanczos3 at 61 MP (36.9 ms vs 9 ms);
+  - highlights "opposed" at the default threshold (14.8 ms vs 9 ms).
+  - Both are being optimised.
+- **Soft proofing:** it is exact, but takes about 390 ms on the CPU. A GPU preview path is planned for interactive
+  use.
+- **X-Trans demosaic:** not yet ported. Fujifilm X-Trans files need it.
+
+## The one C dependency
+
+`luminexis/crates/lx-cms` wraps Little CMS 2.20 (the version darktable uses) for ICC colour management: lookup-table
+profiles, black-point compensation, soft proofing and gamut checking.
+- It is the only C library in the editor.
+- A pure-Rust replacement is planned.
+
+## How exactness is achieved
+
+See `docs/PORTING.md`:
+- Every module is ported from darktable's source and checked against the **shipped** darktable binary.
+- Where darktable's compiler reorders arithmetic or uses vector and approximate instructions, the port reproduces
+  that from evidence (disassembly, compiler dumps, hardware tables).
+
+The efficiency baseline is in `docs/bench/BASELINE.md`. Per-module dossiers are in `docs/ports/`, and task records in
+`docs/tasks/`.
