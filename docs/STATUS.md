@@ -35,8 +35,8 @@ A module is at parity when it meets all four of these:
 | flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
 | finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
 | X-Trans demosaic: Markesteijn 1-pass | bit-exact (43 fixtures incl. a real X-T5 crop) | not yet | not yet measured; 3-pass, VNG and FDC still to port |
-| local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU 460 vs 309 (darktable CPU) and 82 (OpenCL); bilateral 210 vs 65 / 34 |
-| shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral 317 vs 136 / 56 |
+| local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU 460 vs 309 (darktable CPU) and 82 (OpenCL); bilateral **31** vs 65 / 34 |
+| shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral **52** vs 136 / 56 |
 
 Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -57,8 +57,8 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   use.
 - **X-Trans demosaic:** Markesteijn 1-pass (darktable's default) is exact on the CPU. The 3-pass, VNG and FDC modes,
   the pipeline integration and the GPU version remain.
-- **Local contrast and shadows and highlights:** exact on the CPU, but not yet at speed parity. Both bilateral modes
-  use darktable's bilateral grid, which runs on a single thread in the port; one fix speeds up both modules. GPU
+- **Local contrast and shadows and highlights:** exact on the CPU. Both bilateral modes now share one parallel grid
+  (`ports/lx-bilateral-grid`) and beat darktable's CPU. Local Laplacian is still slower than darktable's CPU, and GPU
   versions are needed to match darktable's OpenCL times.
 - **Port reference data:** the new ports' generated oracle data lives in each crate's ignored `target/` folder rather
   than the shared `ports/fixtures` store used by the earlier ports.
