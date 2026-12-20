@@ -22,6 +22,11 @@ pub use native::NativeOptions;
 
 pub use rawside::RawBench;
 mod stages;
+mod shadhi;
+mod bilateral_grid;
+mod native_lab;
+mod local_laplacian;
+mod soft_proof;
 mod filmic;
 mod filmic_recon;
 
@@ -265,6 +270,12 @@ pub struct GpuPipe {
     native_display: Option<native::NativeDisplay>,
     native_running: bool,
     native_colorout: Option<StagePipe>,
+    shadhi_gaussian: shadhi::GaussianPipelines,
+    bilateral_grid: bilateral_grid::Pipelines,
+    native_lab: native_lab::Pipelines,
+    local_laplacian: local_laplacian::Pipelines,
+    soft_proof: soft_proof::State,
+    native_scaled: Option<native::NativeDisplay>,
     cmte: cmte::CmTe,
     tone_scratch: Option<cmte::ToneScratch>,
     luma_cut: f32,
@@ -402,6 +413,12 @@ impl GpuPipe {
             native_display: None,
             native_running: false,
             native_colorout: None,
+            shadhi_gaussian: Default::default(),
+            bilateral_grid: Default::default(),
+            native_lab: Default::default(),
+            local_laplacian: Default::default(),
+            soft_proof: Default::default(),
+            native_scaled: None,
             cmte,
             tone_scratch: None,
             luma_cut: luma_cut(),
@@ -528,10 +545,10 @@ impl GpuPipe {
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
         if self.native.is_some() { return self.run_native(); }
-        self.run_graph()
+        self.run_graph(false)
     }
 
-    fn run_graph(&mut self) -> Result<RunReport, GpuError> {
+    fn run_graph(&mut self, defer_grade: bool) -> Result<RunReport, GpuError> {
         if self.images.is_none() {
             return Err(GpuError::Message("upload a working image before running".into()));
         }
@@ -561,6 +578,9 @@ impl GpuPipe {
             }
         }
         work.extend_from_slice(&stages);
+        if defer_grade {
+            work.retain(|stage| *stage != Stage::Grade);
+        }
         if work.contains(&Stage::Agx) && self.filmic.is_none() && self.twins.live[stages::LIVE_AGX] && self.twins.agx_precise {
             if let Err(err) = self.require_f64("agx") {
                 self.plan.touch(stages[0]);
@@ -1225,7 +1245,7 @@ impl GpuPipe {
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Grade => unreachable!(),
-            Stage::Demosaic | Stage::Flip | Stage::Crop | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
+            Stage::Demosaic | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),

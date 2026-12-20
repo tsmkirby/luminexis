@@ -248,9 +248,10 @@ struct Applier {
     added: Vec<(&'static str, Option<bool>)>,
     loaded_enabled: Vec<&'static str>,
     active_mapper: Option<RenderingCharacter>,
+    loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 3] = ["toneequal", "colorbalancergb", "colorequal"];
+const ADDED_MODULES: [&str; 4] = ["toneequal", "colorbalancergb", "colorequal", "shadhi"];
 
 impl Applier {
     fn prepare(eng: &Engine, id: ImageId) -> Result<(Self, SemanticState), String> {
@@ -280,15 +281,29 @@ impl Applier {
         let mut baseline = SemanticState::default();
         baseline.capture_character(active);
         baseline.capture_baseline(|m, f| eng.get_param(id, m, f).ok());
+        let loaded_shadhi = if enabled("shadhi") {
+            let original = |field| eng.get_param(id, "shadhi", field).map_err(|error| error.to_string());
+            Some([original("shadows")?, original("highlights")?])
+        } else {
+            None
+        };
         Ok((Self {
             active_mapper: Some(active),
             loaded_enabled: ADDED_MODULES.into_iter().filter(|m| enabled(m)).collect(),
+            loaded_shadhi,
             ..Self::default()
         }, baseline))
     }
 
     fn apply(&mut self, eng: &Engine, id: ImageId, st: &SemanticState) -> Result<(), String> {
-        let req = st.required_modules();
+        let strengths = [st.get(ControlId::Shadows), st.get(ControlId::Highlights)];
+        let shadhi_active = strengths != [0.0; 2];
+        // Preserve the existing Blacks and Whites bands, with Shadows and
+        // Highlights owned by the display-referred module on this path.
+        let mut regular = st.clone();
+        regular.set(ControlId::Shadows, 0.0);
+        regular.set(ControlId::Highlights, 0.0);
+        let req = regular.required_modules();
         if self.active_mapper != Some(st.character()) {
             // Clear the cache before editing so a partial failure can be retried.
             self.active_mapper = None;
@@ -303,7 +318,7 @@ impl Applier {
             if self.loaded_enabled.contains(&m) {
                 continue;
             }
-            let enable = req.contains(&m);
+            let enable = req.contains(&m) || (m == "shadhi" && shadhi_active);
             if let Some((_, enabled)) = self.added.iter_mut().find(|(module, _)| *module == m) {
                 if *enabled != Some(enable) {
                     *enabled = None;
@@ -317,7 +332,16 @@ impl Applier {
                 self.added.last_mut().expect("added module").1 = Some(true);
             }
         }
-        for w in st.compose_restoring(&mut self.applied) {
+        let mut writes = regular.compose_restoring(&mut self.applied);
+        if shadhi_active || (self.loaded_shadhi.is_some() && self.written.iter().any(|w| w.module == "shadhi")) {
+            let baseline = self.loaded_shadhi.unwrap_or([0.0; 2]);
+            writes.extend(["shadows", "highlights"].into_iter().enumerate().map(|(i, field)| {
+                lx_semantic::NativeWrite {
+                    module: "shadhi", field, value: (baseline[i] + strengths[i]).clamp(-100.0, 100.0),
+                }
+            }));
+        }
+        for w in writes {
             let previous = self.written.iter().position(|old| old.module == w.module && old.field == w.field);
             if previous.is_some_and(|index| self.written[index].value == w.value) {
                 continue;

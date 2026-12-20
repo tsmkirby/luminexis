@@ -10,7 +10,7 @@ pub enum Mode {
     LocalLaplacian = 1,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Params {
     pub mode: Mode,

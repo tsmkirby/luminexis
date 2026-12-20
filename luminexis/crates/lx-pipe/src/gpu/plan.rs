@@ -36,6 +36,8 @@ pub enum Stage {
     Sigmoid,
     Agx,
     Filmic,
+    ShadowsHighlights,
+    LocalContrast,
     Grade,
     Finalscale,
     ColorOut,
@@ -65,12 +67,12 @@ impl Stage {
     ];
 
     /// Native RAW graph order. ALL remains the compatible pre-exposure RGBA suffix.
-    pub const NATIVE_ALL: [Stage; 23] = [
+    pub const NATIVE_ALL: [Stage; 25] = [
         Stage::RawPrepare, Stage::Temperature, Stage::Highlights, Stage::Demosaic,
         Stage::Flip, Stage::Exposure, Stage::ToneEqual, Stage::Crop, Stage::ColorIn,
         Stage::ChannelMixerRgb, Stage::Sharpen, Stage::ColorEqual, Stage::ColorBalanceRgb,
         Stage::RgbCurve, Stage::BaseCurve, Stage::Sigmoid, Stage::Agx, Stage::Filmic,
-        Stage::Grade, Stage::Finalscale, Stage::ColorOut, Stage::Gamma, Stage::Display,
+        Stage::ShadowsHighlights, Stage::LocalContrast, Stage::Grade, Stage::Finalscale, Stage::ColorOut, Stage::Gamma, Stage::Display,
     ];
 
     pub fn name(self) -> &'static str {
@@ -93,6 +95,8 @@ impl Stage {
             Stage::Sigmoid => "sigmoid",
             Stage::Agx => "agx",
             Stage::Filmic => "filmicrgb",
+            Stage::ShadowsHighlights => "shadhi",
+            Stage::LocalContrast => "bilat",
             Stage::Grade => "lx-grade",
             Stage::Finalscale => "finalscale",
             Stage::ColorOut => "colorout",
@@ -122,6 +126,8 @@ impl Stage {
             Stage::Sigmoid => 45.3,
             Stage::Agx => 45.5,
             Stage::Filmic => 46.0,
+            Stage::ShadowsHighlights => 50.0,
+            Stage::LocalContrast => 54.0,
             Stage::Grade => 68.0,
             Stage::Finalscale => 69.0,
             Stage::ColorOut => 70.0,
@@ -148,7 +154,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
+            Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
         }
     }
 

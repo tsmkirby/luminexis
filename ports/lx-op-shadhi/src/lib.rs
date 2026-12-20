@@ -3,6 +3,8 @@
 
 mod gaussian;
 
+pub use gaussian::{Coefficients as GaussianCoefficients, coefficients as gaussian_coefficients};
+
 use lx_bilateral_grid::{FloatMode, Grid, Oracle};
 
 pub const GAUSSIAN: i32 = 0;

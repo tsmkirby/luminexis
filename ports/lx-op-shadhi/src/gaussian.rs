@@ -1,17 +1,18 @@
 use super::{clamp, FloatMode};
 
-struct Coefficients {
-    a0: f32,
-    a1: f32,
-    a2: f32,
-    a3: f32,
-    b1: f32,
-    b2: f32,
-    coefp: f32,
-    coefn: f32,
+/// Coefficients for the forward and reverse second-order Gaussian recurrences.
+pub struct Coefficients {
+    pub a0: f32,
+    pub a1: f32,
+    pub a2: f32,
+    pub a3: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub coefp: f32,
+    pub coefn: f32,
 }
 
-fn coefficients(sigma: f32, order: i32) -> Coefficients {
+pub fn coefficients(sigma: f32, order: i32) -> Coefficients {
     let alpha = 1.695f32 / sigma;
     let e = (-alpha).exp();
     let e2 = (-2.0 * alpha).exp();

@@ -10,6 +10,7 @@ description = "Rust pixelpipe ops swapped into darktable's process_plain"
 lx-grade = { path = "../lx-grade" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
+lx-cms = { path = "../lx-cms" }
 lx-chroma = { path = "../lx-chroma" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
@@ -24,8 +25,11 @@ lx-op-rawprepare = { path = "../../../ports/lx-op-rawprepare" }
 lx-op-temperature = { path = "../../../ports/lx-op-temperature" }
 lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
 lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
+lx-op-colorout = { path = "../../../ports/lx-op-colorout" }
 lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
 lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
+lx-op-shadhi = { path = "../../../ports/lx-op-shadhi" }
+lx-op-bilat = { path = "../../../ports/lx-op-bilat" }
 lx-op-crop = { path = "../../../ports/lx-op-crop" }
 lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }

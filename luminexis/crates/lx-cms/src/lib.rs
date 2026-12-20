@@ -2,6 +2,9 @@
 use lcms2_sys as ffi;
 use std::{fmt, fs::File, io::Read, path::Path, ptr, sync::Arc};
 
+mod preview;
+pub use preview::{PreviewCurve, PreviewStage, PreviewTables};
+
 pub const MAX_PROFILE_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -12,6 +15,7 @@ pub enum Error {
     Context,
     Transform,
     BufferSize,
+    UnsupportedPreview,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
