@@ -11,7 +11,9 @@ SHIPPED = pathlib.Path('C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/lib/darktable/
 
 
 def run(tool, *args):
-    return subprocess.run([str(BIN / (tool + '.exe')), *map(str,args)], check=True, capture_output=True, text=True, timeout=120).stdout
+    env = dict(os.environ, PATH=str(BIN) + ';' + os.environ['PATH'])
+    subprocess.run([str(BIN / (tool + '.exe')), *map(str, args)], check=True,
+                   env=env, timeout=120)
 
 
 def main():
@@ -20,7 +22,10 @@ def main():
     digest = hashlib.sha256(SHIPPED.read_bytes()).hexdigest()
     assert digest == '8ec2cda53b0c0d330875a8c6f56c15198cd03caf074a0e86626954afc76822b0', 'unexpected shipped demosaic object'
     print('shipped object sha256:', digest)
-    run('objcopy', '--globalize-symbol=xtrans_markesteijn_interpolate._omp_fn.0', '--globalize-symbol=_vng_lininterpolate', SHIPPED, obj)
+    run('objcopy', '--globalize-symbol=xtrans_markesteijn_interpolate._omp_fn.0',
+        '--globalize-symbol=xtrans_fdc_interpolate._omp_fn.0',
+        '--globalize-symbol=_vng_lininterpolate', '--globalize-symbol=vng_interpolate',
+        SHIPPED, obj)
     # Reuse RCD's generated binding list. Its dummy dt_iop_image_copy is replaced
     # by the real memcpy in our driver. The worker's other dependencies are CRT/OMP.
     source = (D.parent.parent / 'lx-op-demosaic-rcd/cref/shipped_stubs.c').read_text()

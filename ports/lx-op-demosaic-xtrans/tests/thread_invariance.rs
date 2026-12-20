@@ -1,4 +1,4 @@
-use lx_op_demosaic_xtrans::{markesteijn_1pass, XTrans};
+use lx_op_demosaic_xtrans::{markesteijn_1pass, markesteijn_3pass, vng, XTrans};
 
 #[test]
 fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
@@ -26,25 +26,35 @@ fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
             v
         })
         .collect();
-    let run = |threads: &str| {
-        std::env::set_var("LX_THREADS", threads);
-        let mut out = vec![0.0; W * H * 4];
-        markesteijn_1pass(&mut out, &input, W, H, &PATTERN);
-        out
-    };
-    let parallel = run("8");
-    let workers = lx_par::threads();
-    assert!(workers > 1, "parallel test needs more than one worker");
-    let serial = run("1");
-    let again = run("8");
-    let mismatches = |a: &[f32], b: &[f32]| {
-        a.iter()
-            .zip(b)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count()
-    };
-    assert_eq!(mismatches(&parallel, &serial), 0);
-    assert_eq!(mismatches(&parallel, &again), 0);
-    assert!(parallel.chunks_exact(4).filter(|p| p[0] != p[1]).count() > W * H / 10);
-    println!("{} lanes identical with one and {workers} workers, including five complete tile rows and partial tail",parallel.len());
+    type Demosaic = fn(&mut [f32], &[f32], usize, usize, &XTrans);
+    for (demosaic, name, full_bands) in [
+        (markesteijn_1pass as Demosaic, "Markesteijn 1-pass", 5),
+        (markesteijn_3pass as Demosaic, "Markesteijn 3-pass", 6),
+        (vng as Demosaic, "VNG", 17),
+    ] {
+        let run = |threads: &str| {
+            std::env::set_var("LX_THREADS", threads);
+            let mut out = vec![0.0; W * H * 4];
+            demosaic(&mut out, &input, W, H, &PATTERN);
+            out
+        };
+        let parallel = run("8");
+        let workers = lx_par::threads();
+        assert!(workers > 1, "parallel test needs more than one worker");
+        let serial = run("1");
+        let again = run("8");
+        let mismatches = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+        };
+        assert_eq!(mismatches(&parallel, &serial), 0);
+        assert_eq!(mismatches(&parallel, &again), 0);
+        assert!(parallel.chunks_exact(4).filter(|p| p[0] != p[1]).count() > W * H / 10);
+        println!(
+            "{name}: {} lanes identical with one and {workers} workers, including {full_bands} complete bands and partial tail",
+            parallel.len()
+        );
+    }
 }

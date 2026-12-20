@@ -38,3 +38,49 @@ cargo test --offline --release --manifest-path ports/lx-op-demosaic-xtrans/Cargo
 ## Handoff
 
 Phase 1's ordered gates are complete for the isolated Markesteijn 1-pass kernel and these fixtures. Current API accepts finite single-channel mosaics, supplied valid X-Trans pattern, dimensions >=24, and a caller-owned RGBA buffer. Full pipeline integration (method dispatch, small-ROI fallback, strip scheduling, metadata and optional stages), additional stress inputs, and wider real-frame coverage remain open. The next algorithm phase can use the same shipped-worker context with its own pass/pad/ndir values, then establish fresh gates. The reference harness uses zero-initialized scratch by design and source-order hex setup; it is an isolated shipped machine-code oracle, rather than a full darktable pixelpipe replay.
+
+## Phase 2
+
+### Done
+
+- Markesteijn 3-pass shares the 1-pass worker transcription and uses the shipped object's eight-direction worker and 17-pixel linear border as the reference. Added a 141×127 stress mosaic with values from −2 through 16, including near-black and zero samples.
+- X-Trans VNG uses the shared linear interpolation, an ordered gradient table for each of the 36 CFA phases and 32-row lx-par bands with two linear halo rows on each side. The shipped reference calls `vng_interpolate` directly with filter code 9 and zero-initialized scratch and output. The Rust VNG API writes zero to lane 3.
+- Recorded all X-Trans method IDs in the dossier. The 3074 dual method pairs Markesteijn 3-pass with linear-only VNG, followed by two passes of color smoothing on the low-detail image.
+- Added the shipped FDC oracle for hybrid and pure chroma. The driver reconstructs the outlined worker's ISO weights, CFA setup and argument layout from the shipped parent and worker.
+
+### Verified
+
+- Markesteijn 3-pass matched **650,704 lanes across 44 fixtures** at zero tolerance. The reused suite covers every CFA phase, flat and gradient inputs, edges, saturated values, tile seams and the real X-T5 crop. The 58 initial reconstructed-lane differences at seams came from the two-lane derivative epilogue, confirmed by comparing intermediate derivatives and the existing GCC dump. The shipped worker outputs produced the same file digests with one and eight OpenMP threads.
+- Debug and release offline tests passed after enabling lx-par. The 419×567 thread test compared all 950,292 lanes for one versus eight threads and a repeated eight-thread run. It exercises six full 88-row bands and a partial tail for 3-pass. The 1-pass tests still pass.
+- VNG matched **650,704 lanes across the same 44 fixtures**. The initial 26,703 differences were in reconstructed interior lanes. The shipped gradient worker's reciprocal followed by multiplications removed every difference. Shipped output digests agree at one and eight OpenMP threads. Debug and release suites pass with lx-par enabled. The 419×567 case compares 950,292 lanes per run across one thread, eight threads and a repeated eight-thread run, including 17 complete bands and the partial tail.
+- FDC reproduced all digests on a repeat at each fixed thread count. Comparing one with eight OpenMP workers, four fixtures differ in both modes. Hybrid differences by fixture are seam 44, multi 136, X-T5 38 and extreme 152 lanes. Pure differences are seam 104, multi 310, X-T5 165 and extreme 224. The differences start at row 96 (row 192 on the multi fixture), where the one-worker run reuses scratch from an earlier tile-row band and the eight-worker run starts with a fresh range. Clearing the aliased homogeneity-sum scratch at that band boundary in an isolated diagnostic made the pure X-T5 results identical across the two runs. The regular oracle keeps the shipped scratch reuse behavior.
+- Final regeneration of the 3-pass and VNG outputs matched their pinned digests, and the release suite passed again. SHA-256 before and after agreed for the original RAF (`b2a067e7fda16338f15c2532caa12b238b2415dc1c75a96a6d24d3445cfd0ae3`), shipped object (`8ec2cda53b0c0d330875a8c6f56c15198cd03caf074a0e86626954afc76822b0`) and inspected darktable source files. All builds and generated files stayed in the X-Trans worktree. No command exceeded the time limit or hit an access-denied build path.
+
+### Reproduce
+
+Generate the Phase 1 inputs first if absent. From the worktree root:
+
+```powershell
+$env:CARGO_BUILD_JOBS = '8'
+$env:LX_THREADS = '8'
+& C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-xtrans/cref/build_shipped.py
+& C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-xtrans/cref/phase2_fixtures.py markesteijn-3 --threads 8
+& C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-xtrans/cref/phase2_fixtures.py vng --threads 8
+cargo test --offline --release --manifest-path ports/lx-op-demosaic-xtrans/Cargo.toml
+```
+
+To reproduce the shipped FDC variation, generate the two thread counts into separate ignored probe directories and compare the printed SHA-256 lines.
+
+```powershell
+$p = 'C:/msys64/ucrt64/bin/python.exe'
+$fixtures = 'ports/lx-op-demosaic-xtrans/cref/phase2_fixtures.py'
+foreach ($mode in @('fdc-hybrid', 'fdc-pure')) {
+    $single = & $p $fixtures $mode --threads 1 --probe
+    $parallel = & $p $fixtures $mode --threads 8 --probe
+    Compare-Object $single $parallel
+}
+```
+
+### Next
+
+Choose one fixed FDC reference before the Rust parity gate. The shipped one- and eight-worker results cannot both be the target for a thread-invariant port. Then port FDC, both passthrough modes and Markesteijn 3-pass dual in that order. Full-frame CPU benchmarks and the external darktable-cli commands and XMPs follow the per-mode parity and threading gates.

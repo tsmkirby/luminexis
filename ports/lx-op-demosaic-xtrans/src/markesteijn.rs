@@ -1,5 +1,5 @@
 // Transcribed from darktable xtrans.c, GPL-3.0-or-later.
-use crate::{fc, XTrans, BORDER, TILESIZE as TS};
+use crate::{fc, vng::linear_pixel, XTrans, BORDER, TILESIZE as TS};
 const N: usize = (TS * TS) as usize;
 const ORTH: [i32; 12] = [1, 0, 0, 1, -1, 0, 0, -1, 1, 0, 0, 1];
 const PATT: [[i32; 16]; 2] = [
@@ -63,20 +63,68 @@ pub fn markesteijn_1pass(
     height: usize,
     pattern: &XTrans,
 ) {
+    markesteijn(out, input, width, height, pattern, 1);
+}
+
+/// Three-pass full-resolution core with the 17-pixel linear border.
+/// The CFA matrix is phased to the supplied image's origin.
+/// Width and height must be at least 24; the caller handles smaller ROIs.
+pub fn markesteijn_3pass(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    pattern: &XTrans,
+) {
+    markesteijn(out, input, width, height, pattern, 3);
+}
+
+fn recalculate_green(
+    rgb: &mut [Vec<[f32; 3]>],
+    p: usize,
+    color: usize,
+    hex: [i32; 8],
+    solitary_green_row: bool,
+    min: f32,
+    max: f32,
+) {
+    for (direction, &delta) in hex[3..6].iter().enumerate() {
+        let r = &mut rgb[(direction + 1) ^ usize::from(solitary_green_row)];
+        let near = r[offset(p, delta)];
+        let far = r[offset(p, -2 * delta)];
+        // Shipped GIMPLE val_1526, val_1577 and val_1628.
+        let val = (far[1] - 2.0 * near[color]) + ((2.0 * near[1] + 3.0 * r[p][color]) - far[color]);
+        r[p][1] = (val * (1.0 / 3.0)).max(min).min(max);
+    }
+}
+
+fn markesteijn(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    pattern: &XTrans,
+    passes: usize,
+) {
     assert!(width >= 24 && height >= 24);
     assert_eq!(input.len(), width * height);
     assert_eq!(out.len(), width * height * 4);
     let (w, h) = (width as i32, height as i32);
     let (hex, sgrow, sgcol) = hexmap(pattern);
-    let stride = (TS - 2 * BORDER) as usize;
+    let (ndir, pad_tile, pad_rb, pad_g22, pad_yuv) = if passes == 1 {
+        (4, BORDER, 6, 8, 8)
+    } else {
+        (8, 17, 5, 4, 13)
+    };
+    let stride = (TS - 2 * pad_tile) as usize;
     let sample = |r: i32, c: i32| input[(r * w + c) as usize].max(0.0);
     let render_band = |tile_row: usize, band: &mut [f32]| {
-        let top = (tile_row * stride) as i32 - BORDER;
-        for left in (-BORDER..w - BORDER).step_by(stride) {
-            let mrow = (top + TS).min(h + BORDER);
-            let mcol = (left + TS).min(w + BORDER);
+        let top = (tile_row * stride) as i32 - pad_tile;
+        for left in (-pad_tile..w - pad_tile).step_by(stride) {
+            let mrow = (top + TS).min(h + pad_tile);
+            let mcol = (left + TS).min(w + pad_tile);
             let pos = |r: i32, c: i32| ((r - top) * TS + c - left) as usize;
-            let mut rgb: [Vec<[f32; 3]>; 4] = std::array::from_fn(|_| vec![[0.0; 3]; N]);
+            let mut rgb = vec![vec![[0.0; 3]; N]; ndir];
             for row in top..mrow {
                 for col in left..mcol {
                     let c = fc(pattern, row, col);
@@ -103,8 +151,9 @@ pub fn markesteijn_1pass(
                     rgb[0][pos(row, col)][c] = value;
                 }
             }
-            for d in 1..4 {
-                rgb[d] = rgb[0].clone();
+            let (base, copies) = rgb.split_at_mut(1);
+            for candidate in &mut copies[..3] {
+                candidate.copy_from_slice(&base[0]);
             }
             // Green bounds for adjacent red/blue pairs. Preserve C's mutable loop counters.
             let mut gmin = vec![0.0; N];
@@ -178,102 +227,137 @@ pub fn markesteijn_1pass(
                     }
                 }
             }
-            // Red and blue at solitary greens.
-            for row in ((top - sgrow + 8) / 3 * 3 + sgrow..mrow - 6).step_by(3) {
-                for col in ((left - sgcol + 8) / 3 * 3 + sgcol..mcol - 6).step_by(3) {
-                    let p = pos(row, col);
-                    let mut hcolor = fc(pattern, row, col + 1);
-                    let mut diff = [0.0; 6];
-                    let mut color = [[0.0; 6]; 2];
-                    let (mut i, mut dir) = (1, 0);
-                    for d in 0..6 {
-                        for c in 0..2 {
-                            let r = &rgb[dir];
-                            let (a, b) = (offset(p, i << c), offset(p, -(i << c)));
-                            let g = 2.0 * r[p][1] - r[a][1] - r[b][1];
-                            color[usize::from(hcolor != 0)][d] = (r[a][hcolor] + r[b][hcolor]) + g;
-                            if d > 1 {
-                                diff[d] +=
-                                    sq(r[a][1] - r[b][1] - r[a][hcolor] + r[b][hcolor]) + sq(g);
+            for pass in 0..passes {
+                if pass == 1 {
+                    let (first, refined) = rgb.split_at_mut(4);
+                    for (src, dst) in first.iter().zip(refined) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+                let active = if pass == 0 { 0 } else { 4 };
+                let rgb = &mut rgb[active..];
+                if pass != 0 {
+                    for row in top + 6..mrow - 6 {
+                        for col in left + 6..mcol - 6 {
+                            let f = fc(pattern, row, col);
+                            if f != 1 {
+                                let p = pos(row, col);
+                                recalculate_green(
+                                    rgb,
+                                    p,
+                                    f,
+                                    hex_at(&hex, row, col),
+                                    (row - sgrow) % 3 == 0,
+                                    gmin[p],
+                                    gmax[p],
+                                );
                             }
+                        }
+                    }
+                }
+                // Red and blue at solitary greens.
+                for row in ((top - sgrow + pad_rb + 2) / 3 * 3 + sgrow..mrow - pad_rb).step_by(3) {
+                    for col in
+                        ((left - sgcol + pad_rb + 2) / 3 * 3 + sgcol..mcol - pad_rb).step_by(3)
+                    {
+                        let p = pos(row, col);
+                        let mut hcolor = fc(pattern, row, col + 1);
+                        let mut diff = [0.0; 6];
+                        let mut color = [[0.0; 6]; 2];
+                        let (mut i, mut dir) = (1, 0);
+                        for d in 0..6 {
+                            for c in 0..2 {
+                                let r = &rgb[dir];
+                                let (a, b) = (offset(p, i << c), offset(p, -(i << c)));
+                                let g = 2.0 * r[p][1] - r[a][1] - r[b][1];
+                                color[usize::from(hcolor != 0)][d] =
+                                    (r[a][hcolor] + r[b][hcolor]) + g;
+                                if d > 1 {
+                                    diff[d] +=
+                                        sq(r[a][1] - r[b][1] - r[a][hcolor] + r[b][hcolor]) + sq(g);
+                                }
+                                hcolor ^= 2;
+                            }
+                            if d < 2 || d & 1 != 0 {
+                                let choice = d - usize::from(d > 1 && diff[d - 1] < diff[d]);
+                                rgb[dir][p][0] = color[0][choice] / 2.0;
+                                rgb[dir][p][2] = color[1][choice] / 2.0;
+                                dir += 1;
+                            }
+                            i ^= TS ^ 1;
                             hcolor ^= 2;
                         }
-                        if d < 2 || d & 1 != 0 {
-                            let choice = d - usize::from(d > 1 && diff[d - 1] < diff[d]);
-                            rgb[dir][p][0] = color[0][choice] / 2.0;
-                            rgb[dir][p][2] = color[1][choice] / 2.0;
-                            dir += 1;
+                    }
+                }
+                for row in top + pad_rb..mrow - pad_rb {
+                    for col in left + pad_rb..mcol - pad_rb {
+                        let f = 2 - fc(pattern, row, col);
+                        if f == 1 {
+                            continue;
                         }
-                        i ^= TS ^ 1;
-                        hcolor ^= 2;
+                        let p = pos(row, col);
+                        let c = if (row - sgrow) % 3 != 0 { TS } else { 1 };
+                        let h = 3 * (c ^ TS ^ 1);
+                        for (d, r) in rgb.iter_mut().take(4).enumerate() {
+                            let g = |delta: i32| r[offset(p, delta)][1];
+                            let i = if d > 1
+                                || ((d as i32 ^ c) & 1) != 0
+                                || (g(0) - g(c)).abs() + (g(0) - g(-c)).abs()
+                                    < 2.0 * ((g(0) - g(h)).abs() + (g(0) - g(-h)).abs())
+                            {
+                                c
+                            } else {
+                                h
+                            };
+                            // GCC groups the two neighbor greens (GIMPLE _3158, _3143).
+                            r[p][f] = (r[offset(p, i)][f] + r[offset(p, -i)][f] + 2.0 * g(0)
+                                - (g(i) + g(-i)))
+                                / 2.0;
+                        }
                     }
                 }
-            }
-            for row in top + 6..mrow - 6 {
-                for col in left + 6..mcol - 6 {
-                    let f = 2 - fc(pattern, row, col);
-                    if f == 1 {
+                for row in top + pad_g22..mrow - pad_g22 {
+                    if (row - sgrow) % 3 == 0 {
                         continue;
                     }
-                    let p = pos(row, col);
-                    let c = if (row - sgrow) % 3 != 0 { TS } else { 1 };
-                    let h = 3 * (c ^ TS ^ 1);
-                    for (d, r) in rgb.iter_mut().enumerate() {
-                        let g = |delta: i32| r[offset(p, delta)][1];
-                        let i = if d > 1
-                            || ((d as i32 ^ c) & 1) != 0
-                            || (g(0) - g(c)).abs() + (g(0) - g(-c)).abs()
-                                < 2.0 * ((g(0) - g(h)).abs() + (g(0) - g(-h)).abs())
-                        {
-                            c
-                        } else {
-                            h
-                        };
-                        // GCC groups the two neighbor greens (GIMPLE _3158, _3143).
-                        r[p][f] = (r[offset(p, i)][f] + r[offset(p, -i)][f] + 2.0 * g(0)
-                            - (g(i) + g(-i)))
-                            / 2.0;
-                    }
-                }
-            }
-            for row in top + 8..mrow - 8 {
-                if (row - sgrow) % 3 == 0 {
-                    continue;
-                }
-                for col in left + 8..mcol - 8 {
-                    if (col - sgcol) % 3 == 0 {
-                        continue;
-                    }
-                    let p = pos(row, col);
-                    let hx = hex_at(&hex, row, col);
-                    // C advances the hex index by two and the RGB pointer by one.
-                    for (d, r) in rgb.iter_mut().take(2).enumerate() {
-                        let (a, b) = (offset(p, hx[d * 2]), offset(p, hx[d * 2 + 1]));
-                        if hx[d * 2] + hx[d * 2 + 1] != 0 {
-                            // Shipped lowering: GIMPLE g_542, _1184, _1185.
-                            let g = 3.0 * r[p][1] - (2.0 * r[a][1] + r[b][1]);
-                            for c in [0, 2] {
-                                r[p][c] = (2.0 * r[a][c] + r[b][c] + g) * (1.0 / 3.0);
-                            }
-                        } else {
-                            let g = 2.0 * r[p][1] - r[a][1] - r[b][1];
-                            for c in [0, 2] {
-                                r[p][c] = (r[a][c] + r[b][c] + g) / 2.0;
+                    for col in left + pad_g22..mcol - pad_g22 {
+                        if (col - sgcol) % 3 == 0 {
+                            continue;
+                        }
+                        let p = pos(row, col);
+                        let hx = hex_at(&hex, row, col);
+                        // C advances the hex index by two and the RGB pointer by one.
+                        for (d, r) in rgb.iter_mut().take(ndir / 2).enumerate() {
+                            let (a, b) = (offset(p, hx[d * 2]), offset(p, hx[d * 2 + 1]));
+                            if hx[d * 2] + hx[d * 2 + 1] != 0 {
+                                // Shipped lowering: GIMPLE g_542, _1184, _1185.
+                                let g = 3.0 * r[p][1] - (2.0 * r[a][1] + r[b][1]);
+                                for c in [0, 2] {
+                                    r[p][c] = (2.0 * r[a][c] + r[b][c] + g) * (1.0 / 3.0);
+                                }
+                            } else {
+                                let g = 2.0 * r[p][1] - r[a][1] - r[b][1];
+                                for c in [0, 2] {
+                                    r[p][c] = (r[a][c] + r[b][c] + g) / 2.0;
+                                }
                             }
                         }
                     }
                 }
             }
             let (mr, mc) = (mrow - top, mcol - left);
-            let mut drv: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; N]);
-            for (d, f) in [1, TS, TS + 1, TS - 1].into_iter().enumerate() {
+            let mut drv = vec![vec![0.0; N]; ndir];
+            let pad_drv = pad_yuv + 1;
+            let drv_cols = mc - 2 * pad_drv;
+            for d in 0..ndir {
+                let f = [1, TS, TS + 1, TS - 1][d % 4];
                 let mut yuv = vec![[0.0; 3]; N];
-                for row in 8..mr - 8 {
-                    for col in 8..mc - 8 {
+                for row in pad_yuv..mr - pad_yuv {
+                    for col in pad_yuv..mc - pad_yuv {
                         let p = (row * TS + col) as usize;
                         let rx = rgb[d][p];
                         // GCC vectorizes pairs/quads and reassociates Y; scalar tail keeps source order.
-                        let y = if col - 8 < (mc - 16) / 2 * 2 {
+                        let y = if col - pad_yuv < (mc - 2 * pad_yuv) / 2 * 2 {
                             0.0593 * rx[2] + 0.6780 * rx[1] + 0.2627 * rx[0]
                         } else {
                             0.2627 * rx[0] + 0.6780 * rx[1] + 0.0593 * rx[2]
@@ -281,21 +365,31 @@ pub fn markesteijn_1pass(
                         yuv[p] = [y, (rx[2] - y) * 0.56433, (rx[0] - y) * 0.67815];
                     }
                 }
-                for row in 9..mr - 9 {
-                    for col in 9..mc - 9 {
+                for row in pad_drv..mr - pad_drv {
+                    for col in pad_drv..mc - pad_drv {
                         let p = (row * TS + col) as usize;
-                        let delta =
-                            |c| sq(2.0 * yuv[p][c] - yuv[offset(p, f)][c] - yuv[offset(p, -f)][c]);
-                        drv[d][p] = delta(0) + delta(1) + delta(2);
+                        let before = yuv[offset(p, -f)];
+                        let after = yuv[offset(p, f)];
+                        let col_index = col - pad_drv;
+                        // The two-lane GCC epilogue groups the neighbors and
+                        // adds Pr/Pb before Y (GIMPLE vect__2382.3845).
+                        drv[d][p] = if (drv_cols / 4 * 4..drv_cols / 2 * 2).contains(&col_index) {
+                            let delta = |c| sq(2.0 * yuv[p][c] - (after[c] + before[c]));
+                            delta(2) + delta(1) + delta(0)
+                        } else {
+                            let delta = |c| sq(2.0 * yuv[p][c] - after[c] - before[c]);
+                            delta(0) + delta(1) + delta(2)
+                        };
                     }
                 }
             }
-            let mut homo: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0; N]);
-            for row in 10..mr - 10 {
-                for col in 10..mc - 10 {
+            let mut homo = vec![vec![0; N]; ndir];
+            let pad_homo = pad_drv + 1;
+            for row in pad_homo..mr - pad_homo {
+                for col in pad_homo..mc - pad_homo {
                     let p = (row * TS + col) as usize;
                     let tr = drv.iter().fold(f32::MAX, |a, d| a.min(d[p])) * 8.0;
-                    for d in 0..4 {
+                    for d in 0..ndir {
                         for v in -1..=1 {
                             for h in -1..=1 {
                                 homo[d][p] += u8::from(drv[d][offset(p, v * TS + h)] <= tr);
@@ -304,11 +398,12 @@ pub fn markesteijn_1pass(
                     }
                 }
             }
-            for row in BORDER..mr - BORDER {
-                for col in BORDER..mc - BORDER {
+            for row in pad_tile..mr - pad_tile {
+                for col in pad_tile..mc - pad_tile {
                     let p = (row * TS + col) as usize;
-                    let mut hm = [0u8; 4];
-                    for d in 0..4 {
+                    let mut hm = [0u8; 8];
+                    let hm = &mut hm[..ndir];
+                    for d in 0..ndir {
                         for v in -2..=2 {
                             for h in -2..=2 {
                                 hm[d] += homo[d][offset(p, v * TS + h)];
@@ -317,8 +412,15 @@ pub fn markesteijn_1pass(
                     }
                     let mut maxval = *hm.iter().max().unwrap();
                     maxval -= maxval >> 3;
+                    for d in 0..ndir - 4 {
+                        if hm[d] < hm[d + 4] {
+                            hm[d] = 0;
+                        } else if hm[d] > hm[d + 4] {
+                            hm[d + 4] = 0;
+                        }
+                    }
                     let mut avg = [0.0; 4];
-                    for d in 0..4 {
+                    for d in 0..ndir {
                         if hm[d] >= maxval {
                             for c in 0..3 {
                                 avg[c] += rgb[d][p][c];
@@ -326,7 +428,7 @@ pub fn markesteijn_1pass(
                             avg[3] += 1.0;
                         }
                     }
-                    let dest = 4 * ((row - BORDER) * w + col + left) as usize;
+                    let dest = 4 * ((row - pad_tile) * w + col + left) as usize;
                     for c in 0..3 {
                         band[dest + c] = (avg[c] * (1.0 / avg[3])).max(0.0);
                     }
@@ -334,7 +436,7 @@ pub fn markesteijn_1pass(
             }
         }
     };
-    // Each complete output band owns 98 rows; the remainder owns the last partial tile row.
+    // Full output bands are disjoint; the remainder owns the last partial tile row.
     let group = stride * width * 4;
     let complete = out.len() / group;
     let (full, tail) = out.split_at_mut(complete * group);
@@ -346,46 +448,19 @@ pub fn markesteijn_1pass(
     if !tail.is_empty() {
         render_band(complete, tail);
     }
-    linear_border(out, input, w, h, pattern);
+    linear_border(out, input, w, h, pattern, pad_tile);
 }
 
 // vng.c:20-141, only the linear interpolation invoked at the Markesteijn border.
-fn linear_border(out: &mut [f32], input: &[f32], w: i32, h: i32, pattern: &XTrans) {
+fn linear_border(out: &mut [f32], input: &[f32], w: i32, h: i32, pattern: &XTrans, border: i32) {
     for row in 0..h {
         for col in 0..w {
             let edge = row == 0 || row == h - 1 || col == 0 || col == w - 1;
-            if !edge && row >= BORDER && row < h - BORDER && col >= BORDER && col < w - BORDER {
+            if !edge && row >= border && row < h - border && col >= border && col < w - border {
                 continue;
             }
-            let f = fc(pattern, row, col);
-            let mut sum = [0.0; 3];
-            let mut count = [0; 3];
-            for y in -1i32..=1 {
-                for x in -1i32..=1 {
-                    if !(0..h).contains(&(row + y)) || !(0..w).contains(&(col + x)) {
-                        continue;
-                    }
-                    let c = fc(pattern, row + y, col + x);
-                    if !edge && c == f {
-                        continue;
-                    }
-                    let weight = if edge {
-                        1
-                    } else {
-                        1 << (i32::from(y == 0) + i32::from(x == 0))
-                    };
-                    sum[c] += input[((row + y) * w + col + x) as usize].max(0.0) * weight as f32;
-                    count[c] += weight;
-                }
-            }
             let p = (row * w + col) as usize;
-            for c in 0..3 {
-                out[4 * p + c] = if c == f || (edge && count[c] == 0) {
-                    input[p].max(0.0)
-                } else {
-                    (sum[c] / count[c] as f32).max(0.0)
-                };
-            }
+            out[4 * p..4 * p + 3].copy_from_slice(&linear_pixel(input, w, h, pattern, row, col));
             if !edge {
                 out[4 * p + 3] = out[4 * p + 3].max(0.0);
             }
