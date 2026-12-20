@@ -45,10 +45,15 @@ fn compare(
 ) {
     let actual = pipe.eval_xtrans(input, width, height, cfa, mode).unwrap();
     let mut expected = vec![0.0; actual.len()];
-    let kernel = match mode {
+    let kernel: fn(&mut [f32], &[f32], usize, usize, &XTrans) = match mode {
         XTransMode::Vng => lx_op_demosaic_xtrans::vng,
         XTransMode::Markesteijn1 => lx_op_demosaic_xtrans::markesteijn_1pass,
         XTransMode::Markesteijn3 => lx_op_demosaic_xtrans::markesteijn_3pass,
+        XTransMode::FdcHybrid => lx_op_demosaic_xtrans::fdc_hybrid,
+        XTransMode::FdcPure => lx_op_demosaic_xtrans::fdc_pure,
+        XTransMode::Dual => |out, input, w, h, cfa| {
+            lx_op_demosaic_xtrans::markesteijn_3pass_dual(out, input, w, h, cfa, Default::default())
+        },
     };
     kernel(&mut expected, input, width as usize, height as usize, cfa);
     let mut max = 0.0f32;
@@ -81,11 +86,7 @@ fn compare(
 #[test]
 fn xtrans_all_phases_and_tile_seams() {
     let mut pipe = test_pipe();
-    for mode in [
-        XTransMode::Vng,
-        XTransMode::Markesteijn1,
-        XTransMode::Markesteijn3,
-    ] {
+    for mode in XTransMode::ALL {
         for dy in 0..6 {
             for dx in 0..6 {
                 let cfa = phase(dy, dx);
@@ -119,6 +120,27 @@ fn xtrans_all_phases_and_tile_seams() {
 }
 
 #[test]
+fn xtrans_dual_small() {
+    let (w, h) = (39, 41);
+    let input = (0u32..w * h)
+        .map(|p| (p.wrapping_mul(2_654_435_761) >> 24) as f32 / 512.0)
+        .collect::<Vec<_>>();
+    compare(&mut test_pipe(), &input, w, h, &phase(5, 3), XTransMode::Dual, "small");
+}
+
+#[test]
+fn xtrans_fdc_small() {
+    let (w, h) = (39, 41);
+    let input = (0u32..w * h)
+        .map(|p| (p.wrapping_mul(2_654_435_761) >> 24) as f32 / 512.0 - 0.125)
+        .collect::<Vec<_>>();
+    let mut pipe = test_pipe();
+    for mode in [XTransMode::FdcHybrid, XTransMode::FdcPure] {
+        compare(&mut pipe, &input, w, h, &phase(5, 3), mode, "small");
+    }
+}
+
+#[test]
 fn native_xtrans_method_edits_keep_the_source_resident() {
     let (w, h) = (137, 135);
     let input: Vec<_> = (0u32..w * h)
@@ -136,6 +158,15 @@ fn native_xtrans_method_edits_keep_the_source_resident() {
         .unwrap();
     assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
     assert_ne!(first, pipe.read_display().unwrap());
+    for mode in [XTransMode::Dual, XTransMode::FdcHybrid, XTransMode::FdcPure] {
+        if mode == XTransMode::FdcPure {
+            pipe.set_native_xtrans_mode(mode).unwrap();
+        } else {
+            pipe.set_native_demosaicing_method(mode.method()).unwrap();
+        }
+        assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
+        assert_eq!(pipe.read_display().unwrap().len(), first.len());
+    }
     assert_eq!(pipe.uploads(), 1);
 }
 

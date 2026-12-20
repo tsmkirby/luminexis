@@ -61,6 +61,24 @@ pub fn install_xtrans(
     engine: &Engine,
     shared_core: impl Fn() -> Option<gpu::Core> + Send + Sync + 'static,
 ) -> Result<bool, Error> {
+    install_xtrans_hook(engine, shared_core, false)
+}
+
+/// The bridge's reduced 1-pass path keeps the full RGB mosaic on the CPU
+/// before resampling. Develop uses it for the default Fit to avoid a full
+/// frame GPU readback and lazy shader compilation on the first open.
+pub fn install_xtrans_for_develop(
+    engine: &Engine,
+    shared_core: impl Fn() -> Option<gpu::Core> + Send + Sync + 'static,
+) -> Result<bool, Error> {
+    install_xtrans_hook(engine, shared_core, true)
+}
+
+fn install_xtrans_hook(
+    engine: &Engine,
+    shared_core: impl Fn() -> Option<gpu::Core> + Send + Sync + 'static,
+    prefer_cpu_fit: bool,
+) -> Result<bool, Error> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
     let state = Mutex::new((None::<gpu::GpuPipe>, false));
@@ -69,9 +87,26 @@ pub fn install_xtrans(
         let Some(payload) = args.data.get(..40) else {
             return ProcessOutcome::FallBackToStock;
         };
-        let Some(mode) = gpu::XTransMode::from_method(i32_le(&payload[..4])) else {
+        let Some(mut mode) = gpu::XTransMode::from_method(i32_le(&payload[..4])) else {
             return ProcessOutcome::FallBackToStock;
         };
+        if prefer_cpu_fit && mode == gpu::XTransMode::Markesteijn1
+            && args.data.get(60..64).is_some_and(|scaled| i32_le(scaled) != 0)
+        {
+            return ProcessOutcome::FallBackToStock;
+        }
+        let mut dual = lx_op_demosaic_xtrans::DualOptions::DEFAULT;
+        if matches!(mode, gpu::XTransMode::FdcHybrid | gpu::XTransMode::Dual) {
+            let Some(config) = args.data.get(40..60) else {
+                return ProcessOutcome::FallBackToStock;
+            };
+            if mode == gpu::XTransMode::FdcHybrid && i32_le(&config[..4]) != 0 {
+                mode = gpu::XTransMode::FdcPure;
+            } else if mode == gpu::XTransMode::Dual {
+                dual.threshold = f32_le(&config[4..8]);
+                dual.white_balance = Some(std::array::from_fn(|c| f32_le(&config[8 + c * 4..12 + c * 4])));
+            }
+        }
         let cfa = std::array::from_fn(|y| std::array::from_fn(|x| payload[4 + y * 6 + x]));
         let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
         let (pipe, stopped) = &mut *state;
@@ -85,15 +120,18 @@ pub fn install_xtrans(
                     None => gpu::GpuPipe::new()?,
                 });
             }
-            pipe.as_mut().unwrap().eval_xtrans_into(
+            let pipe = pipe.as_mut().unwrap();
+            let uses_gpu = mode != gpu::XTransMode::FdcHybrid || pipe.supports_fdc_hybrid_gpu();
+            pipe.eval_xtrans_into_configured(
                 args.input, args.roi_in.width as u32, args.roi_in.height as u32,
-                &cfa, mode, args.output,
-            )
+                &cfa, mode, dual, args.output,
+            ).map(|()| uses_gpu)
         }));
         match run {
-            Ok(Ok(())) => {
+            Ok(Ok(uses_gpu)) => {
                 if trace {
-                    eprintln!("[lx-pipe] X-Trans GPU {mode:?} {}x{}", args.roi_in.width, args.roi_in.height);
+                    let backend = if uses_gpu { "GPU" } else { "CPU fallback" };
+                    eprintln!("[lx-pipe] X-Trans {backend} {mode:?} {}x{}", args.roi_in.width, args.roi_in.height);
                 }
                 ProcessOutcome::Done
             }

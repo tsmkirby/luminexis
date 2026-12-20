@@ -130,6 +130,7 @@ fn solitary(t: Tile, p: i32, row: i32, col: i32, candidate_base: i32) {
     var step = 1;
     var d = candidate_base;
     for (var k = 0; k < 6; k++) {
+        var terms: array<vec2<f32>, 2>;
         for (var i = 0; i < 2; i++) {
             let delta = step << u32(i);
             let a = p + delta;
@@ -137,10 +138,24 @@ fn solitary(t: Tile, p: i32, row: i32, col: i32, candidate_base: i32) {
             let g = sub(sub(mul(2.0, rgb(t, d, p, 1)), rgb(t, d, a, 1)), rgb(t, d, b, 1));
             colors[k][c / 2] = add(rgb(t, d, a, c), rgb(t, d, b, c)) + g;
             if k > 1 {
-                let delta = sub(sub(rgb(t, d, a, 1), rgb(t, d, b, 1)), rgb(t, d, a, c)) + rgb(t, d, b, c);
-                diff[k] = add(diff[k], add(sq(delta), sq(g)));
+                let ga = rgb(t, d, a, 1);
+                let gb = rgb(t, d, b, 1);
+                let ca = rgb(t, d, a, c);
+                let cb = rgb(t, d, b, c);
+                var delta = add(sub(ga, gb), sub(cb, ca));
+                if (k & 1) == 0 {
+                    delta = sub(sub(add(ga, cb), ca), gb);
+                }
+                terms[i] = vec2<f32>(sq(delta), sq(g));
             }
             c ^= 2;
+        }
+        if k > 1 {
+            if (k & 1) == 0 {
+                diff[k] = add(add(terms[1].x, terms[0].y), add(terms[1].y, terms[0].x));
+            } else {
+                diff[k] = add(add(terms[0].x, terms[1].x), add(terms[0].y, terms[1].y));
+            }
         }
         if k < 2 || (k & 1) != 0 {
             var choice = k;

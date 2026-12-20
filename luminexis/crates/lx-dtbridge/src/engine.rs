@@ -34,7 +34,8 @@ pub struct Roi {
 /// `width * height * channels` floats. The X-Trans hook has one input
 /// channel and four output channels. Ordinarily `data` is the module's committed
 /// `piece->data`; its length is the allocator block size, which may be
-/// larger than the struct. X-Trans receives a native i32 method and 36 CFA bytes.
+/// larger than the struct. X-Trans receives a native i32 method and 36 CFA bytes,
+/// followed by method-specific settings when the shim supports them.
 ///
 /// The callback runs inside darktable's process call. It must not call
 /// back into [`Engine`]: that thread is blocked in the pipe, and the swap
@@ -173,6 +174,10 @@ enum Req {
     PreviewStats {
         id: ImageId,
         reply: Sender<Result<PreviewStats, Error>>,
+    },
+    CanPrefetchFull {
+        id: ImageId,
+        reply: Sender<Result<bool, Error>>,
     },
     PreviewTrace {
         on: bool,
@@ -410,6 +415,12 @@ impl Engine {
 
     pub fn preview_stats(&self, id: ImageId) -> Result<PreviewStats, Error> {
         self.call(|reply| Req::PreviewStats { id, reply })
+    }
+
+    /// Keep large exports out of the foreground engine queue until requested.
+    /// Older runtimes retain their existing prefetch behavior.
+    pub fn can_prefetch_full(&self, id: ImageId) -> Result<bool, Error> {
+        self.call(|reply| Req::CanPrefetchFull { id, reply })
     }
 
     /// Print darktable's per-module pipe trace (stderr). Debug aid.
@@ -655,6 +666,11 @@ fn dispatch(state: &mut State, req: Req) {
                 })
             }));
             let _ = reply.send(flatten(result));
+        }
+        Req::CanPrefetchFull { id, reply } => {
+            let within_budget = state.bridge.preview_source_floats(id.0)
+                .is_none_or(|floats| floats <= FULL_FLOATS);
+            let _ = reply.send(Ok(within_budget));
         }
         Req::PreviewTrace { on, reply } => {
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -927,9 +943,15 @@ fn render_image(
         RenderSize::Fit(w, h) => (dim_i32(w)?, dim_i32(h)?),
     };
     // The shim copies the finished pipe into this buffer once, and the frame
-    // then takes that allocation. Full renders start from the upper bound
-    // because the export size is only known once the shim has run.
-    let mut buf = vec![0.0; buf_floats(size)?];
+    // then takes that allocation. A decoded preview gives a size hint for
+    // large full exports. Rotation and other geometry can still need a retry.
+    let mut capacity = buf_floats(size)?;
+    if matches!(size, RenderSize::Full) {
+        if let Some(source) = state.bridge.preview_source_floats(id) {
+            capacity = capacity.max(source);
+        }
+    }
+    let mut buf = vec![0.0; capacity];
     let rendered = match state.bridge.render_filter(id, max_w, max_h, filter, &mut buf) {
         Ok(wh) => wh,
         Err(FfiError::TooSmall { floats, .. }) => {

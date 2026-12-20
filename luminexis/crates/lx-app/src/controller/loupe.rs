@@ -17,6 +17,7 @@ struct FullFrame {
 pub(super) struct Loupe {
     serial: u64,
     idle_since: Option<std::time::Instant>,
+    skip_prefetch: bool,
     pending: Option<(u64, SemanticState)>,
     source: Option<FullFrame>,
     baseline: Option<FullFrame>,
@@ -32,6 +33,10 @@ pub(super) struct Loupe {
 }
 
 impl Controller {
+    pub(super) fn set_loupe_prefetch(&self, enabled: bool) {
+        self.loupe.borrow_mut().skip_prefetch = !enabled;
+    }
+
     pub(super) fn wire_loupe(self: &Rc<Self>, ui: &MainWindow) {
         let path = self.touch_sample_path.with_file_name("loupe-size");
         ui.set_loupe_size(settings::load_loupe(&path) as i32);
@@ -166,8 +171,8 @@ impl Controller {
         // A restored zoom view may already have dimensions but no texture.
         // Give the Fit analysis and foreground edits first use of the bridge.
         let prefetch = ui.get_has_image() && crate::library_viewport::has_shared_device()
-            && (ui.get_detail_width() == 0 || self.loupe.try_borrow()
-                .is_ok_and(|l| l.baseline.is_none() && l.source.is_none()));
+            && self.loupe.try_borrow().is_ok_and(|l| !l.skip_prefetch
+                && (ui.get_detail_width() == 0 || (l.baseline.is_none() && l.source.is_none())));
         if !ui.get_loupe_active() && !ui.get_zoomed() && !prefetch {
             return;
         }
@@ -179,7 +184,9 @@ impl Controller {
         }
         if !ui.get_loupe_active() && !ui.get_zoomed() {
             let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
-            if !inner.gate.settled() || !inner.shell.harmony.eligible || ui.get_harmony_previewing() {
+            if !inner.gate.settled() || !inner.shell.harmony.eligible
+                || inner.shell.harmony.measuring_advice() || ui.get_harmony_previewing()
+            {
                 l.idle_since = None;
                 return;
             }

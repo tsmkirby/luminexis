@@ -177,7 +177,8 @@ fn median9(mut taps: [f32; 9]) -> f32 {
     compare(&mut taps, 4, 2);
     taps[4]
 }
-fn gaussian_coefficients() -> [f32; 25] {
+/// Normalized sigma-2 Gaussian taps indexed by absolute row and column offsets.
+pub fn dual_gaussian_coefficients() -> [f32; 25] {
     let mut kernel = [[0.0; 9]; 9];
     let mut sum = 0.0;
     let inv = -0.125f32;
@@ -211,7 +212,7 @@ fn gaussian_coefficients() -> [f32; 25] {
 }
 
 fn gaussian_mask(input: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let k = gaussian_coefficients();
+    let k = dual_gaussian_coefficients();
     let mut out = vec![0.0; w * h];
     lx_par::par_bands_mut(&mut out, w.max(1), 4, |y0, band| {
         for (local, row) in band.chunks_exact_mut(w.max(1)).enumerate() {

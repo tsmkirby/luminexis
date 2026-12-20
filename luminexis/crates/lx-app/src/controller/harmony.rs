@@ -8,6 +8,7 @@ use lx_semantic::GradeRange;
 use slint::Image;
 use std::rc::Rc;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct HarmonyState {
@@ -20,6 +21,7 @@ pub(super) struct HarmonyState {
     pub(super) eligible: bool,
     amount: Option<i32>,
     measuring: Option<(u64, i32)>,
+    sweep_after: Option<Instant>,
     samples: std::collections::BTreeMap<i32, Result<VerifiedHarmony, String>>,
     hovering: bool,
     best_sample: Option<i32>,
@@ -34,6 +36,10 @@ fn relation_index(relationship: Harmony) -> usize {
 
 impl HarmonyState {
     pub(super) fn initial_selection(&self) -> usize { self.selected }
+    pub(super) fn measuring_advice(&self) -> bool {
+        self.pending.is_some() || self.measuring.is_some() || self.sweep_after.is_some()
+    }
+
 
     pub(super) fn initial_pending(&mut self, pending: Option<(u64, usize)>) {
         self.pending = pending;
@@ -55,6 +61,7 @@ impl HarmonyState {
     fn reset_amount(&mut self) {
         self.amount = None;
         self.measuring = None;
+        self.sweep_after = None;
         self.samples.clear();
         self.best_sample = None;
         self.hovering = false;
@@ -236,20 +243,29 @@ impl Controller {
                                 .find(|&n| n != 100 && !harmony.samples.contains_key(&n));
                             if sweep.iter().all(|n| harmony.samples.contains_key(n)) {
                                 best_amount = harmony.best_sample.unwrap_or(100);
+                                harmony.sweep_after = None;
                             }
                             if let Some(n) = next.filter(|_| harmony.measuring.is_none()) {
-                                let rev =
-                                    self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
-                                let request = AmountRequest {
-                                    rev,
-                                    amount: n,
-                                    relationship,
-                                    before: verified.before,
-                                    baseline: state.clone(),
-                                    target: scaled_target(&state, &verified.target, n),
-                                };
-                                if self.worker.tx.send(Req::Amount(Box::new(request))).is_ok() {
-                                    harmony.measuring = Some((rev, n));
+                                // Give foreground input time to supersede a newly
+                                // offered suggestion before starting its optional
+                                // amount sweep. A requested amount goes immediately.
+                                let sweep_after = *harmony.sweep_after.get_or_insert_with(
+                                    || Instant::now() + Duration::from_millis(180),
+                                );
+                                if harmony.amount == Some(n) || Instant::now() >= sweep_after {
+                                    let rev =
+                                        self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let request = AmountRequest {
+                                        rev,
+                                        amount: n,
+                                        relationship,
+                                        before: verified.before,
+                                        baseline: state.clone(),
+                                        target: scaled_target(&state, &verified.target, n),
+                                    };
+                                    if self.worker.tx.send(Req::Amount(Box::new(request))).is_ok() {
+                                        harmony.measuring = Some((rev, n));
+                                    }
                                 }
                             }
                         }
@@ -314,8 +330,11 @@ impl Controller {
         let inner = self.inner.borrow();
         let current = inner.can_apply_harmony();
         let changed = current != inner.shell.harmony.eligible;
+        let harmony = &inner.shell.harmony;
+        let sweep_due = current && harmony.measuring.is_none()
+            && harmony.sweep_after.is_some_and(|due| Instant::now() >= due);
         drop(inner);
-        if changed {
+        if changed || sweep_due {
             if !current {
                 self.clear_harmony_preview();
             }

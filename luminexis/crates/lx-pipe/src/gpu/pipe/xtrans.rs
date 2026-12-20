@@ -4,8 +4,10 @@ use super::{
     param_buffer, read_bytes, with_readback,
 };
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use lx_op_demosaic_xtrans::DualOptions;
 pub use lx_op_demosaic_xtrans::XTrans;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -15,20 +17,45 @@ pub enum XTransMode {
     #[default]
     Markesteijn1 = 1025,
     Markesteijn3 = 1026,
+    FdcHybrid = 1028,
+    // Darktable encodes both variants with 1028 and selects pure by ISO.
+    FdcPure = -1,
+    Dual = 3074,
 }
 
 impl XTransMode {
-    pub const ALL: [Self; 3] = [Self::Markesteijn1, Self::Markesteijn3, Self::Vng];
+    pub const ALL: [Self; 6] = [
+        Self::Markesteijn1,
+        Self::Markesteijn3,
+        Self::Vng,
+        Self::Dual,
+        Self::FdcHybrid,
+        Self::FdcPure,
+    ];
 
     pub fn from_method(value: i32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&mode| mode as i32 == value)
+        Self::ALL
+            .into_iter()
+            .find(|&mode| mode != Self::FdcPure && mode as i32 == value)
+    }
+
+    pub fn method(self) -> i32 {
+        if self == Self::FdcPure {
+            Self::FdcHybrid as i32
+        } else {
+            self as i32
+        }
+    }
+
+    fn is_fdc(self) -> bool {
+        matches!(self, Self::FdcHybrid | Self::FdcPure)
     }
 
     fn geometry(self) -> (u32, u32) {
         match self {
             Self::Markesteijn1 => (12, 4),
-            Self::Markesteijn3 => (17, 8),
-            Self::Vng => (0, 0),
+            Self::Markesteijn3 | Self::Dual => (17, 8),
+            Self::Vng | Self::FdcHybrid | Self::FdcPure => (0, 0),
         }
     }
 }
@@ -38,11 +65,16 @@ pub(super) struct Pipelines {
     border: Option<StagePipe>,
     markesteijn: Option<StagePipe>,
     vng: Option<StagePipe>,
+    dual: Option<[StagePipe; 4]>,
+    fdc: Option<[StagePipe; 2]>,
+    fdc_tables: Option<wgpu::Buffer>,
 }
 
 const COMMON: &str = include_str!("../xtrans.wgsl");
 const MARK: &str = include_str!("../xtrans_markesteijn.wgsl");
 const VNG: &str = include_str!("../xtrans_vng.wgsl");
+const DUAL: &str = include_str!("../xtrans_dual.wgsl");
+const FDC: &str = include_str!("../xtrans_fdc.wgsl");
 const TILE: u32 = 122;
 const TILE_BATCH: u32 = 96;
 const VNG_ROWS: u32 = 128;
@@ -203,6 +235,13 @@ fn vng_lookup(cfa: &XTrans) -> Vec<i32> {
 }
 
 impl GpuPipe {
+    pub(crate) fn supports_fdc_hybrid_gpu(&self) -> bool {
+        self.core
+            .device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    }
+
     pub fn eval_xtrans(
         &mut self,
         input: &[f32],
@@ -211,7 +250,8 @@ impl GpuPipe {
         cfa: &XTrans,
         mode: XTransMode,
     ) -> Result<Vec<f32>, GpuError> {
-        let (buffer, bytes) = self.upload_and_demosaic_xtrans(input, width, height, cfa, mode)?;
+        let (buffer, bytes) =
+            self.upload_and_demosaic_xtrans(input, width, height, cfa, mode, DualOptions::DEFAULT)?;
         let result = read_bytes(&self.core, &buffer, bytes).map(|b| f32_from_bytes(&b));
         self.pool.recycle(buffer, bytes, IMAGE);
         result
@@ -226,12 +266,34 @@ impl GpuPipe {
         mode: XTransMode,
         output: &mut [f32],
     ) -> Result<(), GpuError> {
+        self.eval_xtrans_into_configured(
+            input,
+            width,
+            height,
+            cfa,
+            mode,
+            DualOptions::DEFAULT,
+            output,
+        )
+    }
+
+    pub(crate) fn eval_xtrans_into_configured(
+        &mut self,
+        input: &[f32],
+        width: u32,
+        height: u32,
+        cfa: &XTrans,
+        mode: XTransMode,
+        dual: DualOptions,
+        output: &mut [f32],
+    ) -> Result<(), GpuError> {
         if !output.len().is_multiple_of(4)
             || output.len() as u64 / 4 != u64::from(width) * u64::from(height)
         {
             return Err(GpuError::Message("invalid X-Trans output length".into()));
         }
-        let (buffer, bytes) = self.upload_and_demosaic_xtrans(input, width, height, cfa, mode)?;
+        let (buffer, bytes) =
+            self.upload_and_demosaic_xtrans(input, width, height, cfa, mode, dual)?;
         let result = with_readback(&self.core, &buffer, bytes, |view| {
             bytemuck::cast_slice_mut(output).copy_from_slice(view);
         });
@@ -252,6 +314,27 @@ impl GpuPipe {
             return Err(GpuError::Message(
                 "X-Trans GPU timestamps unavailable".into(),
             ));
+        }
+        if mode == XTransMode::FdcHybrid && !self.supports_fdc_hybrid_gpu() {
+            return Err(GpuError::Message(
+                "hybrid FDC GPU timing requires precise shaders".into(),
+            ));
+        }
+        if mode.is_fdc() {
+            return (0..repeats)
+                .map(|_| {
+                    let (dst, bytes) = self.upload_and_demosaic_xtrans(
+                        input,
+                        width,
+                        height,
+                        cfa,
+                        mode,
+                        DualOptions::DEFAULT,
+                    )?;
+                    self.pool.recycle(dst, bytes, IMAGE);
+                    Ok(self.last_twin_time)
+                })
+                .collect();
         }
         let src = self.upload_xtrans_mosaic(input, width, height, cfa)?;
         let result = (0..repeats)
@@ -274,9 +357,52 @@ impl GpuPipe {
         height: u32,
         cfa: &XTrans,
         mode: XTransMode,
+        dual: DualOptions,
     ) -> Result<(wgpu::Buffer, u64), GpuError> {
+        if mode.is_fdc() {
+            let bytes = self.xtrans_extent(width, height, cfa)?;
+            if width < 24 || height < 24 || input.len() as u64 != bytes / 16 {
+                return Err(GpuError::Message("invalid X-Trans FDC mosaic".into()));
+            }
+            let dst = self.pooled("X-Trans RGBA", bytes);
+            if mode == XTransMode::FdcHybrid && !self.supports_fdc_hybrid_gpu() {
+                // WGSL rounding can change the hard choice between directional
+                // and frequency chroma. Keep the exact CPU result on devices
+                // that cannot enforce NoContraction.
+                let mut pixels = vec![0.0; input.len() * 4];
+                lx_op_demosaic_xtrans::fdc_hybrid(
+                    &mut pixels,
+                    input,
+                    width as usize,
+                    height as usize,
+                    cfa,
+                );
+                self.core
+                    .queue
+                    .write_buffer(&dst, 0, bytemuck::cast_slice(&pixels));
+                self.last_twin_time = Duration::ZERO;
+                return Ok((dst, bytes));
+            }
+            match self.dispatch_xtrans_fdc(
+                input,
+                &dst,
+                width,
+                height,
+                cfa,
+                mode == XTransMode::FdcPure,
+            ) {
+                Ok(elapsed) => {
+                    self.last_twin_time = elapsed;
+                    return Ok((dst, bytes));
+                }
+                Err(error) => {
+                    self.pool.recycle(dst, bytes, IMAGE);
+                    return Err(error);
+                }
+            }
+        }
         let src = self.upload_xtrans_mosaic(input, width, height, cfa)?;
-        let result = self.xtrans_buffer(&src, width, height, cfa, mode);
+        let result = self.xtrans_buffer_configured(&src, width, height, cfa, mode, dual);
         let bytes = src.size();
         self.pool.recycle(src, bytes, IMAGE);
         Ok((result?, u64::from(width) * u64::from(height) * 16))
@@ -328,12 +454,37 @@ impl GpuPipe {
         cfa: &XTrans,
         mode: XTransMode,
     ) -> Result<wgpu::Buffer, GpuError> {
+        self.xtrans_buffer_configured(src, width, height, cfa, mode, DualOptions::DEFAULT)
+    }
+
+    fn xtrans_buffer_configured(
+        &mut self,
+        src: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        cfa: &XTrans,
+        mode: XTransMode,
+        dual: DualOptions,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let bytes = self.xtrans_extent(width, height, cfa)?;
         if src.size() < bytes / 4 {
             return Err(GpuError::Message("short X-Trans device mosaic".into()));
         }
+        if mode.is_fdc() {
+            let samples = read_bytes(&self.core, src, bytes / 4)?;
+            return self
+                .upload_and_demosaic_xtrans(
+                    &f32_from_bytes(&samples),
+                    width,
+                    height,
+                    cfa,
+                    mode,
+                    dual,
+                )
+                .map(|(buffer, _)| buffer);
+        }
         let dst = self.pooled("X-Trans RGBA", bytes);
-        let result = self.dispatch_xtrans(src, &dst, width, height, cfa, mode);
+        let result = self.dispatch_xtrans(src, &dst, width, height, cfa, mode, dual);
         match result {
             Ok(elapsed) => {
                 self.last_twin_time = elapsed;
@@ -354,7 +505,11 @@ impl GpuPipe {
         height: u32,
         cfa: &XTrans,
         mode: XTransMode,
+        dual: DualOptions,
     ) -> Result<Duration, GpuError> {
+        if mode == XTransMode::Dual && (width < 24 || height < 24) {
+            return Err(GpuError::Message("invalid X-Trans dual extent".into()));
+        }
         let (pad, dirs) = mode.geometry();
         let mut params = [0; 44];
         params[0] = width as i32;
@@ -494,7 +649,258 @@ impl GpuPipe {
                 (height - row).min(VNG_ROWS).div_ceil(16),
             )?;
         }
+        if mode == XTransMode::Dual && (dual.threshold > 0.0 || dual.show_mask) {
+            elapsed += self.dispatch_xtrans_dual(src, dst, width, height, &mut params, dual)?;
+        }
         Ok(elapsed)
+    }
+
+    fn dispatch_xtrans_dual(
+        &mut self,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        params: &mut [i32; 44],
+        dual: DualOptions,
+    ) -> Result<Duration, GpuError> {
+        const ROWS: u32 = 64;
+        const HALO: u32 = 4;
+        let stages = self
+            .xtrans
+            .dual
+            .get_or_insert_with(|| {
+                let source = format!("{COMMON}\n{DUAL}");
+                let build = |entry, bindings: &[(u32, bool)]| {
+                    build_stage_with_rounding(
+                        &self.core.device,
+                        "X-Trans dual",
+                        &source,
+                        entry,
+                        bindings,
+                        true,
+                    )
+                };
+                [
+                    build("dual_linear", &[(0, true), (2, true), (3, false)]),
+                    build("dual_smooth", &[(2, true), (3, false), (4, true)]),
+                    build(
+                        "dual_scharr",
+                        &[(1, false), (2, true), (5, false), (6, true)],
+                    ),
+                    build(
+                        "dual_blend",
+                        &[(1, false), (2, true), (4, true), (5, false), (6, true)],
+                    ),
+                ]
+            })
+            .clone();
+        let uniform = param_buffer(&self.core.device, "X-Trans dual parameters", 176);
+        let constants = param_buffer(&self.core.device, "X-Trans dual constants", 29 * 4);
+        let mut values = [1.0; 29];
+        let threshold = 0.005f32 * dual.threshold.powf(1.1);
+        values[0] = (16.0 / f64::from(threshold).max(1e-7)) as f32;
+        if let Some(wb) = dual.white_balance {
+            values[1..4].copy_from_slice(&wb.map(f32::recip));
+        }
+        values[4..].copy_from_slice(&lx_op_demosaic_xtrans::dual_gaussian_coefficients());
+        params[6] = i32::from(dual.show_mask);
+        self.core
+            .queue
+            .write_buffer(&constants, 0, bytemuck::cast_slice(&values));
+        let bytes = u64::from(width) * u64::from(height.min(ROWS + 2 * HALO)) * 4;
+        let linear = self.pooled("X-Trans dual linear", 4 * bytes);
+        let smooth = self.pooled("X-Trans dual smooth", 4 * bytes);
+        let mask_bytes = u64::from(width) * u64::from(height) * 4;
+        let mask = self.pooled("X-Trans dual mask", mask_bytes);
+        let bind = |stage: usize, buffers: &[(u32, &wgpu::Buffer)]| {
+            let entries: Vec<_> = buffers
+                .iter()
+                .map(|&(binding, buffer)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            self.core
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("X-Trans dual"),
+                    layout: &stages[stage].layout,
+                    entries: &entries,
+                })
+        };
+        let groups = [
+            bind(0, &[(0, src), (2, &uniform), (3, &linear)]),
+            bind(1, &[(2, &uniform), (3, &smooth), (4, &linear)]),
+            bind(2, &[(1, dst), (2, &uniform), (5, &mask), (6, &constants)]),
+            bind(
+                3,
+                &[
+                    (1, dst),
+                    (2, &uniform),
+                    (4, &smooth),
+                    (5, &mask),
+                    (6, &constants),
+                ],
+            ),
+        ];
+        let mut elapsed = Duration::ZERO;
+        let result = (|| {
+            // Scharr must see the unblended high-detail frame, including pixels
+            // on the earlier side of every band boundary.
+            for row in (0..height).step_by(ROWS as usize) {
+                params[2] = row as i32;
+                params[5] = height.min(row + ROWS) as i32;
+                self.core
+                    .queue
+                    .write_buffer(&uniform, 0, bytemuck::cast_slice(params));
+                elapsed += self.xtrans_batch(
+                    &stages[2],
+                    &groups[2],
+                    width.div_ceil(16),
+                    (params[5] as u32 - row).div_ceil(16),
+                )?;
+            }
+            for row in (0..height).step_by(ROWS as usize) {
+                let end = height.min(row + ROWS);
+                let start = row.saturating_sub(HALO);
+                let band_rows = height.min(end + HALO) - start;
+                params[2] = row as i32;
+                params[3] = start as i32;
+                params[4] = band_rows as i32;
+                params[5] = end as i32;
+                self.core
+                    .queue
+                    .write_buffer(&uniform, 0, bytemuck::cast_slice(params));
+                for index in [0, 1, 3] {
+                    if dual.show_mask && index != 3 {
+                        continue;
+                    }
+                    let rows = if index == 3 { end - row } else { band_rows };
+                    elapsed += self.xtrans_batch(
+                        &stages[index],
+                        &groups[index],
+                        width.div_ceil(16),
+                        rows.div_ceil(16),
+                    )?;
+                }
+            }
+            Ok(elapsed)
+        })();
+        self.pool.recycle(linear, 4 * bytes, IMAGE);
+        self.pool.recycle(smooth, 4 * bytes, IMAGE);
+        self.pool.recycle(mask, mask_bytes, IMAGE);
+        result
+    }
+
+    fn dispatch_xtrans_fdc(
+        &mut self,
+        input: &[f32],
+        dst: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        cfa: &XTrans,
+        pure: bool,
+    ) -> Result<Duration, GpuError> {
+        use lx_op_demosaic_xtrans::{FDC_KERNELS, FDC_MODULATION, prepare_fdc_tiles};
+        const BATCH: usize = 8;
+        const PIXELS: usize = TILE as usize * TILE as usize;
+        const TILE_BYTES: usize = (2 + 5 * PIXELS) * 4;
+        let stages = self
+            .xtrans
+            .fdc
+            .get_or_insert_with(|| {
+                let bindings = &[(0, true), (1, false), (2, true), (3, false), (4, true)];
+                ["fdc_convolve", "fdc_finish"].map(|entry| {
+                    build_stage_with_rounding(
+                        &self.core.device,
+                        "X-Trans FDC",
+                        FDC,
+                        entry,
+                        bindings,
+                        true,
+                    )
+                })
+            })
+            .clone();
+        let tables = self
+            .xtrans
+            .fdc_tables
+            .get_or_insert_with(|| {
+                let mut packed = Vec::with_capacity(13 * 13 * 8 + 6 * 6 * 16);
+                for row in (0..13).rev() {
+                    for col in (0..13).rev() {
+                        for kernel in FDC_KERNELS.iter() {
+                            packed.extend(kernel[row][col]);
+                        }
+                    }
+                }
+                packed.extend(FDC_MODULATION.iter().flatten().flatten().flatten().copied());
+                let buffer = param_buffer(
+                    &self.core.device,
+                    "X-Trans FDC tables",
+                    packed.len() as u64 * 4,
+                );
+                self.core
+                    .queue
+                    .write_buffer(&buffer, 0, bytemuck::cast_slice(&packed));
+                buffer
+            })
+            .clone();
+        let params = param_buffer(&self.core.device, "X-Trans FDC parameters", 28);
+        let tile_buf = param_buffer(
+            &self.core.device,
+            "X-Trans FDC prepared tiles",
+            (BATCH * TILE_BYTES) as u64,
+        );
+        let bytes = (BATCH * PIXELS * 8) as u64;
+        let chroma = self.pooled("X-Trans FDC chroma", bytes);
+        let groups = stages.each_ref().map(|stage| {
+            bind_n(
+                &self.core.device,
+                &stage.layout,
+                &[&tile_buf, dst, &params, &chroma, &tables],
+            )
+        });
+        let mut packed = Vec::with_capacity(BATCH * TILE_BYTES);
+        let mut elapsed = Duration::ZERO;
+        let result = prepare_fdc_tiles(
+            input,
+            width as usize,
+            height as usize,
+            cfa,
+            NonZeroUsize::new(BATCH).unwrap(),
+            |top, left, tiles, (phase_y, phase_x)| {
+                packed.clear();
+                for tile in tiles.iter() {
+                    let (cols, rows) = tile.dimensions();
+                    packed.extend_from_slice(bytemuck::cast_slice(&[cols, rows]));
+                    packed.extend_from_slice(bytemuck::cast_slice(tile.mosaic()));
+                    packed.extend_from_slice(tile.homogeneity());
+                    packed.extend_from_slice(bytemuck::cast_slice(tile.directional_yuv()));
+                }
+                self.core.queue.write_buffer(&tile_buf, 0, &packed);
+                self.core.queue.write_buffer(
+                    &params,
+                    0,
+                    bytemuck::cast_slice(&[
+                        width as i32,
+                        top,
+                        left,
+                        tiles.len() as i32,
+                        phase_y,
+                        phase_x,
+                        i32::from(pure),
+                    ]),
+                );
+                for (stage, group) in stages.iter().zip(&groups) {
+                    elapsed += self.xtrans_batch(stage, group, 8, tiles.len() as u32 * 8)?;
+                }
+                Ok::<(), GpuError>(())
+            },
+        );
+        self.pool.recycle(chroma, bytes, IMAGE);
+        result.map(|()| elapsed)
     }
 
     fn xtrans_batch(

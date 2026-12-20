@@ -61,9 +61,11 @@ fn compare(raw: &Path, full: bool) {
     } else {
         &XTransMode::ALL[..]
     };
-    for &mode in modes {
+    // The stock bridge chooses its FDC variant from the image ISO and the
+    // configured crossover. One call to method 1028 covers that selection.
+    for &mode in modes.iter().filter(|&&mode| mode != XTransMode::FdcPure) {
         engine
-            .set_param(id, module, field, mode as i32 as f64)
+            .set_param(id, module, field, f64::from(mode.method()))
             .unwrap();
         let stock = render();
         assert!(
@@ -83,8 +85,13 @@ fn compare(raw: &Path, full: bool) {
             max = max.max(error);
             squared_error += f64::from(error).powi(2);
         }
+        let label = if mode == XTransMode::FdcHybrid {
+            "FDC (ISO crossover)".to_owned()
+        } else {
+            format!("{mode:?}")
+        };
         println!(
-            "{mode:?} {}x{} max={max:.9} rms={:.9} different={different}/{}",
+            "{label} {}x{} max={max:.9} rms={:.9} different={different}/{}",
             stock.w,
             stock.h,
             (squared_error / stock.data.len() as f64).sqrt(),

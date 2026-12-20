@@ -680,10 +680,12 @@ fn advice_gpu_launch_profile() {
     for (index, copy) in copies.iter().enumerate() {
         let start = if index == 0 && delay == 0 { launch } else { std::time::Instant::now() };
         h.ctrl.load(copy.path());
+        let requested = start.elapsed();
         if index == 0 && delay == 0 {
             eprintln!("P522 GPU loading paint {:?}", h.repaint_timed().unwrap());
         }
         h.wait(WAIT, |h| h.ctrl.is_loaded()).unwrap();
+        let ready = start.elapsed();
         let fit_paint = h.repaint_timed().unwrap();
         let fit = start.elapsed();
         h.wait(WAIT, |h| h.ctrl.live_instruments_current() && (h.ui.get_harmony_can_apply()
@@ -691,7 +693,7 @@ fn advice_gpu_launch_profile() {
             || h.ui.get_harmony_summary() == "Too little colour to judge")).unwrap();
         let advice_paint = h.repaint_timed().unwrap();
         let advice = start.elapsed();
-        eprintln!("P522 GPU {} delay={delay} load={index} fit={fit:?} advice={advice:?} px={:?} action={:?} fit_paint={fit_paint:?} advice_paint={advice_paint:?}", raw.display(), h.ctrl.last_frame_px(), h.ui.get_harmony_advice());
+        eprintln!("P522 GPU {} delay={delay} load={index} requested={requested:?} ready={ready:?} fit={fit:?} advice={advice:?} px={:?} action={:?} fit_paint={fit_paint:?} advice_paint={advice_paint:?}", raw.display(), h.ctrl.last_frame_px(), h.ui.get_harmony_advice());
         if h.ui.get_harmony_can_apply() {
             let baseline = analyze_harmony(&wheel_of_pixels(&gpu_canvas_pixels(&h)), None);
             let relationship = if selection == 0 { baseline.best().unwrap().harmony } else { ORDER[selection as usize - 1] };

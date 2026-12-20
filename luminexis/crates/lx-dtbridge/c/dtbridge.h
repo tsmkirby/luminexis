@@ -74,6 +74,8 @@ DTB_API int dtb_preview_render(int32_t id, float *out_ptr, size_t out_len,
 DTB_API int dtb_preview_close(int32_t id);
 DTB_API int dtb_preview_stats(int32_t id, int64_t *hits, int64_t *tests, int64_t *runs,
                               int64_t *revision);
+/* Decoded source dimensions, when this image already has a preview pipe. */
+DTB_API int dtb_preview_source_size(int32_t id, int32_t *width, int32_t *height);
 DTB_API void dtb_trace_pipe(int on);
 
 /* Writes "num\\tenabled\\top\\n" lines for the current history. */

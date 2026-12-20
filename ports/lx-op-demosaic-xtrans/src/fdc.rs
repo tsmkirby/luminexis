@@ -2,6 +2,7 @@
 use crate::fdc_tables::{KERNELS, MODULATION};
 use crate::markesteijn::{hexmap, offset, sq, Tile, N};
 use crate::{fc, XTrans, TILESIZE as TS};
+use std::num::NonZeroUsize;
 
 const PAD: i32 = 13;
 const STRIDE: usize = (TS - 2 * PAD) as usize;
@@ -24,9 +25,48 @@ fn fdc(
     pattern: &XTrans,
     blend: [f32; 2],
 ) {
+    assert_eq!(out.len(), width * height * 4);
+    let convolution = convolution_kernel();
+    prepare_fdc_tiles(input, width, height, pattern,
+        NonZeroUsize::new(2 * lx_par::threads()).unwrap(),
+        |top, batch_left, batch, phases| {
+            lx_par::par_bands_mut(batch, 1, 1, |_, group| {
+                for tile in group {
+                    tile.finish(phases, blend, convolution);
+                }
+            });
+            for (index, tile) in batch.iter().enumerate() {
+                let left = batch_left + (index * STRIDE) as i32;
+                for row in PAD..tile.rows - PAD {
+                    let start = (width * (row + top) as usize + (left + PAD) as usize) * 4;
+                    let len = (tile.cols - 2 * PAD) as usize;
+                    let source = (row * TS + PAD) as usize;
+                    for (dest, rgb) in out[start..start + len * 4]
+                        .chunks_exact_mut(4)
+                        .zip(&tile.pixels[source..source + len])
+                    {
+                        dest[..3].copy_from_slice(rgb);
+                    }
+                }
+            }
+            Ok::<(), std::convert::Infallible>(())
+        }
+    ).unwrap();
+}
+
+/// Prepares batches of tile data in the canonical single-worker order. The two
+/// scratch planes aliased by homogeneity must carry across tile boundaries,
+/// including between batches. Chroma convolution can run independently.
+pub fn prepare_fdc_tiles<E>(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    pattern: &XTrans,
+    batch_size: NonZeroUsize,
+    mut consume: impl FnMut(i32, i32, &mut [PreparedFdcTile], (i32, i32)) -> Result<(), E>,
+) -> Result<(), E> {
     assert!(width >= 24 && height >= 24);
     assert_eq!(input.len(), width * height);
-    assert_eq!(out.len(), width * height * 4);
     let (w, h) = (width as i32, height as i32);
     let hex = hexmap(pattern);
     let (_, sgrow, sgcol) = hex;
@@ -41,10 +81,9 @@ fn fdc(
     let mut drv = vec![[0.0; 4]; N];
     let mut homo = vec![[0u8; 4]; N];
     let mut sums = vec![0u8; 4 * N];
-    let mut tiles: Vec<_> = (0..(2 * lx_par::threads()).min(width.div_ceil(STRIDE)))
-        .map(|_| PreparedTile::new())
+    let mut tiles: Vec<_> = (0..batch_size.get().min(width.div_ceil(STRIDE)))
+        .map(|_| PreparedFdcTile::new())
         .collect();
-    let convolution = convolution_kernel();
     // Prepare in the shipped one-worker tile order. Only this stage carries
     // the aliased scratch. Chroma convolution and final output are independent.
     for top in (-PAD..h - PAD).step_by(STRIDE) {
@@ -117,30 +156,14 @@ fn fdc(
                     }
                 }
             }
-            lx_par::par_bands_mut(batch, 1, 1, |_, group| {
-                for tile in group {
-                    tile.finish(phases, blend, convolution);
-                }
-            });
-            for (index, tile) in batch.iter().enumerate() {
-                let left = batch_left + (index * STRIDE) as i32;
-                for row in PAD..tile.rows - PAD {
-                    let start = (w * (row + top) + left + PAD) as usize * 4;
-                    let len = (tile.cols - 2 * PAD) as usize;
-                    let source = (row * TS + PAD) as usize;
-                    for (dest, rgb) in out[start..start + len * 4]
-                        .chunks_exact_mut(4)
-                        .zip(&tile.pixels[source..source + len])
-                    {
-                        dest[..3].copy_from_slice(rgb);
-                    }
-                }
-            }
+            consume(top, batch_left, batch, phases)?;
         }
     }
+    Ok(())
 }
 
-struct PreparedTile {
+/// One prepared FDC tile, including the aliased homogeneity scores in its halo.
+pub struct PreparedFdcTile {
     rows: i32,
     cols: i32,
     mosaic: Vec<f32>,
@@ -149,7 +172,12 @@ struct PreparedTile {
     chroma: Vec<[f32; 2]>,
 }
 
-impl PreparedTile {
+impl PreparedFdcTile {
+    pub fn dimensions(&self) -> (i32, i32) { (self.cols, self.rows) }
+    pub fn mosaic(&self) -> &[f32] { &self.mosaic }
+    pub fn homogeneity(&self) -> &[u8] { &self.sums }
+    pub fn directional_yuv(&self) -> &[[f32; 3]] { &self.pixels }
+
     fn new() -> Self {
         Self {
             rows: 0,

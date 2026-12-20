@@ -308,24 +308,25 @@ impl Tile {
                             let g = 2.0 * r[p][1] - r[a][1] - r[b][1];
                             color[usize::from(hcolor != 0)][d] = (r[a][hcolor] + r[b][hcolor]) + g;
                             if d > 1 {
-                                if FDC {
-                                    // Shipped vector reduction for the even direction,
-                                    // and the separately grouped terms for its odd peer.
-                                    let chroma = if d % 2 == 0 {
-                                        ((r[a][1] + r[b][hcolor]) - r[a][hcolor]) - r[b][1]
-                                    } else {
-                                        (r[a][1] - r[b][1]) + (r[b][hcolor] - r[a][hcolor])
-                                    };
-                                    terms[c as usize] = [sq(chroma), sq(g)];
+                                let chroma = if d % 2 == 0 {
+                                    ((r[a][1] + r[b][hcolor]) - r[a][hcolor]) - r[b][1]
                                 } else {
-                                    diff[d] +=
-                                        sq(r[a][1] - r[b][1] - r[a][hcolor] + r[b][hcolor]) + sq(g);
-                                }
+                                    (r[a][1] - r[b][1]) + (r[b][hcolor] - r[a][hcolor])
+                                };
+                                terms[c as usize] = [sq(chroma), sq(g)];
                             }
                             hcolor ^= 2;
                         }
-                        if FDC && d > 1 {
-                            diff[d] = (terms[0][0] + terms[1][0]) + (terms[0][1] + terms[1][1]);
+                        if d > 1 {
+                            let [[chroma_near, green_near], [chroma_far, green_far]] = terms;
+                            // Markesteijn's even direction reduces lanes [far
+                            // chroma, far green, near green, near chroma] with
+                            // movhlps/addps and a final horizontal addition.
+                            diff[d] = if !FDC && d % 2 == 0 {
+                                (chroma_far + green_near) + (green_far + chroma_near)
+                            } else {
+                                (chroma_near + chroma_far) + (green_near + green_far)
+                            };
                         }
                         if d < 2 || d & 1 != 0 {
                             let choice = d - usize::from(d > 1 && diff[d - 1] < diff[d]);
