@@ -244,3 +244,21 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
   - It works with touch gestures. Holding Z while dragging keeps the loupe visible.
   - It shows the before view when the before toggle is active.
   - The clipping overlay is optional inside it.
+
+## Grading strength (2026-12-20): Amount on advice, plus Blending and Balance
+
+1. **Amount on colour advice** (Lightroom's preset "Amount"):
+   - each advice card has an **Amount** slider from **0–200%**, where 100% is the verified suggestion;
+   - it scales the suggested handle moves, and the amber ghost handles follow the Amount live;
+   - the photo previews live, and the fit figure updates from the **real render** at that Amount (for example
+     "Square 36.5% → 41.2% at 160%");
+   - a small **best-fit marker** on the slider shows the Amount that gives the highest measured fit, and clicking it
+     jumps there;
+   - applying is still explicit, and the resulting edit stays adjustable with the handles.
+   - **No quick preset buttons** (Subtle/Moderate/Strong): rejected.
+2. **Blending and Balance** on the grade (Lightroom's Color Grading names and behaviour), under the Live wheel's
+   "Grading values":
+   - **Blending (0–100):** the overlap between the shadow, midtone and highlight zones (low means crisp separation,
+     high means smooth transitions). It maps onto `lx-grade`'s zone crossover widths, keeping the partition of unity.
+   - **Balance (−100…+100):** shifts the split between shadows and highlights. It maps onto `lx-grade`'s zone pivots.
+   - The defaults reproduce the current `lx-grade` exactly (identity unchanged).
