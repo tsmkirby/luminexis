@@ -313,6 +313,26 @@ pub fn run_screenshots(out: &Path, raw: &Path) -> Result<Shots, String> {
     Ok(Shots { loaded, plus_one, before, loaded_rgb, plus_one_rgb, before_rgb })
 }
 
+/// Timing of complete full-fit instruments, including a resize at 2x DPI.
+pub fn run_strip_bench(raw: &Path) -> Result<String, String> {
+    let timeout = Duration::from_secs(180);
+    let mut h = Headless::new()?;
+    h.load_and_wait(raw, timeout)?;
+    h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())?;
+    let (w, height) = h.ctrl.last_frame_px();
+    let mut report = format!("Measured frame: {w}x{height}\n");
+    // The scale event stays inside the minimal software window. Keep the
+    // logical geometry constant while doubling its physical pixel dimensions.
+    h.ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+    h.resize(W * 2, H * 2);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())?;
+    let tone = h.ui.get_tone_density().size();
+    let hue = h.ui.get_hue_density().size();
+    report.push_str(&format!("2x device plots: {}x{}, {}x{}\n",
+        tone.width, tone.height, hue.width, hue.height));
+    Ok(report)
+}
+
 /// Capture the accepted shell at three sizes plus the two requested interactions.
 pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     use crate::photo::{TouchSample, pixel};

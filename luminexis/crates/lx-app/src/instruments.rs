@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 
 const WHEEL: u32 = 244;
 const RADIUS: f32 = 100.0;
-const BINS: usize = 96;
-const PLOT_HEIGHT: u32 = 64;
+// ChromaScope's harmony-wheel probe uses 0.25 OKLab chroma as full scale.
+// Keep its normalized chroma term for the scatter, without the probe-marker inset.
+const CLOUD_CHROMA_FULL_SCALE: f32 = 0.25;
+const BINS: usize = 1024;
+const BAND_PIXELS: usize = 32_768;
+pub(crate) type PlotSizes = [(u32, u32); 2];
 const PRESENTATION_HEAD_START: Duration = Duration::from_millis(24);
 
 pub struct Input {
@@ -23,6 +27,7 @@ pub struct Input {
     pub pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub hue_shift: f32,
     pub clipping: bool,
+    pub sizes: PlotSizes,
 }
 
 #[derive(Clone)]
@@ -74,7 +79,7 @@ pub(crate) fn wheel_image(
     let samples: Vec<_> = sampled_pixels(pixels).collect();
     for point in cloud {
         let angle = (point.wheel_hue as f32).to_radians() - FRAC_PI_2;
-        let radius = point.chroma * RADIUS;
+        let radius = (point.chroma / CLOUD_CHROMA_FULL_SCALE).min(1.0) * RADIUS;
         let x = (122.0 + angle.cos() * radius).round() as usize;
         let y = (122.0 + angle.sin() * radius).round() as usize;
         let colour = samples[point.pixel_index];
@@ -99,24 +104,38 @@ pub struct Instruments {
     pub clipping: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub frame: Arc<PhotoFrame>,
     pub hue_shift: f32,
+    pub sizes: PlotSizes,
+    pub measure_ms: f64,
+    pub plot_ms: f64,
+    measurement: Arc<Measurement>,
 }
 
 #[derive(Default)]
 pub struct AnalysisQueue {
     active: Option<Receiver<Instruments>>,
     pending: Option<(Instant, Input)>,
+    cached: Option<Arc<Measurement>>,
 }
 
 impl AnalysisQueue {
     pub fn submit(&mut self, input: Input) {
-        self.pending = Some((Instant::now() + PRESENTATION_HEAD_START, input));
+        // Keep the first pending deadline when newer edits replace it, so
+        // rapid GPU frames cannot perpetually postpone measurement.
+        let ready = self.pending.as_ref().map_or_else(
+            || Instant::now() + PRESENTATION_HEAD_START,
+            |(ready, _)| *ready,
+        );
+        self.pending = Some((ready, input));
     }
 
     pub fn poll(&mut self) -> Option<Instruments> {
         let mut result = None;
         if let Some(active) = &self.active {
             match active.try_recv() {
-                Ok(done) => result = Some(done),
+                Ok(done) => {
+                    self.cached = Some(done.measurement.clone());
+                    result = Some(done);
+                }
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {}
             }
@@ -135,34 +154,44 @@ impl AnalysisQueue {
         };
         let (tx, rx) = mpsc::channel();
         self.active = Some(rx);
+        let cached = self.cached.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(analyse(input));
+            let _ = tx.send(analyse(input, cached));
         });
     }
 }
 
-fn analyse(input: Input) -> Instruments {
+struct Measurement {
+    frame: std::sync::Weak<PhotoFrame>,
+    hue_shift: f32,
+    tone: Histogram,
+    hue: Histogram,
+}
+
+fn analyse(input: Input, cached: Option<Arc<Measurement>>) -> Instruments {
     let frame = &input.frame;
     let pixels = input.pixels.unwrap_or_else(|| {
         let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
         crate::display::encode_rgba8(&frame.linear(), &crate::display::EncodeLut::new(), pixels.make_mut_bytes());
         pixels
     });
-    let count = (frame.w as usize) * (frame.h as usize);
-    let stride = (count / 8192).max(1);
-    let mut tone = [0.0_f32; BINS];
-    let mut hue = [0.0_f32; BINS];
-    let axis = HueAxis::new(input.hue_shift);
-    for i in (0..count).step_by(stride) {
-        let rgb = frame.rgb(((i % frame.w as usize) as u32, (i / frame.w as usize) as u32));
-        let bin = ((tone_position(luma(&rgb)) * BINS as f32) as usize).min(BINS - 1);
-        tone[bin] += 1.0;
-        if has_colour(&rgb) {
-            let sample = sample_ucs(&rgb);
-            let turn = axis.position(sample.hue, input.hue_shift);
-            hue[(turn * BINS as f32) as usize % BINS] += sample.chroma;
-        }
-    }
+    let start = Instant::now();
+    let measurement = cached.filter(|m| {
+        m.frame.ptr_eq(&Arc::downgrade(frame)) && m.hue_shift == input.hue_shift
+    }).unwrap_or_else(|| {
+        let (tone, hue) = measure(&frame.linear(), input.hue_shift);
+        Arc::new(Measurement {
+            frame: Arc::downgrade(frame),
+            hue_shift: input.hue_shift,
+            tone,
+            hue,
+        })
+    });
+    let measure_ms = start.elapsed().as_secs_f64() * 1e3;
+    let start = Instant::now();
+    let tone = plot(&measurement.tone, true, input.sizes[0]);
+    let hue = plot(&measurement.hue, false, input.sizes[1]);
+    let plot_ms = start.elapsed().as_secs_f64() * 1e3;
 
     let (harmony, wheel) = match measure_harmony(&pixels) {
         Some(measurement) => {
@@ -192,25 +221,113 @@ fn analyse(input: Input) -> Instruments {
     Instruments {
         pixels,
         harmony,
-        tone: plot(&tone, true),
-        hue: plot(&hue, false),
+        tone,
+        hue,
         wheel,
         clipping,
         frame: input.frame,
         hue_shift: input.hue_shift,
+        sizes: input.sizes,
+        measure_ms,
+        plot_ms,
+        measurement,
     }
 }
 
-fn plot(bins: &[f32; BINS], tone: bool) -> SharedPixelBuffer<Rgba8Pixel> {
-    let peak = bins.iter().copied().fold(1.0_f32, f32::max);
-    let mut image = SharedPixelBuffer::new(BINS as u32, PLOT_HEIGHT);
+type Histogram = [f64; BINS];
+
+fn tone_bin(rgb: &[f32]) -> usize {
+    ((tone_position(luma(rgb)) * BINS as f32) as usize).min(BINS - 1)
+}
+
+fn hue_bin(axis: &HueAxis, hue: f32, shift: f32) -> usize {
+    (axis.position(hue, shift) * BINS as f32) as usize % BINS
+}
+
+/// Fixed contiguous bands and ordered reduction keep the sum independent of
+/// worker scheduling and LX_THREADS, even for chroma-weighted bins.
+pub(crate) fn measure(frame: &lx_core::ImageF32, shift: f32) -> (Histogram, Histogram) {
+    let axis = HueAxis::new(shift);
+    let channels = frame.channels as usize;
+    let band = BAND_PIXELS * channels;
+    let parts = lx_par::par_map_index(frame.data.len().div_ceil(band), 1, |i| {
+        let mut tone = [0.0; BINS];
+        let mut hue = [0.0; BINS];
+        for rgb in frame.data[i * band..((i + 1) * band).min(frame.data.len())].chunks_exact(channels) {
+            tone[tone_bin(rgb)] += 1.0;
+            if has_colour(rgb) {
+                let sample = sample_ucs(rgb);
+                hue[hue_bin(&axis, sample.hue, shift)] += f64::from(sample.chroma);
+            }
+        }
+        (tone, hue)
+    });
+    let mut tone = [0.0; BINS];
+    let mut hue = [0.0; BINS];
+    for (t, h) in parts {
+        for i in 0..BINS {
+            tone[i] += t[i];
+            hue[i] += h[i];
+        }
+    }
+    (tone, hue)
+}
+
+/// A five-tap Gaussian (sigma one bin). The two tone clipping bins are
+/// isolated from the filter so their magnitude and narrow width survive.
+fn smooth(bins: &Histogram, tone: bool) -> Histogram {
+    const WEIGHTS: [f64; 5] = [0.05449, 0.24420, 0.40262, 0.24420, 0.05449];
+    std::array::from_fn(|i| {
+        if tone && (i == 0 || i == BINS - 1) {
+            return bins[i];
+        }
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        for (j, w) in WEIGHTS.iter().enumerate() {
+            let k = i as isize + j as isize - 2;
+            if tone && !(1..BINS as isize - 1).contains(&k) {
+                continue;
+            }
+            sum += bins[k.rem_euclid(BINS as isize) as usize] * w;
+            weight += w;
+        }
+        sum / weight
+    })
+}
+
+pub(crate) fn plot(bins: &Histogram, tone: bool, (width, height): (u32, u32)) -> SharedPixelBuffer<Rgba8Pixel> {
+    let mut image = SharedPixelBuffer::new(width, height);
+    if width == 0 || height == 0 {
+        return image;
+    }
+    let bins = smooth(bins, tone);
+    let peak = bins.iter().copied().fold(1.0_f64, f64::max);
+    let heights = bins.map(|v| (v / peak).sqrt() * f64::from(height));
     let pixels = image.make_mut_slice();
-    for (x, bin) in bins.iter().enumerate() {
-        let height = ((bin / peak).sqrt() * PLOT_HEIGHT as f32).round() as usize;
-        let grey = 44 + (160 * x / (BINS - 1)) as u8;
+    for x in 0..width as usize {
+        let grey = 44 + (160 * x / (width as usize - 1).max(1)) as u8;
         let fill = if tone { rgba(grey, grey, grey, 210) } else { rgba(166, 166, 166, 92) };
-        for y in PLOT_HEIGHT as usize - height..PLOT_HEIGHT as usize {
-            pixels[y * BINS + x] = fill;
+        // Interpolate adjacent bin centres at four subpixel positions, then
+        // integrate the vertical coverage of each device pixel.
+        let mut samples = [0.0; 4];
+        for (j, sample) in samples.iter_mut().enumerate() {
+            let pos = (x as f64 + (j as f64 + 0.5) / 4.0) * BINS as f64 / f64::from(width) - 0.5;
+            let left = pos.floor() as isize;
+            let t = pos - pos.floor();
+            let index = |i: isize| {
+                if tone { i.clamp(0, BINS as isize - 1) as usize }
+                else { i.rem_euclid(BINS as isize) as usize }
+            };
+            *sample = heights[index(left)] * (1.0 - t) + heights[index(left + 1)] * t;
+        }
+        // Downsampling must not hide clipping in the first or last column.
+        if tone && x == 0 { samples = [heights[0]; 4]; }
+        if tone && x + 1 == width as usize { samples = [heights[BINS - 1]; 4]; }
+        let top = samples.iter().copied().fold(0.0_f64, f64::max).ceil() as usize;
+        for row in 0..top.min(height as usize) {
+            let coverage = samples.iter().map(|h| (h - row as f64).clamp(0.0, 1.0)).sum::<f64>() / 4.0;
+            let y = height as usize - 1 - row;
+            pixels[y * width as usize + x] = rgba(fill.r, fill.g, fill.b, (f64::from(fill.a) * coverage).round() as u8);
         }
     }
     image
@@ -246,4 +363,59 @@ fn wheel_grid() -> SharedPixelBuffer<Rgba8Pixel> {
         }
     }
     wheel
+}
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn bins_follow_the_shared_axes() {
+        for y in [0.0, 0.001, 0.022097087, 0.125, 0.18, 0.21213204, 0.35355338, 2.0, 10.0] {
+            let rgb = [y; 3];
+            let p = tone_position(luma(&rgb));
+            assert_eq!(tone_bin(&rgb), ((p * BINS as f32).floor() as usize).min(BINS - 1));
+        }
+        assert_eq!(tone_bin(&[0.0; 3]), 0);
+        assert_eq!(tone_bin(&[10.0; 3]), BINS - 1);
+        for shift in [-20.0, 0.0, 37.0] {
+            let axis = HueAxis::new(shift);
+            for band in 0..8 {
+                let hue = lx_semantic::mixer::node_hue(band, shift);
+                let expected = (band * BINS / 8 + BINS / 16) as isize;
+                assert!((hue_bin(&axis, hue, shift) as isize - expected).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn every_pixel_is_counted_and_reduction_is_repeatable() {
+        let data = (0..70_001).flat_map(|i| {
+            let t = (i % 1000) as f32 / 1000.0;
+            [t, 0.3, 1.0 - t, 1.0]
+        }).collect();
+        let frame = lx_core::ImageF32 { w: 70_001, h: 1, channels: 4, data };
+        let (tone, hue) = measure(&frame, 17.0);
+        assert_eq!(tone.iter().sum::<f64>(), 70_001.0);
+        assert!(hue.iter().sum::<f64>() > 0.0);
+        assert_eq!((tone, hue), measure(&frame, 17.0));
+    }
+
+    #[test]
+    fn plot_matches_device_size_and_keeps_clipping_and_fractional_edges() {
+        let mut bins = [4.0; BINS];
+        bins[0] = 100.0;
+        bins[BINS - 1] = 81.0;
+        let filtered = smooth(&bins, true);
+        assert_eq!(filtered[0], 100.0);
+        assert_eq!(filtered[BINS - 1], 81.0);
+        for (width, height) in [(731, 36), (1462, 72), (219, 58)] {
+            let image = plot(&bins, true, (width, height));
+            assert_eq!((image.width(), image.height()), (width, height));
+            let data = image.as_slice();
+            assert_eq!(data[0].a, 210);
+            assert_eq!(data[(height as usize - 1) * width as usize + width as usize - 1].a, 210);
+            assert!(data.iter().any(|p| p.a > 0 && p.a < 210));
+            assert_eq!(image.as_bytes(), plot(&bins, true, (width, height)).as_bytes());
+        }
+    }
 }

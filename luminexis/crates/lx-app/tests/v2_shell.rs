@@ -59,6 +59,14 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     ] {
         h.resize(w, height);
         h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+        h.wait(WAIT, |h| {
+            let tone = h.ui.get_tone_density().size();
+            let hue = h.ui.get_hue_density().size();
+            (tone.width, tone.height) == (h.ui.get_tone_plot_width().round() as u32,
+                                          h.ui.get_tone_plot_height().round() as u32)
+                && (hue.width, hue.height) == (h.ui.get_hue_plot_width().round() as u32,
+                                               h.ui.get_hue_plot_height().round() as u32)
+        }).unwrap();
         h.render();
         assert_eq!(h.ui.get_wide(), wide, "{w}x{height}");
         let (fw, fh) = h.ctrl.last_frame_px();

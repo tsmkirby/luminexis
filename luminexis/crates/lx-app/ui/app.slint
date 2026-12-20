@@ -151,6 +151,10 @@ export component MainWindow inherits Window {
     out property <length> wheel-x: live-wheel.dial-x;
     out property <length> wheel-y: live-wheel.dial-y;
     out property <length> wide-rail-width: root.left-width;
+    out property <length> tone-plot-width: tone.raster-width;
+    out property <length> tone-plot-height: tone.raster-height;
+    out property <length> hue-plot-width: colour.raster-width;
+    out property <length> hue-plot-height: colour.raster-height;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     // Stable card IDs are independent of the semantic control and pipeline order.
     in property <[int]> panel-ranks: [0, 1, 2, 3, 4];
@@ -1272,7 +1276,7 @@ export component MainWindow inherits Window {
                     reset(s, n, c) => { root.ribbon-reset(s, n, c); }
                     nudge(s, n, c, dir, fine) => { root.ribbon-nudge(s, n, c, dir, fine); }
             }
-            Ribbon {
+            colour := Ribbon {
                 x: root.wide ? 14px : tone.x + tone.width + 18px;
                 y: root.wide ? tone.y + tone.height + 14px : tone.y;
                 width: tone.width; height: tone.height;
