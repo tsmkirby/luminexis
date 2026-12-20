@@ -50,20 +50,22 @@ impl Plane {
         let (w,h) = (self.w,self.h);
         Self::borderfill(w,h,&mut self.data,0);
         let mut tmp = vec![0;w*h];
-        for j in BORDER..h-BORDER {
+        lx_par::par_bands_mut(&mut tmp[BORDER*w..(h-BORDER)*w],w.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+            let j=BORDER+j0+local;
             for i in BORDER..w-BORDER {
-                tmp[j*w+i] = u32::from(RINGS[..radius.clamp(1,8) as usize].iter().copied().flatten()
+                row[i] = u32::from(RINGS[..radius.clamp(1,8) as usize].iter().copied().flatten()
                     .any(|&(dy,dx)| self.data[((j as isize+dy) as usize)*w+(i as isize+dx) as usize] != 0));
             }
-        }
+        });
         if radius > 3 {
             Self::borderfill(w,h,&mut tmp,1);
-            for j in BORDER..h-BORDER {
+            lx_par::par_bands_mut(&mut self.data[BORDER*w..(h-BORDER)*w],w.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+                let j=BORDER+j0+local;
                 for i in BORDER..w-BORDER {
-                    self.data[j*w+i] = u32::from(RINGS[..(radius-3).clamp(1,5) as usize].iter().copied().flatten()
+                    row[i] = u32::from(RINGS[..(radius-3).clamp(1,5) as usize].iter().copied().flatten()
                         .all(|&(dy,dx)| tmp[((j as isize+dy) as usize)*w+(i as isize+dx) as usize] != 0));
                 }
-            }
+            });
         } else {
             self.data = tmp;
         }

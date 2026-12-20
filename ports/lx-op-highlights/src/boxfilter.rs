@@ -56,22 +56,20 @@ pub(super) fn box_mean(
     iterations: u32,
 ) {
     assert_eq!(ch, 1);
-    let mut row = vec![0.0; w];
-    let mut col = vec![0.0; h];
-    let mut result = vec![0.0; h];
     for _ in 0..iterations {
-        for y in 0..h {
-            scan(&buf[y * w..(y + 1) * w], &mut row, radius, true, true);
-            buf[y * w..(y + 1) * w].copy_from_slice(&row);
-        }
-        for x in 0..w {
-            for y in 0..h {
-                col[y] = buf[y * w + x];
-            }
-            scan(&col, &mut result, radius, false, x >= w / 4 * 4);
-            for y in 0..h {
-                buf[y * w + x] = result[y];
-            }
-        }
+        lx_par::par_bands_mut(buf,w.max(1),4,|_y0,band| for rowbuf in band.chunks_exact_mut(w.max(1)) {
+            let mut row=vec![0.0;w];
+            scan(rowbuf, &mut row, radius, true, true);
+            rowbuf.copy_from_slice(&row);
+        });
+        let mut columns=vec![0.0;w*h];
+        for x in 0..w {for y in 0..h {columns[x*h+y]=buf[y*w+x];}}
+        lx_par::par_bands_mut(&mut columns,h.max(1),4,|x0,band| for (local,col) in band.chunks_exact_mut(h.max(1)).enumerate() {
+            let x=x0+local;
+            let mut result=vec![0.0;h];
+            scan(col, &mut result, radius, false, x >= w / 4 * 4);
+            col.copy_from_slice(&result);
+        });
+        for x in 0..w {for y in 0..h {buf[y*w+x]=columns[x*h+y];}}
     }
 }

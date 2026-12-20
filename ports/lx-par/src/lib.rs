@@ -228,3 +228,16 @@ where
         }
     });
 }
+
+/// Evaluate one independent result per index, preserving index order in the returned vector.
+/// The closure may read shared inputs but must keep its state local to the index.
+pub fn par_map_index<T, F>(n: usize, min_n: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync + Send,
+{
+    if band_len(n, min_n).is_none() {
+        return (0..n).map(f).collect();
+    }
+    (0..n).into_par_iter().map(f).collect()
+}

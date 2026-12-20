@@ -28,7 +28,8 @@ fn coefficients(sigma: f32) -> [f32;25] {
 pub(super) fn blur(input: &[f32],w: usize,h: usize) -> Vec<f32> {
     let k=coefficients(1.2);
     let mut out=vec![0.0;w*h];
-    for y in 0..h {
+    lx_par::par_bands_mut(&mut out,w.max(1),4,|y0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+local;
         for x in 0..w {
             let at=|dy:isize,dx:isize| input[((y as isize+dy) as usize)*w+(x as isize+dx) as usize];
             let val=if y>=4 && x>=4 && y+4<h && x+4<w {
@@ -61,8 +62,8 @@ pub(super) fn blur(input: &[f32],w: usize,h: usize) -> Vec<f32> {
                 }
                 v
             };
-            out[y*w+x]=val.clamp(0.0,20.0);
+            row[x]=val.clamp(0.0,20.0);
         }
-    }
+    });
     out
 }

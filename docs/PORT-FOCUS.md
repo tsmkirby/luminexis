@@ -188,3 +188,6 @@ deterministic single-thread output. 33/33 tests in both thread modes. Next: Phas
 highlights darktable timing (P4-68, M10 full res, clip 0.5 so every mode works, verified by pixel diffs), best per mode:
 clip 3 ms (OpenCL), LCh 3 (OpenCL), inpaint colour 40 (CPU), guided Laplacian 1085 (OpenCL on, ran on CPU),
 segmentation 426 (CPU), inpaint opposed 15 (OpenCL).
+highlights threading (P4-68 C, Luna high): all modes banded where safe (inpaint scans ordered per line, segmentation
+coarse writes and flood fill serial); invariance over 68 synthetic windows + 53 active probes, both thread modes. CPU
+pooled on a fully clipped 6000x4000 input: clip 5 ms, LCh 18, opposed 106, inpaint 348, segments 502, Laplacian 5981.

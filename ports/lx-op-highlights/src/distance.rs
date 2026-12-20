@@ -34,22 +34,26 @@ fn transform_line(f: &[f32], z: &mut [f32], v: &mut [usize], d: &mut [f32]) {
 
 pub(super) fn transform(data: &mut [f32], w: usize, h: usize) -> f32 {
     let n=w.max(h);
-    let mut f=vec![0.0;n];
-    let mut d=vec![0.0;n];
-    let mut z=vec![0.0;n+1];
-    let mut v=vec![0;n];
-    for x in 0..w {
-        for y in 0..h {f[y]=data[y*w+x];}
-        transform_line(&f[..h],&mut z,&mut v,&mut d);
-        for y in 0..h {data[y*w+x]=d[y];}
-    }
-    let mut max=0.0f32;
-    for row in data.chunks_exact_mut(w) {
-        transform_line(row,&mut z,&mut v,&mut d);
-        for (out,&value) in row.iter_mut().zip(&d) {
-            *out=value.sqrt();
-            max=max.max(*out);
+    let mut columns=vec![0.0;w*h];
+    for x in 0..w {for y in 0..h {columns[x*h+y]=data[y*w+x];}}
+    lx_par::par_bands_mut(&mut columns,h.max(1),4,|x0,band| {
+        for col in band.chunks_exact_mut(h.max(1)) {
+            let _=x0;
+            let mut d=vec![0.0;n]; let mut z=vec![0.0;n+1]; let mut v=vec![0;n];
+            transform_line(col,&mut z,&mut v,&mut d);
+            col.copy_from_slice(&d[..h]);
         }
-    }
+    });
+    for x in 0..w {for y in 0..h {data[y*w+x]=columns[x*h+y];}}
+    // Rows are independent after the column pass. Keep the maximum fold in row-major order.
+    let mut max=0.0f32;
+    lx_par::par_bands_mut(data,w.max(1),4,|_r0,rows| {
+        for row in rows.chunks_exact_mut(w.max(1)) {
+            let mut d=vec![0.0;n]; let mut z=vec![0.0;n+1]; let mut v=vec![0;n];
+            transform_line(row,&mut z,&mut v,&mut d);
+            for (out,&value) in row.iter_mut().zip(&d) { *out=value.sqrt(); }
+        }
+    });
+    for &value in data.iter() {max=max.max(value);}
     max
 }

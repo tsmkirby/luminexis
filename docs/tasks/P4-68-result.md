@@ -49,3 +49,39 @@ Standalone replay initially failed before computation in imagebuf.c:113: the hea
 Lowering: highlights.gimple:22830-23052 gives distinct vertical/horizontal five-tap sum orders. 18795-18900 gives reciprocal-times-dimension coordinate scale. 15915-16040 gives mean and variance sums before multiplying by 1/9; 16100-16260 gives guide-channel covariance and in-place regression. 15170-15205 and 23680-23730 give reciprocal normalization of RGB ratios; using independent divisions caused thousands of one-ULP errors. 53200-53395 eliminates intermediate square roots and uses the packed four-term radius sum plus a grouped prior-scale sum, with the recursive three-step helper at 32790-32922 (assembly c690-c7b6). Preserving these roundings eliminated the remaining accumulated differences at 30 iterations and large scales. Source trace for iterations_1 was gated against the uninstrumented output before comparison: interpolation, blurred mask, both downsampled planes and all RGB low-frequency planes were identical during debugging. After reciprocal normalization, the final reconstructed and upsampled planes were exact for that probe. The final radius lowering is taken from the shipped code, not the instrumented compiler's radius expression.
 
 Rust implementation: laplacian.rs, using the existing four-channel box mean for feathering (not the distinct scalar segmentation helper). All 11 active Laplacian cases compare at tolerance zero, including 1/2/30 iterations, scales 0/6/11, noise 0/0.125, solid colour 0/1. All 68 original synthetic windows now invoke the actual port and compare every lane bit-for-bit. No reconstruction mode can enter an inert-copy fallback. Active gates assert case counts (4 LCh/inpaint, 38 segmentation, 11 Laplacian), with the original window/corpus checks retained. Full final Rust gate LX_THREADS=1 and unset, cargo test --offline --release --manifest-path ports/lx-op-highlights/Cargo.toml -- --test-threads=1: each exit 0, 33/33 tests. No original fixtures or numerical tolerances were changed. Original fixture inventory is smaller than the task text; acceptance is for all available local cases, not a claim about absent captures. Phase B reconstruction-mode gates PASS; Phase C threading optimization/GPU/timing not undertaken. Unrelated NotPorted mask/linear-resampling paths remain outside the requested modes.
+
+## Phase C - threading (Luna)
+
+Independent output-row passes now use `lx-par` bands in LCh (Bayer and X-Trans), Laplacian
+interpolation/resize/blur/wavelet/output, segmentation morphology and recovery initialization,
+distance-transform columns and rows, single-channel box filtering, and fast Gaussian blur.
+Inpaint colour uses `lx_par::par_map_index` to run independent rows or columns with each line's
+state and output values local; it commits line results between the existing ordered passes.
+`lx-par` gained only this additive helper; existing helper APIs and all Phase B arithmetic are
+unchanged. Segmentation's coarse candidate plane assignments remain row-major serial (the
+source's last-writer behavior); flood fill and segment numbering remain serial. Candidate
+evaluation bands independent segment records while preserving each segment's row-major search;
+recovery ring/noise state remains serial.
+
+`tests/thread_invariance.rs` now compares f32 bit patterns for all 68 available synthetic
+windows and all 53 active `.active.in.f32` probe inputs (LCh/inpaint, segmentation, Laplacian)
+with pooled and `LX_THREADS=1` runs. Existing synthetic mosaic, clip, opposed, linear and CFA
+checks remain. Full `cargo test --offline --release --manifest-path
+ports/lx-op-highlights/Cargo.toml -- --test-threads=1` passes both with `LX_THREADS=1` and unset.
+All original tolerance-zero fixture and active oracle checks pass.
+
+Added `ports/lx-op-highlights/examples/bench.rs`: 6000x4000 input tiled from the Canon R6
+corpus fixture and scaled by 65535 as in `cref/replay.py --active`, one warmup and five timed
+runs per mode/thread setting. Local p50/min seconds:
+
+| Mode | Pooled p50 / min | `LX_THREADS=1` p50 / min |
+| --- | ---: | ---: |
+| Clip | 0.005 / 0.005 | 0.065 / 0.056 |
+| Opposed | 0.106 / 0.104 | 2.257 / 1.798 |
+| LCh | 0.018 / 0.017 | 0.316 / 0.236 |
+| Inpaint | 0.348 / 0.288 | 1.471 / 1.248 |
+| Segments | 0.502 / 0.472 | 2.402 / 2.349 |
+| Guided Laplacian | 5.981 / 5.894 | 23.292 / 21.251 |
+
+GPU twins and darktable comparative timing remain separate Phase C work; no GPU implementation
+or darktable speed claim is made here.

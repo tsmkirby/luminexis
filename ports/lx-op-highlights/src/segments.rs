@@ -58,16 +58,19 @@ fn weight(plane: &[f32], w: usize, pos: usize, clip: f32) -> f32 {
 fn candidates(plane: &[f32], refs: &[f32], seg: &mut Plane, clip: f32, badlevel: f32) {
     let (w,h)=(seg.w,seg.h);
     let weights=[1.0,4.0,6.0,4.0,1.0];
-    for id in 2..seg.segments.len() {
-        let s=seg.segments[id];
-        if s.ymax-s.ymin<=2 || s.xmax-s.xmin<=2 {continue;}
+    let data=&seg.data;
+    lx_par::par_bands_mut(&mut seg.segments[2..],1,4,|id0,band| for (local,s) in band.iter_mut().enumerate() {
+        let id=id0+local+2;
+        let bounds=*s;
+        if bounds.ymax-bounds.ymin<=2 || bounds.xmax-bounds.xmin<=2 {continue;}
         let mut best=0.0;
         let mut loc=0;
-        for j in (BORDER+3).max(s.ymin.saturating_sub(2))..(h-BORDER-3).min(s.ymax+3) {
-            for i in (BORDER+3).max(s.xmin.saturating_sub(2))..(w-BORDER-3).min(s.xmax+3) {
+        for j in (BORDER+3).max(bounds.ymin.saturating_sub(2))..(h-BORDER-3).min(bounds.ymax+3) {
+            for i in (BORDER+3).max(bounds.xmin.saturating_sub(2))..(w-BORDER-3).min(bounds.xmax+3) {
                 let p=j*w+i;
-                if seg.id(p)==id && plane[p]<clip {
-                    let v=weight(plane,w,p,clip)*if seg.data[p]&0x40000!=0 {1.0} else {0.75};
+                let found=(data[p]&0x3ffff) as usize;
+                if found==id && plane[p]<clip {
+                    let v=weight(plane,w,p,clip)*if data[p]&0x40000!=0 {1.0} else {0.75};
                     if v>best {best=v;loc=p;}
                 }
             }
@@ -87,11 +90,11 @@ fn candidates(plane: &[f32], refs: &[f32], seg: &mut Plane, clip: f32, badlevel:
             }
             let av=sum/pix.max(1.0);
             if av>0.125*clip {
-                seg.segments[id].candidate=av.min(clip);
-                seg.segments[id].reference=refs[loc];
+                s.candidate=av.min(clip);
+                s.reference=refs[loc];
             }
         }
-    }
+    });
 }
 
 fn cube_means(ctx: &Ctx, input: &[f32], roi: &Roi, row: usize, col: usize, clamp: bool) -> [f32;4] {
@@ -218,14 +221,15 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
     seg.combine(closing);
     let mut distance=vec![0.0;w*h];
     let mut lum=vec![0.0;w*h];
-    for j in b..h-b {
+    lx_par::par_bands_mut(&mut lum,w.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let j=j0+local;
         for i in b..w-b {
             let p=j*w+i;
-            lum[p]=((plane[0][p]*ctx.temperature_coeffs[0]+plane[1][p]*ctx.temperature_coeffs[1])
+            row[i]=((plane[0][p]*ctx.temperature_coeffs[0]+plane[1][p]*ctx.temperature_coeffs[1])
                 +plane[2][p]*ctx.temperature_coeffs[2])*(1.0/3.0);
-            if seg.data[p]==1 {distance[p]=crate::distance::MAX_DISTANCE;}
         }
-    }
+    });
+    for p in 0..w*h { if seg.data[p]==1 { distance[p]=crate::distance::MAX_DISTANCE; } }
     extend_border(&mut lum,w,h,b);
     trace("lum_input",&lum);
     let lum=crate::fast_gaussian::blur(&lum,w,h);
@@ -235,10 +239,12 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
     if max<=3.0 {return;}
     seg.segmentize();
     let mut recovered=refblue.to_vec();
-    for j in BORDER+2..h-BORDER-2 {
+    let gradient_start=BORDER+2;
+    lx_par::par_bands_mut(&mut recovered[gradient_start*w..(h-BORDER-2)*w],w.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let j=gradient_start+j0+local;
         for i in BORDER+2..w-BORDER-2 {
             let p=j*w+i;
-            recovered[p]=if distance[p]>0.0 && distance[p]<2.0 {
+            row[i]=if distance[p]>0.0 && distance[p]<2.0 {
                 let tl=lum[p-w-1];let tr=lum[p-w+1];
                 let bl=lum[p+w-1];let br=lum[p+w+1];
                 let gx=((tl+bl)-(tr+br))*(47.0/255.0)+(lum[p-1]-lum[p+1])*(162.0/255.0);
@@ -246,7 +252,7 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
                 4.0*gx.hypot(gy)
             } else {0.0};
         }
-    }
+    });
     extend_border(&mut recovered,w,h,b);
     trace("initial_gradient",&recovered);
     let mut max_distance=vec![0.0f32;seg.segments.len()];
@@ -337,17 +343,18 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
     }
     let shift=2.0+closing as f32;
     let (iw,ih)=(roi.width as usize,roi.height as usize);
-    for j in 1..ih-1 {
+    lx_par::par_bands_mut(&mut tmpout[iw..(ih-1)*iw],iw.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(iw.max(1)).enumerate() {
+        let j=1+j0+local;
         for i in 1..iw-1 {
             let p=j*iw+i;
             let c=fcol(ctx.filters,&ctx.xtrans,j as i64,i as i64);
             if c<3 && input[p].max(0.0)>clips[c] {
                 let q=(BORDER+j/3)*w+BORDER+i/3;
                 let effect=d.params.strength/(1.0+(-(distance[q]-shift)).exp());
-                tmpout[p]+=(gradient[q]*effect).max(0.0);
+                row[i]+=(gradient[q]*effect).max(0.0);
             }
         }
-    }
+    });
 }
 
 fn trace(name:&str,p:&[f32]) {

@@ -28,7 +28,12 @@ pub(crate) fn process(ctx: &Ctx, roi_in: &Roi, input: &[f32], roi_out: &Roi, out
     let colour = |row, col| fcol(ctx.filters, &ctx.xtrans, row, col);
     for dim in 0..2 {
         let (lines, length) = if dim == 0 { (h, w) } else { (w, h) };
-        for other in 0..lines {
+        let line_outputs=lx_par::par_map_index(lines as usize,4,|other| {
+            let other=other as i64;
+            let mut line_values: Vec<f32>=(0..length).map(|k| {
+                let (j,i)=if dim==0 {(other,k)} else {(k,other)};
+                output[(j*w+i) as usize]
+            }).collect();
             for reverse in 0..2 {
                 let pass = dim * 2 + reverse;
                 let dir = if reverse == 0 { 1 } else { -1 };
@@ -40,7 +45,7 @@ pub(crate) fn process(ctx: &Ctx, roi_in: &Roi, input: &[f32], roi_out: &Roi, out
                     let k = if reverse == 0 { step } else { length - 1 - step };
                     let (j, i) = if dim == 0 { (other, k) } else { (k, other) };
                     let p = j * stride + i;
-                    let out = &mut output[(j * w + i) as usize];
+                    let out = &mut line_values[k as usize];
                     let value = input[p as usize];
                     if i == 0 || i == w - 1 || j == 0 || j == h - 1 {
                         if pass == 3 {
@@ -102,6 +107,13 @@ pub(crate) fn process(ctx: &Ctx, roi_in: &Roi, input: &[f32], roi_out: &Roi, out
                         *out = value;
                     }
                 }
+            }
+            line_values
+        });
+        for (other,line_values) in line_outputs.into_iter().enumerate() {
+            for (k,value) in line_values.into_iter().enumerate() {
+                let (j,i)=if dim==0 {(other as i64,k as i64)} else {(k as i64,other as i64)};
+                output[(j*w+i) as usize]=value;
             }
         }
     }

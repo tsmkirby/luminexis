@@ -23,6 +23,8 @@
 
 use lx_op_highlights::opposed::*;
 use lx_op_highlights::*;
+mod common;
+use common::{cases, f32s};
 
 const RGGB: u32 = 0x94949494;
 
@@ -172,9 +174,64 @@ fn every_kernel_is_identical_serial_and_banded() {
         "the linear-RAW opposed path changed with the pool width"
     );
 
+    // Exercise every available reconstruction-mode fixture in both thread settings. Keep this
+    // in the same test as the synthetic kernels because LX_THREADS is process-global.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut checked = 0usize;
+    for c in cases().into_iter().filter(|c| c.synthetic()) {
+        let d = Data { params: c.params() };
+        let ctx = c.ctx();
+        let roi = Roi::new(0, 0, c.width(), c.height());
+        let input = f32s(&c.path.with_extension("in.f32"));
+        let n = roi.samples();
+        let run = |setting: Option<&str>| {
+            with_threads(setting, || {
+                let mut out = vec![0.0; n];
+                process(&d, &ctx, &mut OpposedCache::cold(), &roi, &input[..n], &roi, &mut out).unwrap();
+                out
+            })
+        };
+        let pooled = run(None);
+        let serial = run(Some("1"));
+        assert_eq!(pooled.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   serial.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   "synthetic fixture {} changed with LX_THREADS", c.name);
+        checked += 1;
+    }
+    let active = cases().into_iter().filter(|c| {
+        c.synthetic() && matches!(c.params().mode, mode::LCH | mode::INPAINT | mode::SEGMENTS | mode::LAPLACIAN)
+    }).collect::<Vec<_>>();
+    let mut active_checked = 0usize;
+    for c in active {
+        let path = root.join("cref").join(format!("{}.active.in.f32", c.name));
+        if !path.exists() { continue; }
+        let d = Data { params: c.params() };
+        let ctx = c.ctx();
+        let roi = Roi::new(0, 0, c.width(), c.height());
+        let input = f32s(&path);
+        let n = roi.samples();
+        let run = |setting: Option<&str>| {
+            with_threads(setting, || {
+                let mut out = vec![0.0; n];
+                process(&d, &ctx, &mut OpposedCache::cold(), &roi, &input, &roi, &mut out).unwrap();
+                out
+            })
+        };
+        let pooled = run(None);
+        let serial = run(Some("1"));
+        assert_eq!(pooled.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   serial.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   "active fixture {} changed with LX_THREADS", c.name);
+        active_checked += 1;
+    }
+    std::env::remove_var("LX_THREADS");
+    assert_eq!(checked, 68, "synthetic fixture coverage changed");
+    assert_eq!(active_checked, 53, "active fixture coverage changed");
+
     println!(
         "thread invariance: {} mosaic lanes, {} clip lanes and {} linear lanes identical \
-         serial vs banded; {replaced} opposed lanes reconstructed",
+         serial vs banded; {replaced} opposed lanes reconstructed; {checked} synthetic and \
+         {active_checked} active fixture inputs identical",
         W * H,
         W * H,
         LW * LH * 4

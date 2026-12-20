@@ -32,9 +32,9 @@ fn interpolate(
     clips: Pixel,
     wb: Pixel,
 ) -> (Vec<Pixel>, Vec<Pixel>) {
-    let mut rgb = vec![[0.0; 4]; w * h];
-    let mut mask = rgb.clone();
-    for y in 0..h {
+    let mut paired = vec![([0.0; 4],[0.0; 4]); w * h];
+    lx_par::par_bands_mut(&mut paired,w.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+ly;
         for x in 0..w {
             let pos = y * w + x;
             let center = input[pos];
@@ -84,10 +84,10 @@ fn interpolate(
             }
             p[3] = norm(p);
             clipped[3] = f32::from(clipped[..3].iter().any(|&v| v > 0.0));
-            rgb[pos] = core::array::from_fn(|c| (p[c] / wb[c]).max(0.0));
-            mask[pos] = clipped;
+            row[x] = (core::array::from_fn(|c| (p[c] / wb[c]).max(0.0)),clipped);
         }
-    }
+    });
+    let (rgb,mask): (Vec<Pixel>,Vec<Pixel>)=paired.into_iter().unzip();
     (rgb, mask)
 }
 
@@ -95,7 +95,8 @@ fn resize(input: &[Pixel], w: usize, h: usize, ow: usize, oh: usize) -> Vec<Pixe
     let sx = w as f32 * (1.0 / ow as f32);
     let sy = h as f32 * (1.0 / oh as f32);
     let mut out = vec![[0.0; 4]; ow * oh];
-    for y in 0..oh {
+    lx_par::par_bands_mut(&mut out,ow.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(ow.max(1)).enumerate() {
+        let y=y0+ly;
         for x in 0..ow {
             let xx = x as f32 * sx;
             let yy = y as f32 * sy;
@@ -107,44 +108,46 @@ fn resize(input: &[Pixel], w: usize, h: usize, ow: usize, oh: usize) -> Vec<Pixe
             let ex = (xx + 1.0) - xn as f32;
             let dy = yn as f32 - yy;
             let ey = (yy + 1.0) - yn as f32;
-            out[y * ow + x] = core::array::from_fn(|c| {
+            row[x] = core::array::from_fn(|c| {
                 ey * (input[yn * w + xp][c] * dx + input[yn * w + xn][c] * ex)
                     + dy * (input[yp * w + xp][c] * dx + input[yp * w + xn][c] * ex)
             });
         }
-    }
+    });
     out
 }
 
 fn blur(input: &[Pixel], w: usize, h: usize, m: usize) -> Vec<Pixel> {
     let mut vertical = vec![[0.0; 4]; w * h];
-    for y in 0..h {
+    lx_par::par_bands_mut(&mut vertical,w.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+ly;
         for x in 0..w {
             let a = input[y.saturating_sub(2 * m) * w + x];
             let b = input[y.saturating_sub(m) * w + x];
             let c = input[y * w + x];
             let d = input[(y + m).min(h - 1) * w + x];
             let e = input[(y + 2 * m).min(h - 1) * w + x];
-            vertical[y * w + x] = core::array::from_fn(|k| {
+            row[x] = core::array::from_fn(|k| {
                 (((b[k] * 0.25 + a[k] * 0.0625) + e[k] * 0.0625) + (d[k] * 0.25 + c[k] * 0.375))
                     .max(0.0)
             });
         }
-    }
+    });
     let mut out = vertical.clone();
-    for y in 0..h {
+    lx_par::par_bands_mut(&mut out,w.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+ly;
         for x in 0..w {
             let a = vertical[y * w + x.saturating_sub(2 * m)];
             let b = vertical[y * w + x.saturating_sub(m)];
             let c = vertical[y * w + x];
             let d = vertical[y * w + (x + m).min(w - 1)];
             let e = vertical[y * w + (x + 2 * m).min(w - 1)];
-            out[y * w + x] = core::array::from_fn(|k| {
+            row[x] = core::array::from_fn(|k| {
                 ((b[k] * 0.25 + a[k] * 0.0625) + (c[k] * 0.375 + (e[k] * 0.0625 + d[k] * 0.25)))
                     .max(0.0)
             });
         }
-    }
+    });
     out
 }
 
@@ -280,7 +283,8 @@ fn wavelet(
             .zip(&low)
             .map(|(a, b)| core::array::from_fn(|c| a[c] - b[c]))
             .collect();
-        for y in 0..h {
+        lx_par::par_bands_mut(&mut out,w.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+ly;
             for x in 0..w {
                 let p = y * w + x;
                 let mut high = hf[p];
@@ -294,37 +298,37 @@ fn wavelet(
                     };
                 }
                 for c in 0..4 {
-                    out[p][c] += high[c];
+                    row[x][c] += high[c];
                 }
                 if s + 1 == scales {
                     for c in 0..4 {
-                        out[p][c] = (out[p][c] + low[p][c]).max(0.0);
+                        row[x][c] = (row[x][c] + low[p][c]).max(0.0);
                     }
                     if chroma {
                         if alpha[3] > 0.0 {
-                            let n = norm(out[p]);
+                            let n = norm(row[x]);
                             if n > 1e-4 {
                                 for c in 0..3 {
-                                    out[p][c] *= 1.0 / n;
+                                    row[x][c] *= 1.0 / n;
                                 }
                             }
                         }
                         for c in 0..3 {
-                            out[p][c] *= out[p][3];
+                            row[x][c] *= row[x][3];
                         }
                     } else {
                         if salt && alpha[3] > 0.0 {
-                            add_noise(&mut out[p], x, y, noise, alpha[3]);
+                            add_noise(&mut row[x], x, y, noise, alpha[3]);
                         }
-                        let n = norm(out[p]).max(1e-6);
+                        let n = norm(row[x]).max(1e-6);
                         for c in 0..3 {
-                            out[p][c] *= 1.0 / n;
+                            row[x][c] *= 1.0 / n;
                         }
-                        out[p][3] = n;
+                        row[x][3] = n;
                     }
                 }
             }
-        }
+        });
         lf = low;
         trace(&format!("lap_wave_{}_{s}", usize::from(chroma)), &out);
     }
@@ -402,13 +406,14 @@ pub(super) fn process(
     let up = resize(&ds, dw, dh, w, h);
     trace("lap_up", &up);
     let mut out = vec![0.0; w * h];
-    for y in 0..h {
+    lx_par::par_bands_mut(&mut out,w.max(1),4,|y0,band| for (ly,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+        let y=y0+ly;
         for x in 0..w {
             let p = y * w + x;
             let c = fc(ctx.filters, y as i64, x as i64);
             let a = mask[p][3].clamp(0.0, 1.0);
-            out[p] = a * (up[p][c] * wb[c]).max(0.0) + (1.0 - a) * input[p];
+            row[x] = a * (up[p][c] * wb[c]).max(0.0) + (1.0 - a) * input[p];
         }
-    }
+    });
     copy_image_roi(&out, roi, output, out_roi)
 }
