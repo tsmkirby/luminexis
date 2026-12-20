@@ -30,10 +30,10 @@ A module is at parity when it meets all four of these:
 | Filmic rgb (incl. highlight reconstruction) | bit-exact | ✔ | 7.1 vs 22; reconstruction 158 vs 365 |
 | Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | ✔ | 0.7 vs 18; fusion 19.7 vs 152 |
 | toneequal | bit-exact, native Rust | ✔ bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
-| highlights (all seven modes) | bit-exact | ✔ | clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
+| highlights (all seven modes) | bit-exact | ✔ | opposed (default) 7.3 vs 9; clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
 | RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
 | flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
-| finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | faster except Lanczos3 at 61 MP |
+| finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
 
 Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -47,10 +47,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
 
 ## Open items
 
-- **Speed:**
-  - finalscale with Lanczos3 at 61 MP (36.9 ms vs 9 ms);
-  - highlights "opposed" at the default threshold (14.8 ms vs 9 ms).
-  - Both are being optimised.
+- **Speed:** every ported module is now at least as fast as darktable's best. The highlights "opposed" time is
+  measured on a real decoded mosaic (`examples/gpu_bench_p474.rs`), because the main GPU benchmark does not yet feed
+  raw mosaics.
 - **Soft proofing:** it is exact, but takes about 390 ms on the CPU. A GPU preview path is planned for interactive
   use.
 - **X-Trans demosaic:** not yet ported. Fujifilm X-Trans files need it.

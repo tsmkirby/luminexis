@@ -122,7 +122,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **The Library:** the catalogue engine and its first interface.
 
 **In progress:**
-- **Speed:** the last two speed items (high-resolution Lanczos3 scaling and one highlight mode).
+- **Soft proofing:** a GPU preview path for interactive soft proofing.
 - **Live wheel:** its colour advice brought fully up to the design.
 - **Library:** filters and batch actions.
 
