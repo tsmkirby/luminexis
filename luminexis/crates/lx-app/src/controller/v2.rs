@@ -1,6 +1,6 @@
 use super::{ALL, Controller, MainWindow, SemanticState, control_index, format_value, same_edit};
 use crate::edit::History;
-use crate::instruments::{AnalysisQueue, Input};
+use crate::instruments::{AnalysisQueue, Input, PlotSizes};
 use crate::photo::{TONE_CONTROLS, tone_edges};
 use crate::revision::RenderReq;
 use crate::worker::{Req, VariantFrame, viewport_fit};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Shell {
     analysis: AnalysisQueue,
+    plot_sizes: PlotSizes,
     pub(super) harmony: super::harmony::HarmonyState,
     pub(super) analysed: Weak<crate::worker::PhotoFrame>,
     pub live_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
@@ -458,6 +459,15 @@ impl Controller {
         ui.set_render_state("Rendering".into());
     }
 
+    fn plot_sizes(ui: &MainWindow) -> PlotSizes {
+        let scale = ui.window().scale_factor();
+        let px = |v: f32| (v * scale).round().max(1.0) as u32;
+        [
+            (px(ui.get_tone_plot_width()), px(ui.get_tone_plot_height())),
+            (px(ui.get_hue_plot_width()), px(ui.get_hue_plot_height())),
+        ]
+    }
+
     pub(super) fn refresh_instruments(&self) {
         let Some(ui) = self.ui.upgrade() else {
             return;
@@ -472,11 +482,14 @@ impl Controller {
         };
         if let Some(frame) = frame {
             let hue_shift = i.state.hue_shift();
+            let sizes = Self::plot_sizes(&ui);
+            i.shell.plot_sizes = sizes;
             i.shell.analysis.submit(Input {
                 frame,
                 pixels,
                 hue_shift,
                 clipping: ui.get_clipping_on(),
+                sizes,
             });
         }
     }
@@ -484,9 +497,21 @@ impl Controller {
     pub(crate) fn live_instruments_current(&self) -> bool {
         let i = self.inner.borrow();
         i.last_float.as_ref().is_some_and(|frame| Weak::ptr_eq(&i.shell.analysed, &Arc::downgrade(frame)))
+            && self.ui.upgrade().is_some_and(|ui| {
+                let sizes = Self::plot_sizes(&ui);
+                let tone = ui.get_tone_density().size();
+                let hue = ui.get_hue_density().size();
+                (tone.width, tone.height) == sizes[0] && (hue.width, hue.height) == sizes[1]
+            })
     }
 
     pub(super) fn poll_instruments(&self) -> bool {
+        if let Some(ui) = self.ui.upgrade() {
+            let resized = self.inner.borrow().shell.plot_sizes != Self::plot_sizes(&ui);
+            if resized && self.is_loaded() {
+                self.refresh_instruments();
+            }
+        }
         let mut i = self.inner.borrow_mut();
         let Some(done) = i.shell.analysis.poll() else {
             return false;
@@ -502,6 +527,7 @@ impl Controller {
         };
         if !expected.is_some_and(|f| Arc::ptr_eq(f, &done.frame))
             || i.state.hue_shift() != done.hue_shift
+            || i.shell.plot_sizes != done.sizes
         {
             return false;
         }
@@ -516,6 +542,10 @@ impl Controller {
         i.shell.harmony.active_wheel = Some(Image::from_rgba8(done.wheel));
         let wheel = i.shell.harmony.wheel();
         drop(i);
+        self.log_line(&format!(
+            "instruments {}x{} measure_ms={:.3} plot_ms={:.3} sizes={:?}",
+            done.frame.w, done.frame.h, done.measure_ms, done.plot_ms, done.sizes
+        ));
         if let Some(ui) = self.ui.upgrade() {
             self.show_harmony();
             ui.set_tone_density(Image::from_rgba8(done.tone));

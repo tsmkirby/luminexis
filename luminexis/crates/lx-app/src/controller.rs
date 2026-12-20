@@ -970,7 +970,7 @@ impl Controller {
                 Msg::Failed(error) => self.show_error(&error),
             }
         }
-        any || self.poll_instruments()
+        self.poll_instruments() || any
     }
 
     fn show_error(&self, error: &str) {

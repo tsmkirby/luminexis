@@ -125,7 +125,11 @@ impl Probe {
 
 /// Map the Mixer's circular hue axis onto eight equal regions. Each pair of
 /// consecutive native nodes owns one segment, including Magenta to Red.
-pub(crate) struct HueAxis([f32; 9]);
+pub(crate) struct HueAxis {
+    centres: [f32; 9],
+    red: f32,
+    shift: f32,
+}
 
 impl HueAxis {
     pub fn new(shift: f32) -> Self {
@@ -134,13 +138,14 @@ impl HueAxis {
             (mixer::node_hue(i % 8, shift) - red).rem_euclid(TAU)
         });
         centres[8] = TAU;
-        Self(centres)
+        Self { centres, red, shift }
     }
 
     pub fn position(&self, hue: f32, shift: f32) -> f32 {
-        let hue = (hue - mixer::node_hue(0, shift)).rem_euclid(TAU);
-        let i = (self.0.partition_point(|&centre| centre <= hue) - 1).min(7);
-        let fraction = (hue - self.0[i]) / (self.0[i + 1] - self.0[i]);
+        let red = if shift == self.shift { self.red } else { mixer::node_hue(0, shift) };
+        let hue = (hue - red).rem_euclid(TAU);
+        let i = (self.centres.partition_point(|&centre| centre <= hue) - 1).min(7);
+        let fraction = (hue - self.centres[i]) / (self.centres[i + 1] - self.centres[i]);
         ((i as f32 + 0.5 + fraction) / 8.0).rem_euclid(1.0)
     }
 }

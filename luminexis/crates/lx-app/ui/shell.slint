@@ -455,6 +455,8 @@ export component Ribbon inherits Rectangle {
     in property <int> strip;
     in property <bool> vertical;
     in property <image> density;
+    out property <length> raster-width: density-image.width;
+    out property <length> raster-height: density-image.height;
     in property <[float]> edges;
     in property <[float]> values;
     in property <[string]> labels;
@@ -498,7 +500,7 @@ export component Ribbon inherits Rectangle {
         x: root.vertical ? 0px : 84px; y: root.vertical ? 25px : 0px;
         width: root.width - self.x; height: root.height - self.y;
         background: Tokens.bg-app; border-radius: Tokens.radius; clip: true;
-        Image {
+        density-image := Image {
             width: plot.width; height: plot.height - (root.strip == 0 ? 14px : 20px);
             y: 14px; source: root.density; image-fit: fill;
         }
