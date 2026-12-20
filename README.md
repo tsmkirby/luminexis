@@ -181,6 +181,11 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
     before → after, previewed on hover and applied on click.
 
 **In the Slint app** (`lx-app`): the v2 shell, stage 2 (P5-05, verified by DeepSeek P5-05v):
+- **Tone and Colour strips (P5-16):**
+  - 1,024-bin histograms measured over every pixel and drawn at native resolution with anti-aliased edges (11 ms at
+    Fit, off the UI thread);
+  - the Live wheel's hue cloud uses ChromaScope's normalised chroma scale again (a regression had packed it under the
+    S/M/H handles).
 - **Reorderable inspector (P5-15, owner requirement):**
   - drag any module card (Light, Colour, Rendering, Detail, Optics) by its handle, or press Alt+↑/↓;
   - the order and the collapsed state persist across restarts;
