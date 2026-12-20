@@ -35,6 +35,7 @@ A module is at parity when it meets all four of these:
 | flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
 | finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
 | X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ bit-exact (1-pass, 3-pass, VNG) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
+| lensfun 0.3.4 library (foundation for lens correction) | bit-exact vs the shipped DLL (full database, every model) | n/a (library) | geometry + subpixel at 1080p 14.9 vs 27.3 (DLL) |
 | local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU **77** vs 309 (darktable CPU) and 82 (OpenCL); bilateral **31** vs 65 / 34 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral **52** vs 136 / 56 |
 
