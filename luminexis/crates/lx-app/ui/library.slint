@@ -174,7 +174,7 @@ export component LibrarySpace inherits Rectangle {
             LibraryButton { label: "Library"; selected: true; key-label: "F2"; }
             LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
             Rectangle { width: 14px; }
-            for label[i] in ["Time river", "Colour constellation", "Decision lanes", "Grid"]: LibraryButton {
+            for label[i] in ["Time river", "Color constellation", "Decision lanes", "Grid"]: LibraryButton {
                 label: label; key-label: i == 0 ? "R" : i == 1 ? "C" : i == 2 ? "L" : "G";
                 selected: LibraryState.view == i; activated => { LibraryState.key(i == 0 ? "r" : i == 1 ? "c" : i == 2 ? "l" : "g"); }
             }

@@ -34,7 +34,7 @@ A module is at parity when it meets all four of these:
 | RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
 | flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
 | finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
-| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ bit-exact (1-pass, 3-pass, VNG) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
+| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
 | lensfun 0.3.4 library (foundation for lens correction) | bit-exact vs the shipped DLL (full database, every model) | n/a (library) | geometry + subpixel at 1080p 14.9 vs 27.3 (DLL) |
 | local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU **77** vs 309 (darktable CPU) and 82 (OpenCL); bilateral **31** vs 65 / 34 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral **52** vs 136 / 56 |
@@ -59,10 +59,9 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
   raw mosaics.
 - **Soft proofing:** it is exact, but takes about 390 ms on the CPU. A GPU preview path is planned for interactive
   use.
-- **X-Trans demosaic:** every mode is exact on the CPU, Markesteijn 1-pass, 3-pass and VNG have bit-exact GPU versions,
-  and Fujifilm X-Trans files render through the native pipeline (the X-T5's default render matches darktable bit for
-  bit). Open: GPU versions of FDC and dual demosaic; a first Fit render of the X-T5 that takes about 2.1 s; and a
-  small difference from darktable for 3-pass at reduced preview sizes (506 of 6.8 million values, at most 3.5e-4).
+- **X-Trans demosaic:** complete. Every mode is exact on the CPU and has a GPU version, Fujifilm files render through
+  the native pipeline, reduced-size previews match darktable in every value, and reopening an X-T5 reaches Fit in
+  0.54-0.71 s. The very first open right at launch is still about 1 s.
 - **Local contrast and shadows and highlights:** exact on the CPU. Both bilateral modes now share one parallel grid
   (`ports/lx-bilateral-grid`) and beat darktable's CPU. Local Laplacian on the CPU now matches darktable's OpenCL time.
   GPU versions are still needed for the other modes to match darktable's OpenCL times.

@@ -60,7 +60,7 @@ It maps them onto darktable's modules underneath. You never need to know that "S
   - Ratings lift photos and rejects sink, so a whole trip reads at a glance.
 - **Burst decks:** bursts and exposure brackets stack into decks that open for side-by-side comparison.
 - **Keyboard-first culling:** rate, pick, reject and label with single keys, and jump to the next unrated photo.
-- **Colour Constellation:** your catalogue arranged by colour, to find harmonious sets and outliers.
+- **Color Constellation:** your catalogue arranged by colour, to find harmonious sets and outliers.
 - **Built for large libraries:** filtering and navigation stay instant at 50,000 photos.
 - **Filters:** a filter strip with live counts by rating, flag, label, camera, lens, date, ISO, aperture, shutter, focal
   length, file kind and more.
@@ -77,7 +77,7 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 ### Colour intelligence
 LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It measures the photo's colour make-up and
 fits it to six classic colour relationships. It powers the Live wheel's cloud and suggestions and the colour strip, and
-it will power the Library's Colour Constellation.
+it will power the Library's Color Constellation.
 
 ### Fast, and exact
 Every darktable module is first ported **exactly**: its output matches the shipped darktable build bit for bit. Only

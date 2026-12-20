@@ -10,7 +10,7 @@ implementation there is.
 **The rule:** every demanding visual is rendered by our own wgpu code and shown inside Slint as a GPU texture. This
 covers:
 - the photo canvas;
-- the Library's Time River and Colour Constellation;
+- the Library's Time River and Color Constellation;
 - burst-deck comparison;
 - scopes, histograms and the colour strips' photo-derived content;
 - any view with thousands of items or per-frame image work.

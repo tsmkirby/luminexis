@@ -18,7 +18,7 @@ me; performance figures are quoted from `docs/tasks/P6-01-result.md` and `P6-02-
   OKLab mean (l,a,b), day/session/burst, plus a `tags` table (`set_tag`/`tags` in `lib.rs`) that no UI or query uses.
   No GPS, no keywords/title/caption, no hierarchy, no collections table, no saved filters.
 - Culling keys (`library.rs` `key`): 0-5 rate, P/X/U flag, 6-9 label (red/yellow/green/blue), `;` clear label, N next
-  unrated, `[`/`]` undo/redo, Space open deck, R/C/L/G view, F2 Develop. Views: Time River, Colour Constellation,
+  unrated, `[`/`]` undo/redo, Space open deck, R/C/L/G view, F2 Develop. Views: Time River, Color Constellation,
   Decision lanes, Grid.
 - Measured at 50k photos: filter 25-51 ms, grouping 240-480 ms, import 1.5-3.5 s (P6-01/P6-02 results).
 
@@ -151,7 +151,7 @@ Legend: Y = present, N = absent, ~ = partial. LX column also says whether the en
 | Slideshow / print | Y | N | N |
 | Similarity / semantic search | N | planned CLIP-style, local (roadmap) | planned (README), not built |
 | People/face grouping | N | planned (roadmap issue 351) | N |
-| Colour-based browse | N | N | Y Colour Constellation (grid-binned, no filter hookup) |
+| Colour-based browse | N | N | Y Color Constellation (grid-binned, no filter hookup) |
 
 ## 2. Recommendations for what LUMINEXIS lacks
 
@@ -173,7 +173,7 @@ Priority: P1 = needed in a photographer's daily workflow, P2 = strong value, P3 
 | Burst/stack manual control (stack, unstack, set top, expand all) | Adopt improved | P1 | Auto decks exist. Add manual stack/unstack and "set top" (gc keys Ctrl+G, S). Improved: stacks stored by content hash in catalogue, shown as river decks. Burst "pick best" by pairs (gc roadmap) fits the deck compare. |
 | Sharpness/focus score as sort and filter | Adopt | P2 | gc `score.rs` computes from embedded preview. Helps culling bursts; compute from the thumbnail already generated. |
 | Sort UI with direction, plus colour and aspect | Adopt improved | P1 | Engine has 4 sorts; expose them. Improved: add "sort by colour (hue then lightness of OKLab mean)" which only LUMINEXIS can do. Skip shuffle, title, description sorts for now. |
-| Colour-range filter (hue/chroma/lightness window) | Adopt improved (unique) | P1 | Lasso or drag a region in the Colour Constellation, or pick a hue arc on a mini wheel; the same range appears as a removable chip. Neither dt nor gc has it. OKLab mean already stored. |
+| Colour-range filter (hue/chroma/lightness window) | Adopt improved (unique) | P1 | Lasso or drag a region in the Color Constellation, or pick a hue arc on a mini wheel; the same range appears as a removable chip. Neither dt nor gc has it. OKLab mean already stored. |
 | Time-range filter by dragging on the Time River | Adopt improved (unique) | P1 | Selecting a span in the river sets the date range chip. |
 | Facet counts and "this would leave 0" dimming | Adopt | P1 | gc `Facet` GROUP BY counts. Requires in-memory index to be instant (section 3). |
 | Missing/offline file filter and badge | Adopt | P2 | gc `missing:yes`. `present` is already tracked. |
@@ -206,7 +206,7 @@ Priority: P1 = needed in a photographer's daily workflow, P2 = strong value, P3 
 
 ### 3.1 Principles
 
-1. One filter state for the whole Library, shared by Time River, Colour Constellation, Decision lanes and Grid. A view
+1. One filter state for the whole Library, shared by Time River, Color Constellation, Decision lanes and Grid. A view
    never has its own filter (today lanes, grid and river already share `Culler.filter`).
 2. Filters are cheap to read and cheap to change: a chip row, not a dialog.
 3. Everything has a key. Mouse is optional.
@@ -238,7 +238,7 @@ A single filter strip replaces the current five-button funnel row:
 | View | How the filter appears |
 |---|---|
 | Time River | Matching photos drawn in full; non-matching drawn as faint ticks on the ground line ("ghost" mode) so the shape of the shoot survives; a toggle hides them. Dragging a span on the timeline adds a date chip. Burst decks count only matching members; a deck with 0 matches fades. |
-| Colour Constellation | Non-matching cells dim; lasso or hue-arc drag adds a colour-range chip (OKLab window). Selecting a cell sets the filter to that cell's range. |
+| Color Constellation | Non-matching cells dim; lasso or hue-arc drag adds a colour-range chip (OKLab window). Selecting a cell sets the filter to that cell's range. |
 | Decision lanes | Lanes are the funnel chips made visual; other filters narrow what each lane shows. |
 | Grid | Matching only (the fallback view stays fast and plain); ghost not shown. |
 | Develop filmstrip | Uses the same filtered order (existing Develop roll uses selected burst). |
