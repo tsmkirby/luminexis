@@ -29,14 +29,11 @@
 //! * the PQ and HLG shapers were darktable's own `-ffast-math` sampling grid, not lcms' `pow`, and
 //!   [`colorspaces::transfer_table`] transcribes it. All nine nonlinear shapers are now exact.
 //!
-//! # Not ported, and reported as such
+//! # ICC processing
 //!
-//! The lcms2 pixel transform (`cmsCreateProofingTransform` + `cmsDoTransform`), soft proofing,
-//! gamut check, the OpenCL kernel, and reading an arbitrary ICC file are [`NotPorted`]. That is the
-//! same cut colorin made, and the dossier's "LCMS execution and numerical gates" says why: the
-//! CLUT graph, interpolation and output arithmetic depend on the actual profile and DLL, so they
-//! are gated separately rather than approximated here. Every case that resolves to those arms
-//! records the profile bytes it used, which the captures keep beside the case.
+//! The CPU ICC branch is committed with `commit_icc`, which receives resolved profiles
+//! and the effective pipe mode and builds the transform through `lx-cms`.
+//! The OpenCL kernel and registry lookup belong to the existing integration.
 //!
 //! # The mixed-TRC quirk, stated once
 //!
@@ -508,7 +505,7 @@ pub enum Branch {
     Matrix,
     /// The matrix pass followed by the tone-curve pass.
     MatrixAndCurves,
-    /// `_transform_lcms`, not ported.
+    /// `_transform_lcms`.
     Lcms,
     /// The format guard copied `min(channels, 4)` lanes.
     FormatGuard,
@@ -527,6 +524,7 @@ pub struct Piece {
     /// `d->xform != NULL`.
     pub has_lcms_transform: bool,
     pub process_cl_ready: bool,
+    icc: Option<lx_cms::Transform>,
 }
 
 impl Piece {
@@ -633,7 +631,7 @@ pub fn lab_to_linear_rgb(lab: [f32; 4], m0: &[f32; 4], m1: &[f32; 4], m2: &[f32;
 pub enum Error {
     /// A buffer is smaller than the ROI describes. The source would read out of bounds.
     BufferTooSmall,
-    /// The piece resolved to a branch this port does not implement.
+    /// The piece has no committed CPU transform for the selected branch.
     NotPorted(NotPorted),
 }
 
@@ -677,7 +675,19 @@ pub fn process(piece: &Piece, input: &[f32], output: &mut [f32], channels: usize
                 output[i * 4..i * 4 + 4].copy_from_slice(&input[i * 4..i * 4 + 4]);
             }
         }
-        Branch::Lcms => return Err(Error::NotPorted(NotPorted::LcmsTransform)),
+        Branch::Lcms => {
+            let transform = piece.icc.as_ref().ok_or(Error::NotPorted(NotPorted::LcmsTransform))?;
+            lx_par::par_bands_mut(&mut output[..need_out], 4, 1024, |i, band| {
+                transform.apply_serial(&input[i * 4..i * 4 + band.len()], band).expect("whole pixel band");
+                if piece.mode == ProfileMode::Gamutcheck as i32 {
+                    for pixel in band.chunks_exact_mut(4) {
+                        if pixel[..3].iter().any(|&v| v < 0.0) {
+                            pixel.copy_from_slice(&[0.0, 1.0, 1.0, 0.0]);
+                        }
+                    }
+                }
+            });
+        }
         Branch::Matrix | Branch::MatrixAndCurves => {
             let t = transpose_3xsse(&piece.cmatrix);
             let m0 = [t[0], t[1], t[2], t[3]];
@@ -725,7 +735,7 @@ pub enum Resolution {
     /// Output is Lab: `process` is a four-lane copy and no transform is built.
     LabIdentity,
     /// `force_lcms2`, a proofing mode, or a profile the matrix builder rejects: the source builds
-    /// `cmsCreateProofingTransform` and the CPU takes `_transform_lcms`. The port declines.
+    /// `cmsCreateProofingTransform` and the CPU takes `_transform_lcms`. The ICC commit builds the transform.
     Lcms { profile: ProfileType, substituted: bool },
 }
 
@@ -745,8 +755,8 @@ pub fn resolve(req: ProfileType, found: bool, force_lcms2: bool) -> Resolution {
         return Resolution::LabIdentity;
     }
     // `d->mode != DT_PROFILE_NORMAL || force_lcms2 || dt_colorspaces_get_matrix_from_output_profile(...)`:
-    // any of the three sends it to the lcms arm. Proofing modes are `NotPorted`, so only the
-    // preference and a matrix failure matter here.
+    // any of the three sends it to the lcms arm. This registry helper handles normal mode;
+    // the resolved-profile ICC commit handles proofing modes.
     let matrix_ok = !force_lcms2 && builtin_colorants(effective).is_some();
     if matrix_ok {
         Resolution::Matrix { profile: effective, substituted }
@@ -821,6 +831,7 @@ fn commit_matrix(t: ProfileType, intent: Intent) -> Result<Piece, BuildError> {
         unbounded,
         has_lcms_transform: false,
         process_cl_ready: true,
+        icc: None,
     })
 }
 
@@ -836,6 +847,7 @@ pub fn commit_lab() -> Piece {
         unbounded: [[0.0; 3]; 3],
         has_lcms_transform: false,
         process_cl_ready: true,
+        icc: None,
     }
 }
 
@@ -1004,3 +1016,47 @@ mod tests {
     }
 }
 
+
+
+/// Commit the ICC branch after resolving the output profile and the pipe's effective mode.
+/// In a full pipe, proofing uses a serialized temporary proof profile and the relative intent.
+pub fn commit_icc(profile_type: ProfileType, profile: &lx_cms::Profile, intent: Intent,
+    mode: ProfileMode, proof: Option<&lx_cms::Profile>) -> Result<Piece, lx_cms::Error> {
+    use lx_cms::{Flags, Format, Profile, Transform};
+    if profile_type == ProfileType::Lab { return Ok(commit_lab()); }
+    let cms_intent = match intent {
+        Intent::Perceptual => lx_cms::Intent::Perceptual,
+        Intent::RelativeColorimetric => lx_cms::Intent::RelativeColorimetric,
+        Intent::Saturation => lx_cms::Intent::Saturation,
+        Intent::AbsoluteColorimetric => lx_cms::Intent::AbsoluteColorimetric,
+    };
+    let proof = if mode == ProfileMode::Normal { None } else {
+        proof.and_then(|p| p.temporary().ok())
+    };
+    let mut flags = Flags::NONE;
+    if proof.is_some() {
+        flags = Flags::SOFT_PROOFING | Flags::NO_CACHE | Flags::BLACK_POINT_COMPENSATION;
+        if mode == ProfileMode::Gamutcheck { flags = flags | Flags::GAMUT_CHECK; }
+    }
+    let format = if profile_type == ProfileType::Xyz { Format::XyzA } else { Format::Rgba };
+    let build = |profile: &Profile| Transform::proofing(&Profile::lab(), Format::LabA, profile, format,
+        cms_intent, flags, proof.as_ref(), lx_cms::Intent::RelativeColorimetric, None);
+    let transform = match build(profile) {
+        Ok(transform) => transform,
+        Err(_) if mode == ProfileMode::Normal => {
+            // COUT:712-733: normal-mode retry uses the sRGB matrix path.
+            let mut piece = commit_matrix(ProfileType::Srgb, intent).map_err(|_| lx_cms::Error::Transform)?;
+            piece.profile_type = profile_type as i32;
+            return Ok(piece);
+        }
+        Err(_) => build(&Profile::darktable_srgb_output())?,
+    };
+    let mut piece = commit_lab();
+    piece.profile_type = profile_type as i32;
+    piece.mode = mode as i32;
+    piece.has_lcms_transform = true;
+    piece.process_cl_ready = false;
+    piece.unbounded = [[-1.0, 0.0, 0.0]; 3];
+    piece.icc = Some(transform);
+    Ok(piece)
+}

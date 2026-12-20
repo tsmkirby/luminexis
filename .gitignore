@@ -45,3 +45,6 @@ ports/lx-op-colorbalancergb/cref/*.out
 ports/lx-op-colorbalancergb/cref/*.traced
 ports/lx-op-colorbalancergb/cref/*.traced.trace
 ports/lx-op-colorbalancergb/cref/*.obj
+
+# P4-69 synthetic ICC oracle fixtures (no photo pixels).
+!bench/p469_icc/lcms2-fixtures/*.f32
