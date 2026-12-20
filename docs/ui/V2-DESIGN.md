@@ -381,11 +381,11 @@ Sharpening gets Lightroom's four controls and previews, built on exact ports und
   decided.
 - **Export:** a real export workflow (formats, profiles, size, sharpening for output, metadata, presets and a queue).
   This is the priority gap.
-- **Considered, after Lightroom (Map, Book, Slideshow, Print, Web):** each to be confirmed:
-  - **Print** (darktable has a colour-managed print view; it fits our soft proofing);
-  - **Map** (darktable has one; GPS and geotagging);
-  - **Slideshow**;
-  - **Book** and **Web**, which are lower value (Lightroom's Web module is largely legacy).
+- **Also planned, after Lightroom** (owner, 2026-12-20):
+  - **Print:** colour-managed, building on our soft proofing (darktable has a print view).
+  - **Map:** GPS and geotagging (darktable has a map view).
+  - **Slideshow.**
+  - **Book** and **Web** are **skipped**.
 
 **A real system menu bar:** File, Edit, Library, Develop, Photo, Settings, Tools, View, Window, Help.
 - Menus are context-aware, so Library and Develop show their own items.
