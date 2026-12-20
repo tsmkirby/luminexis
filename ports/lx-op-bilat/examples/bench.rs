@@ -1,5 +1,5 @@
 use lx_op_bilat::{process, Mode, Params};
-use std::{fs, time::Instant};
+use std::{fs, path::Path, time::Instant};
 
 fn lab_f(v: f64) -> f64 {
     let delta = 6.0 / 29.0;
@@ -10,8 +10,7 @@ fn lab_f(v: f64) -> f64 {
     }
 }
 
-fn main() {
-    let path = std::env::args().nth(1).expect("path to linear 16-bit PPM");
+fn read_ppm(path: &Path) -> (usize, usize, Vec<f32>) {
     let ppm = fs::read(path).unwrap();
     let mut fields = ppm.splitn(4, |b| *b == b'\n');
     assert_eq!(fields.next().unwrap(), b"P6");
@@ -39,7 +38,28 @@ fn main() {
             1.0,
         ]);
     }
-    drop(ppm);
+    (w, h, input)
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().expect("path to linear 16-bit PPM or Lab f32");
+    let path = Path::new(&path);
+    let (w, h, input) = if path.extension().is_some_and(|ext| ext == "f32") {
+        let dims = fs::read_to_string(path.with_file_name("dims.txt")).unwrap();
+        let mut dims = dims.split_whitespace().map(|v| v.parse::<usize>().unwrap());
+        let (w, h) = (dims.next().unwrap(), dims.next().unwrap());
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.len(), w * h * 16);
+        let input = bytes
+            .chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        (w, h, input)
+    } else {
+        read_ppm(path)
+    };
+    let bilateral_only = args.next().as_deref() == Some("--bilateral-only");
     let mut output = vec![0.0; input.len()];
     println!("{w}x{h}, workers {}", lx_par::threads());
     for p in [
@@ -51,15 +71,18 @@ fn main() {
             ..Params::default()
         },
     ] {
-        for rep in 0..4 {
-            let now = Instant::now();
-            process(&input, &mut output, w, h, &p, 1.0, 1.0);
-            let seconds = now.elapsed().as_secs_f64();
-            println!(
-                "{:?} rep {rep}: {seconds:.6} s, center {}",
-                p.mode,
-                output[4 * (w * h / 2)]
-            );
+        if bilateral_only && p.mode != Mode::Bilateral {
+            continue;
         }
+        process(&input, &mut output, w, h, &p, 1.0, 1.0);
+        let mut times = [0.0; 5];
+        for time in &mut times {
+            let start = Instant::now();
+            process(&input, &mut output, w, h, &p, 1.0, 1.0);
+            *time = start.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(&output);
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{:?} p50={:.2} ms runs={times:?}", p.mode, times[2]);
     }
 }

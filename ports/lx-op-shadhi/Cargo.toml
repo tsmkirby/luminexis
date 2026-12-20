@@ -8,3 +8,4 @@ description = "CPU port of darktable 5.6.2 shadows and highlights"
 
 [dependencies]
 lx-par = { path = "../lx-par" }
+lx-bilateral-grid = { path = "../lx-bilateral-grid" }
