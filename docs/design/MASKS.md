@@ -68,3 +68,31 @@ Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: 
 2. The WGSL weight stage and a single local layer on the GPU (Grok).
 3. The Masks panel and scope header in Slint (Sol).
 4. The AI runner with the MIT models only (DeepSeek), then the licence-cleared models.
+
+## Architecture (owner decision, 2026-12-20): Lightroom-style layers in the UI, darktable's mechanism underneath
+
+**What you see** (like Lightroom's and GreyCard's masking):
+- A **Masks panel** lists the local adjustment **layers**. Each layer has its own adjustment set: Basic, Mixer, local white
+  balance, Curve, Live-wheel grading, and any ported module that is useful locally (denoise, local contrast, sharpening
+  and so on).
+- **A layer's mask is built from components:**
+  - **Area masks:** brush, linear gradient, radial gradient, and darktable's drawn shapes (path, circle, ellipse).
+  - **AI masks:** subject, sky, background, people and objects (GreyCard's), and darktable's AI segmentation.
+  - **Range masks:** luminance, colour and depth (GreyCard's), and darktable's parametric ranges and details mask.
+- **Components combine Lightroom-style:** **Add**, **Subtract** and **Intersect** with, plus invert, opacity, feather and
+  refine edge. "Intersect" is how you get "sky, but only the top half" or "subject, but only the bright parts".
+- Each component and the combined mask can be shown as an overlay on the photo; hovering a component highlights it.
+- **Reusing a layer's mask** in a new layer is "duplicate mask". This is what darktable calls a raster mask.
+
+**What runs underneath** (darktable's own mechanism, ported exactly):
+- Each layer compiles to a **group of darktable module instances that share the layer's combined mask**. This is
+  darktable's multi-instance blending with raster-mask reuse.
+- Darktable's blending code (`src/develop/blend.c` and `blend_gui`'s maths, `src/common/` mask code) is ported exactly:
+  - every mask type;
+  - feathering, the details mask and mask combination;
+  - every blend mode, with opacity.
+
+  Local edits therefore match darktable bit for bit when expressed the same way.
+- GreyCard's mask kinds and AI masks produce weight maps that enter the same combined mask, so every component mixes
+  freely with the others.
+- Global edits keep exact darktable parity. Masks live in the app's edit store, never in sidecars.
