@@ -391,3 +391,36 @@ Sharpening gets Lightroom's four controls and previews, built on exact ports und
 - Every menu command is also reachable from the command bar (Ctrl+K) and has a keyboard shortcut where one exists.
 - The menus use Slint's menu bar (native on each platform where Slint supports it).
 - The workspace tabs stay as the primary navigation.
+
+## Map workspace: a globe that flattens as you zoom in (owner decision, 2026-12-20)
+
+**The view:**
+- **World and country scale:** a 3D globe you spin and zoom, showing your photos as glowing clusters. It gives an
+  at-a-glance view of everywhere you've photographed.
+- **Region and street scale:** the globe **morphs smoothly into a normal flat map** (Web Mercator), where browsing and
+  geotagging are precise and familiar. This is the globe-to-flat transition used by Apple Maps and Mapbox's globe mode.
+
+It is rendered as our own wgpu viewport inside Slint (ADR-003), like the photo canvas and the Library viewport.
+
+**What it does:**
+- **Clusters and pins:** clusters split as you zoom. Selecting a cluster or pin selects those photos, and it ties into
+  the Library's filters, the Time River and the Color Constellation (a map selection becomes a location filter chip).
+- **Geotagging:**
+  - drag photos onto the map;
+  - assign a place by search, or by matching a GPS track (GPX) by time;
+  - edit or remove locations.
+
+  GPS is stored in the **catalogue only**, never written into originals or sidecars. Export's metadata switches decide
+  whether it leaves the app.
+- **Speed:** smooth at thousands of photos (clustering on the GPU or in an index), with no stutter during the morph.
+
+**Map data:**
+- **Globe and country scale** work **offline** from public-domain data (Natural Earth), so the Map opens instantly
+  without a network.
+- **Street-level detail** needs online map tiles from a provider whose terms allow this kind of app use. It is
+  **opt-in and disclosed** (like the AI model downloads), with the provider configurable. OpenStreetMap's own tile
+  servers are not used, under their usage policy.
+
+**Build order:**
+1. The flat map's core: pins and clusters, geotagging, and Library and filter links.
+2. The globe as the zoomed-out layer, with the morph.
