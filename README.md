@@ -151,7 +151,7 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The Ctrl+K command bar.**
 - **Live wheel:**
   - the photo's hue cloud, verified against ChromaScope;
-  - S/M/H grading handles on colorbalancergb (direction accuracy open; `lx-grade` is paused until colorbalancergb
+  - S/M/H grading handles on colorbalancergb (direction accuracy open; `lx-grade` is paused until every ported module
     reaches parity);
   - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
     before → after, previewed on hover and applied on click.
@@ -166,10 +166,11 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 
 ## Engine status
 - **Live swaps** (`lx-pipe`): Rust exposure and sharpen run inside darktable's own pixelpipe, **bit-identical** to stock.
-- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for exposure,
-  sigmoid, sharpen, colorbalancergb, colorequal, rgbcurve, Base curve and the display encode.
+- **The native GPU editing pipeline** (`lx-pipe/src/gpu`, wgpu): twins with approved accuracy gates for rawprepare,
+  temperature, highlights (clip, opposed), colorin, exposure, toneequal, colorbalancergb, colorequal, rgbcurve, sharpen,
+  sigmoid, AgX, Filmic rgb (with highlight reconstruction), Base curve (with exposure fusion) and the display encode.
   - **Split point:** darktable's demosaiced image is cached once per photo.
-  - **Live GPU frames in the app** still need the channelmixerrgb and toneequal twins (colorin's is done). The GPU path
+  - **Live GPU frames in the app** still need the channelmixerrgb twin (colorin's and toneequal's are done). The GPU path
     starts after demosaic because darktable runs exposure before colorin and white balance (the ADR-002 correction).
     Until those twins land, the app renders through the bridge.
 
@@ -185,9 +186,9 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | colorbalancergb | **parity**: bit-exact on the CPU (21/21 snapshots, 18/18 pixel fixtures, both thread modes); GPU twin passes its gate at 0.81 ms full resolution vs darktable's 18 ms OpenCL (P4-62) |
 | rgbcurve | **parity**: bit-exact on the CPU (30/30 LUT snapshots, 26/26 pixel cases, both thread modes); GPU twin passes its gate at 0.83 ms full / 0.03 ms Fit; CPU 26 ms pooled (P4-63) |
 | colorequal | **parity**: bit-exact on the CPU (18/18 commit, 18/18 pixels, both thread modes), native Rust (no C); GPU twin passes its gate (8 ms Fit, 70–83 ms full vs darktable's 297 ms OpenCL) (P4-64) |
-| highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; segmentation, laplacian, inpaint and LCh not yet ported |
+| highlights | opposed, linear opposed and clip ported, exact at tolerance 0 on every capturable claim; LCh, inpaint colour, segmentation and guided Laplacian are being ported (P4-68; the shipped fixtures for those modes never clip, so they are validated on clipped probes replayed through the byte-identical shipped code) |
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
-| toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
+| toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); the CPU path (462 ms pooled vs darktable's CPU 78 ms) is being sped up; one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
 | colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
@@ -195,15 +196,23 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
 
-**Efficiency vs darktable's best, M10 full resolution, ms** (`docs/bench/BASELINE.md`, P4-12, P4-17):
+**Efficiency vs darktable's best, M10 full resolution, ms** (`docs/bench/BASELINE.md`, P4-12, P4-17, P4-62–67;
+darktable's per-module times are verified to have actually run, by pixel diffs):
 
 | Module | Ours, CPU threaded | Ours, GPU twin | darktable's best |
 |---|---:|---:|---:|
 | exposure | 15.8 | **0.8** | 16 |
 | sharpen | 23.9 | **1.4** | 50 (OpenCL) |
 | sigmoid | 73 | **0.8** | 16 (OpenCL) |
-| colorbalancergb | 434 | **0.8** | 18 (OpenCL) |
-| colorequal | — | 4.1 at Fit 1600; 52–63 full (target 40) | 297 (OpenCL) |
+| colorbalancergb | 382 | **0.8** | 18 (OpenCL) |
+| rgbcurve | 26 | **0.8** | — |
+| colorequal | — | **8 at Fit 1600; 70–83 full** | 297 (OpenCL) |
+| Filmic rgb | 177 | **7.1** | 22 (OpenCL) |
+| Filmic rgb, highlight reconstruction | 2,320 | **158** | 365 (OpenCL) |
+| Base curve | 18 | **0.7** | 18 (OpenCL) |
+| Base curve, exposure fusion | 2,900 | **19.7** | 152 (OpenCL) |
+| toneequal (EIGF) | 462 (being sped up) | **5.3** | 78 (CPU; no OpenCL path) |
+| RCD demosaic | **38.5** | — | 43 (CPU) |
 | AgX | — | **0.03 at Fit 1600, 0.83 full** (gate met) | — |
 | colorin | (see `docs/tasks/P4-19-result.md`) | **11.7** (bit-exact) | 18 (OpenCL) |
 | rawprepare / temperature | — | **0.57 / 0.33** (bit-exact) | — |
@@ -215,7 +224,8 @@ shipped darktable, identical across threads, a GPU twin inside its gate, and at 
 one module at a time (`docs/PORT-FOCUS.md`).
 
 **Audit of every port's own tests (2026-12-15):** colorbalancergb, rgbcurve, colorequal, Filmic rgb and Base curve
-failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12-19).**
+failed; all other ports passed, and toneequal was found to link darktable's C. **All six are fixed and at parity
+(2026-12-19).** The audit also found highlights' LCh/inpaint/segmentation/Laplacian fixtures were inert (P4-68).
 
 **Parity order:**
 1. ~~colorbalancergb~~ **done (2026-12-19);**
@@ -234,8 +244,9 @@ failed; all other ports pass. **colorbalancergb is now exact on the CPU (2026-12
 - the rest of ChromaScope;
 - all new modules (shadhi, bilat, atrous, denoiseprofile, lens, AI denoise; dossiers are ready).
 
-**Agent availability:** Cursor (Grok, DeepSeek) returns 2026-12-22. Until then Codex (Sol at medium effort) and
-Claude (Opus, Sonnet, Haiku) carry the work.
+**Agent availability:** Cursor (Grok, DeepSeek) returns 2026-12-22. Until then Codex (Sol at medium effort for
+investigations and GPU twins, Luna at high for threading) and Claude (Opus for review and commits, Haiku for darktable
+timing runs) carry the work.
 
 **Decided, waiting for the ports:**
 - **Masks** from GreyCard (`lx-mask` has the shapes; `docs/design/MASKS.md`);
