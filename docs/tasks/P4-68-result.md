@@ -182,3 +182,231 @@ neither was confirmed. The full lx-pipe test suite was compiled with --no-run;
 running it would submit additional GPU work after a fault, so execution was
 stopped as requested. CPU arithmetic and original fixtures were untouched.
 The full GPU acceptance gate remains open.
+
+### Phase C - WARP continuation (2026-12-19)
+
+Step 1: all normal stage shader modules and compute pipelines are now deferred
+until first dispatch. Bind-group layouts and parameter buffers are still created
+when the pipe opens. This includes the multi-entry channel mixer and tone
+equalizer pipelines. Existing precise SPIR-V compilation is preserved on
+adapters advertising its feature. F64-dependent public evaluation, configuration,
+and benchmark entry points (including the precise AgX path) report an unsupported
+adapter error before dispatch. WARP selection now initializes only DX12 and
+explicitly enables instance validation. All commands used LX_QUIET_CRASH=1.
+
+WARP opened successfully: Microsoft Basic Render Driver, Cpu, DX12,
+timestamps=true, shader_f64=false, period_ns=100. The bundled wgpu-hal 24.0.4
+only advertises SHADER_F64 in its Vulkan adapter implementation; DX12 never
+advertises it. The existing rawside_synthetics test reached the rawprepare
+call at gpu_twin.rs:973, then failed normally because rawprepare also needs
+SHADER_F64. It did not dispatch highlights. The LCh/inpaint fixture gate likewise
+opened the pipe, then failed normally at the first mode-1 case with
+`highlights: unsupported on this adapter (SHADER_F64)`. No access violation
+or GPU fault occurred during these WARP attempts. Neither failure was treated
+as a passing parity gate.
+
+Code review: the host HlParams and its WGSL definitions contain 38 four-byte
+scalar fields (152 bytes, alignment 4). Both modes' array<f32> storage uses
+four-byte elements, scan_state vec4<f32> uses 16-byte stride, CFA has 36 u32
+entries in the 256-byte binding. The old opposed stages bind source, destination,
+atomic mask, partials, chroma, parameters, and CFA in bindings 0..6 as declared.
+The 16 MiB partial binding holds the 32 band headers (8 words each) and gathered
+12-word tile flags; gather_fits checks the end of both flag and delta allocations.
+The reduce hit scan checks for zero before firstTrailingBit and is capped at 32.
+Mask dilation's negative offsets are guarded by a three-cell border. The raw-side
+clip evaluator now checks that the linear output sample count fits the input
+binding. This audit has not established the cause of the reported NVIDIA access
+violation. Full-resolution opposed reductions remain unverified for the 100 ms
+submission limit.
+
+The old highlights shader's monolithic entry point was split into independent
+clip, mask, dilation, gather, reduce, fold, reconstruction, and clear compute
+entry points. This isolates compilation of clip from the opposed f64 and
+barrier code, and reduces each opposed pipeline's reachable call graph. The
+host still uses the same operation IDs, parameter layout, order and dispatch
+geometry. Clip is in a separate f32-only module and can run on WARP; five
+synthetic fixture cases plus the active RGBA and shifted mosaic examples from
+the existing raw-side suite compare bit-for-bit with the CPU port. Max abs 0,
+max ULP 0 for those seven comparisons. All highlights WGSL modules and entry
+points pass offline Naga parse, validation and SPIR-V lowering. The real-GPU
+compilation and behavior of the split opposed entry points remain unverified.
+
+Final WARP highlights test command: 2 passed (clip and offline lowering),
+1 failed (unsupported f64 LCh), 1 ignored (full-resolution timing). Full
+lx-pipe release test suite compiles with cargo --offline --no-run. No real GPU
+execution, gpu_bench run, git command, CPU arithmetic change, or fixture
+modification was made in this continuation. The WARP acceptance gate remains
+blocked by the adapter capability. The actual access-violation cause, opposed
+parity, mode 1/2 metrics, mode 3/4 implementation, and real-GPU suite acceptance
+remain outstanding. A software adapter exposing SHADER_F64 or a separately
+validated GPU implementation of the required double-precision arithmetic is
+needed to complete the requested pre-hardware gate.
+
+### Phase C - real GPU continuation (2026-12-19)
+
+The real RTX 4090 Vulkan adapter is available. Existing Cargo target lock was inaccessible, so a fresh worktree-local `luminexis/target-p468` was used with `CARGO_TARGET_DIR`. All runs used `LX_QUIET_CRASH=1` and `--offline`.
+
+Crash reproduced in isolated `rawside_synthetics`: rawprepare, temperature, clip, and all three opposed comparisons completed (opposed bit-exact), then STATUS_ACCESS_VIOLATION occurred before the colorin matrix comparison. The real-GPU LCh/inpaint fixture test isolated it to the first inpaint dispatch, after both RGGB LCh cases passed. `RawTwins::new` and `dispatch_highlights_modes` already call `build_stage` with precise=false, so all rawside pipelines use the validated WGSL path; the failing dispatch did not call `precise_shader`. The unchecked NoContraction path was therefore not the cause of this reproduction. The insertion loop in filmic.rs places OpDecorate before the first OpType instruction and decorates the result IDs of OpFAdd, OpFSub and OpFMul.
+
+Fix: replaced inpaint's dynamically indexed immutable ROFF array and local ratio array with the equivalent signed channel-index sum, explicit scalar lane selection, and fixed vec4 ratio-state stores. The 64-site scan bound, pass ordering, CPU arithmetic and fixture tolerances remain unchanged. No access violation after the change. Isolated rawside_synthetics PASS, including all colorin fixture comparisons; full gpu_twin PASS, 16 passed, 1 existing ignored test (73.38 s).
+
+RTX 4090 small gates:
+- Clip: 7 comparisons, max abs 0, max ULP 0.
+- Opposed: existing three active synthetic comparisons, max abs 0, bit-exact.
+- LCh: 4 fixture/active comparisons (Bayer and X-Trans), max abs 0, max ULP 0. Proposed ceiling remains 1e-6 absolute; divisions, sqrt and extended-precision constant conversions are potential rounding sources.
+- Inpaint: 4 fixture/active comparisons, max abs 5.9604645e-8, max ULP 1. Proposed ceiling remains 1e-6 absolute; division rounding and directional ratio recurrence are potential error sources.
+
+Expanded offline Naga parse/validation/lowering gate to rawprepare, temperature and colorin, plus optional external `LX_SPIRV_VAL` validation of the emitted words. SPIRV-Tools v2026.4 at `C:/msys64/ucrt64/bin/spirv-val.exe`: all atomic-free modules validate against Vulkan 1.0; the atomic-containing opposed module validates against generic SPIR-V 1.0. Vulkan 1.0 validation of its Naga 24 default output reports VUID-StandaloneSpirv-MemorySemantics-10871 for relaxed OpAtomicLoad with UniformMemory semantics (mask_pixels). This is an outstanding backend validation discrepancy; the actual validated-WGSL opposed kernels passed on hardware. This audit does not certify the unchecked precise SPIR-V path. The highlights integration test passed 3 tests, with its existing full-frame timing test ignored.
+
+Modes 3 and 4 and their timings remain outstanding as of this checkpoint. The full lx-pipe suite is being run.
+
+### Phase C - crash recovery (2026-12-19)
+
+The checkpoint above survives the 21:19 machine crash. On reopening the
+worktree, three files were entirely NUL-filled (7574, 3212 and 8308 bytes):
+`luminexis/crates/lx-pipe/tests/highlights_modes_twin.rs`,
+`luminexis/crates/lx-pipe/examples/highlights_timing/mod.rs`, and
+`ports/lx-op-highlights/tests/common/mod.rs`. The existing rawside code and
+shader sources retain the scalar inpaint fix and use validated WGSL. The
+precise SPIR-V unit test survives in filmic.rs. No new GPU work was submitted
+on reopening. The fresh local target `luminexis/target-p468-recovery` encountered
+STATUS_ACCESS_VIOLATION in rustc itself while compiling the CPU highlights port
+in release mode. A subsequent CPU-only cargo check of the reconstructed fixture
+helper and existing tests succeeded. This is a compiler-process failure, not
+an observed GPU-driver fault; the previous machine crash still prevents a safe
+full-frame timing run until submission safety and the build are re-established.
+
+The restored test sources pass `cargo check --offline -p lx-pipe --tests
+--examples`. CPU release retry completed successfully, 33/33 tests including
+all fixture and live-probe gates. Offline debug tests `rawside_wgsl_validates_and_lowers`
+and `precise_filmic_spirv_validates` each passed with external spirv-val; the
+opposed module's generic SPIR-V environment is retained as documented above.
+The restored harness still reports the six darktable targets and uses sequential
+wall-clock timings. No benchmark run occurred. The original NUL-filled text
+could not be recovered verbatim under the no-git and isolated-worktree rules;
+fixtures, original test files and the documented gate counts and tolerances
+were retained in the reconstruction.
+
+A second issue with full-suite execution is that existing `gpu_twin.rs` and
+`filmic_twin.rs` contain absolute paths into the other LUMINEXIS checkout;
+`bench/work/corpus` is absent in this worktree. The allowed fixture junction
+can supply fixture inputs, but it cannot supply the missing corpus RAW files.
+
+Real-GPU isolated tests on RTX 4090/Vulkan after compiler recovery: clip
+7/7 (0 abs, 0 ULP), LCh 4/4 (0 abs, 0 ULP), inpaint 4/4 (5.9604645e-8 abs,
+1 ULP) and `rawside_synthetics` PASS (opposed and colorin reported bit-exact).
+No access violations in these tests. The 1e-6 existing LCh/inpaint assertions
+remain in place. The rawside eval path now also submits and waits between
+individual opposed stages. The individual full-frame reduction is still
+unbounded by a measured submission duration.
+
+Hybrid mode 3 pilot: the CPU wavelet now accepts an alternate separable
+five-tap blur callback. GPU vertical/horizontal kernels implement the exact
+CPU summation orders using f64 intermediates rounded to f32 at every
+arithmetic site. Each tile is at most 256x32 sites and submitted/waited
+independently, with independent bounded operations. CPU interpolation,
+feathering, resize, guide/diffuse, normalization, noise and remosaic remain.
+All 11 original and 11 active mode-3 cases pass bit-for-bit vs CPU on RTX
+4090 (0 abs and 0 ULP, proposed ceiling 0 for this hybrid). The CPU path's
+33/33 release gate is still exact.
+
+Hybrid mode 4 pilot: the GPU performs morphological dilation and erosion
+using precisely the generated CPU offset rings (maximum 257 offsets),
+with 32x16 tiles and fixed bounded loops. CPU border fill, row-major coarse
+assignments, flood fill, candidate scoring, recovery and noise are retained.
+All 38 original and 38 active cases compare bit-exact (0 abs, 0 ULP,
+proposed ceiling 0 for morphology). Both new modules pass the external
+Vulkan SPIR-V validation gate. These are working hybrid pipelines; further
+GPU implementation of the remaining computationally dominant stages and
+full-resolution timing are outstanding.
+
+Expanded hybrid mode 3: the GPU now also evaluates the nine-neighbour
+high-frequency least-squares guide and chromaticity diffusion. Arithmetic
+uses separately rounded f32 via f64 conversions, preserving the guide's
+in-place channel updates. The scalar noise generator, output normalization,
+mask feathering, resize, and remosaic stay on CPU. Fixed 128x16 guide tiles;
+no shader loop exceeds nine taps. Release GPU gate 22/22 bit-exact (max abs 0,
+ULP 0). Potential errors from division, contraction and summation order were
+eliminated on the measured inputs; proposed ceiling remains 0.
+
+Expanded hybrid mode 4: added exact 21-sample candidate weight and Gaussian
+recovery convolutions (13 symmetric terms and bounded 9x9 border loop) using
+CPU-computed Gaussian coefficients and exact rounded arithmetic. Candidate
+selection order, coarse writes, opposed keep, flood fill, distance transform,
+ring propagation, box mean, and RNG stay on CPU. Tiles at most 64x16 sites
+for these scalar passes. Release GPU gate 76/76 bit-exact (max abs 0, ULP 0).
+Weight sqrt, division and Gaussian accumulation order are potential numerical
+sources; no discrepancies observed, proposed ceiling 0. All four added GPU
+modules and the guide module pass Naga and external Vulkan spirv-val. The
+previous generic-SPIR-V-only opposed validation caveat still applies.
+
+Timing source correction: the M10 corpus window is already normalized
+(range approximately 0.028–1.229), unlike the synthetic active probes.
+Removed the erroneous 65535 multiplication in the restored timing harness
+and preserved 672x512 two-dimensional phase when tiling. Params and recorded
+camera descriptor are applied to the tile. `P4-68-dt-timing.md` confirms best
+p50s 3/3/40/1085/426/15 ms (clip/LCh/inpaint/Laplacian/segments/opposed).
+The darktable minima are 3/3/37/1067/424/14 ms. No gpu_bench run.
+
+Small 136x118 timing (p50/min, ms, wall with transfers): clip 0.155/0.142,
+opposed 0.575/0.486, LCh 0.343/0.333, inpaint 0.933/0.916, Laplacian
+103.133/102.370, segmentation 0.114/0.108. Small crop segmentation may
+exit early; active segmentation parity is independently tested above.
+Full 5976x3984 tiled M10, one warmup + five timed runs, end-to-end:
+- LCh p50 259.345 ms, min 253.036 ms (0.012x darktable best p50).
+- Inpaint p50 2119.207 ms, min 935.091 ms (0.019x).
+- Segmentation p50 3794.021 ms, min 2928.723 ms (0.112x).
+The timings include GPU readbacks and serial submission waits. The hybrid
+paths also include their CPU work. These measured implementations miss the
+speed acceptance targets. Full Laplacian timing is running independently.
+
+Full guided Laplacian pilot p50 36,947.727 ms, min 31,312.092 ms
+(0.029x darktable p50 1085 ms). All four selected full timing runs returned
+successfully without GPU faults. No full clip/opposed timing. The clip and
+opposed darktable reference values are confirmed in `P4-68-dt-timing.md`.
+An attempt to edit `highlights_clip.wgsl` for additional dispatch tiling was
+rejected by filesystem permissions; the file was not modified. Opposed
+full-frame reduction safety remains unresolved, and the full timing harness
+explicitly defers it. Other modes remain selectable individually via
+`LX_HIGHLIGHTS_TIMING_MODE=0..5`; `LX_HIGHLIGHTS_TIMING_SMALL=1` runs the small
+frame and does not report a misleading full-frame speedup. The `gpu_bench
+--highlights` entry point uses the same harness and was never executed.
+
+Laplacian device-residency optimization: the complete multiscale wavelet now
+retains its two ping-pong low-frequency planes, vertical intermediate,
+opacity and accumulator on the GPU. There is one readback per RGB/chroma
+wavelet rather than per blur/guide at each scale. The high-frequency shader
+subtracts the low plane, performs regression/diffusion, accumulates across
+scales in order, and adds/clamps the terminal low plane. The CPU retains
+normalization and noise. Blur tiles are 512x64, guide tiles 256x32; each is
+submitted and waited separately. Release gate 22/22 remains bit-exact and
+completed in 3.68 s (previous gate 16.35 s), external Vulkan SPIR-V validation
+PASS. The full-resolution 36.95 s timing above predates this optimization;
+no final optimized full-frame timing is claimed.
+
+At the final CPU release gate, rustc itself again terminated with
+`0xc0000005 (STATUS_ACCESS_VIOLATION)` while compiling `lx-op-highlights`.
+Because this is the second compiler-process AV following the machine crash,
+GPU testing stopped immediately. No GPU test in this continuation returned an
+access violation. No GPU fault was observed during the reported runs. CPU-only
+final debug gate 33/33 (including fixtures, shipped active probes and thread
+invariance), final `lx-pipe` debug `--no-run` suite PASS and `cargo check
+--tests --examples` PASS. Offline final `highlights_shaders_validate_offline`
+and `precise_filmic_spirv_validates` PASS with external validator; the earlier
+opposed Vulkan atomic-memory semantics caveat remains. The final harness now
+records peak wall-clock submit+wait duration for compute submissions; after
+the compiler fault, no further GPU run was made to measure those peaks.
+The prior release `rawside_synthetics` isolated PASS after splitting opposed
+stages, and the prior checkpoint's 16/16 result are distinct from final suite
+acceptance. The full suite has additional absolute paths into the excluded
+main checkout, and the local corpus copies are absent. No final 16/16 claim.
+
+Result: numerical gates PASS for all four reconstruction modes on available
+fixtures and active probes. Modes 3/4 are hybrid GPU/CPU implementations;
+mode 3 GPU compute covers the wavelet core, mode 4 GPU compute covers
+morphology, candidate weights and recovery Gaussian. The speed gate is OPEN:
+measured implementations were slower than the stated darktable targets, and
+post-optimization full Laplacian, clip/opposed timing, peak submission timing
+and final real-GPU suite remain outstanding. CPU arithmetic and original
+fixture files were preserved; no git commands, prohibited checkout access,
+or gpu_bench invocation. CARGO_BUILD_JOBS=8 and LX_THREADS=8 throughout.

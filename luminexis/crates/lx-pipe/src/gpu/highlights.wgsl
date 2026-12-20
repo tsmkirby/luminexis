@@ -228,40 +228,6 @@ fn dilated(base: u32, row: u32, col: u32) -> u32 {
     return 0u;
 }
 
-fn clip_rgba(x: u32, y: u32) {
-    if (x >= params.out_w || y >= params.out_h) { return; }
-    let i = (y * params.out_stride + x) * 4u;
-    let cl = params.clip0;
-    for (var c = 0u; c < 4u; c = c + 1u) {
-        var v = src[i + c];
-        if (v > cl) { v = cl; }
-        dst[i + c] = v;
-    }
-}
-
-fn clip_mosaic(x: u32, y: u32) {
-    if (x >= params.out_w || y >= params.out_h) { return; }
-    let irow = i32(y) + params.out_y - params.in_y;
-    let icol = i32(x) + params.out_x - params.in_x;
-    let o = y * params.out_stride + x;
-    let inside = irow >= 0 && icol >= 0 && irow < i32(params.height) && icol < i32(params.width);
-    if (!inside) {
-        dst[o] = 0.0;
-        return;
-    }
-    let row = u32(irow);
-    let col = u32(icol);
-    let sample = src[row * params.stride + col];
-    if (params.passthru == 1u) {
-        dst[o] = sample;
-        return;
-    }
-    let cl = clip_at(fcol(row, col));
-    var v = sample;
-    if (v > cl) { v = cl; }
-    dst[o] = v;
-}
-
 fn mask_linear_px(x: u32, y: u32) {
     if (x + 1u >= params.width || y + 1u >= params.height) { return; }
     let v0 = src[(y * params.stride + x) * 4u];
@@ -620,25 +586,38 @@ fn recon_at(x: u32, y: u32) {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let op = params.op;
-    if (op == 0u) { clip_rgba(gid.x, gid.y); return; }
-    if (op == 1u) { clip_mosaic(gid.x, gid.y); return; }
-    if (op == 2u) {
-        if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
-        else { mask_cell(gid.x, gid.y); }
-        return;
-    }
-    if (op == 3u) { dilate_cell(gid.x, gid.y); return; }
-    if (op == 4u) { reduce_band(wgid.x, wgid.y, lid.x); return; }
-    if (op == 8u) { gather_tiles(wgid.x, wgid.y, lid.x, nwg.x); return; }
-    if (op == 5u) {
-        if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
-        return;
-    }
-    if (op == 6u) { recon_at(gid.x, gid.y); return; }
-    if (op == 7u) {
-        let i = gid.x + gid.y * params.clear_span;
-        if (i < params.clear_n) { mask_store(i, 0u); }
-    }
+fn mask_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
+    else { mask_cell(gid.x, gid.y); }
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn dilate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    dilate_cell(gid.x, gid.y);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn reduce(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    reduce_band(wgid.x, wgid.y, lid.x);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn gather(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    gather_tiles(wgid.x, wgid.y, lid.x, nwg.x);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn fold(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn reconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
+    recon_at(gid.x, gid.y);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn clear_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x + gid.y * params.clear_span;
+    if (i < params.clear_n) { mask_store(i, 0u); }
 }

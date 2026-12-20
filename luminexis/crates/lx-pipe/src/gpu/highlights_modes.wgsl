@@ -186,6 +186,21 @@ fn lch_at(x: u32, y: u32) {
     dst[o] = component(lch_reconstruct(rgb, min(avg, vec3<f32>(clip))), fcol(y,x));
 }
 
+// Explicit scalar selection avoids the NVIDIA Vulkan compiler crash from
+// dynamically indexing the scan ratio arrays in the bounded inpaint loop.
+fn ratio_offset(a: u32, b: u32) -> i32 {
+    if a == b { return 0; }
+    let magnitude = i32(a + b);
+    return select(magnitude, -magnitude, a < b);
+}
+
+fn ratio_at(v: vec4<f32>, i: u32) -> f32 {
+    if i == 0u { return v.x; }
+    if i == 1u { return v.y; }
+    if i == 2u { return v.z; }
+    return v.w;
+}
+
 fn inpaint_line(line: u32, vertical: bool) {
     let lines = select(params.out_h, params.out_w, vertical);
     let length = select(params.out_w, params.out_h, vertical);
@@ -195,7 +210,7 @@ fn inpaint_line(line: u32, vertical: bool) {
     let xt_sensor = params.filters == 9u;
     let stride = select(w, i32(params.stride), xt_sensor);
     let clip_max = max(max(params.clip0, params.clip1), params.clip2);
-    let roff = array<i32, 9>(0,-1,-2,1,0,-3,2,3,0);
+
     {
         let reverse = params.pad_u;
         let scan_pass = select(0u, 2u, vertical) + reverse;
@@ -203,11 +218,11 @@ fn inpaint_line(line: u32, vertical: bool) {
         let offset = select(dir, dir * w, vertical);
         let cross = select(w, 1, vertical);
         var ratio = 1.0;
-        var ratios = array<f32, 4>(1.0, 1.0, 1.0, 1.0);
+        var ratios = vec4<f32>(1.0);
         if params.clear_span != 0u {
             let saved = scan_state[line];
             ratio = saved.x;
-            ratios = array<f32, 4>(saved.x, saved.y, saved.z, saved.w);
+            ratios = saved;
         }
         for (var local = 0u; local < 64u; local++) {
             let step = params.clear_span + local;
@@ -233,10 +248,13 @@ fn inpaint_line(line: u32, vertical: bool) {
             if xt_sensor {
                 if f0 >= 3u || f1 >= 3u { return; }
                 if f0 != f1 && unclipped {
-                    let r = roff[f0 * 3u + f1];
+                    let r = ratio_offset(f0, f1);
                     let idx = u32(abs(r));
                     let sample = select(value / next, next / value, r > 0);
-                    ratios[idx] = hmul(hadd(hmul(3.0, ratios[idx]), sample), 0.25);
+                    let updated = hmul(hadd(hmul(3.0, ratio_at(ratios, idx)), sample), 0.25);
+                    if idx == 1u { ratios.y = updated; }
+                    else if idx == 2u { ratios.z = updated; }
+                    else if idx == 3u { ratios.w = updated; }
                 }
                 if value >= c0 - 1e-5 {
                     var neighbour = next;
@@ -255,11 +273,11 @@ fn inpaint_line(line: u32, vertical: bool) {
                     }
                     let limit = max(c0, clip_at(f));
                     if f >= 3u { return; }
-                    let r = roff[f0 * 3u + f];
+                    let r = ratio_offset(f0, f);
                     add = limit;
                     if neighbour < clip_at(f) - 1e-5 {
-                        if r > 0 { add = min(neighbour / ratios[u32(r)], limit); }
-                        else { add = min(hmul(neighbour, ratios[u32(-r)]), limit); }
+                        if r > 0 { add = min(neighbour / ratio_at(ratios, u32(r)), limit); }
+                        else { add = min(hmul(neighbour, ratio_at(ratios, u32(-r))), limit); }
                     }
                 }
             } else {
@@ -280,7 +298,7 @@ fn inpaint_line(line: u32, vertical: bool) {
                 } else { dst[o] = hadd(dst[o], add); }
             } else if scan_pass == 3u { dst[o] = value; }
         }
-        if xt_sensor { scan_state[line] = vec4<f32>(ratios[0], ratios[1], ratios[2], ratios[3]); }
+        if xt_sensor { scan_state[line] = ratios; }
         else { scan_state[line] = vec4<f32>(ratio); }
     }
 }

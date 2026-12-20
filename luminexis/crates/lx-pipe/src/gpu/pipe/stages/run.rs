@@ -773,6 +773,9 @@ impl GpuPipe {
         self.twins.store_agx(params, pipe_work);
         let (src, dst, bytes, stride) = self.scratch_pair(&cleaned, width, height)?;
         self.twins.upload(&self.core.queue, width, height, stride);
+        if self.twins.agx_precise {
+            self.require_f64("agx")?;
+        }
         let agx_pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };
         let group = bind_at(self.core.device.as_ref(), &agx_pipe.layout, &[
             (0, &src), (1, &dst), (2, &self.twins.agx_params),

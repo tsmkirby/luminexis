@@ -72,6 +72,30 @@ impl Plane {
         Self::borderfill(w,h,&mut self.data,0);
     }
 
+    /// Offload the two independent morphology passes; retain source border semantics.
+    pub(super) fn combine_with<E>(
+        &mut self, radius: i32,
+        morph: &mut impl FnMut(&[u32], usize, usize, &[(isize, isize)], bool) -> Result<Vec<u32>, E>,
+    ) -> Result<(), E> {
+        let (w, h) = (self.w, self.h);
+        Self::borderfill(w, h, &mut self.data, 0);
+        let offsets = |r: usize| RINGS[..r].iter().copied().flatten().copied().collect::<Vec<_>>();
+        let mut tmp = morph(&self.data, w, h, &offsets(radius.clamp(1,8) as usize), false)?;
+        if radius > 3 {
+            Self::borderfill(w, h, &mut tmp, 1);
+            let eroded = morph(&tmp, w, h, &offsets((radius-3).clamp(1,5) as usize), true)?;
+            for j in BORDER..h-BORDER {
+                let start = j*w+BORDER;
+                let end = (j+1)*w-BORDER;
+                self.data[start..end].copy_from_slice(&eroded[start..end]);
+            }
+        } else {
+            self.data = tmp;
+        }
+        Self::borderfill(w, h, &mut self.data, 0);
+        Ok(())
+    }
+
     fn mark_border(&mut self, x: usize, y: usize, id: u32, segment: &mut Segment) {
         let p = y*self.w+x;
         if self.data[p] == 0 {

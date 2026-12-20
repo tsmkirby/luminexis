@@ -87,7 +87,28 @@ struct CopyParams {
 #[derive(Clone)]
 struct StagePipe {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: LazyPipeline,
+}
+
+/// Pipeline compilation is deferred until the first dispatch. Layouts can be
+/// created independently, including on adapters without shader f64 support.
+#[derive(Clone)]
+struct LazyPipeline {
+    pipeline: std::sync::Arc<std::sync::OnceLock<wgpu::ComputePipeline>>,
+    build: std::sync::Arc<dyn Fn() -> wgpu::ComputePipeline + Send + Sync>,
+}
+
+impl LazyPipeline {
+    fn new(build: impl Fn() -> wgpu::ComputePipeline + Send + Sync + 'static) -> Self {
+        Self { pipeline: Default::default(), build: std::sync::Arc::new(build) }
+    }
+}
+
+impl std::ops::Deref for LazyPipeline {
+    type Target = wgpu::ComputePipeline;
+    fn deref(&self) -> &Self::Target {
+        self.pipeline.get_or_init(|| (self.build)())
+    }
 }
 
 /// Checkpoints a later partial run still reads, plus scratch that exists only
@@ -329,6 +350,13 @@ impl GpuPipe {
         })
     }
 
+    fn require_f64(&self, stage: &str) -> Result<(), GpuError> {
+        if !self.core.device.features().contains(wgpu::Features::SHADER_F64) {
+            return Err(GpuError::Message(format!("{stage}: unsupported on this adapter (SHADER_F64)")));
+        }
+        Ok(())
+    }
+
     pub fn adapter_line(&self) -> String {
         format!(
             "{} {:?} {:?}",
@@ -434,6 +462,12 @@ impl GpuPipe {
             }
         }
         work.extend_from_slice(&stages);
+        if work.contains(&Stage::Agx) && self.filmic.is_none() && self.twins.live[stages::LIVE_AGX] && self.twins.agx_precise {
+            if let Err(err) = self.require_f64("agx") {
+                self.plan.touch(stages[0]);
+                return Err(err);
+            }
+        }
         self.binds = None;
         if let Err(err) = self.prepare_cmte(&work) {
             self.plan.touch(stages[0]);
@@ -1362,26 +1396,34 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
         label: Some(label),
         entries: &entries,
     });
-    let module = if precise && device.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
-        filmic::precise_shader(device, label, source, entry)
-    } else {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let device = device.clone();
+    let label = label.to_owned();
+    let source = source.to_owned();
+    let entry = entry.to_owned();
+    let bind_layout = layout.clone();
+    let pipeline = LazyPipeline::new(move || {
+        let (device, label, source, entry, layout) = (&device, label.as_str(), source.as_str(), entry.as_str(), &bind_layout);
+        let module = if precise && device.features().contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH) {
+            filmic::precise_shader(device, label, source, entry)
+        } else {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        };
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            bind_group_layouts: &[layout],
+            push_constant_ranges: &[],
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
         })
-    };
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pipeline_layout),
-        module: &module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
     });
     StagePipe { layout, pipeline }
 }

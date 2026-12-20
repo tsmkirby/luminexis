@@ -260,7 +260,25 @@ fn radius_square(s: usize) -> f32 {
         + base
 }
 
-fn wavelet(
+fn finish_wavelet_pixel(pixel: &mut Pixel, alpha: Pixel, x: usize, y: usize,
+    chroma: bool, salt: bool, noise: f32) {
+    if chroma {
+        if alpha[3] > 0.0 {
+            let n = norm(*pixel);
+            if n > 1e-4 {
+                for c in 0..3 { pixel[c] *= 1.0 / n; }
+            }
+        }
+        for c in 0..3 { pixel[c] *= pixel[3]; }
+    } else {
+        if salt && alpha[3] > 0.0 { add_noise(pixel, x, y, noise, alpha[3]); }
+        let n = norm(*pixel).max(1e-6);
+        for c in 0..3 { pixel[c] *= 1.0 / n; }
+        pixel[3] = n;
+    }
+}
+
+fn wavelet<E>(
     input: &[Pixel],
     mask: &[Pixel],
     w: usize,
@@ -270,12 +288,25 @@ fn wavelet(
     noise: f32,
     salt: bool,
     solid: f32,
-) -> Vec<Pixel> {
+    gpu_wavelet: &mut impl FnMut(&[Pixel], &[Pixel], usize, usize, &[f32], bool, f32) -> Result<Option<Vec<Pixel>>, E>,
+) -> Result<Vec<Pixel>, E> {
+    let radii: Vec<_> = (0..scales).map(radius_square).collect();
+    if let Some(mut out) = gpu_wavelet(input, mask, w, h, &radii, chroma, solid)? {
+        lx_par::par_bands_mut(&mut out, w.max(1), 4, |y0, band| {
+            for (ly, row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+                let y = y0+ly;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    finish_wavelet_pixel(pixel, mask[y*w+x], x, y, chroma, salt, noise);
+                }
+            }
+        });
+        return Ok(out);
+    }
     let mut out = vec![[0.0; 4]; w * h];
     let mut lf = input.to_vec();
     for s in 0..scales {
         let mult = 1 << s;
-        let radius = radius_square(s);
+        let radius = radii[s];
         let low = blur(&lf, w, h, mult);
         trace(&format!("lap_low_{}_{s}", usize::from(chroma)), &low);
         let hf: Vec<Pixel> = lf
@@ -304,35 +335,14 @@ fn wavelet(
                     for c in 0..4 {
                         row[x][c] = (row[x][c] + low[p][c]).max(0.0);
                     }
-                    if chroma {
-                        if alpha[3] > 0.0 {
-                            let n = norm(row[x]);
-                            if n > 1e-4 {
-                                for c in 0..3 {
-                                    row[x][c] *= 1.0 / n;
-                                }
-                            }
-                        }
-                        for c in 0..3 {
-                            row[x][c] *= row[x][3];
-                        }
-                    } else {
-                        if salt && alpha[3] > 0.0 {
-                            add_noise(&mut row[x], x, y, noise, alpha[3]);
-                        }
-                        let n = norm(row[x]).max(1e-6);
-                        for c in 0..3 {
-                            row[x][c] *= 1.0 / n;
-                        }
-                        row[x][3] = n;
-                    }
+                    finish_wavelet_pixel(&mut row[x], alpha, x, y, chroma, salt, noise);
                 }
             }
         });
         lf = low;
         trace(&format!("lap_wave_{}_{s}", usize::from(chroma)), &out);
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn process(
@@ -344,6 +354,15 @@ pub(super) fn process(
     output: &mut [f32],
     clipper: f32,
 ) -> Result<(), Error> {
+    process_with_wavelet(d, ctx, roi, input, out_roi, output, clipper,
+        |_, _, _, _, _, _, _| Ok(None))
+}
+
+pub(crate) fn process_with_wavelet<E: From<Error>>(
+    d: &Data, ctx: &Ctx, roi: &Roi, input: &[f32], out_roi: &Roi,
+    output: &mut [f32], clipper: f32,
+    mut gpu_wavelet: impl FnMut(&[Pixel], &[Pixel], usize, usize, &[f32], bool, f32) -> Result<Option<Vec<Pixel>>, E>,
+) -> Result<(), E> {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let clips = ctx.processed_maximum.map(|v| v * clipper);
     let wb = if ctx.temperature_coeffs[0] != 0.0 {
@@ -367,7 +386,7 @@ pub(super) fn process(
     trace("lap_mask", &mask);
     let (dw, dh) = (w / 4, h / 4);
     if dw == 0 || dh == 0 {
-        return copy_image_roi(input, roi, output, out_roi);
+        return Ok(copy_image_roi(input, roi, output, out_roi)?);
     }
     let mut ds = resize(&rgb, w, h, dw, dh);
     let dm = resize(&mask, w, h, dw, dh);
@@ -390,7 +409,8 @@ pub(super) fn process(
             d.params.noise_level / scale,
             salt,
             d.params.solid_color,
-        );
+            &mut gpu_wavelet,
+        )?;
         ds = wavelet(
             &rgb,
             &dm,
@@ -401,7 +421,8 @@ pub(super) fn process(
             d.params.noise_level / scale,
             salt,
             d.params.solid_color,
-        );
+            &mut gpu_wavelet,
+        )?;
     }
     let up = resize(&ds, dw, dh, w, h);
     trace("lap_up", &up);
@@ -415,5 +436,5 @@ pub(super) fn process(
             row[x] = a * (up[p][c] * wb[c]).max(0.0) + (1.0 - a) * input[p];
         }
     });
-    copy_image_roi(&out, roi, output, out_roi)
+    Ok(copy_image_roi(&out, roi, output, out_roi)?)
 }

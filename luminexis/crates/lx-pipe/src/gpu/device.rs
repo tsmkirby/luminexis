@@ -21,8 +21,10 @@ impl Core {
 
     pub(super) async fn open() -> Result<Self, GpuError> {
         quiet_crashes_if_requested();
+        let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            backends: if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN },
+            flags: if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() },
             ..Default::default()
         });
         let adapter = pick_adapter(&instance).ok_or(GpuError::NoAdapter)?;
@@ -271,13 +273,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
     let adapters: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
+        .enumerate_adapters(if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN })
         .into_iter()
         .collect();
     // LX_GPU_ADAPTER=warp selects a CPU (software) adapter such as DX12 WARP, so new
     // shaders can be tested without any risk of hanging or resetting the real GPU.
-    if std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp")) {
+    if warp {
         return adapters.into_iter().find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu);
     }
     let discrete = adapters.iter().find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu);

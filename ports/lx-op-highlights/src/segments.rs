@@ -55,7 +55,8 @@ fn weight(plane: &[f32], w: usize, pos: usize, clip: f32) -> f32 {
     smooth*(scaled*scaled).max(1.0)
 }
 
-fn candidates(plane: &[f32], refs: &[f32], seg: &mut Plane, clip: f32, badlevel: f32) {
+fn candidates(plane: &[f32], refs: &[f32], seg: &mut Plane, clip: f32, badlevel: f32,
+    accelerated_weights: Option<&[f32]>) {
     let (w,h)=(seg.w,seg.h);
     let weights=[1.0,4.0,6.0,4.0,1.0];
     let data=&seg.data;
@@ -70,7 +71,9 @@ fn candidates(plane: &[f32], refs: &[f32], seg: &mut Plane, clip: f32, badlevel:
                 let p=j*w+i;
                 let found=(data[p]&0x3ffff) as usize;
                 if found==id && plane[p]<clip {
-                    let v=weight(plane,w,p,clip)*if data[p]&0x40000!=0 {1.0} else {0.75};
+                    let v=if let Some(values) = accelerated_weights {values[p]} else {
+                        weight(plane,w,p,clip)*if data[p]&0x40000!=0 {1.0} else {0.75}
+                    };
                     if v>best {best=v;loc=p;}
                 }
             }
@@ -122,6 +125,19 @@ fn refs(m: [f32;4]) -> [f32;3] {
 
 pub(crate) fn process(d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, input: &[f32],
     out_roi: &Roi, output: &mut [f32], clipper: f32) -> Result<(),Error> {
+    process_with_combine(d,ctx,cache,roi,input,out_roi,output,clipper,
+        |seg, radius| { seg.combine(radius); Ok(()) },
+        |_, _, _, _, _| Ok(None),
+        |input,w,h| Ok(crate::fast_gaussian::blur(input,w,h)))
+}
+
+pub(super) fn process_with_combine<E: From<Error>>(
+    d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, input: &[f32],
+    out_roi: &Roi, output: &mut [f32], clipper: f32,
+    mut combine: impl FnMut(&mut Plane, i32) -> Result<(), E>,
+    mut weight_map: impl FnMut(&[f32], &[u32], usize, usize, f32) -> Result<Option<Vec<f32>>, E>,
+    mut gaussian: impl FnMut(&[f32], usize, usize) -> Result<Vec<f32>, E>,
+) -> Result<(), E> {
     let mut tmp=process_opposed(ctx,cache,roi,input,out_roi,output,true,true,clipper)?.expect("keep buffer");
     let (w,h)=(roi.width as usize,roi.height as usize);
     let pw=round_size(w/3,2)+2*BORDER;
@@ -155,9 +171,10 @@ pub(crate) fn process(d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, 
 
     for c in 0..3 {
         extend_border(&mut plane[c],pw,ph,BORDER);
-        seg[c].combine(d.params.combine as i32);
+        combine(&mut seg[c], d.params.combine as i32)?;
         seg[c].segmentize();
-        candidates(&plane[c],&reference[c],&mut seg[c],cube[c],d.params.candidating);
+        let weights = weight_map(&plane[c], &seg[c].data, pw, ph, cube[c])?;
+        candidates(&plane[c],&reference[c],&mut seg[c],cube[c],d.params.candidating,weights.as_deref());
     }
     for j in 1..h-1 {
         for i in 1..w-1 {
@@ -180,9 +197,9 @@ pub(crate) fn process(d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, 
         }
     }
     if d.params.recovery!=0 && all && d.params.strength>0.0 {
-        recover(d,ctx,roi,input,&mut tmp,&plane,&reference[2],&mut seg[3],clips);
+        recover(d,ctx,roi,input,&mut tmp,&plane,&reference[2],&mut seg[3],clips,&mut combine,&mut gaussian)?;
     }
-    copy_image_roi(&tmp,roi,output,out_roi)
+    Ok(copy_image_roi(&tmp,roi,output,out_roi)?)
 }
 
 pub(super) fn splitmix(seed: u64) -> u32 {
@@ -212,13 +229,15 @@ fn noise(value: f32,sigma: f32,flip: bool,state: &mut [u32;4]) -> f32 {
     (r*r-sigma*sigma)*0.25-0.375
 }
 
-fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
-    plane: &[Vec<f32>;3],refblue:&[f32],seg: &mut Plane,clips:[f32;3]) {
+fn recover<E>(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
+    plane: &[Vec<f32>;3],refblue:&[f32],seg: &mut Plane,clips:[f32;3],
+    combine: &mut impl FnMut(&mut Plane, i32) -> Result<(), E>,
+    gaussian: &mut impl FnMut(&[f32], usize, usize) -> Result<Vec<f32>, E>) -> Result<(), E> {
     let mode=d.params.recovery.clamp(0,6) as usize;
     let closing=[0,0,0,2,2,0,2][mode];
     let (w,h)=(seg.w,seg.h);
     let b=BORDER+1;
-    seg.combine(closing);
+    combine(seg, closing)?;
     let mut distance=vec![0.0;w*h];
     let mut lum=vec![0.0;w*h];
     lx_par::par_bands_mut(&mut lum,w.max(1),4,|j0,band| for (local,row) in band.chunks_exact_mut(w.max(1)).enumerate() {
@@ -232,11 +251,11 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
     for p in 0..w*h { if seg.data[p]==1 { distance[p]=crate::distance::MAX_DISTANCE; } }
     extend_border(&mut lum,w,h,b);
     trace("lum_input",&lum);
-    let lum=crate::fast_gaussian::blur(&lum,w,h);
+    let lum=gaussian(&lum,w,h)?;
     trace("luminance",&lum);
     let max=crate::distance::transform(&mut distance,w,h);
     trace("distance",&distance);
-    if max<=3.0 {return;}
+    if max<=3.0 {return Ok(());}
     seg.segmentize();
     let mut recovered=refblue.to_vec();
     let gradient_start=BORDER+2;
@@ -321,7 +340,7 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
         }
     }
     trace("recovered",&recovered);
-    let mut gradient=crate::fast_gaussian::blur(&recovered,w,h);
+    let mut gradient=gaussian(&recovered,w,h)?;
     trace("gradient",&gradient);
     if d.params.noise_level>0.0 {
         for id in 2..seg.segments.len() {
@@ -355,6 +374,7 @@ fn recover(d: &Data,ctx: &Ctx,roi: &Roi,input: &[f32],tmpout: &mut [f32],
             }
         }
     });
+    Ok(())
 }
 
 fn trace(name:&str,p:&[f32]) {

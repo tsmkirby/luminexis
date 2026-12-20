@@ -44,6 +44,23 @@ const CIN: usize = 3;
 
 const LUT_FLOATS: usize = 3 * LUT_SAMPLES;
 
+impl From<HlError> for GpuError {
+    fn from(error: HlError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct HlTile {
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    amount: u32,
+    flag: u32,
+}
+
 /// Which raw-side kernel [`GpuPipe::bench_raw`] times. The figure is the device
 /// timestamp around the dispatch, with no readback.
 #[derive(Clone, Copy, Debug)]
@@ -267,9 +284,15 @@ struct HlGeom {
 pub(super) struct RawTwins {
     rp: StagePipe,
     tp: StagePipe,
-    hl: StagePipe,
+    hl: [StagePipe; 9],
     hl_lch: std::sync::OnceLock<StagePipe>,
     hl_inpaint: std::sync::OnceLock<StagePipe>,
+    hl_blur: std::sync::OnceLock<StagePipe>,
+    hl_guide: std::sync::OnceLock<StagePipe>,
+    hl_morph: std::sync::OnceLock<StagePipe>,
+    hl_weights: std::sync::OnceLock<StagePipe>,
+    hl_recovery_gauss: std::sync::OnceLock<StagePipe>,
+    hl_submission_peak_ns: std::sync::atomic::AtomicU64,
     cin: StagePipe,
     noop: StagePipe,
     noop_group: wgpu::BindGroup,
@@ -305,9 +328,22 @@ impl RawTwins {
         let tp = build_stage(device, "temperature", TEMPERATURE_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
-        let hl = build_stage(device, "highlights", HIGHLIGHTS_WGSL, "cs", &[
-            (0, true), (1, false), (2, false), (3, false), (4, false), (5, true), (6, true),
-        ]);
+        let hl = std::array::from_fn(|op| {
+            let (source, entry) = match op as u32 {
+                HL_CLIP_RGBA | HL_CLIP_MOSAIC => (include_str!("../highlights_clip.wgsl"), "cs"),
+                HL_MASK => (HIGHLIGHTS_WGSL, "mask_pixels"),
+                HL_DILATE => (HIGHLIGHTS_WGSL, "dilate"),
+                HL_REDUCE => (HIGHLIGHTS_WGSL, "reduce"),
+                HL_FOLD => (HIGHLIGHTS_WGSL, "fold"),
+                HL_RECON => (HIGHLIGHTS_WGSL, "reconstruct"),
+                HL_CLEAR => (HIGHLIGHTS_WGSL, "clear_mask"),
+                HL_GATHER => (HIGHLIGHTS_WGSL, "gather"),
+                _ => unreachable!(),
+            };
+            build_stage(device, "highlights", source, entry, &[
+                (0, true), (1, false), (2, false), (3, false), (4, false), (5, true), (6, true),
+            ])
+        });
         let cin = build_stage(device, "colorin", COLORIN_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
@@ -339,6 +375,12 @@ impl RawTwins {
             hl,
             hl_lch: std::sync::OnceLock::new(),
             hl_inpaint: std::sync::OnceLock::new(),
+            hl_blur: std::sync::OnceLock::new(),
+            hl_guide: std::sync::OnceLock::new(),
+            hl_morph: std::sync::OnceLock::new(),
+            hl_weights: std::sync::OnceLock::new(),
+            hl_recovery_gauss: std::sync::OnceLock::new(),
+            hl_submission_peak_ns: std::sync::atomic::AtomicU64::new(0),
             cin,
             noop,
             noop_group,
@@ -634,6 +676,7 @@ impl super::GpuPipe {
         src: &[f32],
         ctx: &RpCtx<'_>,
     ) -> Result<Vec<f32>, GpuError> {
+        self.require_f64("rawprepare")?;
         if channels == 0 || channels > 4 || call.width == 0 {
             return Ok(Vec::new());
         }
@@ -717,7 +760,15 @@ impl super::GpuPipe {
         roi_in: &Roi,
         roi_out: &Roi,
     ) -> Result<Vec<f32>, GpuError> {
+        if ctx.filters != 0 && !ctx.mask_passthru
+            && (data.mode() == mode::LAPLACIAN || (data.mode() == mode::SEGMENTS && !ctx.fast_pipe))
+        {
+            return self.eval_highlights_hybrid(input, data, ctx, roi_in, roi_out);
+        }
         let geom = classify_highlights(data, ctx)?;
+        if geom.reconstruction != mode::CLIP {
+            self.require_f64("highlights")?;
+        }
         if geom.opposed && (roi_in.x != 0 || roi_in.y != 0) {
             return Err(GpuError::Message(hl_msg(&HlError::RoiOriginNotZero)));
         }
@@ -740,7 +791,7 @@ impl super::GpuPipe {
             .ok_or_else(|| GpuError::Message("highlights input size overflow".into()))?;
         let out_n = wo.checked_mul(ho).and_then(|n| n.checked_mul(per_out))
             .ok_or_else(|| GpuError::Message("highlights output size overflow".into()))?;
-        if input.len() < src_n {
+        if input.len() < src_n || (geom.rgba_clip && out_n > src_n) {
             return Err(GpuError::Message(hl_msg(&HlError::BufferTooSmall)));
         }
         if wo == 0 || ho == 0 {
@@ -796,6 +847,20 @@ impl super::GpuPipe {
         Ok(out)
     }
 
+    /// Reset the measured wall-clock peak for highlights compute submissions.
+    pub fn reset_highlights_submission_peak(&self) {
+        self.raw.hl_submission_peak_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn highlights_submission_peak(&self) -> Duration {
+        Duration::from_nanos(self.raw.hl_submission_peak_ns.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn note_highlights_submission(&self, elapsed: Duration) {
+        self.raw.hl_submission_peak_ns.fetch_max(elapsed.as_nanos().min(u64::MAX as u128) as u64,
+            std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Matrix, LUT-then-matrix, or Lab copy. `curve` rebuilds the 65536-entry LUT
     /// with UCRT `pow` when `piece.nonlinear_lut` is set. An invalid matrix
     /// (and not Lab) returns zeros, which is the defined GPU result for the
@@ -809,6 +874,7 @@ impl super::GpuPipe {
         corr: [f32; 4],
         curve: Option<[f64; 5]>,
     ) -> Result<Vec<f32>, GpuError> {
+        self.require_f64("colorin")?;
         let n = (width as usize) * (height as usize) * 4;
         if width == 0 || height == 0 {
             return Ok(Vec::new());
@@ -842,6 +908,7 @@ impl super::GpuPipe {
     }
 
     pub fn set_rawprepare(&mut self, data: &RpData, channels: usize, ctx: &RpCtx<'_>) -> Result<(), GpuError> {
+        self.require_f64("rawprepare")?;
         if channels == 0 || channels > 4 {
             return Err(GpuError::Message(format!("rawprepare channels {channels} are not 1..=4")));
         }
@@ -870,8 +937,14 @@ impl super::GpuPipe {
 
     pub fn set_highlights(&mut self, data: &HlData, ctx: &HlCtx) -> Result<(), GpuError> {
         let geom = classify_highlights(data, ctx)?;
+        if geom.reconstruction != mode::CLIP {
+            self.require_f64("highlights")?;
+        }
         let rgba = ctx.filters == 0;
-        let key = hash_f32(&geom.clips) ^ hash_f32(&geom.corr) ^ u64::from(geom.filters) ^ u64::from(geom.opposed) ^ ((geom.reconstruction as u64) << 32);
+        let mut key = hash_f32(&geom.clips) ^ hash_f32(&geom.corr) ^ u64::from(geom.filters) ^ u64::from(geom.opposed) ^ ((geom.reconstruction as u64) << 32);
+        if matches!(geom.reconstruction, mode::LAPLACIAN | mode::SEGMENTS) {
+            key ^= hash_bytes(&data.params.to_bytes());
+        }
         self.raw.hl_state = Some(HlState { geom });
         self.raw.live[HL] = true;
         self.raw.rgba[HL] = rgba;
@@ -885,6 +958,7 @@ impl super::GpuPipe {
         corr: [f32; 4],
         curve: Option<[f64; 5]>,
     ) -> Result<(), GpuError> {
+        self.require_f64("colorin")?;
         let (params, lut) = if !piece.lab_copy && !piece.matrix_valid {
             (colorin_zeros(), Vec::new())
         } else {
@@ -1113,7 +1187,7 @@ impl super::GpuPipe {
             let buffer = &self.raw.hl_params[op as usize];
             core.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
             let group = bind_n(&core.device, &stage.layout, &[src, dst, buffer, &self.raw.xt, &state]);
-            submit_xy(core, &stage.pipeline, &group, nx, ny);
+            self.note_highlights_submission(submit_xy(core, &stage.pipeline, &group, nx, ny));
         };
         if geom.reconstruction == mode::LCH {
             for y in (0..out_h).step_by(32) {
@@ -1141,12 +1215,162 @@ impl super::GpuPipe {
         mask: &wgpu::Buffer,
         steps: &[(u32, u32, u32)],
     ) {
-        let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("highlights eval"),
-        });
-        self.record_highlight_steps(&mut encoder, src, dst, mask, steps, None, None);
-        self.core.queue.submit([encoder.finish()]);
-        self.core.wait();
+        for step in steps {
+            let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("highlights eval"),
+            });
+            self.record_highlight_steps(&mut encoder, src, dst, mask, std::slice::from_ref(step), None, None);
+            let command = encoder.finish();
+            let start = std::time::Instant::now();
+            self.core.queue.submit([command]);
+            self.core.wait();
+            self.note_highlights_submission(start.elapsed());
+        }
+    }
+
+    fn eval_highlights_hybrid(
+        &self, input: &[f32], data: &HlData, ctx: &HlCtx, rin: &Roi, rout: &Roi,
+    ) -> Result<Vec<f32>, GpuError> {
+        let count = |r: &Roi| {
+            let w = usize::try_from(r.width).ok()?;
+            let h = usize::try_from(r.height).ok()?;
+            w.checked_mul(h)
+        };
+        let in_n = count(rin).ok_or_else(|| GpuError::Message("invalid highlights input ROI".into()))?;
+        let out_n = count(rout).ok_or_else(|| GpuError::Message("invalid highlights output ROI".into()))?;
+        if input.len() < in_n { return Err(HlError::BufferTooSmall.into()); }
+        if out_n == 0 { return Ok(Vec::new()); }
+        if in_n == 0 || in_n > i32::MAX as usize || out_n > i32::MAX as usize {
+            return Err(GpuError::Message("invalid highlights mosaic geometry".into()));
+        }
+        let mut output = vec![0.0; out_n];
+        if data.mode() == mode::LAPLACIAN {
+            self.require_f64("highlights Laplacian")?;
+            lx_op_highlights::laplacian_with_wavelet(data, ctx, rin, input, rout, &mut output,
+                |pixels, mask, w, h, radii, chroma, solid|
+                    self.highlights_wavelet(pixels, mask, w, h, radii, chroma, solid).map(Some))?;
+        } else {
+            self.require_f64("highlights segmentation")?;
+            lx_op_highlights::segmentation_with_kernels(data, ctx,
+                &mut lx_op_highlights::opposed::OpposedCache::cold(), rin, input, rout, &mut output,
+                |mask, w, h, offsets, erode| self.highlights_morphology(mask, w, h, offsets, erode),
+                |plane, labels, w, h, clip| {
+                    let stage = self.raw.hl_weights.get_or_init(|| build_stage(&self.core.device,
+                        "highlights candidate", include_str!("../highlights_candidate.wgsl"), "cs",
+                        &[(0,true),(1,false),(2,true),(3,true)]));
+                    self.highlights_scalar_pass(stage, plane, w, h, clip.to_bits(), bytemuck::cast_slice(labels)).map(Some)
+                },
+                |plane,w,h,weights| {
+                    let stage = self.raw.hl_recovery_gauss.get_or_init(|| build_stage(&self.core.device,
+                        "highlights recovery Gaussian", include_str!("../highlights_recovery_gauss.wgsl"), "cs",
+                        &[(0,true),(1,false),(2,true),(3,true)]));
+                    self.highlights_scalar_pass(stage, plane, w, h, 0, bytemuck::cast_slice(weights))
+                })?;
+        }
+        Ok(output)
+    }
+
+    fn highlights_tile_buffer(&self, label: &str, bytes: u64) -> Result<wgpu::Buffer, GpuError> {
+        if bytes == 0 || bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message(format!("{label} exceeds storage binding limit: {bytes}")));
+        }
+        Ok(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size: bytes, usage: IMAGE, mapped_at_creation: false,
+        }))
+    }
+
+    fn highlights_tiles(&self, stage: &StagePipe, group: &wgpu::BindGroup,
+        params: &wgpu::Buffer, mut tile: HlTile, tile_w: u32, tile_h: u32,
+    ) {
+        for y in (0..tile.height).step_by(tile_h as usize) {
+            for x in (0..tile.width).step_by(tile_w as usize) {
+                tile.x = x;
+                tile.y = y;
+                self.core.queue.write_buffer(params, 0, bytemuck::bytes_of(&tile));
+                self.note_highlights_submission(submit_xy(&self.core, &stage.pipeline, group,
+                    (tile.width-x).min(tile_w).div_ceil(32), (tile.height-y).min(tile_h)));
+            }
+        }
+    }
+
+    fn highlights_wavelet(&self, pixels: &[[f32;4]], mask: &[[f32;4]], w: usize, h: usize,
+        radii: &[f32], chroma: bool, solid: f32)
+        -> Result<Vec<[f32;4]>, GpuError> {
+        let bytes = (pixels.len() as u64)*16;
+        let lf = [self.highlights_tile_buffer("wavelet source", bytes)?,
+            self.highlights_tile_buffer("wavelet low frequency", bytes)?];
+        let temp = self.highlights_tile_buffer("wavelet vertical", bytes)?;
+        let accum = self.highlights_tile_buffer("wavelet accumulated", bytes)?;
+        let mask_buf = self.highlights_tile_buffer("wavelet opacity", bytes)?;
+        let params = param_buffer(&self.core.device, "wavelet tile", std::mem::size_of::<HlTile>() as u64);
+        let factors = param_buffer(&self.core.device, "wavelet guide factors", 12);
+        self.core.queue.write_buffer(&lf[0], 0, bytemuck::cast_slice(pixels));
+        self.core.queue.write_buffer(&mask_buf, 0, bytemuck::cast_slice(mask));
+        let blur = self.raw.hl_blur.get_or_init(|| build_stage(&self.core.device,
+            "highlights wavelet", include_str!("../highlights_laplacian_blur.wgsl"), "cs",
+            &[(0,true),(1,false),(2,true)]));
+        let guide = self.raw.hl_guide.get_or_init(|| build_stage(&self.core.device,
+            "highlights guide", include_str!("../highlights_laplacian_guide.wgsl"), "cs",
+            &[(0,true),(1,false),(2,true),(3,true),(4,true),(5,true)]));
+        // Both ping-pong planes and the accumulated wavelet stay device-resident.
+        // Every spatial tile is still submitted and waited independently.
+        for (scale, &radius) in radii.iter().enumerate() {
+            let source = &lf[scale%2];
+            let low = &lf[(scale+1)%2];
+            let step = 1u32 << scale;
+            for (horizontal, from, to) in [(0,source,&temp),(1,&temp,low)] {
+                let group = bind_n(&self.core.device, &blur.layout, &[from,to,&params]);
+                let tile = HlTile { width:w as u32, height:h as u32, x:0,y:0,amount:step,flag:horizontal };
+                self.highlights_tiles(blur, &group, &params, tile, 512, 64);
+            }
+            self.core.queue.write_buffer(&factors, 0, bytemuck::cast_slice(&[radius,solid,1.0/3.182727439285017f32]));
+            let group = bind_n(&self.core.device, &guide.layout, &[source,&accum,&params,&mask_buf,&factors,low]);
+            let flag = u32::from(chroma) | (u32::from(scale+1==radii.len())<<1);
+            let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount:step,flag };
+            self.highlights_tiles(guide, &group, &params, tile, 256, 32);
+        }
+        let raw = read_bytes(&self.core, &accum, bytes)?;
+        Ok(raw.chunks_exact(16).map(|p| std::array::from_fn(|i|
+            f32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap()))).collect())
+    }
+
+    fn highlights_morphology(&self, mask: &[u32], w: usize, h: usize,
+        offsets: &[(isize,isize)], erode: bool) -> Result<Vec<u32>, GpuError> {
+        if offsets.len() > 257 || offsets.iter().any(|&(y,x)| y.abs()>8 || x.abs()>8) {
+            return Err(GpuError::Message("invalid segmentation offsets".into()));
+        }
+        let bytes = mask.len() as u64 * 4;
+        let src = self.highlights_tile_buffer("morphology source", bytes)?;
+        let dst = self.highlights_tile_buffer("morphology output", bytes)?;
+        let params = param_buffer(&self.core.device, "morphology tile", std::mem::size_of::<HlTile>() as u64);
+        let offset_data: Vec<[i32;2]> = offsets.iter().map(|&(y,x)| [y as i32,x as i32]).collect();
+        let offset_buffer = param_buffer(&self.core.device, "morphology offsets", offset_data.len() as u64*8);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(mask));
+        self.core.queue.write_buffer(&offset_buffer, 0, bytemuck::cast_slice(&offset_data));
+        let stage = self.raw.hl_morph.get_or_init(|| build_stage(&self.core.device,
+            "highlights morphology", include_str!("../highlights_morphology.wgsl"), "cs",
+            &[(0,true),(1,false),(2,true),(3,true)]));
+        let group = bind_n(&self.core.device, &stage.layout, &[&src,&dst,&params,&offset_buffer]);
+        let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount:offsets.len() as u32,flag:u32::from(erode) };
+        self.highlights_tiles(stage, &group, &params, tile, 32, 16);
+        let raw = read_bytes(&self.core, &dst, bytes)?;
+        Ok(raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
+    }
+
+    fn highlights_scalar_pass(&self, stage: &StagePipe, plane: &[f32], w: usize, h: usize,
+        amount: u32, extra: &[u8]) -> Result<Vec<f32>, GpuError> {
+        let bytes = plane.len() as u64 * 4;
+        let src = self.highlights_tile_buffer("highlights scalar source", bytes)?;
+        let dst = self.highlights_tile_buffer("highlights scalar output", bytes)?;
+        let params = param_buffer(&self.core.device, "highlights scalar tile", std::mem::size_of::<HlTile>() as u64);
+        let extra_buf = self.highlights_tile_buffer("highlights scalar extra", extra.len() as u64)?;
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(plane));
+        self.core.queue.write_buffer(&extra_buf, 0, extra);
+        let group = bind_n(&self.core.device, &stage.layout, &[&src,&dst,&params,&extra_buf]);
+        let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount,flag:0 };
+        self.highlights_tiles(stage, &group, &params, tile, 64, 16);
+        let raw = read_bytes(&self.core, &dst, bytes)?;
+        Ok(f32_from_bytes(&raw))
     }
 
     fn write_hl_steps(&self, steps: &[(u32, u32, u32)], base: &HlBase, mw: u32, mh: u32, msize: u32, bands: u32, per: u32) {
@@ -1170,7 +1394,7 @@ impl super::GpuPipe {
         let n = steps.len();
         for (i, &(op, dim_x, dim_y)) in steps.iter().enumerate() {
             let params = &self.raw.hl_params[op as usize];
-            let stage = &self.raw.hl;
+            let stage = &self.raw.hl[op as usize];
             let group = bind_n(&self.core.device, &stage.layout, &[src, dst, mask, &self.raw.partials, &self.raw.chroma, params, &self.raw.xt]);
             let (nx, ny) = if op == HL_CLEAR {
                 let span = 8192u32;
@@ -1211,6 +1435,7 @@ impl super::GpuPipe {
     }
 
     fn bench_rawprepare(&mut self, width: u32, height: u32, repeats: usize) -> Result<Vec<Duration>, GpuError> {
+        self.require_f64("rawprepare")?;
         let n = (width as usize) * (height as usize);
         let bytes = align_up((n as u64) * 4, 16);
         let src = self.pooled("bench-rp-src", bytes);
@@ -1267,6 +1492,7 @@ impl super::GpuPipe {
         height: u32,
         repeats: usize,
     ) -> Result<Vec<Duration>, GpuError> {
+        if opposed { self.require_f64("highlights")?; }
         let n = (width as usize) * (height as usize);
         let bytes = align_up((n as u64) * 4, 16);
         let mode_id = if opposed { mode::OPPOSED } else { mode::CLIP };
@@ -1332,6 +1558,7 @@ impl super::GpuPipe {
         height: u32,
         repeats: usize,
     ) -> Result<(Vec<Duration>, Vec<Duration>), GpuError> {
+        self.require_f64("highlights")?;
         let n = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| GpuError::Message("highlights mosaic size overflow".into()))?;
@@ -1403,11 +1630,11 @@ impl super::GpuPipe {
         );
         let reduce = self.repeat(repeats, |this, encoder| {
             let params = &this.raw.hl_params[HL_REDUCE as usize];
-            let group = bind_n(&this.core.device, &this.raw.hl.layout, &[
+            let group = bind_n(&this.core.device, &this.raw.hl[HL_REDUCE as usize].layout, &[
                 &src, &dst, &mask, &this.raw.partials, &this.raw.chroma, params, &this.raw.xt,
             ]);
             let bands = if height == 0 { 1 } else { 32.min(height).max(1) };
-            this.record(encoder, &this.raw.hl.pipeline, &group, bands, 3, Some(0), Some(1));
+            this.record(encoder, &this.raw.hl[HL_REDUCE as usize].pipeline, &group, bands, 3, Some(0), Some(1));
         });
         self.release_pair(src, dst, bytes);
         self.pool.recycle(mask, mask_bytes, IMAGE);
@@ -1423,6 +1650,7 @@ impl super::GpuPipe {
     }
 
     fn bench_colorin(&mut self, width: u32, height: u32, repeats: usize) -> Result<Vec<Duration>, GpuError> {
+        self.require_f64("colorin")?;
         let n = (width as usize) * (height as usize) * 4;
         let bytes = align_up((n as u64) * 4, 16);
         let src = self.pooled("bench-cin-src", bytes);
@@ -1626,7 +1854,7 @@ fn mask_dims(width: u32, height: u32) -> (u32, u32, u32) {
     (mw, mh, msize)
 }
 
-fn submit_xy(core: &super::Core, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, nx: u32, ny: u32) {
+fn submit_xy(core: &super::Core, pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, nx: u32, ny: u32) -> Duration {
     let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raw eval") });
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1637,8 +1865,11 @@ fn submit_xy(core: &super::Core, pipeline: &wgpu::ComputePipeline, group: &wgpu:
         pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(nx.max(1), ny.max(1), 1);
     }
-    core.queue.submit([encoder.finish()]);
+    let command = encoder.finish();
+    let start = std::time::Instant::now();
+    core.queue.submit([command]);
     core.wait();
+    start.elapsed()
 }
 
 fn tp_params(width: u32, height: u32, stride: u32, kind: u32, origin: [u32; 2], filters: u32, c: [f32; 4]) -> TpParams {
@@ -1810,8 +2041,16 @@ fn classify_highlights(data: &HlData, ctx: &HlCtx) -> Result<HlGeom, GpuError> {
             geom.reconstruction = dmode;
             Ok(geom)
         },
-        mode::SEGMENTS => Err(GpuError::Message(hl_msg(&HlError::NotPorted("SEGMENTS (segbased.c)")))),
-        mode::LAPLACIAN => Err(GpuError::Message(hl_msg(&HlError::NotPorted("guided laplacian (laplacian.c)")))),
+        mode::SEGMENTS | mode::LAPLACIAN => {
+            let clips = if dmode == mode::LAPLACIAN {
+                ctx.processed_maximum.map(|v| v*clipper)
+            } else {
+                ctx.temperature_coeffs.map(|v| v*clipper.max(0.1))
+            };
+            let mut geom = hl_geom(ctx, clips, 0.0, false, false, false, false);
+            geom.reconstruction = dmode;
+            Ok(geom)
+        }
         mode::CLIP => {
             let mut clips = [clipper; 4];
             if ctx.temperature_enabled && ctx.late_correction {

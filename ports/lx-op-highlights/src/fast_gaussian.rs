@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! common/gaussian.c:90–128 and 514–585 single-channel fast blur.
-fn coefficients(sigma: f32) -> [f32;25] {
+pub(super) fn coefficients(sigma: f32) -> [f32;25] {
     let mut kernel=[[0.0;9];9];
     let mut sum=0.0;
     let inv=(1.0/(sigma*sigma))*-0.5;
