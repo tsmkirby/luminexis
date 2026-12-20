@@ -131,41 +131,7 @@ impl Exiv2 {
 impl MetadataReader for Exiv2 {
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
         let out = self.run(&["-PEkv"], path)?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let tags: HashMap<_, _> = text
-            .lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once(char::is_whitespace)?;
-                Some((k, v.trim()))
-            })
-            .collect();
-        let get = |k: &str| tags.get(k).copied().unwrap_or("");
-        let date = get("Exif.Photo.DateTimeOriginal");
-        let (capture_us, offset_minutes) = capture_time(
-            date,
-            get("Exif.Photo.SubSecTimeOriginal"),
-            get("Exif.Photo.OffsetTimeOriginal"),
-        );
-        let num = |k: &str| rational(get(k));
-        let mut m = PhotoMetadata {
-            camera: format!("{} {}", get("Exif.Image.Make"), get("Exif.Image.Model"))
-                .trim()
-                .into(),
-            lens: get("Exif.Photo.LensModel").into(),
-            capture_us,
-            offset_minutes,
-            exposure: num("Exif.Photo.ExposureTime"),
-            aperture: num("Exif.Photo.FNumber"),
-            iso: num("Exif.Photo.ISOSpeedRatings"),
-            focal_length: num("Exif.Photo.FocalLength"),
-            width: num("Exif.Photo.PixelXDimension")
-                .or_else(|| num("Exif.Image.ImageWidth"))
-                .unwrap_or(0.) as u32,
-            height: num("Exif.Photo.PixelYDimension")
-                .or_else(|| num("Exif.Image.ImageLength"))
-                .unwrap_or(0.) as u32,
-            orientation: num("Exif.Image.Orientation").unwrap_or(1.) as u8,
-        };
+        let mut m = parse_metadata(&out.stdout);
         if m.width == 0 || m.height == 0 {
             if let Ok((w, h)) = image::image_dimensions(path) {
                 m.width = w;
@@ -181,6 +147,45 @@ impl MetadataReader for Exiv2 {
             .into());
         }
         Ok(m)
+    }
+}
+
+fn parse_metadata(stdout: &[u8]) -> PhotoMetadata {
+    // Exiv2 may emit camera-specific encodings or malformed EXIF bytes.
+    let text = String::from_utf8_lossy(stdout);
+    let tags: HashMap<_, _> = text
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(char::is_whitespace)?;
+            Some((k, v.trim_matches(|c: char| c.is_whitespace() || c == '\0')))
+        })
+        .collect();
+    let get = |k: &str| tags.get(k).copied().unwrap_or("");
+    let date = get("Exif.Photo.DateTimeOriginal");
+    let (capture_us, offset_minutes) = capture_time(
+        date,
+        get("Exif.Photo.SubSecTimeOriginal"),
+        get("Exif.Photo.OffsetTimeOriginal"),
+    );
+    let num = |k: &str| rational(get(k));
+    PhotoMetadata {
+        camera: format!("{} {}", get("Exif.Image.Make"), get("Exif.Image.Model"))
+            .trim()
+            .into(),
+        lens: get("Exif.Photo.LensModel").into(),
+        capture_us,
+        offset_minutes,
+        exposure: num("Exif.Photo.ExposureTime"),
+        aperture: num("Exif.Photo.FNumber"),
+        iso: num("Exif.Photo.ISOSpeedRatings"),
+        focal_length: num("Exif.Photo.FocalLength"),
+        width: num("Exif.Photo.PixelXDimension")
+            .or_else(|| num("Exif.Image.ImageWidth"))
+            .unwrap_or(0.) as u32,
+        height: num("Exif.Photo.PixelYDimension")
+            .or_else(|| num("Exif.Image.ImageLength"))
+            .unwrap_or(0.) as u32,
+        orientation: num("Exif.Image.Orientation").unwrap_or(1.) as u8,
     }
 }
 fn rational(s: &str) -> Option<f64> {
@@ -218,5 +223,19 @@ pub fn capture_time(date: &str, subsec: &str, offset: &str) -> (Option<i64>, Opt
             Some(o.local_minus_utc() / 60),
         ),
         None => (Some(time.and_utc().timestamp_micros()), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_exif_strings_are_text() {
+        let metadata = parse_metadata(
+            b"Exif.Image.Make Nikon\nExif.Image.Model D\xff750\0\nExif.Photo.LensModel 50\xfe mm\n",
+        );
+        assert_eq!(metadata.camera, "Nikon D\u{fffd}750");
+        assert_eq!(metadata.lens, "50\u{fffd} mm");
     }
 }

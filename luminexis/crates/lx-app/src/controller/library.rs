@@ -24,8 +24,17 @@ struct Renderer {
 }
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
-        if let Ok(image) = image::open(source) {
-            return Ok(image.thumbnail(edge, edge));
+        if matches!(
+            source
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "jpg" | "jpeg" | "tif" | "tiff"
+        ) {
+            // A malformed raster must not fall through to native Magick decoders.
+            return Ok(image::open(source)?.thumbnail(edge, edge));
         }
         let (reply, result) = mpsc::channel();
         self.worker.send(Req::LibraryThumbnail {
@@ -35,6 +44,29 @@ impl ThumbnailRenderer for Renderer {
         })?;
         result.recv()?
     }
+}
+
+#[cfg(test)]
+#[test]
+fn corrupt_raster_thumbnail_does_not_enter_bridge() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("broken.jpg");
+    std::fs::write(&source, b"not a JPEG").unwrap();
+    let (worker, requests) = mpsc::channel();
+    let renderer = Renderer { worker };
+    // Keep the receiver disconnected from a real worker: a native fallback
+    // would enqueue a request and block awaiting its response.
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert!(
+                requests
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .is_err()
+            );
+        });
+        assert!(renderer.render(&source, 256).is_err());
+        drop(renderer);
+    });
 }
 
 fn exiv2() -> Exiv2 {
@@ -53,7 +85,7 @@ pub(super) struct LibraryController {
     generation: i32,
     viewport_size: [u32; 2],
     viewport_failed: bool,
-    motion_pending: bool,
+    motion_pending: Option<std::time::Instant>,
     attempted: std::collections::HashSet<PhotoId>,
     visible: Vec<PhotoId>,
     filmstrip: Vec<PhotoId>,
@@ -81,7 +113,7 @@ impl LibraryController {
             generation: 0,
             viewport_size: [0; 2],
             viewport_failed: false,
-            motion_pending: false,
+            motion_pending: None,
             attempted: Default::default(),
             visible: Vec::new(),
             filmstrip: Vec::new(),
@@ -217,8 +249,10 @@ impl LibraryController {
         });
     }
     fn show(&mut self, ui: &MainWindow, request: bool) {
-        self.motion_pending = false;
-        let started = std::time::Instant::now();
+        let started = self
+            .motion_pending
+            .take()
+            .unwrap_or_else(std::time::Instant::now);
         let state = ui.global::<LibraryState>();
         let tiles = self.model.tiles();
         let visible = tiles.iter().map(|tile| tile.id).collect::<Vec<_>>();
@@ -449,7 +483,12 @@ impl LibraryController {
                             state.set_stage_generation(frame.generation);
                             if let Some(ms) = frame.gpu_ms {
                                 eprintln!(
-                                    "Library GPU frame {ms:.3} ms, input to texture {:?}",
+                                    "Library GPU frame {ms:.3} ms, render + readback copy {:?} ms, {} cards / {} quads at {}x{}, input to texture {:?}",
+                                    frame.gpu_readback_ms,
+                                    frame.cards,
+                                    frame.instances,
+                                    frame.size[0],
+                                    frame.size[1],
                                     frame.elapsed
                                 );
                             }
@@ -761,8 +800,8 @@ impl Controller {
             if lib.cancel.is_some() {
                 return;
             }
+            lib.motion_pending = Some(std::time::Instant::now());
             action(&mut lib.model);
-            lib.motion_pending = true;
             let state = ui.global::<LibraryState>();
             state.set_position(
                 lib.model.centre as f32 / lib.model.order.len().saturating_sub(1).max(1) as f32,
@@ -778,6 +817,7 @@ impl Controller {
             if lib.cancel.is_some() {
                 return;
             }
+            lib.motion_pending = Some(std::time::Instant::now());
             if let Err(error) = action(lib) {
                 ui.global::<LibraryState>()
                     .set_message(error.to_string().into());
@@ -867,8 +907,8 @@ impl Controller {
                 }
             }
         }
-        if (changed || lib.motion_pending) && lib.model.active {
-            lib.show(&ui, lib.motion_pending);
+        if (changed || lib.motion_pending.is_some()) && lib.model.active {
+            lib.show(&ui, lib.motion_pending.is_some());
         } else if changed {
             let photos = lib
                 .filmstrip_visible

@@ -79,12 +79,49 @@ impl Catalogue {
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "user_version", 1)?;
-        } else if version > 2 {
+        } else if version > 3 {
             return Err(format!("Unsupported catalogue version {version}").into());
         }
         if version < 2 {
             tx.execute_batch("ALTER TABLE photos ADD COLUMN bracket INTEGER NOT NULL DEFAULT 0;")?;
             tx.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            // SQLite TEXT affinity permits BLOB values. Recover legacy metadata
+            // written as bytes, including malformed EXIF strings, as UTF-8 text.
+            let rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, CAST(camera AS BLOB), CAST(lens AS BLOB) FROM photos
+                     WHERE typeof(camera) != 'text' OR typeof(lens) != 'text'",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, camera, lens) in rows {
+                tx.execute(
+                    "UPDATE photos SET camera=?,lens=? WHERE id=?",
+                    params![
+                        String::from_utf8_lossy(&camera).as_ref(),
+                        String::from_utf8_lossy(&lens).as_ref(),
+                        id
+                    ],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE TRIGGER photos_metadata_text_insert BEFORE INSERT ON photos
+                 WHEN typeof(NEW.camera) != 'text' OR typeof(NEW.lens) != 'text'
+                 BEGIN SELECT RAISE(ABORT, 'Camera and lens must be text'); END;
+                 CREATE TRIGGER photos_metadata_text_update BEFORE UPDATE OF camera,lens ON photos
+                 WHEN typeof(NEW.camera) != 'text' OR typeof(NEW.lens) != 'text'
+                 BEGIN SELECT RAISE(ABORT, 'Camera and lens must be text'); END;",
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
         Ok(Self { db, store })
@@ -110,55 +147,52 @@ impl Catalogue {
                     aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
                     l,a,b,day,session,burst,bracket FROM photos WHERE id=?",
             )?
-            .query_row(
-                [id],
-                |r| {
-                    let hash: Vec<u8> = r.get(2)?;
-                    let hash = blake3::Hash::from_bytes(
-                        hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    );
-                    let metadata = PhotoMetadata {
-                        camera: r.get(5)?,
-                        lens: r.get(6)?,
-                        capture_us: r.get(7)?,
-                        offset_minutes: r.get(8)?,
-                        exposure: r.get(9)?,
-                        aperture: r.get(10)?,
-                        iso: r.get(11)?,
-                        focal_length: r.get(12)?,
-                        width: r.get(13)?,
-                        height: r.get(14)?,
-                        orientation: r.get(15)?,
-                    };
-                    let file = FileRecord {
-                        path: PathBuf::from(r.get::<_, String>(1)?),
-                        hash,
-                        size: r.get(3)?,
-                        mtime_ns: r.get(4)?,
-                        metadata,
-                    };
-                    let decision = Decision {
-                        rating: r.get(17)?,
-                        flag: Flag::from_db(r.get(18)?),
-                        label: r.get(19)?,
-                    };
-                    let colour = match r.get::<_, Option<f64>>(20)? {
-                        Some(l) => Some([l, r.get(21)?, r.get(22)?]),
-                        None => None,
-                    };
-                    Ok(Photo {
-                        id: r.get(0)?,
-                        file,
-                        present: r.get(16)?,
-                        decision,
-                        colour,
-                        day: r.get(23)?,
-                        session: r.get(24)?,
-                        burst: r.get(25)?,
-                        bracket: r.get(26)?,
-                    })
-                },
-            )
+            .query_row([id], |r| {
+                let hash: Vec<u8> = r.get(2)?;
+                let hash = blake3::Hash::from_bytes(
+                    hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                );
+                let metadata = PhotoMetadata {
+                    camera: r.get(5)?,
+                    lens: r.get(6)?,
+                    capture_us: r.get(7)?,
+                    offset_minutes: r.get(8)?,
+                    exposure: r.get(9)?,
+                    aperture: r.get(10)?,
+                    iso: r.get(11)?,
+                    focal_length: r.get(12)?,
+                    width: r.get(13)?,
+                    height: r.get(14)?,
+                    orientation: r.get(15)?,
+                };
+                let file = FileRecord {
+                    path: PathBuf::from(r.get::<_, String>(1)?),
+                    hash,
+                    size: r.get(3)?,
+                    mtime_ns: r.get(4)?,
+                    metadata,
+                };
+                let decision = Decision {
+                    rating: r.get(17)?,
+                    flag: Flag::from_db(r.get(18)?),
+                    label: r.get(19)?,
+                };
+                let colour = match r.get::<_, Option<f64>>(20)? {
+                    Some(l) => Some([l, r.get(21)?, r.get(22)?]),
+                    None => None,
+                };
+                Ok(Photo {
+                    id: r.get(0)?,
+                    file,
+                    present: r.get(16)?,
+                    decision,
+                    colour,
+                    day: r.get(23)?,
+                    session: r.get(24)?,
+                    burst: r.get(25)?,
+                    bracket: r.get(26)?,
+                })
+            })
             .optional()?)
     }
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
@@ -241,8 +275,8 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
             f.hash.as_bytes().as_slice(),
             f.size,
             f.mtime_ns,
-            m.camera,
-            m.lens,
+            m.camera.as_str(),
+            m.lens.as_str(),
             m.capture_us,
             m.offset_minutes,
             m.exposure,

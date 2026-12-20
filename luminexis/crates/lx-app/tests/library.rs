@@ -196,15 +196,19 @@ fn capture(h: &mut Headless, name: &str) {
                 .all(|tile| tile.image.size().width > 0)
     })
     .unwrap();
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/readme");
+    let dir = lx_app::data_dir().join("shots");
+    std::fs::create_dir_all(&dir).unwrap();
     write_png(&dir.join(format!("library-{name}.png")), &h.render()).unwrap();
 }
 
 fn compare_prototype() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/readme");
-    let prototype = image::open(dir.join("library-time-river.png"))
-        .unwrap()
-        .to_rgb8();
+    let dir = lx_app::data_dir().join("shots");
+    let prototype = image::open(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/readme/library-time-river.png"),
+    )
+    .unwrap()
+    .to_rgb8();
     let river = image::open(dir.join("library-river.png"))
         .unwrap()
         .to_rgb8();

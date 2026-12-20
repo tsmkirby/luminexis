@@ -26,11 +26,14 @@ static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
 fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+    desc.flags
+        .remove(wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION);
     let instance = wgpu::Instance::new(desc);
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .map_err(|e| e.to_string())?;
-    let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+    let features = adapter.features()
+        & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("Library viewport"),
         required_features: features,
@@ -107,6 +110,10 @@ pub(crate) struct Frame {
     pub generation: i32,
     pub pixels: Pixels,
     pub gpu_ms: Option<f64>,
+    pub gpu_readback_ms: Option<f64>,
+    pub cards: usize,
+    pub instances: usize,
+    pub size: [u32; 2],
     pub elapsed: std::time::Duration,
 }
 
@@ -116,6 +123,7 @@ pub(crate) struct Viewport {
     pending: Arc<Mailbox>,
     pub results: mpsc::Receiver<Result<Frame, String>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Viewport {
     pub fn new() -> Self {
@@ -123,7 +131,7 @@ impl Viewport {
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, results) = mpsc::channel();
         let (input, stop) = (pending.clone(), stopped.clone());
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let shared = GUI_DEVICE.get().cloned();
                 let readback = shared.is_none();
@@ -157,6 +165,7 @@ impl Viewport {
             pending,
             results,
             stopped,
+            worker: Some(worker),
         }
     }
     pub fn submit(&self, scene: Scene) {
@@ -168,8 +177,13 @@ impl Drop for Viewport {
     fn drop(&mut self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
-        let _guard = self.pending.0.lock().unwrap();
-        self.pending.1.notify_one();
+        {
+            let _guard = self.pending.0.lock().unwrap();
+            self.pending.1.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -442,17 +456,22 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
         let timestamps = d.features().contains(wgpu::Features::TIMESTAMP_QUERY) && readback;
+        let encoder_timestamps = timestamps
+            && d.features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let query_count = if encoder_timestamps { 3 } else { 2 };
+        let query_bytes = u64::from(query_count) * 8;
         let query = timestamps.then(|| {
             d.create_query_set(&wgpu::QuerySetDescriptor {
                 label: None,
                 ty: wgpu::QueryType::Timestamp,
-                count: 2,
+                count: query_count,
             })
         });
         let resolve = timestamps.then(|| {
             d.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 16,
+                size: query_bytes,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
@@ -462,12 +481,15 @@ impl Renderer {
         let out = readback.then(|| {
             d.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: bytes + 16,
+                size: bytes + query_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             })
         });
         let mut encoder = d.create_command_encoder(&Default::default());
+        if encoder_timestamps {
+            encoder.write_timestamp(query.as_ref().unwrap(), 0);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -486,6 +508,7 @@ impl Renderer {
                 })],
                 timestamp_writes: query
                     .as_ref()
+                    .filter(|_| !encoder_timestamps)
                     .map(|query_set| wgpu::RenderPassTimestampWrites {
                         query_set,
                         beginning_of_pass_write_index: Some(0),
@@ -497,6 +520,9 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..data.len() as u32);
+        }
+        if encoder_timestamps {
+            encoder.write_timestamp(query.as_ref().unwrap(), 1);
         }
         if let Some(out) = &out {
             encoder.copy_texture_to_buffer(
@@ -512,13 +538,17 @@ impl Renderer {
                 texture.size(),
             );
             if let (Some(query), Some(resolve)) = (&query, &resolve) {
-                encoder.resolve_query_set(query, 0..2, resolve, 0);
-                encoder.copy_buffer_to_buffer(resolve, 0, out, bytes, 16);
+                if encoder_timestamps {
+                    encoder.write_timestamp(query, 2);
+                }
+                encoder.resolve_query_set(query, 0..query_count, resolve, 0);
+                encoder.copy_buffer_to_buffer(resolve, 0, out, bytes, query_bytes);
             }
         }
         self.gpu.check()?;
         let submission = q.submit([encoder.finish()]);
         let mut gpu_ms = None;
+        let mut gpu_readback_ms = None;
         let pixels = if let Some(out) = out {
             let (tx, rx) = mpsc::channel();
             out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -538,8 +568,17 @@ impl Renderer {
                 .map_err(|e| e.to_string())?;
             if timestamps {
                 let t = bytemuck::cast_slice::<u8, u64>(&mapped[bytes as usize..]);
-                gpu_ms =
-                    Some(t[1].saturating_sub(t[0]) as f64 * q.get_timestamp_period() as f64 / 1e6);
+                let period = f64::from(q.get_timestamp_period());
+                if !(period.is_finite() && period > 0.) || t[1] < t[0] {
+                    return Err(format!("Invalid GPU timestamps: {t:?}, period {period}"));
+                }
+                gpu_ms = Some((t[1] - t[0]) as f64 * period / 1e6);
+                if encoder_timestamps {
+                    if t[2] < t[1] {
+                        return Err(format!("Invalid GPU readback timestamps: {t:?}"));
+                    }
+                    gpu_readback_ms = Some((t[2] - t[0]) as f64 * period / 1e6);
+                }
             }
             let mut pixels = Vec::with_capacity((w * h * 4) as usize);
             for row in mapped[..bytes as usize].chunks_exact(stride as usize) {
@@ -559,6 +598,10 @@ impl Renderer {
             generation: scene.generation,
             pixels,
             gpu_ms,
+            gpu_readback_ms,
+            cards: scene.cards.len(),
+            instances: data.len(),
+            size,
             elapsed: scene.started.elapsed(),
         })
     }

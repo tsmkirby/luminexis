@@ -118,7 +118,54 @@ fn migrates_v1_catalogue() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
+}
+
+#[test]
+fn camera_and_lens_are_stored_as_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Catalogue::open(temp.path()).unwrap();
+    let mut f = record(1);
+    f.metadata.camera = "Nikon D\u{fffd}750".into();
+    f.metadata.lens = "50 mm".into();
+    let id = c.import_records(Path::new("synthetic"), &[f]).unwrap()[0];
+    c.regroup().unwrap();
+    drop(c);
+    let db = rusqlite::Connection::open(temp.path().join("catalogue.sqlite3")).unwrap();
+    let types: (String, String) = db
+        .query_row(
+            "SELECT typeof(camera),typeof(lens) FROM photos WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(types, ("text".into(), "text".into()));
+    assert!(
+        db.execute("UPDATE photos SET camera=X'FF' WHERE id=?", [id])
+            .is_err()
+    );
+    // Simulate a legacy v2 catalogue with metadata previously stored as bytes.
+    db.execute_batch(
+        "DROP TRIGGER photos_metadata_text_insert;
+        DROP TRIGGER photos_metadata_text_update;
+        PRAGMA user_version=2;
+        UPDATE photos SET camera=X'4E696B6F6EFF',lens=X'3530206D6D';",
+    )
+    .unwrap();
+    drop(db);
+    let mut c = Catalogue::open(temp.path()).unwrap();
+    c.regroup().unwrap();
+    let metadata = c.photo(id).unwrap().unwrap().file.metadata;
+    assert_eq!(metadata.camera, "Nikon\u{fffd}");
+    assert_eq!(metadata.lens, "50 mm");
+    assert_eq!(
+        c.query(&Filter {
+            camera: Some(metadata.camera),
+            ..Default::default()
+        })
+        .unwrap(),
+        vec![id]
+    );
 }
 #[test]
 fn scan_move_remove_modify_cancel() {
@@ -394,4 +441,21 @@ fn bridge_render_fallback() {
     assert_eq!(img.width().max(img.height()), 256);
     assert_eq!(hash_file(&source).unwrap(), hash);
     assert!(!source.with_extension("jpg.xmp").exists());
+
+    // Recreate the CPU-side phase after a native RAW render, with the bridge
+    // still alive inside the cache but idle. No GPU or additional bridge
+    // calls are involved in this catalogue transaction.
+    let mut scale = Catalogue::open(temp.path().join("idle-bridge-catalogue")).unwrap();
+    let records: Vec<_> = (0..50_000).map(record).collect();
+    let ids = scale
+        .import_records(Path::new("synthetic"), &records)
+        .unwrap();
+    scale.regroup().unwrap();
+    for id in ids {
+        assert_eq!(
+            scale.photo(id).unwrap().unwrap().file.metadata.camera,
+            "camera"
+        );
+    }
+    drop(cache);
 }
