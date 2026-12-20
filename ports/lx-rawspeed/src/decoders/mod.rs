@@ -445,7 +445,7 @@ macro_rules! register_families {
     };
 }
 
-register_families! {}
+register_families! { nef }
 
 pub fn open<'a>(
     file: Buffer<'a>,
