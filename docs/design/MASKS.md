@@ -1,6 +1,12 @@
 # Masks: GreyCard tools on LUMINEXIS layers (plan v1, 2026-12-15)
 Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: borrow GreyCard's masking and AI masks.
 
+**Confirmed (owner, 2026-12-20):**
+- Masks use **GreyCard's implementation, as local adjustment layers**.
+- **darktable's AI segmentation is not used**, because its implementation isn't intuitive.
+- darktable's drawn, parametric and raster masks are not ported for the LUMINEXIS interface either. GreyCard's linear,
+  radial, brush, luminance and colour masks cover them.
+
 ## What we lift (BORROW-GC)
 - **Mask geometry and composition** (`greycard-edit/src/mask.rs`, `brush.rs`):
   - 13 kinds: Linear, Radial, Brush, Subject, Background, Sky, Landscape, Object, People parts, Luminance, Colour,

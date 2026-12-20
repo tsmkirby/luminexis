@@ -22,6 +22,7 @@ Neither is the default.
 | Denoise | both: darktable's profiled denoise and AI denoise, as two options |
 | Local contrast | darktable's, ported exactly; CPU and GPU already beat darktable's best |
 | Soft proof and gamut warning | darktable's, ported exactly, with an interactive GPU preview |
+| Masks and local adjustments | GreyCard's masks, as local adjustment layers (see `MASKS.md`). darktable's AI segmentation is not used, because it isn't intuitive. |
 
 **To weigh:** both projects implement these, and each needs a side-by-side comparison.
 
@@ -32,7 +33,6 @@ Neither is the default.
 | Chromatic aberration | `cacorrect.c` (Bayer), `cacorrectrgb.c` | RawTherapee-derived CA correction | raw-stage versus RGB-stage, and X-Trans support |
 | Crop, straighten and perspective | `crop.c`, `ashift.c` (rotate and perspective) | own crop and perspective | auto-straighten quality; the touch-driven interface |
 | Heal and clone | `retouch.c` (wavelet levels) | own heal and clone, plus AI remove | quality on dust and blemishes; reversibility |
-| Masks | drawn, parametric and raster masks; AI segmentation | AI subject, sky and person masks | likely complementary; compare AI masks with darktable's segmentation |
 | Colour mixer | `colorequal.c` (ported exactly) | eight-band mixer | interface surface only; the processing is decided |
 | Output sharpening and resize | `sharpen.c`, `finalscale.c` (ported exactly) | output sharpening tied to delivery size | interface surface only |
 | Styles, Looks and presets | styles | presets and Looks | interface model, since both are data |
