@@ -224,8 +224,9 @@ shipped darktable, identical across threads, a GPU twin inside its gate, and at 
 one module at a time (`docs/PORT-FOCUS.md`).
 
 **Audit of every port's own tests (2026-12-15):** colorbalancergb, rgbcurve, colorequal, Filmic rgb and Base curve
-failed; all other ports passed, and toneequal was found to link darktable's C. **All six are fixed and at parity
-(2026-12-19).** The audit also found highlights' LCh/inpaint/segmentation/Laplacian fixtures were inert (P4-68).
+failed; all other ports passed. A second audit (2026-12-19) found toneequal linked darktable's C. **All six are fixed
+and at parity (2026-12-19).** P4-68 found that highlights' LCh/inpaint/segmentation/Laplacian fixtures never clip, so
+those modes had been untested.
 
 **Parity order:**
 1. ~~colorbalancergb~~ **done (2026-12-19);**
