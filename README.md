@@ -40,6 +40,8 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 - **Your layout:** reorder the editing panels however you like, and they stay that way.
 - **Loupe:** hold Z (or press Shift+Z to keep it on) for a circular 100% view under the pointer, large enough to judge
   noise and sharpening. It is rendered from the full-resolution image and never covers the surrounding panels.
+- **Zoom and pan:** the mouse wheel zooms smoothly toward the pointer, up to 1600%. Pan with Space + drag, a trackpad,
+  or the Navigator mini-map. Every zoom level is a real render, never a stretched preview.
 
 | Edits shown on both strips | Adjusting a colour's saturation |
 |---|---|
@@ -133,7 +135,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 **In progress:**
 - **Soft proofing:** a GPU preview path for interactive soft proofing.
 - **Grading strength:** an Amount slider on colour advice, plus Blending and Balance on the grade.
-- **Canvas zoom and pan:** smooth zoom toward the pointer, with a Navigator.
 
 **Next:**
 - **More modules:** X-Trans demosaic for Fujifilm, then denoise, lens correction, shadows and highlights, local
