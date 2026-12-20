@@ -4,8 +4,21 @@ use std::{fs, path::PathBuf};
 
 #[test]
 fn generated_oracle_files_have_the_pinned_digests() {
+    check_digests(include_str!("cref-ship.sha256"), 86);
+}
+
+#[test]
+fn markesteijn_3pass_oracle_outputs_have_the_pinned_digests() {
+    check_digests(include_str!("cref-markesteijn-3.sha256"), 45);
+}
+
+#[test]
+fn vng_oracle_outputs_have_the_pinned_digests() {
+    check_digests(include_str!("cref-vng.sha256"), 44);
+}
+
+fn check_digests(manifest: &str, expected_count: usize) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/cref/fixtures");
-    let manifest = include_str!("cref-ship.sha256");
     let mut count = 0;
     for record in manifest.lines() {
         let (digest, name) = record.split_once("  ").expect("digest record");
@@ -15,7 +28,7 @@ fn generated_oracle_files_have_the_pinned_digests() {
         assert_eq!(sha256(&bytes), digest, "{}", path.display());
         count += 1;
     }
-    assert_eq!(count, 86, "43 fixtures, two files each");
+    assert_eq!(count, expected_count);
 }
 
 // SHA-256 implementation reused from lx-op-demosaic-rcd/tests/oracle_pixels.rs.
