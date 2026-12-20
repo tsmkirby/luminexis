@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/lx-core", "crates/lx-dtbridge", "crates/lx-semantic", "crates/lx-pipe", "crates/lx-app", "crates/lx-chroma", "crates/lx-mask", "crates/lx-library", "crates/lx-grade"]
+members = ["crates/lx-core", "crates/lx-dtbridge", "crates/lx-semantic", "crates/lx-pipe", "crates/lx-app", "crates/lx-chroma", "crates/lx-mask", "crates/lx-library", "crates/lx-grade", "crates/lx-cms"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
+
 

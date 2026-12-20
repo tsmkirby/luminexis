@@ -222,11 +222,16 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 | channelmixerrgb | **bit-exact** (41/41 commits, 17,488/17,488 lanes, both thread modes; the shipped SSE association transcribed, Grok P4-36); 79 ms threaded vs dt CPU 72 / OpenCL 35, GPU twin next |
 | toneequal | **bit-exact, native Rust** (P4-67: the commit solve, guided filters and Gaussian transcribed from the shipped lowering; no darktable C or libgomp linked): 22/22 commits (80,001 LUT entries) and 22/22 pixel captures, both thread modes; **parity**: GPU twin bit-identical to the CPU port on all 22 fixtures, 5.3 ms full resolution vs darktable's best 78 ms (darktable has no OpenCL toneequal); the CPU path is also faster than darktable's CPU (66 ms EIGF / 70 ms guided vs 78 / 74 ms); one zero-feathering case depends on thread-team width (NaN reduction order, documented) |
 | finalscale | **bit-exact** (every CPU case, all four resampling kernels, both thread modes; DeepSeek P4-41) |
-| colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback not ported |
+| colorout (matrix/LUT) | **bit-exact** on every captured CPU case, both pixel paths (capture-bridge alignment bug fixed, P4-45); lcms2 fallback bit-exact on the P4-69 ICC gate |
 | flip, crop, gamma | **bit-exact** (DeepSeek P4-40; 88 tests, every gate at tolerance 0, both thread modes) |
 | RCD demosaic | **bit-exact and faster than darktable**: all stage planes and capture lanes at tolerance 0, both thread modes; SSE tile kernel reproduces the shipped vector lanes; **38.5 ms** vs darktable's best 43 ms (Sol P4-58) |
 
 All ported kernels are multithreaded (`ports/lx-par`) without changing a single output bit.
+
+`luminexis/crates/lx-cms` is the single sanctioned C colour-management dependency. It builds
+Little CMS 2.20 through lcms2-sys 4.2.0; the colourin and colourout ICC paths use its safe
+packed-float API, including black-point compensation, proofing and gamut checks. The P4-69
+fixture gate checks both thread modes against the shipped darktable module callbacks.
 
 **Efficiency vs darktable's best, M10 full resolution, ms** (`docs/bench/BASELINE.md`, P4-12, P4-17, P4-62–67;
 darktable's per-module times are verified to have actually run, by pixel diffs):

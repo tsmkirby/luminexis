@@ -5,7 +5,7 @@
 //! as `(c21 + c31) + c11`). Colourants are the unquantized lcms2 2.20
 //! RGB→XYZ matrix (Bradford to D50) cast to f32 — `cmsReadTag` of a profile
 //! just created does not present s15.16-rounded values. Per-pixel loops are
-//! native Rust. The lcms2 pixel fallback (`process_lcms2_*`) is not ported.
+//! native Rust. The lcms2 pixel fallback (`process_lcms2_*`) uses lx-cms.
 //!
 //! `cbrtf`, `pow`, `powf`, `logf`, `exp2f`, `fminf` are the UCRT imports the s4
 //! DLLs tail-call.
@@ -113,6 +113,7 @@ pub struct Piece {
     /// `mat3SSEinv(work colourants) * cmatrix`. Independent of gamut clipping.
     pub working: [[f32; 3]; 3],
     lut: Option<Box<[[f32; LUT_SAMPLES]; 3]>>,
+    icc: Option<IccFallback>,
 }
 
 impl Piece {
@@ -136,8 +137,8 @@ impl Piece {
     /// (`D65/as_shot`, already cast to f32). Blue mapping ignores it, matching
     /// `_process_cmatrix_bm`. `corr = [1,1,1,1]` is the uncorrected path.
     ///
-    /// lcms2 fallback (invalid matrix and not Lab) is not ported: the output
-    /// is left untouched and this returns `false`.
+    /// An invalid matrix dispatches to the committed ICC transform. An invalid
+    /// piece without a transform returns `false`.
     pub fn process(&self, input: &[f32], output: &mut [f32], corr: [f32; 4]) -> bool {
         let n = input.len().min(output.len());
         let n = n - n % 4;
@@ -146,7 +147,7 @@ impl Piece {
             return true;
         }
         if !self.matrix_valid {
-            return false;
+            return self.icc.as_ref().is_some_and(|icc| icc.process(&input[..n], &mut output[..n], corr, self.blue_mapping && self.matrix_correction_supported));
         }
         let blue = self.blue_mapping && self.matrix_correction_supported;
         let nonlinear = self.nonlinear_lut;
@@ -390,6 +391,7 @@ pub fn commit(req: &CommitRequest) -> Piece {
             lab_copy: true,
             working: [[0.0; 3]; 3],
             lut: None,
+            icc: None,
         };
     }
 
@@ -454,6 +456,7 @@ pub fn commit(req: &CommitRequest) -> Piece {
         lab_copy: false,
         working,
         lut,
+        icc: None,
     }
 }
 
@@ -748,4 +751,73 @@ fn lerp_lut_commit(lut: &[f32; LUT_SAMPLES], v: f32) -> f32 {
     let ti = t as i32 as usize;
     let f = ft - ti as f32;
     lut[ti] * (1.0 - f) + lut[ti + 1] * f
+}
+
+
+/// An invalid-matrix input profile, with optional normalization through RGB.
+#[derive(Clone, Debug)]
+struct IccFallback {
+    first: lx_cms::Transform,
+    normalized_to_lab: Option<lx_cms::Transform>,
+}
+impl IccFallback {
+    fn process(&self, input: &[f32], output: &mut [f32], corr: [f32; 4], blue: bool) -> bool {
+        lx_par::par_bands_mut(output, 4, 1024, |i, band| {
+            let source = &input[i * 4..i * 4 + band.len()];
+            if blue {
+                for (src, dst) in source.chunks_exact(4).zip(band.chunks_exact_mut(4)) {
+                    let mut pixel = [src[0], src[1], src[2], dst[3]];
+                    apply_blue_mapping(&mut pixel);
+                    dst.copy_from_slice(&pixel);
+                }
+                self.first.apply_in_place_serial(band).expect("whole pixel band");
+            } else if corr[..3] != [1.0; 3] {
+                let mut scratch = source.to_vec();
+                for pixel in scratch.chunks_exact_mut(4) {
+                    for c in 0..4 { pixel[c] *= corr[c]; }
+                }
+                self.first.apply_serial(&scratch, band).expect("whole pixel band");
+            } else {
+                self.first.apply_serial(source, band).expect("whole pixel band");
+            }
+            if let Some(second) = &self.normalized_to_lab {
+                for value in band.iter_mut() { *value = crt::min(crt::max(*value, 0.0), 1.0); }
+                second.apply_in_place_serial(band).expect("whole pixel band");
+            }
+        });
+        true
+    }
+}
+
+/// Commit the lcms2 fallback after profile resolution and matrix rejection.
+/// The caller provides the selected normalization profile, if any.
+pub fn commit_icc(profile: &lx_cms::Profile, format: lx_cms::Format,
+    normalization: Option<&lx_cms::Profile>, intent: lx_cms::Intent,
+    blue_mapping: bool, matrix_correction_supported: bool) -> Result<Piece, lx_cms::Error> {
+    use lx_cms::{Flags, Format, Profile, Transform};
+    let lab = Profile::lab();
+    let direct = match Transform::new(profile, format, &lab, Format::LabA, intent, Flags::NONE) {
+        Ok(transform) => transform,
+        Err(_) => {
+            // C:1530-1544: unsupported input is replaced by linear Rec709.
+            return Ok(commit(&CommitRequest { source: MatrixSource::Builtin(ProfileKind::LinRec709),
+                work: ProfileKind::LinRec2020, normalize: Normalize::Off, blue_mapping, matrix_correction_supported }));
+        }
+    };
+    // The source also constructs the direct transform when normalization is selected.
+    // If either clipping transform fails, it drops the normalization and uses that direct transform.
+    let normalized = normalization.and_then(|profile_norm| {
+        let first = Transform::new(profile, format, profile_norm, Format::Rgba, intent, Flags::NONE).ok()?;
+        let second = Transform::new(profile_norm, Format::Rgba, &lab, Format::LabA, intent, Flags::NONE).ok()?;
+        Some((first, second))
+    });
+    let (first, normalized_to_lab) = match normalized {
+        Some((first, second)) => (first, Some(second)),
+        None => (direct, None),
+    };
+    let mut piece = commit(&CommitRequest { source: MatrixSource::Builtin(ProfileKind::Lab),
+        work: ProfileKind::LinRec2020, normalize: Normalize::Off, blue_mapping, matrix_correction_supported });
+    piece.lab_copy = false;
+    piece.icc = Some(IccFallback { first, normalized_to_lab });
+    Ok(piece)
 }
