@@ -178,3 +178,10 @@ fully banded). Next: **highlights' remaining modes**.
 **toneequal CPU speed (2026-12-19, Sol at medium, in parallel with P4-68):** full res M10 pooled 66 ms EIGF / 70 ms
 guided / 72 ms averaged guided (was 462 / 401) vs darktable CPU 78 / 74 ms; parallel resampling, banded blend, blocked
 transposes, fewer allocations; 11/11 both thread modes; GPU twin still 0 ULP vs CPU.
+
+**highlights: all modes ported bit-exact (2026-12-19, P4-68 Phase B, Sol at medium).** LCh, inpaint colour,
+segmentation and guided Laplacian; shipped highlights, distance_transform, gaussian and box_filters TUs rebuilt
+byte-identical. The shipped fixtures for these modes are inert (inputs below clip), so active probes (scaled into
+clip) are replayed through the shipped TU as the oracle. darktable's 32-thread segmentation recovery is a data race
+(segbased.c:589-609, several raw sites write one coarse cell; output hashes vary run to run); the port matches its
+deterministic single-thread output. 33/33 tests in both thread modes. Next: Phase C (threading, GPU twins, timing).

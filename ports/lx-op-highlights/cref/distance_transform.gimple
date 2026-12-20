@@ -1,0 +1,1094 @@
+
+;; Function _image_distance_transform (_image_distance_transform, funcdef_no=11273, decl_uid=186236, cgraph_uid=11310, symbol_order=11309)
+
+Removing basic block 17
+Removing basic block 18
+Removing basic block 19
+Removing basic block 20
+Removing basic block 21
+Removing basic block 22
+Removing basic block 23
+Removing basic block 24
+Removing basic block 25
+Removing basic block 26
+void _image_distance_transform (const float * f, float * z, float * d, int * v, const int n)
+{
+  unsigned long long ivtmp.55;
+  sizetype ivtmp.52;
+  unsigned long long ivtmp.39;
+  sizetype ivtmp.33;
+  int q;
+  float s;
+  int q;
+  int k;
+  unsigned int _1;
+  float _2;
+  float _4;
+  float _5;
+  float _6;
+  unsigned int _7;
+  float _14;
+  float _15;
+  int _20;
+  long long unsigned int _21;
+  long long unsigned int _22;
+  const float * _23;
+  float _24;
+  float _25;
+  float _30;
+  int _33;
+  int _34;
+  float _35;
+  float _36;
+  long long unsigned int _37;
+  long long unsigned int _38;
+  int * _39;
+  float * _40;
+  sizetype _42;
+  float * _43;
+  float _48;
+  long long unsigned int _50;
+  int * _51;
+  int _52;
+  int _53;
+  float _54;
+  long long unsigned int _55;
+  long long unsigned int _56;
+  const float * _57;
+  float _58;
+  float _62;
+  unsigned long long _76;
+  float powmult_79;
+  float powmult_85;
+  float powmult_94;
+  float powmult_95;
+  sizetype _97;
+  sizetype _98;
+  sizetype _99;
+  float * _104;
+  float _105;
+  float _106;
+  float _121;
+  float _122;
+  sizetype _123;
+  float _134;
+  int prephitmp_219;
+  float pretmp_220;
+  float prephitmp_221;
+  unsigned long long _247;
+  int _249;
+  int prephitmp_250;
+  unsigned int _252;
+  unsigned int _253;
+  unsigned int _254;
+  float * _258;
+  sizetype _259;
+  sizetype _260;
+  int * _263;
+  sizetype _264;
+  sizetype _265;
+  sizetype _266;
+  sizetype _267;
+  unsigned int _271;
+  unsigned int _277;
+  unsigned int _279;
+  unsigned int _281;
+  unsigned int _288;
+
+  <bb 2> [local count: 14598063]:
+  # DEBUG BEGIN_STMT
+  # DEBUG k => 0
+  # DEBUG BEGIN_STMT
+  *v_73(D) = 0;
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  MEM <vector(2) float> [(float *)z_75(D)] = { -1.00000002004087734272e+20, 1.00000002004087734272e+20 };
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG q => 1
+  # DEBUG k => 0
+  # DEBUG BEGIN_STMT
+  if (n_78(D) > 1)
+    goto <bb 3>; [89.00%]
+  else
+    goto <bb 10>; [11.00%]
+
+  <bb 3> [local count: 12992276]:
+  _252 = (unsigned int) n_78(D);
+  _271 = _252 + 4294967295;
+  _247 = (unsigned long long) _271;
+
+  <bb 4> [local count: 118111600]:
+  # k_126 = PHI <prephitmp_250(9), 0(3)>
+  # prephitmp_221 = PHI <pretmp_220(9), -1.00000002004087734272e+20(3)>
+  # ivtmp.55_257 = PHI <ivtmp.55_256(9), 0(3)>
+  _253 = (unsigned int) ivtmp.55_257;
+  prephitmp_219 = (int) ivtmp.55_257;
+  _254 = _253 + 1;
+  q_130 = (int) _254;
+  # DEBUG q => q_130
+  # DEBUG k => k_126
+  # DEBUG BEGIN_STMT
+  _4 = MEM[(const float *)f_80(D) + 4B + ivtmp.55_257 * 4];
+  _5 = (float) q_130;
+  # DEBUG a => _5
+  # DEBUG INLINE_ENTRY sqrf
+  # DEBUG BEGIN_STMT
+  powmult_95 = _5 * _5;
+  # DEBUG a => NULL
+  _6 = _4 + powmult_95;
+  _14 = MEM[(const float *)f_80(D) + ivtmp.55_257 * 4];
+  _15 = (float) prephitmp_219;
+  # DEBUG a => _15
+  # DEBUG INLINE_ENTRY sqrf
+  # DEBUG BEGIN_STMT
+  powmult_94 = _15 * _15;
+  # DEBUG a => NULL
+  _2 = _14 + powmult_94;
+  s_86 = _6 - _2;
+  # DEBUG BEGIN_STMT
+  # DEBUG s => s_86
+  # DEBUG k => k_126
+  # DEBUG BEGIN_STMT
+  _121 = prephitmp_221 * 2.0e+0;
+  if (s_86 <= _121)
+    goto <bb 5>; [89.00%]
+  else
+    goto <bb 7>; [11.00%]
+
+  <bb 5> [local count: 105119324]:
+  _267 = (sizetype) k_126;
+  _266 = _267 * 4;
+  _265 = (sizetype) v_73(D);
+  _264 = _265 + _266;
+  _263 = (int *) _264;
+  _260 = (sizetype) z_75(D);
+  _259 = _260 + _266;
+  _258 = (float *) _259;
+
+  <bb 6> [local count: 955630224]:
+  # k_124 = PHI <k_93(6), k_126(5)>
+  # ivtmp.52_269 = PHI <ivtmp.52_268(6), 0(5)>
+  # DEBUG s => s_86
+  # DEBUG k => k_124
+  # DEBUG BEGIN_STMT
+  k_93 = k_124 + -1;
+  # DEBUG k => k_93
+  # DEBUG BEGIN_STMT
+  _20 = MEM[(int *)_263 + -4B + ivtmp.52_269 * 1];
+  _21 = (long long unsigned int) _20;
+  _22 = _21 * 4;
+  _23 = f_80(D) + _22;
+  _24 = *_23;
+  _25 = (float) _20;
+  # DEBUG a => _25
+  # DEBUG INLINE_ENTRY sqrf
+  # DEBUG BEGIN_STMT
+  powmult_85 = _25 * _25;
+  # DEBUG a => NULL
+  _134 = _6 - powmult_85;
+  s_96 = _134 - _24;
+  # DEBUG s => s_96
+  # DEBUG k => k_93
+  # DEBUG BEGIN_STMT
+  _30 = MEM[(float *)_258 + -4B + ivtmp.52_269 * 1];
+  _33 = q_130 - _20;
+  _34 = _33 * 2;
+  _35 = (float) _34;
+  _36 = _30 * _35;
+  ivtmp.52_268 = ivtmp.52_269 + 18446744073709551612;
+  if (_36 >= s_96)
+    goto <bb 6>; [89.00%]
+  else
+    goto <bb 8>; [11.00%]
+
+  <bb 7> [local count: 12992276]:
+  _249 = k_126 + 1;
+
+  <bb 8> [local count: 118111600]:
+  # _122 = PHI <_35(6), 2.0e+0(7)>
+  # s_131 = PHI <s_96(6), s_86(7)>
+  # prephitmp_250 = PHI <k_124(6), _249(7)>
+  # DEBUG BEGIN_STMT
+  s_87 = s_131 / _122;
+  # DEBUG s => s_87
+  # DEBUG BEGIN_STMT
+  # DEBUG k => D#1
+  # DEBUG BEGIN_STMT
+  _37 = (long long unsigned int) prephitmp_250;
+  _38 = _37 * 4;
+  _39 = v_73(D) + _38;
+  *_39 = q_130;
+  # DEBUG BEGIN_STMT
+  _40 = z_75(D) + _38;
+  *_40 = s_87;
+  # DEBUG BEGIN_STMT
+  _42 = _38 + 4;
+  _43 = z_75(D) + _42;
+  *_43 = 1.00000002004087734272e+20;
+  # DEBUG BEGIN_STMT
+  # DEBUG q => (int) ((unsigned int) ivtmp.55_257 + 2)
+  # DEBUG k => D#1
+  # DEBUG BEGIN_STMT
+  ivtmp.55_256 = ivtmp.55_257 + 1;
+  if (_247 != ivtmp.55_256)
+    goto <bb 9>; [89.00%]
+  else
+    goto <bb 11>; [11.00%]
+
+  <bb 9> [local count: 105119324]:
+  pretmp_220 = *_40;
+  goto <bb 4>; [100.00%]
+
+  <bb 10> [local count: 1605787]:
+  # DEBUG q => 0
+  # DEBUG k => 0
+  # DEBUG BEGIN_STMT
+  if (n_78(D) == 1)
+    goto <bb 11>; [0.00%]
+  else
+    goto <bb 16>; [100.00%]
+
+  <bb 11> [local count: 12992276]:
+  # DEBUG q => 0
+  # DEBUG k => 0
+  _76 = (unsigned long long) n_78(D);
+  goto <bb 15>; [100.00%]
+
+  <bb 12> [local count: 955630224]:
+  # ivtmp.33_272 = PHI <ivtmp.33_273(12), _97(15)>
+  # DEBUG BEGIN_STMT
+  # DEBUG D#7 => (unsigned int) k_129
+  # DEBUG D#6 => (unsigned int) _97
+  # DEBUG D#5 => D#7 + 1
+  # DEBUG D#4 => (unsigned int) ivtmp.33_272
+  # DEBUG D#3 => D#5 - D#6
+  # DEBUG D#2 => D#3 + D#4
+  # DEBUG k => (int) D#2
+  # DEBUG BEGIN_STMT
+  ivtmp.33_273 = ivtmp.33_272 + 1;
+  _48 = MEM[(float *)z_75(D) + ivtmp.33_273 * 4];
+  if (_48 < _106)
+    goto <bb 12>; [89.00%]
+  else
+    goto <bb 13>; [11.00%]
+
+  <bb 13> [local count: 105119324]:
+  _288 = (unsigned int) k_129;
+  _281 = (unsigned int) _97;
+  _7 = _288 + 1;
+  _279 = (unsigned int) ivtmp.33_272;
+  _1 = _7 - _281;
+  _277 = _1 + _279;
+  k_84 = (int) _277;
+
+  <bb 14> [local count: 118111600]:
+  # _123 = PHI <ivtmp.33_272(13), _99(15)>
+  # k_128 = PHI <k_84(13), k_129(15)>
+  # DEBUG BEGIN_STMT
+  _50 = _123 * 4;
+  _51 = v_73(D) + _50;
+  _52 = *_51;
+  _53 = q_132 - _52;
+  _54 = (float) _53;
+  # DEBUG a => _54
+  # DEBUG INLINE_ENTRY sqrf
+  # DEBUG BEGIN_STMT
+  powmult_79 = _54 * _54;
+  # DEBUG a => NULL
+  _55 = (long long unsigned int) _52;
+  _56 = _55 * 4;
+  _57 = f_80(D) + _56;
+  _58 = *_57;
+  _62 = _58 + powmult_79;
+  MEM[(float *)d_81(D) + ivtmp.39_276 * 4] = _62;
+  # DEBUG BEGIN_STMT
+  # DEBUG q => (int) ((unsigned int) ivtmp.39_276 + 1)
+  # DEBUG k => k_128
+  # DEBUG BEGIN_STMT
+  ivtmp.39_275 = ivtmp.39_276 + 1;
+  if (_76 != ivtmp.39_275)
+    goto <bb 15>; [89.00%]
+  else
+    goto <bb 16>; [11.00%]
+
+  <bb 15> [local count: 118111600]:
+  # k_129 = PHI <k_128(14), 0(11)>
+  # ivtmp.39_276 = PHI <ivtmp.39_275(14), 0(11)>
+  q_132 = (int) ivtmp.39_276;
+  # DEBUG q => q_132
+  # DEBUG k => k_129
+  # DEBUG BEGIN_STMT
+  _99 = (sizetype) k_129;
+  _97 = _99 + 1;
+  _98 = _97 * 4;
+  _104 = z_75(D) + _98;
+  _105 = *_104;
+  _106 = (float) q_132;
+  if (_105 < _106)
+    goto <bb 12>; [89.00%]
+  else
+    goto <bb 14>; [11.00%]
+
+  <bb 16> [local count: 14598063]:
+  return;
+
+}
+
+
+
+;; Function dt_image_distance_transform._omp_fn.0 (dt_image_distance_transform._omp_fn.0, funcdef_no=11275, decl_uid=186338, cgraph_uid=11312, symbol_order=11311)
+
+Removing basic block 12
+Removing basic block 15
+Removing basic block 18
+Removing basic block 21
+Removing basic block 24
+Removing basic block 25
+Removing basic block 26
+Removing basic block 27
+Removing basic block 28
+Removing basic block 29
+Removing basic block 30
+Removing basic block 32
+Removing basic block 34
+Removing basic block 37
+Removing basic block 38
+void dt_image_distance_transform._omp_fn.0 (struct .omp_data_s.1 & restrict .omp_data_i)
+{
+  sizetype ivtmp.98;
+  vector(4) float vect_iftmp.83;
+  vector(4) <signed-boolean:32> mask__6.82;
+  const vector(4) float vect__27.81;
+  const float * vectp.80;
+  size_t tmp.78;
+  long long unsigned int niters_vector_mult_vf.77;
+  long long unsigned int bnd.76;
+  size_t i;
+  const float * const src;
+  float * const out;
+  const size_t width;
+  const size_t height;
+  const float clip;
+  size_t q.7_1;
+  size_t tt.8_2;
+  float * _4;
+  float iftmp.0_6;
+  long long unsigned int _14;
+  int _15;
+  long long unsigned int _16;
+  int _17;
+  long long unsigned int _18;
+  size_t q.7_19;
+  size_t tt.8_20;
+  size_t q.7_21;
+  long long unsigned int _22;
+  long long unsigned int _23;
+  long long unsigned int _24;
+  long long unsigned int _25;
+  const float * _26;
+  float _27;
+  float iftmp.0_29;
+  long long unsigned int _31;
+  sizetype _34;
+  float iftmp.0_35;
+  float _36;
+  sizetype _37;
+  sizetype _43;
+  long long unsigned int _44;
+  __complex__ long long unsigned int divmod_tmp_45;
+  float * _51;
+  long long unsigned int _62;
+  const float * _63;
+  float _64;
+  float iftmp.0_65;
+  float * _66;
+  sizetype _69;
+  vector(4) float _78;
+  const float * _82;
+  sizetype _83;
+  const float * _88;
+  float _89;
+  sizetype _90;
+  float * _95;
+
+  <bb 2> [local count: 236341369]:
+  # DEBUG clip => *.omp_data_i_8(D).clip
+  height_10 = *.omp_data_i_8(D).height;
+  # DEBUG height => height_10
+  width_11 = *.omp_data_i_8(D).width;
+  # DEBUG width => width_11
+  # DEBUG out => *.omp_data_i_8(D).out
+  # DEBUG src => *.omp_data_i_8(D).src
+  # DEBUG BEGIN_STMT
+  _14 = height_10 * width_11;
+  if (_14 != 0)
+    goto <bb 4>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 236341369]:
+  return;
+
+  <bb 4> [local count: 236223200]:
+  _15 = __builtin_omp_get_num_threads ();
+  _16 = (long long unsigned int) _15;
+  _17 = __builtin_omp_get_thread_num ();
+  _18 = (long long unsigned int) _17;
+  divmod_tmp_45 = .DIVMOD (_14, _16);
+  q.7_19 = REALPART_EXPR <divmod_tmp_45>;
+  tt.8_20 = IMAGPART_EXPR <divmod_tmp_45>;
+  if (_18 < tt.8_20)
+    goto <bb 24>; [25.00%]
+  else
+    goto <bb 5>; [75.00%]
+
+  <bb 5> [local count: 236223200]:
+  # q.7_1 = PHI <q.7_21(24), q.7_19(4)>
+  # tt.8_2 = PHI <0(24), tt.8_20(4)>
+  _22 = q.7_1 * _18;
+  _23 = tt.8_2 + _22;
+  _24 = q.7_1 + _23;
+  if (_23 >= _24)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 6>; [50.00%]
+
+  <bb 6> [local count: 118111600]:
+  clip_9 = *.omp_data_i_8(D).clip;
+  out_12 = *.omp_data_i_8(D).out;
+  src_13 = *.omp_data_i_8(D).src;
+  _44 = q.7_1 + 18446744073709551615;
+  if (_44 > 3)
+    goto <bb 7>; [89.44%]
+  else
+    goto <bb 20>; [10.56%]
+
+  <bb 7> [local count: 105642227]:
+  _69 = _23 * 4;
+  _51 = out_12 + _69;
+  _34 = (sizetype) _51;
+  _37 = _69 + 4;
+  _82 = src_13 + _37;
+  _83 = (sizetype) _82;
+  _90 = _34 - _83;
+  if (_90 > 8)
+    goto <bb 8>; [89.44%]
+  else
+    goto <bb 20>; [10.56%]
+
+  <bb 8> [local count: 85040353]:
+  bnd.76_75 = q.7_1 >> 2;
+  _78 = {clip_9, clip_9, clip_9, clip_9};
+  vectp.80_79 = src_13 + _69;
+  _43 = bnd.76_75 * 16;
+
+  <bb 9> [local count: 773094116]:
+  # ivtmp.98_56 = PHI <ivtmp.98_68(9), 0(8)>
+  # DEBUG i => NULL
+  # DEBUG BEGIN_STMT
+  vect__27.81_84 = MEM <const vector(4) float> [(const float *)vectp.80_79 + ivtmp.98_56 * 1];
+  mask__6.82_85 = _78 > vect__27.81_84;
+  vect_iftmp.83_86 = .VCOND_MASK (mask__6.82_85, { 0.0, 0.0, 0.0, 0.0 }, { 1.00000002004087734272e+20, 1.00000002004087734272e+20, 1.00000002004087734272e+20, 1.00000002004087734272e+20 });
+  MEM <vector(4) float> [(float *)_51 + ivtmp.98_56 * 1] = vect_iftmp.83_86;
+  # DEBUG i => NULL
+  ivtmp.98_68 = ivtmp.98_56 + 16;
+  if (_43 != ivtmp.98_68)
+    goto <bb 9>; [89.00%]
+  else
+    goto <bb 10>; [11.00%]
+
+  <bb 10> [local count: 85040352]:
+  niters_vector_mult_vf.77_76 = bnd.76_75 * 4;
+  # DEBUG D#9 => _23 + niters_vector_mult_vf.77_76
+  if (q.7_1 == niters_vector_mult_vf.77_76)
+    goto <bb 3>; [25.00%]
+  else
+    goto <bb 11>; [75.00%]
+
+  <bb 11> [local count: 73229194]:
+  tmp.78_77 = _23 + niters_vector_mult_vf.77_76;
+  # DEBUG i => D#9
+  # DEBUG BEGIN_STMT
+  _25 = tmp.78_77 * 4;
+  _26 = src_13 + _25;
+  _27 = *_26;
+  if (clip_9 > _27)
+    goto <bb 13>; [50.00%]
+  else
+    goto <bb 12>; [50.00%]
+
+  <bb 12> [local count: 36614597]:
+
+  <bb 13> [local count: 73229194]:
+  # iftmp.0_6 = PHI <0.0(11), 1.00000002004087734272e+20(12)>
+  _4 = out_12 + _25;
+  *_4 = iftmp.0_6;
+  i_30 = tmp.78_77 + 1;
+  # DEBUG i => i_30
+  if (_24 > i_30)
+    goto <bb 14>; [66.67%]
+  else
+    goto <bb 3>; [33.33%]
+
+  <bb 14> [local count: 48819462]:
+  # DEBUG i => i_30
+  # DEBUG BEGIN_STMT
+  _31 = _25 + 4;
+  _88 = src_13 + _31;
+  _89 = *_88;
+  if (clip_9 > _89)
+    goto <bb 16>; [50.00%]
+  else
+    goto <bb 15>; [50.00%]
+
+  <bb 15> [local count: 24409731]:
+
+  <bb 16> [local count: 48819462]:
+  # iftmp.0_29 = PHI <0.0(14), 1.00000002004087734272e+20(15)>
+  _95 = out_12 + _31;
+  *_95 = iftmp.0_29;
+  i_97 = tmp.78_77 + 2;
+  # DEBUG i => i_97
+  if (_24 > i_97)
+    goto <bb 17>; [66.67%]
+  else
+    goto <bb 3>; [33.33%]
+
+  <bb 17> [local count: 32546308]:
+  # DEBUG i => i_97
+  # DEBUG BEGIN_STMT
+  _62 = _25 + 8;
+  _63 = src_13 + _62;
+  _64 = *_63;
+  if (clip_9 > _64)
+    goto <bb 19>; [50.00%]
+  else
+    goto <bb 18>; [50.00%]
+
+  <bb 18> [local count: 16273154]:
+
+  <bb 19> [local count: 32546308]:
+  # iftmp.0_65 = PHI <0.0(17), 1.00000002004087734272e+20(18)>
+  _66 = out_12 + _62;
+  *_66 = iftmp.0_65;
+  # DEBUG i => D#9 + 3
+  goto <bb 3>; [100.00%]
+
+  <bb 20> [local count: 23622319]:
+  # i_61 = PHI <_23(7), _23(6)>
+
+  <bb 21> [local count: 214748360]:
+  # i_40 = PHI <i_61(20), i_32(23)>
+  # DEBUG i => i_40
+  # DEBUG BEGIN_STMT
+  _36 = MEM[(const float *)src_13 + i_40 * 4];
+  if (clip_9 > _36)
+    goto <bb 23>; [50.00%]
+  else
+    goto <bb 22>; [50.00%]
+
+  <bb 22> [local count: 107374180]:
+
+  <bb 23> [local count: 214748360]:
+  # iftmp.0_35 = PHI <0.0(21), 1.00000002004087734272e+20(22)>
+  MEM[(float *)out_12 + i_40 * 4] = iftmp.0_35;
+  i_32 = i_40 + 1;
+  # DEBUG i => i_32
+  if (_24 != i_32)
+    goto <bb 21>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 24> [local count: 59055800]:
+  q.7_21 = q.7_19 + 1;
+  goto <bb 5>; [100.00%]
+
+}
+
+
+
+;; Function dt_image_distance_transform._omp_fn.1 (dt_image_distance_transform._omp_fn.1, funcdef_no=11276, decl_uid=186355, cgraph_uid=11313, symbol_order=11312)
+
+Removing basic block 25
+Removing basic block 26
+Removing basic block 27
+Removing basic block 28
+Removing basic block 29
+Removing basic block 30
+Removing basic block 31
+Removing basic block 32
+Removing basic block 33
+Removing basic block 34
+Removing basic block 35
+Removing basic block 36
+Removing basic block 37
+Removing basic block 38
+Removing basic block 39
+Removing basic block 40
+Removing basic block 41
+Removing basic block 42
+Removing basic block 43
+Removing basic block 44
+void dt_image_distance_transform._omp_fn.1 (struct .omp_data_s.2 & restrict .omp_data_i)
+{
+  unsigned long long ivtmp.131;
+  unsigned long long ivtmp.130;
+  unsigned long long ivtmp.126;
+  unsigned long long ivtmp.125;
+  unsigned long long ivtmp.119;
+  size_t x;
+  const float val;
+  size_t x;
+  size_t y;
+  float max_distance;
+  float * const out;
+  const size_t maxdim;
+  const size_t width;
+  const size_t height;
+  unsigned int _4;
+  size_t q.9_5;
+  size_t tt.10_6;
+  size_t q.11_9;
+  size_t tt.12_10;
+  int _29;
+  long long unsigned int _30;
+  int _31;
+  long long unsigned int _32;
+  size_t q.11_33;
+  size_t tt.12_34;
+  size_t q.11_35;
+  long long unsigned int _36;
+  long long unsigned int _37;
+  long long unsigned int _38;
+  int _39;
+  float _48;
+  float _57;
+  int _61;
+  long long unsigned int _62;
+  int _63;
+  long long unsigned int _64;
+  size_t q.9_65;
+  size_t tt.10_66;
+  size_t q.9_67;
+  long long unsigned int _68;
+  long long unsigned int _69;
+  long long unsigned int _70;
+  int _71;
+  float * _74;
+  float _79;
+  float * _91;
+  unsigned int _93;
+  float _94;
+  float _95;
+  unsigned int _96;
+  __complex__ unsigned int _98;
+  unsigned int _99;
+  void * _100;
+  int * _101;
+  void * _102;
+  float * _103;
+  long long unsigned int _104;
+  void * _105;
+  float * _106;
+  long long unsigned int _107;
+  void * _108;
+  float * _109;
+  unsigned long long _116;
+  unsigned long long _120;
+  unsigned long long _126;
+  unsigned long long _132;
+  void * _133;
+  void * _134;
+  unsigned long long _138;
+  long long unsigned int _143;
+  unsigned long long _144;
+  unsigned long long _145;
+  void * _147;
+  void * _148;
+  __complex__ long long unsigned int divmod_tmp_151;
+  __complex__ long long unsigned int divmod_tmp_158;
+  unsigned long long _161;
+  unsigned long long _162;
+  long long unsigned int _169;
+
+  <bb 2> [local count: 25997550]:
+  height_24 = *.omp_data_i_23(D).height;
+  # DEBUG height => height_24
+  width_25 = *.omp_data_i_23(D).width;
+  # DEBUG width => width_25
+  maxdim_26 = *.omp_data_i_23(D).maxdim;
+  # DEBUG maxdim => maxdim_26
+  out_27 = *.omp_data_i_23(D).out;
+  # DEBUG out => out_27
+  # DEBUG max_distance =>  -Inf
+  # DEBUG BEGIN_STMT
+  # DEBUG nfloats => maxdim_26
+  # DEBUG INLINE_ENTRY dt_alloc_align_float
+  # DEBUG BEGIN_STMT
+  _107 = maxdim_26 * 4;
+  _108 = dt_alloc_aligned (_107);
+  _109 = __builtin_assume_aligned (_108, 64);
+  # DEBUG nfloats => NULL
+  # DEBUG f => _109
+  # DEBUG BEGIN_STMT
+  # DEBUG nfloats => maxdim_26 + 1
+  # DEBUG INLINE_ENTRY dt_alloc_align_float
+  # DEBUG BEGIN_STMT
+  _104 = _107 + 4;
+  _105 = dt_alloc_aligned (_104);
+  _106 = __builtin_assume_aligned (_105, 64);
+  # DEBUG nfloats => NULL
+  # DEBUG z => _106
+  # DEBUG BEGIN_STMT
+  # DEBUG nfloats => maxdim_26
+  # DEBUG INLINE_ENTRY dt_alloc_align_float
+  # DEBUG BEGIN_STMT
+  _102 = dt_alloc_aligned (_107);
+  _103 = __builtin_assume_aligned (_102, 64);
+  # DEBUG nfloats => NULL
+  # DEBUG d => _103
+  # DEBUG BEGIN_STMT
+  # DEBUG n_ints => maxdim_26
+  # DEBUG INLINE_ENTRY dt_alloc_align_int
+  # DEBUG BEGIN_STMT
+  _100 = dt_alloc_aligned (_107);
+  _101 = __builtin_assume_aligned (_100, 64);
+  # DEBUG n_ints => NULL
+  # DEBUG v => _101
+  # DEBUG BEGIN_STMT
+  if (width_25 != 0)
+    goto <bb 14>; [99.95%]
+  else
+    goto <bb 3>; [0.05%]
+
+  <bb 3> [local count: 25997551]:
+  __builtin_GOMP_barrier ();
+  # DEBUG BEGIN_STMT
+  if (height_24 != 0)
+    goto <bb 7>; [99.95%]
+  else
+    goto <bb 25>; [0.05%]
+
+  <bb 4> [local count: 25997550]:
+  # max_distance_3 = PHI < -Inf(25), max_distance_121(11)>
+  # DEBUG max_distance => max_distance_3
+  # DEBUG BEGIN_STMT
+  dt_free_align (_109);
+  # DEBUG BEGIN_STMT
+  dt_free_align (_103);
+  # DEBUG BEGIN_STMT
+  dt_free_align (_106);
+  # DEBUG BEGIN_STMT
+  dt_free_align (_101);
+  _91 = &.omp_data_i_23(D)->max_distance;
+  _93 = __atomic_load_4 (_91, 0);
+
+  <bb 5> [local count: 25997550]:
+  # _4 = PHI <_93(4), _99(5)>
+  _94 = VIEW_CONVERT_EXPR<float>(_4);
+  _95 = MAX_EXPR <max_distance_3, _94>;
+  _96 = VIEW_CONVERT_EXPR<unsigned int>(_95);
+  _98 = .ATOMIC_COMPARE_EXCHANGE (_91, _4, _96, 4, 0, 0);
+  _99 = REALPART_EXPR <_98>;
+  if (_4 != _99)
+    goto <bb 5>; [0.00%]
+  else
+    goto <bb 6>; [100.00%]
+
+  <bb 6> [local count: 25997550]:
+  return;
+
+  <bb 7> [local count: 25984552]:
+  _61 = __builtin_omp_get_num_threads ();
+  _62 = (long long unsigned int) _61;
+  _63 = __builtin_omp_get_thread_num ();
+  _64 = (long long unsigned int) _63;
+  divmod_tmp_151 = .DIVMOD (height_24, _62);
+  q.9_65 = REALPART_EXPR <divmod_tmp_151>;
+  tt.10_66 = IMAGPART_EXPR <divmod_tmp_151>;
+  if (_64 < tt.10_66)
+    goto <bb 13>; [25.00%]
+  else
+    goto <bb 8>; [75.00%]
+
+  <bb 8> [local count: 25984552]:
+  # q.9_5 = PHI <q.9_67(13), q.9_65(7)>
+  # tt.10_6 = PHI <0(13), tt.10_66(7)>
+  _68 = q.9_5 * _64;
+  _69 = tt.10_6 + _68;
+  _70 = q.9_5 + _69;
+  if (_69 >= _70)
+    goto <bb 25>; [50.00%]
+  else
+    goto <bb 9>; [50.00%]
+
+  <bb 25> [local count: 13005275]:
+  goto <bb 4>; [100.00%]
+
+  <bb 9> [local count: 12992276]:
+  _71 = (int) width_25;
+  _169 = width_25 * 4;
+  _162 = _69 * _169;
+  _161 = (unsigned long long) out_27;
+  ivtmp.119_164 = _161 + _162;
+
+  <bb 10> [local count: 118111600]:
+  # max_distance_1 = PHI < -Inf(9), max_distance_121(11)>
+  # y_7 = PHI <_69(9), y_76(11)>
+  # ivtmp.119_170 = PHI <ivtmp.119_164(9), ivtmp.119_171(11)>
+  # DEBUG y => y_7
+  # DEBUG max_distance => max_distance_1
+  # DEBUG BEGIN_STMT
+  _74 = (float *) ivtmp.119_170;
+  _image_distance_transform (_74, _106, _103, _101, _71);
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG x => 0
+  # DEBUG max_distance => max_distance_1
+  # DEBUG BEGIN_STMT
+  if (width_25 != 0)
+    goto <bb 12>; [89.00%]
+  else
+    goto <bb 11>; [11.00%]
+
+  <bb 11> [local count: 118111600]:
+  # max_distance_121 = PHI <max_distance_85(12), max_distance_1(10)>
+  y_76 = y_7 + 1;
+  # DEBUG y => y_76
+  ivtmp.119_171 = _169 + ivtmp.119_170;
+  if (_70 > y_76)
+    goto <bb 10>; [89.00%]
+  else
+    goto <bb 4>; [11.00%]
+
+  <bb 12> [local count: 955630224]:
+  # max_distance_122 = PHI <max_distance_85(12), max_distance_1(10)>
+  # x_123 = PHI <x_86(12), 0(10)>
+  # DEBUG x => x_123
+  # DEBUG max_distance => max_distance_122
+  # DEBUG BEGIN_STMT
+  _79 = MEM[(float *)_103 + x_123 * 4];
+  val_80 = sqrtf (_79);
+  # DEBUG val => val_80
+  # DEBUG BEGIN_STMT
+  MEM[(float *)_74 + x_123 * 4] = val_80;
+  # DEBUG BEGIN_STMT
+  max_distance_85 = fmaxf (val_80, max_distance_122);
+  # DEBUG max_distance => max_distance_85
+  # DEBUG BEGIN_STMT
+  x_86 = x_123 + 1;
+  # DEBUG x => x_86
+  # DEBUG max_distance => max_distance_85
+  # DEBUG BEGIN_STMT
+  if (width_25 != x_86)
+    goto <bb 12>; [89.00%]
+  else
+    goto <bb 11>; [11.00%]
+
+  <bb 13> [local count: 6496138]:
+  q.9_67 = q.9_65 + 1;
+  goto <bb 8>; [100.00%]
+
+  <bb 14> [local count: 25984552]:
+  _29 = __builtin_omp_get_num_threads ();
+  _30 = (long long unsigned int) _29;
+  _31 = __builtin_omp_get_thread_num ();
+  _32 = (long long unsigned int) _31;
+  divmod_tmp_158 = .DIVMOD (width_25, _30);
+  q.11_33 = REALPART_EXPR <divmod_tmp_158>;
+  tt.12_34 = IMAGPART_EXPR <divmod_tmp_158>;
+  if (_32 < tt.12_34)
+    goto <bb 24>; [25.00%]
+  else
+    goto <bb 15>; [75.00%]
+
+  <bb 15> [local count: 25984552]:
+  # q.11_9 = PHI <q.11_35(24), q.11_33(14)>
+  # tt.12_10 = PHI <0(24), tt.12_34(14)>
+  _36 = q.11_9 * _32;
+  _37 = tt.12_10 + _36;
+  _38 = q.11_9 + _37;
+  if (_37 >= _38)
+    goto <bb 3>; [50.00%]
+  else
+    goto <bb 16>; [50.00%]
+
+  <bb 16> [local count: 12992276]:
+  # DEBUG x => _37
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG y => 0
+  # DEBUG BEGIN_STMT
+  if (height_24 != 0)
+    goto <bb 21>; [89.00%]
+  else
+    goto <bb 17>; [11.00%]
+
+  <bb 17> [local count: 12992276]:
+  # x_172 = PHI <_37(16), x_119(17)>
+  # DEBUG x => NULL
+  # DEBUG y => NULL
+  # DEBUG BEGIN_STMT
+  _image_distance_transform (_109, _106, _103, _101, 0);
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG y => 0
+  # DEBUG BEGIN_STMT
+  x_119 = x_172 + 1;
+  # DEBUG x => x_119
+  if (_38 > x_119)
+    goto <bb 17>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 18> [local count: 105119324]:
+  # DEBUG BEGIN_STMT
+  _39 = (int) height_24;
+  _image_distance_transform (_109, _106, _103, _101, _39);
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG y => 0
+  # DEBUG BEGIN_STMT
+  goto <bb 20>; [100.00%]
+
+  <bb 19> [local count: 105119324]:
+  x_146 = x_72 + 1;
+  # DEBUG x => x_146
+  if (_38 > x_146)
+    goto <bb 22>; [89.00%]
+  else
+    goto <bb 3>; [11.00%]
+
+  <bb 20> [local count: 955630224]:
+  # ivtmp.125_157 = PHI <ivtmp.125_156(20), _145(18)>
+  # ivtmp.126_153 = PHI <ivtmp.126_152(20), ivtmp.130_140(18)>
+  # DEBUG y => NULL
+  # DEBUG BEGIN_STMT
+  _148 = (void *) ivtmp.125_157;
+  _48 = MEM[(float *)_148];
+  _147 = (void *) ivtmp.126_153;
+  MEM[(float *)_147] = _48;
+  # DEBUG BEGIN_STMT
+  # DEBUG y => NULL
+  # DEBUG BEGIN_STMT
+  ivtmp.125_156 = ivtmp.125_157 + 4;
+  ivtmp.126_152 = _143 + ivtmp.126_153;
+  if (_144 != ivtmp.125_156)
+    goto <bb 20>; [89.00%]
+  else
+    goto <bb 19>; [11.00%]
+
+  <bb 21> [local count: 11563126]:
+  _143 = width_25 * 4;
+  _132 = height_24 * 4;
+  _126 = (unsigned long long) _109;
+  _120 = _126 + _132;
+  _145 = (unsigned long long) _103;
+  _144 = _132 + _145;
+
+  <bb 22> [local count: 105119324]:
+  # x_72 = PHI <_37(21), x_146(19)>
+  # DEBUG x => NULL
+  # DEBUG y => NULL
+  _138 = (unsigned long long) out_27;
+  _116 = x_72 * 4;
+  ivtmp.130_140 = _116 + _138;
+
+  <bb 23> [local count: 955630224]:
+  # ivtmp.130_142 = PHI <ivtmp.130_141(23), ivtmp.130_140(22)>
+  # ivtmp.131_137 = PHI <ivtmp.131_136(23), _126(22)>
+  # DEBUG y => NULL
+  # DEBUG BEGIN_STMT
+  _134 = (void *) ivtmp.130_142;
+  _57 = MEM[(float *)_134];
+  _133 = (void *) ivtmp.131_137;
+  MEM[(float *)_133] = _57;
+  # DEBUG BEGIN_STMT
+  # DEBUG y => NULL
+  # DEBUG BEGIN_STMT
+  ivtmp.130_141 = ivtmp.130_142 + _143;
+  ivtmp.131_136 = ivtmp.131_137 + 4;
+  if (_120 != ivtmp.131_136)
+    goto <bb 23>; [89.00%]
+  else
+    goto <bb 18>; [11.00%]
+
+  <bb 24> [local count: 6496138]:
+  q.11_35 = q.11_33 + 1;
+  goto <bb 15>; [100.00%]
+
+}
+
+
+
+;; Function dt_image_distance_transform (dt_image_distance_transform, funcdef_no=11274, decl_uid=175395, cgraph_uid=11311, symbol_order=11310)
+
+Removing basic block 8
+float dt_image_distance_transform (const float * const src, float * const out, const size_t width, const size_t height, const float clip, const dt_distance_transform_t mode)
+{
+  float max_distance;
+  const size_t maxdim;
+  struct .omp_data_s.2 .omp_data_o.6;
+  struct .omp_data_s.1 .omp_data_o.3;
+  float _1;
+
+  <bb 2> [local count: 1073741816]:
+  # DEBUG BEGIN_STMT
+  if (mode_4(D) == 0)
+    goto <bb 6>; [33.33%]
+  else
+    goto <bb 3>; [66.67%]
+
+  <bb 3> [local count: 715827875]:
+  if (mode_4(D) == 1)
+    goto <bb 4>; [50.00%]
+  else
+    goto <bb 5>; [50.00%]
+
+  <bb 4> [local count: 357913942]:
+  .omp_data_o.3.clip = clip_6(D);
+  .omp_data_o.3.height = height_8(D);
+  .omp_data_o.3.width = width_10(D);
+  .omp_data_o.3.out = out_12(D);
+  .omp_data_o.3.src = src_14(D);
+  __builtin_GOMP_parallel (dt_image_distance_transform._omp_fn.0, &.omp_data_o.3, 0, 0);
+  .omp_data_o.3 ={v} {CLOBBER};
+  # DEBUG BEGIN_STMT
+  goto <bb 6>; [100.00%]
+
+  <bb 5> [local count: 357913942]:
+  # DEBUG BEGIN_STMT
+  dt_iop_image_fill (out_12(D), 0.0, width_10(D), height_8(D), 1);
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  dt_print_ext ("[dt_image_distance_transform] called with unsupported mode %i", mode_4(D));
+  # DEBUG BEGIN_STMT
+  # DEBUG BEGIN_STMT
+  goto <bb 7>; [100.00%]
+
+  <bb 6> [local count: 715827883]:
+  # DEBUG BEGIN_STMT
+  maxdim_18 = MAX_EXPR <height_8(D), width_10(D)>;
+  # DEBUG maxdim => maxdim_18
+  # DEBUG BEGIN_STMT
+  # DEBUG max_distance => 0.0
+  .omp_data_o.6.height = height_8(D);
+  .omp_data_o.6.width = width_10(D);
+  .omp_data_o.6.maxdim = maxdim_18;
+  .omp_data_o.6.out = out_12(D);
+  .omp_data_o.6.max_distance = 0.0;
+  __builtin_GOMP_parallel (dt_image_distance_transform._omp_fn.1, &.omp_data_o.6, 0, 0);
+  max_distance_25 = .omp_data_o.6.max_distance;
+  # DEBUG max_distance => max_distance_25
+  .omp_data_o.6 ={v} {CLOBBER};
+  # DEBUG BEGIN_STMT
+
+  <bb 7> [local count: 1073741824]:
+  # _1 = PHI <0.0(5), max_distance_25(6)>
+  return _1;
+
+}
+
+

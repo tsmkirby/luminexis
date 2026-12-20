@@ -18,11 +18,9 @@
 //! - `commit_params` (HL:1011-1048) and `legacy_params` (HL:201-313) as pure data;
 //! - `modify_roi_in` / `modify_roi_out` / `tiling_callback` (HL:342-461).
 //!
-//! Not ported, and reported as [`Error::NotPorted`] rather than approximated:
-//! SEGMENTS (segbased.c + segmentation.c), LAPLACIAN (laplacian.c), INPAINT
-//! (inpaint.c) and LCh (lch.c), plus the raster-mask producer `_provide_raster_mask`
-//! (HL:463-524), which needs `dt_gaussian_fast_blur`. No captured fixture reaches any
-//! of them with live pixels (see `docs/tasks/P4-25-result.md`).
+//! LCh, inpaint colour, segmentation recovery and guided Laplacian are covered by
+//! active probes from the shipped highlights TU as well as the original captures.
+//! Raster-mask production remains outside these reconstruction-mode gates.
 //!
 //! # Determinism
 //!
@@ -53,6 +51,17 @@
 use lx_par::par_bands_mut;
 
 pub mod clip;
+mod lch;
+mod inpaint;
+mod morphology;
+mod segmentation;
+mod segments;
+mod distance;
+mod fast_gaussian;
+mod boxfilter;
+#[path = "../../lx-op-toneequal/src/boxfilter.rs"]
+mod boxfilter_multi;
+mod laplacian;
 pub mod opposed;
 
 /// `highlights_clip_magics` (HL:56), indexed by mode.
@@ -741,10 +750,10 @@ pub fn process(
     }
 
     match dmode {
-        mode::INPAINT => return Err(Error::NotPorted("INPAINT (inpaint.c)")),
-        mode::LCH => return Err(Error::NotPorted("LCh (lch.c)")),
-        mode::SEGMENTS => return Err(Error::NotPorted("SEGMENTS (segbased.c)")),
-        mode::LAPLACIAN => return Err(Error::NotPorted("guided laplacian (laplacian.c)")),
+        mode::INPAINT => inpaint::process(ctx, roi_in, input, roi_out, output, clipper),
+        mode::LCH => lch::process(ctx, roi_in, input, roi_out, output, clipper),
+        mode::SEGMENTS => segments::process(d, ctx, cache, roi_in, input, roi_out, output, clipper)?,
+        mode::LAPLACIAN => laplacian::process(d, ctx, roi_in, input, roi_out, output, clipper)?,
         mode::CLIP => {
             clip::process_clip(d, ctx, roi_in, input, roi_out, output, clipper)?;
         }

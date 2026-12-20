@@ -1,0 +1,6 @@
+*.obj
+*.asm
+*.out
+*.params
+*.dll
+*.exe

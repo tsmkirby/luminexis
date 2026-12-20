@@ -172,12 +172,8 @@ fn best_fit(lanes: &[&Lane], colour: usize) -> Option<(f64, f32, f32, f32)> {
 
 #[test]
 fn synthetic_windows_are_bit_identical() {
-    // The synthetic mosaics never reach the clip threshold, so the module is a copy over the whole
-    // window; every lane it wrote must match to the bit. Fixtures whose committed mode the port
-    // does not serve (LCh, INPAINT, LAPLACIAN, SEGMENTS) are inert on this data, so the test
-    // asserts that their stored window *is* the input instead of hiding the mode.
+    // Every synthetic window must match the original capture bit for bit.
     let mut n = 0usize;
-    let mut unported = 0usize;
     for c in cases().into_iter().filter(|c| c.synthetic()) {
         let d = Data { params: c.params() };
         let ctx = c.ctx();
@@ -197,22 +193,8 @@ fn synthetic_windows_are_bit_identical() {
         let roi = Roi { x: 0, y: 0, width: w, height: h, scale: 1.0 };
         let mut cache = OpposedCache::cold();
         let mut got = vec![0.0f32; n_px];
-        match process(&d, &ctx, &mut cache, &roi, &plane, &roi, &mut got) {
-            Ok(_) => {}
-            Err(Error::NotPorted(_)) => {
-                for k in 0..n_px {
-                    assert_eq!(
-                        want[k].to_bits(),
-                        plane[k].to_bits(),
-                        "{}: lane {k} is not a copy, so the unported mode is not inert",
-                        c.name
-                    );
-                }
-                unported += 1;
-                continue;
-            }
-            Err(e) => panic!("{}: {e}", c.name),
-        }
+        process(&d, &ctx, &mut cache, &roi, &plane, &roi, &mut got)
+            .unwrap_or_else(|e| panic!("{}: {e}", c.name));
         let mut bad = Vec::new();
         for k in 0..n_px {
             if got[k].to_bits() != want[k].to_bits() && bad.len() < 6 {
@@ -222,10 +204,9 @@ fn synthetic_windows_are_bit_identical() {
         assert!(bad.is_empty(), "{}: {:#?}", c.name, bad);
         n += 1;
     }
-    assert_eq!(n + unported, 68, "synthetic fixture set changed");
+    assert_eq!(n, 68, "synthetic fixture set changed");
     println!(
-        "synthetic: {n} fixtures bit identical over the whole window, tolerance 0; \
-         {unported} commit a mode the port does not serve and are verified inert"
+        "synthetic: {n} fixtures bit identical over the whole window, tolerance 0"
     );
 }
 
@@ -489,4 +470,80 @@ fn image_windows_copy_exactly_and_dispatch_the_same_class() {
          (the one fixture whose chroma state is recorded)"
     );
     print!("{report}");
+}
+
+#[test]
+fn active_lch_and_inpaint_replay_is_bit_identical() {
+    // The upstream captures normalize the synthetic values a second time.
+    // cref/replay.py MODE --active restores the sensor range and captures the
+    // actual shipped TU output, with no changes to the original fixtures.
+    let cref = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cref");
+    let mut count = 0;
+    for c in cases().into_iter().filter(|c| c.synthetic() && matches!(c.params().mode, mode::LCH | mode::INPAINT)) {
+        let d = Data { params: c.params() };
+        let ctx = c.ctx();
+        let roi = Roi::new(0, 0, c.width(), c.height());
+        let input = f32s(&cref.join(format!("{}.active.in.f32", c.name)));
+        let want = f32s(&cref.join(format!("{}.active.out.f32", c.name)));
+        let mut got = vec![0.0; roi.samples()];
+        assert_eq!(input.len(), got.len());
+        assert_eq!(want.len(), got.len());
+        assert!(input.iter().zip(&want).any(|(a, b)| a.to_bits() != b.to_bits()));
+        process(&d, &ctx, &mut OpposedCache::cold(), &roi, &input, &roi, &mut got).unwrap();
+        let differing: Vec<_> = got.iter().zip(&want).enumerate()
+            .filter(|(_, (a, b))| a.to_bits() != b.to_bits()).take(6).collect();
+        assert!(differing.is_empty(), "{}: {:?}", c.name, differing);
+        count += 1;
+    }
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn active_segmentation_candidate_replay() {
+    let cref = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cref");
+    let mut failures = Vec::new();
+    let mut count=0;
+    for c in cases().into_iter().filter(|c| c.params().mode == mode::SEGMENTS) {
+    let d = Data { params: c.params() };
+    let ctx = c.ctx();
+    let roi = Roi::new(0, 0, c.width(), c.height());
+    let input = f32s(&cref.join(format!("{}.active.in.f32", c.name)));
+    let want = f32s(&cref.join(format!("{}.active{}.out.f32", c.name,
+        if d.params.recovery != 0 && d.params.strength > 0.0 { ".1" } else { "" })));
+    let mut got = vec![0.0; roi.samples()];
+    assert_eq!(input.len(), got.len());
+    assert_eq!(want.len(), got.len());
+
+    process(&d, &ctx, &mut OpposedCache::cold(), &roi, &input, &roi, &mut got).unwrap();
+    let differing: Vec<_> = got.iter().zip(&want).enumerate()
+        .filter(|(_, (a,b))| a.to_bits()!=b.to_bits()).collect();
+    if !differing.is_empty() { failures.push(format!("{}: {} differences: {:?}", c.name, differing.len(), &differing[..differing.len().min(6)])); }
+    count+=1;
+    }
+    assert_eq!(count,38);
+    assert!(failures.is_empty(), "{:#?}", failures);
+}
+
+#[test]
+fn active_laplacian_replay() {
+    let cref = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cref");
+    let mut failures = Vec::new();
+    let mut count=0;
+    for c in cases().into_iter().filter(|c| c.params().mode == mode::LAPLACIAN) {
+        let d = Data { params: c.params() };
+        let ctx = c.ctx();
+        let roi = Roi::new(0, 0, c.width(), c.height());
+        let input = f32s(&cref.join(format!("{}.active.in.f32", c.name)));
+        let want = f32s(&cref.join(format!("{}.active.out.f32", c.name)));
+        let mut got = vec![0.0; roi.samples()];
+        assert_eq!(input.len(), got.len());
+        assert_eq!(want.len(), got.len());
+        process(&d, &ctx, &mut OpposedCache::cold(), &roi, &input, &roi, &mut got).unwrap();
+        let differing: Vec<_> = got.iter().zip(&want).enumerate()
+            .filter(|(_, (a,b))| a.to_bits()!=b.to_bits()).collect();
+        if !differing.is_empty() { failures.push(format!("{}: {} differences: {:?}", c.name, differing.len(), &differing[..differing.len().min(6)])); }
+        count+=1;
+    }
+    assert_eq!(count,11);
+    assert!(failures.is_empty(), "{:#?}", failures);
 }
