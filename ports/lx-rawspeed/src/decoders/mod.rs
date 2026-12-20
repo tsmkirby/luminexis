@@ -449,6 +449,8 @@ register_families! {
     dng,
     panasonic,
     raf,
+    cr2,
+    crw,
 }
 
 pub fn open<'a>(
