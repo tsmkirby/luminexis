@@ -8,6 +8,9 @@ use std::{
 
 pub trait MetadataReader {
     fn read(&self, path: &Path) -> Result<PhotoMetadata>;
+    fn xmp(&self, _: &Path) -> Result<Option<ImportedXmp>> {
+        Ok(None)
+    }
 }
 pub fn supported(path: &Path) -> bool {
     matches!(
@@ -129,6 +132,16 @@ impl Exiv2 {
     }
 }
 impl MetadataReader for Exiv2 {
+    fn xmp(&self, path: &Path) -> Result<Option<ImportedXmp>> {
+        let out = self.run(&["-pX"], path)?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ImportedXmp::parse(&String::from_utf8_lossy(
+            &out.stdout,
+        ))?))
+    }
+
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
         let out = self.run(&["-PEkv"], path)?;
         let mut m = parse_metadata(&out.stdout);

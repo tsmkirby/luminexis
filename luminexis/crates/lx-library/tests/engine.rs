@@ -459,3 +459,294 @@ fn bridge_render_fallback() {
     }
     drop(cache);
 }
+
+#[test]
+fn indexed_filters_and_facet_counts_at_50k() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Catalogue::open(temp.path()).unwrap();
+    let records: Vec<_> = (0..50_000)
+        .map(|i| {
+            let mut r = record(i);
+            r.metadata.camera = if i % 2 == 0 { "Nikon" } else { "Canon" }.into();
+            r.metadata.iso = Some(if i % 4 == 0 { 6400. } else { 100. });
+            r
+        })
+        .collect();
+    let ids = c.import_records(Path::new("synthetic"), &records).unwrap();
+    c.set_decision(
+        ids[0],
+        &Decision {
+            rating: 4,
+            flag: Flag::Pick,
+            label: Some("purple".into()),
+        },
+    )
+    .unwrap();
+    c.link_edit(ids[0], "history", 1).unwrap();
+    let mut index = FilterIndex::load(&c).unwrap();
+    assert_eq!(
+        index
+            .matching(&Chip::parse("camera:Nikon iso>=3200").unwrap())
+            .unwrap()
+            .len(),
+        12_500
+    );
+    assert_eq!(
+        index
+            .matching(&Chip::parse("camera:Nikon camera:Canon !flag:pick").unwrap())
+            .unwrap()
+            .len(),
+        49_999
+    );
+    assert_eq!(
+        index
+            .matching(&Chip::parse("edited:yes label:purple rating>=3").unwrap())
+            .unwrap(),
+        vec![ids[0]]
+    );
+    assert!(Chip::parse("unknown:foo").is_err());
+    assert!(Chip::parse("iso>=banana").is_err());
+    let chips = Chip::parse("camera:Nikon").unwrap();
+    assert_eq!(index.counts(&chips).unwrap()[&Facet::Rating]["4"], 1);
+    assert_eq!(
+        index.counts(&chips).unwrap()[&Facet::Camera]["canon"],
+        25_000
+    );
+    index.update_decision(ids[0], &Decision::default());
+    assert!(
+        index
+            .matching(&Chip::parse("flag:pick").unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    for query in [
+        "camera:Nikon",
+        "rating>=3",
+        "iso>=3200",
+        "synthetic",
+        "edited:yes",
+    ] {
+        let chips = Chip::parse(query).unwrap();
+        let start = Instant::now();
+        let matches = index.matching(&chips).unwrap();
+        let toggle = start.elapsed();
+        let _counts = index.counts(&chips).unwrap();
+        eprintln!(
+            "{query}: {} matches, toggle {:?}, with counts {:?}",
+            matches.len(),
+            toggle,
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn saved_filters_persist_and_recent_filters_are_bounded() {
+    let temp = tempfile::tempdir().unwrap();
+    let c = Catalogue::open(temp.path()).unwrap();
+    let mut filter = SavedFilter {
+        query: "iso>=3200".into(),
+        sort: "capture".into(),
+        view: Some("river".into()),
+        decision: 2,
+    };
+    c.save_filter("Low light", &filter).unwrap();
+    for n in 0..12 {
+        filter.query = format!("iso>={n}");
+        c.remember_filter(&filter).unwrap();
+    }
+    filter.query = "iso>=5".into();
+    c.remember_filter(&filter).unwrap();
+    drop(c);
+    let c = Catalogue::open(temp.path()).unwrap();
+    assert_eq!(c.saved_filters().unwrap()[0].1.query, "iso>=3200");
+    let recent = c.recent_filters().unwrap();
+    assert_eq!(recent.len(), 10);
+    assert_eq!(recent[0], filter);
+    assert_eq!(recent.iter().filter(|f| **f == filter).count(), 1);
+}
+
+#[test]
+fn selection_range_toggle_and_matching() {
+    let order = [5, 8, 2, 4, 1];
+    let mut selection = Selection::default();
+    selection.click(&order, 8, false, false);
+    selection.click(&order, 4, true, false);
+    assert_eq!(selection.ids().len(), 3);
+    assert!(selection.contains(8) && selection.contains(2) && selection.contains(4));
+    selection.click(&order, 2, false, true);
+    assert!(!selection.contains(2));
+    selection.all(&order);
+    assert_eq!(selection.ids().len(), 5);
+    selection.retain_matching(&[5, 2]);
+    assert_eq!(selection.ids().len(), 2);
+}
+
+#[test]
+fn remove_undo_and_permanent_delete_temp_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source");
+    fs::create_dir(&src).unwrap();
+    let original = temp.path().join("seed");
+    fs::write(&original, b"disposable test content").unwrap();
+    let jpeg_seed = temp.path().join("jpeg-seed");
+    fs::write(&jpeg_seed, b"separate disposable JPEG test content").unwrap();
+    let mut c = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    let mut records = Vec::new();
+    for (i, name) in ["a.nef", "a.jpg", "duplicate.nef"].iter().enumerate() {
+        let path = src.join(name);
+        fs::copy(if i == 1 { &jpeg_seed } else { &original }, &path).unwrap();
+        let mut r = record(i as i64);
+        r.path = path;
+        r.hash = hash_file(&r.path).unwrap();
+        r.size = fs::metadata(&r.path).unwrap().len() as i64;
+        records.push(r);
+    }
+    let ids = c.import_records(&src, &records).unwrap();
+    let cache = c.store().join("thumbnails/v1/256");
+    fs::create_dir_all(&cache).unwrap();
+    let raw_thumbnail = cache.join(format!("{}-1.jpg", records[0].hash));
+    let jpeg_thumbnail = cache.join(format!("{}-1.jpg", records[1].hash));
+    fs::write(&raw_thumbnail, b"cache").unwrap();
+    fs::write(&jpeg_thumbnail, b"cache").unwrap();
+    c.set_tag(ids[0], "keep", true).unwrap();
+    c.link_edit(ids[0], "history", 1).unwrap();
+    let plan = c.removal_plan([ids[0]]).unwrap();
+    assert_eq!(plan.related.len(), 2);
+    assert_ne!(records[0].hash, records[1].hash);
+    assert_eq!(plan.folders(true).len(), 1);
+    let undo = c
+        .execute_removal(&plan, RemovalMode::Library, false)
+        .unwrap()
+        .unwrap();
+    assert!(records[0].path.exists());
+    assert!(raw_thumbnail.exists()); // Still shared by the duplicate.
+    assert!(c.photo(ids[0]).unwrap().is_none());
+    c.undo_removal(&undo).unwrap();
+    assert_eq!(c.tags(ids[0]).unwrap(), vec!["keep"]);
+    assert_eq!(c.edits(ids[0]).unwrap(), vec![("history".into(), 1)]);
+    c.execute_removal(&plan, RemovalMode::Permanent, true)
+        .unwrap();
+    for (id, r) in ids.iter().zip(records) {
+        assert!(!r.path.exists());
+        assert!(c.photo(*id).unwrap().is_none());
+    }
+    assert!(!raw_thumbnail.exists());
+    assert!(!jpeg_thumbnail.exists());
+    assert!(original.exists());
+    assert!(jpeg_seed.exists());
+}
+#[cfg(windows)]
+#[test]
+fn recycle_temp_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let seed = temp.path().join("seed");
+    fs::write(&seed, b"recycle test disposable copy").unwrap();
+    let path = temp.path().join("p603-recycle-test.jpg");
+    fs::copy(&seed, &path).unwrap();
+    let mut r = record(0);
+    r.path = path.clone();
+    r.hash = hash_file(&path).unwrap();
+    r.size = fs::metadata(&path).unwrap().len() as i64;
+    let mut c = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    let ids = c.import_records(temp.path(), &[r]).unwrap();
+    let plan = c.removal_plan(ids.clone()).unwrap();
+    let before = recycle_bin_count(&path);
+    if let Err(error) = &before {
+        eprintln!("Recycle Bin unavailable in this environment: {error}");
+        assert!(
+            c.execute_removal(&plan, RemovalMode::Recycle, false)
+                .is_err()
+        );
+        assert!(path.exists());
+        assert!(c.photo(ids[0]).unwrap().is_some());
+        return;
+    }
+    let before = before.unwrap();
+    c.execute_removal(&plan, RemovalMode::Recycle, false)
+        .unwrap();
+    assert!(!path.exists());
+    assert!(c.photo(ids[0]).unwrap().is_none());
+    let after = recycle_bin_count(&seed).unwrap();
+    eprintln!("Recycle Bin item count before={before}, after={after}");
+    assert!(after > before);
+    assert!(seed.exists());
+}
+
+#[test]
+fn imports_xmp_read_only_and_preserves_catalogue_decisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source");
+    fs::create_dir(&src).unwrap();
+    let photo = src.join("photo.jpg");
+    fs::write(&photo, b"disposable image bytes").unwrap();
+    let sidecar = src.join("photo.jpg.xmp");
+    let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="4" xmp:Label="Purple"><dc:subject><rdf:Bag><rdf:li>Travel &amp; nature</rdf:li><rdf:li>Mountains</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    fs::write(&sidecar, xml).unwrap();
+    let photo_hash = hash_file(&photo).unwrap();
+    let xmp_hash = hash_file(&sidecar).unwrap();
+    let mut c = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    c.scan(&src, &FakeMetadata, |_, _| true).unwrap();
+    let id = c.query(&Filter::default()).unwrap()[0];
+    assert_eq!(c.decision(id).unwrap().rating, 4);
+    assert_eq!(c.decision(id).unwrap().label.as_deref(), Some("purple"));
+    assert_eq!(c.tags(id).unwrap(), vec!["Mountains", "Travel & nature"]);
+    c.set_decision(id, &Decision::default()).unwrap();
+    c.scan(&src, &FakeMetadata, |_, _| true).unwrap();
+    assert_eq!(c.decision(id).unwrap(), Decision::default());
+    assert_eq!(hash_file(&photo).unwrap(), photo_hash);
+    assert_eq!(hash_file(&sidecar).unwrap(), xmp_hash);
+    assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
+}
+
+#[test]
+fn facet_ranges_cover_high_cardinality_capture_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut cat = Catalogue::open(temp.path()).unwrap();
+    let records: Vec<_> = (0..200)
+        .map(|i| {
+            let mut r = record(i);
+            r.metadata.iso = Some(i as f64 + 100.);
+            r.metadata.exposure = Some(1. / 125.);
+            r.metadata.aperture = Some(2.8);
+            r.metadata.focal_length = Some(35.);
+            r.metadata.capture_us = Some(1_775_000_000_000_000 + i * 86_400_000_000);
+            r
+        })
+        .collect();
+    let ids = cat
+        .import_records(Path::new("synthetic"), &records)
+        .unwrap();
+    cat.set_tag(ids[0], "Travel and nature", true).unwrap();
+    let index = FilterIndex::load(&cat).unwrap();
+    let counts = index.counts(&[]).unwrap();
+    assert_eq!(counts[&Facet::Iso].values().sum::<usize>(), 200);
+    assert!(counts[&Facet::Iso].len() <= 32);
+    for (term, count) in &counts[&Facet::Iso] {
+        assert_eq!(
+            index
+                .matching(&Chip::parse(&format!("iso:{term}")).unwrap())
+                .unwrap()
+                .len(),
+            *count
+        );
+    }
+    let chips = Chip::parse(
+        "iso:150..199 aperture:2.8 shutter<=1/60 focal:35 kind:jpeg date:2026-04..2026-10",
+    )
+    .unwrap();
+    assert_eq!(index.matching(&chips).unwrap().len(), 50);
+    assert_eq!(
+        index
+            .matching(&Chip::parse("keyword:\"Travel and nature\"").unwrap())
+            .unwrap(),
+        vec![ids[0]]
+    );
+    assert_eq!(
+        index
+            .matching(&Chip::parse("folder:synthetic").unwrap())
+            .unwrap()
+            .len(),
+        200
+    );
+}

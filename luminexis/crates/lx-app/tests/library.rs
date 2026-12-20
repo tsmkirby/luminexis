@@ -100,6 +100,26 @@ fn catalogue_navigation_and_scale() {
         assert!(model.tiles().len() <= 28);
     }
     eprintln!("50k scrub + layout, mean: {:?}", start.elapsed() / 100);
+    for term in [
+        "rating>=3",
+        r#"camera:"Synthetic camera""#,
+        "iso>=3200",
+        "Frame-0",
+    ] {
+        let start = Instant::now();
+        model.preview_search(term).unwrap();
+        let toggle = start.elapsed();
+        let _ = model
+            .index
+            .counts_with_base(&model.chips, &model.base_chips().unwrap())
+            .unwrap();
+        eprintln!(
+            "50k model {term}: order {toggle:?}; including counts {:?}",
+            start.elapsed()
+        );
+    }
+    model.search("").unwrap();
+
     model.key("g").unwrap();
     assert_eq!(model.view, View::Grid);
     model.key("c").unwrap();
@@ -147,6 +167,7 @@ fn synthetic_catalogue(temp: &Path) -> Catalogue {
         let img = landscape(i);
         img.save(&r.path).unwrap();
         r.hash = hash_file(&r.path).unwrap();
+        r.size = std::fs::metadata(&r.path).unwrap().len() as i64;
         let cached = cache.join(format!("{}-1.jpg", r.hash));
         std::fs::copy(&r.path, &cached).unwrap();
         signatures.push(Thumbnail {
@@ -235,6 +256,18 @@ fn offscreen_library_modes_and_import() {
     h.pointer_up(165., 24.);
     assert!(h.ui.get_library_mode());
     h.render();
+    h.key_special(Key::Delete, true);
+    h.key_special(Key::Delete, false);
+    assert!(h.ui.global::<LibraryState>().get_delete_open());
+    assert!(
+        h.ui.global::<LibraryState>()
+            .get_delete_summary()
+            .contains("1 photos")
+    );
+    h.key_special(Key::Return, true);
+    h.key_special(Key::Return, false);
+    assert!(!h.ui.global::<LibraryState>().get_delete_open());
+    h.render();
     h.pointer_down(1100., 1040.);
     h.pointer_up(1100., 1040.);
     assert!(h.ui.global::<LibraryState>().get_position() > 0.5);
@@ -270,6 +303,88 @@ fn offscreen_library_modes_and_import() {
     press(&h, "p");
     h.ui.global::<LibraryState>().invoke_filter_by(2);
     capture(&mut h, "culling");
+    h.ui.global::<LibraryState>().invoke_filter_by(0);
+    h.key_special(Key::Alt, true);
+    press(&h, "3");
+    h.key_special(Key::Alt, false);
+    assert_eq!(
+        h.ui.global::<LibraryState>().get_filter_chips().row_count(),
+        1
+    );
+    h.ui.global::<LibraryState>()
+        .invoke_toggle_chip("kind:jpeg".into(), false);
+    assert_eq!(
+        h.ui.global::<LibraryState>().get_filter_chips().row_count(),
+        2
+    );
+    assert!(
+        h.ui.global::<LibraryState>()
+            .get_shown_count()
+            .contains(" / 180 shown")
+    );
+    h.ui.global::<LibraryState>().invoke_filter_facet(0);
+    h.ui.global::<LibraryState>().set_filter_open(true);
+    capture(&mut h, "filters");
+    h.ui.global::<LibraryState>().set_filter_open(false);
+    h.ui.global::<LibraryState>()
+        .invoke_save_filter("Rated JPEG".into());
+    assert_eq!(
+        h.ui.global::<LibraryState>()
+            .get_saved_filters()
+            .row_count(),
+        1
+    );
+    h.ui.global::<LibraryState>()
+        .invoke_search("unknown-field:bad".into());
+    assert!(
+        h.ui.global::<LibraryState>()
+            .get_message()
+            .contains("Unknown filter field")
+    );
+    h.ui.global::<LibraryState>().invoke_search("".into());
+    h.ui.global::<LibraryState>().invoke_open_filter(0, false);
+    assert_eq!(
+        h.ui.global::<LibraryState>().get_filter_chips().row_count(),
+        2
+    );
+    h.key_special(Key::Control, true);
+    press(&h, "a");
+    h.key_special(Key::Control, false);
+    assert!(h.ui.global::<LibraryState>().get_selection_count() > 1);
+    h.key_special(Key::Control, true);
+    h.key_special(Key::Delete, true);
+    h.key_special(Key::Delete, false);
+    h.key_special(Key::Control, false);
+    assert!(h.ui.global::<LibraryState>().get_delete_open());
+    capture(&mut h, "delete-dialog");
+    h.ui.global::<LibraryState>().invoke_delete_cancel();
+    h.key_special(Key::Shift, true);
+    h.key_special(Key::Delete, true);
+    h.key_special(Key::Delete, false);
+    h.key_special(Key::Shift, false);
+    assert_eq!(h.ui.global::<LibraryState>().get_delete_mode(), 2);
+    h.ui.global::<LibraryState>().invoke_delete_confirm();
+    assert!(h.ui.global::<LibraryState>().get_delete_open());
+    h.ui.global::<LibraryState>().invoke_delete_cancel();
+    h.ui.global::<LibraryState>().invoke_request_delete(0);
+    h.ui.global::<LibraryState>().invoke_delete_confirm();
+    h.wait(Duration::from_secs(15), |h| {
+        !h.ui.global::<LibraryState>().get_delete_open()
+    })
+    .unwrap();
+    assert!(
+        h.ui.global::<LibraryState>()
+            .get_shown_count()
+            .starts_with("0 /")
+    );
+    h.ui.global::<LibraryState>().invoke_undo_removal();
+    assert!(
+        h.ui.global::<LibraryState>()
+            .get_shown_count()
+            .ends_with(" / 180 shown")
+    );
+    h.ui.global::<LibraryState>().invoke_search("".into());
+
     h.ui.global::<LibraryState>().invoke_filter_by(0);
     press(&h, "g");
     assert_eq!(h.ui.global::<LibraryState>().get_view(), 3);
@@ -336,6 +451,12 @@ fn offscreen_library_modes_and_import() {
             .as_ref()
             .into(),
     );
+    h.ui.global::<LibraryState>().invoke_request_delete(1);
+    assert_eq!(h.ui.global::<LibraryState>().get_related_count(), 1);
+    h.ui.global::<LibraryState>().set_include_related(true);
+    h.ui.global::<LibraryState>().invoke_delete_include();
+    capture(&mut h, "delete-dialog");
+    h.ui.global::<LibraryState>().invoke_delete_cancel();
     h.ui.global::<LibraryState>().invoke_open_photo();
     assert!(!h.ui.get_library_mode());
     h.wait(Duration::from_secs(180), |h| h.ctrl.is_loaded())
@@ -379,6 +500,15 @@ fn offscreen_library_modes_and_import() {
             .contains("50000")
     );
     assert!(h.ui.global::<LibraryState>().get_tiles().row_count() <= 28);
+    for term in [r#"camera:"Synthetic camera""#, "rating>=3", "Frame-0"] {
+        let input = Instant::now();
+        h.ui.global::<LibraryState>().invoke_search(term.into());
+        eprintln!(
+            "50k Slint filter {term}: callback including counts {:?}",
+            input.elapsed()
+        );
+    }
+    h.ui.global::<LibraryState>().invoke_search("".into());
     let start = Instant::now();
     let mut input_time = Duration::ZERO;
     for i in 0..10 {
@@ -421,14 +551,20 @@ fn offscreen_library_modes_and_import() {
 fn library_gpu_presentation_50k() {
     let temp = tempfile::tempdir().unwrap();
     let mut scale = Catalogue::open(temp.path()).unwrap();
-    let records: Vec<_> = (0..50_000).map(|i| record(Path::new("synthetic"), i)).collect();
-    scale.import_records(Path::new("synthetic"), &records).unwrap();
+    let records: Vec<_> = (0..50_000)
+        .map(|i| record(Path::new("synthetic"), i))
+        .collect();
+    scale
+        .import_records(Path::new("synthetic"), &records)
+        .unwrap();
     scale.regroup().unwrap();
     let h = lx_app::headless::GpuHeadless::new().unwrap();
     h.ctrl.install_library(scale).unwrap();
     let key = |text: slint::SharedString| {
-        h.ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
-        h.ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        h.ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        h.ui.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
     };
     key(Key::F2.into());
     key("z".into());
@@ -437,9 +573,47 @@ fn library_gpu_presentation_50k() {
     for i in 0..10 {
         let start = Instant::now();
         state.invoke_scrub(i as f32 / 9.0);
-        h.wait(Duration::from_secs(15), |_| state.get_requested_generation() == state.get_stage_generation()).unwrap();
+        h.wait(Duration::from_secs(15), |_| {
+            state.get_requested_generation() == state.get_stage_generation()
+        })
+        .unwrap();
         let ready = start.elapsed();
         let paint = h.repaint_timed().unwrap();
-        eprintln!("50k shared GPU input ready {ready:?}, presented offscreen {:?}, {paint:?}", start.elapsed());
+        eprintln!(
+            "50k shared GPU input ready {ready:?}, presented offscreen {:?}, {paint:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn selection_shared_between_library_views() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Catalogue::open(temp.path()).unwrap();
+    let records: Vec<_> = (0..6).map(|i| record(Path::new("synthetic"), i)).collect();
+    let ids = c.import_records(Path::new("synthetic"), &records).unwrap();
+    let mut model = LibraryModel::new(c).unwrap();
+    model.select(ids[0]);
+    model.select_modified(ids[3], true, false);
+    assert_eq!(model.selection.ids().len(), 4);
+    for key in ["g", "c", "l", "r"] {
+        model.key(key).unwrap();
+        assert_eq!(model.selection.ids().len(), 4);
+    }
+    model.select_modified(ids[1], false, true);
+    assert_eq!(model.selection.ids().len(), 3);
+    model.key("select-all").unwrap();
+    assert_eq!(model.selection.ids().len(), 6);
+    model.key("3").unwrap();
+    for id in &ids {
+        assert_eq!(model.catalogue.decision(*id).unwrap().rating, 3);
+    }
+    model.key("[").unwrap();
+    for id in &ids {
+        assert_eq!(model.catalogue.decision(*id).unwrap().rating, 0);
+    }
+    model.key("]").unwrap();
+    for id in &ids {
+        assert_eq!(model.catalogue.decision(*id).unwrap().rating, 3);
     }
 }

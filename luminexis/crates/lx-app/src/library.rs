@@ -14,6 +14,10 @@ pub enum View {
 pub struct LibraryModel {
     pub catalogue: Catalogue,
     pub culler: Culler,
+    pub selection: lx_library::Selection,
+    pub chips: Vec<lx_library::Chip>,
+    pub sort: lx_library::Sort,
+    pub index: lx_library::FilterIndex,
     pub view: View,
     pub active: bool,
     pub zoom: usize,
@@ -43,6 +47,10 @@ impl LibraryModel {
         let mut model = Self {
             catalogue,
             culler: Culler::default(),
+            selection: Default::default(),
+            chips: Vec::new(),
+            sort: Default::default(),
+            index: Default::default(),
             view: View::River,
             active: false,
             zoom: 48,
@@ -58,9 +66,13 @@ impl LibraryModel {
             pan_remainder: 0.,
         };
         model.reload()?;
+        if let Some(filter) = model.catalogue.recent_filters()?.first().cloned() {
+            model.apply_saved(&filter)?;
+        }
         Ok(model)
     }
     pub fn reload(&mut self) -> Result<()> {
+        self.index = lx_library::FilterIndex::load(&self.catalogue)?;
         self.photos.clear();
         self.hashes.clear();
         self.decks.clear();
@@ -76,11 +88,17 @@ impl LibraryModel {
                 self.photos.insert(id, photo);
             }
         }
+        self.culler
+            .discard_missing(|id| self.photos.contains_key(&id));
         self.refresh()
     }
     fn refresh(&mut self) -> Result<()> {
-        self.culler.refresh(&self.catalogue)?;
-        self.order = self.catalogue.query(&self.culler.filter)?;
+        let (order, unrated) = self
+            .index
+            .order(&self.chips, &self.base_chips()?, self.sort)?;
+        self.culler.replace_order(order.clone(), unrated);
+        self.order = order;
+        self.selection.retain_matching(&self.order);
         self.summary_revision += 1;
         self.frame_selection();
         Ok(())
@@ -103,8 +121,24 @@ impl LibraryModel {
         }
     }
     pub fn select(&mut self, id: PhotoId) {
+        self.select_modified(id, false, false);
+    }
+    pub fn select_modified(&mut self, id: PhotoId, shift: bool, control: bool) {
+        if shift && self.selection.ids().is_empty() {
+            if let Some(anchor) = self.culler.selected {
+                self.selection.click(&self.order, anchor, false, false);
+            }
+        }
+        self.selection.click(&self.order, id, shift, control);
         if self.order.contains(&id) {
-            self.culler.selected = Some(id);
+            self.culler.selected = if self.selection.contains(id) {
+                Some(id)
+            } else {
+                self.order
+                    .iter()
+                    .find(|id| self.selection.contains(**id))
+                    .copied()
+            };
             self.frame_selection();
         }
     }
@@ -112,6 +146,7 @@ impl LibraryModel {
         let index =
             (fraction.clamp(0., 1.) * self.order.len().saturating_sub(1) as f32).round() as usize;
         if let Some(id) = self.order.get(index) {
+            self.selection.click(&self.order, *id, false, false);
             self.culler.selected = Some(*id);
             self.centre = index;
             if self.expanded.is_some() {
@@ -136,36 +171,118 @@ impl LibraryModel {
             self.select(*id);
         }
     }
+    pub fn base_chips(&self) -> Result<Vec<lx_library::Chip>> {
+        lx_library::Chip::parse(match self.filter {
+            1 => "rating:0 flag:none",
+            2 => "flag:pick",
+            3 => "rating>=3",
+            4 => "flag:reject",
+            _ => "",
+        })
+    }
     pub fn set_filter(&mut self, filter: usize) -> Result<()> {
-        let search = self.culler.filter.path_contains.clone();
         self.filter = filter;
-        self.culler.filter = match filter {
-            1 => Filter {
-                max_rating: Some(0),
-                flag: Some(Flag::None),
-                ..Default::default()
-            },
-            2 => Filter {
-                flag: Some(Flag::Pick),
-                ..Default::default()
-            },
-            3 => Filter {
-                min_rating: Some(3),
-                ..Default::default()
-            },
-            4 => Filter {
-                flag: Some(Flag::Reject),
-                ..Default::default()
-            },
-            _ => Filter::default(),
+        self.refresh()?;
+        self.remember_filter()
+    }
+    pub fn query_text(&self) -> String {
+        self.chips
+            .iter()
+            .map(lx_library::Chip::term)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    pub fn snapshot_filter(&self) -> lx_library::SavedFilter {
+        lx_library::SavedFilter {
+            query: self.query_text(),
+            decision: self.filter as u8,
+            sort: format!("{:?}", self.sort).to_lowercase(),
+            view: Some(format!("{:?}", self.view).to_lowercase()),
+        }
+    }
+    pub fn remember_filter(&self) -> Result<()> {
+        self.catalogue.remember_filter(&self.snapshot_filter())
+    }
+    pub fn apply_saved(&mut self, state: &lx_library::SavedFilter) -> Result<()> {
+        self.chips = lx_library::Chip::parse(&state.query)?;
+        self.filter = state.decision as usize;
+        self.sort = match state.sort.as_str() {
+            "newest" => lx_library::Sort::Newest,
+            "rating" => lx_library::Sort::Rating,
+            "path" => lx_library::Sort::Path,
+            _ => lx_library::Sort::Capture,
         };
-        self.culler.filter.path_contains = search;
+        self.view = match state.view.as_deref() {
+            Some("colour") => View::Colour,
+            Some("grid") => View::Grid,
+            Some("lanes") => View::Lanes,
+            _ => View::River,
+        };
+        self.refresh()
+    }
+    pub fn preview_search(&mut self, text: &str) -> Result<()> {
+        self.chips = lx_library::Chip::parse(text)?;
         self.refresh()
     }
     pub fn search(&mut self, text: &str) -> Result<()> {
-        self.culler.filter.path_contains =
-            (!text.trim().is_empty()).then(|| text.trim().to_owned());
-        self.refresh()
+        self.preview_search(text)?;
+        self.remember_filter()
+    }
+    pub fn toggle_chip(&mut self, term: &str, negated: bool) -> Result<()> {
+        let mut chip = lx_library::Chip::parse(term)?
+            .into_iter()
+            .next()
+            .ok_or("Missing filter term")?;
+        chip.negated = negated;
+        if let Some(i) = self.chips.iter().position(|c| {
+            c.facet == chip.facet && c.comparison == chip.comparison && c.value == chip.value
+        }) {
+            if self.chips[i].negated == negated {
+                self.chips.remove(i);
+            } else {
+                self.chips[i].negated = negated;
+            }
+        } else {
+            self.chips.push(chip);
+        }
+        self.refresh()?;
+        self.remember_filter()
+    }
+    pub fn date_range(&mut self, a: f32, b: f32) -> Result<()> {
+        let date = |fraction: f32| -> Option<String> {
+            let i = (fraction.clamp(0., 1.) * self.order.len().saturating_sub(1) as f32).round()
+                as usize;
+            let us = self
+                .photos
+                .get(self.order.get(i)?)?
+                .file
+                .metadata
+                .capture_us?;
+            Some(
+                chrono::DateTime::from_timestamp_micros(us)?
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            )
+        };
+        let (Some(a), Some(b)) = (date(a.min(b)), date(a.max(b))) else {
+            return Ok(());
+        };
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let mut chips = lx_library::Chip::parse(&format!("date:{start}..{end}"))?;
+        self.chips.retain(|c| c.facet != lx_library::Facet::Date);
+        self.chips.append(&mut chips);
+        self.refresh()?;
+        self.remember_filter()
+    }
+    pub fn sort_by(&mut self, index: i32) -> Result<()> {
+        self.sort = match index {
+            1 => lx_library::Sort::Newest,
+            2 => lx_library::Sort::Path,
+            3 => lx_library::Sort::Rating,
+            _ => lx_library::Sort::Capture,
+        };
+        self.refresh()?;
+        self.remember_filter()
     }
     pub fn selected(&self) -> Option<&Photo> {
         self.culler.selected.and_then(|id| self.photos.get(&id))
@@ -186,6 +303,16 @@ impl LibraryModel {
         let Some(burst) = self.selected().and_then(|p| p.burst) else {
             return 0;
         };
+        if !matches!(
+            self.sort,
+            lx_library::Sort::Capture | lx_library::Sort::Newest
+        ) {
+            return self
+                .deck_members(burst)
+                .iter()
+                .filter(|id| self.order.contains(id))
+                .count();
+        }
         // The catalogue's capture order makes a burst contiguous after filtering.
         let same = |id: &&PhotoId| self.photos[*id].burst == Some(burst);
         1 + self.order[..self.centre]
@@ -211,6 +338,36 @@ impl LibraryModel {
     }
     pub fn key(&mut self, key: &str) -> Result<bool> {
         let key = key.to_ascii_lowercase();
+        if let Some(key) = key.strip_prefix("alt:") {
+            let term = match key {
+                "1" | "2" | "3" | "4" | "5" => format!("rating>={key}"),
+                "p" => "flag:pick".into(),
+                "x" => "flag:reject".into(),
+                "u" => "flag:none".into(),
+                "6" => "label:red".into(),
+                "7" => "label:yellow".into(),
+                "8" => "label:green".into(),
+                "9" => "label:blue".into(),
+                _ => return Ok(false),
+            };
+            self.toggle_chip(&term, false)?;
+            return Ok(true);
+        }
+        if key == "select-all" {
+            self.selection.all(&self.order);
+            return Ok(true);
+        }
+        if matches!(key.as_str(), "range-next" | "range-previous") {
+            let index = if key == "range-next" {
+                self.centre.saturating_add(1)
+            } else {
+                self.centre.saturating_sub(1)
+            };
+            if let Some(id) = self.order.get(index).copied() {
+                self.select_modified(id, true, false);
+            }
+            return Ok(true);
+        }
         let command = match key.as_str() {
             "0" | "1" | "2" | "3" | "4" | "5" => CullCommand::Rate(key.parse().unwrap()),
             "p" => CullCommand::Flag(Flag::Pick),
@@ -220,6 +377,7 @@ impl LibraryModel {
                 ["red", "yellow", "green", "blue"][key.parse::<usize>().unwrap() - 6].into(),
             )),
             ";" => CullCommand::Label(None),
+            "v" => CullCommand::Label(Some("purple".into())),
             "next" => CullCommand::Next,
             "previous" => CullCommand::Previous,
             "n" => CullCommand::NextUnrated,
@@ -271,15 +429,31 @@ impl LibraryModel {
             command,
             CullCommand::Next | CullCommand::Previous | CullCommand::NextUnrated
         );
-        self.culler.execute(&self.catalogue, command)?;
+        let batch = !navigation
+            && !matches!(command, CullCommand::Undo | CullCommand::Redo)
+            && self.selection.ids().len() > 1;
+        if batch {
+            let mut ids: Vec<_> = self.selection.ids().iter().copied().collect();
+            ids.sort_unstable();
+            self.culler.execute_batch(&self.catalogue, &ids, &command)?;
+        } else {
+            self.culler
+                .execute_indexed(&self.catalogue, command, false)?;
+        }
+        if navigation {
+            self.selection.clear();
+            if let Some(id) = self.culler.selected {
+                self.selection.click(&self.order, id, false, false);
+            }
+        }
         if !navigation {
-            if let Some(id) = self.culler.last_changed() {
+            for &id in self.culler.changed_ids() {
                 if let Some(photo) = self.photos.get_mut(&id) {
                     photo.decision = self.catalogue.decision(id)?;
+                    self.index.update_decision(id, &photo.decision);
                 }
             }
-            self.order = self.catalogue.query(&self.culler.filter)?;
-            self.summary_revision += 1;
+            self.refresh()?;
         }
         self.frame_selection();
         Ok(true)
@@ -291,6 +465,7 @@ impl LibraryModel {
                 if let Some(photo) = self.photos.get_mut(id) {
                     if photo.colour != Some(thumbnail.colour) {
                         photo.colour = Some(thumbnail.colour);
+                        self.index.colour_known(*id);
                         self.summary_revision += 1;
                     }
                 }
