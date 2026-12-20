@@ -326,9 +326,9 @@ fn sigmoid(contrast: f32) -> lx_op_sigmoid::Data {
 // P4-71 timestamps exclude uploads and readback. RCD uses a deterministic
 // CFA field at the same resolution; the actual RAW gate is geometry_twin.rs.
 fn bench_p471(pipe: &mut GpuPipe, image: &ImageF32) {
-    use lx_op_finalscale::{Interpolator,Roi,Sampling};
+    use lx_op_finalscale::{Interpolator,Roi};
     let (w,h)=(image.w,image.h);
-    let mut time=|label:&str, f:&mut dyn FnMut(&mut GpuPipe)| {
+    let time=|pipe: &mut GpuPipe, label:&str, f:&mut dyn FnMut(&mut GpuPipe)| {
         let mut samples=Vec::new();
         for run in 0..4 {
             f(pipe);
@@ -338,14 +338,29 @@ fn bench_p471(pipe: &mut GpuPipe, image: &ImageF32) {
         println!("  {label} p50 {:.3} ms",samples[1]);
         pipe.reclaim_idle();
     };
-    time("flip o5",&mut |p| { p.eval_flip(&image.data,w,h,4,5).unwrap(); });
+    time(pipe,"flip o5",&mut |p| { p.eval_flip(&image.data,w,h,4,5).unwrap(); });
     let ri=lx_op_crop::Roi::new(0,0,w as i32,h as i32);
     let ro=lx_op_crop::Roi::new(0,0,(w*3/4) as i32,(h*3/4) as i32);
-    time("crop .75 axes",&mut |p| { p.eval_crop(&image.data,ri,ro,4).unwrap(); });
-    time("gamma",&mut |p| { p.eval_gamma(&image.data,w,h,&lx_op_gamma::Ctx::default(),255).unwrap(); });
+    time(pipe,"crop .75 axes",&mut |p| { p.eval_crop(&image.data,ri,ro,4).unwrap(); });
+    let report_resident = |label: &str, samples: Vec<std::time::Duration>| {
+        let mut ms_samples: Vec<_> = samples.into_iter().skip(1).map(ms).collect();
+        ms_samples.sort_by(f64::total_cmp);
+        println!("  {label} p50 {:.3} ms", ms_samples[ms_samples.len()/2]);
+    };
+    report_resident("gamma", pipe.bench_gamma(&image.data,w,h,6).unwrap());
+    pipe.reclaim_idle();
     let ri=Roi::new(0,0,w as i32,h as i32,1.0);
     let ro=Roi::new(0,0,(w/2) as i32,(h/2) as i32,0.5);
-    for k in Interpolator::ALL { time(&format!("finalscale {}",k.name()),&mut |p| { p.eval_finalscale(&image.data,ri,ro,k,Sampling::Export,4).unwrap(); }); }
+    for k in Interpolator::ALL {
+        report_resident(&format!("finalscale {}",k.name()),pipe.bench_finalscale(&image.data,ri,ro,k,6).unwrap());
+        pipe.reclaim_idle();
+    }
+    let scale = 2048.0/w as f32;
+    let ro = Roi::new(0,0,2048,(h as f32*scale) as i32,scale);
+    for k in Interpolator::ALL {
+        report_resident(&format!("finalscale {} 2048px",k.name()),pipe.bench_finalscale(&image.data,ri,ro,k,6).unwrap());
+        pipe.reclaim_idle();
+    }
     let mosaic:Vec<f32>=(0..u64::from(w)*u64::from(h)).map(|i|((i*2654435761)%10007) as f32/10007.0).collect();
-    time("demosaic RCD",&mut |p| { p.eval_rcd(&mosaic,w,h,0x94949494,1.0).unwrap(); });
+    time(pipe,"demosaic RCD",&mut |p| { p.eval_rcd(&mosaic,w,h,0x94949494,1.0).unwrap(); });
 }

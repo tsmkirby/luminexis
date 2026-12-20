@@ -1,9 +1,8 @@
 //! GPU buffers kept and reused by exact size and usage.
 //!
-//! A slider does not allocate. A new working-image size does: idle buffers of
-//! the previous size are destroyed, and the device is polled, before the new
-//! size is created. A budget evicts idle buffers (largest first) when the next
-//! allocation would pass it. Exact-size reuse is still free.
+//! Keep differently sized scratch planes across multi-pass operations. The
+//! image graph drops idle buffers when its dimensions change. A budget evicts
+//! idle buffers (largest first) when an allocation would exceed it.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
@@ -60,7 +59,6 @@ impl Pool {
         if self.idle.iter().any(|slot| slot.key == key) {
             return false;
         }
-        self.evict_foreign(bytes);
         self.evict_until(bytes);
         let wait = self.needs_poll;
         self.needs_poll = false;
@@ -117,20 +115,6 @@ impl Pool {
     /// The next measurements' peak starts at the bytes alive right now.
     pub fn reset_peak(&mut self) {
         self.peak = self.allocated;
-    }
-
-    fn evict_foreign(&mut self, bytes: u64) {
-        let mut kept = Vec::new();
-        let mut freed = 0u64;
-        for slot in self.idle.drain(..) {
-            if slot.key.bytes == bytes {
-                kept.push(slot);
-            } else {
-                freed += slot.key.bytes;
-            }
-        }
-        self.idle = kept;
-        self.release(freed);
     }
 
     /// Drop the largest idle buffers until `allocated + incoming` fits the budget.

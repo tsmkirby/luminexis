@@ -41,6 +41,43 @@ fn mul_exact(a: f32, b: f32) -> f32 {
     return flush(a*b);
 }
 fn tap(i: u32) -> f32 { return bitcast<f32>(plan[i+1u]); }
+fn flush4(v: vec4<f32>) -> vec4<f32> {
+    let bits = bitcast<vec4<u32>>(v);
+    return bitcast<vec4<f32>>(select(bits, bits & vec4<u32>(0x80000000u),
+        (bits & vec4<u32>(0x7f800000u)) == vec4<u32>(0u)));
+}
+
+// Match SSE NaN priority and invalid-operation results, using independent
+// vector lanes and the same rounded multiply/add sequence as the scalar path.
+fn mul_exact4(a: vec4<f32>, b: f32) -> vec4<f32> {
+    let aa = bitcast<vec4<u32>>(a);
+    let bb = bitcast<u32>(b);
+    let ab = aa & vec4<u32>(0x7fffffffu);
+    let ba = bb & 0x7fffffffu;
+    let product = flush4(a * b);
+    if all(ab < vec4<u32>(0x7f800000u)) && ba < 0x7f800000u { return product; }
+    var bits = bitcast<vec4<u32>>(product);
+    let invalid = ((ab == vec4<u32>(0x7f800000u)) & vec4<bool>(ba == 0u)) |
+        ((ab == vec4<u32>(0u)) & vec4<bool>(ba == 0x7f800000u));
+    bits = select(bits, vec4<u32>(0xffc00000u), invalid);
+    bits = select(bits, vec4<u32>(bb | 0x00400000u), vec4<bool>(ba > 0x7f800000u));
+    bits = select(bits, aa | vec4<u32>(0x00400000u), ab > vec4<u32>(0x7f800000u));
+    return bitcast<vec4<f32>>(bits);
+}
+fn add_exact4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let aa = bitcast<vec4<u32>>(a);
+    let bb = bitcast<vec4<u32>>(b);
+    let ab = aa & vec4<u32>(0x7fffffffu);
+    let ba = bb & vec4<u32>(0x7fffffffu);
+    let sum = flush4(a+b);
+    if all(ab < vec4<u32>(0x7f800000u)) && all(ba < vec4<u32>(0x7f800000u)) { return sum; }
+    var bits = bitcast<vec4<u32>>(sum);
+    let invalid = (ab == vec4<u32>(0x7f800000u)) & (ba == vec4<u32>(0x7f800000u)) & (aa != bb);
+    bits = select(bits, vec4<u32>(0xffc00000u), invalid);
+    bits = select(bits, bb | vec4<u32>(0x00400000u), ba > vec4<u32>(0x7f800000u));
+    bits = select(bits, aa | vec4<u32>(0x00400000u), ab > vec4<u32>(0x7f800000u));
+    return bitcast<vec4<f32>>(bits);
+}
 @compute @workgroup_size(16,16)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.y>=p.rows) { return; }
@@ -66,6 +103,23 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             sum = add_exact(sum,mul_exact(src[base+plan[k]],tap(k)));
         }
         dst[dest] = sum;
+        return;
+    }
+    if p.channels == 4u {
+        let vertical = p.vertical != 0u;
+        let base = 4u * select(id.y * p.in_width, id.x, vertical);
+        let step = 4u * select(1u, p.in_width, vertical);
+        var sum = vec4<f32>(0.0);
+        for (var j = 0u; j < count; j++) {
+            let k = offset + 2u * j;
+            let i = base + plan[k] * step;
+            let value = vec4<f32>(src[i], src[i+1u], src[i+2u], src[i+3u]);
+            sum = add_exact4(sum, mul_exact4(value, tap(k)));
+        }
+        dst[dest] = sum.x;
+        dst[dest+1u] = sum.y;
+        dst[dest+2u] = sum.z;
+        dst[dest+3u] = sum.w;
         return;
     }
     for (var c = 0u; c < p.channels; c++) {

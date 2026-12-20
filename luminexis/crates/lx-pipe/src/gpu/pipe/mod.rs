@@ -993,6 +993,7 @@ impl GpuPipe {
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
+            self.pool.drop_idle();
         }
         let stride = super::layout::row_stride(width);
         let f32_bytes = u64::from(stride) * u64::from(height) * 16;

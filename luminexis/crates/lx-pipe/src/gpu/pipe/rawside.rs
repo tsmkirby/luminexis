@@ -32,6 +32,7 @@ const HL_FOLD: u32 = 5;
 const HL_RECON: u32 = 6;
 const HL_CLEAR: u32 = 7;
 const HL_GATHER: u32 = 8;
+const HL_COMPACT: u32 = 9;
 /// 256 band accumulator words, then four bitmasks per colour and 128-pixel tile.
 /// 16 MiB covers about 44 million samples.
 const PARTIALS_BYTES: u64 = 16 * 1024 * 1024;
@@ -284,7 +285,7 @@ struct HlGeom {
 pub(super) struct RawTwins {
     rp: StagePipe,
     tp: StagePipe,
-    hl: [StagePipe; 9],
+    hl: [StagePipe; 10],
     hl_lch: std::sync::OnceLock<StagePipe>,
     hl_inpaint: std::sync::OnceLock<StagePipe>,
     hl_io: std::sync::OnceLock<[StagePipe; 5]>,
@@ -343,6 +344,7 @@ impl RawTwins {
                 HL_RECON => (HIGHLIGHTS_WGSL, "reconstruct"),
                 HL_CLEAR => (HIGHLIGHTS_WGSL, "clear_mask"),
                 HL_GATHER => (HIGHLIGHTS_WGSL, "gather"),
+                HL_COMPACT => (HIGHLIGHTS_WGSL, "compact"),
                 _ => unreachable!(),
             };
             build_stage(device, "highlights", source, entry, &[
@@ -1230,6 +1232,7 @@ impl super::GpuPipe {
                     let tpb = (u64::from(per) * u64::from(width)).div_ceil(u64::from(HL_TILE));
                     let nx = u32::try_from(tpb.min(65535)).unwrap_or(65535).max(1);
                     steps.push((HL_GATHER, nx, bands.max(1)));
+                    steps.push((HL_COMPACT, tpb.div_ceil(8).min(65535) as u32, bands.max(1) * 3));
                 }
                 steps.push((HL_REDUCE, bands, if geom.linear { 1 } else { 3 }));
                 steps.push((HL_FOLD, 1, 1));
@@ -1353,7 +1356,7 @@ impl super::GpuPipe {
     fn highlights_profile_op(&self, op: u32, before: u64) {
         if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
             let elapsed = self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed) - before;
-            let name = ["clip rgba", "clip mosaic", "mask", "dilate", "reduce", "fold", "reconstruct", "clear", "gather"][op as usize];
+            let name = ["clip rgba", "clip mosaic", "mask", "dilate", "reduce", "fold", "reconstruct", "clear", "gather", "compact"][op as usize];
             eprintln!("  highlights {name}: {:.3} ms GPU", elapsed as f64 / 1e6);
         }
     }
@@ -1620,7 +1623,7 @@ impl super::GpuPipe {
             let (nx, ny) = if op == HL_CLEAR {
                 let span = 8192u32;
                 (span.div_ceil(32), dim_x.div_ceil(span).max(1))
-            } else if op == HL_REDUCE || op == HL_GATHER {
+            } else if op == HL_REDUCE || op == HL_GATHER || op == HL_COMPACT {
                 (dim_x.max(1), dim_y.max(1))
             } else if op == HL_FOLD {
                 (1, 1)
@@ -1771,7 +1774,7 @@ impl super::GpuPipe {
     /// row-major RGGB, length `width * height`, with unit temperature gains.
     /// Values at or above the effective opposed threshold (0.987) are
     /// the hot sites. Returns the whole-pipeline device times and the reduce-step
-    /// times. The reduce step is re-timed after the candidate deltas exist.
+    /// times. The complete reduce step is re-timed after candidate deltas exist.
     pub fn bench_opposed_mosaic(
         &mut self,
         samples: &[f32],
@@ -1828,27 +1831,6 @@ impl super::GpuPipe {
                 Some(1),
             );
         });
-        // One more full pass so the mask and the candidate deltas are current, then
-        // time only the reduce dispatch.
-        self.dispatch_highlights(
-            None,
-            &src,
-            &dst,
-            &mask,
-            &geom,
-            width,
-            height,
-            width,
-            width,
-            height,
-            width,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-        );
         let reduce = self.repeat(repeats, |this, encoder| {
             let params = &this.raw.hl_params[HL_REDUCE as usize];
             let group = bind_n(&this.core.device, &this.raw.hl[HL_REDUCE as usize].layout, &[
@@ -1857,6 +1839,28 @@ impl super::GpuPipe {
             let bands = if height == 0 { 1 } else { 32.min(height).max(1) };
             this.record(encoder, &this.raw.hl[HL_REDUCE as usize].pipeline, &group, bands, 3, Some(0), Some(1));
         });
+        // Profile individual passes after retiming the complete ordered reduction.
+        if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dispatch_highlights(
+                None,
+                &src,
+                &dst,
+                &mask,
+                &geom,
+                width,
+                height,
+                width,
+                width,
+                height,
+                width,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+            );
+        }
         self.release_pair(src, dst, bytes);
         self.pool.recycle(mask, mask_bytes, IMAGE);
         self.pool.drop_idle();
@@ -1867,7 +1871,15 @@ impl super::GpuPipe {
         let base = align_up(6 * mask_size(width, height).max(1) * 4, 16);
         let gathered = align_up(base + u64::from(width) * u64::from(height) * 4, 16);
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
-        if !linear && gathered <= limit { gathered } else { base }
+        if !linear && gathered <= limit {
+            let bands = 32.min(height).max(1);
+            let tiles = (u64::from(height.div_ceil(bands)) * u64::from(width)).div_ceil(128);
+            let blocks = tiles.div_ceil(8) * u64::from(bands) * 3;
+            let compact = gathered + blocks * 1024 * 4;
+            if tiles.div_ceil(8) <= 65535 && compact <= limit && 256 + u64::from(bands) * tiles * 12 + blocks <= PARTIALS_BYTES / 4 {
+                compact
+            } else { gathered }
+        } else { base }
     }
 
     fn bench_colorin(&mut self, width: u32, height: u32, repeats: usize) -> Result<Vec<Duration>, GpuError> {

@@ -1,4 +1,4 @@
-﻿//! Small, independent GPU gates for highlights and offline shader validation.
+//! Small, independent GPU gates for highlights and offline shader validation.
 #[path = "../../../../ports/lx-op-highlights/tests/common/mod.rs"]
 mod common;
 use common::{cases, f32s, ulp_delta};
@@ -100,7 +100,7 @@ fn segmentation_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::SEGMENTS
 fn highlights_shaders_validate_offline() {
     let shaders: &[(&str,&str,&[&str],&str)] = &[
         ("clip",include_str!("../src/gpu/highlights_clip.wgsl"), &["cs"], "vulkan1.0"),
-        ("opposed",include_str!("../src/gpu/highlights.wgsl"), &["mask_pixels","dilate","gather","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
+        ("opposed",include_str!("../src/gpu/highlights.wgsl"), &["mask_pixels","dilate","gather","compact","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
         ("modes",include_str!("../src/gpu/highlights_modes.wgsl"), &["lch","inpaint"], "vulkan1.0"),
         ("laplacian IO",include_str!("../src/gpu/highlights_laplacian_io.wgsl"), &["interpolate","horizontal","vertical","downsample","remosaic"], "vulkan1.0"),
         ("wavelet",include_str!("../src/gpu/highlights_laplacian_blur.wgsl"), &["cs"], "vulkan1.0"),

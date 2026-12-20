@@ -64,6 +64,7 @@ var<workgroup> tn2: array<f32, 32>;
 var<workgroup> tcol: array<u32, 32>;
 var<workgroup> reduce_values: array<f32, 1024>;
 var<workgroup> reduce_flags: array<u32, 32>;
+
 var<workgroup> tile_hits: array<atomic<u32>, 12>;
 
 const TILE: u32 = 128u;
@@ -365,6 +366,104 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
     }
 }
 
+// Compact each independent 1024-site block into an ordered candidate list.
+// Integer prefix offsets preserve sensor order without touching FP32 sums.
+const COMPACT_TILES: u32 = 8u;
+const COMPACT_SITES: u32 = 1024u;
+var<workgroup> compact_offsets: array<u32, 32>;
+var<workgroup> compact_count: u32;
+fn compact_blocks() -> u32 {
+    return (tiles_per_band() + COMPACT_TILES - 1u) / COMPACT_TILES;
+}
+fn compact_index(band: u32, color: u32, block: u32) -> u32 {
+    return (band * 3u + color) * compact_blocks() + block;
+}
+fn compact_count_index(index: u32) -> u32 {
+    return flag_index(params.bands, 0u, tiles_per_band()) + index;
+}
+fn compact_base(index: u32) -> u32 {
+    return params.clear_n + params.width * params.height + index * COMPACT_SITES;
+}
+fn compact_fits() -> bool {
+    let blocks = params.bands * 3u * compact_blocks();
+    return compact_blocks() <= 65535u && gather_fits() && compact_count_index(blocks) <= arrayLength(&partials) &&
+        compact_base(blocks) <= arrayLength(&mask);
+}
+@compute @workgroup_size(32, 1, 1)
+fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    if !compact_fits() { return; }
+    let band = wgid.y / 3u;
+    let color = wgid.y % 3u;
+    let block = wgid.x;
+    let tpb = tiles_per_band();
+    let tile = block * COMPACT_TILES + lid.x / 4u;
+    var bits = 0u;
+    if tile < tpb {
+        bits = partials[flag_index(band, tile, tpb) + color * 4u + lid.x % 4u];
+    }
+    compact_offsets[lid.x] = countOneBits(bits);
+    workgroupBarrier();
+    let index = compact_index(band, color, block);
+    if lid.x == 0u {
+        var offset = 0u;
+        for (var step = 0u; step < 32u; step++) {
+            let count = compact_offsets[step];
+            compact_offsets[step] = offset;
+            offset += count;
+        }
+        partials[compact_count_index(index)] = offset;
+    }
+    workgroupBarrier();
+    var offset = compact_offsets[lid.x];
+    let start = band * params.per * params.width + block * COMPACT_SITES + lid.x * 32u;
+    let dest = compact_base(index);
+    for (var j = 0u; j < 32u; j++) {
+        if bits == 0u { break; }
+        let site = firstTrailingBit(bits);
+        let delta = atomicLoad(&mask[params.clear_n + start + site]);
+        atomicStore(&mask[dest + offset], delta);
+        offset++;
+        bits &= bits - 1u;
+    }
+}
+
+fn reduce_compacted(band: u32, color: u32, lid: u32) {
+    let header = band * 8u;
+    var sum = 0.0;
+    var count = 0u;
+    if lid == 0u && params.pad_u != 0u {
+        sum = bitcast<f32>(partials[header + color]);
+        count = u32(bitcast<f32>(partials[header + color + 4u]));
+    }
+    let tpb = tiles_per_band();
+    let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
+    for (var tile = params.pad_u; tile < end_tile; tile += COMPACT_TILES) {
+        let index = compact_index(band, color, tile / COMPACT_TILES);
+        if lid == 0u { compact_count = partials[compact_count_index(index)]; }
+        let n = min(workgroupUniformLoad(&compact_count), COMPACT_SITES);
+        if n != 0u {
+            let base = compact_base(index);
+            for (var j = lid; j < n; j += 32u) {
+                reduce_values[j] = bitcast<f32>(atomicLoad(&mask[base + j]));
+            }
+            workgroupBarrier();
+            if lid == 0u {
+                for (var j = 0u; j < n; j++) { sum += reduce_values[j]; }
+                count += n;
+            }
+            workgroupBarrier();
+        }
+    }
+    if lid == 0u {
+        partials[header + color] = bitcast<u32>(sum);
+        partials[header + color + 4u] = bitcast<u32>(f32(count));
+        if color == 0u {
+            partials[header + 3u] = 0u;
+            partials[header + 7u] = 0u;
+        }
+    }
+}
+
 // Each band visits contributors in sensor order, and fold_bands consumes
 // bands in ascending order. Only the independent delta evaluation is tiled.
 fn reduce_gathered(band: u32, color: u32, lid: u32) {
@@ -487,6 +586,10 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
             }
         }
         if (lid == 0u) { store_band(0u, s0, s1, s2, s3, c0, c1, c2, c3); }
+        return;
+    }
+    if (compact_fits()) {
+        reduce_compacted(band, color_group, lid);
         return;
     }
     if (gather_fits()) {
