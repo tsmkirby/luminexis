@@ -17,11 +17,21 @@ fn div(a0:f32,b:f32)->f32 { return f32(f64(a0)/f64(b)); }
 fn lane(v:vec4<f32>,c:u32)->f32 {
     if c==0u {return v.x;} if c==1u {return v.y;} if c==2u {return v.z;} return v.w;
 }
-fn tap(x:u32,y:u32,k:u32)->vec4<f32> {
-    let xx = u32(clamp(i32(x)+(i32(k%3u)-1)*i32(p.step),0,i32(p.width)-1));
-    let yy = u32(clamp(i32(y)+(i32(k/3u)-1)*i32(p.step),0,i32(p.height)-1));
+var<workgroup> high_rows: array<vec4<f32>, 192>;
+
+fn high_at(x:i32,y:i32)->vec4<f32> {
+    let xx = u32(clamp(x,0,i32(p.width)-1));
+    let yy = u32(clamp(y,0,i32(p.height)-1));
     let pos=yy*p.width+xx;
     return sv(lf[pos],low[pos]);
+}
+fn tap(x:u32,y:u32,k:u32)->vec4<f32> {
+    if p.step <= 16u {
+        let lane_x = (x-p.x)%32u;
+        let cell = lane_x + (k%3u)*p.step;
+        return high_rows[(k/3u)*64u+cell];
+    }
+    return high_at(i32(x)+(i32(k%3u)-1)*i32(p.step),i32(y)+(i32(k/3u)-1)*i32(p.step));
 }
 fn positive(v:f32)->f32 { return select(0.0,v,v>0.0); }
 fn guide_value(pixel:vec4<f32>,mean:vec4<f32>,cov:vec4<f32>,alpha:vec4<f32>,g:u32,c:u32,inv:f32,scale:f32)->f32 {
@@ -31,8 +41,19 @@ fn guide_value(pixel:vec4<f32>,mean:vec4<f32>,cov:vec4<f32>,alpha:vec4<f32>,g:u3
     return a(m(weight,fit),m(s(1.0,weight),lane(pixel,c)));
 }
 @compute @workgroup_size(32,1,1)
-fn cs(@builtin(global_invocation_id) gid:vec3<u32>) {
+fn cs(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>) {
     let x=gid.x+p.x; let y=gid.y+p.y;
+    // Three rows with a halo on both sides. Each loaded high-frequency
+    // sample is reused by the mean, variance and covariance stencils.
+    if p.step <= 16u {
+        for (var row=0u; row<3u; row++) {
+            let xx=i32(x)-i32(p.step);
+            let yy=i32(y)+(i32(row)-1)*i32(p.step);
+            high_rows[row*64u+lid.x]=high_at(xx,yy);
+            high_rows[row*64u+lid.x+32u]=high_at(xx+32,yy);
+        }
+    }
+    workgroupBarrier();
     if x>=p.width || y>=p.height {return;}
     let pos=y*p.width+x;
     var pixel=sv(lf[pos],low[pos]); let alpha=mask[pos];
@@ -73,7 +94,21 @@ fn cs(@builtin(global_invocation_id) gid:vec3<u32>) {
         pixel.z=guide_value(pixel,mean,cov,alpha,g,2u,inv,scale);
         pixel.w=guide_value(pixel,mean,cov,alpha,g,3u,inv,scale);
     }
-    var result=av(dst[pos],pixel);
-    if (p.chroma&2u)!=0u {result=max(av(result,low[pos]),vec4<f32>(0.0));}
+    var result=av(select(dst[pos],vec4<f32>(0.0),(p.chroma&4u)!=0u),pixel);
+    if (p.chroma&2u)!=0u {
+        result=max(av(result,low[pos]),vec4<f32>(0.0));
+        if (p.chroma&8u)!=0u {
+            let n=f32(sqrt(f64(a(a(m(result.x,result.x),m(result.y,result.y)),m(result.z,result.z)))));
+            if (p.chroma&1u)!=0u {
+                if alpha.w>0.0 && n>1e-4 {
+                    result=vec4<f32>(mv(result,vec4<f32>(div(1.0,n))).xyz,result.w);
+                }
+                result=vec4<f32>(mv(result,vec4<f32>(result.w)).xyz,result.w);
+            } else {
+                let norm=max(n,1e-6);
+                result=vec4<f32>(mv(result,vec4<f32>(div(1.0,norm))).xyz,norm);
+            }
+        }
+    }
     dst[pos]=result;
 }

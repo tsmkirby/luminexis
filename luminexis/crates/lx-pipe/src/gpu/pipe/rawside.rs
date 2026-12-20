@@ -293,6 +293,10 @@ pub(super) struct RawTwins {
     hl_weights: std::sync::OnceLock<StagePipe>,
     hl_recovery_gauss: std::sync::OnceLock<StagePipe>,
     hl_submission_peak_ns: std::sync::atomic::AtomicU64,
+    hl_gpu_ns: std::sync::atomic::AtomicU64,
+    hl_upload_ns: std::sync::atomic::AtomicU64,
+    hl_download_ns: std::sync::atomic::AtomicU64,
+    hl_profile: std::sync::atomic::AtomicBool,
     cin: StagePipe,
     noop: StagePipe,
     noop_group: wgpu::BindGroup,
@@ -381,6 +385,10 @@ impl RawTwins {
             hl_weights: std::sync::OnceLock::new(),
             hl_recovery_gauss: std::sync::OnceLock::new(),
             hl_submission_peak_ns: std::sync::atomic::AtomicU64::new(0),
+            hl_gpu_ns: std::sync::atomic::AtomicU64::new(0),
+            hl_upload_ns: std::sync::atomic::AtomicU64::new(0),
+            hl_download_ns: std::sync::atomic::AtomicU64::new(0),
+            hl_profile: std::sync::atomic::AtomicBool::new(false),
             cin,
             noop,
             noop_group,
@@ -836,7 +844,7 @@ impl super::GpuPipe {
             );
         }
         let bytes = align_up(out_n as u64 * 4, 16);
-        let raw = read_bytes(&self.core, &dst, bytes)?;
+        let raw = self.highlights_download(&dst, bytes)?;
         let out = f32_from_bytes(&raw).into_iter().take(out_n).collect();
         self.pool.recycle(src, align_up(src_n as u64 * 4, 16), IMAGE);
         self.pool.recycle(dst, bytes, IMAGE);
@@ -854,6 +862,67 @@ impl super::GpuPipe {
 
     pub fn highlights_submission_peak(&self) -> Duration {
         Duration::from_nanos(self.raw.hl_submission_peak_ns.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Profile compute timestamps independently of host transfers and waits.
+    pub fn set_highlights_profiling(&self, enabled: bool) {
+        self.raw.hl_gpu_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.raw.hl_upload_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.raw.hl_download_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.raw.hl_profile.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn highlights_gpu_time(&self) -> Option<Duration> {
+        self.timestamps.as_ref()?;
+        Some(Duration::from_nanos(self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// Synchronous image-plane transfer wall times in the profiling run.
+    pub fn highlights_transfer_times(&self) -> (Duration, Duration) {
+        let load = |counter: &std::sync::atomic::AtomicU64| Duration::from_nanos(counter.load(std::sync::atomic::Ordering::Relaxed));
+        (load(&self.raw.hl_upload_ns), load(&self.raw.hl_download_ns))
+    }
+
+    fn highlights_upload(&self, buffer: &wgpu::Buffer, bytes: &[u8]) {
+        let start = std::time::Instant::now();
+        self.core.queue.write_buffer(buffer, 0, bytes);
+        if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
+            self.core.queue.submit([]);
+            self.core.wait();
+            self.raw.hl_upload_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn highlights_download(&self, buffer: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, GpuError> {
+        let start = std::time::Instant::now();
+        let result = read_bytes(&self.core, buffer, bytes);
+        if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
+            self.raw.hl_download_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn highlights_submit(&self, record: impl FnOnce(&mut wgpu::CommandEncoder, Option<u32>, Option<u32>)) {
+        let profile = self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed);
+        let ts = self.timestamps.as_ref().filter(|_| profile);
+        let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("highlights eval"),
+        });
+        record(&mut encoder, ts.map(|_| 0), ts.map(|_| 1));
+        if let Some(ts) = ts {
+            encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
+            encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
+        }
+        let command = encoder.finish();
+        let start = std::time::Instant::now();
+        self.core.queue.submit([command]);
+        self.core.wait();
+        self.note_highlights_submission(start.elapsed());
+        if ts.is_some() {
+            if let Some(span) = self.read_span() {
+                self.raw.hl_gpu_ns.fetch_add(span.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     fn note_highlights_submission(&self, elapsed: Duration) {
@@ -1040,7 +1109,7 @@ impl super::GpuPipe {
         let dst_bytes = align_up((out_n.max(1) * 4) as u64, 16);
         let src = self.pooled("hl-src", src_bytes);
         let dst = self.pooled("hl-dst", dst_bytes);
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
+        self.highlights_upload(&src, bytemuck::cast_slice(input));
         let mask = if geom.opposed {
             let bytes = self.hl_eval_mask_bytes(width, height, geom.linear);
             let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
@@ -1147,7 +1216,7 @@ impl super::GpuPipe {
         if let Some(encoder) = encoder {
             self.record_highlight_steps(encoder, src, dst, mask, &steps, begin, end);
         } else {
-            self.dispatch_highlights_eval(src, dst, mask, &steps);
+            self.dispatch_highlights_eval(src, dst, mask, &steps, &base);
         }
     }
 
@@ -1187,20 +1256,21 @@ impl super::GpuPipe {
             let buffer = &self.raw.hl_params[op as usize];
             core.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&params));
             let group = bind_n(&core.device, &stage.layout, &[src, dst, buffer, &self.raw.xt, &state]);
-            self.note_highlights_submission(submit_xy(core, &stage.pipeline, &group, nx, ny));
+            self.highlights_submit(|encoder, begin, end|
+                self.record(encoder, &stage.pipeline, &group, nx, ny, begin, end));
         };
         if geom.reconstruction == mode::LCH {
-            for y in (0..out_h).step_by(32) {
-                for x in (0..out_w).step_by(256) {
-                    submit(9, x, y, 0, (out_w - x).min(256).div_ceil(32), (out_h - y).min(32));
+            for y in (0..out_h).step_by(128) {
+                for x in (0..out_w).step_by(4096) {
+                    submit(9, x, y, 0, (out_w - x).min(4096).div_ceil(32), (out_h - y).min(128));
                 }
             }
         } else {
             for (op, lines, length) in [(10, out_h, out_w), (11, out_w, out_h)] {
                 for reverse in 0..2 {
                     for step in (0..length).step_by(64) {
-                        for line in (0..lines).step_by(256) {
-                            submit(op, line, step, reverse, (lines - line).min(256).div_ceil(32), 1);
+                        for line in (0..lines).step_by(4096) {
+                            submit(op, line, step, reverse, (lines - line).min(4096).div_ceil(32), 1);
                         }
                     }
                 }
@@ -1214,22 +1284,54 @@ impl super::GpuPipe {
         dst: &wgpu::Buffer,
         mask: &wgpu::Buffer,
         steps: &[(u32, u32, u32)],
+        base: &HlBase,
     ) {
         for step in steps {
-            let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("highlights eval"),
+            let before = self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed);
+            // Carry each band's ordered floating-point sum between bounded
+            // chunks; only the independent bands/colours run in parallel.
+            if matches!(step.0, HL_REDUCE | HL_GATHER) && base.linear == 0 {
+                let (mw, mh, msize) = mask_dims(base.width, base.height);
+                let bands = 32.min(base.height);
+                let per = base.height.div_ceil(bands);
+                let tiles = (u64::from(per) * u64::from(base.width)).div_ceil(u64::from(HL_TILE));
+                let fits = 256 + u64::from(bands) * tiles * 12 <= PARTIALS_BYTES / 4
+                    && (u64::from(msize) * 6 + u64::from(base.width) * u64::from(base.height)) * 4 <= mask.size();
+                if fits {
+                    let chunk = 512;
+                    for offset in (0..tiles as u32).step_by(chunk as usize) {
+                        let mut params = base.to_params(step.0, mw, mh, msize, bands, per, bands);
+                        params.pad_u = offset;
+                        params.clear_span = chunk;
+                        self.core.queue.write_buffer(&self.raw.hl_params[step.0 as usize], 0, bytemuck::bytes_of(&params));
+                        let bounded = if step.0 == HL_GATHER {
+                            (step.0, (tiles as u32 - offset).min(chunk), bands)
+                        } else { *step };
+                        self.highlights_submit(|encoder, begin, end| {
+                            self.record_highlight_steps(encoder, src, dst, mask, std::slice::from_ref(&bounded), begin, end);
+                        });
+                    }
+                    self.highlights_profile_op(step.0, before);
+                    continue;
+                }
+            }
+            self.highlights_submit(|encoder, begin, end| {
+                self.record_highlight_steps(encoder, src, dst, mask, std::slice::from_ref(step), begin, end);
             });
-            self.record_highlight_steps(&mut encoder, src, dst, mask, std::slice::from_ref(step), None, None);
-            let command = encoder.finish();
-            let start = std::time::Instant::now();
-            self.core.queue.submit([command]);
-            self.core.wait();
-            self.note_highlights_submission(start.elapsed());
+            self.highlights_profile_op(step.0, before);
+        }
+    }
+
+    fn highlights_profile_op(&self, op: u32, before: u64) {
+        if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
+            let elapsed = self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed) - before;
+            let name = ["clip rgba", "clip mosaic", "mask", "dilate", "reduce", "fold", "reconstruct", "clear", "gather"][op as usize];
+            eprintln!("  highlights {name}: {:.3} ms GPU", elapsed as f64 / 1e6);
         }
     }
 
     fn eval_highlights_hybrid(
-        &self, input: &[f32], data: &HlData, ctx: &HlCtx, rin: &Roi, rout: &Roi,
+        &mut self, input: &[f32], data: &HlData, ctx: &HlCtx, rin: &Roi, rout: &Roi,
     ) -> Result<Vec<f32>, GpuError> {
         let count = |r: &Roi| {
             let w = usize::try_from(r.width).ok()?;
@@ -1246,13 +1348,18 @@ impl super::GpuPipe {
         let mut output = vec![0.0; out_n];
         if data.mode() == mode::LAPLACIAN {
             self.require_f64("highlights Laplacian")?;
-            lx_op_highlights::laplacian_with_wavelet(data, ctx, rin, input, rout, &mut output,
-                |pixels, mask, w, h, radii, chroma, solid|
-                    self.highlights_wavelet(pixels, mask, w, h, radii, chroma, solid).map(Some))?;
+            lx_op_highlights::laplacian_with_iterations(data, ctx, rin, input, rout, &mut output,
+                |pixels, mask, w, h, radii, iterations, noise, solid|
+                    self.highlights_wavelets(pixels, mask, w, h, radii, iterations, noise, solid).map(Some))?;
         } else {
             self.require_f64("highlights segmentation")?;
-            lx_op_highlights::segmentation_with_kernels(data, ctx,
-                &mut lx_op_highlights::opposed::OpposedCache::cold(), rin, input, rout, &mut output,
+            let mut opposed = *data;
+            opposed.params.mode = mode::OPPOSED;
+            let mut quality = *ctx;
+            quality.high_quality = true;
+            let keep = self.eval_highlights(input, &opposed, &quality, rin, rin)?;
+            lx_op_highlights::segmentation_with_keep(data, ctx,
+                &mut lx_op_highlights::opposed::OpposedCache::cold(), rin, input, rout, &mut output, Some(keep),
                 |mask, w, h, offsets, erode| self.highlights_morphology(mask, w, h, offsets, erode),
                 |plane, labels, w, h, clip| {
                     let stage = self.raw.hl_weights.get_or_init(|| build_stage(&self.core.device,
@@ -1287,33 +1394,37 @@ impl super::GpuPipe {
                 tile.x = x;
                 tile.y = y;
                 self.core.queue.write_buffer(params, 0, bytemuck::bytes_of(&tile));
-                self.note_highlights_submission(submit_xy(&self.core, &stage.pipeline, group,
-                    (tile.width-x).min(tile_w).div_ceil(32), (tile.height-y).min(tile_h)));
+                self.highlights_submit(|encoder, begin, end| self.record(encoder, &stage.pipeline, group,
+                    (tile.width-x).min(tile_w).div_ceil(32), (tile.height-y).min(tile_h), begin, end));
             }
         }
     }
 
-    fn highlights_wavelet(&self, pixels: &[[f32;4]], mask: &[[f32;4]], w: usize, h: usize,
-        radii: &[f32], chroma: bool, solid: f32)
+    fn highlights_wavelets(&self, pixels: &[[f32;4]], mask: &[[f32;4]], w: usize, h: usize,
+        radii: &[f32], iterations: i32, noise: f32, solid: f32)
         -> Result<Vec<[f32;4]>, GpuError> {
+        if iterations <= 0 { return Ok(pixels.to_vec()); }
         let bytes = (pixels.len() as u64)*16;
-        let lf = [self.highlights_tile_buffer("wavelet source", bytes)?,
+        let mut lf = [self.highlights_tile_buffer("wavelet source", bytes)?,
             self.highlights_tile_buffer("wavelet low frequency", bytes)?];
         let temp = self.highlights_tile_buffer("wavelet vertical", bytes)?;
-        let accum = self.highlights_tile_buffer("wavelet accumulated", bytes)?;
+        let mut accum = self.highlights_tile_buffer("wavelet accumulated", bytes)?;
         let mask_buf = self.highlights_tile_buffer("wavelet opacity", bytes)?;
         let params = param_buffer(&self.core.device, "wavelet tile", std::mem::size_of::<HlTile>() as u64);
         let factors = param_buffer(&self.core.device, "wavelet guide factors", 12);
-        self.core.queue.write_buffer(&lf[0], 0, bytemuck::cast_slice(pixels));
-        self.core.queue.write_buffer(&mask_buf, 0, bytemuck::cast_slice(mask));
+        self.highlights_upload(&lf[0], bytemuck::cast_slice(pixels));
+        self.highlights_upload(&mask_buf, bytemuck::cast_slice(mask));
         let blur = self.raw.hl_blur.get_or_init(|| build_stage(&self.core.device,
             "highlights wavelet", include_str!("../highlights_laplacian_blur.wgsl"), "cs",
             &[(0,true),(1,false),(2,true)]));
         let guide = self.raw.hl_guide.get_or_init(|| build_stage(&self.core.device,
             "highlights guide", include_str!("../highlights_laplacian_guide.wgsl"), "cs",
             &[(0,true),(1,false),(2,true),(3,true),(4,true),(5,true)]));
-        // Both ping-pong planes and the accumulated wavelet stay device-resident.
-        // Every spatial tile is still submitted and waited independently.
+        // Preserve the resident planes across scales and both wavelets of each
+        // iteration. Only final-iteration RGB noise needs the CPU reference.
+        for iteration in 0..iterations {
+          for chroma in [false, true] {
+            let salt = !chroma && iteration+1 == iterations;
         for (scale, &radius) in radii.iter().enumerate() {
             let source = &lf[scale%2];
             let low = &lf[(scale+1)%2];
@@ -1321,15 +1432,28 @@ impl super::GpuPipe {
             for (horizontal, from, to) in [(0,source,&temp),(1,&temp,low)] {
                 let group = bind_n(&self.core.device, &blur.layout, &[from,to,&params]);
                 let tile = HlTile { width:w as u32, height:h as u32, x:0,y:0,amount:step,flag:horizontal };
-                self.highlights_tiles(blur, &group, &params, tile, 512, 64);
+                self.highlights_tiles(blur, &group, &params, tile, 2048, 128);
             }
             self.core.queue.write_buffer(&factors, 0, bytemuck::cast_slice(&[radius,solid,1.0/3.182727439285017f32]));
             let group = bind_n(&self.core.device, &guide.layout, &[source,&accum,&params,&mask_buf,&factors,low]);
-            let flag = u32::from(chroma) | (u32::from(scale+1==radii.len())<<1);
+            let flag = u32::from(chroma) | (u32::from(scale+1==radii.len())<<1)
+                | (u32::from(scale==0)<<2) | (u32::from(!salt)<<3);
             let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount:step,flag };
-            self.highlights_tiles(guide, &group, &params, tile, 256, 32);
+            self.highlights_tiles(guide, &group, &params, tile, 1024, 128);
         }
-        let raw = read_bytes(&self.core, &accum, bytes)?;
+            if salt {
+                let mut rgb = self.highlights_read_pixels(&accum, bytes)?;
+                lx_op_highlights::laplacian_finish_rgb(&mut rgb, mask, w, noise);
+                self.highlights_upload(&accum, bytemuck::cast_slice(&rgb));
+            }
+            std::mem::swap(&mut lf[0], &mut accum);
+          }
+        }
+        self.highlights_read_pixels(&lf[0], bytes)
+    }
+
+    fn highlights_read_pixels(&self, buffer: &wgpu::Buffer, bytes: u64) -> Result<Vec<[f32;4]>, GpuError> {
+        let raw = self.highlights_download(buffer, bytes)?;
         Ok(raw.chunks_exact(16).map(|p| std::array::from_fn(|i|
             f32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap()))).collect())
     }
@@ -1345,15 +1469,15 @@ impl super::GpuPipe {
         let params = param_buffer(&self.core.device, "morphology tile", std::mem::size_of::<HlTile>() as u64);
         let offset_data: Vec<[i32;2]> = offsets.iter().map(|&(y,x)| [y as i32,x as i32]).collect();
         let offset_buffer = param_buffer(&self.core.device, "morphology offsets", offset_data.len() as u64*8);
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(mask));
+        self.highlights_upload(&src, bytemuck::cast_slice(mask));
         self.core.queue.write_buffer(&offset_buffer, 0, bytemuck::cast_slice(&offset_data));
         let stage = self.raw.hl_morph.get_or_init(|| build_stage(&self.core.device,
             "highlights morphology", include_str!("../highlights_morphology.wgsl"), "cs",
             &[(0,true),(1,false),(2,true),(3,true)]));
         let group = bind_n(&self.core.device, &stage.layout, &[&src,&dst,&params,&offset_buffer]);
         let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount:offsets.len() as u32,flag:u32::from(erode) };
-        self.highlights_tiles(stage, &group, &params, tile, 32, 16);
-        let raw = read_bytes(&self.core, &dst, bytes)?;
+        self.highlights_tiles(stage, &group, &params, tile, 256, 64);
+        let raw = self.highlights_download(&dst, bytes)?;
         Ok(raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
     }
 
@@ -1364,12 +1488,12 @@ impl super::GpuPipe {
         let dst = self.highlights_tile_buffer("highlights scalar output", bytes)?;
         let params = param_buffer(&self.core.device, "highlights scalar tile", std::mem::size_of::<HlTile>() as u64);
         let extra_buf = self.highlights_tile_buffer("highlights scalar extra", extra.len() as u64)?;
-        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(plane));
-        self.core.queue.write_buffer(&extra_buf, 0, extra);
+        self.highlights_upload(&src, bytemuck::cast_slice(plane));
+        self.highlights_upload(&extra_buf, extra);
         let group = bind_n(&self.core.device, &stage.layout, &[&src,&dst,&params,&extra_buf]);
         let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount,flag:0 };
-        self.highlights_tiles(stage, &group, &params, tile, 64, 16);
-        let raw = read_bytes(&self.core, &dst, bytes)?;
+        self.highlights_tiles(stage, &group, &params, tile, 512, 64);
+        let raw = self.highlights_download(&dst, bytes)?;
         Ok(f32_from_bytes(&raw))
     }
 

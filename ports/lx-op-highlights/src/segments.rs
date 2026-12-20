@@ -126,6 +126,7 @@ fn refs(m: [f32;4]) -> [f32;3] {
 pub(crate) fn process(d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, input: &[f32],
     out_roi: &Roi, output: &mut [f32], clipper: f32) -> Result<(),Error> {
     process_with_combine(d,ctx,cache,roi,input,out_roi,output,clipper,
+        None,
         |seg, radius| { seg.combine(radius); Ok(()) },
         |_, _, _, _, _| Ok(None),
         |input,w,h| Ok(crate::fast_gaussian::blur(input,w,h)))
@@ -134,11 +135,17 @@ pub(crate) fn process(d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, 
 pub(super) fn process_with_combine<E: From<Error>>(
     d: &Data, ctx: &Ctx, cache: &mut OpposedCache, roi: &Roi, input: &[f32],
     out_roi: &Roi, output: &mut [f32], clipper: f32,
+    keep: Option<Vec<f32>>,
     mut combine: impl FnMut(&mut Plane, i32) -> Result<(), E>,
     mut weight_map: impl FnMut(&[f32], &[u32], usize, usize, f32) -> Result<Option<Vec<f32>>, E>,
     mut gaussian: impl FnMut(&[f32], usize, usize) -> Result<Vec<f32>, E>,
 ) -> Result<(), E> {
-    let mut tmp=process_opposed(ctx,cache,roi,input,out_roi,output,true,true,clipper)?.expect("keep buffer");
+    let mut tmp=if let Some(keep) = keep {
+        copy_image_roi(&keep,roi,output,out_roi)?;
+        keep
+    } else {
+        process_opposed(ctx,cache,roi,input,out_roi,output,true,true,clipper)?.expect("keep buffer")
+    };
     let (w,h)=(roi.width as usize,roi.height as usize);
     let pw=round_size(w/3,2)+2*BORDER;
     let ph=round_size(h/3,2)+2*BORDER;

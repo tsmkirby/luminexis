@@ -410,3 +410,81 @@ post-optimization full Laplacian, clip/opposed timing, peak submission timing
 and final real-GPU suite remain outstanding. CPU arithmetic and original
 fixture files were preserved; no git commands, prohibited checkout access,
 or gpu_bench invocation. CARGO_BUILD_JOBS=8 and LX_THREADS=8 throughout.
+
+### Phase C - speed phase (2026-12-19)
+
+RTX 4090 Vulkan, timestamp period 1 ns. Added optional compute timestamp
+profiling that sums the actual compute-pass intervals; the benchmark measures
+wall time separately with profiling disabled. A subsequent refinement records
+synchronous image-plane upload and readback separately during the profile run.
+Initial 136x118 small baseline (GPU compute sum / wall p50, ms): clip 0.002 /
+0.227, opposed 0.033 / 0.803, LCh 0.010 / 0.582, inpaint 0.261 / 1.188,
+Laplacian 2.382 / 129.315, segmentation 0 / 0.309 (early exit).
+
+Increased bounded dispatch tiles for LCh, inpaint line batches, Laplacian blur
+and guide, segmentation morphology and scalar kernels, with no shader arithmetic
+changes. All 5 highlights_modes_twin gates pass: clip 7/7 bit-exact, LCh 4/4
+bit-exact, inpaint 4/4 max 1 ULP, Laplacian 22/22 bit-exact, segmentation 76/76
+bit-exact. Full tiled M10 5976x3984 at clip 0.5, wall p50 / min / compute sum /
+peak submit+wait, in ms:
+
+- Clip: 101.941 / 87.025 / 0.358 / 20.587 (target 3).
+- LCh: 116.944 / 97.238 / 0.774 / 16.506 (previous wall 259.345, target 3).
+- Inpaint: 175.321 / 163.650 / 18.398 / 29.846 (previous wall 2119.207, target 40).
+- Segmentation: 713.611 / 622.073 / 23.276 / 23.846 (previous wall 3794.021,
+  target 426). Compute sum covers GPU kernels only; CPU path remains substantial.
+- Guided Laplacian: 7574.341 / 5224.710 / 1263.117 / 25.770 (previous wall
+  36947.727, target 1085). GPU sum alone misses target; host normalization,
+  repeated wavelet readbacks and CPU full-resolution stages also remain.
+- Opposed: full frame deferred pending bounded gather/reduce validation.
+
+No GPU faults observed in these runs. All builds offline, worktree-local target,
+CARGO_BUILD_JOBS=8, LX_THREADS=8, LX_QUIET_CRASH=1. No CPU arithmetic or tolerances
+changed. Source is the tiled captured M10 window, as in the original harness.
+
+Speed checkpoint 2: the Laplacian guide now caches a three-row high-frequency
+stencil with a workgroup halo for steps <=16. The whole iteration sequence
+reuses the same GPU low-frequency, intermediate, accumulator and opacity
+buffers; final-scale normalization is fused into guide accumulation. Only
+final RGB noise/normalization uses the unchanged CPU reference, with one
+readback/upload for it and a final chroma readback. CPU interpolation, mask
+feathering, downsample, upsample and remosaic are still present. All 22
+Laplacian comparisons remain bit-exact. Full-frame timing: wall p50 2006.468
+ms, min 1854.601 ms; GPU compute 539.524 ms, image upload 9.851 ms, readback
+16.530 ms, peak submit+wait 16.770 ms. GPU compute meets 1085 ms; complete
+hybrid wall time remains above target, even after transfer costs.
+
+The segmentation opposed keep plane now comes from the existing GPU opposed
+path with the same clip magic and forced quality; the CPU port's original
+keep implementation remains the fallback for CPU callers. All 76 segmentation
+comparisons pass bit-exact. Full-frame wall p50 400.754 ms, min 393.082 ms,
+GPU compute 43.843 ms, image upload 32.429 ms, readback 55.973 ms, peak
+submit+wait 7.942 ms. This meets the 426 ms target even including transfers on
+that run. Serial coarse writes, flood fill, numbering, distance transform,
+candidate selection, ring propagation and noise are still CPU-side; a fully
+resident segmentation implementation is outstanding. These measured GPU
+compute totals for modes 3/4 cover only the migrated stages.
+
+Opposed: bounded gather and ordered reduce chunks transmit the band state
+between chunks, with native f32 addition for the pure ordered sum; no
+multiplication can contract in this recurrence. The rawside_synthetics gate
+passed all three opposed comparisons bit-exact after this change. Medium
+1344x1024 timing passed before full resolution. Full-frame p50 84.522 ms,
+min 81.725 ms, GPU compute 21.390 ms, upload 11.495 ms, readback 25.136 ms,
+peak submit+wait 7.066 ms. GPU per stage: clear 0.229, mask 0.148, dilate
+0.328, gather 1.730, reduce 18.131, fold 0.012, reconstruct 0.813 ms. The
+15 ms goal remains open because of the serial reduction. The previously
+measured LCh/inpaint/clip compute times meet their goals; separate image-plane
+transfer instrumentation was added after those timings and their transfer
+breakdown has not been rerun. Wall p50s include transfer and host overhead.
+
+STOP: while attempting a further cooperative shared-memory opposed reducer,
+release rustc compiling lx-pipe exited 0xc0000005 (STATUS_ACCESS_VIOLATION).
+The exact offline build was retried once and rustc exited with the same code.
+Per the task's compiler-fault instruction, GPU work stopped. Removed only the
+unverified cooperative reducer experiment, restoring the last successfully
+compiled and hardware-tested ordered reducer source. No GPU fault was
+observed. Final full gpu_twin and filmic_twin reruns, full final offline shader
+validation, remaining CPU stages, and final complete speed acceptance are
+outstanding; no tolerance changes. The current last-tested checkpoint is
+partial, and the prior Opus acceptance counts are not claimed as a new run.

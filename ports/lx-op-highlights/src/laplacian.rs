@@ -278,6 +278,17 @@ fn finish_wavelet_pixel(pixel: &mut Pixel, alpha: Pixel, x: usize, y: usize,
     }
 }
 
+pub(crate) fn finish_wavelet_rgb(out: &mut [Pixel], mask: &[Pixel], w: usize, noise: f32) {
+    lx_par::par_bands_mut(out, w.max(1), 4, |y0, band| {
+        for (ly, row) in band.chunks_exact_mut(w.max(1)).enumerate() {
+            let y = y0 + ly;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                finish_wavelet_pixel(pixel, mask[y*w+x], x, y, false, true, noise);
+            }
+        }
+    });
+}
+
 fn wavelet<E>(
     input: &[Pixel],
     mask: &[Pixel],
@@ -355,13 +366,14 @@ pub(super) fn process(
     clipper: f32,
 ) -> Result<(), Error> {
     process_with_wavelet(d, ctx, roi, input, out_roi, output, clipper,
-        |_, _, _, _, _, _, _| Ok(None))
+        |_, _, _, _, _, _, _| Ok(None), |_, _, _, _, _, _, _, _| Ok(None))
 }
 
 pub(crate) fn process_with_wavelet<E: From<Error>>(
     d: &Data, ctx: &Ctx, roi: &Roi, input: &[f32], out_roi: &Roi,
     output: &mut [f32], clipper: f32,
     mut gpu_wavelet: impl FnMut(&[Pixel], &[Pixel], usize, usize, &[f32], bool, f32) -> Result<Option<Vec<Pixel>>, E>,
+    mut gpu_iterations: impl FnMut(&[Pixel], &[Pixel], usize, usize, &[f32], i32, f32, f32) -> Result<Option<Vec<Pixel>>, E>,
 ) -> Result<(), E> {
     let (w, h) = (roi.width as usize, roi.height as usize);
     let clips = ctx.processed_maximum.map(|v| v * clipper);
@@ -397,7 +409,11 @@ pub(crate) fn process_with_wavelet<E: From<Error>>(
         .log2()
         .ceil() as usize)
         .clamp(1, 12);
-    for i in 0..d.params.iterations {
+    let radii: Vec<_> = (0..scales).map(radius_square).collect();
+    if let Some(result) = gpu_iterations(&ds, &dm, dw, dh, &radii, d.params.iterations,
+        d.params.noise_level / scale, d.params.solid_color)? {
+        ds = result;
+    } else { for i in 0..d.params.iterations {
         let salt = i == d.params.iterations - 1;
         let rgb = wavelet(
             &ds,
@@ -423,7 +439,7 @@ pub(crate) fn process_with_wavelet<E: From<Error>>(
             d.params.solid_color,
             &mut gpu_wavelet,
         )?;
-    }
+    } }
     let up = resize(&ds, dw, dh, w, h);
     trace("lap_up", &up);
     let mut out = vec![0.0; w * h];

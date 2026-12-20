@@ -332,7 +332,8 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
     let tpb = tiles_per_band();
     let start = band * params.per;
     let end = min(start + params.per, params.height);
-    for (var tile = tile0; tile < tpb; tile += stride) {
+    let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
+    for (var tile = tile0 + params.pad_u; tile < end_tile; tile += stride) {
         if (lid < 12u) { atomicStore(&tile_hits[lid], 0u); }
         workgroupBarrier();
         for (var step = 0u; step < 4u; step += 1u) {
@@ -367,9 +368,15 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
 fn reduce_gathered(band: u32, color: u32) {
     let tpb = tiles_per_band();
     let start = band * params.per * params.width;
+    let header = band * 8u;
     var sum = 0.0;
     var count = 0u;
-    for (var tile = 0u; tile < tpb; tile += 1u) {
+    if params.pad_u != 0u {
+        sum = bitcast<f32>(partials[header + color]);
+        count = u32(bitcast<f32>(partials[header + color + 4u]));
+    }
+    let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
+    for (var tile = params.pad_u; tile < end_tile; tile += 1u) {
         let flags = flag_index(band, tile, tpb) + color * 4u;
         for (var step = 0u; step < 4u; step += 1u) {
             var hits = partials[flags + step];
@@ -378,14 +385,15 @@ fn reduce_gathered(band: u32, color: u32) {
                 if hits == 0u { break; }
                 let local = tile * TILE + step * 32u + firstTrailingBit(hits);
                 let delta = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
-                sum = hadd(sum, delta);
+                // This is a pure dependency chain of f32 additions. There is
+                // no multiply to contract, so the native add has the same rounding.
+                sum = sum + delta;
                 hits &= hits - 1u;
             }
         }
     }
     // Header words are disjoint between colours. The unused fourth lane
     // stays zero because mosaic reconstruction only addresses RGB.
-    let header = band * 8u;
     partials[header + color] = bitcast<u32>(sum);
     partials[header + color + 4u] = bitcast<u32>(f32(count));
     if (color == 0u) {
