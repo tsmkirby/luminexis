@@ -17,22 +17,20 @@
 Small owner-requested UI fixes are the exception.
 
 ## Board
-| Module | Port | Threaded | GPU twin | Speed vs dt best | Next |
+| Module | Port | Threaded | GPU twin | Speed vs dt best (M10 full) | Next |
 |---|---|---|---|---|---|
-| exposure, sharpen, sigmoid | exact | ✔ | ✔ | ✔ | — |
-| rawprepare, temperature | exact | ✔ | — | measure | GPU twins |
-| colorin | exact (matrix) | ✔ | — | measure | GPU twin; lcms2 fallback |
-| AgX | exact | ✔ | gate met, **slow** | ✘ | P4-27 (Grok) |
-| colorequal | commit exact; pixel residual | — | ✔ | Fit ✔, full ✘ | pixel residual; full 40 ms |
-| colorbalancergb, rgbcurve | ~1e-5 | — | ✔ | ✔ | exact residuals |
-| Base curve | **exact 73/73 defined** | ✔ invariant 74/74 | ✔ incl. fusion (≤ 2e-5) | ✔ GPU 0.69 vs dt 18 ms; fusion 19.7 vs 152 ms | **parity** |
-| Filmic rgb | **exact 197/197** | ✔ invariant 197/197 | ✔ 197/197 ≤ 1e-5 (recon incl.) | ✔ M10 7.1 ms vs dt 22; recon 158 vs 365 ms (Vulkan) | **parity** |
-| highlights | opposed / linear / clip exact | ✔ | — | — | remaining modes; GPU twin |
-| toneequal | fixtures ✔ | — | — | — | **P4-28 port** |
-| channelmixerrgb | fixtures ✔ | — | — | — | **P4-29 port** |
-| RCD demosaic | fixtures ✔ | — | — | — | **P4-30 port** |
-| remaining modules | — | — | — | — | **P4-31 census** (Haiku) |
-| **AI denoise** (owner, 2026-12-15) | — | — | — | — | port **both** darktable's (identified by P4-31) and GreyCard's learned denoisers |
+| exposure, sharpen, sigmoid | exact | ✔ | ✔ | ✔ 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 ms | **parity** |
+| rawprepare, temperature | exact | ✔ | ✔ (bit-exact) | ✔ 0.58 / 0.34 vs 4 / 3 ms | **parity** (bench them in gpu_bench) |
+| colorin | exact (matrix) | ✔ | ✔ (bit-exact) | ✔ 11.3 vs 18 ms | lcms2 path (P4-69, lx-cms) |
+| colorout | exact (matrix/LUT) | ✔ | display encode twin | — | lcms2 path (P4-69); confirm twin speed |
+| AgX | exact | ✔ | ✔ | ✔ 0.81 vs 17 ms | **parity** |
+| channelmixerrgb | exact | ✔ | ✔ | ✔ 18.2 vs 35 ms | **parity** (engage in gpu_bench) |
+| colorbalancergb, rgbcurve, colorequal | exact | ✔ | ✔ | ✔ (colorequal 87.6 vs 297 ms) | **parity** |
+| Filmic rgb, Base curve, toneequal | exact | ✔ | ✔ | ✔ | **parity** |
+| highlights (all modes) | exact | ✔ | ✔ | ✔ at clip 0.5; ❓ opposed at default threshold (4.6 vs 14.8 ms in two benches; dt 9 ms) | re-measure opposed like-for-like |
+| RCD demosaic | exact | ✔ | — | ✔ CPU 38.5 vs 43 ms | GPU twin |
+| flip, crop, gamma, finalscale | exact | ✔ | — | measure | GPU twins |
+| X-Trans demosaic (Markesteijn) | not ported | — | — | — | needed for the Fujifilm X-T5 corpus file |
 
 ## AI denoise: in port scope (owner, 2026-12-15)
 - **darktable:** its learned denoise path, if 5.6.2 has one (P4-31 identifies the file, model and runtime). Port it
