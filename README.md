@@ -132,7 +132,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
   - colour balance, colour equalizer and curves;
   - the tone equalizer;
   - local contrast and shadows and highlights (exact on the CPU; GPU versions in progress);
-  - X-Trans demosaic for Fujifilm (the default method, exact on the CPU);
+  - X-Trans demosaic for Fujifilm, every mode exact, with GPU versions;
   - geometry and output scaling.
 - **The Develop interface:** touch editing, the strips, the Live wheel and the editing panels.
 - **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
@@ -143,7 +143,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **Soft proofing:** a GPU preview path for interactive soft proofing.
 
 **Next:**
-- **More modules:** the remaining X-Trans methods, then denoise, lens correction and detail.
+- **More modules:** denoise, lens correction and detail.
 - **Masks:** local adjustments with masks.
 - **AI denoise.**
 
