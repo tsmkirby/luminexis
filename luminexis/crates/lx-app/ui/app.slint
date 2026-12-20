@@ -811,7 +811,7 @@ export component MainWindow inherits Window {
                     }
                     Text { x: 21px; text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                 }
-                for label[n] in ["Library", "Develop", "Colour", "Export"]: Rectangle {
+                for label[n] in ["Library", "Develop", "Color", "Export"]: Rectangle {
                     width: tab.preferred-width + 12px;
                     tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; accessible-role: button; accessible-label: label; }
                     if n == 0: TouchArea { clicked => { root.toggle-library(); } }

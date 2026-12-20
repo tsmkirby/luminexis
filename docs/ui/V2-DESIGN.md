@@ -377,8 +377,7 @@ Sharpening gets Lightroom's four controls and previews, built on exact ports und
   - colour comparison and matching against a reference image or an earlier version;
   - series consistency across a shoot, linked to the Library's Color Constellation.
 
-  ChromaScope features that don't fit an editor are dropped. The tab name ("Color" or "ChromaScope") is still to be
-  decided.
+  ChromaScope features that don't fit an editor are dropped. The tab is named **"Color"** (owner, 2026-12-20).
 - **Export:** a real export workflow (formats, profiles, size, sharpening for output, metadata, presets and a queue).
   This is the priority gap.
 - **Also planned, after Lightroom** (owner, 2026-12-20):
