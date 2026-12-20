@@ -24,10 +24,31 @@ const CORPUS: &[(&str, &str)] = &[
 ];
 
 mod highlights_timing;
+mod lab_timing;
 mod xtrans_raw;
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.iter().any(|arg| arg == "--soft-proof") {
+        lab_timing::soft_proof();
+        return;
+    }
+    if args.iter().any(|arg| arg == "--shadhi-gaussian") {
+        lab_timing::shadhi(lx_op_shadhi::GAUSSIAN);
+        return;
+    }
+    if args.iter().any(|arg| arg == "--shadhi-bilateral") {
+        lab_timing::shadhi(lx_op_shadhi::BILATERAL);
+        return;
+    }
+    if args.iter().any(|arg| arg == "--local-laplacian") {
+        lab_timing::local_contrast(false);
+        return;
+    }
+    if args.iter().any(|arg| arg == "--local-bilateral") {
+        lab_timing::local_contrast(true);
+        return;
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--xtrans") {
         let raw = args.get(index + 1).cloned().unwrap_or_else(|| xtrans_raw::XT5.into());
         let (input, width, height, cfa) = xtrans_raw::decode(std::path::Path::new(&raw));

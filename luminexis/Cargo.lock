@@ -3007,6 +3007,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-bilateral-grid"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-chroma"
 version = "0.1.0"
 dependencies = [
@@ -3080,6 +3087,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-bilat"
+version = "0.1.0"
+dependencies = [
+ "lx-bilateral-grid",
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-channelmixerrgb"
 version = "0.1.0"
 dependencies = [
@@ -3102,6 +3117,14 @@ dependencies = [
 
 [[package]]
 name = "lx-op-colorin"
+version = "0.1.0"
+dependencies = [
+ "lx-cms",
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-colorout"
 version = "0.1.0"
 dependencies = [
  "lx-cms",
@@ -3186,6 +3209,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-shadhi"
+version = "0.1.0"
+dependencies = [
+ "lx-bilateral-grid",
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-sharpen"
 version = "0.1.0"
 dependencies = [
@@ -3226,15 +3257,18 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "lx-chroma",
+ "lx-cms",
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
  "lx-op-agx",
  "lx-op-basecurve",
+ "lx-op-bilat",
  "lx-op-channelmixerrgb",
  "lx-op-colorbalancergb",
  "lx-op-colorequal",
  "lx-op-colorin",
+ "lx-op-colorout",
  "lx-op-crop",
  "lx-op-demosaic-rcd",
  "lx-op-demosaic-xtrans",
@@ -3246,6 +3280,7 @@ dependencies = [
  "lx-op-highlights",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",
+ "lx-op-shadhi",
  "lx-op-sharpen",
  "lx-op-sigmoid",
  "lx-op-temperature",

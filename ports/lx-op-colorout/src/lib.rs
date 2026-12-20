@@ -528,6 +528,15 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// GPU preview data from the same RGB proofing transform used by `process`.
+    pub fn proof_preview_tables(&self) -> Result<lx_cms::PreviewTables, lx_cms::Error> {
+        if (self.mode != ProfileMode::Softproof as i32 && self.mode != ProfileMode::Gamutcheck as i32)
+            || self.profile_type == ProfileType::Xyz as i32 || self.profile_type == ProfileType::Lab as i32 {
+            return Err(lx_cms::Error::UnsupportedPreview);
+        }
+        self.icc.as_ref().ok_or(lx_cms::Error::UnsupportedPreview)?.preview_tables()
+    }
+
     /// The three per-channel sentinels as `d->lut[k][0]` would hold them, so a caller can compare
     /// them without allocating the tables.
     pub fn lut_sentinels(&self) -> [f32; 3] {

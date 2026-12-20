@@ -1,0 +1,205 @@
+//! Display-referred Lab modules in the native linear Rec.2020 graph.
+
+use super::{
+    GpuError, GpuPipe, IMAGE, Stage, StagePipe, bind_n, build_stage_with_rounding, param_buffer,
+};
+use lx_op_filmicrgb::color::LIN_REC2020;
+use lx_op_shadhi::{Data, Params, commit};
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Pipelines {
+    convert: Option<StagePipe>,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Shadhi {
+    data: Data,
+    roi_scale: f32,
+    input_scale: f32,
+}
+
+#[derive(PartialEq)]
+pub(super) struct LocalContrast {
+    params: lx_op_bilat::Params,
+    roi_scale: f32,
+    input_scale: f32,
+}
+
+fn valid_scale(roi_scale: f32, input_scale: f32) -> bool {
+    roi_scale.is_finite() && roi_scale > 0.0 && input_scale.is_finite() && input_scale > 0.0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LabParams {
+    image: [u32; 4],
+    band: [u32; 4],
+    rows: [[f32; 4]; 3],
+}
+
+impl GpuPipe {
+    /// Enable, edit or disable the v5 Lab module on the current native mosaic.
+    pub fn set_native_shadhi(
+        &mut self,
+        params: Option<&Params>,
+        roi_scale: f32,
+        input_scale: f32,
+    ) -> Result<(), GpuError> {
+        let next = params.map(|params| Shadhi {
+            data: commit(params),
+            roi_scale,
+            input_scale,
+        });
+        if next.is_some() && !valid_scale(roi_scale, input_scale) {
+            return Err(GpuError::Message(
+                "invalid native Shadows and highlights scale".into(),
+            ));
+        }
+        let native = self
+            .native
+            .as_mut()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        if native.shadhi != next {
+            native.shadhi = next;
+            self.plan.touch(Stage::ShadowsHighlights);
+        }
+        Ok(())
+    }
+
+    /// Enable, edit or disable darktable's display-referred Local contrast.
+    pub fn set_native_local_contrast(
+        &mut self,
+        params: Option<&lx_op_bilat::Params>,
+        roi_scale: f32,
+        input_scale: f32,
+    ) -> Result<(), GpuError> {
+        if params.is_some() && !valid_scale(roi_scale, input_scale) {
+            return Err(GpuError::Message(
+                "invalid native Local contrast scale".into(),
+            ));
+        }
+        let next = params.copied().map(|params| LocalContrast {
+            params,
+            roi_scale,
+            input_scale,
+        });
+        let native = self
+            .native
+            .as_mut()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        if native.local_contrast != next {
+            native.local_contrast = next;
+            self.plan.touch(Stage::LocalContrast);
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_native_lab(
+        &mut self,
+        working: &wgpu::Buffer,
+        extent: [u32; 3],
+        shadhi: Option<&Shadhi>,
+        contrast: Option<&LocalContrast>,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(), GpuError> {
+        let bytes = working.size();
+        let mut lab = self.pooled("native Lab input", bytes);
+        let mut entry_time = self.native_lab_convert(working, &lab, extent, false);
+        if let Some(state) = shadhi {
+            let processed = self.shadhi_buffer(
+                &lab,
+                extent,
+                &state.data,
+                state.roi_scale,
+                state.input_scale,
+            );
+            self.pool.recycle(lab, bytes, IMAGE);
+            lab = processed?;
+            times.push((Stage::ShadowsHighlights, entry_time + self.last_twin_time));
+            entry_time = Duration::ZERO;
+        }
+        if let Some(state) = contrast {
+            let processed = self.local_contrast_buffer(
+                &lab,
+                extent,
+                &state.params,
+                state.input_scale,
+                state.roi_scale,
+            );
+            match processed {
+                Ok(processed) => {
+                    if processed != lab {
+                        self.pool.recycle(lab, bytes, IMAGE);
+                    }
+                    lab = processed;
+                }
+                Err(error) => {
+                    self.pool.recycle(lab, bytes, IMAGE);
+                    return Err(error);
+                }
+            }
+            times.push((Stage::LocalContrast, entry_time + self.last_twin_time));
+        }
+        let exit_time = self.native_lab_convert(&lab, working, extent, true);
+        self.pool.recycle(lab, bytes, IMAGE);
+        times.last_mut().expect("one Lab stage is enabled").1 += exit_time;
+        Ok(())
+    }
+
+    pub(super) fn native_lab_convert(
+        &mut self,
+        from: &wgpu::Buffer,
+        to: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        from_lab: bool,
+    ) -> Duration {
+        let stage = self
+            .native_lab
+            .convert
+            .get_or_insert_with(|| {
+                build_stage_with_rounding(
+                    &self.core.device,
+                    "native Lab conversion",
+                    include_str!("../native_lab.wgsl"),
+                    "convert",
+                    &[(0, true), (1, false), (2, true)],
+                    true,
+                )
+            })
+            .clone();
+        let params_buf = param_buffer(&self.core.device, "native Lab matrix", 80);
+        let group = bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf]);
+        let matrix = if from_lab {
+            LIN_REC2020.matrix_out
+        } else {
+            LIN_REC2020.matrix_in
+        };
+        let mut params = LabParams {
+            image: [width, height, stride, u32::from(from_lab)],
+            band: [0; 4],
+            rows: [matrix[0], matrix[1], matrix[2]],
+        };
+        let mut elapsed = Duration::ZERO;
+        let rows = (4_000_000 / width / 16).max(1) * 16;
+        for start in (0..height).step_by(rows as usize) {
+            let count = rows.min(height - start);
+            params.band = [start, count, 0, 0];
+            self.core
+                .queue
+                .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+            elapsed += self.time_encoder(|this, encoder| {
+                this.record(
+                    encoder,
+                    &stage.pipeline,
+                    &group,
+                    width.div_ceil(16),
+                    count.div_ceil(16),
+                    Some(0),
+                    Some(1),
+                );
+            });
+        }
+        elapsed
+    }
+}

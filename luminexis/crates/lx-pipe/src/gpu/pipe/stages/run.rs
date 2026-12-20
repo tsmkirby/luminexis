@@ -270,7 +270,7 @@ fn get_scaling(sigma: f32) -> f32 {
 
 fn ds_dim(n: u32, scaling: f32) -> u32 { (n as f32 / scaling) as i32 as u32 }
 
-fn bind_at(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, pairs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
+pub(in crate::gpu::pipe) fn bind_at(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, pairs: &[(u32, &wgpu::Buffer)]) -> wgpu::BindGroup {
     let entries: Vec<wgpu::BindGroupEntry> = pairs.iter().map(|(binding, buf)| wgpu::BindGroupEntry {
         binding: *binding,
         resource: buf.as_entire_binding(),

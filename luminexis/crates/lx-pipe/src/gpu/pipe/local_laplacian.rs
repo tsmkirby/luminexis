@@ -1,0 +1,358 @@
+//! Seven Gaussian pyramids for Local Laplacian contrast. Layer zero holds
+//! original lightness and the other six layers hold the remapped pyramids.
+
+use super::stages::run::bind_at;
+use super::{
+    GpuError, GpuPipe, IMAGE, StagePipe, build_stage_with_rounding, f32_from_bytes, param_buffer,
+    read_bytes,
+};
+use lx_op_bilat::{Mode, Params};
+use std::time::Duration;
+
+const SOURCE: &str = include_str!("../local_laplacian.wgsl");
+const LAYERS: u32 = 7;
+const BAND_POINTS: u32 = 4_000_000;
+
+#[derive(Default)]
+pub(super) struct Pipelines {
+    kernels: Option<Kernels>,
+}
+
+#[derive(Clone)]
+struct Kernels {
+    prepare: StagePipe,
+    vertical: StagePipe,
+    horizontal: StagePipe,
+    collapse: StagePipe,
+    output: StagePipe,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuParams {
+    image: [u32; 4],
+    shape: [u32; 4],
+    band: [u32; 4],
+    curve: [f32; 4],
+    gains: [f32; 4],
+}
+
+fn plane_bytes(w: u32, h: u32, layers: u32) -> u64 {
+    u64::from(w) * u64::from(h) * u64::from(layers) * 4
+}
+
+impl GpuPipe {
+    /// Evaluate Local contrast on Labx, initializing its preserved
+    /// fourth channel from the source.
+    pub fn eval_local_contrast(
+        &mut self,
+        input: &[f32],
+        w: u32,
+        h: u32,
+        params: &Params,
+        input_scale: f32,
+        roi_scale: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let (src, bytes) = self.upload_laplacian_input(input, w, h)?;
+        let dst = self.local_contrast_buffer(&src, [w, h, w], params, input_scale, roi_scale);
+        let result = dst.and_then(|dst| {
+            let result = read_bytes(&self.core, &dst, bytes).map(|v| f32_from_bytes(&v));
+            if dst != src {
+                self.pool.recycle(dst, bytes, IMAGE);
+            }
+            result
+        });
+        self.pool.recycle(src, bytes, IMAGE);
+        result
+    }
+
+    /// Time resident Local contrast compute after a single upload.
+    pub fn bench_local_contrast(
+        &mut self,
+        input: &[f32],
+        w: u32,
+        h: u32,
+        params: &Params,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        let (src, bytes) = self.upload_laplacian_input(input, w, h)?;
+        self.core.queue.submit([]);
+        self.core.wait();
+        let result = (0..repeats)
+            .map(|_| {
+                let dst = self.local_contrast_buffer(&src, [w, h, w], params, 1.0, 1.0)?;
+                if dst != src {
+                    self.pool.recycle(dst, bytes, IMAGE);
+                }
+                Ok(self.last_twin_time)
+            })
+            .collect();
+        self.pool.recycle(src, bytes, IMAGE);
+        result
+    }
+
+    fn upload_laplacian_input(
+        &mut self,
+        input: &[f32],
+        w: u32,
+        h: u32,
+    ) -> Result<(wgpu::Buffer, u64), GpuError> {
+        let bytes = plane_bytes(w, h, 4);
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if bytes == 0 || bytes > limit || input.len() as u64 * 4 != bytes {
+            return Err(GpuError::Message("invalid Local Laplacian image".into()));
+        }
+        let src = self.pooled("Local Laplacian input", bytes);
+        self.core
+            .queue
+            .write_buffer(&src, 0, bytemuck::cast_slice(input));
+        Ok((src, bytes))
+    }
+
+    pub(super) fn local_contrast_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        params: &Params,
+        input_scale: f32,
+        roi_scale: f32,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let bytes = plane_bytes(stride, height, 4);
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if width == 0
+            || height == 0
+            || width.max(height) > 8192
+            || stride < width
+            || bytes > limit
+            || src.size() < bytes
+        {
+            return Err(GpuError::Message(
+                "unsupported Local contrast GPU extent".into(),
+            ));
+        }
+        if params.mode == Mode::Bilateral {
+            return self.local_bilateral_buffer(
+                src,
+                [width, height, stride],
+                params,
+                input_scale,
+                roi_scale,
+            );
+        }
+        self.local_laplacian_buffer(src, [width, height, stride], params, bytes, limit)
+    }
+
+    fn local_laplacian_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        params: &Params,
+        bytes: u64,
+        limit: u64,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        self.last_twin_time = Duration::ZERO;
+        if width.min(height) < 4 {
+            return Ok(src.clone());
+        }
+
+        let levels = width.min(height).ilog2();
+        let pad = 1 << (levels - 1);
+        let mut dimensions = vec![(width, height)];
+        let (mut w, mut h) = (width + 2 * pad, height + 2 * pad);
+        for _ in 1..levels {
+            (w, h) = (w.div_ceil(2), h.div_ceil(2));
+            dimensions.push((w, h));
+        }
+        if plane_bytes(width, height, LAYERS) > limit
+            || dimensions.windows(2).any(|d| {
+                plane_bytes(d[0].0 + 1, d[1].1, LAYERS) > limit
+                    || plane_bytes(d[1].0, d[1].1, LAYERS) > limit
+            })
+        {
+            return Err(GpuError::Message(
+                "Local Laplacian pyramid exceeds GPU storage limit".into(),
+            ));
+        }
+
+        let kernels = self
+            .local_laplacian
+            .kernels
+            .get_or_insert_with(|| {
+                let device = &self.core.device;
+                let make = |label, entry, bindings: &[(u32, bool)]| {
+                    build_stage_with_rounding(device, label, SOURCE, entry, bindings, true)
+                };
+                let reduce = &[(1, true), (4, false), (6, true)];
+                Kernels {
+                    prepare: make(
+                        "Local Laplacian remap",
+                        "prepare",
+                        &[(0, true), (4, false), (6, true)],
+                    ),
+                    vertical: make("Local Laplacian vertical reduction", "vertical", reduce),
+                    horizontal: make("Local Laplacian horizontal reduction", "horizontal", reduce),
+                    collapse: make(
+                        "Local Laplacian collapse",
+                        "collapse_plane",
+                        &[(1, true), (2, true), (3, true), (4, false), (6, true)],
+                    ),
+                    output: make(
+                        "Local Laplacian output",
+                        "collapse_lab",
+                        &[
+                            (0, true),
+                            (1, true),
+                            (2, true),
+                            (3, true),
+                            (5, false),
+                            (6, true),
+                        ],
+                    ),
+                }
+            })
+            .clone();
+
+        let seed = self.pooled(
+            "Local Laplacian original and remaps",
+            plane_bytes(width, height, LAYERS),
+        );
+        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
+        let mut gpu = GpuParams {
+            image: [width, height, stride, pad],
+            shape: [0; 4],
+            band: [0; 4],
+            curve: [
+                params.sigma_r,
+                params.sigma_s,
+                params.detail,
+                params.midtone,
+            ],
+            gains: [
+                (1.0 / params.midtone) * 0.5,
+                (1.0 / (params.midtone * params.midtone)) * 17101950.0,
+                0.0,
+                0.0,
+            ],
+        };
+        self.laplacian_dispatch(
+            &kernels.prepare,
+            &[(0, src), (4, &seed)],
+            &param_buf,
+            &mut gpu,
+            [width, height, LAYERS, 0],
+        );
+        let mut pyramid = vec![seed];
+        for (level, pair) in dimensions.windows(2).enumerate() {
+            let (fw, fh) = pair[0];
+            let (ow, oh) = pair[1];
+            let temporary_size = plane_bytes(fw + 1, oh, LAYERS);
+            let vertical = self.pooled("Local Laplacian vertical scratch", temporary_size);
+            let reduced = self.pooled(
+                "Local Laplacian Gaussian level",
+                plane_bytes(ow, oh, LAYERS),
+            );
+            let halo = if level == 0 { pad } else { 0 };
+            gpu.shape = [fw, fh, ow, oh];
+            self.laplacian_dispatch(
+                &kernels.vertical,
+                &[(1, pyramid.last().unwrap()), (4, &vertical)],
+                &param_buf,
+                &mut gpu,
+                [fw + 1, oh, LAYERS, halo],
+            );
+            self.laplacian_dispatch(
+                &kernels.horizontal,
+                &[(1, &vertical), (4, &reduced)],
+                &param_buf,
+                &mut gpu,
+                [ow, oh, LAYERS, halo],
+            );
+            self.pool.recycle(vertical, temporary_size, IMAGE);
+            pyramid.push(reduced);
+        }
+
+        let mut reconstruction = None;
+        for level in (1..pyramid.len() - 1).rev() {
+            let (fw, fh) = dimensions[level];
+            let (cw, ch) = dimensions[level + 1];
+            let fine = &pyramid[level];
+            let coarse = &pyramid[level + 1];
+            let out = self.pooled(
+                "Local Laplacian reconstructed level",
+                plane_bytes(fw, fh, 1),
+            );
+            gpu.shape = [fw, fh, cw, ch];
+            self.laplacian_dispatch(
+                &kernels.collapse,
+                &[
+                    (1, fine),
+                    (2, coarse),
+                    (3, reconstruction.as_ref().unwrap_or(coarse)),
+                    (4, &out),
+                ],
+                &param_buf,
+                &mut gpu,
+                [fw, fh, 1, 0],
+            );
+            if let Some(previous) = reconstruction.replace(out) {
+                let size = previous.size();
+                self.pool.recycle(previous, size, IMAGE);
+            }
+        }
+        let out = self.pooled("Local Laplacian output Labx", bytes);
+        let (cw, ch) = dimensions[1];
+        gpu.shape = [width, height, cw, ch];
+        self.laplacian_dispatch(
+            &kernels.output,
+            &[
+                (0, src),
+                (1, &pyramid[0]),
+                (2, &pyramid[1]),
+                (3, reconstruction.as_ref().unwrap_or(&pyramid[1])),
+                (5, &out),
+            ],
+            &param_buf,
+            &mut gpu,
+            [width, height, 1, pad],
+        );
+        for buffer in pyramid.into_iter().chain(reconstruction) {
+            let size = buffer.size();
+            self.pool.recycle(buffer, size, IMAGE);
+        }
+        Ok(out)
+    }
+
+    fn laplacian_dispatch(
+        &mut self,
+        stage: &StagePipe,
+        buffers: &[(u32, &wgpu::Buffer)],
+        param_buf: &wgpu::Buffer,
+        params: &mut GpuParams,
+        [w, h, layers, pad]: [u32; 4],
+    ) {
+        let mut bindings = buffers.to_vec();
+        bindings.push((6, param_buf));
+        let group = bind_at(&self.core.device, &stage.layout, &bindings);
+        let columns = w.div_ceil(16);
+        let row_step = (BAND_POINTS / (w * layers) / 16).max(1) * 16;
+        for start in (0..h).step_by(row_step as usize) {
+            let count = row_step.min(h - start);
+            params.band = [start, count, columns * 16, pad];
+            self.core
+                .queue
+                .write_buffer(param_buf, 0, bytemuck::bytes_of(params));
+            let elapsed = self.time_encoder(|this, encoder| {
+                this.record(
+                    encoder,
+                    &stage.pipeline,
+                    &group,
+                    columns * layers,
+                    count.div_ceil(16),
+                    Some(0),
+                    Some(1),
+                );
+            });
+            self.last_twin_time += elapsed;
+        }
+    }
+}

@@ -35,7 +35,10 @@ pub(super) struct NativeInput {
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
+    pub(super) shadhi: Option<super::native_lab::Shadhi>,
+    pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
 }
+#[derive(Clone)]
 pub(super) struct NativeDisplay {
     pub(super) buf: wgpu::Buffer,
     pub(super) width: u32,
@@ -122,6 +125,8 @@ impl GpuPipe {
             xtrans: None,
             options,
             raw: None,
+            shadhi: None,
+            local_contrast: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -143,6 +148,10 @@ impl GpuPipe {
         if let Some(display) = self.native_display.take() {
             let size = display.buf.size();
             self.pool.recycle(display.buf, size, IMAGE);
+        }
+        if let Some(scaled) = self.native_scaled.take() {
+            let size = scaled.buf.size();
+            self.pool.recycle(scaled.buf, size, IMAGE);
         }
     }
     fn replace_graph_source(
@@ -176,13 +185,26 @@ impl GpuPipe {
         self.core.wait();
     }
     pub(super) fn run_native(&mut self) -> Result<RunReport, GpuError> {
-        if self.plan.take().is_empty() && self.native_display.is_some() {
+        let dirty = self.plan.take();
+        if dirty.is_empty() && self.native_display.is_some() {
             return Ok(RunReport {
                 stages: Vec::new(),
                 wall: Duration::ZERO,
                 gpu_total: None,
                 stage_gpu: Vec::new(),
             });
+        }
+        if dirty == [Stage::Display] {
+            if let Some(scaled) = self.native_scaled.clone() {
+                let started = Instant::now();
+                let gamma = self.native.as_ref().unwrap().options.gamma;
+                let mut times = Vec::new();
+                if let Err(error) = self.finish_native_display(&scaled, &gamma, &mut times) {
+                    self.plan.touch(Stage::ColorOut);
+                    return Err(error);
+                }
+                return Ok(self.native_report(vec![Stage::ColorOut, Stage::Gamma], started, times));
+            }
         }
         let native = self.native.take().expect("native source");
         self.native_running = true;
@@ -264,7 +286,8 @@ impl GpuPipe {
         self.restore_native_exposure();
         self.plan.take();
         self.plan.touch(Stage::ColorIn);
-        let report = self.run_graph()?;
+        let use_lab = native.shadhi.is_some() || native.local_contrast.is_some();
+        let report = self.run_graph(use_lab)?;
         times.extend(
             report
                 .stage_gpu
@@ -272,6 +295,11 @@ impl GpuPipe {
                 .filter(|(s, _)| *s != Stage::Display),
         );
         let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
+        if use_lab {
+            self.run_native_lab(&mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(), &mut times)?;
+            let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
+            times.extend(grade);
+        }
         let (ro, k) = native.options.finalscale.unwrap_or((
             Roi::new(0, 0, cw as i32, ch as i32, 1.0),
             Interpolator::Bilinear,
@@ -279,24 +307,16 @@ impl GpuPipe {
         let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
         let scaled = self.finalscale_buffer(&mapped, ri, ro, k, 4, cs)?;
         times.push((Stage::Finalscale, self.last_twin_time));
-        let (ow, oh) = (ro.width as u32, ro.height as u32);
-        let encoded = self.native_colorout_buffer(&scaled, ow, oh)?;
-        times.push((Stage::ColorOut, self.last_twin_time));
-        let display = self.gamma_buffer(&encoded, ow, oh, ow, &native.options.gamma, 255, true)?;
-        times.push((Stage::Gamma, self.last_twin_time));
-        let bytes = scaled.size();
-        self.pool.recycle(scaled, bytes, IMAGE);
-        let bytes = encoded.size();
-        self.pool.recycle(encoded, bytes, IMAGE);
-        if let Some(old) = self.native_display.take() {
-            let bytes = old.buf.size();
-            self.pool.recycle(old.buf, bytes, IMAGE);
+        let scaled = NativeDisplay { buf: scaled, width: ro.width as u32, height: ro.height as u32 };
+        if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
+            let size = scaled.buf.size();
+            self.pool.recycle(scaled.buf, size, IMAGE);
+            return Err(error);
         }
-        self.native_display = Some(NativeDisplay {
-            buf: display,
-            width: ow,
-            height: oh,
-        });
+        if let Some(old) = self.native_scaled.replace(scaled) {
+            let size = old.buf.size();
+            self.pool.recycle(old.buf, size, IMAGE);
+        }
         self.free_ping();
         let first = if native.raw.is_some() {
             Stage::RawPrepare
@@ -307,19 +327,37 @@ impl GpuPipe {
             .into_iter()
             .filter(|s| *s >= first && *s <= Stage::Gamma)
             .collect();
-        let gpu_total = self
-            .core
-            .timestamps
-            .then(|| times.iter().map(|(_, d)| *d).sum());
+        Ok(self.native_report(stages, started, times))
+    }
+
+    fn native_report(&self, stages: Vec<Stage>, started: Instant, mut times: Vec<(Stage, Duration)>) -> RunReport {
+        let gpu_total = self.core.timestamps.then(|| times.iter().map(|(_, d)| *d).sum());
         if !self.core.timestamps {
             times.clear();
         }
-        Ok(RunReport {
+        RunReport {
             stages,
             wall: started.elapsed(),
             gpu_total,
             stage_gpu: times,
-        })
+        }
+    }
+
+    fn finish_native_display(&mut self, scaled: &NativeDisplay, gamma: &lx_op_gamma::Ctx,
+        times: &mut Vec<(Stage, Duration)>) -> Result<(), GpuError> {
+        let (w, h) = (scaled.width, scaled.height);
+        let encoded = self.native_colorout_buffer(&scaled.buf, w, h)?;
+        times.push((Stage::ColorOut, self.last_twin_time));
+        let display = self.gamma_buffer(&encoded, w, h, w, gamma, 255, true);
+        let size = encoded.size();
+        self.pool.recycle(encoded, size, IMAGE);
+        let display = display?;
+        times.push((Stage::Gamma, self.last_twin_time));
+        if let Some(old) = self.native_display.replace(NativeDisplay { buf: display, width: w, height: h }) {
+            let size = old.buf.size();
+            self.pool.recycle(old.buf, size, IMAGE);
+        }
+        Ok(())
     }
     fn native_colorout_buffer(
         &mut self,
@@ -327,6 +365,9 @@ impl GpuPipe {
         w: u32,
         h: u32,
     ) -> Result<wgpu::Buffer, GpuError> {
+        if let Some(out) = self.native_proof_buffer(src, w, h) {
+            return Ok(out);
+        }
         let pipe = self
             .native_colorout
             .get_or_insert_with(|| {
