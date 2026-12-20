@@ -26,12 +26,16 @@ lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
 lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
 lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
 lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
+lx-op-crop = { path = "../../../ports/lx-op-crop" }
+lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
+lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
-
 [dev-dependencies]
+lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }
+lx-op-flip = { path = "../../../ports/lx-op-flip" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }

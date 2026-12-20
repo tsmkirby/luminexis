@@ -11,6 +11,12 @@
 
 mod cmte;
 mod rawside;
+mod geometry;
+mod gamma;
+mod finalscale;
+mod rcd;
+mod native;
+pub use native::NativeOptions;
 
 pub use rawside::RawBench;
 mod stages;
@@ -247,6 +253,15 @@ pub struct GpuPipe {
     filmic_pipelines: [Option<StagePipe>; 2],
     filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
+    geometry: Option<StagePipe>,
+    gamma: Option<StagePipe>,
+    finalscale: Option<StagePipe>,
+    rcd: Option<(StagePipe, StagePipe)>,
+    last_twin_time: Duration,
+    native: Option<native::NativeInput>,
+    native_display: Option<native::NativeDisplay>,
+    native_running: bool,
+    native_colorout: Option<StagePipe>,
     cmte: cmte::CmTe,
     tone_scratch: Option<cmte::ToneScratch>,
     luma_cut: f32,
@@ -374,6 +389,15 @@ impl GpuPipe {
             filmic_pipelines: [None,None],
             filmic_recon: None,
             raw,
+            geometry: None,
+            gamma: None,
+            finalscale: None,
+            rcd: None,
+            last_twin_time: Duration::ZERO,
+            native: None,
+            native_display: None,
+            native_running: false,
+            native_colorout: None,
             cmte,
             tone_scratch: None,
             luma_cut: luma_cut(),
@@ -402,11 +426,11 @@ impl GpuPipe {
     }
 
     pub fn width(&self) -> u32 {
-        self.width
+        self.native_display.as_ref().map_or(self.width, |display| display.width)
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.native_display.as_ref().map_or(self.height, |display| display.height)
     }
 
     pub fn upload_image(&mut self, image: &ImageF32) -> Result<(), GpuError> {
@@ -427,6 +451,7 @@ impl GpuPipe {
             return Err(GpuError::Message("mapped image must be RGBA".into()));
         }
         rgba_bytes(&image.data, image.w, image.h)?;
+        self.clear_native();
         self.ensure_images(image.w, image.h)?;
         self.disable_filmic();
         self.twins.live[stages::LIVE_AGX] = false;
@@ -456,6 +481,7 @@ impl GpuPipe {
         if width == 0 || height == 0 {
             return Err(GpuError::Message("empty working image".into()));
         }
+        self.clear_native();
         self.ensure_images(width, height)?;
         self.alloc_source_if_missing()?;
         let padded = super::layout::pad_rows(rgba, width, height, self.stride);
@@ -497,6 +523,11 @@ impl GpuPipe {
 
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
+        if self.native.is_some() { return self.run_native(); }
+        self.run_graph()
+    }
+
+    fn run_graph(&mut self) -> Result<RunReport, GpuError> {
         if self.images.is_none() {
             return Err(GpuError::Message("upload a working image before running".into()));
         }
@@ -569,7 +600,7 @@ impl GpuPipe {
             // guided-filter scratch or run colorequal's defaults over a
             // working image that already includes that module.
             if self.twins.live[stages::LIVE_CE] {
-                self.park_source();
+                if !self.native_running { self.park_source(); }
                 self.alloc_ce()?;
                 let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
                 wall += part;
@@ -590,11 +621,13 @@ impl GpuPipe {
         }
         if clobber {
             self.restore_source()?;
-            let (part, _) = self.submit(&[Stage::Exposure], &[])?;
-            wall += part;
+            if self.native_running { self.restore_native_exposure(); } else {
+                let (part, _) = self.submit(&[Stage::Exposure], &[])?;
+                wall += part;
+            }
         }
         // Keep the tail allocation warm across active wheel edits.
-        if self.grade.is_identity() {
+        if self.grade.is_identity() && !self.native_running {
             self.free_ping();
         }
         self.finish_cmte();
@@ -763,8 +796,7 @@ impl GpuPipe {
     /// Snapshot the packed display into a GPU-only texture owned by the caller.
     /// A fresh texture keeps earlier frames immutable while subsequent edits run.
     pub fn display_texture(&self) -> Result<wgpu::Texture, GpuError> {
-        let display = self.images.as_ref().and_then(|images| images.display.as_ref())
-            .ok_or_else(|| GpuError::Message("display output is not resident".into()))?;
+        let (display, width, height) = self.display_plane()?;
         let device = &self.core.device;
         let pipeline = self.presentation_pipeline.get_or_init(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -782,7 +814,7 @@ impl GpuPipe {
         });
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("photo canvas"),
-            size: wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -804,13 +836,19 @@ impl GpuPipe {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
         self.core.queue.submit([encoder.finish()]);
         Ok(texture)
     }
 
+    fn display_plane(&self) -> Result<(&wgpu::Buffer,u32,u32),GpuError> {
+        if let Some(display)=&self.native_display { return Ok((&display.buf,display.width,display.height)); }
+        let display=self.images.as_ref().and_then(|images|images.display.as_ref()).ok_or_else(||GpuError::Message("display output is not resident".into()))?;
+        Ok((display,self.width,self.height))
+    }
     pub fn read_display(&self) -> Result<Vec<u8>, GpuError> {
+        if let Some(display)=&self.native_display { return read_bytes(&self.core,&display.buf,display.buf.size()); }
         let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
         let Some(display) = images.display.as_ref() else {
             return Err(GpuError::Message("display output is not resident".into()));
@@ -820,7 +858,7 @@ impl GpuPipe {
 
     /// Copy the packed display directly into the caller's pixel buffer.
     pub fn read_display_into(&mut self, out: &mut [u8]) -> Result<(), GpuError> {
-        if self.images.as_ref().is_none_or(|images| out.len() as u64 != images.u8_bytes) {
+        if self.display_plane().is_err() || self.display_plane().is_ok_and(|(buffer,_,_)|buffer.size()!=out.len() as u64) {
             return Err(GpuError::Message("display readback size mismatch".into()));
         }
         self.with_display_readback(|view| out.copy_from_slice(view))
@@ -829,18 +867,20 @@ impl GpuPipe {
     /// Consume the mapped RGBA8 pixels before unmapping the reusable staging
     /// buffer. A caller can construct its own pixel buffer in one allocation.
     pub fn with_display_readback<T>(&mut self, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
-        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
-        let display = images.display.as_ref().ok_or_else(|| GpuError::Message("display output is not resident".into()))?;
-        let bytes = images.u8_bytes;
+        let (display,_,_)=self.display_plane()?;
+        let display=display.clone();
+        let bytes=display.size();
         if self.display_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
             self.display_readback = Some(readback_buffer(&self.core, bytes));
         }
         let staging = self.display_readback.as_ref().unwrap();
-        copy_readback(&self.core, display, staging, bytes, copy)
+        copy_readback(&self.core, &display, staging, bytes, copy)
     }
 
     pub fn memory(&self) -> GpuMemory {
-        let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0) + self.raw.graph_bytes();
+        let image_bytes = self.images.as_ref().map(Images::held_bytes).unwrap_or(0) + self.raw.graph_bytes()
+            + self.native.as_ref().map_or(0, |native| native.mosaic.size())
+            + self.native_display.as_ref().map_or(0, |display| display.buf.size());
         GpuMemory {
             image_bytes,
             auxiliary_bytes: self.aux_bytes + self.display_readback.as_ref().map_or(0, |b| b.size()) + self.filmic.as_ref().map_or(0, |f| f.params.size()+f.trc.size())
@@ -1095,7 +1135,7 @@ impl GpuPipe {
             return;
         }
         if stage == Stage::Exposure {
-            let prefix = self.exposure_source();
+            let prefix = if self.native_running { None } else { self.exposure_source() };
             let images = self.images.as_ref().expect("frame");
             let source = prefix.unwrap_or_else(|| images.source.as_ref().expect("working image").clone());
             let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
@@ -1157,9 +1197,11 @@ impl GpuPipe {
             if self.twins.encode_base_fusion(&self.core.device,encoder,&images.exposure,images.base.as_ref().expect("basecurve output"),self.width,self.height,self.stride,
                 begin.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i)),end.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i))) { return; }
         }
+        if stage == Stage::Display && self.native_running { self.stamp_noop(encoder, begin, end); return; }
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Grade => unreachable!(),
+            Stage::Demosaic | Stage::Flip | Stage::Crop | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),

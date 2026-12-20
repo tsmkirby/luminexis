@@ -979,6 +979,14 @@ impl super::GpuPipe {
     }
 
     pub fn set_rawprepare(&mut self, data: &RpData, channels: usize, ctx: &RpCtx<'_>) -> Result<(), GpuError> {
+        if let Some(native)=self.native.as_mut() {
+            let raw=native.raw.as_mut().ok_or_else(|| GpuError::Message("rawprepare edit requires the native RAW source".into()))?;
+            if channels!=1 || raw.crop!=data.crop { return Err(GpuError::Message("rawprepare geometry change requires a new RAW call".into())); }
+            let (params,gain)=pack_rawprepare(data,&raw.call,1,raw.call.height,ctx,(native.mosaic.size()/4) as usize);
+            raw.params=params; raw.gain=gain;
+            self.plan.touch(Stage::RawPrepare);
+            return Ok(());
+        }
         self.require_f64("rawprepare")?;
         if channels == 0 || channels > 4 {
             return Err(GpuError::Message(format!("rawprepare channels {channels} are not 1..=4")));
@@ -997,6 +1005,13 @@ impl super::GpuPipe {
     }
 
     pub fn set_temperature(&mut self, data: &TpData, filters: u32) -> Result<(), GpuError> {
+        if let Some(native) = self.native.as_mut() {
+            let raw = native.raw.as_mut().ok_or_else(|| GpuError::Message("temperature edit requires the native RAW source".into()))?;
+            if native.filters != filters { return Err(GpuError::Message("temperature CFA differs from native source".into())); }
+            raw.temperature = *data;
+            self.plan.touch(Stage::Temperature);
+            return Ok(());
+        }
         let xt = [0u32; 36];
         let key = hash_f32(&data.coeffs) ^ u64::from(filters);
         self.raw.tp_state = Some(TpState { coeffs: data.coeffs, filters, xt });
@@ -1007,6 +1022,17 @@ impl super::GpuPipe {
     }
 
     pub fn set_highlights(&mut self, data: &HlData, ctx: &HlCtx) -> Result<(), GpuError> {
+        if self.native.is_some() {
+            let geom = classify_highlights(data,ctx)?;
+            if !geom.passthru && matches!(geom.reconstruction,mode::LAPLACIAN | mode::SEGMENTS) { return Err(GpuError::Message("native RAW requires a fully GPU highlights mode".into())); }
+            let native = self.native.as_mut().unwrap();
+            if native.filters != ctx.filters { return Err(GpuError::Message("highlights CFA differs from native source".into())); }
+            let raw = native.raw.as_mut().ok_or_else(|| GpuError::Message("highlights edit requires the native RAW source".into()))?;
+            raw.highlights=geom;
+            native.scaler=ctx.processed_maximum[..3].iter().copied().fold(1.0f32,f32::max);
+            self.plan.touch(Stage::Highlights);
+            return Ok(());
+        }
         let geom = classify_highlights(data, ctx)?;
         if geom.reconstruction != mode::CLIP {
             self.require_f64("highlights")?;
@@ -2428,4 +2454,79 @@ fn colorin_zeros() -> CinParams {
     let mut params = CinParams::zeroed();
     params.mode = 3;
     params
+}
+
+/// Committed raw-side uniforms for a native Bayer source. The original raw
+/// buffer remains resident and this state is replayed before demosaicing.
+pub(super) struct NativeRawState {
+    call: Call,
+    crop: [u32;4],
+    params: RpParams,
+    gain: Vec<f32>,
+    temperature: TpData,
+    highlights: HlGeom,
+}
+
+impl super::GpuPipe {
+    /// Upload a linearized integer RAW mosaic (u16 values converted exactly to
+    /// f32), with the rawprepare call describing its actual packed input and
+    /// output geometry. Bayer filters are the post-rawprepare pattern.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_native_raw(
+        &mut self, input: &[f32], data: &RpData, call: &Call, ctx: &RpCtx<'_>,
+        temperature: &TpData, highlights: &HlData, highlights_ctx: &HlCtx,
+        scaler: f32, options: super::NativeOptions,
+    ) -> Result<(),GpuError> {
+        self.require_f64("rawprepare")?;
+        let rows=readable_rows(call,input.len(),1).min(call.height);
+        let width=call.width as u32; let height=rows as u32;
+        let filters=highlights_ctx.filters;
+        if width==0 || height==0 || !super::rcd::standard_bayer(filters) || !scaler.is_finite() || scaler<=0.0 || rows!=call.height {
+            return Err(GpuError::Message("invalid native rawprepare geometry or Bayer context".into()));
+        }
+        let geom=classify_highlights(highlights,highlights_ctx)?;
+        if !geom.passthru && matches!(geom.reconstruction,mode::LAPLACIAN | mode::SEGMENTS) {
+            return Err(GpuError::Message("native RAW requires a fully GPU highlights mode".into()));
+        }
+        let (params,gain)=pack_rawprepare(data,call,1,rows,ctx,input.len());
+        let bytes=align_up(input.len() as u64*4,16);
+        let limit=u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if bytes>limit || u64::from(width)*u64::from(height)*16>limit { return Err(GpuError::Message("native RAW exceeds storage binding limit".into())); }
+        let src=self.pooled("native RAW source",bytes);
+        self.core.queue.write_buffer(&src,0,bytemuck::cast_slice(input));
+        self.install_native_mosaic(src,width,height,filters,scaler,options);
+        self.native.as_mut().unwrap().raw=Some(NativeRawState {call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom});
+        self.plan.touch(Stage::RawPrepare);
+        self.uploads+=1;
+        Ok(())
+    }
+    pub(super) fn native_raw_prefix(&mut self,src:&wgpu::Buffer,state:&NativeRawState,filters:u32) -> Result<(wgpu::Buffer,Vec<(Stage,Duration)>),GpuError> {
+        let width=state.params.width; let height=state.params.height;
+        let bytes=align_up(u64::from(width)*u64::from(height)*4,16);
+        let a=self.pooled("native rawprepare",bytes); let b=self.pooled("native temperature",bytes);
+        self.ensure_gain(&state.gain);
+        self.core.queue.write_buffer(&self.raw.rp_params,0,bytemuck::bytes_of(&state.params));
+        let pipe=self.raw.rp.clone();
+        let group=bind_n(&self.core.device,&pipe.layout,&[src,&a,&self.raw.rp_params,&self.raw.gain]);
+        let (nx,ny)=grid32(width,height);
+        let t1=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let tp=tp_params(width,height,width,0,[0,0],filters,state.temperature.coeffs);
+        self.core.queue.write_buffer(&self.raw.tp_params,0,bytemuck::bytes_of(&tp));
+        let pipe=self.raw.tp.clone();
+        let group=bind_n(&self.core.device,&pipe.layout,&[&a,&b,&self.raw.tp_params,&self.raw.xt]);
+        let t2=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let geom=&state.highlights;
+        self.set_highlights_profiling(true);
+        if matches!(geom.reconstruction,mode::LCH | mode::INPAINT) {
+            self.dispatch_highlights_modes(&b,&a,geom,width,height,width,height);
+        } else {
+            let mask=if geom.opposed { self.pooled("native highlights mask",self.hl_eval_mask_bytes(width,height,geom.linear)) } else { self.raw.dummy.clone() };
+            self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,width,height,width,0,0,0,0,None,None);
+            if geom.opposed { let size=mask.size(); self.pool.recycle(mask,size,IMAGE); }
+        }
+        let t3=self.highlights_gpu_time().unwrap_or(Duration::ZERO);
+        self.set_highlights_profiling(false);
+        self.pool.recycle(b,bytes,IMAGE);
+        Ok((a,vec![(Stage::RawPrepare,t1),(Stage::Temperature,t2),(Stage::Highlights,t3)]))
+    }
 }

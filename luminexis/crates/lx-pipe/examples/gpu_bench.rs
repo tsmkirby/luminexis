@@ -20,6 +20,7 @@ const CORPUS: &[(&str, &str)] = &[
     ("z6_2", r"C:\Dev\LUMINEXIS\bench\work\corpus\z62.nef"),
     ("leica_m10", r"C:\Dev\LUMINEXIS\bench\work\corpus\leica.dng"),
     ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
+    ("sony_a7r5", r"C:\Dev\LUMINEXIS_data\corpus\sony\Sony_-_ILCE-7RM5_-_14bit_14bit_compressed_(3_2).ARW"),
 ];
 
 mod highlights_timing;
@@ -137,6 +138,7 @@ fn main() {
             }
             pipe.disable_toneequal();
             pipe.run().unwrap();
+            if label == "full" && matches!(*name, "leica_m10" | "sony_a7r5") { bench_p471(&mut pipe, &image); }
             let peak = pipe.memory();
             pipe.reclaim_idle();
             let steady = pipe.memory();
@@ -309,4 +311,31 @@ fn exposure(ev: f32) -> ExposureData {
 
 fn sigmoid(contrast: f32) -> lx_op_sigmoid::Data {
     commit_params(&SigmoidParams { middle_grey_contrast: contrast, ..SigmoidParams::default() })
+}
+
+// P4-71 timestamps exclude uploads and readback. RCD uses a deterministic
+// CFA field at the same resolution; the actual RAW gate is geometry_twin.rs.
+fn bench_p471(pipe: &mut GpuPipe, image: &ImageF32) {
+    use lx_op_finalscale::{Interpolator,Roi,Sampling};
+    let (w,h)=(image.w,image.h);
+    let mut time=|label:&str, f:&mut dyn FnMut(&mut GpuPipe)| {
+        let mut samples=Vec::new();
+        for run in 0..4 {
+            f(pipe);
+            if run!=0 { samples.push(ms(pipe.last_twin_time())); }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("  {label} p50 {:.3} ms",samples[1]);
+        pipe.reclaim_idle();
+    };
+    time("flip o5",&mut |p| { p.eval_flip(&image.data,w,h,4,5).unwrap(); });
+    let ri=lx_op_crop::Roi::new(0,0,w as i32,h as i32);
+    let ro=lx_op_crop::Roi::new(0,0,(w*3/4) as i32,(h*3/4) as i32);
+    time("crop .75 axes",&mut |p| { p.eval_crop(&image.data,ri,ro,4).unwrap(); });
+    time("gamma",&mut |p| { p.eval_gamma(&image.data,w,h,&lx_op_gamma::Ctx::default(),255).unwrap(); });
+    let ri=Roi::new(0,0,w as i32,h as i32,1.0);
+    let ro=Roi::new(0,0,(w/2) as i32,(h/2) as i32,0.5);
+    for k in Interpolator::ALL { time(&format!("finalscale {}",k.name()),&mut |p| { p.eval_finalscale(&image.data,ri,ro,k,Sampling::Export,4).unwrap(); }); }
+    let mosaic:Vec<f32>=(0..u64::from(w)*u64::from(h)).map(|i|((i*2654435761)%10007) as f32/10007.0).collect();
+    time("demosaic RCD",&mut |p| { p.eval_rcd(&mosaic,w,h,0x94949494,1.0).unwrap(); });
 }
