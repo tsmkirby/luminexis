@@ -155,8 +155,10 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     h.ui.invoke_grade_reset(0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     assert!(same_edit(&h.ctrl.state(), &original_edit));
-    let second = lx_app::data_dir().join("roll-second.nef");
-    std::fs::copy(raw, &second).unwrap();
+    // A fresh path per run: saved edit history would otherwise restore an
+    // earlier run's edit for a fixed file name.
+    let second_fixture = common::CopiedRaw::new(raw);
+    let second = second_fixture.path().to_owned();
     h.ctrl.load(&second);
     h.wait(WAIT, |h| h.ctrl.is_loaded() && h.ctrl.settled())
         .unwrap();
