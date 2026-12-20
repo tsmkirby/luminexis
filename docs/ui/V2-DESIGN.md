@@ -307,16 +307,17 @@ The advice is solved, not searched.
    highlights handles together with **Balance and Blending**, all solved jointly as one "ideal" grade.
    - Offsets are close to linear around the current edit, so they are a weighted least-squares solve.
    - Balance and Blending change the zone weights non-linearly and are solved by an outer search or a Newton step.
-   - The solve is constrained by skin protection, neutral preservation and sensible limits **for the optimal result
-     only**.
+   - The optimal result (100%) is constrained by **skin protection only** (owner, 2026-12-20) and the sanity limits.
+     **Neutrals are not protected**: grading with the wheels tints greys by definition, and a neutral limit forced the
+     "optimal" grade to no change at all.
 3. **Verification:** the result is verified on the real render, with one or two refinement steps if needed.
 4. **What the card shows:** the ideal fit, the fit the grade can reach, and the current fit.
 5. **Amount** (owner, 2026-12-20):
-   - **0-100%** scales from no change to the **optimal** grade: the best fit that keeps skin and neutrals protected.
+   - **0-100%** scales from no change to the **optimal** grade: the best fit that keeps skin protected.
    - **100-200%** continues past those protections towards the **unconstrained best fit**. At 200% the solve ignores
-     skin and neutral constraints and keeps only the sanity limits. It always moves towards a better colour fit, at the
-     cost of skin and neutrality, because there are plenty of artistic reasons to push beyond neutral.
-   - Past 100%, the slider and card make it visible that skin and neutrals are no longer protected, for example with a
+     skin protection too and keeps only the sanity limits. Every step past 100% must raise the ChromaScope fit
+     (optimise and check the score itself, not only the distance to the target).
+   - Past 100%, the slider and card make it visible that skin is no longer protected, for example with a
      subtle marker at 100% and a short note. They do not block it.
 
 6. **Recompute on upstream edits** (owner, 2026-12-20):
