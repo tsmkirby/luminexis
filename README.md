@@ -57,8 +57,15 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 - **Keyboard-first culling:** rate, pick, reject and label with single keys, and jump to the next unrated photo.
 - **Colour Constellation:** your catalogue arranged by colour, to find harmonious sets and outliers.
 - **Built for large libraries:** filtering and navigation stay instant at 50,000 photos.
-- **Coming next:** a filter strip with live counts, multi-select, and batch remove-from-library or
-  delete-to-Recycle-Bin.
+- **Filters:** a filter strip with live counts by rating, flag, label, camera, lens, date, ISO, aperture, shutter, focal
+  length, file kind and more.
+  - Combine and exclude filters, or type them (`iso>=3200`). Matching updates in a few milliseconds even at 50,000
+    photos.
+  - Save filters, and reopen recent ones.
+- **Batch culling:** select many photos, then remove them from the library (undoable) or move them to the Recycle Bin.
+  A confirmation dialog lists the count, size, folders and any RAW+JPEG companions.
+- **Existing ratings kept:** ratings, labels and keywords already in XMP files are read at import, and the XMP files
+  are never changed.
 
 ![The Library's Time River with burst decks and the culling keys](docs/readme/library-river.png)
 
@@ -127,7 +134,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **Soft proofing:** a GPU preview path for interactive soft proofing.
 - **Grading strength:** an Amount slider on colour advice, plus Blending and Balance on the grade.
 - **Canvas zoom and pan:** smooth zoom toward the pointer, with a Navigator.
-- **Library:** filters and batch actions.
 
 **Next:**
 - **More modules:** X-Trans demosaic for Fujifilm, then denoise, lens correction, shadows and highlights, local
