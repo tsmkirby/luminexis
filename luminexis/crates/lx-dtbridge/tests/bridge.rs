@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Instant;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const LEICA: &str = r"C:\Users\tsmki\AppData\Local\Temp\claude\ff880137324c2f54\b3604184-b6e5-4642-8a0b-9a7b4f1e0e71\scratchpad\raw_dl\leica_m10.dng";
+const LEICA: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\corpus\leica.dng");
 const NIKON_ADS: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF"; // corpus repaired: files no longer live in an NTFS alternate stream
 const NIKON_DIR: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon";
 const NIKON_HASH: &str = "f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665";
@@ -296,7 +296,7 @@ fn fixture_hashes_unchanged_after_load() {
     let id_n = engine().load(&dest).unwrap_or_else(|e| panic!("load nikon: {e}"));
     let _ = engine().render(id_l, RenderSize::Fit(64, 64)).unwrap();
     let _ = engine().render(id_n, RenderSize::Fit(64, 64)).unwrap();
-    assert!(cache_contains("leica_m10.dng"), "engine did not copy the Leica file into the cache");
+    assert!(cache_contains("leica.dng"), "engine did not copy the Leica file into the cache");
     assert!(cache_contains("nikon_d750_hash.nef"), "engine did not copy the Nikon file into the cache");
     drop(leica);
     drop(nikon);

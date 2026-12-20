@@ -38,6 +38,15 @@ pub struct Headless {
     size: (u32, u32),
 }
 
+// Slint retains a shown component. Its callbacks own the controller, so
+// release that reference before dropping our handles to let Worker::drop
+// join the renderer and shut down darktable before the test process exits.
+impl Drop for Headless {
+    fn drop(&mut self) {
+        let _ = self.ui.hide();
+    }
+}
+
 impl Headless {
     /// Must be called once per process, on the thread that will drive the UI.
     pub fn new() -> Result<Self, String> { Self::new_at(W, H) }
@@ -152,6 +161,12 @@ impl Platform for GpuPlatform {
         Ok(self.0.clone())
     }
 }
+impl Drop for GpuHeadless {
+    fn drop(&mut self) {
+        let _ = self.ui.hide();
+    }
+}
+
 impl GpuHeadless {
     /// Explicit benchmark harness. Like Headless, this creates no OS window.
     pub fn new() -> Result<Self, String> {

@@ -253,6 +253,8 @@ pub struct PreparedRuntime {
 impl Engine {
     /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
     /// Imports are copied under `cache_dir` before darktable sees them.
+    /// While an engine is starting, running or shutting down, another start
+    /// returns an error. Clone the existing engine to share it.
     pub fn start(
         runtime_dir: impl AsRef<Path>,
         config_dir: impl AsRef<Path>,
@@ -491,6 +493,22 @@ fn engine_main(
     rx: Receiver<Req>,
     ready: Sender<Result<(), Error>>,
 ) {
+    // The shim mutates static argv and darktable globals before setting
+    // g_inited. Claim ownership before opening the bridge DLL and keep it through Bridge
+    // drop (dt_cleanup + FreeLibrary), including early returns and unwinding.
+    // Waiting here would deadlock callers that already hold an Engine.
+    static OWNER: Mutex<()> = Mutex::new(());
+    let _owner = match OWNER.try_lock() {
+        Ok(owner) => owner,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _ = ready.send(Err(Error::Message("darktable engine already active".into())));
+            return;
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            let _ = ready.send(Err(Error::Message("darktable engine previously panicked".into())));
+            return;
+        }
+    };
     let mut bridge = match Bridge::open(&dll) {
         Ok(b) => b,
         Err(e) => {
