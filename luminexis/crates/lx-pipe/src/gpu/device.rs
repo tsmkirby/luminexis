@@ -275,6 +275,11 @@ fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
         .enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
         .into_iter()
         .collect();
+    // LX_GPU_ADAPTER=warp selects a CPU (software) adapter such as DX12 WARP, so new
+    // shaders can be tested without any risk of hanging or resetting the real GPU.
+    if std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp")) {
+        return adapters.into_iter().find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu);
+    }
     let discrete = adapters.iter().find(|adapter| adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu);
     discrete.cloned().or_else(|| {
         adapters.into_iter().find(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
