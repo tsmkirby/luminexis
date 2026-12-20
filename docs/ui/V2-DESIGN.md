@@ -262,3 +262,36 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
      high means smooth transitions). It maps onto `lx-grade`'s zone crossover widths, keeping the partition of unity.
    - **Balance (−100…+100):** shifts the split between shadows and highlights. It maps onto `lx-grade`'s zone pivots.
    - The defaults reproduce the current `lx-grade` exactly (identity unchanged).
+
+## Canvas zoom and pan (2026-12-20)
+
+- **Zoom:**
+  - The **mouse wheel over the photo** zooms **smoothly toward the pointer**: the point under the cursor stays under
+    the cursor.
+  - The range runs from **Fit** to **1600%**, with gentle snaps at Fit, 100% and 200%.
+  - A **trackpad pinch** zooms the same way.
+  - The current zoom shows in a small readout (for example "100%"). Clicking it offers Fit, Fill, 100% and 200%.
+- **Keys:**
+  - **Ctrl+0** fits the photo.
+  - **Ctrl+1** goes to 100%.
+  - **Ctrl+= / Ctrl+-** zoom in or out by steps.
+  - **Z stays the Loupe** (hold) and Shift+Z its toggle, so zoom has no single-letter key.
+- **Pan:** plain drag on the photo stays **touch editing**, so panning uses:
+  - **Space + drag** (the hand; the cursor changes while Space is held);
+  - **trackpad two-finger scroll**. A precision-touchpad scroll (pixel deltas or phased input) pans, while a notched
+    mouse wheel zooms;
+  - a **Navigator mini-map**: a small overview of the whole photo, shown while zoomed beyond Fit. The visible area is
+    a draggable rectangle, and clicking elsewhere on the map jumps there. It sits inside the stage and never covers
+    the side panels or the strips. It hides at Fit.
+- **Rendering:**
+  - Every zoom level shows the **real render at that scale**, never an upscaled Fit image.
+  - At and above 100% the view comes from the GPU-resident full-resolution frame (ADR-003, no CPU copy). Between Fit
+    and 100% it is resampled from it with high quality.
+  - While waiting for the full-resolution render, nothing fakes detail; the real render appears as soon as it is
+    ready.
+  - Zooming and panning must feel instant: one display frame per wheel step or pointer move.
+- **Interplay:**
+  - Touch editing, hover markers, the Loupe (still 100% of the image pixel under the pointer), before/after, clipping
+    and the Range overlay all work at any zoom.
+  - Zoom and position persist per photo within a session.
+  - Reduced motion is respected (no animated zoom).
