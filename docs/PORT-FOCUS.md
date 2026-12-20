@@ -28,8 +28,8 @@ Small owner-requested UI fixes are the exception.
 | colorbalancergb, rgbcurve, colorequal | exact | ✔ | ✔ | ✔ (colorequal 87.6 vs 297 ms) | **parity** |
 | Filmic rgb, Base curve, toneequal | exact | ✔ | ✔ | ✔ | **parity** |
 | highlights (all modes) | exact | ✔ | ✔ | ✔ at clip 0.5; ❓ opposed at default threshold (4.6 vs 14.8 ms in two benches; dt 9 ms) | re-measure opposed like-for-like |
-| RCD demosaic | exact | ✔ | — | ✔ CPU 38.5 vs 43 ms | GPU twin |
-| flip, crop, gamma, finalscale | exact | ✔ | — | measure | GPU twins |
+| RCD demosaic | exact | ✔ | ✔ bit-exact | ✔ GPU 19.3 ms (M10), 17.7 (61 MP) vs 43 ms | **parity** |
+| flip, crop, gamma, finalscale | exact | ✔ | ✔ bit-exact | ✔ flip 0.9, crop 0.5 vs 17 / 11 ms; finalscale Lanczos3 61 MP 36.9 vs 9 ms ✘; gamma 61 MP 22 ms outlier | finalscale L3 speed |
 | X-Trans demosaic (Markesteijn) | not ported | — | — | — | needed for the Fujifilm X-T5 corpus file |
 
 ## AI denoise: in port scope (owner, 2026-12-15)
