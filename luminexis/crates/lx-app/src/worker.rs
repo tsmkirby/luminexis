@@ -125,13 +125,13 @@ pub enum Msg {
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
     Loaded { baseline: Box<SemanticState>, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String },
     LoadFailed(String),
-    Loupe { token: u64, result: Result<slint::wgpu_30::wgpu::Texture, String> },
+    Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
-    ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
-    ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel> },
+    ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
+    ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     Cancelled(Vec<u64>),
     RenderFailed { rev: u64, error: String },
     Failed(String),
@@ -313,6 +313,39 @@ fn encode_frame(img: &ImageF32, lut: &EncodeLut) -> VariantFrame {
 }
 
 // Classify the press frame once. The mask stays fixed while live renders change.
+/// Full-resolution Range masks are uploaded on the worker in bounded chunks,
+/// keeping the UI handoff as cheap as the photo itself. Fit keeps its existing
+/// small bitmap path, including software rendering.
+fn full_range_texture(pixels: &SharedPixelBuffer<Rgba8Pixel>, fit: FitBounds) -> Option<slint::wgpu_30::wgpu::Texture> {
+    use slint::wgpu_30::wgpu;
+    if pixels.width() <= fit.0 && pixels.height() <= fit.1 { return None; }
+    let core = crate::library_viewport::engine_core()?;
+    let w = pixels.width();
+    let h = pixels.height();
+    let max = core.device.limits().max_texture_dimension_2d;
+    if w > max || h > max || crate::library_viewport::check_shared_device().is_err() { return None; }
+    let texture = core.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Full-resolution Range mask"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    for y in (0..h).step_by(64) {
+        if crate::library_viewport::check_shared_device().is_err() { return None; }
+        let rows = (h - y).min(64);
+        let start = y as usize * w as usize * 4;
+        let end = start + rows as usize * w as usize * 4;
+        core.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0,
+            origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            &pixels.as_bytes()[start..end], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(rows) },
+            wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 });
+        core.queue.submit([]);
+    }
+    Some(texture)
+}
+
 fn tone_mask(frame: &ImageF32, control: ControlId) -> SharedPixelBuffer<Rgba8Pixel> {
     let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
     for (src, dst) in frame.data.chunks_exact(frame.channels as usize).zip(pixels.make_mut_slice()) {
@@ -506,10 +539,18 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     let _ = reply.send(result);
                 }
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
-                    let _ = tx.send(Msg::ToneMask { rev, pixels: tone_mask(&frame.linear(), control) });
+                    let pixels = tone_mask(&frame.linear(), control);
+                    if rev == range_rev.load(Ordering::Relaxed) {
+                        let texture = full_range_texture(&pixels, bounds);
+                        let _ = tx.send(Msg::ToneMask { rev, pixels, texture });
+                    }
                 }
                 Req::ColourMask { rev, frame, weights } if rev == range_rev.load(Ordering::Relaxed) => {
-                    let _ = tx.send(Msg::ColourMask { rev, pixels: colour_mask(&frame.linear(), &weights) });
+                    let pixels = colour_mask(&frame.linear(), &weights);
+                    if rev == range_rev.load(Ordering::Relaxed) {
+                        let texture = full_range_texture(&pixels, bounds);
+                        let _ = tx.send(Msg::ColourMask { rev, pixels, texture });
+                    }
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
                 Req::Harmony(request) => {
@@ -640,7 +681,9 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                             })
                         });
                         applier.apply(eng, id, &main_state)?;
-                        crate::loupe::upload(&core, &result?, &lut)
+                        let image = result?;
+                        let texture = crate::loupe::upload(&core, &image, &lut)?;
+                        Ok((texture, Arc::new(PhotoFrame::bridge(image))))
                     })();
                     let _ = tx.send(Msg::Loupe { token, result });
                 }

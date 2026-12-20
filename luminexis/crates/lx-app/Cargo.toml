@@ -28,10 +28,13 @@ lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
 lx-semantic = { path = "../lx-semantic" }
 lx-pipe = { path = "../lx-pipe" }
 lx-par = { path = "../../../ports/lx-par" }
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input"] }
 
 [build-dependencies]
 slint-build = "1.19"

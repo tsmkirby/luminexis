@@ -25,7 +25,7 @@ pub struct PhotoFrame {
 }
 
 impl PhotoFrame {
-    fn bridge(image: ImageF32) -> Self {
+    pub(super) fn bridge(image: ImageF32) -> Self {
         Self {
             w: image.w,
             h: image.h,

@@ -16,8 +16,8 @@ const NO_COLOUR: &str = "No colour here — try a more saturated spot";
 
 #[derive(Default)]
 pub(super) struct PhotoControls {
-    pub probe: Option<(u32, u32)>,
-    pub hover: Option<(u32, u32)>,
+    pub probe: Option<(f32, f32)>,
+    pub hover: Option<(f32, f32)>,
     gesture: Option<Gesture>,
     strip: Option<Variation>,
 }
@@ -169,6 +169,7 @@ impl Controller {
     }
 
     fn probe_frame(&self) -> Option<Arc<PhotoFrame>> {
+        if let Some(full) = self.full_photo() { return Some(full); }
         let i = self.inner.borrow();
         if i.before_held {
             i.before_float.clone()
@@ -178,7 +179,9 @@ impl Controller {
     }
 
     pub fn probe_position(&self) -> Option<(u32, u32)> {
-        self.inner.borrow().photo.probe
+        let frame = self.probe_frame()?;
+        let (x, y) = self.inner.borrow().photo.probe?;
+        Some(fitted_point(&frame, x, y))
     }
 
     pub fn probe_readout(&self) -> Option<Probe> {
@@ -210,7 +213,7 @@ impl Controller {
         }
         if let Some(frame) = self.probe_frame() {
             let (x, y) = fitted_point(&frame, x, y);
-            let at = Some((x.min(frame.w - 1), y.min(frame.h - 1)));
+            let at = Some(((x.min(frame.w - 1) as f32 + 0.5) / frame.w as f32, (y.min(frame.h - 1) as f32 + 0.5) / frame.h as f32));
             let inspector = self.ui.upgrade().is_some_and(|ui| ui.get_photo_mode() == 1);
             let mut i = self.inner.borrow_mut();
             if i.photo.gesture.is_some() {
@@ -233,8 +236,8 @@ impl Controller {
         if let Some(frame) = self.probe_frame() {
             let (x, y) = self.probe_position().unwrap_or((frame.w / 2, frame.h / 2));
             self.inner.borrow_mut().photo.probe = Some((
-                x.saturating_add_signed(dx).min(frame.w - 1),
-                y.saturating_add_signed(dy).min(frame.h - 1),
+                (x.saturating_add_signed(dx).min(frame.w - 1) as f32 + 0.5) / frame.w as f32,
+                (y.saturating_add_signed(dy).min(frame.h - 1) as f32 + 0.5) / frame.h as f32,
             ));
             self.refresh_probe();
         }
@@ -253,7 +256,7 @@ impl Controller {
         ui.set_probe_visible(visible);
         if !visible && ui.get_photo_mode() != 1 { return; }
         let Some(frame) = self.probe_frame() else { return };
-        let at = if ui.get_photo_mode() == 1 { self.probe_position() } else { at };
+        let at = if ui.get_photo_mode() == 1 { self.probe_position() } else { at.map(|(x, y)| fitted_point(&frame, x, y)) };
         let SampleReading { probe, colour } = self.read_sample_at(&frame, at);
         let shift = self.inner.borrow().state.hue_shift();
         ui.set_tone_marker(ev_position(probe.ev));

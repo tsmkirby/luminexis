@@ -583,6 +583,7 @@ impl Controller {
             return;
         }
         let index = index as usize;
+        let full = self.full_photo();
         let mut i = self.inner.borrow_mut();
         if i.shell
             .range
@@ -590,7 +591,7 @@ impl Controller {
         {
             return;
         }
-        let Some(frame) = i.last_float.clone() else {
+        let Some(frame) = full.or_else(|| i.last_float.clone()) else {
             return;
         };
         let rev = self.worker.range_rev.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1121,7 +1122,9 @@ impl Controller {
         i.last_sent = None;
         i.shown_state = None;
         let loaded = i.history.is_some();
+        let active = i.shell.active_photo.map(|n| i.shell.roll[n].0.clone());
         drop(i);
+        if let Some(path) = active { self.reset_loupe(&path); }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_has_image(loaded);
         }

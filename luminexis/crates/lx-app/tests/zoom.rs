@@ -1,0 +1,242 @@
+use lx_app::headless::{EXPO, GpuHeadless};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition};
+use std::time::Duration;
+mod common;
+
+fn point(h: &GpuHeadless, u: f32, v: f32) -> LogicalPosition {
+    LogicalPosition::new(
+        h.ui.get_photo_x() + h.ui.get_photo_w() * u,
+        h.ui.get_photo_y() + h.ui.get_photo_h() * v,
+    )
+}
+fn coordinates(h: &GpuHeadless, p: LogicalPosition) -> [f32; 2] {
+    [
+        (p.x - h.ui.get_photo_x()) / h.ui.get_photo_w(),
+        (p.y - h.ui.get_photo_y()) / h.ui.get_photo_h(),
+    ]
+}
+fn move_to(h: &GpuHeadless, p: LogicalPosition) {
+    h.ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: p });
+}
+fn press(h: &GpuHeadless, p: LogicalPosition, down: bool) {
+    h.ui.window().dispatch_event(if down {
+        WindowEvent::PointerPressed {
+            position: p,
+            button: PointerEventButton::Left,
+        }
+    } else {
+        WindowEvent::PointerReleased {
+            position: p,
+            button: PointerEventButton::Left,
+        }
+    });
+}
+fn key(h: &GpuHeadless, key: &str, down: bool) {
+    h.ui.window().dispatch_event(if down {
+        WindowEvent::KeyPressed { text: key.into() }
+    } else {
+        WindowEvent::KeyReleased { text: key.into() }
+    });
+}
+fn close(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.002, "{a} != {b}");
+}
+
+#[test]
+fn zoom_inputs_mapping_overlays_and_session_restore() {
+    let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let alternate = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let h = GpuHeadless::new().unwrap();
+    let timeout = Duration::from_secs(180);
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(raw.path(), timeout).unwrap();
+    h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
+    h.repaint().unwrap();
+    assert!(!h.ui.get_zoomed());
+    // Exercise the actual readout menu and Fill geometry.
+    let readout = LogicalPosition::new(
+        h.ui.get_stage_left() + h.ui.get_loupe_stage_w() - 48.,
+        h.ui.get_stage_top() + 61.,
+    );
+    press(&h, readout, true);
+    press(&h, readout, false);
+    let fill = LogicalPosition::new(readout.x, readout.y + 58.);
+    press(&h, fill, true);
+    press(&h, fill, false);
+    assert!(h.ui.get_zoomed());
+    assert!(h.ui.get_photo_w() >= h.ui.get_loupe_stage_w() - 1.);
+    h.ui.invoke_zoom_to(
+        0.,
+        h.ui.get_loupe_stage_w() / 2.,
+        h.ui.get_loupe_stage_h() / 2.,
+    );
+    let p = point(&h, 0.47, 0.46);
+    move_to(&h, p);
+    let ctrl: slint::SharedString = Key::Control.into();
+    key(&h, &ctrl, true);
+    key(&h, "1", true);
+    key(&h, "1", false);
+    key(&h, &ctrl, false);
+    h.wait(timeout, |h| h.ui.get_zoom_ready()).unwrap();
+    close(h.ui.get_actual_zoom(), 1.0);
+    key(&h, &ctrl, true);
+    key(&h, "=", true);
+    key(&h, "=", false);
+    key(&h, &ctrl, false);
+    assert!(h.ui.get_actual_zoom() > 1.0);
+    key(&h, &ctrl, true);
+    key(&h, "-", true);
+    key(&h, "-", false);
+    key(&h, &ctrl, false);
+    close(h.ui.get_actual_zoom(), 1.0);
+    let a = coordinates(&h, p);
+    h.ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: p,
+        delta_x: 0.,
+        delta_y: 60.,
+    });
+    assert!(h.ui.get_actual_zoom() > 1.0);
+    let b = coordinates(&h, p);
+    close(a[0], b[0]);
+    close(a[1], b[1]);
+    h.ui.invoke_native_pinch(1.9);
+    close(h.ui.get_actual_zoom(), 2.0);
+    h.ui.invoke_native_pinch(0.4);
+    close(h.ui.get_actual_zoom(), 1.0);
+    h.ui.invoke_native_pinch(100.0);
+    // Crossing a snap first lands at 200%, then a subsequent large step caps.
+    h.ui.invoke_native_pinch(100.0);
+    close(h.ui.get_actual_zoom(), 16.0);
+    h.ui.invoke_zoom_to(2., p.x - h.ui.get_stage_left(), p.y - h.ui.get_stage_top());
+    let old = h.ui.get_photo_x();
+    h.ui.invoke_native_scroll(20., 0.);
+    close(h.ui.get_photo_x(), old + 20.);
+    let old = h.ui.get_photo_x();
+    key(&h, " ", true);
+    press(&h, p, true);
+    let moved = LogicalPosition::new(p.x + 25., p.y + 10.);
+    move_to(&h, moved);
+    press(&h, moved, false);
+    key(&h, " ", false);
+    close(h.ui.get_photo_x(), old + 25.);
+    assert!(!h.ui.get_gesture_live());
+    let nav = LogicalPosition::new(h.ui.get_navigator_x() + 124., h.ui.get_navigator_y() + 40.);
+    press(&h, nav, true);
+    press(&h, nav, false);
+    assert!(h.ui.get_zoom_center_x() > 0.65);
+    let nav_drag = LogicalPosition::new(nav.x - 15., nav.y);
+    press(&h, nav, true);
+    move_to(&h, nav_drag);
+    press(&h, nav_drag, false);
+    assert!(h.ui.get_zoom_center_x() < 0.8);
+
+    // Plain pointer press samples source texels at every scale. Fit retains
+    // the established viewport-sized sampling; zoom uses the full export.
+    for z in [0.0, (1.0 + h.ui.get_fit_scale()) / 2., 1., 4.] {
+        h.ui.set_zoom_center_x(0.5);
+        h.ui.set_zoom_center_y(0.5);
+        h.ui.set_zoom_level(z);
+        h.ui.invoke_zoom_update();
+        h.repaint().unwrap();
+        let p = point(&h, 0.5, 0.5);
+        move_to(&h, p);
+        press(&h, p, true);
+        let (w, height) = if z == 0. {
+            h.ctrl.last_frame_px()
+        } else {
+            (
+                h.ui.get_detail_width() as u32,
+                h.ui.get_detail_height() as u32,
+            )
+        };
+        assert!(h.ui.get_gesture_live());
+        let (x, y) = h.ctrl.probe_position().unwrap();
+        assert!((x as i64 - w as i64 / 2).abs() <= 1 && (y as i64 - height as i64 / 2).abs() <= 1);
+        close(h.ui.get_loupe_photo_x(), 0.5);
+        close(h.ui.get_loupe_photo_y(), 0.5);
+        press(&h, p, false);
+    }
+    h.ui.set_range_on(true);
+    h.repaint().unwrap();
+    h.ui.invoke_ribbon_hover(0, 2);
+    h.wait(timeout, |h| {
+        h.ui.get_range_mask().size().width == h.ui.get_detail_width() as u32
+    })
+    .unwrap();
+    assert_eq!(
+        h.ui.get_range_mask().size().height,
+        h.ui.get_detail_height() as u32
+    );
+    h.repaint().unwrap();
+    h.ui.set_range_on(false);
+    h.ui.invoke_clear_range();
+    key(&h, "z", true);
+    h.wait(timeout, |h| h.ui.get_loupe_ready()).unwrap();
+    key(&h, "z", false);
+    h.ui.set_photo_mode(2);
+    let q = point(&h, 0.5, 0.5);
+    move_to(&h, q);
+    press(&h, q, true);
+    let control = h.ctrl.probe_readout().unwrap().control;
+    let value = h.ctrl.value(control);
+    let moved = LogicalPosition::new(q.x, q.y - 25.);
+    move_to(&h, moved);
+    press(&h, moved, false);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_zoom_ready())
+        .unwrap();
+    assert_ne!(h.ctrl.value(control), value);
+    let old = h.ui.get_zoom_image();
+    h.ui.set_clipping_on(true);
+    h.ctrl.pump();
+    h.repaint().unwrap();
+    assert_ne!(old, h.ui.get_zoom_image());
+    h.ui.set_clipping_on(false);
+    h.ctrl.control_commit(EXPO, 1.0);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_zoom_ready())
+        .unwrap();
+    h.ctrl.set_before(true);
+    h.ctrl.pump();
+    h.repaint().unwrap();
+    assert!(h.ui.get_zoom_ready());
+    h.ctrl.set_before(false);
+    h.ctrl.pump();
+    h.repaint().unwrap();
+    assert!(h.ui.get_zoom_ready());
+    key(&h, "y", true);
+    key(&h, "y", false);
+    assert!(h.ui.get_split_active());
+    h.wait(timeout, |h| h.ui.get_zoom_before_ready()).unwrap();
+    let before_crop = h.ui.get_zoom_before_image();
+    let current_crop = h.ui.get_zoom_image();
+    h.ui.invoke_native_scroll(20., 15.);
+    h.repaint().unwrap();
+    assert_ne!(before_crop, h.ui.get_zoom_before_image());
+    assert_ne!(current_crop, h.ui.get_zoom_image());
+    key(&h, "y", true);
+    key(&h, "y", false);
+    let view = (
+        h.ui.get_zoom_level(),
+        h.ui.get_zoom_center_x(),
+        h.ui.get_zoom_center_y(),
+    );
+    h.load_and_wait(alternate.path(), timeout).unwrap();
+    assert!(!h.ui.get_zoomed());
+    h.load_and_wait(raw.path(), timeout).unwrap();
+    h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_zoom_ready())
+        .unwrap();
+    assert_eq!(
+        view,
+        (
+            h.ui.get_zoom_level(),
+            h.ui.get_zoom_center_x(),
+            h.ui.get_zoom_center_y()
+        )
+    );
+    key(&h, &ctrl, true);
+    key(&h, "0", true);
+    key(&h, "0", false);
+    key(&h, &ctrl, false);
+    assert!(!h.ui.get_zoomed());
+}

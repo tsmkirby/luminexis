@@ -373,7 +373,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
-        self.reset_loupe();
+        self.reset_loupe(raw);
         self.invalidate_harmony();
         self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
@@ -954,14 +954,9 @@ impl Controller {
                 }
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
-                Msg::ToneMask { rev, pixels } => {
+                Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
-                        if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(Image::from_rgba8(pixels)); }
-                    }
-                }
-                Msg::ColourMask { rev, pixels } => {
-                    if self.range_current(rev) {
-                        if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(Image::from_rgba8(pixels)); }
+                        if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(canvas_image(texture, pixels).0); }
                     }
                 }
                 Msg::Cancelled(revs) => {
@@ -983,7 +978,11 @@ impl Controller {
                 Msg::Failed(error) => self.show_error(&error),
             }
         }
+        let zoom_was_ready = self.ui.upgrade().is_some_and(|ui| ui.get_zoom_ready());
         self.update_loupe();
+        if let Some(ui) = self.ui.upgrade() {
+            if !zoom_was_ready && ui.get_zoom_ready() { ui.invoke_refresh_zoom_pointer(); }
+        }
         let instruments = self.poll_instruments();
         self.refresh_harmony_eligibility();
         instruments || any
@@ -1026,22 +1025,12 @@ impl Controller {
         let (img, pixels) = canvas_image(f.texture, f.pixels);
         {
             let mut i = self.inner.borrow_mut();
-            let old_px = i.last_frame_px;
             i.live_img = Some(img);
             i.shell.live_pixels = pixels;
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
             i.last_frame_info = f.info;
-            if old_px != px && old_px.0 > 0 && old_px.1 > 0 {
-                let scale = |p, old, new| {
-                    let center = (f64::from(p) + 0.5) / f64::from(old);
-                    ((center * f64::from(new)) as u32).min(new - 1)
-                };
-                let scale_probe = |(x, y)| (scale(x, old_px.0, px.0), scale(y, old_px.1, px.1));
-                i.photo.probe = i.photo.probe.map(scale_probe);
-                i.photo.hover = i.photo.hover.map(scale_probe);
-            }
         }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_photo_width(px.0 as i32);
