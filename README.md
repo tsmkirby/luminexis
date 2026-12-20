@@ -125,7 +125,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 
 **In progress:**
 - **Soft proofing:** a GPU preview path for interactive soft proofing.
-- **Live wheel:** its colour advice brought fully up to the design.
+- **Grading strength:** an Amount slider on colour advice, plus Blending and Balance on the grade.
+- **Canvas zoom and pan:** smooth zoom toward the pointer, with a Navigator.
 - **Library:** filters and batch actions.
 
 **Next:**
