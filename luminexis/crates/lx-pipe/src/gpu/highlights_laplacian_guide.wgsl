@@ -40,6 +40,80 @@ fn guide_value(pixel:vec4<f32>,mean:vec4<f32>,cov:vec4<f32>,alpha:vec4<f32>,g:u3
     let fit = s(a(lane(mean,c),m(slope,lane(pixel,g))),m(slope,lane(mean,g)));
     return a(m(weight,fit),m(s(1.0,weight),lane(pixel,c)));
 }
+fn mul_hi(x:u32,y:u32)->u32 {
+    let x0=x&65535u;let x1=x>>16u;let y0=y&65535u;let y1=y>>16u;
+    let t=x1*y0+((x0*y0)>>16u);
+    let u=x0*y1+(t&65535u);
+    return x1*y1+(t>>16u)+(u>>16u);
+}
+fn mul64(x:vec2<u32>,y:vec2<u32>)->vec2<u32>{
+    return vec2<u32>(x.x*y.x,mul_hi(x.x,y.x)+x.x*y.y+x.y*y.x);
+}
+fn splitmix(seed:vec2<u32>)->u32 {
+    var x=mul64(seed^vec2<u32>(seed.y>>1u,0u),vec2<u32>(0x799705f5u,0x62a9d9edu));
+    x=mul64(x^vec2<u32>((x.x>>28u)|(x.y<<4u),x.y>>28u),vec2<u32>(0xc88c35b3u,0xcb24d0a5u));
+    return x.y;
+}
+fn random(state:ptr<function,vec4<u32>>)->f32{
+    let r=(*state).x+(*state).w;
+    let t=(*state).y<<9u;
+    (*state).z^=(*state).x;(*state).w^=(*state).y;
+    (*state).y^=(*state).z;(*state).x^=(*state).w;
+    (*state).z^=t;(*state).w=((*state).w<<11u)|((*state).w>>21u);
+    return f32(r>>8u)*(1.0/16777216.0);
+}
+// Evaluate the transcendentals in double precision before rounding to the
+// reference float. Random uniforms have at most 24 significant bits.
+fn precise_log(v:f32)->f32 {
+    let bits=bitcast<u32>(v);
+    let exponent=i32((bits>>23u)&255u)-127;
+    let mantissa=f64(bitcast<f32>((bits&0x7fffffu)|0x3f800000u));
+    let t=(mantissa-1.0)/(mantissa+1.0);
+    let t2=t*t;
+    var term=t;var sum=t;
+    for(var k=1u;k<20u;k++){term*=t2;sum+=term/f64(2u*k+1u);}
+    return f32(2.0*sum+f64(exponent)*0.693147180559945309417232121458176568);
+}
+fn precise_trig(v:f32, cosine:bool)->f32 {
+    let x0=f64(v);
+    let quadrant=i32(floor(x0/1.57079632679489661923132169163975144+0.5));
+    let x=x0-f64(quadrant)*1.57079632679489661923132169163975144;
+    let x2=-x*x;
+    var st=x;var ct=1.0lf;var ss=st;var cs=ct;
+    for(var k=1u;k<10u;k++){
+        st*=x2/f64((2u*k)*(2u*k+1u));
+        ct*=x2/f64((2u*k-1u)*(2u*k));
+        ss+=st;cs+=ct;
+    }
+    let q=(quadrant+select(0,1,cosine))&3;
+    if q==0{return f32(ss);}if q==1{return f32(cs);}
+    if q==2{return f32(-ss);}return f32(-cs);
+}
+fn normal(state:ptr<function,vec4<u32>>, flip:bool)->f32{
+    let u1=max(random(state),1.1754943508222875e-38);
+    let u2=random(state);
+    let theta=m(6.2831854820251465,u2);
+    let root=f32(sqrt(f64(m(-2.0,precise_log(u1)))));
+    return m(root,precise_trig(theta,flip));
+}
+fn salt_noise(result:vec4<f32>,alpha:f32,x:u32,y:u32)->vec4<f32>{
+    var noise=vec4<f32>(0.0);
+    if factors[3]!=0.0 {
+        var state=vec4<u32>(splitmix(vec2<u32>(x+1u,0u)),
+            splitmix(vec2<u32>((x+1u)*(y+3u),mul_hi(x+1u,y+3u))),
+            splitmix(vec2<u32>(1337u,0u)),splitmix(vec2<u32>(666u,0u)));
+        for(var k=0u;k<4u;k++){let unused=random(&state);}
+        noise.x=normal(&state,true);
+        noise.y=normal(&state,false);
+        noise.z=normal(&state,true);
+    }
+    let sigma=mv(result,vec4<f32>(factors[3]));
+    let root=vec4<f32>(sqrt(vec4<f64>(max(av(result,vec4<f32>(0.375)),vec4<f32>(0.0)))));
+    let r=av(mv(noise,sigma),mv(root,vec4<f32>(2.0)));
+    let n=sv(mv(sv(mv(r,r),mv(sigma,sigma)),vec4<f32>(0.25)),vec4<f32>(0.375));
+    let bright=av(result,abs(sv(n,result)));
+    return vec4<f32>(max(av(mv(bright,vec4<f32>(alpha)),mv(result,vec4<f32>(s(1.0,alpha)))),vec4<f32>(0.0)).xyz,result.w);
+}
 @compute @workgroup_size(32,1,1)
 fn cs(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id) lid:vec3<u32>) {
     let x=gid.x+p.x; let y=gid.y+p.y;
@@ -98,6 +172,9 @@ fn cs(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_id
     if (p.chroma&2u)!=0u {
         result=max(av(result,low[pos]),vec4<f32>(0.0));
         if (p.chroma&8u)!=0u {
+            if (p.chroma&16u)!=0u && alpha.w>0.0 {
+                result=salt_noise(result,alpha.w,x,y);
+            }
             let n=f32(sqrt(f64(a(a(m(result.x,result.x),m(result.y,result.y)),m(result.z,result.z)))));
             if (p.chroma&1u)!=0u {
                 if alpha.w>0.0 && n>1e-4 {

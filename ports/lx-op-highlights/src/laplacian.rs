@@ -243,7 +243,7 @@ fn equivalent_sigma(step: usize) -> f32 {
     sum.sqrt()
 }
 
-fn radius_square(s: usize) -> f32 {
+pub(crate) fn radius_square(s: usize) -> f32 {
     if s == 0 {
         return sigma_square(0);
     }

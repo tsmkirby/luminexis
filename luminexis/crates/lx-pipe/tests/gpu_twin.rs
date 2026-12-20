@@ -326,9 +326,9 @@ fn corpus_taps() -> &'static [(String, ImageF32)] {
         CORPUS
             .iter()
             .map(|(name, path)| {
-                let path = Path::new(path);
+                let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus").join(path);
                 assert!(path.is_file(), "corpus file missing: {}", path.display());
-                let id = engine.load(path).unwrap_or_else(|err| panic!("load {name}: {err}"));
+                let id = engine.load(&path).unwrap_or_else(|err| panic!("load {name}: {err}"));
                 engine
                     .set_enabled(id, "exposure", false)
                     .unwrap_or_else(|err| panic!("disable exposure: {err}"));
@@ -357,10 +357,10 @@ fn engine() -> &'static Engine {
 }
 
 const CORPUS: &[(&str, &str)] = &[
-    ("d750", r"C:\Dev\LUMINEXIS\bench\work\corpus\d750.nef"),
-    ("z6_2", r"C:\Dev\LUMINEXIS\bench\work\corpus\z62.nef"),
-    ("leica_m10", r"C:\Dev\LUMINEXIS\bench\work\corpus\leica.dng"),
-    ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
+    ("d750", "d750.nef"),
+    ("z6_2", "z62.nef"),
+    ("leica_m10", "leica.dng"),
+    ("canon_r6", "canon.cr3"),
 ];
 
 fn jsons(module: &str) -> Vec<PathBuf> {

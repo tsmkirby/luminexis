@@ -799,6 +799,14 @@ pub fn laplacian_with_iterations<E: From<Error>>(
         d.clip() * ClipMagic::of(mode::LAPLACIAN), |_, _, _, _, _, _, _| Ok(None), iterations)
 }
 
+/// Scale radii for the device-resident Laplacian path.
+pub fn laplacian_radii(data: &Data, roi: &Roi) -> Vec<f32> {
+    let scale = (4.0 / roi.scale).max(1.0);
+    let scales = (((1u32 << data.params.scales.clamp(0, 30)) as f32 / scale)
+        .log2().ceil() as usize).clamp(1, 12);
+    (0..scales).map(laplacian::radius_square).collect()
+}
+
 /// Apply the reference final RGB normalization and deterministic noise.
 pub fn laplacian_finish_rgb(pixels: &mut [[f32;4]], mask: &[[f32;4]], width: usize, noise: f32) {
     laplacian::finish_wavelet_rgb(pixels, mask, width, noise);

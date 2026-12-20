@@ -488,3 +488,88 @@ observed. Final full gpu_twin and filmic_twin reruns, full final offline shader
 validation, remaining CPU stages, and final complete speed acceptance are
 outstanding; no tolerance changes. The current last-tested checkpoint is
 partial, and the prior Opus acceptance counts are not claimed as a new run.
+
+### Phase C — final two modes (2026-12-19)
+
+RTX 4090 Vulkan, same tiled M10 frame (5976x3984, clip 0.5), one warmup and
+five wall-clock samples followed by a separately profiled run. All shader
+loops added here have fixed bounds; full-frame work was preceded by fixture
+and 1344x1024 checks.
+
+Guided Laplacian now uploads the mosaic once and keeps interpolation, clip
+flags, feathered opacity, both downsampled planes, all wavelet iterations,
+final RGB noise/normalization, upsample and remosaic on the GPU. The vertical
+mask recurrence carries its exact running sum between 64-row chunks. The
+zero-noise path reproduces the reference's square-root round trip; nonzero
+noise uses the reference splitmix/xoshiro integer sequence and bounded
+double-precision log/trigonometric expansions before f32 rounding. Native
+GPU transcendentals initially differed by one ULP on an active probe; the
+double-precision version passes all 22 original comparisons bit-exact,
+including noise 0.125. No CPU arithmetic or numerical tolerances changed.
+The CPU calculates only the scalar clip/WB/resize/scale parameters and radii.
+No intermediate image uploads or readbacks remain.
+
+Larger, bounded 2048x1024 wavelet tiles cut host submissions substantially.
+The final nonzero-noise scale uses 512x128 tiles. Latest full-frame timing:
+- Noise 0: GPU compute 476.304 ms, end-to-end p50/min 669.889/648.992 ms,
+  input upload 29.534 ms, final readback 26.076 ms, peak submit+wait 24.509 ms.
+  1.620x faster than darktable's 1085 ms module-only p50 even with transfers.
+- Noise 0.125: GPU compute 480.232 ms, end-to-end p50/min 671.618/649.437 ms,
+  upload 28.417 ms, readback 26.757 ms, peak submit+wait 25.131 ms.
+
+Opposed reduction now cooperatively prefetches eight tiles' eligible deltas
+into shared memory, retaining the exact per-band, per-colour sensor-order
+f32 recurrence and ascending band fold. No tree reduction or reassociation.
+The three rawside opposed comparisons remained bit-exact. Full-frame p50/min
+74.262/72.563 ms, GPU compute 10.757 ms (15 ms target), input upload
+11.404 ms, readback 25.839 ms, peak submit+wait 6.734 ms. GPU per stage:
+clear 0.238, mask 0.144, dilate 0.341, gather 1.824, reduce 7.355,
+fold 0.012, reconstruct 0.843 ms. The reducer is 2.46x faster than
+18.131 ms; whole GPU compute is 1.99x faster than 21.390 ms.
+
+The old absolute test fixture/corpus paths targeting the excluded main
+checkout were changed to manifest-relative paths. All comparisons and
+assertions remain intact. The local filmic fixtures are present; the
+untracked RAW corpus copies in bench/work/corpus are absent. Final suite
+results follow below.
+
+Compatibility refinement after those runs: release full-resolution RGB and
+horizontal-opacity scratch immediately after downsampling. Devices with
+insufficient full-plane storage-binding limits retain the previous hybrid
+geometry path using the new resident wavelets. The RTX 4090 took the fully
+resident path. Final rerun (noise 0): Laplacian GPU 476.584 ms, wall p50/min
+687.105/645.960 ms, upload 28.072 ms, readback 26.559 ms, peak 24.300 ms
+(1.579x darktable). Opposed GPU 10.731 ms, wall p50/min 73.040/71.612 ms,
+upload 11.872 ms, readback 24.914 ms, peak 7.590 ms. Per-stage GPU ms:
+clear 0.239, mask 0.144, dilate 0.340, gather 1.801, reduce 7.349,
+fold 0.013, reconstruct 0.845. Both speed gates PASS.
+
+The final compatibility refinement's first rustc release build exited
+0xc0000005; retry after 30 s succeeded. The CPU highlights standalone release
+build also exited 0xc0000005 once and succeeded after its own 30 s retry.
+CPU highlights suite PASS 33/33 with LX_THREADS=8. No GPU fault observed.
+Optional external C:/msys64/ucrt64/bin/spirv-val.exe rejects the inherited
+guide workgroup array decoration (VUID-StandaloneSpirv-None-10684).
+Confirmed the identical rejection by running the pre-change target-p468
+highlights_modes_twin executable with that validator. Default Naga parsing,
+validation and SPIR-V lowering pass, and GPU fixture parity passes.
+
+Final requested lx-pipe release suite (offline, sequential tests,
+--no-fail-fast, live.rs excluded): library 22/22, highlights_modes_twin
+5/5 (one ignored timing harness), filmic_twin 3/3 (one ignored timing
+harness), toneequal_twin 2/2 (one ignored timing harness). GPU twin 7 passed,
+9 failed, one ignored timing harness. All nine failures occur at the
+existing corpus file assertion for the missing local
+bench/work/corpus/d750.nef, after the fixture comparisons; no numerical
+assertion failure was reported. Full gpu_twin 16/16 cannot be claimed in
+this checkout without the four original RAW corpus copies. The excluded
+checkouts were not accessed. Final suite log:
+luminexis/target-p468-recovery/p468-final-suite.log.
+
+Both remaining speed targets met on the RTX 4090. All exercised highlights
+numerical gates retained, including all 22 guided Laplacian and 76
+segmentation comparisons bit-exact and the three opposed synthetic gates
+bit-exact. The full regression status remains incomplete solely at the
+unavailable RAW corpus checks. No git commands, GUI windows, CPU arithmetic
+changes, test deletions or tolerance changes. CARGO_BUILD_JOBS=8,
+LX_THREADS=8 and LX_QUIET_CRASH=1 throughout.

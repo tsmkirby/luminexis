@@ -13,7 +13,9 @@ pub fn run() {
     assert_eq!(samples.len(), 672*512);
     let ctx = case.ctx();
     let modes = [("clip",mode::CLIP,3.0),("opposed",mode::OPPOSED,15.0),("LCh",mode::LCH,3.0),("inpaint colour",mode::INPAINT,40.0),("guided Laplacian",mode::LAPLACIAN,1085.0),("segmentation",mode::SEGMENTS,426.0)];
+    let noise = std::env::var("LX_HIGHLIGHTS_TIMING_NOISE").ok().map(|v| v.parse::<f32>().unwrap()).unwrap_or(0.0);
     let data = |m| Data { params: Params { mode:m, clip:0.5, iterations:30, scales:6,
+        noise_level:if m==mode::LAPLACIAN {noise} else {0.0},
         recovery:if m==mode::SEGMENTS {1} else {0},
         strength:if m==mode::SEGMENTS {0.5} else {0.0}, ..Params::default() } };
     let small_only = std::env::var_os("LX_HIGHLIGHTS_TIMING_SMALL").is_some();

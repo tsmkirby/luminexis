@@ -62,6 +62,8 @@ var<workgroup> tn0: array<f32, 32>;
 var<workgroup> tn1: array<f32, 32>;
 var<workgroup> tn2: array<f32, 32>;
 var<workgroup> tcol: array<u32, 32>;
+var<workgroup> reduce_values: array<f32, 1024>;
+var<workgroup> reduce_flags: array<u32, 32>;
 var<workgroup> tile_hits: array<atomic<u32>, 12>;
 
 const TILE: u32 = 128u;
@@ -365,40 +367,54 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
 
 // Each band visits contributors in sensor order, and fold_bands consumes
 // bands in ascending order. Only the independent delta evaluation is tiled.
-fn reduce_gathered(band: u32, color: u32) {
+fn reduce_gathered(band: u32, color: u32, lid: u32) {
     let tpb = tiles_per_band();
     let start = band * params.per * params.width;
     let header = band * 8u;
     var sum = 0.0;
     var count = 0u;
-    if params.pad_u != 0u {
+    if lid == 0u && params.pad_u != 0u {
         sum = bitcast<f32>(partials[header + color]);
         count = u32(bitcast<f32>(partials[header + color + 4u]));
     }
     let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
-    for (var tile = params.pad_u; tile < end_tile; tile += 1u) {
-        let flags = flag_index(band, tile, tpb) + color * 4u;
-        for (var step = 0u; step < 4u; step += 1u) {
-            var hits = partials[flags + step];
-            count += countOneBits(hits);
-            for (var hit = 0u; hit < 32u; hit++) {
-                if hits == 0u { break; }
-                let local = tile * TILE + step * 32u + firstTrailingBit(hits);
-                let delta = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
-                // This is a pure dependency chain of f32 additions. There is
-                // no multiply to contract, so the native add has the same rounding.
-                sum = sum + delta;
-                hits &= hits - 1u;
+    // Prefetch eight tiles in parallel to remove global load latency from
+    // the ordered floating-point recurrence. No partial sums are reassociated.
+    for (var tile = params.pad_u; tile < end_tile; tile += 8u) {
+        let flags = flag_index(band, tile + lid / 4u, tpb) + color * 4u;
+        var bits = 0u;
+        if tile + lid / 4u < end_tile {
+            bits = partials[flags + lid % 4u];
+        }
+        reduce_flags[lid] = bits;
+        workgroupBarrier();
+        for (var step = 0u; step < 32u; step++) {
+            if (reduce_flags[step] & (1u << lid)) != 0u {
+                let local = tile * TILE + step * 32u + lid;
+                reduce_values[step * 32u + lid] = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
             }
         }
+        workgroupBarrier();
+        if lid == 0u {
+            for (var step = 0u; step < 32u; step++) {
+                var hits = reduce_flags[step];
+                count += countOneBits(hits);
+                for (var hit = 0u; hit < 32u; hit++) {
+                    if hits == 0u { break; }
+                    sum += reduce_values[step * 32u + firstTrailingBit(hits)];
+                    hits &= hits - 1u;
+                }
+            }
+        }
+        workgroupBarrier();
     }
-    // Header words are disjoint between colours. The unused fourth lane
-    // stays zero because mosaic reconstruction only addresses RGB.
-    partials[header + color] = bitcast<u32>(sum);
-    partials[header + color + 4u] = bitcast<u32>(f32(count));
-    if (color == 0u) {
-        partials[header + 3u] = 0u;
-        partials[header + 7u] = 0u;
+    if lid == 0u {
+        partials[header + color] = bitcast<u32>(sum);
+        partials[header + color + 4u] = bitcast<u32>(f32(count));
+        if color == 0u {
+            partials[header + 3u] = 0u;
+            partials[header + 7u] = 0u;
+        }
     }
 }
 
@@ -474,7 +490,7 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
         return;
     }
     if (gather_fits()) {
-        if (lid == 0u) { reduce_gathered(band, color_group); }
+        reduce_gathered(band, color_group, lid);
         return;
     }
     if (color_group != 0u) { return; }

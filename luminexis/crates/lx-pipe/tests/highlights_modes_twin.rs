@@ -102,6 +102,7 @@ fn highlights_shaders_validate_offline() {
         ("clip",include_str!("../src/gpu/highlights_clip.wgsl"), &["cs"], "vulkan1.0"),
         ("opposed",include_str!("../src/gpu/highlights.wgsl"), &["mask_pixels","dilate","gather","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
         ("modes",include_str!("../src/gpu/highlights_modes.wgsl"), &["lch","inpaint"], "vulkan1.0"),
+        ("laplacian IO",include_str!("../src/gpu/highlights_laplacian_io.wgsl"), &["interpolate","horizontal","vertical","downsample","remosaic"], "vulkan1.0"),
         ("wavelet",include_str!("../src/gpu/highlights_laplacian_blur.wgsl"), &["cs"], "vulkan1.0"),
         ("guide",include_str!("../src/gpu/highlights_laplacian_guide.wgsl"), &["cs"], "vulkan1.0"),
         ("morphology",include_str!("../src/gpu/highlights_morphology.wgsl"), &["cs"], "vulkan1.0"),

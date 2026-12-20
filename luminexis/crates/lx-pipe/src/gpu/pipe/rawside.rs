@@ -287,6 +287,7 @@ pub(super) struct RawTwins {
     hl: [StagePipe; 9],
     hl_lch: std::sync::OnceLock<StagePipe>,
     hl_inpaint: std::sync::OnceLock<StagePipe>,
+    hl_io: std::sync::OnceLock<[StagePipe; 5]>,
     hl_blur: std::sync::OnceLock<StagePipe>,
     hl_guide: std::sync::OnceLock<StagePipe>,
     hl_morph: std::sync::OnceLock<StagePipe>,
@@ -379,6 +380,7 @@ impl RawTwins {
             hl,
             hl_lch: std::sync::OnceLock::new(),
             hl_inpaint: std::sync::OnceLock::new(),
+            hl_io: std::sync::OnceLock::new(),
             hl_blur: std::sync::OnceLock::new(),
             hl_guide: std::sync::OnceLock::new(),
             hl_morph: std::sync::OnceLock::new(),
@@ -1345,13 +1347,12 @@ impl super::GpuPipe {
         if in_n == 0 || in_n > i32::MAX as usize || out_n > i32::MAX as usize {
             return Err(GpuError::Message("invalid highlights mosaic geometry".into()));
         }
-        let mut output = vec![0.0; out_n];
         if data.mode() == mode::LAPLACIAN {
             self.require_f64("highlights Laplacian")?;
-            lx_op_highlights::laplacian_with_iterations(data, ctx, rin, input, rout, &mut output,
-                |pixels, mask, w, h, radii, iterations, noise, solid|
-                    self.highlights_wavelets(pixels, mask, w, h, radii, iterations, noise, solid).map(Some))?;
-        } else {
+            return self.highlights_laplacian(input, data, ctx, rin, rout);
+        }
+        let mut output = vec![0.0; out_n];
+        {
             self.require_f64("highlights segmentation")?;
             let mut opposed = *data;
             opposed.params.mode = mode::OPPOSED;
@@ -1400,20 +1401,100 @@ impl super::GpuPipe {
         }
     }
 
-    fn highlights_wavelets(&self, pixels: &[[f32;4]], mask: &[[f32;4]], w: usize, h: usize,
+    fn highlights_laplacian(&self, input: &[f32], data: &HlData, ctx: &HlCtx,
+        rin: &Roi, rout: &Roi) -> Result<Vec<f32>, GpuError> {
+        if rin.scale != rout.scale {
+            return Err(HlError::NotPorted("distort_mask resample").into());
+        }
+        let (w,h) = (rin.width as u32, rin.height as u32);
+        let (dw,dh) = (w/4,h/4);
+        if dw == 0 || dh == 0 {
+            let mut out = vec![0.0; rout.samples()];
+            lx_op_highlights::copy_image_roi(input, rin, &mut out, rout)?;
+            return Ok(out);
+        }
+        let bytes = u64::from(w)*u64::from(h)*16;
+        let limits = self.core.device.limits();
+        if bytes + u64::from(w)*16 > u64::from(limits.max_storage_buffer_binding_size)
+            || rout.samples() as u64*4 > u64::from(limits.max_storage_buffer_binding_size)
+            || limits.max_storage_buffers_per_shader_stage < 7
+            || w.div_ceil(32) > limits.max_compute_workgroups_per_dimension {
+            // The earlier hybrid path only needs quarter-resolution RGBA
+            // bindings. Keep that supported geometry on smaller adapters.
+            let mut out = vec![0.0; rout.samples()];
+            lx_op_highlights::laplacian_with_iterations(data,ctx,rin,input,rout,&mut out,
+                |pixels,mask,w,h,radii,iterations,noise,solid| {
+                    let bytes = pixels.len() as u64*16;
+                    let src = self.highlights_tile_buffer("Laplacian downsample RGB",bytes)?;
+                    let opacity = self.highlights_tile_buffer("Laplacian downsample opacity",bytes)?;
+                    self.highlights_upload(&src,bytemuck::cast_slice(pixels));
+                    self.highlights_upload(&opacity,bytemuck::cast_slice(mask));
+                    let result = self.highlights_wavelets(src,&opacity,w,h,radii,iterations,noise,solid)?;
+                    let raw = self.highlights_download(&result,bytes)?;
+                    Ok::<_,GpuError>(Some(raw.chunks_exact(16).map(|p| std::array::from_fn(|i|
+                        f32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap()))).collect()))
+                })?;
+            return Ok(out);
+        }
+        let small_bytes = u64::from(dw)*u64::from(dh)*16;
+        let src = self.highlights_tile_buffer("Laplacian raw", bytes/4)?;
+        let rgb = self.highlights_tile_buffer("Laplacian RGB and column state", bytes+u64::from(w)*16)?;
+        let mask = self.highlights_tile_buffer("Laplacian opacity", bytes)?;
+        let aux = self.highlights_tile_buffer("Laplacian horizontal opacity", bytes)?;
+        let ds = self.highlights_tile_buffer("Laplacian downsample RGB", small_bytes)?;
+        let dm = self.highlights_tile_buffer("Laplacian downsample opacity", small_bytes)?;
+        let dst = self.highlights_tile_buffer("Laplacian remosaic", rout.samples() as u64*4)?;
+        let params = param_buffer(&self.core.device, "Laplacian tile", 24);
+        let geometry = param_buffer(&self.core.device, "Laplacian geometry", 80);
+        let mut words = vec![w,h,dw,dh,ctx.filters,rout.x as u32,rout.y as u32,0];
+        words.extend(ctx.processed_maximum.map(|v| (v*data.clipper()).to_bits()));
+        let wb = if ctx.temperature_coeffs[0] != 0.0 {
+            [ctx.temperature_coeffs[0],ctx.temperature_coeffs[1],ctx.temperature_coeffs[2],1.0]
+        } else { [1.0;4] };
+        words.extend(wb.map(f32::to_bits));
+        words.extend([(w as f32*(1.0/dw as f32)).to_bits(),(h as f32*(1.0/dh as f32)).to_bits(),
+            (dw as f32*(1.0/w as f32)).to_bits(),(dh as f32*(1.0/h as f32)).to_bits()]);
+        self.core.queue.write_buffer(&geometry,0,bytemuck::cast_slice(&words));
+        self.highlights_upload(&src,bytemuck::cast_slice(&input[..rin.samples()]));
+        let stages = self.raw.hl_io.get_or_init(|| ["interpolate","horizontal","vertical","downsample","remosaic"].map(|entry|
+            build_stage(&self.core.device, entry, include_str!("../highlights_laplacian_io.wgsl"), entry,
+                &[(0,true),(1,false),(2,true),(3,true),(4,false),(5,false),(6,false)])));
+        let tile = HlTile {width:w,height:h,x:0,y:0,amount:0,flag:0};
+        for stage in &stages[..2] {
+            let group = bind_n(&self.core.device,&stage.layout,&[&src,&rgb,&params,&geometry,&mask,&aux,&dst]);
+            self.highlights_tiles(stage,&group,&params,tile,2048,256);
+        }
+        let group = bind_n(&self.core.device,&stages[2].layout,&[&src,&rgb,&params,&geometry,&mask,&aux,&dst]);
+        for y in (0..h).step_by(64) {
+            let tile = HlTile {y,..tile};
+            self.core.queue.write_buffer(&params,0,bytemuck::bytes_of(&tile));
+            self.highlights_submit(|encoder,begin,end| self.record(encoder,&stages[2].pipeline,&group,w.div_ceil(32),1,begin,end));
+        }
+        for (flag,buffer) in [(0,&ds),(1,&dm)] {
+            let group = bind_n(&self.core.device,&stages[3].layout,&[&src,&rgb,&params,&geometry,&mask,buffer,&dst]);
+            self.highlights_tiles(&stages[3],&group,&params,HlTile {width:dw,height:dh,flag,..tile},2048,512);
+        }
+        drop(group);
+        drop(rgb);
+        drop(aux);
+        let radii = lx_op_highlights::laplacian_radii(data,rin);
+        let noise = data.params.noise_level/(4.0/rin.scale).max(1.0);
+        let result = self.highlights_wavelets(ds,&dm,dw as usize,dh as usize,&radii,data.params.iterations,noise,data.params.solid_color)?;
+        let group = bind_n(&self.core.device,&stages[4].layout,&[&src,&result,&params,&geometry,&mask,&dm,&dst]);
+        self.highlights_tiles(&stages[4],&group,&params,HlTile {width:rout.width as u32,height:rout.height as u32,..tile},2048,256);
+        Ok(f32_from_bytes(&self.highlights_download(&dst,rout.samples() as u64*4)?))
+    }
+
+    fn highlights_wavelets(&self, pixels: wgpu::Buffer, mask_buf: &wgpu::Buffer, w: usize, h: usize,
         radii: &[f32], iterations: i32, noise: f32, solid: f32)
-        -> Result<Vec<[f32;4]>, GpuError> {
-        if iterations <= 0 { return Ok(pixels.to_vec()); }
-        let bytes = (pixels.len() as u64)*16;
-        let mut lf = [self.highlights_tile_buffer("wavelet source", bytes)?,
-            self.highlights_tile_buffer("wavelet low frequency", bytes)?];
+        -> Result<wgpu::Buffer, GpuError> {
+        if iterations <= 0 { return Ok(pixels); }
+        let bytes = pixels.size();
+        let mut lf = [pixels,self.highlights_tile_buffer("wavelet low frequency", bytes)?];
         let temp = self.highlights_tile_buffer("wavelet vertical", bytes)?;
         let mut accum = self.highlights_tile_buffer("wavelet accumulated", bytes)?;
-        let mask_buf = self.highlights_tile_buffer("wavelet opacity", bytes)?;
         let params = param_buffer(&self.core.device, "wavelet tile", std::mem::size_of::<HlTile>() as u64);
-        let factors = param_buffer(&self.core.device, "wavelet guide factors", 12);
-        self.highlights_upload(&lf[0], bytemuck::cast_slice(pixels));
-        self.highlights_upload(&mask_buf, bytemuck::cast_slice(mask));
+        let factors = param_buffer(&self.core.device, "wavelet guide factors", 16);
         let blur = self.raw.hl_blur.get_or_init(|| build_stage(&self.core.device,
             "highlights wavelet", include_str!("../highlights_laplacian_blur.wgsl"), "cs",
             &[(0,true),(1,false),(2,true)]));
@@ -1421,7 +1502,7 @@ impl super::GpuPipe {
             "highlights guide", include_str!("../highlights_laplacian_guide.wgsl"), "cs",
             &[(0,true),(1,false),(2,true),(3,true),(4,true),(5,true)]));
         // Preserve the resident planes across scales and both wavelets of each
-        // iteration. Only final-iteration RGB noise needs the CPU reference.
+        // iteration, including final-iteration RGB noise.
         for iteration in 0..iterations {
           for chroma in [false, true] {
             let salt = !chroma && iteration+1 == iterations;
@@ -1432,30 +1513,20 @@ impl super::GpuPipe {
             for (horizontal, from, to) in [(0,source,&temp),(1,&temp,low)] {
                 let group = bind_n(&self.core.device, &blur.layout, &[from,to,&params]);
                 let tile = HlTile { width:w as u32, height:h as u32, x:0,y:0,amount:step,flag:horizontal };
-                self.highlights_tiles(blur, &group, &params, tile, 2048, 128);
+                self.highlights_tiles(blur, &group, &params, tile, 2048, 1024);
             }
-            self.core.queue.write_buffer(&factors, 0, bytemuck::cast_slice(&[radius,solid,1.0/3.182727439285017f32]));
-            let group = bind_n(&self.core.device, &guide.layout, &[source,&accum,&params,&mask_buf,&factors,low]);
+            self.core.queue.write_buffer(&factors, 0, bytemuck::cast_slice(&[radius,solid,1.0/3.182727439285017f32,noise]));
+            let group = bind_n(&self.core.device, &guide.layout, &[source,&accum,&params,mask_buf,&factors,low]);
             let flag = u32::from(chroma) | (u32::from(scale+1==radii.len())<<1)
-                | (u32::from(scale==0)<<2) | (u32::from(!salt)<<3);
+                | (u32::from(scale==0)<<2) | 8 | (u32::from(salt)<<4);
             let tile = HlTile { width:w as u32,height:h as u32,x:0,y:0,amount:step,flag };
-            self.highlights_tiles(guide, &group, &params, tile, 1024, 128);
+            let (tile_w, tile_h) = if salt && noise != 0.0 && scale+1==radii.len() { (512,128) } else { (2048,1024) };
+            self.highlights_tiles(guide, &group, &params, tile, tile_w, tile_h);
         }
-            if salt {
-                let mut rgb = self.highlights_read_pixels(&accum, bytes)?;
-                lx_op_highlights::laplacian_finish_rgb(&mut rgb, mask, w, noise);
-                self.highlights_upload(&accum, bytemuck::cast_slice(&rgb));
-            }
             std::mem::swap(&mut lf[0], &mut accum);
           }
         }
-        self.highlights_read_pixels(&lf[0], bytes)
-    }
-
-    fn highlights_read_pixels(&self, buffer: &wgpu::Buffer, bytes: u64) -> Result<Vec<[f32;4]>, GpuError> {
-        let raw = self.highlights_download(buffer, bytes)?;
-        Ok(raw.chunks_exact(16).map(|p| std::array::from_fn(|i|
-            f32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap()))).collect())
+        Ok(lf[0].clone())
     }
 
     fn highlights_morphology(&self, mask: &[u32], w: usize, h: usize,
