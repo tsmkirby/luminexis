@@ -22,7 +22,8 @@ mod hybrid;
 mod harmony;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
-pub use harmony::{HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
+pub(crate) use harmony::scaled_target;
+pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
 
 pub const FIT: u32 = 1600;
 
@@ -67,6 +68,7 @@ pub enum Req {
     Loupe { token: u64, state: Box<SemanticState> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
+    Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
     Quit,
@@ -129,6 +131,7 @@ pub enum Msg {
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
+    Amount { rev: u64, amount: i32, result: Result<VerifiedHarmony, String> },
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
@@ -503,6 +506,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut before_fit = (0, 0);
+    let mut detail_job: Option<thread::JoinHandle<()>> = None;
     let mut pending: Vec<Req> = Vec::new();
     loop {
         if pending.is_empty() {
@@ -526,7 +530,10 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
         for r in batch {
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
-                Req::Quit => return,
+                Req::Quit => {
+                    if let Some(job) = detail_job.take() { let _ = job.join(); }
+                    return;
+                }
                 Req::LibraryThumbnail { path, edge, reply } => {
                     let result = (|| -> lx_library::Result<image::DynamicImage> {
                         if engine.is_none() {
@@ -553,6 +560,22 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     }
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
+                Req::Amount(request) => {
+                    let (rev, amount) = (request.rev, request.amount);
+                    if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
+                    let result = (|| {
+                        let (Some(eng), Some(id)) = (engine.as_ref(), image) else { return Err("No photo".into()); };
+                        if !crate::controller::same_edit(&main_state, &request.baseline) {
+                            return Err("Stale advice".into());
+                        }
+                        let trial = applier.apply(eng, id, &request.target).and_then(|_| {
+                            hybrid.render(eng, id, &request.target, RenderReq { rev, full: true }, &lut, bounds)
+                        });
+                        applier.apply(eng, id, &main_state)?;
+                        request.measure(trial?)
+                    })();
+                    let _ = tx.send(Msg::Amount { rev, amount, result });
+                }
                 Req::Harmony(request) => {
                     let rev = request.rev;
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else {
@@ -632,6 +655,7 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                     }
                 }
                 Req::Load { raw } => {
+                    hybrid.prepare_grade();
                     let t0 = Instant::now();
                     let res = (|| {
                         if engine.is_none() {
@@ -672,6 +696,25 @@ fn run(paths: Paths, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU6
                 }
                 Req::Loupe { token, state } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
+                    // A matching ungraded frame needs no swap or temporary
+                    // parameter writes. Queue it before later edits, then
+                    // return the Fit worker to the resident grading path.
+                    if state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                        if let Some(job) = detail_job.take() { let _ = job.join(); }
+                        let export = eng.enqueue_full(id);
+                        let reply = tx.clone();
+                        detail_job = Some(thread::spawn(move || {
+                            let result = (|| {
+                                let image = export.map_err(|e| e.to_string())?.recv()
+                                    .map_err(|_| "Full export stopped")?.map_err(|e| e.to_string())?;
+                                let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
+                                let texture = crate::loupe::upload(&core, &image, &EncodeLut::new())?;
+                                Ok((texture, Arc::new(PhotoFrame::bridge(image))))
+                            })();
+                            let _ = reply.send(Msg::Loupe { token, result });
+                        }));
+                        continue;
+                    }
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;

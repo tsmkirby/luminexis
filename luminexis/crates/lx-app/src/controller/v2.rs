@@ -295,6 +295,17 @@ impl Controller {
         let c = self.clone();
         ui.on_river_restore(move |id| c.restore_river(id));
         let c = self.clone();
+        ui.on_zones_change(move |b, v| {
+            if !c.is_loaded() { return; }
+            let mut inner = c.inner.borrow_mut();
+            let mut grade = inner.state.live_grade();
+            grade.crossovers = lx_grade::Crossovers::from_controls(b as f32, v as f32);
+            inner.state.set_live_grade(grade);
+            drop(inner);
+            c.sync_render(false, Instant::now());
+            c.show_all();
+        });
+        let c = self.clone();
         ui.on_grade_drag(move |idx, x, y| {
             if !c.is_loaded() {
                 return;
@@ -412,6 +423,9 @@ impl Controller {
         );
         ui.set_light_changed(light.len() as i32);
         ui.set_rendering_changed(st.rendering_edit_count());
+        let [blend, balance] = st.live_grade().crossovers.controls();
+        ui.set_blending(blend as i32);
+        ui.set_balance(balance as i32);
         for (n, range) in GradeRange::ALL.into_iter().enumerate() {
             let handle = grade_handle(range, st);
             if n == self.grade_handles.row_count() {

@@ -953,6 +953,7 @@ impl Controller {
                     }
                 }
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
+                Msg::Amount { rev, amount, result } => self.receive_amount(rev, amount, result),
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {

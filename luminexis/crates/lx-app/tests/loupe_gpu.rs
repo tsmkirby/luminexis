@@ -12,10 +12,13 @@ fn full_resolution_loupe_updates_and_reuses_before() {
     h.load_and_wait(raw.path(), timeout).unwrap();
     h.ui.set_reduce_motion(true);
     h.repaint().unwrap();
+    h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
+    assert!(!h.ui.get_loupe_active());
     let x = h.ui.get_photo_x() + h.ui.get_photo_w() * 0.45;
     let y = h.ui.get_photo_y() + h.ui.get_photo_h() * 0.45;
     h.ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
     h.ui.window().dispatch_event(WindowEvent::KeyPressed { text: "z".into() });
+    assert!(h.ui.get_loupe_ready(), "first Z should use the prefetched texture");
     h.wait(timeout, |h| h.ui.get_loupe_ready()).unwrap();
     h.repaint().unwrap();
     let before = h.ui.get_loupe_image();

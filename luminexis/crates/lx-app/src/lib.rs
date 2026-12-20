@@ -16,8 +16,10 @@ slint::include_modules!();
 use std::path::PathBuf;
 
 /// The default corpus file (P1-08 notes): Nikon D750, 14-bit lossless NEF.
-pub const DEFAULT_RAW: &str =
-    r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
+pub const DEFAULT_RAW: &str = match option_env!("LX_DEFAULT_RAW") {
+    Some(path) => path,
+    None => r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF",
+};
 
 pub fn default_paths() -> worker::Paths {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

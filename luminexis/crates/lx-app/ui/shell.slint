@@ -230,6 +230,60 @@ export component NumberField inherits Rectangle {
     }
 }
 
+component GradeSlider inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <int> value;
+    in property <int> best: -1;
+    in property <bool> percent;
+    out property <length> track-start: track.absolute-position.x + 6px;
+    out property <length> track-span: track.span;
+    callback finish(bool);
+    callback adjust(int);
+    callback preview(bool);
+    height: 26px; spacing: 6px;
+    Text { text: root.label; width: 62px; color: Tokens.text; font-size: 12px; vertical-alignment: center; }
+    track := Rectangle {
+        horizontal-stretch: 1;
+        property <length> span: self.width - 12px;
+        property <length> pos: 6px + self.span * (root.value - root.minimum) / (root.maximum - root.minimum);
+        property <length> mark: 6px + self.span * (root.best - root.minimum) / (root.maximum - root.minimum);
+        Rectangle { x: 6px; width: track.span; height: 3px; background: Tokens.border; }
+        Rectangle { x: 6px; width: track.pos - 6px; height: 3px; background: Tokens.advice; }
+        Rectangle { x: track.pos - 5px; width: 10px; height: 10px; border-radius: 5px; background: Tokens.text; border-width: keys.has-focus ? 2px : 0px; border-color: Tokens.advice; }
+        if root.best >= 0: Rectangle { x: track.mark - 2px; y: 1px; width: 4px; height: 7px; border-radius: 2px; background: Tokens.advice; }
+        keys := FocusScope {
+            accessible-role: slider;
+            accessible-label: root.best < 0 ? root.label : root.label + ", best measured fit at " + root.best + "%";
+            accessible-value: root.value;
+            key-pressed(e) => {
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                    root.adjust(clamp(root.value + (e.text == Key.LeftArrow ? -1 : 1), root.minimum, root.maximum));
+                    root.finish(true);
+                    return accept;
+                }
+                reject
+            }
+        }
+        hit := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => { root.preview(self.has-hover); }
+            function seek() {
+                root.adjust(root.best >= 0 && abs(self.mouse-x - track.mark) <= 5px && self.mouse-y <= 10px ? root.best :
+                    round(clamp((self.mouse-x - 6px) / track.span, 0, 1) * (root.maximum - root.minimum) + root.minimum));
+            }
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { keys.focus(); self.seek(); }
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) { root.finish(true); }
+                if (e.kind == PointerEventKind.cancel) { root.finish(false); }
+            }
+            moved => { if (self.pressed) { self.seek(); } }
+        }
+    }
+    Text { width: 38px; text: root.value + (root.percent ? "%" : ""); color: Tokens.text; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
+}
+
 export component LiveWheel inherits Rectangle {
     in property <image> cloud;
     in property <[GradeHandle]> handles;
@@ -242,8 +296,17 @@ export component LiveWheel inherits Rectangle {
     in property <string> harmony-advice;
     in property <string> harmony-detail;
     in property <bool> harmony-can-apply;
+    out property <length> amount-start: amount-slider.track-start;
+    out property <length> amount-span: amount-slider.track-span;
     out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
     out property <length> advice-y: harmony-card.absolute-position.y + harmony-card.height / 2;
+    in property <int> amount: 100;
+    in property <bool> amount-ready;
+    in property <int> best-amount: -1;
+    in property <int> blending: 50;
+    in property <int> balance;
+    callback amount-change(int);
+    callback zones-change(int, int);
     callback harmony-select(int);
     callback harmony-hover(bool);
     callback harmony-apply();
@@ -371,13 +434,14 @@ export component LiveWheel inherits Rectangle {
             property <bool> preview-requested: root.harmony-can-apply && (advice-focus.has-focus || advice-hit.has-hover);
             changed preview-requested => { root.harmony-hover(self.preview-requested); }
             // Hold the column steady while the asynchronous fit or preview changes.
-            height: 90px;
+            height: 120px;
             border-radius: Tokens.radius; border-width: 1px;
             border-color: advice-focus.has-focus || (advice-hit.has-hover && root.harmony-can-apply) ? Tokens.advice : #e9a13b60;
             background: advice-hit.has-hover && root.harmony-can-apply ? #e9a13b12 : transparent;
             accessible-role: button;
             accessible-label: "Harmony. " + root.harmony-summary + ". " + root.harmony-advice;
             advice-content := VerticalLayout {
+                height: 90px; y: 0px;
                 padding: 8px; spacing: 4px;
                 HorizontalLayout {
                     spacing: 8px;
@@ -388,7 +452,7 @@ export component LiveWheel inherits Rectangle {
                     text: root.harmony-advice; color: Tokens.text; font-size: 12px; wrap: word-wrap;
                 }
                 if root.harmony-can-apply: Text {
-                    text: "Hover or focus to preview · click or Enter to apply"; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+                    text: !root.amount-ready ? "Measuring fit…" : "Hover or focus to preview · click or Enter to apply"; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
                 }
                 if root.harmony-detail != "": Text {
                     text: root.harmony-detail; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
@@ -397,20 +461,30 @@ export component LiveWheel inherits Rectangle {
             advice-focus := FocusScope {
                 enabled: root.harmony-can-apply;
                 key-pressed(e) => {
-                    if (e.text == Key.Return || e.text == " ") { root.harmony-apply(); return accept; }
+                    if (root.amount-ready && (e.text == Key.Return || e.text == " ")) { root.harmony-apply(); return accept; }
                     if (e.text == Key.Escape) { root.harmony-hover(false); return accept; }
                     reject
                 }
             }
             advice-hit := TouchArea {
+                y: 0px; height: 90px;
                 enabled: root.harmony-can-apply;
                 mouse-cursor: pointer;
-                clicked => { root.harmony-apply(); }
+                clicked => { if (root.amount-ready) { root.harmony-apply(); } }
+            }
+            amount-slider := GradeSlider {
+                visible: root.harmony-can-apply;
+                x: 8px; y: 89px; width: parent.width - 16px;
+                label: "Amount"; maximum: 200; value: root.amount; best: root.best-amount; percent: true;
+                adjust(v) => { root.amount-change(v); }
+                preview(on) => { root.harmony-hover(on); }
             }
         }
         Disclosure { label: "Grading values"; open: root.values-open; reduce-motion: root.reduce-motion; activated => { root.values-open = !root.values-open; } }
         if root.values-open: VerticalLayout {
             spacing: 4px;
+            GradeSlider { label: "Blending"; maximum: 100; value: root.blending; adjust(v) => { root.zones-change(v, root.balance); } finish(ok) => { root.finish(ok); } }
+            GradeSlider { label: "Balance"; minimum: -100; maximum: 100; value: root.balance; adjust(v) => { root.zones-change(root.blending, v); } finish(ok) => { root.finish(ok); } }
             HorizontalLayout {
                 Text { text: "Range"; width: 74px; color: Tokens.text-dim; font-size: 11px; }
                 for field in ["Hue °", "Chroma", "Luminance"]: Text { text: field; color: Tokens.text-dim; font-size: 11px; horizontal-stretch: 1; }

@@ -132,7 +132,9 @@ pub(super) struct Hybrid {
     gpu_fault: Option<String>,
     present_texture: bool,
     pipe: Option<GpuPipe>,
+    preparing: Option<std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>>,
     prefix: Option<Prefix>,
+    fit_source: Option<(MappedKey, Arc<ImageF32>)>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     incompatible_split: bool,
     taps: u64,
@@ -148,7 +150,9 @@ impl Hybrid {
             gpu_fault: None,
             present_texture: false,
             pipe: None,
+            preparing: None,
             prefix: None,
+            fit_source: None,
             mapped: None,
             incompatible_split: false,
             taps: 0,
@@ -160,6 +164,7 @@ impl Hybrid {
 
     pub(super) fn reset_image(&mut self) {
         self.prefix = None;
+        self.fit_source = None;
         self.mapped = None;
         self.incompatible_split = false;
         self.taps = 0;
@@ -172,6 +177,13 @@ impl Hybrid {
     ) -> Result<Frame, String> {
         self.present_texture = crate::library_viewport::has_shared_device();
         let result = self.render(engine, id, state, q, lut, fit);
+        // The identity bridge frame is the exact input for a subsequent
+        // mapped grade. Retain only the canvas, never a speculative trial.
+        if let Ok(frame) = &result {
+            if self.enabled && state.live_grade().is_identity() && frame.photo.source.is_none() {
+                self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
+            }
+        }
         self.present_texture = false;
         result
     }
@@ -195,7 +207,10 @@ impl Hybrid {
             return self.render_mapped(q, source.clone(), grade, start);
         }
         let mut bridge = None;
-        if self.enabled {
+        // A retained bridge frame already went through split qualification.
+        // Do not wait on the engine (possibly exporting detail) for it again.
+        let reuse = self.fit_source.as_ref().is_some_and(|(key, _)| Some(key) == mapped_key.as_ref());
+        if self.enabled && !reuse {
             let history = engine.history(id).map_err(|err| err.to_string())?;
             let enabled = enabled_modules(&history);
             let flip = engine
@@ -264,11 +279,13 @@ impl Hybrid {
         // that mapped checkpoint and run only the native GPU grade suffix.
         if let Some(key) = mapped_key.filter(|_| self.enabled) {
             if self.ensure_pipe()? {
-                let image = match bridge.take() {
-                    Some(image) => image,
-                    None => render_at_fit(engine, id, fit)?,
+                let source = match self.fit_source.as_ref() {
+                    Some((cached, image)) if cached == &key => image.clone(),
+                    _ => Arc::new(match bridge.take() {
+                        Some(image) => image,
+                        None => render_at_fit(engine, id, fit)?,
+                    }),
                 };
-                let source = Arc::new(image);
                 if let Err(err) = self.pipe.as_mut().unwrap().upload_mapped_image(&source) {
                     return self.stop_gpu(err.to_string());
                 }
@@ -310,9 +327,19 @@ impl Hybrid {
         Ok(frame)
     }
 
+    pub(super) fn prepare_grade(&mut self) {
+        if self.enabled && self.pipe.is_none() && self.preparing.is_none() && self.gpu_fault.is_none() {
+            self.preparing = Some(std::thread::spawn(|| {
+                crate::library_viewport::engine_core().map_or_else(GpuPipe::new, GpuPipe::with_core)
+            }));
+        }
+    }
+
     fn ensure_pipe(&mut self) -> Result<bool, String> {
         if self.pipe.is_none() {
-            match crate::library_viewport::engine_core().map_or_else(GpuPipe::new, GpuPipe::with_core) {
+            self.prepare_grade();
+            let Some(task) = self.preparing.take() else { return Ok(false) };
+            match task.join().map_err(|_| "GPU initialization failed")? {
                 Ok(pipe) => self.pipe = Some(pipe),
                 Err(lx_pipe::gpu::GpuError::NoAdapter) => self.enabled = false,
                 Err(err) => return self.stop_gpu(err.to_string()),
@@ -574,6 +601,10 @@ fn qualify_working(
     source: &ImageF32,
     enabled: &[&str],
 ) -> Result<Result<ImageF32, String>, String> {
+    // Reject incompatible profiles before paying for the reference render.
+    if !enabled.contains(&"channelmixerrgb") || engine.get_param(id, "colorin", "type_work").ok() != Some(4.0) {
+        return Ok(Err("incompatible working profile or missing channel mixer".into()));
+    }
     let modules: Vec<_> = ["exposure", "sigmoid"]
         .into_iter()
         .filter(|m| enabled.contains(m))
@@ -600,10 +631,7 @@ fn qualify_working(
     }
     restore?;
     let result = result.map_err(|e| e.to_string()).and_then(|reference| {
-        let work_profile = engine.get_param(id, "colorin", "type_work").ok();
-        if work_profile == Some(4.0)
-            && enabled.contains(&"channelmixerrgb")
-            && (0..8).any(|orientation| matches_orientation(source, &reference, orientation))
+        if (0..8).any(|orientation| matches_orientation(source, &reference, orientation))
         {
             Ok(reference)
         } else {

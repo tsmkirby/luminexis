@@ -118,6 +118,71 @@ pub struct HarmonySearch {
     pub verify_baseline: bool,
 }
 
+pub struct AmountRequest {
+    pub rev: u64,
+    pub amount: i32,
+    pub baseline: SemanticState,
+    pub target: SemanticState,
+    pub relationship: Harmony,
+    pub before: f64,
+}
+
+impl AmountRequest {
+    pub(super) fn measure(self, frame: Frame) -> Result<VerifiedHarmony, String> {
+        let measured =
+            lx_chroma::analysis::analyse_xyz(sampled_pixels(&frame.pixels).map(display_xyz))
+                .map_err(|_| "Cannot measure this Amount")?;
+        let raw = std::array::from_fn(|i| f64::from(measured.wheel_hist[i]));
+        let after = fit_relationship(&normalized_wheel(&raw), self.relationship).score;
+        Ok(VerifiedHarmony {
+            target: self.target,
+            before: self.before,
+            after,
+            action: String::new(),
+            wheel: wheel_image(&frame.pixels, &measured.cloud),
+            pixels: frame.pixels,
+        })
+    }
+}
+
+/// Scale the displacement in the wheel plane, including across hue zero.
+pub(crate) fn scaled_target(
+    base: &SemanticState,
+    verified: &SemanticState,
+    amount: i32,
+) -> SemanticState {
+    if amount == 100 {
+        return verified.clone();
+    }
+    let mut target = base.clone();
+    if amount == 0 {
+        return target;
+    }
+    let t = f64::from(amount) / 100.;
+    for range in GradeRange::ALL {
+        let mut a = base.live_wheel_request(range);
+        let b = verified.live_wheel_request(range);
+        if a.hue == b.hue && a.chroma == b.chroma {
+            continue;
+        }
+        let (x, y) = vector(a.hue, a.chroma);
+        let (u, v) = vector(b.hue, b.chroma);
+        let (x, y) = (x + t * (u - x), y + t * (v - y));
+        a.chroma = x.hypot(y).min(1.);
+        if a.chroma > 0. {
+            a.hue = y.atan2(x).to_degrees().rem_euclid(360.);
+        }
+        target.set_live_wheel_grade(range, a);
+    }
+    for id in mixer::IDS {
+        let delta = verified.mixer(id) - base.mixer(id);
+        if delta != 0. {
+            target.set_mixer(id, base.mixer(id) + t * delta);
+        }
+    }
+    target
+}
+
 pub struct VerifiedHarmony {
     pub target: SemanticState,
     pub action: String,
@@ -289,6 +354,9 @@ pub(super) fn search(
             .cmp(&b.priority)
             .then(b.confidence.total_cmp(&a.confidence))
     });
+    // Probe the resident native grade before paying for selective
+    // bridge rerenders. Preserve oracle order within each cost class.
+    recs.sort_by_key(|r| !matches!(r.category, Category::TonalTint | Category::Accent));
     let trace = std::env::var_os("LX_HARMONY_TRACE").is_some();
     if trace {
         eprintln!(
@@ -331,7 +399,11 @@ pub(super) fn search(
                     return Ok(None);
                 }
                 seen.push(target.clone());
+                let started = std::time::Instant::now();
                 let frame = render(&target)?;
+                if trace {
+                    eprintln!("advice {} render {:?}", rec.id, started.elapsed());
+                }
                 if request.pixels.width() != frame.pixels.width()
                     || request.pixels.height() != frame.pixels.height()
                 {
@@ -535,6 +607,27 @@ fn apply_tint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amount_scales_existing_vectors_across_zero_and_mixer_deltas() {
+        let mut base = SemanticState::default();
+        let id = mixer::IDS[0];
+        base.set_mixer(id, 4.);
+        let mut grade = base.live_grade();
+        grade.handles[0].hue = 350.;
+        grade.handles[0].radius = 0.4;
+        grade.crossovers = lx_grade::Crossovers::from_controls(70., 30.);
+        base.set_live_grade(grade);
+        let mut suggestion = base.clone();
+        grade.handles[0].hue = 10.;
+        suggestion.set_live_grade(grade);
+        suggestion.set_mixer(id, 9.);
+        let half = scaled_target(&base, &suggestion, 50);
+        assert!(half.live_grade().handles[0].hue.to_radians().cos() > 0.99999);
+        assert_eq!(half.live_grade().crossovers, grade.crossovers);
+        assert_eq!(half.mixer(id), 6.5);
+        assert_eq!(scaled_target(&base, &suggestion, 200).mixer(id), 14.);
+    }
 
     fn patch(r: u8, g: u8, b: u8) -> SharedPixelBuffer<Rgba8Pixel> {
         let mut pixels = SharedPixelBuffer::new(16, 16);

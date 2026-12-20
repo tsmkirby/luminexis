@@ -1,11 +1,12 @@
 @group(0) @binding(0) var photo: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> params: vec4<f32>;
+@group(0) @binding(1) var<uniform> lens: array<vec4<f32>, 2>;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = array<vec2<f32>, 3>(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
     return vec4(p[i], 0., 1.);
 }
 @fragment fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let params = lens[0];
     let radius = params.z * 0.5;
     let delta = position.xy - vec2(radius + 12.);
     let d = length(delta);
@@ -13,7 +14,7 @@
     let shadow = 0.34 * exp(-pow(max(0., length(delta - vec2(0., 3.)) - radius) / 4.5, 2.));
     let pixel = vec2<i32>(params.xy) + vec2<i32>(floor(delta));
     let dimensions = vec2<i32>(textureDimensions(photo));
-    var colour = vec3(0.055);
+    var colour = vec3(lens[1].x);
     if all(pixel >= vec2(0)) && all(pixel < dimensions) {
         colour = textureLoad(photo, pixel, 0).rgb;
         if params.w > 0.5 {

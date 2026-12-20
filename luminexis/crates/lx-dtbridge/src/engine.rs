@@ -428,6 +428,16 @@ impl Engine {
         })
     }
 
+    /// Enqueue an export in the same FIFO as parameter changes. The
+    /// caller can continue independent GPU work while the singleton renders.
+    pub fn enqueue_full(&self, id: ImageId) -> Result<Receiver<Result<ImageF32, Error>>, Error> {
+        let (reply, result) = mpsc::channel();
+        self.inner.tx.send(Req::Render {
+            id, size: RenderSize::Full, filter: None, reply,
+        }).map_err(|_| Error::Stopped)?;
+        Ok(result)
+    }
+
     /// Pipe tap. `until` is darktable's export filter, for example `pre:exposure`
     /// (modules after that op are disabled; the op itself still runs if enabled).
     pub fn render_until(&self, id: ImageId, until: &str, size: RenderSize) -> Result<ImageF32, Error> {
