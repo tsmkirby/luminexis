@@ -3,7 +3,9 @@ Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: 
 
 **Confirmed (owner, 2026-12-20):**
 - Masks use **GreyCard's implementation, as local adjustment layers**.
-- **darktable's AI segmentation is not used**, because its implementation isn't intuitive.
+- **darktable's AI segmentation is included too** (owner, 2026-12-20; this reverses the earlier note). It is ported as
+  another mask type inside the same layers. Its interaction is redesigned to be intuitive in LUMINEXIS, because that
+  was the concern with darktable's interface. Its models are subject to the same licence review as GreyCard's.
 - **darktable's drawn and parametric masks are included** (owner correction, 2026-12-20), ported exactly as mask types
   inside the same local adjustment layers, alongside GreyCard's mask kinds:
   - drawn shapes: path, brush, circle, ellipse and gradient, with feathering;
