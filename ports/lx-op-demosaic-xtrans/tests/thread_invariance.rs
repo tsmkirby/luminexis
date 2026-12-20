@@ -1,0 +1,50 @@
+use lx_op_demosaic_xtrans::{markesteijn_1pass, XTrans};
+
+#[test]
+fn tile_rows_are_bit_identical_with_one_and_eight_threads() {
+    const W: usize = 419;
+    const H: usize = 567;
+    const PATTERN: XTrans = [
+        [1, 2, 1, 1, 0, 1],
+        [0, 1, 0, 2, 1, 2],
+        [1, 2, 1, 1, 0, 1],
+        [1, 0, 1, 1, 2, 1],
+        [2, 1, 2, 0, 1, 0],
+        [1, 0, 1, 1, 2, 1],
+    ];
+    let input: Vec<f32> = (0..W * H)
+        .map(|p| {
+            let (y, x) = (p / W, p % W);
+            let c = PATTERN[y % 6][x % 6] as f32;
+            let mut v = (c + 1.0) / 16.0 + x as f32 / 2048.0 + y as f32 / 4096.0;
+            if 2 * x > y + 13 {
+                v += 0.5;
+            }
+            if (100..180).contains(&x) && (250..335).contains(&y) {
+                v = 1.5;
+            }
+            v
+        })
+        .collect();
+    let run = |threads: &str| {
+        std::env::set_var("LX_THREADS", threads);
+        let mut out = vec![0.0; W * H * 4];
+        markesteijn_1pass(&mut out, &input, W, H, &PATTERN);
+        out
+    };
+    let parallel = run("8");
+    let workers = lx_par::threads();
+    assert!(workers > 1, "parallel test needs more than one worker");
+    let serial = run("1");
+    let again = run("8");
+    let mismatches = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+    };
+    assert_eq!(mismatches(&parallel, &serial), 0);
+    assert_eq!(mismatches(&parallel, &again), 0);
+    assert!(parallel.chunks_exact(4).filter(|p| p[0] != p[1]).count() > W * H / 10);
+    println!("{} lanes identical with one and {workers} workers, including five complete tile rows and partial tail",parallel.len());
+}
