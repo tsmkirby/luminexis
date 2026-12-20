@@ -41,6 +41,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Input"] }
 slint-build = "1.19"
 
 [dev-dependencies]
+lx-op-colorequal = { path = "../../../ports/lx-op-colorequal" }
 tempfile = "3.27"
 sha2 = "0.10"
 

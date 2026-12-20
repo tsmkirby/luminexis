@@ -734,7 +734,7 @@ fn exposure_data(engine: &Engine, id: ImageId, enabled: bool) -> Result<Exposure
     ))
 }
 
-fn sigmoid_data(state: &SemanticState) -> Sigmoid {
+pub(super) fn sigmoid_data(state: &SemanticState) -> Sigmoid {
     let p = RenderingCharacter::Sigmoid.params();
     let n = |index: usize| state.rendering_value(&p[index]) as f32;
     lx_op_sigmoid::commit_params(&SigmoidParams {

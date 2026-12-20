@@ -2992,6 +2992,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-grade",
  "lx-library",
+ "lx-op-colorequal",
  "lx-op-exposure",
  "lx-op-sigmoid",
  "lx-par",

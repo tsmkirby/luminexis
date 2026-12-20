@@ -29,6 +29,8 @@ mod local_laplacian;
 mod soft_proof;
 mod filmic;
 mod filmic_recon;
+mod analysis;
+pub use analysis::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
 
 use std::time::{Duration, Instant};
 

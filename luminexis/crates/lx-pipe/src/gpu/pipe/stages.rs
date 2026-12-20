@@ -248,7 +248,7 @@ pub(super) struct Twins {
     sharp_kernel: wgpu::Buffer,
     ce: CePipes,
     ce_params: wgpu::Buffer,
-    ce_luts: wgpu::Buffer,
+    pub(super) ce_luts: wgpu::Buffer,
     ce_weights: wgpu::Buffer,
     ce_coefs: wgpu::Buffer,
     gauss_ops: Vec<wgpu::Buffer>,
@@ -423,6 +423,10 @@ impl Twins {
         queue.write_buffer(&self.base_params, 0, bytemuck::bytes_of(&base));
         queue.write_buffer(&self.base_lut, 0, bytemuck::cast_slice(&self.base_table));
         self.upload_agx(queue, width, height, stride);
+        self.upload_ce(queue, width, height, stride);
+    }
+
+    pub(super) fn upload_ce(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
         let mut ce = self.ce_gpu;
         ce.width = width; ce.height = height; ce.stride = stride;
         queue.write_buffer(&self.ce_params, 0, bytemuck::bytes_of(&ce));
@@ -639,7 +643,7 @@ fn gaussian_kernel(rad: usize, sigma2: f32) -> Vec<f32> {
     kernel
 }
 
-fn default_ce() -> CeParamsIn {
+pub(super) fn default_ce() -> CeParamsIn {
     CeParamsIn {
         threshold: 0.1,
         smoothing_hue: 1.0,
