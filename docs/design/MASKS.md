@@ -96,3 +96,15 @@ Source: `docs/tasks/P5-07-greycard-masks-inventory.md` (Haiku). Owner decision: 
 - GreyCard's mask kinds and AI masks produce weight maps that enter the same combined mask, so every component mixes
   freely with the others.
 - Global edits keep exact darktable parity. Masks live in the app's edit store, never in sidecars.
+
+## Local defringe (owner requirement, 2026-12-20)
+
+As in Lightroom's masking, each local adjustment layer has a **Defringe** control: −100 to +100, where negative values
+remove fringes and positive values protect colours. It removes purple and green fringing only where the layer's mask
+applies, for example along a backlit branch line or one high-contrast edge, without affecting the rest of the photo.
+
+- **Underneath:** the defringe engine chosen in the darktable-versus-GreyCard comparison (darktable's `defringe` against
+  GreyCard's stronger defringe), run inside the layer with the layer's combined mask. This is darktable's per-module
+  blending, as for every local module.
+- **Global defringe** stays available as well, as in Lightroom's Lens Corrections.
+- **Preview:** like the other local sliders, it previews live at Fit and in the 100% Loupe, where fringes are judged.
