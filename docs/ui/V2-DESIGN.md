@@ -307,10 +307,17 @@ The advice is solved, not searched.
    highlights handles together with **Balance and Blending**, all solved jointly as one "ideal" grade.
    - Offsets are close to linear around the current edit, so they are a weighted least-squares solve.
    - Balance and Blending change the zone weights non-linearly and are solved by an outer search or a Newton step.
-   - The solve is constrained by skin protection, neutral preservation and sensible limits.
+   - The solve is constrained by skin protection, neutral preservation and sensible limits **for the optimal result
+     only**.
 3. **Verification:** the result is verified on the real render, with one or two refinement steps if needed.
-4. **What the card shows:** the ideal fit, the fit the grade can reach, and the current fit. **Amount 100% means the
-   solved move**; 0-200% scales it.
+4. **What the card shows:** the ideal fit, the fit the grade can reach, and the current fit.
+5. **Amount** (owner, 2026-12-20):
+   - **0-100%** scales from no change to the **optimal** grade: the best fit that keeps skin and neutrals protected.
+   - **100-200%** continues past those protections towards the **unconstrained best fit**. At 200% the solve ignores
+     skin and neutral constraints and keeps only the sanity limits. It always moves towards a better colour fit, at the
+     cost of skin and neutrality, because there are plenty of artistic reasons to push beyond neutral.
+   - Past 100%, the slider and card make it visible that skin and neutrals are no longer protected, for example with a
+     subtle marker at 100% and a short note. They do not block it.
 
 **Known limitation, accepted:**
 - Wheel grading shifts colour by brightness zone, not by hue, so the grade alone may not reach the ideal.
