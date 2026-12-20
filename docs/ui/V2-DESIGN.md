@@ -295,3 +295,24 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
     and the Range overlay all work at any zoom.
   - Zoom and position persist per photo within a session.
   - Reduced motion is respected (no animated zoom).
+
+## Solved colour advice (2026-12-20)
+
+The advice is solved, not searched.
+
+1. **The ideal per relationship** comes from the image alone. Take ChromaScope's best-rotated template, then move each
+   colour to the nearest sector of that template; colours already inside stay put (colour harmonisation, Cohen-Or et
+   al. 2006). The result is a target, plus the ideal fit it would reach.
+2. **Solving for the grade.** The solver finds the grade that gets closest to that target: the shadows, midtones and
+   highlights handles together with **Balance and Blending**, all solved jointly as one "ideal" grade.
+   - Offsets are close to linear around the current edit, so they are a weighted least-squares solve.
+   - Balance and Blending change the zone weights non-linearly and are solved by an outer search or a Newton step.
+   - The solve is constrained by skin protection, neutral preservation and sensible limits.
+3. **Verification:** the result is verified on the real render, with one or two refinement steps if needed.
+4. **What the card shows:** the ideal fit, the fit the grade can reach, and the current fit. **Amount 100% means the
+   solved move**; 0-200% scales it.
+
+**Known limitation, accepted:**
+- Wheel grading shifts colour by brightness zone, not by hue, so the grade alone may not reach the ideal.
+- **Planned extension:** an **"Auto" in the colour mixer and colour strip**, driven by the relationship selected in the
+  Live wheel, using the same solver with per-hue-band controls.
