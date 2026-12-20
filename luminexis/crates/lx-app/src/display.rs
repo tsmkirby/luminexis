@@ -39,9 +39,12 @@ impl Default for EncodeLut {
 
 /// Writes `w*h*4` bytes (alpha 255) into `out`.
 pub fn encode_rgba8(img: &ImageF32, lut: &EncodeLut, out: &mut [u8]) {
+    encode_pixels(&img.data, img.channels as usize, lut, out);
+}
+
+pub(crate) fn encode_pixels(data: &[f32], ch: usize, lut: &EncodeLut, out: &mut [u8]) {
     let m = &REC2020_TO_SRGB;
-    let ch = img.channels as usize;
-    for (src, dst) in img.data.chunks_exact(ch).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in data.chunks_exact(ch).zip(out.chunks_exact_mut(4)) {
         let (r, g, b) = (src[0], src[1], src[2]);
         dst[0] = lut.get(m[0][0] * r + m[0][1] * g + m[0][2] * b);
         dst[1] = lut.get(m[1][0] * r + m[1][1] * g + m[1][2] * b);

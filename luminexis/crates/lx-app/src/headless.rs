@@ -220,6 +220,63 @@ impl GpuHeadless {
     }
 }
 
+/// Capture only the offscreen final Slint texture. Normal loupe presentation
+/// never uses this readback.
+impl GpuHeadless {
+    pub fn screenshot(&self, path: &Path) -> Result<(), String> {
+        self.repaint()?;
+        let rgba = crate::loupe::readback(&self.core, &self.output)?;
+        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        write_png(path, &rgb)
+    }
+}
+
+pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
+    let h = GpuHeadless::new()?;
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(raw, Duration::from_secs(180))?;
+    h.repaint()?;
+    let x = h.ui.get_photo_x();
+    let y = h.ui.get_photo_y();
+    let w = h.ui.get_photo_w();
+    let height = h.ui.get_photo_h();
+    let pointer = |u: f32, v: f32| h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(x + w * u, y + height * v),
+    });
+    let key = |down| h.ui.window().dispatch_event(if down {
+        WindowEvent::KeyPressed { text: "z".into() }
+    } else { WindowEvent::KeyReleased { text: "z".into() } });
+    pointer(0.48, 0.45);
+    let start = Instant::now();
+    key(true);
+    h.wait(Duration::from_secs(180), |h| h.ui.get_loupe_ready())?;
+    h.repaint()?;
+    let first = start.elapsed().as_secs_f64() * 1000.;
+    let mut samples = Vec::new();
+    for i in 0..60 {
+        let t = Instant::now();
+        pointer(0.32 + (i % 30) as f32 * 0.01, 0.4 + (i % 5) as f32 * 0.025);
+        h.repaint()?;
+        samples.push(t.elapsed().as_secs_f64() * 1000.);
+    }
+    samples.sort_by(f64::total_cmp);
+    if let Some(dir) = shots {
+        for (name, u, v) in [("middle", 0.48, 0.45), ("right", 0.98, 0.45), ("corner", 0.98, 0.98)] {
+            pointer(u, v);
+            h.screenshot(&dir.join(format!("loupe-{name}.png")))?;
+        }
+    }
+    key(false);
+    let reopened = Instant::now();
+    key(true);
+    h.repaint()?;
+    if !h.ui.get_loupe_ready() { return Err("Cached full resolution loupe failed to reopen".into()); }
+    let warm = reopened.elapsed().as_secs_f64() * 1000.;
+    key(false);
+    Ok(format!("{} first Z to offscreen presentation {:.2} ms; cached reopen {:.2} ms; pointer to completed offscreen presentation min/p50/p95/max {:.2}/{:.2}/{:.2}/{:.2} ms (n=60)\n",
+        raw.display(), first, warm, samples[0], samples[30], samples[56], samples[59]))
+}
+
 /// Synthetic input for tests (Slint's testing path: events go to the window).
 impl Headless {
     fn pos(x: f32, y: f32) -> slint::LogicalPosition {
