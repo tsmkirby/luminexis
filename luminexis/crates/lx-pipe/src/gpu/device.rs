@@ -20,6 +20,7 @@ impl Core {
     }
 
     pub(super) async fn open() -> Result<Self, GpuError> {
+        quiet_crashes_if_requested();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
             ..Default::default()
@@ -278,4 +279,34 @@ fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
     discrete.cloned().or_else(|| {
         adapters.into_iter().find(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
     })
+}
+
+/// With `LX_QUIET_CRASH=1`, a crash in this process (for example a GPU driver fault
+/// during a twin test) terminates it without a Windows error dialog or WER prompt.
+/// Headless test and agent runs set it; the app leaves it unset. Child processes
+/// inherit the error mode.
+fn quiet_crashes_if_requested() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os("LX_QUIET_CRASH").is_some_and(|v| v == "1") {
+            ONCE.call_once(|| {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn SetErrorMode(mode: u32) -> u32;
+                    fn WerSetFlags(flags: u32) -> i32;
+                }
+                const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+                const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+                const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+                const WER_FAULT_REPORTING_NO_UI: u32 = 0x0020;
+                // SAFETY: both calls only change this process's error-reporting flags.
+                unsafe {
+                    let old = SetErrorMode(0);
+                    SetErrorMode(old | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+                    WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+                }
+            });
+        }
+    }
 }
