@@ -131,7 +131,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
   - the tone mappers;
   - colour balance, colour equalizer and curves;
   - the tone equalizer;
-  - local contrast and shadows and highlights (exact on the CPU; GPU versions in progress);
+  - local contrast and shadows and highlights;
   - X-Trans demosaic for Fujifilm, every mode exact, with GPU versions;
   - geometry and output scaling.
 - **The Develop interface:** touch editing, the strips, the Live wheel and the editing panels.
@@ -140,7 +140,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **The Library:** the catalogue engine and its first interface.
 
 **In progress:**
-- **Soft proofing:** a GPU preview path for interactive soft proofing.
 
 **Next:**
 - **More modules:** denoise, lens correction and detail.

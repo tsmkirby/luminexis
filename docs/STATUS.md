@@ -36,8 +36,8 @@ A module is at parity when it meets all four of these:
 | finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
 | X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
 | lensfun 0.3.4 library (foundation for lens correction) | bit-exact vs the shipped DLL (full database, every model) | n/a (library) | geometry + subpixel at 1080p 14.9 vs 27.3 (DLL) |
-| local contrast (local Laplacian, bilateral) | bit-exact | not yet | CPU **77** vs 309 (darktable CPU) and 82 (OpenCL); bilateral **31** vs 65 / 34 |
-| shadows and highlights (Gaussian, bilateral) | bit-exact | not yet | Gaussian CPU 181 vs 212 (darktable CPU) and 73 (OpenCL); bilateral **52** vs 136 / 56 |
+| local contrast (local Laplacian, bilateral) | bit-exact | ✔ bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
+| shadows and highlights (Gaussian, bilateral) | bit-exact | ✔ bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
 
 Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
 
@@ -57,23 +57,21 @@ Every CPU port is multithreaded (`ports/lx-par`) without changing a single outpu
 - **Speed:** every ported module is now at least as fast as darktable's best. The highlights "opposed" time is
   measured on a real decoded mosaic (`examples/gpu_bench_p474.rs`), because the main GPU benchmark does not yet feed
   raw mosaics.
-- **Soft proofing:** it is exact, but takes about 390 ms on the CPU. A GPU preview path is planned for interactive
-  use.
+- **Soft proofing:** exact on the CPU, plus an interactive GPU preview (1.2-1.8 ms at Fit, about 16 ms at full
+  resolution) whose gamut warning flags exactly the same pixels. The GPU path needs 64-bit float support in shaders.
 - **X-Trans demosaic:** complete. Every mode is exact on the CPU and has a GPU version, Fujifilm files render through
   the native pipeline, reduced-size previews match darktable in every value, and reopening an X-T5 reaches Fit in
   0.54-0.71 s. The very first open right at launch is still about 1 s.
-- **Local contrast and shadows and highlights:** exact on the CPU. Both bilateral modes now share one parallel grid
-  (`ports/lx-bilateral-grid`) and beat darktable's CPU. Local Laplacian on the CPU now matches darktable's OpenCL time.
-  GPU versions are still needed for the other modes to match darktable's OpenCL times.
+- **Local contrast and shadows and highlights:** exact on the CPU and the GPU, and faster than darktable's best.
 - **Port reference data:** the new ports' generated oracle data lives in each crate's ignored `target/` folder rather
   than the shared `ports/fixtures` store used by the earlier ports.
 
 ## Known issues
 
-- **Intermittent headless access violation:** GraphicsMagick has reported crashes in Library, panel-restart and
-  screenshot tests. Its process-wide handler can report faults in other modules. Two real causes were found and fixed
-  (concurrent darktable initialisation, and offscreen windows keeping render workers alive after closing). The
-  original fault has not recurred, but its exact site was never captured.
+- **Intermittent headless access violation:** GraphicsMagick occasionally reports an access violation in a headless
+  test process. It has been seen in the Library, panel-restart, screenshot and semantic-bridge tests. Two real causes
+  were fixed (concurrent darktable initialisation, and offscreen windows keeping render workers alive), which made it
+  rarer but did not remove it. Reruns pass; the root cause is still open.
 - **Slow "no advice" searches:** advice appears 0.4–0.8 s after opening a photo, including the first photo after
   launch. When a chosen relationship has no safe suggestion, the search can still take 1.7–2.1 s to conclude that
   (Leica M10 with Square), because each rejected candidate is rendered and measured.
