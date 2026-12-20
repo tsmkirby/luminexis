@@ -22,6 +22,7 @@
 #include <math.h>
 #include "develop/develop.h"
 #include "develop/imageop.h"
+#include "develop/imageop_math.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
 
@@ -941,6 +942,57 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
   out_roi.width = roi_out->width;
   out_roi.height = roi_out->height;
   out_roi.scale = roi_out->scale;
+  if(strcmp(self->op, "demosaic") == 0)
+  {
+    /* Pinned demosaic.c dt_iop_demosaic_data_t. The selected method is
+       committed by darktable from the image's actual filter descriptor. */
+    struct demosaic_data {
+      int32_t green_eq, color_smoothing;
+      uint32_t method;
+      int32_t lmmse_refine;
+      float median_thrs;
+      double cam_to_rgb[3][4];
+      float dual_thrs, cs_radius, cs_thrs, cs_boost;
+      int32_t cs_iter;
+      float cs_center;
+      int32_t cs_enabled;
+    };
+    struct {
+      int32_t method;
+      uint8_t cfa[6][6];
+    } payload;
+    struct demosaic_data d;
+    int done = 0;
+    if(piece->filters == 9u && piece->data && _msize(piece->data) >= sizeof(d)
+       && roi_in->width >= 24 && roi_in->height >= 24
+       && dt_pipe_no_mask_display(piece->pipe) && !self->dev->gui_attached)
+    {
+      memcpy(&d, piece->data, sizeof(d));
+      if(d.method >= 1024 && d.method <= 1026 && !d.cs_enabled && !d.color_smoothing)
+      {
+        const int direct = roi_out->width == roi_in->width && roi_out->height == roi_in->height
+                           && fabsf(roi_out->scale - roi_in->scale) < 1e-8f;
+        float *full = direct ? ovoid : dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4);
+        if(full)
+        {
+          payload.method = d.method;
+          memcpy(payload.cfa, piece->xtrans, sizeof(payload.cfa));
+          done = slot->fn(ivoid, full, &in_roi, &in_roi, piece->iscale, -1, &payload, sizeof(payload),
+                          piece->pipe->dsc.processed_maximum, slot->user) == 0;
+          if(done)
+          {
+            dt_dev_clear_scharr_mask(piece->pipe);
+            if(piece->pipe->want_detail_mask) dt_dev_write_scharr_mask(piece, full, roi_in, TRUE);
+            if(!direct) dt_iop_clip_and_zoom_roi(ovoid, full, roi_out, roi_in);
+          }
+          if(!direct) dt_free_align(full);
+        }
+      }
+    }
+    if(!done) call_plain(slot->orig_plain, self, piece, ivoid, ovoid, roi_in, roi_out);
+    g_rw_lock_reader_unlock(&g_swap.lock);
+    return;
+  }
   size_t data_size = 0;
   if(piece->data) data_size = (size_t)_msize(piece->data);
   const int32_t declined = slot->fn((const float *)ivoid, (float *)ovoid, &in_roi, &out_roi, piece->iscale,
@@ -962,7 +1014,7 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
   g_rw_lock_reader_unlock(&g_swap.lock);
 }
 
-int dtb_swap_process(const char *op, dtb_process_fn fn, void *user)
+static int swap_process(const char *op, dtb_process_fn fn, void *user)
 {
   swap_ensure();
   if(!g_inited) return fail("dtb_init has not been called");
@@ -1008,6 +1060,18 @@ int dtb_swap_process(const char *op, dtb_process_fn fn, void *user)
   g_rw_lock_writer_unlock(&g_swap.lock);
   fprintf(stderr, "[dtbridge] swap %s\n", op);
   return 0;
+}
+
+int dtb_swap_process(const char *op, dtb_process_fn fn, void *user)
+{
+  if(op && strcmp(op, "demosaic") == 0) return fail("use dtb_swap_xtrans for mosaic input");
+  return swap_process(op, fn, user);
+}
+
+int dtb_swap_xtrans(const char *op, dtb_process_fn fn, void *user)
+{
+  if(!op || strcmp(op, "demosaic") != 0) return fail("dtb_swap_xtrans requires demosaic");
+  return swap_process(op, fn, user);
 }
 
 int dtb_unswap_process(const char *op)

@@ -55,6 +55,60 @@ pub fn apply_swap(engine: &Engine) -> Result<(), Error> {
     apply_swap_spec(engine, &spec)
 }
 
+/// Replace the decoded X-Trans reconstruction inside the bridge's RAW graph.
+/// The switch is based on the current piece's CFA and committed module method.
+pub fn install_xtrans(
+    engine: &Engine,
+    shared_core: impl Fn() -> Option<gpu::Core> + Send + Sync + 'static,
+) -> Result<bool, Error> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
+    let state = Mutex::new((None::<gpu::GpuPipe>, false));
+    let trace = std::env::var_os("LX_XTRANS_TRACE").is_some();
+    engine.swap_xtrans(Box::new(move |args| {
+        let Some(payload) = args.data.get(..40) else {
+            return ProcessOutcome::FallBackToStock;
+        };
+        let Some(mode) = gpu::XTransMode::from_method(i32_le(&payload[..4])) else {
+            return ProcessOutcome::FallBackToStock;
+        };
+        let cfa = std::array::from_fn(|y| std::array::from_fn(|x| payload[4 + y * 6 + x]));
+        let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+        let (pipe, stopped) = &mut *state;
+        if *stopped {
+            return ProcessOutcome::FallBackToStock;
+        }
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            if pipe.is_none() {
+                *pipe = Some(match shared_core() {
+                    Some(core) => gpu::GpuPipe::with_core(core)?,
+                    None => gpu::GpuPipe::new()?,
+                });
+            }
+            pipe.as_mut().unwrap().eval_xtrans_into(
+                args.input, args.roi_in.width as u32, args.roi_in.height as u32,
+                &cfa, mode, args.output,
+            )
+        }));
+        match run {
+            Ok(Ok(())) => {
+                if trace {
+                    eprintln!("[lx-pipe] X-Trans GPU {mode:?} {}x{}", args.roi_in.width, args.roi_in.height);
+                }
+                ProcessOutcome::Done
+            }
+            error => {
+                *stopped = true;
+                match error {
+                    Ok(Err(err)) => eprintln!("[lx-pipe] X-Trans GPU stopped: {err}"),
+                    _ => eprintln!("[lx-pipe] X-Trans GPU stopped after a panic"),
+                }
+                ProcessOutcome::FallBackToStock
+            }
+        }
+    }))
+}
+
 /// The ops `LX_SWAP` selects, as one log token (`none` when it selects none),
 /// or `error: ...` when the spec is invalid. For diagnostics only.
 pub fn swap_report() -> String {

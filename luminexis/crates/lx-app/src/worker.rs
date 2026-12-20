@@ -527,6 +527,9 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
         let prepared = prepared.as_ref().map_err(|error| lx_dtbridge::Error::Message(error.to_string()))?;
         let eng = Engine::start_prepared(prepared, &paths.config, &paths.cache)?;
         lx_pipe::apply_swap(&eng)?;
+        if std::env::var("LX_GPU").as_deref() != Ok("off") {
+            lx_pipe::install_xtrans(&eng, crate::library_viewport::engine_core)?;
+        }
         Ok(eng)
     };
     let mut engine = match start_engine() {

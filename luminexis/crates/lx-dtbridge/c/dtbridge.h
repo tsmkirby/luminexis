@@ -110,6 +110,12 @@ typedef int32_t (*dtb_process_fn)(const float *in_ptr, float *out_ptr,
    Returns 0, or negative (see dtb_last_error). */
 DTB_API int dtb_swap_process(const char *op, dtb_process_fn fn, void *user);
 
+/* Swap only the full-size X-Trans reconstruction. The callback receives a
+   one-channel input and four-channel output of the input ROI's size (channels
+   sentinel -1). data is a native int32 method followed by the 36 CFA bytes
+   in row-major order. The shim handles the output ROI and the detail mask. */
+DTB_API int dtb_swap_xtrans(const char *op, dtb_process_fn fn, void *user);
+
 /* Restore op's CPU process. Idempotent if op is not swapped. Returns 0,
    or negative. After it returns, fn will not be called again. */
 DTB_API int dtb_unswap_process(const char *op);
