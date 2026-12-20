@@ -35,6 +35,9 @@ It maps them onto darktable's modules underneath. You never need to know that "S
   - You grade shadows, midtones and highlights by dragging three handles.
   - It also suggests colour relationships (complementary, analogous, triadic and more).
   - Each suggestion is previewed on hover and only applied when you choose it.
+  - An **Amount** slider (0–200%) sets how strongly a suggestion is applied. The fit is measured from the real render,
+    and a marker shows the Amount that fits best.
+  - **Blending** and **Balance** control how the shadow, midtone and highlight zones overlap and where they split.
 - **Rendering characters:** darktable's tone mappers (AgX, Sigmoid, Filmic, Base curve) appear as looks you compare
   side by side, not as parameter sheets.
 - **Your layout:** reorder the editing panels however you like, and they stay that way.
@@ -134,7 +137,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 
 **In progress:**
 - **Soft proofing:** a GPU preview path for interactive soft proofing.
-- **Grading strength:** an Amount slider on colour advice, plus Blending and Balance on the grade.
 
 **Next:**
 - **More modules:** X-Trans demosaic for Fujifilm, then denoise, lens correction, shadows and highlights, local
