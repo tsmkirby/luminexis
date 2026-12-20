@@ -49,3 +49,6 @@ ports/lx-op-colorbalancergb/cref/*.obj
 
 # P4-69 synthetic ICC oracle fixtures (no photo pixels).
 !bench/p469_icc/lcms2-fixtures/*.f32
+
+# third-party source fetched for the lensfun port (LGPL-3), not committed
+spikes/lensfun/
