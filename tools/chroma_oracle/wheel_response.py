@@ -25,14 +25,20 @@ def main():
     parser.add_argument("capture", type=Path, help="inverse.csv from the calibration sweep")
     parser.add_argument("--ramp-only", action="store_true", help="diagnose a ramp-only run")
     parser.add_argument("--native", type=Path, help="check direction misses for single-handle witnesses")
+    parser.add_argument("--leakage-bound", type=float,
+                        help="maximum off-zone peak / on-zone peak for each measurable handle")
     args = parser.parse_args()
+    if args.leakage_bound is not None and not 0 <= args.leakage_bound <= 1:
+        parser.error("--leakage-bound must be between 0 and 1")
     witnesses = native_directions(args.native) if args.native else {}
     grouped = defaultdict(list)
     leakage = defaultdict(lambda: [0.0] * 3)
+    measured_zones = defaultdict(set)
     with args.capture.open(newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
             handle, zone = int(row["handle"]), int(row["zone"])
             if int(row["count"]):
+                measured_zones[row["image"], handle].add(zone)
                 maximum = leakage[row["image"], handle]
                 maximum[zone] = max(maximum[zone], math.hypot(float(row["dx"]), float(row["dy"])))
             if row["handle"] == row["zone"]:
@@ -87,6 +93,16 @@ def main():
         for handle, label in enumerate("SMH"):
             magnitudes = " / ".join(f"{v:.6f}" for v in leakage[image, handle])
             print(f"  {label} handle max response in S/M/H: {magnitudes}")
+            if args.leakage_bound is not None:
+                present = measured_zones[image, handle]
+                peak = leakage[image, handle][handle]
+                if handle not in present or peak == 0:
+                    print(f"    leakage ratio undefined (empty or zero on-zone response)")
+                    continue
+                for zone in sorted(present - {handle}):
+                    ratio = leakage[image, handle][zone] / peak
+                    print(f"    {'SMH'[zone]} leakage ratio {ratio:.6f}")
+                    passed &= ratio <= args.leakage_bound
         passed &= misses == 0 and nonmonotonic == 0 and not empty
     return 0 if passed else 1
 
