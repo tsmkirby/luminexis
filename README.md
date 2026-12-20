@@ -133,6 +133,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
   - the tone equalizer;
   - local contrast and shadows and highlights;
   - X-Trans demosaic for Fujifilm, every mode exact, with GPU versions;
+  - lens correction, including the correction data cameras store in their RAW files;
   - geometry and output scaling.
 - **The Develop interface:** touch editing, the strips, the Live wheel and the editing panels.
 - **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
@@ -142,7 +143,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 **In progress:**
 
 **Next:**
-- **More modules:** denoise, lens correction and detail.
+- **More modules:** denoise and detail.
 - **Masks:** local adjustments with masks.
 - **AI denoise.**
 
