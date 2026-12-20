@@ -205,3 +205,30 @@ See [P5-14 result](../tasks/P5-14-result.md) for the measured gates.
   is never affected (see "Panel order is presentation only" above).
 - **Feel:** dragging must feel instant (premium UX). Never reflow the photo canvas while dragging.
 - **Live wheel exception (owner, 2026-12-20):** the Live wheel card stays fixed at the top of the inspector as its anchor. Only the module cards below it reorder.
+
+## Loupe (2026-12-20): a major Develop feature
+
+A large magnifier showing the photo at **100%** (one image pixel per physical screen pixel, HiDPI aware) wherever the
+pointer is, for judging noise, sharpening and fine detail without leaving the fitted view.
+
+- **Keys:**
+  - **Hold Z** to show the loupe while held.
+  - **Shift+Z** toggles it on and off (latched).
+  - Ctrl+Z stays Undo.
+- **Size:**
+  - **640×640 px** by default.
+  - The size is set in **Settings**, not by the mouse wheel. The mouse wheel over the photo remains the canvas zoom.
+- **Content:**
+  - It is the real full-resolution render of the current edit, never an upscaled or reduced preview.
+  - It follows the pointer with no visible lag (target: one display frame), and keeps tracking at the photo edges.
+  - It updates live while editing, sampled from the GPU-resident full-resolution frame (ADR-003, no CPU copy).
+- **Presentation:**
+  - A crisp 1 px frame and a subtle shadow.
+  - Positioned so it does not cover the pixel being examined: the loupe is centred on the pointer, with the pointer
+    marked inside it.
+  - It shows on the photo only, and hides when the pointer leaves the canvas.
+  - Reduced motion is respected.
+- **Interplay:**
+  - It works with touch gestures. Holding Z while dragging keeps the loupe visible.
+  - It shows the before view when the before toggle is active.
+  - The clipping overlay is optional inside it.
