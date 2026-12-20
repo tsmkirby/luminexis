@@ -1,0 +1,19 @@
+[package]
+name = "lx-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+blake3 = "1.8.7"
+walkdir = "2.5"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
+lx-dtbridge = { path = "../lx-dtbridge" }
+lx-chroma = { path = "../lx-chroma" }
+
+
+tempfile = "3.27"
+
