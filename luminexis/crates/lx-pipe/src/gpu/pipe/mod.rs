@@ -254,7 +254,7 @@ impl GpuPipe {
         let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let display_pipe = build_stage(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)]);
-        let grade_pipe = build_stage(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)]);
+        let grade_pipe = build_stage_with_rounding(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true);
         let grade_buf = grade_param_buffer(device, &core.queue);
         let copy_pipe = build_stage(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
         let twins = stages::Twins::new(device);

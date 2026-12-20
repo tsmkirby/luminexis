@@ -215,8 +215,7 @@ increases clockwise on ChromaScope's standard wheel. Plotted radius is OKLab chr
 The Live S/M/H handles write versioned native lx-grade parameters after the selected tone mapper.
 The grade adds the handle vector on ChromaScope's wheel plane and inverts through lx-chroma into OKLab; full radius adds 0.035 wheel-plane chroma
 before the tonal weights, endpoint protection and gamut compression. Luminance is an additive OKLab
-L adjustment, weighted and faded in the same way. Smooth shadow and highlight pivots are 0.43
-and 0.77 OKLab L, with half-width 0.035; midtone weight is their complement.
+L adjustment, weighted and faded in the same way. Smooth shadow and highlight pivots are 35 and 70 CIE L*, with a half-width of 3 L*; midtone weight is their complement.
 Imported darktable colorbalancergb edits retain their independent native parameters.
 P5-14 validation and empirical limitations are recorded in [P5-14-result.md](../tasks/P5-14-result.md).
 

@@ -722,9 +722,9 @@ impl GpuPipe {
     ) -> Result<(Vec<f32>, Option<std::time::Duration>, std::time::Duration), crate::gpu::GpuError> {
         use std::time::{Duration, Instant};
         super::super::rgba_bytes(rgba, width, height)?;
-        let stage = super::super::build_stage(
+        let stage = super::super::build_stage_with_rounding(
             &self.core.device, "lx-grade", include_str!("../../grade.wgsl"),
-            "live_grade", &super::rw(&[0, 1, 2], &[1]),
+            "live_grade", &super::rw(&[0, 1, 2], &[1]), true,
         );
         let params = super::super::grade_param_buffer(&self.core.device, &self.core.queue);
         let mut output = Vec::with_capacity(rgba.len());

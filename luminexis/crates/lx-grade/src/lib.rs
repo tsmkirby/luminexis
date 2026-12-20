@@ -41,6 +41,16 @@ pub fn commit(grade: &GradeV1) -> [[f32; 3]; 3] {
 fn transform(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
+// Correct the hardware/library cube-root estimate with a compensated Newton step.
+fn cube_root(x: f32) -> f32 {
+    if x == 0.0 { return x; }
+    let r = x.abs().powf(1.0 / 3.0).copysign(x);
+    let square = r * r;
+    let error = (-r).mul_add(r, square);
+    let residual = (-square).mul_add(r, x) + error * r;
+    r + residual / (3.0 * square)
+}
+
 fn lab_lms(lab: [f32; 3]) -> [f32; 3] {
     transform(FROM_LAB, lab).map(|x| x * x * x)
 }
@@ -79,10 +89,13 @@ fn wheel_point(lab: [f32; 3]) -> [f32; 2] {
 fn grade_pixel(px: [f32; 4], grade: &GradeV1, offsets: &[[f32; 3]; 3]) -> [f32; 4] {
     let mut lab = transform(
         TO_LAB,
-        transform(TO_LMS, [px[0], px[1], px[2]]).map(|x| x.abs().powf(1.0 / 3.0).copysign(x)),
+        transform(TO_LMS, [px[0], px[1], px[2]]).map(cube_root),
     );
     let l = lab[0];
-    let w = grade.crossovers.weights(l);
+    // Mask coordinate is the CIE L* nonlinearity of D65 luminance.
+    let y = 0.2627002 * px[0] + 0.6779981 * px[1] + 0.0593017 * px[2];
+    let tone = cube_root(y.max(0.0));
+    let w = grade.crossovers.weights(tone);
     let delta: [f32; 3] =
         std::array::from_fn(|c| w[0] * offsets[0][c] + w[1] * offsets[1][c] + w[2] * offsets[2][c]);
     let fade = smoothstep(0.0, 0.15, l) * smoothstep(0.0, 0.15, 1.0 - l);
@@ -212,6 +225,25 @@ mod tests {
         assert!((lab[1] * compressed[2] - lab[2] * compressed[1]).abs() < 1e-6);
         assert!(compressed[1].abs() < lab[1].abs());
         assert!(in_gamut(compressed));
+    }
+
+    #[test]
+    fn cie_lightness_crossovers() {
+        let crossovers = Crossovers::default();
+        for (lightness, expected) in [
+            (32.0, [1.0, 0.0, 0.0]),
+            (35.0, [0.5, 0.5, 0.0]),
+            (38.0, [0.0, 1.0, 0.0]),
+            (67.0, [0.0, 1.0, 0.0]),
+            (70.0, [0.0, 0.5, 0.5]),
+            (73.0, [0.0, 0.0, 1.0]),
+        ] {
+            let tone: f32 = (lightness + 16.0) / 116.0;
+            let y = tone * tone * tone;
+            for (actual, expected) in crossovers.weights(cube_root(y)).into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 3e-6);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # P5-14 result
 
-**Latest continuation (owner wheel-plane decision):** CPU wheel-plane implementation and advice wiring are complete. Release CPU regression and shader validation pass; the full held-out capture improves photo direction to 1/2,400 misses, with 30/360 ramp misses and two empirical leakage failures. Tiny GPU parity passes; Fit fails narrowly at 1.2278557e-5 against 1e-5. Full-resolution and graph GPU testing stopped at Fit. See the continuation section for complete current evidence.
+**Latest continuation (CIE lightness and GPU precision):** All 44 measurable leakage ratios pass; the original 8-bit ramp has 27/360 direction misses, and the float diagnostic passes 0/360. Photo direction remains 1/2,400 misses. GPU Fit passes at 1.5497208e-6, and full resolution fails at 3.6385655e-4 at the blue fold. A subsequent forward-degree multiplier correction validates offline and awaits hardware verification. See the final continuation section for measurements and the remaining gate.
 
 ## Historical additive-OKLab implementation (before the wheel-plane decision)
 
@@ -174,3 +174,51 @@ Fit 1600x1066 **failed** at max abs 1.2278557e-5 (ceiling 1e-5), lane 3823694. W
 The remaining GPU discrepancy is consistent with f32 matrix/cube-root/trigonometric rounding amplified by the nonlinear hue mapping when the incoming chroma is small. This is a hypothesis based on the worst pixel and shader arithmetic; the individual operation causing the maximum was not isolated because further GPU submissions stopped at the failed gate. No test thresholds were changed.
 
 The worst Fit pixel has approximately OKLab L=0.667109, a=-0.005195, b=0.003972, C=0.006539, hue 142.598 degrees using the shared matrix literals in double arithmetic. It is near neutral, where small rounding changes in a and b are amplified by hue extraction and the wheel interpolation. This supports the suspected residual source but does not prove which GPU operation dominates.
+
+## Continuation: CIE lightness, float ramp and precision (2026-12-19)
+
+The operator now computes the mask coordinate from D65 Rec.2020 relative luminance (Y = 0.2627002 R + 0.6779981 G + 0.0593017 B), using its cube root. In the crossover region this is exactly (L* + 16)/116; the CIE L* pivots are 35 and 70 with a 3 L* half-width. Both CPU and GPU use the same partition of unity and the existing OKLab endpoint fade. The checker is unchanged. The completed CPU bridge capture is reported below.
+
+GPU precision changes: the shader uses explicit ordered multiply/add matrix products and the existing validated SPIR-V NoContraction builder, with the ordinary WGSL fallback. CPU and GPU apply a compensated Newton correction to the cube-root approximation, using explicit fused multiply-add to calculate the residual. CPU tests 6/6 and offline WGSL validation pass.
+
+- Tiny RTX 4090 Vulkan: identity exact, 5.248 us GPU; active 3.5762787e-7, 12.832 us GPU, longest wait 224.6 us.
+- Fit 1600x1066: **PASS**, maximum 1.5497208e-6 at lane 6041794, GPU sum 1.414176 ms, isolated end-to-end wall 81.7082 ms, longest submit wait 0.722 ms.
+- Full 5976x3984: **FAIL**, maximum 3.6385655e-4 at lane 70504506, GPU sum 8.878656 ms, isolated end-to-end wall 493.8015 ms, longest submit wait 0.4452 ms. Input [0.30757135, 0.3254801, 0.39838764, 0], CPU blue 0.45256674, GPU blue 0.4522029. No device fault or TDR; GPU submissions stop at this numerical gate. Persistent graph and active-grade routing remain unverified. The 8.879 ms stage is about 2.03 times faster than the recorded 18 ms full-resolution colorbalancergb OpenCL stage, but the isolated end-to-end result includes per-tile transfer, wait, readback, and pipeline creation and is substantially larger. No comparable OpenCL wall measurement is available.
+
+The residual reduction at Fit is consistent with eliminating matrix contraction and cube-root approximation differences, with both changes applied together, so their individual contribution is not established. The new full-resolution worst pixel has double-precision OKLab hue 264.2143618 degrees and chroma 0.025599, just above the blue fold. The wheel knots at 231.5 to 240.0 degrees occupy only 3.4e-8 OKLab hue degrees, while the surrounding slope is also steep. This makes f32 hue extraction and inverse interpolation near the fold a particularly sensitive remaining source. It is not proof of the exact GPU operation involved.
+
+### Ramp display precision diagnostic
+
+The same Fit 384 bridge renders were measured both through the unchanged 8-bit display LUT and through float linear sRGB after the same Rec.2020-to-sRGB matrix and display clamp. The float RGB is equivalent to a continuous encoded sRGB round trip without the 4096-step LUT or byte quantization. Each capture uses the same spatial samples and CIE L* band rules. No checker or gate was modified.
+
+- [8-bit ramp](P5-14-calibration/cie-ramp-8bit.csv): 27/360 direction misses, worst 20.95 degrees, 0/72 nonmonotonic; six leakage ratios pass.
+- [Float ramp](P5-14-calibration/cie-ramp-float.csv): **PASS**, 0/360 direction misses, worst 1.77 degrees, 0/72 nonmonotonic; six leakage ratios pass (S->M 0.020308, S->H 0, M->S 0.008043, M->H 0.020657, H->S 0, H->M 0.021586).
+
+The float diagnostic passes and supports display quantization as the cause of the small-radius ramp failures. The unchanged 8-bit gate still fails; its disposition is the owner's decision.
+
+Additional offline diagnosis after the full-resolution numerical gate: lx-chroma's forward hue uses 180 divided by f32 PI, giving 57.2957763671875; the shader had used 57.295780181884766 (rounded mathematical 180/pi). This is a concrete arithmetic mismatch. With ordered f32 matrix operations and correctly rounded cube roots, the full-resolution failing pixel has estimated hue 264.21417236328125 on the CPU. Adjacent representable hues 264.214141845703125 and 264.21417236328125 map to wheel 231.49747 and 240.50013 degrees, respectively. A one-ULP disagreement at this fold can cause a nine-degree wheel displacement error. The forward shader multiplier has been corrected to the exact lx-chroma multiplier. This follow-up shader correction has not been hardware tested because submissions stopped at the failed full gate.
+
+The added CIE crossover regression (32/35/38 and 67/70/73 L*) and all six existing native tests pass. Offline WGSL validation passes after the multiplier correction. A two-pixel probe reproducing both earlier worst pixels at the unchanged 1e-5 ceiling is a suitable bounded resumption; the attempted edit of the existing GPU test file was denied by the filesystem, so the test was not added.
+
+Offline reproduction isolates the full-resolution residual to the forward hue crossing the blue fold: with the failing pixel's f32 Lab and the same midtone tint, evaluate the two adjacent representable hues. At 264.214141845703125 degrees (wheel 231.49747143), the target chroma is 0.04298484585 and predicted output blue is 0.45220283236. At 264.21417236328125 degrees (wheel 240.50013474), the target chroma is 0.04309884195 and predicted output blue is 0.45256675187. These reproduce the GPU and CPU observed blues within 7e-8 and 1.2e-8, respectively. The inverse hue in both cases is in the flat fold; the discrepancy arises from different wheel-plane chroma after adding the tint. This confirms the full-resolution failure mechanism and distinguishes it from gamut search error. The forward degree-scale correction addresses one known source of a one-ULP hue mismatch; the GPU atan2 and matrix/cube-root rounding still need hardware verification.
+
+For the earlier Fit worst pixel, an offline f32 ordered-matrix/cube-root reconstruction gives CPU blue 0.337700447 (observed 0.33770037). Perturbing the three rounded LMS roots by (-1, +1, +1) ULP changes the input hue from 142.5966034 to 142.5985107 degrees and the wheel from 121.8166346 to 121.8572718 degrees, predicting blue 0.337712896 (observed GPU 0.33771265). This establishes that one-ULP root differences can account for the old Fit residual to within 2.5e-7; the exact root perturbations on the old GPU shader were not captured. The compensated root and explicit matrix ordering together eliminate this large Fit residual in the measured fixture.
+
+### Complete held-out capture with CIE masks
+
+The headless CPU bridge sweep completed in 554.31 seconds, 8,640 rows (seven photos plus ramp; Z8 produced no capture). All eight original RAW and eight staged copy hashes match before and after. [CIE-mask holdout](P5-14-calibration/cie-holdout.csv), SHA-256 11DE8E281D46AAB79BEC20F9905F7017F8C27CC694951F3BFDB50AAF604CC83C. The unchanged checker returns 1 for direction: 27/360 ramp misses (20.95 degrees worst) and 1/2,400 photo misses (D850, 10.57 degrees worst). All 552 measurable radius series are monotonic. **All 44 measurable leakage ratios are <= 0.25**, maximum D780 M->H 0.092880. Z9 M->H is 0.054925. D850 has no highlight samples.
+
+All 44 ratios, in order S->M, S->H, M->S, M->H, H->S, H->M (undefined where no band exists):
+
+- ramp: 0.021435, 0.000000, 0.008921, 0.021474, 0.000000, 0.023518.
+- D750: 0.022984, 0.000000, 0.001256, 0.047846, 0.000000, 0.004979.
+- D780: 0.022013, 0.000000, 0.030276, 0.092880, 0.000000, 0.006222.
+- D850: 0.002219, undefined, 0.000799, undefined, undefined, undefined.
+- Z 5: 0.015965, 0.000000, 0.012438, 0.046231, 0.000000, 0.011244.
+- Z 6 2: 0.032194, 0.000000, 0.051891, 0.023221, 0.000000, 0.006208.
+- Z 9: 0.021928, 0.000000, 0.009554, 0.054925, 0.000000, 0.004675.
+- Z f: 0.022188, 0.000000, 0.019500, 0.008881, 0.000000, 0.005678.
+
+The capture was run with LX_GPU=off, CARGO_BUILD_JOBS=8, LX_THREADS=8, LX_QUIET_CRASH=1, and cargo offline. No git commands were used. Existing runtime and fixture junctions in the grade workspace were used for read-only runtime/fixture access; all outputs and caches are under the grade workspace. Exact colorbalancergb code and the checker are unchanged.
+
+Final offline release regression: lx-grade 7 passed; lx-app 21 passed, 1 existing ignored; lx-semantic 13 passed; WGSL Naga validation passed. All 16 RAW hashes still match after the regression run. The final shader differs from the measured Fit/full shader by the forward-degree multiplier correction alone. No further GPU submissions occurred after the full-resolution numerical failure.

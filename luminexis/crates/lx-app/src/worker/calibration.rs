@@ -10,9 +10,24 @@ use std::path::Path;
 const TONES: usize = 24;
 
 fn coordinates(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
-    sampled_pixels(pixels)
+    coordinates_xyz(sampled_pixels(pixels).map(display_xyz))
+}
+
+fn coordinates_float(img: &ImageF32) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
+    use crate::display::REC2020_TO_SRGB;
+    use lx_chroma::colour::linear_srgb_to_xyz;
+    let count = (img.w * img.h) as usize;
+    coordinates_xyz(img.data.chunks_exact(img.channels as usize)
+        .step_by((count / 8192).max(1))
         .map(|p| {
-            let xyz = display_xyz(p);
+            let rgb = REC2020_TO_SRGB.map(|r| (r[0]*p[0] + r[1]*p[1] + r[2]*p[2]).clamp(0.0, 1.0));
+            // Float display RGB after the same matrix and display clamp.
+            linear_srgb_to_xyz(rgb)
+        }))
+}
+
+fn coordinates_xyz(xyz: impl Iterator<Item = [f32; 3]>) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
+    xyz.map(|xyz| {
             let lightness = y_to_lstar(xyz[1]);
             let band = if lightness < 35.0 {
                 0
@@ -121,6 +136,11 @@ fn calibration_sweep() {
         writeln!(file, "{header}").unwrap();
         file
     });
+    let mut float_csv = live.then(|| {
+        let mut file = BufWriter::new(std::fs::File::create(data.join("ramp-float.csv")).unwrap());
+        writeln!(file, "{header}").unwrap();
+        file
+    });
     let mut settings: Vec<(usize, f64, f64)> = if refine.is_none() || profile {
         (0..3)
             .flat_map(|range| {
@@ -165,7 +185,7 @@ fn calibration_sweep() {
         };
         let (mut applier, baseline) = Applier::prepare(&eng, id).unwrap();
         let bounds = (384, 384);
-        let (original, context) = match render_at_fit(&eng, id, bounds) {
+        let (original, context, float_original) = match render_at_fit(&eng, id, bounds) {
             Ok(img) => {
                 let display = encode_frame(&img, &lut).pixels;
                 if path == &ramp || raws.iter().take(3).any(|p| p == path) {
@@ -174,6 +194,7 @@ fn calibration_sweep() {
                 (
                     coordinates(&display),
                     (path != &ramp && inverse && !live).then(|| wheel_context(&display)),
+                    (live && path == &ramp).then(|| coordinates_float(&img)),
                 )
             }
             Err(error) if path != &ramp => {
@@ -240,7 +261,24 @@ fn calibration_sweep() {
             } else {
                 render_at_fit(&eng, id, bounds)
             };
-            let shifted = coordinates(&encode_frame(&rendered.unwrap(), &lut).pixels);
+            let rendered = rendered.unwrap();
+            let shifted = coordinates(&encode_frame(&rendered, &lut).pixels);
+            if let (Some(file), Some(base)) = (&mut float_csv, &float_original) {
+                let target = coordinates_float(&rendered);
+                assert_eq!(base.len(), target.len());
+                let mut deltas = [(0, 0.0, 0.0); 3];
+                for (&(zone, x, y, _, _), &(_, tx, ty, _, _)) in base.iter().zip(&target) {
+                    let (n, dx, dy) = &mut deltas[zone];
+                    *n += 1;
+                    *dx += tx - x;
+                    *dy += ty - y;
+                }
+                for (zone, (n, dx, dy)) in deltas.into_iter().enumerate() {
+                    let denom = f64::from(n.max(1));
+                    writeln!(file, "ramp,{handle},{hue},{chroma},{zone},{n},{:.9},{:.9},{achieved:.9},{clamped},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}",
+                        dx / denom, dy / denom, s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma).unwrap();
+                }
+            }
             assert_eq!(original.len(), shifted.len(), "Fit sample count changed");
             let mut deltas = [(0, 0.0, 0.0); 3];
             let mut shifts = [[0.0; 2]; TONES];
@@ -297,6 +335,7 @@ fn calibration_sweep() {
         }
         applier.apply(&eng, id, &baseline).unwrap();
         out.flush().unwrap();
+        if let Some(file) = &mut float_csv { file.flush().unwrap(); }
         if let Some(file) = &mut oklab_csv { file.flush().unwrap(); }
         if let Some(file) = &mut tone_csv {
             file.flush().unwrap();

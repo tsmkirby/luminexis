@@ -7,7 +7,7 @@ pub struct Handle {
     pub luminance: f32,
 }
 
-/// Mask pivots in OKLab L.
+/// Mask pivots in the cube root of relative D65 luminance (CIE L* above the toe).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossovers {
     shadow: f32,
@@ -17,7 +17,7 @@ pub struct Crossovers {
 
 impl Default for Crossovers {
     fn default() -> Self {
-        let [shadow, highlight, half_width] = [0.43, 0.77, 0.035];
+        let [shadow, highlight, half_width] = [(35.0 + 16.0) / 116.0, (70.0 + 16.0) / 116.0, 3.0 / 116.0];
         Self {
             shadow,
             highlight,

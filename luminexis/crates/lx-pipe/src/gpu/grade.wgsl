@@ -8,20 +8,31 @@ struct Params {
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> p: Params;
+fn grade_dot(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+fn cube_root(x: f32) -> f32 {
+    if x == 0.0 { return x; }
+    let r = sign(x) * pow(abs(x), 1.0/3.0);
+    let square = r*r;
+    let error = fma(-r,r,square);
+    let residual = fma(-square,r,x) + error*r;
+    return r + residual/(3.0*square);
+}
 fn to_lms(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(vec3<f32>(0.6167389255, 0.3601543979, 0.0230383550), v), dot(vec3<f32>(0.2651619013, 0.6358482354, 0.0990090098), v), dot(vec3<f32>(0.1001588437, 0.2040016768, 0.6961754436), v));
+    return vec3<f32>(grade_dot(vec3<f32>(0.6167389255, 0.3601543979, 0.0230383550), v), grade_dot(vec3<f32>(0.2651619013, 0.6358482354, 0.0990090098), v), grade_dot(vec3<f32>(0.1001588437, 0.2040016768, 0.6961754436), v));
 }
 fn to_lab(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468), v), dot(vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099), v), dot(vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660), v));
+    return vec3<f32>(grade_dot(vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468), v), grade_dot(vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099), v), grade_dot(vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660), v));
 }
 fn from_lab(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(vec3<f32>(0.9999999985, 0.3963377922, 0.2158037581), v), dot(vec3<f32>(1.0000000089, -0.1055613423, -0.0638541748), v), dot(vec3<f32>(1.0000000547, -0.0894841821, -1.2914855379), v));
+    return vec3<f32>(grade_dot(vec3<f32>(0.9999999985, 0.3963377922, 0.2158037581), v), grade_dot(vec3<f32>(1.0000000089, -0.1055613423, -0.0638541748), v), grade_dot(vec3<f32>(1.0000000547, -0.0894841821, -1.2914855379), v));
 }
 fn to_rec(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(vec3<f32>(2.1399652277, -1.2462539288, 0.1064230138), v), dot(vec3<f32>(-0.8848439323, 2.1632007850, -0.2783652035), v), dot(vec3<f32>(-0.0485894715, -0.4545883337, 1.5026783433), v));
+    return vec3<f32>(grade_dot(vec3<f32>(2.1399652277, -1.2462539288, 0.1064230138), v), grade_dot(vec3<f32>(-0.8848439323, 2.1632007850, -0.2783652035), v), grade_dot(vec3<f32>(-0.0485894715, -0.4545883337, 1.5026783433), v));
 }
 fn to_srgb(v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(vec3<f32>(4.0765379653, -3.3070961345, 0.2308224557), v), dot(vec3<f32>(-1.2686058017, 2.6097474109, -0.3411636310), v), dot(vec3<f32>(-0.0041975494, -0.7035684926, 1.7072056662), v));
+    return vec3<f32>(grade_dot(vec3<f32>(4.0765379653, -3.3070961345, 0.2308224557), v), grade_dot(vec3<f32>(-1.2686058017, 2.6097474109, -0.3411636310), v), grade_dot(vec3<f32>(-0.0041975494, -0.7035684926, 1.7072056662), v));
 }
 
 fn lab_lms(lab: vec3<f32>) -> vec3<f32> {
@@ -89,12 +100,13 @@ fn wheel_to_oklab(angle: f32) -> f32 {
 fn grade_pixel(px: vec4<f32>) -> vec4<f32> {
     if p.identity!=0u { return px; }
     let lms=to_lms(px.rgb);
-    var lab=to_lab(sign(lms)*pow(abs(lms),vec3<f32>(1.0/3.0)));
+    var lab=to_lab(vec3<f32>(cube_root(lms.x),cube_root(lms.y),cube_root(lms.z)));
     let l=lab.x;
     if !(l>=0.0 && l<1.0) { return px; }
+    let tone=cube_root(max(grade_dot(vec3<f32>(0.2627002,0.6779981,0.0593017),px.rgb),0.0));
     let w=p.pivots[2];
-    let s=1.0-grade_smooth(p.pivots[0]-w,p.pivots[0]+w,l);
-    let h=grade_smooth(p.pivots[1]-w,p.pivots[1]+w,l);
+    let s=1.0-grade_smooth(p.pivots[0]-w,p.pivots[0]+w,tone);
+    let h=grade_smooth(p.pivots[1]-w,p.pivots[1]+w,tone);
     let m=1.0-s-h;
     let delta=s*vec3<f32>(p.offsets[0],p.offsets[1],p.offsets[2])+m*vec3<f32>(p.offsets[3],p.offsets[4],p.offsets[5])+h*vec3<f32>(p.offsets[6],p.offsets[7],p.offsets[8]);
     let fade=grade_smooth(0.0,0.15,l)*grade_smooth(0.0,0.15,1.0-l);
@@ -104,7 +116,9 @@ fn grade_pixel(px: vec4<f32>) -> vec4<f32> {
         let chroma = length(lab.yz);
         var point = delta.xy * fade;
         if chroma > 0.0 {
-            let wheel = oklab_to_wheel(atan2(lab.z,lab.y)*57.295779513) * 0.0174532925199433;
+            // lx-chroma's hue_deg divides by the rounded f32 PI, which
+            // differs by one ULP from converting with mathematical PI.
+            let wheel = oklab_to_wheel(atan2(lab.z,lab.y)*57.2957763671875) * 0.0174532925199433;
             point += chroma * vec2<f32>(cos(wheel),sin(wheel));
         }
         let target_chroma = length(point);
