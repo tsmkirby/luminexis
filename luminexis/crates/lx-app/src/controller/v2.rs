@@ -499,14 +499,19 @@ impl Controller {
             let hue_shift = i.state.hue_shift();
             let sizes = Self::plot_sizes(&ui);
             i.shell.plot_sizes = sizes;
+            let immediate = !i.shell.harmony.dragging() && i.gate.settled();
             i.shell.analysis.submit(Input {
                 frame,
                 pixels,
                 hue_shift,
                 clipping: ui.get_clipping_on(),
                 sizes,
-            });
+            }, immediate);
         }
+    }
+
+    pub(super) fn expedite_instruments(&self) {
+        self.inner.borrow_mut().shell.analysis.expedite();
     }
 
     pub fn live_instruments_current(&self) -> bool {
@@ -553,7 +558,7 @@ impl Controller {
             i.shell.before_pixels = Some(done.pixels.clone());
         }
         i.shell.analysed = Arc::downgrade(&done.frame);
-        i.shell.harmony.measurement = done.harmony;
+        i.shell.harmony.set_measurement(&done.frame, done.harmony);
         i.shell.harmony.active_wheel = Some(Image::from_rgba8(done.wheel));
         let wheel = i.shell.harmony.wheel();
         drop(i);

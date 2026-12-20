@@ -25,6 +25,19 @@ pub struct PhotoFrame {
 }
 
 impl PhotoFrame {
+    pub(super) fn grade_input(&self, grade: lx_grade::GradeV1) -> Option<Arc<ImageF32>> {
+        if let Some((source, mapper, _)) = &self.source {
+            let Some((exposure, sigmoid)) = mapper else { return Some(source.clone()); };
+            let mut exposed = vec![0.0; source.data.len()];
+            let mut data = vec![0.0; source.data.len()];
+            let pixels = source.w as usize * source.h as usize;
+            lx_op_exposure::process(exposure, &source.data, pixels, 4, &mut exposed);
+            lx_op_sigmoid::process(sigmoid, &exposed, pixels, &mut data);
+            return Some(Arc::new(ImageF32 { w: source.w, h: source.h, channels: 4, data }));
+        }
+        grade.is_identity().then(|| self.linear())
+    }
+
     pub(super) fn bridge(image: ImageF32) -> Self {
         Self {
             w: image.w,
@@ -132,7 +145,8 @@ pub(super) struct Hybrid {
     gpu_fault: Option<String>,
     present_texture: bool,
     pipe: Option<GpuPipe>,
-    preparing: Option<std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>>,
+    preparing: Option<super::PreparedGrade>,
+    analysis: Option<std::rc::Rc<lx_pipe::gpu::AnalysisGpu>>,
     prefix: Option<Prefix>,
     fit_source: Option<(MappedKey, Arc<ImageF32>)>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
@@ -154,6 +168,13 @@ impl Drop for Hybrid {
 }
 
 impl Hybrid {
+    pub(super) fn advice_gpu(&mut self) -> Result<Option<std::rc::Rc<lx_pipe::gpu::AnalysisGpu>>, String> {
+        if !self.enabled || !self.ensure_pipe()? {
+            return Ok(None);
+        }
+        Ok(self.analysis.clone())
+    }
+
     pub(super) fn new() -> Self {
         Self {
             enabled: std::env::var("LX_GPU").as_deref() != Ok("off"),
@@ -161,6 +182,7 @@ impl Hybrid {
             present_texture: false,
             pipe: None,
             preparing: None,
+            analysis: None,
             prefix: None,
             fit_source: None,
             mapped: None,
@@ -347,7 +369,7 @@ impl Hybrid {
         Ok(frame)
     }
 
-    pub(super) fn start_grade() -> Option<std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>> {
+    pub(super) fn start_grade() -> Option<super::PreparedGrade> {
         if std::env::var("LX_GPU").as_deref() == Ok("off") { return None; }
         Some(std::thread::spawn(|| {
             let start = Instant::now();
@@ -358,7 +380,8 @@ impl Hybrid {
             core.pipeline_cache = cache.as_ref().map(|cache| cache.gpu.clone());
             let pipe = GpuPipe::with_core(core.clone()).and_then(|pipe| {
                 pipe.warm_advice()?;
-                Ok(pipe)
+                let analysis = pipe.analysis();
+                Ok((pipe, analysis))
             });
             if has_shared { crate::loupe::prepare_renderers(core); }
             if pipe.is_ok() {
@@ -371,7 +394,7 @@ impl Hybrid {
         }))
     }
 
-    pub(super) fn adopt_grade(&mut self, task: std::thread::JoinHandle<Result<GpuPipe, lx_pipe::gpu::GpuError>>) {
+    pub(super) fn adopt_grade(&mut self, task: super::PreparedGrade) {
         if self.enabled && self.pipe.is_none() && self.preparing.is_none() && self.gpu_fault.is_none() {
             self.preparing = Some(task);
         }
@@ -388,7 +411,12 @@ impl Hybrid {
             self.prepare_grade();
             let Some(task) = self.preparing.take() else { return Ok(false) };
             match task.join().map_err(|_| "GPU initialization failed")? {
-                Ok(pipe) => self.pipe = Some(pipe),
+                Ok((pipe, analysis)) => {
+                    self.pipe = Some(pipe);
+                    self.analysis = analysis.map(std::rc::Rc::new).map_err(|error| {
+                        eprintln!("GPU advice initialization: {error}");
+                    }).ok();
+                }
                 Err(lx_pipe::gpu::GpuError::NoAdapter) => self.enabled = false,
                 Err(err) => return self.stop_gpu(err.to_string()),
             }

@@ -59,6 +59,7 @@ pub struct AnalysisGpu {
     display: StagePipe,
     histogram: StagePipe,
     fit: StagePipe,
+    fit_selected: StagePipe,
     lut: Buffer,
     measure_params: Buffer,
     knots: [f32; 1440],
@@ -67,6 +68,37 @@ pub struct AnalysisGpu {
 }
 
 impl AnalysisGpu {
+    /// Pack the exact ChromaScope sample positions from the mapped Fit image.
+    /// Grade and display are point operators, so unsampled pixels need no
+    /// dispatch. Colours are never resampled or averaged.
+    pub fn fit_samples(&self, samples: &[[f32; 4]]) -> Result<AnalysisImage, GpuError> {
+        self.check_device()?;
+        if samples.is_empty() || samples.len() >= 16384 {
+            return Err(GpuError::Message("invalid Fit analysis sample count".into()));
+        }
+        Ok(AnalysisImage {
+            buffer: data_buffer(&self.core, "exact Fit samples", samples),
+            width: samples.len() as u32,
+            height: 1,
+            stride: samples.len() as u32,
+        })
+    }
+
+    /// Upload an unchanged mapped Fit for batch preview rendering.
+    pub fn fit_image(&self, source: &ImageF32) -> Result<AnalysisImage, GpuError> {
+        self.check_device()?;
+        let bytes = rgba_bytes(&source.data, source.w, source.h)?;
+        if source.channels != 4 || bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message("Fit preview exceeds the analysis binding limit".into()));
+        }
+        Ok(AnalysisImage {
+            buffer: data_buffer(&self.core, "mapped Fit preview input", &source.data),
+            width: source.w,
+            height: source.h,
+            stride: source.w,
+        })
+    }
+
     pub fn new(core: Core) -> Result<Self, GpuError> {
         let stage = |label, source, entry, bindings: &[(u32, bool)], precise| {
             build_stage_cached(
@@ -123,7 +155,14 @@ impl AnalysisGpu {
             &[(1, true), (2, false), (3, false)],
             false,
         );
-        for stage in [&area, &grade, &display, &histogram, &fit, &sigmoid] {
+        let fit_selected = stage(
+            "analysis selected fit",
+            measurement_shader,
+            "fit_selected",
+            &[(1, true), (2, false), (3, false), (4, true)],
+            false,
+        );
+        for stage in [&area, &grade, &display, &histogram, &fit, &fit_selected, &sigmoid] {
             let _ = &*stage.pipeline;
         }
         if let Some(error) = pollster::block_on(scope.pop()) {
@@ -160,6 +199,7 @@ impl AnalysisGpu {
             display,
             histogram,
             fit,
+            fit_selected,
             lut,
             measure_params,
             knots,
@@ -262,7 +302,63 @@ impl AnalysisGpu {
         self.check_device()?;
         let mut result = Vec::with_capacity(grades.len());
         for batch in grades.chunks(MAX_BATCH) {
-            result.extend(self.measure_batch(source, batch)?);
+            result.extend(self.measure_batch(source, batch, None)?);
+        }
+        Ok(result)
+    }
+
+    pub fn measure_grade_fits(
+        &self,
+        source: &AnalysisImage,
+        grades: &[GradeV1],
+        relationship: lx_chroma::harmony::Harmony,
+    ) -> Result<Vec<f64>, GpuError> {
+        self.check_device()?;
+        let index = ORDER.iter().position(|&item| item == relationship).unwrap();
+        let mut fits = Vec::with_capacity(grades.len());
+        for batch in grades.chunks(MAX_BATCH) {
+            fits.extend(self.measure_batch(source, batch, Some(index))?.into_iter()
+                .map(|item| f64::from(item.fits[index])));
+        }
+        Ok(fits)
+    }
+
+    /// Verify a shortlisted grade on the same encoded pixels as the display.
+    /// The caller can use the CPU ChromaScope oracle to break close GPU scores.
+    pub fn encoded_grades(
+        &self,
+        source: &AnalysisImage,
+        grades: &[GradeV1],
+    ) -> Result<Vec<Vec<[u8; 4]>>, GpuError> {
+        self.check_device()?;
+        let (w, h) = source.dimensions();
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        // Bound staging and temporary grade buffers for large viewports.
+        let batch_len = ((32 * 1024 * 1024 / bytes) as usize).clamp(1, MAX_BATCH);
+        let params = data_buffer(
+            &self.core, "analysis display dimensions", &[pack_display(w, h, source.stride)],
+        );
+        let mut result = Vec::with_capacity(grades.len());
+        for batch in grades.chunks(batch_len) {
+            let staging = readback_buffer(&self.core, bytes * batch.len() as u64);
+            let encoded = empty_buffer(&self.core, "verified analysis display", bytes, Usage::STORAGE | Usage::COPY_SRC);
+            let mut encoder = self.encoder();
+            for (index, grade) in batch.iter().enumerate() {
+                let graded = self.encode_grade(&mut encoder, source, &source.buffer, grade);
+                let group = bind_n(&self.core.device, &self.display.layout, &[&graded, &encoded, &self.lut, &params]);
+                dispatch(&mut encoder, &self.display, &group, w.div_ceil(16), h.div_ceil(16));
+                encoder.copy_buffer_to_buffer(&encoded, 0, &staging, index as u64 * bytes, bytes);
+            }
+            let slice = staging.slice(..);
+            let (tx, rx) = mpsc::channel();
+            let submission = self.core.queue.submit([encoder.finish()]);
+            slice.map_async(wgpu::MapMode::Read, move |mapped| { let _ = tx.send(mapped); });
+            self.wait(submission)?;
+            rx.recv_timeout(Duration::from_secs(1))
+                .map_err(|e| GpuError::Message(e.to_string()))?
+                .map_err(|e| GpuError::Message(e.to_string()))?;
+            let view = slice.get_mapped_range().map_err(|e| GpuError::Message(e.to_string()))?;
+            result.extend(view.chunks_exact(bytes as usize).map(|slice| slice.as_chunks::<4>().0.to_vec()));
         }
         Ok(result)
     }
@@ -305,7 +401,7 @@ impl AnalysisGpu {
         );
         let mut results = Vec::with_capacity(edits.len());
         for batch in edits.chunks(MAX_BATCH) {
-            results.extend(self.measure_outputs(source, batch.len(), |encoder, index| {
+            results.extend(self.measure_outputs(source, batch.len(), None, |encoder, index| {
                 let (edit, grade) = &batch[index];
                 let working = if let Some(edit) = edit {
                     let adjusted = AnalysisMixerParams {
@@ -361,8 +457,9 @@ impl AnalysisGpu {
         &self,
         source: &AnalysisImage,
         grades: &[GradeV1],
+        relationship: Option<usize>,
     ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
-        self.measure_outputs(source, grades.len(), |encoder, index| {
+        self.measure_outputs(source, grades.len(), relationship, |encoder, index| {
             self.encode_grade(encoder, source, &source.buffer, &grades[index])
         })
     }
@@ -400,6 +497,7 @@ impl AnalysisGpu {
         &self,
         source: &AnalysisImage,
         count: usize,
+        relationship: Option<usize>,
         mut render: impl FnMut(&mut CommandEncoder, usize) -> Buffer,
     ) -> Result<Vec<AnalysisMeasurement>, GpuError> {
         let (w, h) = source.dimensions();
@@ -411,6 +509,7 @@ impl AnalysisGpu {
             &[pack_display(w, h, source.stride)],
         );
         let output_bytes = HISTOGRAM_BYTES + SCORE_BYTES;
+        let selected = relationship.map(|index| data_buffer(&self.core, "analysis selected relationship", &[index as u32]));
         let staging = readback_buffer(&self.core, output_bytes * count as u64);
         let mut encoder = self.encoder();
         for index in 0..count {
@@ -453,12 +552,15 @@ impl AnalysisGpu {
                 SCORE_BYTES,
                 Usage::STORAGE | Usage::COPY_SRC,
             );
-            let group = super::stages::run::bind_at(
-                &self.core.device,
-                &self.fit.layout,
-                &[(1, &self.measure_params), (2, &bins), (3, &scores)],
-            );
-            dispatch(&mut encoder, &self.fit, &group, ORDER.len() as u32, 1);
+            let mut bindings = vec![(1, &self.measure_params), (2, &bins), (3, &scores)];
+            let (fit, count) = if let Some(selected) = &selected {
+                bindings.push((4, selected));
+                (&self.fit_selected, 1)
+            } else {
+                (&self.fit, ORDER.len() as u32)
+            };
+            let group = super::stages::run::bind_at(&self.core.device, &fit.layout, &bindings);
+            dispatch(&mut encoder, fit, &group, count, 1);
             let offset = output_bytes * index as u64;
             encoder.copy_buffer_to_buffer(&bins, 0, &staging, offset, HISTOGRAM_BYTES);
             encoder.copy_buffer_to_buffer(

@@ -450,6 +450,31 @@ pub struct Refinement {
     pub proposal: Solution,
 }
 
+/// A discrete path through grades ranked by the caller's render evaluator.
+/// Upper-branch keys advance only when their measured fit strictly increases.
+pub struct ScoredAmount {
+    pub ideal_fit: f64,
+    pub current_fit: f64,
+    pub reachable_fit: f64,
+    pub best_amount: i32,
+    current: Grade,
+    protected: Grade,
+    upper: Vec<(i32, Grade)>,
+}
+
+impl ScoredAmount {
+    pub fn grade(&self, amount: i32) -> Grade {
+        let amount = amount.clamp(0, 200);
+        if amount == 100 {
+            return self.protected;
+        }
+        if amount < 100 {
+            return self.current.interpolate(self.protected, f64::from(amount) / 100.);
+        }
+        self.upper[self.upper.partition_point(|&(at, _)| at <= amount) - 1].1
+    }
+}
+
 pub struct Solver<'a> {
     samples: &'a [Sample],
     current: Grade,
@@ -478,16 +503,38 @@ impl<'a> Solver<'a> {
         width: usize,
         height: usize,
     ) -> Result<Self, SolveError> {
+        let screen = Screen::from_frame(displayed, width, height).ok_or(SolveError::InvalidFrame)?;
+        Self::with_screen(samples, current, input, displayed, screen, true)
+    }
+
+    pub fn with_skin_screen(
+        samples: &'a [Sample],
+        current: Grade,
+        input: &[[f32; 4]],
+        displayed: &[[u8; 3]],
+        screen: Screen,
+    ) -> Result<Self, SolveError> {
+        Self::with_screen(samples, current, input, displayed, screen, false)
+    }
+
+    fn with_screen(
+        samples: &'a [Sample],
+        current: Grade,
+        input: &[[f32; 4]],
+        displayed: &[[u8; 3]],
+        screen: Screen,
+        protect_neutrals: bool,
+    ) -> Result<Self, SolveError> {
         if !current.valid() {
             return Err(SolveError::InvalidGrade);
         }
         let stride = (displayed.len() / 8192).max(1);
-        if displayed.len().div_ceil(stride) != samples.len() {
+        if displayed.len() != input.len() || displayed.len().div_ceil(stride) != samples.len() {
             return Err(SolveError::InvalidFrame);
         }
         let luminance = samples.first().map_or([0.; 3], |s| s.luminance);
         let protection =
-            Protection::registered(input, displayed, width, height, current, luminance)
+            Protection::registered(input, screen, current, luminance, protect_neutrals)
                 .ok_or(SolveError::InvalidFrame)?;
         let base = displayed
             .iter()
@@ -555,6 +602,108 @@ impl<'a> Solver<'a> {
             }
         });
         solutions.map(Option::unwrap)
+    }
+
+    /// Seed the score optimization with the joint least-squares solutions.
+    /// Score both the protected and free branches with the same evaluator;
+    /// the protected branch also has to pass the registered skin gate.
+    pub fn solve_scored<E>(
+        &self,
+        relationship: Harmony,
+        mut evaluate: impl FnMut(&[Grade], bool) -> Result<Vec<f64>, E>,
+        mut verify_skin: impl FnMut(Grade) -> Result<bool, E>,
+    ) -> Result<ScoredAmount, E> {
+        let fit = fit_relationship(&self.weights, relationship);
+        let (target, desired) = make_target(&self.base, &fit, &self.weights);
+        let free_seed = self.outer(&desired, Mode::Unconstrained);
+        let local = self.outer(&desired, Mode::Optimal);
+        let along_skin = self.protection.skin_direction(self.samples, local);
+        let mut candidates = vec![self.current];
+        for seed in [free_seed, local, along_skin] {
+            for t in [1., 0.75, 0.5, 0.25, 0.125, 0.0625] {
+                let trial = self.current.interpolate(seed, t);
+                if !candidates.contains(&trial) {
+                    candidates.push(trial);
+                }
+            }
+        }
+        let mut scores = evaluate(&candidates, false)?;
+        let baseline = scores[0];
+        let best_index = |scores: &[f64]| {
+            (0..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
+        };
+        let seed = candidates[best_index(&scores)];
+        let mut refinement = Vec::new();
+        for axis in 0..8 {
+            for sign in [-1., 1.] {
+                let mut trial = seed;
+                match axis {
+                    6 => trial.blending = (trial.blending + sign * 12.5).clamp(0., 100.),
+                    7 => trial.balance = (trial.balance + sign * 12.5).clamp(-100., 100.),
+                    _ => {
+                        let handle = &mut trial.offsets[axis / 2];
+                        handle[axis % 2] += sign * 0.005;
+                        *handle = disc(*handle, [0.; 2], MAX_OFFSET);
+                    }
+                }
+                if !candidates.contains(&trial) && !refinement.contains(&trial) {
+                    refinement.push(trial);
+                }
+            }
+        }
+        scores.extend(evaluate(&refinement, false)?);
+        candidates.extend(refinement);
+        let mut order: Vec<_> = (0..scores.len()).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let mut protected = self.current;
+        for &i in &order {
+            if scores[i] <= baseline {
+                break;
+            }
+            if self.protection.accepts(self.samples, candidates[i]) && verify_skin(candidates[i])? {
+                protected = candidates[i];
+                break;
+            }
+        }
+        let free = candidates[best_index(&scores)];
+        let mut sweep = [0.25, 0.5, 0.75, 1.].map(|t| self.current.interpolate(protected, t)).to_vec();
+        sweep.extend((1..=16).map(|i| protected.interpolate(free, f64::from(i) / 16.)));
+        let scores = evaluate(&sweep, true)?;
+        let mut upper = vec![(100, protected)];
+        let mut upper_fit = scores[3];
+        let mut best = (100, upper_fit);
+        for (amount, score) in [0, 25, 50, 75].into_iter().zip([baseline, scores[0], scores[1], scores[2]]) {
+            if score > best.1 {
+                best = (amount, score);
+            }
+        }
+        for (i, (&grade, &score)) in sweep[4..].iter().zip(&scores[4..]).enumerate() {
+            if score > upper_fit {
+                let amount = 100 + ((i as i32 + 1) * 100 / 16);
+                upper.push((amount, grade));
+                upper_fit = score;
+                if score > best.1 {
+                    best = (amount, score);
+                }
+            }
+        }
+        // Once the peak is reached, keep the earlier keys' relative positions
+        // and assign the final distinct grade to 200%.
+        if let Some((amount, _)) = upper.last_mut().filter(|(amount, _)| *amount > 100) {
+            if best.0 == *amount {
+                best.0 = 200;
+            }
+            *amount = 200;
+        }
+        Ok(ScoredAmount {
+            ideal_fit: target.ideal_fit,
+            current_fit: baseline,
+            reachable_fit: upper_fit,
+            best_amount: best.0,
+            current: self.current,
+            protected,
+            upper,
+        })
     }
 
     pub fn solve(&self, relationship: Harmony) -> Advice {

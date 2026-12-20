@@ -236,6 +236,16 @@ fn advice_analysis_corpus_sizes() {
         let replay =
             crate::instruments::measure_harmony(&encode_frame(&mapped, &lut).pixels).unwrap();
         let replay_fit = replay.report.fit(relationship).unwrap().score;
+        let actual_fit = frame.photo.grade_input(state.live_grade()).unwrap();
+        let fit_samples: Vec<_> = actual_fit.data.as_chunks::<4>().0.iter()
+            .step_by((actual_fit.w as usize * actual_fit.h as usize / 8192).max(1))
+            .copied().collect();
+        let exact = analysis.fit_samples(&fit_samples).unwrap();
+        let gpu_fit = analysis.measure_grades(&exact, &[state.live_grade()]).unwrap()[0].fits[relation];
+        let mapped_small = analysis.downsample(&actual_fit, 128).unwrap();
+        let mapped_small_fit = analysis.measure_grades(&mapped_small, &[state.live_grade()]).unwrap()[0].fits[relation];
+        eprintln!("P526 {name} actual Fit {:.5} exact GPU Fit {gpu_fit:.5} mapped 128 {mapped_small_fit:.5}", baseline[relation]);
+        assert!((f64::from(gpu_fit) - baseline[relation]).abs() <= 0.5);
         let request = HarmonySearch {
             rev: 0,
             relationship,
@@ -416,4 +426,153 @@ fn advice_analysis_corpus_sizes() {
             "full-Fit advice and best Amount must match on every photo"
         );
     }
+}
+
+fn corpus_photos(root: &std::path::Path, photos: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            corpus_photos(&path, photos);
+        } else if path.extension().is_some_and(|ext| !ext.eq_ignore_ascii_case("json")) {
+            photos.push(path);
+        }
+    }
+}
+
+#[test]
+#[ignore = "full RAW corpus and explicit GPU audit"]
+fn solved_advice_full_corpus() {
+    use lx_chroma::solve::Screen;
+    use std::path::Path;
+    let paths = crate::default_paths();
+    let data = crate::data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let scratch = tempfile::tempdir_in(&data).unwrap();
+    let engine = Engine::start(paths.runtime, scratch.path().join("config"), scratch.path().join("cache")).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work");
+    let mut photos = Vec::new();
+    corpus_photos(&root.join("corpus"), &mut photos);
+    corpus_photos(&root.join("fullcorpus"), &mut photos);
+    photos.sort();
+    let mut hybrid = Hybrid::new();
+    let gpu = hybrid.advice_gpu().unwrap().expect("GPU evaluator");
+    let mut ramp = harmony::GreyRamp::load(&engine, &scratch.path().join("config")).unwrap();
+    let lut = EncodeLut::new();
+    let fit = (1600, 814);
+    let q = RenderReq { rev: 0, full: true };
+    let repeat_legacy = std::env::var_os("LX_SOLVED_AUDIT_REUSE_BASELINE").is_none();
+    let range = |key, default| std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
+    let mut failed = 0;
+    for (index, original) in photos.iter().enumerate()
+        .skip(range("LX_SOLVED_AUDIT_SKIP", 0)).take(range("LX_SOLVED_AUDIT_TAKE", photos.len()))
+    {
+        let name = original.strip_prefix(&root).unwrap().display();
+        let hash = lx_library::hash_file(original).unwrap();
+        let copy = scratch.path().join(format!("{index}.{}", original.extension().unwrap().to_string_lossy()));
+        std::fs::copy(original, &copy).unwrap();
+        let result = (|| -> Result<(), String> {
+            let id = engine.load(&copy).map_err(|e| e.to_string())?;
+            let (mut applier, state) = Applier::prepare(&engine, id)?;
+            hybrid.reset_image();
+            let frame = hybrid.render_canvas(&engine, id, &state, q, &lut, fit)?;
+            let started = Instant::now();
+            let Some(measurement) = crate::instruments::measure_harmony(&frame.pixels) else {
+                eprintln!("P526 {index} {name} no measurable colour");
+                return Ok(());
+            };
+            let relationship = if original.file_name().is_some_and(|n| n.eq_ignore_ascii_case("canon.cr3")) {
+                Harmony::Complementary
+            } else {
+                Harmony::Square
+            };
+            let request = HarmonySearch {
+                rev: 0, relationship, baseline: state.clone(), measurement,
+                pixels: frame.pixels, verify_baseline: false,
+            };
+            let source = frame.photo.grade_input(state.live_grade()).ok_or("missing mapped Fit")?;
+            let solved = harmony::solve(&request, &source, Some(&gpu), &lut, || true, |target| {
+                hybrid.render(&engine, id, target, q, &lut, fit)
+            })?;
+            let solved_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(solved) = &solved {
+                let rgb: Vec<_> = request.pixels.as_slice().iter().map(|p| [p.r, p.g, p.b]).collect();
+                let screen = Screen::skin_only(&rgb, frame.px.0 as usize, frame.px.1 as usize).unwrap();
+                let pixels = solved.pixels.as_slice();
+                assert!(screen.accepts_skin(pixels.len(), |i| {
+                    let p = pixels[i];
+                    [p.r, p.g, p.b]
+                }), "{name} skin at 100%");
+                let mut previous = solved.after;
+                let mut previous_target = solved.target.clone();
+                for amount in 101..=200 {
+                    let target = solved.at_amount(&state, amount);
+                    if !crate::controller::same_edit(&target, &previous_target) {
+                        let confirmed = score(&hybrid.render(&engine, id, &target, q, &lut, fit)?, relationship);
+                        if confirmed < previous {
+                            eprintln!("P526 monotonic violation {index} {name} at {amount}: {previous:.6} -> {confirmed:.6}");
+                            failed += 1;
+                        }
+                        previous = confirmed;
+                        previous_target = target;
+                    }
+                }
+            }
+            let legacy_started = Instant::now();
+            let mut reference = None;
+            let legacy = if repeat_legacy {
+                harmony::search(&request, || true, |target| {
+                    applier.apply(&engine, id, target)?;
+                    hybrid.render(&engine, id, target, q, &lut, fit)
+                }, |target| {
+                    if reference.is_none() {
+                        reference = Some(ramp.render(&engine, &lut, &state)?);
+                    }
+                    let trial = ramp.render(&engine, &lut, target)?;
+                    Ok(harmony::preserves_ramp(reference.as_ref().unwrap(), &trial))
+                })?
+            } else {
+                None
+            };
+            if let Some(legacy) = &legacy {
+                for amount in (0..=200).step_by(25) {
+                    let target = scaled_target(&state, &legacy.target, amount);
+                    applier.apply(&engine, id, &target)?;
+                    let _ = score(&hybrid.render(&engine, id, &target, q, &lut, fit)?, relationship);
+                }
+            }
+            let legacy_ms = if repeat_legacy { legacy_started.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+            let mut wb = state;
+            wb.set(ControlId::Tint, wb.get(ControlId::Tint) + 3.);
+            let released = Instant::now();
+            applier.apply(&engine, id, &wb)?;
+            let frame = hybrid.render_canvas(&engine, id, &wb, q, &lut, fit)?;
+            let wb_fit_ms = released.elapsed().as_secs_f64() * 1000.0;
+            if let (Some(measurement), Some(source)) = (
+                crate::instruments::measure_harmony(&frame.pixels), frame.photo.grade_input(wb.live_grade()),
+            ) {
+                let request = HarmonySearch {
+                    rev: 0, relationship, baseline: wb, measurement,
+                    pixels: frame.pixels, verify_baseline: false,
+                };
+                harmony::solve(&request, &source, Some(&gpu), &lut, || true, |target| {
+                    hybrid.render(&engine, id, target, q, &lut, fit)
+                })?;
+            }
+            eprintln!(
+                "P526 {index} {name} {:?} before_ms={legacy_ms:.2} after_ms={solved_ms:.2} wb_release_ms={:.2} wb_fit_ms={wb_fit_ms:.2} old={:?} solved={:?}",
+                relationship, released.elapsed().as_secs_f64() * 1000.0,
+                legacy.as_ref().map(|v| v.after),
+                solved.as_ref().and_then(|v| v.solved_amount().map(|a| (v.before, v.after, a.reachable_fit, a.best_amount))),
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("P526 unsupported or failed {index} {name}: {error}");
+            failed += 1;
+        }
+        assert_eq!(lx_library::hash_file(original).unwrap(), hash, "{name}");
+        assert_eq!(lx_library::hash_file(&copy).unwrap(), hash, "{name} copy");
+        std::fs::remove_file(copy).unwrap();
+    }
+    assert_eq!(failed, 0, "See P526 audit failures above");
 }

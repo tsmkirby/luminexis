@@ -53,7 +53,7 @@ fn delta_e(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SkinRegion {
     indices: Vec<usize>,
     before: SkinToneCheck,
@@ -65,7 +65,7 @@ fn skin_angle([r, g, b]: [f64; 3]) -> f64 {
     (CR_SCALE * (r - y)).atan2(CB_SCALE * (b - y)).to_degrees()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Screen {
     neutrals: Vec<(usize, [f32; 3])>,
     regions: Vec<SkinRegion>,
@@ -76,12 +76,26 @@ impl Screen {
     /// The app's global sampling grid plus its overlapping 20×20 skin regions.
     /// Returns None for invalid frame dimensions.
     pub fn from_frame(pixels: &[Rgb], width: usize, height: usize) -> Option<Self> {
+        Self::from_frame_with_neutrals(pixels, width, height, true)
+    }
+
+    pub fn skin_only(pixels: &[Rgb], width: usize, height: usize) -> Option<Self> {
+        Self::from_frame_with_neutrals(pixels, width, height, false)
+    }
+
+    fn from_frame_with_neutrals(
+        pixels: &[Rgb],
+        width: usize,
+        height: usize,
+        neutrals: bool,
+    ) -> Option<Self> {
         if width == 0 || height == 0 || width.checked_mul(height)? != pixels.len() {
             return None;
         }
         let mut screen = Self::new(
             pixels,
             (0..pixels.len()).step_by((pixels.len() / 8192).max(1)),
+            neutrals,
         );
         const EDGE: usize = 20;
         if width >= 8 * EDGE && height >= 8 * EDGE {
@@ -99,9 +113,10 @@ impl Screen {
         Some(screen)
     }
 
-    fn new(pixels: &[Rgb], indices: impl Iterator<Item = usize> + Clone) -> Self {
+    fn new(pixels: &[Rgb], indices: impl Iterator<Item = usize> + Clone, protect_neutrals: bool) -> Self {
         let neutrals = indices
             .clone()
+            .filter(|_| protect_neutrals)
             .filter_map(|i| {
                 let xyz = display_xyz(pixels[i]);
                 (lab_to_lch(xyz_to_oklab(xyz))[1] < CHROMATIC_C)
@@ -154,7 +169,7 @@ impl Screen {
         if pixels.len() != self.len || ramp.0.len() != ramp.1.len() {
             return None;
         }
-        let mut report = self.check(|i| pixels[i], false);
+        let mut report = self.check(|i| pixels[i], false, true);
         report.ramp_delta_e = ramp
             .0
             .iter()
@@ -165,9 +180,13 @@ impl Screen {
         Some(report)
     }
 
-    fn check(&self, mut rgb: impl FnMut(usize) -> Rgb, early_exit: bool) -> ProtectionReport {
+    pub fn accepts_skin(&self, len: usize, rgb: impl FnMut(usize) -> Rgb) -> bool {
+        len == self.len && !self.check(rgb, true, false).skin_violation
+    }
+
+    fn check(&self, mut rgb: impl FnMut(usize) -> Rgb, early_exit: bool, neutrals: bool) -> ProtectionReport {
         let mut report = ProtectionReport::default();
-        for &(i, before) in &self.neutrals {
+        for &(i, before) in self.neutrals.iter().take(if neutrals { self.neutrals.len() } else { 0 }) {
             let change = delta_e(cielab(rgb(i)), before);
             report.neutral_delta_e = report.neutral_delta_e.max(change);
             report.neutral_violation |= change > MAX_NEUTRAL_DELTA_E;
@@ -211,7 +230,7 @@ impl Protection {
     pub fn new(samples: &[Sample], baseline: Grade) -> Self {
         let display = DisplayGrade::new(baseline);
         let rgb: Vec<_> = samples.iter().map(|&s| display.rgb(s)).collect();
-        let screen = Screen::new(&rgb, 0..rgb.len());
+        let screen = Screen::new(&rgb, 0..rgb.len(), true);
         let luminance = samples.first().map_or([0.; 3], |s| s.luminance);
         Self {
             screen,
@@ -223,16 +242,17 @@ impl Protection {
 
     pub(super) fn registered(
         pixels: &[[f32; 4]],
-        displayed: &[Rgb],
-        width: usize,
-        height: usize,
+        mut screen: Screen,
         baseline: Grade,
         luminance: [f32; 3],
+        protect_neutrals: bool,
     ) -> Option<Self> {
-        if pixels.len() != displayed.len() {
+        if pixels.len() != screen.len {
             return None;
         }
-        let mut screen = Screen::from_frame(displayed, width, height)?;
+        if !protect_neutrals {
+            screen.neutrals.clear();
+        }
         let mut indices: Vec<_> = screen
             .neutrals
             .iter()
@@ -264,7 +284,7 @@ impl Protection {
         }
         Some(Self {
             screen,
-            ramp: ramp(baseline, luminance),
+            ramp: if protect_neutrals { ramp(baseline, luminance) } else { Vec::new() },
             baseline,
             registered: Some(samples),
         })
@@ -299,6 +319,7 @@ impl Protection {
         let mut report = self.screen.check(
             |i| *predicted[i].get_or_insert_with(|| display.rgb(samples[i])),
             early_exit,
+            true,
         );
         report.ramp_delta_e = ramp_delta_e;
         report.neutral_violation |= ramp_delta_e > MAX_NEUTRAL_DELTA_E;

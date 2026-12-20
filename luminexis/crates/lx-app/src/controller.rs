@@ -812,8 +812,16 @@ impl Controller {
             let inner = self.inner.borrow();
             inner.shown_state.as_ref().is_some_and(|shown| same_edit(shown, &inner.state))
         };
-        if !unchanged {
-            self.invalidate_harmony();
+        if full {
+            let released = self.harmony_dragging();
+            if !unchanged || released {
+                self.invalidate_harmony();
+            }
+            if released && unchanged {
+                self.expedite_instruments();
+            }
+        } else if !unchanged {
+            self.stale_harmony();
         }
         self.clear_river();
         self.clear_range();
@@ -964,10 +972,15 @@ impl Controller {
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {
                         let mut i = self.inner.borrow_mut();
-                        i.shell.harmony.measurement = None;
                         i.shell.harmony.active_wheel = None;
-                        i.shell.harmony.initial_pending(early_harmony.filter(|(rev, _)|
-                            *rev == self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed)));
+                        if let Some((rev, relationship, measurement)) = early_harmony.filter(|(rev, _, _)|
+                            *rev == self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed)) {
+                            i.shell.harmony.set_measurement(&frame.photo, Some(measurement));
+                            i.shell.harmony.initial_pending(Some((rev, relationship)));
+                        } else {
+                            i.shell.harmony.set_measurement(&frame.photo, None);
+                            i.shell.harmony.initial_pending(None);
+                        }
                         i.state = *state;
                         i.photo = PhotoControls::default();
                         i.before_held = false;
@@ -1134,7 +1147,6 @@ impl Controller {
             self.log_line(&format!("rev={rev} path={} dropped (stale)", f.info.path.label()));
             return;
         }
-        self.invalidate_harmony();
         let (full, px) = (f.full, f.px);
         let handoff_start = Instant::now();
         let (img, pixels) = canvas_image(f.texture, f.pixels);

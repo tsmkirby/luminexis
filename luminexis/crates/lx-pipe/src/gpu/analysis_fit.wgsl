@@ -13,6 +13,7 @@ struct Parameters {
 @group(0) @binding(1) var<storage, read> params: Parameters;
 @group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(4) var<storage, read> selected: array<u32>;
 
 fn row_product(row: vec3<f32>, v: vec3<f32>) -> f32 {
     return fma(row.z, v.z, fma(row.y, v.y, row.x * v.x));
@@ -79,7 +80,15 @@ var<workgroup> maxima: array<f32, 128>;
 
 @compute @workgroup_size(128)
 fn fit(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let relationship = group.x;
+    evaluate_fit(group.x, lane);
+}
+
+@compute @workgroup_size(128)
+fn fit_selected(@builtin(local_invocation_index) lane: u32) {
+    evaluate_fit(selected[0], lane);
+}
+
+fn evaluate_fit(relationship: u32, lane: u32) {
     var sum = 0u;
     for (var i = lane; i < 360u; i += 128u) {
         let weight = atomicLoad(&bins[i]);

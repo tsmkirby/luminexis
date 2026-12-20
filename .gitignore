@@ -19,6 +19,8 @@ luminexis/crates/lx-dtbridge/build/
 docs/tasks/p307d/*.png
 docs/readme/xtrans-develop.png
 docs/readme/advice-gpu.png
+docs/readme/advice-solved.png
+docs/readme/advice-solved-200.png
 bench/work/
 # never publish RAWs, raw dumps, binaries or caches
 *.NEF

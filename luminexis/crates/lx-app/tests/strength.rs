@@ -26,7 +26,9 @@ fn score(h: &Headless) -> f64 {
 
 #[test]
 fn amount_sweep_preview_apply_and_zone_history() {
-    let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    // This fixture has headroom above the protected grade on the Square path.
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/fullcorpus/nikon");
+    let raw = common::CopiedRaw::new(corpus.join("Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF"));
     let mut h = Headless::new().unwrap();
     h.ui.invoke_harmony_select(6);
     let start = Instant::now();
@@ -39,6 +41,7 @@ fn amount_sweep_preview_apply_and_zone_history() {
         start.elapsed()
     );
     let base = h.ctrl.state();
+    assert_eq!(base.live_grade().crossovers.controls(), [50., 0.]);
     let baseline = score(&h);
     assert_eq!(h.ui.get_amount(), 100);
     let original = h.ui.get_harmony_targets();
@@ -121,5 +124,6 @@ fn amount_sweep_preview_apply_and_zone_history() {
     );
     h.ctrl.undo();
     assert!(same_edit(&applied, &h.ctrl.state()));
-    assert_eq!((h.ui.get_blending(), h.ui.get_balance()), (50, 0));
+    let [blending, balance] = applied.live_grade().crossovers.controls();
+    assert_eq!((h.ui.get_blending(), h.ui.get_balance()), (blending as i32, balance as i32));
 }

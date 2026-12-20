@@ -306,6 +306,43 @@ fn amount_conflict_keeps_both_solutions_and_exact_verification_can_retract() {
 }
 
 #[test]
+fn scored_amount_orders_real_fit_and_respects_skin_gate() {
+    let image: Vec<_> = (0..384)
+        .map(|i| colour(0.63, 0.13, [26., 128., 199., 291.][i % 4]))
+        .collect();
+    let base = Grade::default();
+    let data = samples(image.iter().copied());
+    let displayed = render(&image, base);
+    let screen = Screen::skin_only(&displayed, 24, 16).unwrap();
+    let solver = Solver::with_skin_screen(&data, base, &image, &displayed, screen.clone()).unwrap();
+    for relationship in ORDER {
+        let score = |grade| fit(&render(&image, grade), 1, relationship);
+        let plan = solver.solve_scored(
+            relationship,
+            |grades, _| Ok::<_, std::convert::Infallible>(grades.iter().copied().map(score).collect()),
+            |grade| {
+                let rendered = render(&image, grade);
+                Ok(screen.accepts_skin(rendered.len(), |i| rendered[i]))
+            },
+        ).unwrap();
+        assert_eq!(plan.grade(0), base);
+        assert!(plan.grade(100).valid());
+        let rendered = render(&image, plan.grade(100));
+        assert!(screen.accepts_skin(rendered.len(), |i| rendered[i]));
+        let mut previous = (plan.grade(100), score(plan.grade(100)));
+        for amount in 101..=200 {
+            let grade = plan.grade(amount);
+            assert!(grade.valid());
+            if grade != previous.0 {
+                let measured = score(grade);
+                assert!(measured > previous.1);
+                previous = (grade, measured);
+            }
+        }
+    }
+}
+
+#[test]
 fn registered_local_skin_detects_a_patch_hidden_by_the_global_median() {
     let before = vec![[176, 121, 90]; 320 * 320];
     let screen = Screen::from_frame(&before, 320, 320).unwrap();
