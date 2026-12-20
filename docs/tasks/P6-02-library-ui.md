@@ -70,3 +70,43 @@ The owner wants every UI decision to be both innovative and intuitive. Match the
 - **Check texture sharing first:** wgpu texture sharing with Slint at our pinned wgpu version, without forking Slint.
   Report frame time at 50k items.
 - **GPU safety:** bounded shader loops, short submissions, small tests first, stop on any fault.
+
+## P6-02b: Opus review of 60a835b (2026-12-19). This governs the next run.
+
+**Works:**
+- mode switching;
+- the funnel and filter bar;
+- the inspector;
+- culling keys;
+- import with cancel;
+- decks feeding the Develop roll;
+- tests (32 lx-app, 8 lx-library).
+
+**Must change:**
+1. **ADR-003 violation.** The Time River is a Slint `for` repeater of Rectangles (`ui/shell.slint` ~632). Re-implement
+   the Time River, the Colour Constellation and burst-deck comparison as **our own wgpu renderer**: instanced
+   thumbnail quads from a GPU thumbnail atlas, LOD clusters when zoomed out, and visible-first atlas streaming from
+   P6-01's thumbnail cache. Present the result inside Slint as a GPU texture.
+   - Slint 1.19.1 is cached; check its wgpu interop (Slint's `unstable-wgpu-*` image import, or a renderer
+     notifier/underlay) against the workspace's wgpu 24 without forking Slint.
+   - If the versions are incompatible, report precisely and propose the smallest documented option.
+   - Slint keeps the chrome, input routing and accessibility labels (an accessible list mirror of the visible items).
+2. **Prototype fidelity** (`docs/readme/library-comparison.png`, left is the prototype):
+   - a dense river showing many shoots at once, with depth;
+   - decks as fanned stacks with offset copies;
+   - rating lifts and rejects sink, along a ground line;
+   - the time strip as per-photo coloured ticks, not a gradient;
+   - styled key chips in the keyboard map;
+   - the prototype's typography and spacing.
+
+   Match the prototype unless the README's orthographic default conflicts; say which you chose and why.
+3. **Speed is the owner's number-one goal:**
+   - measure GPU frame time for the wgpu views at 50k items (offscreen render-to-texture with timestamps, no window);
+   - measure end-to-end input to texture;
+   - keep the UI thread free;
+   - targets: frame time at most 8 ms (120 Hz) at 50k, and scrub and zoom without hitches.
+
+**Rules unchanged:**
+- no windows;
+- offscreen screenshots, regenerated afterwards for the side-by-side;
+- GPU safety: bounded loops, short submissions, small before large, stop on a fault.
