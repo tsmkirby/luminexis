@@ -273,6 +273,7 @@ impl GpuPipe {
     }
     /// Select Filmic with explicit scaled-ROI geometry for reconstruction.
     pub fn set_filmic_with_context(&mut self, d: &Data, ctx: &Ctx<'_>) -> Result<(), GpuError> {
+        self.require_f64("filmic")?;
         let pipeline = self.filmic_pipeline(d.version);
         if d.enable_highlight_reconstruction != 0 && !ctx.fast_pipe {
             self.filmic_recon
@@ -308,6 +309,7 @@ impl GpuPipe {
         d: &Data,
         ctx: &Ctx<'_>,
     ) -> Result<Vec<f32>, GpuError> {
+        self.require_f64("filmic")?;
         let width = ctx.roi_width as u32;
         let height = ctx.roi_height as u32;
         super::rgba_bytes(rgba, width, height)?;
@@ -369,6 +371,19 @@ pub(super) fn precise_shader(
     source: &str,
     entry: &str,
 ) -> wgpu::ShaderModule {
+    let words = precise_spirv(source, entry);
+    // SAFETY: Naga validated the WGSL and emits bounds-checked SPIR-V. The
+    // added decorations only constrain floating-point contraction.
+    unsafe {
+        device.create_shader_module_spirv(&wgpu::ShaderModuleDescriptorSpirV {
+            label: Some(label),
+            source: words.into(),
+        })
+    }
+}
+
+#[inline(never)]
+fn precise_spirv(source: &str, entry: &str) -> Vec<u32> {
     let source = source.replacen(
         "const native_rounding = false;",
         "const native_rounding = true;",
@@ -418,12 +433,45 @@ pub(super) fn precise_shader(
         i += count;
     }
     words.splice(insertion.unwrap()..insertion.unwrap(), annotations);
-    // SAFETY: Naga validated the WGSL and emits bounds-checked SPIR-V. The
-    // added decorations only constrain floating-point contraction.
-    unsafe {
-        device.create_shader_module_spirv(&wgpu::ShaderModuleDescriptorSpirV {
-            label: Some(label),
-            source: words.into(),
-        })
+    words
+}
+
+#[cfg(test)]
+#[test]
+fn precise_filmic_spirv_validates() {
+    for (source, entry, target) in [
+        (include_str!("../filmic.wgsl"), "legacy_cs", "spv1.0"),
+        (include_str!("../filmic.wgsl"), "modern_cs", "spv1.0"),
+        (include_str!("../highlights_modes.wgsl"), "inpaint", "vulkan1.0"),
+    ] {
+        let words = precise_spirv(source, entry);
+        // Verify every decorated arithmetic result and the annotation section.
+        let mut results = std::collections::BTreeSet::new();
+        let mut decorations = std::collections::BTreeSet::new();
+        let mut seen_type = false;
+        let mut i = 5;
+        while i < words.len() {
+            let count = (words[i] >> 16) as usize;
+            assert!(count > 0 && i + count <= words.len());
+            let opcode = words[i] & 0xffff;
+            if (19..=39).contains(&opcode) { seen_type = true; }
+            if matches!(opcode, 129 | 131 | 133) { results.insert(words[i + 2]); }
+            if opcode == 71 && count == 3 && words[i + 2] == 42 {
+                assert!(!seen_type);
+                assert!(decorations.insert(words[i + 1]));
+            }
+            i += count;
+        }
+        assert!(!results.is_empty());
+        assert_eq!(results, decorations);
+        if let Some(validator) = std::env::var_os("LX_SPIRV_VAL") {
+            let path = std::env::temp_dir().join(format!("lx-precise-{}-{entry}.spv", std::process::id()));
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            std::fs::write(&path, bytes).unwrap();
+            let output = std::process::Command::new(validator)
+                .args(["--target-env", target]).arg(&path).output().unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(output.status.success(), "{entry}: {}", String::from_utf8_lossy(&output.stderr));
+        }
     }
 }

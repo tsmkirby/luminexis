@@ -62,6 +62,8 @@ var<workgroup> tn0: array<f32, 32>;
 var<workgroup> tn1: array<f32, 32>;
 var<workgroup> tn2: array<f32, 32>;
 var<workgroup> tcol: array<u32, 32>;
+var<workgroup> reduce_values: array<f32, 1024>;
+var<workgroup> reduce_flags: array<u32, 32>;
 var<workgroup> tile_hits: array<atomic<u32>, 12>;
 
 const TILE: u32 = 128u;
@@ -228,40 +230,6 @@ fn dilated(base: u32, row: u32, col: u32) -> u32 {
     return 0u;
 }
 
-fn clip_rgba(x: u32, y: u32) {
-    if (x >= params.out_w || y >= params.out_h) { return; }
-    let i = (y * params.out_stride + x) * 4u;
-    let cl = params.clip0;
-    for (var c = 0u; c < 4u; c = c + 1u) {
-        var v = src[i + c];
-        if (v > cl) { v = cl; }
-        dst[i + c] = v;
-    }
-}
-
-fn clip_mosaic(x: u32, y: u32) {
-    if (x >= params.out_w || y >= params.out_h) { return; }
-    let irow = i32(y) + params.out_y - params.in_y;
-    let icol = i32(x) + params.out_x - params.in_x;
-    let o = y * params.out_stride + x;
-    let inside = irow >= 0 && icol >= 0 && irow < i32(params.height) && icol < i32(params.width);
-    if (!inside) {
-        dst[o] = 0.0;
-        return;
-    }
-    let row = u32(irow);
-    let col = u32(icol);
-    let sample = src[row * params.stride + col];
-    if (params.passthru == 1u) {
-        dst[o] = sample;
-        return;
-    }
-    let cl = clip_at(fcol(row, col));
-    var v = sample;
-    if (v > cl) { v = cl; }
-    dst[o] = v;
-}
-
 fn mask_linear_px(x: u32, y: u32) {
     if (x + 1u >= params.width || y + 1u >= params.height) { return; }
     let v0 = src[(y * params.stride + x) * 4u];
@@ -366,7 +334,8 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
     let tpb = tiles_per_band();
     let start = band * params.per;
     let end = min(start + params.per, params.height);
-    for (var tile = tile0; tile < tpb; tile += stride) {
+    let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
+    for (var tile = tile0 + params.pad_u; tile < end_tile; tile += stride) {
         if (lid < 12u) { atomicStore(&tile_hits[lid], 0u); }
         workgroupBarrier();
         for (var step = 0u; step < 4u; step += 1u) {
@@ -398,32 +367,54 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
 
 // Each band visits contributors in sensor order, and fold_bands consumes
 // bands in ascending order. Only the independent delta evaluation is tiled.
-fn reduce_gathered(band: u32, color: u32) {
+fn reduce_gathered(band: u32, color: u32, lid: u32) {
     let tpb = tiles_per_band();
     let start = band * params.per * params.width;
+    let header = band * 8u;
     var sum = 0.0;
     var count = 0u;
-    for (var tile = 0u; tile < tpb; tile += 1u) {
-        let flags = flag_index(band, tile, tpb) + color * 4u;
-        for (var step = 0u; step < 4u; step += 1u) {
-            var hits = partials[flags + step];
-            count += countOneBits(hits);
-            while (hits != 0u) {
-                let local = tile * TILE + step * 32u + firstTrailingBit(hits);
-                let delta = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
-                sum = hadd(sum, delta);
-                hits &= hits - 1u;
+    if lid == 0u && params.pad_u != 0u {
+        sum = bitcast<f32>(partials[header + color]);
+        count = u32(bitcast<f32>(partials[header + color + 4u]));
+    }
+    let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
+    // Prefetch eight tiles in parallel to remove global load latency from
+    // the ordered floating-point recurrence. No partial sums are reassociated.
+    for (var tile = params.pad_u; tile < end_tile; tile += 8u) {
+        let flags = flag_index(band, tile + lid / 4u, tpb) + color * 4u;
+        var bits = 0u;
+        if tile + lid / 4u < end_tile {
+            bits = partials[flags + lid % 4u];
+        }
+        reduce_flags[lid] = bits;
+        workgroupBarrier();
+        for (var step = 0u; step < 32u; step++) {
+            if (reduce_flags[step] & (1u << lid)) != 0u {
+                let local = tile * TILE + step * 32u + lid;
+                reduce_values[step * 32u + lid] = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
             }
         }
+        workgroupBarrier();
+        if lid == 0u {
+            for (var step = 0u; step < 32u; step++) {
+                var hits = reduce_flags[step];
+                count += countOneBits(hits);
+                for (var hit = 0u; hit < 32u; hit++) {
+                    if hits == 0u { break; }
+                    sum += reduce_values[step * 32u + firstTrailingBit(hits)];
+                    hits &= hits - 1u;
+                }
+            }
+        }
+        workgroupBarrier();
     }
-    // Header words are disjoint between colours. The unused fourth lane
-    // stays zero because mosaic reconstruction only addresses RGB.
-    let header = band * 8u;
-    partials[header + color] = bitcast<u32>(sum);
-    partials[header + color + 4u] = bitcast<u32>(f32(count));
-    if (color == 0u) {
-        partials[header + 3u] = 0u;
-        partials[header + 7u] = 0u;
+    if lid == 0u {
+        partials[header + color] = bitcast<u32>(sum);
+        partials[header + color + 4u] = bitcast<u32>(f32(count));
+        if color == 0u {
+            partials[header + 3u] = 0u;
+            partials[header + 7u] = 0u;
+        }
     }
 }
 
@@ -445,9 +436,7 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
         var w1 = 0u;
         if (params.width > 3u) { w1 = params.width - 3u; }
         for (var row = h0; row < h1; row = row + 1u) {
-            var col0 = h0;
-            loop {
-                if (col0 >= w1) { break; }
+            for (var col0 = h0; col0 < w1; col0 += 32u) {
                 let col = col0 + lid;
                 var d0 = 0.0;
                 var d1 = 0.0;
@@ -495,14 +484,13 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                     }
                 }
                 workgroupBarrier();
-                col0 = col0 + 32u;
             }
         }
         if (lid == 0u) { store_band(0u, s0, s1, s2, s3, c0, c1, c2, c3); }
         return;
     }
     if (gather_fits()) {
-        if (lid == 0u) { reduce_gathered(band, color_group); }
+        reduce_gathered(band, color_group, lid);
         return;
     }
     if (color_group != 0u) { return; }
@@ -514,9 +502,7 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
         return;
     }
     for (var row = start; row < end; row = row + 1u) {
-        var col0 = 0u;
-        loop {
-            if (col0 >= params.width) { break; }
+        for (var col0 = 0u; col0 < params.width; col0 += 32u) {
             let col = col0 + lid;
             var delta = 0.0;
             var cnt = 0.0;
@@ -546,7 +532,6 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                 }
             }
             workgroupBarrier();
-            col0 = col0 + 32u;
         }
     }
     if (lid == 0u) { store_band(band, s0, s1, s2, s3, c0, c1, c2, c3); }
@@ -625,25 +610,38 @@ fn recon_at(x: u32, y: u32) {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wgid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let op = params.op;
-    if (op == 0u) { clip_rgba(gid.x, gid.y); return; }
-    if (op == 1u) { clip_mosaic(gid.x, gid.y); return; }
-    if (op == 2u) {
-        if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
-        else { mask_cell(gid.x, gid.y); }
-        return;
-    }
-    if (op == 3u) { dilate_cell(gid.x, gid.y); return; }
-    if (op == 4u) { reduce_band(wgid.x, wgid.y, lid.x); return; }
-    if (op == 8u) { gather_tiles(wgid.x, wgid.y, lid.x, nwg.x); return; }
-    if (op == 5u) {
-        if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
-        return;
-    }
-    if (op == 6u) { recon_at(gid.x, gid.y); return; }
-    if (op == 7u) {
-        let i = gid.x + gid.y * params.clear_span;
-        if (i < params.clear_n) { mask_store(i, 0u); }
-    }
+fn mask_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
+    else { mask_cell(gid.x, gid.y); }
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn dilate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    dilate_cell(gid.x, gid.y);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn reduce(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    reduce_band(wgid.x, wgid.y, lid.x);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn gather(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    gather_tiles(wgid.x, wgid.y, lid.x, nwg.x);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn fold(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn reconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
+    recon_at(gid.x, gid.y);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn clear_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x + gid.y * params.clear_span;
+    if (i < params.clear_n) { mask_store(i, 0u); }
 }

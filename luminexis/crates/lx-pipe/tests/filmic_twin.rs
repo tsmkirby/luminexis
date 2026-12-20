@@ -43,7 +43,7 @@ fn filmic_pointwise_smoke() {
 
 use serde_json::Value;
 use std::{fs, path::PathBuf};
-const FIXTURES: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\filmicrgb";
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../ports/fixtures/filmicrgb");
 
 /// Fixture numbers are either a bare number or `{v, bits}`; `bits` is the
 /// authoritative f32 (the agx lesson: it is a hex spelling of the value, not a

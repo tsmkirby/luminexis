@@ -153,19 +153,19 @@ struct TeGpu {
 
 struct TonePipes {
     layout: wgpu::BindGroupLayout,
-    lum: wgpu::ComputePipeline,
-    apply: wgpu::ComputePipeline,
-    bilinear: wgpu::ComputePipeline,
-    pack: wgpu::ComputePipeline,
-    box_row: wgpu::ComputePipeline,
-    transpose: wgpu::ComputePipeline,
-    var_ab: wgpu::ComputePipeline,
-    blend: wgpu::ComputePipeline,
-    var_finish: wgpu::ComputePipeline,
-    gauss_col: wgpu::ComputePipeline,
-    gauss_row: wgpu::ComputePipeline,
-    mm_init: wgpu::ComputePipeline,
-    quant: wgpu::ComputePipeline,
+    lum: super::LazyPipeline,
+    apply: super::LazyPipeline,
+    bilinear: super::LazyPipeline,
+    pack: super::LazyPipeline,
+    box_row: super::LazyPipeline,
+    transpose: super::LazyPipeline,
+    var_ab: super::LazyPipeline,
+    blend: super::LazyPipeline,
+    var_finish: super::LazyPipeline,
+    gauss_col: super::LazyPipeline,
+    gauss_row: super::LazyPipeline,
+    mm_init: super::LazyPipeline,
+    quant: super::LazyPipeline,
 }
 
 struct ToneJob {
@@ -199,8 +199,8 @@ pub(super) struct ToneScratch {
 
 pub(super) struct CmTe {
     cm_layout: wgpu::BindGroupLayout,
-    cm_fast: wgpu::ComputePipeline,
-    cm_precise: wgpu::ComputePipeline,
+    cm_fast: super::LazyPipeline,
+    cm_precise: super::LazyPipeline,
     cm_buf: wgpu::Buffer,
     tone: TonePipes,
     te_buf: Vec<wgpu::Buffer>,
@@ -351,7 +351,7 @@ fn build_multi(
     source: &str,
     entries: &[&str],
     bindings: &[(u32, bool)],
-) -> (wgpu::BindGroupLayout, Vec<wgpu::ComputePipeline>) {
+) -> (wgpu::BindGroupLayout, Vec<super::LazyPipeline>) {
     let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
@@ -369,28 +369,33 @@ fn build_multi(
         label: Some(label),
         entries: &layout_entries,
     });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
-    });
-    let pipes = entries
-        .iter()
-        .map(|entry| {
+    let pipes = entries.iter().map(|entry| {
+        let device = device.clone();
+        let layout = layout.clone();
+        let label = label.to_owned();
+        let source = source.to_owned();
+        let entry = (*entry).to_owned();
+        super::LazyPipeline::new(move || {
+            let (device, label, source, entry) = (&device, label.as_str(), source.as_str(), entry.as_str());
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
             let precise;
             let module = if label == "toneequal"
-                && !matches!(*entry, "pack" | "mm_init")
+                && !matches!(entry, "pack" | "mm_init")
                 && device
                     .features()
                     .contains(wgpu::Features::SPIRV_SHADER_PASSTHROUGH)
             {
                 // Gaussian only reads bounds after the atomic reduction pass.
                 // Naga cannot emit bounds-checked atomic loads in SPIR-V.
-                if matches!(*entry, "gauss_col" | "gauss_row") {
+                if matches!(entry, "gauss_col" | "gauss_row") {
                     let mut gauss_source = source
                         .replace("array<atomic<u32>>", "array<u32>")
                         .replace("atomicLoad(&mm[k * 2u])", "mm[k * 2u]")
@@ -425,7 +430,7 @@ fn build_multi(
                 cache: None,
             })
         })
-        .collect();
+    }).collect();
     (layout, pipes)
 }
 
@@ -784,6 +789,7 @@ impl GpuPipe {
         ctx: &CommitContext,
         profiles: &Profiles,
     ) -> Result<(), GpuError> {
+        self.require_f64("channelmixerrgb")?;
         refuse_adaptation(params.adaptation)?;
         let piece = cm_commit(params, ctx);
         let eff = piece_at_process(&piece, ctx);
@@ -801,6 +807,7 @@ impl GpuPipe {
     }
 
     pub fn set_toneequal(&mut self, params: &TeParamsIn, roi_scale: f32) -> Result<(), GpuError> {
+        self.require_f64("toneequal")?;
         let data = te_commit(params);
         let bytes = params.to_bytes();
         let mut words = bytes
@@ -838,6 +845,7 @@ impl GpuPipe {
         ctx: &CommitContext,
         profiles: &Profiles,
     ) -> Result<Vec<f32>, GpuError> {
+        self.require_f64("channelmixerrgb")?;
         refuse_adaptation(params.adaptation)?;
         let piece = cm_commit(params, ctx);
         let eff = piece_at_process(&piece, ctx);
@@ -870,6 +878,7 @@ impl GpuPipe {
         params: &TeParamsIn,
         roi_scale: f32,
     ) -> Result<Vec<f32>, GpuError> {
+        self.require_f64("toneequal")?;
         let data = te_commit(params);
         let stride_guess = layout::row_stride(width);
         let geom = tone_geom_from(&data, width, height, stride_guess, roi_scale)?;
@@ -1672,6 +1681,7 @@ impl GpuPipe {
         profiles: &Profiles,
         repeats: usize,
     ) -> Result<Vec<Duration>, GpuError> {
+        self.require_f64("channelmixerrgb")?;
         refuse_adaptation(params.adaptation)?;
         let piece = cm_commit(params, ctx);
         let eff = piece_at_process(&piece, ctx);
@@ -1718,6 +1728,7 @@ impl GpuPipe {
         roi_scale: f32,
         repeats: usize,
     ) -> Result<Vec<Duration>, GpuError> {
+        self.require_f64("toneequal")?;
         let data = te_commit(params);
         let stride_guess = layout::row_stride(width);
         let geom = tone_geom_from(&data, width, height, stride_guess, roi_scale)?;

@@ -3,7 +3,7 @@
 //! The asserts are the measured error plus a small margin. They are not the
 //! perceptual tolerance: that proposal is in `docs/tasks/P4-14-result.md` and
 //! stays out of the tests until it is approved. Every case logs max abs,
-//! p99.9 and ΔE OKLab ×100 after the display transform.
+//! p99.9 and Î”E OKLab Ã—100 after the display transform.
 
 use lx_core::ImageF32;
 use lx_dtbridge::{Engine, RenderSize};
@@ -38,8 +38,8 @@ const EXPOSURE_MARGIN_ABS: f32 = 0.0;
 const EXPOSURE_MARGIN_DE: f32 = 0.0;
 
 /// Measured 2026-12-14 on the RTX 4090 (wgpu Vulkan): worst abs on
-/// `leica_m10__g06_white1600_black0`, worst ΔE×100 on the D750 Fit 1600 tap.
-/// The margin is a few ulps and 0.05 ΔE×100, not the proposed gate.
+/// `leica_m10__g06_white1600_black0`, worst Î”EÃ—100 on the D750 Fit 1600 tap.
+/// The margin is a few ulps and 0.05 Î”EÃ—100, not the proposed gate.
 const SIGMOID_MAX_ABS: f32 = 3.337_860e-6;
 const SIGMOID_P999: f32 = 1.430_511e-6;
 const SIGMOID_DE_MAX: f32 = 6.242_591e-1;
@@ -48,8 +48,8 @@ const SIGMOID_MARGIN_ABS: f32 = 5.0e-7;
 const SIGMOID_MARGIN_DE: f32 = 0.05;
 
 /// Measured 2026-12-14 on the RTX 4090 (wgpu Vulkan). Max abs is in 8-bit
-/// codes: one code on a LUT boundary, p99.9 still 0. Worst ΔE×100 is the
-/// Z6 II Fit 1600 tap. Margin on ΔE×100 is 0.05; the code error has none.
+/// codes: one code on a LUT boundary, p99.9 still 0. Worst Î”EÃ—100 is the
+/// Z6 II Fit 1600 tap. Margin on Î”EÃ—100 is 0.05; the code error has none.
 const DISPLAY_MAX_ABS: f32 = 1.0;
 const DISPLAY_P999: f32 = 0.0;
 const DISPLAY_DE_MAX: f32 = 2.942_272e-1;
@@ -116,12 +116,12 @@ impl Agg {
         );
         assert!(
             self.de_max <= de_max + margin_de,
-            "{module} dE×100 max {:.6e} > measured {:.6e} + margin {margin_de:.6e} (at {})",
+            "{module} dEÃ—100 max {:.6e} > measured {:.6e} + margin {margin_de:.6e} (at {})",
             self.de_max, de_max, self.worst_de
         );
         assert!(
             self.de_p999 <= de_p999 + margin_de,
-            "{module} dE×100 p99.9 {:.6e} > measured {:.6e} + margin {margin_de:.6e}",
+            "{module} dEÃ—100 p99.9 {:.6e} > measured {:.6e} + margin {margin_de:.6e}",
             self.de_p999, de_p999
         );
     }
@@ -326,9 +326,9 @@ fn corpus_taps() -> &'static [(String, ImageF32)] {
         CORPUS
             .iter()
             .map(|(name, path)| {
-                let path = Path::new(path);
+                let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus").join(path);
                 assert!(path.is_file(), "corpus file missing: {}", path.display());
-                let id = engine.load(path).unwrap_or_else(|err| panic!("load {name}: {err}"));
+                let id = engine.load(&path).unwrap_or_else(|err| panic!("load {name}: {err}"));
                 engine
                     .set_enabled(id, "exposure", false)
                     .unwrap_or_else(|err| panic!("disable exposure: {err}"));
@@ -357,10 +357,10 @@ fn engine() -> &'static Engine {
 }
 
 const CORPUS: &[(&str, &str)] = &[
-    ("d750", r"C:\Dev\LUMINEXIS\bench\work\corpus\d750.nef"),
-    ("z6_2", r"C:\Dev\LUMINEXIS\bench\work\corpus\z62.nef"),
-    ("leica_m10", r"C:\Dev\LUMINEXIS\bench\work\corpus\leica.dng"),
-    ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
+    ("d750", "d750.nef"),
+    ("z6_2", "z62.nef"),
+    ("leica_m10", "leica.dng"),
+    ("canon_r6", "canon.cr3"),
 ];
 
 fn jsons(module: &str) -> Vec<PathBuf> {
@@ -1176,8 +1176,16 @@ fn rawside_synthetics() {
     assert!(mx <= 1.0e-6, "highlights linear opposed max abs {mx:e}");
 
     let inpaint = HlData { params: HlParams { mode: mode::INPAINT, ..HlParams::default() } };
-    let err = pipe.eval_highlights(&flat, &inpaint, &octx, &oroi, &oroi);
-    assert!(err.is_err(), "inpaint is not ported");
+    let invalid_out = Roi::new(0, 0, oroi.width + 1, oroi.height);
+    let err = pipe.eval_highlights(&flat, &inpaint, &octx, &oroi, &invalid_out);
+    assert!(err.is_err(), "inpaint rejects an output outside the input mosaic");
+    let mut inpaint_cpu = vec![0.0; oroi.samples()];
+    hl_process(&inpaint, &octx, &mut OpposedCache::cold(), &oroi, &flat, &oroi, &mut inpaint_cpu).unwrap();
+    let inpaint_gpu = pipe.eval_highlights(&flat, &inpaint, &octx, &oroi, &oroi).unwrap();
+    assert_eq!(inpaint_gpu.len(), inpaint_cpu.len());
+    for (gpu, cpu) in inpaint_gpu.iter().zip(&inpaint_cpu) {
+        assert!((gpu - cpu).abs() <= 1e-6);
+    }
 
     let matrix = commit(&CommitRequest {
         source: MatrixSource::Builtin(ProfileKind::LinRec2020),
@@ -1499,7 +1507,7 @@ fn toneequal_lut_apply_matches_the_port() {
 }
 
 /// Guided and EIGF divide `a` with the CPU's rcpps reciprocal. Measured
-/// 2026-12-15 on the RTX 4090, 64×48, blending 40, two iterations: worst guided
+/// 2026-12-15 on the RTX 4090, 64Ã—48, blending 40, two iterations: worst guided
 /// (the geomean blend) 1.6868114e-5, worst EIGF 1.4483929e-5. The margin is
 /// about 3e-6. The LUT apply itself is the bit-exact test above.
 const TONE_GUIDED_MAX_ABS: f32 = 1.686_811_4e-5;

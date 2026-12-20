@@ -772,6 +772,77 @@ pub fn process(
     Ok(Outcome { processed_maximum: pm, keeps_processed_maximum: keeps })
 }
 
+/// Guided Laplacian with alternate wavelet convolution, guide/diffusion and
+/// accumulation. The callback returns the pre-normalization four-lane buffer.
+pub fn laplacian_with_wavelet<E: From<Error>>(
+    d: &Data, ctx: &Ctx, roi: &Roi, input: &[f32], out_roi: &Roi,
+    output: &mut [f32],
+    wavelet: impl FnMut(&[[f32; 4]], &[[f32; 4]], usize, usize, &[f32], bool, f32) -> Result<Option<Vec<[f32; 4]>>, E>,
+) -> Result<(), E> {
+    if input.len() < roi.samples() || output.len() < out_roi.samples() {
+        return Err(Error::BufferTooSmall.into());
+    }
+    laplacian::process_with_wavelet(d, ctx, roi, input, out_roi, output,
+        d.clip() * ClipMagic::of(mode::LAPLACIAN), wavelet, |_, _, _, _, _, _, _, _| Ok(None))
+}
+
+/// Accelerate the complete sequence of downsampled guided Laplacian wavelets.
+pub fn laplacian_with_iterations<E: From<Error>>(
+    d: &Data, ctx: &Ctx, roi: &Roi, input: &[f32], out_roi: &Roi,
+    output: &mut [f32],
+    iterations: impl FnMut(&[[f32;4]], &[[f32;4]], usize, usize, &[f32], i32, f32, f32) -> Result<Option<Vec<[f32;4]>>, E>,
+) -> Result<(), E> {
+    if input.len() < roi.samples() || output.len() < out_roi.samples() {
+        return Err(Error::BufferTooSmall.into());
+    }
+    laplacian::process_with_wavelet(d, ctx, roi, input, out_roi, output,
+        d.clip() * ClipMagic::of(mode::LAPLACIAN), |_, _, _, _, _, _, _| Ok(None), iterations)
+}
+
+/// Scale radii for the device-resident Laplacian path.
+pub fn laplacian_radii(data: &Data, roi: &Roi) -> Vec<f32> {
+    let scale = (4.0 / roi.scale).max(1.0);
+    let scales = (((1u32 << data.params.scales.clamp(0, 30)) as f32 / scale)
+        .log2().ceil() as usize).clamp(1, 12);
+    (0..scales).map(laplacian::radius_square).collect()
+}
+
+/// Apply the reference final RGB normalization and deterministic noise.
+pub fn laplacian_finish_rgb(pixels: &mut [[f32;4]], mask: &[[f32;4]], width: usize, noise: f32) {
+    laplacian::finish_wavelet_rgb(pixels, mask, width, noise);
+}
+
+/// Segmentation with accelerated morphology, candidate weight evaluation and
+/// recovery Gaussian convolution. Ordered candidate selection, plane writes,
+/// flood fill, segment numbering, ring accumulation and noise remain on the CPU.
+pub fn segmentation_with_kernels<E: From<Error>>(
+    d: &Data, ctx: &Ctx, cache: &mut opposed::OpposedCache, roi: &Roi, input: &[f32],
+    out_roi: &Roi, output: &mut [f32],
+    morph: impl FnMut(&[u32], usize, usize, &[(isize, isize)], bool) -> Result<Vec<u32>, E>,
+    weights: impl FnMut(&[f32], &[u32], usize, usize, f32) -> Result<Option<Vec<f32>>, E>,
+    gaussian: impl FnMut(&[f32], usize, usize, &[f32;25]) -> Result<Vec<f32>, E>,
+) -> Result<(), E> {
+    segmentation_with_keep(d, ctx, cache, roi, input, out_roi, output, None, morph, weights, gaussian)
+}
+
+/// Segmentation using a device-computed full-input opposed keep plane.
+pub fn segmentation_with_keep<E: From<Error>>(
+    d: &Data, ctx: &Ctx, cache: &mut opposed::OpposedCache, roi: &Roi, input: &[f32],
+    out_roi: &Roi, output: &mut [f32], keep: Option<Vec<f32>>,
+    mut morph: impl FnMut(&[u32], usize, usize, &[(isize, isize)], bool) -> Result<Vec<u32>, E>,
+    weights: impl FnMut(&[f32], &[u32], usize, usize, f32) -> Result<Option<Vec<f32>>, E>,
+    mut gaussian: impl FnMut(&[f32], usize, usize, &[f32;25]) -> Result<Vec<f32>, E>,
+) -> Result<(), E> {
+    if input.len() < roi.samples() || output.len() < out_roi.samples()
+        || keep.as_ref().is_some_and(|p| p.len() != roi.samples()) {
+        return Err(Error::BufferTooSmall.into());
+    }
+    let coefficients = fast_gaussian::coefficients(1.2);
+    segments::process_with_combine(d, ctx, cache, roi, input, out_roi, output,
+        d.clip() * ClipMagic::of(mode::SEGMENTS), keep, |seg, radius| seg.combine_with(radius, &mut morph),
+        weights, |input,w,h| gaussian(input,w,h,&coefficients))
+}
+
 /// `highlights_clip_magics[mode]` for a runtime mode id.
 struct ClipMagic;
 impl ClipMagic {

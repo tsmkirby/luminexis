@@ -22,7 +22,15 @@ const CORPUS: &[(&str, &str)] = &[
     ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
 ];
 
+mod highlights_timing;
+
 fn main() {
+    // Standalone raw-mosaic timing avoids the darktable bridge and requires
+    // explicit opt-in after the small parity and submission safety gates.
+    if std::env::args().any(|arg| arg == "--highlights") {
+        highlights_timing::run();
+        return;
+    }
     let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
     let scratch = std::env::temp_dir().join("lx-pipe-p414-bench");
     let config = scratch.join("config");
