@@ -408,7 +408,8 @@ fn reduce_gathered(band: u32, color: u32) {
         for (var step = 0u; step < 4u; step += 1u) {
             var hits = partials[flags + step];
             count += countOneBits(hits);
-            while (hits != 0u) {
+            for (var hit = 0u; hit < 32u; hit++) {
+                if hits == 0u { break; }
                 let local = tile * TILE + step * 32u + firstTrailingBit(hits);
                 let delta = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
                 sum = hadd(sum, delta);
@@ -445,9 +446,7 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
         var w1 = 0u;
         if (params.width > 3u) { w1 = params.width - 3u; }
         for (var row = h0; row < h1; row = row + 1u) {
-            var col0 = h0;
-            loop {
-                if (col0 >= w1) { break; }
+            for (var col0 = h0; col0 < w1; col0 += 32u) {
                 let col = col0 + lid;
                 var d0 = 0.0;
                 var d1 = 0.0;
@@ -495,7 +494,6 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                     }
                 }
                 workgroupBarrier();
-                col0 = col0 + 32u;
             }
         }
         if (lid == 0u) { store_band(0u, s0, s1, s2, s3, c0, c1, c2, c3); }
@@ -514,9 +512,7 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
         return;
     }
     for (var row = start; row < end; row = row + 1u) {
-        var col0 = 0u;
-        loop {
-            if (col0 >= params.width) { break; }
+        for (var col0 = 0u; col0 < params.width; col0 += 32u) {
             let col = col0 + lid;
             var delta = 0.0;
             var cnt = 0.0;
@@ -546,7 +542,6 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                 }
             }
             workgroupBarrier();
-            col0 = col0 + 32u;
         }
     }
     if (lid == 0u) { store_band(band, s0, s1, s2, s3, c0, c1, c2, c3); }

@@ -44,3 +44,5 @@ of Eileen Collins supplied via scikit-image 0.19.3 according to the fixture's RE
 - Base curve GPU fusion shader (`luminexis/crates/lx-pipe/src/gpu/basecurve_fusion.wgsl` and fusion entry in `basecurve.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 `data/kernels/basecurve.cl` and the CPU basecurve port.
 
 The P4-67 toneequal GPU twin reuses `ports/lx-op-filmicrgb/src/rcp_table.rs` and `rsqrt_table.rs` (repository GPL-3.0-or-later, Intel hardware estimate tables measured and verified by the existing ports). It imports the table implementations and uploads the estimates to the shader without duplicating the source files.
+
+- P4-68 LCh and inpaint GPU shader (`luminexis/crates/lx-pipe/src/gpu/highlights_modes.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 highlights reconstruction C and the in-repo CPU port; LCh structural comparison uses `data/kernels/basic.cl`.

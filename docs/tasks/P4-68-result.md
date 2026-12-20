@@ -85,3 +85,100 @@ runs per mode/thread setting. Local p50/min seconds:
 
 GPU twins and darktable comparative timing remain separate Phase C work; no GPU implementation
 or darktable speed claim is made here.
+
+## Phase C - GPU twins (Sol)
+
+### Safety audit and stop condition (2026-12-19)
+
+The interrupted work had one shader entry point for LCh and inpaint, dynamic
+vector indexing (the existing sigmoid shader documents a Naga/toolchain crash
+with dynamic vec3 indexing), variable-length per-line scans, and a single
+submission containing the horizontal and vertical dispatches. The existing
+opposed shader also contained a bitmask-dependent while loop and two open-ended
+loops terminated by image coordinates. This audit identifies hazards, but does
+not establish the cause of the prior NVIDIA reset.
+
+Changes before the first GPU attempt: the LCh dynamic vector accesses were
+replaced by scalar channel selection and bounded array indexing; the X-Trans
+CFA is checked before dispatch. Inpaint uses a fixed 64-site scan chunk and
+persistent per-line state with independent ordered forward/backward passes.
+The host submits and waits for each 256-line scan chunk or 256x32 LCh pixel tile.
+The input/output and scan-state storage binding sizes and mosaic geometry are
+checked. The opposed bitmask loop is capped at 32 hits and the coordinate loops
+are explicit for loops. Large opposed reductions remain dependent on image size
+and still require a separate safety redesign before full-resolution testing.
+No full-resolution submission was made and the proposed 100 ms per-submission
+limit is not yet measured.
+
+Offline Naga WGSL parsing, validation and SPIR-V lowering pass. The first
+small GPU test (LCh/inpaint synthetic and active fixtures) was attempted once:
+RTX 4090, Vulkan, timestamp and f64 support advertised, followed by process
+exit 0xc0000005 (STATUS_ACCESS_VIOLATION) during GpuPipe::new(), **before**
+the test printed "pipe ready" or dispatched a highlights fixture. At 20:34:49
+local time the System event log's newest nvlddmkm 13/153 events remained
+20:17:17 (the previously reported fault). There was no new such event observed.
+No subsequent GPU command or retry was run. LX_QUIET_CRASH=1 was set for all Cargo
+commands. In response to the initialization crash, the new LCh/inpaint pipeline
+creation was made lazy and separated into individual entry points so that they
+do not compile eagerly when other modes open the pipe. This change is only
+offline-validated and the initialization failure is unresolved.
+
+### Mode 1 - LCh
+
+Work in progress: bounded per-pixel reconstruction, Bayer 2x2 and X-Trans
+neighborhoods. Structural reference in the local 5.6.2 tree is
+data/kernels/basic.cl:516-599 and 600 onward (there is no highlights.cl in
+this checkout). Numeric source is ports/lx-op-highlights/src/lch.rs, preserving
+its f32 sums and extended-precision-derived f64 chroma constants. Fixed loop
+bounds and edge checks are present. The gate still compares the two synthetic
+fixtures and two active inputs against the CPU port, retaining the stopped
+run's absolute 1e-6 assertion and reporting ordered ULP distances.
+Max abs / ULP: unmeasured. Provisional proposed absolute ceiling 1e-6, subject
+to Opus review and measured parity; likely rounding sources are division, sqrt
+and f64-to-f32 conversion. Speed target 3 ms, unmeasured.
+
+### Mode 2 - inpaint colour
+
+Work in progress: fixed 64-site scan chunks with four ordered directional
+passes and one state vector per line. The recurrence is preserved across
+chunk boundaries (inpaint.rs / hlreconstruct/inpaint.c:19-290), with separate
+Bayer and X-Trans ratios. The two fixture and two active inputs are covered by
+the existing gate, with its absolute 1e-6 assertion unchanged. Max abs / ULP:
+unmeasured. Provisional proposed absolute ceiling 1e-6, subject to Opus review
+and measured parity; likely rounding sources are divisions and compounded
+ratio updates. Speed target 40 ms, unmeasured. The conservative dispatch
+granularity will impose submission overhead; optimization must await safety
+and parity.
+
+### Mode 3 - guided Laplacian
+
+GPU implementation and fixture/probe gate remain outstanding. CPU reference
+laplacian.rs and the Phase B dossier describe interpolation, masks, downsample,
+wavelet passes, noise, and remosaic. The GPU design must submit bounded spatial
+tiles for each separate wavelet scale/pass/iteration and wait before dependent
+work. No numerical ceiling is proposed without a GPU implementation and
+measurements. Speed target 1085 ms, unmeasured.
+
+### Mode 4 - segmentation
+
+GPU implementation and fixture/probe gate remain outstanding. Retain the
+row-major coarse cell writes and serial flood fill/segment numbering on the
+CPU for a future hybrid implementation. This preserves the serial shipped
+oracle's last writer and numbering order; GPU candidate/recovery operations
+still need implementing and gating. No numerical ceiling is proposed without
+implementation and measurements. Speed target 426 ms, unmeasured.
+
+### Timing and verification
+
+Added an ignored darktable-free timing harness and an explicit gpu_bench
+--highlights entry point. It uses the scaled captured M10 window tiled at
+5976x3984 (not an actual complete raw-plane capture), clip 0.5, 30 iterations,
+scales 6, and segmentation recovery 1 / strength 0.5. It reports all six modes,
+requires successful small comparisons before any full-resolution timing, and
+reports end-to-end wall time including transfer and submission overhead. It
+does not establish darktable module-only timing parity. Neither the harness nor
+gpu_bench was run. Targets for existing clip and opposed are 3 and 15 ms;
+neither was confirmed. The full lx-pipe test suite was compiled with --no-run;
+running it would submit additional GPU work after a fault, so execution was
+stopped as requested. CPU arithmetic and original fixtures were untouched.
+The full GPU acceptance gate remains open.
