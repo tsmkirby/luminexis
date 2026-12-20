@@ -372,3 +372,25 @@ already the porting oracle, so only designs, not code, are needed here; the Libr
   originals.
 - **Filter toggles use Alt + key** (for example Alt+1..5 for rating, Alt+P/X for flag). The plain keys stay for
   culling.
+
+## 9. Owner requirement (2026-12-20): remove from library, and delete from disk, both batchable
+
+- **Remove from library:** the photo's catalogue record, its decisions and its thumbnails are dropped.
+  - The file on disk is untouched.
+  - It is undoable within the session, and a rescan or re-import brings the photo back.
+- **Delete from disk:** moves the file to the **Recycle Bin / Trash** (recoverable), then removes it from the library.
+  - **Shift+Delete** offers permanent deletion behind a stronger confirmation, as Explorer does.
+  - The edit history in the app's own store goes with it.
+- **Batch:** both actions work on any selection. For example: filter to 1-star, select all, then remove from library
+  or delete from disk. This needs the multi-select work.
+- **Confirmation:**
+  - one dialog naming the count and total size;
+  - for disk deletion, the folders affected;
+  - default focus on Cancel;
+  - keyboard: Delete removes from the library, Ctrl+Delete deletes from disk (to the Bin), Shift+Delete deletes
+    permanently.
+- **Paired files:** RAW+JPEG pairs and duplicates/versions of the same file are listed in the dialog, with a choice
+  to include them.
+- **Rule exception:** this is an explicit, user-initiated exception to "originals are never touched". The app never
+  deletes or alters a photo on its own. Deletion happens only on this confirmed command, and goes to the Recycle Bin
+  by default.
