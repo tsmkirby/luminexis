@@ -494,7 +494,7 @@ impl Controller {
         }
     }
 
-    pub(crate) fn live_instruments_current(&self) -> bool {
+    pub fn live_instruments_current(&self) -> bool {
         let i = self.inner.borrow();
         i.last_float.as_ref().is_some_and(|frame| Weak::ptr_eq(&i.shell.analysed, &Arc::downgrade(frame)))
             && self.ui.upgrade().is_some_and(|ui| {
