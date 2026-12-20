@@ -15,12 +15,14 @@ lx-library = { path = "../lx-library" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 lx-chroma = { path = "../lx-chroma" }
+lx-grade = { path = "../lx-grade" }
 lx-core = { path = "../lx-core" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
 lx-semantic = { path = "../lx-semantic" }
 lx-pipe = { path = "../lx-pipe" }
+lx-par = { path = "../../../ports/lx-par" }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"
 bytemuck = { version = "1", features = ["derive"] }

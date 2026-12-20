@@ -25,7 +25,9 @@ const SIZE: RenderSize = RenderSize::Fit(1200, 1200);
 fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
     E.get_or_init(|| {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/p203");
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let base = target.join("test-tmp/p203");
         let rt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
         Engine::start(rt, base.join("config"), base.join("cache")).expect("engine start")
     })

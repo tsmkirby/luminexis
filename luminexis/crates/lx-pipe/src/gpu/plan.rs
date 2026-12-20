@@ -11,7 +11,8 @@
 /// `fixture_iop` is `module->iop_order` as the oracle recorded it (that float
 /// times 100, on this runtime's order list). colorbalancergb and rgbcurve have
 /// no fixture integer; v50 places them between colorequal and basecurve, and
-/// the enum does too. Display is the encode after the pixelpipe.
+/// the enum does too. Grade is the native display-referred stage with a
+/// synthetic order before colorout. Display is the encode after the pixelpipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {
     RawPrepare,
@@ -32,11 +33,12 @@ pub enum Stage {
     Sigmoid,
     Agx,
     Filmic,
+    Grade,
     Display,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 16] = [
+    pub const ALL: [Stage; 17] = [
         Stage::RawPrepare,
         Stage::Temperature,
         Stage::Highlights,
@@ -52,6 +54,7 @@ impl Stage {
         Stage::Sigmoid,
         Stage::Agx,
         Stage::Filmic,
+        Stage::Grade,
         Stage::Display,
     ];
 
@@ -72,6 +75,7 @@ impl Stage {
             Stage::Sigmoid => "sigmoid",
             Stage::Agx => "agx",
             Stage::Filmic => "filmicrgb",
+            Stage::Grade => "lx-grade",
             Stage::Display => "display",
         }
     }
@@ -94,6 +98,7 @@ impl Stage {
             Stage::Sigmoid => 45.3,
             Stage::Agx => 45.5,
             Stage::Filmic => 46.0,
+            Stage::Grade => 69.0,
             Stage::Display => 80.0,
         }
     }
@@ -114,7 +119,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::ToneEqual | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Display => None,
+            Stage::ToneEqual | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::Grade | Stage::Display => None,
         }
     }
 
@@ -126,13 +131,13 @@ impl Stage {
 #[derive(Clone, Debug)]
 pub struct Plan {
     /// One key per stage except display, which has no parameters.
-    keys: [Option<u64>; 15],
+    keys: [Option<u64>; 16],
     dirty: Option<Stage>,
 }
 
 impl Plan {
     pub fn new() -> Self {
-        Self { keys: [None; 15], dirty: None }
+        Self { keys: [None; 16], dirty: None }
     }
 
     /// The cached working image was replaced. Every stage re-runs; the
@@ -235,6 +240,8 @@ mod tests {
         assert_eq!(Stage::ColorEqual.fixture_iop(), Some(5300));
         assert_eq!(Stage::BaseCurve.fixture_iop(), Some(5700));
         assert!(Stage::Display > Stage::Agx);
+        assert!(Stage::Filmic < Stage::Grade);
+        assert!(Stage::Grade < Stage::Display);
         assert!(Stage::Exposure < Stage::ToneEqual);
         assert!(Stage::ToneEqual < Stage::ColorIn);
         assert!(Stage::ColorIn < Stage::ChannelMixerRgb);
@@ -258,7 +265,7 @@ mod tests {
         assert!(plan.take().is_empty(), "the same exposure bits are not a change");
 
         plan.set_sigmoid(3);
-        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Display]);
+        assert_eq!(plan.take(), vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Grade, Stage::Display]);
 
         plan.set_exposure(4);
         assert_eq!(plan.take(), from(Stage::Exposure));

@@ -212,6 +212,7 @@ fn time_colorequal(pipe: &mut GpuPipe) -> Vec<RunReport> {
                 Stage::Sigmoid,
                 Stage::Agx,
                 Stage::Filmic,
+                Stage::Grade,
                 Stage::Display,
             ]
         );
@@ -243,7 +244,7 @@ fn time_sigmoid(pipe: &mut GpuPipe) -> Vec<RunReport> {
     for contrast in [1.7_f32, 1.9, 2.1, 2.3, 2.5] {
         pipe.set_sigmoid(&sigmoid(contrast));
         let report = pipe.run().unwrap();
-        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Display]);
+        assert_eq!(report.stages, vec![Stage::Sigmoid, Stage::Agx, Stage::Filmic, Stage::Grade, Stage::Display]);
         out.push(report);
     }
     out

@@ -209,28 +209,20 @@ stay Basic Saturation.
 
 ## Live wheel calibration
 
-The cloud uses the sampled encoded sRGB Fit pixels shown on the canvas. The angle is the ChromaScope standard wheel,
-with red at the top and clockwise increase. The plotted radius is OKLab chroma. Manual handles and advice markers use
-the same angle convention, with radius expressed as a fraction of the available measured shift in that direction.
+The cloud uses the sampled encoded sRGB Fit pixels shown on the canvas. Red is at the top and hue
+increases clockwise on ChromaScope's standard wheel. Plotted radius is OKLab chroma.
 
-`lx-semantic/src/wheel_map_v1.rs` stores the three measured grey-ramp meshes. Each mesh has native hue knots at 15°
-spacing and native chroma levels 0.1, 0.25, 0.5, 0.75 and 1.0, with the neutral response as the origin. Displacement
-is the paired mean wheel-plane change in the matching baseline CIE L* zone. The cuts are 35 and 70. The mapping
-interpolates each cell as two triangles above native C=0.1, with radial interpolation between neutral and the first
-measured ring. For each direction it uses the contiguous response interval from the origin,
-then inverts the requested fraction of that interval to native H/C. If multiple native settings predict the same
-result, inversion starts with the lower-chroma cells.
-
-The native semantic state and saved edits retain the full grading field ranges. The calibrated outer ring selects the
-reachable edge of the measured response for that hue. Some native full-chroma outputs collapse through the display
-transform, so the reachable edge can occur below native chroma 1.0. The grey ramp is the reference. Other mappers,
-already graded photos, and changes in a photo's hue or lightness distribution can produce a different response.
-The raw sweep and held-out gate results are recorded in [P5-04-result.md](../tasks/P5-04-result.md).
+The Live S/M/H handles write versioned native lx-grade parameters after the selected tone mapper.
+The grade adds the handle vector on ChromaScope's wheel plane and inverts through lx-chroma into OKLab; full radius adds 0.035 wheel-plane chroma
+before the tonal weights, endpoint protection and gamut compression. Luminance is an additive OKLab
+L adjustment, weighted and faded in the same way. Smooth shadow and highlight pivots are 35 and 70 CIE L*, with a half-width of 3 L*; midtone weight is their complement.
+Imported darktable colorbalancergb edits retain their independent native parameters.
+P5-14 validation and empirical limitations are recorded in [P5-14-result.md](../tasks/P5-14-result.md).
 
 Harmony advice tests bounded variants of each ranked oracle action through the normal full-Fit render path. The
 search refits the chosen relationship independently on each candidate. Auto pins its baseline best relationship for
 that comparison. Hue and selective saturation use the Color Mixer, with uniform, single-band and unequal band profiles.
-Missing-node accents and tints use the calibrated S/M/H transfer. The worker checks the reference grey ramp and the
+Missing-node accents and tints add native S/M/H vectors in the wheel plane. The worker checks the reference grey ramp and the
 photo's sampled neutral and colour-based skin candidates. The card displays only a qualifying result and reuses its
 encoded frame on hover. Apply commits the same semantic values to history.
 

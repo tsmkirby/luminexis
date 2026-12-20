@@ -35,6 +35,11 @@ pub struct Grade {
     pub hue: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LiveGrade {
+    V1(lx_grade::GradeV1),
+}
+
 impl SemanticState {
     fn baseline_grade(&self, range: GradeRange) -> Grade {
         let [luminance, chroma, hue] = range.fields().map(|field| self.baseline.get(MODULE, field));
@@ -49,81 +54,113 @@ impl SemanticState {
         self.grades[range as usize].unwrap_or_else(|| self.baseline_grade(range))
     }
 
+    pub fn live_grade(&self) -> lx_grade::GradeV1 {
+        match self.live {
+            Some(LiveGrade::V1(params)) => params,
+            None => lx_grade::GradeV1::default(),
+        }
+    }
+
+    pub fn set_live_grade(&mut self, params: lx_grade::GradeV1) {
+        let value = (params != lx_grade::GradeV1::default()).then_some(LiveGrade::V1(params));
+        if self.live != value {
+            self.live = value;
+            self.version += 1;
+        }
+    }
+
+    /// Native Live controls use the display-referred edit independently of
+    /// imported or explicitly edited darktable colour balance parameters.
+    pub fn live_wheel_request(&self, range: GradeRange) -> Grade {
+        let h = self.live_grade().handles[range as usize];
+        Grade {
+            hue: f64::from(h.hue),
+            chroma: f64::from(h.radius),
+            luminance: f64::from(h.luminance),
+        }
+    }
+
+    pub fn set_live_wheel_grade(&mut self, range: GradeRange, grade: Grade) {
+        if ![grade.hue, grade.chroma, grade.luminance].into_iter().all(f64::is_finite) {
+            return;
+        }
+        let mut live = self.live_grade();
+        live.handles[range as usize] = lx_grade::Handle {
+            hue: grade.hue.rem_euclid(360.0) as f32,
+            radius: grade.chroma.clamp(0.0, 1.0) as f32,
+            luminance: grade.luminance.clamp(-1.0, 1.0) as f32,
+        };
+        self.set_live_grade(live);
+    }
+
+    pub fn reset_live_wheel_grade(&mut self, range: GradeRange) {
+        let mut live = self.live_grade();
+        live.handles[range as usize] = Default::default();
+        self.set_live_grade(live);
+    }
+
+    // The historical P5-04 solve is retained for the native calibration tooling.
     pub fn wheel_handles(&self) -> [wheel_map::Handle; 3] {
-        self.wheel.map_or_else(
-            || {
-                wheel_map::positions(GradeRange::ALL.map(|range| self.grade(range))).map(|grade| {
-                    wheel_map::Handle {
-                        grade,
-                        clamped: false,
-                    }
-                })
-            },
-            |edit| edit.handles,
-        )
+        if self.live.is_none() {
+            if let Some(edit) = self.wheel {
+                return edit.handles;
+            }
+        }
+        GradeRange::ALL.map(|range| wheel_map::Handle {
+            grade: self.live_wheel_request(range),
+            clamped: false,
+        })
     }
 
     pub fn wheel_request(&self, range: GradeRange) -> Grade {
-        self.wheel.map_or_else(
-            || self.wheel_handles()[range as usize].grade,
-            |edit| edit.requested[range as usize],
-        )
+        if self.live.is_none() {
+            if let Some(edit) = self.wheel {
+                return edit.requested[range as usize];
+            }
+        }
+        self.live_wheel_request(range)
     }
 
-    pub fn set_wheel_grade(
-        &mut self,
-        range: GradeRange,
-        grade: Grade,
-        context: Option<&wheel_map::Context>,
+    pub fn set_wheel_grade(&mut self, range: GradeRange, grade: Grade) {
+        self.set_wheel_grade_with_context(range, grade, None);
+    }
+
+    pub fn set_wheel_grade_with_context(
+        &mut self, range: GradeRange, grade: Grade, context: Option<&wheel_map::Context>,
     ) {
-        if !grade.hue.is_finite() || !grade.chroma.is_finite() {
+        if ![grade.hue, grade.chroma, grade.luminance].into_iter().all(f64::is_finite) {
             return;
         }
-        let mut requested = GradeRange::ALL.map(|range| self.wheel_request(range));
+        let mut requested = self.wheel.map(|edit| edit.requested).unwrap_or_else(|| {
+            wheel_map::positions(GradeRange::ALL.map(|range| self.grade(range)))
+        });
         requested[range as usize] = Grade {
             hue: grade.hue.rem_euclid(360.0),
             chroma: grade.chroma.clamp(0.0, 1.0),
-            luminance: self.grade(range).luminance,
+            luminance: grade.luminance.clamp(-1.0, 1.0),
         };
-        let solution = wheel_map::solve(requested, context);
-        for (range, native) in GradeRange::ALL.into_iter().zip(solution.native) {
-            self.set_grade(range, native);
-        }
-        self.wheel = Some(wheel_map::WheelEdit {
-            requested,
-            handles: solution.handles,
-        });
-    }
-
-    pub fn reset_wheel_grade(&mut self, range: GradeRange, context: Option<&wheel_map::Context>) {
-        if self.wheel.is_none() {
-            self.reset_grade(range);
+        let baseline = wheel_map::positions(GradeRange::ALL.map(|range| self.baseline_grade(range)));
+        if requested == baseline {
+            self.wheel = None;
+            for range in GradeRange::ALL {
+                self.store_grade(range, None);
+            }
             return;
         }
-        let baseline = GradeRange::ALL.map(|range| self.baseline_grade(range));
-        let target = wheel_map::positions(baseline)[range as usize];
-        self.set_wheel_grade(range, target, context);
-        let mut native = self.grade(range);
-        native.luminance = target.luminance;
-        self.set_grade(range, native);
-        if self.wheel.is_some_and(|edit| {
-            edit.requested
-                .into_iter()
-                .zip(wheel_map::positions(baseline))
-                .all(|(a, b)| a.chroma == b.chroma && (a.chroma == 0.0 || a.hue == b.hue))
-        }) {
-            for range in GradeRange::ALL {
-                let luminance = self.grade(range).luminance;
-                self.set_grade(
-                    range,
-                    Grade {
-                        luminance,
-                        ..baseline[range as usize]
-                    },
-                );
-            }
-            self.wheel = None;
+        let solution = wheel_map::solve(requested, context);
+        for (range, native) in GradeRange::ALL.into_iter().zip(solution.native) {
+            self.store_grade(range, (native != self.baseline_grade(range)).then_some(native));
         }
+        let edit = Some(wheel_map::WheelEdit { requested, handles: solution.handles });
+        if self.wheel != edit {
+            self.wheel = edit;
+            self.version += 1;
+        }
+    }
+
+    pub fn reset_wheel_grade(&mut self, range: GradeRange) {
+        let baseline = wheel_map::positions(GradeRange::ALL.map(|range| self.baseline_grade(range)));
+        self.set_wheel_grade(range, baseline[range as usize]);
     }
 
     pub fn set_grade(&mut self, range: GradeRange, value: Grade) {
@@ -138,13 +175,7 @@ impl SemanticState {
             chroma: value.chroma.clamp(0.0, 1.0),
             hue: value.hue.clamp(0.0, 360.0),
         };
-        let current = self.grade(range);
-        if current.hue != value.hue || current.chroma != value.chroma {
-            self.wheel = None;
-        } else if let Some(edit) = &mut self.wheel {
-            edit.requested[range as usize].luminance = value.luminance;
-            edit.handles[range as usize].grade.luminance = value.luminance;
-        }
+        self.wheel = None;
         self.store_grade(
             range,
             (value != self.baseline_grade(range)).then_some(value),
@@ -165,11 +196,12 @@ impl SemanticState {
     }
 
     pub fn same_grading(&self, other: &Self) -> bool {
-        self.grades == other.grades
+        self.grades == other.grades && self.wheel == other.wheel && self.live == other.live
     }
 
     pub fn grading_edit_count(&self) -> i32 {
         self.grades.iter().flatten().count() as i32
+            + self.live_grade().handles.iter().filter(|h| h.radius != 0.0 || h.luminance != 0.0).count() as i32
     }
 
     pub(super) fn grade_writes(&self, all: bool) -> impl Iterator<Item = NativeWrite> + '_ {
@@ -196,6 +228,38 @@ impl SemanticState {
 mod tests {
     use super::*;
     use crate::ControlId;
+
+    #[test]
+    fn live_wheel_preserves_native_grade_and_resets() {
+        let mut state = SemanticState::default();
+        state.set_grade(GradeRange::Shadows, Grade { hue: 45.0, chroma: 0.2, luminance: 0.1 });
+        let original = state.clone();
+        state.set_live_wheel_grade(GradeRange::Shadows, Grade { hue: 90.0, chroma: 0.5, luminance: -0.25 });
+        assert_eq!(state.grade(GradeRange::Shadows), original.grade(GradeRange::Shadows));
+        assert_eq!(state.wheel_request(GradeRange::Shadows), state.live_wheel_request(GradeRange::Shadows));
+        assert_eq!(state.live_grade().handles[0].radius, 0.5);
+        state.reset_live_wheel_grade(GradeRange::Shadows);
+        assert!(state.same_grading(&original));
+    }
+
+    #[test]
+    fn native_wheel_and_live_grade_are_independent_until_wiring() {
+        let mut state = SemanticState::default();
+        let original = state.clone();
+        state.set_wheel_grade(GradeRange::Shadows, Grade {
+            hue: 90.0, chroma: 0.5, luminance: 0.0,
+        });
+        assert!(state.live_grade().is_identity());
+        assert!(!state.compose().is_empty());
+        state.reset_wheel_grade(GradeRange::Shadows);
+        assert!(state.same_grading(&original));
+        assert!(state.compose().is_empty());
+        let mut live = lx_grade::GradeV1::default();
+        live.handles[0].radius = 0.25;
+        state.set_live_grade(live);
+        assert!(state.compose().is_empty());
+        assert_eq!(state.live_grade(), live);
+    }
 
     #[test]
     fn wheels_own_disjoint_full_range_fields_and_restore_loaded_values() {

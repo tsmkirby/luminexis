@@ -110,6 +110,7 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert!(same_edit(&h.ctrl.state(), &original_edit));
     assert!(h.ui.get_river_nodes().row_data(2).unwrap().branch);
 
+    let before_grade_wheel = h.ui.get_wheel_image();
     let (wx, wy) = (h.ui.get_wheel_x(), h.ui.get_wheel_y());
     h.pointer_down(wx + 98.0, wy + 122.0);
     h.pointer_move(wx + 160.0, wy + 122.0);
@@ -125,9 +126,15 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert_eq!(handle.clamped, handle.grade.chroma < requested.chroma);
     assert_eq!(h.ui.get_grade_handles().row_data(0).unwrap().clamped, handle.clamped);
     assert_eq!(h.ctrl.state().get(ControlId::Exposure), 0.5);
+    assert_eq!(state.live_grade().handles[0].radius, 1.0);
+    assert_eq!(state.grade(GradeRange::Shadows), original_edit.grade(GradeRange::Shadows));
+    if let Some(path) = std::env::var_os("LX_GRADE_SCREENSHOT") {
+        h.wait(WAIT, |h| h.ui.get_instruments_ready() && h.ui.get_wheel_image() != before_grade_wheel).unwrap();
+        lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
+    }
     h.ui.invoke_grade_value(0, 2, "-0.5".into());
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
-    assert_eq!(h.ctrl.state().grade(GradeRange::Shadows).luminance, -0.5);
+    assert_eq!(h.ctrl.state().wheel_request(GradeRange::Shadows).luminance, -0.5);
     h.ui.invoke_grade_reset(0);
     h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
     assert!(same_edit(&h.ctrl.state(), &original_edit));
@@ -230,6 +237,11 @@ fn verify_harmony_selections(
         assert_eq!((preview.width(), preview.height()), (ungraded.width(), ungraded.height()));
         assert!(preview.as_slice() != ungraded.as_slice());
         assert!(same_edit(&h.ctrl.state(), &before_state));
+        if name == "D750" {
+            if let Some(path) = std::env::var_os("LX_GRADE_ADVICE_SCREENSHOT") {
+                lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
+            }
+        }
         h.ui.invoke_harmony_hover(false);
         assert!(!h.ui.get_harmony_previewing());
         assert!(h.ui.get_canvas_image().to_rgba8().unwrap().as_slice() == ungraded.as_slice());
@@ -396,3 +408,32 @@ fn portrait_harmony_preserves_face_skin() {
 
 
 mod common;
+#[test]
+#[ignore = "explicit headless Live-wheel presentation baseline on a staged RAW"]
+fn live_wheel_presentation_baseline() {
+    use std::time::Instant;
+    let raw = std::path::PathBuf::from(std::env::var_os("LX_GRADE_BENCH_RAW").expect("staged RAW path"));
+    let hash = Sha256::digest(std::fs::read(&raw).unwrap());
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(&raw, WAIT).unwrap();
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_grade_drag(0, 0.3, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.repaint();
+    let uploads = h.ctrl.last_frame_info().prefix_uploads;
+    for y in [-0.1, -0.2, -0.3, -0.4, -0.5] {
+        let before = h.ui.get_canvas_image();
+        let start = Instant::now();
+        h.ui.invoke_grade_drag(0, 0.3, y);
+        h.wait(WAIT, |h| h.ui.get_canvas_image() != before).unwrap();
+        let frame_ready = start.elapsed();
+        h.repaint();
+        let info = h.ctrl.last_frame_info();
+        eprintln!("Live wheel {:?} {:?}: frame ready {frame_ready:?}, software presentation {:?}, breakdown {info:?}", info.path, h.ctrl.last_frame_px(), start.elapsed());
+        if std::env::var("LX_GRADE_BENCH_GPU").as_deref() == Ok("1") {
+            assert_eq!(info.path, lx_app::worker::RenderPath::Gpu);
+            assert_eq!(info.prefix_uploads, uploads);
+        }
+    }
+    assert_eq!(Sha256::digest(std::fs::read(&raw).unwrap()), hash);
+}

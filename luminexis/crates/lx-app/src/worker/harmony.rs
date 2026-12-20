@@ -74,11 +74,12 @@ impl GreyRamp {
         for range in GradeRange::ALL {
             state.set_grade(range, photo.grade(range));
         }
+        state.set_live_grade(photo.live_grade());
         for id in mixer::IDS {
             state.set_mixer(id, photo.mixer(id));
         }
         self.applier.apply(engine, self.id, &state)?;
-        Ok(encode_frame(&render_at_fit(engine, self.id, RAMP_FIT)?, lut).pixels)
+        Ok(encode_frame(&super::hybrid::render_graded(engine, self.id, &state, RAMP_FIT)?, lut).pixels)
     }
 }
 
@@ -157,7 +158,7 @@ impl Protection {
             (change > MAX_NEUTRAL_DELTA_E).then_some((i, change))
         }) {
             if trace {
-                eprintln!("    neutral sample {i} ΔE {change:.3}");
+                eprintln!("    neutral sample {i} Î”E {change:.3}");
             }
             return false;
         }
@@ -411,14 +412,14 @@ fn apply_tint(target: &mut SemanticState, rec: &Recommendation, node: f64, amoun
         if factor == 0.0 {
             continue;
         }
-        let mut grade = lx_semantic::wheel_map::single::wheel_position(range, target.grade(range));
+        let mut grade = target.live_wheel_request(range);
         let (base_x, base_y) = vector(grade.hue, grade.chroma);
         let (x, y) = (base_x + x * factor, base_y + y * factor);
         grade.chroma = x.hypot(y).min(1.0);
         if grade.chroma > 0.0 {
             grade.hue = y.atan2(x).to_degrees().rem_euclid(360.0);
         }
-        target.set_grade(range, lx_semantic::wheel_map::single::native_position(range, grade));
+        target.set_live_wheel_grade(range, grade);
     }
 }
 

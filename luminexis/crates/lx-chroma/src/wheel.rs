@@ -98,6 +98,11 @@ pub fn oklab_to_wheel(hue: f64) -> f64 {
     interpolate(h, ok[next - 1], upper, lo, hi).rem_euclid(360.0)
 }
 
+/// Original float32 knot values, before the 1e-9 degree per-knot fold ramp.
+pub fn wheel_knot_bases() -> [f32; KNOTS] {
+    std::array::from_fn(|i| (WHEEL.ok[i] - i as f64 * 1e-9) as f32)
+}
+
 pub fn wheel_to_oklab(wheel: f64) -> f64 {
     let ok = &WHEEL.ok;
     let w = wheel.rem_euclid(360.0);

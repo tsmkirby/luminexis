@@ -849,7 +849,6 @@ impl Controller {
                         i.before_img = Some(img.clone());
                         i.live_img = Some(img);
                         i.shell.live_pixels = Some(pixels.clone());
-                        i.shell.wheel_context = Some(Arc::new(crate::instruments::wheel_context(&pixels)));
                         i.shell.before_pixels = Some(pixels);
                         i.last_hash = hash;
                         i.loaded_hash = hash;
@@ -895,7 +894,6 @@ impl Controller {
                     if self.worker.fit() == fit {
                         let mut i = self.inner.borrow_mut();
                         i.before_img = Some(Image::from_rgba8(frame.pixels.clone()));
-                        i.shell.wheel_context = Some(Arc::new(crate::instruments::wheel_context(&frame.pixels)));
                         i.shell.before_pixels = Some(frame.pixels);
                         i.before_float = Some(frame.photo);
                         drop(i);
@@ -945,6 +943,7 @@ impl Controller {
     }
 
     fn on_frame(&self, f: Frame) {
+        let ui_start = Instant::now();
         let rev = f.rev;
         let (accepted, input, settled) = {
             let mut i = self.inner.borrow_mut();
@@ -968,6 +967,7 @@ impl Controller {
         }
         self.invalidate_harmony();
         let (full, px) = (f.full, f.px);
+        let handoff_start = Instant::now();
         let pixels = f.pixels;
         let img = Image::from_rgba8(pixels.clone());
         {
@@ -994,6 +994,7 @@ impl Controller {
             ui.set_photo_height(px.1 as i32);
         }
         self.refresh_canvas();
+        self.inner.borrow_mut().last_frame_info.image_handoff_ms = handoff_start.elapsed().as_secs_f64() * 1e3;
         let ms = input.map(|t| t.elapsed().as_secs_f64() * 1e3);
         if let Some(ms) = ms {
             let mut i = self.inner.borrow_mut();
@@ -1008,6 +1009,7 @@ impl Controller {
             ui.set_latency_text(format!("render {:.0} ms", f.render_ms).into());
         }
         self.refresh_instruments();
+        self.inner.borrow_mut().last_frame_info.ui_ms = ui_start.elapsed().as_secs_f64() * 1e3;
         self.log_line(&format!(
             "rev={rev} {} {}x{} path={} prefix_taps={} prefix_uploads={} input_to_image_ms={} render_ms={:.1}",
             if full { "full" } else { "interactive" },

@@ -10,9 +10,24 @@ use std::path::Path;
 const TONES: usize = 24;
 
 fn coordinates(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
-    sampled_pixels(pixels)
+    coordinates_xyz(sampled_pixels(pixels).map(display_xyz))
+}
+
+fn coordinates_float(img: &ImageF32) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
+    use crate::display::REC2020_TO_SRGB;
+    use lx_chroma::colour::linear_srgb_to_xyz;
+    let count = (img.w * img.h) as usize;
+    coordinates_xyz(img.data.chunks_exact(img.channels as usize)
+        .step_by((count / 8192).max(1))
         .map(|p| {
-            let xyz = display_xyz(p);
+            let rgb = REC2020_TO_SRGB.map(|r| (r[0]*p[0] + r[1]*p[1] + r[2]*p[2]).clamp(0.0, 1.0));
+            // Float display RGB after the same matrix and display clamp.
+            linear_srgb_to_xyz(rgb)
+        }))
+}
+
+fn coordinates_xyz(xyz: impl Iterator<Item = [f32; 3]>) -> Vec<(usize, f64, f64, usize, [f64; 2])> {
+    xyz.map(|xyz| {
             let lightness = y_to_lstar(xyz[1]);
             let band = if lightness < 35.0 {
                 0
@@ -81,7 +96,9 @@ fn calibration_sweep() {
     let paths = crate::default_paths();
     let eng = Engine::start(paths.runtime, data.join("config"), data.join("cache")).unwrap();
     let lut = EncodeLut::new();
-    let inverse = std::env::var_os("LX_CALIBRATION_INVERSE").is_some();
+    let live = std::env::var_os("LX_CALIBRATION_LIVE").is_some();
+    let training_grid = std::env::var_os("LX_CALIBRATION_TRAINING").is_some();
+    let inverse = live || std::env::var_os("LX_CALIBRATION_INVERSE").is_some();
     let capture_only = std::env::var_os("LX_CALIBRATION_CAPTURE").is_some();
     let refine = std::env::var_os("LX_CALIBRATION_REFINE");
     let profile = std::env::var_os("LX_CALIBRATION_PROFILE").is_some();
@@ -96,6 +113,8 @@ fn calibration_sweep() {
     });
     let csv = if capture_only {
         data.join("capture.csv")
+    } else if live {
+        data.join("live.csv")
     } else if inverse {
         data.join("inverse.csv")
     } else if refine.is_some() {
@@ -109,12 +128,25 @@ fn calibration_sweep() {
     } else {
         ("native_hue", "native_chroma")
     };
-    writeln!(out, "image,handle,{angle},{radius},zone,count,dx,dy,achieved_radius,clamped,s_h,s_c,m_h,m_c,h_h,h_c").unwrap();
+    let header = format!("image,handle,{angle},{radius},zone,count,dx,dy,achieved_radius,clamped,s_h,s_c,m_h,m_c,h_h,h_c");
+    writeln!(out, "{header}").unwrap();
+    // Preserve the original wheel-plane displacement capture. For native grading,
+    // also measure the mean OKLab displacement and map its direction to the wheel.
+    let mut oklab_csv = live.then(|| {
+        let mut file = BufWriter::new(std::fs::File::create(data.join("live-oklab-delta.csv")).unwrap());
+        writeln!(file, "{header}").unwrap();
+        file
+    });
+    let mut float_csv = live.then(|| {
+        let mut file = BufWriter::new(std::fs::File::create(data.join("ramp-float.csv")).unwrap());
+        writeln!(file, "{header}").unwrap();
+        file
+    });
     let mut settings: Vec<(usize, f64, f64)> = if refine.is_none() || profile {
         (0..3)
             .flat_map(|range| {
                 (0..360).step_by(15).flat_map(move |hue| {
-                    let hue = f64::from(hue) + if inverse { 7.5 } else { 0.0 };
+                    let hue = f64::from(hue) + if inverse && !training_grid { 7.5 } else { 0.0 };
                     [0.1, 0.25, 0.5, 0.75, 1.0].map(|chroma| (range, hue, chroma))
                 })
             })
@@ -161,7 +193,7 @@ fn calibration_sweep() {
         };
         let (mut applier, baseline) = Applier::prepare(&eng, id).unwrap();
         let bounds = (384, 384);
-        let (original, context) = match render_at_fit(&eng, id, bounds) {
+        let (original, context, float_original) = match render_at_fit(&eng, id, bounds) {
             Ok(img) => {
                 let display = encode_frame(&img, &lut).pixels;
                 if path == &ramp || raws.iter().take(3).any(|p| p == path) {
@@ -169,7 +201,8 @@ fn calibration_sweep() {
                 }
                 (
                     coordinates(&display),
-                    (path != &ramp && inverse).then(|| wheel_context(&display)),
+                    (path != &ramp && inverse && !live).then(|| wheel_context(&display)),
+                    (live && path == &ramp).then(|| coordinates_float(&img)),
                 )
             }
             Err(error) if path != &ramp => {
@@ -209,9 +242,21 @@ fn calibration_sweep() {
                 hue,
                 ..baseline.grade(range)
             };
-            let (achieved, clamped) = if inverse {
-                trial.set_wheel_grade(range, grade, context.as_ref());
-                let result = trial.wheel_handles()[handle];
+            let (achieved, clamped) = if live {
+                let mut live_grade = trial.live_grade();
+                live_grade.handles[handle] = lx_grade::Handle {
+                    hue: hue as f32, radius: chroma as f32, luminance: 0.0,
+                };
+                trial.set_live_grade(live_grade);
+                (chroma, false)
+            } else if inverse {
+                let mut requested = lx_semantic::wheel_map::positions(GradeRange::ALL.map(|r| baseline.grade(r)));
+                requested[handle] = grade;
+                let solution = lx_semantic::wheel_map::solve(requested, context.as_ref());
+                for (range, native) in GradeRange::ALL.into_iter().zip(solution.native) {
+                    trial.set_grade(range, native);
+                }
+                let result = solution.handles[handle];
                 (result.grade.chroma, result.clamped)
             } else {
                 trial.set_grade(range, grade);
@@ -219,11 +264,33 @@ fn calibration_sweep() {
             };
             let [s, m, h] = GradeRange::ALL.map(|range| trial.grade(range));
             applier.apply(&eng, id, &trial).unwrap();
-            let shifted =
-                coordinates(&encode_frame(&render_at_fit(&eng, id, bounds).unwrap(), &lut).pixels);
+            let rendered = if live {
+                super::hybrid::render_graded(&eng, id, &trial, bounds)
+            } else {
+                render_at_fit(&eng, id, bounds)
+            };
+            let rendered = rendered.unwrap();
+            let shifted = coordinates(&encode_frame(&rendered, &lut).pixels);
+            if let (Some(file), Some(base)) = (&mut float_csv, &float_original) {
+                let target = coordinates_float(&rendered);
+                assert_eq!(base.len(), target.len());
+                let mut deltas = [(0, 0.0, 0.0); 3];
+                for (&(zone, x, y, _, _), &(_, tx, ty, _, _)) in base.iter().zip(&target) {
+                    let (n, dx, dy) = &mut deltas[zone];
+                    *n += 1;
+                    *dx += tx - x;
+                    *dy += ty - y;
+                }
+                for (zone, (n, dx, dy)) in deltas.into_iter().enumerate() {
+                    let denom = f64::from(n.max(1));
+                    writeln!(file, "ramp,{handle},{hue},{chroma},{zone},{n},{:.9},{:.9},{achieved:.9},{clamped},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}",
+                        dx / denom, dy / denom, s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma).unwrap();
+                }
+            }
             assert_eq!(original.len(), shifted.len(), "Fit sample count changed");
             let mut deltas = [(0, 0.0, 0.0); 3];
             let mut shifts = [[0.0; 2]; TONES];
+            let mut lab_deltas = [[0.0; 2]; 3];
             for (&(zone, x, y, tone, ab), &(_, tx, ty, _, tab)) in original.iter().zip(&shifted) {
                 let (n, dx, dy) = &mut deltas[zone];
                 *n += 1;
@@ -231,6 +298,7 @@ fn calibration_sweep() {
                 *dy += ty - y;
                 for i in 0..2 {
                     shifts[tone][i] += tab[i] - ab[i];
+                    lab_deltas[zone][i] += tab[i] - ab[i];
                 }
             }
             if let Some(file) = &mut tone_csv {
@@ -257,10 +325,26 @@ fn calibration_sweep() {
                             s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma,
                         )
                         .unwrap();
+                if let Some(file) = &mut oklab_csv {
+                    let [a, b] = lab_deltas[zone].map(|v| v / denom);
+                    let magnitude = a.hypot(b);
+                    let theta = oklab_to_wheel(b.atan2(a).to_degrees()).to_radians();
+                    let (dy, dx) = theta.sin_cos();
+                    writeln!(
+                        file,
+                        "{},{handle},{hue},{chroma},{zone},{n},{:.9},{:.9},{achieved:.9},{clamped},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}",
+                        path.file_stem().unwrap().to_string_lossy(),
+                        dx * magnitude,
+                        dy * magnitude,
+                        s.hue, s.chroma, m.hue, m.chroma, h.hue, h.chroma,
+                    ).unwrap();
+                }
             }
         }
         applier.apply(&eng, id, &baseline).unwrap();
         out.flush().unwrap();
+        if let Some(file) = &mut float_csv { file.flush().unwrap(); }
+        if let Some(file) = &mut oklab_csv { file.flush().unwrap(); }
         if let Some(file) = &mut tone_csv {
             file.flush().unwrap();
         }

@@ -170,8 +170,13 @@ The accepted interactive prototype is `prototypes/develop-v2.html`, and the desi
 - **The Ctrl+K command bar.**
 - **Live wheel:**
   - the photo's hue cloud, verified against ChromaScope;
-  - S/M/H grading handles on colorbalancergb (direction accuracy open; `lx-grade` is paused until every ported module
-    reaches parity);
+  - S/M/H grading handles drive **`lx-grade`**, LUMINEXIS's own grade (P5-14):
+    - it runs after the tone mapper and grades on ChromaScope's wheel itself, so a handle moves colours exactly where
+      it points;
+    - held-out direction gates: photos 1/2,400 misses, grey ramp 0/360;
+    - zone leakage 44/44 within bound;
+    - GPU twin within 1.9e-6;
+    - handle to displayed frame 8.2 ms at Fit (40 ms at full resolution until the wgpu 30 zero-copy step);
   - ChromaScope's six colour relationships with fit %, and advice that is **render-verified to raise the fit**, shown as
     before → after, previewed on hover and applied on click.
 
@@ -259,8 +264,6 @@ those modes had been untested.
 9. the missing GPU twins and speed gates.
 
 **Paused until then:**
-- the Live wheel grading operator `lx-grade` (darktable's colorbalancergb recalibrated to our measurements; it will be
-  forked from the exact port);
 - the rest of ChromaScope;
 - all new modules (shadhi, bilat, atrous, denoiseprofile, lens, AI denoise; dossiers are ready).
 

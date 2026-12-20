@@ -86,17 +86,22 @@ impl Headless {
 
     /// Render the full window into RGB8 bytes.
     pub fn render(&mut self) -> Vec<u8> {
+        self.repaint();
+        let mut out = Vec::with_capacity(self.buf.len() * 3);
+        for p in &self.buf {
+            out.extend_from_slice(&[p.r, p.g, p.b]);
+        }
+        out
+    }
+
+    /// Present into the headless window's existing buffer without exporting it.
+    pub fn repaint(&mut self) {
         slint::platform::update_timers_and_animations();
         self.ui.window().request_redraw();
         let (w, buf) = (self.size.0 as usize, &mut self.buf);
         self.window.draw_if_needed(|r| {
             r.render(buf, w);
         });
-        let mut out = Vec::with_capacity(self.buf.len() * 3);
-        for p in &self.buf {
-            out.extend_from_slice(&[p.r, p.g, p.b]);
-        }
-        out
     }
 
     pub fn key(&self, text: &str, down: bool) {

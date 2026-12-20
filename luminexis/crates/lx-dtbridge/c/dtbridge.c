@@ -946,10 +946,19 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
   const int32_t declined = slot->fn((const float *)ivoid, (float *)ovoid, &in_roi, &out_roi, piece->iscale,
                                     (int32_t)piece->colors, piece->data, data_size,
                                     piece->pipe->dsc.processed_maximum, slot->user);
-  /* A non-zero return means "this piece is yours": run the module's own CPU
-     process, which rewrites the whole output and the pipe state. The lock
-     stays held, as for every other stock call. */
-  if(declined) call_plain(slot->orig_plain, self, piece, ivoid, ovoid, roi_in, roi_out);
+  if(declined == 2 && roi_in->width == roi_out->width && roi_in->height == roi_out->height && need_out)
+  {
+    const size_t count = (size_t)roi_in->width * roi_in->height * piece->colors;
+    float *graded = dt_alloc_align_float(count);
+    if(graded)
+    {
+      memcpy(graded, ovoid, count * sizeof(float));
+      call_plain(slot->orig_plain, self, piece, graded, ovoid, roi_in, roi_out);
+      dt_free_align(graded);
+    }
+    else call_plain(slot->orig_plain, self, piece, ivoid, ovoid, roi_in, roi_out);
+  }
+  else if(declined) call_plain(slot->orig_plain, self, piece, ivoid, ovoid, roi_in, roi_out);
   g_rw_lock_reader_unlock(&g_swap.lock);
 }
 

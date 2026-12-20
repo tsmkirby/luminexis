@@ -422,15 +422,21 @@ impl Twins {
         base.width = width; base.height = height; base.stride = stride;
         queue.write_buffer(&self.base_params, 0, bytemuck::bytes_of(&base));
         queue.write_buffer(&self.base_lut, 0, bytemuck::cast_slice(&self.base_table));
-        let mut agx = self.agx_gpu;
-        agx.width = width; agx.height = height; agx.stride = stride;
-        queue.write_buffer(&self.agx_params, 0, bytemuck::bytes_of(&agx));
+        self.upload_agx(queue, width, height, stride);
         let mut ce = self.ce_gpu;
         ce.width = width; ce.height = height; ce.stride = stride;
         queue.write_buffer(&self.ce_params, 0, bytemuck::bytes_of(&ce));
         queue.write_buffer(&self.ce_luts, 0, bytemuck::cast_slice(&self.ce_table));
         queue.write_buffer(&self.ce_weights, 0, bytemuck::cast_slice(&self.ce_weight));
         queue.write_buffer(&self.ce_coefs, 0, bytemuck::cast_slice(&self.ce_coef));
+    }
+
+    pub(super) fn upload_agx(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
+        let mut agx = self.agx_gpu;
+        agx.width = width;
+        agx.height = height;
+        agx.stride = stride;
+        queue.write_buffer(&self.agx_params, 0, bytemuck::bytes_of(&agx));
     }
 
     fn store_sharpen(&mut self, params: &SharpParamsIn, roi: f32, iscale: f32) {

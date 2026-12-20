@@ -22,7 +22,6 @@ pub(super) struct Shell {
     pub(super) analysed: Weak<crate::worker::PhotoFrame>,
     pub live_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pub before_pixels: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    pub(super) wheel_context: Option<Arc<lx_semantic::wheel_map::Context>>,
     range: Option<(i32, usize, u64)>,
     drag: Option<StripDrag>,
     colour_drag: Option<ColourDrag>,
@@ -160,8 +159,7 @@ pub(super) fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 const SHORT_ZONES: [&str; 5] = ["Blk", "Shd", "Exp", "Hi", "Wh"];
 
 pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
-    let handle = state.wheel_handles()[range as usize];
-    let grade = handle.grade;
+    let grade = state.live_wheel_request(range);
     let angle = grade.hue.to_radians();
     let neutral_offset = if grade.chroma == 0.0 {
         (range as i32 - 1) as f32 * 24.0
@@ -174,7 +172,7 @@ pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHan
         hue: format!("{:.1}", grade.hue).into(),
         chroma: format!("{:.3}", grade.chroma).into(),
         luminance: format!("{:+.3}", grade.luminance).into(),
-        clamped: handle.clamped,
+        clamped: false,
     }
 }
 
@@ -303,13 +301,13 @@ impl Controller {
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
                 let mut inner = c.inner.borrow_mut();
                 let i = &mut *inner;
-                let mut grade = i.state.wheel_request(range);
+                let mut grade = i.state.live_wheel_request(range);
                 let (x, y) = (f64::from(x), f64::from(y));
                 grade.chroma = x.hypot(y).min(1.0);
                 if grade.chroma > 0.0 {
                     grade.hue = x.atan2(-y).to_degrees().rem_euclid(360.0);
                 }
-                i.state.set_wheel_grade(range, grade, i.shell.wheel_context.as_deref());
+                i.state.set_live_wheel_grade(range, grade);
                 drop(inner);
                 c.sync_render(false, Instant::now());
                 c.show_all();
@@ -329,8 +327,7 @@ impl Controller {
         let c = self.clone();
         ui.on_grade_reset(move |idx| {
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
-                c.edit(|s| s.reset_wheel_grade(range, context.as_deref()));
+                c.edit(|s| s.reset_live_wheel_grade(range));
             }
         });
         let c = self.clone();
@@ -339,20 +336,19 @@ impl Controller {
                 GradeRange::ALL.get(idx as usize),
                 text.trim().parse::<f64>(),
             ) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
                 c.edit(|s| {
                     if field == 2 {
-                        let mut g = s.grade(range);
+                        let mut g = s.live_wheel_request(range);
                         g.luminance = value;
-                        s.set_grade(range, g);
+                        s.set_live_wheel_grade(range, g);
                     } else {
-                        let mut g = s.wheel_request(range);
+                        let mut g = s.live_wheel_request(range);
                         if field == 0 {
                             g.hue = value.clamp(0.0, 360.0);
                         } else {
                             g.chroma = value.clamp(0.0, 1.0);
                         }
-                        s.set_wheel_grade(range, g, context.as_deref());
+                        s.set_live_wheel_grade(range, g);
                     }
                 });
             }
@@ -361,17 +357,16 @@ impl Controller {
         let c = self.clone();
         ui.on_grade_nudge(move |idx, dx, dy, luminance| {
             if let Some(&range) = GradeRange::ALL.get(idx as usize) {
-                let context = c.inner.borrow().shell.wheel_context.clone();
                 c.edit(|s| {
                     if luminance {
-                        let mut g = s.grade(range);
+                        let mut g = s.live_wheel_request(range);
                         g.luminance += f64::from(dy) * 0.01;
-                        s.set_grade(range, g);
+                        s.set_live_wheel_grade(range, g);
                     } else {
-                        let mut g = s.wheel_request(range);
+                        let mut g = s.live_wheel_request(range);
                         g.hue = (g.hue + f64::from(dx)).rem_euclid(360.0);
                         g.chroma = (g.chroma + f64::from(dy) * 0.01).clamp(0.0, 1.0);
-                        s.set_wheel_grade(range, g, context.as_deref());
+                        s.set_live_wheel_grade(range, g);
                     }
                 });
             }
