@@ -452,6 +452,8 @@ register_families! {
     cr2,
     crw,
     nef,
+    arw,
+    mrw,
 }
 
 pub fn open<'a>(
