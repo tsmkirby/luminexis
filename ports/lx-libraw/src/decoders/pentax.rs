@@ -280,6 +280,7 @@ pub struct PentaxMakerNotes {
     pub camera_temperature: f32,
     pub current_aperture: f32,
     pub current_focal_length: f32,
+    pub lens: PentaxLens,
     pub secondary_focus_mode: u16,
     pub secondary_af_point: u16,
     pub af_point_mode: u8,
@@ -287,6 +288,31 @@ pub struct PentaxMakerNotes {
     pub af_info: Vec<PentaxAfInfo>,
     pub white_balance: [[i32; 4]; 256],
     pub white_balance_temperatures: [[f32; 5]; 64],
+}
+
+#[derive(Debug)]
+pub struct PentaxLens {
+    pub id: u64,
+    pub maximum_aperture_at_current_focal_length: f32,
+    pub minimum_aperture_at_current_focal_length: f32,
+    pub minimum_aperture_at_minimum_focal_length: f32,
+    pub f_stops: f32,
+    pub minimum_focus_distance: f32,
+    pub focus_range_index: f32,
+}
+
+impl Default for PentaxLens {
+    fn default() -> Self {
+        Self {
+            id: u64::MAX,
+            maximum_aperture_at_current_focal_length: 0.,
+            minimum_aperture_at_current_focal_length: 0.,
+            minimum_aperture_at_minimum_focal_length: 0.,
+            f_stops: 0.,
+            minimum_focus_distance: 0.,
+            focus_range_index: 0.,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -323,6 +349,7 @@ impl PentaxMakerNotes {
             camera_temperature: -1000.,
             current_aperture: 0.,
             current_focal_length: 0.,
+            lens: PentaxLens::default(),
             secondary_focus_mode: u16::MAX,
             secondary_af_point: u16::MAX,
             af_point_mode: u8::MAX,
@@ -379,6 +406,11 @@ impl PentaxMakerNotes {
                 0x003c if entry.kind == 7 && entry.count == 4 => {
                     note.set_af_mask(long()? & 0x7ff, 0, 1);
                 }
+                0x003f => {
+                    note.lens.id = u64::from(u16::from_be_bytes(
+                        *entry.bytes.first_chunk::<2>().ok_or(InvalidRawImage)?,
+                    ));
+                }
                 0x0047 => {
                     note.camera_temperature =
                         f32::from(*entry.bytes.first().ok_or(InvalidRawImage)?)
@@ -399,6 +431,12 @@ impl PentaxMakerNotes {
                         little_endian: matches!(entry.order(), Order::Little),
                         bytes: payload.to_vec(),
                     });
+                }
+                0x0207 if entry.count < 65535 => {
+                    note.read_lens_info(
+                        camera_id,
+                        entry.bytes.get(..entry.count).ok_or(InvalidRawImage)?,
+                    );
                 }
                 0x020d..=0x0214 => {
                     note.white_balance[WB_PRESETS[usize::from(entry.id - 0x020d)]] =
@@ -469,6 +507,60 @@ impl PentaxMakerNotes {
         self.af_mask = if mask == unset { u32::MAX } else { mask };
         if mask != unset {
             self.af_mask_version = version;
+        }
+    }
+
+    fn read_lens_info(&mut self, camera_id: u32, bytes: &[u8]) {
+        let byte = |index| u16::from(bytes.get(index).copied().unwrap_or(0));
+        let (layout, id_high, id_low) = if camera_id < 0x12b9c
+            || (matches!(camera_id, 0x12b9c | 0x12b9d | 0x12ba2) && matches!(byte(20), 0 | 255))
+        {
+            (3, byte(0), byte(1))
+        } else {
+            match bytes.len() {
+                90 => (13, (byte(1) & 15) + byte(3), byte(4)),
+                91 => (12, (byte(1) & 15) + byte(3), byte(4)),
+                80 | 128 => (15, (byte(1) & 15) + byte(4), byte(5)),
+                168 => return,
+                _ => (4, (byte(0) & 15) + byte(2), byte(3)),
+            }
+        };
+        let lens = &mut self.lens;
+        if lens.id == u64::MAX {
+            lens.id = (u64::from(id_high) << 8) + u64::from(id_low);
+        }
+        let focal = byte(layout + 9);
+        if focal != 0 && self.current_focal_length.abs() < 0.1 {
+            self.current_focal_length =
+                10. * f32::from(focal >> 2) * 4f32.powi(i32::from(focal & 3) - 2);
+        }
+        let aperture = byte(layout + 10);
+        if aperture >> 4 != 0 {
+            lens.maximum_aperture_at_current_focal_length =
+                2f32.powf(f32::from(aperture >> 4) / 4.);
+        }
+        if aperture & 15 != 0 {
+            lens.minimum_aperture_at_current_focal_length =
+                2f32.powf(f32::from((aperture & 15) + 10) / 4.);
+        }
+        if layout != 12 {
+            let properties = byte(layout);
+            lens.minimum_aperture_at_minimum_focal_length =
+                [22., 32., 45., 16.][usize::from((properties >> 1) & 3)];
+            if properties & 0x70 != 0 {
+                lens.f_stops = f32::from(((properties >> 4) & 7) ^ 7) / 2. + 5.;
+            }
+            let focus = byte(layout + 3);
+            lens.minimum_focus_distance = f32::from(focus & 0xf8);
+            lens.focus_range_index = f32::from(focus & 7);
+        }
+        let fallback = byte(layout + if layout == 12 { 15 } else { 14 });
+        if (layout != 12 || camera_id != 0x12e76)
+            && fallback > 1
+            && lens.maximum_aperture_at_current_focal_length.abs() < 0.7
+        {
+            lens.maximum_aperture_at_current_focal_length =
+                2f32.powf((f32::from(fallback & 0x7f) - 1.) / 32.);
         }
     }
 }

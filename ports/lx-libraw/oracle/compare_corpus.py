@@ -19,6 +19,8 @@ CORPUS = Path("C:/Dev/LUMINEXIS_data/corpus")
 CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-process-dcb",
                "cr3-process-dcb-enhanced", "cr3-process-dht", "cr3-process-aahd")
 X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
+CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
+PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
 METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata")
 
 
@@ -69,6 +71,49 @@ def first_difference(left, right):
                     )
                     return f"{name.decode('ascii')} byte {offset + delta}"
                 offset += count
+
+
+def first_dht_pixel(left, right, *, stage=False):
+    """Locate the first changed four-channel pixel between two DHT archive runs."""
+    if left.stat().st_size != right.stat().st_size:
+        raise ValueError("DHT archive changed dump length")
+    with left.open("rb") as a, right.open("rb") as b:
+        if stage:
+            shape = a.read(20)
+            if b.read(20) != shape:
+                raise ValueError("DHT archive changed stage layout")
+        else:
+            for record in (b"CR3 process dht 1\n", b"result.shape 16\n"):
+                if a.readline() != record or b.readline() != record:
+                    raise ValueError("unexpected DHT archive header")
+            shape = a.read(16)
+            if b.read(16) != shape or a.readline() != b"\n" or b.readline() != b"\n":
+                raise ValueError("DHT archive changed process layout")
+        width, height = struct.unpack_from("<2I", shape)
+        if not width or not height:
+            raise ValueError("empty DHT archive raster")
+        size = width * height * 8
+        if stage:
+            if left.stat().st_size != 20 + size:
+                raise ValueError("invalid DHT stage dump length")
+        else:
+            record = f"result.pixels {size}\n".encode("ascii")
+            if a.readline() != record or b.readline() != record:
+                raise ValueError("unexpected DHT archive pixel record")
+        for offset in range(0, size, 1 << 20):
+            count = min(size - offset, 1 << 20)
+            lhs, rhs = a.read(count), b.read(count)
+            if len(lhs) != count or len(rhs) != count:
+                raise ValueError("truncated DHT archive raster")
+            if lhs != rhs:
+                byte = next(i for i, (x, y) in enumerate(zip(lhs, rhs)) if x != y)
+                pixel = byte // 8 * 8
+                row, column = divmod((offset + pixel) // 8, width)
+                return {"row": row, "column": column, "channel": byte % 8 // 2,
+                        "raster_byte": offset + byte,
+                        "one_worker": struct.unpack_from("<4H", lhs, pixel),
+                        "eight_workers": struct.unpack_from("<4H", rhs, pixel)}
+        raise ValueError("DHT archive dump changed without any changed pixels")
 
 
 # This single fixture has a known write footprint in the shipped SMaL loader.
@@ -151,10 +196,10 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *CR3_PROCESS, *X3F_PROCESS) and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *PROCESS) and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
         names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "dng-float", "sensor") else ("open", "unpack", "raw2image")
-        if mode in (*CR3_PROCESS, *X3F_PROCESS):
+        if mode in PROCESS:
             names = ("open", "unpack", "process")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
@@ -180,33 +225,40 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
     folder.mkdir(parents=True, exist_ok=True)
     runs = {}
     differences = []
+    archive_worker_differences = {}
     raw2image = {}
     smal_holes = args.mode == "sensor" and before == SMAL_HOLE_FIXTURE
     projections = {}
     matched = False
+    reference = f"{dumpers[0][0]}-1"
+    reference_path = folder / f"{reference}.lxlibraw"
     try:
         for label, program in dumpers:
+            one = f"{label}-1"
+            one_path = folder / f"{one}.lxlibraw"
+            dht_oracle = args.mode == "cr3-process-dht" and label in ("raw", "raw_r")
             for workers in args.workers:
                 key = f"{label}-{workers}"
                 out = folder / f"{key}.lxlibraw"
-                runs[key] = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
+                run = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
+                runs[key] = run
                 if smal_holes:
                     projections[key] = smal_hole_projection(out, label == "native")
-                    runs[key]["defined_projection_sha256"] = hashlib.sha256(projections[key]).hexdigest()
-        reference = f"{dumpers[0][0]}-1"
-        reference_path = folder / f"{reference}.lxlibraw"
-        baseline = runs[reference]["sha256"]
-        for key, run in runs.items():
-            if smal_holes:
-                if projections[key] != projections[reference]:
-                    offset = next(i for i, (x, y) in enumerate(zip(projections[key], projections[reference])) if x != y)
-                    differences.append(f"{key}: pixels.u16x1 byte {offset}")
-                continue
-            if run["sha256"] != baseline:
-                lhs, rhs = reference_path, folder / f"{key}.lxlibraw"
-                difference = (first_difference(lhs, rhs) if args.mode != "crx-track"
-                              else crx_track_difference(lhs, rhs))
-                differences.append(f"{key}: {difference}")
+                    run["defined_projection_sha256"] = hashlib.sha256(projections[key]).hexdigest()
+                    if projections[key] != projections[reference]:
+                        offset = next(i for i, (x, y) in enumerate(zip(projections[key], projections[reference])) if x != y)
+                        differences.append(f"{key}: pixels.u16x1 byte {offset}")
+                elif workers == 8 and (dht_oracle or args.audit_archive_workers):
+                    if run["sha256"] != runs[one]["sha256"]:
+                        diff = first_dht_pixel if dht_oracle else first_difference
+                        archive_worker_differences[key] = diff(one_path, out)
+                elif run["sha256"] != runs[reference]["sha256"]:
+                    diff = crx_track_difference if args.mode == "crx-track" else first_difference
+                    differences.append(f"{key}: {diff(reference_path, out)}")
+                if args.discard_failed_dumps and key not in (one, reference):
+                    out.unlink()
+            if args.discard_failed_dumps and one != reference:
+                one_path.unlink()
         if args.mode == "full":
             status = stages(reference_path)
             if args.x3f_oracle:
@@ -262,6 +314,24 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             expected = args.mode.split("-")[0].upper() + " metadata 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
+        elif args.mode == "maker-notes":
+            status = stages(reference_path, b"LibRaw maker notes 1\n")
+        elif args.mode in CORPUS_PROCESS:
+            status = stages(reference_path, b"LibRaw process 1\n")
+            if status.get("status.process") == 0:
+                with reference_path.open("rb") as archive:
+                    archive.readline()
+                    for _ in range(3):
+                        archive.readline()
+                        archive.read(5)  # Signed status and record terminator.
+                    if archive.readline() != b"result.shape 16\n":
+                        raise ValueError("successful process result has no shape")
+                    width, height, colors, cfa = struct.unpack("<4I", archive.read(16))
+                    if (not width or not height or not 1 <= colors <= 4 or
+                            archive.read(1) != b"\n" or
+                            archive.readline() != f"result.pixels {width * height * 8}\n".encode("ascii")):
+                        raise ValueError("invalid process result raster")
+                status.update(process_width=width, process_height=height, colors=colors, cfa=cfa)
         elif args.mode in (*CR3_PROCESS, *X3F_PROCESS):
             kind = args.mode.rsplit("-", 1)[-1]
             x3f = args.mode in X3F_PROCESS
@@ -306,6 +376,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             status = {"cr3-previews": previews}
         matched = not differences
         return {"status": status, "runs": runs, "differences": differences,
+                "archive_worker_differences": archive_worker_differences,
                 "native_raw2image_seconds": raw2image}
     finally:
         after = sha256(photo)
@@ -319,13 +390,16 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *METADATA, *CR3_PROCESS, *X3F_PROCESS))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", "maker-notes", *METADATA, *PROCESS))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
     parser.add_argument("--file", action="append", default=[], help="exact manifest filename, repeatable")
     parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
+    parser.add_argument("--archive-dir", type=Path, default=WORK, help="directory containing built archive probes")
     parser.add_argument("--oracle-only", action="store_true", help="compare the selected oracle runs without a native dumper")
+    parser.add_argument("--audit-archive-workers", action="store_true",
+                        help="measure whole-corpus archive worker differences alongside the one-worker reference agreement")
     parser.add_argument("--x3f-oracle", action="store_true",
                         help="use the X3F-enabled archive and require successful full stages")
     parser.add_argument("--raw2image-probe", type=Path, help="verify native Bayer copy from a CR3 oracle dump")
@@ -342,8 +416,10 @@ def main():
     args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
     if bool(args.native) == args.oracle_only:
         parser.error("pass exactly one of --native or --oracle-only")
-    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", *X3F_PROCESS):
-        parser.error("--x3f-oracle requires full or an X3F mode")
+    if args.audit_archive_workers and (not args.oracle_only or args.mode not in CORPUS_PROCESS):
+        parser.error("--audit-archive-workers requires an oracle-only whole-corpus process mode")
+    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", "maker-notes", *X3F_PROCESS, *CORPUS_PROCESS):
+        parser.error("--x3f-oracle requires full, maker-notes, or a compatible process/pixel mode")
     if args.mode in ("x3f-pixels", *X3F_PROCESS) and not args.x3f_oracle:
         parser.error(f"{args.mode} requires --x3f-oracle")
     if args.raw2image_probe:
@@ -374,9 +450,10 @@ def main():
         or not set(args.expect_sensor_open_unsupported) <= {photo.name for _, photo, _ in cases}
     ):
         parser.error("--expect-sensor-open-unsupported requires a selected sensor filename")
-    dumpers = [("raw", WORK / "raw-dump.exe"), ("raw_r", WORK / "raw_r-dump.exe")]
+    archive_dir = args.archive_dir.resolve()
+    dumpers = [("raw", archive_dir / "raw-dump.exe"), ("raw_r", archive_dir / "raw_r-dump.exe")]
     if args.x3f_oracle:
-        dumpers = [("raw-x3f", WORK / "raw-x3f-dump.exe")]
+        dumpers = [("raw-x3f", archive_dir / "raw-x3f-dump.exe")]
     if args.native:
         dumpers.append(("native", args.native.resolve()))
     for _, program in dumpers:
@@ -384,6 +461,8 @@ def main():
             parser.error(f"missing dumper: {program}")
 
     scope = "archives" if args.oracle_only else "native"
+    if args.audit_archive_workers:
+        scope += "-worker-audit"
     if args.x3f_oracle:
         scope += "-x3f-enabled"
     if args.raw2image_probe:
@@ -424,6 +503,9 @@ def main():
                 if successful:
                     print(f"{label}-{workers} median CRX unpack {statistics.median(successful) * 1000:.2f} ms")
     print(f"{len(cases) - failures}/{len(cases)} matched ({scope}, {args.mode}); {report}")
+    if args.audit_archive_workers or args.mode == "cr3-process-dht":
+        changed = sum(bool(entry.get("archive_worker_differences")) for entry in results)
+        print(f"archive one-vs-eight differences on {changed}/{len(cases)} inputs")
     return int(failures != 0 or rejection_count_mismatch)
 
 

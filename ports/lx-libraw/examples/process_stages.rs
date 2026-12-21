@@ -28,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (529, 523)
     } else if test == 48 {
         (10, 9)
+    } else if test == 82 {
+        (259, 81)
     } else {
         (123usize, 101usize)
     };
@@ -86,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         colors: 3,
     };
-    if matches!(test, 50..=52 | 73..=81) {
+    if matches!(test, 50..=52 | 73..=82) {
         for (i, pixel) in image.pixels.iter_mut().enumerate() {
             let shift = (((i / width) & 7) * 2 + ((i % width) & 1)) * 2;
             let measured = pixel[((cfa.filters >> shift) & 3) as usize];
@@ -203,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             wavelet_levels = Some(levels);
         }
-        46..=48 | 50..=52 | 73..=81 => {
+        46..=48 | 50..=52 | 73..=82 => {
             mix_green = pre_interpolate_bayer(
                 &mut image,
                 &mut cfa,
@@ -220,16 +222,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 [-0.11, 1.67, -0.43, -0.02],
                 [0.105, -0.52, 1.28, 0.095],
             ];
-            if test >= 78 {
-                aahd_bayer(&mut image, cfa, matrix)?;
-            } else if test >= 74 {
-                dht_bayer(&mut image, cfa)?;
-            } else if test == 73 {
-                dcb_bayer_enhanced(&mut image, cfa, 2)?;
-            } else if test >= 50 {
-                dcb_bayer(&mut image, cfa, (test - 50) as usize)?;
-            } else {
-                ahd_bayer(&mut image, cfa, matrix, workers)?;
+            match test {
+                78..=81 => aahd_bayer(&mut image, cfa, matrix)?,
+                74..=77 => dht_bayer(&mut image, cfa)?,
+                73 => dcb_bayer_enhanced(&mut image, cfa, 2)?,
+                50..=52 => dcb_bayer(&mut image, cfa, (test - 50) as usize)?,
+                _ => ahd_bayer(&mut image, cfa, matrix, workers)?,
             }
         }
         _ => return Err("invalid case".into()),

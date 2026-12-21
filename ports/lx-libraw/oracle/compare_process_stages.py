@@ -1,13 +1,15 @@
 """Check fully initialized processing stage inputs against both shipped archives."""
 
+import argparse
 import hashlib
 import json
 import os
 import subprocess
 import struct
 import sys
+from pathlib import Path
 
-from compare_corpus import CRATE, UCRT, WORK, sha256
+from compare_corpus import CRATE, UCRT, WORK, first_dht_pixel, sha256
 
 
 CASES = (
@@ -34,6 +36,7 @@ CASES = (
     "ppm-16", "tiff-8-icc-gps", "tiff-16-icc", "dcb-enhanced",
     "dht-phase-one", "dht-phase-two", "dht-hotspots-phase-one", "dht-hotspots-phase-two",
     "aahd-phase-one", "aahd-phase-two", "aahd-hotspots-phase-one", "aahd-hotspots-phase-two",
+    "ahd-short-final-tile",
 )
 
 
@@ -64,17 +67,22 @@ def defined_gps_tiff(path, oracle):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive-dir", type=Path, default=WORK)
+    parser.add_argument("--native", type=Path, default=CRATE / "target/release/examples/process_stages.exe")
+    args = parser.parse_args()
     out_dir = WORK / "process-stages"
     out_dir.mkdir(exist_ok=True)
     programs = {
-        "raw": WORK / "raw-process-stages.exe",
-        "raw_r": WORK / "raw_r-process-stages.exe",
-        "native": CRATE / "target/release/examples/process_stages.exe",
+        "raw": args.archive_dir.resolve() / "raw-process-stages.exe",
+        "raw_r": args.archive_dir.resolve() / "raw_r-process-stages.exe",
+        "native": args.native.resolve(),
     }
     report = {}
     for index, name in enumerate(CASES):
         runs = {}
         failed = []
+        archive_worker_differences = {}
         for label, program in programs.items():
             for workers in (1, 8):
                 key = f"{label}-{workers}"
@@ -96,6 +104,12 @@ def main():
                 else:
                     digest = sha256(output)
                 runs[key] = {"sha256": digest, "seconds": float(result.stdout)}
+                if name.startswith("dht-") and label != "native" and workers == 8:
+                    if digest != runs[f"{label}-1"]["sha256"]:
+                        archive_worker_differences[key] = first_dht_pixel(
+                            out_dir / f"{name}-{label}-1.bin", output, stage=True,
+                        )
+                    continue
                 if digest != runs["raw-1"]["sha256"]:
                     reference = out_dir / f"{name}-raw-1.bin"
                     if name == "tiff-8-icc-gps":
@@ -107,11 +121,14 @@ def main():
                     offset = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
                                   min(len(left), len(right)))
                     failed.append(f"{key} at byte {offset}")
-        report[name] = {"runs": runs, "differences": failed}
+        report[name] = {"runs": runs, "differences": failed,
+                        "archive_worker_differences": archive_worker_differences}
         print(f"{name}: {'; '.join(failed) or 'match'}", flush=True)
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     count = sum(not case["differences"] for case in report.values())
     print(f"{count}/{len(CASES)} matched")
+    changed = sum(bool(case["archive_worker_differences"]) for case in report.values())
+    print(f"archive one-vs-eight differences on {changed} DHT stage inputs")
     return int(count != len(CASES))
 
 

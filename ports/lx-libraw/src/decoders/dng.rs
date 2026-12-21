@@ -22,6 +22,7 @@ pub struct Dng<'a> {
     data: &'a [u8],
     order: Order,
     precision: usize,
+    samples: usize,
     version: u32,
     offsets: TiffTag<'a>,
     tile: Option<(usize, usize)>,
@@ -30,6 +31,10 @@ pub struct Dng<'a> {
 
 impl<'a> Dng<'a> {
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
+        Self::open_layout(data, false)
+    }
+
+    fn open_layout(data: &'a [u8], linear: bool) -> Result<Self, Error> {
         let Directory {
             order,
             version,
@@ -40,8 +45,12 @@ impl<'a> Dng<'a> {
         let tag = |id| tags.iter().rev().find(|tag| tag.id == id).copied();
         let integer = |id| tag(id).and_then(|tag| unsigned(tag, 0));
         let precision = integer(258).ok_or(UnsupportedFormat)?;
-        if integer(262) != Some(32803)
-            || integer(277).unwrap_or(1) != 1
+        let samples = integer(277).unwrap_or(1);
+        let layout_supported = matches!(
+            (linear, integer(262), samples),
+            (false, Some(32803), 1) | (true, Some(34892), 3 | 4)
+        );
+        if !layout_supported
             || integer(284).unwrap_or(1) != 1
             || !matches!(integer(339).unwrap_or(0), 0 | 1)
             || !(1..=16).contains(&precision)
@@ -50,7 +59,7 @@ impl<'a> Dng<'a> {
         }
         let compression = match integer(259).unwrap_or(0) {
             0 | 1 => Compression::Packed,
-            7 => Compression::LosslessJpeg,
+            7 if !linear => Compression::LosslessJpeg,
             _ => return Err(UnsupportedFormat),
         };
         let offsets = tag(324).or(tag(273)).ok_or(InvalidRawImage)?;
@@ -72,6 +81,7 @@ impl<'a> Dng<'a> {
             data,
             order,
             precision,
+            samples,
             version,
             offsets,
             tile,
@@ -88,11 +98,15 @@ impl<'a> Dng<'a> {
 
     /// Decode the DNG sensor plane and apply its linearization table.
     pub fn unpack(&self) -> Result<Vec<u16>, Error> {
+        self.unpack_pixels::<1>().map(Vec::into_flattened)
+    }
+
+    fn unpack_pixels<const CHANNELS: usize>(&self) -> Result<Vec<[u16; CHANNELS]>, Error> {
         let (tile_width, tile_height) = self.tile.unwrap_or((self.width, self.height));
         let across = self.width.div_ceil(tile_width);
         let down = self.height.div_ceil(tile_height);
         let stride = tile_width
-            .checked_mul(self.precision)
+            .checked_mul(self.precision * self.samples)
             .ok_or(InvalidRawImage)?
             .div_ceil(8);
         if self.tile.is_some()
@@ -101,14 +115,14 @@ impl<'a> Dng<'a> {
             return Err(InvalidRawImage);
         }
         let area = self.width.checked_mul(self.height).ok_or(InvalidRawImage)?;
-        if area > (2048 * 1024 * 1024 / 2) || area.div_ceil(8) > self.data.len() {
+        if area > 2048 * 1024 * 1024 / (2 * CHANNELS) || area.div_ceil(8) > self.data.len() {
             return Err(InvalidRawImage);
         }
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(area)
             .map_err(|_| InvalidRawImage)?;
-        pixels.resize(area, 0);
+        pixels.resize(area, [0; CHANNELS]);
         for (index, (top, left)) in (0..self.height)
             .step_by(tile_height)
             .flat_map(|top| {
@@ -141,7 +155,7 @@ impl<'a> Dng<'a> {
                     while let Some(row) = jpeg.next_row()? {
                         for &sample in row {
                             if y < self.height {
-                                pixels[y * self.width + x] = sample;
+                                pixels[y * self.width + x][0] = sample;
                             }
                             x += 1;
                             if x == left + columns {
@@ -162,16 +176,21 @@ impl<'a> Dng<'a> {
                 .collect::<Result<_, _>>()?;
             let last = table.len() - 1;
             for pixel in &mut pixels {
-                *pixel = table[usize::from(*pixel).min(last)];
+                for sample in &mut pixel[..self.samples] {
+                    *sample = table[usize::from(*sample).min(last)];
+                }
             }
         }
         Ok(pixels)
     }
 
-    fn read_row(&self, row: &[u8], pixels: &mut [u16]) {
+    fn read_row<const CHANNELS: usize>(&self, row: &[u8], pixels: &mut [[u16; CHANNELS]]) {
+        let samples = pixels
+            .iter_mut()
+            .flat_map(|pixel| &mut pixel[..self.samples]);
         if self.precision == 16 {
-            for (pixel, bytes) in pixels.iter_mut().zip(row.as_chunks::<2>().0) {
-                *pixel = self.order.u16(bytes);
+            for (sample, bytes) in samples.zip(row.as_chunks::<2>().0) {
+                *sample = self.order.u16(bytes);
             }
             return;
         }
@@ -179,14 +198,32 @@ impl<'a> Dng<'a> {
         let mut available = 0;
         let mut input = row.iter().copied();
         let mask = (1 << self.precision) - 1;
-        for pixel in pixels {
+        for sample in samples {
             while available < self.precision {
                 value = (value << 8) | u32::from(input.next().unwrap());
                 available += 8;
             }
             available -= self.precision;
-            *pixel = ((value >> available) & mask) as u16;
+            *sample = ((value >> available) & mask) as u16;
         }
+    }
+}
+
+/// Default-shot, packed unsigned LinearRaw DNG with three or four samples per pixel.
+pub struct LinearDng<'a>(Dng<'a>);
+
+impl<'a> LinearDng<'a> {
+    pub fn open(data: &'a [u8]) -> Result<Self, Error> {
+        Dng::open_layout(data, true).map(Self)
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.0.width, self.0.height)
+    }
+
+    /// Return the interleaved raster, with zero in unused fourth channels.
+    pub fn unpack(&self) -> Result<Vec<[u16; 4]>, Error> {
+        self.0.unpack_pixels::<4>()
     }
 }
 

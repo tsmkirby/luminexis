@@ -2,12 +2,13 @@ param(
     [string]$DarktableSource = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/src',
     [string]$DarktableBuild = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/build',
     [string]$UcrtBin = 'C:/msys64/ucrt64/bin',
+    [string]$WorkDirectory,
     [switch]$X3f
 )
 
 $ErrorActionPreference = 'Stop'
 $crate = Split-Path $PSScriptRoot -Parent
-$work = Join-Path $crate 'target/p491'
+$work = if ($WorkDirectory) { [IO.Path]::GetFullPath($WorkDirectory) } else { Join-Path $crate 'target/p491' }
 $temp = Join-Path $work 'tmp'
 New-Item -ItemType Directory -Force $temp | Out-Null
 $source = Join-Path $DarktableSource 'src/external/LibRaw'

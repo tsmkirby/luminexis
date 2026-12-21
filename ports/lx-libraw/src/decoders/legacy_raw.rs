@@ -16,6 +16,8 @@ enum Loader<'a> {
     Words(&'a [u8], Order),
     Packed(&'a [u8], bool),
     KodakDc120(&'a [u8]),
+    KodakJpeg(&'a [u8]),
+    KodakRadc(&'a [u8], bool),
     Kodak262(&'a [u8], usize, Option<TiffTag<'a>>),
     Kodak65000(&'a [u8], Order, Option<TiffTag<'a>>),
     LeafJpeg(Image<'a>, bool),
@@ -55,6 +57,22 @@ impl<'a> LegacyRaw<'a> {
         };
 
         if matches!(maker, Maker::Kodak) {
+            let offset = match model.split(|&byte| byte == 0).next() {
+                Some(b"DC40") => Some(1152),
+                Some(b"DC50") => Some(19712),
+                _ => None,
+            };
+            if let Some(offset) = offset {
+                let cbpp = field(&root_tags, 0x9102).and_then(|tag| tag.unsigned(0));
+                return Ok(Self {
+                    width: 768,
+                    height: 512,
+                    loader: Loader::KodakRadc(
+                        data.get(offset..).ok_or(InvalidRawImage)?,
+                        cbpp == Some(243),
+                    ),
+                });
+            }
             if let Some(private) = field(&root_tags, 0xfe00).or_else(|| field(&root_tags, 0x8290)) {
                 let (camera, _) = TiffDirectory::at(
                     data,
@@ -102,13 +120,17 @@ impl<'a> LegacyRaw<'a> {
                 && model.split(|&byte| byte == 0).next() == Some(b"DC120")
             {
                 let stream = offset.ok_or(InvalidRawImage)?;
-                if compression == Some(7) {
-                    return Err(UnsupportedFormat);
-                }
+                let payload = span(stream)?;
+                let loader = if compression == Some(7) {
+                    let length = value(&[279]).ok_or(InvalidRawImage)?;
+                    Loader::KodakJpeg(payload.get(..length).ok_or(InvalidRawImage)?)
+                } else {
+                    Loader::KodakDc120(payload)
+                };
                 return Ok(Self {
                     width: 848,
                     height: 976,
-                    loader: Loader::KodakDc120(span(stream)?),
+                    loader,
                 });
             }
             let (width, loader) = match (maker, compression, precision, offset) {
@@ -213,6 +235,8 @@ impl<'a> LegacyRaw<'a> {
             Loader::Words(..) => "unpacked_load_raw()",
             Loader::Packed(..) => "packed_load_raw()",
             Loader::KodakDc120(..) => "kodak_dc120_load_raw()",
+            Loader::KodakJpeg(..) => "kodak_jpeg_load_raw()",
+            Loader::KodakRadc(..) => "kodak_radc_load_raw()",
             Loader::Kodak262(..) => "kodak_262_load_raw()",
             Loader::Kodak65000(..) => "kodak_65000_load_raw()",
             Loader::LeafJpeg(..) => "lossless_jpeg_load_raw()",
@@ -232,6 +256,8 @@ impl<'a> LegacyRaw<'a> {
             Loader::Packed(data, true) => packed_control(data, width, height),
             Loader::Packed(data, false) => super::packed_msb12(data, width * height),
             Loader::KodakDc120(data) => kodak::decode_dc120(data, width, height),
+            Loader::KodakJpeg(data) => kodak::decode_dc120_jpeg(data, width, height),
+            Loader::KodakRadc(data, six_bits) => super::radc::unpack(data, width, height, six_bits),
             Loader::Kodak262(data, offset, curve) => {
                 kodak::decode_262(data, offset, width, height, curve)
             }

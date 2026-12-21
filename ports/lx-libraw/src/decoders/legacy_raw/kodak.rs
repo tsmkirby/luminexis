@@ -152,6 +152,53 @@ pub(super) fn decode_dc120(data: &[u8], width: usize, height: usize) -> Result<V
     Ok(pixels)
 }
 
+pub(super) fn decode_dc120_jpeg(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u16>, Error> {
+    let mut jpeg = data.to_vec();
+    for pair in jpeg.as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
+    }
+    let decoded = lx_jpeg::decode(
+        &jpeg,
+        lx_jpeg::DecodeOptions {
+            max_blocks: width.div_ceil(8) * height.div_ceil(8) * 3,
+            max_samples: width * height * 3 / 2,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| InvalidRawImage)?;
+    if decoded.width as usize != width
+        || decoded.height as usize != height / 2
+        || decoded.precision != 8
+        || decoded.components != 3
+        || decoded.samples.len() != width * height * 3 / 2
+    {
+        return Err(InvalidRawImage);
+    }
+    let mut pixels = vec![0; width * height];
+    for (source, rows) in decoded
+        .samples
+        .chunks_exact(width * 3)
+        .zip(pixels.chunks_exact_mut(width * 2))
+    {
+        let (upper, lower) = rows.split_at_mut(width);
+        for ((&[r0, g0, b0, r1, g1, b1], upper), lower) in source
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(upper.as_chunks_mut::<2>().0)
+            .zip(lower.as_chunks_mut::<2>().0)
+        {
+            *upper = [g0 << 1, r0 + r1];
+            *lower = [b0 + b1, g1 << 1];
+        }
+    }
+    Ok(pixels)
+}
+
 pub(super) fn decode_262(
     data: &[u8],
     offset: usize,
