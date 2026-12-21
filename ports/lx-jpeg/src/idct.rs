@@ -119,6 +119,8 @@ pub(crate) fn islow<const NARROW: bool>(
 mod aan;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx2::islow_bytes;
 pub(crate) mod scaled;
 mod scaled_kernels;
 #[cfg(target_arch = "x86_64")]

@@ -161,3 +161,70 @@ pub(super) fn fancy_2x1_interior(near: &[u16], output: &mut [u16]) -> usize {
     }
     x
 }
+
+/// h2v1/h2v2 triangle interpolation for the 8-bit row-group buffer.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fancy_byte_row<const VERTICAL: bool>(
+    near: &[u8],
+    far: &[u8],
+    output: &mut [u8],
+) {
+    let width = near.len().min(far.len());
+    assert!(output.len().div_ceil(2) <= width);
+    let mix = |x| {
+        let n = u16::from(near[x]);
+        if VERTICAL { 3 * n + u16::from(far[x]) } else { n }
+    };
+    let (even_bias, odd_bias, shift) = if VERTICAL { (8, 7, 4) } else { (1, 2, 2) };
+    let scalar = |x: usize, pair: &mut [u8]| {
+        let center = 3 * mix(x);
+        pair[0] = ((center + mix(x.saturating_sub(1)) + even_bias) >> shift) as u8;
+        if pair.len() == 2 {
+            pair[1] = ((center + mix((x + 1).min(width - 1)) + odd_bias) >> shift) as u8;
+        }
+    };
+    if output.len() < 2 {
+        if !output.is_empty() {
+            scalar(0, output);
+        }
+        return;
+    }
+    scalar(0, &mut output[..2]);
+    let mut x = 1;
+    let end = (width - 1).min(output.len() / 2);
+    // The interior has a left and right neighbor for every lane.
+    unsafe {
+        let triple = |v| _mm256_add_epi16(v, _mm256_slli_epi16::<1>(v));
+        let load = |row: &[u8], index| {
+            _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(index).cast()))
+        };
+        let mix = |x| {
+            let n = load(near, x);
+            if VERTICAL { _mm256_add_epi16(triple(n), load(far, x)) } else { n }
+        };
+        let divide = |sum| {
+            if VERTICAL { _mm256_srli_epi16::<4>(sum) } else { _mm256_srli_epi16::<2>(sum) }
+        };
+        let even_bias = _mm256_set1_epi16(even_bias as i16);
+        let odd_bias = _mm256_set1_epi16(odd_bias as i16);
+        let mut store_group = |x| {
+            let center = triple(mix(x));
+            let even = divide(_mm256_add_epi16(center, _mm256_add_epi16(mix(x - 1), even_bias)));
+            let odd = divide(_mm256_add_epi16(center, _mm256_add_epi16(mix(x + 1), odd_bias)));
+            let pairs = _mm256_or_si256(even, _mm256_slli_epi16::<8>(odd));
+            _mm256_storeu_si256(output.as_mut_ptr().add(2 * x).cast(), pairs);
+        };
+        while x + 16 <= end {
+            store_group(x);
+            x += 16;
+        }
+        if x < end && end >= 17 {
+            // Overlap the last interior group so only the true edge is scalar.
+            store_group(end - 16);
+            x = end;
+        }
+    }
+    for (i, pair) in output[2 * x..].chunks_mut(2).enumerate() {
+        scalar(i + x, pair);
+    }
+}

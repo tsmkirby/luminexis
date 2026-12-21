@@ -169,6 +169,25 @@ impl Conversion {
         })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn rgb_byte_row<const MERGED: bool>(
+        &self,
+        input: [&[u8]; 3],
+        output: &mut [MaybeUninit<u16>],
+    ) {
+        let start = unsafe { x86_64::rgb_byte_row::<MERGED>(input, output, self.order[0] == 2) };
+        let [y, cb, cr] = input;
+        let shift = usize::from(MERGED);
+        for (x, pixel) in output.as_chunks_mut::<3>().0.iter_mut().enumerate().skip(start) {
+            let samples = [y[x], cb[x >> shift], cr[x >> shift]].map(u16::from);
+            let rgb = self.ycc_to_rgb(&samples);
+            for (sample, &index) in pixel.iter_mut().zip(&self.order) {
+                sample.write(rgb[index]);
+            }
+        }
+    }
+
     pub(crate) fn merged_2x(
         &self,
         planes: &[crate::upsample::Plane],

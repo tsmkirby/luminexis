@@ -449,16 +449,30 @@ fn decode_pixels(
     };
     #[cfg(feature = "stage-profile")]
     let stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
-    let decoded = decoder::decode_stream(&mut input, options.max_blocks, Some(options.max_samples));
+    let decode = |input: &mut _| {
+        decoder::decode_stream(input, options.max_blocks, Some(options.max_samples))
+            .map(decoder::PixelSource::Planes)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let decoded = if palette.is_none() {
+        decoder::decode_pixel_stream(&mut input, options)
+    } else {
+        decode(&mut input)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let decoded = decode(&mut input);
     #[cfg(feature = "stage-profile")]
     drop(stage_timer);
-    let result = decoded.and_then(|decoded| match decoded {
-        decoder::Decoded::Dct(image) => pixels::render(&image, options, palette),
-        decoder::Decoded::Lossless(..) if palette.is_some() => Err(Error {
+    use decoder::{Decoded, PixelSource};
+    let result = decoded.and_then(|source| match source {
+        #[cfg(target_arch = "x86_64")]
+        PixelSource::Rendered(image) => Ok(image),
+        PixelSource::Planes(Decoded::Dct(image)) => pixels::render(&image, options, palette),
+        PixelSource::Planes(Decoded::Lossless(..)) if palette.is_some() => Err(Error {
             kind: ErrorKind::UnsupportedQuantization,
             offset: 0,
         }),
-        decoder::Decoded::Lossless(image, planes) => {
+        PixelSource::Planes(Decoded::Lossless(image, planes)) => {
             pixels::render_lossless(&image, planes, options)
         }
     });

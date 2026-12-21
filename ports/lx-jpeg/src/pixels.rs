@@ -1,5 +1,8 @@
 use std::mem::MaybeUninit;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod row_groups;
+
 use crate::color::Conversion;
 use crate::decoder::smoothing::{Component, Smoothing};
 use crate::quantize::{OnePass, Palette, TwoPass};
@@ -30,6 +33,12 @@ pub(crate) fn render(
     options: DecodeOptions,
     palette: Option<&[[u16; 3]]>,
 ) -> Result<PixelImage> {
+    #[cfg(target_arch = "x86_64")]
+    if palette.is_none() {
+        if let Some(output) = row_groups::render(image, options)? {
+            return Ok(output);
+        }
+    }
     render_dct(image, options, palette, None)
 }
 

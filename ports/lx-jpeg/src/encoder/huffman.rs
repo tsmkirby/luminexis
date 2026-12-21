@@ -323,6 +323,29 @@ fn write_block<const MAX_AC_BITS: u8>(
     #[cfg(target_arch = "x86_64")] simd: Option<sse2::EncodeBlock>,
 ) -> Result<(), Error> {
     writer.output.reserve(BLOCK_SPACE);
+    // The reservation above covers every store for this block.
+    unsafe {
+        write_block_in_space::<MAX_AC_BITS>(
+            writer,
+            block,
+            last_dc,
+            [dc, ac],
+            #[cfg(target_arch = "x86_64")]
+            simd,
+        )
+    }
+}
+
+/// The caller must reserve BLOCK_SPACE bytes after the current output length.
+#[inline]
+unsafe fn write_block_in_space<const MAX_AC_BITS: u8>(
+    writer: &mut Bits<'_>,
+    block: &Block,
+    last_dc: &mut i16,
+    [dc, ac]: [&Codes; 2],
+    #[cfg(target_arch = "x86_64")] simd: Option<sse2::EncodeBlock>,
+) -> Result<(), Error> {
+    debug_assert!(writer.output.capacity() - writer.output.len() >= BLOCK_SPACE);
     let start = writer.output.spare_capacity_mut().as_mut_ptr().cast::<u8>();
     let mut bits = BlockWriter {
         cursor: start,
@@ -412,18 +435,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                     state.huffman[i / 2][i % 2] = false;
                 }
                 state.emit_huffman(output, &table, i);
-                // Prepend the Huffman word to an empty amplitude field.
-                for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
-                    let category = if i % 2 == 0 { symbol } else { symbol & 15 };
-                    codes[i][symbol] = if length == 0 {
-                        (0, 0)
-                    } else {
-                        (
-                            u32::from(word) << category,
-                            u32::from(length) + category as u32,
-                        )
-                    };
-                }
+                codes[i] = combined_codes(&table, i);
                 // Count gathering already proved coverage for generated tables.
                 // Otherwise check for every category the writer could produce.
                 complete[i] = optimize
@@ -462,16 +474,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
             output.segment(0xdd, &interval.to_be_bytes());
             last_restart = interval;
         }
-        let mut data = vec![selected.len() as u8];
-        for &ci in selected {
-            let component = &components[ci];
-            data.extend_from_slice(&[
-                component.id,
-                ((component.huffman[0] << 4) | component.huffman[1]) as u8,
-            ]);
-        }
-        data.extend_from_slice(&[0, 63, 0]);
-        output.segment(0xda, &data);
+        scan_header(output, components, selected);
 
         let mut writer = Bits::new(output);
         walk_sequential(components, selected, grid, interval, |item| match item {
@@ -494,6 +497,95 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
         })?;
         writer.flush();
     }
+    Ok(())
+}
+
+fn combined_codes(table: &Table, index: usize) -> Codes {
+    let mut codes = [(0, 0); 256];
+    // Prepend the Huffman word to an empty amplitude field.
+    for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
+        let category = if index.is_multiple_of(2) { symbol } else { symbol & 15 };
+        if length != 0 {
+            codes[symbol] = (u32::from(word) << category, u32::from(length) + category as u32);
+        }
+    }
+    codes
+}
+
+fn scan_header(output: &mut Stream, components: &[Component], selected: &[usize]) {
+    let mut data = vec![selected.len() as u8];
+    for &ci in selected {
+        let component = &components[ci];
+        data.extend_from_slice(&[
+            component.id,
+            ((component.huffman[0] << 4) | component.huffman[1]) as u8,
+        ]);
+    }
+    data.extend_from_slice(&[0, 63, 0]);
+    output.segment(0xda, &data);
+}
+
+// jccoefct's single-pass controller writes one iMCU row before reusing
+// its coefficient storage. Standard tables cover the sequential 8-bit scan.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn sequential_rgb420<'a>(
+    output: &mut Stream,
+    components: &mut [Component],
+    state: &mut SentTables,
+    rows: impl Iterator<Item = &'a [u8]>,
+    strip: &mut super::samples::Rgb420Strip,
+) -> Result<(), Error> {
+    let selected = [0, 1, 2];
+    let codes: [Codes; 4] = std::array::from_fn(|index| {
+        let table = Table::standard(index);
+        state.emit_huffman(output, &table, index);
+        combined_codes(&table, index)
+    });
+    scan_header(output, components, &selected);
+
+    let mut writer = Bits::new(output);
+    let mut predictors = [0; 3];
+    let simd = Some(sse2::dispatch());
+    let columns = components[1].width;
+    for pixels in rows {
+        for component in &mut *components {
+            component.blocks.clear();
+        }
+        strip.append_blocks(pixels, components);
+        for component in &mut *components {
+            component.height = component.blocks.len() / component.width;
+        }
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
+        let [y, cb, cr] = components else { unreachable!() };
+        let mut first_edge = 0;
+        if y.height == 2 {
+            let (upper, lower) = y.blocks.split_at(y.width);
+            let upper = upper.as_chunks::<2>().0;
+            let lower = lower.as_chunks::<2>().0;
+            let [y_dc, cb_dc, cr_dc] = &mut predictors;
+            for (((upper, lower), cb), cr) in upper.iter().zip(lower).zip(&cb.blocks).zip(&cr.blocks) {
+                writer.output.reserve(6 * BLOCK_SPACE);
+                // The six blocks share one reservation and are written in scan order.
+                unsafe {
+                    for block in upper.iter().chain(lower) {
+                        write_block_in_space::<10>(&mut writer, block, y_dc, [&codes[0], &codes[1]], simd)?;
+                    }
+                    write_block_in_space::<10>(&mut writer, cb, cb_dc, [&codes[2], &codes[3]], simd)?;
+                    write_block_in_space::<10>(&mut writer, cr, cr_dc, [&codes[2], &codes[3]], simd)?;
+                }
+            }
+            first_edge = upper.len();
+        }
+        for x in first_edge..columns {
+            visit_mcu(components, &selected, x, 0, |ci, block| {
+                let dc = components[ci].huffman[0] * 2;
+                let ac = components[ci].huffman[1] * 2 + 1;
+                write_block::<10>(&mut writer, block, &mut predictors[ci], [&codes[dc], &codes[ac]], simd)
+            })?;
+        }
+    }
+    writer.flush();
     Ok(())
 }
 

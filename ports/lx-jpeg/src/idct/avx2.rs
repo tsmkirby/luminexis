@@ -11,6 +11,30 @@ pub(super) unsafe fn islow(
     stride: usize,
 ) {
     assert!(stride >= 8 && output.len() >= 7 * stride + 8);
+    // The caller supplied space for eight rows of eight words.
+    unsafe { islow_store::<false>(block, quantization, output.as_mut_ptr().cast(), 2 * stride) };
+}
+
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn islow_bytes(
+    block: &Block,
+    quantization: &QuantizationTable,
+    output: &mut [u8],
+    stride: usize,
+) {
+    assert!(stride >= 8 && output.len() >= 7 * stride + 8);
+    // The caller supplied space for eight rows of eight bytes.
+    unsafe { islow_store::<true>(block, quantization, output.as_mut_ptr(), stride) };
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn islow_store<const BYTES: bool>(
+    block: &Block,
+    quantization: &QuantizationTable,
+    output: *mut u8,
+    stride: usize,
+) {
     // Every input load covers two rows of a 64-word block. The asserted bounds
     // cover all eight output stores.
     unsafe {
@@ -29,9 +53,14 @@ pub(super) unsafe fn islow(
             let horizontal_ac = _mm_srli_si128::<2>(dc);
             if _mm_testz_si128(horizontal_ac, horizontal_ac) != 0 {
                 let dc = i32::from(_mm_cvtsi128_si32(dc) as i16);
-                let sample = _mm_set1_epi16((((dc + 16) >> 5) + 128).clamp(0, 255) as i16);
+                let sample = (((dc + 16) >> 5) + 128).clamp(0, 255);
                 for y in 0..8 {
-                    _mm_storeu_si128(output.as_mut_ptr().add(y * stride).cast(), sample);
+                    let row = output.add(y * stride).cast();
+                    if BYTES {
+                        _mm_storel_epi64(row, _mm_set1_epi8(sample as i8));
+                    } else {
+                        _mm_storeu_si128(row, _mm_set1_epi16(sample as i16));
+                    }
                 }
                 return;
             }
@@ -72,10 +101,16 @@ pub(super) unsafe fn islow(
             _mm256_extracti128_si256::<1>(r2367),
         ];
         for (y, bytes) in pairs.into_iter().enumerate() {
-            let first = _mm_cvtepu8_epi16(bytes);
-            let second = _mm_cvtepu8_epi16(_mm_srli_si128::<8>(bytes));
-            _mm_storeu_si128(output.as_mut_ptr().add(2 * y * stride).cast(), first);
-            _mm_storeu_si128(output.as_mut_ptr().add((2 * y + 1) * stride).cast(), second);
+            let first = output.add(2 * y * stride).cast();
+            let second = output.add((2 * y + 1) * stride).cast();
+            let high = _mm_srli_si128::<8>(bytes);
+            if BYTES {
+                _mm_storel_epi64(first, bytes);
+                _mm_storel_epi64(second, high);
+            } else {
+                _mm_storeu_si128(first, _mm_cvtepu8_epi16(bytes));
+                _mm_storeu_si128(second, _mm_cvtepu8_epi16(high));
+            }
         }
     }
 }

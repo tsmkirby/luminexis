@@ -247,41 +247,48 @@ fn ycc(r: u8, g: u8, b: u8) -> [u8; 3] {
     ycc_samples([r, g, b].map(i32::from), 128).map(|sample| sample as u8)
 }
 
-/// Use the jccolor/jcsample/forward_DCT row-group schedule for packed RGB
-/// 4:2:0. Reuse the conversion and downsampling arrays across iMCU rows.
+/// jccolor/jcsample/forward_DCT storage shared by each RGB 4:2:0 iMCU row.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn rgb_420_strips(
-    pixels: &[u8],
-    [width, height]: [usize; 2],
-    mut components: [&mut super::Component; 3],
-    quant: &[Option<super::QuantizationTable>; 4],
-    method: super::DctMethod,
-) -> Result<(), Error> {
-    use std::mem::MaybeUninit;
+pub(super) struct Rgb420Strip {
+    width: usize,
+    transforms: [Transform; 3],
+    planes: [Vec<std::mem::MaybeUninit<u8>>; 3],
+    chroma: Vec<u8>,
+}
 
-    let transforms = components.each_ref().map(|component| {
-        Transform::new(method, quant[component.quant].as_ref().unwrap())
-    });
-    for component in &mut components {
-        component.blocks
-            .try_reserve_exact(component.width * component.height)
-            .map_err(|_| error(ErrorKind::ResourceLimit))?;
+#[cfg(target_arch = "x86_64")]
+impl Rgb420Strip {
+    pub(super) fn new(
+        width: usize,
+        components: &[super::Component],
+        quant: &[Option<super::QuantizationTable>; 4],
+        method: super::DctMethod,
+    ) -> Self {
+        let transforms = std::array::from_fn(|i| {
+            Transform::new(method, quant[components[i].quant].as_ref().unwrap())
+        });
+        Self {
+            width,
+            transforms,
+            planes: [(); 3].map(|()| vec![std::mem::MaybeUninit::uninit(); width * 16]),
+            chroma: vec![0; components[1].width * 8 * 8],
+        }
     }
-    let mut planes = [(); 3].map(|()| vec![MaybeUninit::<u8>::uninit(); width * 16]);
-    let chroma_width = components[1].width * 8;
-    let mut chroma = vec![0; chroma_width * 8];
-    for (strip, rows) in pixels.chunks(width * 16 * 3).enumerate() {
-        let row_count = (height - strip * 16).min(16);
-        let count = width * row_count;
-        let [y, cb, cr] = &mut planes;
+
+    pub(super) fn append_blocks(&mut self, pixels: &[u8], components: &mut [super::Component]) {
+        let width = self.width;
+        let count = pixels.len() / 3;
+        let row_count = count / width;
+        let [y, cb, cr] = &mut self.planes;
         #[cfg(feature = "stage-profile")]
         let timer = crate::profile::Timer::start(crate::profile::Stage::Color);
         // AVX2 was selected at entry. Each output plane reserves count pixels.
-        unsafe { x86_64::convert_avx2(rows, &mut y[..count], &mut cb[..count], &mut cr[..count]) };
+        unsafe { x86_64::convert_avx2(pixels, &mut y[..count], &mut cb[..count], &mut cr[..count]) };
         #[cfg(feature = "stage-profile")]
         drop(timer);
 
-        for (index, (plane, component)) in planes.iter().zip(&mut components).enumerate() {
+        let chroma_width = components[1].width * 8;
+        for (index, (plane, component)) in self.planes.iter().zip(components).enumerate() {
             // Conversion initialized the whole strip, including its scalar tail.
             let plane = unsafe { std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), count) };
             let (plane, stride, rows, block_rows) = if index == 0 {
@@ -289,7 +296,7 @@ pub(super) fn rgb_420_strips(
             } else {
                 #[cfg(feature = "stage-profile")]
                 let _timer = crate::profile::Timer::start(crate::profile::Stage::Downsample);
-                for (row, dest) in chroma.chunks_exact_mut(chroma_width).take(row_count.div_ceil(2)).enumerate() {
+                for (row, dest) in self.chroma.chunks_exact_mut(chroma_width).take(row_count.div_ceil(2)).enumerate() {
                     let upper = 2 * row * width;
                     let lower = (2 * row + 1).min(row_count - 1) * width;
                     // Both source rows contain width samples.
@@ -297,18 +304,17 @@ pub(super) fn rgb_420_strips(
                         &plane[upper..upper + width], &plane[lower..lower + width], dest,
                     ) };
                 }
-                (&chroma[..], chroma_width, row_count.div_ceil(2), 1)
+                (&self.chroma[..], chroma_width, row_count.div_ceil(2), 1)
             };
             for by in 0..block_rows {
                 for bx in 0..component.width {
                     component.blocks.push(full_resolution_block(
-                        plane, stride, rows, bx * 8, by * 8, &transforms[index],
+                        plane, stride, rows, bx * 8, by * 8, &self.transforms[index],
                     ));
                 }
             }
         }
     }
-    Ok(())
 }
 
 #[inline]
