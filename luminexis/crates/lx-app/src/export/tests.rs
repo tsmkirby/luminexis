@@ -3,9 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{io::BufReader, sync::atomic::AtomicBool};
 
 fn scratch() -> tempfile::TempDir {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/p607-test");
-    fs::create_dir_all(&folder).unwrap();
-    tempfile::tempdir_in(folder).unwrap()
+    crate::test_support::scratch("export-")
 }
 
 fn hash(path: &Path) -> Vec<u8> {

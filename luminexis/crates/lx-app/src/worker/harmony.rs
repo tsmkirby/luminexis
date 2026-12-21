@@ -534,7 +534,10 @@ pub(super) fn solve(
             missing.push(grade);
         }
     }
-    let mut gpu_previews = match gpu.filter(|_| !missing.is_empty()) {
+    // Sharpened Fit pixels are replayed by the canvas pipeline. The CPU
+    // checkpoint is sufficient for the search, but its rounding can change
+    // encoded bytes, so use the exact canvas render for cached previews.
+    let mut gpu_previews = match gpu.filter(|_| !missing.is_empty() && state.sharpening().amount == 0.0) {
         Some(gpu) => {
             let checkpoint = gpu.fit_image(source).map_err(|e| e.to_string())?;
             let encoded = gpu.encoded_grades(&checkpoint, &missing).map_err(|e| e.to_string())?;

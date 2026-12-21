@@ -40,6 +40,10 @@ fn render_saved_frame(
     state: Option<&SemanticState>,
     settings: &crate::export::Settings,
 ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+    let image_state = state
+        .filter(|state| state.sharpening_preview().is_some())
+        .map(|state| state.clone().with_sharpening_preview(None));
+    let state = image_state.as_ref().or(state);
     if let Some(state) = state.filter(|state| crate::masks::native::needed(&state.mask_layers)) {
         let source = open_native_masks(&path)?;
         let history = native_mask_history(&source, state)?;
@@ -60,8 +64,7 @@ fn render_saved_frame(
     let edit = sharpen::Edit::new(state);
     if edit.controls.amount != 0.0 {
         let input = engine.render(id, RenderSize::Full)?;
-        let image = sharpen::Edit { output: lx_pipe::sharpening::Output::Image, ..edit }
-            .develop(&input, 1.0, state.live_grade());
+        let image = edit.develop(&input, 1.0, state.live_grade());
         return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
     }
     crate::export::render_export(engine, id, state.live_grade(), settings)
@@ -1172,6 +1175,52 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_uses_the_develop_amount_and_preserves_v1_stock_pixels() {
+        use crate::export::{OutputProfile, Settings};
+        use lx_semantic::sharpening::Control;
+
+        if crate::test_support::run_isolated() {
+            return;
+        }
+        let scratch = crate::test_support::scratch("export-develop-sharpening-");
+        let chart = scratch.path().join("chart.png");
+        image::RgbImage::from_fn(96, 64, |x, y| {
+            let grey = if (x + y) % 7 < 3 { 75 } else { 150 };
+            image::Rgb([grey, grey, grey])
+        })
+        .save(&chart)
+        .unwrap();
+        let engine = Engine::start(
+            crate::default_paths().runtime,
+            scratch.path().join("config"),
+            scratch.path().join("cache"),
+        )
+        .unwrap();
+        let id = engine.load(&chart).unwrap();
+        let (_, current) = Applier::prepare(&engine, id).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&current.encode_edit(None).unwrap()).unwrap();
+        legacy["format"] = "luminexis.semantic-edit.v1".into();
+        legacy.as_object_mut().unwrap().remove("sharpening");
+        let legacy =
+            SemanticState::decode_edit(&serde_json::to_vec(&legacy).unwrap(), None).unwrap();
+        let settings = Settings { profile: OutputProfile::Rec2020, ..Settings::default() };
+        let bits = |image: ImageF32| image.data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let render = |state| {
+            bits(render_saved_frame(&engine, chart.clone(), state, &settings).unwrap().0)
+        };
+        let stock = bits(crate::export::render_export(
+            &engine, id, Default::default(), &settings,
+        ).unwrap().0);
+        assert_eq!(render(Some(&legacy)), stock);
+        // Owner decision, 2026-12-21 (P6-16).
+        assert_eq!(current.sharpening().get(Control::Amount), 40.0);
+        let new = render(None);
+        assert_eq!(render(Some(&current)), new);
+        assert_ne!(new, stock);
+    }
 
     /// Warm two exposure edits, then time `n` more. Restores the loaded exposure.
     fn exposure_drag_ms(engine: &Engine, id: ImageId, n: usize) -> (f64, f64, f64) {

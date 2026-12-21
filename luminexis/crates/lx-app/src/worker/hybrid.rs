@@ -31,7 +31,14 @@ pub struct PhotoFrame {
 
 impl PhotoFrame {
     pub(super) fn grade_input(&self, grade: lx_grade::GradeV1) -> Option<Arc<ImageF32>> {
-        if let Some((source, mapper, _)) = &self.source {
+        if let Some((source, mapper, applied_grade)) = &self.source {
+            if let Some((edit, scale)) = self.sharpening {
+                return Some(if applied_grade.is_identity() {
+                    self.linear()
+                } else {
+                    Arc::new(edit.develop(source, scale, Default::default()))
+                });
+            }
             let Some((exposure, sigmoid)) = mapper else { return Some(source.clone()); };
             let mut exposed = vec![0.0; source.data.len()];
             let mut data = vec![0.0; source.data.len()];
@@ -594,10 +601,12 @@ impl Hybrid {
         } else {
             let image = edit.develop(&source, scale, grade);
             let encoded = encode_frame(&image, lut);
+            let photo = PhotoFrame::sharpened(source, grade, edit, scale);
+            let _ = photo.linear.set(Arc::new(image));
             Frame {
-                rev: q.rev, full: q.full, px: (image.w, image.h), pixels: encoded.pixels,
+                rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
                 texture: None, render_ms: 0.0, hash: encoded.hash,
-                photo: Arc::new(PhotoFrame::bridge(image)),
+                photo: Arc::new(photo),
                 info: self.info(RenderPath::Bridge, 0),
             }
         };
