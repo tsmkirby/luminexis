@@ -54,6 +54,17 @@ pub(super) struct NativeInput {
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
     pub(super) lens: Option<super::native_lens::NativeLens>,
     denoiseprofile: Option<NativeDenoiseProfile>,
+    rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
+}
+
+impl NativeInput {
+    pub(super) fn pre_lens_dimensions(&self) -> [i32; 2] {
+        let [w, h] = [self.width as i32, self.height as i32];
+        self.rotatepixels.map_or([w, h], |(data, filter)| {
+            let full = data.modify_roi_out(Roi::new(0, 0, w, h, 1.0), 1.0, filter);
+            [full.width, full.height]
+        })
+    }
 }
 struct NativeDenoiseProfile {
     kernel: super::super::DenoiseProfile,
@@ -225,6 +236,7 @@ impl GpuPipe {
             local_contrast: None,
             lens: None,
             denoiseprofile: None,
+            rotatepixels: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -236,6 +248,26 @@ impl GpuPipe {
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
         native.options = options;
         self.plan.touch(Stage::Flip);
+        Ok(())
+    }
+
+    /// Set diagonal sensor geometry after uploading a native mosaic.
+    /// A missing or disabled history entry leaves the stage inactive.
+    pub fn set_native_rotatepixels(
+        &mut self,
+        settings: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
+    ) -> Result<(), GpuError> {
+        let native = self.native.as_mut()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        let settings = settings.filter(|(data, _)| data.enabled);
+        if native.rotatepixels != settings {
+            native.rotatepixels = settings;
+            let dimensions = native.pre_lens_dimensions();
+            if let Some(lens) = &mut native.lens {
+                lens.recommit(dimensions);
+            }
+            self.plan.touch(Stage::RotatePixels);
+        }
         Ok(())
     }
     /// Enable profiled denoise on camera RGB after demosaic and before lens
@@ -432,6 +464,18 @@ impl GpuPipe {
         let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
         let rgba = self.run_native_denoiseprofile(rgba, native, &mut times)?;
+        let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
+            let ri = Roi::new(0, 0, w as i32, h as i32, scale);
+            let [ow, oh] = native.pre_lens_dimensions().map(|n| (n as f32 * scale) as i32);
+            let ro = Roi::new(0, 0, ow, oh, scale);
+            let rotated = self.rotatepixels_buffer(&rgba, data, ri, ro, 1.0, filter);
+            let size = rgba.size();
+            self.pool.recycle(rgba, size, IMAGE);
+            times.push((Stage::RotatePixels, self.last_twin_time));
+            (rotated?, ro.width as u32, ro.height as u32)
+        } else {
+            (rgba, w, h)
+        };
         let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
@@ -539,7 +583,9 @@ impl GpuPipe {
             .flat_map(|stage| {
                 let denoise = (stage == Stage::Demosaic && native.denoiseprofile.is_some())
                     .then_some(Stage::DenoiseProfile);
-                std::iter::once(stage).chain(denoise)
+                let rotate = (stage == Stage::Demosaic && native.rotatepixels.is_some())
+                    .then_some(Stage::RotatePixels);
+                std::iter::once(stage).chain(denoise).chain(rotate)
             })
             .collect();
         Ok(self.native_report(stages, started, times))

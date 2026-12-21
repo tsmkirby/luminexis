@@ -29,6 +29,9 @@ pub struct RawInput {
     /// The loader's X-Trans pattern, before rawprepare adjusts it for crop.
     pub xtrans: Option<[[u8; 6]; 6]>,
     pub white_balance: [f32; 4],
+    /// Sensor geometry supplied by RawSpeed for diagonal and non-square pixels.
+    pub fuji_rotation_pos: u32,
+    pub pixel_aspect_ratio: f32,
 }
 
 /// Decode with the bundled cameras.xml. A caller can handle an unsupported
@@ -49,6 +52,11 @@ pub fn decode(path: &Path) -> Result<RawInput> {
 }
 
 impl RawInput {
+    /// Default diagonal-sensor history state for this decoded image.
+    pub fn rotatepixels_defaults(&self) -> (lx_op_rotatepixels::Params, bool) {
+        lx_op_rotatepixels::reload_defaults(self.fuji_rotation_pos)
+    }
+
     fn from_image(image: &mut RawImage) -> Result<Self> {
         let size = image.uncropped_dimensions();
         let origin = image.crop_offset();
@@ -101,6 +109,8 @@ impl RawInput {
             filters,
             xtrans,
             white_balance: image.metadata.white_balance.unwrap_or([0.0; 4]),
+            fuji_rotation_pos: image.metadata.fuji_rotation_pos,
+            pixel_aspect_ratio: image.metadata.pixel_aspect_ratio as f32,
         })
     }
 }

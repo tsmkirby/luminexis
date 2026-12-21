@@ -20,6 +20,7 @@ pub enum Stage {
     Highlights,
     Demosaic,
     DenoiseProfile,
+    RotatePixels,
     Lens,
     Flip,
     Exposure,
@@ -85,6 +86,7 @@ impl Stage {
             Stage::Highlights => "highlights",
             Stage::Demosaic => "demosaic",
             Stage::DenoiseProfile => "denoiseprofile",
+            Stage::RotatePixels => "rotatepixels",
             Stage::Lens => "lens",
             Stage::Flip => "flip",
             Stage::Exposure => "exposure",
@@ -118,6 +120,7 @@ impl Stage {
             Stage::Highlights => 4.0,
             Stage::Demosaic => 8.0,
             Stage::DenoiseProfile => 9.0,
+            Stage::RotatePixels => 11.0,
             Stage::Lens => 13.0,
             Stage::Flip => 15.0,
             Stage::Exposure => 21.0,
@@ -161,7 +164,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::DenoiseProfile | Stage::Lens | Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
+            Stage::DenoiseProfile | Stage::RotatePixels | Stage::Lens | Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
         }
     }
 

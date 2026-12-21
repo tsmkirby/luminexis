@@ -20,7 +20,7 @@ pub(super) struct NativeLens {
 }
 
 impl NativeLens {
-    fn recommit(&mut self, dimensions: [i32; 2]) {
+    pub(super) fn recommit(&mut self, dimensions: [i32; 2]) {
         let mut defaults = self.defaults.clone();
         self.committed.commit(
             &self.database,
@@ -59,7 +59,7 @@ impl GpuPipe {
             .native
             .as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
-        let dimensions = [native.width as i32, native.height as i32];
+        let dimensions = native.pre_lens_dimensions();
         image.processed_size = dimensions;
         let mut defaults = LensParams::default();
         defaults.reload_defaults(&database, image, metadata.as_ref());
@@ -90,6 +90,7 @@ impl GpuPipe {
             .native
             .as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        let dimensions = native.pre_lens_dimensions();
         let lens = native
             .lens
             .as_mut()
@@ -109,7 +110,7 @@ impl GpuPipe {
         if lens.enabled != enabled || lens.params != next {
             lens.enabled = enabled;
             lens.params = next;
-            lens.recommit([native.width as i32, native.height as i32]);
+            lens.recommit(dimensions);
             self.plan.touch(Stage::Lens);
         }
         Ok(())
@@ -127,7 +128,7 @@ impl GpuPipe {
             return Ok(rgba);
         };
         let pipe = Pipe {
-            dimensions: [native.width as i32, native.height as i32],
+            dimensions: native.pre_lens_dimensions(),
             interpolation: DEFAULT_WARP_INTERPOLATOR,
             monochrome: lens.monochrome,
             mask_display: 0,

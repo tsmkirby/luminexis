@@ -1,6 +1,7 @@
 //! Bit-preserving geometric operations over tightly packed pixel buffers.
 use super::{
-    GpuError, GpuPipe, IMAGE, bind_n, build_stage, f32_from_bytes, param_buffer, read_bytes,
+    GpuError, GpuPipe, IMAGE, bind_n, build_stage, build_stage_with_rounding, f32_from_bytes,
+    param_buffer, read_bytes,
 };
 
 impl GpuPipe {
@@ -152,4 +153,136 @@ impl GpuPipe {
         });
         Ok(dst)
     }
+}
+
+impl GpuPipe {
+    /// Evaluate rotatepixels over the supplied packed RGBA input and output ROIs.
+    pub fn eval_rotatepixels(
+        &mut self,
+        input: &[f32],
+        committed: lx_op_rotatepixels::Committed,
+        roi_in: lx_op_rotatepixels::Roi,
+        roi_out: lx_op_rotatepixels::Roi,
+        iscale: f32,
+        filter: lx_op_rotatepixels::Interpolator,
+    ) -> Result<Vec<f32>, GpuError> {
+        let src_bytes = rotatepixels_bytes(roi_in)?;
+        let dst_bytes = rotatepixels_bytes(roi_out)?;
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if src_bytes / 4 != input.len() as u64 || src_bytes.max(dst_bytes) > limit {
+            return Err(GpuError::Message(
+                "rotatepixels input does not match its ROI or binding limit".into(),
+            ));
+        }
+        if dst_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        if src_bytes == 0 {
+            return Ok(vec![0.0; (dst_bytes / 4) as usize]);
+        }
+        let src = self.pooled("rotatepixels-src", src_bytes);
+        self.core
+            .queue
+            .write_buffer(&src, 0, bytemuck::cast_slice(input));
+        let result = self.rotatepixels_buffer(&src, committed, roi_in, roi_out, iscale, filter);
+        self.pool.recycle(src, src_bytes, IMAGE);
+        let dst = result?;
+        let result = read_bytes(&self.core, &dst, dst_bytes).map(|bytes| f32_from_bytes(&bytes));
+        self.pool.recycle(dst, dst_bytes, IMAGE);
+        result
+    }
+
+    pub(super) fn rotatepixels_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        committed: lx_op_rotatepixels::Committed,
+        roi_in: lx_op_rotatepixels::Roi,
+        roi_out: lx_op_rotatepixels::Roi,
+        iscale: f32,
+        filter: lx_op_rotatepixels::Interpolator,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let bytes = rotatepixels_bytes(roi_out)?;
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if bytes == 0
+            || bytes > limit
+            || src.size() > limit
+            || rotatepixels_bytes(roi_in)? > src.size()
+        {
+            return Err(GpuError::Message(
+                "rotatepixels ROI exceeds buffer limits".into(),
+            ));
+        }
+        let pipe = self
+            .rotatepixels
+            .get_or_insert_with(|| {
+                let precise = self
+                    .core
+                    .device
+                    .features()
+                    .contains(wgpu::Features::PASSTHROUGH_SHADERS);
+                let source = include_str!("../rotatepixels.wgsl");
+                let source = if precise {
+                    std::borrow::Cow::Owned(
+                        source.replace("native_rounding = false", "native_rounding = true"),
+                    )
+                } else {
+                    std::borrow::Cow::Borrowed(source)
+                };
+                build_stage_with_rounding(
+                    &self.core.device,
+                    "rotatepixels",
+                    &source,
+                    "cs",
+                    &[(0, true), (1, false), (2, true)],
+                    precise,
+                )
+            })
+            .clone();
+        let [dx, dy] = committed.raster_offset(roi_in, iscale);
+        let [m0, m1, m2, m3] = committed.matrix.map(f32::to_bits);
+        let words = [
+            roi_in.width as u32,
+            roi_in.height as u32,
+            roi_out.width as u32,
+            roi_out.height as u32,
+            roi_out.x as u32,
+            roi_out.y as u32,
+            filter.id() as u32,
+            0,
+            m0,
+            m1,
+            m2,
+            m3,
+            dx.to_bits(),
+            dy.to_bits(),
+            0,
+            0,
+        ];
+        let uniform = param_buffer(&self.core.device, "rotatepixels params", 64);
+        self.core
+            .queue
+            .write_buffer(&uniform, 0, bytemuck::cast_slice(&words));
+        let dst = self.pooled("rotatepixels-dst", bytes);
+        let group = bind_n(&self.core.device, &pipe.layout, &[src, &dst, &uniform]);
+        self.last_twin_time = self.time_encoder(|this, encoder| {
+            this.record(
+                encoder,
+                &pipe.pipeline,
+                &group,
+                (roi_out.width as u32).div_ceil(16),
+                (roi_out.height as u32).div_ceil(16),
+                Some(0),
+                Some(1),
+            )
+        });
+        Ok(dst)
+    }
+}
+
+fn rotatepixels_bytes(roi: lx_op_rotatepixels::Roi) -> Result<u64, GpuError> {
+    u64::try_from(roi.width)
+        .ok()
+        .zip(u64::try_from(roi.height).ok())
+        .and_then(|(w, h)| w.checked_mul(h)?.checked_mul(16))
+        .ok_or_else(|| GpuError::Message("invalid rotatepixels ROI".into()))
 }
