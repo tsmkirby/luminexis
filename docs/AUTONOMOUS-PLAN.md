@@ -27,7 +27,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 | P4-91 | libraw | LibRaw full port. **CR3 and Sigma X3F exact** (RAW decoding gaps closed); remaining formats, full metadata and app input path running |
 | P4-92 | rswire | **Done (decoder side).** Lossy DNG and the native RAW input path match darktable's loader exactly. Production wiring needs the native settings model and pipeline, so it continues in bridge-free WP1/WP3/WP5 |
 | P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
-| P4-94 | denoise | darktable profiled denoise: exact, GPU, speed |
+| P4-94 | denoise | **Done.** Profiled denoise exact, GPU, faster than darktable |
 | P4-95 | sharpen | **Done (engine).** Lightroom-style sharpening: 24 MP blend 5.6 ms on GPU vs 57 ms darktable OpenCL |
 | P6-08 | exportmeta | **Paused for owner.** ICC (72/72), JPEG streams and pixels match; whole-file parity needs exiv2's exact serialisation |
 
