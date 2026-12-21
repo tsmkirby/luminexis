@@ -48,9 +48,9 @@ None of this may damage originals, crash, or leave them unable to report problem
 
 **Decide what is in or out of the first build (owner):**
 - **Chromatic aberration:** in if the comparison (P5-36) is decided in time. Lens correction already removes much of it.
-- **Effects** (vignette, grain, glow): in if the comparison (P5-35) is decided in time.
-- **Heal and clone:** **in** the first build (owner did not leave it out). The darktable or GreyCard choice is still
-  needed **(owner)**.
+- **Effects** (vignette, grain, glow): **decided (owner): GreyCard for all three**, as P5-35 recommended. Building (P6-25).
+- **Heal and clone:** **in**. **Decided (owner): GreyCard's Heal, Clone and Fill, plus AI Remove (LaMa, RORem) and AI
+  Heal (LaMa, optionally MI-GAN for live preview). No AI clone.** Building (P6-24).
 - **Workspaces (owner):**
   - Color, Slideshow and **Print**: in. Print stays visible, so its redesign is in scope.
   - **Map: hidden.**
@@ -130,11 +130,12 @@ None of this may damage originals, crash, or leave them unable to report problem
 - Map hidden, while Print, Color and Slideshow are in (Print's redesign is in scope);
 - CA and Effects included only if decided in time;
 - a WiX MSI, unsigned with notes;
-- public straight away.
+- public straight away;
+- Effects: GreyCard vignette, grain and glow;
+- heal and clone: GreyCard plus AI Remove and AI Heal, with no AI clone.
 
 **Still open:**
-1. Heal and clone: darktable or GreyCard (it is in the build).
-2. Platform: Windows 10 and 11 x64 only for the first build? (Recommended: yes.)
+1. Platform: Windows 10 and 11 x64 only for the first build? (Recommended: yes.)
 
 ## Not in the first test build
 

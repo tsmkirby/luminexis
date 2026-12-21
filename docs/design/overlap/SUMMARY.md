@@ -24,8 +24,8 @@ P5-35 adds three-strength native renders for vignette, grain, Bloom and Diffusio
   as in Lightroom's Basic panel.
 - **Crop and perspective: the blended design** (2026-12-21): darktable's geometry engine with GreyCard's normalised
   model and direct handles.
-- Chromatic aberration: comparison with renders running (P5-36). Heal and clone: under owner review (leaning GreyCard with AI remove).
-- Post-crop vignette, grain and glow: comparison done (P5-35); under owner review.
+- Chromatic aberration: comparison with renders running (P5-36). **Heal and clone: GreyCard** plus AI Remove and AI Heal; no AI clone (2026-12-21).
+- **Post-crop vignette, grain and glow: GreyCard** (2026-12-21, as recommended).
 
 ## Decision boundary
 
