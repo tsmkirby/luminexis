@@ -1,7 +1,8 @@
 param(
     [string]$DarktableSource = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/src',
     [string]$DarktableBuild = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/build',
-    [string]$UcrtBin = 'C:/msys64/ucrt64/bin'
+    [string]$UcrtBin = 'C:/msys64/ucrt64/bin',
+    [switch]$X3f
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,11 +31,32 @@ try {
     $env:TEMP = $temp
     $env:TMPDIR = $temp
     $env:PATH = "$UcrtBin;$env:PATH"
-    foreach ($variant in 'raw', 'raw_r') {
+    $variants = @('raw', 'raw_r')
+    if ($X3f) {
+        $variants = @('raw')
+        $build = Join-Path $work 'x3f-build'
+        $cmakeSource = Join-Path $DarktableSource 'src/external/LibRaw-cmake'
+        $flags = '-O3 -ffast-math -fno-finite-math-only -fexpensive-optimizations -mtune=generic -DUNICODE -D_UNICODE'
+        & cmake -S $cmakeSource -B $build -G Ninja "-DLIBRAW_PATH=$source" `
+            "-DCMAKE_CXX_COMPILER=$UcrtBin/g++.exe" "-DCMAKE_MAKE_PROGRAM=$UcrtBin/ninja.exe" `
+            "-DCMAKE_PREFIX_PATH=$(Split-Path $UcrtBin)" "-DCMAKE_CXX_FLAGS=$flags" `
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' `
+            -DENABLE_X3FTOOLS=ON -DENABLE_OPENMP=ON -DENABLE_LCMS=OFF -DENABLE_JASPER=OFF `
+            -DENABLE_EXAMPLES=OFF -DLIBRAW_INSTALL=OFF -DLIBRAW_UNINSTALL_TARGET=OFF
+        if ($LASTEXITCODE -ne 0) { throw "X3F oracle configuration failed with exit code $LASTEXITCODE" }
+        & cmake --build $build --target raw --parallel 4
+        if ($LASTEXITCODE -ne 0) { throw "X3F oracle build failed with exit code $LASTEXITCODE" }
+    }
+    foreach ($variant in $variants) {
         $defines = @('-DLIBRAW_NODLL', '-DLIBRAW_FORCE_OPENMP', '-DUSE_JPEG', '-DUSE_JPEG8', '-DUSE_ZLIB')
         if ($variant -eq 'raw') { $defines += '-DLIBRAW_NOTHREADS' }
-        $object = Join-Path $work "$variant-dump.o"
-        $exe = Join-Path $work "$variant-dump.exe"
+        $name = $variant
+        if ($X3f) {
+            $defines += '-DUSE_X3FTOOLS'
+            $name = 'raw-x3f'
+        }
+        $object = Join-Path $work "$name-dump.o"
+        $exe = Join-Path $work "$name-dump.exe"
         $compile = @('-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-fopenmp', "-I$source", "-I$work")
         & (Join-Path $UcrtBin 'gcc.exe') @compile @defines -c (Join-Path $PSScriptRoot 'archive_dump.c') -o $object
         if ($LASTEXITCODE -ne 0) { throw "gcc failed for $variant with exit code $LASTEXITCODE" }

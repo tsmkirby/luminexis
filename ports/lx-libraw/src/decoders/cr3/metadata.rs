@@ -6,7 +6,16 @@ use super::{be16, be64, sample_slice, select_track, tracks, Atoms, Track};
 use crate::Error;
 use std::borrow::Cow;
 
+mod canon;
+mod color;
+mod import;
+mod tables;
 mod tiff;
+pub use canon::{CanonSettings, LensInfo, Other, ShootingInfo};
+pub use color::{CanonColor, Color};
+pub use import::{
+    CanonSensor, Cr3, Identification, InsetCrop, Raw2ImageOptions, Sizes, UnpackedCr3,
+};
 pub use tiff::{TiffDirectory, TiffTag};
 
 const CANON_UUID: &[u8; 16] = b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48";
@@ -48,8 +57,10 @@ pub enum ThumbnailFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i8)]
 pub enum ThumbnailError {
+    OutOfOrder = -4,
     NoThumbnail = -5,
     Unsupported = -6,
+    NonexistentIndex = -9,
 }
 
 #[derive(Debug)]
@@ -59,6 +70,49 @@ pub struct Thumbnail<'a> {
     pub height: u16,
     pub colors: u8,
     pub bytes: Cow<'a, [u8]>,
+}
+
+/// Stateful thumbnail access with LibRaw's default and indexed call ordering.
+#[derive(Debug)]
+pub struct ThumbnailSession<'m, 'a> {
+    selected: Option<Preview<'a>>,
+    previews: &'m [Preview<'a>],
+    current: Option<Thumbnail<'a>>,
+    loaded: bool,
+}
+
+impl<'a> ThumbnailSession<'_, 'a> {
+    pub fn unpack(&mut self) -> Result<&Thumbnail<'a>, ThumbnailError> {
+        self.load()?;
+        self.current.as_ref().ok_or(ThumbnailError::NoThumbnail)
+    }
+
+    pub fn unpack_index(&mut self, index: usize) -> Result<&Thumbnail<'a>, ThumbnailError> {
+        self.selected = Some(
+            *self
+                .previews
+                .get(index)
+                .ok_or(ThumbnailError::NonexistentIndex)?,
+        );
+        let result = self.load();
+        self.loaded = false;
+        result?;
+        self.current.as_ref().ok_or(ThumbnailError::NoThumbnail)
+    }
+
+    fn load(&mut self) -> Result<(), ThumbnailError> {
+        if self.loaded {
+            return Err(ThumbnailError::OutOfOrder);
+        }
+        let preview = self.selected.ok_or(ThumbnailError::NoThumbnail)?;
+        let mut thumbnail = preview.unpack()?;
+        if thumbnail.format == ThumbnailFormat::H265 {
+            thumbnail.colors = self.current.as_ref().map_or(0, |current| current.colors);
+        }
+        self.current = Some(thumbnail);
+        self.loaded = true;
+        Ok(())
+    }
 }
 
 impl<'a> Preview<'a> {
@@ -186,6 +240,15 @@ pub struct Metadata<'a> {
 }
 
 impl<'a> Metadata<'a> {
+    pub fn thumbnail_session(&self) -> ThumbnailSession<'_, 'a> {
+        ThumbnailSession {
+            selected: self.default_preview,
+            previews: &self.previews,
+            current: None,
+            loaded: false,
+        }
+    }
+
     /// Read the exposure fields supplied by the CR3 EXIF directory.
     pub fn exif_exposure(&self) -> Result<ExifExposure, Error> {
         let mut exposure = ExifExposure::default();

@@ -15,6 +15,8 @@ pub enum Error {
     InvalidCrxHeader,
     InvalidCrxMedia,
     InvalidRawImage,
+    InvalidX3f,
+    NonexistentImage,
 }
 
 impl std::fmt::Display for Error {

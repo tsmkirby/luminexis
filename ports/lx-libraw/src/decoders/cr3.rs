@@ -13,8 +13,10 @@ use crate::Error;
 
 pub use media::{Component, QuantizationStep, Subband, Tile};
 pub use metadata::{
-    read_metadata, CanonAreas, ExifExposure, FrameMakerNote, Gps, Metadata, Preview, PreviewFormat,
-    PreviewSource, Thumbnail, ThumbnailError, ThumbnailFormat, TiffDirectory, TiffTag,
+    read_metadata, CanonAreas, CanonColor, CanonSensor, CanonSettings, Color, Cr3, ExifExposure,
+    FrameMakerNote, Gps, Identification, InsetCrop, LensInfo, Metadata, Other, Preview,
+    PreviewFormat, PreviewSource, Raw2ImageOptions, ShootingInfo, Sizes, Thumbnail, ThumbnailError,
+    ThumbnailFormat, ThumbnailSession, TiffDirectory, TiffTag, UnpackedCr3,
 };
 pub use reconstruct::Mosaic;
 
