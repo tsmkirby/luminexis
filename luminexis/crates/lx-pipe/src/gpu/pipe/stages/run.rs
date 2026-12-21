@@ -460,11 +460,11 @@ impl GpuPipe {
         ]);
         jobs.push(Job { kind: K_HSB, group: hsb, nx, ny });
         if self.twins.ce_gpu.use_filter != 0 {
-            self.blur(jobs, &scratch.pack, 0x8, 2, w, h, stride, &mut gi);
+            self.blur(jobs, &scratch.corr, 0x8, 2, w, h, stride, &mut gi);
             self.guide(jobs, w, h, stride, &mut gi, &mut di);
         }
         let finish = bind_at(device, &self.twins.ce.finish.layout, &[
-            (2, &scratch.pack), (3, &scratch.corr), (8, image),
+            (3, &scratch.corr), (8, image),
             (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_FINISH, group: finish, nx, ny });

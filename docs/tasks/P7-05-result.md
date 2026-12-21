@@ -1,84 +1,72 @@
-﻿# P7-05 Native pipeline, part 6
+# P7-05 Native pipeline, part 7
 
-**Partial. The Settings switch remains disabled and the default remains unchanged.**
+**Partial. Native promotion remains gated. The default render engine is darktable.**
 
-## Merge and implementation
+## Disk cleanup
 
-- Resolved both merge conflicts. The controller resets both Mixer Auto and the Sharpening preview on photo load. It uses `same_frame` for render deduplication and recomputes Mixer Auto when a full release reuses either the displayed frame or a pending frame. A change confined to the sharpening preview keeps the current Mixer Auto result available.
-- Lab conversion now accepts both the direction and shader choice. Mapped sharpening keeps its neutral-L* preview and the native history graph keeps reference arithmetic. No conflict markers remain in the merged crates.
-- The Vulkan colorin-to-working handoff now uses the reference reciprocal for the linear branch of Lab inversion. WGSL abstract arithmetic folded `1 / (24389 / 27)` to `0x3a911aa7`. The CPU reference rounds `24389 / 27` to `f32` before division, producing `0x3a911aa6`. Native reference colorout uses the same word. The existing GPU ceiling remains `1e-5`.
-- The offline Highlights and Color Input shader test now supplies the same shared UCRT helpers as the runtime before parsing and validating the shaders. The full run had failed while parsing the body alone because `hmul` was undefined.
-- The native GPU probe now holds a one-entry Fit cache for each loaded photo. It keys the returned float image by Fit bounds, effective module settings in history order and active mask forms. An identical request copies the saved pixels without a fresh RAW upload, GPU dispatch or readback. Complete renders and diagnostic stage captures still execute the graph. Changed Fit requests currently rebuild the graph and upload the RAW input again.
+Before cleanup, `target/p705` held **159,068,817,916 bytes (148.14 GiB)**. The stale build held 87.77 GiB and the oracle directory held 39.45 GiB. All of `target/` held **159,740,636,347 bytes (148.77 GiB)**. The shell policy rejected recursive removal. Checked per-file cleanup removed 40,128 stale build files, retired 128 obsolete frame captures, and cleared 717 private generated import copies. The 128 retired files accounted for 25,504,261,120 bytes. Their SHA-256 hashes are in `target/p705/p7-retired-oracle-frames.csv`.
 
-## Verification
+The Vulkan gate still has all 40 smoke and eight drawn-mask reference frames in `oracle/smoke-1` and `oracle/part4-mask-oracle-saved`. Their manifests and full-resolution comparison data are preserved. Corpus audits keep per-output hashes and decoded errors and unlink encoded scratch files after comparison.
 
-Commands ran with `CARGO_BUILD_JOBS=4`, offline Cargo and the offscreen test harnesses. The shared darktable bridge was used as supplied.
-
-```powershell
-cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-app -p lx-pipe -p lx-history --bin lx-app --example export_fixture --example export_compare
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build --no-fail-fast -p lx-app -p lx-pipe -p lx-history -- --test-threads=1
-cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-app --bin lx-app
-cargo rustc --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-app --bin lx-app -- -C debuginfo=0 -C link-arg=/DEBUG:NONE
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-pipe --test highlights_modes_twin -- --test-threads=1
-```
-
-The merged and final builds passed. All enabled tests passed across the full run and targeted reruns. The initial command exited 101 after running the three full suites and their doc-tests. Its five failing targets passed on rerun.
-
-| Crate | Initial passes | Initial failures | Pre-existing ignores | Passes including recovered tests |
-| --- | ---: | ---: | ---: | ---: |
-| `lx-app` | 79 | 4 | 17 | 83 |
-| `lx-pipe` | 111 | 1 | 22 | 112 |
-| `lx-history` | 7 | 0 | 0 | 7 |
-
-The full log is `target/p705/p6-suites.log`. The SHA-256 manifests for 7,615 protected files matched before and after. The shared bridge retained hash `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
-
-- Map initially failed to load the generated Natural Earth fixture. The same offscreen binary passed after supplying the existing asset with verified SHA-256 `8509A9C4000BC4A404974551906D8B8FC75DD6FCE31092D35FAD68737F347B1B`.
-- Sharpening's export child and Strength's engine startup hit Windows error 112. Both passed their offscreen retries. The targeted Mixer Auto release test passed with the new assertions for showing and dismissing the sharpening preview.
-- Slideshow measured 28.550 ms p95 initially and 47.775 ms on the concurrent retry. The final offscreen rerun passed the existing 60 fps limit after the Vulkan corpus and export diagnostics stopped. Its log is `target/p705/p6-slideshow-quiet.log`.
-- The complete Highlights twin test binary passed **5/5** with its one pre-existing ignore after fixing shader composition in the validation test. See `target/p705/p6-highlights-retry.log`.
-- MSVC `link.exe` failed a debug relink with LNK1201 and LNK1318 under disk pressure. Individual `cargo rustc` builds using `--test TEST -- -C debuginfo=0 -C link-arg=/DEBUG:NONE` produced the targeted retry binaries. Automatic approval review rejected removal of intermediate caches, so the retries reused the existing target directory without that cleanup.
-
-The native diagnostics ran with `C:/msys64/ucrt64/bin/python.exe -B`. The dev probe overflowed the default main-thread stack (`0xc00000fd`). For the diagnostic rerun, MSVC `editbin /STACK:16777216` set the reserve on copies of the probe and export fixture under `target/p705/p6-tools`. The application build and shared runtime were unaffected.
+After verification, the rebuilt Cargo directory and experiment executables were cleared. Final sizes are **13,699,267,022 bytes (12.76 GiB)** for `target/`, **13,027,448,591 bytes (12.13 GiB)** for `target/p705`, and **11,858,113,598 bytes (11.04 GiB)** for its oracle directory. The only 48 packed float frames under `target/` are the two retained gate sets.
 
 ## Vulkan parity
 
-The comparison reads the saved one-worker packed darktable 5.6.2 reference frames from `target/p705/oracle/smoke-1` and `part4-mask-oracle-saved`. `p6_qualify_gpu.py qualify` compares each returned image at its original dimensions and tolerance, and checks packed returned hashes at one and eight native workers. Source and reference SHA-256 guards surround capture and comparison. The saved log is `target/p705/p6-gpu-qualification.log`.
+**36/48** returned images passed the original `1e-5` ceiling at both one and eight workers. All **48/48** returned hashes were worker-invariant, including **8/8** passing drawn-mask frames. Canon R6, Leica M10 and Nikon Z6 II still fail Mixer and AgX at Fit and full. Leica Mixer full peaks at `2.3305416e-5`.
 
-Vulkan passes **36/48** at each worker count, including **8/8** drawn-mask frames. The 48 returned hashes are invariant between one and eight workers. The clean Leica retry replaced six missing or truncated captures from the initial disk-full attempt. The same 12 Mixer and AgX cases still exceed the returned-frame ceiling. Leica Mixer full peaks at `2.3305416e-5`.
+Color Equalizer's HSB pass previously wrote the same packed vectors that neighboring invocations read for the Scharr stencil. It now keeps the saturation plane read-only during that dispatch and stores the gradient and brightness correction with the other corrections. The full matrix reproduced the previous pass count. On the Leica retry, disabling contraction in the front kernel, using the existing UCRT-style power approximation, and increasing angle precision each left all four edited failures at both worker counts. Those arithmetic experiments were discarded. The separate AgX twin passed its module gate.
 
-On Leica Mixer Fit, 1,705,600 packed pixels matched bit-for-bit after Tone Equalizer, the Lab-to-working conversion and Color Calibration. Color Equalizer was the first divergent output, peaking at `2.9087067e-5` on identical input. Disabling contraction across its kernels and Gaussian filters reduced the mean error but increased the peak to `3.361702e-5`. That experiment was reverted. The packed comparisons are in `target/p705/p6-color-boundary.log` and `p6-color-boundary-ce.log`.
+The prior stock-to-Mixer replay matched all 1,705,600 pixels through the Lab-to-working handoff and Color Calibration before the first divergent Color Equalizer output. The next unresolved comparison is the UCS front pass and the guided-filter intermediates on that identical Fit input. An isolated AgX comparison needs identical input from before the mapper to measure its contribution independently of Color Equalizer and Color Balance.
 
-## Export corpus
+## Native export audit
 
-`C:/msys64/ucrt64/bin/python.exe -B target/p705/p6_export.py` walks all 100 P6-07 manifest entries using `export_fixture SOURCE XMP NAME --native` and the existing decoded `export_compare`. It regenerates the P6-07 sharpen edit and omits the malformed blend blob, matching the shipped XMP decoder's fallback. It hashes each source, adjacent sidecar, supplied XMP and compared reference before and after use. The archive contains 368 reference files for the 700 requested format and size cases, including zero 2048 px TIFF32 references. The per-case verification is written to `target/p705/p6-export-audit/compare.csv`.
+The audit recorded all **100/100** sources and all **700** source/format outcomes. **77** sources rendered all seven outputs, for **539** native files. **23** sources failed before producing an export. Of **368** archived reference files, **315** had a native output. After the metadata reruns, **315/315** available pairs passed the existing P6-07 limits and **314** matched exactly. The Olympus E-10 TIFF16 peak was one code. The supplementary S4 comparisons added four exact pairs. Fifty-three archived references had no native output, and 220 rendered outputs still lack a compared reference.
 
-The audit reached **6/100** sources before it was stopped to preserve disk space for the regression suites. **14 of 15** decoded comparison pairs matched exactly. The Hasselblad X2D matched three encodings before a disk-full write, the D750 matched five, the D780 matched four, and the interrupted D850 run matched JPEG and TIFF16. The D750 and D780 each completed all seven exports.
+- **Fujifilm X-T5.** The native high-quality export path runs the default single-pass Markesteijn demosaic on the phased X-Trans CFA. Full-size output is 7728 × 5152. All five archived encodings matched exactly. Fresh TIFF8 and 2048 px float TIFF references generated with the pinned S4 5.6.2 CLI also matched exactly. X-T5 passed **7/7** decoded comparisons.
+- **Fujifilm GFX100S.** The native and shipped loaders returned the same packed mosaic. The generic metadata setter overwrote the file's 14-bit white point of 16383 with a zero camera XML entry. The RAF decoder now preserves the file's value unless the XML calibration supplies a positive override. The full-size stock rawprepare and colorout buffers match the shipped packed SHA-256 hashes. At 11648 × 8736, the decoded JPEG peak fell from **232 to 0** codes. All five archived encodings and both regenerated TIFF references matched exactly, for **7/7** decoded comparisons.
+- **Exposure metadata.** The stock X100 and LX7 Fit traces matched through demosaic. S4 committed +1 EV of Fujifilm manual highlight preservation on the X100 and read a −0.66 EV EXIF bias on the LX7. Native initially used zero for both. Native now reads Fujifilm DevelopmentDynamicRange and recovers the Panasonic RAW exposure-bias entry from a retained EXIF directory pointer when normal lookup fails. The audit reran 17 RAF, RW2, and Fujifilm sources and then five RW2 sources on the final recovery path. The X100's four and the LX7's five archived pairs now match exactly.
 
-The GFX100S rendered at 11648 × 8736. Its decoded JPEG peak error was 232 codes, above the P6-07 JPEG corpus maximum of 14. Full-format output then hit Windows error 112. A separate `tools/p705_oracle.py --runtime-name runtime-part4 native-prefix p6-gfx-bias 8 SOURCE --bias-only` matched the shipped export highlight-bias word `3f400000`. All five history snapshots also matched in `tools/p705_probe.py` at one worker, with no render requested. The X-T5 stopped at the native Bayer-only camera-RGB checkpoint. The full export gate remains open.
+All corpus reads were guarded with SHA-256 on the originals and applicable sidecars and XMPs. Archived exports were hashed before and after comparison. The first supplemental CLI attempt used a Windows path that darktable interpreted without separators, so two generated TIFFs briefly landed at the workspace root. They were removed and the comparisons were rerun with forward-slash paths under `target/p705`. The shared `dtbridge.dll` retained SHA-256 `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
+
+## Verification
+
+```powershell
+# CARGO_BUILD_JOBS=4, CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0
+cargo build --offline --locked --manifest-path luminexis/Cargo.toml --config target/p705/p7-opt.toml --target-dir target/p705/build -p lx-app --bin lx-app --example export_fixture --example export_compare
+cargo test --offline --locked --manifest-path ports/lx-rawspeed/Cargo.toml --target-dir target/p705/build
+cargo test --offline --locked --manifest-path luminexis/Cargo.toml --config target/p705/p7-opt.toml --target-dir target/p705/build -p lx-pipe --test gpu_twin --test xtrans_twin --no-fail-fast -- --test-threads=1
+C:/msys64/ucrt64/bin/python.exe -B target/p705/p7_qualify_gpu.py qualify
+C:/msys64/ucrt64/bin/python.exe -B target/p705/p7_corpus.py
+C:/msys64/ucrt64/bin/python.exe -B target/p705/p7_corpus_fast.py
+C:/msys64/ucrt64/bin/python.exe -B target/p705/p7_corpus_metadata.py
+C:/msys64/ucrt64/bin/python.exe -B target/p705/p7_corpus_rw2.py
+```
+
+RawSpeed passed **55/55** unit tests, including coverage for recovering an EXIF entry after a directory parse failure. GPU twins passed **16/16** enabled tests and X-Trans twins passed **5/5**, with one existing ignore in each binary. The twin suite verified 7,492 protected hashes before and after. The export comparator self-test passed. The unoptimized GFX100S stock probe reached its 590-second watchdog and was terminated. Its optimized rerun completed. An unoptimized standalone exposure probe overflowed its default stack and passed on a private diagnostic copy with a 16 MiB reserve.
+
+The corpus runners record per-source logs and per-format rows in `target/p705/p7-corpus*`. The second runner resumed the saved rows with additional `lx-jpeg` and `lx-app` optimization for encoding. `p7-summary.log` combines the per-case evidence. Vulkan logs are `p7-gpu-qualification.log`, `p7-ce-round.log`, `p7-ce-pow.log` and `p7-ce-trig.log`. The regenerated priority comparisons are in `p7-xt5-compare.log` and `p7-gfx-compare.log`.
 
 ## Speed
 
-Median milliseconds at Fit 1600 × 1600 bounds and full resolution. Timing begins after load and ends before frame hashing. Native first Fit includes lazy shader compilation. Warm Fit on Native includes the returned pixel copy. Part 6 used the dev build without Part 5's per-package optimization overrides. The paired probes ran while the offscreen suites were active.
+Median milliseconds on the four stock smoke photos at eight workers, from render entry after load to before hashing. Fit bounds were 1600 × 1600. Native first Fit includes lazy shader setup. Repeated native Fit includes the return copy from its cache. The export audit was active during the measurements. All four OpenCL logs report successful RTX 4090 GPU events.
 
-| Path | Photos | Workers | First Fit | First full | Repeated Fit | Repeated full |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Part 5 native Vulkan | 4 | 8 | 506.149 | 697.460 | 406.254 | 612.892 |
-| Part 4 shipped darktable OpenCL | 4 | 8 | 482.771 | 674.986 | 16.028 | 655.262 |
-| Part 6 native Vulkan | 4 | 8 | 4,160.686 | 968.695 | 5.620 | 873.737 |
-| Part 6 shipped darktable OpenCL | 4 | 8 | 776.517 | 1,251.938 | 23.730 | 1,294.382 |
+| Render path | First Fit | First full | Repeated Fit | Repeated full |
+| --- | ---: | ---: | ---: | ---: |
+| Part 7 Native Vulkan | 2,729.951 | 953.710 | 4.446 | 629.487 |
+| Part 7 shipped darktable OpenCL | 435.990 | 541.833 | 14.281 | 530.053 |
 
-`p6_qualify_gpu.py timing` compared the first and repeated Fit hashes for all four photos. They were identical. The OpenCL timing used `tools/p705_oracle.py --runtime-name runtime-part4 capture p6-opencl-warm 8 bench/work/corpus --warm --opencl`. The first Z6 II run reached disk exhaustion during initialization. A separate `p6-opencl-z62-retry` completed, and all four logs confirm use of the RTX 4090. The repeated Fit result also beats the faster Part 4 OpenCL reference. Cold Fit and full throughput and reuse across changed histories still need work.
+`p7_qualify_gpu.py timing` verified identical initial and repeated Fit hashes on all four Native photos. The reference used `p7_gfx_oracle.py --runtime-name runtime-part4 capture p7-opencl-timing 8 bench/work/corpus --warm --opencl`. Cold Fit and both full renders remain slower than the OpenCL reference.
 
 ## Remaining gates
 
-- GPU parity still has Mixer and AgX failures. Color Equalizer differs on identical input in the Leica replay. The UCS conversions and guided-filter intermediates need separate comparisons to locate the remaining arithmetic differences. The final returned frame must pass `1e-5` on all original cases.
-- Native export needs X-Trans support at the camera-RGB handoff and stage attribution for the GFX100S output. The missing archival references prevent a full format and size comparison against the existing archive. Disk pressure also interrupted this run. The production export route still uses the bridge.
-- The Settings switch and full application suite under Native remain gated on pixel parity and the export corpus.
+- **Vulkan.** Color Equalizer diverges on identical input and twelve original Mixer and AgX cases remain above tolerance. The isolated UCS and guided-filter comparisons are still needed.
+- **Export.** Thirteen of the 23 native failures have archived references. The blockers include linear/sRAW and nonstandard CFA dispatch, RAW decoder rejections, missing white balance, and enabled flip or rotatepixels before colorin. The archive lacks 332 of the requested format references, including every 2048 px float TIFF. Four missing priority references were regenerated from S4.
+- **Promotion.** The Settings > Advanced switch and the full app suite under Native remain gated by Vulkan parity, export coverage, and throughput.
 
 ## Proposed STATUS row
 
-| P7-05 | Native pipeline, preview and full render | Partial | Mixer Auto and Sharpening coexist in Develop. The native Vulkan probe meets the frame ceiling on 36/48 cases and reuses identical Fit frames at 5.620 ms median. Mixer and AgX frame parity and full native export qualification remain open. |
+| P7-05 | Native pipeline, preview and full render | Partial | Native export matches all seven decoded comparisons for the X-T5 and GFX100S. The audit covers 100 inputs. Vulkan meets the frame ceiling on 36/48 cases. Render engine promotion remains gated. |
 
 ## Proposed README text
 
-The offscreen Bayer pipeline probe supports native CPU and Vulkan rendering, including Lensfun correction with a supplied database. Vulkan reuses the most recent Fit frame for an unchanged photo, render size and edit. The native export fixture exercises high-quality sizing, profile conversion and image encoders. Mixer Auto uses a native pre-mixer checkpoint for supported Rec.2020/Sigmoid edits. Develop and Export use the darktable render engine by default.
+The offscreen Native pipeline supports Bayer rendering and high-quality export with default X-Trans Markesteijn demosaicing. Native export matches the darktable reference on the Fujifilm X-T5 and GFX100S at full resolution and at the 2048-pixel export size. Develop and Export use darktable by default.

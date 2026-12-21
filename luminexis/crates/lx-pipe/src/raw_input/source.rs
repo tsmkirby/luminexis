@@ -7,7 +7,7 @@ use lx_history::{History, ImageMetadata, LoadOptions, RawBuffer};
 use lx_libraw::decoders::cr3::{Cr3, TiffDirectory};
 use lx_rawspeed::common::{RawImage, RawImageType};
 use lx_rawspeed::io::{self, Buffer};
-use lx_rawspeed::tiff::{MakerNote, TiffIfd, TiffRoot, TiffTag};
+use lx_rawspeed::tiff::{MakerNote, TiffEntry, TiffIfd, TiffRoot, TiffTag};
 use lx_rawspeed::{Error, ErrorKind, Result};
 
 use super::{RawInput, RawPixels, decode_cr3, decode_rawspeed};
@@ -182,7 +182,27 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
             .or_else(|| number(TiffTag::APERTUREVALUE).map(|ev| (ev / 2.0).exp2()))
             .unwrap_or(0.0);
         metadata.focal_length = number(TiffTag::FOCALLENGTH).unwrap_or(0.0);
-        metadata.exposure_bias = number(TiffTag::EXPOSUREBIASVALUE).unwrap_or(0.0);
+        metadata.exposure_bias = number(TiffTag::EXPOSUREBIASVALUE)
+            .or_else(|| {
+                if !matches!(bytes.get(..4)?, b"IIU\0" | b"MM\0U") {
+                    return None;
+                }
+                tiff.exif_entry_from_pointer(TiffTag::EXPOSUREBIASVALUE)?
+                    .get_float(0)
+                    .ok()
+            })
+            .unwrap_or(0.0);
+        if metadata.make.eq_ignore_ascii_case("Fujifilm") {
+            // common/exif.cc reads DevelopmentDynamicRange first. Exiv2
+            // 0.27.7 also uses this tag for the archived export reference.
+            let development_range =
+                maker_entry(root, MakerNote::Fujifilm, 0x1403).and_then(|entry| entry.get_u32(0).ok());
+            metadata.highlight_preservation_ev = match development_range {
+                Some(200) => 1.0,
+                Some(400) => 2.0,
+                _ => 0.0,
+            };
+        }
         metadata.lens = text(TiffTag(0xa434)).unwrap_or_default();
         if let Some(ifd) = root.sub_ifds().first() {
             if ifd.entry(TiffTag::DNGVERSION).is_ok() {
@@ -201,15 +221,21 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
     (metadata, export_highlight_override)
 }
 
+fn maker_entry<'a, 'raw>(
+    root: &'a TiffIfd<'raw>,
+    namespace: MakerNote,
+    tag: u16,
+) -> Option<&'a TiffEntry<'raw>> {
+    let tag = TiffTag(tag);
+    root.ifds_with_tag(tag)
+        .into_iter()
+        .find(|ifd| ifd.maker_note() == Some(namespace))
+        .and_then(|ifd| ifd.entry(tag).ok())
+}
+
 fn export_highlight_override(root: &TiffIfd<'_>, maker: &str) -> Option<f32> {
-    let lookup = |namespace, tag| {
-        root.ifds_with_tag(TiffTag(tag))
-            .into_iter()
-            .find(|ifd| ifd.maker_note() == Some(namespace))
-            .and_then(|ifd| ifd.entry(TiffTag(tag)).ok())
-    };
     if maker.eq_ignore_ascii_case("Pentax") || maker.eq_ignore_ascii_case("Ricoh") {
-        let entry = lookup(MakerNote::Pentax, 0x0069)?;
+        let entry = maker_entry(root, MakerNote::Pentax, 0x0069)?;
         if entry.count == 0 {
             return Some(0.0);
         }
@@ -219,8 +245,8 @@ fn export_highlight_override(root: &TiffIfd<'_>, maker: &str) -> Option<f32> {
         return Some(f32::from(u8::from(matches!(first, 1 | 10..=19 | 100..=199))));
     }
     if maker.eq_ignore_ascii_case("Fujifilm")
-        && lookup(MakerNote::Fujifilm, 0x1403).is_none()
-        && lookup(MakerNote::Fujifilm, 0x140b).is_some()
+        && maker_entry(root, MakerNote::Fujifilm, 0x1403).is_none()
+        && maker_entry(root, MakerNote::Fujifilm, 0x140b).is_some()
     {
         return Some(0.0); // Exiv2 0.27.7 omits AutoDynamicRange.
     }

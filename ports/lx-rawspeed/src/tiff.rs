@@ -436,6 +436,28 @@ pub struct TiffRoot<'a> {
 }
 
 impl<'a> TiffRoot<'a> {
+    /// Read a tag from an EXIF IFD whose pointer was retained after the normal
+    /// directory parse failed. Unrelated entries need only have a valid header.
+    pub fn exif_entry_from_pointer(&self, tag: TiffTag) -> Option<TiffEntry<'a>> {
+        self.ifd
+            .ifds_with_tag(TiffTag::EXIFIFDPOINTER)
+            .into_iter()
+            .find_map(|ifd| {
+                let pointer = ifd.entry(TiffTag::EXIFIFDPOINTER).ok()?;
+                let data = pointer.root_data;
+                let mut entries = ByteStream::new(data.buffer, data.order);
+                entries.set_position(pointer.get_u32(0).ok()?).ok()?;
+                let count = entries.get::<u16>().ok()?;
+                for _ in 0..count {
+                    if entries.peek::<u16>(0).ok()? == tag.0 {
+                        return TiffEntry::parse(&mut entries, data).ok();
+                    }
+                    entries.skip(12).ok()?;
+                }
+                None
+            })
+    }
+
     pub fn parse(buffer: Buffer<'a>) -> Result<Self> {
         Self::parse_counted(buffer, &mut IfdCount::default(), None)
     }
@@ -751,6 +773,23 @@ mod tests {
         let width = root.ifd.entry_recursive(TiffTag::IMAGEWIDTH).unwrap();
         assert_eq!(width.get_u32(0).unwrap(), 0x1234);
         assert_eq!(width.get_rational(0).unwrap(), Rational::new(0x1234, 1));
+    }
+
+    #[test]
+    fn reads_exposure_bias_from_an_exif_ifd_with_an_unknown_entry_type() {
+        let mut bytes = vec![0; 64];
+        bytes[..10].copy_from_slice(b"II\x55\0\x08\0\0\0\x01\0");
+        bytes[10..22].copy_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0]);
+        bytes[26..28].copy_from_slice(&2u16.to_le_bytes());
+        bytes[28..40].copy_from_slice(&[1, 0, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        bytes[40..52].copy_from_slice(&[4, 0x92, 10, 0, 1, 0, 0, 0, 56, 0, 0, 0]);
+        bytes[56..60].copy_from_slice(&(-66i32).to_le_bytes());
+        bytes[60..64].copy_from_slice(&100i32.to_le_bytes());
+
+        let root = TiffRoot::parse(Buffer::new(&bytes).unwrap()).unwrap();
+        assert!(root.ifd.entry_recursive(TiffTag::EXPOSUREBIASVALUE).is_none());
+        let bias = root.exif_entry_from_pointer(TiffTag::EXPOSUREBIASVALUE).unwrap();
+        assert_eq!(bias.get_signed_rational(0).unwrap(), Rational::new(-66, 100));
     }
 
     #[test]
