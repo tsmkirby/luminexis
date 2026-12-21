@@ -37,6 +37,14 @@ below pass. Keep the bridge runtime available during WP5.
   between the sharpen handoff and the mixer dispatch. It retains the ROI
   scale before finalscale. The Mixer Auto release API can consume this
   checkpoint for a committed Rec.2020/Sigmoid graph.
+- [x] Add an offscreen CPU source path for Bayer `rawprepare`, `temperature`,
+  and inpaint opposed. Commit from effective history and retain the
+  post-crop CFA. The strict opposed path uses the shipped mask bounds,
+  serial chroma reduction and UCRT cube root.
+- [ ] Qualify the Bayer camera-RGB checkpoint at Fit and full. The
+  diagnostic uses the export pipe's full RCD followed by early resampling
+  for Fit. Compare RGB and the fourth lane separately while tracking
+  any residuals in the complete packed output.
 - [ ] Replace `dtb_preview_open` / `dtb_preview_render` in the worker and hybrid
   source/fallback with native Fit and full render. Resolve effective instances
   from active history and execute by `lx-history::IopOrder`, including base
@@ -82,6 +90,9 @@ below pass. Keep the bridge runtime available during WP5.
   commit. Keep the override export-local. `export_exif.cc` checks the first
   formatted Pentax byte and ignores Fujifilm AutoDynamicRange in the absence
   of DevelopmentDynamicRange for the pinned Exiv2 reference behavior.
+- [x] Read those maker-note overrides into the native RAW source as
+  export-local metadata. The Pentax AOC and Fujifilm namespaces are
+  identified by their TIFF maker-note headers.
 
 ## Per-phase acceptance
 
@@ -108,6 +119,73 @@ below pass. Keep the bridge runtime available during WP5.
 - Hash originals before and after every corpus read, use isolated offscreen
   config/cache, and put outputs under ignored paths. Use the shipped DLL and
   objects directly. Extra probes build separately from the shared runtime.
+
+## Single-thread CPU frame reference
+
+Use the shipped 5.6.2 library with `OMP_NUM_THREADS=1`, `OMP_THREAD_LIMIT=1`,
+`OMP_DYNAMIC=FALSE` and darktable's explicit `--threads 1`. Both native
+worker counts compare to this reference. The thread limit alone leaves
+`darktable.num_openmp_threads` at the processor count because `dt_init` fills
+it independently. Code such as the bilateral grid reads that darktable count
+directly. This explains why the earlier environment-only comparison identified
+30 changes while the explicit one-versus-eight run identified 36.
+
+`tools/p705_oracle.py` builds an offscreen diagnostic shim against the shipped
+library and copies runtime files into `target/p705/oracle`. It records the
+actual darktable count, OpenMP maximum and OpenMP limit for each input. The
+one-worker reference frames are packed little-endian float32 RGBA in
+`target/p705/oracle/smoke-1`. Each file's `frames.json` records the source,
+edit, geometry, BLAKE3 of the returned frame and SHA-256 of the saved sample
+bytes. There are 20 Fit and 20 full frames. The additional stock corpus run
+records Fit and full digests for 95 renderable inputs and 11 pairs of
+no-buffer errors.
+
+### Attribution for the 40 smoke frames
+
+Each entry covers both Fit and full unless a size is specified.
+
+- `canon.cr3` stock and reset match at both worker counts. Tone, mixer and
+  AgX differ in `shadhi`.
+- `d750.nef` stock and reset differ in `highlights`. Tone, mixer and AgX
+  differ in `highlights` and `shadhi`.
+- `leica.dng` stock and reset differ in `highlights`. Tone at both sizes and
+  full mixer and AgX differ in `highlights` and `shadhi`. Fit mixer and AgX
+  also inherit a difference from `colorequal`. AgX Fit reuses the preceding
+  mixer prefix.
+- `z62.nef` stock and reset differ in `highlights`. Tone, mixer and AgX
+  differ in `highlights` and `shadhi`.
+
+The CPU stage traces compare packed input and output words at identical ROIs.
+The one-worker trace reproduced all 40 uninstrumented frame digests. At eight
+workers, scoping the highlights process to one worker restored the 12 differing
+stock and reset frames. Also scoping `shadhi` restored 22 of the 24 edited
+frames. Leica mixer Fit still differed at the `colorequal` output with an
+identical input. Serializing its process alone left the two Leica Fit
+differences. Serializing its parameter commit as well restored both. These
+trials call the original shipped functions and leave the overall eight-worker
+run intact.
+
+- Highlights uses mode 5, inpaint opposed. The first divergent buffer has
+  identical temperature output on all three affected sources. The floating
+  chroma sums in `iop/hlreconstruct/opposed.c:318–335` fold OpenMP partial sums.
+  Segmentation mode 4 also invokes the opposed pass before segmentation
+  (`iop/highlights.c:964–975`).
+- Shadows and highlights uses its default bilateral filter. Its grid splat
+  groups accumulation by worker slice and merges those slices
+  (`iop/shadhi.c:370–397`, `common/bilateral.c:173–277`).
+- Color Equalizer commits a working-profile gamut LUT. The LUT builder
+  accumulates float arrays in an OpenMP reduction
+  (`iop/colorequal.c:1824–1846`,
+  `common/darktable_ucs_22_helpers.h:18–110`).
+
+All four smoke photos use Bayer RCD. For the remaining branches, carry the
+module fixtures into the pipeline gate. X-Trans FDC reads aliased scratch
+at tile-row boundaries. Denoiseprofile wavelets combine squared-detail
+sums in worker order. AMaZE carries written scratch lanes between tiles
+in the canonical serial schedule. Path and brush masks have initial
+one-worker full-area and ROI captures. See [X-Trans](demosaic-xtrans.md),
+[denoiseprofile](denoiseprofile.md), [AMaZE](../tasks/P4-93-result.md)
+and [blend masks](blend-masks.md).
 
 ## D. Promotion and WP6
 

@@ -341,11 +341,19 @@ fn rational_index(index: u32) -> Result<u32> {
         .ok_or_else(|| Error::io("Integer overflow when calculating stream offset"))
 }
 
+/// Namespaces identified by their private TIFF directory headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MakerNote {
+    Pentax,
+    Fujifilm,
+}
+
 #[derive(Debug, Default)]
 pub struct TiffIfd<'a> {
     next_ifd: u32,
     entries: BTreeMap<TiffTag, TiffEntry<'a>>,
     sub_ifds: Vec<Self>,
+    maker_note: Option<MakerNote>,
 }
 
 impl<'a> TiffIfd<'a> {
@@ -365,6 +373,9 @@ impl<'a> TiffIfd<'a> {
     }
     pub fn sub_ifds(&self) -> &[Self] {
         &self.sub_ifds
+    }
+    pub fn maker_note(&self) -> Option<MakerNote> {
+        self.maker_note
     }
     pub fn entries(&self) -> impl Iterator<Item = &TiffEntry<'a>> {
         self.entries.values()
@@ -629,9 +640,17 @@ impl<'a> ParseState<'a> {
                     let EntryData::Borrowed(maker) = entry.data else {
                         unreachable!("parsed entry")
                     };
+                    let namespace = if maker.has_pattern_at(b"AOC\0", 0) {
+                        Some(MakerNote::Pentax)
+                    } else if maker.has_pattern_at(b"FUJIFILM\x0c\0\0\0", 0) {
+                        Some(MakerNote::Fujifilm)
+                    } else {
+                        None
+                    };
                     let maker = maker_stream(maker, &make)?;
-                    let nested =
+                    let mut nested =
                         self.parse_ifd(maker, stream_data(maker), maker.position(), &make)?;
+                    nested.maker_note = namespace;
                     ifd.sub_ifds.push(nested);
                 } else {
                     let make = make.into_owned();

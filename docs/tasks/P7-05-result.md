@@ -1,191 +1,181 @@
-# P7-05 Native pipeline, preview and full render
+# P7-05 Native pipeline, part 2
 
-**Partial.** The offscreen native RAW import and semantic history route is
-available. The production app still uses the bridge. The native frame and
-export gates are open.
+**Partial.** The single-thread darktable reference and the 40-frame
+thread-difference attribution are complete. The new CPU path reaches an
+offscreen Bayer camera-RGB checkpoint. Develop and Export keep the bridge
+as their production default while the end-to-end gates are open.
 
-## Delivered
+## Reference and attribution
 
-- [Native pipeline checklist](../ports/native-pipeline.md) maps the bridge audit
-  and the Export additions to phases for import and settings, Develop and
-  analysis, thumbnails and Export, and the final WP6 handoff.
-- `lx_pipe::raw_input::open` reads a RAW source once, retains its packed input,
-  and supplies native camera, standard EXIF, sensor, WB and matrix inputs to
-  `lx-history`. It selects RawSpeed or the existing CR3 LibRaw path. The existing
-  packed-input decoder entry points retain their interfaces. The X3F renderer
-  input follows the pinned loader's no-Bayer-buffer outcome.
-- `lx-app --pipeline-probe` selects `LX_PIPELINE=native` or `bridge`, with bridge
-  as the default. Both backends use the same app edit applier for semantic
-  baseline, add/enable operations, field writes and resets. The switch is
-  scoped to this offscreen probe during the import phase.
-- The native GPU graph exposes a packed working-profile checkpoint after
-  sharpening and immediately before Color Equalizer. The checkpoint carries
-  its ROI scale before output resizing. The Mixer Auto release API can request
-  this checkpoint and replay Sigmoid on a committed linear Rec.2020 graph.
-  The GUI release event still needs the native worker session.
+- The four-photo matrix produced **20 Fit and 20 full** canonical float32
+  RGBA frames under `target/p705/oracle/smoke-1`. The files total
+  7,970,081,600 bytes. Each per-source manifest records dimensions, edit case,
+  the returned frame's BLAKE3 and the saved bytes' SHA-256.
+  A separate readback verified the byte length and SHA-256 of all 40 files.
+- With `OMP_NUM_THREADS=1`, `OMP_THREAD_LIMIT=1`, `OMP_DYNAMIC=FALSE` and
+  `--threads 1`, the shipped CPU pipe reproduced **40/40** hashes in a
+  separate instrumented run. Explicit one-versus-eight workers differed on
+  **36/40** frames at identical dimensions. The earlier 30/40 result used
+  environment limits with darktable's internal count still at its default.
+- In the eight-worker pipe, serial highlights restored 12 frames and serial
+  shadows/highlights restored another 22. Serial Color Equalizer parameter
+  commit restored the last two Leica Fit frames. The combined diagnostic
+  reproduced **40/40** canonical final hashes. The per-photo, edit and size
+  attribution, along with the relevant source paths, is in
+  [the native pipeline dossier](../ports/native-pipeline.md#attribution-for-the-40-smoke-frames).
+- The one-worker stock corpus run recorded **95 Fit and 95 full** digests,
+  with **11 Fit and 11 full** no-buffer results. All **106** source hashes
+  matched before and after their captures. The 40 smoke reference frames
+  are stored as sample bytes. The larger stock run retains digests.
+- The diagnostic linked the shipped S4 `libdarktable.dll` with SHA-256
+  `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
+  All shim outputs, temporary compiler files, configuration and caches
+  stayed under `target/p705`. The shared bridge still hashes to
+  `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
 
-## Verification
+## Phase results
 
-The staged `libdarktable.dll` SHA-256 is
-`CA14AA1FB650C9123F463485D9F0F7A482BAB2E81EFE39A68DCF13C2861EA456`,
-matching the pinned S4 install. The staged and shared bridge DLL hashes are
-both `64027131A7195C32577FBD98E676FA54F66A4C0ED915A15A40016F47354C5B4D`.
-The probes used the existing binaries in offscreen mode with isolated
-configuration and cache directories.
+1. **Native Fit — 0/475 end-to-end frames qualified.** The new CPU source
+   stages read effective history in pipe order and commit rawprepare,
+   temperature and stock Bayer inpaint opposed. At Bayer RCD, Fit
+   inverse-scales the requested ROI in float32 and resamples the demosaiced
+   camera RGB with the export interpolator.
+2. **Native full — 0/475 end-to-end frames qualified.** The same source
+   stages feed the unit-scale Bayer RCD checkpoint. The 475 planned
+   comparisons per size use 95 decodable photos and the five existing
+   history cases. Geometry, profile, mapper and Mixer Auto extensions to
+   that edit matrix remain open.
+3. **Native Export — 0/630 encoded pairs compared and 0/2 bridge call sites
+   replaced.** Native RAW import retains the export-local Pentax/Fujifilm
+   maker-note override. It matched **4/4** against the isolated export
+   helper using the same supplied import bias. Exposure commit and high-quality
+   finalscale-before-colorout still need a native export route. The
+   existing P6-07 targets remain 87/90 exact for each float TIFF size,
+   88/90 for TIFF16 and PNG16, and 89/90 for TIFF8 and PNG8. The JPEG
+   baseline is 0/90 exact with a maximum difference of 14 codes.
+4. **Mixer Auto editor release — 0/1 event path wired.** The existing
+   native pre-mixer checkpoint and release API still require a committed
+   editor-owned native Fit session and revision routing. Both existing
+   release API tests passed, including stale-ticket rejection.
+5. **Speed — 0 completed native/bridge Fit or full pairs.** The bridge
+   reference timings below include an offscreen OpenCL run on the RTX 4090.
 
-| Gate | 1 worker | 8 workers |
-|---|---:|---:|
-| Corpus photos hashed before and after, per backend | 106, zero changes | 106, zero changes |
-| Bridge chronological history snapshots | 530 | 530 |
-| Native history snapshots matching the bridge | 475/475 | 475/475 |
-| Native rejected inputs with corresponding bridge Fit and full errors on retest | 11/11 | 11/11 |
-| Fallback history snapshots missing from native on those rejects | 55 | 55 |
-| Stock bridge frames captured on the four-photo smoke set | 8/8 | 8/8 |
-| Bridge frames captured on the four-photo stock and edit matrix | 40/40 | 40/40 |
+### Native stage verification
 
-The corpus consists of four local photos, 88 RawSpeed corpus photos, and
-14 LibRaw corpus photos. The stock, tone, mixer, AgX and reset snapshots
-compare chronological module names and enabled flags and selected numerical
-field words, including the fields written by the app applier. Both history
-streams and the native errors are individually invariant between worker
-counts. All 20 history snapshots also match in the four-photo smoke run.
-Repeating the 106-input run after the final EXIF field changes reproduced
-the same 475 matches and 11 rejects at each worker count. The 11 native
-rejections comprise the two X3Fs and nine RawSpeed rejects
-already described by P7-03. The separate reject run confirmed 22 bridge
-frame errors at each worker count. The probe exits 1 for the missing native
-history rows.
+The strict opposed path uses the shipped reduction bounds and accumulator
+grouping, and calls the same Windows UCRT `cbrtf`. Existing users of the
+fixed-band entry point retain their behavior. The Rust exact path initially
+matched only the unclipped Canon at highlights. Replaying the Windows
+cube root, skipping the last coarse mask row and column, and implementing
+the shipped scalar `(sample + sum) - reference` restored the three
+clipped photos at the full-size highlights stage.
 
-Two of eight stock bridge frame hashes matched at one and eight workers,
-both for `canon.cr3`. Fit and full hashes differed for `d750.nef`,
-`leica.dng` and `z62.nef` with the same dimensions at both counts.
-The smoke probe exits 1 for these six differences. The stock and edit matrix
-reproduced all eight stock hashes within each worker setting across the two
-runs. Thirty of forty frame hashes differed between worker counts, again
-for the same three files at both sizes in all five cases. Dimensions matched
-everywhere. This run uses the shipped CPU bridge without process swaps.
-The first differing module remains open.
+At each Rust worker setting, the stock Bayer smoke checks matched all four
+photos at rawprepare and temperature, and **8/8** at highlights across Fit
+and full. At the demosaic output, both Nikon Fit frames matched all four
+lanes (**2/4** Fit, **0/4** full). Comparing just the three RGB lanes gave
+**2/4** Fit and **4/4** full. The Canon and Leica Fit RGB outputs still
+differ with identical highlights input and dimensions. All four full
+camera-RGB frames have a fourth-lane residual. These are stage checks
+against the strict one-worker reference. All **32 native digest records**
+were identical at one and eight workers. The prefix check exits 1 because
+the demosaic comparisons retain their exact gates.
 
-The native no-runtime probe replayed all five `canon.cr3` snapshots with
-`LX_RUNTIME` pointing to a nonexistent directory, with an unchanged input
-SHA-256. The synthetic GPU checkpoint regression passed on the RTX 4090.
-It verifies that changing Color Equalizer changes the display while the
-checkpoint remains bit-identical, and that a one-EV exposure change doubles
-its upstream RGB lanes exactly. The first version of the fixture used a
-neutral patch and produced no observable colour adjustment. The final
-fixture uses a chromatic Bayer pattern and retains all assertions.
-The focused app Mixer Auto suite passed both tests, including release against
-the committed native graph and rejection of an older release ticket.
-
-The geometry suite passed 13 tests, with two existing ignored cases. The
-history, camera-data and semantic suites passed 6, 5 and 30 tests respectively.
-The final app library suite passed 49 tests, with six existing ignored cases,
-and the offscreen Export workflow passed. Both preserved the SHA-256 of their
-Nikon source.
-The initial semantic suite used its test-local source guards. The repeated
-semantic suite also preserved an explicit before/after SHA-256. The first
-Cargo launch of the Export workflow built the test, then reported Windows
-access denied while replacing
-`C:/Dev/LUMINEXIS-bf5/target/p705/build/debug/lx-app.exe` during the edited-frame
-capture. Running the new test executable directly succeeded. The combined
-Cargo app and Export run then passed after the capture exited.
-Generated captures and before/after hashes are under `target/p705`.
-No command reached the ten-minute timeout.
+The offline regression runs passed 33 highlights tests, 54 RawSpeed unit
+tests, 29 pipe unit tests including the two opt-in GPU checks, and two
+Mixer Auto tests. No command reached the ten-minute limit.
 
 ### Commands
 
-Run from the worktree. The build commands used a workspace-local compiler
-temporary directory and four Cargo jobs.
+All commands run from the worktree. The oracle runner hashes each source
+before and after reading, and gives each capture a private runtime data
+directory. Its bridge timeout is 590 seconds per input.
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '4'
 $py = 'C:/msys64/ucrt64/bin/python.exe'
-$manifest = 'luminexis/Cargo.toml'
-$build = 'target/p705/build'
-$env:TMP = (New-Item -ItemType Directory -Force target/p705/tmp).FullName
-$env:TEMP = $env:TMP
-$env:TMPDIR = $env:TMP
-$app = "$build/debug/lx-app.exe"
-$runtime = 'luminexis/runtime/darktable'
-cargo build --offline --manifest-path $manifest --target-dir $build -p lx-app
-cargo test --offline --locked --manifest-path $manifest --target-dir $build -p lx-pipe --test geometry_twin -- --test-threads=1
-cargo test --offline --locked --manifest-path $manifest --target-dir $build -p lx-history -p lx-camdata -p lx-semantic
-cargo test --offline --locked --manifest-path $manifest --target-dir $build -p lx-app --lib --test export_workflow -- --test-threads=1
-cargo test --offline --locked --manifest-path $manifest --target-dir $build -p lx-app --lib mixer_auto::tests
-cargo test --offline --locked --manifest-path $manifest --target-dir $build -p lx-app --test export_workflow -- --test-threads=1
-# Run the already-built test if the probe has lx-app.exe open.
-$exportTest = Get-ChildItem "$build/debug/build/lx-app" -Recurse -File -Filter 'export_workflow*.exe' |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-& $exportTest.FullName --test-threads=1
-
-& $py -B tools/p705_probe.py $app $runtime target/p705/smoke bench/work/corpus --frames
-& $py -B tools/p705_probe.py $app $runtime target/p705/edited-smoke bench/work/corpus --edited-frames
-& $py -B tools/p705_probe.py $app $runtime target/p705/corpus-final bench/work/corpus C:/Dev/LUMINEXIS_data/corpus/rawspeed C:/Dev/LUMINEXIS_data/corpus/libraw
-$rejects = Select-String '^error\t' target/p705/corpus-final/native-1/capture.tsv |
-    ForEach-Object { ($_.Line -split "`t", 3)[1] }
-& $py -B tools/p705_probe.py $app $runtime target/p705/rejects @rejects --frames
+$oracle = 'target/p705/oracle'
+$smoke = 'bench/work/corpus'
+$rawspeed = 'C:/Dev/LUMINEXIS_data/corpus/rawspeed'
+$libraw = 'C:/Dev/LUMINEXIS_data/corpus/libraw'
+$env:CARGO_BUILD_JOBS = '4'
+cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-app
+& $py -B tools/p705_oracle.py build
+& $py -B tools/p705_oracle.py capture smoke-1 1 $smoke --save --jobs 4
+& $py -B tools/p705_oracle.py capture trace-1 1 $smoke --trace --jobs 2
+& $py -B tools/p705_oracle.py capture trace-8 8 $smoke --trace --jobs 2
+& $py -B tools/p705_oracle.py capture corpus-stock-1 1 $smoke $rawspeed $libraw --stock --jobs 3
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation build
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation capture serial-three-8 8 $smoke --serial-module highlights,shadhi,colorequal --jobs 3
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation capture demosaic-detail-1 1 $smoke --detail --stock --jobs 2
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation capture timing-cpu-1 1 $smoke --stock
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation capture timing-cpu-8 8 $smoke --stock
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation capture timing-opencl-8 8 $smoke --stock --opencl
+cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build --config 'profile.dev.package.lx-op-demosaic-rcd.opt-level=3' -p lx-pipe --example native_raw_prefix
+& $py -B tools/p705_oracle.py native-prefix native-final-1 1 $smoke
+& $py -B tools/p705_oracle.py native-prefix native-final-8 8 $smoke
+& $py -B tools/p705_oracle.py check-prefix "$oracle/trace-1" "$oracle/native-final-1"
+& $py -B tools/p705_oracle.py check-prefix "$oracle/trace-1" "$oracle/native-final-8"
+& $py -B tools/p705_oracle.py check-prefix "$oracle/demosaic-detail-1" "$oracle/native-final-1"
+& $py -B tools/p705_oracle.py check-prefix "$oracle/demosaic-detail-1" "$oracle/native-final-8"
+$biasInputs = @(Get-ChildItem "$rawspeed/pentax" -Filter '*K-5_II_s*'
+               Get-ChildItem "$rawspeed/fujifilm" -Include '*X100T*','*FinePix_X100_*','*X-T4*' -File -Recurse)
+& $py -B tools/p705_oracle.py --runtime-name runtime-isolation native-prefix bias-1 1 --bias-only @($biasInputs.FullName)
+cargo test --offline --locked --manifest-path ports/lx-op-highlights/Cargo.toml --target-dir target/p705/highlights-tests
+cargo test --offline --locked --manifest-path ports/lx-rawspeed/Cargo.toml --target-dir target/p705/rawspeed-tests --lib
+cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-pipe --lib -- --include-ignored --test-threads=1
+cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir target/p705/build -p lx-app --lib mixer_auto::tests -- --test-threads=1
 ```
-
-The initial locked check found a stale workspace lock entry for the existing
-`lx-chroma` CMS dependency. The offline resolver added that entry and the
-native dependency edges. Later locked tests accepted the updated lockfile.
 
 ## Speed
 
-Bridge frame values are medians over one stock render per smoke photo.
-Timing begins after `Engine::load` and includes the corresponding bridge
-render call and float-buffer return. The corpus values are wall times for a
-debug worker process opening 106 inputs and taking up to five history
-snapshots per input. Those workloads differ: native decodes the complete
-RAW before building history, while the bridge measurements exercise its
-import and history path. The frame data hash is outside the timing.
+Medians in milliseconds across the four stock photos. These are the first
+Fit and full renders in an offscreen process after load. The timer covers
+the app's bridge render call and float-buffer return. Output hashing, file
+writing and process startup are outside it. The OpenCL logs record
+56 successful device events per photo on the RTX 4090. The current
+native checkpoint has no complete Develop frame to time. Warm-frame
+and native GPU measurements remain open.
 
-| Measurement | Workers | Bridge CPU | Native |
-|---|---:|---:|---:|
-| Fit, 1600 × 1600 bounds | 1 | 2,136.751 ms | Pending |
-| Fit, 1600 × 1600 bounds | 8 | 439.743 ms | Pending |
-| Full resolution | 1 | 5,504.319 ms | Pending |
-| Full resolution | 8 | 1,259.740 ms | Pending |
-| Corpus import and history probe | 1 | 18.847 s | 84.939 s |
-| Corpus import and history probe | 8 | 10.641 s | 47.497 s |
+| Path | Workers | Fit, 1600 × 1600 bounds | Full |
+| --- | ---: | ---: | ---: |
+| Darktable CPU via bridge | 1 | 1,590.874 | 4,465.070 |
+| Darktable CPU via bridge | 8 | 491.325 | 1,185.803 |
+| Darktable OpenCL via diagnostic bridge | 8 | 530.079 | 662.924 |
+| Native Develop | 1 / 8 | Pending | Pending |
 
 ## Remaining items and blockers
 
-- **Native source coverage.** Return the fallback history alongside classified
-  decoder errors. Native currently returns an error for those 11 inputs.
-  Raster decode, embedded ICC, GainMap inputs, maker-note fields, and populated
-  Lensfun defaults still need a metadata handoff and oracle fixtures.
-- **Develop Fit and full render.** The fixed GPU graph takes typed committed
-  settings and has limited RAW input and pre-scaled ROI paths. It needs a graph
-  compiler from effective history in `IopOrder`, matching CPU dispatch,
-  per-stage ROI/scale propagation, linear output, and profile/geometry cache
-  keys before it can produce app oracle frames. The stock bridge captures also
-  differ across thread counts on three smoke photos. Locate the first
-  differing reference stage and establish the canonical reference behavior
-  before accepting final-frame thread invariance.
-- **Analysis and thumbnails.** Switch the worker's Develop, analysis,
-  calibration, Library fallback and edited thumbnail entry points after they
-  can request equivalent native Fit and checkpoint frames. Mixer Auto's
-  Rec.2020/Sigmoid release path exists at the engine API. The app controller
-  needs a committed native session and document-revision routing to call it.
-  The remaining mappers need qualified replay.
-- **Export.** Apply native Pentax/Ricoh and Fujifilm highlight-bias compatibility
-  before exposure commit, and add the export-specific finalscale/colorout
-  order to the native graph. There is no native Export frame to compare with
-  `C:/Dev/LUMINEXIS_data/export-oracle-p607` in this phase. Cold/warm native
-  preview and full-render speed, including darktable OpenCL, also remain open.
-- **Promotion and WP6.** Keep bridge as the production default until these
-  gates pass. WP6 removes bridge selection, process swaps, runtime staging
-  and production dependencies across app, semantic, library, pipe, grade and
-  chroma. Retain the shipped reference in tests and oracle tooling.
+- **Fit and full Develop.** Finish the camera-RGB parity checks, then route
+  the remaining enabled operations through native exposure, colorin,
+  working-space conversion, CAT, tone and output profile commit. The
+  first Fit checkpoint differences occur in RCD or its resampler at the
+  Canon and Leica Fit mosaic extents. The full checkpoint needs the
+  shipped fourth-lane behavior traced through demosaic and colorout. The
+  current CPU checkpoint has origin-aligned Bayer geometry only. X-Trans,
+  raster input, GainMaps, lens, rotation, crop, masks and arbitrary ROI
+  propagation still need coverage.
+- **Corpus and edited frames.** Run the native one/eight-worker gate on
+  every decodable input once the end-to-end graph can return float frames.
+  Complete the broader semantic-edit reference matrix, including the
+  mapper, profile, geometry and Mixer Auto variants. Preserve matched
+  no-buffer outcomes separately.
+- **Export.** Pass the export-local bias to exposure commit, implement
+  the graph's high-quality sizing and colorout ordering, replace both
+  bridge calls and run the existing encoded comparison on that route.
+- **Mixer Auto.** Wire the editor release to the committed native pre-mixer
+  frame once the worker can own that session. Cover document switches,
+  rapid edits and stale-ticket rejection in the editor path.
+- **Speed and promotion.** Measure paired cold/warm Fit and full with the
+  complete native graph, then compare against the fastest bridge CPU or
+  OpenCL route for each workload. Keep the production bridge default until
+  all parity, export, editor and timing gates pass.
 
 ## Proposed STATUS row
 
-| P7-05 | Native pipeline, preview and full render | Partial | Offscreen native RAW import and semantic history replay matched 475 snapshots across 95 decodable inputs at one and eight workers. A native pre-mixer checkpoint feeds the Mixer Auto release API. Develop and Export still use the bridge while the frame gates are open. |
+| P7-05 | Native pipeline, preview and full render | Partial | The shipped single-thread darktable oracle has 40 saved smoke frames and stock digests for 95 decodable inputs. Native processing reaches an offscreen Bayer camera-RGB checkpoint. Develop and Export use the bridge while full-frame gates remain open. |
 
 ## Proposed README text
 
-LUMINEXIS can open supported RAW files and replay semantic edits through its
-native history model in an offscreen diagnostic. The editor and Export use
-the darktable bridge while native frame parity and performance are being
-verified.
+An offscreen diagnostic exercises native RAW import, semantic history and
+the Bayer processing stages through camera RGB. Develop and Export use the
+darktable bridge while native frame parity and performance are verified.

@@ -93,6 +93,20 @@ pub fn calc_refavg(
     col: usize,
     correction: &[f32; 4],
 ) -> f32 {
+    refavg(input, roi, filters, xtrans, row, col, correction, cbrtf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refavg(
+    input: &[f32],
+    roi: &Roi,
+    filters: u32,
+    xtrans: &[[u8; 6]; 6],
+    row: usize,
+    col: usize,
+    correction: &[f32; 4],
+    cube_root: impl Fn(f32) -> f32,
+) -> f32 {
     let w = roi.width.max(0) as usize;
     let h = roi.height.max(0) as usize;
     let color = fcol(filters, xtrans, row as i64, col as i64);
@@ -115,7 +129,7 @@ pub fn calc_refavg(
         }
     }
     for c in 0..4 {
-        mean[c] = if cnt[c] > 0.0 { cbrtf(correction[c] * mean[c] / cnt[c]) } else { 0.0 };
+        mean[c] = if cnt[c] > 0.0 { cube_root(correction[c] * mean[c] / cnt[c]) } else { 0.0 };
     }
     let croot = [
         0.5 * (mean[1] + mean[2]),
@@ -247,6 +261,19 @@ impl<'a> Plan<'a> {
     fn roi(&self) -> Roi {
         Roi { x: 0, y: 0, width: self.w as i64, height: self.h as i64, scale: 1.0 }
     }
+
+    fn refavg(
+        &self,
+        input: &[f32],
+        roi: &Roi,
+        row: usize,
+        col: usize,
+        cube_root: impl Fn(f32) -> f32,
+    ) -> f32 {
+        refavg(
+            input, roi, self.ctx.filters, &self.ctx.xtrans, row, col, &self.correction, cube_root,
+        )
+    }
 }
 
 /// `_process_opposed` (opposed.c:217-410) for the CPU, mosaic input.
@@ -264,6 +291,41 @@ pub fn process_opposed(
     keep: bool,
     quality: bool,
     clipval: f32,
+) -> Result<Option<Vec<f32>>, Error> {
+    process_mosaic::<false>(
+        ctx, cache, roi_in, input, roi_out, output, keep, quality, clipval, cbrtf,
+    )
+}
+
+/// Mosaic inpaint-opposed with the shipped one-worker reduction order.
+/// Supply the cube-root implementation used by the target C runtime. The
+/// mask and reconstruction still parallelize over independent rows.
+pub fn process_opposed_single_thread_reference(
+    ctx: &Ctx,
+    roi_in: &Roi,
+    input: &[f32],
+    roi_out: &Roi,
+    output: &mut [f32],
+    clipval: f32,
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Result<(), Error> {
+    process_mosaic::<true>(
+        ctx, &mut OpposedCache::cold(), roi_in, input, roi_out, output, false, true, clipval, cube_root,
+    ).map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_mosaic<const STRICT: bool>(
+    ctx: &Ctx,
+    cache: &mut OpposedCache,
+    roi_in: &Roi,
+    input: &[f32],
+    roi_out: &Roi,
+    output: &mut [f32],
+    keep: bool,
+    quality: bool,
+    clipval: f32,
+    cube_root: impl Fn(f32) -> f32 + Sync,
 ) -> Result<Option<Vec<f32>>, Error> {
     let plan = Plan::new(ctx, roi_in, clipval)?;
     if input.len() < plan.w * plan.h {
@@ -288,10 +350,10 @@ pub fn process_opposed(
         // (opposed.c:263-357) the estimates are only computed with a mask, and a non-quality
         // caller keeps the identity chrominance instead of a stale one.
         let mut mask = vec![0u8; 6 * plan.msize];
-        let anyclipped = build_clipped_mask(&plan, input, &mut mask);
+        let anyclipped = build_clipped_mask::<STRICT>(&plan, input, &mut mask);
         if anyclipped {
             dilate_mask(&plan, &mut mask);
-            let acc = reduce_chrominance(&plan, input, &mask);
+            let acc = reduce_chrominance::<STRICT>(&plan, input, &mask, &cube_root);
             for c in 0..3 {
                 chrominance[c] = if acc.cnts[c] > 100.0 { acc.sums[c] / acc.cnts[c] } else { 0.0 };
             }
@@ -303,7 +365,7 @@ pub fn process_opposed(
         }
     }
 
-    let tmpout = if keep { Some(reconstruct(&plan, &chrominance, input)) } else { None };
+    let tmpout = keep.then(|| reconstruct(&plan, &chrominance, input, &cube_root));
 
     // (opposed.c:381-408) one lane per `roi_out` sample, zero outside `roi_in`.
     par_bands_mut(output, wo.max(1), 4, |j0, band| {
@@ -319,7 +381,7 @@ pub fn process_opposed(
                             let color = fcol(ctx.filters, &ctx.xtrans, irow as i64, icol as i64);
                             let mut v = input[ix];
                             if v >= plan.clips[color] {
-                                let r = calc_refavg(input, roi_in, ctx.filters, &ctx.xtrans, irow, icol, &plan.correction);
+                                let r = plan.refavg(input, roi_in, irow, icol, &cube_root);
                                 v = v.max(r + chrominance[color]);
                             }
                             v
@@ -336,7 +398,12 @@ pub fn process_opposed(
 
 /// The `keep` buffer (opposed.c:358-379): a clipped sample becomes
 /// `max(sample, reference + chrominance)`, every other sample is copied.
-fn reconstruct(plan: &Plan<'_>, chrominance: &[f32; 4], input: &[f32]) -> Vec<f32> {
+fn reconstruct(
+    plan: &Plan<'_>,
+    chrominance: &[f32; 4],
+    input: &[f32],
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Vec<f32> {
     let roi = plan.roi();
     let mut out = vec![0.0f32; plan.w * plan.h];
     par_bands_mut(&mut out, plan.w.max(1), 4, |j0, band| {
@@ -347,7 +414,7 @@ fn reconstruct(plan: &Plan<'_>, chrominance: &[f32; 4], input: &[f32]) -> Vec<f3
                 let color = fcol(plan.ctx.filters, &plan.ctx.xtrans, j as i64, col as i64);
                 let inval = input[idx];
                 *o = if inval >= plan.clips[color] {
-                    let r = calc_refavg(input, &roi, plan.ctx.filters, &plan.ctx.xtrans, j, col, &plan.correction);
+                    let r = plan.refavg(input, &roi, j, col, &cube_root);
                     inval.max(r + chrominance[color])
                 } else {
                     inval
@@ -362,20 +429,22 @@ fn reconstruct(plan: &Plan<'_>, chrominance: &[f32; 4], input: &[f32]) -> Vec<f3
 ///
 /// Coarse rows are independent (the source's `collapse(2)` writes disjoint cells), so each
 /// band returns its own `anyclipped` flag and the flags are disjoined in band order.
-fn build_clipped_mask(plan: &Plan<'_>, input: &[f32], mask: &mut [u8]) -> bool {
+fn build_clipped_mask<const STRICT: bool>(plan: &Plan<'_>, input: &[f32], mask: &mut [u8]) -> bool {
     let mw = plan.mwidth;
-    let mh = plan.mheight;
-    if mw == 0 || mh == 0 {
+    // The shipped loop stops one cell short on each axis (opposed.c:266-269).
+    let active_cols = mw.saturating_sub(usize::from(STRICT));
+    let active_rows = plan.mheight.saturating_sub(usize::from(STRICT));
+    if active_cols == 0 || active_rows == 0 {
         return false;
     }
     // Per-cell hit flags, interleaved by colour so a band owns a contiguous run for a whole
     // coarse row. Gathering here first keeps the parallel half `Fn`: a band only writes its
     // own slice.
-    let mut hits = vec![0u8; mw * mh * 3];
+    let mut hits = vec![0u8; mw * active_rows * 3];
     par_bands_mut(&mut hits, mw * 3, 4, |m0, band| {
         for (r, row) in band.chunks_mut(mw * 3).enumerate() {
             let mrow = m0 + r;
-            for mcol in 0..mw {
+            for mcol in 0..active_cols {
                 let mut mbuff = [0u16; 4];
                 for y in 0..3 {
                     for x in 0..3 {
@@ -406,8 +475,8 @@ fn build_clipped_mask(plan: &Plan<'_>, input: &[f32], mask: &mut [u8]) -> bool {
         }
     });
     let mut anyclipped = false;
-    for mrow in 0..mh {
-        for mcol in 0..mw {
+    for mrow in 0..active_rows {
+        for mcol in 0..active_cols {
             for c in 0..3 {
                 if hits[(mrow * mw + mcol) * 3 + c] != 0 {
                     mask[c * plan.msize + mrow * mw + mcol] = 1;
@@ -448,7 +517,12 @@ fn dilate_mask(plan: &Plan<'_>, mask: &mut [u8]) {
 
 /// (opposed.c:315-336) the chrominance reduction over unclipped samples that sit on a
 /// dilated clipped cell.
-fn reduce_chrominance(plan: &Plan<'_>, input: &[f32], mask: &[u8]) -> Acc {
+fn reduce_chrominance<const STRICT: bool>(
+    plan: &Plan<'_>,
+    input: &[f32],
+    mask: &[u8],
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Acc {
     let roi = plan.roi();
     let mut lo_clips = [0.0f32; 4];
     for c in 0..3 {
@@ -458,7 +532,7 @@ fn reduce_chrominance(plan: &Plan<'_>, input: &[f32], mask: &[u8]) -> Acc {
     if rows == 0 || plan.w == 0 {
         return Acc::default();
     }
-    let bands = REDUCTION_BANDS.clamp(1, rows);
+    let bands = if STRICT { 1 } else { REDUCTION_BANDS.min(rows) };
     let per = rows.div_ceil(bands);
     let mut parts = vec![Acc::default(); bands];
     par_bands_mut(&mut parts, 1, 1, |b0, band| {
@@ -476,8 +550,14 @@ fn reduce_chrominance(plan: &Plan<'_>, input: &[f32], mask: &[u8]) -> Acc {
                         && inval > lo_clips[color]
                         && mask[(color + 3) * plan.msize + cmap] != 0
                     {
-                        let r = calc_refavg(input, &roi, plan.ctx.filters, &plan.ctx.xtrans, row, col, &plan.correction);
-                        local.sums[color] += inval - r;
+                        let r = plan.refavg(input, &roi, row, col, &cube_root);
+                        let sum = &mut local.sums[color];
+                        *sum = if STRICT {
+                            // Shipped libhighlights.dll 0x34266f8df and 0x34266f93b.
+                            (inval + *sum) - r
+                        } else {
+                            *sum + (inval - r)
+                        };
                         local.cnts[color] += 1.0;
                     }
                 }
@@ -813,9 +893,9 @@ mod tests {
             let r = Roi { x: 0, y: 0, width: w as i64, height: h as i64, scale: 1.0 };
             let plan = Plan::new(&ctx, &r, 0.987).unwrap();
             let mut m = vec![0u8; 6 * plan.msize];
-            assert!(build_clipped_mask(&plan, &px, &mut m));
+            assert!(build_clipped_mask::<false>(&plan, &px, &mut m));
             dilate_mask(&plan, &mut m);
-            let acc = reduce_chrominance(&plan, &px, &m);
+            let acc = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
             let mut cache = OpposedCache::cold();
             let mut out = vec![0.0f32; w * h];
             process_opposed(&ctx, &mut cache, &r, &px, &r, &mut out, false, true, 0.987).unwrap();
@@ -851,10 +931,10 @@ mod tests {
         let r = roi(60, 60);
         let plan = Plan::new(&ctx, &r, 0.987).unwrap();
         let mut m = vec![0u8; 6 * plan.msize];
-        build_clipped_mask(&plan, &px, &mut m);
+        build_clipped_mask::<false>(&plan, &px, &mut m);
         dilate_mask(&plan, &mut m);
-        let a = reduce_chrominance(&plan, &px, &m);
-        let b = reduce_chrominance(&plan, &px, &m);
+        let a = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
+        let b = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
         assert_eq!(a.sums, b.sums);
         assert_eq!(a.cnts, b.cnts);
         assert!(a.cnts[0] > 100.0, "60x60 with a clipped square qualifies");
