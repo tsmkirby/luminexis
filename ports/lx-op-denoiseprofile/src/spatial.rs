@@ -200,6 +200,10 @@ fn eaw_pixel(
             let exponent = ((dist * inv_variance) * 0.02 - 9.0).max(0.0);
             let bits = (0x3f800000_u32 as f32 + exponent * -8388608.0) as u32;
             let w = (kx * ky / 256.0) * f32::from_bits(if bits >= 0x800000 { bits } else { 0 });
+            // The shipped worker flushes subnormal products after applying
+            // the filter coefficient. A zero weight times infinite alpha
+            // propagates NaN through the coarse band.
+            let w = if w < f32::MIN_POSITIVE { 0.0 } else { w };
             row_weights[tap] = w;
             row_values[tap] = neighbor.map(|v| w * v);
         }
