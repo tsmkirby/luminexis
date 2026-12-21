@@ -71,6 +71,50 @@ impl<'a> MaskPlane<'a> {
     }
 }
 
+/// How a registered component combines with the accumulated layer weights.
+#[derive(Clone, Copy, Debug)]
+pub enum MaskCombine {
+    Add,
+    Subtract,
+    Intersect,
+}
+
+/// Combine aligned AI, drawn or parametric planes in layer order, starting
+/// from zero coverage. Apply consumer opacity after composing the layer.
+pub fn compose_mask<'a>(
+    roi: Roi,
+    components: &[(MaskPlane<'_>, MaskCombine)],
+    weights: &'a mut [f32],
+) -> Result<MaskPlane<'a>, BlendError> {
+    if roi.area() != Some(weights.len()) {
+        return Err(BlendError::BufferSize);
+    }
+    if components.iter().any(|(plane, _)| plane.roi != roi) {
+        return Err(BlendError::IncompatibleRoi);
+    }
+    weights.fill(0.0);
+    for (plane, combine) in components {
+        match combine {
+            MaskCombine::Add => {
+                for (weight, &component) in weights.iter_mut().zip(plane.weights) {
+                    *weight = *weight + component - *weight * component;
+                }
+            }
+            MaskCombine::Subtract => {
+                for (weight, &component) in weights.iter_mut().zip(plane.weights) {
+                    *weight *= 1.0 - component;
+                }
+            }
+            MaskCombine::Intersect => {
+                for (weight, &component) in weights.iter_mut().zip(plane.weights) {
+                    *weight *= component;
+                }
+            }
+        }
+    }
+    Ok(MaskPlane { roi, weights })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlendError {
     BufferSize,
