@@ -3078,6 +3078,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-history"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "lx-op-denoiseprofile",
+ "regex",
+ "roxmltree",
+]
+
+[[package]]
 name = "lx-jpeg"
 version = "0.1.0"
 
