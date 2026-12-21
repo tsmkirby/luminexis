@@ -134,7 +134,7 @@ fn decode_nikon_compressed(
         for row in rows {
             let mut pred = p_up[row & 1];
             for (col, sample) in image.u16_row_mut(row, false)?.iter_mut().enumerate() {
-                let mut diff = decoder.decode(&mut pump)?;
+                let mut diff = decoder.decode_msb(&mut pump)?;
                 if las {
                     diff = decode_las_difference(diff as u8, &mut pump)?;
                 }

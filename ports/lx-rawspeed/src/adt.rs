@@ -258,6 +258,9 @@ impl<S> Array2D<S> {
 }
 
 pub(crate) fn zero_padded_load<const N: usize>(input: &[u8], offset: usize) -> [u8; N] {
+    if let Some((chunk, _)) = input.get(offset..).and_then(<[u8]>::split_first_chunk::<N>) {
+        return *chunk;
+    }
     let mut bytes = [0; N];
     if let Some(tail) = input.get(offset..) {
         let copied = tail.len().min(N);

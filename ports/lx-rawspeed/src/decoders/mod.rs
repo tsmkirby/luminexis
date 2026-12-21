@@ -15,6 +15,14 @@ use crate::tiff::{tiff_error, TiffIfd, TiffRoot, TiffTag};
 use crate::uncompressed::Uncompressed;
 use crate::{Error, ErrorKind, Result};
 
+fn worker_count(jobs: usize) -> usize {
+    ["LX_THREADS", "OMP_NUM_THREADS"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok()?.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .clamp(1, jobs.max(1))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DecoderOptions {
     pub fail_on_unknown: bool,

@@ -188,7 +188,7 @@ fn decode_group(
     for (sample, value) in output.iter_mut().enumerate() {
         let component = (sample + 1).saturating_sub(luma);
         predictors[component] =
-            predictors[component].wrapping_add(tables[component].decode(pump)? as u16);
+            predictors[component].wrapping_add(tables[component].decode_msb(pump)? as u16);
         *value = predictors[component];
     }
     Ok(())

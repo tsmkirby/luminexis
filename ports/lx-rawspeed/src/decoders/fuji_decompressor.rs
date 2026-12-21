@@ -12,7 +12,6 @@ struct Header {
     kind: u8,
     bits: u8,
     block_size: usize,
-    blocks: usize,
     total_lines: usize,
 }
 
@@ -36,7 +35,6 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
         kind,
         bits,
         block_size,
-        blocks,
         total_lines,
     };
     if signature != 0x4953
@@ -100,16 +98,65 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
         strips.push(input.get_bytes(size as u32)?);
     }
     let params = Params::new(h)?;
-    let mut full = vec![0u16; width * height];
-    // Each JPEG-like block starts its own predictors and writes a disjoint column range.
-    // Sequential dispatch keeps deterministic results for every configured worker count.
-    for (block, data) in strips.iter().enumerate() {
-        decode_strip(h, &params, block, data, &mut full, width, &image.cfa)?;
-    }
+    // The strip width is a multiple of both CFA periods, so every strip uses
+    // the same sample map. Defer the output commit until all strips succeed.
+    let map = (0..6)
+        .map(|y| {
+            (0..h.block_size)
+                .map(|x| {
+                    let column = if h.kind == 16 {
+                        (((x * 2 / 3) & !1) | ((x % 3) & 1)) + ((x % 3) / 2)
+                    } else {
+                        x / 2
+                    };
+                    let row = match image.cfa.color_at(x as i32, y as i32)? {
+                        CfaColor::Red => 2 + y / 2,
+                        CfaColor::Green => 7 + y,
+                        CfaColor::Blue => 15 + y / 2,
+                        _ => return Err(bad("Invalid CFA color")),
+                    };
+                    Ok(row * (params.line_width + 2) + column + 1)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let strip_width = |block| h.block_size.min(width - block * h.block_size);
+    let decode_batch = |first, batch: &[&[u8]]| {
+        batch
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let bw = strip_width(first + i);
+                let mut output = vec![0; bw * height];
+                decode_strip(h, &params, data, &mut output, bw, &map)?;
+                Ok(output)
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let workers = crate::decoders::worker_count(strips.len());
+    let decoded = if workers == 1 {
+        decode_batch(0, &strips)?
+    } else {
+        let batch_size = strips.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = strips
+                .chunks(batch_size)
+                .enumerate()
+                .map(|(i, batch)| scope.spawn(move || decode_batch(i * batch_size, batch)))
+                .collect();
+            let mut decoded = Vec::with_capacity(strips.len());
+            for handle in handles {
+                decoded.extend(handle.join().unwrap()?);
+            }
+            Ok::<_, Error>(decoded)
+        })?
+    };
     for y in 0..height {
-        image
-            .u16_row_mut(y, false)?
-            .copy_from_slice(&full[y * width..(y + 1) * width]);
+        let row = image.u16_row_mut(y, false)?;
+        for (block, (dst, strip)) in row.chunks_mut(h.block_size).zip(&decoded).enumerate() {
+            let bw = strip_width(block);
+            dst.copy_from_slice(&strip[y * bw..(y + 1) * bw]);
+        }
     }
     Ok(())
 }
@@ -221,16 +268,7 @@ impl<'a> Block<'a> {
         g: &mut [Pair; 41],
     ) -> Result<i32> {
         let i = grad.unsigned_abs() as usize;
-        let mut n = 0;
-        loop {
-            let v = pump.peek(32)?;
-            let z = v.leading_zeros() as i32;
-            n += z;
-            pump.skip_no_fill((z + if z < 32 { 1 } else { 0 }) as u8)?;
-            if z < 32 {
-                break;
-            }
-        }
+        let n = pump.read_msb_unary()?;
         let (cb, delta) = if n < p.max_bits - p.raw_bits as i32 - 1 {
             let a = g[i].a.max(1) as u32;
             let bb = g[i].b.max(1) as u32;
@@ -267,7 +305,7 @@ impl<'a> Block<'a> {
     }
     fn even_interp(&self, r: usize, c: usize) -> (i32, i32) {
         let rb = self.at(r - 1, 1 + 2 * c);
-        let rc = self.at(r - 1, 1 + 2 * (c - 1) + 1);
+        let rc = self.at(r - 1, 2 * c);
         let rd = self.at(r - 1, 1 + 2 * c + 1);
         let rf = self.at(r - 2, 1 + 2 * c);
         let (t1, t2) = if (rc - rb).abs() > (rf - rb).abs().max((rd - rb).abs()) {
@@ -297,20 +335,14 @@ impl<'a> Block<'a> {
 fn decode_strip(
     h: Header,
     p: &Params,
-    block: usize,
     data: &[u8],
     out: &mut [u16],
     width: usize,
-    cfa: &crate::metadata::ColorFilterArray,
+    map: &[Vec<usize>],
 ) -> Result<()> {
     let mut b = Block::new(p, data)?;
     b.zero();
-    let bw = if block + 1 < h.blocks {
-        h.block_size
-    } else {
-        width - block * h.block_size
-    };
-    for line in 0..h.total_lines {
+    for (line, group) in out.chunks_exact_mut(6 * width).enumerate() {
         let mut counters = [0usize; 3];
         for row in 0..6 {
             let colors = if row % 2 == 0 {
@@ -385,29 +417,15 @@ fn decode_strip(
                 }
             }
         }
-        let y0 = line * 6;
-        for yy in 0..6 {
-            for x in 0..bw {
-                let col = if h.kind == 16 {
-                    (((x * 2 / 3) & !1) | ((x % 3) & 1)) + ((x % 3) / 2)
-                } else {
-                    x / 2
-                };
-                let color = cfa.color_at(x as i32, yy as i32)?;
-                let r = match color {
-                    CfaColor::Red => 2 + yy / 2,
-                    CfaColor::Green => 7 + yy,
-                    CfaColor::Blue => 15 + yy / 2,
-                    _ => return Err(bad("Invalid CFA color")),
-                };
-                out[(y0 + yy) * width + block * h.block_size + x] = b.at(r, col + 1) as u16;
+        for (row, indices) in group.chunks_exact_mut(width).zip(map) {
+            for (sample, &index) in row.iter_mut().zip(indices) {
+                *sample = b.lines[index];
             }
         }
         if line + 1 < h.total_lines {
             for (start, count) in [(0, 5), (5, 8), (13, 5)] {
                 let w = p.line_width + 2;
-                let copy = b.lines[(start + count - 2) * w..(start + count) * w].to_vec();
-                b.lines[start * w..(start + 2) * w].copy_from_slice(&copy);
+                b.lines.copy_within((start + count - 2) * w..(start + count) * w, start * w);
             }
             let w = p.line_width + 2;
             for r in [2, 7, 15] {

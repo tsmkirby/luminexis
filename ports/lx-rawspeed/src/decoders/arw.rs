@@ -279,7 +279,7 @@ fn arw2(image: &mut RawImage, input: &[u8], lookup: Option<&TableLookup>) -> Res
         return Err(Error::io("Buffer overflow read in ByteStream"));
     }
     let stride = image.pitch() / size_of::<u16>();
-    let rows_per_worker = h.div_ceil(sony_workers(h));
+    let rows_per_worker = h.div_ceil(super::worker_count(h));
     let samples = image.u16_storage_mut()?;
     let decode_rows = |source: &[u8], dest: &mut [u16]| -> Result<()> {
         for (row, out) in source.chunks_exact(w).zip(dest.chunks_exact_mut(stride)) {
@@ -303,48 +303,39 @@ fn arw2(image: &mut RawImage, input: &[u8], lookup: Option<&TableLookup>) -> Res
     })
 }
 
-fn sony_workers(rows: usize) -> usize {
-    std::env::var("OMP_NUM_THREADS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, rows)
-}
-
 fn decode_arw2_row(row: &[u8], out: &mut [u16], lookup: Option<&TableLookup>) -> Result<()> {
-    let mut bits = BitPump::new(row, BitOrder::Lsb)?;
-    let mut random = bits.peek(24)?;
-    let mut col = 0;
-    while col < out.len() {
-        let max = bits.get(11)? as usize;
-        let min = bits.get(11)? as usize;
-        let imax = bits.get(4)? as usize;
-        let imin = bits.get(4)? as usize;
-        if imax == imin {
-            return Err(decoder_error(
-                "ARW2 invariant failed, same pixel is both min and max",
-            ));
+    let mut packets = row.as_chunks::<16>().0.iter();
+    let mut random = u32::from_le_bytes([row[0], row[1], row[2], 0]);
+    for pairs in out.chunks_exact_mut(32) {
+        let pairs = pairs.as_chunks_mut::<2>().0;
+        for (lane, packet) in packets.by_ref().take(2).enumerate() {
+            // The 30-bit header and fourteen 7-bit deltas fill this packet exactly.
+            let word = u128::from_le_bytes(*packet);
+            let max = (word & 0x7ff) as u16;
+            let min = ((word >> 11) & 0x7ff) as u16;
+            let imax = ((word >> 22) & 15) as usize;
+            let imin = ((word >> 26) & 15) as usize;
+            if imax == imin {
+                return Err(decoder_error(
+                    "ARW2 invariant failed, same pixel is both min and max",
+                ));
+            }
+            let shift = (u16::BITS - max.saturating_sub(min).leading_zeros()).saturating_sub(7);
+            let mut deltas = word >> 30;
+            for (i, pair) in pairs.iter_mut().enumerate() {
+                let p = if i == imax {
+                    max
+                } else if i == imin {
+                    min
+                } else {
+                    let delta = (deltas & 127) as u16;
+                    deltas >>= 7;
+                    ((delta << shift) + min).min(0x7ff)
+                };
+                let value = p << 1;
+                pair[lane] = lookup.map_or(value, |table| table.lookup(value, &mut random));
+            }
         }
-        let mut sh = 0;
-        while sh < 4 && (0x80usize << sh) <= max.saturating_sub(min) {
-            sh += 1;
-        }
-        for i in 0..16 {
-            let p = if i == imax {
-                max
-            } else if i == imin {
-                min
-            } else {
-                ((bits.get(7)? as usize) << sh)
-                    .saturating_add(min)
-                    .min(0x7ff)
-            };
-            let value = (p << 1) as u16;
-            out[col + i * 2] = lookup.map_or(value, |table| table.lookup(value, &mut random));
-        }
-        // RawSpeed alternates 16-pixel groups: one group fills even
-        // columns, the next fills odd columns, then advances 32 pixels.
-        col += if col & 1 != 0 { 31 } else { 1 };
     }
     Ok(())
 }
@@ -754,7 +745,7 @@ fn decode_ljpeg(state: &mut DecoderState, file: Buffer<'_>, raw: &TiffIfd<'_>) -
         }
         Ok(())
     };
-    let workers = sony_workers(ny as usize);
+    let workers = super::worker_count(ny as usize);
     if workers == 1 {
         decode_tiles(image, &tiles)?;
     } else {

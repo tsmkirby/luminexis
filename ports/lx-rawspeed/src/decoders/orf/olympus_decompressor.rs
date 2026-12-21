@@ -19,28 +19,30 @@ struct DifferenceDecoder {
 
 impl DifferenceDecoder {
     fn difference(&mut self, bits: &mut BitPump<'_>) -> Result<i32> {
-        bits.fill(32)?;
+        bits.fill_32()?;
         // Large magnitudes reset small_count, so widths above 14 always lose
         // two bits here. The escape always has a positive high-bit count.
         let bias = if self.small_count < 3 { 2 } else { 0 };
         let active = u16::BITS - (self.magnitude as u16).leading_zeros();
         let low_count = (active as i32 - bias).max(2 + bias) as u8;
 
-        let prefix = bits.peek_no_fill(15)?;
+        let prefix = bits.peek_filled_msb(15);
         let sign = -((prefix >> 14) as i32);
         let low = ((prefix >> 12) & 3) as i32;
         let zeros = ((prefix & 4095) as u16).leading_zeros() as u8 - 4;
         let high = if zeros != 12 {
-            bits.skip_no_fill(zeros + 4)?;
+            bits.skip_filled_msb(zeros + 4);
             u32::from(zeros)
         } else {
-            bits.skip_no_fill(15)?;
+            bits.skip_filled_msb(15);
             let high_count = 15 - low_count;
-            let high = bits.peek_no_fill(high_count)?;
-            bits.skip_no_fill(1 + high_count)?;
+            let high = bits.peek_filled_msb(high_count);
+            bits.skip_filled_msb(1 + high_count);
             high
         };
-        self.magnitude = ((high << low_count) | bits.get_no_fill(low_count)?) as i32;
+        let remainder = bits.peek_filled_msb(low_count);
+        bits.skip_filled_msb(low_count);
+        self.magnitude = ((high << low_count) | remainder) as i32;
         let diff = (self.magnitude ^ sign) + self.correction;
         self.correction = (diff * 3 + self.correction) >> 5;
         self.small_count = if self.magnitude > 16 {

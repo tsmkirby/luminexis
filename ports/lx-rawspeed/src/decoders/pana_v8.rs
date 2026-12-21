@@ -389,7 +389,7 @@ pub(super) fn decode(image: &mut RawImage, file: Buffer<'_>, raw: &TiffIfd<'_>) 
     let pitch = image.pitch() / 2;
     let output = image.u16_storage_mut()?;
     let prediction = [red, green, green, blue];
-    let workers = super::pana_bits::worker_count(tiles.len());
+    let workers = crate::decoders::worker_count(tiles.len());
     let errors = if workers > 1 {
         decompress_parallel(output, pitch, &tiles, &strips, &lookup, prediction, workers)
     } else {

@@ -142,6 +142,7 @@ impl<'a> BitPump<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn fill(&mut self, count: u8) -> Result<()> {
         if !(1..=32).contains(&count) {
             return Err(Error::io("Invalid bit width"));
@@ -149,6 +150,18 @@ impl<'a> BitPump<'a> {
         if self.cache.fill >= count {
             return Ok(());
         }
+        self.refill()
+    }
+
+    #[inline]
+    pub(crate) fn fill_32(&mut self) -> Result<()> {
+        if self.cache.fill >= 32 {
+            return Ok(());
+        }
+        self.refill()
+    }
+
+    fn refill(&mut self) -> Result<()> {
         if self.position
             > self
                 .input
@@ -170,6 +183,41 @@ impl<'a> BitPump<'a> {
         self.cache.push(self.order, bits, 32);
         self.position += 4;
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn peek_filled_msb(&self, count: u8) -> u32 {
+        debug_assert!(self.order != BitOrder::Lsb && (1..=32).contains(&count));
+        debug_assert!(count <= self.cache.fill);
+        let bits = self.cache.bits >> (self.cache.fill - count);
+        bits as u32 & (u32::MAX >> (32 - count))
+    }
+
+    #[inline]
+    pub(crate) fn skip_filled_msb(&mut self, count: u8) {
+        debug_assert!(self.order != BitOrder::Lsb && count <= self.cache.fill);
+        self.cache.fill -= count;
+    }
+
+    #[inline]
+    pub(crate) fn get_filled_msb(&mut self, count: u8) -> u32 {
+        let bits = self.peek_filled_msb(count);
+        self.skip_filled_msb(count);
+        bits
+    }
+
+    pub(crate) fn read_msb_unary(&mut self) -> Result<i32> {
+        let mut zeros = 0;
+        loop {
+            self.fill_32()?;
+            let leading = self.peek_filled_msb(32).leading_zeros() as u8;
+            zeros += i32::from(leading);
+            if leading < 32 {
+                self.skip_filled_msb(leading + 1);
+                return Ok(zeros);
+            }
+            self.skip_filled_msb(32);
+        }
     }
 
     fn fill_jpeg(&mut self) {
@@ -216,6 +264,7 @@ impl<'a> BitPump<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn get_no_fill(&mut self, count: u8) -> Result<u32> {
         let bits = self.peek_no_fill(count)?;
         self.cache.skip(self.order, count);
@@ -227,6 +276,7 @@ impl<'a> BitPump<'a> {
         self.peek_no_fill(count)
     }
 
+    #[inline]
     pub fn get(&mut self, count: u8) -> Result<u32> {
         self.fill(count)?;
         self.get_no_fill(count)

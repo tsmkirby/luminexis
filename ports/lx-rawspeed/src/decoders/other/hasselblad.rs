@@ -38,8 +38,8 @@ pub(super) fn decode(data: Buffer<'_>, image: &mut RawImage) -> Result<()> {
                 let mut second = initial;
                 let row = image.u16_row_mut(y, false)?;
                 for pair in row[..width].as_chunks_mut::<2>().0 {
-                    let first_len = table.decode(&mut pump)?;
-                    let second_len = table.decode(&mut pump)?;
+                    let first_len = table.decode_msb(&mut pump)?;
+                    let second_len = table.decode_msb(&mut pump)?;
                     first += difference(&mut pump, first_len)?;
                     second += difference(&mut pump, second_len)?;
                     *pair = [first as u16, second as u16];
