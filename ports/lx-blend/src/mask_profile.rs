@@ -14,6 +14,11 @@ impl<'a> InputCurve<'a> {
         (lut.len() >= 2 && lut[0] >= 0.0).then_some(Self { lut, unbounded })
     }
 
+    /// LUT and unbounded extrapolation coefficients for a device-side evaluator.
+    pub fn coefficients(self) -> (&'a [f32], [f32; 3]) {
+        (self.lut, self.unbounded)
+    }
+
     fn apply(self, value: f32) -> f32 {
         if value >= 1.0 {
             let [scale, amplitude, power] = self.unbounded;
@@ -46,6 +51,16 @@ impl<'a> MaskProfile<'a> {
             matrix_d65,
             curves,
         }
+    }
+
+    /// Original matrix Y row and input curves used to select gray.
+    pub fn luminance_coefficients(&self) -> ([f32; 3], [Option<InputCurve<'a>>; 3]) {
+        (self.matrix_d50[1], self.curves)
+    }
+
+    /// Adapted matrix used by the scene perceptual mask channels.
+    pub fn xyz_d65_matrix(&self) -> [[f32; 3]; 3] {
+        self.matrix_d65
     }
 
     fn linearize(&self, rgb: [f32; 3]) -> [f32; 3] {

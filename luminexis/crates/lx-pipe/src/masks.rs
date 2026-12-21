@@ -6,6 +6,8 @@ use std::sync::Arc;
 use lx_blend::drawn::PointTransform;
 use lx_blend::{BlendError, MaskPlane, Roi};
 
+pub mod history;
+
 /// The committed geometry, with the full buffer metadata used by its point hook.
 pub enum MaskGeometry<'a> {
     None,

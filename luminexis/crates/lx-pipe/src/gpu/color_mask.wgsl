@@ -29,6 +29,50 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> weights: array<f32>;
 @group(0) @binding(5) var<storage, read> ranges: array<f32>;
 @group(0) @binding(6) var<storage, read_write> output_image: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> display_profile: array<f32>;
+
+@compute @workgroup_size(16)
+fn mask_blur(@builtin(global_invocation_id) id: vec3<u32>) {
+    let vertical = params.flags == 0u;
+    let lines = select(params.extent.y, params.extent.x, vertical);
+    if id.x >= lines {
+        return;
+    }
+    let length = select(params.extent.x, params.extent.y, vertical);
+    let step = select(1u, params.extent.x, vertical);
+    let start = select(id.x * params.extent.x, id.x, vertical);
+    let a0 = ranges[0];
+    let a1 = ranges[1];
+    let a2 = ranges[2];
+    let a3 = ranges[3];
+    let b1 = ranges[4];
+    let b2 = ranges[5];
+    var previous_sample = clamp(input_mask[start], 0.0, 1.0);
+    var previous = previous_sample * ranges[6];
+    var older = previous;
+    for (var i = 0u; i < length; i += 1u) {
+        let index = start + i * step;
+        let sample = clamp(input_mask[index], 0.0, 1.0);
+        let value = (a0 * sample + a1 * previous_sample) - b1 * previous - b2 * older;
+        weights[index] = value;
+        previous_sample = sample;
+        older = previous;
+        previous = value;
+    }
+    var next_sample = clamp(input_mask[start + (length - 1u) * step], 0.0, 1.0);
+    var later_sample = next_sample;
+    var next = next_sample * ranges[7];
+    var later = next;
+    for (var i = length; i > 0u; i -= 1u) {
+        let index = start + (i - 1u) * step;
+        let value = (a2 * next_sample + a3 * later_sample) - b1 * next - b2 * later;
+        weights[index] += value;
+        later_sample = next_sample;
+        next_sample = clamp(input_mask[index], 0.0, 1.0);
+        later = next;
+        next = value;
+    }
+}
 
 fn factor(slot: u32, value: f32) -> f32 {
     let base = slot * 6u;
@@ -133,6 +177,151 @@ fn lab_mask(@builtin(global_invocation_id) id: vec3<u32>) {
     weights[index] = params.opacity * select(combined, 1.0 - combined, inclusive != invert);
 }
 
+fn linearize(value: f32, channel: u32, round_steps: bool) -> f32 {
+    let length = bitcast<u32>(display_profile[3u + channel]);
+    if length < 2u {
+        return value;
+    }
+    if value >= 1.0 {
+        let i = 6u + 3u * channel;
+        if round_steps {
+            return mask_mul(display_profile[i + 1u], mask_pow(mask_mul(value, display_profile[i]), display_profile[i + 2u]));
+        }
+        return display_profile[i + 1u] * pow(value * display_profile[i], display_profile[i + 2u]);
+    }
+    var start = 25u;
+    for (var i = 0u; i < channel; i += 1u) {
+        start += bitcast<u32>(display_profile[3u + i]);
+    }
+    let last = length - 1u;
+    let x = clamp(value * f32(last), 0.0, f32(last));
+    let i = min(u32(x), last - 1u);
+    if round_steps {
+        let a = mask_mul(display_profile[start + i], mask_add(mask_sub(1.0, x), f32(i)));
+        let b = mask_mul(display_profile[start + i + 1u], mask_sub(x, f32(i)));
+        return mask_add(a, b);
+    }
+    return display_profile[start + i] * ((1.0 - x) + f32(i))
+        + display_profile[start + i + 1u] * (x - f32(i));
+}
+
+fn rgb_hsl(rgb: vec3<f32>) -> vec3<f32> {
+    let low = min(min(rgb.x, rgb.y), rgb.z);
+    let high = max(max(rgb.x, rgb.y), rgb.z);
+    let span = high - low;
+    let sum = high + low;
+    if abs(high) <= 1e-6 || abs(span) <= 1e-6 {
+        return vec3<f32>(0.0, 0.0, sum * 0.5);
+    }
+    let saturation = span / select(2.0 - sum, sum, sum * 0.5 < 0.5);
+    var hue: f32;
+    if high == rgb.x {
+        hue = (rgb.y - rgb.z) / span;
+    } else if high == rgb.y {
+        hue = 2.0 + (rgb.z - rgb.x) / span;
+    } else {
+        hue = 4.0 + (rgb.x - rgb.y) / span;
+    }
+    hue *= 1.0 / 6.0;
+    return vec3<f32>(hue - floor(hue), saturation, sum * 0.5);
+}
+
+fn pq(value: f32) -> f32 {
+    let v = mask_pow(max(mask_mul(value, 0.0001), 0.0), 0.159301758);
+    let numerator = mask_add(0.8359375, mask_mul(18.8515625, v));
+    let denominator = mask_add(1.0, mask_mul(18.6875, v));
+    return mask_pow(mask_div(numerator, denominator), 134.034375);
+}
+
+fn mask_dot(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return mask_add(mask_add(mask_mul(a.x, b.x), mask_mul(a.y, b.y)), mask_mul(a.z, b.z));
+}
+
+fn scene_channels(rgb: vec3<f32>) -> vec3<f32> {
+    let rgb_linear = vec3<f32>(linearize(rgb.x, 0u, true), linearize(rgb.y, 1u, true), linearize(rgb.z, 2u, true));
+    var xyz: vec3<f32>;
+    for (var i = 0u; i < 3u; i += 1u) {
+        let at = 16u + i * 3u;
+        xyz[i] = mask_dot(vec3<f32>(display_profile[at], display_profile[at + 1u], display_profile[at + 2u]), rgb_linear);
+    }
+    let x = mask_sub(mask_mul(1.15, xyz.x), mask_mul(1.15f - 1.0f, xyz.z));
+    let y = mask_sub(mask_mul(0.66, xyz.y), mask_mul(0.66f - 1.0f, xyz.x));
+    let adjusted = vec3<f32>(x, y, xyz.z);
+    let l = pq(mask_dot(vec3<f32>(0.41478972, 0.57999900, 0.01464800), adjusted));
+    let m = pq(mask_dot(vec3<f32>(-0.2015100, 1.1206490, 0.0531008), adjusted));
+    let s = pq(mask_dot(vec3<f32>(-0.0166008, 0.2648000, 0.6684799), adjusted));
+    let lms = vec3<f32>(l, m, s);
+    let i = mask_dot(vec3<f32>(0.5, 0.5, 0.0), lms);
+    let a = mask_dot(vec3<f32>(3.524000, -4.066708, 0.542708), lms);
+    let b = mask_dot(vec3<f32>(0.199076, 1.096799, -1.295875), lms);
+    let j = max(mask_sub(mask_div(mask_mul(1.0f - 0.56f, i), mask_sub(1.0, mask_mul(0.56, i))), 1.6295499532821566e-11), 0.0);
+    let hue = select(lab_hue(a, b), select(0.0, 0.5, a < 0.0), b == 0.0);
+    return vec3<f32>(j, length(vec2<f32>(a, b)), hue);
+}
+
+fn rgb_factors(rgb: vec3<f32>, offset: u32, incoming: f32, scene: bool) -> f32 {
+    let slots = params.active_channels >> offset;
+    var result = incoming;
+    if (slots & 1u) != 0u {
+        let red = linearize(rgb.x, 0u, scene) * display_profile[0];
+        let green = linearize(rgb.y, 1u, scene) * display_profile[1];
+        let blue = linearize(rgb.z, 2u, scene) * display_profile[2];
+        result *= factor(offset, (red + green) + blue);
+    }
+    for (var i = 0u; i < 3u; i += 1u) {
+        if (slots & (2u << i)) != 0u {
+            result *= factor(offset + i + 1u, rgb[i]);
+        }
+    }
+    if (slots & 0x700u) != 0u {
+        var perceptual: vec3<f32>;
+        if scene {
+            perceptual = scene_channels(rgb);
+        } else {
+            perceptual = rgb_hsl(rgb);
+        }
+        result = (result * factor(offset + 8u, perceptual.x))
+            * (factor(offset + 9u, perceptual.y) * factor(offset + 10u, perceptual.z));
+    }
+    return result;
+}
+
+@compute @workgroup_size(16, 8)
+fn rgb_mask(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) {
+        return;
+    }
+    let index = id.y * params.extent.x + id.x;
+    let conditional = (params.flags & 1u) != 0u;
+    let inclusive = (params.flags & 2u) != 0u;
+    let invert = (params.flags & 4u) != 0u;
+    let scene = (params.flags & 8u) != 0u;
+    let cancels = (params.polarities & ~params.active_channels) != 0u;
+    let shape = input_mask[index];
+    if !conditional || (params.active_channels == 0u && !cancels) {
+        weights[index] = params.opacity * select(shape, 1.0 - shape, invert);
+        return;
+    }
+    if cancels {
+        weights[index] = select(0.0, params.opacity, inclusive != invert);
+        return;
+    }
+    if scene && display_profile[15] == 0.0 {
+        weights[index] = shape;
+        return;
+    }
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[id.y * params.output_stride + id.x];
+    let selected = rgb_factors(dst.xyz, 4u, rgb_factors(src.xyz, 0u, 1.0, scene), scene);
+    let drawn = select(shape, 1.0 - shape, inclusive);
+    if inclusive && invert {
+        weights[index] = (params.opacity * selected) * drawn;
+    } else {
+        let combined = drawn * selected;
+        weights[index] = params.opacity * select(combined, 1.0 - combined, inclusive != invert);
+    }
+}
+
 @compute @workgroup_size(16, 8)
 fn scene_normal(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.extent) {
@@ -147,6 +336,54 @@ fn scene_normal(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = select(dst.xyz, src.xyz, reverse);
     let alpha = select(weight, src.w, (params.flags & 2u) != 0u);
     output_image[index] = vec4<f32>(a * (1.0 - weight) + b * weight, alpha);
+}
+
+fn rgb_norm(rgb: vec3<f32>) -> f32 {
+    let squared = rgb * rgb;
+    return max(sqrt((squared.x + squared.y) + squared.z), 1e-6);
+}
+
+@compute @workgroup_size(16, 8)
+fn scene_blend(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) {
+        return;
+    }
+    let index = id.y * params.output_stride + id.x;
+    let weight = input_mask[id.y * params.extent.x + id.x];
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[index];
+    let reverse = (params.flags & 0x80000000u) != 0u;
+    let first = select(src, dst, reverse);
+    let a = first.xyz;
+    let b = select(dst.xyz, src.xyz, reverse);
+    let p = params.exposure_scale;
+    let base = a * (1.0 - weight);
+    var color: vec3<f32>;
+    let mode = params.flags & 0xffu;
+    switch mode {
+        case 4u: { color = base + ((a * b) * p) * weight; }
+        case 5u: { color = base + (0.5 * (a + b)) * weight; }
+        case 6u: { color = base + (a + p * b) * weight; }
+        case 7u: { color = base + max(a - p * b, vec3<f32>(0.0)) * weight; }
+        case 8u, 0x17u: { color = base + abs(a - b) * weight; }
+        case 0x10u: { color = base + ((a * rgb_norm(b)) / rgb_norm(a)) * weight; }
+        case 0x11u: { color = base + ((b * rgb_norm(a)) / rgb_norm(b)) * weight; }
+        case 0x21u, 0x22u, 0x23u: {
+            let channel = mode - 0x21u;
+            color = a;
+            color[channel] = base[channel] + (p * b[channel]) * weight;
+        }
+        case 0x25u: { color = base + max(b - p * a, vec3<f32>(0.0)) * weight; }
+        case 0x26u: { color = base + (a / max(b * p, vec3<f32>(1e-6))) * weight; }
+        case 0x27u: { color = base + (b / max(a * p, vec3<f32>(1e-6))) * weight; }
+        case 0x28u: { color = base + sqrt(max(a * b, vec3<f32>(0.0))) * weight; }
+        case 0x29u: {
+            let floor = vec3<f32>(5e-7);
+            color = base + ((2.0 * a * b) / (max(a, floor) + max(b, floor))) * weight;
+        }
+        default: { color = base + b * weight; }
+    }
+    output_image[index] = vec4<f32>(color, select(weight, first.w, params.active_channels != 0u));
 }
 
 @compute @workgroup_size(16, 8)
