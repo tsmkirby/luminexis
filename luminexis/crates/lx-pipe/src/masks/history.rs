@@ -24,6 +24,7 @@ pub enum HistoryMaskError {
     UnsupportedForm { id: i32, kind: u32, version: i32 },
     Drawn { id: i32, source: RasterError },
     UnsupportedColorSpace(i32),
+    StageOrder,
 }
 
 impl std::fmt::Display for HistoryMaskError {
@@ -62,6 +63,13 @@ pub struct HistoryMasks<'a> {
     forms: Forms<'a>,
 }
 
+/// Colorspace needed after the module processes its native input.
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryBlendSpace {
+    Raw,
+    Color(ColorSpace),
+}
+
 /// Live module buffers must already be in the history-selected blend space.
 pub struct BlendStage<'a> {
     pub input: &'a [f32],
@@ -75,6 +83,8 @@ pub struct BlendStage<'a> {
 
 impl<'a> HistoryMasks<'a> {
     /// Bind each native stage to its darktable operation and multi-instance priority.
+    /// Include upstream geometry stages even if they do not blend. The native
+    /// scheduler processes these instances in the same order for this tile.
     pub fn new(
         history: &'a History,
         image_size: [u32; 2],
@@ -86,7 +96,14 @@ impl<'a> HistoryMasks<'a> {
         }
         let raster = MaskRender::new(stages)?;
         let mut bindings = HashMap::with_capacity(stages.len());
+        let mut previous = None;
         for (stage, instance) in stages.iter().zip(instances) {
+            if let Some(position) = history.order().position(instance) {
+                if previous.is_some_and(|previous| position < previous) {
+                    return Err(HistoryMaskError::StageOrder);
+                }
+                previous = Some(position);
+            }
             let effective = history
                 .effective(instance)
                 .map_err(HistoryMaskError::History)?;
@@ -112,6 +129,32 @@ impl<'a> HistoryMasks<'a> {
         })
     }
 
+    /// Query whether both module buffers need conversion before [Self::apply].
+    /// A stage that does not blend returns None.
+    pub fn blend_space(
+        &self,
+        instance: &Instance,
+    ) -> Result<Option<HistoryBlendSpace>, HistoryMaskError> {
+        self.bindings
+            .get(instance)
+            .ok_or(MaskTransportError::UnknownInstance)?
+            .blend_space()
+    }
+
+    /// Run one scheduled module, then blend against its preserved input.
+    /// The scheduler resolves enablement. Use this when the module already
+    /// processes in its blend space, or call [Self::apply] after conversion.
+    pub fn process(
+        &mut self,
+        instance: &Instance,
+        buffers: BlendStage<'_>,
+        process: impl FnOnce(&[f32], &mut [f32]),
+    ) -> Result<bool, HistoryMaskError> {
+        self.blend_space(instance)?;
+        process(buffers.input, buffers.output);
+        self.apply(instance, buffers)
+    }
+
     /// Blend a freshly processed stage and publish its final weights for subsequent stages.
     pub fn apply(
         &mut self,
@@ -123,15 +166,10 @@ impl<'a> HistoryMasks<'a> {
             .get(instance)
             .ok_or(MaskTransportError::UnknownInstance)?;
         let p = &binding.params;
-        if !binding.active || p.mask_mode & BlendParams::UNIFORM == 0 {
-            return Ok(false);
-        }
-        let space = match p.space {
-            1 => None,
-            2 => Some(ColorSpace::Lab),
-            3 => Some(ColorSpace::DisplayRgb),
-            4 => Some(ColorSpace::SceneRgb),
-            other => return Err(HistoryMaskError::UnsupportedColorSpace(other)),
+        let space = match binding.blend_space()? {
+            None => return Ok(false),
+            Some(HistoryBlendSpace::Raw) => None,
+            Some(HistoryBlendSpace::Color(space)) => Some(space),
         };
         let ro = binding.output;
         let ri = binding.input;
@@ -299,6 +337,25 @@ impl<'a> HistoryMasks<'a> {
             Arc::from(plane.weights()),
         )?;
         Ok(())
+    }
+}
+
+impl Binding {
+    fn blend_space(&self) -> Result<Option<HistoryBlendSpace>, HistoryMaskError> {
+        if !self.active
+            || self.params.mask_mode & BlendParams::UNIFORM == 0
+            || !self.input.contains(self.output)
+        {
+            return Ok(None);
+        }
+        let space = match self.params.space {
+            1 => HistoryBlendSpace::Raw,
+            2 => HistoryBlendSpace::Color(ColorSpace::Lab),
+            3 => HistoryBlendSpace::Color(ColorSpace::DisplayRgb),
+            4 => HistoryBlendSpace::Color(ColorSpace::SceneRgb),
+            other => return Err(HistoryMaskError::UnsupportedColorSpace(other)),
+        };
+        Ok(Some(space))
     }
 }
 
@@ -479,4 +536,141 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 fn float(bytes: &[u8], offset: usize) -> f32 {
     f32::from_bits(word(bytes, offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::masks::MaskGeometry;
+    use lx_history::{ImageMetadata, ImportedHistory, ImportedRow, IopOrder, LoadOptions};
+
+    #[test]
+    fn graph_blends_exposure_before_color_balance_and_reuses_its_raster() {
+        let image = ImageMetadata::default();
+        let defaults = History::load(image.clone(), LoadOptions::default()).unwrap();
+        let exposure = Instance::base("exposure");
+        let color = Instance::base("colorbalancergb");
+        let row = |instance: &Instance, raster_consumer: bool| {
+            let default = defaults.defaults(instance).unwrap();
+            let mut blend = default.blend;
+            let flags = BlendParams::UNIFORM
+                | if raster_consumer {
+                    BlendParams::RASTER
+                } else {
+                    0
+                };
+            blend[..4].copy_from_slice(&flags.to_le_bytes());
+            blend[16..20].copy_from_slice(&50.0f32.to_le_bytes());
+            if raster_consumer {
+                blend[388..396].copy_from_slice(b"exposure");
+                blend[396..420].fill(0);
+            }
+            ImportedRow {
+                instance: instance.clone(),
+                version: modules()[instance.operation.as_str()].version,
+                enabled: true,
+                params: default.params,
+                blend_version: 14,
+                blend,
+                instance_name: String::new(),
+                hand_edited: true,
+            }
+        };
+        let history = History::load_import(
+            image,
+            LoadOptions::default(),
+            ImportedHistory {
+                rows: vec![row(&color, true), row(&exposure, false)],
+                history_end: 2,
+                order: IopOrder::from_text("rawprepare,0,exposure,0,colorbalancergb,0,gamma,0")
+                    .unwrap(),
+                auto_presets_applied: true,
+                masks_history: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(history.import_issues().is_empty());
+        let ids = [exposure, color];
+        let roi = Roi {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            scale: 1.0,
+        };
+        let stages = std::array::from_fn::<_, 2, _>(|index| MaskStage {
+            instance: index as u64,
+            active: true,
+            writes_raster: true,
+            input: roi,
+            output: roi,
+            geometry: MaskGeometry::None,
+        });
+        assert!(matches!(
+            HistoryMasks::new(&history, [2, 1], &stages, &[ids[1].clone(), ids[0].clone()]),
+            Err(HistoryMaskError::StageOrder)
+        ));
+        let mut graph = HistoryMasks::new(&history, [2, 1], &stages, &ids).unwrap();
+        let input = [0.125, 0.25, 0.5, 0.0, 0.5, 0.25, 0.125, 0.0];
+        let mut exposed = [0.0; 8];
+        fn stage<'a>(input: &'a [f32], output: &'a mut [f32]) -> BlendStage<'a> {
+            BlendStage {
+                input,
+                output,
+                input_scale: 1.0,
+                scene: RgbMaskSpace::Scene(None),
+                display: RgbMaskSpace::Display(None),
+                details: None,
+            }
+        }
+        let exposure = lx_op_exposure::Data::from_committed(0.0, 1.0, 0.0, 0.0, false);
+        assert!(
+            graph
+                .process(&ids[0], stage(&input, &mut exposed), |src, dst| {
+                    lx_op_exposure::process(&exposure, src, 2, 4, dst)
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            exposed,
+            [0.1875, 0.375, 0.75, 0.5, 0.75, 0.375, 0.1875, 0.5]
+        );
+
+        let profile = lx_op_colorbalancergb::WorkProfile::linear_rec2020();
+        let params = lx_op_colorbalancergb::Params {
+            contrast: 0.25,
+            ..Default::default()
+        };
+        let mut actual = [0.0; 8];
+        assert!(
+            graph
+                .process(&ids[1], stage(&exposed, &mut actual), |src, dst| {
+                    dst.copy_from_slice(&lx_op_colorbalancergb::process(
+                        src, 2, 1, &params, &profile,
+                    ));
+                })
+                .unwrap()
+        );
+        let mut expected = lx_op_colorbalancergb::process(&exposed, 2, 1, &params, &profile);
+        lx_blend::scene::blend(
+            &exposed,
+            roi,
+            &mut expected,
+            roi,
+            MaskPlane::new(roi, &[0.25; 2]).unwrap(),
+            lx_blend::scene::Settings {
+                mode: BlendMode::NORMAL,
+                exposure: 0.0,
+                inherit_mask_display: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            actual.map(f32::to_bits).as_slice(),
+            expected
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
 }

@@ -450,3 +450,44 @@ fn circle_roi(@builtin(global_invocation_id) id: vec3<u32>) {
         + circle_weight(base + vec2<u32>(step, step)) * wx1;
     weights[index] = (upper * f32(step - offset.y) + lower * f32(offset.y)) / f32(step * step);
 }
+
+fn gradient_weight(index: u32) -> f32 {
+    let x = display_profile[2u * index];
+    let y = display_profile[2u * index + 1u];
+    let sine = ranges[0];
+    let cosine = ranges[1];
+    // The shipped grid rounds the products before translating the anchor.
+    // Fusing a product with the subtraction moves steep ramp boundaries.
+    let cx = mask_mul(cosine, x);
+    let sx = mask_mul(sine, x);
+    let cy = mask_mul(cosine, y);
+    let sy = mask_mul(sine, y);
+    let tangent = mask_mul(mask_add(mask_sub(cx, ranges[2]), sy), ranges[4]);
+    let normal = mask_mul(mask_sub(mask_sub(sx, ranges[3]), cy), ranges[4]);
+    let distance = mask_sub(normal, mask_mul(ranges[6], mask_mul(tangent, tangent)));
+    let cutoff = ranges[7];
+    if distance <= -cutoff { return 0.0; }
+    if distance >= cutoff { return 1.0; }
+    let lookup = distance * ranges[5];
+    let low = i32(lookup);
+    let high = i32(lookup + 1.0);
+    let zero = 8 + i32(params.active_channels);
+    return ranges[zero + low] * ((1.0 - lookup) + f32(low))
+        + ranges[zero + high] * (lookup - f32(low));
+}
+
+@compute @workgroup_size(16, 8)
+fn gradient_roi(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let step = params.circle_step;
+    let base = id.xy / step;
+    let offset = id.xy % step;
+    let i = base.y * params.input_stride + base.x;
+    let j = i + params.input_stride;
+    let left = f32(step - offset.x);
+    let right = f32(offset.x);
+    let top = gradient_weight(i) * left + gradient_weight(i + 1u) * right;
+    let bottom = gradient_weight(j) * left + gradient_weight(j + 1u) * right;
+    weights[id.y * params.extent.x + id.x] =
+        (top * f32(step - offset.y) + bottom * f32(offset.y)) * (1.0 / f32(step * step));
+}

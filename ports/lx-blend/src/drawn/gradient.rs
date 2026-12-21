@@ -3,7 +3,7 @@
 
 use super::{
     PointTransform, RasterError,
-    grid::{bounds, roi_step, sample_grid, validate_plane},
+    grid::{bounds, grid_points, roi_step, sample_grid, valid_roi, validate_plane},
 };
 use crate::Roi;
 
@@ -21,7 +21,50 @@ pub struct Gradient {
     pub sigmoidal: bool,
 }
 
+/// The native point-transform and ramp preparation shared with GPU producers.
+pub struct GradientGrid {
+    pub step: usize,
+    pub columns: usize,
+    pub points: Vec<[f32; 2]>,
+    pub ramp: GradientRamp,
+}
+
+pub struct GradientRamp {
+    pub sin: f32,
+    pub cos: f32,
+    pub offset: [f32; 2],
+    pub inverse_diagonal: f32,
+    pub diagonal: f32,
+    pub curvature: f32,
+    pub cutoff: f32,
+    pub lut_zero: i32,
+    pub lut: Vec<f32>,
+}
+
 impl Gradient {
+    /// Prepare the backtransformed ROI grid and the shipped linear/erf ramp.
+    pub fn prepare_roi(
+        self,
+        image_size: [u32; 2],
+        roi: Roi,
+        transform: &impl PointTransform,
+    ) -> Result<GradientGrid, RasterError> {
+        if !valid_roi(roi) || roi.width == 0 || roi.height == 0 {
+            return Err(RasterError::InvalidGeometry);
+        }
+        let step = roi_step(roi.scale);
+        let right = roi.width.div_ceil(step);
+        let bottom = roi.height.div_ceil(step);
+        let ramp = self.prepare_ramp(image_size)?;
+        let points = grid_points(roi, transform, step, [0, 0], [right, bottom])?;
+        Ok(GradientGrid {
+            step,
+            columns: right + 1,
+            points,
+            ramp,
+        })
+    }
+
     /// Render the full gradient at its unscaled stage registration.
     pub fn rasterize(
         self,
@@ -67,9 +110,25 @@ impl Gradient {
         grid: usize,
     ) -> Result<(), RasterError> {
         validate_plane(roi, output)?;
-        let [w, h] = image_size.map(|size| size as f32);
-        if w == 0.0
-            || h == 0.0
+        if output.is_empty() {
+            self.validate(image_size)?;
+            return Ok(());
+        }
+        let ramp = self.prepare_ramp(image_size)?;
+        sample_grid(
+            roi,
+            transform,
+            output,
+            grid,
+            [0, 0],
+            [roi.width.div_ceil(grid), roi.height.div_ceil(grid)],
+            |point| ramp.sample(point),
+        )
+    }
+
+    fn validate(self, [w, h]: [u32; 2]) -> Result<(), RasterError> {
+        if w == 0
+            || h == 0
             || !self.anchor.into_iter().all(f32::is_finite)
             || !self.rotation_degrees.is_finite()
             || !self.compression.is_finite()
@@ -77,9 +136,12 @@ impl Gradient {
         {
             return Err(RasterError::InvalidGeometry);
         }
-        if output.is_empty() {
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    fn prepare_ramp(self, image_size: [u32; 2]) -> Result<GradientRamp, RasterError> {
+        self.validate(image_size)?;
+        let [w, h] = image_size.map(|size| size as f32);
         let diagonal = w.hypot(h);
         let scale = 1.0 / diagonal;
         let compression = self.compression.max(0.001);
@@ -112,31 +174,38 @@ impl Gradient {
         let [ax, ay] = [self.anchor[0] * w, self.anchor[1] * h];
         let offset_x = cos * ax + sin * ay;
         let offset_y = sin * ax - cos * ay;
-        let sample = |[x, y]: [f32; 2]| {
-            let tangent = ((cos * x - offset_x) + sin * y) * scale;
-            let normal = ((sin * x - offset_y) - cos * y) * scale;
-            let distance = normal - self.curvature * (tangent * tangent);
-            if distance <= -cutoff {
-                return 0.0;
-            }
-            if distance >= cutoff {
-                return 1.0;
-            }
-            let index = distance * diagonal;
-            let low = index as i32;
-            let high = (index + 1.0) as i32;
-            let fraction = index - low as f32;
-            let complement = (1.0 - index) + low as f32;
-            lut[(lut_max + low) as usize] * complement + lut[(lut_max + high) as usize] * fraction
-        };
-        sample_grid(
-            roi,
-            transform,
-            output,
-            grid,
-            [0, 0],
-            [roi.width.div_ceil(grid), roi.height.div_ceil(grid)],
-            sample,
-        )
+        Ok(GradientRamp {
+            sin,
+            cos,
+            offset: [offset_x, offset_y],
+            inverse_diagonal: scale,
+            diagonal,
+            curvature: self.curvature,
+            cutoff,
+            lut_zero: lut_max,
+            lut,
+        })
+    }
+}
+
+impl GradientRamp {
+    fn sample(&self, [x, y]: [f32; 2]) -> f32 {
+        let [offset_x, offset_y] = self.offset;
+        let tangent = ((self.cos * x - offset_x) + self.sin * y) * self.inverse_diagonal;
+        let normal = ((self.sin * x - offset_y) - self.cos * y) * self.inverse_diagonal;
+        let distance = normal - self.curvature * (tangent * tangent);
+        if distance <= -self.cutoff {
+            return 0.0;
+        }
+        if distance >= self.cutoff {
+            return 1.0;
+        }
+        let index = distance * self.diagonal;
+        let low = index as i32;
+        let high = (index + 1.0) as i32;
+        let fraction = index - low as f32;
+        let complement = (1.0 - index) + low as f32;
+        self.lut[(self.lut_zero + low) as usize] * complement
+            + self.lut[(self.lut_zero + high) as usize] * fraction
     }
 }
