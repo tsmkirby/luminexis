@@ -33,7 +33,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
 
-Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`); **P7-04** WP4 module inventory (Luna, `bf4`).
+Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`); **P7-04** WP4 inventory done (only `rotatepixels` missing from darktable's default stacks; its port **P7-04b** is running in `bf4`); **P5-30** mixer Auto engine (`mixerauto`); **P5-31** AI masks + AI denoise engines (`ai`; models downloaded and verified in `C:/Dev/LUMINEXIS_data/models`). WP3 camera data **done**.
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
