@@ -332,14 +332,23 @@ export component MainWindow inherits Window {
     property <bool> loupe-held;
     property <bool> loupe-latched;
     property <bool> loupe-key-down;
-    out property <bool> loupe-active: (root.loupe-held || root.loupe-latched) && photo-touch.on-photo
-        && (photo-touch.has-hover || root.gesture-live) && root.has-image && !root.library-mode
+    out property <bool> sharpening-dragging;
+    property <bool> loupe-has-sample;
+    property <float> loupe-last-x;
+    property <float> loupe-last-y;
+    property <float> loupe-last-px;
+    property <float> loupe-last-py;
+    changed has-image => { if (!root.has-image) { root.loupe-has-sample = false; root.sharpening-dragging = false; } }
+    out property <bool> loupe-active: (root.loupe-held || root.loupe-latched)
+        && ((photo-touch.on-photo && (photo-touch.has-hover || root.gesture-live))
+            || (root.sharpening-dragging && root.loupe-has-sample))
+        && root.has-image && !root.library-mode
         && !root.compare-open && !root.strip-open && !root.settings-open && !root.cmd-open && !root.split
         && root.river-preview-index < 0 && !root.harmony-previewing;
-    out property <float> loupe-pointer-x: photo-touch.mouse-x / 1px;
-    out property <float> loupe-pointer-y: photo-touch.mouse-y / 1px;
-    out property <float> loupe-photo-x: photo-touch.px;
-    out property <float> loupe-photo-y: photo-touch.py;
+    out property <float> loupe-pointer-x: root.sharpening-dragging ? root.loupe-last-x : photo-touch.mouse-x / 1px;
+    out property <float> loupe-pointer-y: root.sharpening-dragging ? root.loupe-last-y : photo-touch.mouse-y / 1px;
+    out property <float> loupe-photo-x: root.sharpening-dragging ? root.loupe-last-px : photo-touch.px;
+    out property <float> loupe-photo-y: root.sharpening-dragging ? root.loupe-last-py : photo-touch.py;
     out property <float> loupe-stage-w: canvas.width / 1px;
     out property <float> loupe-stage-h: canvas.height / 1px;
     in property <image> loupe-image;
@@ -596,6 +605,18 @@ export component MainWindow inherits Window {
     in property <string> zoom-text: "Fit";
     in property <string> latency-text;
     in property <[RowData]> rows;
+    in property <[RowData]> sharpening-rows;
+    in property <int> sharpening-changed;
+    in property <bool> sharpening-preview-visible;
+    in property <string> sharpening-summary: "Sharpening";
+    callback sharpening-live(int, float);
+    callback sharpening-commit(int, float);
+    callback sharpening-reset(int);
+    callback sharpening-typed(int, string);
+    callback sharpening-preview(int);
+    out property <[length]> sharpening-slider-x: [sharpen-amount.slider-x, sharpen-radius.slider-x, sharpen-detail.slider-x, sharpen-masking.slider-x];
+    out property <[length]> sharpening-slider-y: [sharpen-amount.slider-y, sharpen-radius.slider-y, sharpen-detail.slider-y, sharpen-masking.slider-y];
+    out property <[length]> sharpening-slider-w: [sharpen-amount.slider-w, sharpen-radius.slider-w, sharpen-detail.slider-w, sharpen-masking.slider-w];
     in property <string> preset-text: "As Shot";
     in property <bool> preset-changed;
     in property <[string]> preset-labels;
@@ -1074,7 +1095,7 @@ export component MainWindow inherits Window {
                             x: photo.x; y: photo.y; width: photo.width * root.split-point; height: photo.height; clip: true;
                             Image { width: photo.width; height: photo.height; source: root.before-image; image-fit: fill; }
                         }
-                        if !root.zoomed && root.clipping-on && !root.before-view && !root.compare-open: Image {
+                        if !root.zoomed && root.clipping-on && !root.sharpening-preview-visible && !root.before-view && !root.compare-open: Image {
                             x: photo.x; y: photo.y; width: photo.width; height: photo.height;
                             source: root.clipping-mask; image-fit: fill;
                         }
@@ -1128,6 +1149,11 @@ export component MainWindow inherits Window {
                             pointer-event(e) => {
                                 if (e.kind == PointerEventKind.move && (root.loupe-held || root.loupe-latched)) {
                                     root.loupe-update();
+                                }
+                                if (e.kind == PointerEventKind.move && self.on-photo) {
+                                    root.loupe-last-x = self.mouse-x / 1px; root.loupe-last-y = self.mouse-y / 1px;
+                                    root.loupe-last-px = self.px; root.loupe-last-py = self.py;
+                                    root.loupe-has-sample = true;
                                 }
                                 if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open) {
                                     if (self.on-photo && (!root.zoomed || root.zoom-ready)) {
@@ -1665,7 +1691,45 @@ export component MainWindow inherits Window {
                             move-panel(delta) => { root.panel-key-move(3, delta); }
                             drag-panel(phase, y) => { root.panel-drag(3, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
-                            label: "Detail"; summary: "Sharpening and noise reduction"; enabled: false; open: root.detail-open; reduce-motion: root.reduce-motion;
+                            label: "Detail"; summary: root.sharpening-summary; count: root.sharpening-changed;
+                            open: root.detail-open; reduce-motion: root.reduce-motion;
+                            activated => { root.detail-open = !root.detail-open; }
+                            sharpen-amount := CtlRow {
+                                idx: 0; d: root.sharpening-rows[0]; alt-preview: true; enabled: root.has-image;
+                                c-live(i, v) => { root.sharpening-live(i, v); }
+                                c-committed(i, v) => { root.sharpening-commit(i, v); }
+                                c-reset(i) => { root.sharpening-reset(i); }
+                                c-typed(i, t) => { root.sharpening-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.sharpening-dragging = active; if (!active) { root.sharpening-preview(-1); } }
+                                preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
+                            }
+                            sharpen-radius := CtlRow {
+                                idx: 1; d: root.sharpening-rows[1]; alt-preview: true; enabled: root.has-image;
+                                c-live(i, v) => { root.sharpening-live(i, v); }
+                                c-committed(i, v) => { root.sharpening-commit(i, v); }
+                                c-reset(i) => { root.sharpening-reset(i); }
+                                c-typed(i, t) => { root.sharpening-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.sharpening-dragging = active; if (!active) { root.sharpening-preview(-1); } }
+                                preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
+                            }
+                            sharpen-detail := CtlRow {
+                                idx: 2; d: root.sharpening-rows[2]; alt-preview: true; enabled: root.has-image;
+                                c-live(i, v) => { root.sharpening-live(i, v); }
+                                c-committed(i, v) => { root.sharpening-commit(i, v); }
+                                c-reset(i) => { root.sharpening-reset(i); }
+                                c-typed(i, t) => { root.sharpening-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.sharpening-dragging = active; if (!active) { root.sharpening-preview(-1); } }
+                                preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
+                            }
+                            sharpen-masking := CtlRow {
+                                idx: 3; d: root.sharpening-rows[3]; alt-preview: true; enabled: root.has-image;
+                                c-live(i, v) => { root.sharpening-live(i, v); }
+                                c-committed(i, v) => { root.sharpening-commit(i, v); }
+                                c-reset(i) => { root.sharpening-reset(i); }
+                                c-typed(i, t) => { root.sharpening-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.sharpening-dragging = active; if (!active) { root.sharpening-preview(-1); } }
+                                preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
+                            }
                         }
                         optics-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(4);

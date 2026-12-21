@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 mod hybrid;
+mod sharpen;
 mod harmony;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
@@ -39,6 +40,13 @@ fn render_saved_frame(
     let (mut applier, baseline) = Applier::prepare(engine, id)?;
     let state = state.unwrap_or(&baseline);
     applier.apply(engine, id, state)?;
+    let edit = sharpen::Edit::new(state);
+    if edit.controls.amount != 0.0 {
+        let input = engine.render(id, RenderSize::Full)?;
+        let image = sharpen::Edit { output: lx_pipe::sharpening::Output::Image, ..edit }
+            .develop(&input, 1.0, state.live_grade());
+        return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
+    }
     crate::export::render_export(engine, id, state.live_grade(), settings)
 }
 
@@ -662,6 +670,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
     let mut baseline_state = SemanticState::default();
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
+    let (detail_source, detail_cache) = channel::<(ImageId, SemanticState, Arc<ImageF32>)>();
     let mut pending: Vec<Req> = Vec::new();
     loop {
         if pending.is_empty() {
@@ -683,6 +692,11 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
             let _ = tx.send(Msg::Cancelled(cancelled));
         }
         for r in batch {
+            for (id, state, source) in detail_cache.try_iter() {
+                if image == Some(id) {
+                    hybrid.retain_full_source(&state, source);
+                }
+            }
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
@@ -951,7 +965,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                    if !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -960,16 +974,18 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         if let Some(job) = detail_job.take() { let _ = job.join(); }
                         let export = eng.enqueue_full(id);
                         let reply = tx.clone();
+                        let detail_source = detail_source.clone();
                         detail_job = Some(thread::spawn(move || {
                             let result = (|| {
-                                let image = export.map_err(|e| e.to_string())?.recv()
-                                    .map_err(|_| "Full export stopped")?.map_err(|e| e.to_string())?;
+                                let image = Arc::new(export.map_err(|e| e.to_string())?.recv()
+                                    .map_err(|_| "Full export stopped")?.map_err(|e| e.to_string())?);
+                                let _ = detail_source.send((id, *state, image.clone()));
                                 if profile {
                                     eprintln!("P481 detail {token} exported in {:?}", started.elapsed());
                                 }
                                 let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                                 let texture = crate::loupe::upload(&core, &image, &EncodeLut::new())?;
-                                Ok((texture, Arc::new(PhotoFrame::bridge(image))))
+                                Ok((texture, Arc::new(PhotoFrame::bridge_shared(image))))
                             })();
                             let _ = reply.send(Msg::Loupe { token, result });
                         }));
@@ -978,6 +994,12 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
+                        if sharpen::Edit::new(&state).active() {
+                            applier.apply(eng, id, &state)?;
+                            let result = hybrid.render_sharpened_full(eng, id, &state, core);
+                            applier.apply(eng, id, &main_state)?;
+                            return result;
+                        }
                         let result = applier.apply(eng, id, &state).and_then(|_| {
                             hybrid::render_graded_with(eng, &state, || {
                                 eng.render(id, RenderSize::Full).map_err(|e| e.to_string())

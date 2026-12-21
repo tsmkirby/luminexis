@@ -17,6 +17,8 @@ struct EditV1<'a> {
     mapping_version: u32,
     state_version: u64,
     controls: BTreeMap<ControlId, f64>,
+    #[serde(default, skip_serializing_if = "sharpening::Values::is_default")]
+    sharpening: sharpening::Values,
     #[serde(borrow)]
     mixer: BTreeMap<&'a str, f64>,
     native_grades_shadows_midtones_highlights: [Option<Grade>; 3],
@@ -81,6 +83,7 @@ impl SemanticState {
             format: EditFormat::V1,
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
+            sharpening: self.sharpening,
             controls: ALL
                 .into_iter()
                 .map(|id| (id, self.get(id)))
@@ -144,6 +147,8 @@ impl SemanticState {
         };
         let mut state = Self {
             baseline,
+            sharpening: sharpening::Values::default(),
+            sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,
             wheel: edit.legacy_wheel,
             character: edit.character,
@@ -159,6 +164,9 @@ impl SemanticState {
         };
         for (id, value) in edit.controls {
             state.values[idx(id)] = value;
+        }
+        for id in sharpening::Control::ALL {
+            state.sharpening.set(id, edit.sharpening.get(id));
         }
         for (key, value) in edit.mixer {
             let id = mixer::IDS

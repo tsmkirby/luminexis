@@ -13,6 +13,7 @@ pub(crate) mod library;
 mod photo_controls;
 mod rendering;
 mod settings;
+mod sharpening;
 mod v2;
 
 use crate::edit::History;
@@ -74,6 +75,8 @@ pub struct Controller {
     rows: Rc<VecModel<RowData>>,
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
+    sharpening_rows: Rc<VecModel<RowData>>,
+    sharpening_preview: Cell<Option<lx_semantic::sharpening::Control>>,
     grade_handles: Rc<VecModel<GradeHandle>>,
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
@@ -107,7 +110,12 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
+        && a.sharpening() == b.sharpening()
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
+}
+
+fn same_frame(a: &SemanticState, b: &SemanticState) -> bool {
+    same_edit(a, b) && a.sharpening_preview() == b.sharpening_preview()
 }
 
 pub fn control_index(id: ControlId) -> usize {
@@ -271,6 +279,8 @@ impl Controller {
             mixer_rows: mixer_rows.clone(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
+            sharpening_rows: Rc::new(VecModel::default()),
+            sharpening_preview: Cell::new(None),
             touch_sample_path: touch_sample_path.clone(),
             library: RefCell::new(None),
             library_store: RefCell::new(std::env::var_os("LX_LIBRARY_STORE").map(PathBuf::from)
@@ -373,6 +383,7 @@ impl Controller {
     }
 
     fn wire(self: &Rc<Self>, ui: &MainWindow) {
+        self.wire_sharpening(ui);
         let c = self.clone();
         ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
         let c = self.clone();
@@ -414,12 +425,14 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
         self.invalidate_harmony();
         self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
+            ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
             ui.set_has_image(false);
             ui.set_render_state("Loading".into());
@@ -748,6 +761,7 @@ impl Controller {
     }
 
     fn apply_state(&self, s: SemanticState) {
+        self.sharpening_preview.set(None);
         self.inner.borrow_mut().state = s;
         self.sync_render(true, Instant::now());
         self.show_all();
@@ -844,9 +858,10 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
+        let st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
         let unchanged = {
             let inner = self.inner.borrow();
-            inner.shown_state.as_ref().is_some_and(|shown| same_edit(shown, &inner.state))
+            inner.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st))
         };
         if full {
             let released = self.harmony_dragging();
@@ -864,8 +879,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
-        let st = i.state.clone();
-        if i.shown_state.as_ref().is_some_and(|shown| same_edit(shown, &st)) {
+        if i.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st)) {
             i.gate.keep_shown();
             i.inputs.clear();
             i.last_sent = Some(st);
@@ -875,7 +889,7 @@ impl Controller {
             }
             return;
         }
-        if i.last_sent.as_ref().is_some_and(|sent| same_edit(sent, &st)) {
+        if i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
             return;
         }
         let rev = i.gate.next();
@@ -890,6 +904,7 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        let sharpening_changed = self.show_sharpening();
         if let Some(ui) = self.ui.upgrade() {
             let inner = self.inner.borrow();
             ui.set_edit_can_undo(inner.history.as_ref().is_some_and(History::can_undo));
@@ -927,7 +942,7 @@ impl Controller {
             ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
-            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count());
+            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed);
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
@@ -1207,6 +1222,8 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_photo_width(px.0 as i32);
             ui.set_photo_height(px.1 as i32);
+            ui.set_sharpening_preview_visible(self.inner.borrow().shown_state.as_ref()
+                .is_some_and(|s| s.sharpening_preview().is_some()));
         }
         self.refresh_canvas();
         self.inner.borrow_mut().last_frame_info.image_handoff_ms = handoff_start.elapsed().as_secs_f64() * 1e3;

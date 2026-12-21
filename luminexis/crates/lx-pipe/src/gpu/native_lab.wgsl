@@ -41,6 +41,10 @@ fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
         dst[i] = vec4<f32>(116.0 * f.y - 16.0, 500.0 * (f.x - f.y), 200.0 * (f.y - f.z), v.w);
     } else {
         let fy = (v.x + 16.0) * (1.0 / 116.0);
+        if p.image.w == 2u {
+            dst[i] = vec4<f32>(vec3<f32>(lab_inverse(fy)), v.w);
+            return;
+        }
         let fx = fy + v.y * (1.0 / 500.0);
         let fz = fy - v.z * (1.0 / 200.0);
         let xyz = vec3<f32>(lab_inverse(fx), lab_inverse(fy), lab_inverse(fz)) * white;
