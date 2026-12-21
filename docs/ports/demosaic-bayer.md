@@ -133,7 +133,8 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   writes RGB and leaves lane 3 to its caller. The top corner fill at
   `amaze.cc:345–376` reaches source coordinate 32 even though the module's
   small-image fallback in `demosaic.c:672–674` only switches below 16.
-  The Rust prefix is tested for dimensions above 32. `cref/amaze_prefix.py`
+  The Rust dispatcher serves dimensions above 32 and returns a geometry
+  error for 16 through 32. `cref/amaze_prefix.py`
   pins the shipped AMaZE object and captures CFA, green, squared gradients
   and both directional weights at worker offset `0xca9`, after the gradient
   pass and before the color-difference pass. It reads the original allocation
@@ -147,25 +148,44 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   subtracts the CFA after combining both contributions. The saturation
   pass uses already updated neighbors on its left and above. Some halo cells
   carry data from later passes of a previous tile through the scratch aliases.
-  The isolated saturation gate supplies those cells from the shipped
-  pre-pass capture and calculates the written rectangle in Rust. The diagonal
+  The native traversal retains the diagonal estimates in the vertical difference
+  plane and the two final chroma differences in the alternative vertical plane.
+  The saturation gate compares the inherited cells before it compares the
+  pass's written rectangle. All stage inputs come from Rust. The diagonal
   passes use one half-resolution slot per horizontal CFA pair, with absolute
   gradients from the red or blue site and squared differences from green.
   The preferred diagonal-weight pass reads weights that it has already
   updated on the preceding row. Nyquist scoring uses GCC's pairwise tap sums
   and interleaves the color-difference and CFA-gradient terms. The fixed
-  16-row lower fill can spill beyond the CFA plane and its 128-byte padding.
+  16-site border fills can wrap into the next scratch row. The lower fill can
+  also spill beyond the CFA and green planes and their 128-byte padding.
   For the 289 × 257 probe this writes into the primary Nyquist plane on
   tiles beginning at row 112. Twenty-five score-negative sites retain raw
-  bytes from that spill, which also contribute to the majority filter.
+  bytes from that spill, which also contribute to the majority filter. The
+  131 × 135 fixture covers the right-edge row wrap as well.
+- **AMaZE reconstruction** (`amaze.cc:637–688,779–883,1052–1332`).
+  The cardinal variance stage chooses between two directional weights. The
+  Nyquist area and curvature stages use the byte view of the squared-difference
+  plane, including when the tile does not clear secondary flags. Green is
+  interpolated at red and blue sites, refined in Nyquist regions and optionally
+  corrected from diagonal red plus blue. The chroma pass splits the differences
+  by CFA color and estimates the missing chroma with four diagonal taps.
+  GCC reduces its four weighted terms as `(SE + NW) + (SW + NE)`. The NE
+  estimate's vertical tap is SE of the center. At green sites the shipped
+  output combines the two vertical products and the two horizontal products
+  separately. The divisor's grouping differs with the row's Bayer phase.
+  The CPU dispatcher emits zero in lane 3 before the existing dual blend
+  or mask display. It supplies the processed minimum to the primary.
 - **Directional scratch probes.** The pinned worker instruction offsets are
   `0x1264` for adaptive cardinal differences, `0x19ee` for bounded differences,
   `0x23a3` for the secondary Nyquist mask, `0x2a04` for diagonal gradients
   and retained Nyquist scores and primary flags, `0x3291` for diagonal
-  interpolation, and `0x3443` for combined red plus blue. The test checks
+  interpolation, and `0x3443` for combined red plus blue. The additional probes
+  use `0x1dcd` for cardinal weights, `0x2a04` for Nyquist-refined green
+  and its difference plane, and `0x519b` for final green and chroma. The test checks
   their written regions across 13 tiles, all four Bayer phases and three
-  clipping points. The AMaZE stages remain under the crate's test module while
-  full RGB reconstruction is in development.
+  clipping points. The Bayer dispatcher tests also cover the AMaZE primary,
+  dual blend and dual mask using the advanced Bayer capture set.
 - **LMMSE** (`lmmse.c:79–112,120–571`) first calls PPG with margin 4.
   Each worker allocates and clears six 136×136 f32 planes once. Tiles step
   by 112, with 128 interior samples before trimming their overlap. Gamma
@@ -185,7 +205,10 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   `rcpps` followed by `2r - (d * r) * r` in the worker at offsets including
   `0x206b1` in the translation unit. The scalar-site path still packs
   directions for the weights, with `divss` for the final division. Rust uses
-  the same Intel reciprocal table as RCD. LMMSE takes the processed maximum
+  the same Intel reciprocal table as RCD. The SSE path packs contiguous
+  low-pass sites and four same-phase estimator sites. The refinement can
+  use hardware reciprocal seeds after the existing all-bin check agrees
+  with the Intel table. LMMSE takes the processed maximum
   across the three RGB channels, with a minimum of 1.0 in the dispatcher.
   AMaZE takes the processed minimum.
 - **Worker-count sensitivity.** The 33×35 and 119×95 signed mosaics agree

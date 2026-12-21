@@ -210,10 +210,10 @@ def benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced):
         print(f"darktable CPU {name}: {median(times):.3f} ms")
     if advanced:
         omp.omp_set_num_threads(1)
-        for refine in range(5):
+        for name, fn, args in advanced_cases(amaze, lmmse, w, h, PHASES[0], 1.0):
             out = aligned_floats(w * h * 4)
-            lmmse(out, src, w, h, PHASES[0], refine, 1.0)
-            print(f"darktable one-worker lmmse-{refine}: FNV {digest(bytes(out))}")
+            fn(out, src, *args)
+            print(f"darktable one-worker {name}: FNV {digest(bytes(out))}")
 
 
 class Roi(c.Structure):

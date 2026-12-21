@@ -14,6 +14,19 @@ impl Kernel {
     pub(crate) fn detect() -> Option<Self> {
         super::sse_rcp::verified().then_some(Self(()))
     }
+
+    #[inline]
+    pub(crate) fn reciprocal(self, value: f32) -> f32 {
+        // The verification covers normal values. Leave other values to
+        // the same fallback as the scalar LMMSE kernel.
+        if value.is_normal() && value > 0.0 {
+            // SAFETY: creating a Kernel verifies SSE support and all oracle bins.
+            let seed = unsafe { _mm_cvtss_f32(super::sse_rcp::packed(_mm_set_ss(value))) };
+            crate::rcp_table::newton(value, seed)
+        } else {
+            crate::lmmse::refine_reciprocal(value)
+        }
+    }
 }
 
 // Packed values are constructed only by the kernel, after SSE has been verified.
@@ -36,6 +49,81 @@ packed_op!(Add, add, _mm_add_ps);
 packed_op!(Sub, sub, _mm_sub_ps);
 packed_op!(Mul, mul, _mm_mul_ps);
 packed_op!(Div, div, _mm_div_ps);
+
+/// Apply the shipped nine-tap LMMSE low pass at four contiguous sites.
+pub(crate) fn lmmse_low_pass_row(
+    input: [&[f32]; 2],
+    output: [&mut [f32]; 2],
+    start: usize,
+    end: usize,
+    stride: usize,
+) -> usize {
+    if !is_x86_feature_detected!("sse") {
+        return start;
+    }
+    let low_pass = |plane: &[f32], i, step| {
+        let at = |offset| V::load(plane, offset);
+        let center = at(i) * V::splat(0.204_163_7);
+        let near = (at(i - step) + at(i + step)) * V::splat(0.180_173_83);
+        let second = (at(i - 2 * step) + at(i + 2 * step)) * V::splat(0.123_831_55);
+        let third = (at(i - 3 * step) + at(i + 3 * step)) * V::splat(0.066_282_25);
+        let far = (at(i - 4 * step) + at(i + 4 * step)) * V::splat(0.027_630_553);
+        (third + far) + ((near + second) + center)
+    };
+    let [horizontal, vertical] = input;
+    let [low_h, low_v] = output;
+    let mut i = start;
+    while i + 4 <= end {
+        low_pass(horizontal, i, 1).store(low_h, i);
+        low_pass(vertical, i, stride).store(low_v, i);
+        i += 4;
+    }
+    i
+}
+
+/// Estimate four independent red/blue sites per packed group. The arithmetic
+/// within each lane follows the scalar LMMSE estimator's association.
+pub(crate) fn lmmse_estimate_row(
+    [horizontal, vertical, low_h, low_v]: [&[f32]; 4],
+    interp: &mut [f32],
+    start: usize,
+    end: usize,
+    stride: usize,
+) -> usize {
+    if !is_x86_feature_detected!("sse") {
+        return start;
+    }
+    let estimate = |diff: &[f32], low: &[f32], i, step| {
+        let first = i - 4 * step;
+        let p: [V; 9] = std::array::from_fn(|j| V::gather(low, first + j * step));
+        let mean = ((p[8] + (p[4] + p[5])) + ((p[6] + (p[0] + p[1])) + (p[7] + (p[2] + p[3]))))
+            * V::splat(1.0 / 9.0);
+        let variance = |v: [V; 9]| {
+            let s = v.map(|x| x * x);
+            ((s[7] + (s[0] + s[1])) + V::splat(1e-7))
+                + ((s[6] + (s[2] + s[3])) + (s[8] + (s[4] + s[5])))
+        };
+        let signal = variance(p.map(|x| x - mean));
+        let noise = variance(std::array::from_fn(|j| {
+            p[j] - V::gather(diff, first + j * step)
+        }));
+        let denominator = signal + noise;
+        (
+            (signal * V::gather(diff, i) + noise * p[4]) / denominator,
+            (signal * noise) / denominator,
+        )
+    };
+    let mut i = start;
+    // Gather reads one unused lane after the fourth red/blue site. Leave
+    // that site in bounds even at the right edge of the last scratch row.
+    while i + 7 < end {
+        let (xh, vh) = estimate(horizontal, low_h, i, 1);
+        let (xv, vv) = estimate(vertical, low_v, i, stride);
+        ((xh * vv + vh * xv) / (vh + vv)).scatter(interp, i);
+        i += 8;
+    }
+    i
+}
 
 impl V {
     #[inline(always)]

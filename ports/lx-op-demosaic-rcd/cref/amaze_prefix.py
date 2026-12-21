@@ -32,7 +32,7 @@ def main():
     capture.argtypes = [ptr, ptr, c.c_int, c.c_int, c.c_uint32, ptr, c.c_int,
                         c.c_uint, c.c_float]
     capture.restype = c.c_int
-    for case, (width, height) in enumerate(((33, 35), (289, 257))):
+    for case, (width, height) in enumerate(((33, 35), (289, 257), (131, 135))):
         src = aligned_floats(width * height)
         src[:] = [((17 * x + 31 * y + 7 * x * y) % 173 - 42) / 128
                   for y in range(height) for x in range(width)]
@@ -42,6 +42,10 @@ def main():
         assert capture(src, out, width, height, PHASES[0], scratch, tiles, 0, 1.0) == tiles
         data = bytes(scratch)
         (work / f"amaze-prefix-{case}.f32").write_bytes(data)
+        if case == 2:
+            rgb = bytes(out)
+            (work / "amaze-overlapping-halo.f32").write_bytes(rgb)
+            print(f"{width}x{height} overlapping halo, RGBX FNV {digest(rgb)}")
         # Subsequent passes in each tile overwrite parts of the reused scratch.
         # Pin the lanes written by the two stages under test in each tile.
         written = bytearray()
@@ -65,6 +69,14 @@ def main():
                   for y in range(height) for x in range(width)]
         out = aligned_floats(width * height * 4)
         tiles = ((width + 143) // 128) * ((height + 143) // 128)
+        for stage, name, lanes in (
+                (8, "cardinal-weights", 160 * 80),
+                (9, "refined-green", 2 * 160 * 160),
+                (10, "final-scratch", 2 * 160 * 160)):
+            scratch = aligned_floats(tiles * lanes)
+            assert capture(src, out, width, height, PHASES[phase], scratch, tiles, stage, clip) == tiles
+            (work / f"amaze-{name}-{case}.f32").write_bytes(bytes(scratch))
+        (work / f"amaze-rgb-{case}.f32").write_bytes(bytes(out))
         for stage, name, planes, subsample, edge in (
                 (1, "cardinal-differences", 6, 1, 4),
                 (2, "diagonal-gradients", 4, 2, 6),
