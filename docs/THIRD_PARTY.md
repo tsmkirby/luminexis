@@ -22,15 +22,48 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 
 ChromaScope's FiveK-derived Retoucher looks are research-only and are not shipped.
 
-## AI models (downloaded on first use, never bundled; owner decision 2026-12-15)
-Following GreyCard's licence interpretation (see `docs/design/MASKS.md`):
-- BiRefNet lite (MIT; ImageNet backbone caveat);
-- EoMT-S (MIT);
-- SAM 2.1 Hiera-S (Apache-2.0; SA-1B research data, released by the same owner);
-- SAM 3 (Meta SAM License);
-- Depth Anything 3 Metric Large (Apache-2.0, to be confirmed);
-- LaMa (Apache-2.0);
-- RORem (CreativeML Open RAIL++-M; use restrictions passed on to users).
+## Local AI engines and model downloads
+
+`lx-ai` ports GreyCard 0.14.1's Rust AI engines and the GreyCard Core masking
+and RAW noise routines under GPL-3.0-or-later. Source paths are listed in
+[the AI port dossier](ports/ai-engines.md). `ort` and `ort-sys` 2.0.0-rc.13
+(MIT OR Apache-2.0) use `load-dynamic` and API 27. The dependency does
+not link or download an ONNX Runtime library at build time.
+
+GreyCard's Windows x64 runtime is ONNX Runtime 1.28.0 (MIT), built from the
+pyke archive with the Dawn WebGPU provider. Optional CUDA is tried first
+when enabled. The Windows default tries WebGPU and then CPU. The Microsoft
+1.28.0 CPU-only packages (MIT plus accompanying third-party notices) provide
+the fallback for Windows x64 processors missing the required instructions
+and Windows ARM64. A runtime supplied explicitly via `LUMINEXIS_ORT_DYLIB`
+uses its own licences and provider availability. ONNX Runtime telemetry
+is disabled.
+
+Model files are never bundled. The store displays the model's terms before
+a first-use download, verifies its SHA-256, and retains the licence notice
+beside the weight files. Inference runs locally.
+
+- **BiRefNet lite** (MIT), original and GreyCard WebGPU ONNX rewrite. The
+  backbone was pretrained on ImageNet.
+- **EoMT-S COCO Panoptic 640** (MIT), with a DINOv2 backbone (Apache-2.0).
+- **SAM 2.1 Hiera Small** (Apache-2.0). Meta released the weights and owns
+  the research-only SA-1B training data.
+- **SAM 3** (Meta SAM License). GreyCard supplies the exported encoder,
+  decoder and preset embeddings. The download sheet includes the full
+  custom licence.
+- **Depth Anything 3 Metric Large** (Apache-2.0 in the GreyCard registry
+  and accompanying licence text, upstream model revision `4010e39`).
+  Independent model-card verification remains open.
+- **Big-LaMa** (Apache-2.0), GreyCard's dynamic ONNX export.
+- **RORem and RORem Fast** (CreativeML Open RAIL++-M). The same use-based
+  restrictions apply to both, with the licence displayed at download.
+  GreyCard records non-commercial training sources for the fine-tuned model.
+  The fast variant uses a distilled LCM LoRA and shares base assets, with
+  a separate licence notice.
+- **GreyCard Bayer denoise** Fast v19, Balanced v15 and Best v20
+  (GPL-3.0-or-later), including the platform-specific Core ML fp16 variants.
+- **GreyCard X-Trans denoise** Fast, Balanced and Best (GPL-3.0-or-later),
+  adapted from the corresponding Bayer tiers.
 
 ## ChromaScope (owner's own project)
 `lx-chroma` ports ChromaScope's analysis, harmony fitting and advice (C:\Dev\ChromaScope, Python). The owner confirmed
