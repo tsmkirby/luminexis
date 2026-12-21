@@ -6,7 +6,7 @@ component MenuLabel {
     in property <string> title;
     in property <color> foreground: Tokens.text;
     in property <bool> centered;
-    property <bool> show-mnemonic: MenuState.open-index >= 0 || MenuState.alt-pending;
+    property <bool> show-mnemonic: MenuState.open-index >= 0;
     property <MenuLabelParts> parts: MenuState.label-parts(root.title);
 
     HorizontalLayout {
@@ -53,8 +53,7 @@ export component SystemMenu inherits Rectangle {
         }
     }
 
-    // Global callbacks let the window forward Alt without taking focus from
-    // the active workspace until the popup is actually opened.
+    // Window input requests the first menu after a standalone Alt tap.
     changed request => {
         if self.request >= 0 {
             root.show-menu(self.request);

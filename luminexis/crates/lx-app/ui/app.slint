@@ -143,6 +143,8 @@ export component MainWindow inherits Window {
         }
     }
     out property <length> system-menu-height: MenuState.fallback ? 32px : 0px;
+    out property <bool> system-menu-alt-available: MenuState.fallback && MenuState.open-index < 0
+        && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
     if MenuState.fallback: SystemMenu {
         x: 0px; y: 0px; width: root.width; height: root.system-menu-height;
         item-enabled(gate) => { root.menu-enabled(gate) }
@@ -432,7 +434,6 @@ export component MainWindow inherits Window {
         - (rank > source ? root.panel-height(root.panel-drag-id) + 8px : 0px) - 4px
     }
     function panel-key-move(id: int, delta: int) {
-        MenuState.alt-pending = false;
         let rank = clamp(root.panel-ranks[id] + delta, 0, root.panel-ranks.length - 1);
         if (rank == root.panel-ranks[id]) { return; }
         root.panel-move(id, rank);
@@ -616,7 +617,6 @@ export component MainWindow inherits Window {
     in property <float> mini-x;
     in property <float> mini-y;
     in-out property <bool> gesture-live;
-    changed gesture-live => { if self.gesture-live { MenuState.alt-pending = false; } }
     in property <bool> tone-dragging;
     in property <string> tone-text;
     in property <bool> colour-dragging;
@@ -738,17 +738,6 @@ export component MainWindow inherits Window {
     keys := FocusScope {
         x: 0px; y: root.system-menu-height; width: root.width; height: root.height - self.y;
         key-pressed(e) => {
-            if MenuState.fallback && !root.gesture-live && !root.panel-dragging {
-                if e.text == Key.Alt && !e.modifiers.control {
-                    MenuState.alt-pending = true;
-                    return accept;
-                }
-                MenuState.alt-pending = false;
-                if e.modifiers.alt && !e.modifiers.control && !e.modifiers.shift && !LibraryState.delete-open {
-                    let index = MenuState.menu-index(e.text);
-                    if index >= 0 { MenuState.requested-index = index; return accept; }
-                }
-            }
             if e.modifiers.control && !e.modifiers.alt && !LibraryState.delete-open &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}") {
                 root.cmd-open = true;
@@ -877,20 +866,11 @@ export component MainWindow inherits Window {
             reject
         }
         key-released(e) => {
-            if e.text != Key.Alt { MenuState.alt-pending = false; }
             if (e.text == " ") { root.space-held = false; return accept; }
             if (e.text == "z" || e.text == "Z") {
                 root.loupe-key-down = false;
                 root.loupe-held = false;
                 root.loupe-update();
-                return accept;
-            }
-            if (e.text == Key.Alt) {
-                if MenuState.fallback && MenuState.alt-pending && !LibraryState.delete-open &&
-                    !root.gesture-live && !root.panel-dragging {
-                    MenuState.requested-index = 0;
-                }
-                MenuState.alt-pending = false;
                 return accept;
             }
             if (e.text == "\\") { root.before-key(false); return accept; }

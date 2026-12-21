@@ -10,6 +10,8 @@ mod edit_storage;
 pub mod export;
 pub mod headless;
 mod instruments;
+mod menu_input;
+pub use menu_input::WinitMenuInput;
 pub mod mixer_auto;
 pub mod photo;
 pub mod revision;

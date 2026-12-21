@@ -1,27 +1,25 @@
-# P6-09 · System menu bar
+# P6-09 ? System menu bar
 
 ## Result
 
-LUMINEXIS has File, Edit, Library, Develop, Photo, Settings, Tools, View, Window and Help menus. Slint's `MenuBar` supplies the native menu where the winit backend supports it. The in-window Slint presentation uses the app's existing typography, colours and spacing, and is also used by the offscreen harness.
+LUMINEXIS has File, Edit, Library, Develop, Photo, Settings, Tools, View, Window and Help menus. The native and in-window presentations share the command registry, availability rules and dispatch. Ctrl+K accepts menu labels in Library, Develop and Export.
 
-- Both presentations use the same registry for labels, mnemonics, shortcut displays, availability and dispatch. Alt opens the menu in the in-window presentation. Left and Right switch menus, Up and Down move within a menu, Enter or a mnemonic activates an available item, and Esc closes the menu.
-- Ctrl+K works from Library, Develop and Export. Type a menu item's label to run the same command, or start typing to see matching menu labels. The adjustment grammar remains available from Develop.
-- Library offers filters, layouts, culling undo and redo, ratings, flags, removal, and the existing Recycle Bin confirmation. Develop offers edit undo and redo, before/after split, the rendering comparison, overlays, Loupe, zoom, and panel layout. The Navigator width commands write the existing settings. Its map appears automatically when zoomed.
-- View and Window can switch workspaces, with the existing workspace tabs in their usual positions. Export opens the application’s existing export workspace or queues with previous settings through Quick Export.
+The in-window menu opens on release of a standalone Alt tap. Window-level input tracking cancels the tap on a key chord, pointer button, touch or focus loss, including input handled by a focused slider. Arrow keys navigate the open menu, Enter activates the highlighted command, and mnemonics select their matching commands. Escape closes the menu. Colour touch and sliders retain the current Alt modifier behavior.
+
+The in-window bar takes 32 px of vertical space. The 1920 ? 1080 Nikon D750 Fit regression now checks **1169 ? 782** in the basic, GPU bridge fallback and photo interaction tests.
 
 ## Verification
 
-Run from `luminexis/` with `CARGO_BUILD_JOBS=4`. Set `LX_DATA` and `LX_MENU_REVIEW` to absolute paths under the worktree's `bench/work/`. Set `LX_MENU_REVIEW` to `C:/Dev/LUMINEXIS-menubar/bench/work/menubar-review` to reproduce the review captures.
+Run from `luminexis/` with `CARGO_BUILD_JOBS=4`. The runs used the software offscreen harness and existing offscreen GPU tests, the staged darktable runtime, and separate `LX_DATA` and `LX_LIBRARY_STORE` paths under `bench/work/p609-part2/`.
 
-| Command | Result |
-| --- | --- |
-| `cargo test --offline -p lx-app --test menu_bar -- --nocapture` | 1 passed. 50 entries, 100 Library/Develop row checks, plus keyboard and production dispatch checks for workspace switching, Ctrl+K, ratings, undo, Recycle Bin confirmation and before/after. |
-| `cargo test --offline -p lx-app --test library` | 3 passed. The existing opt-in 50k presentation benchmark was listed as ignored by the suite. |
-| `cargo test --offline -p lx-app --test v2_shell` | 1 passed. The suite listed 8 existing opt-in corpus or presentation runs as ignored. |
-| `cargo test --offline -p lx-app --test colour_touch` | 1 passed. |
-| `cargo test --offline -p lx-app --test export_workflow --test panels` | 2 passed, including export shortcut dispatch and the panel drag, restart and reset phases. |
+- Merged baseline, `cargo test --offline --release --no-fail-fast -p lx-app -- --test-threads=1`. 67 passed, 4 failed and 17 were already marked ignored. Each of `basic`, `gpu_hybrid` and `photo` got 1169 ? 782 at Fit where it expected 1217 ? 814. In `pointer`, the first drag and Alt-fine drag passed, then Right Arrow produced zero change instead of 0.05 EV after Alt release transferred focus to the menu. The tests already use absolute slider and photo positions, which account for the menu offset. [Baseline output](../../bench/work/p609-part2/baseline.out)
+- Updated `cargo test --offline --release --no-fail-fast -p lx-app -- --test-threads=1`. 71 passed, zero failures and 17 tests already marked ignored. This includes the four original failures, the standalone Alt release, a key chord, the Alt-click and fine colour drag, and pressing Alt during an active slider drag. The colour-touch test proceeds without dismissing a menu. [App output](../../bench/work/p609-part2/verified-app.out)
+- `cargo test --offline --release --no-fail-fast -p lx-library -- --test-threads=1`. 21 passed, with zero failures or ignored tests. [Library output](../../bench/work/p609-part2/final-library.out)
+- `cargo test --offline --release --no-fail-fast -p lx-app --test menu_bar -- --test-threads=1 --nocapture` with `LX_MENU_REVIEW=C:/Dev/LUMINEXIS-menubar/bench/work/menubar-review`. 1 passed. The test exercised 50 menu entries across 100 workspace and dispatch checks and refreshed 20 distinct PNGs. [Review output](../../bench/work/p609-part2/review.out)
 
-All 180 generated JPEG source hashes matched after the menu test. Both copies of the Nikon D750 corpus source used by the regression suites retained SHA-256 `F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665`. The tests used the existing shared bridge through the app preview path.
+The cold release build hit the wrapper's 10-minute cap while compiler processes were active. `taskkill.exe` returned access denied for the Cargo process tree. Cargo continued, finished the build in 11m 38s, and ran the complete baseline. An initial post-edit run reused stale binaries after a copy preserved source timestamps. The updated run rebuilt the app tests with refreshed source timestamps.
+
+SHA-256 matched for all 13 baseline input paths and all 22 checked input paths in each updated full suite, including the worktree?s Nikon corpus alias. The menu test also checked the hashes of all 180 generated JPEG sources. The staged and shared `dtbridge.dll` both retained SHA-256 `64027131A7195C32577FBD98E676FA54F66A4C0ED915A15A40016F47354C5B4D`.
 
 ### Offscreen review images
 
@@ -32,16 +30,16 @@ The [review directory](../../bench/work/menubar-review/) contains 20 distinct 19
 
 ## Speed
 
-Time from synthetic pointer input to completion of a full 1920 × 1080 Slint software repaint in a debug test build. PNG encoding is outside the measurement. This change adds UI routing, so darktable pixel parity, thread invariance and OpenCL comparisons do not apply.
+The test measures the interval from synthetic pointer input to completion of a 1920 ? 1080 Slint software repaint in the release build. PNG encoding takes place after the measurement. The changes are in UI input and layout. Darktable pixel parity, worker invariance and OpenCL timing apply to image processing ports.
 
 | Workspace | Samples | Median | Max |
 | --- | ---: | ---: | ---: |
-| Develop | 10 | 62.43 ms | 77.97 ms |
-| Library | 10 | 71.30 ms | 105.75 ms |
+| Develop | 10 | 4.30 ms | 10.75 ms |
+| Library | 10 | 3.48 ms | 6.06 ms |
 
-## Remaining and owner proposals
+## Remaining
 
-- **Native Windows presentation and accessibility smoke test.** Offscreen tests exercise the Slint-rendered menu. A Windows GUI session is required to observe the native menu, OS Alt routing and screen-reader behaviour. This task required offscreen execution.
+- **Native Windows presentation and accessibility smoke test.** A Windows GUI session is required to exercise the native menu, OS Alt routing and screen-reader behaviour. Verification for this task ran offscreen.
 - **Copy Edits and Paste Edits.** The app has saved edit history but no edit clipboard or cross-photo paste command.
 - **About LUMINEXIS and Keyboard Shortcuts.** The app has no About dialog or app-wide shortcut reference command. Help currently opens the existing command bar.
 - **Show or Hide Navigator.** The Navigator currently follows the zoom state automatically. A standalone visibility toggle requires an app command and a decision about persistence.
@@ -49,8 +47,8 @@ Time from synthetic pointer input to completion of a full 1920 × 1080 Slint sof
 
 ## Proposed STATUS row
 
-| System menu bar | Ten menus expose existing workspace, catalogue, Develop and export commands. Ctrl+K accepts menu labels. | Native Slint menu where supported, with an in-window Slint presentation. | Offscreen verification covers all 50 entries in both Library and Develop. [Verification and screenshots](tasks/P6-09-result.md) |
+| System menu bar | Ten menus expose existing workspace, catalogue, Develop and export commands. Ctrl+K accepts menu labels. | Native Slint menu where supported, with an in-window presentation that opens on standalone Alt release. | Offscreen verification covers all 50 entries in Library and Develop. [Verification and screenshots](tasks/P6-09-result.md) |
 
 ## Proposed README text
 
-- **System menu and command bar.** Find catalogue, editing and export commands in the menu bar. Unavailable actions stay visible and dimmed, and existing shortcuts appear alongside their commands. Press Alt to use the menus from the keyboard or Ctrl+K to run a command by name.
+- **System menu and command bar.** Find catalogue, editing and export commands in the menu bar. Unavailable actions stay visible and dimmed, and existing shortcuts appear alongside their commands. Press and release Alt on its own to open the menu from the keyboard. Use Ctrl+K to run a command by name.

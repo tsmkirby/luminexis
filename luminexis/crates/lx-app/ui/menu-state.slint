@@ -23,7 +23,6 @@ export struct MenuLabelParts {
 export global MenuState {
     in property <[AppMenuGroup]> groups;
     in-out property <bool> fallback;
-    in-out property <bool> alt-pending;
     in-out property <int> open-index: -1;
     callback item-selected(int);
     in-out property <int> requested-index: -1;

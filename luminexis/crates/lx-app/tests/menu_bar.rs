@@ -100,8 +100,11 @@ fn system_menu_dispatch_context_keyboard_and_review_capture() {
     assert!(!ui.get_library_mode());
     assert!(!ui.get_cmd_open());
 
-    // Alt opens the bar and arrow keys move across it.
-    special(&h, Key::Alt);
+    // An uninterrupted Alt tap opens the bar only on release.
+    h.key_special(Key::Alt, true);
+    h.repaint();
+    assert_eq!(menu.get_open_index(), -1);
+    h.key_special(Key::Alt, false);
     h.repaint();
     assert_eq!(menu.get_open_index(), 0);
     special(&h, Key::RightArrow);
@@ -110,6 +113,11 @@ fn system_menu_dispatch_context_keyboard_and_review_capture() {
     special(&h, Key::Escape);
     h.repaint();
     assert_eq!(menu.get_open_index(), -1);
+    h.key_special(Key::Alt, true);
+    press(&h, "f");
+    h.key_special(Key::Alt, false);
+    h.repaint();
+    assert_eq!(menu.get_open_index(), -1, "a key chord must cancel the Alt tap");
     assert!(!ui.invoke_menu_enabled(MenuGate::Image));
     assert!(!ui.invoke_menu_enabled(MenuGate::Selection));
     h.load_and_wait(&temp.path().join("photos/Frame-00003.jpg"), Duration::from_secs(90)).unwrap();

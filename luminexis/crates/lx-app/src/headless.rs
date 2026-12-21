@@ -2,11 +2,13 @@
 //! into a memory buffer. No OS window is ever created.
 
 use crate::controller::Controller;
+use crate::menu_input::AltTap;
 use crate::worker::RenderPath;
 use crate::{default_paths, data_dir, MainWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::platform::{Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -36,6 +38,7 @@ pub struct Headless {
     window: Rc<MinimalSoftwareWindow>,
     buf: Vec<slint::Rgb8Pixel>,
     size: (u32, u32),
+    menu_alt: RefCell<AltTap<slint::SharedString, PointerEventButton>>,
 }
 
 // Slint retains a shown component. Its callbacks own the controller, so
@@ -65,7 +68,7 @@ impl Headless {
         let ctrl = Controller::new_offscreen(&ui, paths, worker, Some(log));
         ui.invoke_focus_keys();
         let buf = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
-        Ok(Self { ui, ctrl, window, buf, size: (width, height) })
+        Ok(Self { ui, ctrl, window, buf, size: (width, height), menu_alt: RefCell::new(AltTap::new()) })
     }
 
     pub fn load_and_wait(&mut self, raw: &Path, timeout: Duration) -> Result<(), String> {
@@ -118,7 +121,7 @@ impl Headless {
 
     pub fn key(&self, text: &str, down: bool) {
         let t: slint::SharedString = text.into();
-        self.ui.window().dispatch_event(if down {
+        self.dispatch_input(if down {
             WindowEvent::KeyPressed { text: t }
         } else {
             WindowEvent::KeyReleased { text: t }
@@ -359,32 +362,48 @@ pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, Strin
 
 /// Synthetic input for tests (Slint's testing path: events go to the window).
 impl Headless {
+    fn dispatch_input(&self, event: WindowEvent) {
+        {
+            let mut alt = self.menu_alt.borrow_mut();
+            match &event {
+                WindowEvent::KeyPressed { text } => {
+                    alt.key(&self.ui, text.clone(), true, *text == slint::SharedString::from(Key::Alt));
+                }
+                WindowEvent::KeyReleased { text } => alt.key(&self.ui, text.clone(), false, false),
+                WindowEvent::PointerPressed { button, .. } => alt.pointer(*button, true),
+                WindowEvent::PointerReleased { button, .. } => alt.pointer(*button, false),
+                WindowEvent::PointerScrolled { .. } => alt.cancel(),
+                WindowEvent::WindowActiveChanged(false) => alt.focus_lost(),
+                _ => {}
+            }
+        }
+        self.ui.window().dispatch_event(event);
+    }
+
     fn pos(x: f32, y: f32) -> slint::LogicalPosition {
         slint::LogicalPosition::new(x, y)
     }
     pub fn pointer_down(&self, x: f32, y: f32) {
-        self.ui.window().dispatch_event(WindowEvent::PointerPressed {
+        self.dispatch_input(WindowEvent::PointerPressed {
             position: Self::pos(x, y),
-            button: slint::platform::PointerEventButton::Left,
+            button: PointerEventButton::Left,
         });
     }
     pub fn pointer_move(&self, x: f32, y: f32) {
-        self.ui.window().dispatch_event(WindowEvent::PointerMoved { position: Self::pos(x, y) });
+        self.dispatch_input(WindowEvent::PointerMoved { position: Self::pos(x, y) });
     }
     pub fn pointer_up(&self, x: f32, y: f32) {
-        self.ui.window().dispatch_event(WindowEvent::PointerReleased {
+        self.dispatch_input(WindowEvent::PointerReleased {
             position: Self::pos(x, y),
-            button: slint::platform::PointerEventButton::Left,
+            button: PointerEventButton::Left,
         });
     }
     pub fn scroll(&self, x: f32, y: f32, delta_y: f32) {
-        self.ui
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled { position: Self::pos(x, y), delta_x: 0.0, delta_y });
+        self.dispatch_input(WindowEvent::PointerScrolled { position: Self::pos(x, y), delta_x: 0.0, delta_y });
     }
     pub fn key_special(&self, k: slint::platform::Key, down: bool) {
         let t: slint::SharedString = k.into();
-        self.ui.window().dispatch_event(if down {
+        self.dispatch_input(if down {
             WindowEvent::KeyPressed { text: t }
         } else {
             WindowEvent::KeyReleased { text: t }

@@ -78,8 +78,10 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     let weak = ui.as_weak();
     let mut control = false;
     let mut phased_scroll = false;
+    let mut menu_input = lx_app::WinitMenuInput::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        menu_input.observe(&ui, event);
         if matches!(event, WindowEvent::Focused(false)) { ui.invoke_cancel_pan(); control = false; phased_scroll = false; }
         if let WindowEvent::ModifiersChanged(modifiers) = event { control = modifiers.state().control_key(); }
         if let WindowEvent::MouseWheel { phase, .. } = event {

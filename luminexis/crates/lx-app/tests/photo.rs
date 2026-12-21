@@ -64,7 +64,8 @@ fn photo_interactions_use_the_full_fit_preview() {
     h.load_and_wait(&raw, T).expect("load");
     h.render();
     let frame = h.ctrl.last_float().expect("float frame in normal mode");
-    assert_eq!((frame.w, frame.h), (1217, 814));
+    // The in-window menu bar uses 32 px of the vertical space available to Fit.
+    assert_eq!((frame.w, frame.h), (1169, 782));
     assert_eq!(frame.w, h.ui.get_photo_w().round() as u32);
     assert_eq!(frame.h, h.ui.get_photo_h().round() as u32);
     // Preserve the precision checks for the original single-pixel inspector.
