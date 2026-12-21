@@ -8,6 +8,9 @@ use lx_rawspeed::io::{self, Buffer};
 use lx_rawspeed::metadata::{CameraMetadata, ColorFilterArray};
 use lx_rawspeed::{Error, ErrorKind, Result, decoders};
 
+mod source;
+pub use source::{RawSource, open};
+
 /// Tightly packed, uncropped samples. Linear RAW uses RGBA with alpha zero.
 pub enum RawPixels {
     MosaicU16(Vec<u16>),
@@ -37,26 +40,32 @@ pub struct RawInput {
 /// Decode with the bundled cameras.xml. A caller can handle an unsupported
 /// format separately from loading the camera database.
 pub fn decode(path: &Path) -> Result<RawInput> {
+    decode_rawspeed(&io::read_file(path)?, |_, _| ()).map(|(input, ())| input)
+}
+
+fn decode_rawspeed<M>(
+    bytes: &[u8],
+    metadata: impl FnOnce(&[u8], &RawImage) -> M,
+) -> Result<(RawInput, M)> {
     static CAMERAS: OnceLock<Result<CameraMetadata>> = OnceLock::new();
     let cameras = CAMERAS
         .get_or_init(CameraMetadata::bundled)
         .as_ref()
         .map_err(Clone::clone)?;
-    let bytes = io::read_file(path)?;
-    let mut decoder = decoders::open(Buffer::new(&bytes)?, Some(cameras))?;
+    let mut decoder = decoders::open(Buffer::new(bytes)?, Some(cameras))?;
     decoder.state().options.fail_on_unknown = true;
     decoder.check_support(cameras)?;
     decoder.decode_raw()?;
     decoder.decode_metadata(cameras)?;
-    RawInput::from_image(&mut decoder.state().image)
+    let image = &mut decoder.state().image;
+    let metadata = metadata(bytes, image);
+    Ok((RawInput::from_image(image)?, metadata))
 }
 
 /// Decode the LibRaw formats accepted by darktable's RAW input loader.
 /// Sigma X3F has three-channel sensor data and the loader requires a Bayer
 /// buffer. Its native sensor data is available through `lx_libraw::decoders::x3f`.
 pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
-    use lx_libraw::decoders::cr3::Cr3;
-
     let ext = path.extension().and_then(|ext| ext.to_str());
     if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("x3f")) {
         return Err(Error::new(
@@ -71,9 +80,21 @@ pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
         ));
     }
 
-    let bytes = io::read_file(path)?;
-    let raw = Cr3::open(&bytes, 0)
-        .and_then(|cr3| cr3.unpack(workers))
+    decode_cr3(&io::read_file(path)?, workers, |_| ()).map(|(input, ())| input)
+}
+
+fn decode_cr3<M>(
+    bytes: &[u8],
+    workers: usize,
+    metadata: impl FnOnce(&lx_libraw::decoders::cr3::Cr3<'_>) -> M,
+) -> Result<(RawInput, M)> {
+    use lx_libraw::decoders::cr3::Cr3;
+
+    let cr3 = Cr3::open(bytes, 0)
+        .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
+    let metadata = metadata(&cr3);
+    let raw = cr3
+        .unpack(workers)
         .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
     let color = raw.color;
     let bayer = raw.sizes.bayer;
@@ -93,7 +114,7 @@ pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
     } else {
         color.maximum
     };
-    Ok(RawInput {
+    let input = RawInput {
         pixels: RawPixels::MosaicU16(raw.mosaic.pixels),
         width,
         height,
@@ -113,7 +134,8 @@ pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
         // (src/common/image.c): no Fuji diagonal rotation, square pixels.
         fuji_rotation_pos: 0,
         pixel_aspect_ratio: 1.0,
-    })
+    };
+    Ok((input, metadata))
 }
 
 impl RawInput {

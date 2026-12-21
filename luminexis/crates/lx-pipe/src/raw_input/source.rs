@@ -1,0 +1,211 @@
+//! Read-only RAW import for the native pipeline.
+
+use std::path::Path;
+
+use lx_camdata::{CameraData, DngCalibration, rawspeed_matrix};
+use lx_history::{History, ImageMetadata, LoadOptions, RawBuffer};
+use lx_libraw::decoders::cr3::{Cr3, TiffDirectory};
+use lx_rawspeed::common::{RawImage, RawImageType};
+use lx_rawspeed::io::{self, Buffer};
+use lx_rawspeed::tiff::{TiffRoot, TiffTag};
+use lx_rawspeed::{Error, ErrorKind, Result};
+
+use super::{RawInput, RawPixels, decode_cr3, decode_rawspeed};
+
+pub struct RawSource {
+    pub input: RawInput,
+    pub metadata: ImageMetadata,
+}
+
+impl RawSource {
+    pub fn history(&self, options: LoadOptions<'_>) -> lx_history::Result<History> {
+        History::load(self.metadata.clone(), options)
+    }
+}
+
+/// Import a full RAW buffer and its initial history inputs in one decoder pass.
+/// A decoder rejection is returned to the caller; no history or sidecar is read.
+pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
+    let format = path.extension().and_then(|ext| ext.to_str());
+    if format.is_some_and(|ext| ext.eq_ignore_ascii_case("x3f")) {
+        return Err(Error::new(
+            ErrorKind::RawDecoder,
+            "Sigma X3F has no Bayer RAW input",
+        ));
+    }
+    let bytes = io::read_file(path)?;
+    let (input, mut metadata) = if format.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
+        decode_cr3(&bytes, workers, cr3_metadata)?
+    } else {
+        decode_rawspeed(&bytes, rawspeed_metadata)?
+    };
+
+    let mosaic = !matches!(input.pixels, RawPixels::LinearRgba(_));
+    metadata.raw = input.filters != 0;
+    // Darktable marks non-CFA input as S_RAW and still runs rawprepare.
+    metadata.raw_prepare = metadata.raw || !mosaic;
+    metadata.matrix_correction = metadata.raw_prepare && !metadata.mono_sraw;
+    metadata.filters = input.filters;
+    metadata.four_bayer = matches!(
+        input.filters,
+        0xb4b4_b4b4
+            | 0x4b4b_4b4b
+            | 0x1e1e_1e1e
+            | 0xe1e1_e1e1
+            | 0x6363_6363
+            | 0x3636_3636
+            | 0x9c9c_9c9c
+            | 0xc9c9_c9c9
+    );
+    metadata.crop_ltrb = input.crop.map(|n| n as i32);
+    metadata.sensor_black_levels = input.black_separate;
+    metadata.sensor_white_point = input.white;
+    metadata.fuji_rotation = input.fuji_rotation_pos;
+    metadata.camera_white_balance = Some(input.white_balance);
+    metadata.raw_buffer = Some(RawBuffer {
+        width: input.width,
+        height: input.height,
+        channels: if mosaic { 1 } else { 4 },
+        floating_point: metadata.hdr || !mosaic,
+        hdr_flag: metadata.hdr,
+        ..Default::default()
+    });
+    Ok(RawSource { input, metadata })
+}
+
+fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> ImageMetadata {
+    let decoded = &image.metadata;
+    let mono_sraw = !image.is_cfa && image.cpp() == 1;
+    let mut metadata = ImageMetadata {
+        make: decoded.make.clone(),
+        model: decoded.model.clone(),
+        iso: decoded.iso_speed as f32,
+        standard_camera_matrix: Some(rawspeed_matrix(&decoded.color_matrix)),
+        hdr: image.data_type() == RawImageType::F32,
+        mono_sraw,
+        monochrome: mono_sraw,
+        monochrome_sensor: mono_sraw,
+        monochrome_for_presets: mono_sraw,
+        ..Default::default()
+    };
+    let tiff = tiff_payload(bytes).and_then(|bytes| TiffRoot::parse(Buffer::new(bytes).ok()?).ok());
+    if let Some(tiff) = tiff {
+        let root = &tiff.ifd;
+        let entry = |tag| root.entry_recursive(tag);
+        let text = |tag| {
+            entry(tag)
+                .and_then(|entry| entry.get_string().ok())
+                .map(|s| {
+                    String::from_utf8_lossy(s)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned()
+                })
+        };
+        let number = |tag| entry(tag).and_then(|entry| entry.get_float(0).ok());
+        if let Some(make) = text(TiffTag::MAKE) {
+            metadata.make = make;
+        }
+        if let Some(model) = text(TiffTag::MODEL) {
+            metadata.model = model;
+        }
+        if let Some(iso) = entry(TiffTag::ISOSPEEDRATINGS)
+            .and_then(|entry| entry.get_float(u32::from(entry.count > 1)).ok())
+        {
+            metadata.iso = iso;
+        }
+        if matches!(metadata.iso, 0.0 | 65535.0)
+            && matches!(metadata.make.as_str(), "SONY" | "Canon")
+        {
+            metadata.iso = number(TiffTag::RECOMMENDEDEXPOSUREINDEX).unwrap_or(metadata.iso);
+        }
+        metadata.orientation =
+            lx_op_flip::exif_to_flip_bits(number(TiffTag::ORIENTATION).unwrap_or(0.0) as i32);
+        metadata.exposure = number(TiffTag::EXPOSURETIME)
+            .or_else(|| number(TiffTag::SHUTTERSPEEDVALUE).map(|ev| (-ev).exp2()))
+            .unwrap_or(0.0);
+        metadata.aperture = number(TiffTag::FNUMBER)
+            .or_else(|| number(TiffTag::APERTUREVALUE).map(|ev| (ev / 2.0).exp2()))
+            .unwrap_or(0.0);
+        metadata.focal_length = number(TiffTag::FOCALLENGTH).unwrap_or(0.0);
+        metadata.exposure_bias = number(TiffTag::EXPOSUREBIASVALUE).unwrap_or(0.0);
+        metadata.lens = text(TiffTag(0xa434)).unwrap_or_default();
+        if let Some(ifd) = root.sub_ifds().first() {
+            if ifd.entry(TiffTag::DNGVERSION).is_ok() {
+                metadata.embedded_camera_matrix = DngCalibration::from_ifd(ifd).embedded_matrix();
+                metadata.embedded_d65_matrix = metadata.embedded_camera_matrix.is_some();
+            }
+        }
+    }
+    let camera = CameraData::bundled().identify_rawspeed(&metadata.make, &metadata.model, decoded);
+    metadata.camera_make = camera.maker.into_owned();
+    metadata.camera_model = camera.model.into_owned();
+    metadata.camera_alias = camera.alias.into_owned();
+    metadata
+}
+
+fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {
+    let exposure = cr3.metadata.exif_exposure().unwrap_or_default();
+    let root = cr3
+        .metadata
+        .ifd0
+        .and_then(|data| TiffDirectory::from_cr3(data).ok());
+    let exif = cr3
+        .metadata
+        .exif
+        .and_then(|data| TiffDirectory::from_cr3(data).ok());
+    let number = |directory: Option<&TiffDirectory<'_>>, id| {
+        directory?
+            .tags()
+            .filter_map(|tag| tag.ok())
+            .find(|tag| tag.id == id)?
+            .real(0)
+    };
+    let orientation = number(root.as_ref(), 0x0112).unwrap_or(0.0) as i32;
+    let camera = CameraData::bundled().identify(cr3.idata.make, &cr3.idata.model);
+    ImageMetadata {
+        make: cr3.idata.make.to_owned(),
+        model: cr3.idata.model.clone(),
+        camera_make: camera.maker.into_owned(),
+        camera_model: camera.model.into_owned(),
+        camera_alias: camera.alias.into_owned(),
+        iso: exposure.iso,
+        exposure: exposure.shutter,
+        aperture: exposure.aperture,
+        focal_length: exposure.focal_length,
+        exposure_bias: number(exif.as_ref(), 0x9204).unwrap_or(0.0) as f32,
+        orientation: lx_op_flip::exif_to_flip_bits(orientation),
+        standard_camera_matrix: Some(std::array::from_fn(|i| cr3.color.cam_xyz[i / 3][i % 3])),
+        ..Default::default()
+    }
+}
+
+fn tiff_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(b"FUJIFILMCCD-RAW ") {
+        return Some(bytes);
+    }
+    let start = u32::from_be_bytes(bytes.get(84..88)?.try_into().ok()?) as usize;
+    let len = u32::from_be_bytes(bytes.get(88..92)?.try_into().ok()?) as usize;
+    let jpeg = bytes.get(start..start.checked_add(len)?)?;
+    let mut markers = jpeg.strip_prefix(&[0xff, 0xd8])?;
+    while let Some(marker) = markers.get(..4) {
+        match marker[..2] {
+            [0xff, 0xff] => {
+                markers = &markers[1..];
+                continue;
+            }
+            [0xff, 0xda | 0xd9] => return None,
+            [0xff, _] => (),
+            _ => return None,
+        }
+        let len = usize::from(u16::from_be_bytes([marker[2], marker[3]]));
+        let end = len.checked_add(2)?;
+        if let Some(tiff) = markers.get(4..end)?.strip_prefix(b"Exif\0\0") {
+            if marker[1] == 0xe1 {
+                return Some(tiff);
+            }
+        }
+        markers = markers.get(end..)?;
+    }
+    None
+}

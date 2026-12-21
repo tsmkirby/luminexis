@@ -5,6 +5,7 @@ use super::{
     BayerDualOptions, BayerMode, XTrans, XTransMode,
 };
 use lx_op_finalscale::{Interpolator, Roi};
+use lx_core::ImageF32;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -480,6 +481,28 @@ impl GpuPipe {
         self.core.wait();
     }
     pub(super) fn run_native(&mut self) -> Result<RunReport, GpuError> {
+        self.run_native_capture(None)
+    }
+
+    /// Run the committed native graph and capture the working-profile pixels
+    /// immediately before Color Equalizer. The scale is the graph ROI scale
+    /// before output resizing. Call after committing all upstream edits.
+    pub fn capture_native_pre_mixer(&mut self) -> Result<(ImageF32, f32), GpuError> {
+        if self.native.is_none() {
+            return Err(GpuError::Message("pre-mixer capture requires native RAW input".into()));
+        }
+        // The frame is read back only on demand. A display-only or clean run
+        // has no intermediate at this boundary to read back.
+        self.plan.touch(Stage::ColorIn);
+        let mut checkpoint = None;
+        self.run_native_capture(Some(&mut checkpoint))?;
+        checkpoint.ok_or_else(|| GpuError::Message("pre-mixer checkpoint was not produced".into()))
+    }
+
+    fn run_native_capture(
+        &mut self,
+        checkpoint: Option<&mut Option<(ImageF32, f32)>>,
+    ) -> Result<RunReport, GpuError> {
         let dirty = self.plan.take();
         if dirty.is_empty() && self.native_display.is_some() {
             return Ok(RunReport {
@@ -503,7 +526,7 @@ impl GpuPipe {
         }
         let native = self.native.take().expect("native source");
         self.native_running = true;
-        let result = self.run_native_inner(&native);
+        let result = self.run_native_inner(&native, checkpoint);
         self.native_running = false;
         self.native = Some(native);
         if result.is_err() {
@@ -511,7 +534,11 @@ impl GpuPipe {
         }
         result
     }
-    fn run_native_inner(&mut self, native: &NativeInput) -> Result<RunReport, GpuError> {
+    fn run_native_inner(
+        &mut self,
+        native: &NativeInput,
+        checkpoint: Option<&mut Option<(ImageF32, f32)>>,
+    ) -> Result<RunReport, GpuError> {
         let started = Instant::now();
         let mut times = Vec::new();
         let (rgba, w, h, scale) = self.native_camera_input(native, &mut times)?;
@@ -588,7 +615,11 @@ impl GpuPipe {
         self.plan.touch(Stage::ColorIn);
         let sharpening = self.sharpening.filter(|settings| settings.active());
         let use_lab = native.shadhi.is_some() || native.local_contrast.is_some() || sharpening.is_some();
-        let report = self.run_graph(use_lab)?;
+        let mut pre_mixer = None;
+        let report = self.run_graph(use_lab, checkpoint.is_some().then_some(&mut pre_mixer))?;
+        if let Some(checkpoint) = checkpoint {
+            *checkpoint = pre_mixer.map(|frame| (frame, scale));
+        }
         times.extend(
             report
                 .stage_gpu

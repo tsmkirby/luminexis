@@ -607,6 +607,54 @@ fn full_resolution_twin_timing() {
 }
 
 #[test]
+fn native_pre_mixer_checkpoint_includes_exposure_and_excludes_mixer() {
+    use lx_op_colorequal::{Params, WORK_REC2020};
+    use lx_pipe::gpu::NativeOptions;
+
+    let mut pipe = test_pipe();
+    let mosaic: Vec<_> = (0..65 * 53)
+        .map(|i| match (i / 65 % 2, i % 65 % 2) {
+            (0, 0) => 0.375,
+            (1, 1) => 0.0625,
+            _ => 0.1875,
+        })
+        .collect();
+    pipe.upload_native_bayer(&mosaic, 65, 53, 0x94949494, 1.0, NativeOptions::default())
+        .unwrap();
+    let (baseline, scale) = pipe.capture_native_pre_mixer().unwrap();
+    assert_eq!((baseline.w, baseline.h, scale), (65, 53, 1.0));
+    assert!(baseline.data.chunks_exact(4).any(|pixel| pixel[0] > 0.0));
+
+    let unedited_display = pipe.read_display().unwrap();
+    pipe.set_colorequal(&Params {
+        threshold: 0.1,
+        smoothing_hue: 1.0,
+        contrast: 0.0,
+        white_level: 1.0,
+        chroma_size: 1.5,
+        param_size: 1.0,
+        use_filter: 0,
+        saturation: [0.25; 8],
+        hue: [30.0; 8],
+        brightness: [1.5; 8],
+        hue_shift: 0.0,
+    }, &WORK_REC2020, 1.0);
+    let (mixer, _) = pipe.capture_native_pre_mixer().unwrap();
+    assert!(pipe.read_display().unwrap() != unedited_display, "mixer must change the display");
+    assert_eq!(bytemuck::cast_slice::<_, u32>(&baseline.data), bytemuck::cast_slice::<_, u32>(&mixer.data));
+
+    pipe.set_exposure(&lx_op_exposure::Data::from_committed(0.0, 1.0, 50.0, -4.0, false))
+        .unwrap();
+    let (exposed, _) = pipe.capture_native_pre_mixer().unwrap();
+    for (before, after) in baseline.data.chunks_exact(4).zip(exposed.data.chunks_exact(4)) {
+        for lane in 0..3 {
+            assert_eq!((before[lane] * 2.0).to_bits(), after[lane].to_bits());
+        }
+    }
+    assert_eq!(pipe.uploads(), 1);
+}
+
+#[test]
 fn native_bayer_graph_keeps_upload_and_presents_scaled_texture() {
     use lx_op_finalscale::{Interpolator, Roi};
     use lx_pipe::gpu::{NativeOptions, Stage};

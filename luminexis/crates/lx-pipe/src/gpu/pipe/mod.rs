@@ -566,10 +566,14 @@ impl GpuPipe {
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
         if self.native.is_some() { return self.run_native(); }
-        self.run_graph(false)
+        self.run_graph(false, None)
     }
 
-    fn run_graph(&mut self, defer_grade: bool) -> Result<RunReport, GpuError> {
+    fn run_graph(
+        &mut self,
+        defer_grade: bool,
+        pre_mixer: Option<&mut Option<ImageF32>>,
+    ) -> Result<RunReport, GpuError> {
         if self.images.is_none() {
             return Err(GpuError::Message("upload a working image before running".into()));
         }
@@ -640,6 +644,14 @@ impl GpuPipe {
             self.fold_sharpen_into_exposure();
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
+            }
+            if let Some(frame) = pre_mixer {
+                *frame = Some(ImageF32 {
+                    w: self.width,
+                    h: self.height,
+                    channels: 4,
+                    data: self.read_plane(|images| &images.exposure)?,
+                });
             }
             // A suffix frame (exposure + sigmoid only) must not allocate the
             // guided-filter scratch or run colorequal's defaults over a

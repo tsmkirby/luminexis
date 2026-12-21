@@ -19,6 +19,10 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     let raw_of = |idx: usize| PathBuf::from(args.get(idx).map(String::as_str).unwrap_or(DEFAULT_RAW));
     match args.first().map(String::as_str) {
+        Some("--pipeline-probe") => lx_app::worker::pipeline_probe::run(
+            &args[1..],
+            std::env::var("LX_PIPELINE").ok().as_deref(),
+        ),
         Some("--screenshot") => {
             let out = PathBuf::from(args.get(1).ok_or("usage: lx-app --screenshot out.png [raw]")?);
             let shots = headless::run_screenshots(&out, &raw_of(2))?;

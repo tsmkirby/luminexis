@@ -1,0 +1,155 @@
+//! Offscreen probe for the staged native history route.
+
+use super::{Applier, BridgeHistory, EditHistory};
+use lx_dtbridge::{Engine, RenderSize};
+use lx_semantic::{ControlId, RenderingCharacter, mixer};
+use std::path::Path;
+use std::time::Instant;
+
+/// Probe the same semantic edit sequence on either history backend. Native
+/// mode opens only the native RAW source and can run without the bridge DLL.
+pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("usage: lx-app --pipeline-probe PATH [PATH ...]".into());
+    }
+    let engine = match backend.unwrap_or("bridge") {
+        "bridge" => {
+            let paths = crate::default_paths();
+            Some(
+                Engine::start(&paths.runtime, &paths.config, &paths.cache)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        "native" => None,
+        backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
+    };
+    let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
+    for path in paths {
+        let result = match &engine {
+            Some(engine) => engine.load(path).map_err(|e| e.to_string()).and_then(|id| {
+                let mut history = BridgeHistory(engine, id);
+                if frame_mode.is_some() {
+                    // Record stock reference frames even if settings replay fails.
+                    frame(path, "fit", || {
+                        engine.preview_render(id, RenderSize::Fit(1600, 1600))
+                    });
+                    frame(path, "full", || engine.render(id, RenderSize::Full));
+                }
+                replay(path, &mut history, |case| {
+                    if frame_mode.as_deref() == Some("all") {
+                        frame(path, &format!("{case}-fit"), || {
+                            engine.preview_render(id, RenderSize::Fit(1600, 1600))
+                        });
+                        frame(path, &format!("{case}-full"), || {
+                            engine.render(id, RenderSize::Full)
+                        });
+                    }
+                })
+            }),
+            None => lx_pipe::raw_input::open(Path::new(path), lx_par::threads())
+                .map_err(|e| e.to_string())
+                .and_then(|source| {
+                    source
+                        .history(Default::default())
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|mut history| replay(path, &mut history, |_| {})),
+        };
+        if let Err(error) = result {
+            println!("error\t{path}\t{error}");
+        }
+    }
+    Ok(())
+}
+
+fn replay(
+    path: &str,
+    history: &mut impl EditHistory,
+    mut edited_frame: impl FnMut(&str),
+) -> Result<(), String> {
+    snapshot(path, "stock", history, &[])?;
+    let (mut applier, baseline) = Applier::prepare_history(history)?;
+    let mut tone = baseline.clone();
+    tone.set(ControlId::Exposure, 0.75);
+    tone.set(ControlId::Shadows, 25.0);
+    tone.set(ControlId::Highlights, -20.0);
+    tone.set(ControlId::Blacks, -12.0);
+    let mut colour = tone.clone();
+    let mixer = mixer::IDS[0];
+    colour.set_mixer(mixer, 20.0);
+    colour.set(ControlId::Vibrance, 12.0);
+    let mut agx = colour.clone();
+    agx.set_character(RenderingCharacter::AgX);
+    for (case, state) in [
+        ("tone", tone),
+        ("mixer", colour),
+        ("agx", agx),
+        ("reset", baseline),
+    ] {
+        applier.apply_history(history, &state)?;
+        snapshot(path, case, history, &applier.written)?;
+        edited_frame(case);
+    }
+    Ok(())
+}
+
+fn snapshot(
+    path: &str,
+    case: &str,
+    history: &impl EditHistory,
+    writes: &[lx_semantic::NativeWrite],
+) -> Result<(), String> {
+    let rows = history.module_rows()?;
+    let fields = [
+        ("flip", "orientation"),
+        ("demosaic", "demosaicing_method"),
+        ("highlights", "mode"),
+        ("exposure", "exposure"),
+        ("colorin", "type"),
+        ("colorin", "type_work"),
+        ("channelmixerrgb", "illuminant"),
+        ("channelmixerrgb", "x"),
+        ("channelmixerrgb", "y"),
+        ("temperature", "red"),
+        ("temperature", "green"),
+        ("temperature", "blue"),
+    ];
+    let mut values = Vec::new();
+    for (module, field) in fields
+        .into_iter()
+        .chain(writes.iter().map(|w| (w.module, w.field)))
+    {
+        if rows.iter().any(|(name, _)| name == module) {
+            let value = history
+                .get_param(module, field)
+                .map_err(|error| format!("{case} {module}.{field}: {error}"))?;
+            values.push(format!("{module}.{field}={:016x}", value.to_bits()));
+        }
+    }
+    let sequence = rows
+        .into_iter()
+        .map(|(module, enabled)| format!("{module}={}", u8::from(enabled)))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!("history\t{path}\t{case}\t{sequence}\t{}", values.join(","));
+    Ok(())
+}
+
+fn frame(
+    path: &str,
+    size: &str,
+    render: impl FnOnce() -> Result<lx_core::ImageF32, lx_dtbridge::Error>,
+) {
+    let started = Instant::now();
+    match render() {
+        Ok(image) => {
+            let elapsed = started.elapsed().as_micros();
+            let hash = blake3::hash(bytemuck::cast_slice(&image.data));
+            println!(
+                "frame\t{path}\t{size}\t{}\t{}\t{hash}\t{elapsed}",
+                image.w, image.h
+            );
+        }
+        Err(error) => println!("frame-error\t{path}\t{size}\t{error}"),
+    }
+}

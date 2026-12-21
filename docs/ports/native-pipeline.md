@@ -1,0 +1,143 @@
+# P7-05 Native pipeline
+
+The reference is the shipped darktable 5.6.2 build under `spikes/s4_dt_build`. Each
+phase extends an opt-in native route. Bridge remains the default until the gates
+below pass. Keep the bridge runtime available during WP5.
+
+## A. Import, lifecycle and settings
+
+- [x] Add `lx-app --pipeline-probe` as the first offscreen entry point for
+  `LX_PIPELINE=bridge|native` (bridge by default). The native probe starts
+  without an Engine. Both backends run the same app semantic baseline and
+  edit applier. The production worker keeps the bridge route during this phase.
+- [x] Add the read-only RAW handoff `lx_pipe::raw_input::open`. The input
+  record joins packed samples with standard EXIF, sensor geometry, camera
+  identity, WB and camera matrices, then seeds `lx-history::History`.
+- [ ] Replace worker startup `dtb_init` and shutdown `dtb_shutdown` with a worker-owned
+  native session. Initialize native resources on demand and drop them on the worker
+  thread. The selected native route must surface native errors.
+- [ ] Replace `dtb_load` in Develop open, edited thumbnails, harmony, calibration,
+  Library fallback thumbnails and Export with a read-only source record. Decode RAW
+  through `lx-pipe::raw_input` (RawSpeed and LibRaw), and use native raster readers
+  for other inputs. Feed decoder metadata, EXIF, profiles and lens information
+  into `lx-camdata` and `lx-history`. Match full-buffer availability as well as
+  import status. The pinned loader can import X3F history with no full buffer.
+- [ ] Replace `dtb_history` and `dtb_get_param` in the semantic baseline and hybrid
+  admission checks with active rows and numeric field reads from `lx-history`.
+  Start each new document with its own default state, including the camera CAT,
+  initial mixer bands, tone mapper and orientation. Replace `dtb_add_module`,
+  `dtb_set_enabled` and `dtb_set_param` with the corresponding history operations.
+  Preserve latest-enabled-row selection, disabled-row fallback, add-on-demand
+  defaults, undo cursor and restoration of zero-state edits.
+
+## B. Develop and analysis
+
+- [x] Expose an on-demand pre-`colorequal` snapshot from the native graph.
+  `GpuPipe::capture_native_pre_mixer` reads the working-profile pixels
+  between the sharpen handoff and the mixer dispatch. It retains the ROI
+  scale before finalscale. The Mixer Auto release API can consume this
+  checkpoint for a committed Rec.2020/Sigmoid graph.
+- [ ] Replace `dtb_preview_open` / `dtb_preview_render` in the worker and hybrid
+  source/fallback with native Fit and full render. Resolve effective instances
+  from active history and execute by `lx-history::IopOrder`, including base
+  instances, priorities and disabled rows. Commit versioned blobs into the
+  typed operations using per-image metadata, profile, scale and pipe state.
+  Compare committed values and stage outputs before optimizing.
+- [ ] Propagate full geometry forward and request ROIs backward from final
+  dimensions, preserving origins, halo, interpolation, Bayer/X-Trans phase,
+  marginal sensor crop, diagonal sensors, lens distortion and oriented crop.
+  Bridge `prev_build` and `dtb_preview_render` use an export-type pipe,
+  linear Rec.2020 relative colorimetric, no gamma and finalscale disabled.
+  Fit computes the minimum of the two bounds ratios and 1 in double, floors
+  each dimension and passes the scale as float. Match early resampling and
+  demosaic quality selection. Full-size `dtb_render_filter` uses high quality.
+- [ ] Replace `dtb_render_filter` through `render_until(pre:exposure/pre:sigmoid)`
+  and temporary hybrid `dtb_set_enabled` mutations with typed native checkpoints
+  carrying dimensions, colour space and profile. Preserve advice and harmony
+  sampling (including ungraded variants) and calibration input geometry.
+  Feed Mixer Auto's P5-30 release request from the native pre-`colorequal`
+  checkpoint, with the same document revision, current pre-mixer edits and
+  manual overrides. Keep stale-result rejection.
+- [ ] Replace startup and live-grade `dtb_swap_process`, `dtb_swap_xtrans` and
+  `dtb_unswap_process` with direct module execution and an explicit grade at
+  the matching colour boundary. Carry camera/embedded ICC through colorin,
+  the working profile between nodes and linear Rec.2020 through colorout.
+  Keep display/proof transforms separate from the linear analysis output.
+- [ ] Key caches by source generation, upstream committed instances and
+  parameters, ROI, quality, profiles/intent, checkpoint and scale. Reuse only
+  unchanged prefixes. Invalidate affected suffixes on edits, module adds/toggles,
+  mapper, view size, profile changes and document switches. Verify cached
+  results against cold recomputation, including undo and rapid revision changes.
+
+## C. Thumbnails and Export
+
+- [ ] Replace Library's `dtb_render` fallback with a native bounded render.
+  Keep embedded preview precedence for ordinary thumbnails and route edited
+  thumbnails through the same semantic state as Develop. Match the conversion
+  from linear Rec.2020 to encoded sRGB and existing cache identity.
+- [ ] Replace `dtb_render_export` with high-quality processing, the existing
+  size/upscale rules, finalscale before colorout, and the application's export
+  profile conversions and encoders. Replace `dtb_export_highlight_bias` with
+  native Pentax/Ricoh and Fujifilm maker-note compatibility before exposure
+  commit. Keep the override export-local. `export_exif.cc` checks the first
+  formatted Pentax byte and ignores Fujifilm AutoDynamicRange in the absence
+  of DevelopmentDynamicRange for the pinned Exiv2 reference behavior.
+
+## Per-phase acceptance
+
+- The first-phase diagnostic is `tools/p705_probe.py`. It captures exact
+  field words and chronological rows for stock, tone, mixer, AgX and reset.
+  Its optional frame modes record bridge Fit/full hashes and wall times
+  for stock history or the complete edit sequence. Phase B still needs the
+  native frame producer for those comparisons.
+- Compare CPU float words and dimensions against the pinned reference for
+  stock history and a fixed edit matrix across `bench/work/corpus`, the RawSpeed
+  corpus and the LibRaw corpus. Keep a per-file row even when decoding fails.
+  Compare matching no-buffer outcomes separately from frame matches.
+- Cover both Fit and full, including aspect and quality boundaries, orientation
+  and crop, profile changes, exposure, tone and colour controls, individual
+  mixer controls, mapper switches, resets, and upstream edit followed by Mixer
+  Auto. Compare stage outputs and ROIs for failures. Run both routes at one and
+  eight workers and check thread invariance. For GPU twins use bit-exactness or
+  the established `1e-5` limit without relaxing existing module tests.
+- Compare the encoded export corpus with
+  `C:/Dev/LUMINEXIS_data/export-oracle-p607` using the existing export gate and
+  its format-specific baseline. Time both routes at Fit and full, cold and
+  warm, with paired workloads. Include darktable's best OpenCL path and report
+  timing boundaries, reference worker settings and cache hits.
+- Hash originals before and after every corpus read, use isolated offscreen
+  config/cache, and put outputs under ignored paths. Use the shipped DLL and
+  objects directly. Extra probes build separately from the shared runtime.
+
+## D. Promotion and WP6
+
+- [ ] Flip the default only after every gate passes. Re-audit each original
+  bridge call site and the post-audit export calls on the default route.
+- [ ] WP6 removes the bridge selection, process-swap adapters, runtime staging
+  and production dependencies from app, pipe, semantic, library, grade and
+  chroma as applicable. Move remaining developer examples and API utilities to
+  native or oracle code. `dtb_apply_xmp`, `dtb_preview_stats`,
+  `dtb_preview_close` and `dtb_preview_source_size` have no audited production
+  callers. Verify the production dependency tree and rerun the app and
+  corpus suites with the bridge absent from production.
+
+## Phase A source notes
+
+- `imageio/imageio_rawspeed.cc:207–365` supplies mode-specific camera identity,
+  white balance, the standard matrix, sensor geometry, and CFA/HDR flags.
+  `imageio_rawspeed.cc:496–524` uses four-channel floats for non-CFA input
+  and flags the one-channel case as monochrome. `imageio/imageio_libraw.c:440–493`
+  supplies the corresponding CR3 Bayer fields. The packed input adapters
+  retain these layouts.
+- `common/exif.cc:1340–1479` resolves EXIF identity and exposure fields.
+  `common/image.h:532–554` maps EXIF orientation to flip bits.
+  `common/exif.cc:2039–2269` defines the separate DNG embedded matrix.
+  The first native import slice reads TIFF/RAF EXIF and CR3 metadata, and
+  reuses the camera-data matrix and flip ports. Maker-note defaults, GainMap
+  metadata, embedded profiles and rejects with fallback history need more
+  import coverage.
+- `lx_history::History::active_rows` supplies chronology, and
+  `History::get_param`, `add_module`, `set_enabled` and `set_param` back the
+  offscreen semantic applier. Incidental reset behavior stays shared with the
+  bridge. Render compilation still needs `History::order` and `effective`
+  to connect this state to the graph's typed commit interfaces.
