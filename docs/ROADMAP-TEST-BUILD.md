@@ -134,10 +134,21 @@ None of this may damage originals, crash, or leave them unable to report problem
 - Effects: GreyCard vignette, grain and glow;
 - heal and clone: GreyCard plus AI Remove and AI Heal, with no AI clone.
 
-**Still open:**
-1. Platform: Windows 10 and 11 x64 only for the first build? (Recommended: yes.)
+- platform: Windows 10 and 11 x64 first; macOS follows after the owner approves the Windows build.
+
+No decisions are open.
 
 ## Not in the first test build
 
 The darktable map view port, tethering, slideshow video export, the Color workspace additions (moodboards, the 3D
-colour space, colour cards), Looks and rendering profiles, the full lcms2 port, macOS and Linux builds.
+colour space, colour cards), Looks and rendering profiles, the full lcms2 port, Linux builds. macOS comes next (below).
+
+## After Windows sign-off: macOS (owner, 2026-12-21)
+
+- Once the owner approves the Windows build, the owner sets up a remote session on a Mac. There, the build is checked on
+  macOS (Apple silicon), with wgpu on **Metal**, ONNX Runtime on macOS (CoreML or WebGPU), and the GPU twins and parity
+  gates rerun on Metal.
+- **Until then, keep the code portable:**
+  - Windows-only code (Recycle Bin, DLL loading, removable-drive detection for Import, file associations, the MSI) goes
+    behind `cfg(windows)` with a stated macOS counterpart (Trash, dylibs, mounted volumes, a .app bundle and DMG).
+  - No new Windows-only dependency without a macOS equivalent noted in the result file.
