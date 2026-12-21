@@ -45,6 +45,49 @@ fn hash(path: &Path) -> io::Result<[u8; 32]> {
     }
 }
 
+fn corpus_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in ["bench/work/corpus", "bench/work/fullcorpus/rawspeed"] {
+        let start = files.len();
+        corpus(&root.join(dir), &mut files).unwrap();
+        assert!(files.len() > start, "empty corpus directory {dir}");
+    }
+    files.sort();
+    files
+}
+
+// Run even when the shipped DLL probe is unavailable. A reject is allowed,
+// but any panic (including from a decoder worker) fails the debug gate.
+#[cfg(debug_assertions)]
+#[test]
+fn debug_decode_is_overflow_clean_across_corpus() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let files = corpus_files(root);
+    let mut failures = Vec::new();
+    for file in &files {
+        let before = hash(file).unwrap();
+        let result = std::panic::catch_unwind(|| raw_input::decode(file));
+        assert_eq!(
+            hash(file).unwrap(),
+            before,
+            "changed corpus file {}",
+            file.display()
+        );
+        if result.is_err() {
+            failures.push(file.display().to_string());
+        }
+    }
+    eprintln!("checked {} RAW inputs with debug assertions", files.len());
+    assert!(
+        failures.is_empty(),
+        "decoder panicked on:\n{}",
+        failures.join("\n")
+    );
+}
+
 fn csv(values: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
     values
         .into_iter()
@@ -121,13 +164,7 @@ fn native_raw_input_matches_shipped_loader() {
     ))
     .unwrap();
 
-    let mut files = Vec::new();
-    for dir in ["bench/work/corpus", "bench/work/fullcorpus/rawspeed"] {
-        let start = files.len();
-        corpus(&root.join(dir), &mut files).unwrap();
-        assert!(files.len() > start, "empty corpus directory {dir}");
-    }
-    files.sort();
+    let files = corpus_files(root);
     let mut failures = Vec::new();
     let (mut decoded, mut rejected) = (0, 0);
     let (mut native_time, mut oracle_time) = (Duration::ZERO, Duration::ZERO);

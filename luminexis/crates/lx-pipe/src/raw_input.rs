@@ -105,25 +105,20 @@ impl RawInput {
     }
 }
 
-fn pack_pixels(image: &RawImage) -> Result<RawPixels> {
+fn pack_pixels(image: &mut RawImage) -> Result<RawPixels> {
     let size = image.uncropped_dimensions();
     let area = size.area() as usize;
     let height = size.y as usize;
     let cpp = image.cpp();
     match (image.is_cfa, image.data_type(), cpp) {
-        (true, RawImageType::U16, 1) => {
-            let mut samples = Vec::with_capacity(area);
-            for y in 0..height {
-                samples.extend_from_slice(image.u16_row(y, false)?);
+        (true, RawImageType::U16, 1) => Ok(RawPixels::MosaicU16(image.take_packed_u16()?)),
+        (true, RawImageType::F32, 1) => Ok(RawPixels::MosaicF32(image.take_packed_f32()?)),
+        (false, RawImageType::F32, 4) => {
+            let mut samples = image.take_packed_f32()?;
+            for pixel in samples.chunks_exact_mut(4) {
+                pixel[3] = 0.0;
             }
-            Ok(RawPixels::MosaicU16(samples))
-        }
-        (true, RawImageType::F32, 1) => {
-            let mut samples = Vec::with_capacity(area);
-            for y in 0..height {
-                samples.extend_from_slice(image.f32_row(y, false)?);
-            }
-            Ok(RawPixels::MosaicF32(samples))
+            Ok(RawPixels::LinearRgba(samples))
         }
         (false, ty, 1 | 3 | 4) => {
             let mut samples = Vec::with_capacity(area * 4);

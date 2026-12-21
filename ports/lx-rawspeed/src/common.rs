@@ -241,6 +241,41 @@ impl RawImage {
         }
     }
 
+    /// Take the uncropped integer samples, removing row padding in place.
+    pub fn take_packed_u16(&mut self) -> Result<Vec<u16>> {
+        if !matches!(&self.pixels, Some(Pixels::U16(_))) {
+            return Err(image_error("Expected allocated UINT16 image"));
+        }
+        let Some(Pixels::U16(samples)) = self.pixels.take() else {
+            unreachable!()
+        };
+        Ok(self.pack_rows(samples, self.pitch / size_of::<u16>()))
+    }
+
+    /// Take the uncropped float samples, removing row padding in place.
+    pub fn take_packed_f32(&mut self) -> Result<Vec<f32>> {
+        if !matches!(&self.pixels, Some(Pixels::F32(_))) {
+            return Err(image_error("Expected allocated F32 image"));
+        }
+        let Some(Pixels::F32(samples)) = self.pixels.take() else {
+            unreachable!()
+        };
+        Ok(self.pack_rows(samples, self.pitch / size_of::<f32>()))
+    }
+
+    fn pack_rows<T: Copy>(&self, mut samples: Vec<T>, stride: usize) -> Vec<T> {
+        let width = self.uncropped_dimensions.x as usize * self.cpp;
+        let height = self.uncropped_dimensions.y as usize;
+        if stride != width {
+            for y in 1..height {
+                let start = y * stride;
+                samples.copy_within(start..start + width, y * width);
+            }
+            samples.truncate(width * height);
+        }
+        samples
+    }
+
     pub fn u16_row(&self, y: usize, cropped: bool) -> Result<&[u16]> {
         let range = self.row_range(y, cropped)?;
         match &self.pixels {

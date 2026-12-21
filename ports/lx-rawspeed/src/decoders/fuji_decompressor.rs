@@ -49,7 +49,10 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
         || block_size != 0x300
         || rounded_width < block_size
         || rounded_width % block_size != 0
-        || rounded_width - width >= block_size
+        // In RawSpeed this difference is signed; a negative value passes.
+        || rounded_width
+            .checked_sub(width)
+            .is_some_and(|padding| padding >= block_size)
         || blocks == 0
         || blocks > 0x10
         || blocks != rounded_width / block_size
@@ -311,6 +314,8 @@ impl<'a> Block<'a> {
     }
     fn even_interp(&self, r: usize, c: usize) -> (i32, i32) {
         let rb = self.at(r - 1, 1 + 2 * c);
+        // RawSpeed's signed 1 + 2 * (col - 1) + 1 reaches the
+        // left border at col == 0. Simplify before using a usize index.
         let rc = self.at(r - 1, 2 * c);
         let rd = self.at(r - 1, 1 + 2 * c + 1);
         let rf = self.at(r - 2, 1 + 2 * c);
@@ -495,6 +500,15 @@ mod tests {
             let err = run(&header(0, 0, 14), &mut raw).unwrap_err();
             assert_eq!(err.message, "compressed RAF header check");
         }
+    }
+
+    #[test]
+    fn compressed_header_with_rounded_width_below_width_is_rejected() {
+        let mut bytes = header(0x4953, 0, 14);
+        bytes[9..11].copy_from_slice(&792u16.to_be_bytes());
+        let mut raw = image(bayer());
+        let err = run(&bytes, &mut raw).unwrap_err();
+        assert_eq!(err.message, "compressed RAF header check");
     }
 
     #[test]

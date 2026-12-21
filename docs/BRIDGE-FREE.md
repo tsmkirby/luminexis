@@ -29,7 +29,7 @@ remains only in test and oracle code.
 ### Work package 2 progress
 
 - [x] Decode lossy JPEG DNG slices with `lx-jpeg`. All 25 synthetic cases matched the shipped RawSpeed archive at one and eight workers. None of the 11 DNGs in the local corpora uses compression `0x884c`.
-- [x] Add a native RAW input adapter in `lx-pipe` using the bundled camera database. It supplies the uncropped buffer, crop margins, black and white levels, CFA and as-shot white balance. The release adapter matched 77 decoded buffers and 10 rejection decisions at one and eight workers. The debug gate exposes two existing compressed RAF panics. [P4-92 results](tasks/P4-92-result.md)
+- [x] Add a native RAW input adapter in `lx-pipe` using the bundled camera database. It supplies the uncropped buffer, crop margins, black and white levels, CFA and as-shot white balance. The debug corpus gate covers all 87 inputs, including both compressed RAFs. [P4-92 results](tasks/P4-92-result.md)
 - [ ] Route app import, previews, Develop and Export through the native adapter and enforce exact RAW input and final render parity. The current darktable pixelpipe obtains its inputs through darktable's full mipmap cache. The bridge also continues to resolve history and presets.
 - [ ] Limit the transitional decoder fallback to rejects. Canon CR3 and Sigma X3F require LibRaw and are the known format-level gaps in `lx-rawspeed`. The app still uses its existing bridge decode path for supported RAWs while native render integration is pending.
 
