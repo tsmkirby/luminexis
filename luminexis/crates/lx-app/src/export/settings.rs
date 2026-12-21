@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub enum Format {
     Jpeg {
         quality: u8,
+        #[serde(default)]
+        subsampling: JpegSubsampling,
     },
     Tiff {
         depth: TiffDepth,
@@ -14,6 +16,16 @@ pub enum Format {
     Png {
         sixteen_bit: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JpegSubsampling {
+    #[default]
+    Auto,
+    S444,
+    S440,
+    S422,
+    S420,
 }
 
 impl Format {
@@ -147,7 +159,10 @@ impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         Self {
-            format: Format::Jpeg { quality: 95 },
+            format: Format::Jpeg {
+                quality: 95,
+                subsampling: JpegSubsampling::Auto,
+            },
             profile: OutputProfile::Srgb,
             intent: Intent::Perceptual,
             size: Size::Original,

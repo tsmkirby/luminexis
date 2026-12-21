@@ -24,6 +24,7 @@ export global ExportState {
     in-out property <string> source-label;
     in-out property <string> message;
     in-out property <int> format;
+    in-out property <int> jpeg-subsampling;
     in-out property <int> compression: 1;
     in-out property <int> profile;
     in-out property <int> intent;
@@ -99,6 +100,13 @@ export component ExportSpace inherits Rectangle {
                             if ExportState.format == 0: Field { label: "Quality"; LineEdit { text <=> ExportState.quality; edited => { ExportState.refresh(); } } }
                             if ExportState.format >= 1 && ExportState.format <= 3: Field { label: "Compression"; ComboBox { model: ["None", "Deflate", "LZW"]; current-index <=> ExportState.compression; } }
                             Field { label: "Resolution (ppi)"; LineEdit { text <=> ExportState.ppi; } }
+                        }
+                        if ExportState.format == 0: Field {
+                            label: "Chroma subsampling";
+                            ComboBox {
+                                model: ["Auto", "4:4:4", "4:4:0", "4:2:2", "4:2:0"];
+                                current-index <=> ExportState.jpeg-subsampling;
+                            }
                         }
                         HorizontalLayout {
                             spacing: 8px;
