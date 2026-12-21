@@ -1,6 +1,6 @@
 use lx_app::{
     controller::same_edit,
-    headless::{Headless, write_png},
+    headless::Headless,
 };
 use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
 use lx_chroma::harmony::{Harmony, analyze_harmony};
@@ -8,7 +8,7 @@ use slint::Model;
 use std::time::{Duration, Instant};
 mod common;
 
-const WAIT: Duration = Duration::from_secs(60);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn score(h: &Headless) -> f64 {
     let image = h.ui.get_canvas_image().to_rgba8().unwrap();
@@ -24,8 +24,17 @@ fn score(h: &Headless) -> f64 {
         .score
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn amount_sweep_preview_apply_and_zone_history() {
+    if test_support::run_isolated() {
+        return;
+    }
     // This fixture has headroom above the protected grade on the Square path.
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/fullcorpus/nikon");
     let raw = common::CopiedRaw::new(corpus.join("Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF"));

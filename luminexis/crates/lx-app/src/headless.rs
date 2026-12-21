@@ -73,7 +73,12 @@ impl Headless {
 
     pub fn load_and_wait(&mut self, raw: &Path, timeout: Duration) -> Result<(), String> {
         self.ctrl.load(raw);
-        self.wait(timeout, |h| h.ctrl.is_loaded())
+        self.wait(timeout, |h| !h.ctrl.loading_photo()
+            && (h.ctrl.is_loaded() || h.ui.get_render_state() == "Error"))?;
+        if self.ui.get_render_state() == "Error" {
+            return Err(format!("loading {}: {}", raw.display(), self.ui.get_message()));
+        }
+        Ok(())
     }
 
     /// Pump worker messages until `done` is true.
@@ -85,7 +90,8 @@ impl Headless {
                 return Ok(());
             }
             if t.elapsed() > timeout {
-                return Err("timed out waiting for the engine".into());
+                return Err(format!("timed out after {timeout:?} waiting for the engine ({}: {})",
+                    self.ui.get_render_state(), self.ui.get_message()));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -208,18 +214,26 @@ impl GpuHeadless {
 
     pub fn load_and_wait(&self, raw: &Path, timeout: Duration) -> Result<(), String> {
         self.ctrl.load(raw);
-        self.wait(timeout, |h| h.ctrl.is_loaded())
+        self.wait(timeout, |h| !h.ctrl.loading_photo()
+            && (h.ctrl.is_loaded() || h.ui.get_render_state() == "Error"))?;
+        if self.ui.get_render_state() == "Error" {
+            return Err(format!("loading {}: {}", raw.display(), self.ui.get_message()));
+        }
+        Ok(())
     }
 
     pub fn wait(&self, timeout: Duration, done: impl Fn(&Self) -> bool) -> Result<(), String> {
         let start = Instant::now();
-        while start.elapsed() < timeout {
+        loop {
             self.ctrl.pump();
             crate::library_viewport::check_shared_device()?;
             if done(self) { return Ok(()); }
+            if start.elapsed() >= timeout {
+                return Err(format!("timed out after {timeout:?} waiting for GPU frame ({}: {})",
+                    self.ui.get_render_state(), self.ui.get_message()));
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Err("timed out waiting for GPU frame".into())
     }
 
     pub fn repaint(&self) -> Result<(), String> {
@@ -254,10 +268,14 @@ impl GpuHeadless {
 /// never uses this readback.
 impl GpuHeadless {
     pub fn screenshot(&self, path: &Path) -> Result<(), String> {
+        write_png(path, &self.capture_rgb()?)
+    }
+
+    /// Capture a completed frame so callers can save it without repainting.
+    pub fn capture_rgb(&self) -> Result<Vec<u8>, String> {
         self.repaint()?;
         let rgba = crate::loupe::readback(&self.core, &self.output)?;
-        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-        write_png(path, &rgb)
+        Ok(rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
     }
 
     pub fn dispatch_input(&self, event: WindowEvent) {
@@ -442,11 +460,23 @@ fn write_png_at(path: &Path, rgb: &[u8], (width, height): (u32, u32)) -> Result<
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), width, height);
+    encode_png(std::io::BufWriter::new(f), rgb, (width, height)).map_err(|e| e.to_string())
+}
+
+/// Encode an offscreen frame to a caller-owned writer.
+pub fn encode_png(
+    mut output: impl std::io::Write,
+    rgb: &[u8],
+    (width, height): (u32, u32),
+) -> Result<(), png::EncodingError> {
+    let mut enc = png::Encoder::new(&mut output, width, height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
-    let mut w = enc.write_header().map_err(|e| e.to_string())?;
-    w.write_image_data(rgb).map_err(|e| e.to_string())
+    let mut w = enc.write_header()?;
+    w.write_image_data(rgb)?;
+    w.finish()?;
+    output.flush()?;
+    Ok(())
 }
 
 fn suffixed(out: &Path, suffix: &str) -> PathBuf {
@@ -465,24 +495,35 @@ pub struct Shots {
 
 /// After load; after exposure +1 EV (relative to the loaded value); with `\` held.
 pub fn run_screenshots(out: &Path, raw: &Path) -> Result<Shots, String> {
+    run_screenshots_with(out, raw, Duration::from_secs(180), Duration::from_secs(60), write_png)
+}
+
+/// Use the same capture sequence with caller-supplied deadlines and output.
+pub fn run_screenshots_with(
+    out: &Path,
+    raw: &Path,
+    load_timeout: Duration,
+    settle_timeout: Duration,
+    write: impl Fn(&Path, &[u8]) -> Result<(), String>,
+) -> Result<Shots, String> {
     let mut h = Headless::new()?;
-    h.load_and_wait(raw, Duration::from_secs(180))?;
+    h.load_and_wait(raw, load_timeout)?;
     let loaded_rgb = h.render();
     let loaded = suffixed(out, "");
-    write_png(&loaded, &loaded_rgb)?;
+    write(&loaded, &loaded_rgb)?;
 
     let target = 1.0;
     h.ctrl.control_live(EXPO, target);
     h.ctrl.control_commit(EXPO, target);
-    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    h.wait(settle_timeout, |h| h.ctrl.settled())?;
     let plus_one_rgb = h.render();
     let plus_one = suffixed(out, "-ev+1");
-    write_png(&plus_one, &plus_one_rgb)?;
+    write(&plus_one, &plus_one_rgb)?;
 
     h.key("\\", true);
     let before_rgb = h.render();
     let before = suffixed(out, "-before");
-    write_png(&before, &before_rgb)?;
+    write(&before, &before_rgb)?;
     h.key("\\", false);
     Ok(Shots { loaded, plus_one, before, loaded_rgb, plus_one_rgb, before_rgb })
 }

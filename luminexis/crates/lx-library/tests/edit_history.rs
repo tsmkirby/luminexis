@@ -16,7 +16,7 @@ fn setup(temp: &Path) -> (Catalogue, PhotoId, FileRecord) {
     let folder = temp.join("sources");
     fs::create_dir(&folder).unwrap();
     let path = folder.join("test.nef");
-    fs::write(&path, b"disposable original for catalogue tests").unwrap();
+    test_support::io_retry(|| fs::write(&path, b"disposable original for catalogue tests")).unwrap();
     let file = FileRecord {
         hash: hash_file(&path).unwrap(),
         size: fs::metadata(&path).unwrap().len() as i64,
@@ -42,9 +42,12 @@ fn edited(catalogue: &Catalogue) -> Vec<PhotoId> {
         .unwrap()
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn migration_from_empty_v3_and_future_version_read_only() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("edit_history-");
     let db_path = temp.path().join("catalogue.sqlite3");
     let db = Connection::open(&db_path).unwrap();
     db.execute_batch(include_str!("../src/schema.sql")).unwrap();
@@ -82,7 +85,7 @@ fn migration_from_empty_v3_and_future_version_read_only() {
 
 #[test]
 fn truncated_wal_recovers_at_transaction_boundary() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("edit_history-");
     let (mut cat, id, file) = setup(temp.path());
     cat.save_edit(
         Some((id, &file.path)),
@@ -112,7 +115,7 @@ fn truncated_wal_recovers_at_transaction_boundary() {
     let mut wal = fs::read(cat.store().join("catalogue.sqlite3-wal")).unwrap();
     assert!(wal.len() > 64);
     wal.truncate(wal.len() - 17);
-    fs::write(crash.join("catalogue.sqlite3-wal"), wal).unwrap();
+    test_support::io_retry(|| fs::write(crash.join("catalogue.sqlite3-wal"), &wal)).unwrap();
     let recovered = Catalogue::open(crash).unwrap();
     let history = load(&recovered, id);
     assert_eq!(history.cursor, 1);
@@ -123,7 +126,7 @@ fn truncated_wal_recovers_at_transaction_boundary() {
 
 #[test]
 fn corrupt_tail_recovers_parent_preserves_branch_and_accepts_new_steps() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("edit_history-");
     let (mut cat, id, file) = setup(temp.path());
     cat.save_edit(
         Some((id, &file.path)),
@@ -198,7 +201,7 @@ fn corrupt_tail_recovers_parent_preserves_branch_and_accepts_new_steps() {
 
 #[test]
 fn edited_facet_removal_undo_and_cascade() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("edit_history-");
     let (mut cat, id, file) = setup(temp.path());
     assert!(edited(&cat).is_empty());
     cat.save_edit(

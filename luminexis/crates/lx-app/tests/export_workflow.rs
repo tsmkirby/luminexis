@@ -1,6 +1,6 @@
 use lx_app::{
     ExportState, LibraryState,
-    headless::{EXPO, Headless, write_png},
+    headless::{EXPO, Headless},
 };
 use lx_library::hash_file;
 use slint::{ComponentHandle, Model};
@@ -10,20 +10,24 @@ use std::{
     time::Duration,
 };
 
-const WAIT: Duration = Duration::from_secs(90);
+const WAIT: Duration = test_support::COMPLETION;
+
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
 
 #[test]
 fn export_workspace_uses_saved_edit_and_cancels_pending_photos() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/p607-test");
-    fs::create_dir_all(&root).unwrap();
     let Ok(scratch_path) = std::env::var("LX_EXPORT_TEST_ROOT") else {
-        let scratch = tempfile::tempdir_in(root).unwrap();
+        let scratch = test_support::scratch("export-");
         let original = Path::new(lx_app::DEFAULT_RAW);
         let before = hash_file(original).unwrap();
         let source = scratch.path().join("source");
         fs::create_dir(&source).unwrap();
         let raw = source.join("Nikon D750.nef");
-        fs::copy(original, &raw).unwrap();
+        test_support::io_retry(|| fs::copy(original, &raw)).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

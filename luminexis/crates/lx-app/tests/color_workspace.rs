@@ -17,7 +17,7 @@ mod common;
 #[path = "common/library_fixture.rs"]
 mod library_fixture;
 
-const TIMEOUT: Duration = Duration::from_secs(90);
+const TIMEOUT: Duration = test_support::COMPLETION;
 
 fn click(scene: &GpuHeadless, x: i32, y: i32) {
     let position = LogicalPosition::new(x as f32, y as f32);
@@ -39,12 +39,20 @@ fn click(scene: &GpuHeadless, x: i32, y: i32) {
 fn capture(scene: &GpuHeadless, dir: Option<&Path>, name: &str) {
     scene.repaint().unwrap();
     if let Some(dir) = dir {
-        scene.screenshot(&dir.join(name)).unwrap();
+        capture::gpu_screenshot(&scene, &dir.join(name)).unwrap();
     }
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn color_workspace_analysis_reference_and_shoot() {
+    if test_support::run_isolated() {
+        return;
+    }
     let review = std::env::var_os("LX_COLOR_REVIEW").map(PathBuf::from);
     if let Some(dir) = &review {
         std::fs::create_dir_all(dir).unwrap();

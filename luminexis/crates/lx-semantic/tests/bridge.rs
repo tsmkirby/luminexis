@@ -11,9 +11,7 @@ const NEF: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bi
 fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
     E.get_or_init(|| {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-        let base = target.join("test-tmp/p202");
+        let base = PathBuf::from(std::env::var_os("LX_DATA").expect("isolated test folder"));
         let rt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
         Engine::start(rt, base.join("config"), base.join("cache")).expect("engine start")
     })
@@ -48,8 +46,14 @@ fn guard(path: &Path) -> (u64, std::time::SystemTime) {
     (m.len(), m.modified().unwrap())
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn neutral_matches_loaded_defaults_on_raw() {
+    if test_support::run_isolated() {
+        return;
+    }
     let before = guard(Path::new(NEF));
     let id = engine().load(NEF).unwrap();
     let w = SemanticState::default().compose_all();
@@ -76,6 +80,9 @@ fn neutral_matches_loaded_defaults_on_raw() {
 
 #[test]
 fn exposure_plus_one_ev_doubles_linear_mean() {
+    if test_support::run_isolated() {
+        return;
+    }
     let before = guard(Path::new(NEF));
     let id = engine().load(NEF).unwrap();
     let mut s = SemanticState::default();

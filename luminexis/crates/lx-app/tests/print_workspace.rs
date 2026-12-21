@@ -1,6 +1,6 @@
 use lx_app::{
     LibraryState, PrintState,
-    headless::{Headless, write_png},
+    headless::Headless,
     print::{FileFormat, Paper, Settings, open_raster, render_page, write_page},
 };
 use lx_library::{Catalogue, FileRecord, PhotoMetadata, hash_file};
@@ -9,7 +9,6 @@ use std::{
     fs,
     io::{BufReader, Read},
     path::{Path, PathBuf},
-    time::Duration,
 };
 use tiff::{
     decoder::{Decoder, DecodingResult},
@@ -17,7 +16,7 @@ use tiff::{
 };
 
 fn review() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/print-review");
+    let path = lx_app::data_dir().join("print-review");
     fs::create_dir_all(&path).unwrap();
     path
 }
@@ -31,8 +30,17 @@ fn gradient(path: &Path, size: [u32; 2], red: bool) {
     data.save(path).unwrap();
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn library_print_preview_presets_and_file_output() {
+    if test_support::run_isolated() {
+        return;
+    }
     let review = review();
     let temp = tempfile::tempdir_in(&review).unwrap();
     let mut catalogue = Catalogue::open(temp.path().join("catalogue")).unwrap();
@@ -148,7 +156,7 @@ fn library_print_preview_presets_and_file_output() {
 
 fn wait(scene: &mut Headless) {
     scene
-        .wait(Duration::from_secs(90), |scene| {
+        .wait(test_support::COMPLETION, |scene| {
             !scene.ui.global::<PrintState>().get_busy()
         })
         .unwrap();
@@ -156,6 +164,9 @@ fn wait(scene: &mut Headless) {
 
 #[test]
 fn tiff_and_pdf_preserve_page_raster_and_protect_existing_files() {
+    if test_support::run_isolated() {
+        return;
+    }
     let temp = tempfile::tempdir_in(review()).unwrap();
     let source = temp.path().join("source.png");
     gradient(&source, [128, 96], true);

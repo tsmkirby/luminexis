@@ -38,9 +38,12 @@ fn record(i: i64) -> FileRecord {
         },
     }
 }
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn catalogue_culling_persistence() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut c = Catalogue::open(temp.path()).unwrap();
     let ids = c
         .import_records(Path::new("synthetic"), &[record(1), record(2), record(3)])
@@ -97,7 +100,7 @@ fn catalogue_culling_persistence() {
 }
 #[test]
 fn migrates_v1_catalogue() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let db = rusqlite::Connection::open(temp.path().join("catalogue.sqlite3")).unwrap();
     db.execute_batch(include_str!("../src/schema.sql")).unwrap();
     db.pragma_update(None, "user_version", 1).unwrap();
@@ -123,7 +126,7 @@ fn migrates_v1_catalogue() {
 
 #[test]
 fn gps_edits_survive_import_and_filter_cache_is_updated() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut catalogue = Catalogue::open(temp.path()).unwrap();
     let west = Coordinate::new(50., -123.).unwrap();
     let east = Coordinate::new(48., 140.).unwrap();
@@ -155,7 +158,7 @@ fn gps_edits_survive_import_and_filter_cache_is_updated() {
 
 #[test]
 fn camera_and_lens_are_stored_as_text() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut c = Catalogue::open(temp.path()).unwrap();
     let mut f = record(1);
     f.metadata.camera = "Nikon D\u{fffd}750".into();
@@ -207,11 +210,11 @@ fn camera_and_lens_are_stored_as_text() {
 }
 #[test]
 fn scan_move_remove_modify_cancel() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let root = temp.path().join("source");
     fs::create_dir(&root).unwrap();
     let a = root.join("a.jpg");
-    fs::write(&a, b"one").unwrap();
+    test_support::io_retry(|| fs::write(&a, b"one")).unwrap();
     let mut c = Catalogue::open(temp.path().join("store")).unwrap();
     assert_eq!(c.scan(&root, &FakeMetadata, |_, _| true).unwrap().added, 1);
     let id = c.query(&Filter::default()).unwrap()[0];
@@ -228,22 +231,22 @@ fn scan_move_remove_modify_cancel() {
         1
     );
     let b = root.join("b.jpg");
-    fs::rename(&a, &b).unwrap();
+    test_support::io_retry(|| fs::rename(&a, &b)).unwrap();
     assert_eq!(c.scan(&root, &FakeMetadata, |_, _| true).unwrap().moved, 1);
     assert_eq!(c.photo(id).unwrap().unwrap().decision.rating, 5);
-    fs::write(&b, b"changed").unwrap();
+    test_support::io_retry(|| fs::write(&b, b"changed")).unwrap();
     assert_eq!(
         c.scan(&root, &FakeMetadata, |_, _| true).unwrap().modified,
         1
     );
-    fs::write(&a, b"new").unwrap();
+    test_support::io_retry(|| fs::write(&a, b"new")).unwrap();
     assert!(
         c.scan(&root, &FakeMetadata, |_, _| false)
             .unwrap()
             .cancelled
     );
     assert_eq!(c.query(&Filter::default()).unwrap(), vec![id]);
-    fs::remove_file(&b).unwrap();
+    test_support::io_retry(|| fs::remove_file(&b)).unwrap();
     assert_eq!(
         c.scan(&root, &FakeMetadata, |_, _| true).unwrap().removed,
         1
@@ -294,7 +297,7 @@ fn time_groups() {
 }
 #[test]
 fn thumbnails_and_colour() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let path = temp.path().join("red.jpg");
     RgbImage::from_pixel(1200, 600, Rgb([255, 0, 0]))
         .save(&path)
@@ -340,7 +343,7 @@ fn thumbnails_and_colour() {
 }
 #[test]
 fn scale_50k() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut c = Catalogue::open(temp.path()).unwrap();
     let records: Vec<_> = (0..50_000).map(record).collect();
     let t = Instant::now();
@@ -383,7 +386,7 @@ fn corpus_copies() {
         eprintln!("Corpus unavailable");
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let source = temp.path().join("source");
     fs::create_dir(&source).unwrap();
     let mut originals = Vec::new();
@@ -398,7 +401,7 @@ fn corpus_copies() {
         let hash = hash_file(&p).unwrap();
         let copy = source.join(p.file_name().unwrap());
         originals.push(OriginalGuard(p, hash));
-        fs::copy(&originals.last().unwrap().0, &copy).unwrap();
+        test_support::io_retry(|| fs::copy(&originals.last().unwrap().0, &copy)).unwrap();
         assert_eq!(hash_file(&copy).unwrap(), hash);
     }
     assert_eq!(originals.len(), 2);
@@ -462,7 +465,7 @@ fn bridge_render_fallback() {
     if raw.is_file() {
         let guard = OriginalGuard(raw.to_owned(), hash_file(raw).unwrap());
         let copy = temp.path().join("fallback.NEF");
-        fs::copy(raw, &copy).unwrap();
+        test_support::io_retry(|| fs::copy(raw, &copy)).unwrap();
         assert_eq!(hash_file(&copy).unwrap(), guard.1);
         let rendered = ThumbnailRenderer::render(&engine, &copy, 256).unwrap();
         assert_eq!(rendered.width().max(rendered.height()), 256);
@@ -500,7 +503,7 @@ fn bridge_render_fallback() {
 
 #[test]
 fn indexed_filters_and_facet_counts_at_50k() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut c = Catalogue::open(temp.path()).unwrap();
     let records: Vec<_> = (0..50_000)
         .map(|i| {
@@ -580,7 +583,7 @@ fn indexed_filters_and_facet_counts_at_50k() {
 
 #[test]
 fn saved_filters_persist_and_recent_filters_are_bounded() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let c = Catalogue::open(temp.path()).unwrap();
     let mut filter = SavedFilter {
         query: "iso>=3200".into(),
@@ -622,18 +625,18 @@ fn selection_range_toggle_and_matching() {
 
 #[test]
 fn remove_undo_and_permanent_delete_temp_copies() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let src = temp.path().join("source");
     fs::create_dir(&src).unwrap();
     let original = temp.path().join("seed");
-    fs::write(&original, b"disposable test content").unwrap();
+    test_support::io_retry(|| fs::write(&original, b"disposable test content")).unwrap();
     let jpeg_seed = temp.path().join("jpeg-seed");
-    fs::write(&jpeg_seed, b"separate disposable JPEG test content").unwrap();
+    test_support::io_retry(|| fs::write(&jpeg_seed, b"separate disposable JPEG test content")).unwrap();
     let mut c = Catalogue::open(temp.path().join("catalogue")).unwrap();
     let mut records = Vec::new();
     for (i, name) in ["a.nef", "a.jpg", "duplicate.nef"].iter().enumerate() {
         let path = src.join(name);
-        fs::copy(if i == 1 { &jpeg_seed } else { &original }, &path).unwrap();
+        test_support::io_retry(|| fs::copy(if i == 1 { &jpeg_seed } else { &original }, &path)).unwrap();
         let mut r = record(i as i64);
         r.path = path;
         r.hash = hash_file(&r.path).unwrap();
@@ -645,8 +648,8 @@ fn remove_undo_and_permanent_delete_temp_copies() {
     fs::create_dir_all(&cache).unwrap();
     let raw_thumbnail = cache.join(format!("{}-1.jpg", records[0].hash));
     let jpeg_thumbnail = cache.join(format!("{}-1.jpg", records[1].hash));
-    fs::write(&raw_thumbnail, b"cache").unwrap();
-    fs::write(&jpeg_thumbnail, b"cache").unwrap();
+    test_support::io_retry(|| fs::write(&raw_thumbnail, b"cache")).unwrap();
+    test_support::io_retry(|| fs::write(&jpeg_thumbnail, b"cache")).unwrap();
     c.set_tag(ids[0], "keep", true).unwrap();
     c.link_edit(ids[0], "history", 1).unwrap();
     let plan = c.removal_plan([ids[0]]).unwrap();
@@ -677,11 +680,11 @@ fn remove_undo_and_permanent_delete_temp_copies() {
 #[cfg(windows)]
 #[test]
 fn recycle_temp_copy() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let seed = temp.path().join("seed");
-    fs::write(&seed, b"recycle test disposable copy").unwrap();
+    test_support::io_retry(|| fs::write(&seed, b"recycle test disposable copy")).unwrap();
     let path = temp.path().join("p603-recycle-test.jpg");
-    fs::copy(&seed, &path).unwrap();
+    test_support::io_retry(|| fs::copy(&seed, &path)).unwrap();
     let mut r = record(0);
     r.path = path.clone();
     r.hash = hash_file(&path).unwrap();
@@ -713,14 +716,14 @@ fn recycle_temp_copy() {
 
 #[test]
 fn imports_xmp_read_only_and_preserves_catalogue_decisions() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let src = temp.path().join("source");
     fs::create_dir(&src).unwrap();
     let photo = src.join("photo.jpg");
-    fs::write(&photo, b"disposable image bytes").unwrap();
+    test_support::io_retry(|| fs::write(&photo, b"disposable image bytes")).unwrap();
     let sidecar = src.join("photo.jpg.xmp");
     let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="4" xmp:Label="Purple"><dc:subject><rdf:Bag><rdf:li>Travel &amp; nature</rdf:li><rdf:li>Mountains</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
-    fs::write(&sidecar, xml).unwrap();
+    test_support::io_retry(|| fs::write(&sidecar, xml)).unwrap();
     let photo_hash = hash_file(&photo).unwrap();
     let xmp_hash = hash_file(&sidecar).unwrap();
     let mut c = Catalogue::open(temp.path().join("catalogue")).unwrap();
@@ -739,7 +742,7 @@ fn imports_xmp_read_only_and_preserves_catalogue_decisions() {
 
 #[test]
 fn facet_ranges_cover_high_cardinality_capture_settings() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("engine-");
     let mut cat = Catalogue::open(temp.path()).unwrap();
     let records: Vec<_> = (0..200)
         .map(|i| {

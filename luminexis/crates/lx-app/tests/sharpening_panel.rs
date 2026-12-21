@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(90);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn position(x: f32, y: f32) -> LogicalPosition {
     LogicalPosition::new(x, y)
@@ -69,12 +69,15 @@ fn neutral(patch: &[[u8; 3]]) -> bool {
         .all(|p| p.iter().max().unwrap() - p.iter().min().unwrap() <= 1)
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn sharpening_panel_offscreen() {
-    let parent = lx_app::data_dir();
-    std::fs::create_dir_all(&parent).unwrap();
     let Ok(phase) = std::env::var("LX_SHARPEN_TEST_PHASE") else {
-        let scratch = tempfile::tempdir_in(parent).unwrap();
+        let scratch = test_support::scratch("sharpening_panel-");
         let source = std::env::var_os("LX_SHARPEN_RAW")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -82,13 +85,14 @@ fn sharpening_panel_offscreen() {
             });
         let original = lx_library::hash_file(&source).unwrap();
         let path = scratch.path().join(source.file_name().unwrap());
-        std::fs::copy(&source, &path).unwrap();
+        test_support::io_retry(|| std::fs::copy(&source, &path)).unwrap();
         for phase in ["edit", "reopen", "export"] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "sharpening_panel_offscreen", "--nocapture"])
                 .env("LX_SHARPEN_TEST_PHASE", phase)
                 .env("LX_SHARPEN_TEST_PHOTO", &path)
                 .env("LX_DATA", scratch.path().join("data"))
+                .env("LX_LIBRARY_STORE", scratch.path().join("catalogue"))
                 .env("LX_LIBRARY_STORE", scratch.path().join("catalogue"))
                 .status()
                 .unwrap();
@@ -192,6 +196,7 @@ fn edit(path: &Path, saved: &Path) {
         "Sharpening cold Fit {:.2} ms",
         warm.elapsed().as_secs_f64() * 1000.0
     );
+    let measurement = test_support::Measurement::begin("sharpening-fit");
     let mut times = Vec::new();
     for i in 0..20 {
         let start = Instant::now();
@@ -209,7 +214,8 @@ fn edit(path: &Path, saved: &Path) {
         "Sharpening Fit input to completed offscreen frame min/p50/p95/max {:.2}/{:.2}/{:.2}/{:.2} ms (n=20)",
         times[0], times[9], times[18], times[19],
     );
-    assert!(times[18] <= 150.0, "Fit p95: {:.2} ms", times[18]);
+    assert!(times[18] <= 150.0, "Fit p95 {:.2} ms exceeded 150 ms; verify CPU and GPU load before interpreting the timing", times[18]);
+    drop(measurement);
     pointer(&h, x + w * (0.38 + 19.0 * 0.012), y, false);
     settled(&h, false);
     assert_eq!(h.ctrl.history_len(), 2);
@@ -259,7 +265,7 @@ fn edit(path: &Path, saved: &Path) {
             id.label(),
             started.elapsed().as_secs_f64() * 1000.0
         );
-        h.screenshot(&capture).unwrap();
+        capture::gpu_screenshot(&h, &capture).unwrap();
         let alt = image::open(&capture).unwrap().to_rgb8();
         let fit_at = (photo.0 + photo.2 * 0.14, photo.1 + photo.3 * 0.39);
         // Include window edges as well as the smooth glass inside the Loupe.
@@ -284,7 +290,7 @@ fn edit(path: &Path, saved: &Path) {
             "{id:?} Alt drag"
         );
         let capture = review.join(format!("{stem}.png"));
-        h.screenshot(&capture).unwrap();
+        capture::gpu_screenshot(&h, &capture).unwrap();
         let normal = image::open(capture).unwrap().to_rgb8();
         assert_ne!(fit, patch(&normal, fit_at.0, fit_at.1, 24));
         assert_ne!(
@@ -306,5 +312,6 @@ fn edit(path: &Path, saved: &Path) {
     settled(&h, false);
     assert_eq!(h.ctrl.state(), state);
     h.ctrl.flush_history().unwrap();
-    std::fs::write(saved, state.encode_edit(None).unwrap()).unwrap();
+    let encoded = state.encode_edit(None).unwrap();
+    test_support::io_retry(|| std::fs::write(saved, &encoded)).unwrap();
 }

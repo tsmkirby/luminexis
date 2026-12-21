@@ -1,6 +1,6 @@
 use lx_app::{
     LibraryState,
-    headless::{EXPO, Headless, write_png},
+    headless::{EXPO, Headless},
 };
 use lx_library::{Catalogue, hash_file};
 use lx_semantic::{ControlId, SemanticState};
@@ -12,20 +12,24 @@ use std::{
     time::Duration,
 };
 
-const WAIT: Duration = Duration::from_secs(90);
+const WAIT: Duration = test_support::COMPLETION;
+
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
 
 #[test]
 fn saved_edit_river_survives_restart() {
-    let parent = lx_app::data_dir();
-    fs::create_dir_all(&parent).unwrap();
     let Ok(phase) = std::env::var("LX_HISTORY_TEST_PHASE") else {
-        let scratch = tempfile::tempdir_in(&parent).unwrap();
+        let scratch = test_support::scratch("edit_history-");
         let source = scratch.path().join("source");
         fs::create_dir(&source).unwrap();
         let original = Path::new(lx_app::DEFAULT_RAW);
         let before = hash_file(original).unwrap();
         let raw = source.join("Nikon D750.nef");
-        fs::copy(original, &raw).unwrap();
+        test_support::io_retry(|| fs::copy(original, &raw)).unwrap();
         for phase in ["save", "reopen", "redo"] {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -77,7 +81,8 @@ fn saved_edit_river_survives_restart() {
         h.ctrl.undo();
         h.ctrl.run_command("warmer");
         assert_eq!(h.ctrl.history_len(), original_branch + 2);
-        fs::write(&expected, h.ctrl.state().encode_edit(None).unwrap()).unwrap();
+        let encoded = h.ctrl.state().encode_edit(None).unwrap();
+        test_support::io_retry(|| fs::write(&expected, &encoded)).unwrap();
         h.ctrl.flush_history().unwrap();
         let catalogue = Catalogue::open_default().unwrap();
         let id = catalogue

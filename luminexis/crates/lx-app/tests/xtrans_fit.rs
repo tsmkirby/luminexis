@@ -6,9 +6,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 #[ignore = "requires LX_RUNTIME with the X-Trans bridge, LX_DATA, and LX_XTRANS_RAW"]
 fn markesteijn_3pass_fit_matches_stock() {
+    if test_support::run_isolated() {
+        return;
+    }
     let paths = lx_app::default_paths();
     let raw = std::env::var_os("LX_XTRANS_RAW").expect("X-T5 RAF path");
     let engine = Engine::start(&paths.runtime, &paths.config, &paths.cache).unwrap();

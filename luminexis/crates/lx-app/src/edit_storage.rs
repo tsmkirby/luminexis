@@ -363,7 +363,10 @@ mod tests {
 
     #[test]
     fn edit_storage_timings_and_full_state() {
-        let scratch = tempfile::tempdir().unwrap();
+        if crate::test_support::run_isolated() {
+            return;
+        }
+        let scratch = crate::test_support::scratch("edit-storage-");
         let source = scratch.path().join("measure.nef");
         std::fs::write(&source, b"source identity for storage timing").unwrap();
         let store = scratch.path().join("store");
@@ -383,6 +386,7 @@ mod tests {
             .set("exposure", "exposure", 0.7123456789012345);
         base.auto_xy = Some((0.31, 0.33));
         let mut history = History::new(base.clone(), same_edit);
+        let measurement = crate::test_support::Measurement::begin("edit-storage");
         let mut enqueue = Vec::new();
         let mut ack = Vec::new();
         let mut state = base;
@@ -408,7 +412,7 @@ mod tests {
             let t = Instant::now();
             storage.append(1, &history);
             enqueue.push(t.elapsed());
-            let event = storage.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            let event = storage.events.recv_timeout(crate::test_support::COMPLETION).unwrap();
             ack.push(t.elapsed());
             storage.finished();
             match event {
@@ -434,7 +438,8 @@ mod tests {
         eprintln!(
             "500 steps: UI enqueue p95 {enqueue:?}, background acknowledgement p95 {ack:?}, reopen p95 {load:?}"
         );
-        assert!(enqueue < Duration::from_millis(1));
-        assert!(load < Duration::from_millis(20));
+        assert!(enqueue < Duration::from_millis(1), "enqueue p95 {enqueue:?} exceeded the <1 ms gate; verify host load");
+        assert!(load < Duration::from_millis(20), "reopen p95 {load:?} exceeded the <20 ms gate; verify host load");
+        drop(measurement);
     }
 }

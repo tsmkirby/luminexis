@@ -1,8 +1,8 @@
-use lx_app::headless::{Headless, write_png};
+use lx_app::headless::Headless;
 use slint::Model;
 use std::{path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
-const WAIT: Duration = Duration::from_secs(120);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn ranks(h: &Headless) -> Vec<i32> {
     h.ui.get_panel_ranks().iter().collect()
@@ -34,13 +34,19 @@ fn screenshot(h: &mut Headless, name: &str) {
     }
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn panels_reorder_and_restart() {
     let phase = std::env::var("LX_PANEL_TEST_PHASE").unwrap_or_default();
     if phase.is_empty() {
         let parent = lx_app::data_dir();
         std::fs::create_dir_all(&parent).unwrap();
-        let scratch = tempfile::tempdir_in(parent).unwrap();
+        let scratch = test_support::scratch("panels-");
         let mut phases = vec!["edit", "restart", "reset"];
         if std::env::var_os("LX_PANEL_GPU").is_some() { phases.push("gpu"); }
         for phase in phases {
@@ -48,6 +54,7 @@ fn panels_reorder_and_restart() {
                 .args(["--exact", "panels_reorder_and_restart", "--nocapture"])
                 .env("LX_PANEL_TEST_PHASE", phase)
                 .env("LX_DATA", scratch.path())
+                .env("LX_LIBRARY_STORE", scratch.path().join("catalogue"))
                 .status().unwrap();
             assert!(status.success(), "{phase} failed");
         }

@@ -3,17 +3,20 @@ param(
     [string]$DarktableBuild = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/build',
     [string]$Runtime,
     [string]$UcrtBin = 'C:/msys64/ucrt64/bin',
-    [switch]$LibRaw
+    [switch]$LibRaw,
+    [switch]$Stream
 )
 $ErrorActionPreference = 'Stop'
 $crate = Split-Path $PSScriptRoot -Parent
 $repo = Split-Path (Split-Path $crate -Parent) -Parent
 if (!$Runtime) { $Runtime = Join-Path $repo 'luminexis/runtime/darktable' }
 $source = Join-Path $DarktableSource 'src'
-$work = Join-Path $crate 'target/p485'
+$work = Join-Path $crate $(if ($Stream) { 'target/p532' } else { 'target/p485' })
 $temp = Join-Path $work 'tmp'
 New-Item -ItemType Directory -Force $temp | Out-Null
-$exe = Join-Path $work $(if ($LibRaw) { 'libraw_dll_dump.exe' } else { 'dll_dump.exe' })
+$stem = if ($LibRaw) { 'libraw_dll_dump' } else { 'dll_dump' }
+if ($Stream) { $stem += '_stream' }
+$exe = Join-Path $work "$stem.exe"
 $loaderFlags = @()
 if ($LibRaw) { $loaderFlags += '-DLX_DUMP_LIBRAW' }
 $originalEnvironment = @{}

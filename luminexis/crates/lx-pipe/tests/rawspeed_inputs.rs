@@ -2,11 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
 
 use lx_pipe::raw_input::{self, RawInput, RawPixels};
 use sha2::{Digest, Sha256};
@@ -142,6 +145,36 @@ fn compare(fields: &BTreeMap<&str, &str>, expected: &[u8], raw: &RawInput) -> Re
     Ok(())
 }
 
+/// The oracle writes one framed header and pixel payload per input. Read one
+/// payload at a time to keep memory bounded and avoid sharing or disk contention.
+fn read_record(input: &mut impl BufRead) -> Result<(String, Vec<u8>), String> {
+    let mut header = String::new();
+    input.read_line(&mut header).map_err(|e| e.to_string())?;
+    if header != "LXRAWSPEED-DLL 1\n" {
+        return Err(format!("invalid oracle record header: {header:?}"));
+    }
+    loop {
+        let start = header.len();
+        if input.read_line(&mut header).map_err(|e| e.to_string())? == 0 {
+            return Err("truncated oracle header".into());
+        }
+        if &header[start..] == "\n" {
+            break;
+        }
+    }
+    let bytes = header
+        .lines()
+        .find_map(|line| line.strip_prefix("payload_bytes="))
+        .ok_or("oracle did not report its payload length")?
+        .parse::<usize>()
+        .map_err(|e| e.to_string())?;
+    let mut pixels = vec![0; bytes];
+    input
+        .read_exact(&mut pixels)
+        .map_err(|e| format!("read oracle pixels: {e}"))?;
+    Ok((header, pixels))
+}
+
 #[test]
 fn native_raw_input_matches_shipped_loader() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -149,13 +182,13 @@ fn native_raw_input_matches_shipped_loader() {
         .nth(3)
         .unwrap();
     let runtime = root.join("luminexis/runtime/darktable");
-    let probe = root.join("ports/lx-rawspeed/target/p485/dll_dump.exe");
+    let probe = root.join("ports/lx-rawspeed/target/p532/dll_dump_stream.exe");
     assert!(
         probe.is_file(),
-        "Build the oracle with ports/lx-rawspeed/oracle/build-dll.ps1"
+        "Build the oracle with ports/lx-rawspeed/oracle/build-dll.ps1 -Stream"
     );
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("rawspeed-inputs-{}", std::process::id()));
+    let temp = test_support::scratch("rawspeed-inputs-");
+    let scratch = temp.path();
     for name in ["config", "cache", "tmp"] {
         fs::create_dir_all(scratch.join(name)).unwrap();
     }
@@ -170,9 +203,6 @@ fn native_raw_input_matches_shipped_loader() {
     let (mut native_time, mut oracle_time) = (Duration::ZERO, Duration::ZERO);
     for batch in files.chunks(4) {
         let hashes: Vec<_> = batch.iter().map(|file| hash(file).unwrap()).collect();
-        let dumps: Vec<_> = (0..batch.len())
-            .map(|i| scratch.join(format!("{i}.lxd")))
-            .collect();
         let mut command = Command::new(&probe);
         command
             .creation_flags(0x0800_0000)
@@ -182,28 +212,17 @@ fn native_raw_input_matches_shipped_loader() {
             .arg(scratch.join("config"))
             .arg(scratch.join("cache"))
             .arg(scratch.join("tmp"));
-        for (file, dump) in batch.iter().zip(&dumps) {
-            command.arg(file).arg(dump);
+        for file in batch {
+            command.arg(file).arg("-");
         }
-        let output = command
-            .output()
+        let mut child = command
+            .stdout(Stdio::piped())
+            .spawn()
             .expect("start the shipped RAW loader oracle");
-        for ((file, dump), before) in batch.iter().zip(dumps).zip(hashes) {
+        let mut stream = BufReader::new(child.stdout.take().expect("oracle stdout"));
+        for (file, before) in batch.iter().zip(hashes) {
             let result = (|| {
-                if !output.status.success() {
-                    return Err(format!(
-                        "oracle process {}: {}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr)
-                    ));
-                }
-                let dump = fs::read(&dump).map_err(|error| error.to_string())?;
-                let split = dump
-                    .windows(2)
-                    .position(|bytes| bytes == b"\n\n")
-                    .ok_or("invalid oracle dump")?;
-                let header =
-                    std::str::from_utf8(&dump[..split]).map_err(|error| error.to_string())?;
+                let (header, pixels) = read_record(&mut stream)?;
                 let fields: BTreeMap<_, _> = header
                     .lines()
                     .filter_map(|line| line.split_once('='))
@@ -214,7 +233,7 @@ fn native_raw_input_matches_shipped_loader() {
                 let elapsed = start.elapsed();
                 match (fields.get("result"), raw) {
                     (Some(&"0"), Ok(raw)) => {
-                        compare(&fields, &dump[split + 2..], &raw)?;
+                        compare(&fields, &pixels, &raw)?;
                         native_time += elapsed;
                         oracle_time += Duration::from_micros(fields["decode_us"].parse().unwrap());
                         decoded += 1;
@@ -239,9 +258,13 @@ fn native_raw_input_matches_shipped_loader() {
             if let Err(error) = result {
                 failures.push(format!("{}: {error}", file.display()));
             }
-            if dump.exists() {
-                fs::remove_file(dump).unwrap();
-            }
+        }
+        let trailing = io::copy(&mut stream, &mut io::sink()).expect("drain oracle stdout");
+        let status = child.wait().expect("wait for RAW loader oracle");
+        if !status.success() || trailing != 0 {
+            failures.push(format!(
+                "{batch:?}: oracle status {status}, {trailing} trailing bytes"
+            ));
         }
     }
     eprintln!(
@@ -265,13 +288,13 @@ fn libraw_raw_input_matches_shipped_loader() {
     let runtime = std::env::var_os("P491_DARKTABLE_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("luminexis/runtime/darktable"));
-    let probe = root.join("ports/lx-rawspeed/target/p485/libraw_dll_dump.exe");
+    let probe = root.join("ports/lx-rawspeed/target/p532/libraw_dll_dump_stream.exe");
     assert!(
         probe.is_file(),
-        "Build the oracle with ports/lx-rawspeed/oracle/build-dll.ps1 -LibRaw"
+        "Build the oracle with ports/lx-rawspeed/oracle/build-dll.ps1 -Stream -LibRaw"
     );
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("libraw-inputs-{}", std::process::id()));
+    let temp = test_support::scratch("libraw-inputs-");
+    let scratch = temp.path();
     for name in ["config", "cache", "tmp"] {
         fs::create_dir_all(scratch.join(name)).unwrap();
     }
@@ -299,7 +322,6 @@ fn libraw_raw_input_matches_shipped_loader() {
                     ),
                     entry["sha256"].as_str().unwrap()
                 );
-                let output = scratch.join("image.lxd");
                 let result = (|| {
                     let oracle = Command::new(&probe)
                         .creation_flags(0x0800_0000)
@@ -312,7 +334,7 @@ fn libraw_raw_input_matches_shipped_loader() {
                         .arg(scratch.join("cache"))
                         .arg(scratch.join("tmp"))
                         .arg(&file)
-                        .arg(&output)
+                        .arg("-")
                         .output()
                         .map_err(|error| error.to_string())?;
                     if !oracle.status.success() {
@@ -322,13 +344,11 @@ fn libraw_raw_input_matches_shipped_loader() {
                             String::from_utf8_lossy(&oracle.stderr)
                         ));
                     }
-                    let dump = fs::read(&output).map_err(|error| error.to_string())?;
-                    let split = dump
-                        .windows(2)
-                        .position(|bytes| bytes == b"\n\n")
-                        .ok_or("invalid oracle dump")?;
-                    let header =
-                        std::str::from_utf8(&dump[..split]).map_err(|error| error.to_string())?;
+                    let mut stream = oracle.stdout.as_slice();
+                    let (header, pixels) = read_record(&mut stream)?;
+                    if !stream.is_empty() {
+                        return Err(format!("{} trailing oracle bytes", stream.len()));
+                    }
                     let fields: BTreeMap<_, _> = header
                         .lines()
                         .filter_map(|line| line.split_once('='))
@@ -351,11 +371,7 @@ fn libraw_raw_input_matches_shipped_loader() {
                     if fields.get("result") != Some(&"0") {
                         return Err(format!("oracle rejected CR3 ({:?})", fields.get("result")));
                     }
-                    compare(
-                        &fields,
-                        &dump[split + 2..],
-                        &raw.map_err(|error| error.to_string())?,
-                    )
+                    compare(&fields, &pixels, &raw.map_err(|error| error.to_string())?)
                 })();
                 assert_eq!(
                     hash(&file).unwrap(),
@@ -363,9 +379,6 @@ fn libraw_raw_input_matches_shipped_loader() {
                     "changed corpus file {}",
                     file.display()
                 );
-                if output.exists() {
-                    fs::remove_file(output).unwrap();
-                }
                 if let Err(error) = result {
                     failures.push(format!("{} at {workers} workers: {error}", file.display()));
                 }

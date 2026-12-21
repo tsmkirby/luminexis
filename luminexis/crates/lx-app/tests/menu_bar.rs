@@ -1,4 +1,4 @@
-use lx_app::headless::{Headless, write_png};
+use lx_app::headless::Headless;
 use lx_app::{AppMenuGroup, LibraryState, MenuGate, MenuState};
 use slint::{ComponentHandle, Model};
 use slint::platform::Key;
@@ -38,8 +38,17 @@ fn filename(group: &AppMenuGroup) -> String {
     group.title.replace('&', "").to_ascii_lowercase()
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn system_menu_dispatch_context_keyboard_and_review_capture() {
+    if test_support::run_isolated() {
+        return;
+    }
     let mut h = Headless::new().unwrap();
     let parent = lx_app::data_dir();
     std::fs::create_dir_all(&parent).unwrap();
@@ -126,7 +135,7 @@ fn system_menu_dispatch_context_keyboard_and_review_capture() {
     assert_eq!(menu.get_open_index(), -1, "a key chord must cancel the Alt tap");
     assert!(!ui.invoke_menu_enabled(MenuGate::Image));
     assert!(!ui.invoke_menu_enabled(MenuGate::Selection));
-    h.load_and_wait(&temp.path().join("photos/Frame-00003.jpg"), Duration::from_secs(90)).unwrap();
+    h.load_and_wait(&temp.path().join("photos/Frame-00003.jpg"), test_support::COMPLETION).unwrap();
     open(&mut h, 3);
     press(&h, "b");
     h.repaint();
@@ -151,7 +160,7 @@ fn system_menu_dispatch_context_keyboard_and_review_capture() {
     for (mode, name) in [(false, "develop"), (true, "library")] {
         if mode {
             ui.invoke_toggle_library();
-            h.wait(Duration::from_secs(30), |_| library.get_preview().size().width > 0).unwrap();
+            h.wait(test_support::COMPLETION, |_| library.get_preview().size().width > 0).unwrap();
             let exposure = h.ctrl.value(lx_semantic::ControlId::Exposure);
             assert_eq!(h.ctrl.run_command("exposure 1"), lx_app::controller::CmdOutcome::NoMatch);
             assert_eq!(h.ctrl.value(lx_semantic::ControlId::Exposure), exposure);

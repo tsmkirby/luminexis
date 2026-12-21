@@ -96,8 +96,12 @@ fn laplacian_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::LAPLACIAN,2
 #[test]
 fn segmentation_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::SEGMENTS,76); }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn highlights_shaders_validate_offline() {
+    let scratch = test_support::scratch("highlights-spv-");
     let shaders: &[(&str,&str,&[&str],&str)] = &[
         ("clip",include_str!("../src/gpu/highlights_clip.wgsl"), &["cs"], "vulkan1.0"),
         ("opposed",include_str!("../src/gpu/highlights.wgsl"), &["mask_pixels","dilate","gather","compact","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
@@ -118,10 +122,11 @@ fn highlights_shaders_validate_offline() {
         for &entry in entries {
             let words = naga::back::spv::write_vec(&module,&info,&naga::back::spv::Options::default(),Some(&naga::back::spv::PipelineOptions {shader_stage:naga::ShaderStage::Compute,entry_point:entry.into()})).unwrap();
             if let Some(validator) = std::env::var_os("LX_SPIRV_VAL") {
-                let path = std::env::temp_dir().join(format!("lx-rawside-{}-{name}-{entry}.spv", std::process::id()));
-                std::fs::write(&path,words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                let path = scratch.path().join(format!("{name}-{entry}.spv"));
+                let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                test_support::io_retry(|| std::fs::write(&path, &bytes)).unwrap();
                 let output = std::process::Command::new(validator).args(["--target-env",target]).arg(&path).output().unwrap();
-                std::fs::remove_file(path).unwrap();
+                test_support::io_retry(|| std::fs::remove_file(&path)).unwrap();
                 assert!(output.status.success(),"{name}/{entry}: {}",String::from_utf8_lossy(&output.stderr));
             }
         }

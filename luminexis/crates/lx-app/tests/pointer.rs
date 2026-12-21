@@ -8,14 +8,20 @@ use lx_app::headless::Headless;
 use slint::ComponentHandle;
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(120);
+const T: Duration = test_support::COMPLETION;
 
 fn near(a: f64, b: f64, tol: f64, what: &str) {
     assert!((a - b).abs() <= tol, "{what}: got {a}, want {b} (+-{tol})");
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn slider_pointer_and_keyboard() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing");

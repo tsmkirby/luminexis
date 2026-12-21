@@ -17,7 +17,7 @@ use lx_core::ImageF32;
 use lx_dtbridge::{Engine, ImageId, RenderSize};
 use lx_semantic::{ControlId, SemanticState};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 const NEF: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
 const SIZE: RenderSize = RenderSize::Fit(1200, 1200);
@@ -25,17 +25,10 @@ const SIZE: RenderSize = RenderSize::Fit(1200, 1200);
 fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
     E.get_or_init(|| {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-        let base = target.join("test-tmp/p203");
+        let base = PathBuf::from(std::env::var_os("LX_DATA").expect("isolated test folder"));
         let rt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
         Engine::start(rt, base.join("config"), base.join("cache")).expect("engine start")
     })
-}
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    static M: OnceLock<Mutex<()>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn guard(path: &Path) -> (u64, std::time::SystemTime) {
@@ -142,9 +135,14 @@ impl Session {
     }
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn baseline_is_read_from_the_engine_and_neutral_is_untouched() {
-    let _g = serial();
+    if test_support::run_isolated() {
+        return;
+    }
     let before = guard(Path::new(NEF));
     let mut s = Session::open();
     let exp = engine().get_param(s.id, "exposure", "exposure").unwrap();
@@ -186,7 +184,9 @@ fn baseline_is_read_from_the_engine_and_neutral_is_untouched() {
 
 #[test]
 fn tone_controls_neutral_unchanged_and_monotonic() {
-    let _g = serial();
+    if test_support::run_isolated() {
+        return;
+    }
     let before = guard(Path::new(NEF));
     for c in [ControlId::Highlights, ControlId::Shadows, ControlId::Whites, ControlId::Blacks] {
         let mut s = Session::open();
@@ -217,7 +217,9 @@ fn tone_controls_neutral_unchanged_and_monotonic() {
 
 #[test]
 fn colour_controls_neutral_unchanged_and_monotonic() {
-    let _g = serial();
+    if test_support::run_isolated() {
+        return;
+    }
     let before = guard(Path::new(NEF));
     for c in [ControlId::Vibrance, ControlId::Saturation] {
         let mut s = Session::open();

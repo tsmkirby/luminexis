@@ -1068,15 +1068,15 @@ mod tests {
     #[test]
     fn bridge_enables_one_mapper_and_preparation_preserves_the_loaded_render() {
         let mut paths = crate::default_paths();
-        let data = crate::data_dir().join("mapper-chain-test");
+        let scratch = crate::test_support::scratch("mapper-chain-");
+        let data = scratch.path();
         paths.config = data.join("config");
         paths.cache = data.join("cache");
         let engine = Engine::start(paths.runtime, paths.config, paths.cache).unwrap();
         let original = std::path::Path::new(crate::DEFAULT_RAW);
         let before = lx_library::hash_file(original).unwrap();
-        let scratch = tempfile::tempdir_in(data).unwrap();
-        let copy = scratch.path().join(original.file_name().unwrap());
-        std::fs::copy(original, &copy).unwrap();
+        let copy = data.join(original.file_name().unwrap());
+        crate::test_support::io_retry(|| std::fs::copy(original, &copy)).unwrap();
         let id = engine.load(&copy).unwrap();
         let loaded_img = render_pipe(&engine, id).unwrap();
         let loaded = fnv(&loaded_img.data);

@@ -28,6 +28,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 /// Measured 2026-12-14 on the RTX 4090 (wgpu Vulkan). Exposure was bit-exact,
 /// so the margin is 0.
 const EXPOSURE_MAX_ABS: f32 = 0.0;
@@ -57,11 +60,32 @@ const DISPLAY_DE_P999: f32 = 0.0;
 const DISPLAY_MARGIN_ABS: f32 = 0.0;
 const DISPLAY_MARGIN_DE: f32 = 0.05;
 
-fn pipe() -> std::sync::MutexGuard<'static, GpuPipe> {
-    static PIPE: OnceLock<Mutex<GpuPipe>> = OnceLock::new();
-    PIPE.get_or_init(|| Mutex::new(GpuPipe::new().expect("headless wgpu device")))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
+// Serialize large GPU allocations but give each case its own graph and buffers.
+struct TestPipe {
+    pipe: GpuPipe,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for TestPipe {
+    type Target = GpuPipe;
+
+    fn deref(&self) -> &GpuPipe {
+        &self.pipe
+    }
+}
+
+impl std::ops::DerefMut for TestPipe {
+    fn deref_mut(&mut self) -> &mut GpuPipe {
+        &mut self.pipe
+    }
+}
+
+fn pipe() -> TestPipe {
+    static DEVICE: OnceLock<lx_pipe::gpu::Core> = OnceLock::new();
+    static VRAM: Mutex<()> = Mutex::new(());
+    let guard = VRAM.lock().unwrap_or_else(|err| err.into_inner());
+    let core = DEVICE.get_or_init(|| lx_pipe::gpu::Core::headless().expect("headless wgpu device"));
+    TestPipe { pipe: GpuPipe::with_core(core.clone()).unwrap(), _guard: guard }
 }
 
 struct Agg {
@@ -322,7 +346,10 @@ fn corpus_display(pipe: &mut GpuPipe, agg: &mut Agg) {
 fn corpus_taps() -> &'static [(String, ImageF32)] {
     static TAPS: OnceLock<Vec<(String, ImageF32)>> = OnceLock::new();
     TAPS.get_or_init(|| {
-        let engine = engine();
+        let scratch = test_support::scratch("gpu-taps-");
+        let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
+        let engine = Engine::start(runtime, scratch.path().join("config"), scratch.path().join("cache"))
+            .expect("start corpus tap oracle");
         CORPUS
             .iter()
             .map(|(name, path)| {
@@ -341,19 +368,6 @@ fn corpus_taps() -> &'static [(String, ImageF32)] {
             .collect()
     })
     .as_slice()
-}
-
-fn engine() -> &'static Engine {
-    static ENG: OnceLock<Engine> = OnceLock::new();
-    ENG.get_or_init(|| {
-        let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
-        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("p414");
-        let config = scratch.join("config");
-        let cache = scratch.join("cache");
-        fs::create_dir_all(&config).unwrap();
-        fs::create_dir_all(&cache).unwrap();
-        Engine::start(&runtime, &config, &cache).unwrap_or_else(|err| panic!("Engine::start: {err}"))
-    })
 }
 
 const CORPUS: &[(&str, &str)] = &[

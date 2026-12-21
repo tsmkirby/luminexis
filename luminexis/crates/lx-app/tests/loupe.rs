@@ -1,13 +1,18 @@
 use lx_app::headless::{Headless, EXPO};
 use slint::platform::Key;
-use std::time::Duration;
 mod common;
+
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
 
 #[test]
 fn loupe_keys_hold_latch_and_undo() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let mut h = Headless::new().unwrap();
-    h.load_and_wait(raw.path(), Duration::from_secs(180)).unwrap();
+    h.load_and_wait(raw.path(), test_support::COMPLETION).unwrap();
     h.repaint();
     let x = h.ui.get_photo_x() + h.ui.get_photo_w() / 2.;
     let y = h.ui.get_photo_y() + h.ui.get_photo_h() / 2.;
@@ -44,7 +49,7 @@ fn loupe_keys_hold_latch_and_undo() {
 
     let prior = h.ctrl.current_exposure();
     h.ctrl.control_commit(EXPO, 1.);
-    h.wait(Duration::from_secs(180), |h| h.ctrl.settled()).unwrap();
+    h.wait(test_support::COMPLETION, |h| h.ctrl.settled()).unwrap();
     h.key_special(Key::Control, true);
     h.key("z", true);
     h.key("z", false);

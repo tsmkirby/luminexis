@@ -1,7 +1,6 @@
 use lx_app::headless::{EXPO, GpuHeadless};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition};
-use std::time::Duration;
 mod common;
 
 fn point(h: &GpuHeadless, u: f32, v: f32) -> LogicalPosition {
@@ -50,12 +49,18 @@ fn close(a: f32, b: f32) {
     assert!((a - b).abs() < 0.002, "{a} != {b}");
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn zoom_inputs_mapping_overlays_and_session_restore() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let alternate = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let h = GpuHeadless::new().unwrap();
-    let timeout = Duration::from_secs(180);
+    let timeout = test_support::COMPLETION;
     h.ui.set_reduce_motion(true);
     h.load_and_wait(raw.path(), timeout).unwrap();
     h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
