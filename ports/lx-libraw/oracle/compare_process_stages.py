@@ -75,9 +75,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-dir", type=Path, default=WORK)
     parser.add_argument("--native", type=Path, default=CRATE / "target/release/examples/process_stages.exe")
+    parser.add_argument("--work-directory", type=Path, default=WORK)
     args = parser.parse_args()
-    out_dir = WORK / "process-stages"
-    out_dir.mkdir(exist_ok=True)
+    out_dir = args.work_directory / "process-stages"
+    out_dir.mkdir(parents=True, exist_ok=True)
     programs = {
         "raw": args.archive_dir.resolve() / "raw-process-stages.exe",
         "raw_r": args.archive_dir.resolve() / "raw_r-process-stages.exe",

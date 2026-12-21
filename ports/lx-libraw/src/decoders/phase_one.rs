@@ -4,10 +4,12 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::word_bits::WordBits;
+use crate::lifecycle::CancelFlag;
 use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod process;
+pub(crate) use process::IiqProcessing;
 
 /// Phase One identification strings and sensor temperatures from the IIQ directory.
 pub struct PhaseOneMetadata {
@@ -197,6 +199,17 @@ impl<'a> Iiq<'a> {
     }
 
     pub fn unpack_with_workers(&self, workers: usize) -> Result<Vec<u16>, Error> {
+        self.unpack_inner(workers, None)
+    }
+
+    pub(crate) fn unpack_inner(
+        &self,
+        workers: usize,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Vec<u16>, Error> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let count = self.width * self.height;
         if self.format <= 2 {
             let words = self
@@ -227,7 +240,7 @@ impl<'a> Iiq<'a> {
         let mut pixels = vec![0; count];
         let workers = workers.clamp(1, self.height);
         if workers == 1 {
-            self.decode_rows(&self.rows, &mut pixels, &curve)?;
+            self.decode_rows(&self.rows, &mut pixels, &curve, cancel)?;
         } else {
             let band = self.height.div_ceil(workers);
             std::thread::scope(|scope| {
@@ -235,12 +248,15 @@ impl<'a> Iiq<'a> {
                     .rows
                     .chunks(band)
                     .zip(pixels.chunks_mut(band * self.width))
-                    .map(|(rows, pixels)| scope.spawn(|| self.decode_rows(rows, pixels, &curve)))
+                    .map(|(rows, pixels)| {
+                        scope.spawn(|| self.decode_rows(rows, pixels, &curve, cancel))
+                    })
                     .collect();
+                let mut result = Ok(());
                 for thread in threads {
-                    thread.join().map_err(|_| InvalidRawImage)??;
+                    result = result.and(thread.join().map_err(|_| InvalidRawImage)?);
                 }
-                Ok(())
+                result
             })?;
         }
         Ok(pixels)
@@ -251,8 +267,12 @@ impl<'a> Iiq<'a> {
         rows: &[(usize, usize)],
         pixels: &mut [u16],
         curve: &[u16; 256],
+        cancel: Option<&CancelFlag>,
     ) -> Result<(), Error> {
         for (&(start, end), pixels) in rows.iter().zip(pixels.chunks_exact_mut(self.width)) {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             let row = self.data.get(start..end).ok_or(InvalidRawImage)?;
             if self.format == 6 {
                 decode_s(row, pixels)?;

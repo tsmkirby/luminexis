@@ -277,6 +277,9 @@ impl<'a> Metadata<'a> {
 
     pub fn standard_tiff_metadata(&self) -> Result<TiffMetadata, Error> {
         let mut metadata = TiffMetadata::default();
+        if let Some(payload) = self.ifd0 {
+            metadata.read_cr3_ifd0_capture(payload)?;
+        }
         if let Some(payload) = self.exif {
             metadata.read_cr3_exif(payload)?;
         }

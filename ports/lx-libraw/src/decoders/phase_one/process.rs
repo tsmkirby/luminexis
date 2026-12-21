@@ -3,12 +3,14 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::Iiq;
+use crate::lifecycle::Progress;
 use crate::processing::{
     adobe_camera_coefficients, BayerCfa, BayerProcess, ProcessMode, RgbHistogram,
 };
-use crate::raw2image::{BayerGeometry, Image};
+use crate::raw2image::{copy_bayer, BayerGeometry, Image};
 use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
+use std::borrow::Cow;
 
 mod defects;
 mod output_calibration;
@@ -19,17 +21,31 @@ struct Calibration {
     split_col: usize,
 }
 
+pub(crate) struct IiqProcessing<'a> {
+    calibration: Calibration,
+    bayer: BayerProcess<'static>,
+    black: i32,
+    columns: Option<Vec<[i16; 2]>>,
+    rows: Option<Vec<[i16; 2]>>,
+    correction: Option<Cow<'a, [u8]>>,
+    temperature: f32,
+    correction_index: i32,
+    compressed: bool,
+}
+
 impl Iiq<'_> {
     /// Process a decoded IIQ mosaic through its camera calibration.
     pub fn process(
         &self,
-        mut mosaic: Vec<u16>,
+        mosaic: Vec<u16>,
         mode: ProcessMode,
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
-        if mosaic.len() != self.width * self.height {
-            return Err(InvalidRawImage);
-        }
+        self.processing()?
+            .run(mosaic, mode, workers, &mut Progress::default())
+    }
+
+    pub(crate) fn processing(&self) -> Result<IiqProcessing<'_>, Error> {
         let entry = |tag| {
             self.entries
                 .iter()
@@ -106,27 +122,16 @@ impl Iiq<'_> {
         let black = value(0x21d) as i32;
         let columns = self.bias_table(value(0x225), self.width)?;
         let rows = self.bias_table(value(0x223), self.height)?;
-        for (row, line) in mosaic.chunks_exact_mut(self.width).enumerate() {
-            let lane = usize::from(row >= calibration.split_row);
-            for (col, sample) in line.iter_mut().enumerate() {
-                let col_bias = columns.as_ref().map_or(0, |table| table[col][lane]);
-                let row_bias = rows.as_ref().map_or(0, |table| {
-                    table[row][usize::from(col >= calibration.split_col)]
-                });
-                *sample = (i32::from(*sample) - black + i32::from(col_bias) + i32::from(row_bias))
-                    .max(0) as u16;
-            }
-        }
+        let mut correction = None;
         if let Some(record) = entry(0x110) {
             let offset = value(0x110);
             let size = self.order.u32(&record[8..]) as usize;
             if size != 0 {
-                let data = self
-                    .file
-                    .get(offset..offset + size)
-                    .ok_or(InvalidRawImage)?;
-                let temperature = self.sensor_temperature().unwrap_or(0.0);
-                calibration.correct(&mut mosaic, data, temperature, value(0x21a) as i32)?;
+                correction = Some(Cow::Borrowed(
+                    self.file
+                        .get(offset..offset + size)
+                        .ok_or(InvalidRawImage)?,
+                ));
             }
         }
         let white = match self.format {
@@ -136,7 +141,7 @@ impl Iiq<'_> {
             _ => 65532u32.checked_sub(black as u32).ok_or(InvalidRawImage)?,
         };
         let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
-        BayerProcess {
+        let bayer = BayerProcess {
             geometry,
             pre_mul,
             rgb_cam,
@@ -146,8 +151,18 @@ impl Iiq<'_> {
             repeat: None,
             raw_color: false,
             zero_is_bad: false,
-        }
-        .run(&mosaic, mode, workers)
+        };
+        Ok(IiqProcessing {
+            calibration,
+            bayer,
+            black,
+            columns,
+            rows,
+            correction,
+            temperature: self.sensor_temperature().unwrap_or(0.0),
+            correction_index: value(0x21a) as i32,
+            compressed: self.format >= 3,
+        })
     }
 
     fn bias_table(&self, offset: usize, count: usize) -> Result<Option<Vec<[i16; 2]>>, Error> {
@@ -171,6 +186,66 @@ impl Iiq<'_> {
                 })
                 .collect(),
         ))
+    }
+}
+
+impl IiqProcessing<'_> {
+    pub(crate) fn into_owned(self) -> IiqProcessing<'static> {
+        IiqProcessing {
+            correction: self.correction.map(|data| Cow::Owned(data.into_owned())),
+            ..self
+        }
+    }
+
+    pub(crate) fn run(
+        &self,
+        mut mosaic: Vec<u16>,
+        mode: ProcessMode,
+        workers: usize,
+        progress: &mut Progress<'_>,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        self.correct(&mut mosaic)?;
+        self.bayer
+            .run_with_progress::<3>(&mosaic, mode, workers, progress)
+    }
+
+    pub(crate) fn raw2image(
+        &self,
+        mosaic: &[u16],
+        half_size: bool,
+        workers: usize,
+    ) -> Result<Image, Error> {
+        if self.compressed {
+            let mut corrected = mosaic.to_vec();
+            self.correct(&mut corrected)?;
+            copy_bayer(&corrected, self.calibration.geometry, half_size, workers)
+        } else {
+            copy_bayer(mosaic, self.calibration.geometry, half_size, workers)
+        }
+    }
+
+    fn correct(&self, mosaic: &mut [u16]) -> Result<(), Error> {
+        let width = usize::from(self.calibration.geometry.raw_width);
+        if mosaic.len() != width * usize::from(self.calibration.geometry.raw_height) {
+            return Err(InvalidRawImage);
+        }
+        for (row, line) in mosaic.chunks_exact_mut(width).enumerate() {
+            let lane = usize::from(row >= self.calibration.split_row);
+            for (col, sample) in line.iter_mut().enumerate() {
+                let col_bias = self.columns.as_ref().map_or(0, |table| table[col][lane]);
+                let row_bias = self.rows.as_ref().map_or(0, |table| {
+                    table[row][usize::from(col >= self.calibration.split_col)]
+                });
+                *sample =
+                    (i32::from(*sample) - self.black + i32::from(col_bias) + i32::from(row_bias))
+                        .max(0) as u16;
+            }
+        }
+        if let Some(data) = &self.correction {
+            self.calibration
+                .correct(mosaic, data, self.temperature, self.correction_index)?;
+        }
+        Ok(())
     }
 }
 

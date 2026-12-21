@@ -36,6 +36,50 @@ pub struct TiffMetadata {
     pub exif_color_space: ExifColorSpace,
     pub gps: ParsedGps,
     pub lens: ExifLens,
+    pub environment: ExifEnvironment,
+    pub image_identity: ImageIdentity,
+}
+
+/// EXIF 2.3 environmental readings, with LibRaw's missing-value defaults.
+#[derive(Debug)]
+pub struct ExifEnvironment {
+    pub ambient_temperature: f32,
+    pub humidity: f32,
+    pub pressure: f32,
+    pub water_depth: f32,
+    pub acceleration: f32,
+    pub camera_elevation_angle: f32,
+}
+
+impl Default for ExifEnvironment {
+    fn default() -> Self {
+        Self {
+            ambient_temperature: -1000.0,
+            humidity: 0.0,
+            pressure: 0.0,
+            water_depth: 0.0,
+            acceleration: 0.0,
+            camera_elevation_angle: 0.0,
+        }
+    }
+}
+
+/// Fixed-width LibRaw colour metadata. The raw-data identifier can contain NUL bytes.
+#[derive(Debug)]
+pub struct ImageIdentity {
+    pub image_unique_id: [u8; 64],
+    pub raw_data_unique_id: [u8; 17],
+    pub original_raw_file_name: [u8; 64],
+}
+
+impl Default for ImageIdentity {
+    fn default() -> Self {
+        Self {
+            image_unique_id: [0; 64],
+            raw_data_unique_id: [0; 17],
+            original_raw_file_name: [0; 64],
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +159,42 @@ impl ExifLens {
 }
 
 impl TiffMetadata {
+    fn read_capture_tag(&mut self, tag: TiffTag<'_>) {
+        fn read_text(destination: &mut [u8], tag: TiffTag<'_>) {
+            let size = tag.count.min(destination.len()).min(tag.bytes.len());
+            if size != 0 {
+                destination[..size - 1].copy_from_slice(&tag.bytes[..size - 1]);
+                destination[size - 1] = 0;
+            }
+        }
+
+        let value = match tag.id {
+            0x9400 => &mut self.environment.ambient_temperature,
+            0x9401 => &mut self.environment.humidity,
+            0x9402 => &mut self.environment.pressure,
+            0x9403 => &mut self.environment.water_depth,
+            0x9404 => &mut self.environment.acceleration,
+            0x9405 => &mut self.environment.camera_elevation_angle,
+            0xa420 => {
+                read_text(&mut self.image_identity.image_unique_id, tag);
+                return;
+            }
+            0xc65d => {
+                let size = tag.bytes.len().min(16);
+                self.image_identity.raw_data_unique_id[..size].copy_from_slice(&tag.bytes[..size]);
+                return;
+            }
+            0xc68b => {
+                read_text(&mut self.image_identity.original_raw_file_name, tag);
+                return;
+            }
+            _ => return,
+        };
+        if let Some(reading) = tag.real(0) {
+            *value = reading as f32;
+        }
+    }
+
     /// Read standard fields from a classic TIFF or Canon CIFF container in directory order.
     pub fn read(data: &[u8]) -> Result<Self, Error> {
         if data.get(6..14) == Some(b"HEAPCCDR") {
@@ -123,6 +203,7 @@ impl TiffMetadata {
         }
         let (order, next) = match data.get(..4) {
             Some(b"IIRO" | b"MMOR" | b"IIRS" | b"MMSR") => crate::decoders::olympus::header(data)?,
+            Some(b"IIU\0" | b"MM\0U") => TiffDirectory::header_with_magic(data, 0x55)?,
             _ => match TiffDirectory::header(data) {
                 Ok(header) => header,
                 Err(_) if crate::decoders::canon::Canon::open(data).is_ok() => {
@@ -155,6 +236,7 @@ impl TiffMetadata {
         visited.push(offset);
         for tag in directory.tags() {
             let tag = tag?;
+            self.read_capture_tag(tag);
             match tag.id {
                 330 => {
                     for index in 0..tag.count.min(1000) {
@@ -186,6 +268,13 @@ impl TiffMetadata {
         self.read_exif_directory(data, order, TiffDirectory::from_cr3(data)?)
     }
 
+    pub(crate) fn read_cr3_ifd0_capture(&mut self, data: &[u8]) -> Result<(), Error> {
+        for tag in TiffDirectory::from_cr3(data)?.tags() {
+            self.read_capture_tag(tag?);
+        }
+        Ok(())
+    }
+
     fn read_exif_directory(
         &mut self,
         data: &[u8],
@@ -195,6 +284,7 @@ impl TiffMetadata {
         for tag in directory.tags() {
             let tag = tag?;
             self.lens.read(tag, true);
+            self.read_capture_tag(tag);
             match tag.id {
                 0xa001 => match tag.word(0) {
                     Some(1) if self.exif_color_space == ExifColorSpace::Unknown => {

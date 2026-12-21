@@ -5,6 +5,7 @@
 use super::{
     border_interpolate, rgb::XYZ_RGB, validate_image, BayerCfa, Error, Image, InvalidRawImage,
 };
+use crate::lifecycle::{Progress, Stage};
 
 // Each output pixel uses a three-pixel halo. Smaller tiles keep both directional
 // candidates and their CIELab values in cache while exposing more worker jobs.
@@ -16,6 +17,16 @@ pub fn ahd_bayer(
     cfa: BayerCfa,
     rgb_cam: [[f32; 4]; 3],
     workers: usize,
+) -> Result<(), Error> {
+    ahd_with_progress(image, cfa, rgb_cam, workers, &mut Progress::default())
+}
+
+pub(super) fn ahd_with_progress(
+    image: &mut Image,
+    cfa: BayerCfa,
+    rgb_cam: [[f32; 4]; 3],
+    workers: usize,
+    progress: &mut Progress<'_>,
 ) -> Result<(), Error> {
     validate_image(image)?;
     cfa.validate()?;
@@ -70,6 +81,7 @@ pub fn ahd_bayer(
     let lab = Lab::new(rgb_cam);
     let band = TILE - 6;
     let bands = (height - 10).div_ceil(band);
+    let serial_progress = workers <= 1 && progress.has_callback();
     let workers = workers.clamp(1, bands);
     let fill = |output: &mut [[u16; 4]], first_band, scratch: &mut TileScratch| {
         for (i, rows) in output.chunks_mut(width * band).enumerate() {
@@ -81,7 +93,30 @@ pub fn ahd_bayer(
         }
     };
     let output = &mut image.pixels[5 * width..(height - 5) * width];
-    if workers == 1 {
+    if serial_progress {
+        // LibRaw's callback coordinates follow its 512-pixel tiles. Native
+        // interpolation uses smaller bands and publishes the same pixels.
+        let mut next_callback = 0;
+        let mut scratch = TileScratch::default();
+        for (index, rows) in output.chunks_mut(width * band).enumerate() {
+            if next_callback < (index + 1) * band && next_callback < height - 7 {
+                progress.notify(
+                    Stage::Interpolate,
+                    next_callback as i32,
+                    (height - 7) as i32,
+                )?;
+                next_callback += 512 - 6;
+            }
+            fill(rows, index, &mut scratch);
+        }
+        if next_callback < height - 7 {
+            progress.notify(
+                Stage::Interpolate,
+                next_callback as i32,
+                (height - 7) as i32,
+            )?;
+        }
+    } else if workers == 1 {
         fill(output, 0, &mut TileScratch::default());
     } else {
         let jobs = std::sync::Mutex::new(output.chunks_mut(width * band).enumerate());
