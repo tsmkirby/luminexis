@@ -163,8 +163,24 @@ impl<'a> BitPump<'a> {
         self.refill()
     }
 
-    #[inline(never)]
+    #[inline]
     fn refill(&mut self) -> Result<()> {
+        if let Some(tail) = self.input.get(self.position..) {
+            if self.order == BitOrder::Jpeg {
+                if let Some(bytes) = tail.first_chunk::<8>() {
+                    self.fill_jpeg(*bytes);
+                    return Ok(());
+                }
+            } else if let Some(bytes) = tail.first_chunk::<4>() {
+                self.fill_fixed(*bytes);
+                return Ok(());
+            }
+        }
+        self.refill_tail()
+    }
+
+    #[cold]
+    fn refill_tail(&mut self) -> Result<()> {
         if self.position
             > self
                 .input
@@ -174,10 +190,15 @@ impl<'a> BitPump<'a> {
             return Err(buffer_overflow());
         }
         if self.order == BitOrder::Jpeg {
-            self.fill_jpeg();
-            return Ok(());
+            self.fill_jpeg(zero_padded_load(self.input, self.position));
+        } else {
+            self.fill_fixed(zero_padded_load(self.input, self.position));
         }
-        let bytes: [u8; 4] = zero_padded_load(self.input, self.position);
+        Ok(())
+    }
+
+    #[inline]
+    fn fill_fixed(&mut self, bytes: [u8; 4]) {
         let bits = match self.order {
             BitOrder::Lsb | BitOrder::Msb32 => u32::from_le_bytes(bytes),
             BitOrder::Msb | BitOrder::Jpeg => u32::from_be_bytes(bytes),
@@ -190,7 +211,6 @@ impl<'a> BitPump<'a> {
             self.push_msb_word(bits);
         }
         self.position += 4;
-        Ok(())
     }
 
     #[inline]
@@ -218,6 +238,17 @@ impl<'a> BitPump<'a> {
         let bits = self.peek_filled_msb(count);
         self.skip_filled_msb(count);
         bits
+    }
+
+    #[inline]
+    pub(crate) fn get_filled_msb_pair(&mut self, first: u8, second: u8) -> (u32, u32) {
+        let total = first + second;
+        debug_assert!(first <= 16 && second <= 16 && total <= self.cache.fill);
+        let word = self.cache.bits >> 32;
+        let a = word >> (32 - first);
+        let b = (word << first) as u32;
+        self.skip_filled_msb(total);
+        (a as u32, (u64::from(b) >> (32 - second)) as u32)
     }
 
     /// Read a nonzero width validated by the codec on an MSB stream.
@@ -253,8 +284,8 @@ impl<'a> BitPump<'a> {
         }
     }
 
-    fn fill_jpeg(&mut self) {
-        let bytes: [u8; 8] = zero_padded_load(self.input, self.position);
+    #[inline]
+    fn fill_jpeg(&mut self, bytes: [u8; 8]) {
         let word = u32::from_be_bytes(*bytes.first_chunk::<4>().unwrap());
         // Check the 32-bit chunk for FF bytes before handling stuffing and
         // markers. Inverting maps FF to zero for the byte-wide zero test.

@@ -88,6 +88,10 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
         let cpp = self.image.cpp();
         let width = self.tile.dimensions.x as usize * cpp;
         let offset_x = self.tile.position.x as usize;
+        let full_width = offset_x == 0
+            && width == self.image.dimensions.x as usize * cpp
+            && self.image.is_allocated()
+            && self.image.dimensions == self.image.uncropped_dimensions();
         if self.image.data_type() == RawImageType::F32 {
             if self.bits == 32 {
                 for row in y..y + rows {
@@ -118,6 +122,13 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                 pump.skip(8 * self.skip as usize)?;
             }
         } else if self.bits == 16 && self.order == BitOrder::Lsb {
+            if full_width && width * rows >= 4_194_304 {
+                let workers = crate::decoders::worker_count(rows);
+                if workers > 1 {
+                    let input = self.input.get_bytes(rows as u32 * self.pitch)?;
+                    return self.unpack_bands(input, y, rows, width, workers);
+                }
+            }
             for row in y..y + rows {
                 let bytes = self.input.get_bytes(self.pitch)?;
                 let start = offset_x * cpp;
@@ -126,9 +137,12 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                     *sample = u16::from_le_bytes(*bytes);
                 }
             }
-        } else if matches!(self.order, BitOrder::Msb | BitOrder::Lsb)
-            && (matches!(self.bits, 8 | 10 | 12 | 14)
-                || self.bits == 16 && self.order == BitOrder::Msb)
+        } else if (matches!(self.order, BitOrder::Msb | BitOrder::Lsb)
+            && matches!(self.bits, 8 | 10 | 12 | 14 | 16))
+            || (self.bits == 12
+                && self.order == BitOrder::Msb16
+                && self.pitch % 2 == 0
+                && width % 4 == 0)
         {
             let input = self.input.remaining_bytes();
             if input.len() < 4 {
@@ -136,38 +150,10 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
             }
             // Packed byte rows have no shared bit or predictor state. Use
             // disjoint output bands for large full-width allocations.
-            if width * rows >= 1_048_576
-                && offset_x == 0
-                && width == self.image.dimensions.x as usize * cpp
-                && self.image.is_allocated()
-                && self.image.dimensions == self.image.uncropped_dimensions()
-            {
+            if width * rows >= 1_048_576 && full_width {
                 let workers = crate::decoders::worker_count(rows);
                 if workers > 1 {
-                    let stride = self.image.pitch() / 2;
-                    let input_pitch = self.pitch as usize;
-                    let output =
-                        &mut self.image.u16_storage_mut()?[y * stride..(y + rows) * stride];
-                    let input = &input[..rows * input_pitch];
-                    let rows_per_worker = rows.div_ceil(workers);
-                    let bits = self.bits;
-                    let order = self.order;
-                    std::thread::scope(|scope| {
-                        for (source, destination) in input
-                            .chunks(rows_per_worker * input_pitch)
-                            .zip(output.chunks_mut(rows_per_worker * stride))
-                        {
-                            scope.spawn(move || {
-                                for (bytes, row) in source
-                                    .chunks_exact(input_pitch)
-                                    .zip(destination.chunks_exact_mut(stride))
-                                {
-                                    unpack_row(bits, order, bytes, &mut row[..width]);
-                                }
-                            });
-                        }
-                    });
-                    return Ok(());
+                    return self.unpack_bands(input, y, rows, width, workers);
                 }
             }
             for (row, bytes) in (y..y + rows).zip(input.chunks_exact(self.pitch as usize)) {
@@ -185,6 +171,38 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                 pump.skip(8 * self.skip as usize)?;
             }
         }
+        Ok(())
+    }
+
+    fn unpack_bands(
+        &mut self,
+        input: &[u8],
+        y: usize,
+        rows: usize,
+        width: usize,
+        workers: usize,
+    ) -> Result<()> {
+        let stride = self.image.pitch() / 2;
+        let input_pitch = self.pitch as usize;
+        let output = &mut self.image.u16_storage_mut()?[y * stride..(y + rows) * stride];
+        let rows_per_worker = rows.div_ceil(workers);
+        let bits = self.bits;
+        let order = self.order;
+        std::thread::scope(|scope| {
+            for (source, destination) in input[..rows * input_pitch]
+                .chunks(rows_per_worker * input_pitch)
+                .zip(output.chunks_mut(rows_per_worker * stride))
+            {
+                scope.spawn(move || {
+                    for (bytes, row) in source
+                        .chunks_exact(input_pitch)
+                        .zip(destination.chunks_exact_mut(stride))
+                    {
+                        unpack_row(bits, order, bytes, &mut row[..width]);
+                    }
+                });
+            }
+        });
         Ok(())
     }
 
@@ -281,6 +299,11 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
 }
 
 fn unpack_row(bits: u8, order: BitOrder, bytes: &[u8], output: &mut [u16]) {
+    let (bytes, output) = if bits == 12 {
+        unpack_12_vectors(order, bytes, output)
+    } else {
+        (bytes, output)
+    };
     match (bits, order) {
         (8, _) => {
             for (sample, &byte) in output.iter_mut().zip(bytes) {
@@ -315,6 +338,21 @@ fn unpack_row(bits: u8, order: BitOrder, bytes: &[u8], output: &mut [u16]) {
                 ];
             }
         }
+        (12, BitOrder::Msb16) => {
+            for (samples, &[b, a, d, c, f, e]) in output
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<6>().0)
+            {
+                *samples = [
+                    u16::from(a) << 4 | u16::from(b >> 4),
+                    u16::from(b & 15) << 8 | u16::from(c),
+                    u16::from(d) << 4 | u16::from(e >> 4),
+                    u16::from(e & 15) << 8 | u16::from(f),
+                ];
+            }
+        }
         (14, BitOrder::Msb) => unpack_four::<14, 7, true>(bytes, output),
         (14, BitOrder::Lsb) => unpack_four::<14, 7, false>(bytes, output),
         (16, BitOrder::Msb) => {
@@ -322,7 +360,75 @@ fn unpack_row(bits: u8, order: BitOrder, bytes: &[u8], output: &mut [u16]) {
                 *sample = u16::from_be_bytes(*pair);
             }
         }
+        (16, BitOrder::Lsb) => {
+            for (sample, pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *sample = u16::from_le_bytes(*pair);
+            }
+        }
         _ => unreachable!(),
+    }
+}
+
+fn unpack_12_vectors<'input, 'output>(
+    order: BitOrder,
+    bytes: &'input [u8],
+    output: &'output mut [u16],
+) -> (&'input [u8], &'output mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("ssse3") {
+        let groups = (output.len() / 8).min(bytes.len() / 12);
+        let (packed, tail) = bytes.split_at(groups * 12);
+        let (samples, rest) = output.split_at_mut(groups * 8);
+        // The runtime check establishes SSSE3 support and both arguments
+        // contain exactly the same number of complete groups.
+        #[allow(unsafe_code)]
+        unsafe {
+            unpack_12_ssse3(order, packed, samples);
+        }
+        return (tail, rest);
+    }
+    let _ = order;
+    (bytes, output)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "ssse3")]
+unsafe fn unpack_12_ssse3(order: BitOrder, bytes: &[u8], output: &mut [u16]) {
+    use core::arch::x86_64::*;
+    let indices: [i8; 16] = match order {
+        BitOrder::Lsb => [0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11],
+        BitOrder::Msb => [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10],
+        BitOrder::Msb16 => [0, 1, 3, 0, 5, 2, 4, 5, 6, 7, 9, 6, 11, 8, 10, 11],
+        _ => unreachable!(),
+    };
+    // Each iteration reads exactly 12 bytes and writes eight u16 samples.
+    // The high four bytes of the source register are zero and never selected.
+    unsafe {
+        let shuffle = _mm_loadu_si128(indices.as_ptr().cast());
+        let shift_lanes = _mm_set1_epi32(if order == BitOrder::Lsb {
+            -65536
+        } else {
+            65535
+        });
+        let keep = _mm_set1_epi16(0x0fff);
+        for (input, out) in bytes
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .zip(output.as_chunks_mut::<8>().0)
+        {
+            let low = _mm_loadl_epi64(input.as_ptr().cast());
+            let high = i32::from_le_bytes(*input.last_chunk::<4>().unwrap());
+            let loaded = _mm_or_si128(low, _mm_slli_si128::<8>(_mm_cvtsi32_si128(high)));
+            let words = _mm_shuffle_epi8(loaded, shuffle);
+            let shifted = _mm_and_si128(_mm_srli_epi16::<4>(words), shift_lanes);
+            let unshifted = _mm_andnot_si128(shift_lanes, words);
+            _mm_storeu_si128(
+                out.as_mut_ptr().cast(),
+                _mm_and_si128(_mm_or_si128(shifted, unshifted), keep),
+            );
+        }
     }
 }
 
@@ -461,5 +567,21 @@ mod tests {
         assert_eq!(extend_float(1, 24), 0x18800000);
         assert_eq!(extend_float(0x8000, 16), 0x80000000);
         assert_eq!(extend_float(0xff1234, 24), 0xff891a00);
+    }
+
+    #[test]
+    fn packed_twelve_bit_vectors_and_tails_preserve_all_byte_orders() {
+        let expected = [
+            0x123, 0xabc, 0, 0xfff, 0x987, 0x456, 0xfed, 0x301, 0x21, 0xaf, 0xc00, 0x80,
+        ];
+        for order in [BitOrder::Msb, BitOrder::Msb16, BitOrder::Lsb] {
+            let mut writer = BitWriter::new(order);
+            for sample in expected {
+                writer.put(u32::from(sample), 12).unwrap();
+            }
+            let mut actual = [0; 12];
+            unpack_row(12, order, &writer.finish(), &mut actual);
+            assert_eq!(actual, expected);
+        }
     }
 }

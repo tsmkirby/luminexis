@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 
 use crate::bitstreams::{BitOrder, BitPump};
-use crate::codes::{CodeKind, DecodeMode, PrefixCode, PrefixDecoder};
+use crate::codes::{Backend, CodeKind, DecodeMode, PrefixCode, PrefixDecoder};
 use crate::common::{RawImage, RawImageType};
 use crate::decoders::decoder_error;
 use crate::io::ByteStream;
@@ -15,7 +15,13 @@ use crate::Result;
 const LEGACY_COUNTS: [u8; 16] = [0, 2, 3, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0];
 const LEGACY_VALUES: [u32; 13] = [3, 4, 2, 5, 1, 6, 0, 7, 8, 9, 10, 11, 12];
 
-pub(super) struct PentaxDecompressor(PrefixDecoder);
+const LUT_WIDTH: u8 = 14;
+const LUT_SIZE: usize = 1 << LUT_WIDTH;
+
+pub(super) struct PentaxDecompressor {
+    decoder: PrefixDecoder,
+    lut: Box<[i32; LUT_SIZE]>,
+}
 
 impl PentaxDecompressor {
     pub(super) fn new(image: &RawImage, table: Option<ByteStream<'_>>) -> Result<Self> {
@@ -23,7 +29,8 @@ impl PentaxDecompressor {
             Some(table) => modern_code(table)?,
             None => PrefixCode::huffman(CodeKind::Baseline, &LEGACY_COUNTS, &LEGACY_VALUES)?,
         };
-        let decoder = PrefixDecoder::huffman(code, DecodeMode::Difference { dng_bug_16: false })?;
+        let mode = DecodeMode::Difference { dng_bug_16: false };
+        let decoder = PrefixDecoder::new(code, mode, Backend::Lookup, false)?;
         if image.cpp() != 1 || image.data_type() != RawImageType::U16 || image.bpp() != 2 {
             return Err(decoder_error("Unexpected component count / data type"));
         }
@@ -34,10 +41,32 @@ impl PentaxDecompressor {
                 "Unexpected image dimensions found: ({width}; {height})"
             )));
         }
-        Ok(Self(decoder))
+        let lut = decoder.difference_lut::<LUT_WIDTH, LUT_SIZE>();
+        Ok(Self { decoder, lut })
     }
 
     pub(super) fn decompress(&self, image: &mut RawImage, data: &[u8]) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("bmi2") {
+            // The target-feature clone can keep the Huffman and cache shifts
+            // independent of the fixed x86 shift-count register.
+            #[allow(unsafe_code)]
+            unsafe {
+                return self.decompress_bmi2(image, data);
+            }
+        }
+        self.decompress_rows(image, data)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn decompress_bmi2(&self, image: &mut RawImage, data: &[u8]) -> Result<()> {
+        self.decompress_rows(image, data)
+    }
+
+    #[inline(always)]
+    fn decompress_rows(&self, image: &mut RawImage, data: &[u8]) -> Result<()> {
         let mut bits = BitPump::new(data, BitOrder::Msb)?;
         let mut above = [[0; 2]; 2];
         for y in 0..image.dimensions.y as usize {
@@ -65,10 +94,23 @@ impl PentaxDecompressor {
         x: usize,
         y: usize,
     ) -> Result<()> {
-        for (lane, (value, pixel)) in predictors.iter_mut().zip(pair).enumerate() {
-            *value += self.0.decode_msb(bits)?;
-            *pixel = u16::try_from(*value).map_err(|_| out_of_bounds(x + lane, y))?;
+        let first = predictors[0]
+            + self
+                .decoder
+                .decode_msb_lut::<LUT_WIDTH>(bits, &self.lut[..])?;
+        if first as u32 > u32::from(u16::MAX) {
+            return Err(out_of_bounds(x, y));
         }
+        pair[0] = first as u16;
+        let second = predictors[1]
+            + self
+                .decoder
+                .decode_msb_lut::<LUT_WIDTH>(bits, &self.lut[..])?;
+        if second as u32 > u32::from(u16::MAX) {
+            return Err(out_of_bounds(x + 1, y));
+        }
+        *predictors = [first, second];
+        pair[1] = second as u16;
         Ok(())
     }
 }

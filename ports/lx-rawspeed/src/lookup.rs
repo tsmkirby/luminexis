@@ -7,9 +7,12 @@ use crate::decoders::decoder_error;
 use crate::Result;
 
 #[derive(Debug)]
-pub struct TableLookup {
-    values: Box<[u16; 65536]>,
-    deltas: Option<Box<[u16; 65536]>>,
+pub struct TableLookup(Curve);
+
+#[derive(Debug)]
+enum Curve {
+    Plain(Box<[u16; 65536]>),
+    Dithered(Box<[u32; 65536]>),
 }
 
 impl TableLookup {
@@ -17,58 +20,61 @@ impl TableLookup {
         if table.is_empty() || table.len() > 65536 {
             return Err(decoder_error("Unsupported lookup table size"));
         }
-        let mut values = table.to_vec();
-        let deltas = if dither {
-            let mut deltas = vec![0; 65536];
-            for (i, &center) in table.iter().enumerate() {
+        if dither {
+            let mut values = Vec::with_capacity(65536);
+            values.extend(table.iter().enumerate().map(|(i, &center)| {
                 let lower = table[i.saturating_sub(1)].min(center);
                 let upper = table.get(i + 1).copied().unwrap_or(center).max(center);
                 let delta = upper - lower;
-                values[i] = center.saturating_sub(((u32::from(delta) + 2) / 4) as u16);
-                deltas[i] = delta;
-            }
-            Some(
-                deltas
+                let base = center.saturating_sub(((u32::from(delta) + 2) / 4) as u16);
+                u32::from(base) | (u32::from(delta) << 16)
+            }));
+            values.resize(65536, u32::from(*table.last().unwrap()));
+            return Ok(Self(Curve::Dithered(
+                values
                     .into_boxed_slice()
                     .try_into()
-                    .expect("full delta table"),
-            )
-        } else {
-            None
-        };
+                    .expect("full dither table"),
+            )));
+        }
+        let mut values = Vec::with_capacity(65536);
+        values.extend_from_slice(table);
         values.resize(65536, *table.last().unwrap());
         let values = values
             .into_boxed_slice()
             .try_into()
             .expect("full value table");
-        Ok(Self { values, deltas })
+        Ok(Self(Curve::Plain(values)))
     }
 
     #[inline]
     pub fn lookup(&self, value: u16, random: &mut u32) -> u16 {
-        if let Some(deltas) = &self.deltas {
-            let result = self.dithered(value, deltas, *random);
-            *random = next_random(*random);
-            return result as u16;
+        match &self.0 {
+            Curve::Dithered(values) => {
+                let result = dithered(values[usize::from(value)], *random);
+                *random = next_random(*random);
+                result as u16
+            }
+            Curve::Plain(values) => values[usize::from(value)],
         }
-        self.values[usize::from(value)]
     }
 
     pub(crate) fn lookup_image_sample(&self, value: u16, random: &mut u32) -> u16 {
-        if let Some(deltas) = &self.deltas {
-            *random = next_random(*random);
-            return self.dithered(value, deltas, *random).min(65535) as u16;
+        match &self.0 {
+            Curve::Dithered(values) => {
+                *random = next_random(*random);
+                dithered(values[usize::from(value)], *random).min(65535) as u16
+            }
+            Curve::Plain(values) => values[usize::from(value)],
         }
-        self.values[usize::from(value)]
     }
+}
 
-    #[inline]
-    fn dithered(&self, value: u16, deltas: &[u16; 65536], random: u32) -> u32 {
-        let index = usize::from(value);
-        let base = u32::from(self.values[index]);
-        let delta = u32::from(deltas[index]);
-        base + ((delta * (random & 2047) + 1024) >> 12)
-    }
+#[inline]
+fn dithered(entry: u32, random: u32) -> u32 {
+    let base = entry & 65535;
+    let delta = entry >> 16;
+    base + ((delta * (random & 2047) + 1024) >> 12)
 }
 
 fn next_random(value: u32) -> u32 {

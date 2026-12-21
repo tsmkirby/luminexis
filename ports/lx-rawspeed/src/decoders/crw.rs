@@ -276,20 +276,7 @@ fn decode(
             let count = output.len().min(pending.len());
             let (ready, next) = pending.split_at(count);
             let (dest, rest) = output.split_at_mut(count);
-            for (pixels, diffs) in dest
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(ready.as_chunks::<2>().0)
-            {
-                for ((pixel, &diff), value) in pixels.iter_mut().zip(diffs).zip(&mut base) {
-                    *value += i32::from(diff);
-                    if !(0..1024).contains(value) {
-                        return Err(decoder_error("Error decompressing"));
-                    }
-                    *pixel = *value as u16;
-                }
-            }
+            reconstruct_span(dest, ready, &mut base)?;
             pending = next;
             output = rest;
         }
@@ -306,6 +293,63 @@ fn decode(
         }
     }
     Ok(())
+}
+
+fn reconstruct_span(mut output: &mut [u16], mut diffs: &[i16], base: &mut [i32; 2]) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Eight samples have two independent four-sample prefix sums.
+        while let (Some(pixels), Some(values)) =
+            (output.first_chunk_mut::<8>(), diffs.first_chunk::<8>())
+        {
+            if !reconstruct_eight(pixels, values, base) {
+                break;
+            }
+            output = &mut output[8..];
+            diffs = &diffs[8..];
+        }
+    }
+    for (pixels, diffs) in output
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(diffs.as_chunks::<2>().0)
+    {
+        for ((pixel, &diff), value) in pixels.iter_mut().zip(diffs).zip(&mut *base) {
+            *value += i32::from(diff);
+            if !(0..1024).contains(value) {
+                return Err(decoder_error("Error decompressing"));
+            }
+            *pixel = *value as u16;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline]
+fn reconstruct_eight(output: &mut [u16; 8], diffs: &[i16; 8], base: &mut [i32; 2]) -> bool {
+    use core::arch::x86_64::*;
+
+    // SSE2 is baseline on x86-64. Both arrays cover the full unaligned access.
+    unsafe {
+        let diff = _mm_loadu_si128(diffs.as_ptr().cast());
+        let pairs = _mm_add_epi16(diff, _mm_slli_si128::<4>(diff));
+        let sum = _mm_add_epi16(pairs, _mm_slli_si128::<8>(pairs));
+        let packed_base = base[0] | (base[1] << 16);
+        let values = _mm_add_epi16(sum, _mm_set1_epi32(packed_base));
+        let high = _mm_srli_epi16::<10>(values);
+        if _mm_movemask_epi8(_mm_cmpeq_epi16(high, _mm_setzero_si128())) != 0xffff {
+            // Replay this group scalar to keep the first failing sample and
+            // all earlier writes. From a valid predictor, one i16 difference
+            // cannot wrap an out-of-range sum back into the valid 10 bits.
+            return false;
+        }
+        _mm_storeu_si128(output.as_mut_ptr().cast(), values);
+        *base = [output[6] as i32, output[7] as i32];
+        true
+    }
 }
 
 fn read_block(
