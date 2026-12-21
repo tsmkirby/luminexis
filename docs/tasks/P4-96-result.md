@@ -1,116 +1,124 @@
-# P4-96 masks engine, part 7
+﻿# P4-96 masks engine, part 8
 
-**Partial.** The shared CPU post-process hook handles ordered history instances and passes a synthetic exposure-to-colour-balance raster reuse check. Display RGB selectors, transformed gradient ROIs and resident details masks pass the 1e-5 GPU gate on the RTX 4090. Lab blending, whole-graph adoption, the edited corpus frame gate and single-blend latency remain open.
+**Partial GPU qualification.** All five drawn ROI rasterizers, guided feather, mask blur, contrast/brightness, and the tested parametric channels pass the absolute 1e-5 gate on the RTX 4090. The single-dispatch colour blend consumes parametric coverage directly. The Lab selector sweep and single-blend latency gate remain open. P7-05 owns native graph scheduling and the edited-frame comparison.
 
-## Native history integration
+## Implemented
 
-- `lx_pipe::masks::history::HistoryMasks` binds the graph's `MaskStage` records to the operation and multi-instance priority. It checks the order of stages represented in the imported history and bypasses blend when the input does not contain the output ROI at the same scale. Each tile or render generation owns its own mask transport and publications.
-- For the P7-05 scheduler, construct the stage list in `History::order()`, including enabled upstream geometry and each potential raster producer with `writes_raster` set. Use `HistoryMasks::process` when the module already processes in its history blend space. Otherwise run the module, use `blend_space` to select the input/output conversion, then call `apply` before sending the blended result to the next stage. Supply the actual ROIs, input scale, scene and display profiles, and any registered detail plane. Operation commit, color-profile conversion and detail producer transport are graph responsibilities.
-- The existing native exposure history checkpoint uses this same hook. The synthetic cross-operation test uses a version-14 history whose edit rows are in reverse pipe order. The graph runs the native exposure process before colour balance, publishes exposure's blend plane, then uses it with the colour-balance instance's own opacity. The fixture passes a wrong-order rejection check and compares both post-process results bit for bit.
-
-## GPU operators
-
-- The display RGB shader follows the shipped `blendop_rgb_hsl` switch in `data/kernels/blendop.cl:1097–1309` and HSL/HSV transforms in `colorspace.h:169–318`. Its selector byte includes fallback cases and reverse. The RGBA output carries the mask weight or the selected input alpha.
-- Gradient ROIs share native geometry preparation with the CPU rasterizer. The host supplies the backtransformed grid and the linear or sigmoid LUT from `masks/gradient.c:1257–1425`. WGSL computes grid coverage and interpolates it into the resident plane. Matched product rounding before anchor translation preserves steep ramps.
-- The resident details passes follow `blendop.cl:1672–1720` and `gaussian.cl:285–348`. They compute camera luminance with optional inverse temperature gains, replicated-border Scharr, the signed detail response, and the sigma-two blur. The blur omits out-of-image taps. A consumer can multiply a registered detail plane into coverage in a separate dispatch. The graph still needs to transport the source plane through intervening geometry.
-- The Lab selector candidate follows `blendop.cl:514–799`. It is available for differential testing. Across the full signed Lab sweep, 2,292 of 626,688 samples exceed the unchanged 1e-5 gate. The worst error is 2.822876e-4. The first failure is Multiply, case 16, sample 62, at 1.5258789e-5.
+- **Lab and display blending.** The Vulkan selector pipeline uses filmic's `precise_shader` and SPIR-V `NoContraction` for separate f32 multiply/add/subtract operations. The Lab selector switches in darktable's `data/kernels/blendop.cl:514–799` use scaled Lab and Lab/LCh, including normalized hue and a separate lightness denominator for chroma. There is no XYZ conversion, cube root, or general power in those selector paths. The shader follows the actual OpenCL lowering for the Lab hue rational approximation and the bounded-angle sine/cosine polynomials. It retains the explicit fused operations within those polynomials and uses rounded products elsewhere. In the 1,024-case sweep this reduces failing samples from 2,292 to 152.
+- **Drawn masks.** Circle and ellipse share the CPU clip and inverse-transform grid preparation from `masks/circle.c:1170–1385` and `masks/ellipse.c:1601–1953`. The Vulkan rasterizer computes coverage and interpolates that grid straight into the resident plane. Gradient uses the existing transformed grid and ramp. Brush uses the paired radial samples from `masks/brush.c:3036` and accumulates the maximum through integer atomics on positive f32 coverage. Path follows the tiled rules in `masks/path.c:3626–3970`: clip geometry and resolve border skips on the host, toggle crossings on the GPU, scan rows, and stamp the radial falloff. Path covering the whole ROI uses a fill dispatch.
+- **Guided feather.** Register the RGBA guide by stride and offset and run moments, compensated horizontal/vertical box statistics, the regularized 3×3 solve, the coefficient box means and projection with two reusable scratch buffers. The result replaces the mask in place. The darktable 5.6.2 blend calls `guided_filter_cl` with `max(1, int(2 * radius * scale + 0.5))`; this entry point filters at ROI resolution. The shader follows `guided_filter.cl:22–325` and its rolling-window update order, including lines shorter than the diameter. `common/guided_filter.c:462–632` tiles vertically under memory pressure. The Vulkan wrapper currently processes one registered ROI per call and uses 64 bytes per pixel in each scratch buffer.
+- **Fusion.** `ColorMaskKernels::color_mask_blend` uses the same coverage and selector functions as the standalone colour operators. It reads a resident form, evaluates active parametric ranges and blends directly into the output without a coverage buffer or copy. Use the separate path when a neighbourhood refinement or raster consumer needs that plane. Unconditional display Normal uses a dedicated 32×4 entry point and needs neither range nor profile buffers. The fused path emits coverage in the fourth lane unless the blend settings request inherited alpha.
 
 ## Verification
 
-The oracle is the shipped darktable 5.6.2 DLL at `C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/libdarktable.dll`, SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. Capture drivers were built into `target/p496/part7`. GPU runs were offscreen on Vulkan with shader f64 on the RTX 4090. The tests used synthetic fixtures. Corpus photos and sidecars stayed unread, and the shared bridge DLL was untouched. No command reached the ten-minute timeout.
+All runs used synthetic captures. The shipped 5.6.2 oracle was `C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/libdarktable.dll`, SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. GPU runs were offscreen on Vulkan with shader f64 on the NVIDIA RTX 4090. The separate guided capture used the shipped DLL, reported 735 OpenCL events on that device for 15 cases and logged no guided fallback. No corpus photos or sidecars were read. The shared bridge DLL was untouched. No command reached the ten-minute timeout.
 
-At both one and eight workers, the new cross-operation history test and both existing native mask integration tests passed. The existing exposure history integration compared 56,007 exact RGB samples. The CPU gradient comparison matched 20 full-area cases with 1,789,420 samples and 140 ROI cases with 6,850,840 samples at each setting. The CPU refinement comparison matched all 84 planes and 531,783 samples per setting. Both `lx-blend` unit tests passed.
-
-| GPU gate | Reference | Cases | Samples | Maximum absolute error |
+| GPU gate | Oracle | Cases | Samples | Maximum absolute error |
 |---|---|---:|---:|---:|
-| Display RGB all 256 selector bytes, reverse and inherited alpha | Shipped OpenCL | 1,024 | 626,688 | 1.4007092e-6 |
-| Gradient ROI with identity, translation, rotation and shipped flip point hooks | Shipped CPU | 140 | 6,850,840 | 1.7881393e-7 |
-| Details luminance, with and without inverse WB gains | Shipped OpenCL | 8 | 50,646 | 1.1920929e-7 |
-| Details Scharr | Shipped OpenCL | 8 | 50,646 | 1.1175871e-8 |
-| Details sigmoid response, both polarities | Shipped OpenCL | 8 | 50,646 | 9.775162e-6 |
-| Details sigma-two blur | Shipped OpenCL | 8 | 50,646 | 4.3958426e-7 |
-| Details multiplication into resident form | Shipped OpenCL detail plane × form | 8 | 50,646 | 2.7567148e-7 |
-| Lab selector candidate | Shipped OpenCL | 1,024 | 626,688 | 2.822876e-4, gate fails |
+| RAW1, aligned RAW1, RAW4 selectors | OpenCL | 1,536 | 8,047,104 | 2.3841858e-7 |
+| RAW masks | OpenCL | 6 | 15,756 | 0 |
+| Fused aligned RAW Normal | OpenCL | 4 | 10,608 | 1.1920929e-7 |
+| Display RGB selectors, prepared and fused with equivalent coverage | OpenCL | 1,024 each | 626,688 each | 8.34465e-7 |
+| Scene RGB selectors, prepared and fused with equivalent coverage | OpenCL | 3,072 each | 1,880,064 each | 9.536743e-7 |
+| Lab selectors, prepared | OpenCL | 1,024 | 626,688 | 1.7547607e-4, 152 above gate |
+| Lab parametric, separate and fused alpha | CPU | 1,232 each | 2,100,112 each | 5.364418e-7 |
+| Display RGB parametric, separate and fused alpha | CPU | 5,016 each | 8,550,456 each | 2.2053719e-6 |
+| Scene RGB parametric, separate and fused alpha | CPU | 5,016 each | 8,550,456 each | 6.046146e-6 |
+| Circle ROI, identity shortcut | CPU | 35 | 1,712,710 | 1.1622906e-6 |
+| Transformed circle ROI | CPU | 140 | 6,850,840 | 0 |
+| Transformed ellipse ROI | CPU | 140 | 6,850,840 | 2.1457672e-6 |
+| Transformed gradient ROI | CPU | 140 | 6,850,840 | 1.7881393e-7 |
+| Path ROI, sampled outlines | CPU, one worker | 56 | 2,740,336 | 0 |
+| Brush ROI, sampled outlines and payload | CPU, one worker | 56 | 2,740,336 | 0 |
+| Guided feather, tight and cropped guide registration | OpenCL | 15 | 77,280 | 0 |
+| Contrast/brightness | CPU | 28 | 177,261 | 2.3841858e-7 |
+| Blur and resident blur-to-tone | CPU | 8 | 50,646 | 3.5762787e-7 |
+| Mask Gaussian | OpenCL | 6 | 31,577 | 7.1525574e-7 |
+| Details luminance, Scharr, sigmoid, blur and apply | OpenCL | 8 per stage | 50,646 per stage | 9.775162e-6 worst stage |
 
-The existing GPU comparison passed 3,072 Scene RGB selector cases, 1,232 Lab parametric cases, 35 identity circle ROIs, 28 tone cases, 8 blur and blur-to-tone cases, and 6 OpenCL Gaussian cases at both worker settings. Matrix-free, linear-matrix and nonlinear matrix-LUT fixtures passed 5,016 cases per RGB space and worker setting. The maxima were 2.0861626e-6 in display RGB and 6.046146e-6 in Scene RGB. The RAW and RAW4 fixtures passed 512 selectors per fixture and 15,756 exact mask values across the three fixtures. The aligned fused RAW path also passed four cases and 10,608 samples at 1.1920929e-7 maximum error.
+The colour, drawn and refinement passing suites in `color_mask_oracle` ran with `LX_THREADS=1` and `8`. RGB parametric totals cover profile-free, linear matrix and nonlinear matrix/LUT fixtures in each space. The fused alpha comparison checks active masks against the shipped mask plane. The additional fused selector runs score all RGBA lanes with equivalent prepared coverage. For CPU regression coverage after sharing geometry, both `lx-blend` unit tests passed. At each worker setting, circle, ellipse and gradient matched all 60 full-area cases (2,525,734 samples) and 420 ROI cases (20,552,520 samples) bit for bit. Path and brush matched 16 full-area cases (747,788 samples) and 112 ROIs (5,480,672 samples) against the same shipped one-worker stroke captures. Shipped eight-worker stroke rasters have known scattered differences.
 
 ### Commands
 
-Run from the masks worktree. The capture build script gives GCC workspace-local `TMP`, `TEMP` and `TMPDIR`.
+Run in the masks worktree. The capture build script sets workspace-local GCC temporary paths for its subprocess.
 
 ```powershell
 $dt = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build'
-$out = 'target/p496/part7'
-$p3 = 'target/p496/part3'
-$p4 = 'target/p496/part4'
-$p6 = 'target/p496/part6'
+$p = 'target/p496'
+$p8 = "$p/part8"
 $env:Path = "$dt/install/bin;C:/msys64/ucrt64/bin;$env:Path"
 $env:CARGO_BUILD_JOBS = '4'
-& C:/msys64/ucrt64/bin/python.exe -B ports/lx-blend/oracle/build.py $dt $out scene_cl detail_cl
-foreach ($space in 'display','lab') {
-  & "$out/capture-scene_cl.exe" "$out/$space-cl.bin" "$dt/install/share/darktable" 'target/p496/cl-config' 'target/p496/cl-cache' $space
-}
-& "$out/capture-detail_cl.exe" "$out/detail-cl.bin" "$dt/install/share/darktable" 'target/p496/cl-config' 'target/p496/cl-cache'
+& C:/msys64/ucrt64/bin/python.exe -B ports/lx-blend/oracle/build.py $dt $p8 guided_cl
+& "$p8/capture-guided_cl.exe" "$p8/guided-cl.bin" "$dt/install/share/darktable" "$p/cl-config" "$p/cl-cache"
 
-$env:CARGO_TARGET_DIR = "$PWD/target/p496/rust"
+$env:CARGO_TARGET_DIR = "$PWD/$p/rust"
 cargo test --offline --release --manifest-path ports/lx-blend/Cargo.toml
-cargo build --offline --release --manifest-path ports/lx-blend/Cargo.toml --example drawn_oracle --example refinement_oracle
+cargo build --offline --release --manifest-path ports/lx-blend/Cargo.toml --example drawn_oracle --example stroke_oracle
 $cpu = "$env:CARGO_TARGET_DIR/release/examples"
 
-$env:CARGO_TARGET_DIR = "$PWD/target/p496/pipe"
+$env:CARGO_TARGET_DIR = "$PWD/$p/pipe"
 cargo build --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --example color_mask_oracle --example raw_blend_oracle
 $gpu = "$env:CARGO_TARGET_DIR/release/examples"
+
 foreach ($w in 1,8) {
   $env:LX_THREADS = "$w"
-  cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --lib masks::history::tests -- --nocapture
-  cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test native_mask_layers -- --nocapture
-  & "$cpu/drawn_oracle.exe" "$p3/gradient-$w.bin"
-  & "$cpu/refinement_oracle.exe" "$p4/refinement-post-$w.bin"
-  & "$gpu/color_mask_oracle.exe" "$out/detail-cl.bin" "$out/display-cl.bin" "$p3/gradient-$w.bin" "$p3/circle-$w.bin" "target/p496/lab-masks-$w.bin" "target/p496/color-0-$w.bin" "$p4/refinement-post-$w.bin" "$p6/gauss-$w.bin" "$p6/scene-cl.bin"
-  foreach ($space in 0,1) {
-    foreach ($profile in 0,1,2) {
-      & "$gpu/color_mask_oracle.exe" "$p3/rgb-mask-$space-$profile-$w.bin"
-    }
+  foreach ($shape in 'circle','ellipse','gradient') {
+    & "$cpu/drawn_oracle.exe" "$p/part3/$shape-$w.bin"
   }
+  & "$cpu/stroke_oracle.exe" "$p/part5/brush-payload-1.bin" "$p/part5/brush-1.bin"
+  & "$cpu/stroke_oracle.exe" "$p/part5/path-outline-1.bin" "$p/part5/path-1.bin"
+  $bins = @(
+    "$p/part7/display-cl.bin", "$p/part6/scene-cl.bin", "$p/lab-masks-$w.bin",
+    "$p/color-0-$w.bin", "$p/part3/circle-$w.bin", "$p/part3/ellipse-$w.bin",
+    "$p/part3/gradient-$w.bin", "$p8/guided-cl.bin", "$p/part4/refinement-post-$w.bin",
+    "$p/part6/gauss-$w.bin", "$p/part7/detail-cl.bin"
+  )
+  foreach ($space in 0,1) {
+    foreach ($profile in 0,1,2) { $bins += "$p/part3/rgb-mask-$space-$profile-$w.bin" }
+  }
+  & "$gpu/color_mask_oracle.exe" @bins `
+    brush "$p/part5/brush-payload-1.bin" "$p/part5/brush-1.bin" `
+    path "$p/part5/path-outline-1.bin" "$p/part5/path-1.bin" `
+    fused-blend "$p/part7/display-cl.bin" fused-blend "$p/part6/scene-cl.bin"
 }
 foreach ($layout in 'raw1','raw1-aligned','raw4') {
-  & "$gpu/raw_blend_oracle.exe" "target/p496/$layout-cl.bin"
+  & "$gpu/raw_blend_oracle.exe" "$p/$layout-cl.bin"
 }
-# Strict diagnostic for the open Lab gate. Exits nonzero after scoring the full sweep.
-& "$gpu/color_mask_oracle.exe" "$out/lab-cl.bin"
+# Strict Lab gate scores all cases and exits nonzero.
+& "$gpu/color_mask_oracle.exe" "$p/part7/lab-cl.bin"
 ```
 
 ## Speed
 
-Resident 2048 × 1536, RTX 4090, five warm-ups and 21 timed repetitions per run. The timings cover a single submission through completion without readback. The display run includes binding and dispatch setup. The fused RAW run reuses bindings for its single dispatch.
+Resident 2048 × 1536 on RTX 4090. Each timed submission contains one blend, with five warm-ups and 21 measured repetitions per run and no readback in the timing. The colour timings include dispatch and binding setup. The RAW fused timing reuses bindings. The colour benchmark input rectangle is offset by (3, 2). The fused display measurement applies an unconditional 100% mask to the same prepared form, so both colour timings use the same source data and output bits. The benchmark compared all 12,582,912 output lanes after each run.
 
-| Operation | Shipped CPU 1 / 8 workers, ms | Shipped OpenCL, ms | Vulkan WGSL, ms | Result |
+| Operation | Shipped CPU 1 / 8 workers, ms | Shipped OpenCL, ms | Vulkan WGSL, ms | Gate |
 |---|---:|---:|---:|---|
-| Display RGB Normal with prepared mask, cropped input offset (3, 2) | — | 0.187–0.190 | 0.250–0.310 | Above OpenCL |
-| RAW1 mask plus Normal, prior matched fixture | 4.674 / 3.087 | 0.061–0.070 | 0.059–0.106 | Fastest run meets OpenCL, repeatability gate open |
+| Display RGB Normal with prepared coverage | — | 0.196 current, 0.187–0.190 retained | 0.247–0.285 in the final three paired runs | Open |
+| Display RGB Normal fused with unconditional form handling | — | 0.196 for the equivalent prepared coverage | 0.233–0.274 in the final three paired runs | Open |
+| RAW1 mask plus Normal, fused | 4.674 / 3.087 retained | 0.061–0.070 retained | 0.065 current | Above fastest shipped OpenCL |
 
-The display benchmark also compares all 12,582,912 output lanes to the shipped OpenCL result bit for bit. The RAW CPU and OpenCL numbers are from the retained Part 5 matched benchmark logs. The WGSL RAW numbers are current single-submission medians on that benchmark fixture.
+The generic fused colour selector also measured 0.261 and 0.269 ms before adding the display Normal specialization. A separate earlier timing batch showed scheduler variability up to 4.117 ms for that generic fused entry point and 3.590 ms for the prepared path. RAW numbers use the retained matched captures and Part 5 oracle timings. There is no matched active-RGB-parametric or guided-feather timing in this run.
 
 ```powershell
-& "$out/capture-scene_cl.exe" "$out/display-bench.bin" "$dt/install/share/darktable" 'target/p496/cl-config' 'target/p496/cl-cache' display-bench
-& "$gpu/color_mask_oracle.exe" bench-blend "$out/display-bench.bin"
-& "$gpu/raw_blend_oracle.exe" 'target/p496/raw-bench.bin' bench-fused
+& "$p/part7/capture-scene_cl.exe" "$p8/display-bench.bin" "$dt/install/share/darktable" "$p/cl-config" "$p/cl-cache" display-bench
+foreach ($run in 1,2,3) {
+  & "$gpu/color_mask_oracle.exe" bench-blend "$p8/display-bench.bin" bench-fused "$p8/display-bench.bin"
+}
+& "$gpu/raw_blend_oracle.exe" "$p/raw-bench.bin" bench-fused
 ```
 
 ## Remaining
 
-- **Whole native graph.** The exposure checkpoint and synthetic cross-operation runner use the generic API. The P7-05 frame scheduler still needs to invoke the hook after each committed module and supply its blend-space conversions, ROI traversal and detail source. A GPU history dispatcher must bind resident module buffers, publish raster masks and transport producer planes across modules.
-- **Edited corpus frames.** Zero of the four requested photos were compared. This worktree lacks a whole-history masked CPU and GPU frame endpoint with matched stage registrations and profiles. The synthetic check supplies both process callbacks and verifies orchestration, so it cannot establish CPU bit equality or GPU tolerance at the corpus frame boundary. P7-05 can use the hook above for its masked matrix.
-- **Lab GPU blending.** Signed Lab Multiply already exceeds the limit, and the full selector sweep has larger errors. The shipped OpenCL binary uses a mixture of rounded products, `div.full.f32`, and device-specific hue reduction. Match those operations before qualifying this selector family.
-- **Remaining GPU mask stages.** The qualified scene parametric path requires a matrix for active scene ranges, with f64 rounding for perceptual channels. Matrix-less ICC has no GPU transform in this path. Transformed circles, ellipse, path, brush and group rasterization still need resident GPU producers and shipped ROI comparisons. Full-area drawing remains on the CPU. Guided feather still needs its downsample, box statistics, solve and projection passes compared to the shipped guided-filter path. Details and gradient passed on the f64-capable adapter. The f32-only fallback is unqualified.
-- **Single-blend latency.** Display Normal remains slower than the matched OpenCL image kernel. The separate simple Normal experiment measured 0.248–0.312 ms and showed no repeatable improvement over the selector shader. RAW fused results straddle the fastest OpenCL run. Stable parity with the fastest shipped latency and matched timings for the other GPU stages remain open.
-- **Compatibility and independent review.** Pre-v14 blend records and pre-v6 stored forms still require migrations against the shipped object. The independent numerical review required by `docs/PORTING.md` is pending.
+- **Lab blending parity.** 625,530 of 626,688 samples are exact, and 152 exceed 1e-5. The first failing sample is Multiply case 16, lane 582, at 1.5258789e-5. Reverse Hue case 74, lane 137, has the largest error at 1.7547607e-4. Compiling the shipped PTX division forms for sm_89 shows that dynamic `div.full.f32` uses `MUFU.RCP` and multiply. In the worst Hue case, moving the initial angle-ratio reciprocal by one float32 ULP in a PTX-order replay reproduces both shipped chroma lanes exactly. Ordinary f32 and f64-rounded reciprocals in WGSL do not reliably reproduce that device approximation. Chroma denominator modes still have isolated residuals. A matching reciprocal lowering or a verified portable approximation is required to close the gate.
+- **Remaining mask domains.** Form drawing is qualified for ROI coverage. The full-area entry points and ordered group composition remain CPU producers. The signed HDR matrix-less ICC scene route needs a resident ICC transform, and the f32-only backend lacks a qualified perceptual mask path. The guided kernel passed registered single-ROI cases, including radius larger than the short dimension. Large images still need scratch-budgeted tiling with sufficient halo and a tiled OpenCL capture.
+- **Single-blend latency.** The specialized fused display path still exceeds the matched OpenCL latency. Buffer-only Vulkan currently handles full RGBA reads and an RGBA write in addition to the form read. The test has not established whether resident texture bindings or descriptor reuse can close the measured gap. Matched active RGB coverage-plus-blend timings need a shipped benchmark for that exact workload.
+- **Integration and review.** P7-05 owns scheduling, mask publication and reuse across native stages, and the edited-frame gate. No edited frames were compared here. Independent review and legacy parameter migration remain open from earlier parts.
 
 ## Proposed STATUS row
 
-| P4-96 | Masks engine | The generic native post-process hook blends history instances against their preserved inputs and supports cross-module raster reuse. Display RGB selectors, transformed gradient ROIs and resident details masks pass GPU oracle checks. Whole-graph integration, edited corpus frames, Lab blending, remaining GPU producers and single-blend speed qualification are open. |
+| P4-96 | Masks engine | GPU ROI rasterization passes shipped-reference checks for circle, ellipse, gradient, path and brush. Guided feather, parametric masks, mask blur and tone also pass on the tested Vulkan device. Colour coverage and blending can share one dispatch. Lab selector parity and single-blend latency remain open. |
 
 ## Proposed README text
 
-The native masks engine handles stored drawn forms, parametric ranges and raster references. The native exposure history uses the same post-process blend hook available to other module stages. The GPU operators include display and scene RGB selectors, Lab and matrix-backed RGB parametric masks, identity-transform circles, transformed gradient ROIs, details masks, Gaussian blur, and mask contrast and brightness.
-
+The native masks engine supports drawn forms, parametric ranges and raster references. The Vulkan operators can rasterize registered circle, ellipse, gradient, path and brush ROIs and apply guided feather, Gaussian blur, contrast and brightness to resident masks. Per-pixel parametric masks and colour blends can share one dispatch when the blend does not need a reusable mask plane.

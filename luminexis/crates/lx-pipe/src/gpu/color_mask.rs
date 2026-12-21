@@ -29,7 +29,8 @@ struct Params {
     brightness: f32,
     exposure_black: f32,
     exposure_scale: f32,
-    pad: [u32; 2],
+    blend_mode: u32,
+    blend_flags: u32,
     circle_origin: [i32; 2],
     circle_step: u32,
     inverse_scale: f32,
@@ -44,10 +45,22 @@ pub struct ColorMaskKernels {
     normal: wgpu::ComputePipeline,
     scene_blend: wgpu::ComputePipeline,
     lab_display_blend: wgpu::ComputePipeline,
+    color_mask_blend: wgpu::ComputePipeline,
+    display_normal_form: wgpu::ComputePipeline,
     tone: wgpu::ComputePipeline,
     exposure: wgpu::ComputePipeline,
     circle: wgpu::ComputePipeline,
     gradient: wgpu::ComputePipeline,
+    transformed_shape: wgpu::ComputePipeline,
+    brush: wgpu::ComputePipeline,
+    path_crossings: wgpu::ComputePipeline,
+    path_scan: wgpu::ComputePipeline,
+    path_fill: wgpu::ComputePipeline,
+    path_radials: wgpu::ComputePipeline,
+    guided_moments: wgpu::ComputePipeline,
+    guided_box_mean: wgpu::ComputePipeline,
+    guided_solve: wgpu::ComputePipeline,
+    guided_project: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     detail_luminance: wgpu::ComputePipeline,
     detail_scharr: wgpu::ComputePipeline,
@@ -66,6 +79,10 @@ impl ColorMaskKernels {
             include_str!("color_blend.wgsl"),
             "\n",
             include_str!("detail_mask.wgsl"),
+            "\n",
+            include_str!("drawn_strokes.wgsl"),
+            "\n",
+            include_str!("guided_mask.wgsl"),
         );
         let shader_source = if has_f64 {
             format!("{source}\n{}", include_str!("mask_math64.wgsl"))
@@ -82,7 +99,7 @@ impl ColorMaskKernels {
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("color and mask"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.as_str().into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -94,16 +111,101 @@ impl ColorMaskKernels {
                 cache: None,
             })
         };
+        let precise_pipeline = |label, bindings: &[(u32, bool)]| {
+            if !device
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            {
+                return pipeline(label);
+            }
+            let entries: Vec<_> = bindings
+                .iter()
+                .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: if binding == 0 {
+                            wgpu::BufferBindingType::Uniform
+                        } else {
+                            wgpu::BufferBindingType::Storage { read_only }
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &entries,
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&group)],
+                immediate_size: 0,
+            });
+            let module =
+                super::pipe::filmic::precise_shader(device, label, &shader_source, label, bindings);
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(label),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
         Self {
             lab_mask: pipeline("lab_mask"),
             rgb_mask: pipeline("rgb_mask"),
             normal: pipeline("scene_normal"),
             scene_blend: pipeline("scene_blend"),
-            lab_display_blend: pipeline("lab_display_blend"),
+            lab_display_blend: precise_pipeline(
+                "lab_display_blend",
+                &[(0, true), (1, true), (2, true), (3, true), (6, false)],
+            ),
+            color_mask_blend: precise_pipeline(
+                "color_mask_blend",
+                &[
+                    (0, true),
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (5, true),
+                    (6, false),
+                    (7, true),
+                ],
+            ),
+            display_normal_form: precise_pipeline(
+                "display_normal_form",
+                &[(0, true), (1, true), (2, true), (3, true), (6, false)],
+            ),
             tone: pipeline("mask_tone"),
             exposure: pipeline("masked_exposure"),
             circle: pipeline("circle_roi"),
             gradient: pipeline("gradient_roi"),
+            transformed_shape: precise_pipeline(
+                "transformed_shape_roi",
+                &[(0, true), (4, false), (5, true), (7, true)],
+            ),
+            brush: pipeline("brush_roi"),
+            path_crossings: pipeline("path_crossings"),
+            path_scan: pipeline("path_scan_rows"),
+            path_fill: pipeline("path_fill"),
+            path_radials: pipeline("path_radials"),
+            guided_moments: precise_pipeline(
+                "guided_moments",
+                &[(0, true), (1, true), (3, true), (10, false)],
+            ),
+            guided_box_mean: precise_pipeline(
+                "guided_box_mean",
+                &[(0, true), (9, true), (10, false)],
+            ),
+            guided_solve: precise_pipeline("guided_solve", &[(0, true), (9, true), (10, false)]),
+            guided_project: precise_pipeline(
+                "guided_project",
+                &[(0, true), (1, true), (4, false), (9, true)],
+            ),
             blur: pipeline("mask_blur"),
             detail_luminance: pipeline("detail_luminance"),
             detail_scharr: pipeline("detail_scharr"),
@@ -162,44 +264,17 @@ impl ColorMaskKernels {
         form: &wgpu::Buffer,
         weights: &wgpu::Buffer,
     ) -> Result<(), super::GpuError> {
-        if scene_referred
-            && settings.conditional
-            && ranges.flags & 0x7700 != 0
-            && !device.features().contains(wgpu::Features::SHADER_F64)
-        {
-            return Err(super::GpuError::Message(
-                "scene perceptual mask channels require GPU f64 rounding".into(),
-            ));
-        }
         let space = if scene_referred {
             ColorSpace::SceneRgb
         } else {
             ColorSpace::DisplayRgb
         };
-        let coefficients = ranges.prepare(space).map(|range| range.coefficients());
-        let range_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("RGB blend ranges"),
-            contents: bytemuck::bytes_of(&coefficients),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let channels = 0x77ff;
-        let polarities =
-            ((ranges.flags >> 16) ^ if settings.inclusive { channels } else { 0 }) & channels;
-        let flags = u32::from(settings.conditional)
-            | (u32::from(settings.inclusive) << 1)
-            | (u32::from(settings.invert) << 2)
-            | (u32::from(scene_referred) << 3);
+        let (params, range_buffer) = prepare_mask(device, region, ranges, settings, space)?;
         dispatch(
             device,
             encoder,
             &self.rgb_mask,
-            Params {
-                active: ranges.flags & channels,
-                polarities,
-                flags,
-                opacity: (settings.opacity_percent * 0.01).clamp(0.0, 1.0),
-                ..Params::from(region)
-            },
+            params,
             &[
                 (1, input),
                 (2, processed),
@@ -225,31 +300,13 @@ impl ColorMaskKernels {
         form: &wgpu::Buffer,
         weights: &wgpu::Buffer,
     ) {
-        let coefficients = ranges
-            .prepare(ColorSpace::Lab)
-            .map(|range| range.coefficients());
-        let range_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Lab blend ranges"),
-            contents: bytemuck::bytes_of(&coefficients),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let channels = 0x3377;
-        let polarities =
-            ((ranges.flags >> 16) ^ if settings.inclusive { channels } else { 0 }) & channels;
-        let flags = u32::from(settings.conditional)
-            | (u32::from(settings.inclusive) << 1)
-            | (u32::from(settings.invert) << 2);
+        let (params, range_buffer) =
+            prepare_mask(device, region, ranges, settings, ColorSpace::Lab).unwrap();
         dispatch(
             device,
             encoder,
             &self.lab_mask,
-            Params {
-                active: ranges.flags & channels,
-                polarities,
-                flags,
-                opacity: (settings.opacity_percent * 0.01).clamp(0.0, 1.0),
-                ..Params::from(region)
-            },
+            params,
             &[
                 (1, input),
                 (2, processed),
@@ -258,6 +315,70 @@ impl ColorMaskKernels {
                 (5, &range_buffer),
             ],
         );
+    }
+
+    /// Combine the resident form and per-pixel parametric channels and blend
+    /// immediately. Use this when no refinement or raster consumer needs the
+    /// intermediate coverage plane. The profile buffer can be prepared once.
+    pub fn color_mask_blend(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        space: ColorSpace,
+        ranges: &Parameters,
+        mask: MaskSettings,
+        blend: lx_blend::scene::Settings,
+        profile: &wgpu::Buffer,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        form: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> Result<(), super::GpuError> {
+        if region.extent.contains(&0) {
+            return Ok(());
+        }
+        if matches!(space, ColorSpace::DisplayRgb)
+            && blend.mode.bits() & 0xff == 0x18
+            && !mask.conditional
+        {
+            let [width, height] = region.extent;
+            dispatch_groups(
+                device,
+                encoder,
+                &self.display_normal_form,
+                Params {
+                    flags: u32::from(mask.invert) << 2,
+                    opacity: (mask.opacity_percent * 0.01).clamp(0.0, 1.0),
+                    blend_mode: blend.mode.bits(),
+                    blend_flags: u32::from(blend.inherit_mask_display),
+                    ..Params::from(region)
+                },
+                &[(1, input), (2, processed), (3, form), (6, output)],
+                [width.div_ceil(32), height.div_ceil(4)],
+            );
+            return Ok(());
+        }
+        let (mut params, range_buffer) = prepare_mask(device, region, ranges, mask, space)?;
+        params.blend_mode = blend.mode.bits();
+        params.blend_flags = u32::from(blend.inherit_mask_display)
+            | (u32::from(matches!(space, ColorSpace::Lab)) << 1);
+        params.exposure_scale = blend.exposure.exp2();
+        dispatch(
+            device,
+            encoder,
+            &self.color_mask_blend,
+            params,
+            &[
+                (1, input),
+                (2, processed),
+                (3, form),
+                (5, &range_buffer),
+                (6, output),
+                (7, profile),
+            ],
+        );
+        Ok(())
     }
 
     /// Unbounded scene RGB Normal, with the fourth lane set to mask or inherited input alpha.
@@ -593,6 +714,364 @@ impl ColorMaskKernels {
         Ok(())
     }
 
+    /// Rasterize a circle using the pipeline's forward and inverse point transforms.
+    pub fn transformed_circle(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        circle: lx_blend::drawn::circle::Circle,
+        image: [u32; 2],
+        roi: lx_blend::Roi,
+        transform: &impl lx_blend::drawn::PointTransform,
+        output: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::drawn::RasterError> {
+        let (grid, coefficients) = circle.prepare_roi(image, roi, transform)?;
+        self.transformed_shape(device, encoder, roi, grid, &coefficients, false, output)
+    }
+
+    /// Rasterize a registered ellipse, preserving the destination outside its clipped grid.
+    pub fn ellipse(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        ellipse: lx_blend::drawn::ellipse::Ellipse,
+        image: [u32; 2],
+        roi: lx_blend::Roi,
+        transform: &impl lx_blend::drawn::PointTransform,
+        output: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::drawn::RasterError> {
+        let (grid, coefficients) = ellipse.prepare_roi(image, roi, transform)?;
+        self.transformed_shape(device, encoder, roi, grid, &coefficients, true, output)
+    }
+
+    fn transformed_shape(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        roi: lx_blend::Roi,
+        grid: Option<lx_blend::drawn::ShapeGrid>,
+        coefficients: &[f32],
+        ellipse: bool,
+        output: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::drawn::RasterError> {
+        use lx_blend::drawn::RasterError;
+        let area = roi.width as u64 * roi.height as u64;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        if area > output.size() / 4 || area > limit / 4 {
+            return Err(RasterError::InvalidGeometry);
+        }
+        if area == 0 || (ellipse && grid.is_none()) {
+            return Ok(());
+        }
+        let (points, origin, size, step) = grid
+            .as_ref()
+            .map_or((&[[0.0; 2]][..], [0; 2], [0; 2], 1), |grid| {
+                (grid.points.as_slice(), grid.origin, grid.size, grid.step)
+            });
+        let points = bytemuck::cast_slice(points);
+        if points.len() as u64 > limit {
+            return Err(RasterError::InvalidGeometry);
+        }
+        let upload = |label, contents| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let points = upload("transformed shape grid", points);
+        let coefficients = upload(
+            "shape coverage coefficients",
+            bytemuck::cast_slice(coefficients),
+        );
+        dispatch(
+            device,
+            encoder,
+            &self.transformed_shape,
+            Params {
+                extent: [roi.width as u32, roi.height as u32],
+                flags: u32::from(ellipse),
+                circle_origin: origin.map(|v| v as i32),
+                input_stride: size[0] as u32,
+                output_stride: size[1] as u32,
+                circle_step: step as u32,
+                inverse_scale: 1.0 / (step * step) as f32,
+                ..Default::default()
+            },
+            &[(4, output), (5, &coefficients), (7, &points)],
+        );
+        Ok(())
+    }
+
+    /// Merge sampled brush coverage into a resident ROI containing finite nonnegative weights and positive zeros.
+    /// Initialize the plane to zero for a new mask.
+    pub fn brush(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        samples: &[lx_blend::drawn::brush::Sample],
+        roi: lx_blend::Roi,
+        output: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::drawn::RasterError> {
+        use lx_blend::drawn::{RasterError, brush::visit_roi_segments};
+        let mut segments = Vec::new();
+        visit_roi_segments(samples, roi, |segment| {
+            segments.push([
+                segment.center[0] as u32,
+                segment.center[1] as u32,
+                segment.step[0].to_bits(),
+                segment.step[1].to_bits(),
+                segment.length as u32,
+                segment.solid as u32,
+                segment.density.to_bits(),
+                segment.decrement.to_bits(),
+            ]);
+        })?;
+        let area = roi.width as u64 * roi.height as u64;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        let bytes = bytemuck::cast_slice(&segments);
+        let groups = segments.len().div_ceil(64);
+        if area > output.size() / 4
+            || area > limit / 4
+            || bytes.len() as u64 > limit
+            || groups > device.limits().max_compute_workgroups_per_dimension as usize
+        {
+            return Err(RasterError::InvalidGeometry);
+        }
+        if segments.is_empty() || area == 0 {
+            return Ok(());
+        }
+        let segments_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("brush ROI segments"),
+            contents: bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        dispatch_groups(
+            device,
+            encoder,
+            &self.brush,
+            Params {
+                extent: [roi.width as u32, roi.height as u32],
+                active: segments.len() as u32,
+                ..Default::default()
+            },
+            &[(5, &segments_buffer), (8, output)],
+            [groups as u32, 1],
+        );
+        Ok(())
+    }
+
+    /// Rasterize a clipped closed path and its radial feather into a zero-initialized ROI.
+    pub fn path(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        outline: &lx_blend::drawn::path::Outline<'_>,
+        roi: lx_blend::Roi,
+        output: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::drawn::RasterError> {
+        use lx_blend::drawn::RasterError;
+        let prepared = outline.prepare_roi(roi)?;
+        let area = roi.width as u64 * roi.height as u64;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        if area > output.size() / 4 || area > limit / 4 {
+            return Err(RasterError::InvalidGeometry);
+        }
+        let extent = [roi.width as u32, roi.height as u32];
+        let params = Params {
+            extent,
+            ..Default::default()
+        };
+        if prepared.fill {
+            dispatch(device, encoder, &self.path_fill, params, &[(8, output)]);
+            return Ok(());
+        }
+        let upload = |label, contents: &[u8], count: usize| {
+            let groups = count.div_ceil(64);
+            if contents.len() as u64 > limit
+                || groups > device.limits().max_compute_workgroups_per_dimension as usize
+            {
+                return Err(RasterError::InvalidGeometry);
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            Ok((buffer, [groups as u32, 1]))
+        };
+        let segments = prepared
+            .radials
+            .iter()
+            .map(|&(a, b)| [a[0], a[1], b[0], b[1]])
+            .collect::<Vec<_>>();
+        let radials = if segments.is_empty() {
+            None
+        } else {
+            Some(upload(
+                "path radial segments",
+                bytemuck::cast_slice(&segments),
+                segments.len(),
+            )?)
+        };
+        if let Some((points, (min, max))) = prepared.polygon {
+            let [x_start, y_start] =
+                std::array::from_fn(|i| (min[i].max(0.0) as u32).min(extent[i]));
+            let [x_end, y_end] =
+                std::array::from_fn(|i| ((max[i] as i64 + 1).max(0) as u32).min(extent[i]));
+            let rows = y_end.saturating_sub(y_start);
+            let scan_groups = rows.div_ceil(64);
+            if scan_groups > device.limits().max_compute_workgroups_per_dimension {
+                return Err(RasterError::InvalidGeometry);
+            }
+            let (vertices, groups) = upload(
+                "clipped path vertices",
+                bytemuck::cast_slice(&points),
+                points.len(),
+            )?;
+            dispatch_groups(
+                device,
+                encoder,
+                &self.path_crossings,
+                Params {
+                    active: points.len() as u32,
+                    ..params
+                },
+                &[(5, &vertices), (8, output)],
+                groups,
+            );
+            if x_start < x_end && rows != 0 {
+                dispatch_groups(
+                    device,
+                    encoder,
+                    &self.path_scan,
+                    Params {
+                        circle_origin: [x_start as i32, y_start as i32],
+                        input_stride: x_end,
+                        output_stride: rows,
+                        ..params
+                    },
+                    &[(8, output)],
+                    [scan_groups, 1],
+                );
+            }
+        }
+        if let Some((buffer, groups)) = radials {
+            dispatch_groups(
+                device,
+                encoder,
+                &self.path_radials,
+                Params {
+                    active: segments.len() as u32,
+                    ..params
+                },
+                &[(5, &buffer), (8, output)],
+                groups,
+            );
+        }
+        Ok(())
+    }
+
+    /// Required size of each of the two reusable guided-feather scratch buffers.
+    pub fn guided_scratch_size(extent: [u32; 2]) -> Option<u64> {
+        (u64::from(extent[0]) * u64::from(extent[1])).checked_mul(64)
+    }
+
+    /// Refine a tightly packed resident mask in place using a registered RGBA guide.
+    /// Each scratch buffer holds the working statistics for one ROI.
+    pub fn guided_feather(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        radius: u32,
+        guide_weight: f32,
+        sqrt_epsilon: f32,
+        guide: &wgpu::Buffer,
+        mask: &wgpu::Buffer,
+        scratch: [&wgpu::Buffer; 2],
+    ) -> Result<(), lx_blend::BlendError> {
+        use lx_blend::BlendError;
+        let [width, height] = region.extent;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let max_groups = device.limits().max_compute_workgroups_per_dimension;
+        if radius == 0
+            || radius > i32::MAX as u32 / 3
+            || width.div_ceil(4) > max_groups
+            || height.div_ceil(4) > max_groups
+            || !guide_weight.is_finite()
+            || !sqrt_epsilon.is_finite()
+        {
+            return Err(BlendError::IncompatibleRoi);
+        }
+        let bytes = Self::guided_scratch_size(region.extent).ok_or(BlendError::BufferSize)?;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        let right = u64::from(region.input_offset[0]) + u64::from(width);
+        let last_row = u64::from(region.input_offset[1]) + u64::from(height) - 1;
+        let guide_pixels = last_row
+            .checked_mul(u64::from(region.input_stride))
+            .and_then(|start| start.checked_add(right))
+            .ok_or(BlendError::BufferSize)?;
+        if bytes > limit
+            || mask.size() < bytes / 16
+            || scratch.iter().any(|buffer| buffer.size() < bytes)
+            || right > u64::from(region.input_stride)
+            || guide_pixels > guide.size() / 16
+        {
+            return Err(BlendError::BufferSize);
+        }
+        let [a, b] = scratch;
+        let params = Params {
+            active: radius,
+            opacity: guide_weight,
+            contrast_gain: sqrt_epsilon * sqrt_epsilon,
+            ..Params::from(region)
+        };
+        dispatch(
+            device,
+            encoder,
+            &self.guided_moments,
+            params,
+            &[(1, guide), (3, mask), (10, a)],
+        );
+        let box_mean = |encoder: &mut wgpu::CommandEncoder, packs: u32, first, second| {
+            for (flags, src, dst, lines) in [(0, first, second, height), (1, second, first, width)]
+            {
+                dispatch_groups(
+                    device,
+                    encoder,
+                    &self.guided_box_mean,
+                    Params {
+                        flags,
+                        polarities: packs,
+                        ..params
+                    },
+                    &[(9, src), (10, dst)],
+                    [(lines * packs).div_ceil(16), 1],
+                );
+            }
+        };
+        box_mean(encoder, 4, a, b);
+        dispatch(
+            device,
+            encoder,
+            &self.guided_solve,
+            params,
+            &[(9, a), (10, b)],
+        );
+        box_mean(encoder, 1, b, a);
+        dispatch(
+            device,
+            encoder,
+            &self.guided_project,
+            params,
+            &[(1, guide), (4, mask), (9, b)],
+        );
+        Ok(())
+    }
+
     /// Refine an opacity-weighted mask in place.
     pub fn tone(
         &self,
@@ -680,6 +1159,49 @@ impl From<ColorMaskRegion> for Params {
             ..Default::default()
         }
     }
+}
+
+fn prepare_mask(
+    device: &wgpu::Device,
+    region: ColorMaskRegion,
+    ranges: &Parameters,
+    settings: MaskSettings,
+    space: ColorSpace,
+) -> Result<(Params, wgpu::Buffer), super::GpuError> {
+    let scene = matches!(space, ColorSpace::SceneRgb);
+    let channels = match space {
+        ColorSpace::Lab => 0x3377,
+        ColorSpace::DisplayRgb | ColorSpace::SceneRgb => 0x77ff,
+    };
+    if scene
+        && settings.conditional
+        && ranges.flags & 0x7700 != 0
+        && !device.features().contains(wgpu::Features::SHADER_F64)
+    {
+        return Err(super::GpuError::Message(
+            "scene perceptual mask channels require GPU f64 rounding".into(),
+        ));
+    }
+    let coefficients = ranges.prepare(space).map(|range| range.coefficients());
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("color blend ranges"),
+        contents: bytemuck::bytes_of(&coefficients),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    Ok((
+        Params {
+            active: ranges.flags & channels,
+            polarities: ((ranges.flags >> 16) ^ if settings.inclusive { channels } else { 0 })
+                & channels,
+            flags: u32::from(settings.conditional)
+                | (u32::from(settings.inclusive) << 1)
+                | (u32::from(settings.invert) << 2)
+                | (u32::from(scene) << 3),
+            opacity: (settings.opacity_percent * 0.01).clamp(0.0, 1.0),
+            ..Params::from(region)
+        },
+        buffer,
+    ))
 }
 
 fn detail_coefficients() -> [f32; 25] {

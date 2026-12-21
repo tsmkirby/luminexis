@@ -12,11 +12,51 @@ fn blend_hue(a: f32, b: f32, weight: f32) -> f32 {
     return (a * (1.0 - step) + b * step + 1.0) % 1.0;
 }
 
+// The shipped OpenCL kernel lowers its Lab atan2 to this rational polynomial.
+// Keep its explicit fused operations distinct from the blend's rounded products.
+fn blend_lab_hue(a: f32, b: f32) -> f32 {
+    let x = abs(a);
+    let y = abs(b);
+    if y == 0.0 {
+        return select(1.0, 0.5, (bitcast<u32>(a) >> 31u) != 0u);
+    }
+    let t = min(x, y) * (1.0 / max(x, y));
+    let squared = t * t;
+    let numerator = fma(fma(squared, bitcast<f32>(0xbf52c7eau), bitcast<f32>(0xc0b59883u)),
+        squared, bitcast<f32>(0xc0d21907u));
+    let denominator = fma(fma(squared + bitcast<f32>(0x41355dc0u), squared,
+        bitcast<f32>(0x41e6bd60u)), squared, bitcast<f32>(0x419d92c8u));
+    var angle = fma(t * (squared * numerator), 1.0 / denominator, t);
+    angle = select(angle, tau * 0.25 - angle, y > x);
+    angle = select(angle, tau * 0.5 - angle, (bitcast<u32>(a) >> 31u) != 0u);
+    let turn = angle * bitcast<f32>(0x3e22f983u);
+    return select(turn, 1.0 - turn, b < 0.0);
+}
+
+// The Lab-to-LCh hue is in turns and its reconstruction needs only a
+// small-angle reduction. Coefficients are from the shipped OpenCL PTX.
+fn blend_lab_trig(angle: f32, cosine: bool) -> f32 {
+    let quadrant = round(angle * bitcast<f32>(0x3f22f983u));
+    let r = fma(quadrant, bitcast<f32>(0xa7c234c5u),
+        fma(quadrant, bitcast<f32>(0xb3a22168u),
+            fma(quadrant, bitcast<f32>(0xbfc90fdau), angle)));
+    let phase = i32(quadrant) + i32(cosine);
+    let odd = (phase & 1) != 0;
+    let r2 = r * r;
+    let leading = select(r, 1.0, odd);
+    let c = select(bitcast<f32>(0xb94d4153u),
+        fma(bitcast<f32>(0x37cbac00u), r2, bitcast<f32>(0xbab607edu)), odd);
+    let p = fma(fma(c, r2, select(bitcast<f32>(0x3c0885e4u), bitcast<f32>(0x3d2aaabbu), odd)),
+        r2, select(bitcast<f32>(0xbe2aaaa8u), bitcast<f32>(0xbeffffffu), odd));
+    let value = fma(p, r2 * leading, leading);
+    return select(value, -value, (phase & 2) != 0);
+}
+
 fn blend_lch(lab: vec3<f32>) -> vec3<f32> {
     let small = min(abs(lab.y), abs(lab.z));
     let large = max(abs(lab.y), abs(lab.z));
     let chroma = select(sqrt(fma(large, large, small * small)), large, small == 0.0);
-    return vec3<f32>(lab.x, chroma, lab_hue(lab.y, lab.z));
+    return vec3<f32>(lab.x, chroma, blend_lab_hue(lab.y, lab.z));
 }
 
 fn blend_hsl(rgb: vec3<f32>) -> vec3<f32> {
@@ -113,11 +153,17 @@ fn blend_components(
         let chroma = select(ca.y * (1.0 - weight) + cb.y * weight, ca.y, mode == 0x12u);
         var hue = ca.z;
         if mode != 0x11u {
-            hue = blend_hue(ca.z, cb.z, weight);
+            let distance = abs(ca.z - cb.z);
+            var step = weight;
+            if distance > 0.5 {
+                step = (-weight * (1.0 - distance)) * (1.0 / distance);
+            }
+            hue = (ca.z * (1.0 - step) + cb.z * step + 1.0) % 1.0;
         }
         let angle = tau * hue;
         return clamp(vec3<f32>(select(ca.x, cb.x, mode == 0x16u),
-            cos(angle) * chroma, sin(angle) * chroma), lo, one);
+            blend_lab_trig(angle, true) * chroma,
+            blend_lab_trig(angle, false) * chroma), lo, one);
     }
     if mode == 0x1cu || mode == 0x1du {
         let ha = blend_hsv(a);
@@ -249,9 +295,10 @@ fn bounded_blend(mode: u32, a: vec3<f32>, b: vec3<f32>, w: f32, lab: bool) -> ve
             return vec3<f32>(color.x, clamp(a.yz, lo.yz, one.yz));
         }
         let chroma = select(1.0, 0.5, mode == 9u) * (a.yz + b.yz);
-        let inverse = mask_div(1.0, max(a.x, 0.01));
+        let inverse = 1.0 / max(a.x, 0.01);
+        let contribution = (chroma * color.x) * inverse;
         color = vec3<f32>(color.x, clamp(a.yz * (1.0 - amount)
-            + ((chroma * color.x) * inverse) * amount, lo.yz, one.yz));
+            + contribution * amount, lo.yz, one.yz));
     }
     return color;
 }
@@ -262,13 +309,54 @@ fn lab_display_blend(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.y * params.output_stride + id.x;
     let src = input_image[input_index(id.xy)];
     let dst = processed_image[index];
-    let reverse = (params.flags & 0x80000000u) != 0u;
+    let weight = input_mask[id.y * params.extent.x + id.x];
+    output_image[index] = lab_display_color(src, dst, weight, params.flags,
+        params.polarities != 0u, params.active_channels != 0u);
+}
+
+fn lab_display_color(src: vec4<f32>, dst: vec4<f32>, weight: f32, mode: u32,
+    lab: bool, inherit: bool) -> vec4<f32> {
+    let reverse = (mode & 0x80000000u) != 0u;
     let a = select(src, dst, reverse);
     let b = select(dst.xyz, src.xyz, reverse);
-    let weight = input_mask[id.y * params.extent.x + id.x];
-    let lab = params.polarities != 0u;
     let scale = select(vec3<f32>(1.0), vec3<f32>(100.0, 128.0, 128.0), lab);
     let inv_scale = select(vec3<f32>(1.0), vec3<f32>(0.01, 1.0 / 128.0, 1.0 / 128.0), lab);
-    let color = bounded_blend(params.flags & 0xffu, a.xyz * inv_scale, b * inv_scale, weight, lab) * scale;
-    output_image[index] = vec4<f32>(color, select(weight, a.w, params.active_channels != 0u));
+    let color = bounded_blend(mode & 0xffu, a.xyz * inv_scale, b * inv_scale, weight, lab) * scale;
+    return vec4<f32>(color, select(weight, a.w, inherit));
+}
+
+@compute @workgroup_size(16, 8)
+fn color_mask_blend(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let index = id.y * params.output_stride + id.x;
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[index];
+    let form = input_mask[id.y * params.extent.x + id.x];
+    let inherit = (params.blend_flags & 1u) != 0u;
+    if (params.blend_flags & 2u) != 0u {
+        let weight = lab_coverage(form, src.xyz, dst.xyz);
+        output_image[index] = lab_display_color(src, dst, weight, params.blend_mode, true, inherit);
+        return;
+    }
+    let weight = rgb_coverage(form, src.xyz, dst.xyz);
+    if (params.flags & 8u) != 0u {
+        output_image[index] = scene_color(src, dst, weight, params.blend_mode, inherit);
+    } else {
+        output_image[index] = lab_display_color(src, dst, weight, params.blend_mode, false, inherit);
+    }
+}
+
+@compute @workgroup_size(32, 4)
+fn display_normal_form(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let index = id.y * params.output_stride + id.x;
+    let form = input_mask[id.y * params.extent.x + id.x];
+    let weight = params.opacity * select(form, 1.0 - form, (params.flags & 4u) != 0u);
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[index];
+    let reverse = (params.blend_mode & 0x80000000u) != 0u;
+    let a = select(src, dst, reverse);
+    let b = select(dst.xyz, src.xyz, reverse);
+    output_image[index] = vec4<f32>(a.xyz * (1.0 - weight) + b * weight,
+        select(weight, a.w, (params.blend_flags & 1u) != 0u));
 }
