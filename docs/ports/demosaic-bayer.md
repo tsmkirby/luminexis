@@ -133,6 +133,14 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   writes RGB and leaves lane 3 to its caller. The top corner fill at
   `amaze.cc:345–376` reaches source coordinate 32 even though the module's
   small-image fallback in `demosaic.c:672–674` only switches below 16.
+  The Rust prefix is tested for dimensions above 32. `cref/amaze_prefix.py`
+  pins the shipped AMaZE object and captures CFA, green, squared gradients
+  and both directional weights at worker offset `0xca9`, after the gradient
+  pass and before the color-difference pass. It reads the original allocation
+  pointer from stack slot `0x230` and rounds it up to 64 bytes as the worker
+  does. The probe compares the lanes defined by each pass in the current tile.
+  Both scalar and packed gradients use
+  `(abs(next2 - center) + abs(next1 - previous1)) + (abs(center - previous2) + eps)`.
 - **LMMSE** (`lmmse.c:79–112,120–571`) first calls PPG with margin 4.
   Each worker allocates and clears six 136×136 f32 planes once. Tiles step
   by 112, with 128 interior samples before trimming their overlap. Gamma
@@ -146,14 +154,30 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   iterative refinements, respectively. In the shipped lowering of the
   horizontal nine-tap mean (the `mu_783` expression in the matched dump),
   GCC uses `(p9 + (p5 + p6)) + ((p7 + (p1 + p2)) + (p8 + (p3 + p4)))`
-  before multiplying by the rounded f32 reciprocal of nine.
+  before multiplying by the rounded f32 reciprocal of nine. GCC emits
+  different associations for the four-site, two-site and scalar tails of the
+  directional, bilinear and refinement loops. The refinement weights use
+  `rcpps` followed by `2r - (d * r) * r` in the worker at offsets including
+  `0x206b1` in the translation unit. The scalar-site path still packs
+  directions for the weights, with `divss` for the final division. Rust uses
+  the same Intel reciprocal table as RCD. LMMSE takes the processed maximum
+  across the three RGB channels, with a minimum of 1.0 in the dispatcher.
+  AMaZE takes the processed minimum.
 - **Worker-count sensitivity.** The 33×35 and 119×95 signed mosaics agree
   at 1 and 8 workers in all phases and modes. All 64 captures at 289×257
   differ between worker counts across signed and nonnegative inputs. AMaZE includes cases with differences on
   rows 127 and 255, immediately before its 128-pixel tile steps. LMMSE
-  differs with refinement disabled as well as enabled. Both implementations
-  reuse their per-thread work planes across tiles. A canonical shipped worker
-  schedule or an explicitly scoped parity rule is needed for these cases.
+  differs with refinement disabled as well as enabled. Across the expanded
+  capture set, 30 of 144 AMaZE-family results and 60 of 260 LMMSE results
+  differ between one and eight workers. Both implementations
+  reuse their per-thread work planes across tiles. The parity reference for
+  both algorithms is the shipped one-worker result. Rust must match those
+  bits at both one and eight workers. The eight-worker darktable capture is
+  diagnostic evidence and is never used as a Rust reference. For LMMSE,
+  preserve the one-time zero initialization and the row-major tile traversal
+  when translating the reused planes. For example, the full-tile CFA write
+  starts at scratch coordinate (4, 4), but the reconstruction later reads
+  around that rectangle, where untouched scratch values can persist.
 
 ## Native GPU preview selection
 

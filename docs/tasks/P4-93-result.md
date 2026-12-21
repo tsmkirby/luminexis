@@ -1,67 +1,61 @@
-# P4-93 Bayer demosaic
+﻿# P4-93 Bayer demosaic
 
-**Partial delivery.** Native GPU Bayer previews now choose the reduced sampler at or below 0.5×. A detail-mask request forces full demosaic and full-quality previews suppress dual blending. When the full route is selected, the graph resamples camera RGB immediately after demosaic. Lens, orientation and crop operate on the scaled frame. The native API takes an explicit preview scale and interpolator, so callers can distinguish a preview pipe from an export with late scaling. At reduced resolution, photosite color uses the half-size sampler, following darktable's OpenCL method selection.
+**Partial delivery.** The native Rust CPU dispatcher now supports LMMSE refinement settings 0 through 4. All 260 synthetic Bayer captures match the shipped darktable 5.6.2 one-worker output bit for bit at both Rust worker settings. These cases cover all four Bayer phases, signed and nonnegative mosaics, multiple processed maxima, small and even-sized inputs, and partial tiles. LMMSE preserves darktable's one-worker tile order and scratch reuse. PPG still uses the normal Rust worker configuration.
 
-PPG shares the green reconstruction across each GPU workgroup and its halo. RCD dual builds the Scharr mask from the full high-detail frame in a single Bayer dispatch and submits the linear, smoothing and blend passes together per 256-row band. The X-Trans dual path uses its existing 64-row bands. The Bayer tests include a signed mosaic that crosses the new band boundary.
+The AMaZE CPU work covers tile initialization and cardinal gradients. Its test compares the CFA, green, squared-gradient and directional-weight planes, including at partial tiles. Full RGB reconstruction, AMaZE dual and the advanced WGSL paths remain pending. The [Bayer dossier](../ports/demosaic-bayer.md) records the shipped arithmetic, scratch layout and canonical scheduling rule.
 
-The AMaZE and LMMSE oracle now calls the shipped C++ AMaZE object and shipped C LMMSE worker. It captures primary AMaZE, AMaZE dual, mask display and all five LMMSE refinement values across all Bayer phases. The CPU and GPU ports of these methods remain pending. The oracle, lowering and scratch-layout notes are in the [Bayer dossier](../ports/demosaic-bayer.md).
+The expanded oracle captured 404 stable one-worker references and 24,152,832 lanes. Its diagnostic eight-worker run differed on 30 of 144 AMaZE-family outputs and 60 of 260 LMMSE outputs. The AMaZE divergence includes differences near rows 127 and 255 on the 289 × 257 captures. The Rust parity reference is the shipped one-worker output.
 
 ## Verification
 
-Commands below ran from the worktree root. Cargo ran offline with four build jobs and GPU tests ran offscreen.
+Run from the worktree root with `CARGO_BUILD_JOBS=4`. Cargo runs used `--offline`. GPU tests ran offscreen. The Rust pixel suite used `LX_BAYER_ORACLE_BITS` set to the absolute `ports/lx-op-demosaic-rcd/target/bayer-preview` directory.
 
-| Gate | Command | Result |
+| Gate | Command | Evidence |
 |---|---|---|
-| Shipped CPU oracle for existing modes | `C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-rcd/cref/bayer_preview.py` | 72 outputs and 1,851,968 lanes matched between 1 and 8 OpenMP workers |
-| Shipped CPU oracle for AMaZE and LMMSE | Same command with `--advanced` | 64 of 128 outputs and 1,594,880 lanes matched at 1 and 8 workers. All 64 multi-tile captures differed and the command exited 1 with a difference count for each case |
-| Shipped arithmetic dumps | `C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-rcd/cref/bayer_lowering.py` | GCC 16.2.0 rebuilt 31,808 bytes of AMaZE machine code and 233,600 bytes of demosaic machine code byte-for-byte. The 240-byte and 16,896-byte read-only constant sections also matched |
-| RCD and existing Bayer CPU | `cargo test --offline --release --manifest-path ports/lx-op-demosaic-rcd/Cargo.toml -- --nocapture` with `LX_THREADS=1` and again with `LX_THREADS=8`, with `LX_BAYER_ORACLE_BITS` set to the absolute `ports/lx-op-demosaic-rcd/target/bayer-preview` directory | 22 tests passed at each setting. Each run compared 88 Bayer dispatches and 1,873,552 lanes. All 33 shipped RCD captures, two passthrough captures and 8,294,400 reconstructed lanes passed the existing bit-exact gates |
-| Bayer GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test bayer_twin -- --nocapture` | Five passed, including native preview replay and 2,212,852 compared f32 lanes. The preview replay also compared a 21×26 display frame byte-for-byte |
-| Geometry and full-size RCD GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test geometry_twin -- --include-ignored --nocapture --test-threads=1` | 14 passed. RCD matched Rust bitwise on 53 fixture cases and on the 5976×3984 Leica and 9568×6376 Sony mosaics |
-| X-Trans CPU | `cargo test --offline --release --manifest-path ports/lx-op-demosaic-xtrans/Cargo.toml -- --nocapture` | 14 passed. The thread test compared 950,292 lanes per mode at 1 and 8 workers in ten modes |
-| X-Trans GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test xtrans_twin -- --include-ignored --nocapture` | Six passed, including all six modes on the 40 MP X-T5. Five modes matched bitwise and the dual maximum error was 8.9e-8 |
+| Advanced shipped oracle and benchmark | `C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-rcd/cref/bayer_preview.py --advanced --bench` with `OMP_NUM_THREADS=1` for capture | 404 one-worker captures repeated exactly. The 72 existing Bayer captures also agreed at one and eight OpenMP workers |
+| AMaZE scratch oracle | `C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-rcd/cref/amaze_prefix.py` | 673,628 written lanes across ten tiles from 33 × 35 and 289 × 257 mosaics |
+| RCD, Bayer CPU and advanced CPU parity | `cargo test --offline --release --manifest-path ports/lx-op-demosaic-rcd/Cargo.toml -- --nocapture` with `LX_THREADS=1` and again with `LX_THREADS=8` | 25 tests passed per run. Each run checked 15,103,680 LMMSE output lanes, 131,072 LMMSE gamma entries, 673,628 AMaZE scratch lanes and 88 existing Bayer dispatches |
+| Full-size LMMSE CPU digests | `cargo run --offline --release --manifest-path ports/lx-op-demosaic-rcd/Cargo.toml --example lmmse_bench` with `LX_THREADS=1` and again with `LX_THREADS=8` | All five 2048 × 1536 RGBX outputs had the same word-wise FNV digests as the shipped one-worker output at both Rust worker counts, covering 62,914,560 lanes per run |
+| Bayer GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test bayer_twin -- --nocapture` | Five passed, including the RCD dual band boundary and native preview replay |
+| Geometry and full-size RCD GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test geometry_twin -- --include-ignored --nocapture --test-threads=1` | 14 passed. The Leica 5976 × 3984 and Sony 9568 × 6376 mosaics matched CPU RCD bit for bit |
+| X-Trans CPU | `cargo test --offline --release --manifest-path ports/lx-op-demosaic-xtrans/Cargo.toml -- --nocapture` | 14 passed |
+| X-Trans GPU | `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test xtrans_twin -- --include-ignored --nocapture` | Six passed, including the full 40 MP X-T5 mosaic. The maximum dual-mode error was 8.9e-8 |
 
-PPG at median thresholds 0 and 0.25 remained bit-identical to Rust on the synthetic GPU cases, as did VNG4 and both full-size passthroughs. RCD dual's maximum error was 3.5762787e-7 overall and 1.7881393e-7 across the 256-row bands. Threshold-zero and the mask fixture remained bit-identical. The standalone preview samplers remained within 9.536743e-7 of Rust.
+The CPU suite verifies lane bits with the generated oracle captures and checks pinned digests even without the binaries. The shipped object and DLL SHA-256 pins remain in the test scripts. The AMaZE scratch probe runs the pinned shipped worker, reads the scratch at a verified instruction address and compares the lanes written by the tested stages.
 
-The oracle pins the shipped AMaZE object SHA-256 `65c963ec9b6ef8eca3eb83ad4008de296f347c5ce6632e784e1b6bc1e2cd5bae`, demosaic object SHA-256 `8ec2cda53b0c0d330875a8c6f56c15198cd03caf074a0e86626954afc76822b0`, and `libdarktable.dll` SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The oracle links these objects only in the test harness. The 199 RCD fixture files, 483 X-Trans fixture files and X-T5 RAW matched their SHA-256 hashes before and after their suites. The synthetic DNG and the Leica and Sony converter inputs also matched their pre-run hashes.
-
-The advanced oracle also exports both shipped LMMSE gamma tables, 65,536 f32 entries each. Their SHA-256 digests are `cd9c6314c1eb0e5d62153748183d33dd847b5a05cb8f300d43ecc883f3f794a1` (forward) and `9658608ab83469d75f49b89c3ebd73376f0c97e20a26ab3c3398fd00e86542b1` (inverse).
-
-The first geometry test invocation lacked pre-run hashes for its worktree fixture files. The recorded full rerun captured pre- and post-run SHA-256 for 2,953 geometry files, including the two generated corpus mosaics, and all hashes matched.
+Pre- and post-run SHA-256 matched for all 611 fixture files used by each Bayer CPU run, 2,953 geometry files, 483 X-Trans CPU fixtures and the X-T5 RAW. The benchmark used synthetic input. No command reached the ten-minute hang limit.
 
 ## Speed
 
-i9-13900K and RTX 4090. Full-size input was 2048 × 1536, with reduced preview at 768 × 576 and scale 0.375. Rust, WGSL and the shipped CPU wrapper used the same synthetic signed mosaic. Each native and shipped CPU timing is a median of 11 runs after three warm-ups, with eight CPU workers. The WGSL column uses the first resident-only measurement. The full-size OpenCL values are the fastest stock CLI event sums across the two three-run batches, using a synthetic Bayer DNG of the same size. The stock CLI rounds individual events to 0.1 ms. Preview OpenCL timing uses the installed kernels directly and is carried forward from Part 1.
+i9-13900K and RTX 4090. Timings are milliseconds for a 2048 × 1536 synthetic Bayer mosaic. The current CPU and resident WGSL values are medians of 11 runs after three warmups, with eight CPU workers configured. The LMMSE tile body runs in one-worker order. The shipped OpenCL comparison for RCD dual is the previous fastest stock CLI event sum, rounded by darktable per event.
 
-| Mode | Rust CPU ms | Darktable CPU ms | WGSL device ms | Darktable OpenCL device ms |
+| Mode | Rust CPU | Rust WGSL | Shipped darktable CPU | Shipped darktable OpenCL |
 |---|---:|---:|---:|---:|
-| PPG, median off | 32.756 | 22.947 | 0.101 | 0.2 |
-| VNG4 | 87.049 | 171.908 | 2.110 | 1.1 |
-| RCD dual, threshold 0.2 | 128.932 | 99.977 | 1.429 | 1.5 |
-| Monochrome passthrough | 2.353 | 1.967 | 0.029 | 0.1 |
-| Photosite color passthrough | 2.097 | 2.364 | 0.029 | 0.1 |
-| Half-size preview | 3.356 | 1.669 | 0.010 | 0.032 |
-| Monochrome preview | 3.788 | 1.329 | 0.014 | 0.025 |
-| AMaZE | Pending | 82.295 | Pending | — |
-| AMaZE dual, threshold 0.2 with white balance | Pending | 173.440 | Pending | — |
-| AMaZE dual mask | Pending | 102.299 | Pending | — |
-| LMMSE 0 | Pending | 25.890 | Pending | — |
-| LMMSE 1 | Pending | 35.030 | Pending | — |
-| LMMSE 2 | Pending | 55.052 | Pending | — |
-| LMMSE 3 | Pending | 70.418 | Pending | — |
-| LMMSE 4 | Pending | 95.938 | Pending | — |
+| AMaZE | Pending | Pending | 74.891 | Unavailable |
+| AMaZE dual | Pending | Pending | 143.481 | Unavailable |
+| AMaZE dual mask | Pending | Pending | 97.544 | Unavailable |
+| LMMSE 0 | 143.939 | Pending | 24.049 | Unavailable |
+| LMMSE 1 | 189.400 | Pending | 34.759 | Unavailable |
+| LMMSE 2 | 311.466 | Pending | 55.668 | Unavailable |
+| LMMSE 3 | 378.319 | Pending | 70.867 | Unavailable |
+| LMMSE 4 | 552.088 | Pending | 76.655 | Unavailable |
+| RCD dual | 85.382 | 1.468 | 91.686 | 1.5 |
 
-- Native timing used `cargo run --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --example gpu_bench_bayer` with `LX_THREADS=8`. The original native-graph benchmark measured 0.310 ms for PPG and 1.876 ms for RCD dual in Part 1. It measured 0.103 ms and 1.461 ms after these changes, with a repeat at 0.103 ms and 1.780 ms. The resident-only benchmark measured PPG medians of 0.101 and 0.102 ms, and RCD dual medians of 1.429 and 1.560 ms. The two resident sample ranges for RCD dual were 1.390–1.463 and 1.470–1.862 ms. PPG cleared the stock comparison on both runs. RCD dual straddled the fastest reported stock sum.
-- VNG4 measured 0.669 ms in the native-graph run and 2.110–2.362 ms across the two resident-only medians. The resident timing uses a different execution context and the VNG4 kernel was unchanged.
-- The shipped CPU timing command adds `--bench --advanced` to the oracle. The CLI timing command is `C:/msys64/ucrt64/bin/python.exe ports/lx-op-demosaic-rcd/cref/bayer_opencl_bench.py --repeats 3`. The RCD dual sum includes PPG border, RCD, linear VNG, smoothing, detail mask, Gaussian and final blend events. The latest three RCD dual sums were 50.1, 1.5 and 1.6 ms.
-- The WGSL preview samplers use the CPU arithmetic. Native mode selection follows OpenCL, whose edge windows and treatment of signed samples differ. The bounds in the GPU pixel tests are against the CPU sampler.
-- No command reached the ten-minute hang threshold.
+RCD dual used `cargo run --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --example gpu_bench_bayer`. The 1.468 ms measurement at 256 rows ranged from 1.460 to 1.508 ms. The other 256-row medians were 8.016, 6.335 and 7.145 ms. A 64-row trial measured 6.430 ms and two 128-row trials measured 4.011 and 2.502 ms. The 64- and 128-row trials were reverted. The stock 1.5 ms sum is still unverified as a repeatable speed target for the Rust path.
 
 ## Remaining work
 
-- **AMaZE and AMaZE dual CPU.** A thread-invariant Rust result cannot match both shipped schedules on the 289×257 cases. Choose the canonical schedule for divergent pixels and define border input handling for dimensions 16 through 32. The shipped top-corner loads reach source coordinate 32. The tile scratch and arithmetic lowering are documented and still need a Rust implementation and full pixel gate. AMaZE dual can use the existing blend once the primary is available.
-- **LMMSE CPU.** The disagreement starts in refinement mode 0 and persists in all five modes, for both signed and normalized nonnegative input. Choose a canonical shipped schedule or adjust the parity scope before gating a thread-invariant port. The gamma, tile and refinement math still need translation and a Rust equality gate.
-- **AMaZE and LMMSE GPU.** These require the CPU pixel reference for the 1e-5 pixel gate. The shipped CPU times above provide speed references because darktable lacks their OpenCL primaries.
-- **Broader preview integration.** The native Bayer graph selects its route when the caller supplies its preview scale. App preview still uses the existing render path. Thumbnail mip-quality selection, X-Trans reduced previews and the CPU scaled-output route above the Bayer cutoff remain separate work. The native Bayer detail-mask flag selects full demosaic. Downstream detail-mask emission needs a graph consumer and its own parity gate.
-- **RCD dual speed gate.** The new scheduling brought the lower resident median below the 1.5 ms stock sum. The repeat median was 1.560 ms and the best OpenCL result is rounded per event. A higher-resolution resident OpenCL comparison and a further reduction in dual processing time are needed to establish repeatable parity at the fastest stock speed.
-- **Other Bayer features from Part 1.** Four-color Bayer needs the camera matrix and processed-maximum update. Global green equilibration needs a canonical f64 reduction, and capture sharpening needs a full-pipe oracle.
+- **Full AMaZE CPU.** Translate and bit-gate the color-difference, Nyquist, diagonal and RGB output passes against the shipped one-worker result. The C++ worker's scalar and packed operation order and scratch aliasing remain relevant after the verified gradients. Inputs with a dimension of 16 through 32 also need a defined border policy because the shipped corner reads reach coordinate 32.
+- **AMaZE dual and mask.** Complete the AMaZE primary before reusing the existing dual blend. Verify the blend and mask through the dispatcher against their one-worker captures.
+- **Advanced Bayer WGSL and speed.** Implement a GPU schedule that carries the canonical scratch dependencies across LMMSE tiles and verify every refinement within 1e-5. AMaZE and its dual twin need an exact CPU reference first. The Rust LMMSE CPU currently trails darktable's best CPU time at every refinement.
+- **RCD dual speed.** The 256-row run can meet the rounded stock event sum. Large timing spread across runs and stock's per-event rounding prevent closing the speed gate. A repeatable matched-device comparison with higher-resolution OpenCL timing remains needed.
+- **Earlier Bayer scope.** App preview still uses its existing render route. Thumbnail mip-quality selection, X-Trans reduced previews, the CPU scaled-output route above the Bayer cutoff, downstream detail-mask consumption, four-color camera conversion, a canonical global green-equilibration reduction, and capture sharpening remain separate from these gates.
+
+## Proposed STATUS row
+
+| Bayer LMMSE | All five CPU refinements bit-exact against shipped single-worker darktable on 260 synthetic captures at one and eight Rust workers | WGSL and speed targets open | See [P4-93](tasks/P4-93-result.md) |
+| Bayer AMaZE and AMaZE dual | Tile initialization and cardinal gradients verified against the shipped single-worker output | Full CPU reconstruction and WGSL open | See [P4-93](tasks/P4-93-result.md) |
+
+## Proposed README text
+
+The native Bayer CPU dispatcher supports LMMSE with all five refinement settings and reproduces darktable 5.6.2's single-worker output on the verified captures. AMaZE and AMaZE dual are in development. The LMMSE GPU path and speed target are pending.
