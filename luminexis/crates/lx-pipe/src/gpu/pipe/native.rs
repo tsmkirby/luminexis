@@ -54,6 +54,7 @@ pub(super) struct NativeInput {
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
     pub(super) lens: Option<super::native_lens::NativeLens>,
     denoiseprofile: Option<NativeDenoiseProfile>,
+    ai_denoised: Option<wgpu::Buffer>,
 }
 struct NativeDenoiseProfile {
     kernel: super::super::DenoiseProfile,
@@ -225,6 +226,7 @@ impl GpuPipe {
             local_contrast: None,
             lens: None,
             denoiseprofile: None,
+            ai_denoised: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -248,6 +250,7 @@ impl GpuPipe {
     ) -> Result<(), GpuError> {
         let native = self.native.as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        let enable = setup.is_some();
         if let Some((settings, geometry)) = setup {
             if (geometry.width, geometry.height) != (native.width as usize, native.height as usize) {
                 return Err(GpuError::Message("profiled denoise ROI does not match the native mosaic".into()));
@@ -265,7 +268,65 @@ impl GpuPipe {
         } else {
             native.denoiseprofile = None;
         }
+        if enable && let Some(ai) = native.ai_denoised.take() {
+            let size = ai.size();
+            self.pool.recycle(ai, size, IMAGE);
+            self.plan.touch(Stage::Demosaic);
+        }
         self.plan.touch(Stage::DenoiseProfile);
+        Ok(())
+    }
+
+    /// Replace demosaic with GreyCard AI denoise on matching full-frame RAW
+    /// taps. RAW input edits must supply new taps and rerun this entry point.
+    /// Pass None to return to the regular demosaic. An inference error or
+    /// cancellation leaves the previous selection in place.
+    #[cfg(feature = "ai-denoise")]
+    pub fn set_native_ai_denoise(
+        &mut self,
+        setup: Option<(&mut lx_ai::Denoiser, lx_ai::denoise::RawMosaic<'_>)>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), GpuError> {
+        let native = self.native.as_ref()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        let output = if let Some((model, input)) = setup {
+            let pattern = input.pattern;
+            let phase_matches = match &native.xtrans {
+                Some((cfa, _)) => pattern.is_xtrans()
+                    && cfa.iter().flatten().zip(&pattern.colors)
+                        .all(|(&expected, color)| color.rgb_index() == Some(usize::from(expected))),
+                None => (pattern.width, pattern.height, pattern.colors.len()) == (2, 2, 4)
+                    && pattern.colors.iter().enumerate().all(|(i, color)| {
+                        color.rgb_index() == Some(((native.filters >> (2 * i)) & 3) as usize)
+                    }),
+            };
+            if (input.width, input.height) != (native.width as usize, native.height as usize)
+                || !phase_matches
+            {
+                return Err(GpuError::Message("AI denoise mosaic does not match the native input".into()));
+            }
+            let rgb = model.run_prepared(input, stop)
+                .map_err(|error| GpuError::Message(error.to_string()))?;
+            let rgba: Vec<[f32; 4]> = rgb.as_chunks::<3>().0.iter()
+                .map(|&[r, g, b]| [r, g, b, 0.0])
+                .collect();
+            let bytes = bytemuck::cast_slice(&rgba);
+            let output = self.pooled("native AI denoise", bytes.len() as u64);
+            self.core.queue.write_buffer(&output, 0, bytes);
+            self.uploads += 1;
+            Some(output)
+        } else {
+            None
+        };
+        let native = self.native.as_mut().unwrap();
+        if output.is_some() {
+            native.denoiseprofile = None;
+        }
+        if let Some(old) = std::mem::replace(&mut native.ai_denoised, output) {
+            let size = old.size();
+            self.pool.recycle(old, size, IMAGE);
+        }
+        self.plan.touch(Stage::Demosaic);
         Ok(())
     }
 
@@ -342,6 +403,10 @@ impl GpuPipe {
         if let Some(input) = self.native.take() {
             let size = input.mosaic.size();
             self.pool.recycle(input.mosaic, size, IMAGE);
+            if let Some(ai) = input.ai_denoised {
+                let size = ai.size();
+                self.pool.recycle(ai, size, IMAGE);
+            }
         }
         if let Some(display) = self.native_display.take() {
             let size = display.buf.size();
@@ -417,30 +482,7 @@ impl GpuPipe {
     fn run_native_inner(&mut self, native: &NativeInput) -> Result<RunReport, GpuError> {
         let started = Instant::now();
         let mut times = Vec::new();
-        let (iw, ih) = (native.width, native.height);
-        let prepared = if let Some(raw) = &native.raw {
-            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters)?;
-            times.extend(prefix);
-            Some(buf)
-        } else {
-            None
-        };
-        let input = prepared.as_ref().unwrap_or(&native.mosaic);
-        let rgba = match (&native.xtrans, native.bayer_preview) {
-            (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
-                .map(|buf| (buf, iw, ih, 1.0)),
-            (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
-            (None, None) => self.bayer_buffer(
-                input, iw, ih, native.filters, native.scaler, native.bayer_mode,
-                native.ppg_threshold, native.bayer_dual,
-            ).map(|buf| (buf, iw, ih, 1.0)),
-        };
-        if let Some(buf) = prepared {
-            let size = buf.size();
-            self.pool.recycle(buf, size, IMAGE);
-        }
-        let (rgba, w, h, scale) = rgba?;
-        times.push((Stage::Demosaic, self.last_twin_time));
+        let (rgba, w, h, scale) = self.native_camera_input(native, &mut times)?;
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
         let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
@@ -538,7 +580,7 @@ impl GpuPipe {
             self.pool.recycle(old.buf, size, IMAGE);
         }
         self.free_ping();
-        let first = if native.raw.is_some() {
+        let first = if native.raw.is_some() && native.ai_denoised.is_none() {
             Stage::RawPrepare
         } else {
             Stage::Demosaic
@@ -553,6 +595,48 @@ impl GpuPipe {
             })
             .collect();
         Ok(self.native_report(stages, started, times))
+    }
+
+    fn native_camera_input(
+        &mut self,
+        native: &NativeInput,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        if let Some(ai) = &native.ai_denoised {
+            // Downstream stages take ownership of their input and recycle it.
+            // Keep the inference result for replays of this RAW source.
+            let size = ai.size();
+            let work = self.pooled("native AI denoise replay", size);
+            let mut encoder = self.core.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(ai, 0, &work, 0, size);
+            self.core.queue.submit([encoder.finish()]);
+            return Ok((work, native.width, native.height, 1.0));
+        }
+        let (iw, ih) = (native.width, native.height);
+        let prepared = if let Some(raw) = &native.raw {
+            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters)?;
+            times.extend(prefix);
+            Some(buf)
+        } else {
+            None
+        };
+        let input = prepared.as_ref().unwrap_or(&native.mosaic);
+        let rgba = match (&native.xtrans, native.bayer_preview) {
+            (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
+                .map(|buf| (buf, iw, ih, 1.0)),
+            (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
+            (None, None) => self.bayer_buffer(
+                input, iw, ih, native.filters, native.scaler, native.bayer_mode,
+                native.ppg_threshold, native.bayer_dual,
+            ).map(|buf| (buf, iw, ih, 1.0)),
+        };
+        if let Some(buf) = prepared {
+            let size = buf.size();
+            self.pool.recycle(buf, size, IMAGE);
+        }
+        let (rgba, w, h, scale) = rgba?;
+        times.push((Stage::Demosaic, self.last_twin_time));
+        Ok((rgba, w, h, scale))
     }
 
     fn native_bayer_preview_buffer(

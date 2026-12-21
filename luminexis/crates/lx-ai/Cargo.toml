@@ -1,0 +1,46 @@
+[package]
+name = "lx-ai"
+description = "Local AI masking and RAW denoise engines ported from GreyCard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+
+[features]
+default = ["webgpu", "coreml"]
+webgpu = ["ort/webgpu", "dep:wgpu", "dep:pollster", "dep:ash"]
+coreml = ["ort/coreml"]
+cuda = ["ort/cuda"]
+testing = []
+
+[dependencies]
+dirs = "7"
+flate2 = "1"
+half = "2"
+log = "0.4"
+lx-blend = { path = "../../../ports/lx-blend" }
+lx-mask = { path = "../lx-mask" }
+memmap2 = "0.9"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "tracing", "api-27", "half", "load-dynamic"] }
+rayon = "1"
+same-file = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+thiserror = "2"
+ureq = "3"
+
+[target.'cfg(not(any(all(target_os = "macos", target_arch = "x86_64"), all(target_os = "linux", target_arch = "aarch64"))))'.dependencies]
+wgpu = { version = "30", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[target.'cfg(all(any(windows, target_os = "linux", target_os = "android"), not(all(target_os = "linux", target_arch = "aarch64"))))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
