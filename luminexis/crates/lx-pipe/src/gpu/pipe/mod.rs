@@ -342,7 +342,7 @@ impl GpuPipe {
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let twins = stages::Twins::new(device, core.info.backend);
         let raw = rawside::RawTwins::new(device, core.pipeline_cache.as_ref());
-        let cmte = cmte::CmTe::new(device, &core.queue);
+        let cmte = cmte::CmTe::new(device, &core.queue, core.pipeline_cache.as_ref());
         if let Some(err) = scope.pop().await {
             return Err(GpuError::Message(err.to_string()));
         }
@@ -1839,6 +1839,7 @@ fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &
     let bindings = bindings.to_vec();
     let pipeline = LazyPipeline::new(move || {
         let (device, label, source, entry, layout) = (&device, label.as_str(), source.as_str(), entry.as_str(), &bind_layout);
+        let start = std::time::Instant::now();
         let module = if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
             filmic::precise_shader(device, label, source, entry, &bindings)
         } else {
@@ -1847,19 +1848,24 @@ fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         };
+        let shader = start.elapsed();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: cache.as_ref(),
-        })
+        });
+        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+            eprintln!("native compile {label}/{entry} shader={shader:?} pipeline={:?}", start.elapsed() - shader);
+        }
+        pipeline
     });
     StagePipe { layout, pipeline }
 }

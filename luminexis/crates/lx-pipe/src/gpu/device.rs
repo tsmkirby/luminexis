@@ -22,6 +22,7 @@ impl Core {
     }
 
     pub(super) async fn open() -> Result<Self, GpuError> {
+        let start = std::time::Instant::now();
         quiet_crashes_if_requested();
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
         let backends = if warp {
@@ -53,6 +54,7 @@ impl Core {
             features |= wgpu::Features::SHADER_F64;
         }
         let limits = adapter.limits();
+        let adapter_time = start.elapsed();
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -65,6 +67,9 @@ impl Core {
             )
             .await
             .map_err(|err| GpuError::Message(err.to_string()))?;
+        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+            eprintln!("native device adapter={adapter_time:?} request={:?}", start.elapsed() - adapter_time);
+        }
         Ok(Self::from_device(device, queue, info))
     }
 

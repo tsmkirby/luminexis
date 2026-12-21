@@ -9,7 +9,7 @@ mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, mixer_analysis_settings, prepare_gpu, render_gpu};
-pub use stock::{render_export_lab, render_stages, render_stock, stock_output};
+pub use stock::{render_export_lab, render_stages, render_stock, render_with_colorout_input, stock_output};
 
 use crate::masks::history::{BlendStage, HistoryMasks};
 use lx_blend::rgb_mask::RgbMaskSpace;
@@ -366,7 +366,7 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_colorin(source, history, frame, None, None, None, false, None, None, observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -377,10 +377,11 @@ struct FrameDimensions {
     processed_maximum: [f32; 4],
 }
 
-fn pre_colorin(
+fn pre_color_suffix(
     source: &RawSource,
     history: &History,
     frame: &mut CameraRgb,
+    (start, end): (&str, &str),
     dimensions: Option<FrameDimensions>,
     mut lens: Option<&mut lens::LensStage>,
     geometry: Option<&geometry::Geometry>,
@@ -395,9 +396,9 @@ fn pre_colorin(
         .order()
         .entries()
         .iter()
-        .skip_while(|instance| instance.operation != "demosaic")
+        .skip_while(|instance| instance.operation != start)
         .skip(1)
-        .take_while(|instance| instance.operation != "colorin");
+        .take_while(|instance| instance.operation != end);
     for instance in instances {
         let state = history
             .effective(instance)

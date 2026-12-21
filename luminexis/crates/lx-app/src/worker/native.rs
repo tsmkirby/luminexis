@@ -1,0 +1,155 @@
+use super::*;
+use lx_history::History;
+use lx_pipe::{raw_input::{self, RawSource}, raw_prefix};
+use std::path::Path;
+
+pub(super) struct Document {
+    pub source: Arc<RawSource>,
+    history: History,
+    applier: Applier,
+    pub baseline: SemanticState,
+    mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+        let source = if matches!(extension.as_deref(), Some("jpg" | "jpeg" | "png" | "tif" | "tiff")) {
+            open_ldr(path)?
+        } else {
+            raw_input::open(path, lx_par::threads()).map_err(|error| error.to_string())?
+        };
+        let source = Arc::new(source);
+        let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
+        let (applier, baseline) = Applier::prepare_history(&mut history)?;
+        Ok(Self { source, history, applier, baseline, mask_base: None })
+    }
+
+    pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        self.applier.apply_history(&mut self.history, state)?;
+        raw_prefix::render_stock(&self.source, &self.history, fit.map(|(w, h)| [w, h]))
+    }
+
+    fn extent(&self) -> FitBounds {
+        let [left, top, right, bottom] = self.source.input.crop;
+        (self.source.input.width - left - right, self.source.input.height - top - bottom)
+    }
+
+    fn render(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
+    ) -> Result<PhotoFrame, String> {
+        let mut sharpen = sharpen::Edit::new(state);
+        if export {
+            sharpen.output = lx_pipe::sharpening::Output::Image;
+        }
+        let grade = sharpen.grade(state);
+        let mut image = if sharpen.active() {
+            let image = self.ungraded(state, fit)?;
+            let (w, h) = self.extent();
+            let scale = (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0);
+            sharpen.develop(&image, scale, grade)
+        } else {
+            self.applier.apply_history(&mut self.history, state)?;
+            raw_prefix::render_with_colorout_input(
+                &self.source, &self.history, fit.map(|(w, h)| [w, h]), |lab| {
+                    if !grade.is_identity() {
+                        let mut graded = vec![0.0; lab.len()];
+                        lx_grade::process_colorout_lab(lab, &mut graded, &grade);
+                        *lab = graded;
+                    }
+                },
+            )?
+        };
+        let guide = if crate::masks::active(&state.mask_layers) {
+            let composed = crate::masks::apply(&image, &state.mask_layers)?;
+            Some(Arc::new(std::mem::replace(&mut image, composed)))
+        } else {
+            None
+        };
+        Ok(PhotoFrame::native(image, guide))
+    }
+
+    pub fn frame(
+        &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        let start = Instant::now();
+        let photo = Arc::new(self.render(state, Some(fit), false)?);
+        Ok(Self::encode(photo, q, lut, start))
+    }
+
+    pub fn canvas(
+        &mut self, hybrid: &mut Hybrid, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
+            if sharpen::Edit::new(state).active() {
+                return hybrid.native_sharpened_canvas(state, q, lut, fit, self.extent(), || {
+                    self.ungraded(state, Some(fit))
+                });
+            }
+            return self.frame(state, q, lut, fit);
+        }
+        let start = Instant::now();
+        let mut global = state.clone();
+        global.mask_layers.clear();
+        let source = match &self.mask_base {
+            Some((bounds, previous, source)) if *bounds == fit
+                && crate::controller::same_edit(previous, &global)
+                && previous.sharpening_preview() == global.sharpening_preview() => source.clone(),
+            _ => {
+                let source = self.render(&global, Some(fit), false)?.linear();
+                self.mask_base = Some((fit, global, source.clone()));
+                source
+            }
+        };
+        if let Some(frame) = hybrid.native_mask_frame(source.clone(), state, q, lut, start)? {
+            return Ok(frame);
+        }
+        let image = crate::masks::apply(&source, &state.mask_layers)?;
+        let photo = Arc::new(PhotoFrame::native(image, Some(source)));
+        Ok(Self::encode(photo, q, lut, start))
+    }
+
+    fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
+        let encoded = encode_frame(&photo.linear(), lut);
+        let render_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Frame {
+            rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
+            texture: None, render_ms, hash: encoded.hash, photo,
+            info: FrameInfo { path: RenderPath::Native, render_ms, ..FrameInfo::default() },
+        }
+    }
+
+    pub fn full(&mut self, state: &SemanticState) -> Result<Arc<PhotoFrame>, String> {
+        self.render(state, None, false).map(Arc::new)
+    }
+
+    pub fn export(
+        path: &Path, state: Option<&SemanticState>, settings: &crate::export::Settings,
+    ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        let mut doc = Self::open(path)?;
+        let baseline = doc.baseline.clone();
+        let state = state.unwrap_or(&baseline);
+        if crate::masks::active(&state.mask_layers) || sharpen::Edit::new(state).controls.amount != 0.0 {
+            let photo = doc.render(state, None, true)?;
+            return crate::export::finish_linear_rec2020(
+                Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+            );
+        }
+        doc.applier.apply_history(&mut doc.history, state)?;
+        crate::export::render_native_export(&doc.source, &doc.history, state.live_grade(), settings)
+    }
+}
+
+fn open_ldr(path: &Path) -> Result<RawSource, String> {
+    use image::ImageDecoder;
+    let decode = || -> Result<RawSource, Box<dyn std::error::Error>> {
+        let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        let profile = decoder.icc_profile()?;
+        let orientation = decoder.orientation()?.to_exif();
+        let pixels = image::DynamicImage::from_decoder(decoder)?.into_rgba32f();
+        let (w, h) = pixels.dimensions();
+        let image = ImageF32::new(w, h, 4, pixels.into_raw())?;
+        Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
+    };
+    decode().map_err(|error| error.to_string())
+}

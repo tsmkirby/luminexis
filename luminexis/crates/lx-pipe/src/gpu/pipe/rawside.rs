@@ -329,8 +329,8 @@ pub(super) struct RawTwins {
 
 impl RawTwins {
     pub(super) fn native_bayer_pipelines(&self) -> impl Iterator<Item = &LazyPipeline> {
-        [&self.rp, &self.tp, &self.cin].into_iter()
-            .chain(self.hl[HL_MASK as usize..].iter()).map(|stage| &stage.pipeline)
+        [&self.rp, &self.tp, &self.cin, &self.noop].into_iter()
+            .chain(self.hl.iter().skip(HL_CLIP_MOSAIC as usize)).map(|stage| &stage.pipeline)
     }
 
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
@@ -363,7 +363,7 @@ impl RawTwins {
         let cin = build("colorin", COLORIN_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
-        let noop = build_stage(device, "raw-noop", NOOP_WGSL, "cs", &[]);
+        let noop = build("raw-noop", NOOP_WGSL, "cs", &[]);
         let noop_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("raw-noop"),
             layout: &noop.layout,
@@ -1979,12 +1979,12 @@ impl super::GpuPipe {
             encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
         }
         self.core.queue.submit(Some(encoder.finish()));
-        self.core.wait();
         if timed {
             if let Some(span) = self.read_span() {
                 return span;
             }
         }
+        self.core.wait();
         wall.elapsed()
     }
 
@@ -2530,7 +2530,7 @@ impl super::GpuPipe {
     ) -> Result<(),GpuError> {
         self.upload_native_raw_samples(
             lx_op_rawprepare::Src::F32(input), data, call, ctx, temperature, highlights,
-            highlights_ctx, scaler, options,
+            highlights_ctx, scaler, options, None,
         )
     }
 
@@ -2538,7 +2538,7 @@ impl super::GpuPipe {
     pub(crate) fn upload_native_raw_samples(
         &mut self, input: lx_op_rawprepare::Src<'_>, data: &RpData, call: &Call, ctx: &RpCtx<'_>,
         temperature: &TpData, highlights: &HlData, highlights_ctx: &HlCtx,
-        scaler: f32, options: super::NativeOptions,
+        scaler: f32, options: super::NativeOptions, resident: Option<&mut Option<wgpu::Buffer>>,
     ) -> Result<(), GpuError> {
         use lx_op_rawprepare::Src;
         self.require_f64("rawprepare")?;
@@ -2566,21 +2566,40 @@ impl super::GpuPipe {
         let bytes = align_up(len as u64 * if packed { 2 } else { 4 }, 16);
         let limit=u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if bytes>limit || u64::from(width)*u64::from(height)*16>limit { return Err(GpuError::Message("native RAW exceeds storage binding limit".into())); }
-        let src=self.pooled("native RAW source",bytes);
-        match input {
-            Src::F32(input) => self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input)),
-            Src::U16(input) => {
-                let paired = len & !1;
-                if paired != 0 {
-                    self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&input[..paired]));
-                }
-                if let Some(&last) = input.get(paired) {
-                    self.core.queue.write_buffer(&src, paired as u64 * 2, &u32::from(last).to_le_bytes());
+        let reuse = resident.as_ref().and_then(|buffer| buffer.as_ref()).cloned();
+        let keep_resident = resident.is_some();
+        let src = if let Some(buffer) = reuse {
+            buffer
+        } else {
+            let start = std::time::Instant::now();
+            let src = self.pooled("native RAW source", bytes);
+            match input {
+                Src::F32(input) => self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input)),
+                Src::U16(input) => {
+                    let paired = len & !1;
+                    if paired != 0 {
+                        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&input[..paired]));
+                    }
+                    if let Some(&last) = input.get(paired) {
+                        self.core.queue.write_buffer(&src, paired as u64 * 2, &u32::from(last).to_le_bytes());
+                    }
                 }
             }
-        }
+            if let Some(buffer) = resident {
+                *buffer = Some(src.clone());
+                // Flush the first transfer while the remaining graph is
+                // committed and its lazy pipelines compile on the host.
+                self.core.queue.submit([]);
+            }
+            self.uploads += 1;
+            if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+                eprintln!("native RAW upload staging {bytes} bytes {:?}", start.elapsed());
+            }
+            src
+        };
         self.install_native_mosaic(src,width,height,filters,scaler,options);
         let native = self.native.as_mut().unwrap();
+        native.resident_mosaic = keep_resident;
         native.amaze_clip = lx_op_demosaic_rcd::processed_minimum(&highlights_ctx.processed_maximum);
         native.xtrans = xtrans.map(|cfa| (cfa, super::XTransMode::default()));
         native.raw=Some(NativeRawState {
@@ -2588,7 +2607,6 @@ impl super::GpuPipe {
             call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom,
         });
         self.plan.touch(Stage::RawPrepare);
-        self.uploads+=1;
         Ok(())
     }
     pub(crate) fn set_native_highlights_reference_order(&mut self) {

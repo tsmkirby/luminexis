@@ -1986,6 +1986,13 @@ export component MainWindow inherits Window {
                     }
                 }
                 Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }
+                Text { text: "Advanced"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Text { text: "Render engine"; color: Tokens.text; vertical-alignment: center; }
+                    Pill { label: "Bridge"; selected: true; enabled: false; }
+                    Pill { label: "Native"; enabled: false; }
+                }
                 if root.settings-message != "": Text {
                     text: root.settings-message; color: Tokens.text; wrap: word-wrap;
                 }

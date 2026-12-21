@@ -59,7 +59,7 @@ impl Headless {
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         worker.prepare_grade();
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         window.set_size(PhysicalSize::new(width, height));
@@ -188,7 +188,7 @@ impl GpuHeadless {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
         use slint::wgpu_30::wgpu;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         let (instance, core) = crate::library_viewport::offscreen_core()?;
         let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
             .map_err(|e| e.to_string())?;
@@ -829,7 +829,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         let info = h.ctrl.last_frame_info();
         let samples = match info.path {
             RenderPath::Gpu => &mut gpu_drag,
-            RenderPath::Bridge => &mut bridge_drag,
+            RenderPath::Bridge | RenderPath::Native => &mut bridge_drag,
         };
         samples.push(visible_ms);
         if info.gpu_peak_bytes >= memory.gpu_peak_bytes {

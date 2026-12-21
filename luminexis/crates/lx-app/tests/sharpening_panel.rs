@@ -123,7 +123,7 @@ fn sharpening_panel_offscreen() {
     } else {
         let state =
             lx_semantic::SemanticState::decode_edit(&std::fs::read(saved).unwrap(), None).unwrap();
-        let worker = Worker::spawn(lx_app::default_paths());
+        let worker = Worker::spawn_offscreen(lx_app::default_paths());
         let settings = Settings {
             profile: OutputProfile::Rec2020,
             size: Size::LongEdge(1200),

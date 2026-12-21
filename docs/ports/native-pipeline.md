@@ -288,6 +288,18 @@ distinct from the packed returned-frame gate.
 
 ## D. Promotion and WP6
 
+- [ ] P7-06 passes all 48 GPU parity cases, including Color Equalizer, AgX and
+  Color Balance RGB, at the existing bit-exact or `1e-5` limits.
+- [ ] Native passes the archived P6-07 export gates with their existing
+  per-format thresholds. Check sizes, profiles and metadata, and record every
+  source outcome, including the pinned loader's rejects.
+- [ ] Native beats the shipped darktable 5.6.2 OpenCL path on paired stock
+  cold Fit and cold full-first runs. Record first render from startup before
+  hashing, render-entry time, cache misses and hits, and warm Fit and full
+  throughput. Preserve frame hashes and worker invariance.
+- [ ] The full offscreen `lx-app` suite passes with
+  `LX_TEST_RENDER_ENGINE=native`. Direct bridge-oracle tests retain their
+  reference coverage. Exercise Native with an unavailable bridge runtime.
 - [ ] Flip the default only after every gate passes. Re-audit each original
   bridge call site and the post-audit export calls on the default route.
 - [ ] WP6 removes the bridge selection, process-swap adapters, runtime staging
@@ -435,12 +447,39 @@ When TIFF IFD1 carries CFA data, its orientation overrides IFD0
 ### Vulkan first-render probes
 
 Set `LX_PIPELINE_PROBE_PREWARM=1` with `LX_PIPELINE=native-gpu` to compile
-the stock Bayer pipelines while the first source imports. The pipe shares its
-Vulkan pipeline cache across dispatches on the same device. Raw Prepare reads
-packed integer source samples and expands them before subtracting the black
-level and normalizing. Its float-source entry uses the same stage and ROI.
+the stock Bayer pipelines while the first source imports. The Vulkan pipe
+loads and saves driver pipeline data under `LX_DATA/cache/native-vulkan-pipelines`
+when the adapter exposes wgpu PipelineCache. Its envelope checks the executable,
+adapter and driver, size, and checksum. The backend also validates the cache
+payload. Set `LX_PIPELINE_PROBE_NO_CACHE=1` to collect a process baseline
+without the disk cache. The source session retains a read-only GPU mosaic
+across Fit, full and edits. Raw Prepare reads packed integer samples and
+expands them before subtracting black and normalizing.
 
 Use `LX_PIPELINE_PROBE_FRAMES=full-first` to time full resolution with a fresh
 pipe and `warm` to time Fit and full in one session.
-`LX_PIPELINE_PROBE_GPU_TIMINGS=1` records per-stage timing and colorout plus
-readback. The per-frame timing excludes setup completed before render entry.
+`LX_PIPELINE_PROBE_GPU_TIMINGS=1` records first decode, device and cache
+setup, shader module and compute pipeline creation, upload staging, stage
+times and Color Output plus readback. The first-frame startup measurement
+ends before hashing. The per-frame TSV timing starts at render entry.
+
+### Offscreen app readiness
+
+Set `LX_TEST_RENDER_ENGINE=native` for the software and GPU offscreen app
+harnesses. The worker loads and edits the native CPU history for Develop and
+routes its thumbnail, export and slideshow requests through the native
+source. It can use the existing GPU compositor for local mask previews.
+Mixer Auto pre-warms its native GPU kernels in the background at worker
+startup or on image open. The standalone Bayer GPU probe qualifies the
+full GPU graph. Settings > Advanced displays the locked Render engine
+selector while the promotion checks are pending.
+
+The shipped JPEG loader fills four normalized float lanes
+(`imageio/imageio_jpeg.c:758–801`). The raster import carries those source
+samples, orientation and ICC to history. The V50 JPEG order
+(`common/iop_order.c:539–573`) puts Color Input before Flip, Exposure and
+Tone Equalizer. The CPU base-buffer resize in `develop/pixelpipe_hb.c:1979–1981`
+uses the ordinary interpolation preference through
+`develop/imageop_math.c:153–178`. Raster coverage currently includes JPEG,
+PNG and TIFF. Archive and exact packed raster comparisons remain promotion
+work.

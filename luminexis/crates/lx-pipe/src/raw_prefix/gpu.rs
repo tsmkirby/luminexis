@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lx_core::ImageF32;
 use lx_history::{History, Instance, IopOrder, ModuleDefaults, StoredForm};
@@ -16,7 +17,8 @@ use super::{
 pub struct NativeGpuSession<'a> {
     pipe: &'a mut GpuPipe,
     source: &'a RawSource,
-    fit: Option<(FitKey, ImageF32)>,
+    fit: Option<(FitKey, Arc<ImageF32>)>,
+    mosaic: Option<wgpu::Buffer>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -30,7 +32,7 @@ struct FitKey {
 impl<'a> NativeGpuSession<'a> {
     pub fn new(pipe: &'a mut GpuPipe, source: &'a RawSource) -> Self {
         pipe.set_native_stage_trace(None);
-        Self { pipe, source, fit: None }
+        Self { pipe, source, fit: None, mosaic: None }
     }
 
     /// Full renders and stage traces evaluate the graph directly. A stage trace
@@ -41,11 +43,21 @@ impl<'a> NativeGpuSession<'a> {
         fit: Option<[u32; 2]>,
         trace: Option<PathBuf>,
     ) -> Result<ImageF32, String> {
+        self.render_shared(history, fit, trace).map(Arc::unwrap_or_clone)
+    }
+
+    /// Share an immutable returned Fit frame with the caller and its cache.
+    pub fn render_shared(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+    ) -> Result<Arc<ImageF32>, String> {
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
             self.pipe.set_native_stage_trace(trace);
-            let result = render_gpu(self.pipe, self.source, history, fit);
+            let result = render_gpu_with_mosaic(self.pipe, self.source, history, fit, Some(&mut self.mosaic));
             self.pipe.set_native_stage_trace(None);
-            return result;
+            return result.map(Arc::new);
         };
         let order = history.order();
         let modules = order
@@ -64,7 +76,7 @@ impl<'a> NativeGpuSession<'a> {
                 return Ok(image.clone());
             }
         }
-        let image = render_gpu(self.pipe, self.source, history, fit)?;
+        let image = Arc::new(render_gpu_with_mosaic(self.pipe, self.source, history, fit, Some(&mut self.mosaic))?);
         self.fit = Some((key, image.clone()));
         Ok(image)
     }
@@ -110,12 +122,24 @@ pub fn render_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    prepare_gpu(pipe, source, history, fit)?;
+    render_gpu_with_mosaic(pipe, source, history, fit, None)
+}
+
+fn render_gpu_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
+) -> Result<ImageF32, String> {
+    let prepare = std::time::Instant::now();
+    prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic)?;
+    let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
     let readback = std::time::Instant::now();
     let result = pipe.read_native_linear_rec2020().map_err(|error| error.to_string());
     if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
-        eprintln!("native run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
+        eprintln!("native graph commit/upload {commit:?}, run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
     }
     result
 }
@@ -127,6 +151,16 @@ pub fn prepare_gpu(
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
+) -> Result<(), String> {
+    prepare_gpu_with_mosaic(pipe, source, history, fit, None)
+}
+
+fn prepare_gpu_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
 ) -> Result<(), String> {
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
@@ -207,6 +241,7 @@ pub fn prepare_gpu(
         &hl_context,
         demosaic::processed_maximum(&hl_context.processed_maximum),
         NativeOptions::default(),
+        mosaic,
     )
     .map_err(map_error)?;
     pipe.set_native_highlights_reference_order();

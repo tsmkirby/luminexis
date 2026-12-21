@@ -1,0 +1,49 @@
+use std::{path::PathBuf, thread::{self, JoinHandle}, time::Instant};
+
+use lx_pipe::gpu::{Core, GpuPipe};
+
+use crate::pipeline_cache::Cache;
+
+pub(super) struct PreparedGpu {
+    pub pipe: GpuPipe,
+    cache: Option<Cache>,
+    prewarm: Option<JoinHandle<()>>,
+}
+
+impl PreparedGpu {
+    pub fn open(cache_dir: PathBuf, prewarm: bool, use_cache: bool) -> Result<Self, String> {
+        let started = Instant::now();
+        let (mut core, cache, device) = thread::scope(|scope| {
+            let build_key = use_cache.then(|| scope.spawn(Cache::build_key));
+            let core = Core::headless().map_err(|error| error.to_string())?;
+            let device = started.elapsed();
+            let cache = build_key.and_then(|task| task.join().ok().flatten())
+                .and_then(|key| Cache::open_for_build(&core, cache_dir.join("native-vulkan-pipelines"), key));
+            Ok::<_, String>((core, cache, device))
+        })?;
+        if let Some(cache) = &cache { core.pipeline_cache = Some(cache.gpu.clone()); }
+        let cache_setup = started.elapsed().saturating_sub(device);
+        let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+        let pipe_setup = started.elapsed() - device - cache_setup;
+        let prewarm = prewarm.then(|| pipe.start_native_bayer_prewarm()).flatten();
+        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+            eprintln!("native startup device={device:?} cache={cache_setup:?} pipe setup={pipe_setup:?} total={:?}", started.elapsed());
+        }
+        Ok(Self { pipe, cache, prewarm })
+    }
+
+    pub fn start(cache_dir: PathBuf, use_cache: bool) -> JoinHandle<Result<Self, String>> {
+        thread::spawn(move || Self::open(cache_dir, true, use_cache))
+    }
+}
+
+impl Drop for PreparedGpu {
+    fn drop(&mut self) {
+        if let Some(task) = self.prewarm.take() {
+            if task.join().is_err() { eprintln!("native Bayer pipeline preparation panicked"); }
+        }
+        if let Some(cache) = &self.cache {
+            cache.save();
+        }
+    }
+}

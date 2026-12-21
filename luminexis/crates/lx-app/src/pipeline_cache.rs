@@ -16,13 +16,21 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn open(core: &Core) -> Option<Self> {
+        Self::open_at(core, crate::data_dir().join("wgpu-pipeline-cache-v1"))
+    }
+
+    pub fn open_at(core: &Core, path: PathBuf) -> Option<Self> {
         if core.info.backend != wgpu::Backend::Vulkan
-            || !core.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            || !core.device.features().contains(wgpu::Features::PIPELINE_CACHE)
+        {
             return None;
         }
+        Self::open_for_build(core, path, Self::build_key()?)
+    }
+
+    pub fn build_key() -> Option<[u8; 32]> {
         let mut key = blake3::Hasher::new();
         key.update(MAGIC);
-        key.update(format!("{:?}", core.info).as_bytes());
         // Use the executable itself, so a new app build invalidates old blobs
         // even if Cargo's package version has not changed.
         let mut executable = File::open(std::env::current_exe().ok()?).ok()?;
@@ -32,11 +40,23 @@ impl Cache {
             if length == 0 { break; }
             key.update(&chunk[..length]);
         }
+        Some(*key.finalize().as_bytes())
+    }
+
+    pub fn open_for_build(core: &Core, path: PathBuf, build_key: [u8; 32]) -> Option<Self> {
+        if core.info.backend != wgpu::Backend::Vulkan
+            || !core.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        let mut key = blake3::Hasher::new();
+        key.update(&build_key);
+        key.update(format!("{:?}", core.info).as_bytes());
         let key = *key.finalize().as_bytes();
-        let path = crate::data_dir().join("wgpu-pipeline-cache-v1");
         let data = read(&path, &key);
-        if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
-            eprintln!("P522 pipeline cache {}", if data.is_some() { "hit" } else { "miss" });
+        if std::env::var_os("LX_ADVICE_PROFILE").is_some()
+            || std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some()
+        {
+            eprintln!("pipeline cache {} {}", path.display(), if data.is_some() { "hit" } else { "miss" });
         }
         // SAFETY: only bytes previously returned by this app's get_data are
         // accepted, with a matching build/adapter and a verified checksum.

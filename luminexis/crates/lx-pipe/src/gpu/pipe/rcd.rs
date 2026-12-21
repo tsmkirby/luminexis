@@ -33,27 +33,41 @@ pub(super) fn standard_bayer(filters: u32) -> bool {
 impl GpuPipe {
     /// Compile the stock Bayer source, resampling and color kernels before the first render.
     pub fn prewarm_native_bayer(&mut self) {
+        if let Some(task) = self.start_native_bayer_prewarm() {
+            task.join().expect("native Bayer pipeline preparation panicked");
+        }
+    }
+
+    /// Prepare lazy pipelines on background threads. A render can concurrently
+    /// stage the source and waits only for each pipeline when it is used.
+    pub fn start_native_bayer_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>> {
         if !self.core.device.features().contains(wgpu::Features::SHADER_F64) {
-            return;
+            return None;
         }
         let (tiles, border) = self.rcd_pipelines().clone();
         let lab = self.lab_pipeline(true).pipeline.clone();
         let resize = self.finalscale_pipeline().pipeline.clone();
         let geometry = self.geometry_pipeline().pipeline.clone();
-        let stages: Vec<_> = self.raw.native_bayer_pipelines()
-            .chain(self.cmte.bayer_pipelines()).cloned().chain([
-            tiles.pipeline, border.pipeline, lab, resize, geometry, self.copy_pipe.pipeline.clone(),
+        let stages: Vec<_> = [border.pipeline, tiles.pipeline, lab, resize, geometry, self.copy_pipe.pipeline.clone(),
             self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone(),
-        ]).collect();
-        std::thread::scope(|scope| {
-            for partition in stages.chunks(stages.len().div_ceil(4)) {
-                scope.spawn(move || {
-                    for stage in partition {
-                        stage.prewarm();
-                    }
-                });
+        ].into_iter().chain(self.raw.native_bayer_pipelines()
+            .chain(self.cmte.bayer_pipelines()).cloned()).collect();
+        Some(std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while let Some(stage) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            stage.prewarm();
+                        }
+                    });
+                }
+            });
+            if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+                eprintln!("native Bayer background compile {:?}", start.elapsed());
             }
-        });
+        }))
     }
 
     fn rcd_pipelines(&mut self) -> &(super::StagePipe, super::StagePipe) {

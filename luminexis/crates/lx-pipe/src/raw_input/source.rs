@@ -17,9 +17,38 @@ pub struct RawSource {
     pub metadata: ImageMetadata,
     export_highlight_override: Option<f32>,
     pub(crate) lens_data: Option<(Arc<lens::Database>, Option<lens::EmbeddedCorrection>)>,
+    pub(crate) raster_profile: Option<Vec<u8>>,
 }
 
 impl RawSource {
+    /// Pack an LDR RGB decoder's normalized samples and import profile. Color
+    /// Input applies the transfer curve after the source-side operations.
+    pub fn from_ldr_raster(
+        image: lx_core::ImageF32, exif_orientation: u8, icc: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        use lx_op_colorin::ProfileKind;
+        if image.channels != 4 || image.w == 0 || image.h == 0 {
+            return Err(Error::new(ErrorKind::RawDecoder, "expected a packed RGBA raster"));
+        }
+        let input_profile_type = Some(if icc.is_some() { ProfileKind::EmbeddedIcc } else { ProfileKind::Srgb } as i32);
+        Ok(Self {
+            input: RawInput {
+                pixels: RawPixels::LinearRgba(image.data),
+                width: image.w, height: image.h, crop: [0; 4], black: 0,
+                black_separate: [0; 4], white: 1, filters: 0, xtrans: None,
+                white_balance: [1.0; 4], fuji_rotation_pos: 0, pixel_aspect_ratio: 1.0,
+            },
+            metadata: ImageMetadata {
+                ldr: true, input_profile_type,
+                orientation: lx_op_flip::exif_to_flip_bits(i32::from(exif_orientation)),
+                ..Default::default()
+            },
+            export_highlight_override: None,
+            lens_data: None,
+            raster_profile: icc,
+        })
+    }
+
     /// Load the calibration data before constructing the image's history.
     pub fn load_lens(
         &mut self,
@@ -124,6 +153,7 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         metadata,
         export_highlight_override,
         lens_data: None,
+        raster_profile: None,
     })
 }
 

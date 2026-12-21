@@ -239,13 +239,14 @@ impl CmTe {
         [&self.cm_fast, &self.cm_precise]
     }
 
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::PipelineCache>) -> Self {
         let (cm_layout, cm_pipes) = build_multi(
             device,
             "channelmixerrgb",
             CM_WGSL,
             &["cs", "cs_precise"],
             &[(0, true), (1, false), (2, true)],
+            cache,
         );
         let (tone_layout, tone_pipes) = build_multi(
             device,
@@ -275,6 +276,7 @@ impl CmTe {
                 (5, true),
                 (6, false),
             ],
+            cache,
         );
         let te_size = std::mem::size_of::<TeGpu>() as u64;
         let cm_size = std::mem::size_of::<CmGpu>() as u64;
@@ -357,6 +359,7 @@ fn build_multi(
     source: &str,
     entries: &[&str],
     bindings: &[(u32, bool)],
+    cache: Option<&wgpu::PipelineCache>,
 ) -> (wgpu::BindGroupLayout, Vec<super::LazyPipeline>) {
     let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
@@ -382,8 +385,10 @@ fn build_multi(
         let source = source.to_owned();
         let entry = (*entry).to_owned();
         let bindings = bindings.to_vec();
+        let cache = cache.cloned();
         super::LazyPipeline::new(move || {
             let (device, label, source, entry) = (&device, label.as_str(), source.as_str(), entry.as_str());
+            let start = std::time::Instant::now();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -428,14 +433,19 @@ fn build_multi(
             } else {
                 &module
             };
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let shader = start.elapsed();
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
                 module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
-            })
+                cache: cache.as_ref(),
+            });
+            if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+                eprintln!("native compile {label}/{entry} shader={shader:?} pipeline={:?}", start.elapsed() - shader);
+            }
+            pipeline
         })
     }).collect();
     (layout, pipes)

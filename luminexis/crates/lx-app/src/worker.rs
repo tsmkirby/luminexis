@@ -24,6 +24,8 @@ mod mask_fit;
 mod sharpen;
 mod harmony;
 mod mixer;
+mod native;
+mod native_gpu;
 pub use mixer::Request as MixerAutoReq;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
@@ -147,6 +149,7 @@ pub enum RenderPath {
     #[default]
     Bridge,
     Gpu,
+    Native,
 }
 
 impl RenderPath {
@@ -154,6 +157,7 @@ impl RenderPath {
         match self {
             Self::Bridge => "bridge",
             Self::Gpu => "gpu",
+            Self::Native => "native",
         }
     }
 }
@@ -220,9 +224,18 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(paths: Paths) -> Self {
+        Self::spawn_with_engine(paths, false)
+    }
+
+    /// Select the experimental renderer only for the offscreen app harness.
+    pub fn spawn_offscreen(paths: Paths) -> Self {
+        Self::spawn_with_engine(paths, std::env::var("LX_TEST_RENDER_ENGINE").as_deref() == Ok("native"))
+    }
+
+    fn spawn_with_engine(paths: Paths, native: bool) -> Self {
         // Windows DLL directories and PATH are process-wide. Set them before
         // either the engine or the renderer starts loading DLLs in parallel.
-        let prepared = Engine::prepare_runtime(&paths.runtime);
+        let prepared = (!native).then(|| Engine::prepare_runtime(&paths.runtime));
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let strip_rev = Arc::new(AtomicU64::new(0));
@@ -665,12 +678,14 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error>>, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
+    let native = prepared.is_none();
     let start_engine = || -> Result<Engine, lx_dtbridge::Error> {
-        let prepared = prepared.as_ref().map_err(|error| lx_dtbridge::Error::Message(error.to_string()))?;
+        let prepared = prepared.as_ref().expect("bridge selected")
+            .as_ref().map_err(|error| lx_dtbridge::Error::Message(error.to_string()))?;
         let eng = Engine::start_prepared(prepared, &paths.config, &paths.cache)?;
         lx_pipe::apply_swap(&eng)?;
         if std::env::var("LX_GPU").as_deref() != Ok("off") {
@@ -678,8 +693,8 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
         }
         Ok(eng)
     };
-    let mut engine = match start_engine() {
-        Ok(eng) => Some(eng),
+    let mut engine = match (!native).then(start_engine).transpose() {
+        Ok(eng) => eng,
         Err(error) => {
             eprintln!("Engine startup: {error}");
             None // The existing request path can retry initialization.
@@ -696,6 +711,11 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
+    let mut document: Option<native::Document> = None;
+    if native {
+        mixer.prewarm(&paths.cache);
+        eprintln!("[lx-app] test render engine Native");
+    }
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
     let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
@@ -731,7 +751,22 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = detail_job.take() { let _ = job.join(); }
+                    mixer.finish_prewarm();
                     return;
+                }
+                Req::LibraryThumbnail { path, edge, reply } if native => {
+                    let result = (|| -> lx_library::Result<_> {
+                        use lx_chroma::colour::{linear_rec2020_to_xyz, srgb_encode, xyz_to_linear_srgb};
+                        let mut doc = native::Document::open(&path)?;
+                        let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
+                        let rgb = frame.data.chunks_exact(4).flat_map(|p| {
+                            xyz_to_linear_srgb(linear_rec2020_to_xyz([p[0], p[1], p[2]]))
+                                .map(|v| (srgb_encode(v.clamp(0., 1.)) * 255. + 0.5) as u8)
+                        }).collect();
+                        let image = image::RgbImage::from_raw(frame.w, frame.h, rgb).ok_or("Invalid rendered frame")?;
+                        Ok(image::DynamicImage::ImageRgb8(image))
+                    })();
+                    let _ = reply.send(result);
                 }
                 Req::LibraryThumbnail { path, edge, reply } => {
                     let result = (|| -> lx_library::Result<image::DynamicImage> {
@@ -744,6 +779,12 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
                     let result = (|| -> lx_library::Result<image::RgbaImage> {
+                        if native {
+                            let mut doc = native::Document::open(&path)?;
+                            let frame = doc.frame(&state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
+                            return image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
+                                .ok_or_else(|| "Invalid edited thumbnail".into());
+                        }
                         if engine.is_none() {
                             engine = Some(start_engine()?);
                         }
@@ -765,6 +806,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
                     let result = (|| -> crate::export::Result<_> {
+                        if native { return native::Document::export(&path, state.as_deref(), &settings); }
                         if engine.is_none() { engine = Some(start_engine()?); }
                         render_saved_frame(engine.as_ref().unwrap(), path, state.as_deref(), &settings)
                     })();
@@ -772,6 +814,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 }
                 Req::SlideshowFrame(request) => {
                     let result = request.render(|path, state, settings| {
+                        if native { return native::Document::export(&path, state, settings); }
                         if engine.is_none() { engine = Some(start_engine()?); }
                         render_saved_frame(engine.as_ref().unwrap(), path, state, settings)
                     });
@@ -797,6 +840,19 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
                     let started = Instant::now();
                     let result = (|| {
+                        if native {
+                            let doc = document.as_mut().ok_or("No photo")?;
+                            if !crate::controller::same_edit(&main_state, &request.baseline) {
+                                return Err("Stale advice".into());
+                            }
+                            let q = RenderReq { rev, full: true };
+                            let mut frame = doc.frame(&request.target, q, &lut, bounds)?;
+                            if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
+                                request.target = request.baseline.clone();
+                                frame = doc.frame(&request.target, q, &lut, bounds)?;
+                            }
+                            return request.measure(frame);
+                        }
                         let (Some(eng), Some(id)) = (engine.as_ref(), image) else { return Err("No photo".into()); };
                         if !crate::controller::same_edit(&main_state, &request.baseline) {
                             return Err("Stale advice".into());
@@ -813,6 +869,31 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         eprintln!("P481 amount {amount} completed in {:?}", started.elapsed());
                     }
                     let _ = tx.send(Msg::Amount { rev, amount, result });
+                }
+                Req::Harmony(request) if native => {
+                    let mut request = *request;
+                    let rev = request.rev;
+                    let current = || harmony_rev.load(Ordering::Relaxed) == rev
+                        && unpack_fit(fit.load(Ordering::Relaxed)) == bounds;
+                    if !current() { continue; }
+                    let result = (|| {
+                        let doc = document.as_mut().ok_or("No photo")?;
+                        if !crate::controller::same_edit(&main_state, &request.baseline) {
+                            return Err("Stale advice".into());
+                        }
+                        let q = RenderReq { rev, full: true };
+                        if request.verify_baseline {
+                            let actual = doc.frame(&request.baseline, q, &lut, bounds)?;
+                            request.measurement = crate::instruments::measure_harmony(&actual.pixels)
+                                .ok_or("could not measure the baseline render")?;
+                            request.pixels = actual.pixels;
+                        }
+                        let source = doc.ungraded(&request.baseline, Some(bounds))?;
+                        harmony::solve(&request, &source, None, &lut, current, |state| {
+                            doc.frame(state, q, &lut, bounds)
+                        })
+                    })();
+                    if current() { let _ = tx.send(Msg::Harmony { rev, result }); }
                 }
                 Req::Harmony(request) => {
                     let rev = request.rev;
@@ -862,6 +943,17 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     }
                 }
                 Req::Variants { rev, states } => {
+                    if native {
+                        let Some(doc) = document.as_mut() else { continue };
+                        for (tile, state) in states.iter().enumerate() {
+                            if strip_rev.load(Ordering::Relaxed) != rev { break; }
+                            let result = doc.frame(state, RenderReq { rev, full: true }, &lut, bounds)
+                                .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) });
+                            if strip_rev.load(Ordering::Relaxed) != rev { break; }
+                            let _ = tx.send(Msg::Variant { rev, tile, result });
+                        }
+                        continue;
+                    }
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     let mut touched = false;
                     for (tile, state) in states.iter().enumerate() {
@@ -885,6 +977,54 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             let _ = tx.send(Msg::Failed(format!("restore after previews: {error}")));
                         }
                     }
+                }
+                Req::Load { raw, initial_harmony, saved_history, .. } if native => {
+                    let start = Instant::now();
+                    document = None;
+                    mixer.open(raw.clone());
+                    mixer.prewarm(&paths.cache);
+                    hybrid.reset_image();
+                    let mut early_request = None;
+                    let result = (|| {
+                        let mut doc = native::Document::open(&raw)?;
+                        let saved_history = saved_history.recv().unwrap_or_else(|_| crate::edit_storage::Opened {
+                            warning: Some("Edit storage worker stopped".into()), ..Default::default()
+                        });
+                        let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
+                        let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
+                        let frame_is_before = crate::controller::same_edit(&selected, &before);
+                        let frame = doc.canvas(&mut hybrid, &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
+                        let early_harmony = initial_harmony
+                            .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
+                            .and_then(|(rev, selection)| {
+                                use lx_chroma::harmony::ORDER;
+                                let measurement = crate::instruments::measure_harmony(&frame.pixels)?;
+                                let relationship = if selection == 0 {
+                                    measurement.report.best()?.harmony
+                                } else {
+                                    *ORDER.get(selection - 1)?
+                                };
+                                let option = ORDER.iter().position(|&candidate| candidate == relationship)?;
+                                early_request = Some(HarmonySearch {
+                                    rev, relationship, baseline: selected.clone(), measurement: measurement.clone(),
+                                    pixels: frame.pixels.clone(), verify_baseline: false,
+                                });
+                                Some((rev, option, measurement))
+                            });
+                        mixer.use_source(doc.source.clone());
+                        document = Some(doc);
+                        main_state = selected.clone();
+                        baseline_state = before;
+                        before_fit = frame_is_before.then_some(bounds);
+                        Ok(Msg::Loaded {
+                            state: Box::new(selected), frame_is_before, fit: bounds, frame,
+                            init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
+                            swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
+                            early_harmony, saved_history, prefetch_full: true,
+                        })
+                    })();
+                    let _ = tx.send(result.unwrap_or_else(Msg::LoadFailed));
+                    if let Some(request) = early_request { pending.push(Req::Harmony(Box::new(request))); }
                 }
                 Req::Load { raw, initial_harmony, saved_history, requested } => {
                     mixer.open(raw.clone());
@@ -980,6 +1120,16 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     }
                 }
                 Req::Before => {
+                    if native {
+                        if let Some(doc) = document.as_mut() {
+                            let result = doc.canvas(&mut hybrid, &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds);
+                            let _ = tx.send(match result {
+                                Ok(frame) => { before_fit = Some(bounds); Msg::Before { fit: bounds, frame } }
+                                Err(error) => Msg::Failed(error),
+                            });
+                        }
+                        continue;
+                    }
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue; };
                     let rendered = applier.apply(eng, id, &baseline_state).and_then(|_| {
                         hybrid.render_canvas(eng, id, &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds)
@@ -999,10 +1149,13 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         continue;
                     }
                     if let Some(job) = mask_ai_job.take() { let _ = job.join(); }
-                    let source = match (engine.as_ref(), image) {
+                    let source = if native {
+                        document.as_mut().ok_or_else(|| "Open a photo first".to_string())
+                            .and_then(|doc| doc.ungraded(&main_state, None))
+                    } else { match (engine.as_ref(), image) {
                         (Some(eng), Some(id)) => eng.render(id, RenderSize::Full).map_err(|e| e.to_string()),
                         _ => Err("Open a photo first".into()),
-                    };
+                    }};
                     let reply = tx.clone();
                     mask_ai_job = Some(thread::spawn(move || {
                         let result = source.and_then(|image| crate::masks::ai::run(&image, kind, point, consent));
@@ -1010,6 +1163,21 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     }));
                 }
                 Req::Loupe { token, state } => {
+                    if native {
+                        let result = (|| {
+                            let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
+                            crate::library_viewport::check_shared_device()?;
+                            let doc = document.as_mut().ok_or("Open a photo first")?;
+                            if sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers) {
+                                return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
+                            }
+                            let photo = doc.full(&state)?;
+                            let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
+                            Ok((texture, photo))
+                        })();
+                        let _ = tx.send(Msg::Loupe { token, result });
+                        continue;
+                    }
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
@@ -1081,6 +1249,22 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 Req::Render(q, state) => {
                     if Some(q) != newest {
                         continue; // cancelled above
+                    }
+                    if native {
+                        let Some(doc) = document.as_mut() else { continue };
+                        let result = (|| {
+                            if before_fit.is_some_and(|cached| cached != bounds) {
+                                let frame = doc.canvas(&mut hybrid, &baseline_state, q, &lut, bounds)?;
+                                before_fit = Some(bounds);
+                                let _ = tx.send(Msg::Before { fit: bounds, frame });
+                            }
+                            doc.canvas(&mut hybrid, &state, q, &lut, bounds)
+                        })();
+                        let _ = tx.send(match result {
+                            Ok(frame) => { main_state = *state; Msg::Frame(frame) }
+                            Err(error) => Msg::RenderFailed { rev: q.rev, error },
+                        });
+                        continue;
                     }
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     let res = (|| {
