@@ -28,10 +28,12 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 | P4-92 | rswire | rawspeed wired into the app, plus lossy DNG; bridge only as oracle |
 | P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
 | P4-94 | denoise | darktable profiled denoise: exact, GPU, speed |
-| P4-95 | sharpen | Lightroom-style sharpening engine (USM ↔ deconvolution blend), no UI |
-| P6-08 | exportmeta | Export ICC and EXIF/XMP byte-identical to darktable |
+| P4-95 | sharpen | **Done (engine).** Lightroom-style sharpening: 24 MP blend 5.6 ms on GPU vs 57 ms darktable OpenCL |
+| P6-08 | exportmeta | **Paused for owner.** ICC (72/72), JPEG streams and pixels match; whole-file parity needs exiv2's exact serialisation |
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
+
+Running: **P4-96** masks engine part 1 (darktable blend.c and masks, exact) in worktree `masks`.
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
@@ -50,6 +52,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 6. **Colour mixer and colour strip "Auto"**, driven by the Live wheel relationship (the solved-advice engine). Engine
    only.
 7. **Loupe ring visibility** on dark photos (polish within the approved Loupe design).
+8. **DX12 shader fix:** the existing RCD WGSL fails FXC compilation on the DirectX 12 backend (found in P4-95).
 
 ## Wave 3 (approved designs; interface work, after wave 2 engines land)
 
@@ -59,6 +62,11 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
   anything is called final.
 
 ## Waiting for the owner
+
+- **exiv2 full port?** Byte-identical export files (P6-08) need exiv2's exact EXIF/XMP/IPTC serialisation. A full exiv2
+  port (also used by darktable to read metadata, so it helps bridge-free work) is a new library port: owner's call.
+- **Sharpening review:** calibrated defaults are Amount 0 (off by default), Radius 1, Detail 25, Masking 55. Review renders
+  and Alt previews are in `C:\Dev\LUMINEXIS_dataeview\sharpen-p495`.
 
 - **Overlap decisions:** which implementation (darktable or GreyCard) wins for dehaze, defringe, CA, crop and
   perspective, heal and clone (after the wave 2 reports).
