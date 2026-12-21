@@ -4,6 +4,8 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 mod kodak;
+mod medium_format;
+pub use medium_format::{Imacon, SinarFourShot};
 
 use super::dng::lossless_jpeg::Image;
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};

@@ -10,7 +10,9 @@ pub mod panasonic;
 pub mod pentax;
 pub mod phase_one;
 pub mod samsung;
+mod smal;
 pub mod sony;
+pub mod vintage;
 mod word_bits;
 pub mod x3f;
 

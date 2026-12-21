@@ -1,7 +1,7 @@
 use lx_libraw::decoders::canon::Canon;
 use lx_libraw::decoders::dng::{Compression, Dng};
 use lx_libraw::decoders::fuji::Raf;
-use lx_libraw::decoders::legacy_raw::LegacyRaw;
+use lx_libraw::decoders::legacy_raw::{Imacon, LegacyRaw, SinarFourShot};
 use lx_libraw::decoders::minolta::Mrw;
 use lx_libraw::decoders::nikon::Nikon;
 use lx_libraw::decoders::olympus::Orf;
@@ -10,6 +10,7 @@ use lx_libraw::decoders::pentax::Pef;
 use lx_libraw::decoders::phase_one::Iiq;
 use lx_libraw::decoders::samsung::Srw;
 use lx_libraw::decoders::sony::Sony;
+use lx_libraw::decoders::vintage::Vintage;
 use lx_libraw::decoders::Sensor;
 use std::error::Error;
 use std::fs::{self, File};
@@ -18,12 +19,18 @@ use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 6 || args[1] != "sensor" || args[5] != "0" {
-        return Err("usage: sensor sensor input output workers 0".into());
+    if args.len() != 6 || args[1] != "sensor" {
+        return Err("usage: sensor sensor input output workers shot_select".into());
     }
     let data = fs::read(&args[2])?;
     let workers: usize = args[4].to_str().ok_or("invalid worker count")?.parse()?;
+    let shot: u32 = args[5].to_str().ok_or("invalid shot index")?.parse()?;
     let start = Instant::now();
+    let sinar_shot = if shot != 0 && !data.starts_with(b"CI") {
+        Some(SinarFourShot::open(&data)?)
+    } else {
+        None
+    };
     let (decoder, width, height, open_seconds, unpack_seconds, pixels) =
         if data.starts_with(b"\0MRM") {
             let mrw = Mrw::open(&data)?;
@@ -77,6 +84,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start.elapsed().as_secs_f64(),
                 pixels,
             )
+        } else if let Some(vintage) = Vintage::identify(&data, shot)? {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let (name, width, height) = (vintage.decoder_name(), vintage.width, vintage.height);
+            let pixels = Sensor::Mosaic(vintage.unpack()?);
+            (
+                name,
+                width,
+                height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
         } else if let Ok(nikon) = Nikon::open(&data) {
             let open_seconds = start.elapsed().as_secs_f64();
             let start = Instant::now();
@@ -125,6 +145,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start.elapsed().as_secs_f64(),
                 pixels,
             )
+        } else if let Some(sinar) = sinar_shot.or_else(|| SinarFourShot::open(&data).ok()) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = sinar.unpack(shot)?;
+            (
+                sinar.decoder_name(),
+                sinar.width,
+                sinar.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
         } else if let Ok(legacy) = LegacyRaw::open(&data) {
             let open_seconds = start.elapsed().as_secs_f64();
             let start = Instant::now();
@@ -134,6 +166,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 name,
                 width,
                 height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(imacon) = Imacon::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = imacon.unpack()?;
+            (
+                imacon.decoder_name(),
+                imacon.width,
+                imacon.height,
                 open_seconds,
                 start.elapsed().as_secs_f64(),
                 pixels,

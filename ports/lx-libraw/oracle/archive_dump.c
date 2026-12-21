@@ -4,8 +4,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 int dump_crx_track(FILE *out, libraw_data_t *raw);
+
+static double sensor_time(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER frequency, counter;
+    if (QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&counter))
+        return (double)counter.QuadPart / (double)frequency.QuadPart;
+#endif
+    return omp_get_wtime();
+}
 
 static void field(FILE *out, const char *path, const char *name,
                   const void *data, size_t size)
@@ -307,16 +320,16 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "sensor")) {
         size_t size = 0;
         void *bytes = read_input(argv[2], &size);
-        double begin = omp_get_wtime();
+        double begin = sensor_time();
         int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
-        double open_seconds = omp_get_wtime() - begin;
+        double open_seconds = sensor_time() - begin;
         double unpack_seconds = 0;
         int complete = 0;
         if (!rc) {
             const char *decoder = libraw_unpack_function_name(raw);
-            begin = omp_get_wtime();
+            begin = sensor_time();
             rc = libraw_unpack(raw);
-            unpack_seconds = omp_get_wtime() - begin;
+            unpack_seconds = sensor_time() - begin;
             if (!rc) {
                 fprintf(out, "Sensor %s %u %u\n", decoder, raw->rawdata.sizes.raw_width,
                         raw->rawdata.sizes.raw_height);

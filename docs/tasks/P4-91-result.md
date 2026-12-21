@@ -1,27 +1,26 @@
-﻿# P4-91 part 8 result
+# P4-91 part 9 result
 
 ## Completed
 
-The native default-shot sensor gate matched both shipped LibRaw archives on **27/27 corpus files and 4/4 generated fixtures at 1 and 8 workers**. The gate compares the decoder name, raw dimensions, sample representation and every sensor byte.
+Rust matched both shipped LibRaw archives on **16 generated default-shot fixtures and six additional shot selections**, at 1 and 8 workers. The sensor projection compares the decoder name, dimensions, storage type and every raster byte.
 
-- **Canon CR2 and CRW, 10/10.** Sliced 14-bit lossless JPEG, 4:2:2 and 4:2:0 sRAW/mRAW with Canon maker-note coefficients and integer RGB conversion, CIFF CRW with a separate low-bit plane, three headerless CHDK rasters and two CHDK DNG containers with Canon extensions.
-- **Samsung SRW, 4/4 photos and 2/2 fixtures.** The NX1 and both NX500 compression settings use the adaptive decoder. The EX1 uses the little-endian word raster. The generated inputs qualify the older strip and byte-Huffman loaders.
-- **Phase One and Leaf IIQ, 5/5.** The P40+, IQ180, P20+ and both Leaf Credo 40 captures match on the variable-length and Sv2 streams. The native worker setting distributes independent IIQ rows.
-- **Leaf MOS, 1/1 photo and 1/1 fixture.** The Aptus 22 uses lossless JPEG after TIFF and packet identification. The generated MOS exercises multiple word tiles and the Leaf HDR loader.
-- **Hasselblad 3FR, 2/2.** The H3D uses Hasselblad's paired difference decoder. The X2D 100C uses a 11904 × 8842 word raster.
-- **Kodak, 3/3.** The Z981 and P712 KDC files use private TIFF dimensions and offsets. The DCS760C DCR uses the Kodak 65000 block decoder.
-- **Epson ERF, 1/1.** The R-D1 uses ten 12-bit samples per group followed by a control byte.
-- **Sinar, 1/1 photo and 1/1 fixture.** The eVolution 75 STI uses the single-plane TIFF word loader. The generated PWAD input exercises Sinar IA directory dispatch.
+- **Nokia and Broadcom.** Three Nokia inputs cover byte samples, little-endian RAW10 with byte reversal within words, and the older big-endian header and RAW10 layout. Two JPEG-wrapped inputs cover the shipped OV5647 and IMX219 Broadcom fallback with padded rows.
+- **Rollei and CINE.** One d530flex input covers the five-plus-three sample blocks at the camera's 1316-pixel width. Two Phantom inputs cover 8- and 16-bit CINE and two frame offsets apiece.
+- **Phase One.** Three inputs cover format 0 and both bit-exchange masks for formats 1 and 2, including a big-endian directory and distinct alternating keys.
+- **Imacon and Sinar.** Two Imacon inputs cover private-tag CFA and full RGB rasters, including the RGB dimension exchange and the zero fourth channel. The Sinar four-shot input covers the RGBG composite and all four separately selected mosaics.
+- **SMaL.** The v6 stream and a v9 stream with two segments match. A second v9 fixture exercises hole reconstruction and remains an open strict gate, as described below.
 
-These paths live in the native `lx-libraw` crate and its sensor probe. The gate runs the shipped archives through standalone executables.
+The [LibRaw dossier](../ports/libraw.md) maps these layouts to the bundled source. The generated inputs and oracle executables reside under the ignored port target directory.
 
 ## Verification
 
-Three consecutive runs matched all 27 corpus photos, comparing **1,251,094,016 sensor bytes per worker setting per run**. The four branch fixtures compared another **2,457,600 bytes per worker setting**. Both archive hashes matched the [dossier](../ports/libraw.md). The comparator verified each input against its manifest SHA-256 before decode and rehashed it after the last reader exited. CPU comparisons use zero tolerance. No command reached 600 seconds or returned Access denied.
+Three consecutive default-shot runs each compared **14,413,376 sensor bytes per worker setting**. The six additional frame and shot selections compared another **3,686,400 sensor bytes per worker setting**. Both shipped archive SHA-256 values matched the dossier. The comparator checked each input against its manifest before decoding and rehashed it after the last reader exited. All CPU pass counts use byte equality.
 
-The regression gates matched 10/10 Nikon NEF/NRW, 3/3 Minolta MRW, 7/7 Sony ARW cases including the signed unsupported status, 10/10 Fujifilm RAF, 10/10 Panasonic RW2/Leica RWL, 5/5 Olympus ORF, 7/7 Pentax PEF, 8/8 generated Nikon layouts, 10/10 DNG sensor, 12/12 CR3 import and 2/2 X3F sensor/raw2image/preview against the X3F-enabled reference. Each ran at 1 and 8 workers. Five Rust unit tests, format checking, offline Clippy with warnings denied, and the offline release example build passed.
+The existing gates matched **69/69** combined Canon, Samsung, medium-format, Kodak, Epson, Nikon, Fujifilm, Panasonic/Leica, Olympus and Pentax inputs, **7/7** ARW cases including the signed unsupported result, **3/3** MRW, **10/10** DNG sensor, **12/12** CR3 import, and **2/2** X3F against the separate X3F-enabled archive. The 12 previous generated sensor fixtures also matched. Each run used 1 and 8 workers. All five Rust unit tests, format checking, offline Clippy with warnings denied and the offline release examples build passed. No command reached the 600-second timeout or reported Access denied.
 
-Replay from the worktree root. Reports and generated binary fixtures go under the ignored `target` directory.
+The strict SMaL v9 hole gate varied between **0/1** and **1/1** across repeated runs. In different runs, the first differing payload byte appeared at offsets 764, 1148 or 2300. Both shipped archives exhibited divergent output. The source uses a malloc-backed sensor buffer, and the segment write and hole-reconstruction loops leave 12 of this input's 4,608 samples unwritten. A diagnostic traced all sample writes and hole-reconstruction inputs. Its retained dumps matched Rust on all 4,596 defined samples across both archives and worker settings. The Rust buffer initializes the remaining samples to zero. The strict comparison remains unchanged and the diagnostic is separate from the pass counts.
+
+### Replay
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
@@ -29,87 +28,81 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 $p = 'ports/lx-libraw'
 $m = "$p/Cargo.toml"
 $py = 'C:/msys64/ucrt64/bin/python.exe'
-$gate = "$p/oracle/compare_corpus.py"
 $work = "$p/target/p491"
-$examples = "$p/target/release/examples"
-$sensor = "$examples/sensor.exe"
+$gate = "$p/oracle/compare_corpus.py"
+$exe = "$p/target/release/examples"
+$sensor = "$exe/sensor.exe"
 
 cargo fmt --manifest-path $m --check
 cargo clippy --offline --manifest-path $m --all-targets -- -D warnings
 cargo test --offline --manifest-path $m --all-targets
 cargo build --offline --release --manifest-path $m --examples
 & "$p/oracle/build-archive.ps1"
+& $py -B "$p/oracle/make_vintage_layouts.py"
 
 foreach ($run in 1..3) {
-    & $py -B $gate sensor rawspeed/canon rawspeed/samsung-phaseone rawspeed/other hasselblad --native $sensor
-    if ($LASTEXITCODE) { throw "Corpus gate failed on run $run" }
-    Copy-Item "$work/sensor-native-shot0/report.json" "$work/pass8-corpus-$run.json"
+    & $py -B $gate sensor part9-layouts --corpus "$work/synthetic" --native $sensor
+    if ($LASTEXITCODE) { throw "Part 9 sensor gate failed on run $run" }
+    Copy-Item "$work/sensor-native-shot0-synthetic/report.json" "$work/pass9-vintage-$run.json"
 }
+& $py -B $gate sensor part9-layouts --extension .cine --shot-select 1 --corpus "$work/synthetic" --native $sensor
+foreach ($shot in 1..4) {
+    & $py -B $gate sensor part9-layouts --extension .sti --shot-select $shot --corpus "$work/synthetic" --native $sensor
+}
+# Strict comparison records the SMaL allocation-dependent differences when present.
+& $py -B $gate sensor part9-smal-holes --extension .raw --corpus "$work/synthetic" --native $sensor --keep-dumps
 
 & $py -B "$p/oracle/make_legacy_layouts.py"
-& $py -B $gate sensor part8-layouts --corpus "$work/synthetic" --native $sensor
 & $py -B "$p/oracle/make_nikon_layouts.py"
-& $py -B $gate sensor nikon-layouts --corpus "$work/synthetic" --native $sensor
-& $py -B $gate dng-sensor rawspeed/dng --native "$examples/dng_sensor.exe"
-& $py -B $gate cr3-import libraw/cr3 --native "$examples/cr3_import.exe"
-# Use build-archive.ps1 -X3f if the separate X3F probe is absent.
-& $py -B $gate x3f-pixels libraw/x3f --x3f-oracle --native "$examples/x3f_pixels.exe"
-$rejection = 'Sony_-_ILCE-7M5_-_14bit_(3_2).ARW'
-& $py -B $gate sensor rawspeed/sony --extension .arw --expect-sensor-open-unsupported $rejection --native $sensor
+& $py -B $gate sensor part8-layouts nikon-layouts --corpus "$work/synthetic" --native $sensor
+& $py -B $gate sensor rawspeed/canon rawspeed/samsung-phaseone rawspeed/other hasselblad rawspeed/nikon rawspeed/fujifilm rawspeed/panasonic rawspeed/olympus rawspeed/pentax --native $sensor
+& $py -B $gate sensor rawspeed/sony --extension .arw --expect-sensor-open-unsupported 'Sony_-_ILCE-7M5_-_14bit_(3_2).ARW' --native $sensor
 & $py -B $gate sensor rawspeed/sony --extension .mrw --native $sensor
-& $py -B $gate sensor rawspeed/nikon rawspeed/fujifilm rawspeed/panasonic rawspeed/olympus rawspeed/pentax --native $sensor
+& $py -B $gate dng-sensor rawspeed/dng --native "$exe/dng_sensor.exe"
+& $py -B $gate cr3-import libraw/cr3 --native "$exe/cr3_import.exe"
+# Build the separate reference with build-archive.ps1 -X3f if it is absent.
+& $py -B $gate x3f-pixels libraw/x3f --x3f-oracle --native "$exe/x3f_pixels.exe"
 ```
 
 ## Speed
 
-Median in-memory unpack time in milliseconds over three runs. The timer excludes reads, dump writes and hashing. Rust meets or beats the faster archive at the same worker setting on **23/27** inputs at 1 worker and **24/27** at 8. These are CPU sensor-unpack measurements. The end-to-end darktable/OpenCL performance requirement remains open.
+Median in-memory unpack in milliseconds across the three default-shot runs. The Windows archive sensor probe uses QueryPerformanceCounter for these short inputs. Timings exclude file reads, dump writes and hashing.
+
+Rust met or beat the faster archive on **13/16** inputs at each worker setting. Decoding RAW10 in groups of four cut the native medians for all four packed Nokia and Broadcom fixtures. The remaining slower medians include reversed-word Nokia at both worker settings, format 0 Phase One and SMaL v6 at one worker, and 16-bit CINE and segmented SMaL v9 at eight workers.
 
 | Input | libraw.a 1 | libraw.a 8 | libraw_r.a 1 | libraw_r.a 8 | Rust 1 | Rust 8 |
 |---|---:|---:|---:|---:|---:|---:|
-| Canon PowerShot A610 CHDK DNG | 26.00 | 24.00 | 47.00 | 34.00 | 6.50 | 6.46 |
-| Canon PowerShot SX220 HS | 34.00 | 34.00 | 38.00 | 48.00 | 17.27 | 19.30 |
-| Canon PowerShot ELPH 180 | 66.00 | 62.00 | 59.00 | 64.00 | 18.31 | 22.60 |
-| Canon EOS 5D Mark III mRAW | 376.00 | 359.00 | 357.00 | 344.00 | 229.19 | 237.25 |
-| Canon EOS 6D sRAW | 217.00 | 234.00 | 227.00 | 233.00 | 165.86 | 164.38 |
-| Canon EOS 6D RAW | 323.00 | 346.00 | 349.00 | 334.00 | 193.72 | 199.48 |
-| Canon PowerShot S2 IS CHDK DNG | 31.00 | 28.00 | 32.00 | 27.00 | 6.82 | 8.56 |
-| Canon EOS D30 CIFF | 59.00 | 51.00 | 61.00 | 55.00 | 28.17 | 36.96 |
-| Canon EOS 50D mRAW | 260.00 | 242.00 | 275.00 | 265.00 | 206.76 | 186.69 |
-| Canon PowerShot A640 | 24.00 | 25.00 | 23.00 | 25.00 | 8.14 | 8.22 |
-| Phase One P40+ IIQ S | 65.00 | 64.00 | 72.00 | 81.00 | 55.21 | 9.34 |
-| Phase One IQ180 IIQ Sv2 | 83.00 | 75.00 | 80.00 | 79.00 | 75.35 | 14.24 |
-| Phase One P20+ IIQ L | 125.00 | 131.00 | 127.00 | 101.00 | 77.25 | 13.96 |
-| Samsung NX1 14-bit | 238.00 | 244.00 | 264.00 | 270.00 | 225.39 | 232.22 |
-| Leaf Credo 40 IIQ L | 215.00 | 214.00 | 198.00 | 190.00 | 162.75 | 30.95 |
-| Samsung EX1 | 10.00 | 10.00 | 11.00 | 9.00 | 4.06 | 4.05 |
-| Leaf Aptus 22 MOS | 298.00 | 289.00 | 304.00 | 268.00 | 200.61 | 185.37 |
-| Samsung NX500 normal | 253.00 | 261.00 | 251.00 | 250.00 | 203.92 | 217.03 |
-| Leaf Credo 40 IIQ Sv2 | 113.00 | 111.00 | 99.00 | 102.00 | 116.14 | 22.45 |
-| Samsung NX500 lossless | 264.00 | 236.00 | 254.00 | 252.00 | 247.23 | 224.76 |
-| Sinar eVolution 75 STI | 45.00 | 44.00 | 41.00 | 42.00 | 11.65 | 12.51 |
-| Kodak Z981 KDC | 39.00 | 37.00 | 36.00 | 36.00 | 7.49 | 8.84 |
-| Hasselblad H3D 3FR | 370.00 | 420.00 | 446.00 | 463.00 | 441.28 | 436.45 |
-| Epson R-D1 ERF | 21.00 | 19.00 | 29.00 | 23.00 | 4.96 | 4.04 |
-| Kodak P712 KDC | 19.00 | 19.00 | 20.00 | 19.00 | 3.46 | 3.55 |
-| Kodak DCS760C DCR | 22.00 | 25.00 | 24.00 | 22.00 | 36.20 | 37.64 |
-| Hasselblad X2D 100C 3FR | 33.00 | 34.00 | 36.00 | 35.00 | 34.62 | 34.81 |
+| nokia-byte.raw | 0.239 | 0.182 | 0.202 | 0.189 | 0.143 | 0.111 |
+| nokia-reversed.raw | 0.318 | 0.311 | 0.308 | 0.364 | 0.336 | 0.351 |
+| nokia-legacy.raw | 0.318 | 0.546 | 0.318 | 0.324 | 0.222 | 0.297 |
+| rollei.dsc | 2.480 | 2.484 | 1.708 | 3.003 | 1.037 | 0.856 |
+| phantom-8.cine | 0.318 | 0.191 | 0.309 | 0.346 | 0.143 | 0.146 |
+| phantom-16.cine | 0.203 | 0.221 | 0.170 | 0.135 | 0.141 | 0.150 |
+| broadcom-ov5647.jpg | 0.574 | 0.370 | 0.334 | 0.377 | 0.321 | 0.241 |
+| broadcom-imx219.jpg | 0.600 | 0.326 | 0.523 | 0.328 | 0.285 | 0.206 |
+| phase-one-0.iiq | 0.125 | 0.181 | 0.156 | 0.167 | 0.137 | 0.117 |
+| phase-one-1.iiq | 0.400 | 0.270 | 0.369 | 0.379 | 0.222 | 0.197 |
+| phase-one-2.iiq | 0.546 | 0.607 | 0.529 | 0.549 | 0.198 | 0.185 |
+| smal-v6.raw | 0.217 | 0.215 | 0.117 | 0.216 | 0.144 | 0.099 |
+| smal-v9.raw | 0.266 | 0.273 | 0.292 | 0.267 | 0.245 | 0.293 |
+| imacon-cfa.fff | 0.148 | 0.163 | 0.172 | 0.159 | 0.145 | 0.132 |
+| imacon-rgb.fff | 0.763 | 0.786 | 1.283 | 1.188 | 0.560 | 0.739 |
+| sinar-four-shot.sti | 1.833 | 2.998 | 3.035 | 2.930 | 1.569 | 1.565 |
 
 ## Remaining work
 
-- **Canon CR2 and CRW.** The 3984-wide lossless layout, older Canon 600 and PowerShot routes, the CIFF path without a low-bit plane, alternate sRAW crop and raw-parameter modes, and malformed-input statuses need targeted fixtures.
-- **Samsung SRW and Epson ERF.** The archive-qualified older SRW layouts are generated. Real photos are needed to exercise additional TIFF tag order, model overrides and variants. Additional R-D1-family captures and invalid control-byte fixtures are needed for Epson branch and error-status coverage.
-- **Phase One IIQ and Leaf MOS.** Format 0–2 word modes, additional variable-length variants, multi-plane MOS and alternate shot selection need fixtures. The Phase One black and calibration tables still need the `raw2image` black-subtraction and correction paths, with comparison of the corrected pixels and retained metadata buffers.
-- **Hasselblad FFF, Mamiya and Imacon.** The local corpus has two 3FR files. FFF and Mamiya/Imacon need positive captures for the sensor and maker-note routes. Multi-shot Hasselblad needs its per-shot and combined color-buffer logic. Sensor-specific scale and bias settings need positive reference cases.
-- **Kodak and Sinar.** Kodak 262, RADC, old KDC, DC-series, RGB/YCbCr 65000 and the standalone JPEG routes need fixtures and loader work. The Sinar corpus STI exercises the single-plane word path. A multi-shot capture is needed for the offset table, four-plane assembly and shot-select gate.
-- **Other decoder assignments.** Rollei, SMaL, Raspberry Pi, Nokia, Redcine/CINE, RIFF and additional headerless or custom cameras still need representative positive inputs and native dispatch. Earlier families retain uncovered Nikon legacy/Coolscan/high-efficiency, Sony SR2/SRF/ARQ and 4:2:0, Fuji Bayer/SuperCCD, Panasonic C5–C7, Olympus packed variants, Pentax multishot, Minolta RD175, DNG float/Deflate/lossy/LinearRaw, and CR3/X3F branch cases. The [dossier](../ports/libraw.md) contains the source inventory.
-- **Full `libraw_data_t` metadata.** The archive field projection is available. Native parity needs a unified lifecycle state, recursive TIFF/EXIF and vendor maker notes, crop and CFA state, calibration, timestamps, signed stage statuses, thumbnail lists and pointer-backed payloads. CR3 CameraInfo and AF, X3F CAMF and the sensor-only families still require native projection coverage.
-- **Speed.** The single-worker Leaf Credo 40 Sv2 stream, both worker settings for the Hasselblad H3D and X2D 100C, and both settings for the Kodak DCS760C were slower in these medians. The slower paths exercise Sv2 residual reconstruction, H3D paired entropy decode, X2D word copying and the DCS760C block reader. Earlier Sony and Olympus speed gaps remain recorded in the part 7 logs.
-- **`dcraw_process` and output.** Processing needs the unified state, post-unpack corrections, black correction, exposure, demosaicing, color and profile conversion, and the memory output and writer stages. CPU processing parity, any GPU twins and comparison against darktable's applicable OpenCL path remain pending.
+- **Legacy branch fixtures.** Nokia partial groups, CINE rejection and setup metadata, Rollei metadata and previews, Imacon's 7262-wide special cases, Phase One word calibration tables, and Sinar cropped composites still need targeted inputs. The current fixtures exercise complete packed groups, two well-formed indexed frames, standard Imacon dimensions and uncropped Sinar geometry.
+- **SMaL v9 holes.** A complete strict pass needs reproducible reference storage for the 12 unwritten samples. The archives' heap contents vary with process and worker setting. The recorded native policy initializes those samples to zero.
+- **Other uncovered camera paths.** Kodak 262/RADC, DC-series, old KDC, RGB and YCbCr 65000, and JPEG, QuickTake, Mamiya and multi-shot Hasselblad, multi-plane Leaf MOS, Fujifilm Bayer/SuperCCD, Sony SRF/SR2/ARQ/4:2:0, Nikon legacy/Coolscan, Minolta RD175, older Canon, Pentax multi-shot, extended CR3/X3F cases, additional headerless layouts, and custom camera entries still need source-derived payloads and loader or branch gates. RIFF identifies timestamps without selecting a sensor loader and needs a metadata or signed-status case.
+- **Conditional and DNG paths.** The shipped archive exposes a rejection stub for Nikon high efficiency and omits the optional Raspberry Pi RAW8/12/14/16 loaders. Positive gates require separate feature-enabled references where the implementation is available. DNG float, Deflate, lossy JPEG and LinearRaw need fixture payloads, storage projections and native loaders.
+- **Full `libraw_data_t` metadata and maker notes.** The archive dumper exposes named fields and pointer-backed data. Native comparison needs shared per-stage state for open, unpack, raw2image and thumbnail, plus the EXIF/GPS/vendor normalization and owned maker-note payloads. The current native metadata qualification is the scoped CR3 projection.
+- **`dcraw_process` and output.** Exact comparisons need retained unpack state and intermediate stage probes. Black correction, exposure, scale colors, pre-interpolation, the interpolation methods, RGB and profile conversion, Fuji rotation, stretch, gamma, orientation and writers still need ports or parity gates.
+- **End-to-end performance.** These timings cover CPU sensor unpack. Earlier corpus misses include some Sony and Olympus paths, Leaf Credo 40 Sv2 at one worker, Hasselblad H3D and X2D 100C, and Kodak DCS760C. Native processing and its GPU twins need bit-pattern gates before timing against darktable's fastest applicable CPU or OpenCL path.
 
 ## Proposed STATUS row
 
-| RAW decoding — LibRaw 0.22.0, full port in progress | CR3 matches darktable on 12/12 imports. X3F sensor pixels, raw2image and previews match the enabled reference on 2/2. Default-shot sensor gates pass for DNG, Nikon, Minolta, Sony, Fujifilm, Panasonic/Leica, Olympus and Pentax. Canon CR2/CRW, Samsung SRW, Phase One and Leaf IIQ, Leaf MOS, Hasselblad 3FR, Kodak, Epson and Sinar match on 27 corpus files and four generated fixtures at 1 and 8 workers. Remaining decoders, full metadata and processing are in progress. | Pending | Rust meets or beats the faster archive on 24/27 new corpus files at 8 workers. [Verification and timings](tasks/P4-91-result.md) |
+| RAW decoding — LibRaw 0.22.0, full port in progress | CR3 import matches on 12 files. X3F sensor, raw2image and preview match on two Sigma Quattro files. Corpus sensor gates cover integer CFA DNG and the qualified camera families. Part 9 adds 16 generated legacy layout gates and six additional frame or shot selections at 1 and 8 workers. Full metadata, remaining variants and processing are pending. | Pending | [Verification and timings](tasks/P4-91-result.md) |
 
 ## Proposed README text
 
-The native Rust LibRaw port matches darktable's CR3 RAW import across 12 files and matches an X3F-enabled LibRaw build for sensor pixels, raw2image and previews on two Sigma Quattro files. Sensor output also matches LibRaw on the qualified integer CFA DNG, Nikon NEF/NRW, Minolta MRW, Sony ARW, Fujifilm RAF, Panasonic RW2 and Leica RWL, Olympus ORF, Pentax PEF, Canon CR2/CRW, Samsung SRW, Phase One and Leaf IIQ, Leaf MOS, Hasselblad 3FR, Kodak DCR/KDC, Epson ERF and Sinar STI files. Additional decoder variants, full metadata and the processing API are in progress.
+The native Rust LibRaw port matches darktable's CR3 RAW import across 12 files and matches an X3F-enabled LibRaw build for sensor pixels, raw2image and previews on two Sigma Quattro files. Sensor comparisons also cover the qualified integer CFA DNG and camera RAW families. Generated fixtures extend coverage to Nokia, Broadcom, Rollei, Phantom CINE, SMaL, Phase One word rasters, Imacon and Sinar four-shot files. Remaining decoder variants, complete metadata and the LibRaw processing API are in progress.
