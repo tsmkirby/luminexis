@@ -126,7 +126,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   **Looks** go into Develop in some form, possibly as part of the planned rendering profiles (later).
 - **Screenshots:** Color, Slideshow, menu bar, Sharpening panel and the others are good as scaffolding for further UI/UX
   refinement. **Print does not meet the innovation bar:** redesign its UX (P6-21, after Import lands). Masks panel
-  screenshots are now in `C:\Dev\LUMINEXIS_dataeview\masks-panel-p615` (for review).
+  screenshots are now in `C:\Dev\LUMINEXIS_data\review\masks-panel-p615` (for review).
 - **AI:** push subject (BiRefNet), depth (DA3) and people (SAM 3) masks onto the GPU (P5-31 part 5).
 - **LibRaw:** stop here; the remaining maker-note long tail is not needed.
 - **Slideshow:** add video and GIF export (P6-22).
