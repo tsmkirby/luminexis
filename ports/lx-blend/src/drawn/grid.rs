@@ -51,13 +51,19 @@ pub(super) fn rasterize_full(
     Ok((roi, output))
 }
 
-pub(super) fn rasterize_grid(
+/// Clipped ROI sampling points in the input coordinate system.
+pub struct ShapeGrid {
+    pub points: Vec<[f32; 2]>,
+    pub origin: [usize; 2],
+    pub size: [usize; 2],
+    pub step: usize,
+}
+
+pub(super) fn prepare_shape_grid(
     roi: Roi,
     transform: &impl PointTransform,
-    output: &mut [f32],
     outline: Vec<[f32; 2]>,
-    weight_at: impl Fn([f32; 2]) -> f32,
-) -> Result<(), RasterError> {
+) -> Result<Option<ShapeGrid>, RasterError> {
     let ([xmin, ymin], [xmax, ymax]) = bounds(
         outline
             .into_iter()
@@ -75,18 +81,15 @@ pub(super) fn rasterize_grid(
     let (left, right) = grid_extent(xmin, xmax, roi.x, roi.width);
     let (top, bottom) = grid_extent(ymin, ymax, roi.y, roi.height);
     if right <= left || bottom <= top {
-        return Ok(());
+        return Ok(None);
     }
 
-    sample_grid(
-        roi,
-        transform,
-        output,
-        grid,
-        [left, top],
-        [right, bottom],
-        weight_at,
-    )
+    Ok(Some(ShapeGrid {
+        points: grid_points(roi, transform, grid, [left, top], [right, bottom])?,
+        origin: [left, top],
+        size: [right - left + 1, bottom - top + 1],
+        step: grid,
+    }))
 }
 
 pub(super) fn roi_step(scale: f32) -> usize {
@@ -131,6 +134,48 @@ pub(super) fn sample_grid(
     weight_at: impl Fn([f32; 2]) -> f32,
 ) -> Result<(), RasterError> {
     let samples = grid_points(roi, transform, grid, [left, top], [right, bottom])?;
+    interpolate(
+        roi,
+        output,
+        grid,
+        [left, top],
+        [right, bottom],
+        samples,
+        weight_at,
+    );
+    Ok(())
+}
+
+impl ShapeGrid {
+    pub(super) fn rasterize(
+        self,
+        roi: Roi,
+        output: &mut [f32],
+        weight_at: impl Fn([f32; 2]) -> f32,
+    ) {
+        let [left, top] = self.origin;
+        let [columns, rows] = self.size;
+        interpolate(
+            roi,
+            output,
+            self.step,
+            self.origin,
+            [left + columns - 1, top + rows - 1],
+            self.points,
+            weight_at,
+        );
+    }
+}
+
+fn interpolate(
+    roi: Roi,
+    output: &mut [f32],
+    grid: usize,
+    [left, top]: [usize; 2],
+    [right, bottom]: [usize; 2],
+    samples: Vec<[f32; 2]>,
+    weight_at: impl Fn([f32; 2]) -> f32,
+) {
     let columns = right - left + 1;
     let weights: Vec<_> = samples.into_iter().map(weight_at).collect();
     let end_x = roi.width.min(right * grid);
@@ -154,7 +199,6 @@ pub(super) fn sample_grid(
             }
         }
     });
-    Ok(())
 }
 
 pub(super) fn bounds(points: impl Iterator<Item = [f32; 2]>) -> ([f32; 2], [f32; 2]) {

@@ -36,9 +36,28 @@ impl Outline<'_> {
     /// Write the closed path and its feather into a zero-initialized ROI plane.
     pub fn rasterize_roi(&self, roi: Roi, output: &mut [f32]) -> Result<(), RasterError> {
         grid::validate_plane(roi, output)?;
+        let prepared = self.prepare_roi(roi)?;
+        if prepared.fill {
+            output.fill(1.0);
+        }
+        if let Some((points, bounds)) = prepared.polygon {
+            fill_roi(&points, bounds, roi, output);
+        }
+        for (center, border) in prepared.radials {
+            falloff_segment(center, border, roi, output, true)?;
+        }
+        Ok(())
+    }
+
+    /// Clip closed-path geometry and resolve border skip indices for ROI rasterization.
+    pub fn prepare_roi(&self, roi: Roi) -> Result<RoiPath, RasterError> {
+        if !grid::valid_roi(roi) {
+            return Err(RasterError::InvalidGeometry);
+        }
         self.validate()?;
-        if output.is_empty() {
-            return Ok(());
+        let mut prepared = RoiPath::default();
+        if roi.width == 0 || roi.height == 0 {
+            return Ok(prepared);
         }
         let centers: Vec<_> = self
             .centers
@@ -91,22 +110,25 @@ impl Outline<'_> {
             }
         }
         if !center_inside && !encircles && !local.border_points().any(|[x, y]| interior(x, y)) {
-            return Ok(());
+            return Ok(prepared);
         }
         if center_inside && !encircles {
             let mut clipped = centers.clone();
             if crop(&mut clipped, width, height) {
-                fill_roi(&clipped, local.bounds(), roi, output);
+                prepared.polygon = Some((clipped, local.bounds()));
             } else {
                 encircles = true;
             }
         }
-        if encircles {
-            output.fill(1.0);
-        } else {
-            local.falloff(roi, output, true)?;
+        prepared.fill = encircles;
+        if !encircles {
+            local.visit_falloff(true, |center, border| {
+                checked_length_squared(center, border)?;
+                prepared.radials.push((center, border));
+                Ok(())
+            })?;
         }
-        Ok(())
+        Ok(prepared)
     }
 
     fn validate(&self) -> Result<(), RasterError> {
@@ -153,6 +175,16 @@ impl Outline<'_> {
     }
 
     fn falloff(&self, roi: Roi, output: &mut [f32], tiled: bool) -> Result<(), RasterError> {
+        self.visit_falloff(tiled, |center, border| {
+            falloff_segment(center, border, roi, output, tiled)
+        })
+    }
+
+    fn visit_falloff(
+        &self,
+        tiled: bool,
+        mut visit: impl FnMut([i32; 2], [i32; 2]) -> Result<(), RasterError>,
+    ) -> Result<(), RasterError> {
         let mut next = None;
         let mut last = ([-100; 2], [-100; 2]);
         for (i, &[x, y]) in self.centers.iter().enumerate() {
@@ -183,12 +215,20 @@ impl Outline<'_> {
                 }
             };
             if last != (p0, p1) {
-                falloff_segment(p0, p1, roi, output, tiled)?;
+                visit(p0, p1)?;
                 last = (p0, p1);
             }
         }
         Ok(())
     }
+}
+
+/// Clipped polygon and radial segments. All coordinates are in ROI pixels.
+#[derive(Default)]
+pub struct RoiPath {
+    pub fill: bool,
+    pub polygon: Option<(Vec<[f32; 2]>, ([f32; 2], [f32; 2]))>,
+    pub radials: Vec<([i32; 2], [i32; 2])>,
 }
 
 fn fill_full(centers: &[[f32; 2]], roi: Roi, output: &mut [f32]) {
@@ -346,8 +386,7 @@ fn falloff_segment(
     let (dx, dy) = (bx - x, by - y);
     let (lx, ly) = (dx as f32, dy as f32);
     let squared = if tiled {
-        let sum = i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
-        i32::try_from(sum).map_err(|_| RasterError::InvalidGeometry)? as f32
+        checked_length_squared([x, y], [bx, by])? as f32
     } else {
         lx * lx + ly * ly
     };
@@ -373,4 +412,10 @@ fn falloff_segment(
         stroke::stamp(output, roi, xx, yy + pad_y, weight);
     }
     Ok(())
+}
+
+fn checked_length_squared([x, y]: [i32; 2], [bx, by]: [i32; 2]) -> Result<i32, RasterError> {
+    let dx = i64::from(bx) - i64::from(x);
+    let dy = i64::from(by) - i64::from(y);
+    i32::try_from(dx * dx + dy * dy).map_err(|_| RasterError::InvalidGeometry)
 }
