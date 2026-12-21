@@ -19,6 +19,7 @@
 mod denoiseprofile;
 mod denoiseprofile_wavelet;
 mod native_lut;
+mod raw_blend;
 mod device;
 
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdi
 pub use metrics::{compare_display, compare_linear, ErrorStats};
 pub use pipe::{BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
 pub use plan::Stage;
+pub use raw_blend::{RawBlendKernels, RawBlendLayout, RawBlendRegion};
 
 use std::fmt;
 
