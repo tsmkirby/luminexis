@@ -1,0 +1,452 @@
+use std::{collections::BTreeMap, sync::LazyLock};
+
+use regex::{Regex, RegexBuilder};
+
+use crate::{HistoryError, Instance, Module, ModuleDefaults, Result, Workflow, modules};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WhiteBalance {
+    pub coefficients: [f32; 4],
+    pub preset: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChromaticAdaptation {
+    pub illuminant: i32,
+    pub adaptation: i32,
+    pub x: f32,
+    pub y: f32,
+    pub temperature: f32,
+}
+
+/// Lensfun results supplied by the native lens/database service when it finds a camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LensMatch {
+    pub lens: String,
+    pub crop_factor: f32,
+    pub scale: f32,
+    pub target_geometry: i32,
+}
+
+/// Metadata and upstream camera/profile decisions supplied by the image loader.
+#[derive(Clone, Debug, Default)]
+pub struct ImageMetadata {
+    pub make: String,
+    pub model: String,
+    pub camera_make: String,
+    pub camera_model: String,
+    pub camera_alias: String,
+    pub lens: String,
+    pub iso: f32,
+    pub exposure: f32,
+    pub aperture: f32,
+    pub focal_length: f32,
+    pub exif_crop_factor: f32,
+    pub exposure_bias: f32,
+    pub highlight_preservation_ev: f32,
+    pub focus_distance: f32,
+    pub raw_prepare: bool,
+    pub raw: bool,
+    pub hdr: bool,
+    pub matrix_correction: bool,
+    pub monochrome: bool,
+    pub monochrome_sensor: bool,
+    pub monochrome_for_presets: bool,
+    pub mono_sraw: bool,
+    pub four_bayer: bool,
+    pub filters: u32,
+    pub crop_ltrb: [i32; 4],
+    pub sensor_black_levels: [u16; 4],
+    pub sensor_white_point: u32,
+    pub embedded_gain_maps: bool,
+    pub normalized_raw: bool,
+    pub fuji_rotation: u32,
+    /// A profile type resolved from embedded ICC/CICP or EXIF before colorin's fallback.
+    pub input_profile_type: Option<i32>,
+    pub embedded_d65_matrix: bool,
+    pub orientation: i32,
+    pub user_crop_tlbr: Option<[f32; 4]>,
+    pub camera_white_balance: Option<[f32; 4]>,
+    /// Unnormalized camera multipliers from the D65 matrix calculation.
+    pub daylight_multipliers: Option<[f64; 4]>,
+    /// Enable darktable's optional camera-specific base curve defaults.
+    pub camera_basecurve: bool,
+    pub embedded_lens_correction: bool,
+    pub lens_match: Option<LensMatch>,
+    pub white_balance: Option<WhiteBalance>,
+    pub chromatic_adaptation: Option<ChromaticAdaptation>,
+}
+
+/// Version-checked extended defaults for modules resolved by the camera/profile service.
+pub type DefaultOverrides = BTreeMap<Instance, (i32, ModuleDefaults)>;
+
+pub fn resolve_defaults(
+    id: &Instance,
+    image: &ImageMetadata,
+    workflow: Workflow,
+    overrides: &DefaultOverrides,
+) -> Result<ModuleDefaults> {
+    let module = modules()
+        .get(id.operation.as_str())
+        .ok_or_else(|| HistoryError::UnknownModule(id.operation.clone()))?;
+    if let Some((version, state)) = overrides.get(id) {
+        if *version != module.version
+            || state.params.len() != module.params_size()
+            || state.blend.len() != crate::BLEND_SIZE
+        {
+            return Err(HistoryError::InvalidBlob);
+        }
+        return Ok(state.clone());
+    }
+    Ok(native_defaults(module, id.priority, image, workflow))
+}
+
+fn word(params: &mut [u8], offset: usize, word: u32) {
+    params[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+fn fixed_string(slot: &mut [u8], value: &str) {
+    slot.fill(0);
+    let length = (slot.len() - 1).min(value.len());
+    slot[..length].copy_from_slice(&value.as_bytes()[..length]);
+}
+
+static NOISE_PROFILES: LazyLock<lx_op_denoiseprofile::ProfileDatabase> =
+    LazyLock::new(lx_op_denoiseprofile::ProfileDatabase::shipped);
+
+pub(crate) fn noise_camera(image: &ImageMetadata) -> lx_op_denoiseprofile::Camera<'_> {
+    lx_op_denoiseprofile::Camera {
+        maker: &image.camera_make,
+        model: &image.camera_model,
+        iso: image.iso,
+        highlight_preservation_ev: image.highlight_preservation_ev,
+    }
+}
+
+pub(crate) fn uncompensated_noise_profile(
+    image: &ImageMetadata,
+) -> lx_op_denoiseprofile::Coefficients {
+    NOISE_PROFILES
+        .resolve(noise_camera(image), false)
+        .coefficients
+}
+
+fn temperature(image: &ImageMetadata, workflow: Workflow) -> Option<WhiteBalance> {
+    if image.white_balance.is_some() {
+        return image.white_balance;
+    }
+    if !image.matrix_correction || image.monochrome_sensor {
+        return None;
+    }
+    let count = if image.four_bayer { 4 } else { 3 };
+    let valid_camera = image
+        .camera_white_balance
+        .filter(|wb| wb[..count].iter().all(|value| value.is_normal()));
+    let normalize = |[r, g, b, fourth]: [f64; 4]| [r / g, 1.0, b / g, fourth / g];
+    let daylight = image.daylight_multipliers.map(normalize);
+    let next = valid_camera.map(|wb| wb.map(f64::from)).or(daylight);
+    let values = if let Some(values) = next {
+        values
+    } else if let Some(&[r, g, b]) =
+        WB_FALLBACK.get(&(image.camera_make.as_str(), image.camera_model.as_str()))
+    {
+        [r, g, b, 0.0]
+    } else {
+        [2.0, 1.0, 1.5, 1.0]
+    };
+    let preset = if workflow == Workflow::SceneReferred && daylight.is_some() {
+        4
+    } else {
+        0
+    };
+    Some(WhiteBalance {
+        coefficients: normalize(values).map(|value| value as f32),
+        preset,
+    })
+}
+
+type WhiteBalancePresets = BTreeMap<(&'static str, &'static str), [f64; 3]>;
+
+static WB_FALLBACK: LazyLock<WhiteBalancePresets> = LazyLock::new(|| {
+    let mut presets = BTreeMap::new();
+    for line in include_str!("../data/wb-fallback.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
+        let columns: Vec<_> = line.split('\t').collect();
+        presets
+            .entry((columns[0], columns[1]))
+            .or_insert_with(|| std::array::from_fn(|i| columns[i + 2].parse().unwrap()));
+    }
+    presets
+});
+
+struct BaseCurve {
+    camera: bool,
+    initial: bool,
+    model: Option<Regex>,
+    make: Option<Regex>,
+    params: Vec<u8>,
+}
+
+static BASE_CURVES: LazyLock<Vec<BaseCurve>> = LazyLock::new(|| {
+    // basecurve.c:_match replaces SQL markers with regex operators, and anchors
+    // the regex at the start. Patterns beginning with '%' compile to invalid
+    // regexes in GLib and therefore never match.
+    let compile = |pattern: &str| {
+        RegexBuilder::new(&format!(
+            "^(?:{})",
+            pattern.replace('%', "*").replace('_', ".")
+        ))
+        .case_insensitive(true)
+        .build()
+        .ok()
+    };
+    include_str!("../data/basecurves.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let columns: Vec<_> = line.split('\t').collect();
+            BaseCurve {
+                camera: columns[0] == "basecurve_camera_presets",
+                initial: columns[1] == "0",
+                make: compile(columns[3]),
+                model: compile(columns[4]),
+                params: crate::registry::decode_sparse(columns[5]),
+            }
+        })
+        .collect()
+});
+
+fn base_curve(image: &ImageMetadata, priority: i32) -> Option<&'static [u8]> {
+    if priority > 0 {
+        return BASE_CURVES
+            .iter()
+            .find(|curve| !curve.camera && curve.initial)
+            .map(|curve| curve.params.as_slice());
+    }
+    let matches = |curve: &&BaseCurve| {
+        if curve.initial {
+            return false;
+        }
+        let (Some(model), Some(make)) = (&curve.model, &curve.make) else {
+            return false;
+        };
+        (model.is_match(&image.model) && make.is_match(&image.make))
+            || (model.is_match(&image.camera_alias) && make.is_match(&image.camera_make))
+    };
+    let camera = image
+        .camera_basecurve
+        .then(|| {
+            BASE_CURVES
+                .iter()
+                .rev()
+                .filter(|curve| curve.camera)
+                .find(matches)
+        })
+        .flatten();
+    camera
+        .or_else(|| {
+            BASE_CURVES
+                .iter()
+                .rev()
+                .filter(|curve| !curve.camera)
+                .find(matches)
+        })
+        .map(|curve| curve.params.as_slice())
+}
+
+fn native_defaults(
+    module: &Module,
+    priority: i32,
+    image: &ImageMetadata,
+    workflow: Workflow,
+) -> ModuleDefaults {
+    let mut defaults = module.baseline.clone();
+    let p = &mut defaults.params;
+    match module.operation {
+        "rawprepare" => {
+            defaults.enabled = image.raw_prepare && !image.normalized_raw;
+            for (i, value) in image.crop_ltrb.iter().enumerate() {
+                word(p, 4 * i, *value as u32);
+            }
+            for (i, value) in image.sensor_black_levels.iter().enumerate() {
+                p[16 + 2 * i..18 + 2 * i].copy_from_slice(&value.to_le_bytes());
+            }
+            p[24..26].copy_from_slice(&(image.sensor_white_point as u16).to_le_bytes());
+            word(p, 28, u32::from(image.embedded_gain_maps));
+        }
+        "demosaic" => {
+            defaults.enabled = image.raw || image.mono_sraw;
+            let method: u32 = if image.monochrome {
+                if image.mono_sraw { 7 } else { 3 }
+            } else if image.filters == 9 {
+                1025
+            } else if image.four_bayer {
+                2
+            } else {
+                5
+            };
+            word(p, 12, method);
+            let threshold: f32 = if image.sensor_white_point > 4096 {
+                0.4_f32 - 0.07_f32
+            } else {
+                0.4
+            };
+            let iso = if image.iso.is_nan() {
+                100.0
+            } else {
+                image.iso.clamp(100.0, 1000.0)
+            };
+            let factor = (600.0 - iso) / 100.0;
+            word(p, 28, (threshold - 0.012 * factor).to_bits());
+        }
+        "highlights" => {
+            defaults.enabled = image.raw_prepare && !image.monochrome;
+            defaults.hide_enable_button = image.monochrome;
+            word(
+                p,
+                0,
+                if image.raw_prepare && !image.four_bayer {
+                    5_u32
+                } else {
+                    0
+                },
+            );
+        }
+        "rotatepixels" => {
+            defaults.enabled = image.fuji_rotation != 0;
+            word(p, 4, image.fuji_rotation);
+        }
+        "temperature" => {
+            defaults.enabled = image.matrix_correction && !image.monochrome_sensor;
+            defaults.hide_enable_button = image.monochrome_sensor;
+            if let Some(wb) = temperature(image, workflow) {
+                for (i, value) in wb.coefficients.iter().enumerate() {
+                    word(p, i * 4, value.to_bits());
+                }
+                word(p, 16, wb.preset as u32);
+            }
+        }
+        "channelmixerrgb" if image.monochrome || priority > 0 => {
+            word(p, 120, 0_u32);
+            word(p, 132, 4_u32);
+        }
+        "channelmixerrgb" => {
+            if let Some(cat) = image.chromatic_adaptation {
+                word(p, 120, cat.illuminant as u32);
+                word(p, 132, cat.adaptation as u32);
+                word(p, 136, cat.x.to_bits());
+                word(p, 140, cat.y.to_bits());
+                word(p, 144, cat.temperature.to_bits());
+            }
+        }
+        "exposure" => {
+            let scene_raw =
+                image.raw_prepare && workflow == Workflow::SceneReferred && priority == 0;
+            if scene_raw && !image.monochrome {
+                word(p, 4, (-1.0_f32 / 4096.0).to_bits());
+                word(p, 8, 0.7_f32.to_bits());
+            }
+            word(p, 20, u32::from(scene_raw));
+        }
+        "colorin" => {
+            let profile = image.input_profile_type.unwrap_or({
+                if image.four_bayer {
+                    4
+                } else if image.monochrome {
+                    3
+                } else if image.embedded_d65_matrix {
+                    10
+                } else if image.matrix_correction {
+                    11
+                } else if image.hdr {
+                    3
+                } else {
+                    1
+                }
+            });
+            word(p, 0, profile as u32);
+        }
+        "ashift" => {
+            if image.focal_length > 0.0 && image.focal_length <= 1_000_000.0 {
+                word(p, 16, image.focal_length.to_bits());
+            }
+            if image.exif_crop_factor > 0.0 && image.exif_crop_factor <= 1000.0 {
+                word(p, 20, image.exif_crop_factor.to_bits());
+            }
+        }
+        "basecurve" => {
+            if let Some(params) = base_curve(image, priority) {
+                p.copy_from_slice(params);
+            }
+        }
+        "denoiseprofile" => {
+            let profile =
+                lx_op_denoiseprofile::Params::for_image(Some(&NOISE_PROFILES), noise_camera(image));
+            p.copy_from_slice(&profile.to_history());
+        }
+        "lens" => {
+            let cut = [image.lens.find(" or "), image.lens.find(" (")]
+                .into_iter()
+                .flatten()
+                .min()
+                .filter(|&i| i > 0)
+                .unwrap_or(image.lens.len());
+            let distance = if image.focus_distance == 0.0 {
+                1000.0_f32
+            } else {
+                image.focus_distance
+            };
+            let (lens, crop, scale, target) = image.lens_match.as_ref().map_or(
+                (&image.lens[..cut], image.exif_crop_factor, 1.0_f32, 1),
+                |found| {
+                    (
+                        found.lens.as_str(),
+                        found.crop_factor,
+                        found.scale,
+                        found.target_geometry,
+                    )
+                },
+            );
+            word(p, 4, if image.monochrome { 6 } else { 7 });
+            word(p, 12, scale.to_bits());
+            word(p, 16, crop.to_bits());
+            word(p, 20, image.focal_length.to_bits());
+            word(p, 24, image.aperture.to_bits());
+            word(p, 28, distance.to_bits());
+            word(p, 32, target as u32);
+            fixed_string(&mut p[36..164], &image.model);
+            fixed_string(&mut p[164..292], lens);
+            if image.embedded_lens_correction {
+                word(p, 0, 0);
+                word(p, 324, 1);
+                word(p, 328, 1.0_f32.to_bits());
+            }
+        }
+        "crop" | "clipping" => {
+            if let Some([top, left, bottom, right]) = image.user_crop_tlbr {
+                let offset = if module.operation == "crop" { 0 } else { 4 };
+                for (i, value) in [left, top, right, bottom].into_iter().enumerate() {
+                    word(p, offset + 4 * i, value.to_bits());
+                }
+            }
+        }
+        "filmicrgb" if image.matrix_correction && workflow == Workflow::SceneReferred => {
+            let exposure = 0.7_f32 - image.exposure_bias;
+            let black = -8.0 + 0.5 * exposure;
+            let white = 4.0 + 0.8 * exposure;
+            let power =
+                ((18.45_f32 / 100.0).ln() / (-black / (white - black)).ln()).clamp(1.0, 10.0);
+            word(p, 4, black.to_bits());
+            word(p, 8, white.to_bits());
+            word(p, 48, power.to_bits());
+        }
+        "hotpixels" | "rawdenoise" => defaults.hide_enable_button = !image.raw,
+        "cacorrect" => {
+            defaults.hide_enable_button = !image.raw || image.filters == 9 || image.four_bayer
+        }
+        _ => {}
+    }
+    defaults
+}

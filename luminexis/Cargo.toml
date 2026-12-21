@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lx-core", "crates/lx-dtbridge", "crates/lx-semantic", "crates/lx-pipe", "crates/lx-app", "crates/lx-chroma", "crates/lx-mask", "crates/lx-library", "crates/lx-grade", "crates/lx-cms"]
+members = ["crates/lx-core", "crates/lx-dtbridge", "crates/lx-semantic", "crates/lx-pipe", "crates/lx-app", "crates/lx-chroma", "crates/lx-mask", "crates/lx-library", "crates/lx-grade", "crates/lx-cms", "crates/lx-history"]
 
 [workspace.package]
 version = "0.1.0"

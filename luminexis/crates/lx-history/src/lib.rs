@@ -1,0 +1,565 @@
+//! Darktable 5.6.2 history state. Operation bytes are little-endian and retain the
+//! Windows x64 ABI used by the pinned oracle. No image or sidecar writes occur here.
+
+mod defaults;
+mod legacy;
+mod order;
+mod presets;
+mod registry;
+mod xmp;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use defaults::{
+    ChromaticAdaptation, DefaultOverrides, ImageMetadata, LensMatch, WhiteBalance, resolve_defaults,
+};
+pub use order::{IopOrder, OrderVersion};
+pub use presets::{
+    FOR_HDR, FOR_LDR, FOR_MATRIX, FOR_NOT_COLOR, FOR_NOT_MONO, FOR_RAW, Preset, PresetSelection,
+    select_presets, shipped_presets, shipped_presets_for,
+};
+pub use registry::{
+    BLEND_SIZE, BLEND_VERSION, Module, ModuleDefaults, NumberKind, NumericField, modules,
+};
+pub use xmp::{ImportedHistory, ImportedRow, read_xmp};
+
+pub type Result<T> = std::result::Result<T, HistoryError>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryError {
+    UnknownModule(String),
+    MissingHistory(String),
+    UnknownNumericField { operation: String, field: String },
+    IntegerOutOfRange,
+    InvalidOrder,
+    NoAdditionalInstance(String),
+    InvalidBlob,
+    InvalidCursor,
+    UnsupportedVersion { operation: String, version: i32 },
+    InvalidXmp(String),
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for HistoryError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instance {
+    pub operation: String,
+    pub priority: i32,
+}
+
+impl Instance {
+    pub fn new(operation: impl Into<String>, priority: i32) -> Self {
+        Self {
+            operation: operation.into(),
+            priority,
+        }
+    }
+
+    pub fn base(operation: impl Into<String>) -> Self {
+        Self::new(operation, 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workflow {
+    #[default]
+    SceneReferred,
+    DisplayReferred,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub instance: Instance,
+    pub iop_order: i32,
+    pub version: i32,
+    pub enabled: bool,
+    pub params: Vec<u8>,
+    pub blend: Vec<u8>,
+    pub instance_name: String,
+    pub hand_edited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetDecision {
+    pub operation: String,
+    pub name: String,
+    pub priority: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadOptions<'a> {
+    pub workflow: Workflow,
+    pub order: Option<IopOrder>,
+    /// Additional auto-apply presets, in registration order.
+    pub presets: &'a [Preset],
+    pub include_shipped_presets: bool,
+    pub overrides: DefaultOverrides,
+    pub auto_module_names: bool,
+}
+
+impl Default for LoadOptions<'_> {
+    fn default() -> Self {
+        Self {
+            workflow: Workflow::SceneReferred,
+            order: None,
+            presets: &[],
+            include_shipped_presets: true,
+            overrides: DefaultOverrides::new(),
+            auto_module_names: true,
+        }
+    }
+}
+
+/// History rows remain in editing chronology. The pipeline consumes effective
+/// module instances in `order()` and may also need enabled no-history modules.
+#[derive(Clone, Debug)]
+pub struct History {
+    rows: Vec<HistoryRow>,
+    cursor: usize,
+    order: IopOrder,
+    image: ImageMetadata,
+    workflow: Workflow,
+    overrides: DefaultOverrides,
+    live_writes: BTreeMap<Instance, Vec<u8>>,
+    preset_decisions: Vec<PresetDecision>,
+    import_issues: Vec<HistoryError>,
+}
+
+impl History {
+    pub fn load(image: ImageMetadata, options: LoadOptions<'_>) -> Result<Self> {
+        Self::initialize(image, options, None)
+    }
+
+    pub fn load_import(
+        image: ImageMetadata,
+        options: LoadOptions<'_>,
+        imported: ImportedHistory,
+    ) -> Result<Self> {
+        Self::initialize(image, options, Some(imported))
+    }
+
+    fn initialize(
+        image: ImageMetadata,
+        options: LoadOptions<'_>,
+        imported: Option<ImportedHistory>,
+    ) -> Result<Self> {
+        let imported_cursor = imported.as_ref().map_or(0, |history| history.history_end);
+        let mut auto_apply = true;
+        let mut imported_rows = Vec::new();
+        let imported_order = imported.map(|history| {
+            auto_apply = !history.auto_presets_applied;
+            imported_rows = history.rows;
+            history.order
+        });
+        let explicit_order = options.order.or(imported_order);
+        let builtins = if auto_apply && options.include_shipped_presets {
+            shipped_presets_for(options.workflow)
+        } else {
+            &[]
+        };
+        let user_presets = if auto_apply { options.presets } else { &[] };
+        let selection = presets::select_from(
+            builtins.iter().chain(user_presets),
+            &image,
+            options.workflow,
+        );
+        let order_preset = selection.order.filter(|_| explicit_order.is_none());
+        let order = if let Some(order) = explicit_order {
+            order
+        } else if let Some(preset) = order_preset {
+            IopOrder::from_preset(&preset.params)?
+        } else {
+            IopOrder::builtin(match options.workflow {
+                Workflow::DisplayReferred => OrderVersion::Legacy,
+                _ if image.raw_prepare => OrderVersion::V50Raw,
+                _ => OrderVersion::V50Jpeg,
+            })?
+        };
+
+        let mut history = Self {
+            rows: Vec::new(),
+            cursor: 0,
+            order,
+            image,
+            workflow: options.workflow,
+            overrides: options.overrides,
+            live_writes: BTreeMap::new(),
+            preset_decisions: Vec::new(),
+            import_issues: Vec::new(),
+        };
+        if let Some(preset) = order_preset {
+            history.record_preset(preset, 0);
+        }
+        let mut seed = Vec::new();
+        let mut priorities = BTreeMap::new();
+        for (preset, priority) in selection.history.into_iter().zip(selection.priorities) {
+            let Some(module) = modules().get(preset.operation.as_str()) else {
+                continue;
+            };
+            let count = priorities.entry(preset.operation.as_str()).or_insert(0);
+            *count += 1;
+            let id = Instance::new(&preset.operation, priority);
+            seed.push((id, module, preset));
+        }
+        for (op, count) in priorities {
+            if count > 1
+                && !history
+                    .order
+                    .entries()
+                    .iter()
+                    .any(|id| id.operation == op && id.priority > 0)
+            {
+                history.order.merge_presets(op, count)?;
+            }
+        }
+        let present: BTreeSet<_> = imported_rows
+            .iter()
+            .map(|row| row.instance.operation.as_str())
+            .collect();
+        let mut mandatory = Vec::new();
+        let mut auto_on = Vec::new();
+        for id in history.order.entries() {
+            let Some(module) = modules().get(id.operation.as_str()) else {
+                continue;
+            };
+            if id.priority != 0
+                || !module.records_history()
+                || present.contains(id.operation.as_str())
+            {
+                continue;
+            }
+            if !module.baseline.enabled
+                && !history.overrides.contains_key(id)
+                && !matches!(
+                    module.operation,
+                    "rawprepare" | "demosaic" | "temperature" | "highlights" | "rotatepixels"
+                )
+            {
+                continue;
+            }
+            let defaults = history.defaults(id)?;
+            if defaults.enabled {
+                if seed.iter().any(|(preset_id, _, _)| preset_id == id) {
+                    continue;
+                }
+                let destination = if defaults.hide_enable_button {
+                    &mut mandatory
+                } else {
+                    &mut auto_on
+                };
+                let mut row = history.default_row(id.clone(), defaults, true)?;
+                if id.operation == "flip" && row.params == (-1_i32).to_le_bytes() {
+                    row.instance_name = "_builtin_auto".into();
+                }
+                destination.push(row);
+            }
+        }
+        history.rows.extend(mandatory);
+        history.rows.extend(auto_on);
+        for (order_id, module, preset) in seed {
+            let mut id = order_id.clone();
+            if !module.allows_multiple_instances() {
+                id.priority = 0;
+            }
+            let Some(iop_order) = history.order.position(&order_id) else {
+                continue;
+            };
+            let name = if preset.hand_edited
+                || (options.auto_module_names && !preset.instance_name.is_empty())
+            {
+                preset.instance_name.clone()
+            } else if options.auto_module_names {
+                preset.name.clone()
+            } else {
+                order_id.priority.to_string()
+            };
+            history.record_preset(preset, order_id.priority);
+            history.push_loaded(
+                ImportedRow {
+                    instance: id,
+                    version: preset.version,
+                    enabled: preset.enabled,
+                    params: preset.params.clone(),
+                    blend_version: preset.blend_version,
+                    blend: preset.blend.clone(),
+                    instance_name: name,
+                    hand_edited: preset.hand_edited,
+                },
+                iop_order,
+            )?;
+        }
+        history.cursor = history.rows.len();
+        for (index, input) in imported_rows.into_iter().enumerate() {
+            let Some(iop_order) = history.order.position(&input.instance) else {
+                history
+                    .import_issues
+                    .push(HistoryError::UnknownModule(input.instance.operation));
+                continue;
+            };
+            let old_len = history.rows.len();
+            history.push_loaded(input, iop_order)?;
+            if index < imported_cursor {
+                history.cursor += history.rows.len() - old_len;
+            }
+        }
+        Ok(history)
+    }
+
+    fn record_preset(&mut self, preset: &Preset, priority: i32) {
+        self.preset_decisions.push(PresetDecision {
+            operation: preset.operation.clone(),
+            name: preset.name.clone(),
+            priority,
+        });
+    }
+
+    fn push_loaded(&mut self, mut input: ImportedRow, iop_order: i32) -> Result<()> {
+        let Some(module) = modules().get(input.instance.operation.as_str()) else {
+            self.import_issues
+                .push(HistoryError::UnknownModule(input.instance.operation));
+            return Ok(());
+        };
+        if !module.records_history() {
+            return Ok(());
+        }
+        if !module.allows_multiple_instances() {
+            input.instance.priority = 0;
+        }
+        let defaults = self.defaults(&input.instance)?;
+        let mut enabled = input.enabled || (defaults.enabled && defaults.hide_enable_button);
+        let params = match legacy::migrate(module, &input, &defaults, &self.image) {
+            Ok(params) => params,
+            Err(error) => {
+                self.import_issues.push(error);
+                return Ok(());
+            }
+        };
+        let params = if module.operation == "flip" && input.version == 1 && !input.enabled {
+            enabled = true;
+            defaults.params
+        } else {
+            params
+        };
+        let blend = if input.blend_version == BLEND_VERSION && input.blend.len() == BLEND_SIZE {
+            input.blend
+        } else {
+            if input.blend.len() > 1 {
+                self.import_issues.push(HistoryError::UnsupportedVersion {
+                    operation: "blend".into(),
+                    version: input.blend_version,
+                });
+            }
+            defaults.blend
+        };
+        self.rows.push(HistoryRow {
+            instance: input.instance,
+            iop_order,
+            version: module.version,
+            enabled,
+            params,
+            blend,
+            instance_name: input.instance_name,
+            hand_edited: input.hand_edited,
+        });
+        Ok(())
+    }
+
+    pub fn rows(&self) -> &[HistoryRow] {
+        &self.rows
+    }
+    pub fn active_rows(&self) -> &[HistoryRow] {
+        &self.rows[..self.cursor]
+    }
+    pub fn order(&self) -> &IopOrder {
+        &self.order
+    }
+    pub fn preset_decisions(&self) -> &[PresetDecision] {
+        &self.preset_decisions
+    }
+    pub fn import_issues(&self) -> &[HistoryError] {
+        &self.import_issues
+    }
+
+    pub fn defaults(&self, id: &Instance) -> Result<ModuleDefaults> {
+        resolve_defaults(id, &self.image, self.workflow, &self.overrides)
+    }
+
+    /// Whether the active Color Calibration default still needs the native camera service.
+    pub fn needs_camera_adaptation(&self) -> bool {
+        self.image.matrix_correction
+            && !self.image.monochrome
+            && self.image.chromatic_adaptation.is_none()
+            && !self
+                .overrides
+                .contains_key(&Instance::base("channelmixerrgb"))
+    }
+
+    pub fn set_cursor(&mut self, cursor: usize) -> Result<()> {
+        if cursor > self.rows.len() {
+            return Err(HistoryError::InvalidCursor);
+        }
+        self.cursor = cursor;
+        self.live_writes.clear();
+        Ok(())
+    }
+
+    pub fn effective(&self, id: &Instance) -> Result<ModuleDefaults> {
+        let mut state = self.defaults(id)?;
+        if let Some(row) = self
+            .active_rows()
+            .iter()
+            .rev()
+            .find(|row| &row.instance == id)
+        {
+            state.enabled = row.enabled;
+            state.params.clone_from(&row.params);
+            state.blend.clone_from(&row.blend);
+        }
+        if let Some(params) = self.live_writes.get(id) {
+            state.params.clone_from(params);
+        }
+        Ok(state)
+    }
+
+    /// Bridge-compatible add. Existing active history for this operation is a no-op.
+    pub fn add_module(&mut self, operation: &str) -> Result<()> {
+        if self
+            .active_rows()
+            .iter()
+            .any(|row| row.instance.operation == operation)
+        {
+            return Ok(());
+        }
+        let id = Instance::base(operation);
+        let defaults = self.defaults(&id)?;
+        let row = self.default_row(id, defaults, true)?;
+        self.append(row);
+        Ok(())
+    }
+
+    /// Add a named instance and insert its stage before the highest-priority existing instance.
+    pub fn add_instance(&mut self, operation: &str, name: String) -> Result<Instance> {
+        let module = modules()
+            .get(operation)
+            .ok_or_else(|| HistoryError::UnknownModule(operation.into()))?;
+        if !module.allows_multiple_instances() {
+            return Err(HistoryError::NoAdditionalInstance(operation.into()));
+        }
+        let priority = self
+            .order
+            .entries()
+            .iter()
+            .filter(|id| id.operation == operation)
+            .map(|id| id.priority)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(HistoryError::InvalidOrder)?;
+        let id = Instance::new(operation, priority);
+        let defaults = self.defaults(&id)?;
+        self.order.insert_instance(id.clone())?;
+        for row in &mut self.rows {
+            if let Some(position) = self.order.position(&row.instance) {
+                row.iop_order = position;
+            }
+        }
+        let mut row = self.default_row(id.clone(), defaults, true)?;
+        row.hand_edited = !name.is_empty();
+        row.instance_name = name;
+        self.append(row);
+        Ok(id)
+    }
+
+    fn default_row(
+        &self,
+        instance: Instance,
+        defaults: ModuleDefaults,
+        enabled: bool,
+    ) -> Result<HistoryRow> {
+        let version = modules()[instance.operation.as_str()].version;
+        let iop_order = self
+            .order
+            .position(&instance)
+            .ok_or(HistoryError::InvalidOrder)?;
+        Ok(HistoryRow {
+            instance,
+            iop_order,
+            version,
+            enabled,
+            params: defaults.params,
+            blend: defaults.blend,
+            instance_name: String::new(),
+            hand_edited: false,
+        })
+    }
+
+    fn append(&mut self, row: HistoryRow) {
+        self.rows.truncate(self.cursor);
+        self.live_writes.remove(&row.instance);
+        self.rows.push(row);
+        self.cursor = self.rows.len();
+    }
+
+    /// Toggle all active rows for the operation, including other instances.
+    pub fn set_enabled(&mut self, operation: &str, enabled: bool) -> Result<()> {
+        let mut found = false;
+        for row in &mut self.rows[..self.cursor] {
+            if row.instance.operation == operation {
+                row.enabled = enabled;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(HistoryError::MissingHistory(operation.into()))
+        }
+    }
+
+    fn active_index(&self, operation: &str) -> Result<usize> {
+        let matching = self
+            .active_rows()
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, row)| row.instance.operation == operation);
+        matching
+            .clone()
+            .find(|(_, row)| row.enabled)
+            .or_else(|| matching.into_iter().next())
+            .map(|(index, _)| index)
+            .ok_or_else(|| HistoryError::MissingHistory(operation.into()))
+    }
+
+    fn field(operation: &str, field: &str) -> Result<NumericField> {
+        modules()[operation]
+            .numeric_field(field)
+            .ok_or_else(|| HistoryError::UnknownNumericField {
+                operation: operation.into(),
+                field: field.into(),
+            })
+    }
+
+    pub fn get_param(&self, operation: &str, field: &str) -> Result<f64> {
+        let row = &self.rows[self.active_index(operation)?];
+        Ok(Self::field(operation, field)?.read(&row.params))
+    }
+
+    pub fn set_param(&mut self, operation: &str, field: &str, value: f64) -> Result<()> {
+        let index = self.active_index(operation)?;
+        let field = Self::field(operation, field)?;
+        let id = self.rows[index].instance.clone();
+        let mut live = self.effective(&id)?.params;
+        field.write(&mut live, value)?;
+        field.write(&mut self.rows[index].params, value)?;
+        self.live_writes.insert(id, live);
+        Ok(())
+    }
+}

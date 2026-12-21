@@ -1,0 +1,14 @@
+[package]
+name = "lx-history"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native settings, history and read-only darktable sidecar import"
+
+[dependencies]
+base64 = "0.23.1"
+flate2 = "1.1.11"
+lx-op-denoiseprofile = { path = "../../../ports/lx-op-denoiseprofile" }
+regex = "1.13.2"
+roxmltree = "0.21.3"

@@ -68,3 +68,5 @@ P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and int
   All four decode in darktable 5.6.2.
 
 - libjpeg-turbo 3.2.1 (IJG and Modified BSD terms for the ported modules), with MSYS2 3.2.1-1 compatibility patches. Rust translations in ports/lx-jpeg retain attribution and upstream license files. The IJG-derived code is based in part on the work of the Independent JPEG Group.
+
+- P7-01 `lx-history` derives settings, ordering, XMP import and parameter migrations from darktable 5.6.2 (GPL-3.0-or-later). Its text data includes operation order tables from `common/iop_order.c`, settings ABI and presets captured from the shipped Windows build, Base Curve patterns from `iop/basecurve.c`, and fallback white balance values from `data/wb_presets.json`. Profiled denoise reuses the native port's pinned `noiseprofiles.json`. The isolated oracle executable and photo captures are local verification artifacts.
