@@ -1,0 +1,173 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { Pill } from "shell.slint";
+
+export global MapState {
+    in-out property <image> frame;
+    in-out property <image> drag-preview;
+    in-out property <bool> drag-preview-ready;
+    in-out property <float> stage-width;
+    in-out property <float> stage-height;
+    in-out property <string> scale-label: "Globe";
+    in-out property <string> selected-label;
+    in-out property <int> selected-count;
+    in-out property <int> match-count;
+    in-out property <bool> location-filter;
+    in-out property <bool> street-opt-in;
+    in-out property <string> coordinate;
+    in-out property <string> message;
+    in-out property <string> data-message;
+    in-out property <[string]> places;
+    in-out property <int> place-index: -1;
+    in-out property <int> frame-id;
+    callback open();
+    callback close(int);
+    callback pan(float, float);
+    callback zoom(float, float, float);
+    callback reset();
+    callback pick(float, float);
+    callback clear();
+    callback drop-photos(float, float);
+    callback set-coordinate(string);
+    callback remove-location();
+    callback find-place(string);
+    callback preview-place(int);
+    callback apply-place();
+    callback apply-track(string, string);
+    callback toggle-streets();
+}
+
+export component MapSpace inherits Rectangle {
+    background: Tokens.bg-app;
+    in property <length> panel-width;
+    header := Rectangle {
+        x: 0px; y: 0px; height: 52px; width: parent.width;
+        background: Tokens.bg-bar;
+        HorizontalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding-left: 16px; padding-right: 16px; spacing: 8px; alignment: start;
+            Pill { label: "Library"; activated => { MapState.close(0); } }
+            Pill { label: "Develop"; activated => { MapState.close(1); } }
+            Pill { label: "Map"; selected: true; enabled: false; }
+            if MapState.location-filter: Pill {
+                label: "Location · " + MapState.match-count + " photos ×";
+                activated => { MapState.clear(); }
+            }
+        }
+    }
+    stage := Rectangle {
+        x: 0px; y: header.height;
+        width: parent.width - root.panel-width; height: parent.height - self.y;
+        clip: true;
+        background: #101c29;
+        Image { width: parent.width; height: parent.height; source: MapState.frame; image-fit: fill; }
+        touch := TouchArea {
+            mouse-cursor: self.pressed ? grabbing : grab;
+            property <length> last-x;
+            property <length> last-y;
+            property <bool> dragged;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    self.last-x = self.mouse-x; self.last-y = self.mouse-y; self.dragged = false;
+                }
+                if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && !self.dragged {
+                    MapState.pick(self.mouse-x / 1px, self.mouse-y / 1px);
+                }
+            }
+            moved => {
+                if self.pressed && (self.dragged || abs(self.mouse-x - self.last-x) + abs(self.mouse-y - self.last-y) > 4px) {
+                    MapState.pan((self.mouse-x - self.last-x) / 1px, (self.mouse-y - self.last-y) / 1px);
+                    self.last-x = self.mouse-x; self.last-y = self.mouse-y; self.dragged = true;
+                }
+            }
+            scroll-event(e) => {
+                MapState.zoom(clamp(e.delta-y / 120px, -1.2, 1.2), self.mouse-x / 1px, self.mouse-y / 1px);
+                return accept;
+            }
+        }
+        Rectangle {
+            x: 16px; y: 16px; width: 136px; height: 44px;
+            background: #17212bdd; border-radius: 6px; border-width: 1px; border-color: #526675;
+            Text { x: 12px; text: MapState.scale-label; color: Tokens.text; font-size: 15px; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            x: 16px; y: parent.height - 49px; width: self.preferred-width; height: 36px; spacing: 6px;
+            Pill { label: "−"; activated => { MapState.zoom(-0.5, stage.width / 2px, stage.height / 2px); } }
+            Pill { label: "+"; activated => { MapState.zoom(0.5, stage.width / 2px, stage.height / 2px); } }
+            Pill { label: "Reset view"; activated => { MapState.reset(); } }
+        }
+        Text {
+            x: parent.width - self.width - 16px; y: parent.height - 30px;
+            text: "Made with Natural Earth"; font-size: 11px; color: #b1c5cf;
+        }
+    }
+    panel := Rectangle {
+        x: stage.width; y: stage.y; width: root.panel-width; height: stage.height;
+        background: Tokens.bg-raised; border-width: 1px; border-color: Tokens.border;
+        tray := Rectangle {
+            x: 16px; y: 16px; width: parent.width - 32px; height: 68px;
+            border-radius: 5px; border-width: 1px; background: Tokens.bg-app;
+            border-color: tray-touch.pressed ? Tokens.focus : Tokens.border;
+            if MapState.drag-preview-ready: Image {
+                x: 6px; y: 6px; width: 65px; height: parent.height - 12px;
+                source: MapState.drag-preview; image-fit: cover;
+            }
+            Text {
+                x: MapState.drag-preview-ready ? 80px : 10px; y: 9px; width: parent.width - self.x - 8px;
+                text: MapState.selected-label; color: Tokens.text; font-size: 13px; overflow: elide;
+            }
+            Text {
+                x: MapState.drag-preview-ready ? 80px : 10px; y: 32px; width: parent.width - self.x - 8px;
+                text: MapState.selected-count > 0 ? "Drag onto the map" : "Select photos in Library or on the map";
+                color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+            }
+            tray-touch := TouchArea {
+                enabled: MapState.selected-count > 0;
+                mouse-cursor: self.pressed ? grabbing : grab;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                        MapState.drop-photos((panel.x + tray.x + self.mouse-x) / 1px, (tray.y + self.mouse-y) / 1px);
+                    }
+                }
+            }
+        }
+        ScrollView {
+            x: 0px; y: 90px; width: parent.width; height: parent.height - self.y;
+            VerticalLayout {
+                width: parent.width; padding: 16px; spacing: 9px; alignment: start;
+                Text { text: "Find a place"; color: Tokens.text; font-weight: 600; }
+                LineEdit { height: 32px; placeholder-text: "City, region, or country"; edited(text) => { MapState.find-place(text); } }
+                for name[i] in MapState.places: Pill {
+                    label: name; selected: MapState.place-index == i;
+                    activated => { MapState.preview-place(i); }
+                }
+                Pill { label: "Assign place"; enabled: MapState.selected-count > 0 && MapState.place-index >= 0; activated => { MapState.apply-place(); } }
+                Rectangle { height: 1px; background: Tokens.border; }
+                Text { text: "Coordinates"; color: Tokens.text; font-weight: 600; }
+                coordinates := LineEdit { height: 32px; placeholder-text: "Latitude, longitude"; text <=> MapState.coordinate; accepted(text) => { MapState.set-coordinate(text); } }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Pill { label: "Save"; enabled: MapState.selected-count > 0; activated => { MapState.set-coordinate(coordinates.text); } }
+                    Pill { label: "Remove GPS"; enabled: MapState.selected-count > 0; activated => { MapState.remove-location(); } }
+                }
+                Rectangle { height: 1px; background: Tokens.border; }
+                Text { text: "Match a GPX track"; color: Tokens.text; font-weight: 600; }
+                track := LineEdit { height: 32px; placeholder-text: "Local GPX file path"; }
+                offset := LineEdit { height: 32px; placeholder-text: "Camera UTC offset (±HH:MM)"; }
+                Text { text: "For photos without a time zone. Matches within track segments up to 5 minutes apart."; color: Tokens.text-dim; wrap: word-wrap; font-size: 11px; }
+                Pill { label: "Match selected photos"; enabled: track.text != "" && MapState.selected-count > 0; activated => { MapState.apply-track(track.text, offset.text); } }
+                Rectangle { height: 1px; background: Tokens.border; }
+                Pill {
+                    label: MapState.street-opt-in ? "Street tiles enabled" : "Enable street tiles";
+                    selected: MapState.street-opt-in; activated => { MapState.toggle-streets(); }
+                }
+                Text {
+                    text: "Street tiles share the viewed area with the tile provider. No provider is configured.";
+                    color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+                }
+                Text { text: MapState.message; color: Tokens.focus; font-size: 12px; wrap: word-wrap; }
+                if MapState.data-message != "": Text { text: MapState.data-message; color: Tokens.text-dim; font-size: 11px; wrap: word-wrap; }
+            }
+        }
+    }
+}

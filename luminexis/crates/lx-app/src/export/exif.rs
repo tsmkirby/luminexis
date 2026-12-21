@@ -67,12 +67,27 @@ impl Exif {
         w: u32,
         h: u32,
     ) -> Option<Self> {
-        let (mut reader, root) = Tiff::open(path)?;
-        let mut image = reader.ifd(root, image_tag)?;
-        let mut photo = reader.sub_ifd(&mut image, PHOTO, photo_tag);
-        let mut gps = Ifd::new();
-        if !settings.strip_gps {
-            gps = reader.sub_ifd(&mut image, GPS, |tag| tag <= 0x001f);
+        let source = Tiff::open(path).and_then(|(mut reader, root)| {
+            let mut image = reader.ifd(root, image_tag)?;
+            let photo = reader.sub_ifd(&mut image, PHOTO, photo_tag);
+            let gps = if !settings.strip_gps && !metadata.gps_override {
+                reader.sub_ifd(&mut image, GPS, |tag| tag <= 0x001f)
+            } else {
+                Ifd::new()
+            };
+            Some((image, photo, gps))
+        });
+        let (mut image, mut photo, mut gps) = source.unwrap_or_default();
+        if metadata.gps_override && !settings.strip_gps {
+            if let Some((lat, lon)) = metadata.gps.and_then(|(lat, lon)| {
+                lx_library::Coordinate::new(lat, lon).map(|point| (point.latitude(), point.longitude()))
+            }) {
+                gps.insert(0, Value { kind: 1, bytes: vec![2, 3, 0, 0] });
+                gps.insert(1, ascii(if lat < 0. { "S" } else { "N" }));
+                gps.insert(2, gps_angle(lat));
+                gps.insert(3, ascii(if lon < 0. { "W" } else { "E" }));
+                gps.insert(4, gps_angle(lon));
+            }
         }
         image.remove(&GPS);
         if image.is_empty() && photo.is_empty() && gps.is_empty() {
@@ -362,6 +377,18 @@ fn swap_words(bytes: &mut [u8], word: usize, order: Order) {
         bytes
             .chunks_exact_mut(word)
             .for_each(|chunk| chunk.reverse());
+    }
+}
+
+fn gps_angle(angle: f64) -> Value {
+    let total = (angle.abs() * 3_600_000_000.).round() as u64;
+    let degrees = (total / 3_600_000_000) as u32;
+    let minutes = (total % 3_600_000_000 / 60_000_000) as u32;
+    let seconds = (total % 60_000_000) as u32;
+    Value {
+        kind: 5,
+        bytes: [degrees, 1, minutes, 1, seconds, 1_000_000]
+            .into_iter().flat_map(u32::to_ne_bytes).collect(),
     }
 }
 

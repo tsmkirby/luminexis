@@ -5,6 +5,7 @@ mod color;
 mod harmony;
 mod export;
 mod loupe;
+mod map;
 mod menu;
 pub(crate) mod library;
 mod photo_controls;
@@ -83,6 +84,7 @@ pub struct Controller {
     offscreen: bool,
     export: RefCell<export::ExportController>,
     color: RefCell<color::Workspace>,
+    map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     inner: RefCell<Inner>,
@@ -279,6 +281,7 @@ impl Controller {
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             color: RefCell::default(),
+            map: RefCell::default(),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
                 history: None,
@@ -391,6 +394,7 @@ impl Controller {
         self.wire_harmony(ui);
         self.wire_color(ui);
         self.wire_library(ui);
+        self.wire_map(ui);
         self.wire_menu(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
@@ -987,6 +991,7 @@ impl Controller {
     pub fn pump(&self) -> bool {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
+        any |= self.pump_map();
         any |= self.pump_export();
         if self.is_loaded() { self.update_fit(); }
         if self.ui.upgrade().is_some_and(|ui| ui.get_split_active() || ui.get_before_view()) {

@@ -118,7 +118,39 @@ fn migrates_v1_catalogue() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
+}
+
+#[test]
+fn gps_edits_survive_import_and_filter_cache_is_updated() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut catalogue = Catalogue::open(temp.path()).unwrap();
+    let west = Coordinate::new(50., -123.).unwrap();
+    let east = Coordinate::new(48., 140.).unwrap();
+    let mut photo = record(1);
+    photo.metadata.gps = Some(west);
+    let ids = catalogue.import_records(Path::new("synthetic"), &[photo.clone(), record(2)]).unwrap();
+    let id = ids[0];
+    let west_chip = MapCell::at(12, west).chip();
+    let east_chip = MapCell::at(12, east).chip();
+    assert_eq!(Chip::parse(&west_chip.term()).unwrap(), [west_chip.clone()]);
+    assert!(Chip::parse("location:99/0/0").is_err());
+    let mut index = FilterIndex::load(&catalogue).unwrap();
+    assert_eq!(index.matching(std::slice::from_ref(&west_chip)).unwrap(), [id]);
+    assert!(catalogue.set_locations(&[(id, Some(east)), (-999, Some(east))]).is_err());
+    assert_eq!(catalogue.photo(id).unwrap().unwrap().file.metadata.gps, Some(west));
+    catalogue.set_locations(&[(id, Some(east))]).unwrap();
+    index.update_location(id, Some(east));
+    assert!(index.matching(&[west_chip]).unwrap().is_empty());
+    assert_eq!(index.matching(std::slice::from_ref(&east_chip)).unwrap(), [id]);
+    catalogue.import_records(Path::new("synthetic"), &[photo.clone()]).unwrap();
+    assert_eq!(catalogue.photo(id).unwrap().unwrap().file.metadata.gps, Some(east));
+    catalogue.set_locations(&[(id, None)]).unwrap();
+    catalogue.import_records(Path::new("synthetic"), &[photo]).unwrap();
+    let reread = catalogue.photo(id).unwrap().unwrap();
+    assert!(reread.gps_override);
+    assert_eq!(reread.file.metadata.gps, None);
+    assert!(FilterIndex::load(&catalogue).unwrap().matching(&[east_chip]).unwrap().is_empty());
 }
 
 #[test]
@@ -150,6 +182,10 @@ fn camera_and_lens_are_stored_as_text() {
         DROP TRIGGER photos_metadata_text_update;
         DROP TABLE edit_heads;
         DROP TABLE edit_steps;
+        ALTER TABLE photos DROP COLUMN latitude;
+        ALTER TABLE photos DROP COLUMN longitude;
+        ALTER TABLE photos DROP COLUMN gps_override;
+        ALTER TABLE photos DROP COLUMN gps_read;
         PRAGMA user_version=2;
         UPDATE photos SET camera=X'4E696B6F6EFF',lens=X'3530206D6D';",
     )

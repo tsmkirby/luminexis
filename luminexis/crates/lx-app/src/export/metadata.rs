@@ -13,6 +13,7 @@ pub struct Metadata {
     pub copyright: String,
     pub contact: String,
     pub gps: Option<(f64, f64)>,
+    pub gps_override: bool,
     pub people: Vec<String>,
 }
 
@@ -34,6 +35,8 @@ impl Metadata {
             creator: preferences.creator.clone(),
             copyright: preferences.copyright.clone(),
             contact: preferences.contact.clone(),
+            gps: photo.file.metadata.gps.map(|gps| (gps.latitude(), gps.longitude())),
+            gps_override: photo.gps_override,
             ..Self::default()
         })
     }
