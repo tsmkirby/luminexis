@@ -240,6 +240,8 @@ impl GpuPipe {
     }
     /// Enable profiled denoise on camera RGB after demosaic and before lens
     /// correction. Pass None to disable the stage.
+    /// Configure profiled denoise for the native mosaic. A Bayer preview supplies
+    /// the active ROI extent and scale at render time.
     pub fn set_native_denoiseprofile(
         &mut self,
         setup: Option<(lx_op_denoiseprofile::Committed, lx_op_denoiseprofile::Geometry)>,
@@ -271,6 +273,8 @@ impl GpuPipe {
         &mut self,
         rgba: wgpu::Buffer,
         native: &NativeInput,
+        extent: [u32; 2],
+        scale: f32,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<wgpu::Buffer, GpuError> {
         let Some(stage) = &native.denoiseprofile else {
@@ -290,8 +294,14 @@ impl GpuPipe {
                 }),
             });
         }
+        let geometry = lx_op_denoiseprofile::Geometry {
+            width: extent[0] as usize,
+            height: extent[1] as usize,
+            roi_scale: native.bayer_preview.map_or(stage.geometry.roi_scale, |_| scale),
+            ..stage.geometry
+        };
         let encoded = stage.kernel.encode(
-            device, &mut encoder, &stage.settings, stage.geometry, &rgba, &output,
+            device, &mut encoder, &stage.settings, geometry, &rgba, &output,
         );
         if let Err(error) = encoded {
             self.pool.recycle(rgba, size, IMAGE);
@@ -431,7 +441,7 @@ impl GpuPipe {
         }
         let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
-        let rgba = self.run_native_denoiseprofile(rgba, native, &mut times)?;
+        let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
         let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use bytemuck::{Pod, Zeroable};
 use lx_op_denoiseprofile::{
-    Committed, Geometry,
+    BANDS, Committed, Geometry,
     gpu::{Filter, prepare},
 };
 use wgpu::util::DeviceExt;
@@ -28,30 +28,43 @@ struct Params {
     center_norm: f32,
     sharpness: f32,
     add_residual: u32,
-    padding: [u32; 2],
+    chunks: u32,
+    pixel_count: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BandParams {
-    adjustment: [f32; 4],
+    adjustment: [f32; 3],
+    inv_count: f32,
     variance: f32,
     inv_variance: f32,
     band: u32,
-    partials: u32,
+    slot: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BandBatch {
+    entries: [BandParams; BANDS],
+    count: u32,
+    padding: [u32; 3],
 }
 
 /// Offscreen profiled denoise on packed linear camera RGBA storage buffers.
 /// Process after demosaic and before camera-to-working-space color conversion.
 pub struct DenoiseProfile {
+    power_tables: Option<wgpu::Buffer>,
     copy: wgpu::ComputePipeline,
     forward: wgpu::ComputePipeline,
     inverse: wgpu::ComputePipeline,
     nlm: wgpu::ComputePipeline,
     decompose: wgpu::ComputePipeline,
-    partial_sums: wgpu::ComputePipeline,
-    threshold: wgpu::ComputePipeline,
     accumulate: wgpu::ComputePipeline,
+    estimate_chunks: wgpu::ComputePipeline,
+    estimate_prefixes: wgpu::ComputePipeline,
+    round_chunks: wgpu::ComputePipeline,
+    ordered_threshold: wgpu::ComputePipeline,
 }
 
 impl DenoiseProfile {
@@ -60,12 +73,32 @@ impl DenoiseProfile {
 fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
     return pow(base, power);
 }";
-        let pow = if device.features().contains(wgpu::Features::SHADER_F64) {
+        let power_tables = device
+            .features()
+            .contains(wgpu::Features::SHADER_F64)
+            .then(|| {
+                let mut tables = Vec::with_capacity(257 * 2 + 64);
+                for i in 0..=256 {
+                    let f = 1.0 + f64::from(i) / 256.0;
+                    tables.extend([2.0 / f, f.ln()]);
+                }
+                tables.extend((0..64).map(|i| (f64::from(i) / 64.0).exp2()));
+                upload(
+                    device,
+                    bytemuck::cast_slice(&tables),
+                    wgpu::BufferUsages::STORAGE,
+                )
+            });
+        let pow = if power_tables.is_some() {
             include_str!("denoiseprofile_pow.wgsl")
         } else {
             DEFAULT_POW
         };
-        let source = format!("{}\n{pow}", include_str!("denoiseprofile.wgsl"));
+        let source = format!(
+            "{}\n{}\n{pow}",
+            include_str!("denoiseprofile.wgsl"),
+            include_str!("denoiseprofile_stats.wgsl"),
+        );
         let source = source.as_str();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("profiled denoise"),
@@ -74,7 +107,13 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
         let pipeline = |entry, bindings: &[u32]| {
             let bindings: Vec<_> = std::iter::once(0)
                 .chain(bindings.iter().copied())
-                .map(|binding| (binding, matches!(binding, 1 | 4 | 5)))
+                .chain(
+                    power_tables
+                        .as_ref()
+                        .filter(|_| matches!(entry, "forward" | "inverse" | "nlm"))
+                        .map(|_| 8),
+                )
+                .map(|binding| (binding, matches!(binding, 1 | 4 | 5 | 8)))
                 .collect();
             let entries: Vec<_> = bindings
                 .iter()
@@ -126,14 +165,17 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             })
         };
         Self {
+            power_tables: power_tables.clone(),
             copy: pipeline("copy_pixels", &[1, 2]),
             forward: pipeline("forward", &[1, 2]),
             inverse: pipeline("inverse", &[1, 2, 4]),
             nlm: pipeline("nlm", &[1, 2, 5]),
             decompose: pipeline("decompose", &[1, 2, 3, 6]),
-            partial_sums: pipeline("partial_sums", &[3, 6, 7]),
-            threshold: pipeline("threshold", &[6, 7]),
             accumulate: pipeline("accumulate", &[2, 3, 6, 7]),
+            estimate_chunks: pipeline("estimate_chunks", &[3, 6, 7]),
+            estimate_prefixes: pipeline("estimate_prefixes", &[6, 7]),
+            round_chunks: pipeline("round_chunks", &[3, 6, 7]),
+            ordered_threshold: pipeline("ordered_threshold", &[3, 6, 7]),
         }
     }
 
@@ -162,7 +204,7 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             GpuError::Message("profiled denoise pixel count exceeds device limits".into())
         })?;
         let size = u64::from(count) * 16;
-        let dispatch = [width.div_ceil(8), height.div_ceil(8)];
+        let dispatch = [width.div_ceil(8), height.div_ceil(8), 1];
         if dispatch
             .into_iter()
             .any(|groups| groups > limits.max_compute_workgroups_per_dimension)
@@ -178,6 +220,8 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
         let (filter, vst) = prepare(settings, geometry);
         let mut params = Params {
             extent: [width, height],
+            chunks: count.div_ceil(512),
+            pixel_count: count,
             kind: vst.kind,
             exponent: vst.exponent,
             inverse_exponent: vst.inverse_exponent,
@@ -215,10 +259,11 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             bytemuck::bytes_of(&params),
             wgpu::BufferUsages::UNIFORM,
         );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         if matches!(filter, Filter::Copy) {
             compute(
                 device,
-                encoder,
+                &mut pass,
                 &self.copy,
                 &uniform,
                 &[(1, input), (2, output)],
@@ -227,13 +272,17 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             return Ok(());
         }
 
+        let power = self.power_tables.as_ref().map(|table| (8, table));
         let first = storage(device, size);
+        let mut bindings = Vec::with_capacity(4);
+        bindings.extend([(1, input), (2, &first)]);
+        bindings.extend(power);
         compute(
             device,
-            encoder,
+            &mut pass,
             &self.forward,
             &uniform,
-            &[(1, input), (2, &first)],
+            &bindings,
             dispatch,
         );
         match filter {
@@ -243,61 +292,102 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                     bytemuck::cast_slice(&offsets),
                     wgpu::BufferUsages::STORAGE,
                 );
-                compute(
-                    device,
-                    encoder,
-                    &self.nlm,
-                    &uniform,
-                    &[(1, &first), (2, output), (5, &shifts)],
-                    dispatch,
-                );
+                bindings.clear();
+                bindings.extend([(1, &first), (2, output), (5, &shifts)]);
+                bindings.extend(power);
+                compute(device, &mut pass, &self.nlm, &uniform, &bindings, dispatch);
             }
             Filter::Wavelets(bands) => {
                 let second = storage(device, size);
-                let detail = storage(device, size);
                 let denoised = storage(device, size);
-                let partials = count.div_ceil(128).min(1024);
-                let statistics = storage(device, u64::from(partials + 1) * 16);
+                // Small previews can keep all the detail planes resident and
+                // run the ordered variance passes for several levels together.
+                const DETAIL_BUDGET: u64 = 160 << 20;
+                let batch_size =
+                    (DETAIL_BUDGET.min(u64::from(limits.max_storage_buffer_binding_size)) / size)
+                        .max(1)
+                        .min(bands.len() as u64) as usize;
+                let detail = storage(device, size * batch_size as u64);
+                let chunks = params.chunks;
+                let statistics =
+                    storage(device, (u64::from(chunks) * 7 + 3) * 16 * batch_size as u64);
+                let inv_count = 1.0 / (count as f32 - 1.0);
                 let (mut current, mut coarse) = (&first, &second);
-                for (band, constants) in bands.into_iter().enumerate() {
+                for (batch_index, levels) in bands.chunks(batch_size).enumerate() {
+                    let mut constants = BandBatch {
+                        count: levels.len() as u32,
+                        ..BandBatch::zeroed()
+                    };
+                    for (slot, level) in levels.iter().enumerate() {
+                        let band = BandParams {
+                            adjustment: level.adjustment[..3].try_into().unwrap(),
+                            inv_count,
+                            variance: level.variance,
+                            inv_variance: level.inv_variance,
+                            band: (batch_index * batch_size + slot) as u32,
+                            slot: slot as u32,
+                        };
+                        constants.entries[slot] = band;
+                        let mut single = BandBatch::zeroed();
+                        single.entries[0] = band;
+                        let band_uniform = upload(
+                            device,
+                            bytemuck::bytes_of(&single),
+                            wgpu::BufferUsages::UNIFORM,
+                        );
+                        compute(
+                            device,
+                            &mut pass,
+                            &self.decompose,
+                            &uniform,
+                            &[(1, current), (2, coarse), (3, &detail), (6, &band_uniform)],
+                            dispatch,
+                        );
+                        std::mem::swap(&mut current, &mut coarse);
+                    }
                     let band_uniform = upload(
                         device,
-                        bytemuck::bytes_of(&BandParams {
-                            adjustment: constants.adjustment,
-                            variance: constants.variance,
-                            inv_variance: constants.inv_variance,
-                            band: band as u32,
-                            partials,
-                        }),
+                        bytemuck::bytes_of(&constants),
                         wgpu::BufferUsages::UNIFORM,
                     );
+                    let bindings = [(3, &detail), (6, &band_uniform), (7, &statistics)];
+                    let depth = levels.len() as u32;
+                    let chunk_dispatch = [chunks.min(32768), chunks.div_ceil(32768), depth];
                     compute(
                         device,
-                        encoder,
-                        &self.decompose,
+                        &mut pass,
+                        &self.estimate_chunks,
                         &uniform,
-                        &[(1, current), (2, coarse), (3, &detail), (6, &band_uniform)],
-                        dispatch,
+                        &bindings,
+                        chunk_dispatch,
                     );
                     compute(
                         device,
-                        encoder,
-                        &self.partial_sums,
-                        &uniform,
-                        &[(3, &detail), (6, &band_uniform), (7, &statistics)],
-                        [partials, 1],
-                    );
-                    compute(
-                        device,
-                        encoder,
-                        &self.threshold,
+                        &mut pass,
+                        &self.estimate_prefixes,
                         &uniform,
                         &[(6, &band_uniform), (7, &statistics)],
-                        [1, 1],
+                        [1, 1, depth],
                     );
                     compute(
                         device,
-                        encoder,
+                        &mut pass,
+                        &self.round_chunks,
+                        &uniform,
+                        &bindings,
+                        chunk_dispatch,
+                    );
+                    compute(
+                        device,
+                        &mut pass,
+                        &self.ordered_threshold,
+                        &uniform,
+                        &bindings,
+                        [3, 1, depth],
+                    );
+                    compute(
+                        device,
+                        &mut pass,
                         &self.accumulate,
                         &uniform,
                         &[
@@ -308,14 +398,16 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                         ],
                         dispatch,
                     );
-                    std::mem::swap(&mut current, &mut coarse);
                 }
+                bindings.clear();
+                bindings.extend([(1, &denoised), (2, output), (4, current)]);
+                bindings.extend(power);
                 compute(
                     device,
-                    encoder,
+                    &mut pass,
                     &self.inverse,
                     &uniform,
-                    &[(1, &denoised), (2, output), (4, current)],
+                    &bindings,
                     dispatch,
                 );
             }
@@ -344,11 +436,11 @@ fn upload(device: &wgpu::Device, contents: &[u8], usage: wgpu::BufferUsages) -> 
 
 fn compute(
     device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     pipeline: &wgpu::ComputePipeline,
     uniform: &wgpu::Buffer,
     buffers: &[(u32, &wgpu::Buffer)],
-    [width, height]: [u32; 2],
+    groups: [u32; 3],
 ) {
     let entries: Vec<_> = std::iter::once((0, uniform))
         .chain(buffers.iter().copied())
@@ -362,8 +454,7 @@ fn compute(
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(width, height, 1);
+    pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
 }
