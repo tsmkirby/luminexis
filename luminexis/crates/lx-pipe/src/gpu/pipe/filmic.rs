@@ -365,7 +365,7 @@ impl GpuPipe {
 
 /// Vulkan can keep the CPU's separate rounding points using SPIR-V's
 /// NoContraction decoration instead of promoting every operation to f64.
-pub(super) fn precise_shader(
+pub(in crate::gpu) fn precise_shader(
     device: &wgpu::Device,
     label: &str,
     source: &str,

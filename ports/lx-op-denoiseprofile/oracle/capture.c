@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "common/darktable.h"
 #include "common/opencl.h"
+#include "common/eaw.h"
+#include "common/nlmeans_core.h"
 #include "develop/imageop.h"
 #include "develop/pixelpipe.h"
 #include <windows.h>
@@ -29,6 +31,84 @@ static void transfer(const char *path, void *buffer, size_t size, int write)
     fprintf(stderr, "cannot %s %zu bytes: %s\n", write ? "write" : "read", size, path);
     exit(2);
   }
+}
+
+
+/* Optional CPU stage taps in the capture process. The actual work still runs
+ * through the installed libdarktable exports and the shipped plugin. */
+static const char *trace_dir;
+static unsigned band_index;
+
+static void trace(const char *stage, unsigned band, const float *data, size_t lanes)
+{
+  char path[4096];
+  const int length = snprintf(path, sizeof(path), "%s/%s-%u.f32", trace_dir, stage, band);
+  if(length < 0 || (size_t)length >= sizeof(path)) exit(2);
+  transfer(path, (void *)data, lanes * sizeof(float), 1);
+}
+
+static void trace_decompose(float *out, const float *in, float *detail, float *sum_squared,
+                            int scale, float inv_sigma2, int width, int height)
+{
+  const size_t lanes = (size_t)width * height * 4;
+  if(!scale) trace("vst", 0, in, lanes);
+  eaw_dn_decompose(out, in, detail, sum_squared, scale, inv_sigma2, width, height);
+  trace("coarse", scale, out, lanes);
+  trace("detail", scale, detail, lanes);
+  trace("sum", scale, sum_squared, 4);
+  trace("inv-variance", scale, &inv_sigma2, 1);
+}
+
+static void trace_synthesize(float *out, const float *in, const float *detail,
+                             const float *threshold, const float *boost, int width, int height)
+{
+  trace("threshold", band_index, threshold, 4);
+  eaw_synthesize(out, in, detail, threshold, boost, width, height);
+  trace("synthesized", band_index++, out, (size_t)width * height * 4);
+}
+
+static void trace_nlm(const float *in, float *out, const dt_iop_roi_t *roi_in,
+                      const dt_iop_roi_t *roi_out, const dt_nlmeans_param_t *params)
+{
+  trace("vst", 0, in, (size_t)roi_in->width * roi_in->height * 4);
+  nlmeans_denoise(in, out, roi_in, roi_out, params);
+  trace("normalized", 0, out, (size_t)roi_out->width * roi_out->height * 4);
+}
+
+static void install_cpu_taps(HMODULE plugin)
+{
+  unsigned char *base = (unsigned char *)plugin;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+  const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+  const IMAGE_IMPORT_DESCRIPTOR *module = (const IMAGE_IMPORT_DESCRIPTOR *)
+    (base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+  for(; module->Name; module++)
+  {
+    if(strcmp((const char *)base + module->Name, "libdarktable.dll")) continue;
+    const IMAGE_THUNK_DATA *names = (const IMAGE_THUNK_DATA *)(base + module->OriginalFirstThunk);
+    IMAGE_THUNK_DATA *slots = (IMAGE_THUNK_DATA *)(base + module->FirstThunk);
+    unsigned count = 0;
+    for(; names->u1.AddressOfData; names++, slots++)
+    {
+      if(IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+      const IMAGE_IMPORT_BY_NAME *entry = (const IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData);
+      const char *name = (const char *)entry->Name;
+      ULONG_PTR tap;
+      if(!strcmp(name, "eaw_dn_decompose")) tap = (ULONG_PTR)trace_decompose;
+      else if(!strcmp(name, "eaw_synthesize")) tap = (ULONG_PTR)trace_synthesize;
+      else if(!strcmp(name, "nlmeans_denoise")) tap = (ULONG_PTR)trace_nlm;
+      else continue;
+      DWORD previous, unused;
+      if(!VirtualProtect(slots, sizeof(*slots), PAGE_READWRITE, &previous)) exit(6);
+      slots->u1.Function = tap;
+      if(!VirtualProtect(slots, sizeof(*slots), previous, &unused)) exit(6);
+      count++;
+    }
+    if(count == 3) return;
+    break;
+  }
+  fputs("could not locate all CPU stage imports\n", stderr);
+  exit(6);
 }
 
 static int capture_band(int device, cl_mem src, cl_mem dst, int width, int height, const char *path)
@@ -85,12 +165,12 @@ int main(int argc, char **argv)
     fprintf(stderr, "LoadLibrary failed: %lu\n", GetLastError());
     return 2;
   }
-  init_pipe_fn init = (init_pipe_fn)GetProcAddress(plugin, "init_pipe");
-  init_pipe_fn cleanup = (init_pipe_fn)GetProcAddress(plugin, "cleanup_pipe");
-  commit_fn commit = (commit_fn)GetProcAddress(plugin, "commit_params");
-  process_fn run = (process_fn)GetProcAddress(plugin, "process");
+  init_pipe_fn init_piece = (init_pipe_fn)GetProcAddress(plugin, "init_pipe");
+  init_pipe_fn cleanup_piece = (init_pipe_fn)GetProcAddress(plugin, "cleanup_pipe");
+  commit_fn commit_piece = (commit_fn)GetProcAddress(plugin, "commit_params");
+  process_fn process_cpu = (process_fn)GetProcAddress(plugin, "process");
   migrate_fn migrate = (migrate_fn)GetProcAddress(plugin, "legacy_params_to11");
-  if(!init || !cleanup || !commit || !run || !migrate) return 2;
+  if(!init_piece || !cleanup_piece || !commit_piece || !process_cpu || !migrate) return 2;
 
   const int width = atoi(argv[5]), height = atoi(argv[6]), workers = atoi(argv[7]);
   dt_iop_module_t module = {0};
@@ -145,15 +225,29 @@ int main(int argc, char **argv)
   piece.module = &module;
   piece.colors = 4;
   piece.iscale = 1.0f;
-  const dt_iop_roi_t roi = { .width = width, .height = height, .scale = 1.0f };
+  dt_iop_roi_t roi = { .width = width, .height = height, .scale = 1.0f };
   piece.buf_in = roi;
+  const char *geometry = getenv("P494_ROI");
+  if(geometry && sscanf(geometry, "%d,%d,%f,%f", &piece.buf_in.width, &piece.buf_in.height,
+                        &roi.scale, &piece.iscale) != 4) return 2;
   const size_t size = (size_t)4 * width * height * sizeof(float);
   float *input = dt_alloc_aligned(size);
   float *output = dt_alloc_aligned(size);
   if(!input || !output) return 2;
   transfer(argv[3], input, size, 0);
-  init(&module, &pipe, &piece);
-  commit(&module, (dt_iop_params_t *)params, &pipe, &piece);
+  init_piece(&module, &pipe, &piece);
+  commit_piece(&module, (dt_iop_params_t *)params, &pipe, &piece);
+  trace_dir = getenv("P494_CPU_TRACE");
+  if(trace_dir && !use_cl)
+  {
+    install_cpu_taps(plugin);
+    process_cpu(&module, &piece, input, output, &roi, &roi);
+    transfer(argv[4], output, size, 1);
+    cleanup_piece(&module, &pipe, &piece);
+    dt_free_align(input);
+    dt_free_align(output);
+    return 0;
+  }
   const int repeats = atoi(argv[8]);
   double elapsed;
   if(use_cl)
@@ -167,15 +261,15 @@ int main(int argc, char **argv)
     piece.pipe->devid = device;
     dt_opencl_check_tuning(device);
     dt_iop_module_so_t so = {0};
-    global_fn init_global = (global_fn)GetProcAddress(plugin, "init_global");
-    global_fn cleanup_global = (global_fn)GetProcAddress(plugin, "cleanup_global");
+    global_fn init_plugin = (global_fn)GetProcAddress(plugin, "init_global");
+    global_fn cleanup_plugin = (global_fn)GetProcAddress(plugin, "cleanup_global");
     process_cl_fn run_cl = (process_cl_fn)GetProcAddress(plugin, "process_cl");
-    if(!init_global || !cleanup_global || !run_cl)
+    if(!init_plugin || !cleanup_plugin || !run_cl)
     {
       fputs("missing OpenCL module export\n", stderr);
       return 5;
     }
-    init_global(&so);
+    init_plugin(&so);
     module.global_data = so.data;
     cl_mem src = dt_opencl_copy_host_to_image(device, input, width, height, 16);
     cl_mem dst = dt_opencl_alloc_device(device, width, height, 16);
@@ -189,9 +283,9 @@ int main(int argc, char **argv)
       const int error = capture_band(device, src, dst, width, height, argv[4]);
       dt_opencl_release_mem_object(src);
       dt_opencl_release_mem_object(dst);
-      cleanup_global(&so);
+      cleanup_plugin(&so);
       dt_opencl_unlock_device(device);
-      cleanup(&module, &pipe, &piece);
+      cleanup_piece(&module, &pipe, &piece);
       dt_free_align(input);
       dt_free_align(output);
       dt_cleanup();
@@ -209,7 +303,7 @@ int main(int argc, char **argv)
     if(!error) error = dt_opencl_copy_image_to_host(device, output, dst, width, height, 16);
     dt_opencl_release_mem_object(src);
     dt_opencl_release_mem_object(dst);
-    cleanup_global(&so);
+    cleanup_plugin(&so);
     dt_opencl_unlock_device(device);
     if(error)
     {
@@ -219,15 +313,15 @@ int main(int argc, char **argv)
   }
   else
   {
-    run(&module, &piece, input, output, &roi, &roi);
+    process_cpu(&module, &piece, input, output, &roi, &roi);
     const double start = omp_get_wtime();
     for(int i = 0; i < repeats; i++)
-      run(&module, &piece, input, output, &roi, &roi);
+      process_cpu(&module, &piece, input, output, &roi, &roi);
     elapsed = omp_get_wtime() - start;
   }
   fprintf(stdout, "%.6f ms\n", elapsed * 1000 / repeats);
   transfer(argv[4], output, size, 1);
-  cleanup(&module, &pipe, &piece);
+  cleanup_piece(&module, &pipe, &piece);
   dt_free_align(input);
   dt_free_align(output);
   if(use_cl) dt_cleanup();

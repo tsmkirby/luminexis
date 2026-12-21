@@ -6,4 +6,4 @@ Use `ProfileDatabase::shipped` for the bundled camera noise profiles, `Params::f
 
 The bundled `data/noiseprofiles.json` is the unchanged file from darktable 5.6.2. Benchmarks and differential captures use the installed darktable DLL through a separate offscreen harness. The crate has no darktable runtime dependency.
 
-CPU pixel parity and the full GPU operator are in progress. See the [verification results](../../docs/tasks/P4-94-result.md) and the [source dossier](../../docs/ports/denoiseprofile.md).
+The CPU matches the shipped single-thread darktable reference on the synthetic mode and history fixtures. The GPU operator in `lx-pipe` runs after demosaic, with RAW-backed wavelet precision still under verification. See the [verification results](../../docs/tasks/P4-94-result.md) and the [source dossier](../../docs/ports/denoiseprofile.md).

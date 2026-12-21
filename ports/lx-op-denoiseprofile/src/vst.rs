@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Committed, Pixel, RGB};
 
-type Matrix = [[f32; 3]; 3];
+pub(crate) type Matrix = [[f32; 3]; 3];
 
-enum Transform {
+pub(crate) enum Transform {
     Legacy {
         a: Pixel,
         forward_offset: Pixel,
@@ -24,11 +24,11 @@ enum Transform {
 }
 
 pub(crate) struct Vst {
-    transform: Transform,
-    exponent: Pixel,
-    inverse_exponent: Pixel,
-    b: f32,
-    bias: f32,
+    pub(crate) transform: Transform,
+    pub(crate) exponent: Pixel,
+    pub(crate) inverse_exponent: Pixel,
+    pub(crate) b: f32,
+    pub(crate) bias: f32,
 }
 
 impl Vst {
@@ -73,7 +73,8 @@ impl Vst {
         let inverse_exponent = exponent.map(|v| 1.0 / v);
         let a = d.coefficients.a[1];
         let b = d.coefficients.b[1];
-        let root_a = (a * (0.05 / 0.05_f32.powf(d.shadows))).sqrt();
+        let compensate_p = 0.05 * (f32::from_bits(0x403fba14) * d.shadows).exp();
+        let root_a = (a * compensate_p).sqrt();
         let denom = p.map(|v| (2.0 - v) * root_a);
         let transform = if !d.use_new_vst {
             wb = wb.map(|v| v * strength);
@@ -101,7 +102,7 @@ impl Vst {
         } else if use_yuv {
             let (mut to_yuv, mut to_rgb) = matrices(wb);
             for value in to_yuv.iter_mut().flatten() {
-                *value /= strength;
+                *value *= 1.0 / strength;
             }
             for value in to_rgb.iter_mut().flatten() {
                 *value *= strength;
@@ -240,12 +241,13 @@ fn inverse(m: &Matrix) -> Option<Matrix> {
 fn matrices(wb: Pixel) -> (Matrix, Matrix) {
     let [r, g, b, _] = wb;
     let sum_inv = (1.0 / r + 1.0 / g + 1.0 / b) * 3.0_f32.sqrt();
-    let std_u = (0.25 * r * r + 0.25 * b * b).sqrt();
-    let std_v = (0.0625 * r * r + 0.25 * g * g + 0.0625 * b * b).sqrt();
+    let (r2, g2, b2) = (r * r, g * g, b * b);
+    let inv_std_u = 1.0 / ((b2 + r2) * 0.25).sqrt();
+    let inv_std_v = 1.0 / ((g2 * 0.25 + r2 * 0.0625) + b2 * 0.0625).sqrt();
     let mut forward = [
         [sum_inv / r, sum_inv / g, sum_inv / b],
-        [0.5 / std_u, 0.0 / std_u, -0.5 / std_u],
-        [0.25 / std_v, -0.5 / std_v, 0.25 / std_v],
+        [0.5 * inv_std_u, 0.0 * inv_std_u, -0.5 * inv_std_u],
+        [0.25 * inv_std_v, -0.5 * inv_std_v, 0.25 * inv_std_v],
     ];
     let reverse = inverse(&forward).unwrap_or_else(|| {
         let std_y = ((1.0 / 9.0) * (r * r + g * g + b * b)).sqrt();

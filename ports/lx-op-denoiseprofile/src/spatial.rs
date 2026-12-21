@@ -97,7 +97,7 @@ fn log2_dt(x: f32) -> f32 {
     x.ln() / 2_f32.ln()
 }
 
-fn levels(g: Geometry) -> usize {
+pub(crate) fn levels(g: Geometry) -> usize {
     let in_scale = (g.roi_scale / g.input_scale).min(1.0);
     let supp0 = (g.full_height.max(g.full_width) as f32 * g.input_scale * 0.2)
         .min((2 * (2 << (BANDS - 1)) + 1) as f32);
@@ -125,10 +125,8 @@ fn wavelets(d: &Committed, g: Geometry, input: &[Pixel], output: &mut [Pixel]) {
     let mut detail = coarse.clone();
     output.fill([0.0; 4]);
     for band in 0..bands {
-        let sigma = (70.0_f32.sqrt() / 16.0).powf(band as f32);
-        let variance = sigma * sigma;
+        let (variance, inv_variance) = band_variance(band);
         let stride = 1 << band;
-        let inv_variance = 1.0 / variance;
         coarse
             .par_chunks_mut(g.width)
             .zip(detail.par_chunks_mut(g.width))
@@ -193,14 +191,13 @@ fn eaw_pixel(
     let rows = indices(y, g.height);
     let mut weight = 0.0;
     let mut sum = [0.0; 4];
-    let distance_scale = inv_variance * 0.02;
     for (&y, ky) in rows.iter().zip(kernel) {
         let mut row_weights = [0.0; 5];
         let mut row_values = [[0.0; 4]; 5];
         for (tap, (&x, kx)) in columns.iter().zip(kernel).enumerate() {
             let neighbor = input[y * g.width + x];
             let dist = squared_difference(center, neighbor);
-            let exponent = (dist * distance_scale - 9.0).max(0.0);
+            let exponent = ((dist * inv_variance) * 0.02 - 9.0).max(0.0);
             let bits = (0x3f800000_u32 as f32 + exponent * -8388608.0) as u32;
             let w = (kx * ky / 256.0) * f32::from_bits(if bits >= 0x800000 { bits } else { 0 });
             row_weights[tap] = w;
@@ -218,23 +215,38 @@ fn eaw_pixel(
 }
 
 fn thresholds(d: &Committed, anchor: usize, variance: f32, count: usize, sum: Pixel) -> Pixel {
-    let force = |curve: usize| {
+    let inv_count = 1.0 / (count as f32 - 1.0);
+    let adjust = band_adjustment(d, anchor);
+    std::array::from_fn(|c| {
+        if c == 3 {
+            return 0.0;
+        }
+        let std_x = (sum[c] * inv_count - variance).max(1.0e-6).sqrt();
+        adjust[c] * variance / std_x
+    })
+}
+
+pub(crate) fn band_variance(band: usize) -> (f32, f32) {
+    // GCC folded powf(varf, band)^2 and its reciprocal into separate expf calls
+    // with opposite constants in process_wavelets.
+    let log_variance = f32::from_bits(0xbfa5f9b0) * band as f32;
+    (log_variance.exp(), (-log_variance).exp())
+}
+
+pub(crate) fn band_adjustment(d: &Committed, anchor: usize) -> Pixel {
+    let force_squared = |curve: usize| {
         let value = d.force[curve][anchor];
-        value * value * 4.0
+        value * value
     };
-    let mut threshold = [0.0; 4];
-    for c in 0..3 {
-        let adj = if d.wavelet_color_mode == RGB {
-            (8.0 * force(0)) * force(c + 1)
+    std::array::from_fn(|c| {
+        if c == 3 {
+            0.0
+        } else if d.wavelet_color_mode == RGB {
+            (32.0 * (force_squared(0) * 4.0)) * force_squared(c + 1)
         } else {
-            8.0 * force(if c == 0 { 4 } else { 5 })
-        };
-        let std_x = (sum[c] / (count as f32 - 1.0) - variance)
-            .max(1.0e-6)
-            .sqrt();
-        threshold[c] = adj * variance / std_x;
-    }
-    threshold
+            32.0 * force_squared(if c == 0 { 4 } else { 5 })
+        }
+    })
 }
 
 fn squared_channels(a: Pixel, b: Pixel) -> [f32; 3] {
@@ -293,7 +305,16 @@ fn scatter(scale: f32, scattering: f32, primary: i32, other: i32) -> i32 {
             + f64::from(primary))) as i32
 }
 
-fn nlm(d: &Committed, g: Geometry, input: &[Pixel], output: &mut [Pixel]) {
+pub(crate) struct NlmSearch {
+    pub scale: f32,
+    pub radius: i32,
+    pub offsets: Vec<[i32; 2]>,
+    pub center: f32,
+    pub center_norm: f32,
+    pub sharpness: f32,
+}
+
+pub(crate) fn nlm_search(d: &Committed, g: Geometry) -> NlmSearch {
     let scale = nlm_scale(g);
     let radius = (d.radius * scale).ceil() as i32;
     let mut search = d.nbhood as i32;
@@ -320,33 +341,46 @@ fn nlm(d: &Committed, g: Geometry, input: &[Pixel], output: &mut [Pixel]) {
         search = reduced_search;
         scattering = (f64::from(max_offset - search) * 6.0 / support(search)) as f32;
     }
-    let offsets: Vec<_> = (-search..=search)
+    let offsets = (-search..=search)
         .flat_map(|r| {
             (-search..=search).map(move |c| {
-                (
+                [
                     scatter(scale, scattering, r, c),
                     scatter(scale, scattering, c, r),
-                )
+                ]
             })
         })
         .collect();
-    let vst = Vst::new(d, scale, g.temperature, g.processed_maximum, false);
-    let input: Vec<_> = input.par_iter().map(|&v| vst.forward(v)).collect();
-    let diameter = (2 * radius + 1) as f32;
+    let diameter = 2 * radius + 1;
+    let area = diameter as f32 * diameter as f32;
     let center = d.central_pixel_weight * scale;
+    NlmSearch {
+        scale,
+        radius,
+        offsets,
+        center,
+        center_norm: center * area,
+        sharpness: if d.fix_anscombe_and_nlmeans_norm {
+            0.045 / area
+        } else {
+            0.015 / diameter as f32
+        },
+    }
+}
+
+fn nlm(d: &Committed, g: Geometry, input: &[Pixel], output: &mut [Pixel]) {
+    let search = nlm_search(d, g);
+    let vst = Vst::new(d, search.scale, g.temperature, g.processed_maximum, false);
+    let input: Vec<_> = input.par_iter().map(|&v| vst.forward(v)).collect();
     let filter = Nlm {
         input: &input,
         width: g.width as i32,
         height: g.height as i32,
-        radius,
-        offsets: &offsets,
-        center,
-        center_norm: center * diameter * diameter,
-        sharpness: if d.fix_anscombe_and_nlmeans_norm {
-            0.045 / (diameter * diameter)
-        } else {
-            0.015 / diameter
-        },
+        radius: search.radius,
+        offsets: &search.offsets,
+        center: search.center,
+        center_norm: search.center_norm,
+        sharpness: search.sharpness,
     };
     output
         .par_chunks_mut(slice_height(g.height) * g.width)
@@ -379,7 +413,7 @@ struct Nlm<'a> {
     width: i32,
     height: i32,
     radius: i32,
-    offsets: &'a [(i32, i32)],
+    offsets: &'a [[i32; 2]],
     center: f32,
     center_norm: f32,
     sharpness: f32,
@@ -393,7 +427,7 @@ impl Nlm<'_> {
         let column = |x| (x - scratch_start) as usize;
         let pixel = |y, x| self.input[(y * self.width + x) as usize];
 
-        for &(dy, dx) in self.offsets {
+        for &[dy, dx] in self.offsets {
             let row_min = top.max(0).max(-dy);
             let row_max = bottom.min(self.height - 0.max(dy));
             let col_min = left.max(-dx);
@@ -410,17 +444,33 @@ impl Nlm<'_> {
                 + radius
                     .min(self.height - 1 - row_min)
                     .min(self.height - 1 - row_min - dy);
-            let diff = |y, x| squared_difference(pixel(y, x), pixel(y + dy, x + dx));
+            let diff = |y, x| squared_channels(pixel(y, x), pixel(y + dy, x + dx));
             scratch.fill(0.0);
+            // In the shipped worker the blue term combines with the
+            // rolling column total before the red and green pair is added.
             for x in first_col..last_col {
                 for y in first_row..=last_row {
-                    scratch[column(x)] += diff(y, x);
+                    let [r, g, b] = diff(y, x);
+                    let sum = &mut scratch[column(x)];
+                    *sum = (r + g) + (b + *sum);
                 }
             }
             for y in row_min..row_max {
-                let mut distortion = 0.0;
-                for x in col_min - radius..(col_min + radius).min(col_max) {
-                    distortion += scratch[column(x)];
+                let initial =
+                    &scratch[column(col_min - radius)..column((col_min + radius).min(col_max))];
+                // The shipped SSE loop reduces (lane 0 + lane 2) and
+                // (lane 1 + lane 3) before adding the scalar tail.
+                let mut groups = initial.chunks_exact(4);
+                let mut lanes = [0.0; 4];
+                for group in &mut groups {
+                    for (sum, &value) in lanes.iter_mut().zip(group) {
+                        *sum += value;
+                    }
+                }
+                let [a, b, c, d] = lanes;
+                let mut distortion = (a + c) + (b + d);
+                for &value in groups.remainder() {
+                    distortion += value;
                 }
                 for x in col_min..col_max {
                     distortion += scratch[column(x + radius)] - scratch[column(x - radius - 1)];
@@ -445,7 +495,9 @@ impl Nlm<'_> {
                 }
                 for x in first_col..last_col {
                     if y < row_top.min(row_bot) {
-                        scratch[column(x)] += diff(y + 1 + radius, x);
+                        let [r, g, b] = diff(y + 1 + radius, x);
+                        let sum = &mut scratch[column(x)];
+                        *sum = (r + g) + (b + *sum);
                     } else if y < row_bot {
                         let added = squared_channels(
                             pixel(y + 1 + radius, x),
@@ -453,11 +505,13 @@ impl Nlm<'_> {
                         );
                         let removed =
                             squared_channels(pixel(y - radius, x), pixel(y - radius + dy, x + dx));
-                        scratch[column(x)] += (added[0] - removed[0])
-                            + (added[1] - removed[1])
-                            + (added[2] - removed[2]);
+                        let [r, g, b] = std::array::from_fn(|c| added[c] - removed[c]);
+                        let sum = &mut scratch[column(x)];
+                        *sum = (r + g) + (b + *sum);
                     } else if y >= row_top && y + 1 < row_max {
-                        scratch[column(x)] -= diff(y - radius, x);
+                        let [r, g, b] = diff(y - radius, x);
+                        let sum = &mut scratch[column(x)];
+                        *sum = (*sum - b) - (r + g);
                     }
                 }
             }

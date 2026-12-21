@@ -147,7 +147,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **The Library:** the catalogue engine and its first interface.
 
 **In progress:**
-- **Profiled denoise:** camera and ISO noise profiles, non-local means, and RGB and luma/chroma wavelets. CPU and GPU parity are still in progress.
+- **Profiled denoise:** camera and ISO noise profiles, non-local means, and RGB and luma/chroma wavelets. The CPU matches the single-thread darktable reference on the mode and history fixtures. GPU wavelet precision at RAW resolutions is still being verified.
 
 - **Native RAW decoding:** the LibRaw port starts with Canon CR3. The current Rust code reads the selected RAW track and its compression headers. CR3 pixel decoding in the app still uses darktable.
 
