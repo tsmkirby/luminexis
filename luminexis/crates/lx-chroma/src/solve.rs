@@ -1,6 +1,7 @@
 //! Native-wheel colour advice. Offsets are Cartesian displacements in the
 //! standard wheel plane, in OKLab chroma units. Luminance handles are held fixed.
 
+pub mod mixer;
 mod native;
 mod protection;
 use protection::Protection;

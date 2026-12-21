@@ -10,6 +10,7 @@ mod edit_storage;
 pub mod export;
 pub mod headless;
 mod instruments;
+pub mod mixer_auto;
 pub mod photo;
 pub mod revision;
 pub mod worker;
