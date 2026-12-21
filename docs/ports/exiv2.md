@@ -30,15 +30,31 @@ The source baseline is `spikes/exiv2/exiv2-0.28.9`. The MSYS2 UCRT64 `0.28.9-2` 
 
 `ports/lx-exiv2::iptc` provides the standalone IIM codec, canonical keys, the 71 named dataset descriptors, duplicate handling and charset detection. Five value kinds preserve copied and printed bytes. The mutation, conversion, diagnostic and image-container APIs remain open.
 
+## Shared value model source trace
+
+- `include/exiv2/types.hpp:66–98` defines the numeric identifiers. `src/types.cpp:50–100` defines a separate name and size lookup, which omits the BigTIFF identifiers even though the header declares them.
+- `src/value.cpp:19–65` selects the representation. Signed bytes still use the unsigned `DataValue` accessors, and unhandled identifiers retain their raw bytes. The Comment factory reports `Undefined` as its type. Binary ASCII loading preserves the input, while textual loading adds a final NUL when needed (`src/value.cpp:166–254`).
+- `include/exiv2/value.hpp:1483–1653` discards trailing incomplete numeric components, copies each number in the requested byte order and prints a numeric vector at 15 significant digits. Indexed float and double strings use stream precision 6. The numeric integer conversion helpers round float and double via `lround` and reject nonpositive rational denominators (`1218–1285`). Rational-to-float divides after converting the operands to `float`. `src/types.cpp:626–655` chooses and reduces the denominator for float-to-rational conversion.
+- The value fixture gate compares type lookup, sizes, byte order, raw and indexed strings, and conversion results including float bits and the success flag. Corpus replay can exercise generic value methods using records captured by the DLL before native container dispatch is available.
+- `src/tags.cpp:179–258` resolves EXIF names and four-digit hex numbers against the IFD table, and `src/exif.cpp:166–195` dispatches the table printer. `src/properties.cpp:5037–5083,5122–5129,5153–5253` resolves XMP prefixes and nested descriptors and dispatches property printers. The EXIF and XMP descriptor gate compares the table fields and canonical keys separately from value replay.
+
+## Classic TIFF directory source trace
+
+- `src/tiffimage_int.cpp:2028–2043,2097–2114,2143–2161` reads the TIFF header, rejects an out-of-bounds root and runs the reader before the decoder. The original TIFF root dispatches IFD0, its next chain through IFD3, Photo, GPS, interoperability, nine SubImages and one SubThumb through the creator table at `1421–1589`.
+- `src/tiffvisitor_int.cpp:1039–1053,1065–1167` tracks visited directory offsets globally, assigns one-based indices by IFD group, rejects more than 256 directory entries and keeps the parsed prefix of a truncated directory. Sub-IFDs follow only Long, SLong and Ifd values. Their target group increments with each pointer, with a one-child limit for the thumbnail group and nine elsewhere.
+- `src/tiffvisitor_int.cpp:1232–1333` consumes 12-byte entries and reads up to four bytes inline. It treats unknown TIFF types as arrays of bytes. Counts of at least `0x10000000` omit the entry. Out-of-range external payloads produce a zero-length value. `src/tiffcomposite_int.cpp:632–655` visits the structural entry before its children and visits the next IFD last. `1426–1463` provides the EXIF/GPS Comment reinterpretation.
+- `src/tiffimage_int.cpp:2045–2095` attempts an in-place encoder visitor, then rebuilds the tree in memory if the visitor flags structural changes. The rebuild depends on the source image-tag classification, strip and tile data, copied subtrees and offset fixups.
+- `src/tiffvisitor_int.cpp:582–610,875–897` and `src/tiffcomposite_int.cpp:187–208` zero the existing payload before copying a replacement and update the type and count. When the replacement now fits in the offset field, the directory writer moves it inline and clears the old payload. The Rust update covers same-type, size-fitting ordinary EXIF entries.
+
 ## Reproduce the current gates
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
 cargo test --offline --manifest-path ports/lx-exiv2/Cargo.toml
-& C:/msys64/ucrt64/bin/python.exe ports/lx-exiv2/oracle/run.py --corpus --timings
+& C:/msys64/ucrt64/bin/python.exe -B ports/lx-exiv2/oracle/run.py --corpus --timings
 ```
 
-`run.py` builds the UCRT64 C++ oracle against the installed headers and import library and checks both DLL hashes and the actual loader path. Differential cases cover stream operations, transfer pairs, writable file mappings and IPTC IIM. The corpus step records DLL baselines with before and after source hashes. The generated image step records reproducible DLL create and modify outputs for JPEG, exv, PNG and JP2. Both capture steps store compact digests under the task target directory. See [P4-97 results](../tasks/P4-97-result.md) for counts and outstanding gates.
+`run.py` builds the UCRT64 C++ oracle against the installed headers and import library and checks both DLL hashes and the actual loader path. Differential cases cover stream operations, file mappings, IPTC IIM, shared value conversions and descriptors, and classic TIFF directory reads and in-place writes. The corpus step records DLL baselines with before and after source hashes, compares native value replay, and audits direct native EXIF decoding for DNG. The generated image step records reproducible DLL create and modify outputs for JPEG, exv, PNG and JP2. Both capture steps store compact digests under the task target directory. See [P4-97 results](../tasks/P4-97-result.md) for counts and outstanding gates.
 
 ## Source and API checklist
 

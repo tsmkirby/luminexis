@@ -4,3 +4,6 @@
 
 pub mod basicio;
 pub mod iptc;
+pub mod metadata;
+pub mod tiff;
+pub mod value;

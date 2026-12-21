@@ -81,7 +81,7 @@ fn trace(path: &str) -> io::Result<()> {
     output.flush()
 }
 
-fn hex(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+fn hex(out: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Result<()> {
     for byte in bytes {
         write!(out, "{byte:02x}")?;
     }
@@ -281,8 +281,348 @@ fn main() -> io::Result<()> {
         "map" => mapping(&args[2]),
         "iim" => iim(&args[2]),
         "datasets" => datasets(),
+        "values" => value_trace(),
+        "replay-values" => replay_values(),
+        "tiff" => dump_tiff(&args[2]),
+        "replace-tiff" => replace_tiff(&args[2], &args[3], &args[4]),
+        "metadata-tables" => metadata_tables(),
+        "metadata-groups" => metadata_groups(),
         "time" => time_memory(),
         "time-iptc" => time_iptc(),
+        "time-value" => time_value(),
         _ => panic!("unknown probe operation"),
     }
+}
+
+fn replace_tiff(path: &str, key: &str, text: &str) -> io::Result<()> {
+    use lx_exiv2::metadata::{ExifKey, MetadataKey};
+    use lx_exiv2::tiff::TiffParser;
+    use lx_exiv2::value::Value;
+
+    let key: ExifKey = key.parse().map_err(io::Error::other)?;
+    let mut bytes = std::fs::read(path)?;
+    let mut value = Value::new(key.default_type());
+    value.read_text(text.as_bytes()).map_err(io::Error::other)?;
+    TiffParser::replace_value(&mut bytes, key, &value).map_err(io::Error::other)?;
+    std::fs::write(path, bytes)
+}
+
+fn dump_tiff(path: &str) -> io::Result<()> {
+    use lx_exiv2::metadata::ExifDatum;
+    use lx_exiv2::tiff::TiffParser;
+    use lx_exiv2::value::ByteOrder;
+
+    let bytes = std::fs::read(path)?;
+    let mut output = BufWriter::new(io::stdout().lock());
+    let Ok(tree) = TiffParser::decode(&bytes) else {
+        // The fixture gate uses this sentinel for an invalid TIFF header.
+        // The precise DLL error text is checked in the runner.
+        return writeln!(output, "INVALID");
+    };
+    let order = match tree.order {
+        ByteOrder::Little => 1,
+        ByteOrder::Big => 2,
+        ByteOrder::Invalid => 0,
+    };
+    writeln!(output, "TIFF\t{order}")?;
+    let mut records = Vec::new();
+    tree.visit_exif(|datum: &ExifDatum| records.push(datum));
+    for datum in records {
+        write!(output, "E\t")?;
+        hex(&mut output, datum.key().to_string().as_bytes())?;
+        write!(output, "\t{}\t{}\t", datum.type_id().0, datum.count())?;
+        hex(&mut output, &datum.copy(tree.order))?;
+        write!(output, "\t")?;
+        hex(&mut output, &datum.to_string().map_err(io::Error::other)?)?;
+        write!(output, "\t")?;
+        hex(
+            &mut output,
+            &datum
+                .print()
+                .map_err(|e| io::Error::other(format!("{e:?}")))?,
+        )?;
+        writeln!(output)?;
+    }
+    output.flush()
+}
+
+fn time_value() -> io::Result<()> {
+    use lx_exiv2::value::{ByteOrder, TypeId, Value};
+    let calls = 100_000;
+    let source = [0x20, 0, 0, 0, 3, 0, 0, 0, 0x24, 0, 0, 0, 2, 0, 0, 0];
+    let mut value = Value::new(TypeId::RATIONAL);
+    let mut checksum = 0;
+    let start = Instant::now();
+    for index in 0..calls {
+        value
+            .read_bytes(black_box(&source), ByteOrder::Little)
+            .map_err(io::Error::other)?;
+        let output = value.copy(ByteOrder::Big);
+        let converted = value.to_uint32(index % 2).map_err(io::Error::other)?;
+        checksum += converted.value as usize
+            + value.to_string().map_err(io::Error::other)?.len()
+            + usize::from(output[index % output.len()]);
+    }
+    println!("{}\t{calls}\t{checksum}", start.elapsed().as_nanos());
+    Ok(())
+}
+
+fn metadata_groups() -> io::Result<()> {
+    use lx_exiv2::metadata::{exif_groups, namespaces};
+
+    let mut output = BufWriter::new(io::stdout().lock());
+    for group in exif_groups() {
+        writeln!(output, "E {}", group.name)?;
+    }
+    for namespace in namespaces() {
+        writeln!(output, "X {}", namespace.prefix)?;
+    }
+    output.flush()
+}
+
+fn metadata_tables() -> io::Result<()> {
+    use lx_exiv2::metadata::{exif_groups, namespaces, ExifKey, MetadataKey, XmpKey};
+
+    let mut output = BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        let (family, group) = line.split_once(' ').unwrap();
+        if family == "E" {
+            let group = exif_groups()
+                .iter()
+                .find(|entry| entry.name == group)
+                .unwrap();
+            for tag in group.tags() {
+                let key: ExifKey = format!("Exif.{}.0x{:04X}", group.name, tag.tag)
+                    .parse()
+                    .map_err(io::Error::other)?;
+                write!(
+                    output,
+                    "E\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    group.name,
+                    group.ifd_name,
+                    tag.tag,
+                    tag.preferred_ifd,
+                    tag.section,
+                    tag.kind.0,
+                    tag.count
+                )?;
+                for field in [tag.name, tag.title, tag.description] {
+                    write!(output, "\t")?;
+                    hex(&mut output, field.as_bytes())?;
+                }
+                writeln!(output, "\t{key}")?;
+            }
+            let unknown = ExifKey::new(0xffff, group.name).map_err(io::Error::other)?;
+            writeln!(
+                output,
+                "E\t{}\tUNKNOWN\t{unknown}\t{}\t{}",
+                group.name,
+                unknown.default_type().0,
+                unknown.descriptor().count as u16
+            )?;
+        } else {
+            let ns = namespaces()
+                .iter()
+                .find(|entry| entry.prefix == group)
+                .unwrap();
+            write!(output, "X\t{group}\t")?;
+            hex(&mut output, ns.uri.as_bytes())?;
+            write!(output, "\t")?;
+            hex(&mut output, ns.description.as_bytes())?;
+            writeln!(output)?;
+            for prop in ns.properties {
+                let key: XmpKey = format!("Xmp.{group}.{}", prop.name)
+                    .parse()
+                    .map_err(io::Error::other)?;
+                write!(output, "X\t{group}")?;
+                for field in [prop.name, prop.title, prop.value_type] {
+                    write!(output, "\t")?;
+                    hex(&mut output, field.as_bytes())?;
+                }
+                write!(output, "\t{}\t{}\t", prop.kind.0, u8::from(prop.external))?;
+                hex(&mut output, prop.description.as_bytes())?;
+                writeln!(output, "\t{key}")?;
+            }
+        }
+    }
+    output.flush()
+}
+
+fn replay_values() -> io::Result<()> {
+    use lx_exiv2::iptc::IptcKey;
+    use lx_exiv2::metadata::{ExifDatum, ExifKey, PrintError, XmpDatum, XmpKey};
+    use lx_exiv2::value::{ByteOrder, TypeId, Value};
+
+    let mut output = BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        let mut fields = line.split('\t');
+        let family = fields.next().unwrap();
+        let original_key =
+            String::from_utf8(unhex(fields.next().unwrap())).map_err(io::Error::other)?;
+        let kind = TypeId(fields.next().unwrap().parse().unwrap());
+        let order = if fields.next() == Some("1") {
+            ByteOrder::Little
+        } else {
+            ByteOrder::Big
+        };
+        let uri = String::from_utf8(unhex(fields.next().unwrap())).map_err(io::Error::other)?;
+        let mut encoded = fields.map(unhex);
+        let value = if matches!(
+            kind,
+            TypeId::LANG_ALT | TypeId::XMP_ALT | TypeId::XMP_BAG | TypeId::XMP_SEQ
+        ) {
+            let mut value = Value::new(kind);
+            for item in encoded {
+                value.read_text(&item).map_err(io::Error::other)?;
+            }
+            value
+        } else {
+            Value::from_bytes(kind, &encoded.next().unwrap_or_default(), order)
+                .map_err(io::Error::other)?
+        };
+        let raw = value.to_string().map_err(io::Error::other)?.into_owned();
+        write!(
+            output,
+            "{family}\t{}\t{}\t",
+            value.type_id().0,
+            value.count()
+        )?;
+        hex(&mut output, &value.copy(order))?;
+        write!(output, "\t")?;
+        hex(&mut output, &raw)?;
+        let (key, print) = match family {
+            "E" => {
+                if let Ok(key) = original_key.parse::<ExifKey>() {
+                    let datum = ExifDatum::new(key, Some(value));
+                    let print = match datum.print() {
+                        Ok(bytes) => Some(bytes.into_owned()),
+                        Err(PrintError::UnsupportedPrinter(_)) => None,
+                        Err(PrintError::Value(error)) => return Err(io::Error::other(error)),
+                    };
+                    (Some(key.to_string()), print)
+                } else {
+                    (None, None)
+                }
+            }
+            "I" => (
+                original_key
+                    .parse::<IptcKey>()
+                    .ok()
+                    .map(|key| key.to_string()),
+                Some(raw),
+            ),
+            "X" => {
+                let key = XmpKey::with_namespace(&original_key, &uri).map_err(io::Error::other)?;
+                let key_name = key.to_string();
+                let datum = XmpDatum::new(key, Some(value));
+                let print = match datum.print() {
+                    Ok(bytes) => Some(bytes.into_owned()),
+                    Err(PrintError::UnsupportedPrinter(_)) => None,
+                    Err(PrintError::Value(error)) => return Err(io::Error::other(error)),
+                };
+                (Some(key_name), print)
+            }
+            _ => unreachable!("unknown metadata family"),
+        };
+        for field in [key.as_deref().map(str::as_bytes), print.as_deref()] {
+            write!(output, "\t")?;
+            match field {
+                Some(bytes) => hex(&mut output, bytes)?,
+                None => write!(output, "-")?,
+            }
+        }
+        writeln!(output)?;
+    }
+    output.flush()
+}
+
+fn unhex(bytes: &str) -> Vec<u8> {
+    bytes
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn checked_conversion<T>(
+    output: &mut impl Write,
+    value: Result<lx_exiv2::value::Conversion<T>, lx_exiv2::value::ValueError>,
+    print: impl FnOnce(&mut dyn Write, T) -> io::Result<()>,
+) -> io::Result<()> {
+    write!(output, "\t")?;
+    match value {
+        Ok(value) => {
+            print(output, value.value)?;
+            write!(output, ":{}", u8::from(value.ok))
+        }
+        Err(lx_exiv2::value::ValueError::OutOfBounds) => write!(output, "-"),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+fn value_trace() -> io::Result<()> {
+    use lx_exiv2::value::{ByteOrder, TypeId, Value};
+    let mut output = BufWriter::new(io::stdout().lock());
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        let mut words = line.split_ascii_whitespace();
+        let id = TypeId(words.next().unwrap().parse().unwrap());
+        let name = id.name().unwrap_or_default();
+        let mut value = Value::new(id);
+        write!(
+            output,
+            "{}\t{name}\t{}\t{}",
+            id.0,
+            id.size(),
+            TypeId::from_name(name).0
+        )?;
+        for operation in words {
+            let bytes = unhex(&operation[1..]);
+            let (result, failure) = match operation.as_bytes()[0] {
+                b't' => (value.read_text(&bytes), 1),
+                b'a' => (value.set_data_area(&bytes), -1),
+                b'l' => (value.read_bytes(&bytes, ByteOrder::Little), 1),
+                _ => (value.read_bytes(&bytes, ByteOrder::Big), 1),
+            };
+            let status = if result.is_ok() { 0 } else { failure };
+            write!(output, "\t{status}")?;
+        }
+        write!(
+            output,
+            "\t{}\t{}\t{}\t",
+            value.type_id().0,
+            value.count(),
+            value.size()
+        )?;
+        hex(&mut output, value.data_area())?;
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            write!(output, "\t")?;
+            hex(&mut output, &value.copy(order))?;
+        }
+        write!(output, "\t")?;
+        hex(&mut output, &value.to_string().map_err(io::Error::other)?)?;
+        for index in [0, value.count().saturating_sub(1), value.count()] {
+            checked_conversion(&mut output, value.to_string_at(index), |out, value| {
+                hex(out, &value)
+            })?;
+            checked_conversion(&mut output, value.to_int64(index), |out, value| {
+                write!(out, "{value}")
+            })?;
+            checked_conversion(&mut output, value.to_uint32(index), |out, value| {
+                write!(out, "{value}")
+            })?;
+            checked_conversion(&mut output, value.to_float(index), |out, value| {
+                write!(out, "{}", value.to_bits())
+            })?;
+            checked_conversion(&mut output, value.to_rational(index), |out, (a, b)| {
+                write!(out, "{a}/{b}")
+            })?;
+        }
+        writeln!(output)?;
+    }
+    output.flush()
 }
