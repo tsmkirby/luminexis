@@ -90,11 +90,16 @@ def main():
     parser.add_argument("families", nargs="+")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("--archive-threadsafe", type=Path, help="probe linked with the shipped libraw_r.a")
     parser.add_argument("--native", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mode", action="append", choices=CORPUS_PROCESS)
     parser.add_argument("--file", action="append", help="exact manifest filename")
     args = parser.parse_args()
+    programs = {"archive": args.archive, "native": args.native}
+    if args.archive_threadsafe:
+        programs["archive-r"] = args.archive_threadsafe
+    archive_labels = [label for label in programs if label != "native"]
 
     cases = list(manifest_cases(args.corpus, args.families))
     if args.file:
@@ -110,12 +115,12 @@ def main():
             for mode in args.mode or CORPUS_PROCESS:
                 runs = {
                     f"{label}-{workers}": run(executable, mode, photo, workers)
-                    for label, executable in (("archive", args.archive), ("native", args.native))
+                    for label, executable in programs.items()
                     for workers in (1, 8)
                 }
                 reference = runs["archive-1"].get("projection", {})
                 success = all(runs[label].get("projection", {}).get(f"status.{stage}") == 0
-                              for label in ("archive-1", "archive-8")
+                              for label in (f"{archive}-{workers}" for archive in archive_labels for workers in (1, 8))
                               for stage in ("open", "unpack", "process"))
                 differences = {}
                 for label, result in runs.items():
@@ -124,7 +129,7 @@ def main():
                                         if reference.get(key) != comparison.get(key))
                     if mismatches or not comparison:
                         differences[label] = mismatches or ["no projection"]
-                passed = success and not (differences.keys() & {"native-1", "native-8"})
+                passed = success and not (differences.keys() & {"archive-r-1", "native-1", "native-8"})
                 results.append({"family": family, "file": photo.name, "input_sha256": expected,
                                 "mode": mode, "passed": passed, "differences": differences, "runs": runs})
                 print(f"{family} {photo.name} {mode} {'PASS' if passed else 'FAIL'} {differences}", flush=True)

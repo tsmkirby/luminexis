@@ -4,6 +4,10 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::word_bits::WordBits;
+use crate::processing::{
+    adobe_camera_coefficients, BayerCfa, BayerProcess, ProcessMode, RgbHistogram,
+};
+use crate::raw2image::{BayerGeometry, Image};
 use crate::tiff::{image_directories, Order, TiffDirectory};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
@@ -23,6 +27,7 @@ pub struct Srw<'a> {
     offset: usize,
     precision: u32,
     loader: Loader,
+    model: &'a [u8],
 }
 
 impl<'a> Srw<'a> {
@@ -31,6 +36,7 @@ impl<'a> Srw<'a> {
         let directories = image_directories(data, order, root)?;
         let mut samsung = false;
         let mut ex1 = false;
+        let mut model = &[][..];
         let mut selected = None;
         for directory in directories {
             let tags = directory.tags().collect::<Result<Vec<_>, _>>()?;
@@ -41,12 +47,12 @@ impl<'a> Srw<'a> {
                     .get(..7)
                     .is_some_and(|s| s.eq_ignore_ascii_case(b"Samsung"));
             }
-            if let Some(model) = tag(272) {
-                ex1 |= model
-                    .bytes
-                    .split(|&byte| byte == 0)
-                    .next()
-                    .is_some_and(|name| name.trim_ascii_end() == b"EX1");
+            if let Some(name) = tag(272).and_then(|tag| tag.bytes.split(|&byte| byte == 0).next()) {
+                let name = name.trim_ascii_end();
+                ex1 |= name == b"EX1";
+                if model.is_empty() {
+                    model = name;
+                }
             }
             let value = |id| tag(id).and_then(|tag| tag.unsigned(0));
             let (Some(width), Some(height), Some(precision), Some(offset)) =
@@ -80,14 +86,75 @@ impl<'a> Srw<'a> {
                     offset,
                     precision: precision as u32,
                     loader,
+                    model,
                 });
             }
         }
         let mut image = selected.filter(|_| samsung).ok_or(UnsupportedFormat)?;
+        image.model = model;
         if ex1 && matches!(image.loader, Loader::Words(_)) {
             image.loader = Loader::Words(Order::Little);
         }
         Ok(image)
+    }
+
+    /// Process the supported Samsung EX1 and 6496-column NX Bayer layouts.
+    pub fn process(
+        &self,
+        mosaic: &[u16],
+        mode: ProcessMode,
+        workers: usize,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        let (width, height, top, filters, black, white, coefficients) = match self.model {
+            b"NX1" | b"NX500" if self.width == 6496 && matches!(self.precision, 12 | 14) => (
+                self.width,
+                self.height,
+                0,
+                0xe1e1_e1e1,
+                1 << (self.precision - 7),
+                (1 << self.precision) - 1,
+                [10686, -4042, -1052, -3595, 13238, 276, -464, 1259, 5931],
+            ),
+            b"EX1" if self.width > 6 && self.height > 30 => {
+                let (width, height, top) = if self.width > 3688 {
+                    (self.width - 52, self.height - 30, 8)
+                } else {
+                    (self.width - 6, self.height - 20, 2)
+                };
+                (
+                    width,
+                    height,
+                    top,
+                    0xb4b4_b4b4,
+                    0,
+                    0x3e00,
+                    [8898, -2498, -994, -3144, 11328, 2066, -760, 1381, 4576],
+                )
+            }
+            _ => return Err(UnsupportedFormat),
+        };
+        let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
+        BayerProcess {
+            geometry: BayerGeometry {
+                raw_width: self.width as u16,
+                raw_height: self.height as u16,
+                width: width as u16,
+                height: height as u16,
+                pitch_bytes: self.width as u32 * 2,
+                left_margin: 0,
+                top_margin: top,
+                filters,
+            },
+            pre_mul,
+            rgb_cam,
+            black: [black; 4],
+            white,
+            common: u32::from(black),
+            repeat: None,
+            raw_color: false,
+            zero_is_bad: false,
+        }
+        .run(mosaic, mode, workers)
     }
 
     pub fn decoder_name(&self) -> &'static str {

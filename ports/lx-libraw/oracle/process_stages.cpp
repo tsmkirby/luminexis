@@ -221,6 +221,21 @@ public:
         metadata.aperture = 5.6f;
         metadata.focal_len = 80.f;
         metadata.timestamp = 1234567890;
+        if (test >= 86 && test <= 90) {
+            auto &thumb = imgdata.thumbnail;
+            thumb.twidth = 8;
+            thumb.theight = 4;
+            thumb.tcolors = test == 86 ? 1 : 3;
+            thumb.tlength = 32 * thumb.tcolors;
+            thumb.tformat = test <= 87 ? LIBRAW_THUMBNAIL_BITMAP :
+                test == 90 ? LIBRAW_THUMBNAIL_JPEGXL : LIBRAW_THUMBNAIL_JPEG;
+            thumb.thumb = static_cast<char *>(malloc(thumb.tlength));
+            memset(thumb.thumb, 21, thumb.tlength);
+            thumb.thumb[thumb.tlength - 1] = 0;
+            if (test == 88)
+                memcpy(thumb.thumb + 6, "Exif", 5);
+            return dcraw_thumb_writer(path) == 0;
+        }
         auto *hist = static_cast<int (*)[LIBRAW_HISTOGRAM_SIZE]>(calloc(4, sizeof(int[LIBRAW_HISTOGRAM_SIZE])));
         libraw_internal_data.output_data.histogram = hist;
         for (unsigned i = 0; i < unsigned(s.width) * s.height; ++i)
@@ -321,7 +336,7 @@ int main(int argc, char **argv) {
     StageProbe probe;
     const unsigned test = strtoul(argv[1], nullptr, 10);
     probe.run(test);
-    if ((test >= 53 && test <= 72) || (test >= 83 && test <= 85)) {
+    if ((test >= 53 && test <= 72) || (test >= 83 && test <= 90)) {
         const auto begin = std::chrono::steady_clock::now();
         const bool ok = probe.export_test(argv[2], test);
         printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());

@@ -4,6 +4,8 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 pub(crate) mod ciff;
+mod process;
+pub use process::CanonProcessing;
 
 use super::dng::lossless_jpeg::Image;
 use super::Sensor;
@@ -36,16 +38,18 @@ pub struct Canon<'a> {
     pub width: usize,
     pub height: usize,
     loader: Loader<'a>,
+    model: &'a [u8],
 }
 
 impl<'a> Canon<'a> {
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
         if data.get(6..14) == Some(b"HEAPCCDR") {
-            let (width, height, table) = ciff::identify(data)?;
+            let (width, height, table, model) = ciff::identify(data)?;
             return Ok(Self {
                 width,
                 height,
                 loader: Loader::Ciff { data, table },
+                model,
             });
         }
         if data.get(8..12) == Some(b"CR\x02\0") {
@@ -80,11 +84,27 @@ impl<'a> Canon<'a> {
             width,
             height,
             loader: Loader::Packed { data, bits },
+            model: &[],
         })
     }
 
     fn open_cr2(data: &'a [u8]) -> Result<Self, Error> {
         let (order, root) = TiffDirectory::header(data)?;
+        let model = TiffDirectory::at(data, order, root)
+            .ok()
+            .and_then(|(directory, _)| {
+                directory
+                    .tags()
+                    .filter_map(Result::ok)
+                    .find(|tag| tag.id == 272)
+                    .map(|tag| tag.bytes)
+            })
+            .unwrap_or_default();
+        let model = model
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default()
+            .trim_ascii_end();
         let raw_offset = order.u32(data.get(12..16).ok_or(InvalidRawImage)?) as usize;
         let (raw, _) = TiffDirectory::at(data, order, raw_offset)?;
         let mut offset = None;
@@ -165,6 +185,7 @@ impl<'a> Canon<'a> {
             width,
             height,
             loader,
+            model,
         })
     }
 
@@ -182,6 +203,7 @@ impl<'a> Canon<'a> {
             width,
             height,
             loader,
+            ..
         } = self;
         Ok(match loader {
             Loader::Lossless { jpeg, slices } => {

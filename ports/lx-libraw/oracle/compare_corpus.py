@@ -21,7 +21,8 @@ CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-p
 X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
 PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
-METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata", "olympus-metadata")
+METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata", "olympus-metadata",
+            "exif-lens")
 FLOAT_DNG = ("dng-float", "dng-float-int")
 
 
@@ -312,7 +313,8 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
         elif args.mode in METADATA:
             with reference_path.open("rb") as archive:
                 status = {"metadata": archive.readline().decode("ascii").strip()}
-            expected = args.mode.split("-")[0].upper() + " metadata 1"
+            prefix = args.mode.split("-")[0].upper()
+            expected = "EXIF lens 1" if args.mode == "exif-lens" else prefix + " metadata 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
         elif args.mode == "maker-notes":
@@ -404,6 +406,7 @@ def main():
     parser.add_argument("--file", action="append", default=[], help="exact manifest filename, repeatable")
     parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
     parser.add_argument("--archive-dir", type=Path, default=WORK, help="directory containing built archive probes")
+    parser.add_argument("--work-directory", type=Path, default=WORK, help="base directory for reports and temporary projections")
     parser.add_argument("--oracle-only", action="store_true", help="compare the selected oracle runs without a native dumper")
     parser.add_argument("--audit-archive-workers", action="store_true",
                         help="measure whole-corpus archive worker differences alongside the one-worker reference agreement")
@@ -484,7 +487,7 @@ def main():
     corpus_suffix = "" if args.corpus.resolve() == CORPUS.resolve() else f"-{args.corpus.resolve().name}"
     if args.extension:
         corpus_suffix += f"-{args.extension[1:]}"
-    work = WORK / f"{args.mode}-{scope}-shot{args.shot_select}{corpus_suffix}"
+    work = args.work_directory / f"{args.mode}-{scope}-shot{args.shot_select}{corpus_suffix}"
     work.mkdir(parents=True, exist_ok=True)
     results = []
     failures = 0

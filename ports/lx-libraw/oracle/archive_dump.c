@@ -305,6 +305,7 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
                        && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor")
                        && strcmp(argv[1], "dng-float") && strcmp(argv[1], "dng-float-int") && strcmp(argv[1], "tiff-metadata")
+                       && strcmp(argv[1], "exif-lens")
                        && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
@@ -525,6 +526,23 @@ int main(int argc, char **argv)
             field(out, "ciff", "firmware", raw->makernotes.common.firmware, strlen(raw->makernotes.common.firmware));
             field(out, "ciff", "body_serial", raw->shootinginfo.BodySerial, strlen(raw->shootinginfo.BodySerial));
             field(out, "ciff", "values", values, sizeof values);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "exif-lens")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            const libraw_lensinfo_t *lens = &raw->lens;
+            const float readings[] = {lens->MinFocal, lens->MaxFocal, lens->MaxAp4MinFocal,
+                lens->MaxAp4MaxFocal, lens->dng.MinFocal, lens->dng.MaxFocal,
+                lens->dng.MaxAp4MinFocal, lens->dng.MaxAp4MaxFocal, lens->EXIF_MaxAp};
+            fputs("EXIF lens 1\n", out);
+            field(out, "lens", "readings", readings, sizeof readings);
+            PROJECT("lens", lens, FocalLengthIn35mmFormat);
+            PROJECT_TEXT("lens", lens, LensMake);
+            PROJECT_TEXT("lens", lens, Lens);
+            PROJECT_TEXT("lens", lens, LensSerial);
         }
         libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;

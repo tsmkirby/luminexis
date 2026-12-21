@@ -11,11 +11,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && args[1] != "ciff-metadata"
             && args[1] != "pentax-metadata"
             && args[1] != "panasonic-metadata"
-            && args[1] != "olympus-metadata")
+            && args[1] != "olympus-metadata"
+            && args[1] != "exif-lens")
         || args[5] != "0"
     {
         return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata|olympus-metadata input output workers 0".into(),
+            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata|olympus-metadata|exif-lens input output workers 0".into(),
         );
     }
     let input = std::fs::read(&args[2])?;
@@ -196,6 +197,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         TiffMetadata::read(&input)?
     };
+    if args[1] == "exif-lens" {
+        let lens = metadata.lens;
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "EXIF lens 1")?;
+        writeln!(out, "lens.readings 36")?;
+        for specification in [lens.specification, lens.dng_specification] {
+            for reading in [
+                specification.minimum_focal_length,
+                specification.maximum_focal_length,
+                specification.maximum_aperture_at_minimum_focal_length,
+                specification.maximum_aperture_at_maximum_focal_length,
+            ] {
+                out.write_all(&reading.to_le_bytes())?;
+            }
+        }
+        out.write_all(&lens.maximum_aperture.to_le_bytes())?;
+        for (name, bytes) in [
+            (
+                "FocalLengthIn35mmFormat",
+                lens.focal_length_in_35mm_format.to_le_bytes().as_slice(),
+            ),
+            ("LensMake", &lens.make),
+            ("Lens", &lens.model),
+            ("LensSerial", &lens.serial),
+        ] {
+            writeln!(out, "\nlens.{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+        }
+        writeln!(out)?;
+        return Ok(out.flush()?);
+    }
     let gps = metadata.gps;
     let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
     writeln!(out, "TIFF metadata 1")?;

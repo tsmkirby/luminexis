@@ -5,8 +5,10 @@
 
 mod kodak;
 mod medium_format;
+mod process;
 pub use kodak::KodakColor;
 pub use medium_format::{Imacon, SinarFourShot};
+pub use process::LegacyProcessing;
 
 use super::dng::lossless_jpeg::Image;
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
@@ -30,6 +32,7 @@ pub struct LegacyRaw<'a> {
     pub width: usize,
     pub height: usize,
     loader: Loader<'a>,
+    source: &'a [u8],
 }
 
 impl<'a> LegacyRaw<'a> {
@@ -67,6 +70,7 @@ impl<'a> LegacyRaw<'a> {
                 return Ok(Self {
                     width: 768,
                     height: 512,
+                    source: data,
                     loader: Loader::KodakRadc(
                         data.get(offset..).ok_or(InvalidRawImage)?,
                         cbpp == Some(243),
@@ -130,6 +134,7 @@ impl<'a> LegacyRaw<'a> {
                 return Ok(Self {
                     width: 848,
                     height: 976,
+                    source: data,
                     loader,
                 });
             }
@@ -187,6 +192,7 @@ impl<'a> LegacyRaw<'a> {
                 width,
                 height,
                 loader,
+                source: data,
             });
         }
         Err(UnsupportedFormat)
@@ -227,6 +233,7 @@ impl<'a> LegacyRaw<'a> {
             width,
             height,
             loader,
+            source: data,
         })
     }
 
@@ -250,6 +257,7 @@ impl<'a> LegacyRaw<'a> {
             width,
             height,
             loader,
+            ..
         } = self;
         match loader {
             Loader::Words(data, order) => words(data, order, width * height),
@@ -363,11 +371,12 @@ fn open_kdc<'a>(
     {
         at = if at < 0x15000 { 0x15000 } else { 0x17000 };
     }
-    let data = data.get(at..).ok_or(InvalidRawImage)?;
+    let payload = data.get(at..).ok_or(InvalidRawImage)?;
     Ok(LegacyRaw {
         width,
         height: height.next_multiple_of(2),
-        loader: Loader::Packed(data, false),
+        loader: Loader::Packed(payload, false),
+        source: data,
     })
 }
 
@@ -375,6 +384,7 @@ fn open_kdc<'a>(
 struct LeafPackets {
     planes: u32,
     rows: u32,
+    back_type: Option<u32>,
 }
 
 impl LeafPackets {
@@ -397,6 +407,12 @@ impl LeafPackets {
                 }
                 Some(b"Rows_data") => {
                     self.rows = order.u32(packet.first_chunk::<4>().ok_or(InvalidRawImage)?)
+                }
+                Some(b"ShootObj_back_type") => {
+                    let value = packet.split(|&byte| byte == 0).next().unwrap_or_default();
+                    self.back_type = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|value| value.trim().parse().ok());
                 }
                 _ => {}
             }

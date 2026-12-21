@@ -366,6 +366,10 @@ impl<'a> Image<'a> {
         (self.width, self.height)
     }
 
+    pub(in crate::decoders) fn precision(&self) -> u8 {
+        self.precision
+    }
+
     pub(in crate::decoders) fn into_word_scan(self) -> (WordBits<'a>, WordHuffman<'a>, u8) {
         (
             WordBits::new(self.scan.data, Order::Little),

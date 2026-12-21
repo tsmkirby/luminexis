@@ -2,10 +2,12 @@
 // Derived from LibRaw's RAF identification, TIFF dispatch and Fuji loaders.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-use crate::tiff::{Order, TiffDirectory};
+use crate::processing::BayerCfa;
+use crate::tiff::{Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod compressed;
+mod process;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -35,6 +37,10 @@ pub struct Raf<'a> {
     order: Order,
     packing: usize,
     compressed: Option<compressed::Frame<'a>>,
+    model: &'a [u8],
+    raf_sizes: Option<&'a [u8]>,
+    black_pattern: Option<TiffTag<'a>>,
+    bayer: Option<BayerCfa>,
 }
 
 fn big_long(data: &[u8], offset: usize) -> Result<usize, Error> {
@@ -57,6 +63,14 @@ impl<'a> Raf<'a> {
         let (mut width, mut height) = (0, 0);
         let mut layout = false;
         let mut xtrans = None;
+        let mut raf_sizes = None;
+        let model = data
+            .get(28..60)
+            .ok_or(InvalidRawImage)?
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default()
+            .trim_ascii_end();
         let count = big_long(data, meta)?;
         if count > 255 {
             return Err(InvalidRawImage);
@@ -77,6 +91,7 @@ impl<'a> Raf<'a> {
                 0x0131 if length >= 36 => {
                     xtrans = Some(std::array::from_fn(|index| value[35 - index].min(2)));
                 }
+                0xc000 if length > 20000 => raf_sizes = Some(value),
                 _ => {}
             }
         }
@@ -87,6 +102,10 @@ impl<'a> Raf<'a> {
         let mut offset = 0;
         let mut packing = 0;
         let mut decoder = Decoder::Unpacked;
+        let mut black_pattern = None;
+        let mut bayer = xtrans
+            .is_none()
+            .then(|| BayerCfa::from_pattern(&[0, 1, 1, 2]).unwrap());
         if let Ok((raw_order, directory)) = TiffDirectory::header(raw_section) {
             order = raw_order;
             let root = TiffDirectory::at(raw_section, order, directory)?.0;
@@ -103,6 +122,10 @@ impl<'a> Raf<'a> {
                 None => root,
             };
             let number = |id| tags.iter().rev().find(|tag| tag.id == id)?.unsigned(0);
+            black_pattern = tags.iter().rev().find(|tag| tag.id == 0xf00a).copied();
+            if let Some(pattern) = tags.iter().rev().find(|tag| tag.id == 33422) {
+                bayer = BayerCfa::from_pattern(pattern.bytes);
+            }
             width = number(0xf001).or_else(|| number(256)).unwrap_or(width);
             height = number(0xf002).or_else(|| number(257)).unwrap_or(height);
             offset = number(0xf007)
@@ -136,7 +159,7 @@ impl<'a> Raf<'a> {
             if size == width * height * 7 / 4 {
                 decoder = Decoder::Packed14;
             } else {
-                let frame = compressed::Frame::open(payload, xtrans)?;
+                let frame = compressed::Frame::open(payload, xtrans, bayer)?;
                 width = frame.width;
                 height = frame.height;
                 compressed = Some(frame);
@@ -151,6 +174,10 @@ impl<'a> Raf<'a> {
             order,
             packing,
             compressed,
+            model,
+            raf_sizes,
+            black_pattern,
+            bayer,
         })
     }
 

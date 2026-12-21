@@ -23,6 +23,40 @@ pub struct Image {
     pub pixels: Vec<[u16; 4]>,
 }
 
+/// Get channel black levels from LibRaw's half-open, sensor-relative masks.
+pub(crate) fn masked_black_levels(
+    mosaic: &[u16],
+    geometry: BayerGeometry,
+    masks: impl IntoIterator<Item = [usize; 4]>,
+) -> Result<Option<[u16; 4]>, Error> {
+    let width = usize::from(geometry.raw_width);
+    let height = usize::from(geometry.raw_height);
+    let pitch = geometry.pitch_bytes as usize / 2;
+    if pitch < width || height > 0 && mosaic.len() < (height - 1) * pitch + width {
+        return Err(Error::InvalidRawImage);
+    }
+    let cfa = crate::processing::BayerCfa {
+        filters: geometry.filters,
+        colors: 3,
+    };
+    let mut sums = [0u32; 4];
+    let mut counts = [0u32; 4];
+    let mut zeros = 0;
+    for [top, left, bottom, right] in masks {
+        for row in top..bottom.min(height) {
+            for column in left..right.min(width) {
+                let channel = cfa.channel(row, column);
+                let sample = mosaic[row * pitch + column];
+                sums[channel] = sums[channel].wrapping_add(u32::from(sample));
+                counts[channel] += 1;
+                zeros += u32::from(sample == 0);
+            }
+        }
+    }
+    Ok((zeros < counts[0] && !counts.contains(&0))
+        .then(|| std::array::from_fn(|channel| (sums[channel] / counts[channel]) as u16)))
+}
+
 /// Copy the Bayer mosaic into LibRaw's four-channel raw2image layout.
 ///
 /// The CFA phase is the one LibRaw stores after identification. The shrink
