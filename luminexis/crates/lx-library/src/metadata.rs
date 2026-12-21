@@ -1,8 +1,10 @@
 use super::*;
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
     collections::HashMap,
+    io::{BufReader, Read, Seek, SeekFrom},
     process::{Command, Output},
 };
 
@@ -66,45 +68,54 @@ impl Exiv2 {
     fn run(&self, args: &[&str], path: &Path) -> Result<Output> {
         let path = fs::canonicalize(path)?;
         // Exiv2 accepts URLs; canonical local paths prevent URL interpretation.
-        Ok(Command::new(&self.executable)
-            .args(args)
-            .arg(path)
-            .creation_flags(0x08000000)
-            .output()?)
+        let mut command = Command::new(&self.executable);
+        command.args(args).arg(path);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        Ok(command.output()?)
     }
     pub fn embedded_preview(&self, path: &Path) -> Result<Option<image::DynamicImage>> {
         self.preview_in(path, 1024, &std::env::temp_dir())
     }
+    /// Extract only the chosen preview into private catalogue scratch.
+    /// Exiv2's preview extraction ignores the stdout flag.
+    pub fn import_thumbnail(
+        &self,
+        path: &Path,
+        edge: u32,
+        orientation: u8,
+        store: &Path,
+    ) -> Result<Option<image::DynamicImage>> {
+        if crate::import::is_jpeg(path) && jpeg_without_exif(path)?.is_some() {
+            return Ok(None);
+        }
+        let numbers = self.preview_numbers(path, edge, true)?;
+        if numbers.is_empty() {
+            return Ok(None);
+        }
+        let scratch = tempfile::tempdir_in(store)?;
+        let destination = scratch.path().to_str().ok_or("Non-Unicode scratch path")?;
+        let name = path.file_stem().ok_or("Missing filename")?.to_os_string();
+        for (number, _, ext) in numbers {
+            let out = self.run(&[&format!("-ep{number}"), "-l", destination], path)?;
+            if out.status.success() {
+                let mut thumbnail = name.clone();
+                thumbnail.push(format!("-preview{number}.{ext}"));
+                if let Ok(image) = image::open(scratch.path().join(thumbnail)) {
+                    return Ok(Some(orient(image, orientation).thumbnail(edge, edge)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn preview_in(
         &self,
         path: &Path,
         edge: u32,
         scratch_dir: &Path,
     ) -> Result<Option<image::DynamicImage>> {
-        let out = self.run(&["-pp"], path)?;
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let mut numbers: Vec<(usize, u32)> = listing
-            .lines()
-            .filter_map(|line| {
-                let (number, rest) = line
-                    .strip_prefix("Preview ")?
-                    .split_once(": image/jpeg, ")?;
-                let dimensions = rest.split_whitespace().next()?;
-                let (w, h) = dimensions.split_once('x')?;
-                Some((
-                    number.parse().ok()?,
-                    w.parse::<u32>().ok()?.max(h.parse().ok()?),
-                ))
-            })
-            .collect();
-        // Prefer the smallest preview that fills the requested box, else the largest available.
-        numbers.sort_by_key(|&(n, size)| {
-            (
-                size < edge,
-                if size >= edge { size } else { u32::MAX - size },
-                n,
-            )
-        });
+        let numbers = self.preview_numbers(path, edge, false)?;
         if numbers.is_empty() {
             return Ok(None);
         }
@@ -118,7 +129,7 @@ impl Exiv2 {
             let mut staged = fs::File::create_new(&copy)?;
             io::copy(&mut source, &mut staged)?;
         }
-        for (n, _) in numbers {
+        for (n, _, _) in numbers {
             let out = self.run(&[&format!("-ep{n}"), "-f"], &copy)?;
             if out.status.success() {
                 let name = format!(
@@ -134,6 +145,44 @@ impl Exiv2 {
         }
         Ok(None)
     }
+
+    fn preview_numbers(
+        &self,
+        path: &Path,
+        edge: u32,
+        tiff: bool,
+    ) -> Result<Vec<(usize, u32, &'static str)>> {
+        let out = self.run(&["-pp"], path)?;
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let mut numbers: Vec<_> = listing
+            .lines()
+            .filter_map(|line| {
+                let (number, rest) = line.strip_prefix("Preview ")?.split_once(": ")?;
+                let (mime, rest) = rest.split_once(", ")?;
+                let ext = match mime {
+                    "image/jpeg" => "jpg",
+                    "image/tiff" if tiff => "tif",
+                    _ => return None,
+                };
+                let dimensions = rest.split_whitespace().next()?;
+                let (w, h) = dimensions.split_once('x')?;
+                Some((
+                    number.parse().ok()?,
+                    w.parse::<u32>().ok()?.max(h.parse().ok()?),
+                    ext,
+                ))
+            })
+            .collect();
+        // Prefer the smallest preview that fills the requested box, else the largest available.
+        numbers.sort_by_key(|&(n, size, _)| {
+            (
+                size < edge,
+                if size >= edge { size } else { u32::MAX - size },
+                n,
+            )
+        });
+        Ok(numbers)
+    }
 }
 impl MetadataReader for Exiv2 {
     fn xmp(&self, path: &Path) -> Result<Option<ImportedXmp>> {
@@ -147,6 +196,16 @@ impl MetadataReader for Exiv2 {
     }
 
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
+        if crate::import::is_jpeg(path) {
+            if let Some((width, height)) = jpeg_without_exif(path)? {
+                return Ok(PhotoMetadata {
+                    width,
+                    height,
+                    orientation: 1,
+                    ..Default::default()
+                });
+            }
+        }
         let out = self.run(&["-PEkv"], path)?;
         let mut m = parse_metadata(&out.stdout);
         if m.width == 0 || m.height == 0 {
@@ -165,6 +224,52 @@ impl MetadataReader for Exiv2 {
         }
         Ok(m)
     }
+}
+
+/// Check JPEG headers without reading the compressed pixels or starting a process.
+/// Files with EXIF or unusual marker layouts take the normal metadata path.
+fn jpeg_without_exif(path: &Path) -> io::Result<Option<(u32, u32)>> {
+    let mut file = BufReader::new(fs::File::open(path)?);
+    let mut marker = [0; 2];
+    if file.read_exact(&mut marker).is_err() || marker != [0xff, 0xd8] {
+        return Ok(None);
+    }
+    let mut dimensions = None;
+    while file.read_exact(&mut marker).is_ok() && marker[0] == 0xff {
+        if marker[1] == 0xda {
+            return Ok(dimensions);
+        }
+        if matches!(marker[1], 0x00 | 0x01 | 0xd0..=0xd9 | 0xff) {
+            break;
+        }
+        let mut length = [0; 2];
+        file.read_exact(&mut length)?;
+        let mut remaining = i64::from(u16::from_be_bytes(length)) - 2;
+        if remaining < 0 {
+            break;
+        }
+        if marker[1] == 0xe1 && remaining >= 6 {
+            let mut id = [0; 6];
+            file.read_exact(&mut id)?;
+            if &id == b"Exif\0\0" {
+                return Ok(None);
+            }
+            remaining -= 6;
+        } else if matches!(marker[1], 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+            && remaining >= 5
+        {
+            let mut size = [0; 5];
+            file.read_exact(&mut size)?;
+            let height = u16::from_be_bytes([size[1], size[2]]);
+            let width = u16::from_be_bytes([size[3], size[4]]);
+            if width > 0 && height > 0 {
+                dimensions = Some((width.into(), height.into()));
+            }
+            remaining -= 5;
+        }
+        file.seek(SeekFrom::Current(remaining))?;
+    }
+    Ok(None)
 }
 
 fn parse_metadata(stdout: &[u8]) -> PhotoMetadata {

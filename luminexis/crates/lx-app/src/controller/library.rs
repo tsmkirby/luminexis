@@ -14,7 +14,6 @@ use std::sync::{
 enum Event {
     Progress(usize),
     Imported(Result<String, String>),
-    Folder(Result<Option<PathBuf>, String>),
     Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>, Vec<(PhotoId, u64)>),
     EditedThumbnail { id: PhotoId, epoch: u64, hash: blake3::Hash, key: PathBuf, size: [u32; 2],
         rgba: Vec<u8>, pixels: Arc<Vec<u8>> },
@@ -126,7 +125,6 @@ pub(super) struct LibraryController {
     batch_cancel: Option<Arc<AtomicBool>>,
     request_pending: bool,
     cancel: Option<Arc<AtomicBool>>,
-    choosing: bool,
     summary_revision: Option<u64>,
     removal_plan: Option<(lx_library::RemovalPlan, lx_library::RemovalMode)>,
     removal_confirmed: Option<bool>,
@@ -166,7 +164,6 @@ impl LibraryController {
             batch_cancel: None,
             request_pending: false,
             cancel: None,
-            choosing: false,
             summary_revision: None,
             removal_plan: None,
             removal_confirmed: None,
@@ -312,28 +309,6 @@ impl LibraryController {
                 })
             })();
             let _ = tx.send(Event::Imported(result.map_err(|e| e.to_string())));
-        });
-    }
-    #[cfg(windows)]
-    fn browse(&mut self) {
-        if self.choosing || self.cancel.is_some() {
-            return;
-        }
-        self.choosing = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            let result = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command",
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Choose a folder of photos to reference'; $dialog.ShowNewFolderButton = $false; if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.SelectedPath) }; $dialog.Dispose()"])
-                .creation_flags(0x08000000).output()
-                .map_err(|e| e.to_string())
-                .and_then(|output| {
-                    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-                });
-            let _ = tx.send(Event::Folder(result));
         });
     }
     fn filter_options(&self, ui: &MainWindow) -> lx_library::Result<()> {
@@ -967,6 +942,19 @@ fn tint(photo: &lx_library::Photo) -> Color {
 }
 
 impl Controller {
+    pub(super) fn refresh_after_import(&self, ui: &MainWindow, snapshot: crate::library::LibrarySnapshot) {
+        if let Some(library) = self.library.borrow_mut().as_mut() {
+            if let Err(error) = library.model.apply_snapshot(snapshot) {
+                ui.global::<LibraryState>().set_message(error.to_string().into());
+                return;
+            }
+            library.attempted.clear();
+            library.images.clear();
+            library.thumbnail_paths.clear();
+            library.show(ui, true);
+        }
+    }
+
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
         self.map.borrow_mut().index_revision = None;
         let store = catalogue.store().to_owned();
@@ -1328,17 +1316,6 @@ impl Controller {
             }
         });
         let c = self.clone();
-        state.on_browse_folder(move || {
-            // The offscreen controller accepts path injection only.
-            if c.offscreen {
-                return;
-            }
-            #[cfg(windows)]
-            if let Some(lib) = c.library.borrow_mut().as_mut() {
-                lib.browse();
-            }
-        });
-        let c = self.clone();
         state.on_cancel_import(move || {
             if let Some(cancel) = c
                 .library
@@ -1453,16 +1430,6 @@ impl Controller {
             match event {
                 Event::Progress(n) => {
                     state.set_message(format!("Scanning folder · {n} files").into())
-                }
-                Event::Folder(result) => {
-                    lib.choosing = false;
-                    match result {
-                        Ok(Some(path)) => {
-                            state.set_import_path(path.to_string_lossy().as_ref().into())
-                        }
-                        Ok(None) => {}
-                        Err(error) => state.set_message(error.into()),
-                    }
                 }
                 Event::Imported(result) => {
                     lib.cancel = None;
