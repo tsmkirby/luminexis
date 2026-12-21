@@ -1,47 +1,70 @@
-# P4-88-speed — libjpeg-turbo 3.2.1 x86-64 speed follow-up
+# P4-88-speed — libjpeg-turbo 3.2.1
 
 ## Changes
 
-- Ported the SSE2 h2v1 and h2v2 downsampling arithmetic from `jcsample-sse2.asm` for complete blocks. The encoder continues to select AVX2 when available. Odd sizes and incomplete source blocks use the existing edge-extension path.
-- Added AVX2 and SSE2 RGBX-family input conversion following `jccolext-*.asm`. Added AVX2 and SSE2 YCbCr output conversion for four-channel RGB layouts and the SSE2 packed RGB/BGR unpack network from `jdcolext-sse2.asm`. Ported the AVX2 and SSE2 box duplication from `jdsample-*.asm` for horizontal 2x expansion.
-- Added the SSE2 byte comparison from `jchuff-sse2.asm` to the entropy writer's word emitter. The decoder now keeps its unread bits at the high end of a local reservoir during sequential AC decoding and consumes paired AC lookups in one shift. For a complete restart-free scan, the six-byte refill follows `jdhuff.c` and can consume stuffed bytes. Markers and short reads fall back to the regular reader. Upstream has no x86-64 SIMD Huffman decoder.
-- Retained the existing x86-64 ISLOW SSE2 and AVX2 FDCT, quantization and IDCT kernels. The Rust `encode_rgb` API and output remain stable. No application dependencies changed, and the owner's deliberately excluded checklist items stayed out of scope.
+- Added a Windows release benchmark that calls the shipped JPEG 8 DLL through a test-only C adapter in the Rust process. The adapter wraps the shipped controllers for stage timing. Whole-operation runs use a separate build with the instrumentation disabled.
+- Sequential Huffman encoding reserves writable space for one coefficient block. The SSE2 writer emits full 64-bit words in a single store when no byte needs stuffing and uses speculative zero-byte stores otherwise, following `jchuff-sse2.asm`. It commits only the initialized byte range. Restart padding, custom Huffman validation and the `encode_rgb` API use the existing contracts.
+- The first complete sequential Huffman scan can now decode a restart-free MCU with local predictor and bit-buffer state. It uses the `jdhuff.c` 512-byte-per-block input guard, six-byte refill and eight-bit canonical lookahead on a fused AC lookup miss. A marker or invalid code discards the speculative state and retries through the ordinary reader. The fallback also handles padded edge MCUs.
+- Added merged h2v1 and h2v2 box upsampling for 8-bit packed RGB-family output. Scalar and AVX2 conversion reuse each chroma calculation for the two horizontal luma samples. The h2v2 row controller selects the same chroma row for both luma rows. Fancy interpolation follows the separate upsampler.
+- The existing AVX2 ISLOW transforms ran in the default dispatch on this host. The C adapter uses JPEG 8 from the staged darktable 5.6.2 runtime and adds no app dependency.
 
-## Verification
+## Benchmark method
 
-All commands ran offscreen from the worktree root with `CARGO_BUILD_JOBS=4`. Python commands used `C:/msys64/ucrt64/bin/python.exe` with `PYTHONDONTWRITEBYTECODE=1`. The oracles pin the staged darktable 5.6.2 JPEG 8 DLL and the UCRT64 TurboJPEG DLL by SHA-256. Generated fixtures and outputs stayed under `target`.
+Intel Core i9-13900K, Windows logical CPU 2. The same Rust process ran both engines, changing which engine went first on alternate pairs. Each full-resolution measurement used the same deterministic xorshift RGB fixture at quality 85, 8-bit sequential 4:2:0 and ISLOW. Each decode consumed the exact JPEG used for byte comparison. The default table uses fancy upsampling. Both decoders allocate and fill a complete packed raster. Rust stores 16-bit samples and the DLL stores 8-bit samples. Output destruction, fixture generation and comparisons are outside the timed interval.
 
-- `cargo test --offline [--release] --target-dir ports/lx-jpeg/target/p488-speed-tests --manifest-path ports/lx-jpeg/Cargo.toml` passed **14 tests** in each configuration. Two exercise SSE2 paths directly on the AVX2 host, covering alternating downsampling biases and all packed YCbCr-to-RGB layouts.
-- `cargo clippy --offline --all-targets --all-features --target-dir ports/lx-jpeg/target/p488-speed-clippy --manifest-path ports/lx-jpeg/Cargo.toml -- -D warnings` passed.
-- `ports/lx-jpeg/oracle/encode.py` and `encode.py --dll-sse2` each matched **3,457 complete JPEGs**. `encode.py --custom-huffman` matched **864 complete JPEGs, abbreviated JPEGs and tables-only streams**.
-- `ports/lx-jpeg/oracle/compare.py --pixels --rgb565` matched **110 coefficient files**, **9,624 complete rasters** and **6,804 RGB565 rasters**. The raster counts include default, forced SSE2 and forced scalar DLL runs. `ports/lx-jpeg/oracle/damaged.py` matched numeric codes and message classes for all **104 outcomes**, and all **70 rasters** from cases that yielded pixels. `ports/lx-jpeg/oracle/partial.py` matched **8,448 prefixes**, including **6,096 partial rasters** and **2,352 suspensions before output**.
-- `ports/lx-jpeg/oracle/turbojpeg.py` matched **920 packed encodes**, **2,040 packed rasters**, **62 headers and ICC profiles**, **432 planar encodes**, **432 planar decodes**, **864 planar color conversions**, **4,900 geometry comparisons** and **16 scaling factors**.
-- `cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml`, then `ports/lx-rawspeed/oracle/compare_family.ps1 -Folder C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng`, matched **20 corpus comparisons** across one and eight workers. The harness hashed each original before and after. `ports/lx-jpeg/oracle/dng.py --manifest C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng/manifest.json` matched **24 synthetic lossy DNGs** and **one OpcodeList2 fixture** against the archive driver. All **10 corpus DNG hashes** matched the manifest and were rechecked after inventory. None of the 10 used lossy JPEG compression.
+The whole-operation table uses the release build. Stage timings use a separate release build with `stage-profile` and correct for the cost of reading the clock on each side. Rust entropy includes scan setup and coefficient-plane writes on decode. DLL entropy measures MCU callbacks. The Rust IDCT interval includes plane writes and crop copying, while the DLL IDCT interval times its SIMD callback. The DLL FDCT interval includes loading, centering and quantization. Rust downsampling measures sample calculation, with remaining sample preparation timed separately. Use stage values to locate work and whole-operation values to compare overall throughput. Stage medians and minima come from independent distributions.
 
-## Release speed
-
-Measurements use quality 85, 8-bit 4:2:0, sequential Huffman and ISLOW on an Intel Core i9-13900K. Encoding uses seeded RGB noise and the Rust packed RGB path that backs `encode_rgb`. Decoding uses a patterned DLL-generated JPEG, with fancy upsampling enabled. Each cell is the median of three batches. File I/O and process startup are outside the timed loops. The JPEG 8 decode driver reads into one scanline buffer, TurboJPEG reuses its packed destination and handles, and Rust returns a new full image with `u16` sample storage. The benchmark compares every JPEG byte and decoded RGB sample against both DLLs.
+`xperf -on SysProf` returned `NT Kernel Logger: Access is denied (0x5)`. `wpr -start CPU` returned `0xc5585011` because this session could not enable system performance profiling.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
 $env:PYTHONDONTWRITEBYTECODE = '1'
-cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml
-& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/speed.py
+& ports/lx-jpeg/oracle/build_speed_ffi.ps1
+$crate = 'ports/lx-jpeg/Cargo.toml'
+$t = 'ports/lx-jpeg/target'
+$dll = "$t/speed-ffi/speed_ffi.dll"
+cargo build --offline --release --example speed_ffi --manifest-path $crate --target-dir "$t/p488-ffi-final"
+cargo build --offline --release --features stage-profile --example speed_ffi --manifest-path $crate --target-dir "$t/p488-ffi-final-profile-cal"
+& "$t/p488-ffi-final/release/examples/speed_ffi.exe" $dll 2 61
+& "$t/p488-ffi-final-profile-cal/release/examples/speed_ffi.exe" $dll 2 61
+& "$t/p488-ffi-final-profile-cal/release/examples/speed_ffi.exe" $dll 2 41 box
 ```
 
-| Size | Operation | Iterations per batch | Rust before (ms) | Rust after (ms) | libjpeg-8.dll (ms) | libturbojpeg.dll (ms) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 257 × 193 | Encode | 400 | 0.567 | 0.671 | 0.349 | 0.277 |
-| 257 × 193 | Decode | 400 | 0.807 | 0.709 | 0.442 | 0.447 |
-| 1537 × 1025 | Encode | 100 | 15.564 | 15.431 | 9.866 | 8.347 |
-| 1537 × 1025 | Decode | 100 | 13.979 | 15.646 | 12.677 | 12.261 |
-| 3840 × 2160 | Encode | 20 | 68.804 | 70.334 | 46.166 | 38.221 |
-| 3840 × 2160 | Decode | 20 | 73.982 | 76.473 | 59.299 | 55.370 |
+## Release speed
 
-The Rust build remained slower than both DLLs at all three sizes. Absolute times varied across runs on the shared host, and the paired medians do not show a consistent speedup over the pre-change Rust build. The 1537 × 1025 fixture matched all **1,197,296 JPEG bytes** and **4,726,275 RGB samples**, including eight concurrent Rust workers. The optional `--baseline ports/lx-jpeg/target/p488-speed-baseline` argument includes the pre-change binaries saved before editing.
+Milliseconds per image, **median / minimum** from 61 pairs per size and operation unless noted.
 
-## Remaining speed work
+| Operation | 257 × 193 Rust | 257 × 193 DLL | 1537 × 1025 Rust | 1537 × 1025 DLL | 3840 × 2160 Rust | 3840 × 2160 DLL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole encode | 0.521 / 0.381 | 0.290 / 0.222 | 13.324 / 10.657 | 8.130 / 6.773 | 85.928 / 63.340 | 47.234 / 34.723 |
+| RGB → YCbCr | 0.060 / 0.043 | 0.026 / 0.019 | 1.614 / 1.090 | 0.760 / 0.570 | 7.865 / 5.681 | 4.198 / 3.310 |
+| Downsample | 0.028 / 0.014 | 0.008 / 0.004 | 0.401 / 0.188 | 0.103 / 0.071 | 1.328 / 0.784 | 0.454 / 0.340 |
+| FDCT and quantization | 0.037 / 0.027 | 0.042 / 0.033 | 1.250 / 0.877 | 1.345 / 1.077 | 7.301 / 5.116 | 7.660 / 5.808 |
+| Entropy encode | 0.394 / 0.247 | 0.214 / 0.151 | 11.372 / 8.011 | 6.786 / 5.244 | 63.277 / 45.462 | 35.598 / 27.637 |
+| Whole decode | 0.548 / 0.490 | 0.374 / 0.331 | 13.361 / 11.756 | 11.123 / 10.090 | 80.767 / 60.014 | 62.840 / 52.189 |
+| Entropy decode | 0.453 / 0.346 | 0.313 / 0.259 | 10.052 / 7.778 | 9.808 / 8.141 | 51.502 / 41.095 | 54.233 / 42.928 |
+| IDCT | 0.035 / 0.027 | 0.038 / 0.030 | 1.011 / 0.785 | 1.151 / 0.898 | 4.943 / 3.936 | 6.114 / 4.904 |
+| Fancy upsample | 0.022 / 0.015 | 0.012 / 0.009 | 0.339 / 0.272 | 0.259 / 0.209 | 1.588 / 1.282 | 1.264 / 1.049 |
+| YCbCr → RGB | 0.066 / 0.047 | 0.045 / 0.031 | 2.426 / 1.524 | 1.248 / 0.859 | 9.795 / 7.843 | 5.441 / 4.451 |
+| Box upsample and RGB (41 pairs) | 0.061 / 0.056 | 0.056 / 0.048 | 1.853 / 1.473 | 1.363 / 1.068 | 10.624 / 8.335 | 7.033 / 5.873 |
 
-- **ISLOW encode and decode throughput.** The Rust encoder writes and revisits full coefficient planes. The decoder also retains coefficient planes before rendering its full-width `u16` output. Matching the DLL's single-pass memory traffic requires an iMCU-row pipeline for ordinary sequential input, with byte-identical edge blocks, restart behavior and malformed-input recovery. The sequential writer still visits each entropy symbol individually. Bringing the remaining block-level emission into the SSE2 writer requires per-MCU output reservation that preserves byte stuffing, restart flushes, and custom Huffman code validation. The `encode.py --bench 50 --stage-profile` run at 1537 × 1025 measured 10.812 ms in Rust encoder entropy and scan setup and 6.544 ms in the JPEG 8 Huffman MCU callbacks. Those intervals include different controller work.
-- **Merged upsampling and conversion.** The port expands chroma and converts it in separate passes. A direct `jdmerge-*.asm` translation needs access to the unexpanded row pairs and matching clipping, padded edge and scanline-crop behavior.
-- **Additional dispatch cases.** Packed RGB triple input still uses SSSE3 in the non-AVX2 fallback and BGR triples use scalar input conversion. The upstream SSE2 triple deinterleave and grayscale kernels need separate translation and oracle runs on the padded tails. Progressive Huffman AC preparation still uses scalar coefficient scans. The upstream SSE2 progressive prepare functions need to produce the same run, sign and correction-bit order across every spectral band.
+Entropy encode has the largest measured stage gap. At 3840 × 2160, its median is 63.277 ms in Rust and 35.598 ms in the DLL. At that size the Rust whole-decode minimum was 60.014 ms, down from 66.842 ms in the pre-change build measured with the same harness. The corresponding DLL minima were 52.189 and 54.866 ms. The 4K whole-decode median moved from 87.943 to 80.767 ms while the DLL median moved from 71.648 to 62.840 ms. The whole-encode and whole-decode results show no consistent improvement relative to the DLL across the three sizes.
+
+## Verification
+
+All builds used `CARGO_BUILD_JOBS=4` and Cargo offline. Python scripts used `C:/msys64/ucrt64/bin/python.exe -u` with `PYTHONDONTWRITEBYTECODE=1`. The adapter verified the staged JPEG 8 DLL's SHA-256 before copying it to the ignored build directory.
+
+- `cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/p488-ffi-tests` and the same command with `--release` passed **15 tests** each. Release with `--features stage-profile` passed **15 tests**. The new regression exercises a marker inside a fast MCU using a long post-EOI tail and compares the raster and warnings with the short-input path.
+- `cargo clippy --offline --all-targets --all-features --manifest-path ports/lx-jpeg/Cargo.toml -- -D warnings` passed with a workspace-local target directory. A rebuild that targeted the active oracle binaries encountered Windows error 5 on `C:\Dev\LUMINEXIS-libjpeg\ports\lx-jpeg\target\release\examples\pixels.exe`. Cargo rebuilt successfully in `ports/lx-jpeg/target/p488-ffi-final`.
+- `ports/lx-jpeg/oracle/encode.py` and `encode.py --dll-sse2` each matched **3,457 complete JPEGs**. `encode.py --custom-huffman` matched **864 complete JPEGs, abbreviated JPEGs and tables-only streams**.
+- `ports/lx-jpeg/oracle/compare.py --pixels --rgb565` matched **110 coefficient files**, **9,624 complete rasters** and **6,804 RGB565 rasters** across default, forced SSE2 and forced scalar DLL settings. `damaged.py` matched numeric codes and diagnostic classes for **104 outcomes** and all **70 output rasters**. `partial.py` matched **8,448 prefixes**, including **6,096 partial rasters** and **2,352 suspensions before output**.
+- `ports/lx-jpeg/oracle/turbojpeg.py` matched **920 packed JPEGs**, **2,040 packed rasters**, **62 headers and ICC profiles**, **432 planar encodes**, **432 planar decodes**, **864 planar color conversions**, **4,900 geometry comparisons** and **16 scaling factors**.
+- `cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml` followed by `ports/lx-rawspeed/oracle/compare_family.ps1 -Folder C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng` matched **20 corpus comparisons** across one and eight workers. The script checked source hashes before and after. `ports/lx-jpeg/oracle/dng.py --manifest C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng/manifest.json` matched **24 synthetic lossy DNGs** and **one OpcodeList2 fixture**. All **10 corpus hashes** matched the manifest and were rechecked after inventory. The corpus contained zero lossy JPEG DNGs.
+- The benchmark matched **39,350**, **1,197,584** and **6,268,348 JPEG bytes** and **148,803**, **4,726,275** and **24,883,200 RGB samples** at the three sizes. At 1537 × 1025 it repeated those comparisons with eight concurrent Rust workers, in addition to the single-worker check. It generated the input in memory.
+
+## Remaining work
+
+- **Encoder entropy and output suspension.** The new block writer commits to an owned Vec, with Huffman code validation and coefficient traversal still in Rust. Matching the rest of the upstream scheduling and destination flush-and-retry design requires MCU-level buffering and integration with the suspending scanline destination. Entropy encode dominates the remaining throughput gap.
+- **Fast decoder coverage.** The speculative path covers complete first sequential scans without restarts. The incremental decoder and padded MCU controller carry suspension state, diagnostics and padding coefficients that need a compatible transaction boundary before sharing the fast MCU loop. Rust retains its fused AC table and uses the upstream eight-bit lookahead when that table misses.
+- **Merged box conversion.** The AVX2 row loop computes each chroma delta once for two horizontal pixels. Sharing the deltas across both h2v2 output rows requires a paired-row controller that preserves scanline crop and single-row delivery. SSE2-specific merged arithmetic and RGB565 merging still need their own dispatch and exact-output coverage.
+- **ISLOW and memory traffic.** The existing AVX2 ISLOW kernels already run on this host. The Rust pipeline materializes coefficient planes and allocates a full-width 16-bit output. An iMCU-row pipeline needs to preserve edge blocks, partial decoding, crops and the public output type before it can address the remaining whole-image gap. The measured color conversion and downsampling costs also leave room for row-group processing.

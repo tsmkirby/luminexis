@@ -1,7 +1,7 @@
 // Derived from libjpeg-turbo 3.2.1 jdhuff.c and jdphuff.c.
 // See LICENSE.md and README.ijg for copyrights and distribution terms.
 
-use crate::marker::{Input, ZIGZAG};
+use crate::marker::{unstuff_six, Input, ZIGZAG};
 use crate::{Block, ErrorKind, Result, WarningKind};
 
 #[derive(Clone)]
@@ -130,6 +130,23 @@ impl<'a, 'data> Bits<'a, 'data> {
         self.fast_ac = true;
     }
 
+    pub(crate) fn fast_mcu(&self, blocks: usize) -> Option<FastMcu<'data>> {
+        // jdhuff.c's decode_mcu uses BUFSIZE per block so refill can look
+        // ahead past the end of the current block without suspending.
+        let input = self.input.entropy_window(64 * 8 * blocks)?;
+        Some(FastMcu {
+            input,
+            offset: 0,
+            reservoir: self.accumulator,
+            remaining: self.remaining,
+        })
+    }
+
+    pub(crate) fn commit_mcu(&mut self, mcu: FastMcu<'_>) {
+        self.input.cursor.offset += mcu.offset;
+        self.accumulator = mcu.reservoir;
+        self.remaining = mcu.remaining;
+    }
     fn fill(&mut self, required: u8) -> Result<()> {
         const TARGET: u8 = 57;
         let bytes = (TARGET - self.remaining).div_ceil(8);
@@ -424,6 +441,137 @@ impl<'a, 'data> Bits<'a, 'data> {
     }
 }
 
+/// Working bit state for decode_mcu_fast. A marker or invalid code rejects the
+/// whole MCU so the ordinary decoder handles recovery and diagnostics.
+pub(crate) struct FastMcu<'a> {
+    input: &'a [u8],
+    offset: usize,
+    reservoir: u64,
+    remaining: u8,
+}
+
+impl FastMcu<'_> {
+    #[inline]
+    fn refill(&mut self) -> Option<()> {
+        if self.remaining <= 16 {
+            let input = self.input.get(self.offset..)?.first_chunk::<12>()?;
+            let head = u64::from_be_bytes(*input.first_chunk::<8>().unwrap());
+            let inverted = !head;
+            let (word, bytes) = if inverted.wrapping_sub(0x0101_0101_0101_0101)
+                & !inverted & 0x8080_8080_8080_8080 == 0
+            {
+                (head >> 16, 6)
+            } else {
+                unstuff_six(input)?
+            };
+            self.reservoir |= word << (16 - self.remaining);
+            self.remaining += 48;
+            self.offset += bytes;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn consume(&mut self, bits: u8) {
+        self.reservoir <<= bits;
+        self.remaining -= bits;
+    }
+
+    #[inline]
+    fn huffman(&mut self, table: &Table) -> Option<u8> {
+        let entry = table.lookahead[(self.reservoir >> 56) as usize];
+        if entry != 0 {
+            self.consume((entry >> 8) as u8);
+            return Some(entry as u8);
+        }
+        // HUFF_DECODE_FAST starts at nine bits on an eight-bit lookahead miss.
+        let head = (self.reservoir >> 48) as i32;
+        for (i, &(upper, offset)) in table.ranges[8..].iter().enumerate() {
+            let code = head >> (7 - i);
+            if code <= upper {
+                self.consume((9 + i) as u8);
+                return table.symbols.get((code + offset) as usize).copied();
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn signed(&mut self, bits: u8) -> Option<i16> {
+        if bits == 0 {
+            return Some(0);
+        }
+        self.refill()?;
+        let value = (self.reservoir >> (64 - bits)) as i32;
+        self.consume(bits);
+        Some(extend(value, bits))
+    }
+
+    #[inline]
+    pub(crate) fn block(
+        &mut self,
+        block: &mut Block,
+        dc: &Table,
+        ac: &Table,
+        predictor: &mut i16,
+    ) -> Option<()> {
+        self.refill()?;
+        let category = self.huffman(dc)?;
+        if category > 16 {
+            return None;
+        }
+        *predictor = predictor.wrapping_add(self.signed(category)?);
+        block[0] = *predictor;
+        let lookup = ac.sequential_ac.as_deref()?;
+        let mut position = 1;
+        while position < 64 {
+            self.refill()?;
+            let entry = lookup[(self.reservoir >> (64 - AC_LOOKAHEAD)) as usize];
+            let first = entry as u32;
+            if first == 0 {
+                let symbol = self.huffman(ac)?;
+                let run = usize::from(symbol >> 4);
+                let bits = symbol & 15;
+                if bits == 0 {
+                    if run != 15 {
+                        break;
+                    }
+                    position += 16;
+                } else {
+                    position += run;
+                    write_ac(block, position, self.signed(bits)?);
+                    position += 1;
+                }
+                continue;
+            }
+
+            let run = usize::from((first >> 16) as u8);
+            let bits = (first >> 24) as u8;
+            let coefficient = first as i16;
+            if coefficient == 0 {
+                self.consume(bits);
+                if run != 15 {
+                    break;
+                }
+                position += 16;
+                continue;
+            }
+            position += run;
+            write_ac(block, position, coefficient);
+            position += 1;
+            let second = (entry >> 32) as u32;
+            if second != 0 && position < 64 {
+                position += usize::from((second >> 16) as u8);
+                write_ac(block, position, second as i16);
+                position += 1;
+                self.consume(bits + (second >> 24) as u8);
+            } else {
+                self.consume(bits);
+            }
+        }
+        Some(())
+    }
+}
 #[inline]
 fn write_ac(block: &mut Block, position: usize, coefficient: i16) {
     let natural = ZIGZAG[position.min(63)];

@@ -4,8 +4,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+const STAGE_COUNT: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct Counter {
+    elapsed: Duration,
+    calls: u32,
+}
+
 thread_local! {
-    static STAGES: RefCell<[Duration; 7]> = const { RefCell::new([Duration::ZERO; 7]) };
+    static STAGES: RefCell<[Counter; STAGE_COUNT]> =
+        const { RefCell::new([Counter { elapsed: Duration::ZERO, calls: 0 }; STAGE_COUNT]) };
+    static CLOCK_OVERHEAD: Duration = {
+        const REPEATS: u32 = 1_000;
+        (0..100)
+            .map(|_| (0..REPEATS).map(|_| Instant::now().elapsed()).sum::<Duration>() / REPEATS)
+            .min()
+            .unwrap()
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -17,6 +33,7 @@ pub(crate) enum Stage {
     SamplePreparation,
     PixelAllocation,
     PixelCopy,
+    Downsample,
 }
 
 pub(crate) struct Timer {
@@ -36,26 +53,40 @@ impl Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
-        STAGES.with_borrow_mut(|times| times[self.stage as usize] += elapsed);
+        STAGES.with_borrow_mut(|times| {
+            let counter = &mut times[self.stage as usize];
+            counter.elapsed += elapsed;
+            counter.calls += 1;
+        });
     }
 }
 
-pub fn report(repeats: u32, elapsed: Duration) {
+/// Take and reset the counters, correcting for the clock reads.
+pub fn take_stages() -> [Duration; STAGE_COUNT] {
     let mut stages = STAGES.with_borrow_mut(std::mem::take);
-    // During encoding the complete block-building phase also times each
-    // transform. Remove the nested transform durations from sample preparation.
-    let transform = stages[Stage::Transform as usize];
+    // The enclosing sample preparation timer includes transform and downsample
+    // time. Subtract their raw intervals before adjusting the clock overhead.
+    let nested =
+        stages[Stage::Transform as usize].elapsed + stages[Stage::Downsample as usize].elapsed;
     let preparation = &mut stages[Stage::SamplePreparation as usize];
-    *preparation = preparation.saturating_sub(transform);
+    preparation.elapsed = preparation.elapsed.saturating_sub(nested);
+    CLOCK_OVERHEAD.with(|overhead| {
+        stages.map(|counter| counter.elapsed.saturating_sub(*overhead * counter.calls))
+    })
+}
+
+pub fn report(repeats: u32, elapsed: Duration) {
+    let stages = take_stages();
     let unit = 1000.0 / f64::from(repeats);
     let names = [
         "entropy and scan setup",
         "DCT and (de)quantization, including coefficient/plane traffic",
         "color conversion",
         "upsampling",
-        "sample preparation (including downsampling and edge extension)",
+        "remaining sample preparation and edge extension",
         "pixel buffer allocation and zeroing",
         "writing scanlines to the output image",
+        "downsampling",
     ];
     for (name, time) in names.into_iter().zip(stages) {
         if !time.is_zero() {

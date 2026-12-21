@@ -14,7 +14,7 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
-    fn row(&self, y: usize) -> &[u16] {
+    pub(crate) fn row(&self, y: usize) -> &[u16] {
         &self.samples[y * self.width..(y + 1) * self.width]
     }
 

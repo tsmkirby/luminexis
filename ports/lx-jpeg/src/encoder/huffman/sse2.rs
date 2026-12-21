@@ -98,3 +98,21 @@ pub(super) fn prepare_ac(block: &Block) -> ([i16; 64], u64) {
         (values, !zeros)
     }
 }
+
+/// Emit one big-endian word with JPEG byte stuffing. The caller reserves 16 bytes.
+#[inline(always)]
+pub(super) unsafe fn emit_qword(mut output: *mut u8, word: u64) -> *mut u8 {
+    if !has_ff(word) {
+        // The common path writes the entire word in one store.
+        unsafe { output.cast::<u64>().write_unaligned(word.to_be()) };
+        return unsafe { output.add(8) };
+    }
+    for byte in word.to_be_bytes() {
+        // As in EMIT_QWORD, a following byte overwrites an unused stuffed zero.
+        unsafe {
+            output.cast::<[u8; 2]>().write([byte, 0]);
+            output = output.add(1 + usize::from(byte == 0xff));
+        }
+    }
+    output
+}

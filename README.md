@@ -78,7 +78,7 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 Export JPEG, TIFF (8-bit, 16-bit, 32-bit float) or PNG with a built-in or custom RGB profile, size, output sharpening, metadata and
 privacy options, file-name templates and presets, from a background queue that renders your saved edits. Exports
 match darktable's own exports pixel for pixel on nearly every test photo; JPEG image data is byte-identical to
-darktable's, written by our own port of the same JPEG library. The five built-in colour profiles embed the same ICC
+darktable's, written by a native Rust port of libjpeg-turbo. The five built-in colour profiles embed the same ICC
 tags as darktable. The All metadata option carries standard camera EXIF, such as camera make, exposure and capture
 date, from supported originals. Copyright and Contact limits the export to identity fields, and None omits camera
 and catalogue metadata.
