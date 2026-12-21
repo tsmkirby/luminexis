@@ -105,7 +105,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   already work (bit-identical to GreyCard) on the CPU.
 - **exiv2 full port?** Byte-identical export files (P6-08) need exiv2's exact EXIF/XMP/IPTC serialisation. A full exiv2
   port (also used by darktable to read metadata, so it helps bridge-free work) is a new library port: owner's call.
-- **Loupe ring:** before/after screenshots on dark, light and busy photos in `C:\Dev\LUMINEXIS_data\review\loupe-p529`.
+- **Loupe ring:** decided (owner, 2026-12-21): **keep the original look**; the P5-29 dual-tone rim was reverted. Screenshots were in `C:\Dev\LUMINEXIS_data\review\loupe-p529`.
 - **Sharpening review:** calibrated defaults are Amount 0 (off by default), Radius 1, Detail 25, Masking 55. Review renders
   and Alt previews are in `C:\Dev\LUMINEXIS_data\review\sharpen-p495`.
 
