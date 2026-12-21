@@ -81,6 +81,18 @@ impl<'a> ScanlineEncoder<'a> {
         self.next_row
     }
 
+    /// Discard the uncommitted image and return to the first scanline.
+    /// Dimensions, encoding options and their static markers remain configured.
+    pub fn abort(&mut self) {
+        self.next_row = 0;
+        match &mut self.samples {
+            Samples::Bytes(samples) => samples.clear(),
+            Samples::Words(samples) => samples.clear(),
+        }
+        self.markers.clear();
+        self.pending_marker = None;
+    }
+
     /// Append an APP or COM marker before the first scanline.
     pub fn write_marker(&mut self, code: u8, payload: &[u8]) -> Result<()> {
         self.start_marker(code, payload.len())?;

@@ -7,8 +7,9 @@ mod standard;
 use crate::marker::ZIGZAG;
 use crate::{Block, Error, ErrorKind};
 
-use super::{error, visit_mcu, Component, HuffmanTables, Scan, ScanGeometry, Stream};
+use super::{error, visit_mcu, Component, HuffmanTables, Scan, ScanGeometry, SentTables, Stream};
 
+#[derive(Clone)]
 pub(super) struct Table {
     counts: [u8; 16],
     symbols: Vec<u8>,
@@ -253,7 +254,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
     script: &[Scan<'_>],
     optimize: bool,
     tables: &HuffmanTables<'_>,
-    abbreviated: bool,
+    state: &mut SentTables,
 ) -> Result<(), Error> {
     let mut codes = [[(0, 0); 256]; 8];
     let mut sent = [false; 8];
@@ -281,11 +282,12 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                 let table = if optimize {
                     Table::optimal(frequencies[i])
                 } else {
-                    Table::configured(tables, i)?
+                    state.huffman_table(tables, i)?
                 };
-                if optimize || !abbreviated {
-                    table.write(output, i);
+                if optimize {
+                    state.huffman[i / 2][i % 2] = false;
                 }
+                state.emit_huffman(output, &table, i);
                 // Prepend the Huffman word to an empty amplitude field.
                 for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
                     let category = if i % 2 == 0 { symbol } else { symbol & 15 };
@@ -294,6 +296,9 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                     } else {
                         (u32::from(word) << category, length + category as u8)
                     };
+                }
+                if optimize {
+                    state.generated[i] = Some(table);
                 }
             }
         }

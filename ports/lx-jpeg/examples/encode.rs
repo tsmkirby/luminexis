@@ -5,15 +5,20 @@ use lx_jpeg::{
     encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_lossless, encode_raw,
     encode_raw_12, encode_tables, scale_quantization_table,
     ArithmeticConditioning, ColorSpace, DctMethod, EncodeOptions, HuffmanTable, HuffmanTables, JfifHeader, LosslessSettings,
-    Marker, Progression, RawEncodePlane, RestartInterval, Scan, ScanlineEncoder, ScanlineEncoding,
+    Marker, Progression, RawEncodePlane, RawEncoder, RestartInterval, Scan, ScanlineEncoder, ScanlineEncoding,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (scanline_input, args) = if args.first().is_some_and(|arg| arg == "scanlines") {
+    let (raw_imcu, args) = if args.first().is_some_and(|arg| arg == "raw-imcu") {
         (true, &args[1..])
     } else {
         (false, args.as_slice())
+    };
+    let (scanline_input, args) = if args.first().is_some_and(|arg| arg == "scanlines") {
+        (true, &args[1..])
+    } else {
+        (false, args)
     };
     let (action, args) = match args.split_first() {
         Some((action, rest)) if matches!(action.as_str(), "tables" | "abbreviated") => {
@@ -262,7 +267,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             let rows = height.div_ceil(max_v * 8) * usize::from(v) * 8;
             (stride, stride * rows)
         });
-        let encoded = if let Some(words) = &words {
+        let encoded = if raw_imcu {
+            let rows: Vec<_> = sampling.iter().map(|f| usize::from(f[1]) * 8).collect();
+            if let Some(words) = &words {
+                let mut encoder = RawEncoder::new_12(width, height, jpeg_color, &options)?;
+                feed_raw(&mut encoder, &raw_planes(words, layout)?, &rows, height)?;
+                encoder.finish()?
+            } else {
+                let mut encoder = RawEncoder::new(width, height, jpeg_color, &options)?;
+                feed_raw(&mut encoder, &raw_planes(&pixels, layout)?, &rows, height)?;
+                encoder.finish()?
+            }
+        } else if let Some(words) = &words {
             encode_raw_12(
                 &raw_planes(words, layout)?,
                 width,
@@ -333,4 +349,28 @@ fn raw_planes<T>(
         return Err("trailing raw plane samples".into());
     }
     Ok(planes)
+}
+
+fn feed_raw<T: Copy + Into<u16>>(
+    encoder: &mut RawEncoder<'_, T>,
+    planes: &[RawEncodePlane<'_, T>],
+    rows: &[usize],
+    height: usize,
+) -> Result<(), Box<dyn Error>> {
+    let step = encoder.lines_per_imcu();
+    for (group, y) in (0..height).step_by(step).enumerate() {
+        assert_eq!(encoder.next_scanline(), y);
+        assert!(encoder.write_imcu(&[]).is_err());
+        assert_eq!(encoder.next_scanline(), y);
+        let input: Vec<_> = planes.iter().zip(rows).map(|(plane, &rows)| {
+            let start = group * rows * plane.stride;
+            RawEncodePlane {
+                samples: &plane.samples[start..start + rows * plane.stride],
+                stride: plane.stride,
+            }
+        }).collect();
+        assert_eq!(encoder.write_imcu(&input)?, step);
+    }
+    assert_eq!(encoder.write_imcu(&[])?, 0);
+    Ok(())
 }

@@ -133,12 +133,24 @@
 - The existing encoder matrix matched **3,457 cases** in each of default and forced SSE2 dispatch. The original jpegtran transform matrix matched **2,640 complete files** and **104 rejections**. An additional **645 12-bit encodes**, **324 raw inputs**, **192 sequential scripts** and **600 tables-only or abbreviated files** matched. RAW preview decode, encode and transform each matched **201 outputs from 67 previews**. The extraction gate rechecked all 88 source hashes.
 - RawSpeed passed **20/20 corpus DNG comparisons**, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture** on the combined changes. All **12 Rust tests** passed in debug and release. Clippy passed with all targets and features.
 
+## Stateful JPEG and TurboJPEG continuation
+
+- Standalone compressor, core decoder, and full decoder dimension calculations matched **1,812 results** against the shipped JPEG 8 DLL. The oracle covers predictive images, asymmetric component sampling, all 16 DCT scale sizes, extreme scale ratios, quantized component counts, and recommended output row heights.
+- `RawEncoder` matched **324 JPEGs** submitted in 8- or 12-bit iMCU groups. `RawDecoder` matched **240 iMCU sequences** byte-for-byte, including the padding within partially visible sample blocks and the full-resolution output cursors. The encoder buffers submitted samples through `finish`. The decoder buffers coefficients and reconstructs samples one iMCU group at a time.
+- Public coefficient writing matched **560 JPEGs** against `jpeg_copy_critical_parameters` and `jpeg_write_coefficients`, including copied blocks and caller-written DC and AC data, both DCT precisions, and sequential, progressive and arithmetic output. Palette replacement matched **144 indexed output passes**, each applying one of three successive palettes to the same decoder.
+- Custom APP/COM processors, saved-marker limits and restart resync matched **192 decoder cases**. The restart oracle compares callback arguments and output pixels for default recovery, discard, leave unread and scan to the next marker. The marker oracle includes an APP14 override and segments after entropy data.
+- Sent-table and reuse behavior matched **six sequences** containing **12 tables-only streams, 12 images and 12 decoded rasters**. The matrix changes individual DQT/DHT flags, checks partial table loading and exercises abort and reuse. Buffered and streaming decoder abort retains reusable tables. `ScanlineEncoder::abort` clears pending rows and per-image markers.
+- TurboJPEG transform sizing and filtering matched the installed DLL for **1,000 byte-identical JPEGs**, **100 filter-only results**, and **40 rejected requests**. The matrix includes multi-output requests, callback geometry and incoming coefficients including tested padding, coefficient edits, rotation and flip, crop, grayscale, metadata policy and EXIF size updates.
+- TurboJPEG BMP/PPM/PGM I/O matched **1,696 loads, 96 saved files and 72 rejected loads**. Saved files matched byte-for-byte. The load comparisons cover all defined pixel channels and omit the DLL's unspecified row padding and X bytes. Rust gives those bytes deterministic values. The 32-bit BMP direct BGRX path retains the stored fourth byte.
+- The encoder regression matched **3,457 complete JPEGs** and **600 tables-only or abbreviated files**. The existing jpegtran comparisons matched **2,640 JPEGs and 104 rejections**, **800 roll/wipe JPEGs and 50 rejections**, and **640 drop JPEGs and 21 rejections**. All **104 damaged-input outcomes** and all **70 corresponding pixel outputs** matched. The 12 Rust tests passed in both debug and release, and Clippy passed with all targets and features. The `encode_rgb` API and output defaults used by Export stayed stable.
+- The RawSpeed gate passed **20/20 corpus DNG comparisons** at one and eight workers, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture**.
+
 ## Remaining gates
 
-- Finish the remaining compressor and low-level APIs, including custom tables for predictive and raw input, incremental destination suspension, stateful raw input and output, tables-only decoder input, arbitrary coefficient output, and general marker processing. The existing scanline compressor buffers the raster before writing.
-- Complete the standalone transupp workspace and parameter interfaces and investigate coefficient-domain resize for the pinned ABI.
-- Complete TurboJPEG transform and packed image file I/O, persistent parameter handling, and outstanding error behavior. Cover additional scaled planar edge dimensions and warning behavior.
-- Continue the remaining SIMD kernels and speed parity after the feature gates. The previous paired release medians were **9.052 vs 5.979 ms** for encoding and **10.826 vs 8.446 ms** for decoding.
+- Implement custom source and destination manager lifecycles, including destination suspension during compression. Add full diagnostic callbacks and a complete diagnostic catalog. Finish the standalone decoder queries and finish-output sequencing.
+- Complete standalone transupp workspace and parameter interfaces and investigate coefficient-domain resize for the pinned ABI.
+- Add persistent TurboJPEG handle parameters and complete error behavior, tables-only TurboJPEG header input, and additional scaled planar edge cases. TurboJPEG allocation behavior and uncommon malformed or warning-producing transform inputs still need dedicated coverage.
+- Port the remaining x86-64 kernels and close the speed gates. The previous paired release medians were **9.052 vs 5.979 ms** for encoding and **10.826 vs 8.446 ms** for decoding. This continuation did not remeasure them.
 
 ## Reproduce
 
@@ -160,6 +172,15 @@ cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.t
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --abbreviated
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --custom-huffman
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --scanlines
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/dimensions.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --raw-imcu
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/raw_imcu.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/replace_palette.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/write_coefficients.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/decoder_hooks.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/table_state.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbo_transform.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbo_image_file.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --regions
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --drop

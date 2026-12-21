@@ -3,7 +3,7 @@
 // Copyright (C) 2012-2026, D. R. Commander and libjpeg-turbo contributors.
 // See LICENSE.md and README.ijg.
 
-use crate::{Error, ErrorKind, Result, Warning, WarningKind};
+use crate::{Error, ErrorKind, Marker, Result, Warning, WarningKind};
 
 pub(crate) const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -11,10 +11,59 @@ pub(crate) const ZIGZAG: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// A saved APP or COM segment. The payload can be truncated by the save limit.
+#[derive(Clone, Copy, Debug)]
+pub struct SavedMarker<'a> {
+    pub marker: Marker<'a>,
+    pub original_length: usize,
+}
+
+/// A restart marker mismatch reported to a custom source recovery policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RestartMismatch {
+    /// The full marker byte, for example 0xd0 for RST0.
+    pub actual: u8,
+    /// Expected restart index, from 0 to 7.
+    pub expected: u8,
+    pub offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestartAction {
+    /// Use the default JPEG recovery policy, including its warning.
+    Default,
+    /// Discard the marker and resume decoding the next MCU.
+    Discard,
+    /// Leave the marker for the next restart or scan.
+    LeaveUnread,
+    /// Read the next marker and call the policy again.
+    ScanNext,
+}
+
+type MarkerProcessor<'a> = Box<dyn FnMut(Marker<'a>) -> Result<()> + Send + Sync + 'a>;
+type RestartProcessor<'a> = Box<dyn FnMut(RestartMismatch) -> RestartAction + Send + Sync + 'a>;
+
+#[derive(Default)]
+struct MarkerHandlers<'a> {
+    saved: Vec<SavedMarker<'a>>,
+    processors: [Option<MarkerProcessor<'a>>; 17],
+    limits: [usize; 17],
+}
+
+fn app_com_index(code: u8) -> Option<usize> {
+    match code {
+        0xe0..=0xef => Some(usize::from(code - 0xe0)),
+        0xfe => Some(16),
+        _ => None,
+    }
+}
+
 pub(crate) struct Input<'a> {
     data: &'a [u8],
     pub(crate) cursor: Cursor,
     pub(crate) suspend_entropy: bool,
+    marker_handlers: Option<Box<MarkerHandlers<'a>>>,
+    restart_processor: Option<RestartProcessor<'a>>,
 }
 
 pub(crate) struct Cursor {
@@ -63,6 +112,8 @@ impl<'a> Input<'a> {
         Ok(Self {
             data,
             suspend_entropy: false,
+            marker_handlers: None,
+            restart_processor: None,
             cursor: Cursor {
                 offset: 2,
                 warnings: Vec::new(),
@@ -76,7 +127,71 @@ impl<'a> Input<'a> {
     }
 
     pub(crate) fn resume(data: &'a [u8], cursor: Cursor) -> Self {
-        Self { data, cursor, suspend_entropy: false }
+        Self { data, cursor, suspend_entropy: false, marker_handlers: None, restart_processor: None }
+    }
+
+    pub(crate) fn set_marker_limit(&mut self, code: u8, limit: usize) -> Result<()> {
+        let index = app_com_index(code)
+            .ok_or_else(|| self.error(ErrorKind::UnknownMarker { marker: code }))?;
+        let handlers = self.marker_handlers.get_or_insert_with(Box::default);
+        handlers.processors[index] = None;
+        let minimum = match code {
+            0xe0 => 14,
+            0xee => 12,
+            _ => 0,
+        };
+        handlers.limits[index] = if limit == 0 { 0 } else { limit.max(minimum) };
+        Ok(())
+    }
+
+    pub(crate) fn set_marker_processor(
+        &mut self, code: u8, handler: MarkerProcessor<'a>,
+    ) -> Result<()> {
+        let index = app_com_index(code)
+            .ok_or_else(|| self.error(ErrorKind::UnknownMarker { marker: code }))?;
+        let handlers = self.marker_handlers.get_or_insert_with(Box::default);
+        handlers.processors[index] = Some(handler);
+        handlers.limits[index] = 0;
+        Ok(())
+    }
+
+    pub(crate) fn saved_markers(&self) -> &[SavedMarker<'a>] {
+        self.marker_handlers.as_ref().map_or(&[], |handlers| &handlers.saved)
+    }
+
+    /// Returns true when the built-in processing of this segment should run.
+    pub(crate) fn process_marker(&mut self, code: u8, payload: &'a [u8]) -> Result<bool> {
+        let Some(handlers) = &mut self.marker_handlers else {
+            return Ok(true);
+        };
+        let index = app_com_index(code).expect("APP or COM");
+        if let Some(processor) = &mut handlers.processors[index] {
+            processor(Marker { code, payload })?;
+            return Ok(false);
+        }
+        let limit = handlers.limits[index];
+        if limit != 0 {
+            handlers.saved.push(SavedMarker {
+                marker: Marker { code, payload: &payload[..limit.min(payload.len())] },
+                original_length: payload.len(),
+            });
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn set_restart_processor(&mut self, handler: RestartProcessor<'a>) {
+        self.restart_processor = Some(handler);
+    }
+
+    pub(crate) fn replace_data(&mut self, data: &'a [u8]) -> Result<()> {
+        let mut input = Self::new(data)?;
+        input.marker_handlers = self.marker_handlers.take();
+        if let Some(handlers) = &mut input.marker_handlers {
+            handlers.saved.clear();
+        }
+        input.restart_processor = self.restart_processor.take();
+        *self = input;
+        Ok(())
     }
 
     pub(crate) fn entropy_checkpoint(&self) -> EntropyCheckpoint {
@@ -228,6 +343,18 @@ impl<'a> Input<'a> {
         let mut marker = self.marker()?;
         if marker == 0xd0 + expected {
             return Ok(false);
+        }
+        while let Some(processor) = &mut self.restart_processor {
+            let mismatch = RestartMismatch { actual: marker, expected, offset: self.cursor.offset };
+            match processor(mismatch) {
+                RestartAction::Default => break,
+                RestartAction::Discard => return Ok(false),
+                RestartAction::LeaveUnread => {
+                    self.cursor.pending_marker = Some(marker);
+                    return Ok(true);
+                }
+                RestartAction::ScanNext => marker = self.marker()?,
+            }
         }
         self.warn(WarningKind::RestartResync {
             actual: marker,

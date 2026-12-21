@@ -53,6 +53,9 @@ The transform oracle is the pinned upstream `jpegtran.c` driver and `transupp.c`
 
 The `turbojpeg` module covers buffer geometry, scaling factors, packed compression and decompression, header and ICC extraction, planar compression, planar decompression, and packed/planar color conversion. The oracle loads `C:/msys64/ucrt64/bin/libturbojpeg.dll` and checks SHA-256 `ef0d307eded65e2057ddce4fd155227c1b38c73d3d0ab8348d1b488e7c03e00f`. The DLL is used by the oracle through Python ctypes.
 
+- `transform_buffer_size` and `turbojpeg::transform` accept aligned TurboJPEG crop coordinates, multiple requests, and optional custom coefficient filters. Each callback receives one block row and its array, plane, component and transform coordinates. No-output requests can run the filter and return no JPEG.
+- `load_image` recognizes uncompressed Windows and OS/2 BMP and text or binary PPM/PGM. `save_image` writes Windows BMP or binary PPM/PGM, with file wrappers in `read_image` and `write_image`. BMP uses the 8-bit API. Netpbm covers all three sample storage sizes, including precision overrides. Loaded rasters use `u16` storage, and row stride padding is zeroed.
+
 ## Encoder source map
 
 - `jcparam.c`, `jcmaster.c`, and `jcmarker.c` define defaults, scripts, scan geometry and marker order. `jccolor.c`, `jcprepct.c`, `jcsample.c`, and `jccoefct.c` define color conversion, row padding, downsampling and dummy blocks.
@@ -76,6 +79,11 @@ The `turbojpeg` module covers buffer geometry, scaling factors, packed compressi
 - `StreamingDecoder::with_mcu_suspension` can advance Huffman DCT, arithmetic DCT, and predictive lossless scans while they arrive. `render_available` returns the prefix of the current raster whose coefficients and context rows are ready. The image height is the number of rows returned, starting from row zero on each call. The active scan can suspend before any output and waits for the full scan for a two-pass palette. The pinned DLL raises `JERR_CANT_SUSPEND` on a short arithmetic source. The arithmetic prefix oracle compares each Rust raster against the corresponding complete-input DLL scan. Predictive lossless prefixes are compared directly against the suspending DLL. Use the existing complete-scan render or scanline methods at `ScanCompleted`.
 - `ErrorKind::jpeg_code` and `WarningKind::jpeg_code` expose known message codes for the pinned JPEG 8 ABI. The diagnostic oracle compares numeric codes alongside message classes and parameters.
 
+
+- `RawEncoder` accepts one pre-downsampled iMCU row per call and buffers samples for compression at `finish`. `RawDecoder` decodes the coefficient planes at startup, then reconstructs one iMCU row per call. Each raw plane includes complete visible sample blocks, and raw cursors include the final iMCU padding.
+- `calc_jpeg_dimensions`, `core_output_dimensions`, and `calc_output_dimensions` expose the JPEG 8 dimension calculations. The decoder calls read through the first SOS and report per-component sample geometry without entropy output.
+- `copy_critical_parameters` returns mutable coefficient planes and the copied frame and quantizer configuration. `write_coefficients` accepts caller-provided natural-order blocks and coding and metadata options.
+- `BufferedDecoder` supports external palette replacement between passes, APP and COM processors and save limits, and a custom restart resync policy. `SentTables` retains DQT and DHT emission state for DCT outputs. Buffered and streaming decoders can preload tables-only streams and keep the tables when an image is aborted.
 
 ## Oracle strategy
 
@@ -125,26 +133,26 @@ Entry points are grouped by operation from the pinned JPEG 8 and TurboJPEG 3 hea
 - [x] `jpeg_enable_lossless`, `jpeg_simple_progression` map to `encode_lossless`, and `Progression::DefaultScript`. Whole JPEGs matched.
 - [x] `jpeg_write_marker`, `jpeg_write_m_header`, `jpeg_write_m_byte`, `jpeg_write_icc_profile` map to `Marker`, `ScanlineEncoder::{write_marker,start_marker,write_marker_bytes}` and `EncodeOptions::icc_profile`. Verified with ordered APP, COM and ICC output.
 - [x] `jpeg_write_tables` maps to `encode_tables` and `HuffmanTables::encode_tables`. Whole streams matched.
-- [ ] `jpeg_suppress_tables` maps to abbreviated `encode_abbreviated`, `encode_abbreviated_12`, `HuffmanTables` and `ScanlineEncoder` output. Packed DCT files matched. Individual sent-table state and tables-only decoder input remain open.
+- [x] `jpeg_suppress_tables` maps to `SentTables` and the `HuffmanTables` methods that accept it. The pinned DLL matched individual DQT/DHT flags, tables-only output, and complete and abbreviated JPEGs decoded with preloaded tables.
 - [ ] `jpeg_CreateCompress` / `jpeg_create_compress`, `jpeg_start_compress`, `jpeg_write_scanlines`, `jpeg12_write_scanlines`, `jpeg16_write_scanlines`, `jpeg_finish_compress` map to `ScanlineEncoder`. Buffered compression matched. C lifecycle and destination suspension during scanline writes remain open.
 - [ ] `jpeg_stdio_dest`, `jpeg_mem_dest` map to `ScanlineEncoder::{finish,finish_to}` with a Rust buffer or `Write`. Packed output matched and partial-write retry has a Rust test. C destination manager lifecycle remains open.
-- [ ] `jpeg_write_raw_data`, `jpeg12_write_raw_data` map to `encode_raw`, `encode_raw_12`. Complete planes matched. Stateful raw iMCU submission remains open.
-- [ ] `jpeg_calc_jpeg_dimensions` is internal to packed encode and transcode. Standalone dimension calculation remains open.
+- [x] `jpeg_write_raw_data`, `jpeg12_write_raw_data` map to `RawEncoder::{new,new_12,write_imcu,finish}`. The pinned DLL matched 324 JPEGs submitted one iMCU at a time.
+- [x] `jpeg_calc_jpeg_dimensions` maps to `calc_jpeg_dimensions`. Standalone DCT and predictive dimensions matched the pinned DLL.
 - [ ] `jpeg_std_error` maps to `Error` and `Warning`. The damaged-stream oracle checks codes and parameters. Complete diagnostics and custom callbacks remain open.
-- [ ] `jpeg_destroy_compress`, `jpeg_destroy_decompress`, `jpeg_destroy`, `jpeg_abort_compress`, `jpeg_abort_decompress`, `jpeg_abort` use Rust ownership for cleanup. Reusable C object and abort-state semantics remain open.
+- [x] `jpeg_destroy_compress`, `jpeg_destroy_decompress`, `jpeg_destroy`, `jpeg_abort_compress`, `jpeg_abort_decompress`, `jpeg_abort` map to Rust ownership and `ScanlineEncoder::abort`, `BufferedDecoder::abort_and_restart` and `StreamingDecoder::abort`. The reuse oracle compares output across aborted compressor and decoder sessions.
 
 ### libjpeg decompression
 
-- [ ] `jpeg_CreateDecompress` / `jpeg_create_decompress`, `jpeg_mem_src`, `jpeg_stdio_src`, `jpeg_read_header` map to Rust slices, `StreamingDecoder::push`, and `turbojpeg::decompress_header`. Image headers and scan input are verified. Source manager and tables-only semantics remain open.
+- [ ] `jpeg_CreateDecompress` / `jpeg_create_decompress`, `jpeg_mem_src`, `jpeg_stdio_src`, `jpeg_read_header` map to Rust slices, `StreamingDecoder::push`, `load_tables` on buffered and streaming decoders, and `turbojpeg::decompress_header`. Image and tables-only input have DLL oracles. Custom source manager callbacks and their lifecycle remain open.
 - [x] `jpeg_start_decompress`, `jpeg_read_scanlines`, `jpeg12_read_scanlines`, `jpeg16_read_scanlines`, `jpeg_skip_scanlines`, `jpeg12_skip_scanlines`, `jpeg_crop_scanline`, `jpeg12_crop_scanline` map to `ScanlineDecoder::{new,read_scanlines,skip_scanlines}` and `HorizontalCrop`. The crop, skip and scanline oracles passed.
 - [ ] `jpeg_finish_decompress`, `jpeg_has_multiple_scans`, `jpeg_start_output`, `jpeg_finish_output`, `jpeg_input_complete`, `jpeg_consume_input` map to `BufferedDecoder`, `StreamingDecoder`, and `ScanStatus`. Complete and in-progress output is verified. Some standalone queries and the C finish-output sequencing remain open.
-- [ ] `jpeg_read_raw_data`, `jpeg12_read_raw_data` map to `decode_raw`. Visible planes matched. Stateful raw iMCU output remains open.
-- [ ] `jpeg_new_colormap` maps to `decode_with_palette`. External palettes matched. Replacing a palette in an existing decoder remains open.
-- [ ] `jpeg_core_output_dimensions`, `jpeg_calc_output_dimensions` map to output geometry inside `ScanlineDecoder` and packed decode. Scaled output matched. Standalone geometry APIs remain open.
-- [ ] `jpeg_save_markers`, `jpeg_set_marker_processor` map to transform marker selection and ICC extraction. Copied markers matched. General marker limits and callbacks remain open.
+- [x] `jpeg_read_raw_data`, `jpeg12_read_raw_data` map to `RawDecoder::read_imcu`. The pinned DLL matched 240 cases, including the partial-block padding and iMCU cursors.
+- [x] `jpeg_new_colormap` maps to `BufferedDecoder::set_palette`. The pinned DLL matched 144 successive colormap and indexed output passes.
+- [x] `jpeg_core_output_dimensions`, `jpeg_calc_output_dimensions` map to `core_output_dimensions` and `calc_output_dimensions`. Standalone scale, component geometry and row buffer recommendations matched the pinned DLL.
+- [x] `jpeg_save_markers`, `jpeg_set_marker_processor` map to `BufferedDecoder::{save_marker,set_marker_processor,saved_markers}`. The pinned DLL oracle covers APP and COM callbacks, payload limits, ordering and APP14 override behavior.
 - [x] `jpeg_read_coefficients` maps to `decode_coefficients` and buffered coefficient access. Complete coefficient planes matched.
-- [ ] `jpeg_write_coefficients`, `jpeg_copy_critical_parameters` are internal to `transform` and `drop_jpeg`. Transformed files matched. Public arbitrary coefficient output and critical parameter copying remain open.
-- [ ] `jpeg_resync_to_restart` maps to built-in restart recovery. Damaged input and restart oracles passed. A public custom restart hook remains open.
+- [x] `jpeg_write_coefficients`, `jpeg_copy_critical_parameters` map to `write_coefficients` and `copy_critical_parameters`. The pinned DLL matched 560 JPEGs written from copied and caller-edited blocks.
+- [x] `jpeg_resync_to_restart` and the source restart hook map to the default recovery and `BufferedDecoder::set_restart_resync`. The pinned DLL oracle compares callback arguments and pixels for default, discard, leave-unread and next-marker recovery.
 - [x] `jpeg_read_icc_profile` maps to `turbojpeg::decompress_header().icc_profile`. Complete multi-segment profiles matched the TurboJPEG DLL.
 
 ### transupp
@@ -166,6 +174,6 @@ Entry points are grouped by operation from the pinned JPEG 8 and TurboJPEG 3 hea
 - [x] `tj3CompressFromYUVPlanes8`, `tj3CompressFromYUV8` map to `compress_from_yuv_planes8`, `compress_from_yuv8`. Planar JPEGs matched.
 - [ ] `tj3DecompressToYUVPlanes8`, `tj3DecompressToYUV8` map to `decompress_to_yuv_planes8`, `decompress_to_yuv8`. 432 buffers matched. Additional scaled edge dimensions and diagnostic parity remain open.
 - [x] `tj3EncodeYUVPlanes8`, `tj3EncodeYUV8`, `tj3DecodeYUVPlanes8`, `tj3DecodeYUV8` map to `encode_yuv_planes8`, `encode_yuv8`, `decode_yuv_planes8`, `decode_yuv8`. Packed and planar buffers matched.
-- [ ] `tj3TransformBufSize`, `tj3Transform` have core jpegtran oracles through `transform`. TurboJPEG sizing, multiple outputs, coefficient filters and the DLL oracle remain open.
-- [ ] `tj3LoadImage8`, `tj3LoadImage12`, `tj3LoadImage16`, `tj3SaveImage8`, `tj3SaveImage12`, `tj3SaveImage16` have no matching TurboJPEG file I/O adapters yet.
+- [x] `tj3TransformBufSize`, `tj3Transform` map to `turbojpeg::{transform_buffer_size,transform}`. The installed DLL matched sizing, multi-output transforms, filter callbacks, metadata, and representative rejections.
+- [x] `tj3LoadImage8`, `tj3LoadImage12`, `tj3LoadImage16`, `tj3SaveImage8`, `tj3SaveImage12`, `tj3SaveImage16` map to `turbojpeg::{load_image,save_image,read_image,write_image}` for BMP, PPM, and PGM. The installed DLL matched 1,696 loads, 96 saved files and 72 rejected loads. The load oracle compares defined samples, ignoring unspecified X channels and stride padding.
 - [ ] Speed parity and the remaining x86-64 kernels. Previous throughput gates measured 1.51x the DLL encode time and 1.28x the DLL decode time.
