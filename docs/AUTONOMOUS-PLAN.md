@@ -70,7 +70,7 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader
 
 - **Overlap decisions:** which implementation (darktable or GreyCard) wins for dehaze, defringe, CA, crop and
   perspective, heal and clone. Reports and recommendations: `docs/design/overlap/SUMMARY.md`; dehaze/defringe renders in
-  `C:\Dev\LUMINEXIS_dataeview\overlap-p528` (one photo only; better test photos would raise confidence).
+  `C:\Dev\LUMINEXIS_data\review\overlap-p528` (one photo only; better test photos would raise confidence).
 - **Final look and feel** of the new panels and workspaces.
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
