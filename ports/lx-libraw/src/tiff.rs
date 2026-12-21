@@ -8,13 +8,13 @@ use Error::InvalidAtom;
 const UNIT_BYTES: [usize; 20] = [1, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4, 2, 8, 8, 8, 8, 8];
 
 #[derive(Debug, Clone, Copy)]
-enum Order {
+pub(crate) enum Order {
     Little,
     Big,
 }
 
 impl Order {
-    fn u16(self, bytes: &[u8]) -> u16 {
+    pub(crate) fn u16(self, bytes: &[u8]) -> u16 {
         let bytes = bytes[..2].try_into().unwrap();
         match self {
             Self::Little => u16::from_le_bytes(bytes),
@@ -50,7 +50,7 @@ pub struct TiffTag<'a> {
 }
 
 impl<'a> TiffTag<'a> {
-    pub(super) fn word(self, index: usize) -> Option<u16> {
+    pub(crate) fn word(self, index: usize) -> Option<u16> {
         let start = index.checked_mul(2)?;
         Some(
             self.order
@@ -58,7 +58,7 @@ impl<'a> TiffTag<'a> {
         )
     }
 
-    pub(super) fn long(self, index: usize) -> Option<u32> {
+    pub(crate) fn long(self, index: usize) -> Option<u32> {
         let start = index.checked_mul(4)?;
         Some(
             self.order
@@ -114,22 +114,41 @@ pub struct TiffDirectory<'a> {
 
 impl<'a> TiffDirectory<'a> {
     pub fn from_cr3(data: &'a [u8]) -> Result<Self, Error> {
+        let (order, offset) = Self::header(data)?;
+        if offset != 8 {
+            return Err(InvalidAtom);
+        }
+        Self::at(data, order, offset).map(|(directory, _)| directory)
+    }
+
+    pub(crate) fn header(data: &[u8]) -> Result<(Order, usize), Error> {
         let order = match data.get(..2) {
             Some(b"II") => Order::Little,
             Some(b"MM") => Order::Big,
             _ => return Err(InvalidAtom),
         };
-        let header = data.get(..10).ok_or(InvalidAtom)?;
-        if order.u16(&header[2..]) != 42 || order.u32(&header[4..]) != 8 {
+        let header = data.get(..8).ok_or(InvalidAtom)?;
+        if order.u16(&header[2..]) != 42 {
             return Err(InvalidAtom);
         }
-        let count = usize::from(order.u16(&header[8..]));
-        let entries = data.get(10..10 + count * 12).ok_or(InvalidAtom)?;
-        Ok(Self {
-            data,
-            entries: entries.as_chunks::<12>().0,
-            order,
-        })
+        Ok((order, order.u32(&header[4..]) as usize))
+    }
+
+    fn at(data: &'a [u8], order: Order, offset: usize) -> Result<(Self, &'a [u8]), Error> {
+        let (count, tail) = data
+            .get(offset..)
+            .and_then(|bytes| bytes.split_first_chunk::<2>())
+            .ok_or(InvalidAtom)?;
+        let count = usize::from(order.u16(count));
+        let (entries, rest) = tail.split_at_checked(count * 12).ok_or(InvalidAtom)?;
+        Ok((
+            Self {
+                data,
+                entries: entries.as_chunks::<12>().0,
+                order,
+            },
+            rest,
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -166,4 +185,57 @@ impl<'a> TiffDirectory<'a> {
             })
         })
     }
+}
+
+/// Visit the top-level chain and each SubIFD in TIFF entry order.
+pub(crate) fn image_directories(
+    data: &[u8],
+    order: Order,
+    mut offset: usize,
+) -> Result<Vec<TiffDirectory<'_>>, Error> {
+    const IFD_MAX_COUNT: usize = 10;
+    let mut directories = Vec::new();
+    let mut visited = Vec::new();
+    fn visit<'a>(
+        data: &'a [u8],
+        order: Order,
+        offset: usize,
+        directories: &mut Vec<TiffDirectory<'a>>,
+        visited: &mut Vec<usize>,
+    ) -> Result<Option<usize>, Error> {
+        if visited.len() == IFD_MAX_COUNT {
+            return Ok(None);
+        }
+        if offset < 8 || visited.contains(&offset) {
+            return Err(InvalidAtom);
+        }
+        let (directory, rest) = TiffDirectory::at(data, order, offset)?;
+        let mut children = Vec::new();
+        for tag in directory.tags() {
+            let tag = tag?;
+            if tag.id == 330 {
+                for index in 0..tag.count.min(1000) {
+                    children.push(tag.long(index).ok_or(InvalidAtom)? as usize);
+                }
+            }
+        }
+        visited.push(offset);
+        directories.push(directory);
+        for child in children {
+            if visit(data, order, child, directories, visited)?.is_none() {
+                break;
+            }
+        }
+        Ok(Some(
+            order.u32(rest.first_chunk::<4>().ok_or(InvalidAtom)?) as usize
+        ))
+    }
+
+    while offset != 0 {
+        let Some(next) = visit(data, order, offset, &mut directories, &mut visited)? else {
+            break;
+        };
+        offset = next;
+    }
+    Ok(directories)
 }

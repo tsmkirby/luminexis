@@ -6,6 +6,9 @@
 #include "common/mipmap_cache.h"
 #include "develop/format.h"
 #include "imageio/imageio_rawspeed.h"
+#ifdef LX_DUMP_LIBRAW
+#include "imageio/imageio_libraw.h"
+#endif
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -37,7 +40,11 @@ static int dump(const char *input, const char *output)
   dt_mipmap_buffer_t buffer = { .size = DT_MIPMAP_FULL, .cache_entry = &entry };
 
   const gint64 start = g_get_monotonic_time();
+#ifdef LX_DUMP_LIBRAW
+  dt_imageio_retval_t result = dt_imageio_open_libraw(&image, input, &buffer);
+#else
   dt_imageio_retval_t result = dt_imageio_open_rawspeed(&image, input, &buffer);
+#endif
   const gint64 elapsed = g_get_monotonic_time() - start;
   FILE *out = fopen(output, "wb");
   int failed = out == NULL;

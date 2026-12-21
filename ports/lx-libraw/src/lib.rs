@@ -1,10 +1,10 @@
-//! Native LibRaw port. The CR3 entry point exposes the selected CRX sample
-//! and reconstructs its sensor mosaic.
+//! Native LibRaw decoders and RAW image data.
 
 #![forbid(unsafe_code)]
 
 pub mod decoders;
 pub mod raw2image;
+mod tiff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

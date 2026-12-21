@@ -10,6 +10,7 @@ description = "Rust pixelpipe ops swapped into darktable's process_plain"
 lx-grade = { path = "../lx-grade" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
+lx-libraw = { path = "../../../ports/lx-libraw" }
 lx-core = { path = "../lx-core" }
 lx-cms = { path = "../lx-cms" }
 lx-chroma = { path = "../lx-chroma" }

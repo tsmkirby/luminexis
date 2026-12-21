@@ -2,7 +2,8 @@ param(
     [string]$DarktableSource = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/src',
     [string]$DarktableBuild = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/build',
     [string]$Runtime,
-    [string]$UcrtBin = 'C:/msys64/ucrt64/bin'
+    [string]$UcrtBin = 'C:/msys64/ucrt64/bin',
+    [switch]$LibRaw
 )
 $ErrorActionPreference = 'Stop'
 $crate = Split-Path $PSScriptRoot -Parent
@@ -12,7 +13,9 @@ $source = Join-Path $DarktableSource 'src'
 $work = Join-Path $crate 'target/p485'
 $temp = Join-Path $work 'tmp'
 New-Item -ItemType Directory -Force $temp | Out-Null
-$exe = Join-Path $work 'dll_dump.exe'
+$exe = Join-Path $work $(if ($LibRaw) { 'libraw_dll_dump.exe' } else { 'dll_dump.exe' })
+$loaderFlags = @()
+if ($LibRaw) { $loaderFlags += '-DLX_DUMP_LIBRAW' }
 $originalEnvironment = @{}
 foreach ($name in 'TMP', 'TEMP', 'TMPDIR', 'PATH') {
     $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -35,7 +38,7 @@ try {
         -DGDK_DISABLE_DEPRECATED -std=gnu99 -O2 "-I$DarktableBuild/bin" "-I$source" `
         "-I$source/external/LuaAutoC" "-I$source/external/whereami/src" `
         -isystem "$source/external" -isystem "$source/external/OpenCL" @flags `
-        (Join-Path $PSScriptRoot 'dll_dump.c') (Join-Path $Runtime 'bin/libdarktable.dll') @libs -o $exe
+        @loaderFlags (Join-Path $PSScriptRoot 'dll_dump.c') (Join-Path $Runtime 'bin/libdarktable.dll') @libs -o $exe
     if ($LASTEXITCODE -ne 0) { throw "gcc failed with exit code $LASTEXITCODE" }
 } finally {
     foreach ($name in $originalEnvironment.Keys) {

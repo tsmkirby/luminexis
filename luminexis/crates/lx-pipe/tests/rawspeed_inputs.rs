@@ -255,3 +255,123 @@ fn native_raw_input_matches_shipped_loader() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn libraw_raw_input_matches_shipped_loader() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let runtime = std::env::var_os("P491_DARKTABLE_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("luminexis/runtime/darktable"));
+    let probe = root.join("ports/lx-rawspeed/target/p485/libraw_dll_dump.exe");
+    assert!(
+        probe.is_file(),
+        "Build the oracle with ports/lx-rawspeed/oracle/build-dll.ps1 -LibRaw"
+    );
+    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("libraw-inputs-{}", std::process::id()));
+    for name in ["config", "cache", "tmp"] {
+        fs::create_dir_all(scratch.join(name)).unwrap();
+    }
+    let paths = std::env::join_paths(std::iter::once(runtime.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+
+    let mut failures = Vec::new();
+    for (family, count) in [("cr3", 12), ("x3f", 2)] {
+        let corpus = Path::new("C:/Dev/LUMINEXIS_data/corpus/libraw").join(family);
+        let manifest = fs::read(corpus.join("manifest.json")).unwrap();
+        let manifest: Vec<serde_json::Value> =
+            serde_json::from_slice(manifest.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&manifest))
+                .unwrap();
+        assert_eq!(manifest.len(), count, "unexpected {family} corpus size");
+        for workers in [1, 8] {
+            for entry in &manifest {
+                let file = corpus.join(entry["file"].as_str().unwrap());
+                let before = hash(&file).unwrap();
+                assert_eq!(
+                    format!(
+                        "{:x}",
+                        sha2::digest::generic_array::GenericArray::from(before)
+                    ),
+                    entry["sha256"].as_str().unwrap()
+                );
+                let output = scratch.join("image.lxd");
+                let result = (|| {
+                    let oracle = Command::new(&probe)
+                        .creation_flags(0x0800_0000)
+                        .env("PATH", &paths)
+                        .env("OMP_NUM_THREADS", workers.to_string())
+                        .env("OMP_DYNAMIC", "FALSE")
+                        .arg(runtime.join("share/darktable"))
+                        .arg(runtime.join("lib/darktable"))
+                        .arg(scratch.join("config"))
+                        .arg(scratch.join("cache"))
+                        .arg(scratch.join("tmp"))
+                        .arg(&file)
+                        .arg(&output)
+                        .output()
+                        .map_err(|error| error.to_string())?;
+                    if !oracle.status.success() {
+                        return Err(format!(
+                            "oracle {}: {}",
+                            oracle.status,
+                            String::from_utf8_lossy(&oracle.stderr)
+                        ));
+                    }
+                    let dump = fs::read(&output).map_err(|error| error.to_string())?;
+                    let split = dump
+                        .windows(2)
+                        .position(|bytes| bytes == b"\n\n")
+                        .ok_or("invalid oracle dump")?;
+                    let header =
+                        std::str::from_utf8(&dump[..split]).map_err(|error| error.to_string())?;
+                    let fields: BTreeMap<_, _> = header
+                        .lines()
+                        .filter_map(|line| line.split_once('='))
+                        .collect();
+                    let raw = std::panic::catch_unwind(|| raw_input::decode_libraw(&file, workers))
+                        .map_err(|_| "native decoder panicked")?;
+                    if family == "x3f" {
+                        // DT_IMAGEIO_UNSUPPORTED_FORMAT in the shipped build.
+                        return match (fields.get("result"), raw) {
+                            (Some(&"3"), Err(error))
+                                if error.kind == lx_rawspeed::ErrorKind::RawDecoder =>
+                            {
+                                Ok(())
+                            }
+                            (status, _) => Err(format!(
+                                "expected X3F rejection as unsupported, oracle result {status:?}"
+                            )),
+                        };
+                    }
+                    if fields.get("result") != Some(&"0") {
+                        return Err(format!("oracle rejected CR3 ({:?})", fields.get("result")));
+                    }
+                    compare(
+                        &fields,
+                        &dump[split + 2..],
+                        &raw.map_err(|error| error.to_string())?,
+                    )
+                })();
+                assert_eq!(
+                    hash(&file).unwrap(),
+                    before,
+                    "changed corpus file {}",
+                    file.display()
+                );
+                if output.exists() {
+                    fs::remove_file(output).unwrap();
+                }
+                if let Err(error) = result {
+                    failures.push(format!("{} at {workers} workers: {error}", file.display()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    eprintln!("12 exact CR3 inputs and 2 expected X3F rejections at each of 1 and 8 workers");
+}
