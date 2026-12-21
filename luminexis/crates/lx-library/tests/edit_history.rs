@@ -61,13 +61,13 @@ fn migration_from_empty_v3_and_future_version_read_only() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     drop(catalogue);
-    db.pragma_update(None, "user_version", 5).unwrap();
+    db.pragma_update(None, "user_version", 6).unwrap();
     drop(db);
     let hash = hash_file(&db_path).unwrap();
     catalogue = Catalogue::open(temp.path()).unwrap();
-    assert!(catalogue.read_only_message().unwrap().contains("version 5"));
+    assert!(catalogue.read_only_message().unwrap().contains("version 6"));
     assert!(catalogue.query(&Filter::default()).unwrap().is_empty());
     assert!(
         catalogue

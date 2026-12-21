@@ -9,6 +9,7 @@ use std::{
 mod culling;
 mod edit_history;
 mod filter_index;
+mod geography;
 mod metadata;
 mod removal;
 mod saved_filters;
@@ -19,6 +20,7 @@ mod xmp;
 pub use culling::*;
 pub use edit_history::*;
 pub use filter_index::*;
+pub use geography::*;
 pub use metadata::*;
 pub use removal::*;
 pub use saved_filters::*;
@@ -44,6 +46,7 @@ pub struct PhotoMetadata {
     pub width: u32,
     pub height: u32,
     pub orientation: u8,
+    pub gps: Option<Coordinate>,
 }
 #[derive(Clone, Debug)]
 pub struct FileRecord {
@@ -64,6 +67,7 @@ pub struct Photo {
     pub session: Option<i64>,
     pub burst: Option<i64>,
     pub bracket: bool,
+    pub gps_override: bool,
 }
 
 pub struct Catalogue {
@@ -71,7 +75,7 @@ pub struct Catalogue {
     store: PathBuf,
     newer_version: Option<i64>,
 }
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 impl Catalogue {
     pub fn default_store() -> Result<PathBuf> {
@@ -157,6 +161,9 @@ impl Catalogue {
         }
         if version < 4 {
             tx.execute_batch(include_str!("edit_history.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("geography.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -192,7 +199,7 @@ impl Catalogue {
             .prepare_cached(
                 "SELECT id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,exposure,
                     aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
-                    l,a,b,day,session,burst,bracket FROM photos WHERE id=?",
+                    l,a,b,day,session,burst,bracket,latitude,longitude,gps_override FROM photos WHERE id=?",
             )?
             .query_row([id], |r| {
                 let hash: Vec<u8> = r.get(2)?;
@@ -211,6 +218,7 @@ impl Catalogue {
                     width: r.get(13)?,
                     height: r.get(14)?,
                     orientation: r.get(15)?,
+                    gps: geography::read_coordinate(r, 27)?,
                 };
                 let file = FileRecord {
                     path: PathBuf::from(r.get::<_, String>(1)?),
@@ -238,6 +246,7 @@ impl Catalogue {
                     session: r.get(24)?,
                     burst: r.get(25)?,
                     bracket: r.get(26)?,
+                    gps_override: r.get(29)?,
                 })
             })
             .optional()?)
@@ -309,13 +318,16 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
 
     let mut statement = db.prepare_cached(
         "INSERT INTO photos(root_id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,
-           exposure,aperture,iso,focal_length,width,height,orientation)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           exposure,aperture,iso,focal_length,width,height,orientation,latitude,longitude,gps_read)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
          ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id,hash=excluded.hash,
            size=excluded.size,mtime_ns=excluded.mtime_ns,camera=excluded.camera,lens=excluded.lens,
            capture_us=excluded.capture_us,offset_minutes=excluded.offset_minutes,exposure=excluded.exposure,
            aperture=excluded.aperture,iso=excluded.iso,focal_length=excluded.focal_length,
            width=excluded.width,height=excluded.height,orientation=excluded.orientation,present=1,
+           latitude=CASE WHEN gps_override=0 THEN excluded.latitude ELSE latitude END,
+           longitude=CASE WHEN gps_override=0 THEN excluded.longitude ELSE longitude END,
+           gps_read=1,
            l=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN l END,
            a=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN a END,
            b=CASE WHEN photos.hash=excluded.hash AND photos.orientation=excluded.orientation THEN b END
@@ -338,7 +350,9 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
             m.focal_length,
             m.width,
             m.height,
-            m.orientation
+            m.orientation,
+            m.gps.map(Coordinate::latitude),
+            m.gps.map(Coordinate::longitude)
         ],
         |r| r.get(0),
     )?;
@@ -388,7 +402,7 @@ impl Catalogue {
         let rid = root_id(&tx, &root)?;
         let mut old = {
             let mut s = tx
-                .prepare("SELECT path,id,hash,size,mtime_ns,present FROM photos WHERE root_id=?")?;
+                .prepare("SELECT path,id,hash,size,mtime_ns,present,gps_read FROM photos WHERE root_id=?")?;
             let rows = s.query_map([rid], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -398,6 +412,7 @@ impl Catalogue {
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, bool>(5)?,
+                        r.get::<_, bool>(6)?,
                     ),
                 ))
             })?;
@@ -423,8 +438,8 @@ impl Catalogue {
             let stat = entry.metadata()?;
             let mtime = stamp(&stat)?;
             let prior = old.remove(path_text(path)?);
-            if let Some((id, _, size, mt, _)) = &prior {
-                if *size == i64::try_from(stat.len())? && *mt == mtime {
+            if let Some((id, _, size, mt, _, gps_read)) = &prior {
+                if *gps_read && *size == i64::try_from(stat.len())? && *mt == mtime {
                     tx.execute("UPDATE photos SET present=1 WHERE id=?", [id])?;
                     report.unchanged += 1;
                     continue;
@@ -453,11 +468,11 @@ impl Catalogue {
         for record in pending {
             let matches: Vec<_> = old
                 .iter()
-                .filter(|(_, (_, hash, _, _, _))| hash.as_slice() == record.hash.as_bytes())
+                .filter(|(_, (_, hash, _, _, _, _))| hash.as_slice() == record.hash.as_bytes())
                 .map(|(p, _)| p.clone())
                 .collect();
             if matches.len() == 1 {
-                let (_, (id, _, _, _, _)) = old.remove_entry(&matches[0]).unwrap();
+                let (_, (id, _, _, _, _, _)) = old.remove_entry(&matches[0]).unwrap();
                 tx.execute(
                     "UPDATE photos SET path=? WHERE id=?",
                     params![path_text(&record.path)?, id],
@@ -473,7 +488,7 @@ impl Catalogue {
                 }
             }
         }
-        for (_, (id, _, _, _, present)) in old {
+        for (_, (id, _, _, _, present, _)) in old {
             if present {
                 tx.execute("UPDATE photos SET present=0 WHERE id=?", [id])?;
                 report.removed += 1;

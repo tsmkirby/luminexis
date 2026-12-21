@@ -17,6 +17,7 @@ pub enum Facet {
     Edited,
     Keyword,
     Folder,
+    Location,
     Text,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +115,7 @@ impl Chip {
                     "edited" => Facet::Edited,
                     "keyword" => Facet::Keyword,
                     "folder" => Facet::Folder,
+                    "location" => Facet::Location,
                     name => return Err(format!("Unknown filter field: {name}").into()),
                 };
                 let operator = &term[pos..];
@@ -154,6 +156,9 @@ impl Chip {
                 }
                 if !facet.numeric() && comparison != Comparison::Equal {
                     return Err("This field requires equality".into());
+                }
+                if facet == Facet::Location {
+                    MapCell::parse(&value)?;
                 }
                 Ok(Self {
                     facet,
@@ -217,17 +222,23 @@ pub struct FilterIndex {
     categories: BTreeMap<Facet, BTreeMap<String, Bits>>,
     numbers: BTreeMap<Facet, Vec<Option<f64>>>,
     text: Vec<String>,
+    locations: Vec<Option<Coordinate>>,
     path_order: Vec<usize>,
     newest_order: Vec<usize>,
     pending_colour: Bits,
     mask_cache: std::cell::RefCell<Vec<(Chip, Bits)>>,
 }
 impl FilterIndex {
+    pub fn coordinates(&self) -> impl Iterator<Item = Coordinate> + '_ {
+        self.locations.iter().flatten().copied()
+    }
+
     pub fn load(catalogue: &Catalogue) -> Result<Self> {
         let mut stmt = catalogue.db.prepare("SELECT id,rating,flag,label,camera,lens,capture_us,iso,aperture,exposure,focal_length,path,
             EXISTS(SELECT 1 FROM edits WHERE photo_id=photos.id)
               OR EXISTS(SELECT 1 FROM edit_heads WHERE photo_id=photos.id AND cursor>0),
-            (SELECT group_concat(tag,' ') FROM tags WHERE photo_id=photos.id), l IS NULL
+            (SELECT group_concat(tag,' ') FROM tags WHERE photo_id=photos.id), l IS NULL,
+            latitude,longitude
             FROM photos WHERE present=1 ORDER BY capture_us IS NULL,capture_us,id")?;
         let mut rows = stmt.query([])?;
         let mut index = Self {
@@ -237,6 +248,7 @@ impl FilterIndex {
             categories: BTreeMap::new(),
             numbers: BTreeMap::new(),
             text: Vec::new(),
+            locations: Vec::new(),
             path_order: Vec::new(),
             newest_order: Vec::new(),
             pending_colour: Vec::new(),
@@ -258,6 +270,7 @@ impl FilterIndex {
             paths.push(path.clone());
             let edited: bool = row.get(12)?;
             let tags: Option<String> = row.get(13)?;
+            index.locations.push(geography::read_coordinate(row, 15)?);
             if row.get::<_, bool>(14)? {
                 pending.push(index.ids.len() - 1);
             }
@@ -483,6 +496,13 @@ impl FilterIndex {
                     }
                 }
             }
+        } else if chip.facet == Facet::Location {
+            let cell = MapCell::parse(&chip.value)?;
+            for (i, coordinate) in self.locations.iter().enumerate() {
+                if coordinate.is_some_and(|coordinate| MapCell::at(cell.zoom, coordinate) == cell) {
+                    set(&mut bits, i);
+                }
+            }
         } else if chip.facet == Facet::Text {
             for (i, text) in self.text.iter().enumerate() {
                 if text.contains(&chip.value) {
@@ -633,6 +653,12 @@ impl FilterIndex {
     pub fn colour_known(&mut self, id: PhotoId) {
         if let Some(&i) = self.positions.get(&id) {
             self.pending_colour[i / 64] &= !(1 << (i % 64));
+        }
+    }
+    pub fn update_location(&mut self, id: PhotoId, coordinate: Option<Coordinate>) {
+        if let Some(&i) = self.positions.get(&id) {
+            self.locations[i] = coordinate;
+            self.mask_cache.get_mut().retain(|(chip, _)| chip.facet != Facet::Location);
         }
     }
     pub fn update_edited(&mut self, id: PhotoId, edited: bool) {

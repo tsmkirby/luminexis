@@ -27,6 +27,7 @@ pub struct LibraryModel {
     pub centre: usize,
     pub filter: usize,
     pub summary_revision: u64,
+    pub(crate) locations_revision: u64,
     hashes: HashMap<[u8; 32], Vec<PhotoId>>,
     decks: HashMap<PhotoId, Vec<PhotoId>>,
     colour_cells: std::cell::RefCell<Option<(u64, Vec<Tile>)>>,
@@ -60,6 +61,7 @@ impl LibraryModel {
             centre: 0,
             filter: 0,
             summary_revision: 0,
+            locations_revision: 0,
             hashes: HashMap::new(),
             decks: HashMap::new(),
             colour_cells: Default::default(),
@@ -90,6 +92,7 @@ impl LibraryModel {
         }
         self.culler
             .discard_missing(|id| self.photos.contains_key(&id));
+        self.locations_revision += 1;
         self.refresh()
     }
     pub(crate) fn refresh(&mut self) -> Result<()> {
@@ -273,6 +276,27 @@ impl LibraryModel {
         self.chips.append(&mut chips);
         self.refresh()?;
         self.remember_filter()
+    }
+    pub(crate) fn map_selection(&mut self, cell: Option<lx_library::MapCell>) -> Result<()> {
+        self.chips.retain(|chip| chip.facet != lx_library::Facet::Location);
+        self.chips.extend(cell.map(lx_library::MapCell::chip));
+        self.refresh()?;
+        if cell.is_some() {
+            self.selection.all(&self.order);
+        }
+        self.remember_filter()
+    }
+    pub(crate) fn set_locations(&mut self, updates: &[(PhotoId, Option<lx_library::Coordinate>)]) -> Result<()> {
+        self.catalogue.set_locations(updates)?;
+        for &(id, gps) in updates {
+            if let Some(photo) = self.photos.get_mut(&id) {
+                photo.file.metadata.gps = gps;
+                photo.gps_override = true;
+            }
+            self.index.update_location(id, gps);
+        }
+        self.locations_revision += 1;
+        self.refresh()
     }
     pub fn sort_by(&mut self, index: i32) -> Result<()> {
         self.sort = match index {

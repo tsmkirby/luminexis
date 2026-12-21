@@ -140,6 +140,10 @@ pub(super) struct LibraryController {
 }
 
 impl LibraryController {
+    pub(super) fn map_thumbnail(&self, id: PhotoId) -> Option<Image> {
+        self.images.get(&id).cloned()
+    }
+
     fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
         let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone() }));
         let (tx, rx) = mpsc::channel();
@@ -418,7 +422,7 @@ impl LibraryController {
                     .unwrap_or(self.model.order.len());
                 FilterChoice {
                     term: positive.term().into(),
-                    label: positive.term().into(),
+                    label: if positive.facet == Facet::Location { "Location".into() } else { positive.term().into() },
                     count: count as i32,
                     density: 0.,
                     selected: true,
@@ -559,7 +563,7 @@ impl LibraryController {
         );
         state.set_related_count(plan.related.len() as i32);
     }
-    fn show(&mut self, ui: &MainWindow, request: bool) {
+    pub(super) fn show(&mut self, ui: &MainWindow, request: bool) {
         let started = self
             .motion_pending
             .take()
@@ -964,6 +968,7 @@ fn tint(photo: &lx_library::Photo) -> Color {
 
 impl Controller {
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
+        self.map.borrow_mut().index_revision = None;
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
             Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
@@ -976,6 +981,17 @@ impl Controller {
                     ui.global::<LibraryState>().set_message(message.into());
                 }
             }
+        }
+        Ok(())
+    }
+    pub(super) fn ensure_library(&self) -> lx_library::Result<()> {
+        if self.library.borrow().is_none() {
+            let store = self.library_store.borrow().clone();
+            let catalogue = match store {
+                Some(path) => Catalogue::open(path)?,
+                None => Catalogue::open_default()?,
+            };
+            self.install_library(catalogue)?;
         }
         Ok(())
     }
@@ -992,16 +1008,8 @@ impl Controller {
                 lib.request_visible();
             }
         } else {
-            if self.library.borrow().is_none() {
-                let store = self.library_store.borrow().clone();
-                let catalogue = match &store {
-                    Some(path) => Catalogue::open(path),
-                    None => Catalogue::open_default(),
-                };
-                if let Err(error) = catalogue.and_then(|c| self.install_library(c)) {
-                    ui.global::<LibraryState>()
-                        .set_message(error.to_string().into());
-                }
+            if let Err(error) = self.ensure_library() {
+                ui.global::<LibraryState>().set_message(error.to_string().into());
             }
             ui.set_library_mode(true);
             if let Some(lib) = self.library.borrow_mut().as_mut() {

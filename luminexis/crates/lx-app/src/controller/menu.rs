@@ -237,6 +237,7 @@ impl Controller {
         match entry.action {
             Import => {
                 if ui.get_export_mode() { export.invoke_close(0); }
+                if ui.get_map_mode() { self.close_map(true); }
                 ui.set_color_mode(false);
                 if !ui.get_library_mode() { ui.invoke_toggle_library(); }
                 library.invoke_browse_folder();
@@ -266,7 +267,11 @@ impl Controller {
             Focus => ui.set_focus_mode(!ui.get_focus_mode()),
             ResetPanels => ui.invoke_reset_panel_order(),
             Settings => ui.set_settings_open(!ui.get_settings_open()),
-            Workspace(2) => export.invoke_open(if ui.get_library_mode() { 2 } else { 0 }),
+            Workspace(2) => {
+                if ui.get_map_mode() { self.close_map(ui.get_library_mode()); }
+                export.invoke_open(if ui.get_library_mode() { 2 } else { 0 });
+            }
+            Workspace(workspace) if ui.get_map_mode() => self.close_map(workspace == 0),
             Workspace(workspace) if ui.get_export_mode() => export.invoke_close(workspace),
             Workspace(workspace) => {
                 ui.set_color_mode(false);

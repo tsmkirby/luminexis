@@ -3,6 +3,8 @@
 
 mod camera;
 mod color_viewport;
+mod map;
+pub use map::tiles as map_tiles;
 mod pipeline_cache;
 pub mod controller;
 pub mod display;
