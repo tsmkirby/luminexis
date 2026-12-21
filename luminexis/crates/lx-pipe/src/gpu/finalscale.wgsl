@@ -88,7 +88,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let count = plan[2u*coord+1u];
     let dest = (id.y*p.out_width+id.x)*p.channels;
     if (p.channels == 1u && p.vertical == 0u) {
-        var lanes = vec4<f32>(0.0);
+        var lanes: array<f32, 4>;
         let base = id.y*p.in_width;
         let bulk = count - count%4u;
         for (var j = 0u; j < bulk; j += 4u) {
@@ -97,7 +97,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 lanes[c] = add_exact(lanes[c],mul_exact(src[base+plan[k]],tap(k)));
             }
         }
-        var sum = add_exact(add_exact(lanes.x,lanes.z),add_exact(lanes.y,lanes.w));
+        var sum = add_exact(add_exact(lanes[0],lanes[2]),add_exact(lanes[1],lanes[3]));
         for (var j = bulk; j < count; j++) {
             let k = offset+2u*j;
             sum = add_exact(sum,mul_exact(src[base+plan[k]],tap(k)));
