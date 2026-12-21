@@ -28,6 +28,32 @@ fn engine() -> Result<Engine, Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("render");
+    if mode == "history" {
+        if args.len() < 2 {
+            return Err("history requires one or more input paths".into());
+        }
+        let engine = engine()?;
+        let inputs = if args.len() == 2 && args[1].starts_with('@') {
+            std::fs::read_to_string(&args[1][1..])?
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        } else {
+            args[1..].to_vec()
+        };
+        for raw in &inputs {
+            match engine.load(raw) {
+                Ok(id) => {
+                    println!("FILE\t{raw}\tOK");
+                    for line in engine.history(id)?.lines() {
+                        println!("HISTORY\t{line}");
+                    }
+                }
+                Err(error) => println!("FILE\t{raw}\tERROR\t{error}"),
+            }
+        }
+        return Ok(());
+    }
     let raw = args.get(1).cloned().unwrap_or_else(|| {
         r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF".into()
     });
