@@ -24,8 +24,9 @@
 //!
 //! Regular Bayer VNG4 and RCD dual use the shared VNG and dual-blend implementations
 //! in lx-op-demosaic-xtrans.
+//! LMMSE preserves the shipped one-worker tile order for all five refinement modes.
 //!
-//! Still outside this CPU dispatcher: X-Trans VNG, AMaZE (amaze.cc), LMMSE (lmmse.c),
+//! Still outside this CPU dispatcher: X-Trans VNG, AMaZE (amaze.cc),
 //! Markesteijn and FDC (xtrans.c), capture sharpening (capture.c), `green_equilibration_favg`
 //! (basics.c:199-234, whose `f64` sums are reduced in OpenMP thread order), the
 //! X-Trans approximate-zoom kernel, `clip_and_zoom_roi` following full demosaic, the
@@ -39,7 +40,10 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(test)]
+mod amaze_prefix;
 pub mod basics;
+mod lmmse;
 pub mod ppg;
 pub mod preview;
 pub mod rcd;
@@ -907,7 +911,10 @@ pub fn process(
         // whole-frame render, which is a replay question, not this one. See its doc comment.
         rcd::rcd_demosaic(out, src, width, height, filters, procmax);
     } else if meth == method::LMMSE {
-        return Err(Error::NotPorted("LMMSE (lmmse.c)"));
+        if !(0..=4).contains(&d.lmmse_refine) {
+            return Err(Error::NotPorted("LMMSE refinement outside 0 through 4"));
+        }
+        lmmse::demosaic(out, src, width, height, filters, d.lmmse_refine, procmax);
     } else if meth == method::AMAZE {
         return Err(Error::NotPorted("AMaZE (amaze.cc)"));
     } else if meth == method::PPG {

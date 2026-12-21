@@ -16,6 +16,11 @@ WORK = ROOT / "target" / "bayer-preview"
 PHASES = (0x94949494, 0x61616161, 0x49494949, 0x16161616)
 CASES = ((63, 47, 31, 23, 0.5), (62, 48, 23, 18, 0.371),
          (113, 91, 15, 12, 0.137), (83, 77, 7, 6, 0.081))
+# LMMSE only below 33. Widths 33–40 cover the packed and scalar loop tails.
+ADVANCED_CASES = ((33, 35, 1.0, -42, 128), (119, 95, 0.75, -42, 128),
+                  (289, 257, 1.25, -42, 128), (289, 257, 1.0, 0, 256),
+                  (16, 17, 1.0, -42, 128), (128, 130, 1.25, 0, 256),
+                  *((w, 42, 1.0, -42, 128) for w in range(34, 41)))
 BIN = Path("C:/msys64/ucrt64/bin")
 SHIPPED = INSTALL.parent.parent / "build/lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj"
 AMAZE = SHIPPED.parent / "demosaicing/amaze.cc.obj"
@@ -128,34 +133,38 @@ def advanced_cases(amaze, lmmse, w, h, filters, scaler):
 
 def capture_advanced(amaze, lmmse, omp):
     # The shipped AMaZE top corners read up to (32, 32).
-    cases = ((33, 35, 1.0, -42, 128), (119, 95, 0.75, -42, 128),
-             (289, 257, 1.25, -42, 128), (289, 257, 1.0, 0, 256))
     captures = WORK / "advanced"
     captures.mkdir(exist_ok=True)
-    count = lanes = 0
+    count = lanes = identical = 0
     divergent = []
-    for case, (w, h, scaler, offset, divisor) in enumerate(cases):
+    for case, (w, h, scaler, offset, divisor) in enumerate(ADVANCED_CASES):
         src = aligned_floats(w * h)
         src[:] = [((17 * x + 31 * y + 7 * x * y) % 173 + offset) / divisor
                   for y in range(h) for x in range(w)]
         for phase, filters in enumerate(PHASES):
             for name, fn, args in advanced_cases(amaze, lmmse, w, h, filters, scaler):
+                if min(w, h) < 33 and not name.startswith("lmmse-"):
+                    continue
                 results = []
-                for workers in (1, 8):
+                for workers in (1, 1, 8):
                     omp.omp_set_num_threads(workers)
                     out = aligned_floats(w * h * 4)
                     fn(out, src, *args)
                     results.append(bytes(out))
-                (captures / f"{case}-{phase}-{name}.f32").write_bytes(results[0])
-                if results[0] == results[1]:
-                    count += 1
-                    lanes += w * h * 4
+                reference, repeat, eight = results
+                assert reference == repeat, (case, phase, name, "unstable one-worker reference")
+                (captures / f"{case}-{phase}-{name}.f32").write_bytes(reference)
+                count += 1
+                lanes += w * h * 4
+                if reference == eight:
+                    identical += 1
                 else:
-                    (captures / f"{case}-{phase}-{name}-8-workers.f32").write_bytes(results[1])
-                    pairs = zip(struct.iter_unpack("<I", results[0]), struct.iter_unpack("<I", results[1]))
+                    (captures / f"{case}-{phase}-{name}-8-workers.f32").write_bytes(eight)
+                    pairs = zip(struct.iter_unpack("<I", reference), struct.iter_unpack("<I", eight))
                     different = sum(a != b for a, b in pairs)
                     divergent.append((case, phase, name, different))
-    print(f"{count} shipped AMaZE and LMMSE cases, {lanes} lanes, identical at 1 and 8 workers")
+    print(f"{count} shipped AMaZE and LMMSE references, {lanes} lanes, identical on repeat at 1 worker")
+    print(f"{identical} references also match the diagnostic 8-worker captures")
     for case, phase, name, different in divergent:
         print(f"shipped worker divergence: case {case}, phase {phase}, {name}, {different} lanes")
     return len(divergent)
@@ -169,7 +178,8 @@ def capture_lmmse_tables(read_tables):
     for name, table in zip(("forward", "inverse"), tables):
         data = bytes(table)
         (WORK / "advanced" / f"lmmse-gamma-{name}.f32").write_bytes(data)
-        print(f"LMMSE gamma {name}: 65536 values, SHA-256 {hashlib.sha256(data).hexdigest()}")
+        print(f"LMMSE gamma {name}: 65536 values, FNV {digest(data)}, "
+              f"SHA-256 {hashlib.sha256(data).hexdigest()}")
 
 
 def benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced):
@@ -198,6 +208,12 @@ def benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced):
             fn(out, src, *args)
             times.append((perf_counter() - start) * 1000)
         print(f"darktable CPU {name}: {median(times):.3f} ms")
+    if advanced:
+        omp.omp_set_num_threads(1)
+        for refine in range(5):
+            out = aligned_floats(w * h * 4)
+            lmmse(out, src, w, h, PHASES[0], refine, 1.0)
+            print(f"darktable one-worker lmmse-{refine}: FNV {digest(bytes(out))}")
 
 
 class Roi(c.Structure):
@@ -253,7 +269,7 @@ def main():
     print(f"{len(hashes)} shipped previews, {lanes} f32 lanes, identical at 1 and 8 workers")
     if "--bench" in sys.argv:
         benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced)
-    if divergent:
+    if divergent and "--require-shipped-thread-invariance" in sys.argv:
         raise SystemExit(f"{divergent} shipped captures depend on the worker count")
 
 
