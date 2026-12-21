@@ -352,19 +352,22 @@ impl GpuPipe {
         self.restore_native_exposure();
         self.plan.take();
         self.plan.touch(Stage::ColorIn);
-        let use_lab = native.shadhi.is_some() || native.local_contrast.is_some();
+        let sharpening = self.sharpening.filter(|settings| settings.active());
+        let use_lab = native.shadhi.is_some() || native.local_contrast.is_some() || sharpening.is_some();
         let report = self.run_graph(use_lab)?;
         times.extend(
             report
                 .stage_gpu
                 .into_iter()
-                .filter(|(s, _)| *s != Stage::Display),
+                .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
         );
         let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
         if use_lab {
-            self.run_native_lab(&mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(), &mut times)?;
-            let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
-            times.extend(grade);
+            self.run_native_lab(&mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(), sharpening, &mut times)?;
+            if sharpening.is_none_or(|settings| !settings.is_preview()) {
+                let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
+                times.extend(grade);
+            }
         }
         let (ro, k) = native.options.finalscale.unwrap_or((
             Roi::new(0, 0, cw as i32, ch as i32, 1.0),

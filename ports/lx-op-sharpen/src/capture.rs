@@ -759,6 +759,19 @@ fn deconvolve(
     deconvolve_in_tiles(luminance, blend, w, h, k, options, tile_for(h))
 }
 
+/// Full-weight capture deconvolution for a short, fixed-kernel stage.
+/// The caller supplies pedestal-adjusted luminance. A single stop block
+/// per tile lets the GPU keep the working set in workgroup memory.
+pub fn deconvolve_full_blend(
+    luminance: &[f32],
+    w: usize,
+    h: usize,
+    k: &[f32],
+    options: &SharpenOptions,
+) -> Vec<f32> {
+    deconvolve_in_tiles(luminance, &vec![1.0; w * h], w, h, k, options, BLOCK)
+}
+
 /// [`deconvolve`] with the tile named, for the test that the tiling
 /// does not decide the answer.
 fn deconvolve_in_tiles(

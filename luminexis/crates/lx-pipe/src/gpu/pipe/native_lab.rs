@@ -101,6 +101,7 @@ impl GpuPipe {
         extent: [u32; 3],
         shadhi: Option<&Shadhi>,
         contrast: Option<&LocalContrast>,
+        sharpening: Option<super::capture_sharpen::Settings>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(), GpuError> {
         let bytes = working.size();
@@ -140,6 +141,17 @@ impl GpuPipe {
                 }
             }
             times.push((Stage::LocalContrast, entry_time + self.last_twin_time));
+            entry_time = Duration::ZERO;
+        }
+        if let Some(settings) = sharpening {
+            let dst = self.pooled("native Lab sharpening result", bytes);
+            let elapsed = self.time_encoder(|this, encoder| {
+                let frame = super::capture_sharpen::Frame { src: &lab, dst: &dst, extent, scharr: None };
+                this.encode_sharpening(encoder, settings, frame, Some(0), Some(1));
+            });
+            self.pool.recycle(lab, bytes, IMAGE);
+            lab = dst;
+            times.push((Stage::Sharpen, entry_time + elapsed));
         }
         let exit_time = self.native_lab_convert(&lab, working, extent, true);
         self.pool.recycle(lab, bytes, IMAGE);
