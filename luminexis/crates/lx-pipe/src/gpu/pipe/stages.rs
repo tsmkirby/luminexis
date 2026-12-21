@@ -154,11 +154,12 @@ struct CbrGpu {
     hue_r10: f32,
     hue_r11: f32,
     l_white: f32,
-    pad0: f32,
+    use_opacity_masks: u32,
     pad1: f32,
     pad2: f32,
     input_t: [f32; 16],
     output_t: [f32; 16],
+    gamut_soft_floor: [f32; 4],
 }
 
 #[repr(C)]
@@ -174,6 +175,7 @@ struct CeGpu {
     gradient_amp: f32,
     input_m: [f32; 16],
     output_m: [f32; 16],
+    gamut_soft_floor: [f32; 4],
 }
 
 #[repr(C)]
@@ -213,12 +215,8 @@ struct CePipes {
     hsb: StagePipe,
     finish: StagePipe,
     cov_init: StagePipe,
-    cov_finish: StagePipe,
-    copy_cov: StagePipe,
     solve: StagePipe,
     pre_apply: StagePipe,
-    guide_corr: StagePipe,
-    guide_sub: StagePipe,
     guide_apply: StagePipe,
     bilinear: StagePipe,
     gauss_v: StagePipe,
@@ -228,6 +226,7 @@ struct CePipes {
 
 pub(super) struct Twins {
     pub(super) cbr: StagePipe,
+    cbr_jz: StagePipe,
     pub(super) cbr_params: wgpu::Buffer,
     pub(super) cbr_lut: wgpu::Buffer,
     pub(super) rgb: StagePipe,
@@ -293,10 +292,11 @@ fn rw(bindings: &[u32], writers: &[u32]) -> Vec<(u32, bool)> {
 }
 
 impl Twins {
-    pub(super) fn new(device: &wgpu::Device, backend: wgpu::Backend) -> Self {
+    pub(super) fn new(core: &super::Core) -> Self {
+        let device = core.device.as_ref();
+        let backend = core.info.backend;
         let sharp_v = build_stage_with_rounding(device, "sharpen-v", SHARP_WGSL, "vertical", &rw(&[0, 1, 3, 4], &[1]), true);
         let sharp_h = build_stage_with_rounding(device, "sharpen-h", SHARP_WGSL, "horizontal", &rw(&[0, 1, 2, 3, 4], &[1, 2]), true);
-        let cbr = build_stage(device, "colorbalance", CBR_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let rgb = build_stage(device, "rgbcurve", RGB_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let base = build_stage(device, "basecurve", BASE_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let agx = build_stage(device, "agx", AGX_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
@@ -306,36 +306,47 @@ impl Twins {
         } else {
             ("gauss_v", "gauss_h")
         };
-        let ce_rounding = backend == wgpu::Backend::Vulkan
+        let ucs_rounding = backend == wgpu::Backend::Vulkan
             && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
-        let ce_math = if ce_rounding && device.features().contains(wgpu::Features::SHADER_F64) {
-            include_str!("../colorequal_math.wgsl")
+        let ucs_math = if ucs_rounding && device.features().contains(wgpu::Features::SHADER_F64) {
+            include_str!("../ucs_math.wgsl")
         } else {
             r#"
-fn ce_pow(x: f32, y: f32) -> f32 { return pow(x, y); }
-fn ce_atan2(y: f32, x: f32) -> f32 { return atan2(y, x); }
-fn ce_direction(h: f32) -> vec2<f32> { return vec2<f32>(cos(h), sin(h)); }
-fn ce_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
+fn ucs_pow(x: f32, y: f32) -> f32 { return pow(x, y); }
+fn ucs_atan2(y: f32, x: f32) -> f32 { return atan2(y, x); }
+fn ucs_direction(h: f32) -> vec2<f32> { return vec2<f32>(cos(h), sin(h)); }
+fn ucs_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
+fn ucs_sqrt(x: f32) -> f32 { return sqrt(x); }
+fn ucs_exp(x: f32) -> f32 { return exp(x); }
 "#
         };
-        let ce_source = format!("{CE_WGSL}\n{ce_math}");
+        let division = include_str!("../ucs_div.wgsl");
+        let cbr_source = format!("{CBR_WGSL}\n{ucs_math}\n{division}");
+        let cbr_stage = |label, entry| {
+            super::build_stage_cached(
+                device, label, &cbr_source, entry, &rw(&[0, 1, 2, 3], &[1]),
+                ucs_rounding, core.pipeline_cache.clone(),
+            )
+        };
+        let cbr = cbr_stage("colorbalance-ucs", "cs_ucs");
+        let cbr_jz = cbr_stage("colorbalance-jzazbz", "cs_jz");
+        let ce_source = format!("{CE_WGSL}\n{ucs_math}\n{division}");
         let ce_stage = |label, entry, bindings: &[(u32, bool)]| {
-            build_stage_with_rounding(device, label, &ce_source, entry, bindings, ce_rounding)
+            super::build_stage_cached(device, label, &ce_source, entry, bindings, ucs_rounding, core.pipeline_cache.clone())
         };
         let ce_gauss = |label, entry, bindings: &[(u32, bool)]| {
-            build_stage_with_rounding(device, label, GAUSS_WGSL, entry, bindings, ce_rounding)
+            super::build_stage_cached(device, label, GAUSS_WGSL, entry, bindings, ucs_rounding, core.pipeline_cache.clone())
         };
         let ce = CePipes {
             front: ce_stage("ce-front", "front", &rw(&[0, 1, 2, 11], &[1, 2])),
             hsb: ce_stage("ce-hsb", "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
             finish: ce_stage("ce-finish", "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
-            cov_init: ce_stage("ce-cov-init", "cov_init", &rw(&[1, 4, 12], &[1, 4])),
-            cov_finish: ce_stage("ce-cov-finish", "cov_finish", &rw(&[1, 4, 12], &[1, 4])),
-            copy_cov: ce_stage("ce-copy-cov", "copy_cov", &rw(&[4, 5, 12], &[4, 5])),
+            cov_init: super::build_stage_cached(
+                device, "ce-cov-init", &ce_source, "cov_init",
+                &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5]), false, core.pipeline_cache.clone(),
+            ),
             solve: ce_stage("ce-solve", "solve", &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5])),
             pre_apply: ce_stage("ce-pre", "pre_apply", &rw(&[1, 2, 6, 7, 10, 11], &[1, 2, 6, 7])),
-            guide_corr: ce_stage("ce-gcorr", "guide_corr", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
-            guide_sub: ce_stage("ce-gsub", "guide_sub", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
             guide_apply: ce_stage("ce-gapply", "guide_apply", &rw(&[1, 2, 3, 6, 7, 10, 11], &[1, 2, 3, 6, 7])),
             bilinear: ce_stage("ce-bilinear", "bilinear", &rw(&[1, 8, 12], &[1, 8])),
             gauss_v: ce_gauss("gauss-v", gauss_v, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
@@ -375,7 +386,7 @@ fn ce_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
             + (DIMS as u64) * std::mem::size_of::<DimGpu>() as u64;
         let _ = aux;
         let mut twins = Self {
-            cbr, cbr_params, cbr_lut, rgb, rgb_params, rgb_lut, base, base_params, base_lut,
+            cbr, cbr_jz, cbr_params, cbr_lut, rgb, rgb_params, rgb_lut, base, base_params, base_lut,
             agx, agx_fast, agx_precise: false, agx_params,
             sharp_v, sharp_h, sharp_params, sharp_kernel, ce, ce_params, ce_luts, ce_weights, ce_coefs,
             gauss_ops, dims,
@@ -467,6 +478,14 @@ fn ce_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
     fn store_sharpen(&mut self, params: &SharpParamsIn, roi: f32, iscale: f32) {
         (self.sharp, self.kernel) = sharpen_gpu_params(params, roi, iscale);
         self.keys[0] = mix(&[params.radius.to_bits(), params.amount.to_bits(), params.threshold.to_bits(), roi.to_bits(), iscale.to_bits()]);
+    }
+
+    pub(super) fn cbr_pipeline(&self) -> &super::LazyPipeline {
+        if self.cbr_gpu.formula == lx_op_colorbalancergb::SaturationFormula::JzAzBz as u32 {
+            &self.cbr_jz.pipeline
+        } else {
+            &self.cbr.pipeline
+        }
     }
 
     fn store_cbr(&mut self, params: &CbrParamsIn, profile: &CbrProfile) {

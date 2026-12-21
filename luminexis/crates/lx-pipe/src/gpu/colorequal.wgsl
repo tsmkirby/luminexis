@@ -2,7 +2,6 @@
 // The IIR blur is gauss.wgsl. LUTs come from the exact CPU commit path, including its gamut table.
 // Saturation weights are the CPU logistic table.
 // The Vulkan SPIR-V path disables contraction for the CPU's separately rounded operations.
-const native_rounding = false;
 
 struct CeParams {
     width: u32,
@@ -15,6 +14,7 @@ struct CeParams {
     gradient_amp: f32,
     input_m: array<f32, 16>,
     output_m: array<f32, 16>,
+    gamut_soft_floor: vec4<f32>,
 }
 
 struct Dim {
@@ -104,17 +104,17 @@ fn apply_out(x: f32, y: f32, z: f32) -> vec3<f32> {
 }
 
 fn y_to_l(y: f32) -> f32 {
-    let y_hat = ce_pow(y, Y_EXP);
-    return ce_div(L_RANGE * y_hat, y_hat + Y_OFF);
+    let y_hat = ucs_pow(y, Y_EXP);
+    return ucs_div(L_RANGE * y_hat, y_hat + Y_OFF);
 }
-fn l_to_y(l: f32) -> f32 { return ce_pow(ce_div(Y_OFF * l, L_RANGE - l), Y_INV); }
+fn l_to_y(l: f32) -> f32 { return ucs_pow(ucs_div(Y_OFF * l, L_RANGE - l), Y_INV); }
 
 fn xyz_to_xyy(x: f32, y: f32, z: f32) -> vec3<f32> {
     let xx = max(x, 0.0);
     let yy = max(y, 0.0);
     let zz = max(z, 0.0);
     let sum = (xx + yy) + zz;
-    if (sum > 0.0) { return vec3<f32>(ce_div(xx, sum), ce_div(yy, sum), yy); }
+    if (sum > 0.0) { return vec3<f32>(ucs_div(xx, sum), ucs_div(yy, sum), yy); }
     return vec3<f32>(D65X, D65Y, yy);
 }
 
@@ -122,10 +122,10 @@ fn xyy_to_uv(xy: f32, yy: f32) -> vec2<f32> {
     let u0 = (-0.783941002840055 * xy + 0.277512987809202 * yy) + 0.153836578598858;
     let u1 = (0.745273540913283 * xy + -0.205375866083878 * yy) + -0.165478376301988;
     let u2 = (0.318707282433486 * xy + 2.16743692732158 * yy) + 0.291320554395942;
-    let a = ce_div(u0, u2);
-    let b = ce_div(u1, u2);
-    let s0 = ce_div(1.39656225667 * a, abs(a) + 1.49217352929);
-    let s1 = ce_div(1.4513954287 * b, abs(b) + 1.52488637914);
+    let a = ucs_div(u0, u2);
+    let b = ucs_div(u1, u2);
+    let s0 = ucs_div(1.39656225667 * a, abs(a) + 1.49217352929);
+    let s1 = ucs_div(1.4513954287 * b, abs(b) + 1.52488637914);
     return vec2<f32>(
         -1.124983854323892 * s0 - 0.980483721769325 * s1,
         1.86323315098672 * s0 + 1.971853092390862 * s1,
@@ -136,7 +136,7 @@ fn sat_of(r: f32, g: f32, b: f32) -> f32 {
     let dmin = fmin(fmin(r, g), b);
     let dmax = fmax(fmax(r, g), b);
     let delta = dmax - dmin;
-    if (dmax > norm_min() && delta > norm_min()) { return ce_div(delta, dmax); }
+    if (dmax > norm_min() && delta > norm_min()) { return ucs_div(delta, dmax); }
     return 0.0;
 }
 
@@ -192,13 +192,13 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let alpha = p.z;
     let u = uv[i];
     let m2 = u.x * u.x + u.y * u.y;
-    let recip = ce_div(1.0, params.white);
-    let c = (ce_pow(p.y, L_EXP) * ce_pow(m2, M_EXP)) * (recip * CHROMA);
-    let h = ce_atan2(u.y, u.x);
-    let factor = 1.0 + ce_pow(c, HK);
+    let recip = ucs_div(1.0, params.white);
+    let c = (ucs_pow(p.y, L_EXP) * ucs_pow(m2, M_EXP)) * (recip * CHROMA);
+    let h = ucs_atan2(u.y, u.x);
+    let factor = 1.0 + ucs_pow(c, HK);
     let bri = select(p.y * (recip * factor), (p.y * factor) * recip, params.use_filter != 0u);
     var s = 0.0;
-    if (bri > 0.0) { s = ce_div(c, bri); }
+    if (bri > 0.0) { s = ucs_div(c, bri); }
     var ch = 0.0;
     var cs = 1.0;
     var bc = 0.0;
@@ -227,7 +227,7 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c22 = scharr_at(row + 1, col + 1);
         let gx = (47.0 / 255.0) * ((c00 + c20) - (c02 + c22)) + (162.0 / 255.0) * (c10 - c12);
         let gy = (47.0 / 255.0) * ((c00 + c02) - (c20 + c22)) + (162.0 / 255.0) * (c01 - c21);
-        let g = ce_hypot(gx, gy);
+        let g = ucs_hypot(gx, gy);
         grad = params.gradient_amp * sq(gmax(0.0, g - 0.02));
     }
     // The Scharr stencil reads neighboring pack entries in this dispatch.
@@ -252,47 +252,50 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (0.0 > s) { s = 0.0; }
     if (0.0 > br) { br = 0.0; }
     let jch_c = s * br;
-    let jch_j = ce_div(br, ce_pow(jch_c, HK) + 1.0);
-    let max_color = lookup(1536u, hue);
-    let lstar_j = jch_j * params.white;
-    let max_chroma = (ce_div(CHROMA, params.white)) * (ce_pow(lstar_j, L_EXP) * ce_pow(max_color, M_EXP));
-    let boundary_b = jch_j * (ce_pow(max_chroma, HK) + 1.0);
-    var boundary_s = 0.0;
-    if (boundary_b > 0.0) { boundary_s = ce_div(max_chroma, boundary_b); }
-    let soft = 0.8 * boundary_s;
-    let hard = boundary_s;
-    if (s > soft) {
-        let norm = hard - soft;
-        s = soft + (1.0 - exp(ce_div(-(s - soft), norm))) * norm;
+    let jch_j = ucs_div(br, ucs_pow(jch_c, HK) + 1.0);
+    var c2 = jch_c;
+    var j2 = jch_j;
+    if (s > ucs_soft_floor(jch_j, params.gamut_soft_floor)) {
+        let max_color = lookup(1536u, hue);
+        let lstar_j = jch_j * params.white;
+        let max_chroma = ucs_div(CHROMA, params.white) * (ucs_pow(lstar_j, L_EXP) * ucs_pow(max_color, M_EXP));
+        let boundary_b = jch_j * (ucs_pow(max_chroma, HK) + 1.0);
+        var boundary_s = 0.0;
+        if (boundary_b > 0.0) { boundary_s = ucs_div(max_chroma, boundary_b); }
+        let soft = 0.8 * boundary_s;
+        if (s > soft) {
+            let norm = boundary_s - soft;
+            s = soft + (1.0 - ucs_exp(ucs_div(-(s - soft), norm))) * norm;
+            c2 = s * br;
+            j2 = ucs_div(br, ucs_pow(c2, HK) + 1.0);
+        }
     }
-    let c2 = s * br;
-    let j2 = ce_div(br, ce_pow(c2, HK) + 1.0);
     let l_star = clampf(j2 * params.white, 0.0, L_LIMIT);
     var m = 0.0;
     if (l_star != 0.0) {
-        let pow_l = ce_pow(l_star, -L_EXP);
-        m = ce_pow(((params.white * (1.0 / CHROMA)) * c2) * pow_l, M_INV);
+        let pow_l = ucs_pow(l_star, -L_EXP);
+        m = ucs_pow(((params.white * (1.0 / CHROMA)) * c2) * pow_l, M_INV);
     }
-    let direction = ce_direction(hue);
+    let direction = ucs_direction(hue);
     let uu = m * direction.x;
     let vv = m * direction.y;
     let s0 = -5.037522385190711 * uu - 2.504856328185843 * vv;
     let s1 = 4.760029407436461 * uu + 2.874012963239247 * vv;
-    let uv0 = ce_div(-1.49217352929 * s0, abs(s0) - 1.39656225667);
-    let uv1 = ce_div(-1.52488637914 * s1, abs(s1) - 1.4513954287);
+    let uv0 = ucs_div(-1.49217352929 * s0, abs(s0) - 1.39656225667);
+    let uv1 = ucs_div(-1.52488637914 * s1, abs(s1) - 1.4513954287);
     let x0 = (0.167171472114775 * uv0 + 0.141299802443708 * uv1) + -0.00801531300850582;
     let x1 = (-0.150959086409163 * uv0 + -0.155185060382272 * uv1) + -0.00843312433578007;
     let x2 = (0.940254742367256 * uv0 + 1.0 * uv1) + -0.0256325967652889;
-    let xy = ce_div(x0, x2);
-    let yy = ce_div(x1, x2);
+    let xy = ucs_div(x0, x2);
+    let yy = ucs_div(x1, x2);
     let yv = l_to_y(l_star);
     var X = 0.0;
     var Y = 0.0;
     var Z = 0.0;
     if (yy != 0.0) {
         Y = yv;
-        X = ce_div(yv * xy, yy);
-        Z = ce_div((1.0 - ce_div(x1 + x0, x2)) * yv, yy);
+        X = ucs_div(yv * xy, yy);
+        Z = ucs_div((1.0 - ucs_div(x1 + x0, x2)) * yv, yy);
     }
     let rgb = apply_out(X, Y, Z);
     image[i] = vec4<f32>(rgb.x, rgb.y, rgb.z, hsb.w);
@@ -305,31 +308,30 @@ fn cov_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u = uv[i].x;
     let v = uv[i].y;
     cov[i] = vec4<f32>(u * u, u * v, u * v, v * v);
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn copy_cov(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= dim.width || gid.y >= dim.height) { return; }
-    let i = at(gid.y, gid.x, dim.stride);
-    coeff[i] = cov[i];
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn cov_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= dim.width || gid.y >= dim.height) { return; }
-    let i = at(gid.y, gid.x, dim.stride);
-    let u = uv[i].x;
-    let v = uv[i].y;
-    let c = cov[i];
-    cov[i] = vec4<f32>(c.x - u * u, c.y - u * v, c.z - u * v, c.w - v * v);
+    if (dim.flags != 0u) {
+        let sat = corr[i].y;
+        let brightness = corr[i].z;
+        coeff[i] = vec4<f32>(u * sat, v * sat, u * brightness, v * brightness);
+    }
 }
 
 @compute @workgroup_size(16, 16, 1)
 fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= dim.width || gid.y >= dim.height) { return; }
     let i = at(gid.y, gid.x, dim.stride);
-    let q = coeff[i];
-    let cv = cov[i];
+    let u = uv[i].x;
+    let v = uv[i].y;
+    let c = cov[i];
+    let cv = vec4<f32>(c.x - u * u, c.y - u * v, c.z - u * v, c.w - v * v);
+    var q = cv;
+    var t0 = u;
+    var t1 = v;
+    if (dim.flags != 0u) {
+        t0 = corr[i].y;
+        t1 = corr[i].z;
+        let cross = coeff[i];
+        q = vec4<f32>(cross.x - u * t0, cross.y - v * t0, cross.z - u * t1, cross.w - v * t1);
+    }
     let s0 = cv.x + dim.eps;
     let s1 = cv.y;
     let s2 = cv.z;
@@ -340,7 +342,7 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var a2 = 0.0;
     var a3 = 0.0;
     if (abs(det) > 4.0 * bitcast<f32>(0x34000000u)) {
-        let reciprocal = ce_div(1.0, det);
+        let reciprocal = ucs_div(1.0, det);
         let i0 = s3 * reciprocal;
         let i1 = -(s1 * reciprocal);
         let i2 = -(s2 * reciprocal);
@@ -350,16 +352,7 @@ fn solve(@builtin(global_invocation_id) gid: vec3<u32>) {
         a2 = q.z * i0 + q.w * i1;
         a3 = q.z * i2 + q.w * i3;
     }
-    let u = uv[i].x;
-    let v = uv[i].y;
-    var t0 = u;
-    var t1 = v;
-    if (dim.flags != 0u) {
-        t0 = corr[i].y;
-        t1 = corr[i].z;
-    }
-    // `a` replaces the covariance and `b` replaces the copied coefficient.
-    // Both were read into registers above, and nothing later reads the old values.
+    // Store the solved coefficients over the moment buffers.
     cov[i] = vec4<f32>(a0, a1, a2, a3);
     let b0 = select(u * (1.0 - a0) - a1 * v, (t0 - a1 * v) - a0 * u, dim.flags != 0u);
     coeff[i] = vec4<f32>(b0, t1 - (a2 * u + a3 * v), 0.0, 0.0);
@@ -377,29 +370,6 @@ fn pre_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let delta1 = ((a.z * u + b.y) + a.w * v) - v;
     let w = satweight(pack[i].x - params.sat_shift);
     uv[i] = vec4<f32>(delta0 * w + u, delta1 * w + v, 0.0, 0.0);
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn guide_corr(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= dim.width || gid.y >= dim.height) { return; }
-    let i = at(gid.y, gid.x, dim.stride);
-    let u = uv[i].x;
-    let v = uv[i].y;
-    let sat = corr[i].y;
-    let b = corr[i].z;
-    coeff[i] = vec4<f32>(u * sat, v * sat, u * b, v * b);
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn guide_sub(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= dim.width || gid.y >= dim.height) { return; }
-    let i = at(gid.y, gid.x, dim.stride);
-    let u = uv[i].x;
-    let v = uv[i].y;
-    let sat = corr[i].y;
-    let b = corr[i].z;
-    let c = coeff[i];
-    coeff[i] = vec4<f32>(c.x - u * sat, c.y - v * sat, c.z - u * b, c.w - v * b);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -424,8 +394,8 @@ fn guide_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(16, 16, 1)
 fn bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= dim.dst_w || gid.y >= dim.dst_h) { return; }
-    let x_in = ce_div(f32(gid.x), f32(dim.dst_w)) * f32(dim.src_w);
-    let y_in = ce_div(f32(gid.y), f32(dim.dst_h)) * f32(dim.src_h);
+    let x_in = ucs_div(f32(gid.x), f32(dim.dst_w)) * f32(dim.src_w);
+    let y_in = ucs_div(f32(gid.y), f32(dim.dst_h)) * f32(dim.src_h);
     var x_prev = u32(floor(x_in));
     var y_prev = u32(floor(y_in));
     var x_next = x_prev + 1u;
@@ -448,17 +418,4 @@ fn bilinear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (dim.ch >= 2u) { out.y = o.y; }
     if (dim.ch >= 4u) { out.z = o.z; out.w = o.w; }
     image[at(gid.y, gid.x, dim.dst_stride)] = out;
-}
-
-fn ce_div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (!native_rounding) { return q; }
-    // Recover the quotient error with a fused residual. Plain Vulkan division
-    // loses low bits before the cancellations in the UCS matrix.
-    let inv = 1.0 / b;
-    if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38
-        && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {
-        return fma(fma(-q, b, a), inv, q);
-    }
-    return q;
 }

@@ -77,11 +77,21 @@ impl Core {
             "[lx-pipe gpu] {} {:?} backend={:?} timestamps={timestamps} shader_f64={shader_f64} period_ns={timestamp_period}",
             info.name, info.device_type, info.backend
         );
+        let pipeline_cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| {
+            // SAFETY: The cache starts empty and receives data only from this device.
+            unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("lx-pipe"),
+                    data: None,
+                    fallback: true,
+                })
+            }
+        });
         Self {
             device: Arc::new(device),
             queue: Arc::new(queue),
             info,
-            pipeline_cache: None,
+            pipeline_cache,
             timestamps,
             timestamp_period,
         }

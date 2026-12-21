@@ -3,7 +3,8 @@
 // endpoint state. Later chunks start `warmup` samples early with a zero state;
 // the Young–van Vliet tail is below an ulp by then, so the stored samples match
 // the serial recurrence. Forward and backward of a chunk run in that thread.
-// Only the channels in `chan_mask` are filtered. The others are copied through.
+// Recurrence lanes are independent. Select the active outputs at the store
+// and carry the other channels through verbatim.
 // Coefficients are UCRT expf products uploaded by the CPU. Endpoint samples and
 // every recursion input are clamped to ±1e9.
 //
@@ -57,14 +58,8 @@ fn set_lane(v: ptr<function, vec4<f32>>, c: u32, x: f32) {
 }
 fn on(c: u32) -> bool { return (op.chan_mask & (1u << c)) != 0u; }
 
-fn chan_mask4() -> vec4<f32> {
-    let m = op.chan_mask;
-    return vec4<f32>(
-        f32(m & 1u),
-        f32((m >> 1u) & 1u),
-        f32((m >> 2u) & 1u),
-        f32((m >> 3u) & 1u),
-    );
+fn active_channels() -> vec4<bool> {
+    return (vec4<u32>(op.chan_mask) & vec4<u32>(1u, 2u, 4u, 8u)) != vec4<u32>(0u);
 }
 
 fn clamp4(v: vec4<f32>) -> vec4<f32> {
@@ -138,14 +133,14 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
 
     let a0 = coef(0u); let a1 = coef(1u); let a2 = coef(2u); let a3 = coef(3u);
     let b1 = coef(4u); let b2 = coef(5u); let coefp = coef(6u); let coefn = coef(7u);
-    let keep = chan_mask4();
+    let keep = active_channels();
 
     var xp = vec4<f32>(0.0);
     var yb = vec4<f32>(0.0);
     var yp = vec4<f32>(0.0);
     if (begin == 0u) {
         let p0 = load_src(line, 0u, vertical);
-        let s = clamp4(p0) * keep;
+        let s = clamp4(p0);
         xp = s;
         yb = s * coefp;
         yp = s * coefp;
@@ -158,11 +153,11 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
         if (op.chan_mask == 3u) {
             yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
         }
-        xp = xc * keep + xp * (vec4<f32>(1.0) - keep);
+        xp = xc;
         yb = yp;
-        yp = yc * keep + yp * (vec4<f32>(1.0) - keep);
+        yp = yc;
         if (i >= origin) {
-            store_dst(dst_index(line, i, vertical), vertical, yc * keep + p * (vec4<f32>(1.0) - keep));
+            store_dst(dst_index(line, i, vertical), vertical, select(p, yc, keep));
         }
     }
 
@@ -175,7 +170,7 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
     var ya = vec4<f32>(0.0);
     if (start == last) {
         let pe = load_src(line, last, vertical);
-        let s = clamp4(pe) * keep;
+        let s = clamp4(pe);
         xn = s;
         xa = s;
         yn = s * coefn;
@@ -190,13 +185,13 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
             y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
         }
         xa = xn;
-        xn = xc * keep + xn * (vec4<f32>(1.0) - keep);
+        xn = xc;
         ya = yn;
-        yn = y * keep + yn * (vec4<f32>(1.0) - keep);
+        yn = y;
         if (i < end) {
             let at = dst_index(line, i, vertical);
             let o = load_dst(at, vertical);
-            store_dst(at, vertical, o + y * keep);
+            store_dst(at, vertical, select(o, o + y, keep));
         }
         if (i == origin) { break; }
         i = i - 1u;
@@ -232,19 +227,19 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
             tile[row * 32u + lid] = load_src(line, begin + row, vertical);
         }
     }
-    workgroupBarrier();
+    // Each invocation reads only its own column of the tile.
     if (!live) { return; }
 
     let a0 = coef(0u); let a1 = coef(1u); let a2 = coef(2u); let a3 = coef(3u);
     let b1 = coef(4u); let b2 = coef(5u); let coefp = coef(6u); let coefn = coef(7u);
-    let keep = chan_mask4();
+    let keep = active_channels();
     var fwd: array<vec4<f32>, 16>;
 
     var xp = vec4<f32>(0.0);
     var yb = vec4<f32>(0.0);
     var yp = vec4<f32>(0.0);
     if (begin == 0u) {
-        let s = clamp4(tile[lid]) * keep;
+        let s = clamp4(tile[lid]);
         xp = s;
         yb = s * coefp;
         yp = s * coefp;
@@ -257,11 +252,11 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         if (op.chan_mask == 3u) {
             yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
         }
-        xp = xc * keep + xp * (vec4<f32>(1.0) - keep);
+        xp = xc;
         yb = yp;
-        yp = yc * keep + yp * (vec4<f32>(1.0) - keep);
+        yp = yc;
         if (i >= origin) {
-            fwd[i - origin] = yc * keep + p * (vec4<f32>(1.0) - keep);
+            fwd[i - origin] = select(p, yc, keep);
         }
     }
 
@@ -270,7 +265,7 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     var yn = vec4<f32>(0.0);
     var ya = vec4<f32>(0.0);
     if (start == last) {
-        let s = clamp4(tile[(start - begin) * 32u + lid]) * keep;
+        let s = clamp4(tile[(start - begin) * 32u + lid]);
         xn = s;
         xa = s;
         yn = s * coefn;
@@ -285,12 +280,12 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
             y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
         }
         xa = xn;
-        xn = xc * keep + xn * (vec4<f32>(1.0) - keep);
+        xn = xc;
         ya = yn;
-        yn = y * keep + yn * (vec4<f32>(1.0) - keep);
+        yn = y;
         if (i < end) {
             let slot = i - origin;
-            fwd[slot] = fwd[slot] + y * keep;
+            fwd[slot] = select(fwd[slot], fwd[slot] + y, keep);
         }
         if (i == origin) { break; }
         i = i - 1u;

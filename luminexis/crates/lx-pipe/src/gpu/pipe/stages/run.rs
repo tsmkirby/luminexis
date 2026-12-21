@@ -32,8 +32,20 @@ pub(super) fn mix_params_cbr(params: &CbrParams, profile: &CbrProfile) -> u64 {
 }
 
 pub(super) fn pack_cbr(d: &Committed, profile: &CbrProfile) -> CbrGpu {
-    let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
+    let (input_t, output_t) = lx_op_colorbalancergb::pipe_matrices(profile.matrix_in, profile.matrix_out);
     let hue = d.hue_angle;
+    // With unity shadow/highlight multipliers and zero per-mask adjustments,
+    // the alpha/beta complements sum to one and opacity cannot affect RGB.
+    let use_opacity_masks = d.shadows != [1.0; 4]
+        || d.highlights != [1.0; 4]
+        || d.chroma != [0.0; 4]
+        || d.saturation != [0.0; 4]
+        || d.brilliance != [0.0; 4]
+        || !d.mask_grey_fulcrum.is_finite()
+        || d.mask_grey_fulcrum <= 0.0
+        || !d.shadows_weight.is_finite()
+        || !d.highlights_weight.is_finite();
+    let l_white = lx_op_colorbalancergb::y_to_dt_ucs_l_star(d.white_fulcrum);
     CbrGpu {
         width: 0, height: 0, stride: 0,
         formula: d.saturation_formula as u32,
@@ -60,9 +72,15 @@ pub(super) fn pack_cbr(d: &Committed, profile: &CbrProfile) -> CbrGpu {
         hue_r01: -hue.sin(),
         hue_r10: hue.sin(),
         hue_r11: hue.cos(),
-        l_white: y_to_l(d.white_fulcrum),
-        pad0: 0.0, pad1: 0.0, pad2: 0.0,
-        input_t, output_t,
+        l_white,
+        use_opacity_masks: u32::from(use_opacity_masks),
+        pad1: 0.0, pad2: 0.0,
+        input_t: flatten(&input_t), output_t: flatten(&output_t),
+        gamut_soft_floor: if d.saturation_formula == lx_op_colorbalancergb::SaturationFormula::DtUcs {
+            gamut_soft_floor(&d.gamut_lut, l_white)
+        } else {
+            [0.0; 4]
+        },
     }
 }
 
@@ -126,6 +144,7 @@ pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
         white, sat_shift, bright_shift, gradient_amp,
         input_m: flatten(&input),
         output_m: flatten(&output),
+        gamut_soft_floor: gamut_soft_floor(&data.gamut_lut, white),
     }
 }
 
@@ -176,6 +195,29 @@ fn put_coef(out: &mut [f32; 40], index: usize, sigma: f32) {
     out[index * 8..index * 8 + 8].copy_from_slice(&c);
 }
 
+/// Lower bound on the UCS gamut soft knee for four ranges of positive J.
+fn gamut_soft_floor(lut: &[f32], white: f32) -> [f32; 4] {
+    if !(1.0e-4..=2.1).contains(&white) || lut.iter().any(|v| !(1.0e-10..=10.0).contains(v)) {
+        return [0.0; 4];
+    }
+    let lo = lut.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = lut.iter().copied().fold(0.0, f32::max);
+    let white = f64::from(white);
+    [0.25, 0.5, 1.0, 2.0].map(|j| {
+        // For a fixed LUT value, C / (J * (1 + C^HK)) decreases with J
+        // because C is proportional to J^L and L < 1. At a fixed J the
+        // ratio has one maximum in C, so either LUT endpoint bounds it.
+        let knee = |m2: f32| {
+            let c = f64::from(15.932993652962535_f32) / white
+                * ((j * white).powf(f64::from(0.6523997524738018_f32))
+                    * f64::from(m2).powf(f64::from(0.6007557017508491_f32)));
+            0.8 * c / (j * (1.0 + c.powf(f64::from(1.33654221029386_f32))))
+        };
+        // Leave margin for f32 LUT interpolation, powers, and products.
+        (0.99 * knee(lo).min(knee(hi))) as f32
+    })
+}
+
 fn y_to_l(y: f32) -> f32 {
     let y_hat = super::super::super::native_lut::powf_ucrt(y, 0.631651345306265);
     2.098883786377 * y_hat / (y_hat + 1.12426773749357)
@@ -203,53 +245,6 @@ fn mat_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
             for j in 0..3 { sum += a[k][j] * b[j][i]; }
             dst[k][i] = sum;
         }
-    }
-    dst
-}
-
-fn pipe_matrices(matrix_in: [[f32; 3]; 3], matrix_out: [[f32; 3]; 3]) -> ([f32; 16], [f32; 16]) {
-    let rgb_to_xyz = expand3(matrix_in);
-    let xyz_to_rgb = expand3(matrix_out);
-    let to_d65 = mul_add_mat(&CAT_D50_TO_D65, &rgb_to_xyz);
-    let to_lms = mul_add_mat(&XYZ_D65_TO_LMS, &to_d65);
-    let from_d65 = mul_add_mat(&xyz_to_rgb, &CAT_D65_TO_D50);
-    (flatten(&transpose(&to_lms)), flatten(&transpose(&from_d65)))
-}
-
-const XYZ_D65_TO_LMS: [[f32; 4]; 4] = [
-    [0.257085, 0.859943, -0.031061, 0.0],
-    [-0.394427, 1.175800, 0.106423, 0.0],
-    [0.064856, -0.076250, 0.559067, 0.0],
-    [0.0; 4],
-];
-
-fn expand3(m: [[f32; 3]; 3]) -> [[f32; 4]; 4] {
-    let mut o = [[0.0; 4]; 4];
-    for r in 0..3 {
-        for c in 0..3 { o[r][c] = m[r][c]; }
-    }
-    o
-}
-
-fn mul_add_mat(m1: &[[f32; 4]; 4], m2: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut dst = [[0.0; 4]; 4];
-    for k in 0..3 {
-        for i in 0..4 {
-            let mut sum = 0.0;
-            for j in 0..3 { sum = m1[k][j].mul_add(m2[j][i], sum); }
-            dst[k][i] = sum;
-        }
-    }
-    dst
-}
-
-fn transpose(src: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut dst = [[0.0; 4]; 4];
-    for c in 0..4 {
-        dst[0][c] = src[c][0];
-        dst[1][c] = src[c][1];
-        dst[2][c] = src[c][2];
-        dst[3][c] = src[c][3];
     }
     dst
 }
@@ -285,21 +280,17 @@ struct Job {
     ny: u32,
 }
 
-const K_FRONT: u8 = 2;
-const K_HSB: u8 = 3;
-const K_FINISH: u8 = 4;
-const K_COV_INIT: u8 = 5;
-const K_COV_FINISH: u8 = 6;
-const K_COPY: u8 = 7;
-const K_SOLVE: u8 = 8;
-const K_PRE: u8 = 9;
-const K_GCORR: u8 = 10;
-const K_GSUB: u8 = 11;
-const K_GAPPLY: u8 = 12;
-const K_BILINEAR: u8 = 13;
-const K_GV: u8 = 14;
-const K_GH: u8 = 15;
-const K_GHOLD: u8 = 16;
+const K_FRONT: u8 = 0;
+const K_HSB: u8 = 1;
+const K_FINISH: u8 = 2;
+const K_COV_INIT: u8 = 3;
+const K_SOLVE: u8 = 4;
+const K_PRE: u8 = 5;
+const K_GAPPLY: u8 = 6;
+const K_BILINEAR: u8 = 7;
+const K_GV: u8 = 8;
+const K_GH: u8 = 9;
+const K_GHOLD: u8 = 10;
 
 impl GpuPipe {
     pub(in crate::gpu::pipe) fn encode_sharpen(
@@ -393,12 +384,8 @@ impl GpuPipe {
             K_HSB => &ce.hsb.pipeline,
             K_FINISH => &ce.finish.pipeline,
             K_COV_INIT => &ce.cov_init.pipeline,
-            K_COV_FINISH => &ce.cov_finish.pipeline,
-            K_COPY => &ce.copy_cov.pipeline,
             K_SOLVE => &ce.solve.pipeline,
             K_PRE => &ce.pre_apply.pipeline,
-            K_GCORR => &ce.guide_corr.pipeline,
-            K_GSUB => &ce.guide_sub.pipeline,
             K_GAPPLY => &ce.guide_apply.pipeline,
             K_BILINEAR => &ce.bilinear.pipeline,
             K_GV => &ce.gauss_v.pipeline,
@@ -476,11 +463,17 @@ impl GpuPipe {
 
     fn prepare_colorequal_pipelines(&self, jobs: &[Job]) {
         let kinds = jobs.iter().fold(0u32, |mask, job| mask | (1 << job.kind));
-        let pending: Vec<_> = (K_FRONT..=K_GHOLD)
+        let mut pending: Vec<_> = (K_FRONT..=K_GHOLD)
             .filter(|kind| kinds & (1 << kind) != 0)
             .map(|kind| self.kind_pipeline(kind))
             .filter(|pipeline| pipeline.pipeline.get().is_none())
             .collect();
+        if self.native_running && self.twins.live[super::LIVE_CBR] {
+            let cbr = self.twins.cbr_pipeline();
+            if cbr.pipeline.get().is_none() {
+                pending.insert(0, cbr);
+            }
+        }
         if pending.len() > 1 {
             // The first edit uses several independent Vulkan pipelines. Build
             // them in parallel without adding work to the adapter's cold startup.
@@ -600,14 +593,11 @@ impl GpuPipe {
         let nx = w.div_ceil(16);
         let ny = h.div_ceil(16);
         let device = self.core.device.as_ref();
-        let d0 = self.dim_slot(di, w, h, stride, 0, eps);
-        let init = bind_at(device, &self.twins.ce.cov_init.layout, &[(1, uv), (4, &ce.cov), (12, d0)]);
+        let flags = u32::from(guide);
+        let dim = self.dim_slot(di, w, h, stride, flags, eps);
+        let bindings = [(1, uv), (3, corr), (4, &ce.cov), (5, &ce.coeff), (12, dim)];
+        let init = bind_at(device, &self.twins.ce.cov_init.layout, &bindings);
         jobs.push(Job { kind: K_COV_INIT, group: init, nx, ny });
-        if guide {
-            let dg = self.dim_slot(di, w, h, stride, 1, eps);
-            let g = bind_at(device, &self.twins.ce.guide_corr.layout, &[(1, uv), (3, corr), (5, &ce.coeff), (12, dg)]);
-            jobs.push(Job { kind: K_GCORR, group: g, nx, ny });
-        }
         self.blur(jobs, uv, 0x3, coef, w, h, stride, gi);
         self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
         if guide {
@@ -615,23 +605,7 @@ impl GpuPipe {
             self.blur(jobs, corr, 0x4, 4, w, h, stride, gi);
             self.blur(jobs, &ce.coeff, 0xf, coef, w, h, stride, gi);
         }
-        let d1 = self.dim_slot(di, w, h, stride, 0, eps);
-        let fin = bind_at(device, &self.twins.ce.cov_finish.layout, &[(1, uv), (4, &ce.cov), (12, d1)]);
-        jobs.push(Job { kind: K_COV_FINISH, group: fin, nx, ny });
-        if guide {
-            let ds = self.dim_slot(di, w, h, stride, 1, eps);
-            let sub = bind_at(device, &self.twins.ce.guide_sub.layout, &[(1, uv), (3, corr), (5, &ce.coeff), (12, ds)]);
-            jobs.push(Job { kind: K_GSUB, group: sub, nx, ny });
-        } else {
-            let dc = self.dim_slot(di, w, h, stride, 0, eps);
-            let copy = bind_at(device, &self.twins.ce.copy_cov.layout, &[(4, &ce.cov), (5, &ce.coeff), (12, dc)]);
-            jobs.push(Job { kind: K_COPY, group: copy, nx, ny });
-        }
-        let flags = u32::from(guide);
-        let dv = self.dim_slot(di, w, h, stride, flags, eps);
-        let solve = bind_at(device, &self.twins.ce.solve.layout, &[
-            (1, uv), (3, corr), (4, &ce.cov), (5, &ce.coeff), (12, dv),
-        ]);
+        let solve = bind_at(device, &self.twins.ce.solve.layout, &bindings);
         jobs.push(Job { kind: K_SOLVE, group: solve, nx, ny });
         self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
         self.blur(jobs, &ce.coeff, 0x3, coef, w, h, stride, gi);
@@ -878,7 +852,7 @@ impl GpuPipe {
         let group = bind_at(self.core.device.as_ref(), &self.twins.cbr.layout, &[
             (0, &src), (1, &dst), (2, &self.twins.cbr_lut), (3, &self.twins.cbr_params),
         ]);
-        super::super::dispatch(&self.core, &self.twins.cbr.pipeline, &group, width, height);
+        super::super::dispatch(&self.core, self.twins.cbr_pipeline(), &group, width, height);
         self.take_scratch(src, dst, bytes, width, height, stride)
     }
 
