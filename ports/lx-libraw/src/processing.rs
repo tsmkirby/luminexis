@@ -24,6 +24,7 @@ pub use bayer::ProcessMode;
 pub use dcb::{dcb_bayer, dcb_bayer_enhanced};
 pub use dht::dht_bayer;
 pub use highlights::process_highlights;
+use rgb::camera_coefficients_for_colors;
 pub(crate) use rgb::{camera_coefficients, camera_coefficients_f64, convert_to_rgb_with_workers};
 pub use rgb::{convert_to_rgb, RgbHistogram};
 pub use vng::vng_bayer;
@@ -38,6 +39,16 @@ pub(crate) fn adobe_camera_coefficients(coefficients: [i16; 9]) -> ([f32; 4], [[
     let mut pre_mul = [1., 1., 1., 0.];
     let mut rgb_cam = [[0.; 4]; 3];
     camera_coefficients(xyz, &mut pre_mul, &mut rgb_cam);
+    (pre_mul, rgb_cam)
+}
+
+pub(crate) fn adobe_camera_coefficients_four(
+    coefficients: [[i16; 3]; 4],
+) -> ([f32; 4], [[f32; 4]; 3]) {
+    let xyz = coefficients.map(|row| row.map(|value| f64::from(f32::from(value) * 0.0001)));
+    let mut pre_mul = [1.; 4];
+    let mut rgb_cam = [[0.; 4]; 3];
+    camera_coefficients_for_colors::<4>(xyz, &mut pre_mul, &mut rgb_cam);
     (pre_mul, rgb_cam)
 }
 

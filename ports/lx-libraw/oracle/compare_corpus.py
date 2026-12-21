@@ -22,7 +22,7 @@ X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
 PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
 METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata", "olympus-metadata",
-            "exif-lens")
+            "exif-lens", "phase-one-metadata")
 FLOAT_DNG = ("dng-float", "dng-float-int")
 
 
@@ -315,6 +315,8 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 status = {"metadata": archive.readline().decode("ascii").strip()}
             prefix = args.mode.split("-")[0].upper()
             expected = "EXIF lens 1" if args.mode == "exif-lens" else prefix + " metadata 1"
+            if args.mode == "phase-one-metadata":
+                expected = "Phase One metadata 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
         elif args.mode == "maker-notes":

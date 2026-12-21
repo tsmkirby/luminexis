@@ -46,7 +46,19 @@ impl LegacyRaw<'_> {
             )
         } else if make.starts_with(b"Kodak") || make.starts_with(b"EASTMAN KODAK") {
             let model = model.strip_prefix(b"KODAK ").unwrap_or(model);
-            if model.starts_with(b"P712") && matches!(self.loader, Loader::Packed(..)) {
+            if model.starts_with(b"P880") && matches!(self.loader, Loader::Packed(..)) {
+                (
+                    3963,
+                    [12805, -4662, -1376, -7480, 15267, 2360, -1626, 2194, 7904],
+                )
+            } else if (model.starts_with(b"EasyShare Z990") || model == b"Z990")
+                && matches!(self.loader, Loader::Packed(..))
+            {
+                (
+                    4077,
+                    [11749, -4048, -1309, -1867, 10572, 1489, -138, 1449, 4522],
+                )
+            } else if model.starts_with(b"P712") && matches!(self.loader, Loader::Packed(..)) {
                 (
                     3963,
                     [9658, -3314, -823, -5163, 12695, 2768, -1342, 1843, 6044],
@@ -64,6 +76,21 @@ impl LegacyRaw<'_> {
                     4095,
                     [16623, -6309, -1411, -4344, 13923, 323, 2285, 274, 2926],
                 )
+            } else if let Loader::Kodak65000(_, _, curve) = self.loader {
+                let modern =
+                    model.starts_with(b"DCS Pro SLR") || model.starts_with(b"DCS Pro 14nx");
+                let coefficients = if modern {
+                    [5494, 2393, -232, -6427, 13850, 2846, -1876, 3997, 5445]
+                } else if model.starts_with(b"DCS Pro 14") {
+                    [7791, 3128, -776, -8588, 16458, 2039, -2455, 4006, 6198]
+                } else {
+                    return Err(UnsupportedFormat);
+                };
+                let white = curve
+                    .filter(|tag| tag.count != 0)
+                    .and_then(|tag| tag.word(tag.count.min(65536) - 1))
+                    .map_or(4095, u32::from);
+                (white, coefficients)
             } else {
                 return Err(UnsupportedFormat);
             }

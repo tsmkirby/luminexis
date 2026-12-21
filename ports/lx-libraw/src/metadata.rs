@@ -204,9 +204,10 @@ impl TiffMetadata {
                     _ => {}
                 },
                 0xa005 => {
-                    for interop in subdirectory(data, order, tag)?.tags() {
-                        let interop = interop?;
-                        if interop.id == 1 {
+                    // The optional Interop IFD can point into unrelated data.
+                    // LibRaw skips unreadable entries and keeps the enclosing EXIF fields.
+                    if let Ok(directory) = subdirectory(data, order, tag) {
+                        for interop in directory.tags().flatten().filter(|entry| entry.id == 1) {
                             if interop.bytes.starts_with(b"R03") {
                                 self.exif_color_space = ExifColorSpace::AdobeRgb;
                             } else if interop.bytes.starts_with(b"R98")

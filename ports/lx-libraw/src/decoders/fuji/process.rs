@@ -24,12 +24,23 @@ impl Raf<'_> {
             return self.process_xtrans(mosaic, pattern, mode, workers);
         }
         if let Some(layout) = self.rotated_layout {
-            if matches!(self.model, b"FinePix S5000" | b"FinePixS2Pro") {
+            if !matches!(
+                self.model,
+                b"GFX100S" | b"GFX 100S" | b"FinePix X100" | b"FinePix F550EXR"
+            ) {
                 return self.process_superccd(mosaic, layout, mode, workers);
             }
         }
         let cfa = self.bayer.ok_or(UnsupportedFormat)?;
         let (width, height, left, top, white, coefficients) = match self.model {
+            b"FinePix F550EXR" if self.width == 3328 => (
+                self.width - 66,
+                self.height,
+                34,
+                0,
+                4095,
+                [13690, -5358, -1474, -3369, 11600, 1998, -132, 1554, 4395],
+            ),
             b"GFX100S" | b"GFX 100S"
                 if self.width == 11808
                     && self.height > 8
@@ -65,7 +76,11 @@ impl Raf<'_> {
             }
             _ => return Err(UnsupportedFormat),
         };
-        let mut black = [0; 4];
+        let mut black = if self.model == b"FinePix F550EXR" {
+            [256; 4]
+        } else {
+            [0; 4]
+        };
         if let Some(pattern) = self.black_pattern {
             if pattern.count != 4 {
                 return Err(UnsupportedFormat);
@@ -107,28 +122,70 @@ impl Raf<'_> {
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
         let (mut width, mut height) = self.active_size.ok_or(UnsupportedFormat)?;
-        let (coefficients, white) = if self.model == b"FinePixS2Pro" {
-            (width, height) = (2880, 2144);
-            (
-                [12741, -4916, -1420, -8510, 16791, 1715, -1767, 2302, 7771],
-                4095,
-            )
-        } else {
-            (
+        let (coefficients, white) = match self.model {
+            b"FinePixS2Pro" => {
+                (width, height) = (2880, 2144);
+                (
+                    [12741, -4916, -1420, -8510, 16791, 1715, -1767, 2302, 7771],
+                    4095,
+                )
+            }
+            b"FinePix S5000" => (
                 [8754, -2732, -1019, -7204, 15069, 2276, -1702, 2334, 6982],
                 15872,
-            )
+            ),
+            b"FinePix S5200" | b"FinePix S5600" => (
+                [9636, -2804, -988, -7442, 15040, 2589, -1803, 2311, 8621],
+                15872,
+            ),
+            b"FinePix S6500fd" | b"FinePix S6000fd" => (
+                [12628, -4887, -1401, -6861, 14996, 1962, -2198, 2782, 7091],
+                15872,
+            ),
+            b"FinePix S9500" | b"FinePix S9000" => (
+                [10491, -3423, -1145, -7385, 15027, 2538, -1809, 2275, 8692],
+                15872,
+            ),
+            b"FinePix S100FS" => (
+                [11521, -4355, -1065, -6524, 13767, 3058, -1466, 1984, 6045],
+                15872,
+            ),
+            b"FinePix S3Pro" => (
+                [11807, -4612, -1294, -8927, 16968, 1988, -2120, 2741, 8006],
+                15872,
+            ),
+            b"FinePix S5Pro" => (
+                [12300, -5110, -1304, -9117, 17143, 1998, -1947, 2448, 8100],
+                15872,
+            ),
+            _ => return Err(UnsupportedFormat),
         };
         width >>= usize::from(layout);
         height <<= usize::from(layout);
+        let inset = if matches!(
+            self.model,
+            b"FinePix S100FS" | b"FinePix S3Pro" | b"FinePix S5Pro"
+        ) {
+            self.inset_size.zip(self.inset_origin)
+        } else {
+            None
+        };
+        if let Some(((w, h), _)) = inset {
+            (width, height) = (w, h);
+        }
         if !(1..=self.width).contains(&width)
             || !(1..=self.height).contains(&height)
             || mosaic.len() != self.width * self.height
         {
             return Err(InvalidRawImage);
         }
-        let left = (self.width - width) / 4 * 2;
-        let top = (self.height - height) / 4 * 2;
+        let (left, top) = inset.map_or_else(
+            || ((self.width - width) / 4 * 2, (self.height - height) / 4 * 2),
+            |(_, origin)| origin,
+        );
+        if left + width > self.width || top * 2 >= self.height {
+            return Err(InvalidRawImage);
+        }
         let fuji_width = width >> usize::from(!layout);
         let width = (height >> usize::from(layout)) + fuji_width;
         let height = width - 1;
@@ -194,7 +251,7 @@ impl Raf<'_> {
             raw_color: false,
             zero_is_bad: false,
         }
-        .finish(image, measured, Some(fuji_width as u16), mode, workers)
+        .finish::<3>(image, measured, Some(fuji_width as u16), mode, workers)
     }
 
     fn process_xtrans(

@@ -49,6 +49,49 @@ The TRUE entropy decoder uses a prefix table derived from the source Huffman tre
 
 ## Comparison and determinism
 
+### Part 19 corpus extensions
+
+- `metadata/mediumformat.cpp:125–163` reads the Phase One software, system type,
+  temperature and firmware records. Both software and system-type cases fall
+  through to the first sensor-temperature assignment. The directory order
+  therefore matters for the P45+ correction. `decoders/load_mfbacks.cpp:307–331`
+  applies the temperature-adjusted polynomial to the right half at the sensor's
+  split column. The pinned GCC lowering adds the unit term to the stored linear
+  coefficient before adding the temperature term.
+- `decoders/load_mfbacks.cpp:350–359,499–551` selects the first 0x0412 record
+  with the smallest distance from 0x021a. It interpolates between sample knots
+  and adjacent column tables after the defect-column pass. The final column
+  interpolates into the contiguous second table. The pinned GCC lowering uses
+  `integer_column + (1.0f - full_column_coordinate)` for the left weight.
+  Two synthetic IIQs exercise both byte orders, nearer-second and equal-distance
+  record selection. The real P45+ exercises 0x0419.
+- `metadata/fuji.cpp:1210–1243` supplies the unrotated dimensions and inset,
+  followed by layout and width resolution in `metadata/identify.cpp:1216–1221,
+  2344–2537`. The S3Pro, S5Pro and S100FS use the inset. The S5200, S6500fd and
+  S9500 exercise the sensor-width calculation in the two scatter layouts.
+  F550EXR keeps a Bayer raster and uses the 3328-pixel width branch.
+- `metadata/identify.cpp:1900–1902,2123–2145` sets E-series row interleaving
+  and the D50, D70 and D2H crops. `decoders/generic.cpp:50–56` writes the first
+  half of the packed E5700 rows to even rows. Its four-channel CFA and the
+  DSC-F828's RGBE CFA use VNG at full size and the four-row colour calibration in
+  `utils/utils_dcraw.cpp:249–313`.
+- `metadata/identify.cpp:2955–2962` selects the F828 sensor payload, CFA and
+  side-mask adjustment. `decoders/decoders_dcraw.cpp:1326–1356` decodes the
+  header and sensor rows with the file-supplied keys using the same primitive as
+  SR2. `utils/utils_dcraw.cpp:192–245` measures the four black levels. For ARQ,
+  `metadata/tiff.cpp:2110–2121` selects the four-word raster and
+  `decoders/decoders_libraw.cpp:22–52` defines default channel order.
+- `metadata/tiff.cpp:817–822` follows the Kodak private IFD. Its 0x090d
+  linearization table controls both decoded DCR samples and their white
+  maximum through `metadata/kodak.cpp:264–265` and `utils/curves.cpp:146–159`.
+  The P880 also exercises a malformed optional EXIF Interop IFD while retaining
+  the standard fields in the surrounding EXIF directory.
+- `oracle/lifecycle.cpp` captures signed statuses, flags, buffer presence,
+  progress callbacks and external datastream lifetime. The archive preserves
+  an externally supplied stream when `recycle_datastream` is called, while the
+  same call releases an internally owned buffer stream. Both callback and
+  explicit flag cancellation recycle the handle in the captured sequence.
+
 ### Integer Bayer DNG processing
 
 - `metadata/tiff.cpp:782–815,1079–1093,1674–1684,1921–1937` selects the CFA and active area. `metadata/identify.cpp:1026–1031,1248–1270,1701–1740` and `utils/open.cpp:898–922,1002–1014` apply model crops, split the greens and align Bayer margins. This path uses the active rectangle for processing. The optional default inset crop is a separate field.

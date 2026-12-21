@@ -11,6 +11,7 @@ use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod defects;
+mod output_calibration;
 
 struct Calibration {
     geometry: BayerGeometry,
@@ -36,12 +37,32 @@ impl Iiq<'_> {
                 .find(|entry| self.order.u32(*entry) == tag)
         };
         let value = |tag| entry(tag).map_or(0, |entry| self.order.u32(&entry[12..]) as usize);
-        let model = self.file.get(value(0x301)..).ok_or(InvalidRawImage)?;
+        let model = if entry(0x301).is_some() {
+            self.file.get(value(0x301)..).ok_or(InvalidRawImage)?
+        } else {
+            match self.height {
+                4128 => b"H20",
+                5488 => b"H25",
+                _ => return Err(UnsupportedFormat),
+            }
+        };
         let coefficients = if model.starts_with(b"IQ180") {
             [6294, 686, -712, -5435, 13417, 2211, -1006, 2435, 5042]
-        } else if model.starts_with(b"P40") || model.starts_with(b"Credo 40") {
+        } else if model.starts_with(b"P40")
+            || model.starts_with(b"P65")
+            || model.starts_with(b"Credo 40")
+        {
             [8035, 435, -962, -6001, 13872, 2320, -1159, 3065, 5434]
-        } else if model.starts_with(b"P20") {
+        } else if model.starts_with(b"P45") {
+            [5053, -24, -117, -5685, 14077, 1703, -2619, 4491, 5850]
+        } else if model.starts_with(b"H20") || model.starts_with(b"H 20") {
+            [3906, 1422, -467, -9953, 18472, 1365, -3307, 4496, 6406]
+        } else if model.starts_with(b"P21") {
+            [6516, -2050, -507, -8217, 16703, 1479, -3492, 4741, 8489]
+        } else if model.starts_with(b"P2")
+            || model.starts_with(b"H25")
+            || model.starts_with(b"H 25")
+        {
             [2905, 732, -237, -8134, 16626, 1476, -3038, 4253, 7517]
         } else {
             return Err(UnsupportedFormat);
@@ -104,7 +125,8 @@ impl Iiq<'_> {
                     .file
                     .get(offset..offset + size)
                     .ok_or(InvalidRawImage)?;
-                calibration.correct(&mut mosaic, data)?;
+                let temperature = self.sensor_temperature().unwrap_or(0.0);
+                calibration.correct(&mut mosaic, data, temperature, value(0x21a) as i32)?;
             }
         }
         let white = match self.format {
@@ -153,7 +175,13 @@ impl Iiq<'_> {
 }
 
 impl Calibration {
-    fn correct(&self, pixels: &mut [u16], data: &[u8]) -> Result<(), Error> {
+    fn correct(
+        &self,
+        pixels: &mut [u16],
+        data: &[u8],
+        temperature: f32,
+        correction_index: i32,
+    ) -> Result<(), Error> {
         let order = match data.get(..2) {
             Some(b"II") => Order::Little,
             Some(b"MM") => Order::Big,
@@ -173,6 +201,7 @@ impl Calibration {
             (1..width).contains(&self.split_col) && (1..height).contains(&self.split_row);
         let mut bad_cols = Vec::new();
         let (mut gain_applied, mut linearized) = (false, false);
+        let mut nearest = None;
         for entry in entries.as_chunks::<12>().0 {
             let tag = order.u32(entry);
             let size = order.u32(&entry[4..]) as usize;
@@ -181,7 +210,15 @@ impl Calibration {
             match tag {
                 0x400 => self.defect_records(pixels, payload()?, order, &mut bad_cols),
                 0x401 | 0x416 | 0x410 | 0x40b => self.flat_field(pixels, payload()?, order, tag)?,
-                0x419 | 0x412 => return Err(UnsupportedFormat),
+                0x419 => self.output_polynomial(pixels, payload()?, order, temperature)?,
+                0x412 => {
+                    let bytes = payload()?;
+                    let index = order.u16(bytes.get(36..38).ok_or(InvalidRawImage)?);
+                    let distance = i32::from(index).abs_diff(correction_index);
+                    if distance < nearest.map_or(i32::MAX as u32, |(distance, _)| distance) {
+                        nearest = Some((distance, bytes));
+                    }
+                }
                 0x41a => {
                     let bytes = payload()?;
                     let mut polynomial = [0.0; 4];
@@ -260,6 +297,9 @@ impl Calibration {
             }
         }
         self.fix_columns(pixels, &mut bad_cols);
+        if let Some((_, bytes)) = nearest {
+            self.column_calibration(pixels, bytes, order)?;
+        }
         Ok(())
     }
 
