@@ -454,6 +454,7 @@ register_families! {
     nef,
     arw,
     mrw,
+    pef,
 }
 
 pub fn open<'a>(
