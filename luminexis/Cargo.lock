@@ -3375,6 +3375,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-rotatepixels"
+version = "0.1.0"
+dependencies = [
+ "lx-op-finalscale",
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-shadhi"
 version = "0.1.0"
 dependencies = [
@@ -3452,6 +3460,7 @@ dependencies = [
  "lx-op-lens",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",
+ "lx-op-rotatepixels",
  "lx-op-shadhi",
  "lx-op-sharpen",
  "lx-op-sigmoid",

@@ -270,6 +270,7 @@ pub struct GpuPipe {
     filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
     geometry: Option<StagePipe>,
+    rotatepixels: Option<StagePipe>,
     gamma: Option<StagePipe>,
     finalscale: Option<StagePipe>,
     rcd: Option<(StagePipe, StagePipe)>,
@@ -419,6 +420,7 @@ impl GpuPipe {
             filmic_recon: None,
             raw,
             geometry: None,
+            rotatepixels: None,
             gamma: None,
             finalscale: None,
             rcd: None,
@@ -1275,7 +1277,7 @@ impl GpuPipe {
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Grade => unreachable!(),
-            Stage::Demosaic | Stage::DenoiseProfile | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
+            Stage::Demosaic | Stage::DenoiseProfile | Stage::RotatePixels | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),

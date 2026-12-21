@@ -38,6 +38,7 @@ lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 lx-op-shadhi = { path = "../../../ports/lx-op-shadhi" }
 lx-op-bilat = { path = "../../../ports/lx-op-bilat" }
 lx-op-crop = { path = "../../../ports/lx-op-crop" }
+lx-op-rotatepixels = { path = "../../../ports/lx-op-rotatepixels" }
 lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
 lx-op-demosaic-xtrans = { path = "../../../ports/lx-op-demosaic-xtrans" }
