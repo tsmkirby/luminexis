@@ -217,9 +217,7 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
                 len = 0;
             }
             if len == 4 {
-                while len < 17 && bits.get_filled_msb(1) == 0 {
-                    len += 1;
-                }
+                len += u32::from(bits.read_filled_msb_unary(13));
             }
             let diff = if len == 0 {
                 0

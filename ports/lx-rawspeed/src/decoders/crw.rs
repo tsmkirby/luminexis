@@ -258,25 +258,40 @@ fn decode(
 
     let mut carry = 0i16;
     let mut base = [512; 2];
-    let mut row = 0;
-    let mut col = 0;
+    let stride = image.pitch() / 2;
+    let mut rows = image.u16_storage_mut()?.chunks_exact_mut(stride);
+    let mut output = &mut [][..];
     for _ in 0..width * height / 64 {
         let mut diffs = read_block(&mut pump, &first, &second)?;
         diffs[0] = diffs[0].wrapping_add(carry);
         carry = diffs[0];
-        for (index, diff) in diffs.into_iter().enumerate() {
-            if col == width {
-                col = 0;
-                row += 1;
+        let mut pending = &diffs[..];
+        while !pending.is_empty() {
+            if output.is_empty() {
+                output = &mut rows.next().expect("validated CRW height")[..width];
                 base = [512; 2];
             }
-            let value = &mut base[index & 1];
-            *value += i32::from(diff);
-            if !(0..1024).contains(value) {
-                return Err(decoder_error("Error decompressing"));
+            // Row widths and blocks are even, so a span always starts on
+            // the same predictor lane as the beginning of a block.
+            let count = output.len().min(pending.len());
+            let (ready, next) = pending.split_at(count);
+            let (dest, rest) = output.split_at_mut(count);
+            for (pixels, diffs) in dest
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(ready.as_chunks::<2>().0)
+            {
+                for ((pixel, &diff), value) in pixels.iter_mut().zip(diffs).zip(&mut base) {
+                    *value += i32::from(diff);
+                    if !(0..1024).contains(value) {
+                        return Err(decoder_error("Error decompressing"));
+                    }
+                    *pixel = *value as u16;
+                }
             }
-            image.u16_row_mut(row, false)?[col] = *value as u16;
-            col += 1;
+            pending = next;
+            output = rest;
         }
     }
     if let Some(low_bits) = low_bits {
@@ -301,8 +316,7 @@ fn read_block(
     let mut diffs = [0; 64];
     let mut index = 0;
     while index < diffs.len() {
-        pump.fill(32)?;
-        let code = if index == 0 { first } else { second }.decode(pump)? as u8;
+        let code = if index == 0 { first } else { second }.decode_msb(pump)? as u8;
         if code == 0 && index > 0 {
             break;
         }
@@ -313,7 +327,7 @@ fn read_block(
         let length = code & 15;
         index += usize::from(code >> 4);
         if length != 0 {
-            let bits = pump.get_no_fill(length)? as i32;
+            let bits = pump.get_filled_msb(length) as i32;
             let Some(diff) = diffs.get_mut(index) else {
                 break;
             };

@@ -217,10 +217,7 @@ fn decompress_row(bytes: &[u8], output: &mut [u16]) -> Result<()> {
             lengths = [14; 2];
         } else if x % 8 == 0 {
             for length in &mut lengths {
-                let mut zeros = 0;
-                while zeros < 5 && pump.get_filled_msb(1) == 0 {
-                    zeros += 1;
-                }
+                let zeros = usize::from(pump.read_filled_msb_unary(5));
                 if x == 0 && zeros < 5 {
                     return Err(decoder_error(
                         "Can not initialize lengths. Data is corrupt.",

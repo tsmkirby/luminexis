@@ -163,6 +163,7 @@ impl<'a> BitPump<'a> {
         self.refill()
     }
 
+    #[inline(never)]
     fn refill(&mut self) -> Result<()> {
         if self.position
             > self
@@ -170,7 +171,7 @@ impl<'a> BitPump<'a> {
                 .len()
                 .saturating_add(2 * self.order.max_process_bytes())
         {
-            return Err(Error::io("Buffer overflow read in BitStreamer"));
+            return Err(buffer_overflow());
         }
         if self.order == BitOrder::Jpeg {
             self.fill_jpeg();
@@ -182,9 +183,20 @@ impl<'a> BitPump<'a> {
             BitOrder::Msb | BitOrder::Jpeg => u32::from_be_bytes(bytes),
             BitOrder::Msb16 => u32::from_be_bytes([bytes[1], bytes[0], bytes[3], bytes[2]]),
         };
-        self.cache.push(self.order, bits, 32);
+        if self.order == BitOrder::Lsb {
+            self.cache.bits |= u64::from(bits) << self.cache.fill;
+            self.cache.fill += 32;
+        } else {
+            self.push_msb_word(bits);
+        }
         self.position += 4;
         Ok(())
+    }
+
+    #[inline]
+    fn push_msb_word(&mut self, word: u32) {
+        self.cache.bits |= u64::from(word) << (32 - self.cache.fill);
+        self.cache.fill += 32;
     }
 
     #[inline]
@@ -208,6 +220,25 @@ impl<'a> BitPump<'a> {
         bits
     }
 
+    /// Read a nonzero width validated by the codec on an MSB stream.
+    #[inline]
+    pub(crate) fn get_msb(&mut self, count: u8) -> Result<u32> {
+        debug_assert!(self.order != BitOrder::Lsb && (1..=32).contains(&count));
+        if self.cache.fill < count {
+            self.refill()?;
+        }
+        Ok(self.get_filled_msb(count))
+    }
+
+    /// Consume zero bits and their terminator, up to the codec's bit limit.
+    #[inline]
+    pub(crate) fn read_filled_msb_unary(&mut self, limit: u8) -> u8 {
+        let prefix = self.peek_filled_msb(limit) << (32 - limit);
+        let zeros = (prefix.leading_zeros() as u8).min(limit);
+        self.skip_filled_msb((zeros + 1).min(limit));
+        zeros
+    }
+
     pub(crate) fn read_msb_unary(&mut self) -> Result<i32> {
         let mut zeros = 0;
         loop {
@@ -224,12 +255,20 @@ impl<'a> BitPump<'a> {
 
     fn fill_jpeg(&mut self) {
         let bytes: [u8; 8] = zero_padded_load(self.input, self.position);
-        if !bytes[..4].contains(&0xff) {
-            let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            self.cache.push(self.order, word, 32);
+        let word = u32::from_be_bytes(*bytes.first_chunk::<4>().unwrap());
+        // Check the 32-bit chunk for FF bytes before handling stuffing and
+        // markers. Inverting maps FF to zero for the byte-wide zero test.
+        let inverted = !word;
+        if (inverted.wrapping_sub(0x0101_0101) & word & 0x8080_8080) == 0 {
+            self.push_msb_word(word);
             self.position += 4;
             return;
         }
+        self.fill_jpeg_escaped(bytes);
+    }
+
+    #[cold]
+    fn fill_jpeg_escaped(&mut self, bytes: [u8; 8]) {
         let mut consumed = 0;
         for i in 0..4 {
             let byte = bytes[consumed];
@@ -288,6 +327,11 @@ impl<'a> BitPump<'a> {
         }
         Ok(())
     }
+}
+
+#[cold]
+fn buffer_overflow() -> Error {
+    Error::io("Buffer overflow read in BitStreamer")
 }
 
 /// Writes RawSpeed's four-byte chunks, padding the final chunk with zeros.
@@ -389,6 +433,16 @@ mod tests {
         let mut writer = BitWriter::new(BitOrder::Jpeg);
         writer.put(0x12ff34, 24).unwrap();
         assert_eq!(writer.finish(), [0x12, 0xff, 0, 0x34, 0]);
+
+        let mut stream = BitPump::new(
+            &[0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0, 0xfe, 0x01, 0x00, 0x80],
+            BitOrder::Jpeg,
+        )
+        .unwrap();
+        assert_eq!(stream.get(32).unwrap(), u32::MAX);
+        assert_eq!(stream.input_position(), 8);
+        assert_eq!(stream.get(32).unwrap(), 0xfe01_0080);
+        assert_eq!(stream.input_position(), 12);
     }
 
     #[test]
