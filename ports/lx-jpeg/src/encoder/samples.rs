@@ -2,7 +2,7 @@
 use crate::{Block, ColorSpace, Error, ErrorKind};
 
 #[cfg(target_arch = "x86_64")]
-mod ssse3;
+mod x86_64;
 
 use super::{error, fdct::Transform};
 
@@ -93,8 +93,14 @@ impl Converter {
                     luma.resize(count, 0);
                     cb.resize(count, 0);
                     cr.resize(count, 0);
-                    // SSSE3 was detected above, and the three planes span all source pixels.
-                    unsafe { ssse3::convert(pixels, luma, cb, cr) };
+                    // Both dispatches receive one output byte per source pixel.
+                    if std::is_x86_feature_detected!("avx2") {
+                        // AVX2 was detected above.
+                        unsafe { x86_64::convert_avx2(pixels, luma, cb, cr) };
+                    } else {
+                        // SSSE3 was detected above.
+                        unsafe { x86_64::convert(pixels, luma, cb, cr) };
+                    }
                     return Ok(planes);
                 }
                 for &[r, g, b] in pixels.as_chunks::<3>().0 {
@@ -161,6 +167,14 @@ pub(super) fn blocks(
             let mut block = [0; 64];
             if smooth == 0 && h == 1 && v == 1 {
                 let x = bx * 8;
+                #[cfg(target_arch = "x86_64")]
+                if x + 8 <= width && by * 8 + 8 <= height {
+                    let start = by * 8 * width + x;
+                    if let Some(coefficients) = transform.strided_block(&plane[start..], width) {
+                        blocks.push(coefficients);
+                        continue;
+                    }
+                }
                 let actual = (width - x).min(8);
                 for (dy, row) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let start = (by * 8 + dy).min(height - 1) * width + x;

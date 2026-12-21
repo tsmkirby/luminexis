@@ -24,14 +24,15 @@ impl Divisors {
     }
 }
 
-pub(super) fn block(samples: [u8; 64], divisors: &Divisors) -> Block {
+pub(super) fn block(samples: &[u8], stride: usize, divisors: &Divisors) -> Block {
+    assert!(stride >= 8 && samples.len() >= 7 * stride + 8);
     // SSE2 is available on x86-64. Each unaligned load and store is contained
-    // within a row of its array.
+    // within a complete row of its array.
     unsafe {
         let center = _mm_set1_epi16(128);
         let zero = _mm_setzero_si128();
         let rows = std::array::from_fn(|i| {
-            let bytes = _mm_loadl_epi64(samples.as_ptr().add(i * 8).cast());
+            let bytes = _mm_loadl_epi64(samples.as_ptr().add(i * stride).cast());
             _mm_sub_epi16(_mm_unpacklo_epi8(bytes, zero), center)
         });
         let rows = butterfly::<false>(transpose(butterfly::<true>(transpose(rows))));

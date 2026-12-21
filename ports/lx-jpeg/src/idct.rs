@@ -149,12 +149,29 @@ impl Inverse {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn write_full_block(
+        &self,
+        block: &Block,
+        output: &mut [u16],
+        stride: usize,
+    ) -> bool {
+        if let (true, Table::Slow(table)) = (self.x86, &self.table) {
+            sse2::islow(block, table, output, stride);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn transform(&self, block: &Block) -> [[u16; 8]; 8] {
         match (&self.table, self.x86, self.precision.bits) {
             (Table::Slow(table), true, _) => {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    sse2::islow(block, table)
+                    let mut output = [[0; 8]; 8];
+                    sse2::islow(block, table, output.as_flattened_mut(), 8);
+                    output
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {

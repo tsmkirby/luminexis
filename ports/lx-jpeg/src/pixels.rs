@@ -447,6 +447,13 @@ fn reconstruct(
             };
             let x = bx * block_size;
             if block_size == 8 {
+                #[cfg(target_arch = "x86_64")]
+                if x + 8 <= width
+                    && y + 8 <= height
+                    && inverse.write_full_block(block, &mut samples[y * width + x..], width)
+                {
+                    continue;
+                }
                 copy_block(
                     &inverse.transform(block),
                     &mut samples,

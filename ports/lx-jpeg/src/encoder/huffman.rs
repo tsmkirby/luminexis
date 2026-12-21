@@ -125,19 +125,22 @@ impl<'a> Bits<'a> {
     }
 
     pub(super) fn put(&mut self, value: u32, count: u8) {
-        self.buffer = (self.buffer << count) | u64::from(value);
-        self.count += count;
-        if self.count >= 32 {
+        if self.count + count > 64 {
             self.emit_bytes();
         }
+        self.buffer = (self.buffer << count) | u64::from(value);
+        self.count += count;
     }
 
     fn emit_bytes(&mut self) {
         let length = usize::from(self.count / 8);
-        let bytes = (self.buffer << (64 - self.count)).to_be_bytes();
+        let word = self.buffer << (64 - self.count);
+        let bytes = word.to_be_bytes();
         self.count %= 8;
         let bytes = &bytes[..length];
-        if bytes.contains(&0xff) {
+        // Find 0xff in any lane, including when a full reservoir is emitted.
+        let inverted = !word;
+        if (inverted.wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080) != 0 {
             for &byte in bytes {
                 self.output.push(byte);
                 if byte == 0xff {
@@ -292,35 +295,34 @@ fn block_events(
     })?;
 
     let table = table + 1;
-    let mut run = 0;
-    for &position in &ZIGZAG[1..] {
-        let coefficient = block[position];
-        if coefficient == 0 {
-            run += 1;
-        } else {
-            while run >= 16 {
-                visit(Event::Symbol {
-                    table,
-                    code: 0xf0,
-                    value: 0,
-                    bits: 0,
-                })?;
-                run -= 16;
-            }
-            let (value, bits) = amplitude(i32::from(coefficient));
-            if bits > 10 {
-                return Err(error(ErrorKind::InvalidHuffmanCode));
-            }
+    let mut nonzero = nonzero_zigzag(block) & !1;
+    let mut next = 1;
+    while nonzero != 0 {
+        let index = nonzero.trailing_zeros() as usize;
+        nonzero &= nonzero - 1;
+        let mut run = index - next;
+        while run >= 16 {
             visit(Event::Symbol {
                 table,
-                code: (run << 4) | bits,
-                value,
-                bits,
+                code: 0xf0,
+                value: 0,
+                bits: 0,
             })?;
-            run = 0;
+            run -= 16;
         }
+        let (value, bits) = amplitude(i32::from(block[ZIGZAG[index]]));
+        if bits > 10 {
+            return Err(error(ErrorKind::InvalidHuffmanCode));
+        }
+        visit(Event::Symbol {
+            table,
+            code: ((run as u8) << 4) | bits,
+            value,
+            bits,
+        })?;
+        next = index + 1;
     }
-    if run != 0 {
+    if next != 64 {
         visit(Event::Symbol {
             table,
             code: 0,
@@ -329,4 +331,51 @@ fn block_events(
         })?;
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn nonzero_zigzag(block: &Block) -> u64 {
+    use std::arch::x86_64::*;
+
+    static ROW_MASKS: [[u64; 256]; 8] = {
+        let mut masks = [[0; 256]; 8];
+        let mut index = 0;
+        while index < 64 {
+            let position = ZIGZAG[index];
+            let mut row = 0;
+            while row < 256 {
+                if row & (1 << (position % 8)) != 0 {
+                    masks[position / 8][row] |= 1 << index;
+                }
+                row += 1;
+            }
+            index += 1;
+        }
+        masks
+    };
+
+    let mut mask = 0;
+    // SSE2 is available on x86-64. Each load reads one complete block row.
+    unsafe {
+        for (i, rows) in block.as_chunks::<16>().0.iter().enumerate() {
+            let a = _mm_loadu_si128(rows.as_ptr().cast());
+            let b = _mm_loadu_si128(rows.as_ptr().add(8).cast());
+            // Saturation preserves the distinction between zero and nonzero.
+            let packed = _mm_packs_epi16(a, b);
+            let zero = _mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128())) as u16;
+            let [low, high] = (!zero).to_le_bytes();
+            mask |= ROW_MASKS[i * 2][usize::from(low)] | ROW_MASKS[i * 2 + 1][usize::from(high)];
+        }
+    }
+    mask
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn nonzero_zigzag(block: &Block) -> u64 {
+    let mut mask = 0;
+    for (index, position) in ZIGZAG.into_iter().enumerate() {
+        mask |= u64::from(block[position] != 0) << index;
+    }
+    mask
 }

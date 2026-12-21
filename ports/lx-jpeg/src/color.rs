@@ -16,6 +16,9 @@ enum Encoded {
     Unknown,
 }
 
+#[cfg(target_arch = "x86_64")]
+type RgbRow = unsafe fn(&[&[u16]], &mut [u16], bool) -> usize;
+
 pub(crate) struct Conversion {
     /// Source planes to read, in component order.
     pub(crate) planes: usize,
@@ -25,7 +28,7 @@ pub(crate) struct Conversion {
     order: [usize; 4],
     maximum: u16,
     #[cfg(target_arch = "x86_64")]
-    simd_rgb: bool,
+    simd_rgb: Option<RgbRow>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +120,13 @@ impl Conversion {
             order: output.rgb_layout().map_or([0, 1, 2, 3], |(order, _)| order),
             maximum: (u32::from(u16::MAX) >> (16 - precision)) as u16,
             #[cfg(target_arch = "x86_64")]
-            simd_rgb: precision == 8 && std::arch::is_x86_feature_detected!("ssse3"),
+            simd_rgb: if precision == 8 && std::arch::is_x86_feature_detected!("avx2") {
+                Some(x86_64::rgb_row_avx2)
+            } else if precision == 8 && std::arch::is_x86_feature_detected!("ssse3") {
+                Some(x86_64::rgb_row)
+            } else {
+                None
+            },
         })
     }
 
@@ -129,9 +138,9 @@ impl Conversion {
                 let mut start = 0;
                 let bgr = self.order[0] == 2;
                 #[cfg(target_arch = "x86_64")]
-                if self.simd_rgb {
-                    // SAFETY: Conversion construction checked SSSE3 support.
-                    start = unsafe { x86_64::rgb_row(input, output, bgr) };
+                if let Some(convert) = self.simd_rgb {
+                    // Construction checked the selected kernel's CPU features.
+                    start = unsafe { convert(input, output, bgr) };
                 }
                 for (((pixel, &y), &cb), &cr) in output[3 * start..]
                     .as_chunks_mut::<3>()
