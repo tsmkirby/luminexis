@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: LGPL-2.1-only OR CDDL-1.0
+// Derived from LibRaw src/metadata/mediumformat.cpp and
+// src/decoders/{load_mfbacks,decoders_libraw}.cpp.
+// Copyright 2019-2025 LibRaw LLC (info@libraw.org).
+
+use super::word_bits::WordBits;
+use crate::tiff::Order;
+use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
+
+/// Phase One directory and default-shot sensor raster, including Leaf IIQ.
+pub struct Iiq<'a> {
+    pub width: usize,
+    pub height: usize,
+    order: Order,
+    format: u32,
+    data: &'a [u8],
+    rows: Vec<(usize, usize)>,
+    key: Option<(u16, u16)>,
+}
+
+impl<'a> Iiq<'a> {
+    pub fn open(data: &'a [u8]) -> Result<Self, Error> {
+        let header = data.get(..32).ok_or(UnsupportedFormat)?;
+        let base = header
+            .windows(4)
+            .position(|bytes| matches!(bytes, b"IIII" | b"MMMM"))
+            .ok_or(UnsupportedFormat)?;
+        let file = &data[base..];
+        let order = if file[0] == b'I' {
+            Order::Little
+        } else {
+            Order::Big
+        };
+        let header = file.get(..12).ok_or(InvalidRawImage)?;
+        if order.u32(&header[4..]) >> 8 != 0x526177 {
+            return Err(UnsupportedFormat);
+        }
+        let directory = order.u32(&header[8..]) as usize;
+        let (head, entries) = file
+            .get(directory..)
+            .and_then(|tail| tail.split_first_chunk::<8>())
+            .ok_or(InvalidRawImage)?;
+        let count = order.u32(head) as usize;
+        if count > 8192 {
+            return Err(InvalidRawImage);
+        }
+        let entries = entries.get(..count * 16).ok_or(InvalidRawImage)?;
+        let (mut width, mut height, mut format) = (0, 0, 0);
+        let (mut offset, mut size, mut strip) = (0, 0, 0);
+        let mut key = None;
+        for entry in entries.as_chunks::<16>().0 {
+            let len = order.u32(&entry[8..]) as usize;
+            let value = order.u32(&entry[12..]) as usize;
+            match order.u32(entry) {
+                0x108 => width = value,
+                0x109 => height = value,
+                0x10e => format = value as u32,
+                0x10f => (offset, size) = (value, len),
+                0x112 => key = Some((order.u16(&entry[12..]), order.u16(&entry[14..]))),
+                0x21c => strip = value,
+                _ => {}
+            }
+        }
+        if !(1..=65535).contains(&width) || !(1..=65535).contains(&height) || offset == 0 {
+            return Err(InvalidRawImage);
+        }
+        let data = file.get(offset..).ok_or(InvalidRawImage)?;
+        let mut rows = Vec::new();
+        if format >= 3 {
+            let offsets = file
+                .get(strip..)
+                .and_then(|tail| tail.get(..height * 4))
+                .ok_or(InvalidRawImage)?;
+            rows.extend(
+                offsets
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| (order.u32(word) as usize, data.len())),
+            );
+            if format == 6 {
+                // Some files store row payloads outside their raster order.
+                let mut positions: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &(at, _))| (at, row))
+                    .collect();
+                positions.push((size, height));
+                positions.sort_unstable();
+                if positions.last() != Some(&(size, height)) || size > data.len() {
+                    return Err(InvalidRawImage);
+                }
+                for pair in positions.windows(2) {
+                    let [(start, row), (end, _)] = *pair else {
+                        unreachable!()
+                    };
+                    if end - start > width * 3 + 2 || start == end {
+                        return Err(InvalidRawImage);
+                    }
+                    rows[row].1 = end;
+                }
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            order,
+            format,
+            data,
+            rows,
+            key,
+        })
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        match self.format {
+            0..=2 => "phase_one_load_raw()",
+            6 => "phase_one_load_raw_s()",
+            _ => "phase_one_load_raw_c()",
+        }
+    }
+
+    pub fn unpack_with_workers(&self, workers: usize) -> Result<Vec<u16>, Error> {
+        let count = self.width * self.height;
+        if self.format <= 2 {
+            let words = self
+                .data
+                .get(..count * 2)
+                .ok_or(InvalidRawImage)?
+                .as_chunks::<2>()
+                .0;
+            let mut pixels: Vec<_> = words.iter().map(|word| self.order.u16(word)).collect();
+            if self.format != 0 {
+                let (a, b) = self.key.ok_or(InvalidRawImage)?;
+                let mask = if self.format == 1 { 0x5555 } else { 0x1354 };
+                if !count.is_multiple_of(2) {
+                    return Err(InvalidRawImage);
+                }
+                for pair in pixels.as_chunks_mut::<2>().0 {
+                    let left = pair[0] ^ a;
+                    let right = pair[1] ^ b;
+                    *pair = [
+                        (left & mask) | (right & !mask),
+                        (right & mask) | (left & !mask),
+                    ];
+                }
+            }
+            return Ok(pixels);
+        }
+        let curve: [u16; 256] = std::array::from_fn(|i| ((i * i) as f32 / 3.969 + 0.5) as u16);
+        let mut pixels = vec![0; count];
+        let workers = workers.clamp(1, self.height);
+        if workers == 1 {
+            self.decode_rows(&self.rows, &mut pixels, &curve)?;
+        } else {
+            let band = self.height.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = self
+                    .rows
+                    .chunks(band)
+                    .zip(pixels.chunks_mut(band * self.width))
+                    .map(|(rows, pixels)| scope.spawn(|| self.decode_rows(rows, pixels, &curve)))
+                    .collect();
+                for thread in threads {
+                    thread.join().map_err(|_| InvalidRawImage)??;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(pixels)
+    }
+
+    fn decode_rows(
+        &self,
+        rows: &[(usize, usize)],
+        pixels: &mut [u16],
+        curve: &[u16; 256],
+    ) -> Result<(), Error> {
+        for (&(start, end), pixels) in rows.iter().zip(pixels.chunks_exact_mut(self.width)) {
+            let row = self.data.get(start..end).ok_or(InvalidRawImage)?;
+            if self.format == 6 {
+                decode_s(row, pixels)?;
+            } else {
+                decode_c(WordBits::new(row, self.order), pixels, self.format, curve)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_c(
+    mut bits: WordBits<'_>,
+    row: &mut [u16],
+    format: u32,
+    curve: &[u16; 256],
+) -> Result<(), Error> {
+    const LENGTHS: [u32; 10] = [8, 7, 6, 9, 11, 10, 5, 12, 14, 13];
+    let mut lengths = [None; 2];
+    let mut prediction = [0i32; 2];
+    let tail = row.len() & !7;
+    for (x, pixel) in row.iter_mut().enumerate() {
+        if x >= tail {
+            lengths = [Some(14); 2];
+        } else if x % 8 == 0 {
+            for length in &mut lengths {
+                let mut zeros = 0;
+                while zeros < 5 && bits.read(1)? == 0 {
+                    zeros += 1;
+                }
+                if zeros != 0 {
+                    *length = Some(LENGTHS[(zeros - 1) * 2 + bits.read(1)? as usize]);
+                }
+            }
+        }
+        let len = lengths[x % 2].ok_or(InvalidRawImage)?;
+        let pred = &mut prediction[x % 2];
+        if len == 14 {
+            *pred = bits.read(16)? as i32;
+        } else {
+            *pred += bits.read(len)? as i32 + 1 - (1 << (len - 1));
+        }
+        let mut value = u16::try_from(*pred).map_err(|_| InvalidRawImage)?;
+        if format == 5 && value < 256 {
+            value = curve[usize::from(value)];
+        }
+        *pixel = if format == 8 { value } else { value << 2 };
+    }
+    Ok(())
+}
+
+fn decode_s(data: &[u8], row: &mut [u16]) -> Result<(), Error> {
+    const INDICATOR: [u32; 32] = [
+        9, 8, 0, 7, 6, 6, 5, 5, 1, 1, 1, 1, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+    let mut bits = WordBits::new(data, Order::Little);
+    let initial = bits.read(16)? & 7;
+    let mut widths = [0u32; 2];
+    let mut prediction = [0i32; 2];
+    let (blocks, tail) = row.as_chunks_mut::<8>();
+    for block in blocks {
+        for width in &mut widths {
+            let mode = bits.peek(7)?;
+            bits.consume(2);
+            *width = if mode >= 32 {
+                (*width + (mode >> 5))
+                    .checked_sub(2)
+                    .ok_or(InvalidRawImage)?
+            } else {
+                let skip = match mode {
+                    0..=3 => 5,
+                    4..=7 => 4,
+                    8..=15 => 3,
+                    _ => 2,
+                };
+                bits.consume(skip);
+                INDICATOR[mode as usize]
+            };
+            if *width > 9 {
+                return Err(InvalidRawImage);
+            }
+        }
+        let index = bits.peek(3)?;
+        bits.consume(if index < 4 { 3 } else { 1 });
+        let extra = if index < 4 { index + 1 } else { 0 };
+        for (i, pixel) in block.iter_mut().enumerate() {
+            let width = widths[i % 2];
+            let pred = &mut prediction[i % 2];
+            *pred = if width == 9 {
+                bits.read(14)? as i32
+            } else {
+                // The shipped x86 decoder masks the shift count to five bits.
+                let shift = width.wrapping_sub(extra);
+                pred.wrapping_add((bits.read(initial + extra)? as i32).wrapping_shl(shift))
+                    .wrapping_sub(0xffff >> (17 - initial - width))
+            };
+            *pixel = (*pred << 2).clamp(0, 65535) as u16;
+        }
+    }
+    for pixel in tail {
+        *pixel = (bits.read(14)? << 2) as u16;
+    }
+    Ok(())
+}

@@ -2,16 +2,18 @@
 // Derived from src/decoders/decoders_dcraw.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
+use crate::decoders::word_bits::WordBits;
+use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
-struct Huffman<'a> {
+pub(in crate::decoders) struct Huffman<'a> {
     ranges: [(u32, u32); 16],
     symbols: &'a [u8],
     prefix: [[u8; 2]; 256],
 }
 
 impl<'a> Huffman<'a> {
-    fn read(data: &mut &'a [u8]) -> Result<Self, Error> {
+    pub(in crate::decoders) fn read(data: &mut &'a [u8]) -> Result<Self, Error> {
         let (counts, tail) = data.split_first_chunk::<16>().ok_or(InvalidRawImage)?;
         let total = counts.iter().map(|&count| usize::from(count)).sum();
         let (symbols, tail) = tail.split_at_checked(total).ok_or(InvalidRawImage)?;
@@ -44,7 +46,7 @@ impl<'a> Huffman<'a> {
     }
 
     #[inline]
-    fn symbol(&self, bits: &mut Bits<'_>) -> Result<u8, Error> {
+    pub(in crate::decoders) fn symbol(&self, bits: &mut Bits<'_>) -> Result<u8, Error> {
         // The last symbol before a marker can have fewer than eight bits.
         if bits.fill(8).is_ok() {
             let [length, symbol] = self.prefix[bits.peek(8) as usize];
@@ -64,20 +66,98 @@ impl<'a> Huffman<'a> {
         }
         Err(InvalidRawImage)
     }
+
+    fn with_word_lookup(self) -> WordHuffman<'a> {
+        let max = self
+            .ranges
+            .iter()
+            .rposition(|(start, end)| start < end)
+            .unwrap_or(0)
+            + 1;
+        let mut lookup = vec![[0; 2]; 1 << max];
+        let mut offset = 0;
+        for (i, &(start, end)) in self.ranges[..max].iter().enumerate() {
+            let remaining = max - i - 1;
+            for (code, &symbol) in (start..end).zip(&self.symbols[offset..]) {
+                let index = (code as usize) << remaining;
+                lookup[index..index + (1 << remaining)].fill([(i + 1) as u8, symbol]);
+            }
+            offset += (end - start) as usize;
+        }
+        WordHuffman {
+            huffman: self,
+            lookup,
+            max: max as u32,
+        }
+    }
 }
 
-struct Bits<'a> {
+pub(in crate::decoders) struct WordHuffman<'a> {
+    huffman: Huffman<'a>,
+    lookup: Vec<[u8; 2]>,
+    max: u32,
+}
+
+impl WordHuffman<'_> {
+    #[inline]
+    pub(in crate::decoders) fn symbol(&self, bits: &mut WordBits<'_>) -> Result<u8, Error> {
+        if let Ok(prefix) = bits.peek(self.max) {
+            let [length, symbol] = self.lookup[prefix as usize];
+            if length != 0 {
+                bits.consume(u32::from(length));
+                return Ok(symbol);
+            }
+        }
+        let mut code = 0;
+        let mut offset = 0;
+        for (start, end) in self.huffman.ranges {
+            code = (code << 1) | bits.read(1)?;
+            if (start..end).contains(&code) {
+                return Ok(self.huffman.symbols[(offset + code - start) as usize]);
+            }
+            offset += end - start;
+        }
+        Err(InvalidRawImage)
+    }
+}
+
+pub(in crate::decoders) struct Bits<'a> {
     data: &'a [u8],
     buffer: u32,
     available: u32,
+    stuffed: bool,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    pub(in crate::decoders) fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            buffer: 0,
+            available: 0,
+            stuffed: true,
+        }
+    }
+
+    pub(in crate::decoders) fn new_unstuffed(data: &'a [u8]) -> Self {
+        Self {
+            stuffed: false,
+            ..Self::new(data)
+        }
+    }
+
+    pub(in crate::decoders) fn peek_padded(&mut self, count: u32) -> u32 {
+        if self.fill(count).is_ok() {
+            self.peek(count)
+        } else {
+            self.peek(self.available) << (count - self.available)
+        }
+    }
+
     #[inline]
     fn fill(&mut self, count: u32) -> Result<(), Error> {
         while self.available < count {
             let (&byte, tail) = self.data.split_first().ok_or(InvalidRawImage)?;
-            self.data = if byte == 0xff {
+            self.data = if byte == 0xff && self.stuffed {
                 tail.strip_prefix(&[0]).ok_or(InvalidRawImage)?
             } else {
                 tail
@@ -94,7 +174,7 @@ impl Bits<'_> {
     }
 
     #[inline]
-    fn read(&mut self, count: u32) -> Result<u32, Error> {
+    pub(in crate::decoders) fn read(&mut self, count: u32) -> Result<u32, Error> {
         self.fill(count)?;
         let value = self.peek(count);
         self.available -= count;
@@ -123,20 +203,32 @@ pub(in crate::decoders) struct Image<'a> {
     version: u32,
     scan: Bits<'a>,
     tables: [Option<Huffman<'a>>; 4],
-    component_tables: [usize; 4],
+    component_tables: [usize; 6],
     sampling: u8,
+    canon_luma: usize,
     row: usize,
-    vertical_predictor: [i32; 4],
+    vertical_predictor: [i32; 6],
     previous: Vec<u16>,
     current: Vec<u16>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Planar,
+    SonyYcc,
+    CanonSraw,
+}
+
 impl<'a> Image<'a> {
     pub(in crate::decoders) fn open(data: &'a [u8], version: u32) -> Result<Self, Error> {
-        Self::parse(data, version, false)
+        Self::parse(data, version, Layout::Planar)
     }
 
-    fn parse(data: &'a [u8], version: u32, ycc: bool) -> Result<Self, Error> {
+    pub(in crate::decoders) fn open_canon_sraw(data: &'a [u8]) -> Result<Self, Error> {
+        Self::parse(data, 0, Layout::CanonSraw)
+    }
+
+    fn parse(data: &'a [u8], version: u32, layout: Layout) -> Result<Self, Error> {
         let mut data = data.strip_prefix(&[0xff, 0xd8]).ok_or(InvalidRawImage)?;
         let mut frame = None;
         let mut tables = [None, None, None, None];
@@ -164,13 +256,17 @@ impl<'a> Image<'a> {
                         return Err(UnsupportedFormat);
                     }
                     let sampling = segment[7];
-                    if (ycc && (components != 3 || !matches!(sampling, 0x21 | 0x22)))
-                        || (!ycc && sampling != 0x11)
+                    if (layout != Layout::Planar
+                        && (components != 3 || !matches!(sampling, 0x21 | 0x22)))
+                        || (layout == Layout::Planar && sampling != 0x11)
                         || segment[9..].as_chunks::<3>().0.iter().any(|c| c[1] != 0x11)
                     {
                         return Err(UnsupportedFormat);
                     }
                     frame = Some((width, height, components, precision, sampling));
+                    if segment.len() == 9 && version == 0 && layout != Layout::SonyYcc {
+                        data = data.get(1..).ok_or(InvalidRawImage)?;
+                    }
                 }
                 0xc0 | 0xc1 => return Err(UnsupportedFormat),
                 0xc4 => {
@@ -207,8 +303,15 @@ impl<'a> Image<'a> {
                         .checked_sub(segment[3 + 2 * components] & 15)
                         .filter(|bits| (1..=16).contains(bits))
                         .ok_or(InvalidRawImage)?;
-                    let mut component_tables = [0; 4];
-                    if ycc {
+                    let mut component_tables = [0; 6];
+                    let (width, components, canon_luma) = if layout == Layout::CanonSraw {
+                        let luma = 2 * usize::from(sampling & 15);
+                        component_tables[luma..].fill(usize::from(tables[1].is_some()));
+                        (width / 2, luma + 2, luma)
+                    } else {
+                        (width, components, 0)
+                    };
+                    if layout == Layout::SonyYcc {
                         for (index, selectors) in segment[1..1 + 2 * components]
                             .as_chunks::<2>()
                             .0
@@ -221,7 +324,7 @@ impl<'a> Image<'a> {
                             }
                             component_tables[index] = table;
                         }
-                    } else {
+                    } else if layout == Layout::Planar {
                         for index in 1..components {
                             component_tables[index] = if tables[index].is_some() {
                                 index
@@ -238,16 +341,13 @@ impl<'a> Image<'a> {
                         predictor,
                         restart,
                         version,
-                        scan: Bits {
-                            data,
-                            buffer: 0,
-                            available: 0,
-                        },
+                        scan: Bits::new(data),
                         tables,
                         component_tables,
                         sampling,
+                        canon_luma,
                         row: 0,
-                        vertical_predictor: [0; 4],
+                        vertical_predictor: [0; 6],
                         previous: vec![0; width * components],
                         current: vec![0; width * components],
                     });
@@ -258,8 +358,25 @@ impl<'a> Image<'a> {
         Err(InvalidRawImage)
     }
 
-    pub(super) fn row_len(&self) -> usize {
+    pub(in crate::decoders) fn row_len(&self) -> usize {
         self.width * self.components
+    }
+
+    pub(in crate::decoders) fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub(in crate::decoders) fn into_word_scan(self) -> (WordBits<'a>, WordHuffman<'a>, u8) {
+        (
+            WordBits::new(self.scan.data, Order::Little),
+            self.tables
+                .into_iter()
+                .next()
+                .flatten()
+                .unwrap()
+                .with_word_lookup(),
+            self.predictor,
+        )
     }
 
     pub(in crate::decoders) fn components(&self) -> usize {
@@ -270,16 +387,7 @@ impl<'a> Image<'a> {
         let table = self.tables[self.component_tables[component]]
             .as_ref()
             .ok_or(InvalidRawImage)?;
-        let category = table.symbol(&mut self.scan)?;
-        Ok(match category {
-            0 => 0,
-            16 if self.version == 0 || self.version >= 0x0101_0000 => -32768,
-            1..=16 => {
-                let value = self.scan.read(u32::from(category))? as i32;
-                value - (((value >> (category - 1)) - 1) & ((1 << category) - 1))
-            }
-            _ => return Err(InvalidRawImage),
-        })
+        difference(table, &mut self.scan, self.version)
     }
 
     pub(in crate::decoders) fn sony_ycc(
@@ -287,7 +395,7 @@ impl<'a> Image<'a> {
         width: usize,
         height: usize,
     ) -> Result<Vec<[u16; 3]>, Error> {
-        let mut scan = Self::parse(data, 0, true)?;
+        let mut scan = Self::parse(data, 0, Layout::SonyYcc)?;
         if (scan.width, scan.height) != (width, height)
             || !width.is_multiple_of(2)
             || !height.is_multiple_of(2)
@@ -344,26 +452,74 @@ impl<'a> Image<'a> {
                 self.scan.restart()?;
             }
         }
+        if self.predictor == 1 && self.canon_luma == 0 {
+            self.decode_left_row()?;
+        } else {
+            self.decode_predictive_row()?;
+        }
+        self.row += 1;
+        std::mem::swap(&mut self.previous, &mut self.current);
+        Ok(Some(&self.previous))
+    }
+
+    fn decode_left_row(&mut self) -> Result<(), Error> {
+        let tables = self
+            .component_tables
+            .map(|index| self.tables[index].as_ref().unwrap());
+        let tables = &tables[..self.components];
+        let mut left = self.vertical_predictor;
+        let limit = 1u32 << self.precision;
+        let (first, rest) = self.current.split_at_mut(self.components);
+        for (c, (sample, table)) in first.iter_mut().zip(tables).enumerate() {
+            left[c] += difference(table, &mut self.scan, self.version)?;
+            self.vertical_predictor[c] = left[c];
+            *sample = left[c] as u16;
+            if u32::from(*sample) >= limit {
+                return Err(InvalidRawImage);
+            }
+        }
+        for group in rest.chunks_exact_mut(self.components) {
+            for ((sample, pred), table) in group.iter_mut().zip(&mut left).zip(tables) {
+                *pred += difference(table, &mut self.scan, self.version)?;
+                *sample = *pred as u16;
+                if u32::from(*sample) >= limit {
+                    return Err(InvalidRawImage);
+                }
+                *pred = i32::from(*sample);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_predictive_row(&mut self) -> Result<(), Error> {
+        let mut luma_predictor = 0;
         for x in 0..self.width {
             for c in 0..self.components {
                 let diff = self.difference(c)?;
                 let i = x * self.components + c;
-                let value = if x == 0 {
+                let value = if self.canon_luma != 0 && c < self.canon_luma && (x | c) != 0 {
+                    let pred = if x != 0 && self.row != 0 {
+                        predict(
+                            self.predictor,
+                            luma_predictor,
+                            i32::from(self.previous[i]),
+                            i32::from(self.previous[i - self.components]),
+                        )
+                    } else {
+                        luma_predictor
+                    };
+                    pred + diff
+                } else if x == 0 {
                     self.vertical_predictor[c] += diff;
                     self.vertical_predictor[c]
                 } else {
                     let left = i32::from(self.current[i - self.components]);
                     let above = i32::from(self.previous[i]);
                     let diagonal = i32::from(self.previous[i - self.components]);
-                    let pred = match (self.row, self.predictor) {
-                        (0, _) | (_, 1) => left,
-                        (_, 2) => above,
-                        (_, 3) => diagonal,
-                        (_, 4) => left + above - diagonal,
-                        (_, 5) => left + ((above - diagonal) >> 1),
-                        (_, 6) => above + ((left - diagonal) >> 1),
-                        (_, 7) => (left + above) >> 1,
-                        _ => 0,
+                    let pred = if self.row == 0 {
+                        left
+                    } else {
+                        predict(self.predictor, left, above, diagonal)
                     };
                     pred + diff
                 };
@@ -372,10 +528,38 @@ impl<'a> Image<'a> {
                     return Err(InvalidRawImage);
                 }
                 self.current[i] = sample;
+                if c < self.canon_luma {
+                    luma_predictor = i32::from(sample);
+                }
             }
         }
-        self.row += 1;
-        std::mem::swap(&mut self.previous, &mut self.current);
-        Ok(Some(&self.previous))
+        Ok(())
+    }
+}
+
+#[inline]
+fn difference(table: &Huffman<'_>, bits: &mut Bits<'_>, version: u32) -> Result<i32, Error> {
+    let category = table.symbol(bits)?;
+    Ok(match category {
+        0 => 0,
+        16 if version == 0 || version >= 0x0101_0000 => -32768,
+        1..=16 => {
+            let value = bits.read(u32::from(category))? as i32;
+            value - (((value >> (category - 1)) - 1) & ((1 << category) - 1))
+        }
+        _ => return Err(InvalidRawImage),
+    })
+}
+
+fn predict(mode: u8, left: i32, above: i32, diagonal: i32) -> i32 {
+    match mode {
+        1 => left,
+        2 => above,
+        3 => diagonal,
+        4 => left + above - diagonal,
+        5 => left + ((above - diagonal) >> 1),
+        6 => above + ((left - diagonal) >> 1),
+        7 => (left + above) >> 1,
+        _ => 0,
     }
 }
