@@ -72,3 +72,7 @@ mod tests {
         assert_eq!((img.w, img.h, img.channels), (2, 2, 4));
     }
 }
+/// Develop sharpening defaults in Amount, Radius, Detail, Masking order.
+/// Calibrated in P4-95 and pending owner review.
+pub const PENDING_REVIEW_SHARPENING_DEFAULTS: [f32; 4] = [0.0, 1.0, 25.0, 55.0];
+

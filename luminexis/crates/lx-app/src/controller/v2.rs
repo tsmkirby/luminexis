@@ -183,6 +183,12 @@ pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHan
 }
 
 pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
+    let sharpening = after.sharpening();
+    if let Some(id) = lx_semantic::sharpening::Control::ALL.into_iter()
+        .find(|&id| before.sharpening().get(id) != sharpening.get(id))
+    {
+        return format!("Sharpening {} {}", id.label(), super::sharpening::formatted(id, sharpening));
+    }
     if before.character() != after.character() {
         return after.character().label().into();
     }
@@ -492,6 +498,9 @@ impl Controller {
             return;
         };
         let mut i = self.inner.borrow_mut();
+        if ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
+            return;
+        }
         let (frame, pixels) = if i.before_held {
             (i.before_float.clone(), i.shell.before_pixels.clone())
         } else if let Some(preview) = i.shell.river_preview.as_ref().filter(|p| p.frame.is_some()) {

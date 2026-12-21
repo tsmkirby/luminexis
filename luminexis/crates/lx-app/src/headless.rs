@@ -137,6 +137,7 @@ pub struct GpuHeadless {
     pub core: lx_pipe::gpu::Core,
     window: Rc<GpuWindow>,
     output: slint::wgpu_30::wgpu::Texture,
+    menu_alt: RefCell<AltTap<slint::SharedString, PointerEventButton>>,
 }
 
 /// CPU time spent preparing/submitting the Slint frame and the additional
@@ -202,7 +203,7 @@ impl GpuHeadless {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        Ok(Self { ui, ctrl, core, window, output })
+        Ok(Self { ui, ctrl, core, window, output, menu_alt: RefCell::new(AltTap::new()) })
     }
 
     pub fn load_and_wait(&self, raw: &Path, timeout: Duration) -> Result<(), String> {
@@ -257,6 +258,10 @@ impl GpuHeadless {
         let rgba = crate::loupe::readback(&self.core, &self.output)?;
         let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
         write_png(path, &rgb)
+    }
+
+    pub fn dispatch_input(&self, event: WindowEvent) {
+        dispatch_input(&self.ui, &self.menu_alt, event);
     }
 }
 
@@ -365,16 +370,18 @@ pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, Strin
         raw.display(), first, warm, samples[0], samples[30], samples[56], samples[59]))
 }
 
-/// Synthetic input for tests (Slint's testing path: events go to the window).
-impl Headless {
-    fn dispatch_input(&self, event: WindowEvent) {
+fn dispatch_input(
+    ui: &MainWindow,
+    menu_alt: &RefCell<AltTap<slint::SharedString, PointerEventButton>>,
+    event: WindowEvent,
+) {
         {
-            let mut alt = self.menu_alt.borrow_mut();
+            let mut alt = menu_alt.borrow_mut();
             match &event {
                 WindowEvent::KeyPressed { text } => {
-                    alt.key(&self.ui, text.clone(), true, *text == slint::SharedString::from(Key::Alt));
+                    alt.key(ui, text.clone(), true, *text == slint::SharedString::from(Key::Alt));
                 }
-                WindowEvent::KeyReleased { text } => alt.key(&self.ui, text.clone(), false, false),
+                WindowEvent::KeyReleased { text } => alt.key(ui, text.clone(), false, false),
                 WindowEvent::PointerPressed { button, .. } => alt.pointer(*button, true),
                 WindowEvent::PointerReleased { button, .. } => alt.pointer(*button, false),
                 WindowEvent::PointerScrolled { .. } => alt.cancel(),
@@ -382,7 +389,13 @@ impl Headless {
                 _ => {}
             }
         }
-        self.ui.window().dispatch_event(event);
+        ui.window().dispatch_event(event);
+}
+
+/// Synthetic input for tests (Slint's testing path: events go to the window).
+impl Headless {
+    fn dispatch_input(&self, event: WindowEvent) {
+        dispatch_input(&self.ui, &self.menu_alt, event);
     }
 
     fn pos(x: f32, y: f32) -> slint::LogicalPosition {

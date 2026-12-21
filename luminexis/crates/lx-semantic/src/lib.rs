@@ -9,6 +9,7 @@ pub mod wheel_map;
 pub mod mixer;
 pub use grading::{Grade, GradeRange};
 pub mod rendering;
+pub mod sharpening;
 pub mod wb;
 
 pub use command::{Command, Value, parse_command};
@@ -276,6 +277,8 @@ impl Baseline {
 /// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
+    sharpening: sharpening::Values,
+    sharpening_preview: Option<sharpening::Control>,
     values: [f64; 10],
     mixer: [f64; mixer::COUNT],
     grades: [Option<Grade>; 3],
@@ -298,6 +301,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
+            sharpening: sharpening::Values::default(), sharpening_preview: None,
             values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
@@ -445,6 +449,7 @@ impl SemanticState {
     }
     pub fn is_neutral(&self) -> bool {
         ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
+            && self.sharpening.is_default()
             && self.mixer.iter().all(|v| *v == 0.0)
             && self.wb_preset == WbPreset::AsShot
             && self.character == self.loaded_character
