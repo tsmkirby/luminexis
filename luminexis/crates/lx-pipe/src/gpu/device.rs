@@ -21,15 +21,23 @@ impl Core {
         pollster::block_on(Self::open())
     }
 
+    pub fn headless_vulkan() -> Result<Self, GpuError> {
+        pollster::block_on(Self::open_with(wgpu::Backends::VULKAN, false))
+    }
+
     pub(super) async fn open() -> Result<Self, GpuError> {
-        let start = std::time::Instant::now();
-        quiet_crashes_if_requested();
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
         let backends = if warp {
             wgpu::Backends::DX12
         } else {
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
         };
+        Self::open_with(backends, warp).await
+    }
+
+    async fn open_with(backends: wgpu::Backends, warp: bool) -> Result<Self, GpuError> {
+        let start = std::time::Instant::now();
+        quiet_crashes_if_requested();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags: (if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() })

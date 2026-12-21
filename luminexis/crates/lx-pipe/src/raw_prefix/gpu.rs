@@ -17,6 +17,12 @@ use super::{
 pub struct NativeGpuSession<'a> {
     pipe: &'a mut GpuPipe,
     source: &'a RawSource,
+    cache: NativeGpuSourceCache,
+}
+
+/// Retained Fit pixels and mosaic upload for one source on one GPU pipe.
+#[derive(Default)]
+pub struct NativeGpuSourceCache {
     fit: Option<(FitKey, Arc<ImageF32>)>,
     mosaic: Option<wgpu::Buffer>,
 }
@@ -32,7 +38,7 @@ struct FitKey {
 impl<'a> NativeGpuSession<'a> {
     pub fn new(pipe: &'a mut GpuPipe, source: &'a RawSource) -> Self {
         pipe.set_native_stage_trace(None);
-        Self { pipe, source, fit: None, mosaic: None }
+        Self { pipe, source, cache: NativeGpuSourceCache::default() }
     }
 
     /// Full renders and stage traces evaluate the graph directly. A stage trace
@@ -53,10 +59,23 @@ impl<'a> NativeGpuSession<'a> {
         fit: Option<[u32; 2]>,
         trace: Option<PathBuf>,
     ) -> Result<Arc<ImageF32>, String> {
+        self.cache.render_shared(self.pipe, self.source, history, fit, trace)
+    }
+}
+
+impl NativeGpuSourceCache {
+    pub fn render_shared(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+    ) -> Result<Arc<ImageF32>, String> {
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
-            self.pipe.set_native_stage_trace(trace);
-            let result = render_gpu_with_mosaic(self.pipe, self.source, history, fit, Some(&mut self.mosaic));
-            self.pipe.set_native_stage_trace(None);
+            pipe.set_native_stage_trace(trace);
+            let result = render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic));
+            pipe.set_native_stage_trace(None);
             return result.map(Arc::new);
         };
         let order = history.order();
@@ -76,7 +95,7 @@ impl<'a> NativeGpuSession<'a> {
                 return Ok(image.clone());
             }
         }
-        let image = Arc::new(render_gpu_with_mosaic(self.pipe, self.source, history, fit, Some(&mut self.mosaic))?);
+        let image = Arc::new(render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic))?);
         self.fit = Some((key, image.clone()));
         Ok(image)
     }

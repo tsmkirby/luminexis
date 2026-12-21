@@ -224,18 +224,21 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(paths: Paths) -> Self {
-        Self::spawn_with_engine(paths, false)
+        Self::spawn_with_engine(paths, "bridge")
     }
 
     /// Select the experimental renderer only for the offscreen app harness.
     pub fn spawn_offscreen(paths: Paths) -> Self {
-        Self::spawn_with_engine(paths, std::env::var("LX_TEST_RENDER_ENGINE").as_deref() == Ok("native"))
+        let engine = std::env::var("LX_TEST_RENDER_ENGINE");
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or("bridge"))
     }
 
-    fn spawn_with_engine(paths: Paths, native: bool) -> Self {
+    fn spawn_with_engine(paths: Paths, engine: &str) -> Self {
         // Windows DLL directories and PATH are process-wide. Set them before
         // either the engine or the renderer starts loading DLLs in parallel.
-        let prepared = (!native).then(|| Engine::prepare_runtime(&paths.runtime));
+        let prepared = (!matches!(engine, "native" | "native-vulkan"))
+            .then(|| Engine::prepare_runtime(&paths.runtime));
+        let vulkan = engine == "native-vulkan" && std::env::var("LX_GPU").as_deref() != Ok("off");
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let strip_rev = Arc::new(AtomicU64::new(0));
@@ -248,7 +251,7 @@ impl Worker {
         let worker_fit = fit.clone();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, prepared, wrx, wtx, worker_rev, range, advice, worker_fit))
+            .spawn(move || run(paths, prepared, vulkan, wrx, wtx, worker_rev, range, advice, worker_fit))
             .expect("spawn worker");
         Self { tx, rx, strip_rev, range_rev, harmony_rev, fit, join: Some(join) }
     }
@@ -678,7 +681,7 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error>>, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error>>, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
@@ -712,8 +715,12 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
     let mut document: Option<native::Document> = None;
+    let mut gpu_start = vulkan.then(|| native_gpu::PreparedGpu::start_vulkan(paths.cache.clone()));
+    let mut gpu = None;
     if native {
-        mixer.prewarm(&paths.cache);
+        if !vulkan {
+            mixer.prewarm(&paths.cache);
+        }
         eprintln!("[lx-app] test render engine Native");
     }
     let mut before_fit = None;
@@ -751,6 +758,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = detail_job.take() { let _ = job.join(); }
+                    if let Some(job) = gpu_start.take() { let _ = job.join(); }
                     mixer.finish_prewarm();
                     return;
                 }
@@ -985,7 +993,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     let start = Instant::now();
                     document = None;
                     mixer.open(raw.clone());
-                    mixer.prewarm(&paths.cache);
+                    if !vulkan {
+                        mixer.prewarm(&paths.cache);
+                    }
                     hybrid.reset_image();
                     let mut early_request = None;
                     let result = (|| {
@@ -996,7 +1006,14 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
-                        let frame = doc.canvas(&mut hybrid, &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
+                        if let Some(start) = gpu_start.take() {
+                            match start.join() {
+                                Ok(Ok(prepared)) => gpu = Some(prepared),
+                                Ok(Err(error)) => eprintln!("Native Vulkan startup: {error}"),
+                                Err(_) => eprintln!("Native Vulkan startup panicked"),
+                            }
+                        }
+                        let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
                         let early_harmony = initial_harmony
                             .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
                             .and_then(|(rev, selection)| {
@@ -1125,7 +1142,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 Req::Before => {
                     if native {
                         if let Some(doc) = document.as_mut() {
-                            let result = doc.canvas(&mut hybrid, &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds);
+                            let result = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds);
                             let _ = tx.send(match result {
                                 Ok(frame) => { before_fit = Some(bounds); Msg::Before { fit: bounds, frame } }
                                 Err(error) => Msg::Failed(error),
@@ -1175,7 +1192,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                                 && !crate::masks::native::needed(&state.mask_layers) {
                                 return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
                             }
-                            let photo = doc.full(&state)?;
+                            let photo = doc.develop_full(gpu.as_mut(), &state)?;
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                             Ok((texture, photo))
                         })();
@@ -1264,11 +1281,11 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let Some(doc) = document.as_mut() else { continue };
                         let result = (|| {
                             if before_fit.is_some_and(|cached| cached != bounds) {
-                                let frame = doc.canvas(&mut hybrid, &baseline_state, q, &lut, bounds)?;
+                                let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
                                 before_fit = Some(bounds);
                                 let _ = tx.send(Msg::Before { fit: bounds, frame });
                             }
-                            doc.canvas(&mut hybrid, &state, q, &lut, bounds)
+                            doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
                         })();
                         let _ = tx.send(match result {
                             Ok(frame) => { main_state = *state; Msg::Frame(frame) }

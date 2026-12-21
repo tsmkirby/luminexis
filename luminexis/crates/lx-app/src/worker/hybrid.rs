@@ -48,7 +48,11 @@ impl PhotoFrame {
     }
 
     pub(super) fn native(image: ImageF32, mask_guide: Option<Arc<ImageF32>>) -> Self {
-        Self { mask_guide, ..Self::bridge(image) }
+        Self::native_shared(Arc::new(image), mask_guide)
+    }
+
+    pub(super) fn native_shared(image: Arc<ImageF32>, mask_guide: Option<Arc<ImageF32>>) -> Self {
+        Self { mask_guide, ..Self::bridge_shared(image) }
     }
 
     pub(super) fn bridge_shared(image: Arc<ImageF32>) -> Self {

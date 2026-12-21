@@ -12,10 +12,17 @@ pub(super) struct PreparedGpu {
 
 impl PreparedGpu {
     pub fn open(cache_dir: PathBuf, prewarm: bool, use_cache: bool) -> Result<Self, String> {
+        Self::open_with(cache_dir, prewarm, use_cache, Core::headless)
+    }
+
+    fn open_with(
+        cache_dir: PathBuf, prewarm: bool, use_cache: bool,
+        open_core: fn() -> Result<Core, lx_pipe::gpu::GpuError>,
+    ) -> Result<Self, String> {
         let started = Instant::now();
         let (mut core, cache, device) = thread::scope(|scope| {
             let build_key = use_cache.then(|| scope.spawn(Cache::build_key));
-            let core = Core::headless().map_err(|error| error.to_string())?;
+            let core = open_core().map_err(|error| error.to_string())?;
             let device = started.elapsed();
             let cache = build_key.and_then(|task| task.join().ok().flatten())
                 .and_then(|key| Cache::open_for_build(&core, cache_dir.join("native-vulkan-pipelines"), key));
@@ -34,6 +41,10 @@ impl PreparedGpu {
 
     pub fn start(cache_dir: PathBuf, use_cache: bool) -> JoinHandle<Result<Self, String>> {
         thread::spawn(move || Self::open(cache_dir, true, use_cache))
+    }
+
+    pub fn start_vulkan(cache_dir: PathBuf) -> JoinHandle<Result<Self, String>> {
+        thread::spawn(move || Self::open_with(cache_dir, true, true, Core::headless_vulkan))
     }
 }
 

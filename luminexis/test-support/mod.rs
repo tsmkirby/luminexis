@@ -12,12 +12,14 @@ pub const COMPLETION: Duration = Duration::from_secs(480);
 pub fn scratch(prefix: &str) -> tempfile::TempDir {
     // Build the path without `..` components: the Windows shell's file
     // operations (Recycle Bin) reject such paths with E_INVALIDARG.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("crate lives two levels below the workspace")
-        .join("target")
-        .join("test-tmp");
+    let root = std::env::var_os("LX_TEST_SCRATCH").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("crate lives two levels below the workspace")
+            .join("target/test-tmp"),
+        std::path::PathBuf::from,
+    );
     std::fs::create_dir_all(&root).expect("create test scratch root");
     tempfile::Builder::new()
         .prefix(prefix)
@@ -28,19 +30,23 @@ pub fn scratch(prefix: &str) -> tempfile::TempDir {
 /// Slint, darktable, and environment variables are process-wide. Re-enter the
 /// exact test in a new process so each case owns all three.
 pub fn run_isolated() -> bool {
+    run_isolated_with(|_| {})
+}
+
+pub fn run_isolated_with(configure: impl FnOnce(&mut Command)) -> bool {
     let thread = std::thread::current();
     let test = thread.name().expect("libtest supplies a test name");
     if std::env::var("LX_ISOLATED_TEST_CASE").as_deref() == Ok(test) {
         return false;
     }
     let temp = scratch("case-");
-    let output = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", test, "--include-ignored", "--nocapture"])
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command.args(["--exact", test, "--include-ignored", "--nocapture"])
         .env("LX_ISOLATED_TEST_CASE", test)
         .env("LX_DATA", temp.path())
-        .env("LX_LIBRARY_STORE", temp.path().join("library"))
-        .output()
-        .expect("start isolated test");
+        .env("LX_LIBRARY_STORE", temp.path().join("library"));
+    configure(&mut command);
+    let output = command.output().expect("start isolated test");
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success()

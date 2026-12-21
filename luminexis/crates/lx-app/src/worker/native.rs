@@ -9,6 +9,7 @@ pub(super) struct Document {
     applier: Applier,
     pub baseline: SemanticState,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
+    gpu_cache: raw_prefix::NativeGpuSourceCache,
 }
 
 impl Document {
@@ -22,7 +23,7 @@ impl Document {
         let source = Arc::new(source);
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
-        Ok(Self { source, history, applier, baseline, mask_base: None })
+        Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default() })
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
@@ -92,7 +93,8 @@ impl Document {
     }
 
     pub fn canvas(
-        &mut self, hybrid: &mut Hybrid, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+        &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
         if crate::masks::native::needed(&state.mask_layers) {
             return self.frame(state, q, lut, fit);
@@ -102,6 +104,13 @@ impl Document {
                 return hybrid.native_sharpened_canvas(state, q, lut, fit, self.extent(), || {
                     self.ungraded(state, Some(fit))
                 });
+            }
+            let start = Instant::now();
+            if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+                let mut frame = Self::encode(photo, q, lut, start);
+                frame.info.gpu = true;
+                frame.info.readback_bytes = u64::from(frame.px.0) * u64::from(frame.px.1) * 16;
+                return Ok(frame);
             }
             return self.frame(state, q, lut, fit);
         }
@@ -138,6 +147,41 @@ impl Document {
 
     pub fn full(&mut self, state: &SemanticState) -> Result<Arc<PhotoFrame>, String> {
         self.render(state, None, false).map(Arc::new)
+    }
+
+    pub fn develop_full(
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        match self.vulkan(gpu, state, None)? {
+            Some(photo) => Ok(photo),
+            None => self.full(state),
+        }
+    }
+
+    fn vulkan(
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+        let Some(gpu) = gpu else { return Ok(None) };
+        // The graph returns display-ready Rec.2020. Grade requires the earlier
+        // Lab boundary, and per-instance masks and sharpening have CPU paths.
+        if !state.mask_layers.is_empty() || !state.live_grade().is_identity()
+            || sharpen::Edit::new(state).active()
+        {
+            return Ok(None);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        match self.gpu_cache.render_shared(
+            &mut gpu.pipe, &self.source, &self.history, fit.map(|(w, h)| [w, h]), None,
+        ) {
+            Ok(image) => Ok(Some(Arc::new(PhotoFrame::native_shared(image, None)))),
+            Err(error) => {
+                if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+                    eprintln!("Native Vulkan Develop: {error}");
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn masked_history(&mut self, state: &SemanticState) -> Result<History, String> {

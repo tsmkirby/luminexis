@@ -8,7 +8,7 @@ mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use color::{camera_adaptation, colorin_lab};
-pub use gpu::{NativeGpuSession, mixer_analysis_settings, prepare_gpu, render_gpu};
+pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
 pub use stock::{render_export_lab, render_stages, render_stock, render_with_colorout_input, stock_output};
 
 use crate::masks::history::{BlendStage, HistoryMasks};
