@@ -4,7 +4,7 @@ The stage takes a nonempty, row-major RGBA-layout Lab image with finite samples.
 
 ## Controls
 
-- **Amount** spans 0-150 and defaults to 0 for an opt-in edit. Write `a = Amount / 100`. Amount 0 is bitwise identity on the Lab colour output.
+- **Amount** spans 0-150 and defaults to **40** (owner decision, 2026-12-21: a low Lightroom-like default). Write `a = Amount / 100`. Amount 0 is bitwise identity on the Lab colour output.
 - **Radius** spans 0.5-3.0 full-resolution pixels and defaults to 1.0. Darktable USM receives it directly. Its support is `min(12, ceil(2.5 * Radius * scale))` and its Gaussian standard deviation is `Radius * scale`. The Detail contribution uses a separate narrow PSF.
 - **Detail** spans 0-100 and defaults to 25. Write `d = Detail / 100`. It increases the contribution of the shortest supported luminance detail. Detail 0 selects the USM base.
 - **Masking** spans 0-100 and defaults to 55. Write `m = Masking / 100`. It controls where both contributions apply. A zero setting applies sharpening everywhere.

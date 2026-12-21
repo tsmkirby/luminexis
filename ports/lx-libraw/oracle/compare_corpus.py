@@ -22,7 +22,7 @@ X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
 PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
 METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata", "olympus-metadata",
-            "exif-lens")
+            "exif-lens", "exif-capture", "phase-one-metadata", "x3f-metadata")
 FLOAT_DNG = ("dng-float", "dng-float-int")
 
 
@@ -315,6 +315,10 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 status = {"metadata": archive.readline().decode("ascii").strip()}
             prefix = args.mode.split("-")[0].upper()
             expected = "EXIF lens 1" if args.mode == "exif-lens" else prefix + " metadata 1"
+            if args.mode == "phase-one-metadata":
+                expected = "Phase One metadata 1"
+            if args.mode == "exif-capture":
+                expected = "EXIF capture 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
         elif args.mode == "maker-notes":
@@ -430,9 +434,9 @@ def main():
         parser.error("pass exactly one of --native or --oracle-only")
     if args.audit_archive_workers and (not args.oracle_only or args.mode not in CORPUS_PROCESS):
         parser.error("--audit-archive-workers requires an oracle-only whole-corpus process mode")
-    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", "maker-notes", *X3F_PROCESS, *CORPUS_PROCESS):
+    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", "maker-notes", "exif-capture", "x3f-metadata", *X3F_PROCESS, *CORPUS_PROCESS):
         parser.error("--x3f-oracle requires full, maker-notes, or a compatible process/pixel mode")
-    if args.mode in ("x3f-pixels", *X3F_PROCESS) and not args.x3f_oracle:
+    if args.mode in ("x3f-pixels", "x3f-metadata", *X3F_PROCESS) and not args.x3f_oracle:
         parser.error(f"{args.mode} requires --x3f-oracle")
     if args.raw2image_probe:
         args.raw2image_probe = args.raw2image_probe.resolve()

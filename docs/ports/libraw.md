@@ -15,7 +15,9 @@ P4-91 covers the LibRaw 0.22.0 Release source bundled with darktable 5.6.2, incl
 - [ ] Phase 3, shared TIFF/DNG and major camera families. Port recursive TIFF/tag selection, Nikon NEF/NRW, Sony ARW/SR2/SRF, Canon CRW/CR2 and PowerShots, Fujifilm RAF, Pentax PEF, Panasonic/Leica RW2, Olympus/OM ORF, Minolta MRW, Epson ERF, and Samsung SRW. Include DNG integer/float, Deflate, lossless/lossy JPEG and maker data. Preserve each TIFF loader, vendor tag, compressed variant and camera calibration branch.
 - [ ] Phase 4, remaining families. Port Phase One/Leaf, Hasselblad, Sinar, Mamiya and Imacon, Kodak variants, Rollei, SMaL, Raspberry Pi, Nokia, Redcine, CIFF/RIFF and other non-TIFF paths, plus headerless and custom camera definitions. Reconcile coverage against every assignment to `load_raw`, thumbnail dispatch and metadata dispatch, and the camera/model tables.
 - [ ] Phase 5, shared API and configuration. Close datastream and lifecycle behavior, error/progress/warning flags, callbacks, every public metadata and raw buffer representation, raw2image options, thumbnail list and memory ownership, colour tables and options. Cover recycle/reopen, ordering errors, exposure and black-level processing, demosaics, output profiles and writers. Keep wrapped third-party integrations independently testable when enabled in the bundled source.
-- [ ] Phase 6, whole corpus and performance. Compare open, unpack, raw2image, and thumbnail results for both shipped archives and native code at one and eight workers. Extend the corpus with synthetic branch cases and missing families. Time equivalent in-memory stages with output writes and hashing excluded, then optimise and verify again. Compare against darktable's fastest applicable path including OpenCL.
+- [ ] Phase 6, whole corpus and performance. Compare open, unpack, raw2image, and thumbnail results for both shipped archives and native code at one and eight workers. Extend the corpus with synthetic branch cases and missing families. Time equivalent in-memory CPU stages with output writes and hashing excluded, then optimise and verify again.
+- [x] Darktable/OpenCL applicability. The pinned CR3 entry in `imageio/imageio.c:280` calls `dt_imageio_open_libraw`. The implementation identifies and unpacks on the CPU, then copies the sensor buffer. The pinned build disables X3F in LibRaw. There is no LibRaw OpenCL decoder or processing implementation to benchmark. The CPU results use the shipped `libraw.a`. GPU pixelpipe timing belongs to the separate pipeline modules.
+- [x] ARQ coverage classification. The CC0 manifests contain no camera-exported ARQ. Two independent synthetic TIFF containers reach the ARQ loader and qualify the four-word sensor raster in both byte orders. A camera-exported ARQ would extend corpus coverage.
 - [x] GPU scope. LibRaw has no GPU path of its own. “GPU” for LibRaw means the existing LUMINEXIS pipeline's GPU demosaic and processing in `lx-pipe/src/raw_prefix/gpu.rs` and `lx-pipe/src/gpu/`. Their GPU parity gates belong to the pipeline stages.
 
 ## CR3 call graph and integer contract
@@ -48,6 +50,56 @@ The X3F directory and image dispatch come from `x3f_utils_patched.cpp:346` and `
 The TRUE entropy decoder uses a prefix table derived from the source Huffman tree. Near the end of a plane, it pads only the lookup key and still requires every bit consumed by the selected symbol and its residual. The legacy Huffman path retains its separate tree decoder.
 
 ## Comparison and determinism
+
+### Part 20 metadata and lifecycle
+
+- `metadata/tiff.cpp:830–851,875–881,1671–1673` and `metadata/exif_gps.cpp:111–132,152–167` assign the environmental readings and image identifiers. Capture the signed and unsigned rationals as `f32`, keep the 16 raw ID bytes including interior NULs, and preserve each capped string write including its last-byte terminator. The default ambient temperature at identification is `-1000.0f`. `metadata/cr3_parser.cpp:629–641` applies the CMT1 TIFF directory before CMT2 EXIF in the tested files.
+- `x3f/x3f_parse_process.cpp:136–213` reads the property table in order. It interprets the ISO and timestamp as decimal integers and the lens ID as hexadecimal. The aperture pair is sorted by value while the focal pair swaps only if the last reading plus `0.17f` is smaller than the first. The X3F parser writes lens mount value 22 for a nonzero lens ID. The later Sigma body classification in `metadata/normalize_model.cpp:1341–1384,1486–1498` uses the public camera mount values and fills eligible unset lens fields.
+- `utils/open.cpp:221–260,466–490` validates a stream before recycling the previous image. `utils/utils_libraw.cpp:282–290` releases internally owned input and preserves external input. `decoders/unpack.cpp:24–35,512–513` checks ordering and input presence before its first callback. `preprocessing/raw2image.cpp:196–207` resets the stage flags to open through raw2image. `internal/libraw_cxx_defs.h:69–103` recycles after cancellation exceptions. The AHD fallback warning survives ordinary recycle, reopening and cancellation in the pinned build.
+- `demosaic/ahd_demosaic.cpp:306–324` reports AHD progress from OpenMP worker zero using the original 512-pixel tile layout. The single-worker trace is deterministic. Multi-worker callback delivery on larger rasters depends on dynamic tile scheduling and remains open in the native handle. On the compressed IIQ fixture the archive faults after owned-stream release if asked to run Phase One processing. `decoders/load_mfbacks.cpp:216–224` reads the correction table through the released input. The native IIQ handle owns the correction data it needs after unpack.
+
+### Part 19 corpus extensions
+
+- `metadata/mediumformat.cpp:125–163` reads the Phase One software, system type,
+  temperature and firmware records. Both software and system-type cases fall
+  through to the first sensor-temperature assignment. The directory order
+  therefore matters for the P45+ correction. `decoders/load_mfbacks.cpp:307–331`
+  applies the temperature-adjusted polynomial to the right half at the sensor's
+  split column. The pinned GCC lowering adds the unit term to the stored linear
+  coefficient before adding the temperature term.
+- `decoders/load_mfbacks.cpp:350–359,499–551` selects the first 0x0412 record
+  with the smallest distance from 0x021a. It interpolates between sample knots
+  and adjacent column tables after the defect-column pass. The final column
+  interpolates into the contiguous second table. The pinned GCC lowering uses
+  `integer_column + (1.0f - full_column_coordinate)` for the left weight.
+  Two synthetic IIQs exercise both byte orders, nearer-second and equal-distance
+  record selection. The real P45+ exercises 0x0419.
+- `metadata/fuji.cpp:1210–1243` supplies the unrotated dimensions and inset,
+  followed by layout and width resolution in `metadata/identify.cpp:1216–1221,
+  2344–2537`. The S3Pro, S5Pro and S100FS use the inset. The S5200, S6500fd and
+  S9500 exercise the sensor-width calculation in the two scatter layouts.
+  F550EXR keeps a Bayer raster and uses the 3328-pixel width branch.
+- `metadata/identify.cpp:1900–1902,2123–2145` sets E-series row interleaving
+  and the D50, D70 and D2H crops. `decoders/generic.cpp:50–56` writes the first
+  half of the packed E5700 rows to even rows. Its four-channel CFA and the
+  DSC-F828's RGBE CFA use VNG at full size and the four-row colour calibration in
+  `utils/utils_dcraw.cpp:249–313`.
+- `metadata/identify.cpp:2955–2962` selects the F828 sensor payload, CFA and
+  side-mask adjustment. `decoders/decoders_dcraw.cpp:1326–1356` decodes the
+  header and sensor rows with the file-supplied keys using the same primitive as
+  SR2. `utils/utils_dcraw.cpp:192–245` measures the four black levels. For ARQ,
+  `metadata/tiff.cpp:2110–2121` selects the four-word raster and
+  `decoders/decoders_libraw.cpp:22–52` defines default channel order.
+- `metadata/tiff.cpp:817–822` follows the Kodak private IFD. Its 0x090d
+  linearization table controls both decoded DCR samples and their white
+  maximum through `metadata/kodak.cpp:264–265` and `utils/curves.cpp:146–159`.
+  The P880 also exercises a malformed optional EXIF Interop IFD while retaining
+  the standard fields in the surrounding EXIF directory.
+- `oracle/lifecycle.cpp` captures signed statuses, flags, buffer presence,
+  progress callbacks and external datastream lifetime. The archive preserves
+  an externally supplied stream when `recycle_datastream` is called, while the
+  same call releases an internally owned buffer stream. Both callback and
+  explicit flag cancellation recycle the handle in the captured sequence.
 
 ### Integer Bayer DNG processing
 

@@ -2,6 +2,7 @@
 // Derived from LibRaw's RAF identification, TIFF dispatch and Fuji loaders.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
+use crate::metadata::TiffMetadata;
 use crate::processing::BayerCfa;
 use crate::tiff::{Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
@@ -44,6 +45,8 @@ pub struct Raf<'a> {
     xtrans: Option<[u8; 36]>,
     rotated_layout: Option<bool>,
     active_size: Option<(usize, usize)>,
+    inset_origin: Option<(usize, usize)>,
+    inset_size: Option<(usize, usize)>,
     raf_black: [u16; 4],
 }
 
@@ -56,6 +59,16 @@ fn big_long(data: &[u8], offset: usize) -> Result<usize, Error> {
 }
 
 impl<'a> Raf<'a> {
+    /// Read the standard TIFF and EXIF fields embedded in the RAF preview.
+    pub fn standard_tiff_metadata(data: &[u8]) -> Result<TiffMetadata, Error> {
+        if !data.starts_with(b"FUJIFILM") {
+            return Err(UnsupportedFormat);
+        }
+        let thumbnail = big_long(data, 84)?;
+        let tiff = data.get(thumbnail + 12..).ok_or(InvalidRawImage)?;
+        TiffMetadata::read(tiff)
+    }
+
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
         if !data.starts_with(b"FUJIFILM") {
             return Err(UnsupportedFormat);
@@ -70,6 +83,8 @@ impl<'a> Raf<'a> {
         let mut raf_sizes = None;
         let mut rotated_layout = None;
         let mut active_size = None;
+        let mut inset_origin = None;
+        let mut inset_size = None;
         let mut raf_black = [0; 4];
         let model = data
             .get(28..60)
@@ -93,6 +108,17 @@ impl<'a> Raf<'a> {
                 0x0100 if length >= 4 => {
                     height = usize::from(Order::Big.u16(value));
                     width = usize::from(Order::Big.u16(&value[2..]));
+                }
+                0x0110 | 0x0111 if length >= 4 && width != 0 => {
+                    let pair = (
+                        usize::from(Order::Big.u16(&value[2..])),
+                        usize::from(Order::Big.u16(value)),
+                    );
+                    if tag == 0x0110 {
+                        inset_origin = Some(pair);
+                    } else {
+                        inset_size = Some(pair);
+                    }
                 }
                 0x0121 if length >= 4 => {
                     let height = usize::from(Order::Big.u16(value));
@@ -207,6 +233,8 @@ impl<'a> Raf<'a> {
             xtrans,
             rotated_layout,
             active_size,
+            inset_origin,
+            inset_size,
             raf_black,
         })
     }

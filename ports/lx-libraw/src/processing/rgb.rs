@@ -25,7 +25,15 @@ pub(crate) fn camera_coefficients_f64(
     pre_mul: &mut [f32; 4],
     rgb_cam: &mut [[f32; 4]; 3],
 ) {
-    let mut cam_rgb = [[0.0; 3]; 3];
+    camera_coefficients_for_colors::<3>(cam_xyz, pre_mul, rgb_cam);
+}
+
+pub(crate) fn camera_coefficients_for_colors<const COLORS: usize>(
+    cam_xyz: [[f64; 3]; 4],
+    pre_mul: &mut [f32; 4],
+    rgb_cam: &mut [[f32; 4]; 3],
+) {
+    let mut cam_rgb = [[0.0; 3]; COLORS];
     for (i, row) in cam_rgb.iter_mut().enumerate() {
         for (j, value) in row.iter_mut().enumerate() {
             for (k, xyz) in XYZ_RGB.iter().enumerate() {
@@ -51,7 +59,7 @@ pub(crate) fn camera_coefficients_f64(
     }
 }
 
-fn pseudoinverse(input: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+fn pseudoinverse<const ROWS: usize>(input: [[f64; 3]; ROWS]) -> [[f64; 3]; ROWS] {
     let mut work = [[0.0; 6]; 3];
     for (i, row) in work.iter_mut().enumerate() {
         row[i + 3] = 1.0;

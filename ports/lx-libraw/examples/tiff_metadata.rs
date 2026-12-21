@@ -1,6 +1,8 @@
 use lx_libraw::decoders::olympus::EquipmentLens;
 use lx_libraw::decoders::panasonic::PanasonicMakerNotes;
-use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw, pentax::PentaxMakerNotes};
+use lx_libraw::decoders::{
+    cr3::Cr3, fuji::Raf, minolta::Mrw, pentax::PentaxMakerNotes, phase_one::Iiq, x3f::X3f,
+};
 use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
 use std::io::{BufWriter, Write};
 
@@ -12,14 +14,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && args[1] != "pentax-metadata"
             && args[1] != "panasonic-metadata"
             && args[1] != "olympus-metadata"
-            && args[1] != "exif-lens")
+            && args[1] != "phase-one-metadata"
+            && args[1] != "exif-lens"
+            && args[1] != "exif-capture"
+            && args[1] != "x3f-metadata")
         || args[5] != "0"
     {
-        return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata|olympus-metadata|exif-lens input output workers 0".into(),
-        );
+        return Err("usage: tiff_metadata MODE input output workers 0".into());
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "x3f-metadata" {
+        let metadata = X3f::open(&input)?.metadata();
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "X3F metadata 1")?;
+        let readings = [
+            metadata.iso_speed,
+            metadata.shutter,
+            metadata.aperture,
+            metadata.focal_length,
+            metadata.focal_length_in_35mm_format,
+            metadata.sensor_temperature,
+            metadata.minimum_focal_length,
+            metadata.maximum_focal_length,
+            metadata.maximum_aperture_at_current_focal_length,
+            metadata.minimum_aperture_at_current_focal_length,
+        ]
+        .map(f32::to_le_bytes);
+        let classification = [
+            metadata.camera_mount as u16,
+            metadata.camera_format as u16,
+            metadata.lens_mount as u16,
+            metadata.lens_format as u16,
+        ]
+        .map(u16::to_le_bytes);
+        for (name, bytes) in [
+            ("readings", readings.as_flattened()),
+            ("timestamp", &metadata.timestamp.to_le_bytes()),
+            ("BodySerial", metadata.body_serial.as_slice()),
+            ("model2", metadata.white_balance_description.as_slice()),
+            ("LensID", &metadata.lens_id.to_le_bytes()),
+            ("classification", classification.as_flattened()),
+        ] {
+            writeln!(out, "x3f.{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)?;
+        }
+        return Ok(out.flush()?);
+    }
+    if args[1] == "phase-one-metadata" {
+        let metadata = Iiq::open(&input)?.metadata();
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "Phase One metadata 1")?;
+        for (name, bytes) in [
+            ("phaseone.Software", metadata.software.as_slice()),
+            ("phaseone.SystemType", metadata.system_type.as_slice()),
+            ("phaseone.FirmwareString", metadata.firmware.as_slice()),
+            ("phaseone.SystemModel", metadata.system_model.as_slice()),
+            (
+                "common.SensorTemperature",
+                &metadata.sensor_temperature.to_le_bytes(),
+            ),
+            (
+                "common.SensorTemperature2",
+                &metadata.sensor_temperature_2.to_le_bytes(),
+            ),
+        ] {
+            writeln!(out, "{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)?;
+        }
+        return Ok(out.flush()?);
+    }
     if args[1] == "olympus-metadata" {
         let lens = EquipmentLens::read(&input)?;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
@@ -191,13 +256,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out)?;
         return Ok(out.flush()?);
     }
-    let metadata = if input.starts_with(b"\0MRM") {
+    let metadata = if args[1] == "exif-capture" && input.starts_with(b"FOVb") {
+        X3f::open(&input)?;
+        TiffMetadata::default()
+    } else if input.starts_with(b"\0MRM") {
         Mrw::open(&input)?.standard_tiff_metadata()?
     } else if input.get(4..12) == Some(b"ftypcrx ") {
         Cr3::open(&input, 0)?.metadata.standard_tiff_metadata()?
+    } else if input.starts_with(b"FUJIFILM") {
+        Raf::standard_tiff_metadata(&input)?
     } else {
         TiffMetadata::read(&input)?
     };
+    if args[1] == "exif-capture" {
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "EXIF capture 1")?;
+        let env = metadata.environment;
+        let environment = [
+            env.ambient_temperature,
+            env.humidity,
+            env.pressure,
+            env.water_depth,
+            env.acceleration,
+            env.camera_elevation_angle,
+        ]
+        .map(f32::to_le_bytes);
+        let identity = metadata.image_identity;
+        for (name, bytes) in [
+            ("exif.environment", environment.as_flattened()),
+            ("color.ImageUniqueID", identity.image_unique_id.as_slice()),
+            (
+                "color.RawDataUniqueID",
+                identity.raw_data_unique_id.as_slice(),
+            ),
+            (
+                "color.OriginalRawFileName",
+                identity.original_raw_file_name.as_slice(),
+            ),
+        ] {
+            writeln!(out, "{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)?;
+        }
+        return Ok(out.flush()?);
+    }
     if args[1] == "exif-lens" {
         let lens = metadata.lens;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);

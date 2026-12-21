@@ -305,12 +305,14 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
                        && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor")
                        && strcmp(argv[1], "dng-float") && strcmp(argv[1], "dng-float-int") && strcmp(argv[1], "tiff-metadata")
-                       && strcmp(argv[1], "exif-lens")
+                       && strcmp(argv[1], "exif-lens") && strcmp(argv[1], "exif-capture")
+                       && strcmp(argv[1], "x3f-metadata")
                        && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
                        && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
                        && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "panasonic-metadata") && strcmp(argv[1], "olympus-metadata") && strcmp(argv[1], "maker-notes")
+                       && strcmp(argv[1], "phase-one-metadata")
                        && !corpus_process && !process_state
                        && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
                        && strcmp(argv[1], "x3f-process-srgb"))) {
@@ -443,6 +445,17 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "phase-one-metadata")) {
+        const int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            fputs("Phase One metadata 1\n", out);
+            write_libraw_p1_makernotes_t(out, "phaseone", &raw->makernotes.phaseone);
+            PROJECT("common", &raw->makernotes.common, SensorTemperature);
+            PROJECT("common", &raw->makernotes.common, SensorTemperature2);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
     if (!strcmp(argv[1], "olympus-metadata")) {
         int rc = libraw_open_file(raw, argv[2]);
         if (!rc) {
@@ -528,6 +541,48 @@ int main(int argc, char **argv)
             field(out, "ciff", "firmware", raw->makernotes.common.firmware, strlen(raw->makernotes.common.firmware));
             field(out, "ciff", "body_serial", raw->shootinginfo.BodySerial, strlen(raw->shootinginfo.BodySerial));
             field(out, "ciff", "values", values, sizeof values);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "x3f-metadata")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            const libraw_imgother_t *other = &raw->other;
+            const libraw_makernotes_lens_t *lens = &raw->lens.makernotes;
+            const float values[] = {
+                other->iso_speed, other->shutter, other->aperture, other->focal_len,
+                lens->FocalLengthIn35mmFormat, raw->makernotes.common.SensorTemperature,
+                lens->MinFocal, lens->MaxFocal, lens->MaxAp4CurFocal, lens->MinAp4CurFocal
+            };
+            const uint16_t classification[] = {
+                lens->CameraMount, lens->CameraFormat, lens->LensMount, lens->LensFormat
+            };
+            const int64_t timestamp = other->timestamp;
+            fputs("X3F metadata 1\n", out);
+            field(out, "x3f", "readings", values, sizeof values);
+            field(out, "x3f", "timestamp", &timestamp, sizeof timestamp);
+            PROJECT_TEXT("x3f", (&raw->shootinginfo), BodySerial);
+            PROJECT_TEXT("x3f", (&raw->color), model2);
+            PROJECT("x3f", lens, LensID);
+            field(out, "x3f", "classification", classification, sizeof classification);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "exif-capture")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            const libraw_metadata_common_t *common = &raw->makernotes.common;
+            const float values[] = {
+                common->exifAmbientTemperature, common->exifHumidity, common->exifPressure,
+                common->exifWaterDepth, common->exifAcceleration, common->exifCameraElevationAngle
+            };
+            fputs("EXIF capture 1\n", out);
+            field(out, "exif", "environment", values, sizeof values);
+            PROJECT("color", (&raw->color), ImageUniqueID);
+            PROJECT("color", (&raw->color), RawDataUniqueID);
+            PROJECT("color", (&raw->color), OriginalRawFileName);
         }
         libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;

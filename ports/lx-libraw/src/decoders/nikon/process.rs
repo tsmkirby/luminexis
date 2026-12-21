@@ -4,8 +4,8 @@
 
 use super::{nikon_note_directory, number, Decoder, Nikon, Sensor};
 use crate::processing::{
-    adobe_camera_coefficients, compensate_applied_white_balance, stretch, BayerCfa, BayerProcess,
-    ColorProcess, ProcessMode, RgbHistogram,
+    adobe_camera_coefficients, adobe_camera_coefficients_four, compensate_applied_white_balance,
+    stretch, BayerCfa, BayerProcess, ColorProcess, ProcessMode, RgbHistogram,
 };
 use crate::raw2image::{BayerGeometry, Image};
 use crate::tiff::TiffDirectory;
@@ -27,6 +27,18 @@ const COEFFICIENTS: &[(&[u8], [i16; 9])] = &[
     (
         b"D100",
         [5902, -933, -782, -8983, 16719, 2354, -1402, 1455, 6464],
+    ),
+    (
+        b"D1H",
+        [7659, -2238, -935, -8942, 16969, 2004, -2701, 3051, 8690],
+    ),
+    (
+        b"D2H",
+        [5733, -911, -629, -7967, 15987, 2055, -3050, 4013, 7048],
+    ),
+    (
+        b"D50",
+        [7732, -2422, -789, -8238, 15884, 2498, -859, 783, 7330],
     ),
     (
         b"D1X",
@@ -94,9 +106,46 @@ impl Nikon<'_> {
         mode: ProcessMode,
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        if self.model == b"E5700" {
+            let Sensor::Mosaic(mosaic) = sensor else {
+                return Err(UnsupportedFormat);
+            };
+            let (pre_mul, rgb_cam) = adobe_camera_coefficients_four([
+                [-6475, 12496, 2428],
+                [5409, -16, 3180],
+                [-5965, 10912, 5866],
+                [-177, 9918, 248],
+            ]);
+            return BayerProcess {
+                geometry: BayerGeometry {
+                    raw_width: self.width as u16,
+                    raw_height: self.height as u16,
+                    pitch_bytes: self.width as u32 * 2,
+                    width: self.width as u16,
+                    height: self.decoded_rows as u16,
+                    left_margin: 0,
+                    top_margin: 0,
+                    filters: 0xb4b4_b4b4,
+                },
+                pre_mul,
+                rgb_cam,
+                black: [0; 4],
+                common: 0,
+                repeat: None,
+                white: (1 << self.precision) - 1,
+                raw_color: false,
+                zero_is_bad: false,
+            }
+            .run_with_colors::<4>(&mosaic, mode, workers);
+        }
+        let model: &[u8] = match self.model {
+            b"D2Hs" => b"D2H",
+            b"D70" | b"D70s" => b"D50",
+            model => model,
+        };
         let &(_, coefficients) = COEFFICIENTS
             .iter()
-            .find(|(model, _)| self.model.eq_ignore_ascii_case(model))
+            .find(|(name, _)| model.eq_ignore_ascii_case(name))
             .ok_or(UnsupportedFormat)?;
         let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
         let sensor = match (self.decoder, sensor) {
@@ -132,9 +181,15 @@ impl Nikon<'_> {
             return Err(UnsupportedFormat);
         };
         let mut width = self.width;
+        let mut left = 0;
         let height = self.decoded_rows;
         match self.model {
             b"D1X" => width -= 4,
+            b"D2H" | b"D2Hs" => {
+                left = 6;
+                width -= 14;
+            }
+            b"D50" | b"D70" | b"D70s" => width -= 1,
             b"D2X" | b"D2Xs" => width -= if width == 3264 { 32 } else { 8 },
             b"D100" if matches!(self.packing, super::Packing::MsbWithControl) => width -= 3,
             _ => {}
@@ -150,7 +205,7 @@ impl Nikon<'_> {
             pitch_bytes: self.width as u32 * 2,
             width: width as u16,
             height: height as u16,
-            left_margin: 0,
+            left_margin: left,
             top_margin: 0,
             filters,
         };

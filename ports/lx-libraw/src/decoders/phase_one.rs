@@ -4,10 +4,22 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::word_bits::WordBits;
+use crate::lifecycle::CancelFlag;
 use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod process;
+pub(crate) use process::IiqProcessing;
+
+/// Phase One identification strings and sensor temperatures from the IIQ directory.
+pub struct PhaseOneMetadata {
+    pub software: [u8; 64],
+    pub system_type: [u8; 64],
+    pub firmware: [u8; 256],
+    pub system_model: [u8; 64],
+    pub sensor_temperature: f32,
+    pub sensor_temperature_2: f32,
+}
 
 /// Phase One directory and default-shot sensor raster, including Leaf IIQ.
 pub struct Iiq<'a> {
@@ -127,7 +139,77 @@ impl<'a> Iiq<'a> {
         }
     }
 
+    pub fn metadata(&self) -> PhaseOneMetadata {
+        let mut metadata = PhaseOneMetadata {
+            software: [0; 64],
+            system_type: [0; 64],
+            firmware: [0; 256],
+            system_model: [0; 64],
+            sensor_temperature: -1000.0,
+            sensor_temperature_2: -1000.0,
+        };
+        for entry in self.entries {
+            let tag = self.order.u32(entry);
+            let len = self.order.u32(&entry[8..]) as usize;
+            let value = self.order.u32(&entry[12..]);
+            let bytes = self.file.get(value as usize..).unwrap_or_default();
+            match tag {
+                0x203 => {
+                    let consumed = read_text_field(&mut metadata.software, bytes, len);
+                    read_text_field(
+                        &mut metadata.system_type,
+                        bytes.get(consumed..).unwrap_or_default(),
+                        len,
+                    );
+                }
+                0x204 => {
+                    read_text_field(&mut metadata.system_type, bytes, len);
+                }
+                0x211 => metadata.sensor_temperature_2 = f32::from_bits(value),
+                0x301 => {
+                    let len = bytes.len().min(255);
+                    metadata.firmware[..len].copy_from_slice(&bytes[..len]);
+                    let model = &metadata.firmware[..63];
+                    let model = &model[..model.iter().position(|&byte| byte == 0).unwrap_or(63)];
+                    let end = model
+                        .windows(7)
+                        .position(|text| text == b" camera")
+                        .or_else(|| model.iter().position(|&byte| byte == b','))
+                        .unwrap_or(model.len());
+                    metadata.system_model[..end].copy_from_slice(&model[..end]);
+                    metadata.system_model[end] = 0;
+                }
+                _ => {}
+            }
+        }
+        if let Some(temperature) = self.sensor_temperature() {
+            metadata.sensor_temperature = temperature;
+        }
+        metadata
+    }
+
+    fn sensor_temperature(&self) -> Option<f32> {
+        // LibRaw falls through from software and system type to the temperature
+        // assignment, using the current directory value.
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| matches!(self.order.u32(*entry), 0x203 | 0x204 | 0x210))
+            .map(|entry| f32::from_bits(self.order.u32(&entry[12..])))
+    }
+
     pub fn unpack_with_workers(&self, workers: usize) -> Result<Vec<u16>, Error> {
+        self.unpack_inner(workers, None)
+    }
+
+    pub(crate) fn unpack_inner(
+        &self,
+        workers: usize,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Vec<u16>, Error> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let count = self.width * self.height;
         if self.format <= 2 {
             let words = self
@@ -158,7 +240,7 @@ impl<'a> Iiq<'a> {
         let mut pixels = vec![0; count];
         let workers = workers.clamp(1, self.height);
         if workers == 1 {
-            self.decode_rows(&self.rows, &mut pixels, &curve)?;
+            self.decode_rows(&self.rows, &mut pixels, &curve, cancel)?;
         } else {
             let band = self.height.div_ceil(workers);
             std::thread::scope(|scope| {
@@ -166,12 +248,15 @@ impl<'a> Iiq<'a> {
                     .rows
                     .chunks(band)
                     .zip(pixels.chunks_mut(band * self.width))
-                    .map(|(rows, pixels)| scope.spawn(|| self.decode_rows(rows, pixels, &curve)))
+                    .map(|(rows, pixels)| {
+                        scope.spawn(|| self.decode_rows(rows, pixels, &curve, cancel))
+                    })
                     .collect();
+                let mut result = Ok(());
                 for thread in threads {
-                    thread.join().map_err(|_| InvalidRawImage)??;
+                    result = result.and(thread.join().map_err(|_| InvalidRawImage)?);
                 }
-                Ok(())
+                result
             })?;
         }
         Ok(pixels)
@@ -182,8 +267,12 @@ impl<'a> Iiq<'a> {
         rows: &[(usize, usize)],
         pixels: &mut [u16],
         curve: &[u16; 256],
+        cancel: Option<&CancelFlag>,
     ) -> Result<(), Error> {
         for (&(start, end), pixels) in rows.iter().zip(pixels.chunks_exact_mut(self.width)) {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             let row = self.data.get(start..end).ok_or(InvalidRawImage)?;
             if self.format == 6 {
                 decode_s(row, pixels)?;
@@ -193,6 +282,16 @@ impl<'a> Iiq<'a> {
         }
         Ok(())
     }
+}
+
+fn read_text_field(field: &mut [u8], bytes: &[u8], length: usize) -> usize {
+    let length = length.min(field.len());
+    let available = length.min(bytes.len());
+    field[..available].copy_from_slice(&bytes[..available]);
+    if length != 0 {
+        field[length - 1] = 0;
+    }
+    available
 }
 
 fn decode_c(

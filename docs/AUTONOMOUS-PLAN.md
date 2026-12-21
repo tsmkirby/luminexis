@@ -83,6 +83,21 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   agent ran heavy GPU work; it passed alone twice and in a full rerun. Likely GPU contention.
 - A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
+## Owner decisions (2026-12-21, evening)
+
+- **Temporary work goes to `D:\Dev-temp`** (cargo targets, oracle dumps, renders).
+- **Visual Studio updated** (MSVC 14.52 installed), so the AI WebGPU link can proceed.
+- **exiv2: full port approved** (exiv2 0.28.9 as in darktable's MSYS2 build; source checksum-verified in `spikes/exiv2`). Export
+  metadata (P6-08) resumes on top of it.
+- **Defringe: GreyCard's implementation** (global and per mask layer); Local Defringe leaves its feature flag.
+- **Sharpening default: Amount 40** (Lightroom-like), on the 0-150 Amount scale; other defaults unchanged.
+- **Map (revised the same evening):** the owner first scrapped the custom Map, then decided to **port darktable's map view
+  core** (views/map.c, libs/geotagging.c, libs/map_locations.c, libs/map_settings.c, common/map_locations.c, common/gpx.c and
+  the osm-gps-map 1.2.2 library it is built on), with a LUMINEXIS UI/UX update on top later. **Very low priority: to be
+  added later.** osm-gps-map 1.2.2 source is checksum-verified in `spikes/osm-gps-map` (MSYS2 applies no source patches).
+  The current Map workspace stays as it is until then. The tile-provider question returns with that port.
+- **Overlap decisions (dehaze, CA, crop/perspective, heal/clone):** the owner will review the reports.
+
 ## Waiting for the owner
 
 - **Visual Studio update for AI on the GPU:** GreyCard's WebGPU ONNX Runtime must be linked with MSVC toolset 14.51 or newer;
@@ -98,7 +113,6 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   perspective, heal and clone. Reports and recommendations: `docs/design/overlap/SUMMARY.md`; dehaze/defringe renders in
   `C:\Dev\LUMINEXIS_data\review\overlap-p528` (one photo only; better test photos would raise confidence).
 - **Final look and feel** of the new panels and workspaces.
-- **Map tile provider:** street-level tiles need a provider whose terms allow this use (OpenStreetMap's own servers are excluded by design). The opt-in setting exists; the provider is the owner's choice.
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
 - **Full lcms2 port:** only after the app is complete (owner decision).

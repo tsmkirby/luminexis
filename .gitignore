@@ -57,3 +57,5 @@ ports/lx-op-colorbalancergb/cref/*.obj
 spikes/lensfun/
 # third-party source fetched for the libjpeg-turbo port (IJG/BSD-style), not committed
 spikes/libjpeg-turbo/
+spikes/exiv2/
+spikes/osm-gps-map/

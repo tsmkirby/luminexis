@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decoders;
+pub mod lifecycle;
 pub mod metadata;
 pub mod output;
 pub mod processing;
@@ -20,6 +21,7 @@ pub enum Error {
     InvalidRawImage,
     InvalidX3f,
     NonexistentImage,
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {

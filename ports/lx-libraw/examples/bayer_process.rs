@@ -1,8 +1,8 @@
 use lx_libraw::decoders::{
-    canon::Canon, dng::Dng, fuji::Raf, legacy_raw::LegacyRaw, minolta::Mrw, nikon::Nikon,
-    olympus::Orf, panasonic::Rw2, pentax::Pef, phase_one::Iiq, samsung::Srw, sony::Sony,
+    canon::Canon, cr3::Cr3, dng::Dng, fuji::Raf, legacy_raw::LegacyRaw, minolta::Mrw, nikon::Nikon,
+    olympus::Orf, panasonic::Rw2, pentax::Pef, phase_one::Iiq, samsung::Srw, sony::Sony, x3f::X3f,
 };
-use lx_libraw::processing::ProcessMode;
+use lx_libraw::processing::{BayerCfa, ProcessMode};
 use lx_libraw::Error;
 use std::io::{self, BufWriter, Write};
 use std::time::Instant;
@@ -25,100 +25,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = workers.to_str().ok_or("invalid worker count")?.parse()?;
     let data = std::fs::read(input)?;
     let start = Instant::now();
-    let (opened, unpacked, (image, cfa, histogram)) =
-        if matches!(data.get(..4), Some(b"IIU\0" | b"MM\0U")) {
-            let rw2 = Rw2::open(&data)?;
-            let opened = Instant::now();
-            let mosaic = rw2.unpack_with_workers(workers)?;
-            let unpacked = Instant::now();
-            (opened, unpacked, rw2.process(&mosaic, mode, workers)?)
-        } else if matches!(data.get(..4), Some(b"IIRO" | b"MMOR" | b"IIRS" | b"MMSR")) {
-            let orf = Orf::open(&data)?;
-            let opened = Instant::now();
-            let mosaic = orf.unpack()?;
-            let unpacked = Instant::now();
-            (opened, unpacked, orf.process(&mosaic, mode, workers)?)
-        } else if data.starts_with(b"FUJIFILM") {
-            let raf = Raf::open(&data)?;
-            let opened = Instant::now();
-            let mosaic = raf.unpack_with_workers(workers)?;
-            let unpacked = Instant::now();
-            (opened, unpacked, raf.process(&mosaic, mode, workers)?)
-        } else if data.starts_with(b"\0MRM") {
-            let mrw = Mrw::open(&data)?;
-            let opened = Instant::now();
-            let mosaic = mrw.unpack()?;
-            let unpacked = Instant::now();
-            (opened, unpacked, mrw.process(&mosaic, mode, workers)?)
-        } else if data.get(6..14) == Some(b"HEAPCCDR")
-            || data.get(8..12) == Some(b"CR\x02\0")
-            || !matches!(data.get(..4), Some(b"II*\0" | b"MM\0*"))
-        {
-            let canon = Canon::open(&data)?;
-            let processing = canon.processing()?;
-            let opened = Instant::now();
-            let sensor = canon.unpack()?;
-            let unpacked = Instant::now();
-            (opened, unpacked, processing.process(sensor, mode, workers)?)
+    let (opened, unpacked, (image, cfa, histogram)) = if data.get(4..12) == Some(b"ftypcrx ") {
+        let cr3 = Cr3::open(&data, 0)?;
+        let opened = Instant::now();
+        let raw = cr3.unpack(workers)?;
+        let unpacked = Instant::now();
+        let (image, histogram) = match mode {
+            ProcessMode::Srgb => raw.process_srgb(workers)?,
+            ProcessMode::CameraAhd => raw.process_ahd_camera_space(workers)?,
+            ProcessMode::CameraHalfSize => raw.process_half_size_camera_space(workers)?,
+        };
+        let filters = if matches!(mode, ProcessMode::CameraHalfSize) {
+            0
         } else {
-            match Dng::open(&data) {
-                Ok(dng) => {
+            raw.darktable_filters()
+        };
+        (
+            opened,
+            unpacked,
+            (image, BayerCfa { colors: 3, filters }, histogram),
+        )
+    } else if data.starts_with(b"FOVb") {
+        let x3f = X3f::open(&data)?;
+        let opened = Instant::now();
+        let raw = x3f.unpack()?;
+        let unpacked = Instant::now();
+        let (image, histogram) = match mode {
+            ProcessMode::Srgb => x3f.process_srgb(&raw, workers)?,
+            _ => raw.process_camera_space(x3f.black, workers)?,
+        };
+        (
+            opened,
+            unpacked,
+            (
+                image,
+                BayerCfa {
+                    colors: 3,
+                    filters: 0,
+                },
+                histogram,
+            ),
+        )
+    } else if matches!(data.get(..4), Some(b"IIU\0" | b"MM\0U")) {
+        let rw2 = Rw2::open(&data)?;
+        let opened = Instant::now();
+        let mosaic = rw2.unpack_with_workers(workers)?;
+        let unpacked = Instant::now();
+        (opened, unpacked, rw2.process(&mosaic, mode, workers)?)
+    } else if matches!(data.get(..4), Some(b"IIRO" | b"MMOR" | b"IIRS" | b"MMSR")) {
+        let orf = Orf::open(&data)?;
+        let opened = Instant::now();
+        let mosaic = orf.unpack()?;
+        let unpacked = Instant::now();
+        (opened, unpacked, orf.process(&mosaic, mode, workers)?)
+    } else if data.starts_with(b"FUJIFILM") {
+        let raf = Raf::open(&data)?;
+        let opened = Instant::now();
+        let mosaic = raf.unpack_with_workers(workers)?;
+        let unpacked = Instant::now();
+        (opened, unpacked, raf.process(&mosaic, mode, workers)?)
+    } else if data.starts_with(b"\0MRM") {
+        let mrw = Mrw::open(&data)?;
+        let opened = Instant::now();
+        let mosaic = mrw.unpack()?;
+        let unpacked = Instant::now();
+        (opened, unpacked, mrw.process(&mosaic, mode, workers)?)
+    } else if let Ok(iiq) = Iiq::open(&data) {
+        let opened = Instant::now();
+        let mosaic = iiq.unpack_with_workers(workers)?;
+        let unpacked = Instant::now();
+        (opened, unpacked, iiq.process(mosaic, mode, workers)?)
+    } else if data.get(6..14) == Some(b"HEAPCCDR")
+        || data.get(8..12) == Some(b"CR\x02\0")
+        || !matches!(data.get(..4), Some(b"II*\0" | b"MM\0*"))
+    {
+        let canon = Canon::open(&data)?;
+        let processing = canon.processing()?;
+        let opened = Instant::now();
+        let sensor = canon.unpack()?;
+        let unpacked = Instant::now();
+        (opened, unpacked, processing.process(sensor, mode, workers)?)
+    } else {
+        match Dng::open(&data) {
+            Ok(dng) => {
+                let opened = Instant::now();
+                let mosaic = dng.unpack()?;
+                let unpacked = Instant::now();
+                (opened, unpacked, dng.process(&mosaic, mode, workers)?)
+            }
+            Err(Error::UnsupportedFormat) => match Pef::open(&data) {
+                Ok(pef) => {
                     let opened = Instant::now();
-                    let mosaic = dng.unpack()?;
+                    let mosaic = pef.unpack()?;
                     let unpacked = Instant::now();
-                    (opened, unpacked, dng.process(&mosaic, mode, workers)?)
+                    (opened, unpacked, pef.process(&mosaic, mode, workers)?)
                 }
-                Err(Error::UnsupportedFormat) => match Pef::open(&data) {
-                    Ok(pef) => {
+                Err(Error::UnsupportedFormat) => match Nikon::open(&data) {
+                    Ok(nikon) => {
                         let opened = Instant::now();
-                        let mosaic = pef.unpack()?;
+                        let sensor = nikon.unpack_with_workers(workers)?;
                         let unpacked = Instant::now();
-                        (opened, unpacked, pef.process(&mosaic, mode, workers)?)
+                        (opened, unpacked, nikon.process(sensor, mode, workers)?)
                     }
-                    Err(Error::UnsupportedFormat) => match Nikon::open(&data) {
-                        Ok(nikon) => {
+                    Err(Error::UnsupportedFormat) => match Srw::open(&data) {
+                        Ok(srw) => {
                             let opened = Instant::now();
-                            let sensor = nikon.unpack_with_workers(workers)?;
+                            let mosaic = srw.unpack()?;
                             let unpacked = Instant::now();
-                            (opened, unpacked, nikon.process(sensor, mode, workers)?)
+                            (opened, unpacked, srw.process(&mosaic, mode, workers)?)
                         }
-                        Err(Error::UnsupportedFormat) => match Srw::open(&data) {
-                            Ok(srw) => {
+                        Err(Error::UnsupportedFormat) => match Sony::open(&data) {
+                            Ok(sony) => {
                                 let opened = Instant::now();
-                                let mosaic = srw.unpack()?;
+                                let sensor = sony.unpack_with_workers(workers)?;
                                 let unpacked = Instant::now();
-                                (opened, unpacked, srw.process(&mosaic, mode, workers)?)
+                                (opened, unpacked, sony.process(sensor, mode, workers)?)
                             }
-                            Err(Error::UnsupportedFormat) => match Sony::open(&data) {
-                                Ok(sony) => {
-                                    let opened = Instant::now();
-                                    let sensor = sony.unpack_with_workers(workers)?;
-                                    let unpacked = Instant::now();
-                                    (opened, unpacked, sony.process(sensor, mode, workers)?)
-                                }
-                                Err(Error::UnsupportedFormat) => match Iiq::open(&data) {
-                                    Ok(iiq) => {
-                                        let opened = Instant::now();
-                                        let mosaic = iiq.unpack_with_workers(workers)?;
-                                        let unpacked = Instant::now();
-                                        (opened, unpacked, iiq.process(mosaic, mode, workers)?)
-                                    }
-                                    Err(Error::UnsupportedFormat) => {
-                                        let raw = LegacyRaw::open(&data)?;
-                                        let processing = raw.processing()?;
-                                        let opened = Instant::now();
-                                        let mosaic = raw.unpack()?;
-                                        let unpacked = Instant::now();
-                                        (
-                                            opened,
-                                            unpacked,
-                                            processing.process(&mosaic, mode, workers)?,
-                                        )
-                                    }
-                                    Err(error) => return Err(error.into()),
-                                },
-                                Err(error) => return Err(error.into()),
-                            },
+                            Err(Error::UnsupportedFormat) => {
+                                let raw = LegacyRaw::open(&data)?;
+                                let processing = raw.processing()?;
+                                let opened = Instant::now();
+                                let mosaic = raw.unpack()?;
+                                let unpacked = Instant::now();
+                                (
+                                    opened,
+                                    unpacked,
+                                    processing.process(&mosaic, mode, workers)?,
+                                )
+                            }
                             Err(error) => return Err(error.into()),
                         },
                         Err(error) => return Err(error.into()),
@@ -126,8 +160,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(error) => return Err(error.into()),
                 },
                 Err(error) => return Err(error.into()),
-            }
-        };
+            },
+            Err(error) => return Err(error.into()),
+        }
+    };
     let processed = Instant::now();
     eprintln!(
         "{:.9} {:.9} {:.9}",

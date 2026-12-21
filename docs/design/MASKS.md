@@ -103,8 +103,7 @@ As in Lightroom's masking, each local adjustment layer has a **Defringe** contro
 remove fringes and positive values protect colours. It removes purple and green fringing only where the layer's mask
 applies, for example along a backlit branch line or one high-contrast edge, without affecting the rest of the photo.
 
-- **Underneath:** the defringe engine chosen in the darktable-versus-GreyCard comparison (darktable's `defringe` against
-  GreyCard's stronger defringe), run inside the layer with the layer's combined mask. This is darktable's per-module
+- **Underneath:** **GreyCard's defringe** (owner decision, 2026-12-21), run inside the layer with the layer's combined mask. This is darktable's per-module
   blending, as for every local module.
 - **Global defringe** stays available as well, as in Lightroom's Lens Corrections.
 - **Preview:** like the other local sliders, it previews live at Fit and in the 100% Loupe, where fringes are judged.
