@@ -35,7 +35,7 @@ None of this may damage originals, crash, or leave them unable to report problem
 **Running or done:**
 - Import window (P6-18, running);
 - copy, paste and sync of settings (P6-19, running);
-- Presence: Texture, Clarity, Dehaze (P5-34, running);
+- Presence: Texture, Clarity, Dehaze (P5-34) - **essential (owner)**;
 - sharpening, profiled and AI denoise, lens correction, Defringe, masks with AI masks (done);
 - Library culling and filters, and Export (done).
 
@@ -48,8 +48,8 @@ None of this may damage originals, crash, or leave them unable to report problem
 
 **Decide what is in or out of the first build (owner):**
 - **Chromatic aberration:** **decided (owner): darktable** `cacorrect` (raw, Bayer) plus optional `cacorrectrgb`, exact
-  ports. In the build if done in time.
-- **Effects** (vignette, grain, glow): **decided (owner): GreyCard for all three**, as P5-35 recommended. Building (P6-25).
+  ports. **Essential (owner).**
+- **Effects** (vignette, grain, glow): **decided (owner): GreyCard for all three**, as P5-35 recommended. **Essential (owner).**
 - **Heal and clone:** **in**. **Decided (owner): GreyCard's Heal, Clone and Fill, plus AI Remove (LaMa, RORem) and AI
   Heal (LaMa, optionally MI-GAN for live preview). No AI clone.** Building (P6-24).
 - **Workspaces (owner):**
@@ -129,7 +129,7 @@ None of this may damage originals, crash, or leave them unable to report problem
 - bridge-free required;
 - crop and perspective use the blended design;
 - Map hidden, while Print, Color and Slideshow are in (Print's redesign is in scope);
-- CA and Effects included only if decided in time;
+- chromatic aberration, Effects and Presence are essential for the test build;
 - a WiX MSI, unsigned with notes;
 - public straight away;
 - Effects: GreyCard vignette, grain and glow;
