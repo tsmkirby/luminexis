@@ -9,8 +9,13 @@ This report compares the implementations for decision preparation only. It does 
 | Chromatic aberration | darktable raw `cacorrect` + post-demosaic `cacorrectrgb` | High on stage/parity; medium on quality | Two distinct darktable stages; GreyCard is a RawTherapee-derived raw algorithm and not a replacement for RGB residual correction | GreyCard raw CA as opt-in only after quality/memory comparison |
 | Crop and perspective | blended: darktable geometry engine; GreyCard normalized model and direct handles | Medium-high | Retains darktable parity while taking GreyCard's reusable fractional geometry and guide UX | GreyCard geometry as sole engine if export/preview stability and parity tradeoff are owner-approved |
 | Heal and clone | GreyCard stroke/patch model and UX; defer darktable wavelet decomposition to advanced/compatibility work | Medium | Reversible per-repair data fits local layers and touch editing | Exact darktable retouch first if imported history fidelity is the priority |
+| Post-crop vignette | GreyCard geometry with explicit style composites | Medium-high on geometry, medium on styles | Crop-normalized controls and hue-preserving darkening give a direct start; three priority/paint composites need calibration | Exact darktable vignette for history fidelity, with its ROI geometry reused for the product styles |
+| Grain | GreyCard crystal grain | Medium-high | Native Roughness and shared mask amplitude; size and export sampling are explicit | Exact darktable for legacy monochrome grain, with Roughness as separate work |
+| Glow | GreyCard Bloom, Diffusion and Halation | Medium-high on mapping, medium on rendered quality | Scene-linear light scatter, three distinct looks, and a hybrid GPU path | DT Bloom and Soften for compatibility, plus a separate colored Halation operator |
 
-Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wall-time sample per engine are now recorded for dehaze and defringe. The available D750 fixture depicts small metallic components rather than the landscape or fringe cases needed for a quality verdict, and the controls/output pipelines are not equivalent. The other three features remain without comparative renders. Confidence levels are unchanged; see the feature reports for evidence and limits.
+Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wall-time sample per engine are now recorded for dehaze and defringe. The available D750 fixture depicts small metallic components rather than the landscape or fringe cases needed for a quality verdict, and the controls/output pipelines are not equivalent. Chromatic aberration, crop and perspective, and heal and clone remain without comparative renders.
+
+P5-35 adds three-strength native renders for vignette, grain, Bloom and Diffusion, plus a GreyCard Halation sweep. Grain also has cropped and 1500 px export comparisons. The [task result](../../tasks/P5-35-result.md) records the review sheets, matching assumptions and render limits. The [Effects panel proposal](../EFFECTS.md) maps the controls for each candidate.
 
 ## Owner decisions
 
@@ -19,7 +24,8 @@ Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wa
   as in Lightroom's Basic panel.
 - **Crop and perspective: the blended design** (2026-12-21): darktable's geometry engine with GreyCard's normalised
   model and direct handles.
-- Chromatic aberration: comparison with renders running (P5-36). Heal and clone: under owner review.
+- Chromatic aberration: comparison with renders running (P5-36). Heal and clone: under owner review (leaning GreyCard with AI remove).
+- Post-crop vignette, grain and glow: comparison done (P5-35); under owner review.
 
 ## Decision boundary
 
