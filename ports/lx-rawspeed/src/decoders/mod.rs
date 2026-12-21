@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Derived from RawSpeed decoders/{RawDecoder,AbstractTiffDecoder,SimpleTiffDecoder}
 // and parsers/{RawParser,TiffParser}.
 // Copyright (C) 2009-2014 Klaus Post
@@ -454,6 +454,7 @@ register_families! {
     nef,
     arw,
     mrw,
+    srw, iiq, mos,
 }
 
 pub fn open<'a>(
