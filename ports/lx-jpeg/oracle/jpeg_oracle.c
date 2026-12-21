@@ -152,6 +152,173 @@ static uintptr_t rva(const void *callback)
     return callback ? (uintptr_t)callback - (uintptr_t)GetModuleHandleA("libjpeg-8.dll") : 0;
 }
 
+/* Opt-in callback timing for the pinned 8-bit sequential ISLOW workloads.
+ * These hooks use the 3.2.1 JPEG_INTERNALS layout, as does the paths command.
+ * Timings are inclusive, with the average empty QPC interval subtracted.
+ */
+enum profile_stage { ENTROPY, DCT, QUANTIZE, COLOR, SAMPLING, CENTER, STAGE_COUNT };
+
+static struct {
+    LONGLONG ticks;
+    uint64_t calls;
+} profile_stages[STAGE_COUNT];
+
+static LONGLONG profile_now(void)
+{
+    LARGE_INTEGER ticks;
+    QueryPerformanceCounter(&ticks);
+    return ticks.QuadPart;
+}
+
+#define TIME_CALLBACK(stage, call) do { \
+    LONGLONG begin = profile_now(); \
+    call; \
+    profile_stages[stage].ticks += profile_now() - begin; \
+    profile_stages[stage].calls++; \
+} while (0)
+
+static void report_profile(unsigned repeats, LONGLONG elapsed, LONGLONG frequency)
+{
+    static const char *const names[] = {
+        "Huffman MCU", "DCT", "quantization", "color conversion", "sampling", "sample loading/centering"
+    };
+    LONGLONG ticks = 0;
+    for (unsigned i = 0; i < 100000; i++) {
+        LONGLONG begin = profile_now();
+        ticks += profile_now() - begin;
+    }
+    const double overhead = ticks / 100000.0;
+    double remainder = (double)elapsed;
+    const double unit = 1000.0 / frequency / repeats;
+    for (unsigned i = 0; i < STAGE_COUNT; i++) {
+        if (!profile_stages[i].calls)
+            continue;
+        double stage = profile_stages[i].ticks - overhead * profile_stages[i].calls;
+        if (stage < 0.0)
+            stage = 0.0;
+        remainder -= profile_stages[i].ticks;
+        printf("  %s: %.3f ms (%llu calls/image)\n", names[i], stage * unit,
+               (unsigned long long)(profile_stages[i].calls / repeats));
+    }
+    printf("  unclassified: %.3f ms (includes controller, memory and hook overhead)\n", remainder * unit);
+}
+
+/* Prefix of my_fdct_controller in src/jcdctmgr.c, built WITH_SIMD. */
+struct profile_fdct {
+    struct jpeg_forward_dct pub;
+    void (*dct)(short *);
+    void (*center)(JSAMPARRAY, JDIMENSION, short *);
+    void (*quantize)(JCOEFPTR, short *, short *);
+};
+
+static struct profile_fdct original_fdct;
+static boolean (*original_encode_mcu)(j_compress_ptr, JBLOCKROW *);
+static boolean (*original_decode_mcu)(j_decompress_ptr, JBLOCKROW *);
+static void (*original_downsample)(j_compress_ptr, JSAMPIMAGE, JDIMENSION, JSAMPIMAGE, JDIMENSION);
+static upsample1_ptr original_upsample[MAX_COMPONENTS];
+static void (*original_encode_color)(j_compress_ptr, JSAMPARRAY, JSAMPIMAGE, JDIMENSION, int);
+static void (*original_decode_color)(j_decompress_ptr, JSAMPIMAGE, JDIMENSION, JSAMPARRAY, int);
+static void (*original_idct)(void *, JCOEFPTR, JSAMPARRAY, JDIMENSION);
+
+
+static boolean profile_encode_mcu(j_compress_ptr cinfo, JBLOCKROW *data)
+{
+    boolean result;
+    TIME_CALLBACK(ENTROPY, result = original_encode_mcu(cinfo, data));
+    return result;
+}
+
+static boolean profile_decode_mcu(j_decompress_ptr cinfo, JBLOCKROW *data)
+{
+    boolean result;
+    TIME_CALLBACK(ENTROPY, result = original_decode_mcu(cinfo, data));
+    return result;
+}
+
+static void profile_dct(short *data)
+{
+    TIME_CALLBACK(DCT, original_fdct.dct(data));
+}
+
+static void profile_center(JSAMPARRAY samples, JDIMENSION col, short *workspace)
+{
+    TIME_CALLBACK(CENTER, original_fdct.center(samples, col, workspace));
+}
+
+static void profile_quantize(JCOEFPTR coefficients, short *divisors, short *workspace)
+{
+    TIME_CALLBACK(QUANTIZE, original_fdct.quantize(coefficients, divisors, workspace));
+}
+
+static void profile_idct(void *table, JCOEFPTR coefficients, JSAMPARRAY output, JDIMENSION col)
+{
+    TIME_CALLBACK(DCT, original_idct(table, coefficients, output, col));
+}
+
+static void profile_encode_color(j_compress_ptr cinfo, JSAMPARRAY input, JSAMPIMAGE output,
+                                 JDIMENSION row, int count)
+{
+    TIME_CALLBACK(COLOR, original_encode_color(cinfo, input, output, row, count));
+}
+
+static void profile_decode_color(j_decompress_ptr cinfo, JSAMPIMAGE input, JDIMENSION row,
+                                 JSAMPARRAY output, int count)
+{
+    TIME_CALLBACK(COLOR, original_decode_color(cinfo, input, row, output, count));
+}
+
+static void profile_downsample(j_compress_ptr cinfo, JSAMPIMAGE input, JDIMENSION input_row,
+                               JSAMPIMAGE output, JDIMENSION output_row)
+{
+    TIME_CALLBACK(SAMPLING, original_downsample(cinfo, input, input_row, output, output_row));
+}
+
+static void profile_upsample(j_decompress_ptr cinfo, jpeg_component_info *component,
+                             JSAMPARRAY input, JSAMPARRAY *output)
+{
+    TIME_CALLBACK(SAMPLING,
+                  original_upsample[component->component_index](cinfo, component, input, output));
+}
+
+static void install_encode_profile(j_compress_ptr cinfo, int first)
+{
+    struct profile_fdct *fdct = (struct profile_fdct *)cinfo->fdct;
+    original_fdct = *fdct;
+    original_encode_mcu = cinfo->entropy->encode_mcu;
+    original_encode_color = cinfo->cconvert->color_convert;
+    original_downsample = cinfo->downsample->downsample;
+    if (first) {
+        printf("DLL RVAs: FDCT=0x%llx quantize=0x%llx Huffman-SIMD=0x%llx "
+               "color-SIMD=0x%llx h2v2-SIMD=0x%llx\n",
+               (unsigned long long)rva(fdct->dct), (unsigned long long)rva(fdct->quantize),
+               (unsigned long long)rva(cinfo->entropy->huff_encode_one_block_simd),
+               (unsigned long long)rva(cinfo->cconvert->color_convert_simd),
+               (unsigned long long)rva(cinfo->downsample->h2v2_downsample_simd));
+    }
+    fdct->dct = profile_dct;
+    fdct->center = profile_center;
+    fdct->quantize = profile_quantize;
+    cinfo->entropy->encode_mcu = profile_encode_mcu;
+    cinfo->cconvert->color_convert = profile_encode_color;
+    cinfo->downsample->downsample = profile_downsample;
+}
+
+static void install_decode_profile(j_decompress_ptr cinfo)
+{
+    original_decode_mcu = cinfo->entropy->decode_mcu;
+    original_decode_color = cinfo->cconvert->color_convert;
+    my_upsample_ptr upsampler = (my_upsample_ptr)cinfo->upsample;
+    for (int i = 0; i < cinfo->num_components; i++) {
+        original_upsample[i] = upsampler->methods[i];
+        upsampler->methods[i] = profile_upsample;
+    }
+    original_idct = cinfo->idct->idct_simd;
+    cinfo->entropy->decode_mcu = profile_decode_mcu;
+    cinfo->cconvert->color_convert = profile_decode_color;
+    cinfo->idct->idct_simd = profile_idct;
+}
+
+
 static void trace_pipeline(j_decompress_ptr cinfo)
 {
     const unsigned support = cinfo->master->simd_support;
@@ -525,7 +692,7 @@ static int generate(FILE *out, char **args)
     return 0;
 }
 
-static int benchmark(const char *path, unsigned repeats)
+static int benchmark(const char *path, unsigned repeats, int profile)
 {
     FILE *in = fopen(path, "rb");
     if (!in || fseek(in, 0, SEEK_END))
@@ -563,7 +730,15 @@ static int benchmark(const char *path, unsigned repeats)
         jpeg_read_header(&cinfo, TRUE);
         if (cinfo.data_precision != 8)
             ERREXIT1(&cinfo, JERR_BAD_PRECISION, cinfo.data_precision);
+        if (profile && (cinfo.progressive_mode || cinfo.arith_code ||
+                        cinfo.jpeg_color_space != JCS_YCbCr))
+            ERREXIT(&cinfo, JERR_NOTIMPL);
         jpeg_start_decompress(&cinfo);
+        if (profile) {
+            if (cinfo.master->lossless || !cinfo.cconvert || !cinfo.idct || !cinfo.idct->idct_simd)
+                ERREXIT(&cinfo, JERR_NOTIMPL);
+            install_decode_profile(&cinfo);
+        }
         const size_t stride = (size_t)cinfo.output_width * cinfo.output_components;
         JSAMPROW row = (*cinfo.mem->alloc_large)((j_common_ptr)&cinfo, JPOOL_IMAGE, stride);
         while (cinfo.output_scanline < cinfo.output_height) {
@@ -577,12 +752,14 @@ static int benchmark(const char *path, unsigned repeats)
     printf("%.3f ms/decode sum=%llu\n",
            1000.0 * (finish.QuadPart - start.QuadPart) / freq.QuadPart / repeats,
            (unsigned long long)sum);
+    if (profile)
+        report_profile(repeats, finish.QuadPart - start.QuadPart, freq.QuadPart);
     free(data);
     return 0;
 }
 
 /* Same packed source bytes and options as examples/encode.rs. */
-static int encode_file(char **args)
+static int encode_file(char **args, int profile)
 {
     const int widths[] = {0, 1, 3, 3, 4, 4, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4};
     const unsigned width = atoi(args[2]), height = atoi(args[3]);
@@ -594,6 +771,7 @@ static int encode_file(char **args)
     const size_t stride = (size_t)width * widths[input_color] * (precision > 8 ? 2 : 1);
     const size_t size = stride * height;
     const int repeats = atoi(args[14]);
+    if (profile && repeats < 2) return 2;
     const unsigned icc_size = atoi(args[13]);
     unsigned char *pixels = malloc(size);
     unsigned char *icc = icc_size ? malloc(icc_size) : NULL;
@@ -693,7 +871,12 @@ static int encode_file(char **args)
             cinfo.X_density = 300;
             cinfo.Y_density = 240;
         }
+        if (profile && (precision != 8 || mode != 0 || cinfo.dct_method != JDCT_ISLOW ||
+                        jpeg_color != JCS_YCbCr || input_color != JCS_RGB))
+            ERREXIT(&cinfo, JERR_NOTIMPL);
         jpeg_start_compress(&cinfo, TRUE);
+        if (profile)
+            install_encode_profile(&cinfo, repeat == 0);
         if (icc_size) {
             static const JOCTET exif[] = "Exif\0\0test";
             static const JOCTET comment[] = "test comment";
@@ -720,6 +903,8 @@ static int encode_file(char **args)
     if (repeats > 1)
         printf("%.3f ms/encode (%lu bytes)\n",
                1000.0 * (finish.QuadPart - start.QuadPart) / freq.QuadPart / repeats, length);
+    if (profile)
+        report_profile(repeats, finish.QuadPart - start.QuadPart, freq.QuadPart);
     FILE *out = fopen(args[1], "wb");
     int status = 2;
     if (out) {
@@ -735,10 +920,11 @@ static int encode_file(char **args)
 
 int main(int argc, char **argv)
 {
+    const int profile = getenv("LX_JPEG_PROFILE") != NULL;
     if (argc == 18 && !strcmp(argv[1], "encode"))
-        return encode_file(argv + 2);
+        return encode_file(argv + 2, profile);
     if (argc == 4 && !strcmp(argv[1], "bench"))
-        return benchmark(argv[2], strtoul(argv[3], NULL, 10));
+        return benchmark(argv[2], strtoul(argv[3], NULL, 10), profile);
     int coeff = argc == 4 && !strcmp(argv[1], "coeff");
     int trace = argc == 9 && !strcmp(argv[1], "paths");
     int force12 = (argc >= 9 && argc <= 12) && !strcmp(argv[1], "pixels12");

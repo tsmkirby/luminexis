@@ -6,9 +6,9 @@ use crate::Block;
 use super::Reciprocal;
 
 pub(super) struct Divisors {
-    multiplier: [u16; 64],
-    correction: [u16; 64],
-    scale: [u16; 64],
+    pub(super) multiplier: [u16; 64],
+    pub(super) correction: [u16; 64],
+    pub(super) scale: [u16; 64],
 }
 
 impl Divisors {

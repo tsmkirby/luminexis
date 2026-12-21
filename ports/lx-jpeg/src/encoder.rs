@@ -217,7 +217,11 @@ pub fn encode(
         && components
             .iter()
             .any(|c| matches!((max_h / c.h, max_v / c.v), (1, 1) | (2, 2)));
+    #[cfg(feature = "stage-profile")]
+    let stage_timer = crate::profile::Timer::start(crate::profile::Stage::Color);
     let planes = converter.planes(pixels, width * height, components.len())?;
+    #[cfg(feature = "stage-profile")]
+    drop(stage_timer);
     for (component, plane) in components.iter_mut().zip(planes) {
         let h_ratio = max_h / component.h;
         let v_ratio = max_v / component.v;
@@ -229,6 +233,8 @@ pub fn encode(
             height.div_ceil(max_v) * component.v
         };
         let transform = fdct::Transform::new(options.dct_method, &quant[component.quant].unwrap());
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::SamplePreparation);
         component.blocks = samples::blocks(
             &plane,
             [width, height],
@@ -292,6 +298,8 @@ pub fn encode(
             &script,
         )?;
     } else {
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
         huffman::sequential(
             &mut output,
             &components,

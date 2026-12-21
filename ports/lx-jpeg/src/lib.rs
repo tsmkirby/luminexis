@@ -14,6 +14,9 @@ mod huffman;
 mod idct;
 mod marker;
 mod pixels;
+#[cfg(feature = "stage-profile")]
+#[doc(hidden)]
+pub mod profile;
 mod quantize;
 mod scanlines;
 mod streaming;
@@ -414,16 +417,20 @@ fn decode_pixels(
         Ok(input) => input,
         Err(error) => return (Err(error), Vec::new()),
     };
-    let result = decoder::decode_stream(&mut input, options.max_blocks, Some(options.max_samples))
-        .and_then(|decoded| match decoded {
-            decoder::Decoded::Dct(image) => pixels::render(&image, options, palette),
-            decoder::Decoded::Lossless(..) if palette.is_some() => Err(Error {
-                kind: ErrorKind::UnsupportedQuantization,
-                offset: 0,
-            }),
-            decoder::Decoded::Lossless(image, planes) => {
-                pixels::render_lossless(&image, planes, options)
-            }
-        });
+    #[cfg(feature = "stage-profile")]
+    let stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
+    let decoded = decoder::decode_stream(&mut input, options.max_blocks, Some(options.max_samples));
+    #[cfg(feature = "stage-profile")]
+    drop(stage_timer);
+    let result = decoded.and_then(|decoded| match decoded {
+        decoder::Decoded::Dct(image) => pixels::render(&image, options, palette),
+        decoder::Decoded::Lossless(..) if palette.is_some() => Err(Error {
+            kind: ErrorKind::UnsupportedQuantization,
+            offset: 0,
+        }),
+        decoder::Decoded::Lossless(image, planes) => {
+            pixels::render_lossless(&image, planes, options)
+        }
+    });
     (result, input.cursor.warnings)
 }

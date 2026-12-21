@@ -160,13 +160,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             (None, _) => encode(&pixels, width, height, input_color, &options)?,
         };
     }
+    let elapsed = start.elapsed();
     if repeats > 1 {
         println!(
             "{:.3} ms/encode ({} bytes)",
-            start.elapsed().as_secs_f64() * 1000.0 / f64::from(repeats),
+            elapsed.as_secs_f64() * 1000.0 / f64::from(repeats),
             bytes.len()
         );
     }
+    #[cfg(feature = "stage-profile")]
+    lx_jpeg::profile::report(repeats, elapsed);
     fs::write(output, bytes)?;
     Ok(())
 }

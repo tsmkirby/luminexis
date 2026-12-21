@@ -1,4 +1,4 @@
-use std::arch::x86_64::*;
+use std::{arch::x86_64::*, mem::MaybeUninit};
 
 use super::ycc;
 
@@ -6,7 +6,12 @@ use super::ycc;
 /// Requires SSSE3. The source must contain three bytes per pixel, and each
 /// destination plane must have one byte per pixel.
 #[target_feature(enable = "ssse3")]
-pub(super) unsafe fn convert(rgb: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
+pub(super) unsafe fn convert(
+    rgb: &[u8],
+    y: &mut [MaybeUninit<u8>],
+    cb: &mut [MaybeUninit<u8>],
+    cr: &mut [MaybeUninit<u8>],
+) {
     let (groups, tail) = rgb.as_chunks::<24>();
     // Each load stays in its 24-byte group and each store writes eight samples.
     unsafe {
@@ -30,7 +35,9 @@ pub(super) unsafe fn convert(rgb: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [
     for (i, &[r, g, b]) in tail.as_chunks::<3>().0.iter().enumerate() {
         let pixel = groups.len() * 8 + i;
         let converted = ycc(r, g, b);
-        [y[pixel], cb[pixel], cr[pixel]] = converted;
+        y[pixel].write(converted[0]);
+        cb[pixel].write(converted[1]);
+        cr[pixel].write(converted[2]);
     }
 }
 
@@ -113,7 +120,12 @@ fn weighted(
 /// Requires AVX2. The three output slices must each have one byte per input
 /// pixel, and the input must consist of complete RGB triples.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn convert_avx2(rgb: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
+pub(super) unsafe fn convert_avx2(
+    rgb: &[u8],
+    y: &mut [MaybeUninit<u8>],
+    cb: &mut [MaybeUninit<u8>],
+    cr: &mut [MaybeUninit<u8>],
+) {
     let (groups, tail) = rgb.as_chunks::<48>();
     for (index, group) in groups.iter().enumerate() {
         // Each lane loads the same windows within its 24 RGB bytes as SSSE3.
@@ -179,4 +191,53 @@ fn weighted_avx2(
         _mm256_castsi256_si128(result),
         _mm256_extracti128_si256::<1>(result),
     )
+}
+
+// The pair sums and alternating rounding biases follow jcsample-avx2.asm.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn downsample_block<const VERTICAL: bool>(
+    samples: &[u8],
+    stride: usize,
+) -> [u8; 64] {
+    let mask = _mm256_set1_epi16(0xff);
+    let bias = _mm256_set1_epi32(if VERTICAL { 0x0002_0001 } else { 0x0001_0000 });
+    let mut block = [0; 64];
+    for (pair, result) in block.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let row = pair * if VERTICAL { 4 } else { 2 };
+        // The caller checked the complete source rectangle. Each lane loads 16 samples.
+        let load_rows = |row| unsafe {
+            let first = _mm_loadu_si128(samples.as_ptr().add(row * stride).cast());
+            let second = _mm_loadu_si128(
+                samples
+                    .as_ptr()
+                    .add((row + if VERTICAL { 2 } else { 1 }) * stride)
+                    .cast(),
+            );
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(first), second)
+        };
+        let first = load_rows(row);
+        let mut sum =
+            _mm256_add_epi16(_mm256_and_si256(first, mask), _mm256_srli_epi16::<8>(first));
+        if VERTICAL {
+            let second = load_rows(row + 1);
+            let other = _mm256_add_epi16(
+                _mm256_and_si256(second, mask),
+                _mm256_srli_epi16::<8>(second),
+            );
+            sum = _mm256_add_epi16(sum, other);
+        }
+        let rounded = _mm256_add_epi16(sum, bias);
+        let values = if VERTICAL {
+            _mm256_srli_epi16::<2>(rounded)
+        } else {
+            _mm256_srli_epi16::<1>(rounded)
+        };
+        let packed = _mm_packus_epi16(
+            _mm256_castsi256_si128(values),
+            _mm256_extracti128_si256::<1>(values),
+        );
+        // The two output rows occupy exactly the 16 bytes in this chunk.
+        unsafe { _mm_storeu_si128(result.as_mut_ptr().cast(), packed) };
+    }
+    block
 }
