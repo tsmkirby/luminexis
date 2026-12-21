@@ -1,0 +1,150 @@
+//! Render one explicit darktable-compatible fixture and export its comparison images.
+use lx_app::export::{
+    Format, Intent, Metadata, MetadataMode, OutputProfile, Result, Settings, Size, TiffCompression,
+    TiffDepth, publish, render_export,
+};
+use lx_dtbridge::Engine;
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [source, xmp, name] = args.as_slice() else {
+        return Err("Usage: export_fixture <source> <explicit XMP> <fixture name>".into());
+    };
+    let source = Path::new(source);
+    let name = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid fixture name")?;
+    let root = std::env::var_os("LX_EXPORT_ORACLE_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/p607-oracle"),
+        PathBuf::from,
+    );
+    fs::create_dir_all(&root)?;
+    let original = lx_library::hash_file(source)?;
+    let mut sidecar = OsString::from(source.as_os_str());
+    sidecar.push(".xmp");
+    let sidecar = PathBuf::from(sidecar);
+    let original_sidecar = sidecar
+        .exists()
+        .then(|| lx_library::hash_file(&sidecar))
+        .transpose()?;
+    let result = render(source, Path::new(xmp), name, &root);
+    assert_eq!(original, lx_library::hash_file(source)?);
+    assert_eq!(
+        original_sidecar,
+        sidecar
+            .exists()
+            .then(|| lx_library::hash_file(&sidecar))
+            .transpose()?
+    );
+    result
+}
+
+fn render(source: &Path, xmp: &Path, name: &str, root: &Path) -> Result<()> {
+    let paths = lx_app::default_paths();
+    let scratch = tempfile::tempdir_in(root)?;
+    let engine = Engine::start(
+        paths.runtime,
+        scratch.path().join("config"),
+        scratch.path().join("cache"),
+    )?;
+    lx_pipe::apply_swap(&engine)?;
+    let started = Instant::now();
+    let id = engine.load(source)?;
+    engine.apply_xmp(id, xmp)?;
+    let cancelled = AtomicBool::new(false);
+    let mut settings = Settings {
+        profile: OutputProfile::Rec2020,
+        intent: Intent::Relative,
+        metadata: MetadataMode::None,
+        filename: name.to_owned(),
+        ..Settings::default()
+    };
+    let render_ms = Instant::now();
+    let (frame, icc) = render_export(&engine, id, lx_grade::GradeV1::default(), &settings)?;
+    let render_elapsed = render_ms.elapsed();
+    println!(
+        "{}x{} import and render {:.3}s (render {:.3}s)",
+        frame.w,
+        frame.h,
+        started.elapsed().as_secs_f64(),
+        render_elapsed.as_secs_f64()
+    );
+    for (label, format) in [
+        ("jpeg", Format::Jpeg { quality: 95 }),
+        (
+            "tiff8",
+            Format::Tiff {
+                depth: TiffDepth::Eight,
+                compression: TiffCompression::None,
+            },
+        ),
+        (
+            "tiff16",
+            Format::Tiff {
+                depth: TiffDepth::Sixteen,
+                compression: TiffCompression::None,
+            },
+        ),
+        (
+            "tiff32",
+            Format::Tiff {
+                depth: TiffDepth::Float,
+                compression: TiffCompression::None,
+            },
+        ),
+        ("png8", Format::Png { sixteen_bit: false }),
+        ("png16", Format::Png { sixteen_bit: true }),
+    ] {
+        settings.destination = root.join("lx").join(label);
+        settings.format = format;
+        let started = Instant::now();
+        let output = publish(
+            &frame,
+            &icc,
+            &settings,
+            &Metadata::default(),
+            source,
+            1,
+            &cancelled,
+        )?;
+        let encode = started.elapsed();
+        println!(
+            "{label} {:.3}s encode, {:.3}s render + encode, {}",
+            encode.as_secs_f64(),
+            (render_elapsed + encode).as_secs_f64(),
+            output.display()
+        );
+    }
+    settings.size = Size::LongEdge(2048);
+    settings.format = Format::Tiff {
+        depth: TiffDepth::Float,
+        compression: TiffCompression::None,
+    };
+    settings.destination = root.join("lx/tiff32-2048");
+    let started = Instant::now();
+    drop(frame);
+    let (frame, icc) = render_export(&engine, id, lx_grade::GradeV1::default(), &settings)?;
+    let output = publish(
+        &frame,
+        &icc,
+        &settings,
+        &Metadata::default(),
+        source,
+        1,
+        &cancelled,
+    )?;
+    println!(
+        "tiff32-2048 {:.3}s render + encode, {}",
+        started.elapsed().as_secs_f64(),
+        output.display()
+    );
+    Ok(())
+}

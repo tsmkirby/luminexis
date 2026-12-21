@@ -72,6 +72,7 @@ pub enum Req {
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
+    ExportFrame { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(ImageF32, Vec<u8>)>> },
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Before,
@@ -633,6 +634,18 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         let mut rgba = vec![0; img.w as usize * img.h as usize * 4];
                         encode_rgba8(&img, &lut, &mut rgba);
                         image::RgbaImage::from_raw(img.w, img.h, rgba).ok_or_else(|| "Invalid edited thumbnail".into())
+                    })();
+                    let _ = reply.send(result);
+                }
+                Req::ExportFrame { path, state, settings, reply } => {
+                    let result = (|| -> crate::export::Result<_> {
+                        if engine.is_none() { engine = Some(start_engine()?); }
+                        let eng = engine.as_ref().unwrap();
+                        let id = eng.load(path)?;
+                        let (mut applier, baseline) = Applier::prepare(eng, id)?;
+                        let state = state.as_deref().unwrap_or(&baseline);
+                        applier.apply(eng, id, state)?;
+                        crate::export::render_export(eng, id, state.live_grade(), &settings)
                     })();
                     let _ = reply.send(result);
                 }

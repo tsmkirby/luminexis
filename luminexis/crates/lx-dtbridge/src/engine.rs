@@ -74,6 +74,13 @@ pub enum RenderSize {
     Fit(u32, u32),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ExportSize {
+    Original,
+    Fit(u32, u32),
+    Scale(f64),
+}
+
 #[derive(Debug)]
 pub enum Error {
     Message(String),
@@ -154,6 +161,12 @@ enum Req {
         id: ImageId,
         size: RenderSize,
         filter: Option<String>,
+        reply: Sender<Result<ImageF32, Error>>,
+    },
+    Export {
+        id: ImageId,
+        size: ExportSize,
+        upscale: bool,
         reply: Sender<Result<ImageF32, Error>>,
     },
     PreviewOpen {
@@ -481,6 +494,21 @@ impl Engine {
         })
     }
 
+    /// Render with CPU demosaic and finalscale at its late export position.
+    pub fn render_export(
+        &self,
+        id: ImageId,
+        size: ExportSize,
+        upscale: bool,
+    ) -> Result<ImageF32, Error> {
+        self.call(|reply| Req::Export {
+            id,
+            size,
+            upscale,
+            reply,
+        })
+    }
+
     /// Enqueue an export in the same FIFO as parameter changes. The
     /// caller can continue independent GPU work while the singleton renders.
     pub fn enqueue_full(&self, id: ImageId) -> Result<Receiver<Result<ImageF32, Error>>, Error> {
@@ -634,6 +662,26 @@ fn dispatch(state: &mut State, req: Req) {
         } => {
             let result = panic::catch_unwind(AssertUnwindSafe(|| {
                 render_image(state, id.0, size, filter.as_deref())
+            }));
+            let _ = reply.send(flatten(result));
+        }
+        Req::Export { id, size, upscale, reply } => {
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                let (bounds, scale, capacity) = match size {
+                    ExportSize::Original => ((0, 0), 0.0, full_capacity(state, id.0)),
+                    ExportSize::Fit(w, h) if w > 0 && h > 0 => (
+                        (dim_i32(w)?, dim_i32(h)?),
+                        0.0,
+                        buf_floats(RenderSize::Fit(w, h))?.min(FULL_FLOATS),
+                    ),
+                    ExportSize::Scale(scale) if scale.is_finite() && scale > 0.0 => {
+                        ((0, 0), scale, full_capacity(state, id.0))
+                    }
+                    _ => return Err(Error::Message("Invalid export size".into())),
+                };
+                collect_render(capacity, |buf| {
+                    state.bridge.render_export(id.0, bounds, upscale, scale, buf)
+                })
             }));
             let _ = reply.send(flatten(result));
         }
@@ -945,14 +993,26 @@ fn render_image(
     // The shim copies the finished pipe into this buffer once, and the frame
     // then takes that allocation. A decoded preview gives a size hint for
     // large full exports. Rotation and other geometry can still need a retry.
-    let mut capacity = buf_floats(size)?;
-    if matches!(size, RenderSize::Full) {
-        if let Some(source) = state.bridge.preview_source_floats(id) {
-            capacity = capacity.max(source);
-        }
-    }
-    let mut buf = vec![0.0; capacity];
-    let rendered = match state.bridge.render_filter(id, max_w, max_h, filter, &mut buf) {
+    let capacity = match size {
+        RenderSize::Full => full_capacity(state, id),
+        _ => buf_floats(size)?,
+    };
+    collect_render(capacity, |buf| state.bridge.render_filter(id, max_w, max_h, filter, buf))
+}
+
+fn full_capacity(state: &State, id: i32) -> usize {
+    FULL_FLOATS.max(state.bridge.preview_source_floats(id).unwrap_or(0))
+}
+
+fn collect_render(
+    capacity: usize,
+    render: impl Fn(&mut [f32]) -> Result<(i32, i32), FfiError>,
+) -> Result<ImageF32, Error> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(capacity)
+        .map_err(|err| Error::Message(format!("Cannot allocate render buffer: {err}")))?;
+    buf.resize(capacity, 0.0);
+    let rendered = match render(&mut buf) {
         Ok(wh) => wh,
         Err(FfiError::TooSmall { floats, .. }) => {
             if floats <= buf.len() {
@@ -960,10 +1020,10 @@ fn render_image(
                     "render buffer was large enough but the shim still rejected it".into(),
                 ));
             }
+            buf.try_reserve_exact(floats - buf.len())
+                .map_err(|err| Error::Message(format!("Cannot grow render buffer: {err}")))?;
             buf.resize(floats, 0.0);
-            state
-                .bridge
-                .render_filter(id, max_w, max_h, filter, &mut buf)?
+            render(&mut buf)?
         }
         Err(other) => return Err(other.into()),
     };

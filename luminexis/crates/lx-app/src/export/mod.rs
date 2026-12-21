@@ -1,0 +1,99 @@
+//! Export settings and publication of already rendered, output-profile RGB pixels.
+
+mod encode;
+mod metadata;
+pub(crate) mod queue;
+mod render;
+mod settings;
+#[cfg(test)]
+mod tests;
+
+pub use metadata::Metadata;
+pub use render::{finish_linear_rec2020, render_export};
+pub use settings::*;
+
+use lx_core::ImageF32;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Encode into a private temporary file and publish atomically without replacing any path.
+/// The encoder never receives a source path or a writable handle to a source file.
+pub fn publish(
+    image: &ImageF32,
+    icc: &[u8],
+    settings: &Settings,
+    metadata: &Metadata,
+    source: &Path,
+    sequence: usize,
+    cancelled: &AtomicBool,
+) -> Result<PathBuf> {
+    check_cancelled(cancelled)?;
+    if settings.destination.as_os_str().is_empty()
+        || !(1..=u32::from(u16::MAX)).contains(&settings.ppi)
+    {
+        return Err("Choose a destination and a resolution from 1 to 65535 ppi".into());
+    }
+    let profile = lx_cms::Profile::from_bytes(icc)?;
+    profile.rgb_bytes()?;
+    let expected = (image.w as usize)
+        .checked_mul(image.h as usize)
+        .and_then(|n| n.checked_mul(4));
+    if image.w == 0 || image.h == 0 || image.channels != 4 || expected != Some(image.data.len()) {
+        return Err("Invalid RGBA export buffer".into());
+    }
+    let mut folder = settings.destination.clone();
+    if !settings.subfolder.is_empty() {
+        folder.push(settings::expand_name(
+            &settings.subfolder,
+            source,
+            metadata,
+            sequence,
+        )?);
+    }
+    let name = settings::expand_name(&settings.filename, source, metadata, sequence)?;
+    fs::create_dir_all(&folder)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".luminexis-export-")
+        .tempfile_in(&folder)?;
+    encode::write(
+        temporary.as_file_mut(),
+        image,
+        icc,
+        settings,
+        metadata,
+        cancelled,
+    )?;
+    temporary.as_file().sync_all()?;
+    for suffix in 0..100_000 {
+        check_cancelled(cancelled)?;
+        let stem = if suffix == 0 {
+            name.clone()
+        } else {
+            format!("{name}-{suffix}")
+        };
+        let path = folder.join(format!("{stem}.{}", settings.format.extension()));
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temporary = error.file
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Err("No free export filename".into())
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Export cancelled",
+        ));
+    }
+    Ok(())
+}

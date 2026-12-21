@@ -7,6 +7,7 @@ pub mod controller;
 pub mod display;
 pub mod edit;
 mod edit_storage;
+pub mod export;
 pub mod headless;
 mod instruments;
 pub mod photo;

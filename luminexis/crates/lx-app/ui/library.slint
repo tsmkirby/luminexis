@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { Pill, Card } from "shell.slint";
+import { ExportState } from "export.slint";
 
 export struct LibraryTile {
     index: int, x: float, y: float, count: int, stacked: bool,
@@ -140,6 +141,7 @@ export component LibrarySpace inherits Rectangle {
             HorizontalLayout {
                 spacing: 6px;
                 LibraryButton { label: "Develop"; key-label: "Enter"; activated => { LibraryState.open-photo(); } }
+                LibraryButton { label: "Export selection"; activated => { ExportState.open(1); } }
                 LibraryButton { label: LibraryState.expanded ? "Close deck" : "Open deck"; key-label: "Space"; enabled: LibraryState.deck-count > 1; activated => { LibraryState.key(" "); } }
             }
             HorizontalLayout {
@@ -173,6 +175,7 @@ export component LibrarySpace inherits Rectangle {
             Text { text: "Library Space"; width: 111px; color: Tokens.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
             LibraryButton { label: "Library"; selected: true; key-label: "F2"; }
             LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
+            LibraryButton { label: "Export filter"; activated => { ExportState.open(2); } }
             Rectangle { width: 14px; }
             for label[i] in ["Time river", "Color constellation", "Decision lanes", "Grid"]: LibraryButton {
                 label: label; key-label: i == 0 ? "R" : i == 1 ? "C" : i == 2 ? "L" : "G";

@@ -2,6 +2,7 @@
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
 mod harmony;
+mod export;
 mod loupe;
 pub(crate) mod library;
 mod photo_controls;
@@ -78,6 +79,7 @@ pub struct Controller {
     active_edit_key: Cell<Option<u64>>,
     edit_save_error: RefCell<Option<String>>,
     offscreen: bool,
+    export: RefCell<export::ExportController>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     inner: RefCell<Inner>,
@@ -270,6 +272,7 @@ impl Controller {
             active_edit_key: Cell::new(None),
             edit_save_error: RefCell::new(None),
             offscreen,
+            export: RefCell::new(export::ExportController::new(touch_sample_path.with_file_name("export.json"), worker.tx.clone())),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             inner: RefCell::new(Inner {
@@ -312,6 +315,7 @@ impl Controller {
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
         c.wire(ui);
+        c.wire_export(ui);
         c.wire_loupe(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
@@ -392,6 +396,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
         self.invalidate_harmony();
         self.update_fit();
@@ -958,6 +963,7 @@ impl Controller {
     pub fn pump(&self) -> bool {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
+        any |= self.pump_export();
         if self.is_loaded() { self.update_fit(); }
         if self.ui.upgrade().is_some_and(|ui| ui.get_split_active() || ui.get_before_view()) {
             self.request_before();

@@ -27,6 +27,17 @@ fn packed_plan(plan: &AxisPlan) -> Result<(Vec<u32>, u32), GpuError> {
 }
 
 impl GpuPipe {
+    /// Whether the standalone full-frame resize fits this device's storage bindings.
+    pub fn finalscale_fits(&self, input: Roi, output: Roi, channels: u32) -> bool {
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        [(input.width, input.height), (output.width, output.height), (output.width, input.height)]
+            .into_iter()
+            .all(|(width, height)| {
+                let bytes = u64::from(width.max(0) as u32) * u64::from(height.max(0) as u32);
+                bytes.checked_mul(u64::from(channels) * 4).is_some_and(|bytes| bytes <= limit)
+            })
+    }
+
     pub fn eval_finalscale(
         &mut self,
         input: &[f32],

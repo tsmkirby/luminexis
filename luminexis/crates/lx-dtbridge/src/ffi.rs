@@ -32,6 +32,8 @@ type SetEnabledFn = unsafe extern "C" fn(i32, *const c_char, i32) -> i32;
 type RenderFn = unsafe extern "C" fn(i32, i32, i32, *mut f32, usize, *mut i32, *mut i32) -> i32;
 type RenderFilterFn =
     unsafe extern "C" fn(i32, i32, i32, *const c_char, *mut f32, usize, *mut i32, *mut i32) -> i32;
+type RenderExportFn =
+    unsafe extern "C" fn(i32, i32, i32, i32, f64, *mut f32, usize, *mut i32, *mut i32) -> i32;
 type AddModuleFn = unsafe extern "C" fn(i32, *const c_char) -> i32;
 type PreviewOpenFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
 type PreviewRenderFn = unsafe extern "C" fn(i32, *mut f32, usize, *mut i32, *mut i32, i64) -> i32;
@@ -93,6 +95,7 @@ pub(crate) struct Bridge {
     get_param: GetParamFn,
     set_enabled: SetEnabledFn,
     render_filter: RenderFilterFn,
+    render_export: Option<RenderExportFn>,
     history: HistoryFn,
     add_module: AddModuleFn,
     preview_open: PreviewOpenFn,
@@ -198,6 +201,7 @@ impl Bridge {
             let set_enabled = symbol(module, "dtb_set_enabled")?;
             let render = symbol::<RenderFn>(module, "dtb_render")?;
             let render_filter = symbol(module, "dtb_render_filter")?;
+            let render_export = symbol(module, "dtb_render_export").ok();
             let history = symbol(module, "dtb_history")?;
             let add_module = symbol(module, "dtb_add_module")?;
             let preview_open = symbol(module, "dtb_preview_open")?;
@@ -221,6 +225,7 @@ impl Bridge {
                 get_param,
                 set_enabled,
                 render_filter,
+                render_export,
                 history,
                 add_module,
                 preview_open,
@@ -358,6 +363,37 @@ impl Bridge {
         };
         if rc != 0 {
             return Err(self.fail("dtb_render", rc));
+        }
+        Ok((w, h))
+    }
+
+    pub(crate) fn render_export(
+        &self,
+        id: i32,
+        bounds: (i32, i32),
+        upscale: bool,
+        scale: f64,
+        buf: &mut [f32],
+    ) -> Result<(i32, i32), FfiError> {
+        let render = self.render_export.ok_or_else(|| {
+            FfiError::Msg("The darktable runtime needs an updated dtbridge.dll for export".into())
+        })?;
+        let (mut w, mut h) = (0, 0);
+        let rc = unsafe {
+            render(
+                id,
+                bounds.0,
+                bounds.1,
+                i32::from(upscale),
+                scale,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(buf),
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc != 0 {
+            return Err(self.fail("dtb_render_export", rc));
         }
         Ok((w, h))
     }

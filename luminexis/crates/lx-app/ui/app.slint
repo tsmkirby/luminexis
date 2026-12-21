@@ -1,11 +1,13 @@
 import { NavigatorMap } from "navigator.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
+import { ExportSpace, ExportState, ExportRow } from "export.slint";
+export { ExportState, ExportRow }
 import "fonts/InstrumentSans.ttf";
 import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 import { Pill, StagePills, Card, Chevron, Disclosure, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
 export { GradeHandle, BandDot, RiverNode, RollPhoto }
 
@@ -113,8 +115,10 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: root.export-mode ? "LUMINEXIS - Export" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
+    in-out property <bool> export-mode;
+    changed export-mode => { Palette.color-scheme = root.export-mode ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     preferred-width: 1920px;
     preferred-height: 1080px;
@@ -674,6 +678,15 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(e) => {
+            if (root.export-mode) {
+                if (e.text == Key.Escape) { ExportState.close(root.library-mode ? 0 : 1); return accept; }
+                return reject;
+            }
+            if (e.modifiers.control && e.modifiers.shift && (e.text == "e" || e.text == "E" || e.text == "\u{5}")) {
+                if (e.modifiers.alt) { ExportState.quick-export(root.library-mode ? 1 : 0); }
+                else { ExportState.open(root.library-mode ? 1 : 0); }
+                return accept;
+            }
             if (root.library-mode && LibraryState.delete-open) {
                 if (e.text == Key.Escape || e.text == Key.Return) { LibraryState.delete-cancel(); return accept; }
                 return reject;
@@ -825,6 +838,7 @@ export component MainWindow inherits Window {
                     width: tab.preferred-width + 12px;
                     tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; accessible-role: button; accessible-label: label; }
                     if n == 0: TouchArea { clicked => { root.toggle-library(); } }
+                    if n == 3: TouchArea { clicked => { ExportState.open(0); } }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -1623,6 +1637,7 @@ export component MainWindow inherits Window {
             }
         }
         if root.library-mode: LibrarySpace { x: 0px; y: 0px; width: root.width; height: root.height; z: 100; }
+        if root.export-mode: ExportSpace { x: 0px; y: 0px; width: root.width; height: root.height; z: 110; }
     }
 
     if root.settings-open && !root.library-mode: Rectangle {

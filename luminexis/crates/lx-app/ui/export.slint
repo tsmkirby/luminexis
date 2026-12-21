@@ -1,0 +1,202 @@
+import { ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { Pill } from "shell.slint";
+
+export struct ExportRow { id: int, name: string, status: string, progress: float, active: bool }
+
+export global ExportState {
+    in-out property <[ExportRow]> rows;
+    in-out property <[string]> presets;
+    in-out property <string> destination;
+    in-out property <string> filename: "{original}";
+    in-out property <string> subfolder;
+    in-out property <string> quality: "95";
+    in-out property <string> ppi: "300";
+    in-out property <string> size-value: "2048";
+    in-out property <string> size-height: "2048";
+    in-out property <string> custom-icc;
+    in-out property <string> preset-name;
+    in-out property <string> creator;
+    in-out property <string> copyright;
+    in-out property <string> contact;
+    in-out property <string> summary;
+    in-out property <string> example;
+    in-out property <string> source-label;
+    in-out property <string> message;
+    in-out property <int> format;
+    in-out property <int> compression: 1;
+    in-out property <int> profile;
+    in-out property <int> intent;
+    in-out property <int> size;
+    in-out property <int> medium;
+    in-out property <int> strength: 1;
+    in-out property <int> metadata;
+    in-out property <bool> dont-enlarge: true;
+    in-out property <bool> strip-gps;
+    in-out property <bool> strip-people;
+    in-out property <bool> open-folder;
+    in-out property <bool> add-to-library;
+    in-out property <bool> has-source;
+    in-out property <bool> has-jobs;
+    callback open(int);
+    callback quick-export(int);
+    callback enqueue(bool);
+    callback cancel(int);
+    callback preset(int);
+    callback save-preset();
+    callback refresh();
+    callback close(int);
+}
+
+component Caption inherits Text {
+    color: Tokens.text-dim; font-size: 12px;
+}
+
+component SectionTitle inherits Text {
+    color: Tokens.text; font-size: 16px; font-weight: 600;
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: 5px; alignment: start; vertical-stretch: 0;
+    Caption { text: root.label; }
+    @children
+}
+
+export component ExportSpace inherits Rectangle {
+    background: Tokens.bg-app;
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 50px; background: Tokens.bg-bar;
+            HorizontalLayout {
+                padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 10px; spacing: 12px;
+                Text { text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; width: 132px; }
+                Pill { label: "Library"; activated => { ExportState.close(0); } }
+                Pill { label: "Develop"; activated => { ExportState.close(1); } }
+                Pill { label: "Export"; selected: true; }
+                Rectangle { horizontal-stretch: 1; }
+                Caption { text: ExportState.source-label; vertical-alignment: center; }
+            }
+        }
+        HorizontalLayout {
+            padding: 24px; spacing: 24px;
+            Rectangle {
+                min-width: 390px; horizontal-stretch: 2; background: Tokens.bg-panel; border-radius: 10px; border-width: 1px; border-color: Tokens.border;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 20px; spacing: 14px; alignment: start;
+                        SectionTitle { text: "Export settings"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Preset"; ComboBox { model: ExportState.presets; selected => { ExportState.preset(self.current-index); } } }
+                            Field { label: "User preset name"; LineEdit { text <=> ExportState.preset-name; accepted => { ExportState.save-preset(); } } }
+                            Pill { label: "Save preset"; activated => { ExportState.save-preset(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Format"; ComboBox { model: ["JPEG", "TIFF 8-bit", "TIFF 16-bit", "TIFF 32-bit float", "PNG 8-bit", "PNG 16-bit"]; current-index <=> ExportState.format; selected => { ExportState.refresh(); } } }
+                            if ExportState.format == 0: Field { label: "Quality"; LineEdit { text <=> ExportState.quality; edited => { ExportState.refresh(); } } }
+                            if ExportState.format >= 1 && ExportState.format <= 3: Field { label: "Compression"; ComboBox { model: ["None", "Deflate", "LZW"]; current-index <=> ExportState.compression; } }
+                            Field { label: "Resolution (ppi)"; LineEdit { text <=> ExportState.ppi; } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Output profile"; ComboBox { model: ["sRGB", "Display P3", "Adobe RGB", "Linear Rec.2020", "Linear ProPhoto RGB", "Custom ICC"]; current-index <=> ExportState.profile; selected => { ExportState.refresh(); } } }
+                            Field { label: "Rendering intent"; ComboBox { model: ["Perceptual", "Relative colorimetric", "Saturation", "Absolute colorimetric"]; current-index <=> ExportState.intent; } }
+                        }
+                        if ExportState.profile == 5: Field { label: "ICC file path"; LineEdit { text <=> ExportState.custom-icc; } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Size"; ComboBox { model: ["Original", "Long edge", "Short edge", "Fit width × height", "Megapixels", "Percentage"]; current-index <=> ExportState.size; selected => { ExportState.refresh(); } } }
+                            if ExportState.size > 0: Field { label: ExportState.size == 3 ? "Width" : "Value"; LineEdit { text <=> ExportState.size-value; edited => { ExportState.refresh(); } } }
+                            if ExportState.size == 3: Field { label: "Height"; LineEdit { text <=> ExportState.size-height; edited => { ExportState.refresh(); } } }
+                            CheckBox { text: "Don't enlarge"; checked <=> ExportState.dont-enlarge; toggled => { ExportState.refresh(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Output sharpening"; ComboBox { model: ["Off", "Screen", "Matte paper", "Glossy paper"]; current-index <=> ExportState.medium; } }
+                            if ExportState.medium > 0: Field { label: "Amount"; ComboBox { model: ["Low", "Standard", "High"]; current-index <=> ExportState.strength; } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Metadata"; ComboBox { model: ["All available", "Copyright and contact", "None"]; current-index <=> ExportState.metadata; } }
+                            CheckBox { text: "Strip GPS"; checked <=> ExportState.strip-gps; }
+                            CheckBox { text: "Strip people"; checked <=> ExportState.strip-people; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Creator"; LineEdit { text <=> ExportState.creator; } }
+                            Field { label: "Copyright"; LineEdit { text <=> ExportState.copyright; } }
+                            Field { label: "Contact email"; LineEdit { text <=> ExportState.contact; } }
+                        }
+                        Field { label: "Destination folder"; LineEdit { text <=> ExportState.destination; } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Filename template"; LineEdit { text <=> ExportState.filename; edited => { ExportState.refresh(); } } }
+                            Field { label: "Subfolder template"; LineEdit { text <=> ExportState.subfolder; edited => { ExportState.refresh(); } } }
+                        }
+                        Caption { text: "{original}   {date}   {time}   {sequence}   {rating}   {camera}"; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            CheckBox { text: "Open folder when done"; checked <=> ExportState.open-folder; }
+                            CheckBox { text: "Add exports to the Library"; checked <=> ExportState.add-to-library; }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                min-width: 300px; horizontal-stretch: 1; spacing: 16px;
+                Rectangle {
+                    background: Tokens.bg-panel; border-radius: 10px; border-width: 1px; border-color: Tokens.border;
+                    VerticalLayout {
+                        padding: 20px; spacing: 12px;
+                        SectionTitle { text: "Output summary"; }
+                        Text { text: ExportState.summary; color: Tokens.text; wrap: word-wrap; }
+                        Caption { text: ExportState.example; wrap: word-wrap; }
+                        if ExportState.message != "": Text { text: ExportState.message; color: Tokens.advice; wrap: word-wrap; }
+                        Pill { label: "Add to queue"; selected: true; enabled: ExportState.has-source; activated => { ExportState.enqueue(false); } }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1; background: Tokens.bg-panel; border-radius: 10px; border-width: 1px; border-color: Tokens.border;
+                    VerticalLayout {
+                        padding: 20px; spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionTitle { text: "Export queue"; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Pill { label: "Cancel all"; enabled: ExportState.has-jobs; activated => { ExportState.cancel(-1); } }
+                        }
+                        if ExportState.rows.length == 0: Caption { text: "Queued photos appear here."; }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                for row in ExportState.rows: Rectangle {
+                                    height: 69px; border-color: Tokens.border; border-width: 1px; border-radius: 5px;
+                                    VerticalLayout {
+                                        padding: 9px; spacing: 5px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                Text { text: row.name; color: Tokens.text; overflow: elide; }
+                                                Caption { text: row.status; overflow: elide; }
+                                            }
+                                            if row.active: Pill { label: "Cancel"; activated => { ExportState.cancel(row.id); } }
+                                        }
+                                        Rectangle {
+                                            height: 3px; background: Tokens.bg-input;
+                                            Rectangle { width: parent.width * row.progress; height: parent.height; background: Tokens.focus; }
+                                        }
+                                    }
+                                }
+                                spacing: 8px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
