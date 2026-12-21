@@ -196,7 +196,7 @@ impl Lossless {
     }
 }
 
-fn predictor(method: usize, left: u16, above: u16, diagonal: u16) -> u16 {
+pub(crate) fn predictor(method: usize, left: u16, above: u16, diagonal: u16) -> u16 {
     let a = i32::from(left);
     let b = i32::from(above);
     let c = i32::from(diagonal);

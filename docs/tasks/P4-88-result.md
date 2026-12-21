@@ -50,10 +50,20 @@
 - Re-ran the RawSpeed DNG gate. **20/20 corpus comparisons, 24 synthetic lossy DNGs and one OpcodeList2 fixture passed.** The RAW preview gate matched all **201** outputs from 67 previews.
 - Verified **113 coefficient files** on the final build and reran the **9,894** full-size pixel comparisons across default, forced SSE2 and forced scalar DLL dispatch during the continuation. The RGB565, one-pass and two-pass palettes, external palettes, scanline, buffered, raw component, unknown color, lossless, scaling and 8-to-12-bit regression matrices passed. All six Rust tests and Clippy passed.
 
+## Encoder-first continuation
+
+- Added safe `encode_rgb` and `encode` entry points for packed 8-bit inputs. The compressor writes sequential and progressive DCT JPEG with ISLOW, IFAST or FLOAT, standard or optimized Huffman coding, or arithmetic coding with configurable conditioning. It accepts standard and custom quantization tables, both force-baseline settings, caller-selected integral sampling factors, smoothing, restart intervals, and default or custom progressive scan scripts. The Export entry point accepts JFIF settings, Adobe emission control, ordered APP and COM payloads, and an ICC profile that is split into APP2 markers.
+- Added predictive Huffman compression for 2- to 16-bit samples, predictors 1 through 7, point transforms and whole-row restart intervals. The Rust crate remains dependency-free. The DLL is invoked only by the test driver.
+- **3,457 generated cases matched byte-for-byte in each DLL mode**, default dispatch and forced SSE2. The harness feeds the same packed sample buffer to both encoders and compares the entire files. It covers all qualities 1 through 100 with both force-baseline settings and all three FDCT methods, custom tables, all 1,046 legal integral sampling layouts for one, three, or four components, RGB extensions and grayscale/CMYK/YCCK, several content patterns, odd and one-pixel dimensions, progressive refinement, arithmetic conditioning, lossless prediction, and ICC chunk boundaries. Regression cases exercise incomplete bottom MCU rows and Huffman symbols that cross the bit accumulator's byte boundary.
+- **201 encodes from 67 decoded RAW previews matched byte-for-byte** under the default DLL dispatch. Each preview supplied the same packed RGB bytes to both encoders for quality-85 4:2:0 baseline, quality-95 optimized 4:4:4 sequential, and quality-95 4:2:0 progressive output.
+- Added an SSE2 ISLOW and integer quantization path, an SSSE3 RGB-to-YCbCr path, and batched Huffman output. On a 1537x1025 generated RGB image with quality 85, 4:2:0 and standard Huffman tables, the median of three 50-iteration runs was **16.841 ms Rust vs 6.110 ms DLL**, with identical 1,197,296-byte JPEGs. The first implementation took 26.343 ms Rust. Timings use memory input and output and exclude fixture I/O. Encoder speed parity remains open.
+- Nine Rust tests and Clippy passed. The decoder coefficient matrix also matched all 113 files. RawSpeed verification passed **20/20 corpus outputs**, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture**.
+
 ## Remaining gates
 
 - Phase 1 needs MCU-level input suspension and output before the current scan completes, full error and warning parity, and speed parity across the DLL dispatch matrix. The Rust path shares color and upsampling arithmetic across merged and separate oracle cases. It still needs matching specialized kernels and performance coverage.
-- Phases 2 and 3 remain open. The DLL fixture generator exercises compression features for testing; there is no Rust encoder, JPEG transform or TurboJPEG API yet.
+- Compression still needs broader parity coverage, the 12-bit lossy DCT encoder and remaining compressor API coverage, including raw component input and multi-scan sequential scripts. Encoder speed remains above the DLL on the tested Export workload.
+- Lossless transforms and TurboJPEG remain open.
 - A live pixel test held `ports/lx-jpeg/target/release/examples/pixels.exe` open during one Cargo rebuild. The build succeeded after that process exited. The GCC subprocess initially failed silently with UCRT64 missing from PATH; the oracle build script now scopes UCRT64 PATH and temporary-directory settings to the compiler invocation.
 
 ## Reproduce
@@ -67,9 +77,13 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml
 cargo clippy --offline --all-targets --manifest-path ports/lx-jpeg/Cargo.toml -- -D warnings
 cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --dll-sse2
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --bench 50
 $fixtureDir = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1/testimages'
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/compare.py --pixels --scaling --lossless --rgb565 --one-pass --two-pass --external-palette --scanlines --buffered --raw --unknown "$fixtureDir/testimgari.jpg" "$fixtureDir/testimgint.jpg" "$fixtureDir/monkey12.jpg"
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/corpus.py C:/Dev/LUMINEXIS_data/corpus/rawspeed
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --previews
 & C:/msys64/ucrt64/bin/python.exe ports/lx-jpeg/oracle/damaged.py
 & ports/lx-rawspeed/oracle/build-archive.ps1
 cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml

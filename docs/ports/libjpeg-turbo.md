@@ -2,6 +2,40 @@
 
 Source is libjpeg-turbo 3.2.1 with the MSYS2 3.2.1-1 header and libmng compatibility patches. The recipe sets `WITH_JPEG8=ON`. The reference is darktable 5.6.2's shipped `libjpeg-8.dll` (SHA-256 `22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605`). The Rust crate carries upstream attribution and licenses.
 
+## Rust encoder entry points
+
+`encode_rgb` takes a contiguous, top-to-bottom 8-bit RGB buffer. Its length must be exactly `width * height * 3`, with no row padding. It returns the complete JPEG as a `Vec<u8>`. Match the Export settings to the reference compression parameters, including sampling, quality, restart, scan script, and metadata order.
+
+```rust
+use lx_jpeg::{encode_rgb, EncodeOptions, Marker};
+
+let markers = [
+    Marker { code: 0xe1, payload: exif_app1 },
+    Marker { code: 0xfe, payload: b"Exported by LUMINEXIS" },
+];
+let options = EncodeOptions {
+    quality: 90,
+    markers: &markers,
+    icc_profile,
+    ..EncodeOptions::default()
+};
+let jpeg = encode_rgb(rgb, width, height, &options)?;
+```
+
+An APP1 payload includes the caller's identifier, such as `Exif\0\0` for EXIF, followed by the caller's metadata bytes. The encoder writes automatic JFIF or Adobe headers first, then `markers` in slice order, then the ICC profile as APP2 chunks. Use `jfif` to set JFIF density or suppress APP0 and `adobe` to override APP14 emission. To choose a different ICC marker position, supply the APP2 chunks directly in `markers`.
+
+- The default RGB path uses quality 75, ISLOW, 4:2:0 YCbCr, standard Huffman tables, and baseline-clamped quantizers. Set `force_baseline` to match the DLL call. `quality_scale` implements the IJG quality curve, and `scale_quantization_table` applies a linear scale to a natural-order table. `quantization_tables` and `quantization_selectors` supply final table values and per-component selectors.
+- `encode` accepts alternate packed channel orders and compatible grayscale, YCbCr, RGB, CMYK, and YCCK conversions. `sampling` supplies horizontal and vertical factors per JPEG component. The port supports the DLL's integral downsampling ratios and component-count and MCU-size limits.
+- `optimize_huffman` enables an optimized table pass for sequential DCT output. `progression` accepts the default script or a custom component and coefficient schedule. Progressive Huffman uses optimized tables per scan. `arithmetic` selects standard or caller-defined conditioning thresholds for sequential and progressive DCT output.
+- `encode_lossless` takes packed `u8` or `u16` samples, a precision from 2 to 16 bits, a predictor from 1 to 7, and a point transform. It uses the input layout to select the stored color space and applies the metadata and restart fields of `EncodeOptions`. Restart intervals must span whole sample rows.
+- On x86-64, the encoder uses SSE2 for 8-bit ISLOW and SSSE3 for packed RGB-to-YCbCr. Its IFAST and FLOAT transforms match the pinned DLL's dispatched arithmetic. The encoder holds complete input planes and coefficient planes. Benchmarks and current parity limits are in [P4-88-result.md](../tasks/P4-88-result.md).
+
+## Encoder source map
+
+- `jcparam.c`, `jcmaster.c`, and `jcmarker.c` define defaults, scripts, scan geometry and marker order. `jccolor.c`, `jcprepct.c`, `jcsample.c`, and `jccoefct.c` define color conversion, row padding, downsampling and dummy blocks.
+- `jcdctmgr.c` prepares quantization divisors. `jfdctint.c`, `jfdctfst.c`, `jfdctflt.c`, and the x86 SIMD kernels define the forward transforms and rounding.
+- `jchuff.c`, `jstdhuff.c`, `jcphuff.c`, and `jcarith.c` define the DCT entropy writers. `jclossls.c` and `jclhuff.c` define predictive differencing and entropy output.
+
 ## Decoder source map
 
 - `jdapimin.c` and `jdapistd.c` control header parsing and scanline APIs. `jdmarker.c` consumes SOF, SOS, DQT, DHT, DRI, DAC, APP/COM and restart markers. `jdinput.c` sets up scan geometry.

@@ -9,8 +9,8 @@ use crate::{
 };
 
 mod arithmetic;
-mod lossless;
-mod probability;
+pub(crate) mod lossless;
+pub(crate) mod probability;
 pub(crate) mod smoothing;
 
 #[derive(Default)]

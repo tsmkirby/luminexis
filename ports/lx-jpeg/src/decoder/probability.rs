@@ -4,7 +4,7 @@
 // See LICENSE.md and README.ijg.
 
 // Qe, next LPS state (with MPS swap bit), next MPS state.
-pub(super) const STATES: [(u32, u8, u8); 114] = [
+pub(crate) const STATES: [(u32, u8, u8); 114] = [
     (0x5a1d, 129, 1),
     (0x2586, 14, 2),
     (0x1114, 16, 3),

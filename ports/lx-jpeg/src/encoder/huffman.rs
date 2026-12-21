@@ -1,0 +1,332 @@
+// Canonical codes and optimal table construction from jchuff.c.
+mod standard;
+
+use crate::{marker::ZIGZAG, Block, Error, ErrorKind};
+
+use super::{error, visit_mcu, Component, Stream, COMPONENT_INDICES};
+
+pub(super) struct Table {
+    counts: [u8; 16],
+    symbols: Vec<u8>,
+}
+
+impl Table {
+    fn standard(index: usize) -> Self {
+        let (counts, symbols) = standard::TABLES[index];
+        Self {
+            counts,
+            symbols: symbols.to_vec(),
+        }
+    }
+
+    pub(super) fn optimal(mut frequencies: [u64; 257]) -> Self {
+        frequencies[256] = 1;
+        let mut lengths = [0u8; 257];
+        let mut next = [None; 257];
+        loop {
+            // For equal frequencies, merge the larger symbol number first.
+            let mut smallest = None;
+            let mut second = None;
+            for (symbol, &frequency) in frequencies.iter().enumerate() {
+                if frequency == 0 {
+                    continue;
+                }
+                if smallest.is_none_or(|index| frequency <= frequencies[index]) {
+                    second = smallest;
+                    smallest = Some(symbol);
+                } else if second.is_none_or(|index| frequency <= frequencies[index]) {
+                    second = Some(symbol);
+                }
+            }
+            let (Some(mut a), Some(mut b)) = (smallest, second) else {
+                break;
+            };
+            frequencies[a] += frequencies[b];
+            frequencies[b] = 0;
+            lengths[a] += 1;
+            while let Some(index) = next[a] {
+                a = index;
+                lengths[a] += 1;
+            }
+            next[a] = Some(b);
+            lengths[b] += 1;
+            while let Some(index) = next[b] {
+                b = index;
+                lengths[b] += 1;
+            }
+        }
+
+        let mut counts = [0u16; 257];
+        let mut symbols = Vec::with_capacity(256);
+        for (symbol, &length) in lengths.iter().enumerate() {
+            if length != 0 {
+                counts[usize::from(length)] += 1;
+                if symbol != 256 {
+                    symbols.push(symbol as u8);
+                }
+            }
+        }
+        symbols.sort_by_key(|&symbol| lengths[usize::from(symbol)]);
+
+        // Replace oversize codes with pairs of codes at shorter lengths.
+        for length in (17..counts.len()).rev() {
+            while counts[length] > 0 {
+                let prefix = (1..length - 1).rfind(|&i| counts[i] > 0).unwrap();
+                counts[length] -= 2;
+                counts[length - 1] += 1;
+                counts[prefix] -= 1;
+                counts[prefix + 1] += 2;
+            }
+        }
+        // Remove the count assigned to the pseudo-symbol.
+        let last = (1..=16).rfind(|&i| counts[i] > 0).unwrap();
+        counts[last] -= 1;
+        Self {
+            counts: std::array::from_fn(|i| counts[i + 1] as u8),
+            symbols,
+        }
+    }
+
+    pub(super) fn codes(&self) -> [(u16, u8); 256] {
+        let mut result = [(0, 0); 256];
+        let mut symbols = self.symbols.iter();
+        let mut code = 0u32;
+        for (i, &count) in self.counts.iter().enumerate() {
+            for _ in 0..count {
+                result[usize::from(*symbols.next().unwrap())] = (code as u16, (i + 1) as u8);
+                code += 1;
+            }
+            code <<= 1;
+        }
+        result
+    }
+
+    pub(super) fn write(&self, output: &mut Stream, index: usize) {
+        let mut header = [0; 17];
+        header[0] = (((index & 1) << 4) | (index >> 1)) as u8;
+        header[1..].copy_from_slice(&self.counts);
+        output.segment_parts(0xc4, &header, &self.symbols);
+    }
+}
+
+pub(super) struct Bits<'a> {
+    output: &'a mut Vec<u8>,
+    buffer: u64,
+    count: u8,
+}
+
+impl<'a> Bits<'a> {
+    pub(super) fn new(output: &'a mut Stream) -> Self {
+        Self {
+            output: &mut output.0,
+            buffer: 0,
+            count: 0,
+        }
+    }
+
+    pub(super) fn put(&mut self, value: u32, count: u8) {
+        self.buffer = (self.buffer << count) | u64::from(value);
+        self.count += count;
+        if self.count >= 32 {
+            self.emit_bytes();
+        }
+    }
+
+    fn emit_bytes(&mut self) {
+        let length = usize::from(self.count / 8);
+        let bytes = (self.buffer << (64 - self.count)).to_be_bytes();
+        self.count %= 8;
+        let bytes = &bytes[..length];
+        if bytes.contains(&0xff) {
+            for &byte in bytes {
+                self.output.push(byte);
+                if byte == 0xff {
+                    self.output.push(0);
+                }
+            }
+        } else {
+            self.output.extend_from_slice(bytes);
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        let extra = self.count % 8;
+        if extra != 0 {
+            let pad = 8 - extra;
+            self.put((1 << pad) - 1, pad);
+        }
+        if self.count != 0 {
+            self.emit_bytes();
+        }
+    }
+    pub(super) fn restart(&mut self, index: u8) {
+        self.flush();
+        self.output.extend_from_slice(&[0xff, 0xd0 | index]);
+    }
+}
+
+enum Event {
+    Symbol {
+        table: usize,
+        code: u8,
+        value: u32,
+        bits: u8,
+    },
+    Restart(u8),
+}
+
+pub(super) fn sequential(
+    output: &mut Stream,
+    components: &[Component],
+    columns: usize,
+    rows: usize,
+    restart: u16,
+    optimize: bool,
+) -> Result<(), Error> {
+    let mut frequencies = [[0; 257]; 4];
+    let chroma = components.iter().any(|c| c.huffman == 1);
+    let table_count = if chroma { 4 } else { 2 };
+    if optimize {
+        sequential_events(components, columns, rows, restart, |event| {
+            if let Event::Symbol { table, code, .. } = event {
+                frequencies[table][usize::from(code)] += 1;
+            }
+            Ok(())
+        })?;
+    }
+    let mut codes = [[(0, 0); 256]; 4];
+    for i in 0..table_count {
+        let table = if optimize {
+            Table::optimal(frequencies[i])
+        } else {
+            Table::standard(i)
+        };
+        table.write(output, i);
+        codes[i] = table.codes();
+    }
+    if restart > 0 {
+        output.segment(0xdd, &restart.to_be_bytes());
+    }
+    let mut data = vec![components.len() as u8];
+    for component in components {
+        data.extend_from_slice(&[component.id, (component.huffman * 0x11) as u8]);
+    }
+    data.extend_from_slice(&[0, 63, 0]);
+    output.segment(0xda, &data);
+
+    let mut writer = Bits::new(output);
+    sequential_events(components, columns, rows, restart, |event| {
+        match event {
+            Event::Symbol {
+                table,
+                code,
+                value,
+                bits,
+            } => {
+                let (code, size) = codes[table][usize::from(code)];
+                if size == 0 {
+                    return Err(error(ErrorKind::InvalidHuffmanCode));
+                }
+                writer.put((u32::from(code) << bits) | value, size + bits);
+            }
+            Event::Restart(index) => writer.restart(index),
+        }
+        Ok(())
+    })?;
+    writer.flush();
+    Ok(())
+}
+
+fn sequential_events(
+    components: &[Component],
+    columns: usize,
+    rows: usize,
+    interval: u16,
+    mut visit: impl FnMut(Event) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut dc = [0i16; 4];
+    let mut remaining = interval;
+    let mut number = 0;
+    for my in 0..rows {
+        for mx in 0..columns {
+            if interval != 0 && remaining == 0 {
+                visit(Event::Restart(number))?;
+                number = (number + 1) & 7;
+                dc = [0; 4];
+                remaining = interval;
+            }
+            remaining = remaining.saturating_sub(1);
+            visit_mcu(
+                components,
+                &COMPONENT_INDICES[..components.len()],
+                mx,
+                my,
+                |ci, block| {
+                    block_events(block, &mut dc[ci], components[ci].huffman * 2, &mut visit)
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn amplitude(value: i32) -> (u32, u8) {
+    let size = (32 - value.unsigned_abs().leading_zeros()) as u8;
+    let bits = (value - i32::from(value < 0)) as u32 & ((1 << size) - 1);
+    (bits, size)
+}
+
+fn block_events(
+    block: &Block,
+    last_dc: &mut i16,
+    table: usize,
+    visit: &mut impl FnMut(Event) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (value, bits) = amplitude(i32::from(block[0]) - i32::from(*last_dc));
+    *last_dc = block[0];
+    visit(Event::Symbol {
+        table,
+        code: bits,
+        value,
+        bits,
+    })?;
+
+    let table = table + 1;
+    let mut run = 0;
+    for &position in &ZIGZAG[1..] {
+        let coefficient = block[position];
+        if coefficient == 0 {
+            run += 1;
+        } else {
+            while run >= 16 {
+                visit(Event::Symbol {
+                    table,
+                    code: 0xf0,
+                    value: 0,
+                    bits: 0,
+                })?;
+                run -= 16;
+            }
+            let (value, bits) = amplitude(i32::from(coefficient));
+            if bits > 10 {
+                return Err(error(ErrorKind::InvalidHuffmanCode));
+            }
+            visit(Event::Symbol {
+                table,
+                code: (run << 4) | bits,
+                value,
+                bits,
+            })?;
+            run = 0;
+        }
+    }
+    if run != 0 {
+        visit(Event::Symbol {
+            table,
+            code: 0,
+            value: 0,
+            bits: 0,
+        })?;
+    }
+    Ok(())
+}

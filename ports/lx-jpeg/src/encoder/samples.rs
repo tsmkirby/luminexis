@@ -1,0 +1,264 @@
+// Color conversion, edge extension, and downsampling from jccolor.c and jcsample.c.
+use crate::{Block, ColorSpace, Error, ErrorKind};
+
+#[cfg(target_arch = "x86_64")]
+mod ssse3;
+
+use super::{error, fdct::Transform};
+
+pub(super) struct Converter {
+    channels: usize,
+    operation: Operation,
+}
+
+enum Operation {
+    Copy(usize),
+    Rgb([usize; 4]),
+    Luma([usize; 4]),
+    Ycc([usize; 4]),
+    Ycck,
+}
+
+impl Converter {
+    pub(super) fn new(input: ColorSpace, jpeg: ColorSpace) -> Result<Self, Error> {
+        use ColorSpace::{Cmyk, Gray, Rgb, YCbCr, Ycck};
+        let (channels, operation) = if let Some((order, channels)) = input.rgb_input_layout() {
+            let operation = match jpeg {
+                Rgb => Operation::Rgb(order),
+                Gray => Operation::Luma(order),
+                YCbCr => Operation::Ycc(order),
+                _ => return Err(error(ErrorKind::UnsupportedColorConversion)),
+            };
+            (channels, operation)
+        } else {
+            match (input, jpeg) {
+                (Gray, Gray) => (1, Operation::Copy(1)),
+                (YCbCr, Gray) => (3, Operation::Copy(1)),
+                (YCbCr, YCbCr) => (3, Operation::Copy(3)),
+                (Cmyk, Cmyk) | (Ycck, Ycck) => (4, Operation::Copy(4)),
+                (Cmyk, Ycck) => (4, Operation::Ycck),
+                _ => return Err(error(ErrorKind::UnsupportedColorConversion)),
+            }
+        };
+        Ok(Self {
+            channels,
+            operation,
+        })
+    }
+
+    pub(super) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub(super) fn planes(
+        &self,
+        pixels: &[u8],
+        count: usize,
+        components: usize,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut planes = Vec::with_capacity(components);
+        for _ in 0..components {
+            let mut plane = Vec::new();
+            plane
+                .try_reserve_exact(count)
+                .map_err(|_| error(ErrorKind::ResourceLimit))?;
+            planes.push(plane);
+        }
+        match self.operation {
+            Operation::Copy(channels) => {
+                for pixel in pixels.chunks_exact(self.channels) {
+                    for (plane, &value) in planes.iter_mut().zip(&pixel[..channels]) {
+                        plane.push(value);
+                    }
+                }
+            }
+            Operation::Rgb(order) => {
+                for pixel in pixels.chunks_exact(self.channels) {
+                    for (plane, channel) in planes.iter_mut().zip(order) {
+                        plane.push(pixel[channel]);
+                    }
+                }
+            }
+            Operation::Luma(order) => {
+                for pixel in pixels.chunks_exact(self.channels) {
+                    planes[0].push(luma(pixel[order[0]], pixel[order[1]], pixel[order[2]]));
+                }
+            }
+            Operation::Ycc([0, 1, 2, _]) if self.channels == 3 => {
+                let [luma, cb, cr] = planes.as_mut_slice() else {
+                    unreachable!()
+                };
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("ssse3") {
+                    luma.resize(count, 0);
+                    cb.resize(count, 0);
+                    cr.resize(count, 0);
+                    // SSSE3 was detected above, and the three planes span all source pixels.
+                    unsafe { ssse3::convert(pixels, luma, cb, cr) };
+                    return Ok(planes);
+                }
+                for &[r, g, b] in pixels.as_chunks::<3>().0 {
+                    let [y, u, v] = ycc(r, g, b);
+                    luma.push(y);
+                    cb.push(u);
+                    cr.push(v);
+                }
+            }
+            Operation::Ycc(order) => {
+                for pixel in pixels.chunks_exact(self.channels) {
+                    let ycc = ycc(pixel[order[0]], pixel[order[1]], pixel[order[2]]);
+                    for (plane, value) in planes.iter_mut().zip(ycc) {
+                        plane.push(value);
+                    }
+                }
+            }
+            Operation::Ycck => {
+                for [c, m, y, k] in pixels.as_chunks::<4>().0 {
+                    let [luma, cb, cr] = ycc(255 - c, 255 - m, 255 - y);
+                    for (plane, value) in planes.iter_mut().zip([luma, cb, cr, *k]) {
+                        plane.push(value);
+                    }
+                }
+            }
+        }
+        Ok(planes)
+    }
+}
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((19595 * i32::from(r) + 38470 * i32::from(g) + 7471 * i32::from(b) + 32768) >> 16) as u8
+}
+
+fn ycc(r: u8, g: u8, b: u8) -> [u8; 3] {
+    let y = luma(r, g, b);
+    let [r, g, b] = [r, g, b].map(i32::from);
+    let offset = (128 << 16) + 32767;
+    let cb = (-11059 * r - 21709 * g + 32768 * b + offset) >> 16;
+    let cr = (32768 * r - 27439 * g - 5329 * b + offset) >> 16;
+    [y, cb as u8, cr as u8]
+}
+
+pub(super) fn blocks(
+    plane: &[u8],
+    [width, height]: [usize; 2],
+    [h, v]: [usize; 2],
+    [columns, rows]: [usize; 2],
+    smoothing: u8,
+    sample_rows: usize,
+    transform: &Transform,
+) -> Result<Vec<Block>, Error> {
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(columns * rows)
+        .map_err(|_| error(ErrorKind::ResourceLimit))?;
+    let sample =
+        |x: usize, y: usize| i32::from(plane[y.min(height - 1) * width + x.min(width - 1)]);
+    let smooth = i32::from(smoothing);
+    // With no smoothing context, the prep controller repeats its last downsampled row.
+    let last_row = sample_rows - 1;
+    for by in 0..rows {
+        for bx in 0..columns {
+            let mut block = [0; 64];
+            if smooth == 0 && h == 1 && v == 1 {
+                let x = bx * 8;
+                let actual = (width - x).min(8);
+                for (dy, row) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let start = (by * 8 + dy).min(height - 1) * width + x;
+                    row[..actual].copy_from_slice(&plane[start..start + actual]);
+                    row[actual..].fill(plane[start + actual - 1]);
+                }
+            } else if smooth == 0
+                && h == 2
+                && v == 2
+                && bx * 16 + 16 <= width
+                && by * 16 + 16 <= height
+            {
+                for (dy, row) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let offset = (by * 8 + dy) * 2 * width + bx * 16;
+                    let upper = &plane[offset..offset + 16];
+                    let lower = &plane[offset + width..offset + width + 16];
+                    for (x, value) in row.iter_mut().enumerate() {
+                        let sum = u16::from(upper[x * 2])
+                            + u16::from(upper[x * 2 + 1])
+                            + u16::from(lower[x * 2])
+                            + u16::from(lower[x * 2 + 1]);
+                        *value = ((sum + 1 + (x as u16 & 1)) >> 2) as u8;
+                    }
+                }
+            } else {
+                for (i, value) in block.iter_mut().enumerate() {
+                    let col = bx * 8 + i % 8;
+                    let x = col * h;
+                    let y = (by * 8 + i / 8).min(last_row) * v;
+                    let sum = match (h, v, smooth) {
+                        (1, 1, 1..) => {
+                            let center = sample(x, y);
+                            let left = x.saturating_sub(1);
+                            let above = y.saturating_sub(1);
+                            let right = (x + 1).min(columns * 8 - 1);
+                            let neighbors = sample(left, above)
+                                + sample(x, above)
+                                + sample(right, above)
+                                + sample(left, y)
+                                + sample(right, y)
+                                + sample(left, y + 1)
+                                + sample(x, y + 1)
+                                + sample(right, y + 1);
+                            (center * (65536 - smooth * 512) + neighbors * smooth * 64 + 32768)
+                                >> 16
+                        }
+                        (2, 2, 1..) => {
+                            let left = x.saturating_sub(1);
+                            let right = (x + 2).min(columns * 16 - 1);
+                            let above = y.saturating_sub(1);
+                            let below = y + 2;
+                            let members = sample(x, y)
+                                + sample(x + 1, y)
+                                + sample(x, y + 1)
+                                + sample(x + 1, y + 1);
+                            let edges = sample(x, above)
+                                + sample(x + 1, above)
+                                + sample(x, below)
+                                + sample(x + 1, below)
+                                + sample(left, y)
+                                + sample(right, y)
+                                + sample(left, y + 1)
+                                + sample(right, y + 1);
+                            let corners = sample(left, above)
+                                + sample(right, above)
+                                + sample(left, below)
+                                + sample(right, below);
+                            (members * (16384 - smooth * 80)
+                                + (edges * 2 + corners) * smooth * 16
+                                + 32768)
+                                >> 16
+                        }
+                        (2, 1, _) => (sample(x, y) + sample(x + 1, y) + (col & 1) as i32) >> 1,
+                        (2, 2, _) => {
+                            (sample(x, y)
+                                + sample(x + 1, y)
+                                + sample(x, y + 1)
+                                + sample(x + 1, y + 1)
+                                + 1
+                                + (col & 1) as i32)
+                                >> 2
+                        }
+                        _ => {
+                            let count = (h * v) as i32;
+                            let mut sum = count / 2;
+                            for dy in 0..v {
+                                for dx in 0..h {
+                                    sum += sample(x + dx, y + dy);
+                                }
+                            }
+                            sum / count
+                        }
+                    };
+                    *value = sum as u8;
+                }
+            }
+            blocks.push(transform.block(block));
+        }
+    }
+    Ok(blocks)
+}
