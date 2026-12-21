@@ -66,7 +66,7 @@ Running: **P4-96** masks engine part 1 (darktable blend.c and masks, exact) in w
 - **exiv2 full port?** Byte-identical export files (P6-08) need exiv2's exact EXIF/XMP/IPTC serialisation. A full exiv2
   port (also used by darktable to read metadata, so it helps bridge-free work) is a new library port: owner's call.
 - **Sharpening review:** calibrated defaults are Amount 0 (off by default), Radius 1, Detail 25, Masking 55. Review renders
-  and Alt previews are in `C:\Dev\LUMINEXIS_dataeview\sharpen-p495`.
+  and Alt previews are in `C:\Dev\LUMINEXIS_data\review\sharpen-p495`.
 
 - **Overlap decisions:** which implementation (darktable or GreyCard) wins for dehaze, defringe, CA, crop and
   perspective, heal and clone (after the wave 2 reports).
