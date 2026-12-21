@@ -178,14 +178,8 @@ fn blend_pixel(a: [f32; 3], b: [f32; 3], w: f32, mode: u32) -> [f32; 3] {
 
 const LAB_CHANNELS: u32 = 0x3377;
 
-/// Policy for combining a parametric Lab selection with an existing form plane.
-#[derive(Clone, Copy, Debug)]
-pub struct MaskSettings {
-    pub opacity_percent: f32,
-    pub conditional: bool,
-    pub inclusive: bool,
-    pub invert: bool,
-}
+pub use crate::parametric::MaskSettings;
+use crate::parametric::flush;
 
 /// Refine a registered form plane using Lab input and processed output ranges.
 pub fn make_parametric_mask(
@@ -197,70 +191,18 @@ pub fn make_parametric_mask(
     params: &crate::ranges::Parameters,
     settings: MaskSettings,
 ) -> Result<(), BlendError> {
-    if output_roi.area() != Some(form.len()) {
-        return Err(BlendError::BufferSize);
-    }
-    let (x_offset, y_offset) =
-        crate::color::registered_crop(input.len(), input_roi, processed.len(), output_roi)?;
-    let active = params.flags & LAB_CHANNELS;
-    let polarities = (params.flags >> 16) ^ if settings.inclusive { LAB_CHANNELS } else { 0 };
-    let cancels = polarities & !active & LAB_CHANNELS != 0;
-    if !settings.conditional || (active == 0 && !cancels) {
-        crate::raw::prepare_mask(form, settings.opacity_percent, settings.invert);
-        return Ok(());
-    }
-    let opacity = (settings.opacity_percent * 0.01).clamp(0.0, 1.0);
-    if cancels || active == 0 {
-        form.fill(if settings.inclusive ^ settings.invert {
-            opacity
-        } else {
-            0.0
-        });
-        return Ok(());
-    }
-
-    let ranges = params.prepare(crate::ColorSpace::Lab);
-    let width = output_roi.width;
-    lx_par::par_bands_mut(form, width, 16_384 / width.max(1), |first_row, band| {
-        for (row, weights) in band.chunks_exact_mut(width).enumerate() {
-            let row = row + first_row;
-            let input_start = ((row + y_offset) * input_roi.width + x_offset) * 4;
-            let output_start = row * width * 4;
-            for (x, weight) in weights.iter_mut().enumerate() {
-                let src = input_start + x * 4;
-                let dst = output_start + x * 4;
-                let selected = accumulate(&input[src..src + 3], active, polarities, &ranges, 1.0);
-                let selected = accumulate(
-                    &processed[dst..dst + 3],
-                    active >> 4,
-                    polarities >> 4,
-                    &ranges[4..],
-                    selected,
-                );
-                let complement = settings.inclusive ^ settings.invert;
-                let form = if settings.inclusive {
-                    1.0 - *weight
-                } else {
-                    *weight
-                };
-                if settings.inclusive && settings.invert {
-                    *weight = flush(flush(opacity * selected) * form);
-                    continue;
-                }
-                let combined = flush(form * selected);
-                *weight = flush(opacity * if complement { 1.0 - combined } else { combined });
-            }
-        }
-    });
-    Ok(())
-}
-
-fn flush(value: f32) -> f32 {
-    if value.is_subnormal() {
-        0.0f32.copysign(value)
-    } else {
-        value
-    }
+    crate::parametric::make_mask(
+        input,
+        input_roi,
+        processed,
+        output_roi,
+        form,
+        params,
+        settings,
+        crate::ColorSpace::Lab,
+        LAB_CHANNELS,
+        Some(accumulate),
+    )
 }
 
 fn accumulate(

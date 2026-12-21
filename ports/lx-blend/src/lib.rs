@@ -5,12 +5,16 @@
 
 pub mod channel_display;
 pub mod display;
+pub mod drawn;
 pub mod lab;
+pub mod mask_profile;
 pub mod ranges;
 pub mod raw;
+pub mod rgb_mask;
 pub mod scene;
 
 mod color;
+mod parametric;
 mod rsqrt_table;
 
 // The same Intel reciprocal table used to reproduce the shipped RCD object.
