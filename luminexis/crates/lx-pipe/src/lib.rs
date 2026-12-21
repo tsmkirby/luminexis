@@ -9,6 +9,7 @@
 pub mod gpu;
 pub mod sharpening;
 pub mod raw_input;
+pub mod raw_prefix;
 
 use lx_dtbridge::{Engine, Error, ProcessArgs, ProcessOutcome};
 use lx_op_exposure::{process as exposure_run, Data as ExposureData};

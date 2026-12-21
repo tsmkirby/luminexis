@@ -45,6 +45,7 @@ lx-op-rotatepixels = { path = "../../../ports/lx-op-rotatepixels" }
 lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
 lx-op-demosaic-xtrans = { path = "../../../ports/lx-op-demosaic-xtrans" }
+lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }
 lx-op-lens = { path = "../../../ports/lx-op-lens" }
 lx-lensfun = { path = "../../../ports/lx-lensfun" }
 bytemuck = { version = "1", features = ["derive"] }
@@ -52,7 +53,6 @@ pollster = "0.4"
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 [dev-dependencies]
-lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }

@@ -7,7 +7,7 @@ use lx_history::{History, ImageMetadata, LoadOptions, RawBuffer};
 use lx_libraw::decoders::cr3::{Cr3, TiffDirectory};
 use lx_rawspeed::common::{RawImage, RawImageType};
 use lx_rawspeed::io::{self, Buffer};
-use lx_rawspeed::tiff::{TiffRoot, TiffTag};
+use lx_rawspeed::tiff::{MakerNote, TiffIfd, TiffRoot, TiffTag};
 use lx_rawspeed::{Error, ErrorKind, Result};
 
 use super::{RawInput, RawPixels, decode_cr3, decode_rawspeed};
@@ -15,11 +15,18 @@ use super::{RawInput, RawPixels, decode_cr3, decode_rawspeed};
 pub struct RawSource {
     pub input: RawInput,
     pub metadata: ImageMetadata,
+    export_highlight_override: Option<f32>,
 }
 
 impl RawSource {
     pub fn history(&self, options: LoadOptions<'_>) -> lx_history::Result<History> {
         History::load(self.metadata.clone(), options)
+    }
+
+    /// Apply the pinned Export oracle's maker-note interpretation to a copy of
+    /// the import bias. The Develop metadata and history retain their values.
+    pub fn export_highlight_bias(&self, native_bias: f32) -> f32 {
+        self.export_highlight_override.unwrap_or(native_bias)
     }
 }
 
@@ -34,11 +41,12 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         ));
     }
     let bytes = io::read_file(path)?;
-    let (input, mut metadata) = if format.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
-        decode_cr3(&bytes, workers, cr3_metadata)?
-    } else {
-        decode_rawspeed(&bytes, rawspeed_metadata)?
-    };
+    let (input, (mut metadata, export_highlight_override)) =
+        if format.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
+            decode_cr3(&bytes, workers, |cr3| (cr3_metadata(cr3), None))?
+        } else {
+            decode_rawspeed(&bytes, rawspeed_metadata)?
+        };
 
     let mosaic = !matches!(input.pixels, RawPixels::LinearRgba(_));
     metadata.raw = input.filters != 0;
@@ -70,10 +78,14 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         hdr_flag: metadata.hdr,
         ..Default::default()
     });
-    Ok(RawSource { input, metadata })
+    Ok(RawSource {
+        input,
+        metadata,
+        export_highlight_override,
+    })
 }
 
-fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> ImageMetadata {
+fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f32>) {
     let decoded = &image.metadata;
     let mono_sraw = !image.is_cfa && image.cpp() == 1;
     let mut metadata = ImageMetadata {
@@ -89,7 +101,7 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> ImageMetadata {
         ..Default::default()
     };
     let tiff = tiff_payload(bytes).and_then(|bytes| TiffRoot::parse(Buffer::new(bytes).ok()?).ok());
-    if let Some(tiff) = tiff {
+    if let Some(tiff) = &tiff {
         let root = &tiff.ifd;
         let entry = |tag| root.entry_recursive(tag);
         let text = |tag| {
@@ -141,7 +153,36 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> ImageMetadata {
     metadata.camera_make = camera.maker.into_owned();
     metadata.camera_model = camera.model.into_owned();
     metadata.camera_alias = camera.alias.into_owned();
-    metadata
+    let export_highlight_override = tiff
+        .as_ref()
+        .and_then(|tiff| export_highlight_override(&tiff.ifd, &metadata.camera_make));
+    (metadata, export_highlight_override)
+}
+
+fn export_highlight_override(root: &TiffIfd<'_>, maker: &str) -> Option<f32> {
+    let lookup = |namespace, tag| {
+        root.ifds_with_tag(TiffTag(tag))
+            .into_iter()
+            .find(|ifd| ifd.maker_note() == Some(namespace))
+            .and_then(|ifd| ifd.entry(TiffTag(tag)).ok())
+    };
+    if maker.eq_ignore_ascii_case("Pentax") || maker.eq_ignore_ascii_case("Ricoh") {
+        let entry = lookup(MakerNote::Pentax, 0x0069)?;
+        if entry.count == 0 {
+            return Some(0.0);
+        }
+        // export_exif.cc checks the first digit of the decimal rendering of
+        // the first Undefined byte, including multi-digit byte values.
+        let first = entry.get_byte(0).ok()?;
+        return Some(f32::from(u8::from(matches!(first, 1 | 10..=19 | 100..=199))));
+    }
+    if maker.eq_ignore_ascii_case("Fujifilm")
+        && lookup(MakerNote::Fujifilm, 0x1403).is_none()
+        && lookup(MakerNote::Fujifilm, 0x140b).is_some()
+    {
+        return Some(0.0); // Exiv2 0.27.7 omits AutoDynamicRange.
+    }
+    None
 }
 
 fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {

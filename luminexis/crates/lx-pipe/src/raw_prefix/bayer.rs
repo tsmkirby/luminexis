@@ -1,0 +1,119 @@
+use lx_history::{History, Instance};
+use lx_op_demosaic_rcd as demosaic;
+use lx_op_finalscale::{self as scale, Interpolator, Sampling};
+
+use crate::raw_input::RawSource;
+
+use super::RawPrefix;
+
+pub struct CameraRgb {
+    pub roi: demosaic::Roi,
+    pub pixels: Vec<f32>,
+}
+
+/// Camera-RGB checkpoint for origin-aligned Bayer inputs in the export-type
+/// Develop pipe. `None` requests full and `Some` supplies the Fit bounds before
+/// any downstream geometry.
+pub fn camera_rgb(
+    source: &RawSource,
+    history: &History,
+    mut input: RawPrefix,
+    fit: Option<[u32; 2]>,
+    interpolation: Interpolator,
+    mut observe_highlights: impl FnMut(&RawPrefix),
+) -> Result<CameraRgb, String> {
+    if input.channels != 1 || matches!(input.filters, 0 | 9) || source.metadata.four_bayer {
+        return Err("camera RGB checkpoint requires a standard Bayer mosaic".into());
+    }
+    for instance in history
+        .order()
+        .entries()
+        .iter()
+        .skip_while(|instance| instance.operation != "highlights")
+        .skip(1)
+        .take_while(|instance| instance.operation != "demosaic")
+    {
+        if history
+            .effective(instance)
+            .map_err(|error| error.to_string())?
+            .enabled
+        {
+            return Err(format!(
+                "unsupported pre-demosaic stage {}",
+                instance.operation
+            ));
+        }
+    }
+    let mut roi_out = demosaic::Roi::new(0, 0, input.width.into(), input.height.into());
+    if let Some([limit_width, limit_height]) = fit {
+        // dtbridge.c:712–727 evaluates the ratios and floors in double.
+        let fit_scale = (f64::from(limit_width) / f64::from(input.width))
+            .min(f64::from(limit_height) / f64::from(input.height))
+            .min(1.0);
+        roi_out.width = (fit_scale * f64::from(input.width)).floor() as i64;
+        roi_out.height = (fit_scale * f64::from(input.height)).floor() as i64;
+        roi_out.scale = fit_scale as f32;
+    }
+    if roi_out.width == 0 || roi_out.height == 0 {
+        return Err("Fit bounds leave no pixels".into());
+    }
+    let roi_in = demosaic::modify_roi_in(&roi_out);
+    let size_in = [roi_in.width as u32, roi_in.height as u32];
+    if input.recover_opposed(source, history, size_in)? {
+        observe_highlights(&input);
+    } else if size_in != [input.width, input.height] {
+        return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
+    }
+    let state = history
+        .effective(&Instance::base("demosaic"))
+        .map_err(|error| error.to_string())?;
+    let params =
+        demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
+    let (data, enabled) =
+        demosaic::commit_params(&params, &demosaic::CommitCtx::bayer(input.filters));
+    if !enabled || !state.enabled || data.demosaicing_method != demosaic::method::RCD {
+        return Err("camera RGB checkpoint requires the enabled Bayer RCD method".into());
+    }
+    let mut context = demosaic::Ctx::full(input.filters);
+    context.full_pipe = false;
+    context.processed_maximum = input.processed_maximum;
+    context.exif_iso = source.metadata.iso as i32;
+    let mut pixels = vec![0.0; roi_in.samples() * 4];
+    // _demosaic_full selects full RCD for an export-type pipe even at Fit
+    // scales. It resamples the finished camera RGB with the export preference.
+    demosaic::process(
+        &data,
+        &context,
+        &demosaic::ImgFacts::default(),
+        &roi_in,
+        &input.pixels,
+        &roi_in,
+        &mut pixels,
+    )
+    .map_err(|error| error.to_string())?;
+    if roi_in != roi_out {
+        let mut resized = vec![0.0; roi_out.samples() * 4];
+        let input_roi = scale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
+        let output_roi = scale::Roi::new(
+            0,
+            0,
+            roi_out.width as i32,
+            roi_out.height as i32,
+            roi_out.scale,
+        );
+        scale::process(
+            interpolation,
+            Sampling::Export,
+            &mut resized,
+            &output_roi,
+            &pixels,
+            &input_roi,
+        )
+        .map_err(|error| error.to_string())?;
+        pixels = resized;
+    }
+    Ok(CameraRgb {
+        roi: roi_out,
+        pixels,
+    })
+}
