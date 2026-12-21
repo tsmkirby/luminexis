@@ -6,6 +6,9 @@
 
 void demosaic_ppg(float *, const float *, int, int, uint32_t, float, int);
 void rcd_demosaic(float *, const float *, int, int, uint32_t, float);
+void amaze_demosaic(const float *, float *, int, int, uint32_t, float);
+void lmmse_demosaic(float *, const float *, int, int, uint32_t, int, float);
+extern float *lmmse_gamma_in, *lmmse_gamma_out;
 void vng_interpolate(float *, const float *, int, int, uint32_t, const uint8_t (*)[6], int);
 void GOMP_parallel(void (*)(void *), void *, unsigned, unsigned);
 extern void mono_worker(void *) __asm__("passthrough_monochrome._omp_fn.0");
@@ -19,9 +22,10 @@ void dt_iop_image_copy(float *out, const float *in, size_t count)
   memcpy(out, in, count * sizeof(float));
 }
 
-__declspec(dllexport) void bayer_dual(float *out, const float *in, int w, int h,
-                                     uint32_t filters, float threshold, int wb, int show_mask)
+static void blend_dual(float *out, const float *in, int w, int h,
+                       uint32_t filters, float threshold, int wb, int show_mask)
 {
+  if(threshold <= 0.0f && !show_mask) return;
   HMODULE dll = GetModuleHandleW(L"libdarktable.dll");
   if(!dll) abort();
   float *(*scharr)(void *, float *, int, int, int) = (void *)GetProcAddress(dll, "dt_masks_calc_scharr_mask");
@@ -30,8 +34,6 @@ __declspec(dllexport) void bayer_dual(float *out, const float *in, int w, int h,
   void (*free_align)(void *) = (void *)GetProcAddress(dll, "dt_free_align");
   if(!scharr || !detail || !blur || !free_align) abort();
 
-  rcd_demosaic(out, in, w, h, filters, 1.0f);
-  if(threshold <= 0.0f && !show_mask) return;
   struct { unsigned char prefix[0xf0]; int enabled; unsigned char pad[12]; float rgb[3]; }
       pipe = {{0}, wb, {0}, {2.2f, 1.0f, 1.6f}};
   const size_t n = (size_t)w * h;
@@ -64,6 +66,35 @@ __declspec(dllexport) void bayer_dual(float *out, const float *in, int w, int h,
   }
   free_align(mask);
   _aligned_free(temp);
+}
+
+__declspec(dllexport) void bayer_dual(float *out, const float *in, int w, int h,
+                                     uint32_t filters, float threshold, int wb, int show_mask)
+{
+  rcd_demosaic(out, in, w, h, filters, 1.0f);
+  blend_dual(out, in, w, h, filters, threshold, wb, show_mask);
+}
+
+__declspec(dllexport) void bayer_amaze_dual(float *out, const float *in, int w, int h,
+                                           uint32_t filters, float clip, float threshold,
+                                           int wb, int show_mask)
+{
+  amaze_demosaic(in, out, w, h, filters, clip);
+  blend_dual(out, in, w, h, filters, threshold, wb, show_mask);
+}
+
+__declspec(dllexport) void bayer_lmmse(float *out, const float *in, int w, int h,
+                                      uint32_t filters, int refine, float scaler)
+{
+  lmmse_demosaic(out, in, w, h, filters, refine, scaler);
+}
+
+__declspec(dllexport) int bayer_lmmse_tables(float *forward, float *inverse)
+{
+  if(!lmmse_gamma_in || !lmmse_gamma_out) return 0;
+  memcpy(forward, lmmse_gamma_in, 65536 * sizeof(float));
+  memcpy(inverse, lmmse_gamma_out, 65536 * sizeof(float));
+  return 1;
 }
 
 /* The worker argument layouts are shared with the X-Trans shipped driver. */

@@ -1,6 +1,6 @@
 //! Synthetic Bayer demosaic benchmark. Run with LX_THREADS=8 and --release.
 use lx_op_demosaic_rcd::{Roi, basics, ppg, preview};
-use lx_pipe::gpu::{BayerDualOptions, BayerMode, GpuPipe, Stage};
+use lx_pipe::gpu::{BayerDualOptions, BayerMode, GpuPipe};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,6 @@ fn main() {
     };
     let mut out = vec![0.0; ri.samples() * 4];
     let mut pipe = GpuPipe::new().expect("headless wgpu device");
-    pipe.upload_native_bayer(&input, w, h, filters, 1.0, Default::default())
-        .unwrap();
 
     for (name, mode, is_preview) in [
         ("PPG", BayerMode::Ppg, false),
@@ -43,7 +41,6 @@ fn main() {
         ("Preview mono", BayerMode::Monochrome, true),
     ] {
         let mut cpu_times = Vec::new();
-        let mut gpu_times = Vec::new();
         for i in 0..14 {
             let cpu = elapsed(|| {
                 if is_preview {
@@ -93,39 +90,23 @@ fn main() {
                 }
                 black_box(&out);
             });
-            if !is_preview {
-                pipe.set_native_bayer_mode(if mode == BayerMode::Monochrome {
-                    BayerMode::PhotositeColor
-                } else {
-                    BayerMode::Monochrome
-                })
-                .unwrap();
-                pipe.set_native_bayer_mode(mode).unwrap();
-                let gpu = pipe
-                    .run()
-                    .unwrap()
-                    .stage_gpu
-                    .into_iter()
-                    .find_map(|(stage, time)| (stage == Stage::Demosaic).then_some(time))
-                    .expect("GPU demosaic timestamp");
-                if i >= 3 {
-                    gpu_times.push(gpu);
-                }
-            }
             if i >= 3 {
                 cpu_times.push(cpu);
             }
         }
-        if is_preview {
-            gpu_times = pipe
-                .bench_bayer_preview(&input, [w, h], [768, 576], filters, ro.scale, mode, 14)
-                .unwrap()
-                .split_off(3);
+        let gpu_times = if is_preview {
+            pipe.bench_bayer_preview(&input, [w, h], [768, 576], filters, ro.scale, mode, 14)
+        } else {
+            pipe.bench_bayer(&input, [w, h], filters, mode, 14)
         }
+        .unwrap()
+        .split_off(3);
+        let fastest = gpu_times.iter().min().unwrap().as_secs_f64() * 1000.0;
+        let slowest = gpu_times.iter().max().unwrap().as_secs_f64() * 1000.0;
         println!(
-            "{name}: Rust {:.3} ms, GPU {:.3} ms (device timestamp)",
+            "{name}: Rust {:.3} ms, GPU {:.3} ms (range {fastest:.3}–{slowest:.3} ms)",
             ms(cpu_times),
-            ms(gpu_times)
+            ms(gpu_times),
         );
     }
 }

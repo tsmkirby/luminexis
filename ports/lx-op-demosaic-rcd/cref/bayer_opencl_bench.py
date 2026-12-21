@@ -110,7 +110,12 @@ def main():
                     subprocess.run(list(map(str, args)), cwd=WORK, env=env, stdout=stream,
                                    stderr=subprocess.STDOUT, timeout=540, check=True)
                 for line in log.read_text(errors="replace").splitlines():
-                    if re.search(r"processed .demosaic|spent .* in (ppg_|border_interpolate|passthrough_|vng_|rcd_|clip_and_zoom_demosaic)", line):
+                    if re.search(
+                        r"processed .demosaic|spent .* in "
+                        r"(ppg_|border_interpolate|passthrough_|vng_|rcd_|clip_and_zoom_demosaic"
+                        r"|color_smoothing|calc_Y0_mask|calc_scharr_mask|calc_detail_blend"
+                        r"|gaussian_kernel_9x9|write_blended_dual)", line
+                    ):
                         print(f"{mode} {run} {line.strip()}", flush=True)
     finally:
         after = hashlib.sha256(source.read_bytes()).hexdigest()

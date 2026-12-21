@@ -18,6 +18,7 @@ CASES = ((63, 47, 31, 23, 0.5), (62, 48, 23, 18, 0.371),
          (113, 91, 15, 12, 0.137), (83, 77, 7, 6, 0.081))
 BIN = Path("C:/msys64/ucrt64/bin")
 SHIPPED = INSTALL.parent.parent / "build/lib/darktable/plugins/CMakeFiles/demosaic.dir/introspection_demosaic.c.obj"
+AMAZE = SHIPPED.parent / "demosaicing/amaze.cc.obj"
 
 
 def aligned_floats(count):
@@ -36,10 +37,15 @@ def digest(data):
 def build_demosaic_wrapper():
     assert hashlib.sha256(SHIPPED.read_bytes()).hexdigest() == (
         "8ec2cda53b0c0d330875a8c6f56c15198cd03caf074a0e86626954afc76822b0")
+    assert hashlib.sha256(AMAZE.read_bytes()).hexdigest() == (
+        "65c963ec9b6ef8eca3eb83ad4008de296f347c5ce6632e784e1b6bc1e2cd5bae")
     obj = WORK / "bayer_full.obj"
     dll = WORK / "bayer_full.dll"
     subprocess.run([BIN / "objcopy.exe", "--globalize-symbol=demosaic_ppg",
                     "--globalize-symbol=vng_interpolate",
+                    "--globalize-symbol=lmmse_demosaic",
+                    "--globalize-symbol=lmmse_gamma_in",
+                    "--globalize-symbol=lmmse_gamma_out",
                     "--globalize-symbol=rcd_demosaic",
                     "--globalize-symbol=color_smoothing._omp_fn.0",
                     "--globalize-symbol=dual_demosaic._omp_fn.0",
@@ -54,9 +60,9 @@ def build_demosaic_wrapper():
     stubs = WORK / "shipped_stubs.c"
     stubs.write_text("\n".join(
         line for line in (ROOT / "cref/shipped_stubs.c").read_text().splitlines()
-        if " dt_iop_image_copy(" not in line))
+        if " dt_iop_image_copy(" not in line and " amaze_demosaic(" not in line))
     subprocess.run([BIN / "gcc.exe", "-O2", "-shared", "-fopenmp", "-Wl,--allow-multiple-definition",
-                    ROOT / "cref/bayer_full.c", stubs, obj, "-o", dll],
+                    ROOT / "cref/bayer_full.c", stubs, obj, AMAZE, "-o", dll],
                    check=True, env=env, timeout=120)
     return c.CDLL(str(dll))
 
@@ -110,7 +116,63 @@ def capture_full(run, dual, omp):
     print(f"{len(hashes)} shipped RCD dual cases, {len(hashes) * w * h * 4} lanes, identical at 1 and 8 workers")
 
 
-def benchmark(full, dual, half, mono, omp):
+def advanced_cases(amaze, lmmse, w, h, filters, scaler):
+    return [
+        ("amaze", amaze, (w, h, filters, scaler, 0.0, 0, 0)),
+        ("amaze-dual", amaze, (w, h, filters, scaler, 0.2, 1, 0)),
+        ("amaze-mask", amaze, (w, h, filters, scaler, 0.0, 1, 1)),
+        *((f"lmmse-{refine}", lmmse, (w, h, filters, refine, scaler))
+          for refine in range(5)),
+    ]
+
+
+def capture_advanced(amaze, lmmse, omp):
+    # The shipped AMaZE top corners read up to (32, 32).
+    cases = ((33, 35, 1.0, -42, 128), (119, 95, 0.75, -42, 128),
+             (289, 257, 1.25, -42, 128), (289, 257, 1.0, 0, 256))
+    captures = WORK / "advanced"
+    captures.mkdir(exist_ok=True)
+    count = lanes = 0
+    divergent = []
+    for case, (w, h, scaler, offset, divisor) in enumerate(cases):
+        src = aligned_floats(w * h)
+        src[:] = [((17 * x + 31 * y + 7 * x * y) % 173 + offset) / divisor
+                  for y in range(h) for x in range(w)]
+        for phase, filters in enumerate(PHASES):
+            for name, fn, args in advanced_cases(amaze, lmmse, w, h, filters, scaler):
+                results = []
+                for workers in (1, 8):
+                    omp.omp_set_num_threads(workers)
+                    out = aligned_floats(w * h * 4)
+                    fn(out, src, *args)
+                    results.append(bytes(out))
+                (captures / f"{case}-{phase}-{name}.f32").write_bytes(results[0])
+                if results[0] == results[1]:
+                    count += 1
+                    lanes += w * h * 4
+                else:
+                    (captures / f"{case}-{phase}-{name}-8-workers.f32").write_bytes(results[1])
+                    pairs = zip(struct.iter_unpack("<I", results[0]), struct.iter_unpack("<I", results[1]))
+                    different = sum(a != b for a, b in pairs)
+                    divergent.append((case, phase, name, different))
+    print(f"{count} shipped AMaZE and LMMSE cases, {lanes} lanes, identical at 1 and 8 workers")
+    for case, phase, name, different in divergent:
+        print(f"shipped worker divergence: case {case}, phase {phase}, {name}, {different} lanes")
+    return len(divergent)
+
+
+def capture_lmmse_tables(read_tables):
+    read_tables.argtypes = [c.POINTER(c.c_float)] * 2
+    read_tables.restype = c.c_int
+    tables = [aligned_floats(65536), aligned_floats(65536)]
+    assert read_tables(*tables) == 1
+    for name, table in zip(("forward", "inverse"), tables):
+        data = bytes(table)
+        (WORK / "advanced" / f"lmmse-gamma-{name}.f32").write_bytes(data)
+        print(f"LMMSE gamma {name}: 65536 values, SHA-256 {hashlib.sha256(data).hexdigest()}")
+
+
+def benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced):
     w, h, ow, oh = 2048, 1536, 768, 576
     ri, ro = Roi(0, 0, w, h, 1), Roi(0, 0, ow, oh, 0.375)
     src = aligned_floats(w * h)
@@ -126,6 +188,7 @@ def benchmark(full, dual, half, mono, omp):
         ("Photosite color", full, (w, h, PHASES[0], 4, 0.0)),
         ("Half-size", half, (c.byref(ro), c.byref(ri), ow, w, PHASES[0])),
         ("Preview mono", mono, (c.byref(ro), c.byref(ri), ow, w)),
+        *(advanced_cases(amaze, lmmse, w, h, PHASES[0], 1.0) if advanced else ()),
     ):
         for _ in range(3):
             fn(out, src, *args)
@@ -152,14 +215,21 @@ def main():
         omp = c.CDLL("libgomp-1.dll")
         wrapper = build_demosaic_wrapper()
         full, dual = wrapper.bayer_full, wrapper.bayer_dual
+        amaze, lmmse = wrapper.bayer_amaze_dual, wrapper.bayer_lmmse
     half = dt.dt_iop_clip_and_zoom_demosaic_half_size_f
     mono = dt.dt_iop_clip_and_zoom_demosaic_passthrough_monochrome_f
     args = [c.POINTER(c.c_float)] * 2 + [c.POINTER(Roi)] * 2 + [c.c_int] * 2
     half.argtypes, mono.argtypes = args + [c.c_uint32], args
     full.argtypes = args[:2] + [c.c_int, c.c_int, c.c_uint32, c.c_int, c.c_float]
     dual.argtypes = args[:2] + [c.c_int, c.c_int, c.c_uint32, c.c_float, c.c_int, c.c_int]
-    half.restype = mono.restype = full.restype = dual.restype = None
+    amaze.argtypes = args[:2] + [c.c_int, c.c_int, c.c_uint32, c.c_float, c.c_float, c.c_int, c.c_int]
+    lmmse.argtypes = full.argtypes
+    half.restype = mono.restype = full.restype = dual.restype = amaze.restype = lmmse.restype = None
     capture_full(full, dual, omp)
+    advanced = "--advanced" in sys.argv
+    divergent = capture_advanced(amaze, lmmse, omp) if advanced else 0
+    if advanced:
+        capture_lmmse_tables(wrapper.bayer_lmmse_tables)
     hashes = []
     lanes = 0
     for case, (w, h, ow, oh, scale) in enumerate(CASES):
@@ -182,7 +252,9 @@ def main():
     (WORK / "hashes.txt").write_text("\n".join(hashes) + "\n")
     print(f"{len(hashes)} shipped previews, {lanes} f32 lanes, identical at 1 and 8 workers")
     if "--bench" in sys.argv:
-        benchmark(full, dual, half, mono, omp)
+        benchmark(full, dual, half, mono, amaze, lmmse, omp, advanced)
+    if divergent:
+        raise SystemExit(f"{divergent} shipped captures depend on the worker count")
 
 
 if __name__ == "__main__":

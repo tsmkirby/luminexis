@@ -159,6 +159,13 @@ impl GpuPipe {
             .clone();
         let dst = self.pooled("rcd rgba", dst_bytes);
         let ppg_only = ppg_threshold.is_some();
+        let border = if ppg_only {
+            self.ppg_render.get_or_insert_with(|| {
+                build_stage_with_rounding(&self.core.device, "PPG", SHADER, "ppg_render", bindings, true)
+            }).clone()
+        } else {
+            border
+        };
         let use_median = ppg_threshold.is_some_and(|threshold| threshold > 0.0);
         let work_bytes = if use_median {
             dst_bytes / 4

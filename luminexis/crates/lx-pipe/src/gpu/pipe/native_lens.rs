@@ -119,6 +119,8 @@ impl GpuPipe {
         &mut self,
         rgba: wgpu::Buffer,
         native: &NativeInput,
+        [width, height]: [u32; 2],
+        scale: f32,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<wgpu::Buffer, GpuError> {
         let Some(lens) = native.lens.as_ref().filter(|lens| lens.enabled) else {
@@ -130,7 +132,7 @@ impl GpuPipe {
             monochrome: lens.monochrome,
             mask_display: 0,
         };
-        let roi = Roi::new(0, 0, pipe.dimensions[0], pipe.dimensions[1], 1.0);
+        let roi = Roi::new(0, 0, width as i32, height as i32, scale);
         let out = self.lens_buffer(
             &rgba,
             &lens.committed,
@@ -138,7 +140,7 @@ impl GpuPipe {
             VignetteDisplay::default(),
             roi,
             roi,
-            native.width,
+            width,
         );
         let bytes = rgba.size();
         self.pool.recycle(rgba, bytes, IMAGE);

@@ -34,8 +34,8 @@ dossier covers version-6 params, migration, commit, detail masks and strips.
   skips the gradient pass. Bayer combines the two green lanes after VNG.
 - `src/iop/demosaicing/amaze.cc:129ff` and
   `src/iop/demosaicing/lmmse.c:120ff` are independent primary algorithms.
-  `process` passes the processed maximum to AMaZE and the version-6 refine
-  choice (default 1, range 0–4) to LMMSE.
+  `process` passes the minimum processed channel maximum to AMaZE. LMMSE
+  receives the maximum and the version-6 refine choice (default 1, range 0–4).
 - `src/iop/demosaicing/dual.c:25–88` takes high-detail RGB, linear-only
   VNG smoothed twice, and a Scharr detail mask derived from WB-adjusted
   high RGB. Threshold 0 bypasses the blend unless displaying the mask.
@@ -104,3 +104,65 @@ against the CPU reference without changing the 1e-5 ceiling.
   OpenCL mono passthrough fills all four lanes. Its preview kernels also
   differ in sampling and treatment of negative sites. Use separate OpenCL
   timing and CPU pixel comparisons.
+
+## AMaZE and LMMSE worker evidence
+
+`cref/bayer_lowering.py` replays the shipped CMake compilation commands with
+GCC 16.2.0. It compares the `.text` and `.rdata` sections byte for byte against
+both shipped objects before using the associated optimized dumps. The dumps
+and disassembly are written under the crate's ignored target directory.
+`cref/bayer_preview.py --advanced` invokes the shipped workers directly and
+captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
+
+- **AMaZE** (`amaze.cc:129–1339`) uses 160×160 tiles at 128-pixel steps.
+  The worker allocates 1,448,767 bytes once and aligns to 64 bytes.
+  In the verified GCC dump, relative to the aligned base, green starts at
+  byte 0, CFA at 1,281,920, Nyquist flags at 1,384,448 and the Nyquist texture
+  test at 1,397,376. The red/blue green-difference planes alias the alternative
+  vertical difference plane at 615,168. The secondary Nyquist flags alias the
+  squared color-difference plane at 820,224. Tile entry clears the main
+  Nyquist flag range (`amaze.cc:272`). The texture branch clears the
+  secondary flags later (`amaze.cc:760`).
+- **AMaZE arithmetic** (`amaze.cc:33–88,394–1332`). The border fill precedes
+  cardinal gradients and color differences, Nyquist refinement, diagonal
+  interpolation, and output. The scale-by-two helpers manipulate binary32
+  exponent bits and preserve signed zero. The shipped object uses scalar
+  `divss` and a packed `divps` site, with no reciprocal approximation or FMA
+  instruction in the worker. `_clampnan` bounds infinities, replaces NaN with
+  the midpoint and returns ordinary finite samples directly. The primary
+  writes RGB and leaves lane 3 to its caller. The top corner fill at
+  `amaze.cc:345–376` reaches source coordinate 32 even though the module's
+  small-image fallback in `demosaic.c:672–674` only switches below 16.
+- **LMMSE** (`lmmse.c:79–112,120–571`) first calls PPG with margin 4.
+  Each worker allocates and clears six 136×136 f32 planes once. Tiles step
+  by 112, with 128 interior samples before trimming their overlap. Gamma
+  conversion uses two 65,536-entry tables built in f64 and stored as f32.
+  GCC folds `j / 65535.0` to multiplication by an f64 reciprocal, then
+  applies the input and output `log` and `exp` formulas. The f32 lookup uses
+  a truncated index and linear interpolation. The worker calculates two
+  directional color differences, their low-pass values and variance-weighted
+  estimates, then reconstructs RGB and applies the chosen correction.
+  Values 0 through 4 run 0, 1, 3, 3 and 3 median passes and 0, 0, 0, 1 and 2
+  iterative refinements, respectively. In the shipped lowering of the
+  horizontal nine-tap mean (the `mu_783` expression in the matched dump),
+  GCC uses `(p9 + (p5 + p6)) + ((p7 + (p1 + p2)) + (p8 + (p3 + p4)))`
+  before multiplying by the rounded f32 reciprocal of nine.
+- **Worker-count sensitivity.** The 33×35 and 119×95 signed mosaics agree
+  at 1 and 8 workers in all phases and modes. All 64 captures at 289×257
+  differ between worker counts across signed and nonnegative inputs. AMaZE includes cases with differences on
+  rows 127 and 255, immediately before its 128-pixel tile steps. LMMSE
+  differs with refinement disabled as well as enabled. Both implementations
+  reuse their per-thread work planes across tiles. A canonical shipped worker
+  schedule or an explicitly scoped parity rule is needed for these cases.
+
+## Native GPU preview selection
+
+For regular Bayer, `demosaic.c:262–289,915–1010,1197` uses reduced demosaic
+at preview scales through 0.5 unless a detail mask requires full demosaic.
+With OpenCL it chooses the mono sampler only for monochrome passthrough,
+so photosite color uses half-size. Native `lx-pipe` applies these selection
+rules when supplied a Bayer preview scale. For full demosaic it suppresses
+dual in preview and resamples before lens and geometry. The preview geometry
+uses the same scale for lens calibration and for transforming the
+full-resolution crop rectangle. The standalone sampling API keeps the CPU
+mode-selection contract for direct pixel comparisons.
