@@ -15,6 +15,7 @@ enum Loader {
     Words,
     Rollei,
     QuickTake100,
+    KodakRadc,
     MinoltaRd175,
     Nokia { reverse_words: bool },
     Broadcom { stride: usize },
@@ -36,6 +37,11 @@ impl<'a> Vintage<'a> {
         } else if data.starts_with(b"qktk\0") {
             let [width, height, offset] = quicktake::identify(data)?;
             Self::new(data, offset, width, height, Loader::QuickTake100).map(Some)
+        } else if data.starts_with(b"qktn\0") {
+            let [width, height, offset] = quicktake::identify(data)?;
+            Self::new(data, offset, width, height, Loader::KodakRadc).map(Some)
+        } else if data.starts_with(b"PXN\0") {
+            Self::new(data, 3632, 768, 512, Loader::KodakRadc).map(Some)
         } else if data.starts_with(b"DSC-Image") {
             Self::rollei(data).map(Some)
         } else if data.starts_with(b"NOKIARAW") || data.starts_with(b"\0\x01\0\x01\0@") {
@@ -247,6 +253,7 @@ impl<'a> Vintage<'a> {
             Loader::Words => "unpacked_load_raw()",
             Loader::Rollei => "rollei_load_raw()",
             Loader::QuickTake100 => "quicktake_100_load_raw()",
+            Loader::KodakRadc => "kodak_radc_load_raw()",
             Loader::MinoltaRd175 => "minolta_rd175_load_raw()",
             Loader::Nokia { .. } => "nokia_load_raw()",
             Loader::Broadcom { .. } => "broadcom_load_raw()",
@@ -277,6 +284,7 @@ impl<'a> Vintage<'a> {
                 .collect()),
             Loader::Rollei => self.unpack_rollei(count),
             Loader::QuickTake100 => quicktake::unpack(self.stream, self.width, self.height),
+            Loader::KodakRadc => super::radc::unpack(self.stream, self.width, self.height, false),
             Loader::MinoltaRd175 => self.unpack_rd175(count),
             Loader::Nokia { reverse_words } => {
                 self.unpack_raw10((self.width * 5 + 1) / 4, reverse_words)

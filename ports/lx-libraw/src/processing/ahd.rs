@@ -68,7 +68,7 @@ pub fn ahd_bayer(
     let fill = |output: &mut [[u16; 4]], first_band| {
         for (i, rows) in output.chunks_mut(width * band).enumerate() {
             let top = 2 + (first_band + i) * band;
-            for left in (2..width - 5).step_by(band) {
+            for left in (2..width - 8).step_by(band) {
                 let tile = (TILE.min(width - left - 2), TILE.min(height - top - 2));
                 interpolate_tile(&mosaic, rows, width, cfa, &lab, (left, top), tile);
             }
@@ -94,22 +94,26 @@ pub fn ahd_bayer(
 }
 
 struct Lab {
-    transfer: Vec<f32>,
+    transfer: &'static [(f32, i16)],
     columns: [[f32; 3]; 3],
 }
 
 impl Lab {
     fn new(rgb_cam: [[f32; 4]; 3]) -> Self {
-        let transfer = (0..65536)
-            .map(|i| {
-                let r = i as f32 * (1. / 65535.);
-                if r > 0.008856 {
-                    r.cbrt()
-                } else {
-                    7.787 * r + 16. / 116.
-                }
-            })
-            .collect();
+        static TRANSFER: std::sync::OnceLock<Vec<(f32, i16)>> = std::sync::OnceLock::new();
+        let transfer = TRANSFER.get_or_init(|| {
+            (0..65536)
+                .map(|i| {
+                    let r = i as f32 * (1. / 65535.);
+                    let value = if r > 0.008856 {
+                        r.cbrt()
+                    } else {
+                        7.787 * r + 16. / 116.
+                    };
+                    (value, (64. * (116. * value - 16.)) as i16)
+                })
+                .collect()
+        });
         let white = [0.95047f32, 1., 1.08883];
         let matrix: [[f32; 3]; 3] = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
@@ -129,12 +133,8 @@ impl Lab {
     }
 
     fn convert(&self, rgb: [u16; 3]) -> [i16; 3] {
-        let [x, y, z] = self.xyz_indices(rgb).map(|index| self.transfer[index]);
-        [
-            (64. * (116. * y - 16.)) as i16,
-            (32000. * (x - y)) as i16,
-            (12800. * (y - z)) as i16,
-        ]
+        let [(x, _), (y, l), (z, _)] = self.xyz_indices(rgb).map(|index| self.transfer[index]);
+        [l, (32000. * (x - y)) as i16, (12800. * (y - z)) as i16]
     }
 
     fn xyz_indices(&self, rgb: [u16; 3]) -> [usize; 3] {
@@ -246,21 +246,31 @@ fn interpolate_tile(
             *up = down;
         }
     }
+    let mut columns = vec![0i8; width - 4];
     for y in 3..height - 3 {
-        let output_row = &mut output_rows[(y - 3) * stride + left + 3..][..width - 6];
-        for (x, pixel) in (3..width - 3).zip(output_row) {
-            let i = y * width + x;
-            let [above, center, below] = [i - width, i, i + width].map(|line| {
-                let [a, b, c] = homo[line - 1..][..3].try_into().unwrap();
-                a + b + c
-            });
-            let sum: i8 = above + center + below;
+        let start = y * width;
+        let range = start + 3..start + width - 3;
+        let output_row = &mut output_rows[(y - 3) * stride + left + 3..][..range.len()];
+        let [above, center, below] =
+            [start - width, start, start + width].map(|line| &homo[line + 2..line + width - 2]);
+        for (((column, &above), &center), &below) in
+            columns.iter_mut().zip(above).zip(center).zip(below)
+        {
+            *column = above + center + below;
+        }
+        let candidates = rgb[0][range.clone()].iter().zip(&rgb[1][range]);
+        for ((window, (&horizontal, &vertical)), pixel) in
+            columns.windows(3).zip(candidates).zip(output_row)
+        {
+            let sum = window[0] + window[1] + window[2];
             let output = if sum == 0 {
                 std::array::from_fn(|c| {
-                    ((u32::from(rgb[0][i][c]) + u32::from(rgb[1][i][c])) >> 1) as u16
+                    ((u32::from(horizontal[c]) + u32::from(vertical[c])) >> 1) as u16
                 })
+            } else if sum > 0 {
+                horizontal
             } else {
-                rgb[usize::from(sum < 0)][i]
+                vertical
             };
             pixel[..3].copy_from_slice(&output);
         }

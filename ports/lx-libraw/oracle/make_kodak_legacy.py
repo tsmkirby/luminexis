@@ -1,7 +1,9 @@
 """Generate sensor fixtures for Kodak compression 262 and uncompressed DC120."""
 
 import struct
+import subprocess
 
+from compare_corpus import UCRT
 from make_legacy_layouts import tiff
 from make_vintage_layouts import WORK, write_fixtures
 
@@ -59,13 +61,23 @@ def compression_262():
     return out
 
 
-def dc120():
+def dc120(sampling=None):
     width, height = 848, 976
-    data = bytes((x * 17 + y * 11 + x // 256) % 256
-                 for y in range(height) for x in range(width))
+    if sampling is None:
+        data = bytes((x * 17 + y * 11 + x // 256) % 256
+                     for y in range(height) for x in range(width))
+    else:
+        rgb = bytes(sample & 255 for y in range(height // 2) for x in range(width)
+                    for sample in (x * 7 + y * 13, x * 17 + y * 11, x * 19 + y * 3))
+        ppm = f"P6\n{width} {height // 2}\n255\n".encode("ascii") + rgb
+        jpeg = subprocess.run([str(UCRT / "cjpeg.exe"), "-quality", "83", "-sample", sampling],
+                              input=ppm, capture_output=True, timeout=600, check=True).stdout
+        data = bytearray(jpeg)
+        end = len(data) & ~1
+        data[:end:2], data[1:end:2] = data[1:end:2], data[:end:2]
     fields = [
         (254, 4, 1, 0), (256, 4, 1, width), (257, 4, 1, height),
-        (258, 3, 1, 8), (259, 4, 1, 1), (262, 3, 1, 32803),
+        (258, 3, 1, 8), (259, 4, 1, 1 if sampling is None else 7), (262, 3, 1, 32803),
         (271, 2, 6, "make"), (272, 2, 6, "model"), (273, 4, 1, "data"),
         (277, 3, 1, 1), (278, 4, 1, height), (279, 4, 1, len(data)),
         (33422, 1, 4, b"\0\1\1\2"),
@@ -76,4 +88,8 @@ def dc120():
 if __name__ == "__main__":
     write_fixtures(WORK / "part13-kodak", [
         ("kodak-differential.dcr", compression_262()), ("kodak-dc120.kdc", dc120()),
+    ])
+    write_fixtures(WORK / "part14-dc120-jpeg", [
+        ("kodak-dc120-444.kdc", dc120("1x1,1x1,1x1")),
+        ("kodak-dc120-420.kdc", dc120("2x2,1x1,1x1")),
     ])

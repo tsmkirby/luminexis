@@ -3220,6 +3220,9 @@ dependencies = [
 [[package]]
 name = "lx-libraw"
 version = "0.1.0"
+dependencies = [
+ "lx-jpeg",
+]
 
 [[package]]
 name = "lx-mask"

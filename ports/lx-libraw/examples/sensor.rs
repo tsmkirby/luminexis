@@ -1,5 +1,5 @@
 use lx_libraw::decoders::canon::Canon;
-use lx_libraw::decoders::dng::{Compression, Dng};
+use lx_libraw::decoders::dng::{Compression, Dng, LinearDng};
 use lx_libraw::decoders::fuji::Raf;
 use lx_libraw::decoders::legacy_raw::{Imacon, KodakColor, LegacyRaw, SinarFourShot};
 use lx_libraw::decoders::minolta::Mrw;
@@ -206,6 +206,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 name,
                 dng.width,
                 dng.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(dng) = LinearDng::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let (width, height) = dng.dimensions();
+            let pixels = Sensor::Color4(dng.unpack()?);
+            (
+                "packed_dng_load_raw()",
+                width,
+                height,
                 open_seconds,
                 start.elapsed().as_secs_f64(),
                 pixels,

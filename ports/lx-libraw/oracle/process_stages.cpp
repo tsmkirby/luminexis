@@ -16,8 +16,8 @@ public:
         auto &p = imgdata.params;
         auto &id = imgdata.idata;
         auto &internal = libraw_internal_data.internal_output_params;
-        s.width = test == 44 ? 163 : test == 45 ? 64 : test == 47 ? 529 : test == 48 ? 10 : 123;
-        s.height = test == 44 ? 145 : test == 45 ? 67 : test == 47 ? 523 : test == 48 ? 9 : 101;
+        s.width = test == 44 ? 163 : test == 45 ? 64 : test == 47 ? 529 : test == 48 ? 10 : test == 82 ? 259 : 123;
+        s.height = test == 44 ? 145 : test == 45 ? 67 : test == 47 ? 523 : test == 48 ? 9 : test == 82 ? 81 : 101;
         id.filters = test % 2 ? 0x1e1e1e1e : 0xb4b4b4b4;
         id.colors = 3;
         internal.shrink = test == 2 || test == 3 || test == 17 || test == 23 || test == 27 || test == 44;
@@ -34,7 +34,7 @@ public:
                 imgdata.image[i][c] = test >= 15 && test <= 17
                     ? (i % 199 == 0 ? 65535 : 1000 + 80 * c + value % 59)
                     : i % 199 == 0 && test >= 12 ? 0 : value;
-                if ((test >= 76 && test <= 77) || test >= 80)
+                if (test == 76 || test == 77 || test == 80 || test == 81)
                     imgdata.image[i][c] = i % 199 == 0 ? value : 64 + c * 7 + value % 31;
                 if (((test >= 50 && test <= 52) || test >= 73) &&
                     c != unsigned(FC(i / s.iwidth, i % s.iwidth)))
@@ -157,7 +157,7 @@ public:
             dump_wavelet_levels = true;
             break;
         }
-        case 46: case 47: case 48: {
+        case 46: case 47: case 48: case 82: {
             const float matrix[3][4] = {
                 {1.37f, -0.235f, -0.107f, 0.13f},
                 {-0.11f, 1.67f, -0.43f, -0.02f},

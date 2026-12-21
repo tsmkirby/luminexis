@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "lx-jpeg"
+version = "0.1.0"
+
+[[package]]
 name = "lx-libraw"
 version = "0.1.0"
+dependencies = [
+ "lx-jpeg",
+]

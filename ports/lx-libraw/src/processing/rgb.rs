@@ -153,18 +153,30 @@ pub(crate) fn convert_to_rgb_with_workers(
     });
     let process = |pixels: &mut [[u16; 4]]| {
         let mut histogram: RgbHistogram = empty_histogram();
+        if let (3, Some(matrix)) = (channels, matrix) {
+            let [red, green, blue, _] = &mut histogram;
+            for [r, g, b, _] in pixels {
+                let [in_r, in_g, in_b] = [*r, *g, *b].map(f32::from);
+                let output = |[mr, mg, mb, _]: [f32; 4]| {
+                    // The three-colour loop sums exactly three products left to right.
+                    ((mr * in_r + mg * in_g) + mb * in_b) as u16
+                };
+                *r = output(matrix[0]);
+                *g = output(matrix[1]);
+                *b = output(matrix[2]);
+                red[usize::from(*r >> 3)] += 1;
+                green[usize::from(*g >> 3)] += 1;
+                blue[usize::from(*b >> 3)] += 1;
+            }
+            return histogram;
+        }
         for pixel in pixels {
             if let Some(matrix) = matrix {
                 let input = pixel.map(f32::from);
                 for (value, row) in pixel.iter_mut().zip(matrix) {
                     let [r, g, b, g2] = std::array::from_fn(|c| row[c] * input[c]);
                     // The shipped four-channel loop folds the high lanes into the low lanes.
-                    let sum = if channels == 4 {
-                        (r + b) + (g + g2)
-                    } else {
-                        (r + g) + b
-                    };
-                    *value = sum as u16;
+                    *value = ((r + b) + (g + g2)) as u16;
                 }
             }
             for channel in 0..channels {

@@ -102,28 +102,54 @@ fn copy_bayer_inner<const SUBTRACT_BLACK: bool, const MEASURE_MAXIMUM: bool>(
     let copy_rows = copy_height.div_ceil(1 << shift);
     let rows_per_worker = copy_rows.div_ceil(workers.clamp(1, copy_rows));
     let fill = |rows: &mut [[u16; 4]], output_start: usize| {
-        let mut maximum = 0;
+        let mut maxima = [0; 2];
         for (offset, output_row) in rows.chunks_exact_mut(output_width).enumerate() {
             let start = (output_start + offset) << shift;
             let end = (start + (1 << shift)).min(copy_height);
             for row in start..end {
                 let input = (row + top) * pitch + left;
-                for (column, value) in mosaic[input..input + copy_width].iter().enumerate() {
-                    let bit = (((row & 7) << 1) | (column & 1)) << 1;
-                    let channel = ((geometry.filters >> bit) & 3) as usize;
-                    let value = if SUBTRACT_BLACK {
-                        value.saturating_sub(black[channel])
-                    } else {
-                        *value
-                    };
-                    if MEASURE_MAXIMUM {
-                        maximum = maximum.max(value);
+                let input = &mosaic[input..input + copy_width];
+                let phase = geometry.filters >> ((row & 7) * 4);
+                let channels = [(phase & 3) as usize, ((phase >> 2) & 3) as usize];
+                let subtract = if SUBTRACT_BLACK {
+                    channels.map(|c| black[c])
+                } else {
+                    [0; 2]
+                };
+                let sample = |value: u16, parity| value.saturating_sub(subtract[parity]);
+                if shrink {
+                    for (column, &value) in input.iter().enumerate() {
+                        let parity = column & 1;
+                        let value = sample(value, parity);
+                        if MEASURE_MAXIMUM {
+                            maxima[parity] = maxima[parity].max(value);
+                        }
+                        output_row[column >> 1][channels[parity]] = value;
                     }
-                    output_row[column >> shift][channel] = value;
+                } else {
+                    let (pairs, last) = input.as_chunks::<2>();
+                    for (&[even, odd], pair) in pairs.iter().zip(output_row.as_chunks_mut::<2>().0)
+                    {
+                        let even = sample(even, 0);
+                        let odd = sample(odd, 1);
+                        if MEASURE_MAXIMUM {
+                            maxima[0] = maxima[0].max(even);
+                            maxima[1] = maxima[1].max(odd);
+                        }
+                        pair[0][channels[0]] = even;
+                        pair[1][channels[1]] = odd;
+                    }
+                    if let [value] = *last {
+                        let value = sample(value, 0);
+                        if MEASURE_MAXIMUM {
+                            maxima[0] = maxima[0].max(value);
+                        }
+                        output_row[copy_width - 1][channels[0]] = value;
+                    }
                 }
             }
         }
-        maximum
+        maxima[0].max(maxima[1])
     };
     let output = &mut image.pixels[..copy_rows * output_width];
     let maximum = if rows_per_worker == copy_rows {

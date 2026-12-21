@@ -76,6 +76,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for value in note.white_balance_temperatures.into_iter().flatten() {
             out.write_all(&value.to_le_bytes())?;
         }
+        writeln!(out, "\nlens.id 8")?;
+        out.write_all(&note.lens.id.to_le_bytes())?;
+        writeln!(out, "\nlens.values 24")?;
+        for value in [
+            note.lens.maximum_aperture_at_current_focal_length,
+            note.lens.minimum_aperture_at_current_focal_length,
+            note.lens.minimum_aperture_at_minimum_focal_length,
+            note.lens.f_stops,
+            note.lens.minimum_focus_distance,
+            note.lens.focus_range_index,
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
         writeln!(out)?;
         return Ok(out.flush()?);
     }

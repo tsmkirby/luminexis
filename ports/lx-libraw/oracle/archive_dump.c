@@ -297,6 +297,8 @@ static void *read_input(const char *path, size_t *length)
 
 int main(int argc, char **argv)
 {
+    const int corpus_process = argc == 6 && (!strcmp(argv[1], "process-srgb") ||
+        !strcmp(argv[1], "process-ahd") || !strcmp(argv[1], "process-half"));
     if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track")
                        && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
@@ -306,7 +308,8 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
                        && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
-                       && strcmp(argv[1], "pentax-metadata")
+                       && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "maker-notes")
+                       && !corpus_process
                        && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
                        && strcmp(argv[1], "x3f-process-srgb"))) {
         fprintf(stderr, "usage: archive_dump MODE input output workers shot_select\n");
@@ -326,23 +329,38 @@ int main(int argc, char **argv)
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
 
-    const int half_size = !strcmp(argv[1], "cr3-process-half") || !strcmp(argv[1], "x3f-process-half");
-    const int srgb = !strcmp(argv[1], "cr3-process-srgb") || !strcmp(argv[1], "x3f-process-srgb");
+    const int half_size = !strcmp(argv[1], "cr3-process-half") || !strcmp(argv[1], "x3f-process-half") ||
+        !strcmp(argv[1], "process-half");
+    const int srgb = !strcmp(argv[1], "cr3-process-srgb") || !strcmp(argv[1], "x3f-process-srgb") ||
+        !strcmp(argv[1], "process-srgb");
     const int enhanced = !strcmp(argv[1], "cr3-process-dcb-enhanced");
     const int dcb = enhanced || !strcmp(argv[1], "cr3-process-dcb");
     const int dht = !strcmp(argv[1], "cr3-process-dht");
     const int aahd = !strcmp(argv[1], "cr3-process-aahd");
     const int x3f = !strncmp(argv[1], "x3f-process", 11);
-    if (half_size || srgb || dcb || dht || aahd || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
+    if (corpus_process || half_size || srgb || dcb || dht || aahd || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
         size_t size = 0;
         void *bytes = read_input(argv[2], &size);
+        if (!bytes) {
+            libraw_close(raw);
+            fclose(out);
+            fprintf(stderr, "could not read process input\n");
+            return 2;
+        }
         const double begin = sensor_time();
-        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
+        int rc = libraw_open_buffer(raw, bytes, size);
         const double opened = sensor_time();
-        if (!rc && strcmp(libraw_unpack_function_name(raw), x3f ? "x3f_load_raw()" : "crxLoadRaw()"))
+        if (corpus_process) {
+            fputs("LibRaw process 1\n", out);
+            status(out, "open", rc);
+        }
+        if (!corpus_process && !rc && strcmp(libraw_unpack_function_name(raw), x3f ? "x3f_load_raw()" : "crxLoadRaw()"))
             rc = -1;
-        if (!rc)
+        if (!rc) {
             rc = libraw_unpack(raw);
+            if (corpus_process)
+                status(out, "unpack", rc);
+        }
         const double unpacked = sensor_time();
         raw->params.half_size = half_size;
         if (dcb) {
@@ -356,15 +374,18 @@ int main(int argc, char **argv)
             raw->params.no_auto_scale = 1;
             raw->params.output_color = 0;
         }
-        if (!rc)
+        if (!rc) {
             rc = libraw_dcraw_process(raw);
+            if (corpus_process)
+                status(out, "process", rc);
+        }
         const double processed = sensor_time();
         if (!rc) {
             const uint32_t shape[] = {raw->sizes.width, raw->sizes.height,
                 (uint32_t)raw->idata.colors, raw->idata.filters};
             if (x3f)
                 fprintf(out, "X3F process 1\n");
-            else
+            else if (!corpus_process)
                 fprintf(out, "CR3 process %s 1\n",
                     enhanced ? "enhanced" : dcb ? "dcb" : dht ? "dht" : aahd ? "aahd" :
                     srgb ? "srgb" : half_size ? "half" : "ahd");
@@ -375,7 +396,16 @@ int main(int argc, char **argv)
         }
         libraw_close(raw);
         free(bytes);
-        return fclose(out) || rc ? 2 : 0;
+        const int write_error = ferror(out);
+        if (fclose(out) || write_error) {
+            fprintf(stderr, "could not write process dump %s\n", argv[3]);
+            return 2;
+        }
+        if (!corpus_process && rc) {
+            fprintf(stderr, "LibRaw process path returned %d\n", rc);
+            return 2;
+        }
+        return 0;
     }
     if (!strcmp(argv[1], "pentax-metadata")) {
         const int rc = libraw_open_file(raw, argv[2]);
@@ -406,6 +436,11 @@ int main(int argc, char **argv)
             }
             field(out, "pentax", "wb", raw->color.WB_Coeffs, sizeof raw->color.WB_Coeffs);
             field(out, "pentax", "cct", raw->color.WBCT_Coeffs, sizeof raw->color.WBCT_Coeffs);
+            const libraw_makernotes_lens_t *lens = &raw->lens.makernotes;
+            const float lens_values[] = {lens->MaxAp4CurFocal, lens->MinAp4CurFocal,
+                lens->MinAp4MinFocal, lens->LensFStops, lens->MinFocusDistance, lens->FocusRangeIndex};
+            field(out, "lens", "id", &lens->LensID, sizeof lens->LensID);
+            field(out, "lens", "values", lens_values, sizeof lens_values);
         }
         libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;
@@ -558,6 +593,29 @@ int main(int argc, char **argv)
     double begin = omp_get_wtime();
     int rc = libraw_open_file(raw, argv[2]);
     double open_seconds = omp_get_wtime() - begin;
+    if (!strcmp(argv[1], "maker-notes")) {
+        fputs("LibRaw maker notes 1\n", out);
+        status(out, "open", rc);
+        if (!rc) {
+            write_libraw_makernotes_t(out, "open.makernotes", &raw->makernotes);
+            write_libraw_lensinfo_t(out, "open.lens", &raw->lens);
+            rc = libraw_unpack(raw);
+            status(out, "unpack", rc);
+            if (!rc) {
+                write_libraw_makernotes_t(out, "unpack.makernotes", &raw->makernotes);
+                write_libraw_lensinfo_t(out, "unpack.lens", &raw->lens);
+            }
+            rc = libraw_unpack_thumb(raw);
+            status(out, "thumbnail", rc);
+            if (!rc) {
+                write_libraw_makernotes_t(out, "thumbnail.makernotes", &raw->makernotes);
+                write_libraw_lensinfo_t(out, "thumbnail.lens", &raw->lens);
+            }
+        }
+        libraw_close(raw);
+        const int complete = !ferror(out);
+        return fclose(out) || !complete ? 2 : 0;
+    }
     if (!strcmp(argv[1], "cr3-import")) {
         cr3_import(out, raw, rc);
         libraw_close(raw);

@@ -9,6 +9,7 @@ pub mod olympus;
 pub mod panasonic;
 pub mod pentax;
 pub mod phase_one;
+mod radc;
 pub mod samsung;
 mod smal;
 pub mod sony;
