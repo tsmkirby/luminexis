@@ -56,6 +56,8 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader
 
 ## Wave 3 (approved designs; interface work, after wave 2 engines land)
 
+Running: **P6-09** system menu bar (`menubar`), with screenshots for the owner's review.
+
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.
 - The Sharpening and Masks panels, built to the recorded designs. Screenshots are kept for the owner's review before
