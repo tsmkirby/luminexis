@@ -286,8 +286,8 @@ int main(int argc, char **argv)
     if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track")
                        && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
-                       && strcmp(argv[1], "dng-sensor"))) {
-        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews|cr3-import|x3f-pixels|dng-sensor input output workers shot_select\n");
+                       && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor"))) {
+        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews|cr3-import|x3f-pixels|dng-sensor|sensor input output workers shot_select\n");
         return 2;
     }
     FILE *out = fopen(argv[3], "wb");
@@ -303,6 +303,32 @@ int main(int argc, char **argv)
     raw->rawparams.shot_select = (unsigned)strtoul(argv[5], NULL, 10);
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
+
+    if (!strcmp(argv[1], "sensor")) {
+        size_t size = 0;
+        void *bytes = read_input(argv[2], &size);
+        double begin = omp_get_wtime();
+        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
+        double open_seconds = omp_get_wtime() - begin;
+        double unpack_seconds = 0;
+        int complete = 0;
+        if (!rc) {
+            const char *decoder = libraw_unpack_function_name(raw);
+            begin = omp_get_wtime();
+            rc = libraw_unpack(raw);
+            unpack_seconds = omp_get_wtime() - begin;
+            if (!rc) {
+                fprintf(out, "Sensor %s %u %u\n", decoder, raw->rawdata.sizes.raw_width,
+                        raw->rawdata.sizes.raw_height);
+                complete = pixels(out, &raw->rawdata);
+            }
+        }
+        libraw_close(raw);
+        free(bytes);
+        printf("%.9f %.9f\n", open_seconds, unpack_seconds);
+        if (ferror(out)) complete = 0;
+        return fclose(out) || !complete ? 2 : 0;
+    }
 
     if (!strcmp(argv[1], "dng-sensor")) {
         size_t size = 0;
