@@ -829,7 +829,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         let info = h.ctrl.last_frame_info();
         let samples = match info.path {
             RenderPath::Gpu => &mut gpu_drag,
-            RenderPath::Bridge => &mut bridge_drag,
+            RenderPath::Bridge | RenderPath::NativeCpu => &mut bridge_drag,
         };
         samples.push(visible_ms);
         if info.gpu_peak_bytes >= memory.gpu_peak_bytes {

@@ -4,7 +4,7 @@ use super::{Controller, MainWindow};
 use crate::MaskParameter;
 use crate::{masks, worker::Req};
 use lx_mask::{Mode, Pos, Shape, Stroke};
-use lx_semantic::masks::{AiKind, Component, Layer, Raster, Source};
+use lx_semantic::{Grade, GradeRange, masks::{AiKind, Component, Layer, Raster, Source}};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub(super) struct Panel {
     component: Option<usize>,
     hovered: Option<usize>,
     overlay: bool,
+    adjustment_group: usize,
     tool: Option<i32>,
     draft: Option<Draft>,
     live_value: bool,
@@ -37,15 +38,101 @@ struct Overlay {
     component: Option<usize>,
 }
 
+fn local_grade(layer: &Layer, keys: [&str; 3]) -> Grade {
+    let [hue, chroma, luminance] = keys.map(|key| f64::from(layer.adjustments.local_value(key)));
+    Grade { hue, chroma, luminance }
+}
+
 impl Controller {
     pub(super) fn wire_masks(self: &Rc<Self>, ui: &MainWindow) {
         ui.set_local_defringe(cfg!(feature = "local-defringe"));
+        ui.set_mask_wb_presets(ModelRc::new(VecModel::from(
+            lx_semantic::wb::PRESETS.iter().map(|preset| SharedString::from(preset.label()))
+                .collect::<Vec<_>>(),
+        )));
         let c = self.clone();
         ui.on_mask_action(move |name, value| c.mask_action(&name, value));
         let c = self.clone();
         ui.on_mask_value(move |name, value, commit| c.mask_value(&name, value, commit));
         let c = self.clone();
         ui.on_mask_pointer(move |phase, x, y| c.mask_pointer(phase, [x, y]));
+        let c = self.clone();
+        ui.on_mask_grade_drag(move |index, x, y| {
+            c.edit_mask_grade(index, false, |grade| {
+                let (x, y) = (f64::from(x), f64::from(y));
+                grade.chroma = x.hypot(y).min(1.0);
+                if grade.chroma > 0.0 {
+                    grade.hue = x.atan2(-y).to_degrees().rem_euclid(360.0);
+                }
+            });
+        });
+        let c = self.clone();
+        ui.on_mask_grade_finish(move |commit| c.finish_mask_grade(commit));
+        let c = self.clone();
+        ui.on_mask_grade_reset(move |index| c.edit_mask_grade(index, true, |grade| *grade = Grade::default()));
+        let c = self.clone();
+        ui.on_mask_grade_nudge(move |index, x, y, luminance| {
+            c.edit_mask_grade(index, true, |grade| {
+                if luminance {
+                    grade.luminance += f64::from(y) * 0.01;
+                } else {
+                    let angle = grade.hue.to_radians();
+                    let x = grade.chroma * angle.sin() + f64::from(x) * 0.01;
+                    let y = grade.chroma * angle.cos() + f64::from(y) * 0.01;
+                    grade.hue = x.atan2(y).to_degrees().rem_euclid(360.0);
+                    grade.chroma = x.hypot(y);
+                }
+            });
+        });
+        let c = self.clone();
+        ui.on_mask_grade_value(move |index, field, text| {
+            let Ok(value) = text.trim().parse::<f64>() else { return };
+            if !value.is_finite() { return; }
+            c.edit_mask_grade(index, true, |grade| match field {
+                0 => grade.hue = value,
+                1 => grade.chroma = value,
+                2 => grade.luminance = value,
+                _ => {}
+            });
+        });
+    }
+
+    fn edit_mask_grade(&self, index: i32, commit: bool, edit: impl FnOnce(&mut Grade)) {
+        let Some(&keys) = masks::adjustments::WHEELS.get(index as usize) else { return };
+        let Some(id) = self.masks.borrow().selected else { return };
+        let mut inner = self.inner.borrow_mut();
+        let Some(layer) = inner.state.mask_layers.iter_mut().find(|layer| layer.id == id) else { return };
+        let mut grade = local_grade(layer, keys);
+        edit(&mut grade);
+        for (key, value) in keys.into_iter().zip([
+            grade.hue.rem_euclid(360.0), grade.chroma.clamp(0.0, 1.0), grade.luminance.clamp(-1.0, 1.0),
+        ]) {
+            layer.adjustments.set_local_value(key, value as f32);
+        }
+        drop(inner);
+        self.masks.borrow_mut().live_value = !commit;
+        if commit {
+            self.commit_current();
+        } else {
+            self.sync_render(false, Instant::now());
+            self.show_masks();
+        }
+    }
+
+    fn finish_mask_grade(&self, commit: bool) {
+        if !std::mem::take(&mut self.masks.borrow_mut().live_value) {
+            return;
+        }
+        if commit {
+            self.commit_current();
+        } else {
+            let state = self.inner.borrow().history.as_ref().map(|history| history.current());
+            if let Some(state) = state {
+                self.inner.borrow_mut().state.mask_layers = state.mask_layers;
+                self.sync_render(false, Instant::now());
+                self.show_masks();
+            }
+        }
     }
 
     pub(super) fn reset_masks(&self) {
@@ -108,6 +195,10 @@ impl Controller {
         ui.set_mask_has_feather(feather.is_some());
         ui.set_mask_feather(feather.unwrap_or_default());
         ui.set_mask_defringe(layer.map_or(0.0, |layer| layer.adjustments.defringe));
+        ui.set_mask_adjustment_group(panel.adjustment_group as i32);
+        ui.set_mask_wb_preset(layer.map_or(0, |layer| {
+            layer.adjustments.local_value(masks::adjustments::WB_PRESET) as i32
+        }));
         ui.set_mask_overlay_on(panel.overlay);
         ui.set_mask_drawing(panel.tool.is_some());
         sync_names(
@@ -131,6 +222,36 @@ impl Controller {
             .eq(range.iter().cloned())
         {
             ui.set_mask_range_parameters(ModelRc::new(VecModel::from(range)));
+        }
+        let adjustments = layer.map_or_else(Vec::new, |layer| {
+            masks::adjustments::controls(panel.adjustment_group)
+                .into_iter()
+                .map(|control| MaskParameter {
+                    name: control.label.into(),
+                    key: control.key.into(),
+                    value: match control.key {
+                        "basic.exposure" => layer.adjustments.exposure,
+                        "sharpening" => layer.adjustments.sharpening,
+                        key => layer.adjustments.local_value(key),
+                    },
+                    minimum: control.min,
+                    maximum: control.max,
+                    step: control.step,
+                })
+                .collect()
+        });
+        if !ui.get_mask_adjustment_parameters().iter().eq(adjustments.iter().cloned()) {
+            ui.set_mask_adjustment_parameters(ModelRc::new(VecModel::from(adjustments)));
+        }
+        if panel.adjustment_group == 4 {
+            let handles = layer.map_or_else(Vec::new, |layer| {
+                GradeRange::ALL.into_iter().zip(masks::adjustments::WHEELS)
+                    .map(|(range, keys)| super::v2::format_grade_handle(range, local_grade(layer, keys)))
+                    .collect()
+            });
+            if !ui.get_mask_grade_handles().iter().eq(handles.iter().cloned()) {
+                ui.set_mask_grade_handles(ModelRc::new(VecModel::from(handles)));
+            }
         }
         drop(panel);
         drop(inner);
@@ -233,6 +354,7 @@ impl Controller {
             return;
         }
         match action {
+            "adjustments" => self.masks.borrow_mut().adjustment_group = value.max(0) as usize,
             "scope" => {
                 let id = self
                     .inner
@@ -421,8 +543,15 @@ impl Controller {
         match name {
             "opacity" => layer.opacity = value.clamp(0.0, 1.0),
             "refine" => layer.refine = value.clamp(0.0, 1.0),
-            "exposure" => layer.adjustments.exposure = value.clamp(-5.0, 5.0),
+            "exposure" | "basic.exposure" => layer.adjustments.exposure = value.clamp(-5.0, 5.0),
             "sharpening" => layer.adjustments.sharpening = value.clamp(0.0, 150.0),
+            masks::adjustments::WB_PRESET => {
+                let index = value as usize;
+                if lx_semantic::wb::PRESETS.get(index).is_none() {
+                    return;
+                }
+                layer.adjustments.set_local_value(name, index as f32);
+            }
             "feather" => {
                 let Some(component) = component.and_then(|i| layer.components.get_mut(i)) else {
                     return;
@@ -449,11 +578,13 @@ impl Controller {
                 layer.adjustments.defringe = value.clamp(-100.0, 100.0)
             }
             _ => {
-                let Some(component) = component.and_then(|i| layer.components.get_mut(i)) else {
-                    return;
-                };
-                if !set_range(&mut component.source, name, value) {
-                    return;
+                if !masks::adjustments::set(&mut layer.adjustments, name, value) {
+                    let Some(component) = component.and_then(|i| layer.components.get_mut(i)) else {
+                        return;
+                    };
+                    if !set_range(&mut component.source, name, value) {
+                        return;
+                    }
                 }
             }
         }
@@ -466,7 +597,7 @@ impl Controller {
                 match name {
                     "opacity" => ui.set_mask_opacity(value),
                     "refine" => ui.set_mask_refine(value),
-                    "exposure" => ui.set_mask_exposure(value),
+                    "exposure" | "basic.exposure" => ui.set_mask_exposure(value),
                     "sharpening" => ui.set_mask_sharpening(value),
                     "feather" => ui.set_mask_feather(value),
                     "defringe" => ui.set_mask_defringe(value),
@@ -482,6 +613,14 @@ impl Controller {
                         }
                     }
                     _ => {}
+                }
+                let key = if name == "exposure" { "basic.exposure" } else { name };
+                let model = ui.get_mask_adjustment_parameters();
+                if let Some(index) = model.iter().position(|row| row.key == key) {
+                    if let Some(mut row) = model.row_data(index) {
+                        row.value = value.clamp(row.minimum, row.maximum);
+                        model.set_row_data(index, row);
+                    }
                 }
             }
             self.sync_render(false, Instant::now());

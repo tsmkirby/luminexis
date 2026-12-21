@@ -194,6 +194,8 @@ pub(super) struct Hybrid {
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     mask_coverage: crate::masks::CoverageCache,
     mask_gpu: Option<MaskFit>,
+    native_mask_path: std::path::PathBuf,
+    native_mask_source: Option<Result<lx_pipe::raw_input::RawSource, String>>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full_pipe: Option<GpuPipe>,
@@ -237,6 +239,8 @@ impl Hybrid {
             mask_base: None,
             mask_coverage: Default::default(),
             mask_gpu: None,
+            native_mask_path: Default::default(),
+            native_mask_source: None,
             mapped: None,
             sharpen_full: None,
             sharpen_full_pipe: None,
@@ -250,12 +254,19 @@ impl Hybrid {
         }
     }
 
+    pub(super) fn open_image(&mut self, path: std::path::PathBuf) {
+        self.reset_image();
+        self.native_mask_path = path;
+    }
+
     pub(super) fn reset_image(&mut self) {
         self.prefix = None;
         self.fit_source = None;
         self.mask_base = None;
         self.mask_coverage = Default::default();
         self.mask_gpu = None;
+        self.native_mask_path.clear();
+        self.native_mask_source = None;
         self.mapped = None;
         self.sharpen_full = None;
         self.sharpen_full_pipe = None;
@@ -264,6 +275,18 @@ impl Hybrid {
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
+    }
+
+    pub(super) fn render_native_masks(
+        &mut self,
+        state: &SemanticState,
+        fit: Option<[u32; 2]>,
+    ) -> Result<ImageF32, String> {
+        let source = self.native_mask_source
+            .get_or_insert_with(|| super::open_native_masks(&self.native_mask_path))
+            .as_ref().map_err(Clone::clone)?;
+        let history = super::native_mask_history(source, state)?;
+        super::render_native_masks_with(source, &history, state, fit)
     }
 
     pub(super) fn render_canvas(
@@ -275,7 +298,7 @@ impl Hybrid {
         // The identity bridge frame is the exact input for a subsequent
         // mapped grade. Retain only the canvas, never a speculative trial.
         if let Ok(frame) = &result {
-            if self.enabled && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
+            if self.enabled && frame.info.path != RenderPath::NativeCpu && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
                 self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
             }
         }
@@ -296,6 +319,17 @@ impl Hybrid {
             return Err(error.clone());
         }
         let start = Instant::now();
+        if crate::masks::native::needed(&state.mask_layers) {
+            let image = self.render_native_masks(state, Some([fit.0, fit.1]))?;
+            let encoded = encode_frame(&image, lut);
+            let px = (image.w, image.h);
+            let render_ms = start.elapsed().as_secs_f64() * 1e3;
+            return Ok(Frame {
+                rev: q.rev, full: q.full, px, pixels: encoded.pixels, texture: None,
+                render_ms, hash: encoded.hash, photo: Arc::new(PhotoFrame::bridge(image)),
+                info: FrameInfo { render_ms, ..self.info(RenderPath::NativeCpu, 0) },
+            });
+        }
         let mask_core = (self.enabled && self.present_texture && !state.mask_layers.is_empty())
             .then(crate::library_viewport::engine_core)
             .flatten();

@@ -96,10 +96,68 @@ Bounded parallel decoding brought the full-suite reopen to **7.07 ms p95**. Six 
 - **General live masking.** The accelerated path covers exposure and a trailing unrefined additive brush. Refining a changing brush, changing other mask components or an earlier brush consumed by raster reuse can still require CPU coverage work. Local sharpening combinations, the software presenter, masked Loupe and export need a resident native checkpoint to meet the same transfer and frame-time goals. Cold initialization also exceeds 150 ms on the measured fixture.
 - **Oracle and OpenCL qualification.** The preview compositor runs after global Develop in linear Rec.2020. It needs the native stage route and a matching shipped darktable 5.6.2 fixture before the full layer chain can be compared bitwise or timed against darktable's OpenCL route. The synthetic GPU twin and existing native exposure tests cover their respective checkpoints.
 
+## Part 3
+
+### Implemented
+
+- Develop compiles the extended local adjustments into public `lx-history::History::add_masked_instance` and `set_instance_param` calls. Modules in the same layer refer to the same drawn form group, and same-operation instances preserve layer order. The compiler maps circle, ellipse and path coordinates back through RAW crop and orientation. It supports an initial drawn component with subtraction, layer inversion and opacity, and supported forms reused from an earlier layer.
+- The layer owns Basic contrast, highlights, shadows, whites, blacks, vibrance and saturation, local white balance, all 24 Mixer values, three RGB Curve points, hue/chroma/luminance for the three grading ranges, profiled denoise strength and local contrast amount. Basic uses the global semantic field mappings, including Develop's `shadhi` routing for highlights and shadows. When an extended adjustment activates the native route, exposure and sharpening compile into instances as well.
+- Layer values use the existing catalogue snapshot, live input, commit, undo and redo paths. The sparse local field defaults to empty when reading Parts 1 and 2 histories. Fit, Loupe, edited thumbnails and Export build the same native module history. Fit uses the preview ROI and Export uses the high-quality ROI and output profile.
+
+### Frame oracle
+
+`C:/msys64/ucrt64/bin/python.exe -B tools/p615_layer_frames.py APP RUNTIME PHOTO PHOTO` compares packed RGBA hashes and dimensions using the S4 diagnostic runtime. Each history has masked exposure on one circle group and tone equalizer plus Mixer, Curve or Color Balance RGB on a second group. darktable runs with one OpenMP worker. Native CPU runs once with one worker and again with eight. The Panasonic LX7 and Nikon D100 run and the Canon R6 and Nikon D750 run each passed **24/24** reference comparisons and **12/12** one/eight-worker comparisons. The histories, hashes, timings and per-run input manifests are under `target/p615/part3-layer-frames/`. The S4, staged and diagnostic `libdarktable.dll` hashes all matched `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
+
+The frame oracle covers the module graph using explicit darktable-compatible histories. The offscreen panel test covers the app's catalogue-to-history route. The two tests do not assert that the early-scaled Fit frame equals a resampling of high-quality Export. Scale-dependent modules receive the ROI of each render.
+
+The repeat from this worktree's final executable passed **12/12** reference comparisons and **6/6** one/eight-worker comparisons on the Panasonic LX7. The Windows offscreen probe overflowed the debug executable's 1 MiB main-thread stack on the first attempt. The repeat ran a private copy under `target/p615/` after MSVC `editbin /STACK:8388608` changed its PE stack reserve to 8 MiB. The full app suite used the ordinary executable. The repeat and initial diagnostic are in `part3-oracle-stack-probe.log` and `part3-oracle-final-binary.log`.
+
+### App verification
+
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app --no-fail-fast -- --test-threads=1 --nocapture` exited **0** with **89 passed, 0 failed and 17 existing ignores** across 35 targets, including doc tests. The 500-edit catalogue reopen measured **12.69 ms p95** against the existing 20 ms test. The run used `CARGO_BUILD_JOBS=4`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `_LINK_=/DEBUG:NONE`, `QT_QPA_PLATFORM=offscreen` and `LX_THREADS=8`.
+- `cargo check --offline --manifest-path luminexis/Cargo.toml -p lx-app --tests` passed. The final offscreen `masks_native_controls` test passed in 123.10 seconds. It changed each adjustment group, checked the rendered frame and the native path, exercised undo and redo, read the saved layer from the catalogue, and verified a 960-pixel-long-edge PNG export with the full layer stack. The testcase checks the source copy and its corpus original by hash.
+- The eight offscreen captures are `bench/work/masks-panel-review/part3-{basic,white-balance,mixer,curve,grading,denoise,local-contrast,sharpening}.png`. The grading capture shows the existing Live wheel embedded in the mask scope.
+- SHA-256 matched for all **264** paths in the starting corpus manifest. The final inventory also contained **108** added paths under `libraw-extra` across the shared corpus and the worktree's corpus view. The oracle manifests checked the photos used by each run individually. The staged bridge SHA-256 matched `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
+- Removed superseded Cargo output, incremental files, private oracle import caches, the diagnostic executable copy and offscreen scratch data. Final sizes were **0.65 GiB** for `target/` and **18.63 GiB** for `luminexis/target/` (**19.28 GiB** combined). Logs and packed-frame digests remain under `target/p615/`.
+
+### Speed
+
+The corpus capture timed single runs on a shared machine. These are elapsed render times in milliseconds, with Fit bounds of 1600 × 1600. Darktable's OpenCL log confirmed successful RTX 4090 dispatch. The OpenCL result is a timing reference.
+
+| Corpus and layered case | Render | darktable CPU (1) | Native CPU (1) | Native CPU (8) | darktable OpenCL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Canon R6, Mixer | Fit | 2,474 | 10,603 | 6,212 | 382 |
+| Canon R6, Mixer | Full | 20,274 | 94,451 | 71,682 | 2,089 |
+| Panasonic LX7, Mixer | Fit | 1,389 | 7,208 | 6,671 | — |
+| Panasonic LX7, Mixer | Full | 2,394 | 12,498 | 8,502 | — |
+| Panasonic LX7, Curve | Fit | 615 | 2,177 | 438 | — |
+| Panasonic LX7, Curve | Full | 1,247 | 2,679 | 472 | — |
+| Panasonic LX7, Grading | Fit | 963 | 4,533 | 802 | — |
+| Panasonic LX7, Grading | Full | 1,798 | 6,253 | 946 | — |
+
+Fit interaction timings run from dispatch through settled offscreen presentation in the debug build. The software tests report the maximum of five samples as p95. The shared-device test waits for GPU presentation.
+
+| Fit presenter and workload | Samples | Median ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Shared GPU, exposure drag, 1251 × 782 | 20 | 14.49 | 23.12 |
+| Shared GPU, brush segment, 1251 × 782 | 20 | 11.97 | 15.51 |
+| Software, exposure drag, 1251 × 782 | 5 | 218.05 | 398.58 |
+| Software, brush segment, 1251 × 782 | 5 | 214.90 | 350.79 |
+| Native CPU with all adjustment groups, Panasonic LX7 contrast drag, 1390 × 782 | 5 | 9,553.30 | 10,046.54 |
+| Native CPU with all adjustment groups, Canon R6 contrast drag, 1171 × 782 | 5 | 18,293.78 | 18,794.54 |
+
+The Canon diagnostic reached all eight captures and its Export wait expired at 60 seconds. The test process still held Cargo's executable open during export teardown when it reached ten minutes of total elapsed time and was stopped. The final integration fixture uses the smaller Panasonic LX7 RAW with the same 60-second wait.
+
+### Remaining and blockers
+
+- **General coverage.** The public CPU history route accepts stored drawn forms and raster references to upstream instances. Its render entry points do not accept a stage-registered weight plane from Develop's GreyCard, AI or range evaluator. The native path is limited to supported RAWs and the drawn form subset above. Multiple additive components, intersect, feather refinement, arbitrary reused weights and masks across lens correction or sensor rotation still need the native mask registration interface. Exposure and sharpening without an extended adjustment continue to use the Parts 1–2 compositor, including its live brush path.
+- **Controls.** The panel reuses the Live wheel handles and numeric inputs with `colorbalancergb`. The global `lx-grade` crossover and advice controls have no equivalent in the local native mapping. Curve exposes three points. Denoise and local contrast expose strength and amount. The app has no global Develop editors for `rgbcurve`, `denoiseprofile` or `bilat` to reuse. Local white balance has preset, temperature and tint. It has no local Auto estimator.
+- **Performance.** The public GPU history route only schedules masked exposure. The extended CPU route rebuilds the native pixelpipe at Fit, including its sensor prefix, for each change. GPU parity, resident brush painting through the extended stack, the 150 ms Fit gate and darktable's best render time remain unqualified.
+
 ## Proposed STATUS row
 
-P6-15 · Masks panel · Partial. Develop supports local exposure and sharpening, drawn and AI masks, range masks, overlays, raster reuse and history. Shared-GPU Fit supports live exposure and brush painting. The 500-edit catalogue reopen meets the 20 ms gate. The remaining local adjustments and native mask integration are open.
+P6-15 · Masks panel · Partial. Develop supports native Basic, white balance, Mixer, RGB Curve, grading, denoise, local contrast and sharpening instances for supported drawn RAW masks. Extended native adjustments use CPU Fit. Shared-GPU exposure and brush preview, drawn and AI masks, and catalogue history are available. General native mask coverage and extended GPU preview remain open.
 
 ## Proposed README text
 
-Develop’s Masks panel applies exposure and sharpening to selected areas of a photo. Build a mask from drawn shapes, tonal and colour ranges, details, or local AI selections. Combine components and inspect their coverage on the photo. Shared-GPU Fit previews update as you drag exposure or paint a brush stroke. Layer edits are saved with the photo’s catalogue history.
+Develop’s Masks panel applies exposure and sharpening to selected areas of a photo. Build a mask from drawn shapes, tonal and colour ranges, details, or local AI selections. Supported RAW photos also have local Basic, White Balance, Mixer, Curve, Grading, Denoise and Local Contrast controls for circle, ellipse and path masks. Layer edits are saved with the photo’s catalogue history and applied in Export.
