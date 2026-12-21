@@ -752,8 +752,7 @@ fn colorequal_twin_on_fixtures_and_corpus() {
     p417_ceiling(&vs, "colorequal vs darktable", 1.118183136e-4, 1.835823059e-5, 3.579503298e-1, 0.0, 2.0e-5, 0.05);
 }
 
-#[test]
-fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
+fn vulkan_precision_pipe() -> GpuPipe {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -762,16 +761,46 @@ fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
     }))
-    .expect("headless Vulkan adapter for the Color Equalizer precision test");
+    .expect("headless Vulkan adapter for the color precision tests");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("Color Equalizer Vulkan parity test"),
+        label: Some("Vulkan color parity tests"),
         required_features: wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::SHADER_F64,
         required_limits: adapter.limits(),
         ..Default::default()
     }))
-    .expect("Vulkan passthrough and f64 support for the Color Equalizer precision test");
+    .expect("Vulkan passthrough and f64 support for the color precision tests");
     let core = lx_pipe::gpu::Core::from_device(device, queue, adapter.get_info());
-    let mut pipe = GpuPipe::with_core(core).unwrap();
+    GpuPipe::with_core(core).unwrap()
+}
+
+#[test]
+fn colorbalance_vulkan_preserves_ucs_vibrance() {
+    // Working Rec.2020 pixels from the Leica Mixer Fit checkpoint.
+    let samples = [
+        [0x40dcedb1, 0x4090427a, 0x3fadf442, 0],
+        [0x40ea6496, 0x40877354, 0x3f24f666, 0],
+        [0x40aeacda, 0x409bbefb, 0x408a8a31, 0],
+        [0x3fdcfe22, 0x3fdd33d8, 0x3fdd67b4, 0],
+    ];
+    let rgba: Vec<f32> = samples.into_iter().flatten().map(f32::from_bits).collect();
+    let params = CbrParams { vibrance: 0.12, ..CbrParams::default() };
+    let profile = CbrProfile::linear_rec2020();
+    let cpu = cbr_process(&rgba, 4, 1, &params, &profile);
+    let mut pipe = vulkan_precision_pipe();
+    let gpu = pipe.eval_colorbalance(&rgba, 4, 1, &params, &profile).unwrap();
+    for (lane, (&want, &got)) in cpu.iter().zip(&gpu).enumerate() {
+        if lane % 4 == 3 {
+            assert_eq!(want.to_bits(), got.to_bits(), "alpha at lane {lane}");
+        } else {
+            assert!((want - got).abs() <= 1.0e-5, "lane {lane}: {want} vs {got}");
+        }
+    }
+}
+
+
+#[test]
+fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
+    let mut pipe = vulkan_precision_pipe();
     let params = CeParams {
         threshold: 0.1,
         smoothing_hue: 1.0,
