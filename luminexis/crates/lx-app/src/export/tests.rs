@@ -13,6 +13,103 @@ fn hash(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn iptc_is_written_in_each_container_only_in_all_mode() {
+    let folder = scratch();
+    let source = folder.path().join("original.jpg");
+    let iim = b"\x1c\x02\x78\x00\x11Synthetic caption\x1c\x02\x19\x00\x05zebra\x1c\x02\x19\x00\x05apple\x1c\x02\x05\x00\x0fSynthetic title";
+    let resource = [b"8BIM\x04\x04\0\0\0\0\0\x3e".as_slice(), iim].concat();
+    let app13 = [b"Photoshop 3.0\0".as_slice(), &resource].concat();
+    fs::write(
+        &source,
+        [b"\xff\xd8\xff\xed\x00\x5a".as_slice(), &app13, b"\xff\xd9"].concat(),
+    )
+    .unwrap();
+    let before = hash(&source);
+    let image = ImageF32 {
+        w: 1,
+        h: 1,
+        channels: 4,
+        data: vec![0.5; 4],
+    };
+    let icc = lx_cms::Profile::srgb().rgb_bytes().unwrap();
+    let mut settings = Settings {
+        destination: folder.path().into(),
+        ..Settings::default()
+    };
+    let format_list = [
+        Format::Jpeg {
+            quality: 95,
+            subsampling: JpegSubsampling::S444,
+        },
+        Format::Tiff {
+            depth: TiffDepth::Eight,
+            compression: TiffCompression::None,
+        },
+        Format::Png { sixteen_bit: false },
+    ];
+    for format in format_list {
+        settings.format = format;
+        for mode in [
+            MetadataMode::All,
+            MetadataMode::CopyrightAndContact,
+            MetadataMode::None,
+        ] {
+            settings.metadata = mode;
+            let output = publish(
+                &image,
+                &icc,
+                &settings,
+                &Metadata::default(),
+                &source,
+                1,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let present = match format {
+                Format::Jpeg { .. } => fs::read(output)
+                    .unwrap()
+                    .windows(app13.len())
+                    .any(|bytes| bytes == app13),
+                Format::Tiff { .. } => {
+                    let mut decoder = tiff::decoder::Decoder::new(BufReader::new(
+                        fs::File::open(output).unwrap(),
+                    ))
+                    .unwrap();
+                    if let Ok(words) = decoder.get_tag_u32_vec(tiff::tags::Tag::Unknown(33723)) {
+                        assert_eq!(
+                            words
+                                .into_iter()
+                                .flat_map(u32::to_le_bytes)
+                                .collect::<Vec<_>>(),
+                            [iim.as_slice(), &[0, 0]].concat()
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Format::Png { .. } => {
+                    let reader = png::Decoder::new(fs::File::open(output).unwrap())
+                        .read_info()
+                        .unwrap();
+                    reader.info().compressed_latin1_text.iter().any(|chunk| {
+                        chunk.keyword == "Raw profile type iptc" && chunk.get_text().unwrap()
+                            == concat!(
+                                "\niptc\n      74\n",
+                                "3842494d040400000000003e1c0278001153796e7468657469632063617074696f6e1c02\n",
+                                "1900057a656272611c021900056170706c651c0205000f53796e74686574696320746974\n",
+                                "6c65\n",
+                            )
+                    })
+                }
+            };
+            assert_eq!(present, mode == MetadataMode::All);
+        }
+    }
+    assert_eq!(hash(&source), before);
+}
+
+#[test]
 fn camera_exif_respects_metadata_modes() {
     use exif::{Exif, Ifd, Value};
     use image::ImageDecoder;
@@ -167,7 +264,19 @@ fn encode_readback_and_preserve_source() {
             assert_ne!(out, source);
             assert_eq!(before, hash(&source));
             let mut reader =
-                tiff::decoder::Decoder::new(BufReader::new(fs::File::open(out).unwrap())).unwrap();
+                tiff::decoder::Decoder::new(BufReader::new(fs::File::open(&out).unwrap())).unwrap();
+            let document_name = std::path::absolute(&out)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            #[cfg(windows)]
+            let document_name = document_name.replace('\\', "/");
+            assert_eq!(
+                reader
+                    .get_tag_ascii_string(tiff::tags::Tag::Unknown(269))
+                    .unwrap(),
+                document_name,
+            );
             assert_eq!(
                 reader.get_tag_u8_vec(tiff::tags::Tag::IccProfile).unwrap(),
                 icc

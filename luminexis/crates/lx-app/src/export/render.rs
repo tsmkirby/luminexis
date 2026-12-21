@@ -52,8 +52,12 @@ pub fn render_export(
     settings: &Settings,
 ) -> Result<(ImageF32, Vec<u8>)> {
     let kind = profile_type(&settings.profile);
-    let icc = match &settings.profile {
-        OutputProfile::Custom(path) => Profile::from_file(path)?.rgb_bytes()?,
+    let custom_profile = match &settings.profile {
+        OutputProfile::Custom(path) => Some(Profile::from_file(path)?),
+        _ => None,
+    };
+    let icc = match &custom_profile {
+        Some(profile) => profile.serialize_rgb()?,
         _ => builtin_profile_bytes(kind)?,
     };
     let upscale = !settings.dont_enlarge;
@@ -83,20 +87,19 @@ pub fn render_export(
         Intent::Saturation => lx_op_colorout::Intent::Saturation,
         Intent::Absolute => lx_op_colorout::Intent::AbsoluteColorimetric,
     };
-    let piece = if kind == ProfileType::File {
-        let output = Profile::from_bytes(&icc)?;
+    let piece = if let Some(output) = &custom_profile {
         // Reject incompatible profiles before colorout's usual sRGB fallback.
         Transform::new(
             &Profile::lab(),
             Format::LabA,
-            &output,
+            output,
             Format::Rgba,
             cms_intent(settings.intent),
             Flags::NONE,
         )?;
         lx_op_colorout::commit_icc(
             kind,
-            &output,
+            output,
             intent,
             lx_op_colorout::ProfileMode::Normal,
             None,
@@ -242,7 +245,7 @@ pub fn finish_linear_rec2020(
     check_cancelled(cancelled)?;
     let output = profile(&settings.profile)?;
     let icc = if matches!(settings.profile, OutputProfile::Custom(_)) {
-        output.rgb_bytes()?
+        output.serialize_rgb()?
     } else {
         builtin_profile_bytes(profile_type(&settings.profile))?
     };

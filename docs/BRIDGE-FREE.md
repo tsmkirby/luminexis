@@ -39,7 +39,7 @@ fields for exposure's highlight compensation through exiv2 (`dtb_export_highligh
 belong to work package 5 (native pipeline: export) and package 2 (native metadata), and must be replaced there. The
 Export corpus comparison (`luminexis/target/p607-oracle`) is the oracle to keep: 87-89 of 90 photos exact per format.
 
-P6-08 adds native standard camera EXIF reading for export packaging and native ICC serialization for the five built-in output profiles. The exposure override still needs the Pentax and Fujifilm maker-note readers and a way to apply the resulting value during export.
+P6-08 adds native standard camera EXIF reading and supported IPTC IIM packing for export, along with Rust serialization for the five built-in ICC profiles and LittleCMS reserialization for custom profiles. The exposure override still needs the Pentax and Fujifilm maker-note readers and a way to apply the resulting value before exposure commit.
 
 Read-only audit of every bridge call path (2026-12-20). The work packages are ordered by dependency.
 
