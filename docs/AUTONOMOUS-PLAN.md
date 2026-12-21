@@ -69,6 +69,11 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 
 - `lx-pipe` test `native_raw_input_matches_shipped_loader` failed once on main under heavy parallel load (2026-12-21) and passed
   three reruns (77 exact, 10 both rejected, 0 differences). Watch for recurrence; if it repeats, capture the failing file.
+- `lx-app` tests `colour_touch_uses_the_full_fit_preview` (screenshot write) and `saved_edit_river_survives_restart`
+  (`load_and_wait` timeout) failed once each in a second back-to-back full-suite run while four agents loaded the
+  machine; both pass alone and the suite passed in the first run. Likely load-sensitive timeouts and file locks. A test
+  isolation pass (per-test data folders, timeouts scaled to load) is worth doing before a release build.
+- A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
 ## Waiting for the owner
 
