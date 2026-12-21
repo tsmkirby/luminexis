@@ -2,15 +2,22 @@
 use std::{error::Error, fs, time::Instant};
 
 use lx_jpeg::{
-    encode, encode_12, encode_lossless, encode_raw, encode_raw_12, scale_quantization_table,
+    encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_lossless, encode_raw,
+    encode_raw_12, encode_tables, scale_quantization_table,
     ArithmeticConditioning, ColorSpace, DctMethod, EncodeOptions, JfifHeader, LosslessSettings,
     Marker, Progression, RawEncodePlane, RestartInterval, Scan,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let (action, args) = match args.split_first() {
+        Some((action, rest)) if matches!(action.as_str(), "tables" | "abbreviated") => {
+            (action.as_str(), rest)
+        }
+        _ => ("encode", args.as_slice()),
+    };
     let [input, output, width, height, input_color, jpeg_color, quality, baseline, sampling, restart, optimize, dct, custom, icc, repeats, smoothing] =
-        args.as_slice()
+        args
     else {
         return Err("expected INPUT OUTPUT WIDTH HEIGHT IN_COLOR JPEG_COLOR QUALITY FORCE_BASELINE SAMPLING RESTART MODE DCT CUSTOM_SCALE ICC_SIZE REPEATS SMOOTHING".into());
     };
@@ -155,6 +162,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }));
         }
     }
+    if action == "tables" {
+        fs::write(output, encode_tables(&options)?)?;
+        return Ok(());
+    }
     let repeats = repeats.parse::<u32>()?;
     let lossless = (mode >= 1000).then_some(LosslessSettings {
         precision: (mode / 1000) as u8,
@@ -211,6 +222,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             (Some(settings), None) => {
                 encode_lossless(&pixels, width, height, input_color, settings, &options)?
+            }
+            (None, Some(words)) if action == "abbreviated" => {
+                encode_abbreviated_12(words, width, height, input_color, &options)?
+            }
+            (None, None) if action == "abbreviated" => {
+                encode_abbreviated(&pixels, width, height, input_color, &options)?
             }
             (None, Some(words)) => encode_12(words, width, height, input_color, &options)?,
             (None, None) => encode(&pixels, width, height, input_color, &options)?,

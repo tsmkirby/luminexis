@@ -170,7 +170,7 @@ def raw_source(width, height, sampling, precision):
 def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                quality=83, baseline=1, sampling="-", restart=0, optimize=0, dct=0,
                custom_scale=-1, icc_size=0, repeats=1, smoothing=0, pattern="noise",
-               source_path=None, output_dir=ENCODE, rust=RUST):
+               source_path=None, output_dir=ENCODE, rust=RUST, action="encode"):
     precision = 12 if 20 <= optimize <= 35 or 60 <= optimize <= 75 else optimize // 1000 if optimize >= 1000 else 8
     raw = source_path or (
         raw_source(width, height, sampling, precision) if 40 <= optimize < 76 else
@@ -178,13 +178,14 @@ def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
     options = (width, height, input_color, jpeg_color, quality, baseline, sampling,
                restart, optimize, dct, custom_scale, icc_size, repeats, smoothing)
     dll_output, rust_output = (output_dir / name for name in ("dll.jpg", "rust.jpg"))
-    oracle = invoke(ORACLE, "encode", raw, dll_output, *options, env=env)
-    port = invoke(rust, raw, rust_output, *options)
+    oracle = invoke(ORACLE, action, raw, dll_output, *options, env=env)
+    rust_action = () if action == "encode" else (action,)
+    port = invoke(rust, *rust_action, raw, rust_output, *options)
     expected, actual = dll_output.read_bytes(), rust_output.read_bytes()
     if actual != expected:
         offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
                       min(len(actual), len(expected)))
-        raise AssertionError(f"options={options}, pattern={pattern}: byte {offset}, "
+        raise AssertionError(f"{action} options={options}, pattern={pattern}: byte {offset}, "
                              f"DLL {expected[offset:offset+12].hex()} ({len(expected)} bytes), "
                              f"Rust {actual[offset:offset+12].hex()} ({len(actual)} bytes)")
     if repeats > 1:
@@ -223,6 +224,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", type=int, default=0, metavar="REPEATS")
     parser.add_argument("--dll-sse2", action="store_true", help="force the SSE2 DLL dispatch")
+    parser.add_argument("--abbreviated", action="store_true", help="run the tables-only and abbreviated image matrix")
     parser.add_argument("--raw-input", action="store_true", help="run the raw component compression matrix")
     parser.add_argument("--sequential-scans", action="store_true", help="run the sequential scan script matrix")
     parser.add_argument("--lossy12", action="store_true", help="run the 12-bit lossy matrix")
@@ -254,7 +256,18 @@ def main():
         return
     count = 0
     cases = matrix()
-    if args.raw_input:
+    if args.abbreviated:
+        cases = (
+            dict(action=action, optimize=mode + precision, input_color=layout[0],
+                 jpeg_color=layout[1], width=35, height=23, restart=-2,
+                 custom_scale=scale, quality=17 if scale >= 0 else 83,
+                 baseline=int(scale != 250), icc_size=73)
+            for action, precision, layout, scale, mode in itertools.product(
+                ("tables", "abbreviated"), (0, 20), ((1, 1), (2, 2), (2, 3), (4, 4), (4, 5)),
+                (-1, 25, 250), (0, 1, 2, 3, 4, 5, 7, 10, 11, 14),
+            )
+        )
+    elif args.raw_input:
         cases = raw_matrix()
     elif args.sequential_scans:
         cases = sequential_matrix()

@@ -126,6 +126,27 @@ fn streaming_conceals_truncation_only_after_actual_eof() {
 }
 
 #[test]
+fn mcu_suspension_rolls_back_entropy_until_actual_eof() {
+    let mut data = gray_jpeg();
+    data.truncate(data.len() - 3);
+    let options = DecodeOptions::default();
+    let (expected, expected_warnings) = decode_with_diagnostics(&data, options);
+    let mut decoder = StreamingDecoder::with_mcu_suspension(options, data.len());
+    for byte in &data {
+        decoder.push(&[*byte]).unwrap();
+        assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Suspended);
+    }
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Suspended);
+    assert!(decoder.warnings().is_empty());
+    assert!(decoder.render_available().unwrap().is_none());
+    decoder.finish_input();
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::ScanCompleted(1));
+    assert_eq!(decoder.render_available().unwrap().unwrap().samples, expected.unwrap().samples);
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Complete);
+    assert_eq!(decoder.warnings(), expected_warnings);
+}
+
+#[test]
 fn scanline_overread_records_jpeg_warning() {
     let mut decoder = ScanlineDecoder::new(&gray_jpeg(), DecodeOptions::default(), None).unwrap();
     let mut rows = [0; 2];

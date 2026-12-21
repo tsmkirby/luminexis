@@ -26,6 +26,32 @@ pub(crate) fn render_dct(
     interleave(&raster, options, palette, raster.width)
 }
 
+/// Render the output prefix whose source iMCU rows and context are ready.
+pub(crate) fn render_prefix(
+    image: &CoefficientImage,
+    options: DecodeOptions,
+    smoothing: Option<&Smoothing>,
+    imcu_rows: usize,
+    dc_scan: bool,
+) -> Result<Option<PixelImage>> {
+    let geometry = Geometry::new(image, options)?;
+    let lookahead = usize::from(
+        dc_scan && options.block_smoothing && smoothing.is_some_and(|s| s.applicable(image))
+    ) * 2;
+    let rows = imcu_rows.saturating_sub(lookahead);
+    if rows == 0 {
+        return Ok(None);
+    }
+    let mut raster = DctRaster::limited(image, options, None, smoothing, Some(rows))?;
+    if options.desired_colors.is_some() && options.two_pass_quantization && raster.conversion.components == 3 {
+        return Ok(None);
+    }
+    let context = raster.planes.iter().any(|plane| plane.fancy && plane.vertical == 2);
+    let ready = (rows * geometry.size - usize::from(context)) * geometry.max_v;
+    raster.height = raster.height.min(ready);
+    interleave(&raster, options, None, raster.width).map(Some)
+}
+
 pub(crate) struct DctRaster {
     pub(crate) precision: u8,
     pub(crate) width: usize,
@@ -154,6 +180,16 @@ impl DctRaster {
         crop: Option<crate::HorizontalCrop>,
         smoothing: Option<&Smoothing>,
     ) -> Result<Self> {
+        Self::limited(image, options, crop, smoothing, None)
+    }
+
+    fn limited(
+        image: &CoefficientImage,
+        options: DecodeOptions,
+        crop: Option<crate::HorizontalCrop>,
+        smoothing: Option<&Smoothing>,
+        imcu_rows: Option<usize>,
+    ) -> Result<Self> {
         let precision = dct_precision(image, options)?;
         let conversion = Conversion::new(image, options, precision.bits)?;
         let geometry = Geometry::new(image, options)?;
@@ -171,11 +207,12 @@ impl DctRaster {
                     return Err(error(ErrorKind::UnsupportedSampling));
                 }
                 let horizontal = max_h * size / h;
+                let full_height = (height * v).div_ceil(max_v * 8);
                 Ok(Sampling {
                     block_size,
                     width: width.div_ceil(horizontal),
                     full_width: (input_width * h).div_ceil(max_h * 8),
-                    height: (height * v).div_ceil(max_v * 8),
+                    height: imcu_rows.map_or(full_height, |rows| full_height.min(rows * v)),
                     horizontal,
                     vertical: max_v * size / v,
                 })
@@ -468,7 +505,8 @@ fn reconstruct(
     #[cfg(feature = "stage-profile")]
     let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
     let inverse = crate::idct::Inverse::new(table, precision, options);
-    for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide).enumerate() {
+    for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide)
+        .take(height.div_ceil(block_size)).enumerate() {
         let blocks = &row[first_block..first_block + width.div_ceil(block_size)];
         let y = by * block_size;
         for (bx, block) in blocks.iter().enumerate() {

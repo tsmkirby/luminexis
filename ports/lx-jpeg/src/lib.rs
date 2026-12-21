@@ -26,8 +26,12 @@ use std::{error::Error as StdError, fmt};
 
 pub use buffered::BufferedDecoder;
 pub use encoder::lossless::{encode_lossless, LosslessSettings};
+pub use encoder::transcode::{
+    transform, CropMode, CropSpec, MarkerCopy, Transform, TransformOptions,
+};
 pub use encoder::{
-    encode, encode_12, encode_raw, encode_raw_12, encode_rgb, quality_scale,
+    encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_raw, encode_raw_12,
+    encode_rgb, encode_tables, quality_scale,
     scale_quantization_table, ArithmeticConditioning, EncodeOptions, JfifHeader, Marker,
     Progression, RawEncodePlane, RestartInterval, Scan,
 };
@@ -116,6 +120,10 @@ pub enum ErrorKind {
     UnsupportedSampling,
     InvalidScale,
     InvalidCrop,
+    ImperfectTransform,
+    MismatchedQuantizationTable {
+        index: u8,
+    },
     UnsupportedScanlineOperation,
     UnsupportedQuantization,
     InvalidColormap,

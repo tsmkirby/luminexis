@@ -20,7 +20,8 @@ pub enum ScanStatus {
 ///
 /// Completed scans are available for rendering while later scans arrive.
 /// The decoder retains the compressed input and waits for a scan boundary
-/// before entropy decoding that scan.
+/// before entropy decoding that scan. [Self::with_mcu_suspension] also
+/// exposes output rows while a Huffman DCT scan is arriving.
 pub struct StreamingDecoder {
     data: Vec<u8>,
     max_input_bytes: usize,
@@ -44,6 +45,16 @@ impl StreamingDecoder {
             options,
             finished: false,
             failure: None,
+        }
+    }
+
+    /// Enables MCU-granular input suspension for Huffman DCT scans. Use
+    /// [Self::render_available] for output during an active scan. Arithmetic
+    /// and predictive lossless scans continue to advance at scan boundaries.
+    pub fn with_mcu_suspension(options: DecodeOptions, max_input_bytes: usize) -> Self {
+        Self {
+            state: DecodeState::with_mcu_suspension(),
+            ..Self::new(options, max_input_bytes)
         }
     }
 
@@ -108,8 +119,7 @@ impl StreamingDecoder {
     }
 
     pub fn coefficients(&self) -> Option<&CoefficientImage> {
-        self.failure
-            .is_none()
+        (self.failure.is_none() && !self.state.in_progress())
             .then(|| self.state.current_image())?
             .filter(|image| !image.lossless)
     }
@@ -123,7 +133,38 @@ impl StreamingDecoder {
             return Err(error);
         }
         let offset = self.cursor.as_ref().map_or(0, |cursor| cursor.offset);
+        if self.state.in_progress() {
+            return Err(Error {
+                kind: ErrorKind::NoOutputScan,
+                offset,
+            });
+        }
         render(&self.state, options, offset)
+    }
+
+    /// Returns a raster containing the available rows of the current scan,
+    /// with height set to the number of rows returned. The raster starts at
+    /// row zero on every call. Returns None when the source has yet to supply
+    /// enough data for the first output row, or while a two-pass palette
+    /// requires the rest of the scan.
+    pub fn render_available(&self) -> Result<Option<PixelImage>> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if let Some((image, rows, dc)) = self.state.partial_image() {
+            return crate::pixels::render_prefix(
+                image,
+                self.options,
+                self.state.smoothing(),
+                rows,
+                dc,
+            );
+        }
+        if self.state.current_image().is_none() {
+            Ok(None)
+        } else {
+            self.render().map(Some)
+        }
     }
 
     /// Opens an independent scanline reader for the currently completed scan.
@@ -133,6 +174,12 @@ impl StreamingDecoder {
             return Err(error);
         }
         let offset = self.cursor.as_ref().map_or(0, |cursor| cursor.offset);
+        if self.state.in_progress() {
+            return Err(Error {
+                kind: ErrorKind::NoOutputScan,
+                offset,
+            });
+        }
         scanlines(&self.state, options, offset, self.warnings())
     }
 

@@ -81,6 +81,13 @@ impl Table {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BitState {
+    accumulator: u64,
+    remaining: u8,
+    insufficient_data: bool,
+}
+
 pub(crate) struct Bits<'a, 'data> {
     pub(crate) input: &'a mut Input<'data>,
     accumulator: u64,
@@ -97,6 +104,24 @@ impl<'a, 'data> Bits<'a, 'data> {
             remaining: 0,
             insufficient_data: false,
             fast_ac: false,
+        }
+    }
+
+    pub(crate) fn resume(input: &'a mut Input<'data>, state: BitState) -> Self {
+        Self {
+            input,
+            accumulator: state.accumulator,
+            remaining: state.remaining,
+            insufficient_data: state.insufficient_data,
+            fast_ac: false,
+        }
+    }
+
+    pub(crate) fn state(&self) -> BitState {
+        BitState {
+            accumulator: self.accumulator,
+            remaining: self.remaining,
+            insufficient_data: self.insufficient_data,
         }
     }
 

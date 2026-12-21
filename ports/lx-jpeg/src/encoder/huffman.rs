@@ -15,7 +15,7 @@ pub(super) struct Table {
 }
 
 impl Table {
-    fn standard(index: usize) -> Self {
+    pub(super) fn standard(index: usize) -> Self {
         let (counts, symbols) = standard::TABLES[index];
         Self {
             counts,
@@ -192,6 +192,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
     geometry: ScanGeometry,
     script: &[Scan<'_>],
     optimize: bool,
+    abbreviated: bool,
 ) -> Result<(), Error> {
     let mut codes = [[(0, 0); 256]; 4];
     let mut sent = [false; 4];
@@ -221,7 +222,9 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                 } else {
                     Table::standard(i)
                 };
-                table.write(output, i);
+                if optimize || !abbreviated {
+                    table.write(output, i);
+                }
                 // Prepend the Huffman word to an empty amplitude field.
                 for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
                     let category = if i % 2 == 0 { symbol } else { symbol & 15 };
@@ -271,7 +274,7 @@ fn sequential_events<const MAX_AC_BITS: u8>(
     interval: u16,
     mut visit: impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut dc = [0i16; 4];
+    let mut dc = [0i16; super::COMPONENT_INDICES.len()];
     let mut remaining = interval;
     let mut number = 0;
     for my in 0..rows {
@@ -279,7 +282,7 @@ fn sequential_events<const MAX_AC_BITS: u8>(
             if interval != 0 && remaining == 0 {
                 visit(Event::Restart(number))?;
                 number = (number + 1) & 7;
-                dc = [0; 4];
+                dc.fill(0);
                 remaining = interval;
             }
             remaining = remaining.saturating_sub(1);

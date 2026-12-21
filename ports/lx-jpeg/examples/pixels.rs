@@ -47,6 +47,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(index) => (&scaling[..index], Some(&scaling[index + 1..])),
         None => (scaling, None),
     };
+    let (scaling, prefix) = match scaling {
+        [leading @ .., flag, scan, bytes] if matches!(flag.as_str(), "prefix" | "prefix-smooth") => {
+            (leading, Some((scan.parse::<usize>()?, bytes.parse::<usize>()?, flag.ends_with("smooth"))))
+        }
+        _ => (scaling, None),
+    };
     let (scaling, scan) = match scaling {
         [leading @ .., flag, number]
             if matches!(
@@ -127,6 +133,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         x_offset = Some(decoder.x_offset());
         collect_rows(decoder, rows.parse()?)
+    } else if let Some((scan, bytes, block_smoothing)) = prefix {
+        let mut decoder = StreamingDecoder::with_mcu_suspension(
+            DecodeOptions { block_smoothing, ..options }, data.len(),
+        );
+        let mut input = data[..bytes].iter();
+        loop {
+            match decoder.advance_scan()? {
+                ScanStatus::ScanCompleted(number) if number >= scan => break,
+                ScanStatus::Complete => break,
+                ScanStatus::ScanCompleted(_) => {}
+                ScanStatus::Suspended => match input.next() {
+                    Some(byte) => decoder.push(std::slice::from_ref(byte))?,
+                    None => break,
+                },
+            }
+        }
+        assert!(decoder.warnings().is_empty(), "{:?}", decoder.warnings());
+        if let Some(image) = decoder.render_available()? {
+            image
+        } else {
+            fs::write(output, [])?;
+            return Ok(());
+        }
     } else if let Some((scan, mode)) = scan {
         let options = DecodeOptions {
             block_smoothing: mode.ends_with("smooth"),
