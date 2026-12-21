@@ -2,8 +2,8 @@
 // Based on darktable develop/masks/circle.c.
 
 use super::{
-    PointTransform, RasterError,
-    grid::{rasterize_full, rasterize_grid, validate_plane},
+    PointTransform, RasterError, ShapeGrid,
+    grid::{prepare_shape_grid, rasterize_full, valid_roi, validate_plane},
 };
 use crate::Roi;
 
@@ -84,22 +84,50 @@ impl Circle {
         let g = self.geometry(image_size)?;
         validate_plane(roi, output)?;
         output.fill(0.0);
-        if output.is_empty() {
-            return Ok(());
+        if let Some(grid) = g.prepare_roi(roi, transform)? {
+            grid.rasterize(roi, output, |point| g.weight(point, true));
         }
+        Ok(())
+    }
 
-        let count = (std::f32::consts::TAU * g.outer_squared).min(360.0) as usize;
+    /// Prepare clipped sampling points and the center, outer radius squared and inverse falloff.
+    pub fn prepare_roi(
+        self,
+        image_size: [u32; 2],
+        roi: Roi,
+        transform: &impl PointTransform,
+    ) -> Result<(Option<ShapeGrid>, [f32; 4]), RasterError> {
+        let g = self.geometry(image_size)?;
+        if !valid_roi(roi) {
+            return Err(RasterError::InvalidGeometry);
+        }
+        let [cx, cy] = g.center;
+        let coefficients = [cx, cy, g.outer_squared, g.inverse_falloff];
+        Ok((g.prepare_roi(roi, transform)?, coefficients))
+    }
+}
+
+impl Geometry {
+    fn prepare_roi(
+        &self,
+        roi: Roi,
+        transform: &impl PointTransform,
+    ) -> Result<Option<ShapeGrid>, RasterError> {
+        if roi.width == 0 || roi.height == 0 {
+            return Ok(None);
+        }
+        let [cx, cy] = self.center;
+        let count = (std::f32::consts::TAU * self.outer_squared).min(360.0) as usize;
         let count = count.next_multiple_of(8);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let step = std::f32::consts::TAU / count as f32;
-        let [cx, cy] = g.center;
         let mut outline = Vec::with_capacity(count);
         for n in 0..count / 8 {
             let (sin, cos) = (n as f32 * step).sin_cos();
-            let x = g.outer * cos;
-            let y = g.outer * sin;
+            let x = self.outer * cos;
+            let y = self.outer * sin;
             outline.extend([
                 [cx + x, cy + y],
                 [cx + x, cy - y],
@@ -114,13 +142,9 @@ impl Circle {
         if !transform.forward(&mut outline) {
             return Err(RasterError::TransformFailed);
         }
-        rasterize_grid(roi, transform, output, outline, |point| {
-            g.weight(point, true)
-        })
+        prepare_shape_grid(roi, transform, outline)
     }
-}
 
-impl Geometry {
     fn weight(&self, [x, y]: [f32; 2], grid_sample: bool) -> f32 {
         let dx = x - self.center[0];
         let dy = y - self.center[1];

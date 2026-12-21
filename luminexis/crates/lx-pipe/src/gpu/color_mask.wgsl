@@ -13,7 +13,8 @@ struct Params {
     brightness: f32,
     exposure_black: f32,
     exposure_scale: f32,
-    pad: vec2<u32>,
+    blend_mode: u32,
+    blend_flags: u32,
     circle_origin: vec2<i32>,
     circle_step: u32,
     inverse_scale: f32,
@@ -153,28 +154,27 @@ fn input_index(p: vec2<u32>) -> u32 {
 
 @compute @workgroup_size(16, 8)
 fn lab_mask(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.extent) {
-        return;
-    }
+    if any(id.xy >= params.extent) { return; }
     let index = id.y * params.extent.x + id.x;
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[id.y * params.output_stride + id.x];
+    weights[index] = lab_coverage(input_mask[index], src.xyz, dst.xyz);
+}
+
+fn lab_coverage(shape: f32, src: vec3<f32>, dst: vec3<f32>) -> f32 {
     let conditional = (params.flags & 1u) != 0u;
     let inclusive = (params.flags & 2u) != 0u;
     let invert = (params.flags & 4u) != 0u;
     let cancels = (params.polarities & ~params.active_channels) != 0u;
-    let shape = input_mask[index];
     if !conditional || (params.active_channels == 0u && !cancels) {
-        weights[index] = params.opacity * select(shape, 1.0 - shape, invert);
-        return;
+        return params.opacity * select(shape, 1.0 - shape, invert);
     }
     if cancels {
-        weights[index] = select(0.0, params.opacity, inclusive != invert);
-        return;
+        return select(0.0, params.opacity, inclusive != invert);
     }
-    let src = input_image[input_index(id.xy)];
-    let dst = processed_image[id.y * params.output_stride + id.x];
-    let selected = lab_factors(dst.xyz, 4u, lab_factors(src.xyz, 0u, 1.0));
+    let selected = lab_factors(dst, 4u, lab_factors(src, 0u, 1.0));
     let combined = select(shape, 1.0 - shape, inclusive) * selected;
-    weights[index] = params.opacity * select(combined, 1.0 - combined, inclusive != invert);
+    return params.opacity * select(combined, 1.0 - combined, inclusive != invert);
 }
 
 fn linearize(value: f32, channel: u32, round_steps: bool) -> f32 {
@@ -288,38 +288,35 @@ fn rgb_factors(rgb: vec3<f32>, offset: u32, incoming: f32, scene: bool) -> f32 {
 
 @compute @workgroup_size(16, 8)
 fn rgb_mask(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.extent) {
-        return;
-    }
+    if any(id.xy >= params.extent) { return; }
     let index = id.y * params.extent.x + id.x;
+    let src = input_image[input_index(id.xy)];
+    let dst = processed_image[id.y * params.output_stride + id.x];
+    weights[index] = rgb_coverage(input_mask[index], src.xyz, dst.xyz);
+}
+
+fn rgb_coverage(shape: f32, src: vec3<f32>, dst: vec3<f32>) -> f32 {
     let conditional = (params.flags & 1u) != 0u;
     let inclusive = (params.flags & 2u) != 0u;
     let invert = (params.flags & 4u) != 0u;
     let scene = (params.flags & 8u) != 0u;
     let cancels = (params.polarities & ~params.active_channels) != 0u;
-    let shape = input_mask[index];
     if !conditional || (params.active_channels == 0u && !cancels) {
-        weights[index] = params.opacity * select(shape, 1.0 - shape, invert);
-        return;
+        return params.opacity * select(shape, 1.0 - shape, invert);
     }
     if cancels {
-        weights[index] = select(0.0, params.opacity, inclusive != invert);
-        return;
+        return select(0.0, params.opacity, inclusive != invert);
     }
     if scene && display_profile[15] == 0.0 {
-        weights[index] = shape;
-        return;
+        return shape;
     }
-    let src = input_image[input_index(id.xy)];
-    let dst = processed_image[id.y * params.output_stride + id.x];
-    let selected = rgb_factors(dst.xyz, 4u, rgb_factors(src.xyz, 0u, 1.0, scene), scene);
+    let selected = rgb_factors(dst, 4u, rgb_factors(src, 0u, 1.0, scene), scene);
     let drawn = select(shape, 1.0 - shape, inclusive);
     if inclusive && invert {
-        weights[index] = (params.opacity * selected) * drawn;
-    } else {
-        let combined = drawn * selected;
-        weights[index] = params.opacity * select(combined, 1.0 - combined, inclusive != invert);
+        return (params.opacity * selected) * drawn;
     }
+    let combined = drawn * selected;
+    return params.opacity * select(combined, 1.0 - combined, inclusive != invert);
 }
 
 @compute @workgroup_size(16, 8)
@@ -352,14 +349,18 @@ fn scene_blend(@builtin(global_invocation_id) id: vec3<u32>) {
     let weight = input_mask[id.y * params.extent.x + id.x];
     let src = input_image[input_index(id.xy)];
     let dst = processed_image[index];
-    let reverse = (params.flags & 0x80000000u) != 0u;
+    output_image[index] = scene_color(src, dst, weight, params.flags, params.active_channels != 0u);
+}
+
+fn scene_color(src: vec4<f32>, dst: vec4<f32>, weight: f32, flags: u32, inherit: bool) -> vec4<f32> {
+    let reverse = (flags & 0x80000000u) != 0u;
     let first = select(src, dst, reverse);
     let a = first.xyz;
     let b = select(dst.xyz, src.xyz, reverse);
     let p = params.exposure_scale;
     let base = a * (1.0 - weight);
     var color: vec3<f32>;
-    let mode = params.flags & 0xffu;
+    let mode = flags & 0xffu;
     switch mode {
         case 4u: { color = base + ((a * b) * p) * weight; }
         case 5u: { color = base + (0.5 * (a + b)) * weight; }
@@ -383,7 +384,7 @@ fn scene_blend(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         default: { color = base + b * weight; }
     }
-    output_image[index] = vec4<f32>(color, select(weight, first.w, params.active_channels != 0u));
+    return vec4<f32>(color, select(weight, first.w, inherit));
 }
 
 @compute @workgroup_size(16, 8)
@@ -490,4 +491,58 @@ fn gradient_roi(@builtin(global_invocation_id) id: vec3<u32>) {
     let bottom = gradient_weight(j) * left + gradient_weight(j + 1u) * right;
     weights[id.y * params.extent.x + id.x] =
         (top * f32(step - offset.y) + bottom * f32(offset.y)) * (1.0 / f32(step * step));
+}
+
+fn shape_weight(index: u32, ellipse: bool) -> f32 {
+    let dx = display_profile[2u * index] - ranges[0];
+    let dy = display_profile[2u * index + 1u] - ranges[1];
+    var fraction: f32;
+    if ellipse {
+        let length_squared = dx * dx + dy * dy;
+        var direction = vec2<f32>(0.0, 1.0);
+        if length_squared != 0.0 {
+            let length = sqrt(length_squared);
+            direction = vec2<f32>(mask_div(dx, length), mask_div(dy, length));
+        }
+        let sine = ranges[6];
+        let cosine = ranges[7];
+        let rx = direction.x * cosine + direction.y * sine;
+        let ry = direction.y * cosine - direction.x * sine;
+        let c2 = rx * rx;
+        let s2 = ry * ry;
+        let a = ranges[2];
+        let b = ranges[3];
+        let ta = ranges[4];
+        let tb = ranges[5];
+        let inner = mask_div(a * b, a * s2 + b * c2);
+        let outer = mask_div(ta * tb, ta * s2 + tb * c2);
+        fraction = mask_div(outer - length_squared, outer - inner);
+    } else {
+        fraction = ((ranges[2] - dx * dx) - dy * dy) * ranges[3];
+    }
+    let clipped = clamp(select(fraction, 0.0, fraction != fraction), 0.0, 1.0);
+    return clipped * clipped;
+}
+
+@compute @workgroup_size(16, 8)
+fn transformed_shape_roi(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let index = id.y * params.extent.x + id.x;
+    let ellipse = params.flags != 0u;
+    let step = params.circle_step;
+    let base = vec2<i32>(id.xy / step) - params.circle_origin;
+    let size = vec2<i32>(i32(params.input_stride), i32(params.output_stride));
+    if any(base < vec2<i32>(0)) || any(base + vec2<i32>(1) >= size) {
+        if !ellipse { weights[index] = 0.0; }
+        return;
+    }
+    let offset = id.xy % step;
+    let i = u32(base.y) * params.input_stride + u32(base.x);
+    let j = i + params.input_stride;
+    let left = f32(step - offset.x);
+    let right = f32(offset.x);
+    let top = shape_weight(i, ellipse) * left + shape_weight(i + 1u, ellipse) * right;
+    let bottom = shape_weight(j, ellipse) * left + shape_weight(j + 1u, ellipse) * right;
+    weights[index] =
+        (top * f32(step - offset.y) + bottom * f32(offset.y)) * params.inverse_scale;
 }

@@ -1,7 +1,8 @@
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use lx_core::ImageF32;
-use lx_history::{History, Instance};
+use lx_history::{History, Instance, IopOrder, ModuleDefaults, StoredForm};
 use lx_op_demosaic_rcd as demosaic;
 
 use crate::gpu::{GpuPipe, NativeOptions, Stage};
@@ -10,6 +11,65 @@ use super::{
     RawPixels, RawSource, color, commit_exposure, commit_rawprepare, commit_temperature,
     edit_params, highlights, late_white_balance, rawprepare, require_unblended, stock, word,
 };
+
+/// Native rendering state scoped to one decoded source. The most recent Fit
+/// stays available to callers without another upload, dispatch or readback.
+pub struct NativeGpuSession<'a> {
+    pipe: &'a mut GpuPipe,
+    source: &'a RawSource,
+    fit: Option<(FitKey, ImageF32)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FitKey {
+    bounds: [u32; 2],
+    order: IopOrder,
+    modules: Vec<ModuleDefaults>,
+    forms: Vec<StoredForm>,
+}
+
+impl<'a> NativeGpuSession<'a> {
+    pub fn new(pipe: &'a mut GpuPipe, source: &'a RawSource) -> Self {
+        pipe.set_native_stage_trace(None);
+        Self { pipe, source, fit: None }
+    }
+
+    /// Full renders and stage traces evaluate the graph directly. A stage trace
+    /// always captures the requested execution, even when a Fit is cached.
+    pub fn render(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+    ) -> Result<ImageF32, String> {
+        let Some(bounds) = fit.filter(|_| trace.is_none()) else {
+            self.pipe.set_native_stage_trace(trace);
+            let result = render_gpu(self.pipe, self.source, history, fit);
+            self.pipe.set_native_stage_trace(None);
+            return result;
+        };
+        let order = history.order();
+        let modules = order
+            .entries()
+            .iter()
+            .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = FitKey {
+            bounds,
+            order: order.clone(),
+            modules,
+            forms: history.active_forms().to_vec(),
+        };
+        if let Some((cached_key, image)) = &self.fit {
+            if *cached_key == key {
+                return Ok(image.clone());
+            }
+        }
+        let image = render_gpu(self.pipe, self.source, history, fit)?;
+        self.fit = Some((key, image.clone()));
+        Ok(image)
+    }
+}
 
 /// Parameters of the Sigmoid analysis replay after the pre-mixer checkpoint.
 pub fn mixer_analysis_settings(

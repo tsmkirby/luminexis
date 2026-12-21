@@ -23,6 +23,11 @@ fn mixer_auto_refreshes_on_release_without_applying_an_edit() {
     assert!(app.ui.get_mixer_auto_ready(), "{}", app.ui.get_mixer_auto_status());
     assert!(same_edit(&app.ctrl.state(), &baseline));
 
+    app.ui.invoke_sharpening_preview(0);
+    assert!(app.ui.get_mixer_auto_ready(), "{}", app.ui.get_mixer_auto_status());
+    app.ui.invoke_sharpening_preview(-1);
+    assert!(app.ui.get_mixer_auto_ready(), "{}", app.ui.get_mixer_auto_status());
+
     let exposure = control_index(ControlId::Exposure);
     let value = baseline.get(ControlId::Exposure);
     app.ctrl.control_live(exposure, value + 0.25);

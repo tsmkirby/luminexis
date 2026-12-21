@@ -1,6 +1,6 @@
 //! Fit preview routing. The bridge remains authoritative for the split and geometry.
 
-use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit};
+use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit, sharpen};
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
 use lx_core::ImageF32;
@@ -22,6 +22,7 @@ pub struct PhotoFrame {
     pub h: u32,
     linear: OnceLock<Arc<ImageF32>>,
     source: Option<(Arc<ImageF32>, Option<(Exposure, Sigmoid)>, lx_grade::GradeV1)>,
+    sharpening: Option<(sharpen::Edit, f32)>,
 }
 
 impl PhotoFrame {
@@ -39,11 +40,16 @@ impl PhotoFrame {
     }
 
     pub(super) fn bridge(image: ImageF32) -> Self {
+        Self::bridge_shared(Arc::new(image))
+    }
+
+    pub(super) fn bridge_shared(image: Arc<ImageF32>) -> Self {
         Self {
             w: image.w,
             h: image.h,
-            linear: OnceLock::from(Arc::new(image)),
+            linear: OnceLock::from(image),
             source: None,
+            sharpening: None,
         }
     }
 
@@ -53,14 +59,24 @@ impl PhotoFrame {
             h: source.h,
             linear: OnceLock::new(),
             source: Some((source, Some((exposure, sigmoid)), grade)),
+            sharpening: None,
         }
     }
 
     fn mapped(source: Arc<ImageF32>, grade: lx_grade::GradeV1) -> Self {
-        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)) }
+        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None }
+    }
+
+    fn sharpened(source: Arc<ImageF32>, grade: lx_grade::GradeV1, edit: sharpen::Edit, scale: f32) -> Self {
+        Self { sharpening: Some((edit, scale)), ..Self::mapped(source, grade) }
     }
 
     pub(crate) fn rgb(&self, at: (u32, u32)) -> [f32; 3] {
+        if self.sharpening.is_some() {
+            let image = self.linear();
+            let p = crate::photo::pixel(&image, at);
+            return [p[0], p[1], p[2]];
+        }
         if let Some(image) = self.linear.get() {
             let p = crate::photo::pixel(image, at);
             return [p[0], p[1], p[2]];
@@ -83,6 +99,9 @@ impl PhotoFrame {
         self.linear
             .get_or_init(|| {
                 let (source, mapper, grade) = self.source.as_ref().expect("GPU photo source");
+                if let Some((edit, scale)) = self.sharpening {
+                    return Arc::new(edit.develop(source, scale, *grade));
+                }
                 if mapper.is_none() {
                     let mut data = vec![0.0; source.data.len()];
                     lx_grade::process(&source.data, &mut data, grade);
@@ -150,6 +169,10 @@ pub(super) struct Hybrid {
     prefix: Option<Prefix>,
     fit_source: Option<(MappedKey, Arc<ImageF32>)>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
+    sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
+    sharpen_full_pipe: Option<GpuPipe>,
+    sharpen_full_uploaded: bool,
+    full_extent: Option<(u32, u32)>,
     incompatible_split: bool,
     taps: u64,
     uploads: u64,
@@ -186,6 +209,10 @@ impl Hybrid {
             prefix: None,
             fit_source: None,
             mapped: None,
+            sharpen_full: None,
+            sharpen_full_pipe: None,
+            sharpen_full_uploaded: false,
+            full_extent: None,
             incompatible_split: false,
             taps: 0,
             uploads: 0,
@@ -198,6 +225,10 @@ impl Hybrid {
         self.prefix = None;
         self.fit_source = None;
         self.mapped = None;
+        self.sharpen_full = None;
+        self.sharpen_full_pipe = None;
+        self.sharpen_full_uploaded = false;
+        self.full_extent = None;
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
@@ -212,7 +243,7 @@ impl Hybrid {
         // The identity bridge frame is the exact input for a subsequent
         // mapped grade. Retain only the canvas, never a speculative trial.
         if let Ok(frame) = &result {
-            if self.enabled && state.live_grade().is_identity() && frame.photo.source.is_none() {
+            if self.enabled && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() {
                 self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
             }
         }
@@ -233,6 +264,10 @@ impl Hybrid {
             return Err(error.clone());
         }
         let start = Instant::now();
+        let sharpening = sharpen::Edit::new(state);
+        if sharpening.active() {
+            return self.render_sharpened_fit(engine, id, state, q, lut, fit, start);
+        }
         let grade = state.live_grade();
         let mapped_key = (!grade.is_identity() && self.enabled).then(|| MappedKey::new(state, fit));
         if let Some((_, source)) = self.mapped.as_ref().filter(|(key, _)| Some(key) == mapped_key.as_ref()) {
@@ -360,13 +395,102 @@ impl Hybrid {
 
     fn render_mapped(&mut self, q: RenderReq, source: Arc<ImageF32>, grade: lx_grade::GradeV1, start: Instant) -> Result<Frame, String> {
         self.pipe.as_mut().unwrap().set_grade(grade);
-        let mut frame = match self.finish_gpu_frame(q, Arc::new(PhotoFrame::mapped(source, grade))) {
+        let mut frame = match self.finish_gpu_frame(q, Arc::new(PhotoFrame::mapped(source, grade)), None) {
             Ok(frame) => frame,
             Err(err) => return self.stop_gpu(err),
         };
         frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
         frame.info.render_ms = frame.render_ms;
         Ok(frame)
+    }
+
+    fn full_source(&mut self, engine: &Engine, id: ImageId, state: &SemanticState) -> Result<Arc<ImageF32>, String> {
+        let key = MappedKey::new(state, (0, 0));
+        if let Some((cached, image)) = &self.sharpen_full {
+            if *cached == key {
+                return Ok(image.clone());
+            }
+        }
+        let image = Arc::new(engine.render(id, RenderSize::Full).map_err(|e| e.to_string())?);
+        self.retain_full_source(state, image.clone());
+        Ok(image)
+    }
+
+    pub(super) fn retain_full_source(&mut self, state: &SemanticState, image: Arc<ImageF32>) {
+        let key = MappedKey::new(state, (0, 0));
+        self.full_extent = Some((image.w, image.h));
+        if self.sharpen_full.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            self.sharpen_full = Some((key, image));
+            self.sharpen_full_uploaded = false;
+        }
+    }
+
+    fn render_sharpened_fit(
+        &mut self, engine: &Engine, id: ImageId, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds, start: Instant,
+    ) -> Result<Frame, String> {
+        let edit = sharpen::Edit::new(state);
+        let grade = edit.grade(state);
+        let (w, h) = match self.full_extent {
+            Some(extent) => extent,
+            None => {
+                let full = self.full_source(engine, id, state)?;
+                (full.w, full.h)
+            }
+        };
+        let key = MappedKey::new(state, fit);
+        let cached = self.mapped.as_ref().filter(|(k, _)| *k == key);
+        let uploaded = cached.is_some();
+        let source = match cached.or_else(|| self.fit_source.as_ref().filter(|(k, _)| *k == key)) {
+            Some((_, source)) => source.clone(),
+            None => Arc::new(render_at_fit(engine, id, fit)?),
+        };
+        let scale = (source.w.max(source.h) as f32 / w.max(h) as f32).min(1.0);
+        let mut frame = if self.ensure_pipe()? {
+            let pipe = self.pipe.as_mut().unwrap();
+            if !uploaded {
+                pipe.upload_mapped_image(&source).map_err(|e| e.to_string())?;
+                self.uploads += 1;
+                if let Some(prefix) = &mut self.prefix {
+                    prefix.uploaded = false;
+                }
+                self.mapped = Some((key, source.clone()));
+            }
+            pipe.set_grade(grade);
+            self.finish_gpu_frame(q, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)), Some((edit, scale)))?
+        } else {
+            let image = edit.develop(&source, scale, grade);
+            let encoded = encode_frame(&image, lut);
+            Frame {
+                rev: q.rev, full: q.full, px: (image.w, image.h), pixels: encoded.pixels,
+                texture: None, render_ms: 0.0, hash: encoded.hash,
+                photo: Arc::new(PhotoFrame::bridge(image)),
+                info: self.info(RenderPath::Bridge, 0),
+            }
+        };
+        frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
+        frame.info.render_ms = frame.render_ms;
+        Ok(frame)
+    }
+
+    pub(super) fn render_sharpened_full(
+        &mut self, engine: &Engine, id: ImageId, state: &SemanticState, core: lx_pipe::gpu::Core,
+    ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
+        let source = self.full_source(engine, id, state)?;
+        let edit = sharpen::Edit::new(state);
+        let grade = edit.grade(state);
+        if self.sharpen_full_pipe.is_none() {
+            self.sharpen_full_pipe = Some(GpuPipe::with_core(core).map_err(|e| e.to_string())?);
+        }
+        let pipe = self.sharpen_full_pipe.as_mut().unwrap();
+        if !self.sharpen_full_uploaded {
+            pipe.upload_mapped_image(&source).map_err(|e| e.to_string())?;
+            self.sharpen_full_uploaded = true;
+        }
+        pipe.set_grade(grade);
+        pipe.run_mapped_sharpening(edit.controls, 1.0, edit.output).map_err(|e| e.to_string())?;
+        let texture = pipe.display_texture().map_err(|e| e.to_string())?;
+        Ok((texture, Arc::new(PhotoFrame::sharpened(source, grade, edit, 1.0))))
     }
 
     pub(super) fn start_grade() -> Option<super::PreparedGrade> {
@@ -492,14 +616,17 @@ impl Hybrid {
             prefix.checked = true;
         }
         pipe.set_grade(grade);
-        self.finish_gpu_frame(q, Arc::new(PhotoFrame::gpu(source, exposure, sigmoid, grade))).map(Some)
+        self.finish_gpu_frame(q, Arc::new(PhotoFrame::gpu(source, exposure, sigmoid, grade)), None).map(Some)
     }
 
-    fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>) -> Result<Frame, String> {
+    fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>, sharpening: Option<(sharpen::Edit, f32)>) -> Result<Frame, String> {
         crate::library_viewport::check_shared_device()?;
         let pipe = self.pipe.as_mut().expect("GPU initialized");
         let gpu_start = Instant::now();
-        let report = pipe.run().map_err(|e| e.to_string())?;
+        let report = match sharpening {
+            Some((edit, scale)) => pipe.run_mapped_sharpening(edit.controls, scale, edit.output),
+            None => pipe.run(),
+        }.map_err(|e| e.to_string())?;
         let gpu_ms = gpu_start.elapsed().as_secs_f64() * 1e3;
         let mut texture_submit_ms = 0.0;
         let (pixels, texture, hash, readback_ms, hash_ms) = if self.present_texture {

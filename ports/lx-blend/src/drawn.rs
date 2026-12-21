@@ -10,6 +10,7 @@ pub mod gradient;
 pub mod path;
 
 mod grid;
+pub use grid::ShapeGrid;
 mod stroke;
 
 /// The composed point transforms from input to the blend stage and back.

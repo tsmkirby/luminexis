@@ -1,4 +1,4 @@
-use super::{Controller, Req, SemanticState, same_edit, settings};
+use super::{Controller, Req, SemanticState, same_frame, settings};
 use crate::worker::PhotoFrame;
 use crate::{MainWindow, loupe as lens};
 use slint::ComponentHandle;
@@ -131,7 +131,7 @@ impl Controller {
             .borrow()
             .history
             .as_ref()
-            .is_some_and(|h| same_edit(&h.initial(), &state));
+            .is_some_and(|h| same_frame(&h.initial(), &state));
         match result {
             Ok((source, photo)) => {
                 eprintln!(
@@ -176,8 +176,8 @@ impl Controller {
         let l = self.loupe.try_borrow().ok()?;
         l.source
             .as_ref()
-            .filter(|f| same_edit(&f.state, &state))
-            .or_else(|| l.baseline.as_ref().filter(|f| same_edit(&f.state, &state)))
+            .filter(|f| same_frame(&f.state, &state))
+            .or_else(|| l.baseline.as_ref().filter(|f| same_frame(&f.state, &state)))
             .map(|f| f.photo.clone())
     }
 
@@ -246,13 +246,13 @@ impl Controller {
         let cached = l
             .source
             .as_ref()
-            .filter(|f| same_edit(&f.state, &state))
-            .or_else(|| l.baseline.as_ref().filter(|f| same_edit(&f.state, &state)))
+            .filter(|f| same_frame(&f.state, &state))
+            .or_else(|| l.baseline.as_ref().filter(|f| same_frame(&f.state, &state)))
             .map(|f| (f.token, f.texture.clone()));
         let Some((token, source)) = cached else {
             ui.set_loupe_ready(false);
             ui.set_zoom_ready(false);
-            if l.failed.as_ref().is_some_and(|s| same_edit(s, &state)) {
+            if l.failed.as_ref().is_some_and(|s| same_frame(s, &state)) {
                 ui.set_loupe_status("Detail unavailable".into());
             } else {
                 ui.set_loupe_status("Loading detail…".into());
@@ -288,7 +288,7 @@ impl Controller {
                 let Some(renderer) = lens::prepared_zoom() else { return; };
                 l.zoom_renderer = Some(renderer);
             }
-            let clipping = ui.get_clipping_on() && !ui.get_before_view();
+            let clipping = ui.get_clipping_on() && !ui.get_before_view() && state.sharpening_preview().is_none();
             let key = (token, rect, size, clipping);
             if l.zoom_draw != Some(key) {
                 match l
@@ -329,7 +329,7 @@ impl Controller {
                     }
                 } else if let Some(state) = baseline {
                     if l.pending.is_none()
-                        && !l.failed.as_ref().is_some_and(|s| same_edit(s, &state))
+                        && !l.failed.as_ref().is_some_and(|s| same_frame(s, &state))
                     {
                         l.serial += 1;
                         let token = l.serial;
@@ -344,7 +344,7 @@ impl Controller {
         }
         let Some(placement) = placement else { return };
         let at = [ui.get_loupe_photo_x(), ui.get_loupe_photo_y()];
-        let clipping = ui.get_clipping_on() && !ui.get_before_view();
+        let clipping = ui.get_clipping_on() && !ui.get_before_view() && state.sharpening_preview().is_none();
         let key = (token, at, placement.diameter, clipping, ui.get_surround());
         if l.draw == Some(key) {
             ui.set_loupe_ready(true);

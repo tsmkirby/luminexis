@@ -1,18 +1,54 @@
-use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw};
+use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw, pentax::PentaxMakerNotes};
 use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
 use std::io::{BufWriter, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 6
-        || (args[1] != "tiff-metadata" && args[1] != "ciff-metadata")
+        || (args[1] != "tiff-metadata"
+            && args[1] != "ciff-metadata"
+            && args[1] != "pentax-metadata")
         || args[5] != "0"
     {
         return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata input output workers 0".into(),
+            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata input output workers 0".into(),
         );
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "pentax-metadata" {
+        let note = PentaxMakerNotes::read(&input)?;
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "PENTAX metadata 1\npentax.values 44")?;
+        for value in [
+            u32::from(note.quality),
+            u32::from(note.focus_mode),
+            u32::from(note.focus_position),
+            u32::from(note.af_point),
+            u32::from(note.af_area),
+            note.af_mask,
+            u32::from(note.af_mask_version),
+            u32::from(note.af_adjustment as u16),
+            u32::from(note.metering_mode),
+            u32::from(note.image_stabilization),
+            u32::from(note.color_space),
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        writeln!(out, "\npentax.readings 12")?;
+        for value in [
+            note.camera_temperature,
+            note.current_aperture,
+            note.current_focal_length,
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        writeln!(out, "\npentax.drive 4")?;
+        out.write_all(&note.drive)?;
+        writeln!(out, "\npentax.range 4")?;
+        out.write_all(&note.dynamic_range_expansion)?;
+        writeln!(out)?;
+        return Ok(out.flush()?);
+    }
     if args[1] == "ciff-metadata" {
         let metadata = CiffMetadata::read(&input)?;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);

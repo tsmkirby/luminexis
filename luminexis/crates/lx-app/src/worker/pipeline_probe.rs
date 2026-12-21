@@ -116,17 +116,16 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             .history(Default::default())
                             .map_err(|e| e.to_string())?
                     };
+                    let mut native = gpu.as_mut()
+                        .map(|pipe| lx_pipe::raw_prefix::NativeGpuSession::new(pipe, &source));
                     let mut render = |history: &lx_history::History, case: &str, bounds| {
                         frame(path, case, || {
                             let name = Path::new(path).file_name().unwrap().to_string_lossy();
                             let prefix = stage_output.as_ref()
                                 .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
                                 .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
-                            if let Some(pipe) = &mut gpu {
-                                pipe.set_native_stage_trace(prefix);
-                                return lx_pipe::raw_prefix::render_gpu(
-                                    pipe, &source, history, bounds,
-                                );
+                            if let Some(session) = &mut native {
+                                return session.render(history, bounds, prefix);
                             }
                             let mut write_error = None;
                             let image = lx_pipe::raw_prefix::render_stages(

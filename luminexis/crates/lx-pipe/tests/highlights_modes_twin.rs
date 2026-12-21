@@ -100,7 +100,7 @@ fn segmentation_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::SEGMENTS
 fn highlights_shaders_validate_offline() {
     let shaders: &[(&str,&str,&[&str],&str)] = &[
         ("clip",include_str!("../src/gpu/highlights_clip.wgsl"), &["cs"], "vulkan1.0"),
-        ("opposed",include_str!("../src/gpu/highlights.wgsl"), &["mask_pixels","dilate","gather","compact","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
+        ("opposed",concat!(include_str!("../src/gpu/ucrt_math.wgsl"), include_str!("../src/gpu/highlights.wgsl")), &["mask_pixels","dilate","gather","compact","reduce","fold","reconstruct","clear_mask"], "spv1.0"),
         ("modes",include_str!("../src/gpu/highlights_modes.wgsl"), &["lch","inpaint"], "vulkan1.0"),
         ("laplacian IO",include_str!("../src/gpu/highlights_laplacian_io.wgsl"), &["interpolate","horizontal","vertical","downsample","remosaic"], "vulkan1.0"),
         ("wavelet",include_str!("../src/gpu/highlights_laplacian_blur.wgsl"), &["cs"], "vulkan1.0"),
@@ -110,7 +110,7 @@ fn highlights_shaders_validate_offline() {
         ("recovery Gaussian",include_str!("../src/gpu/highlights_recovery_gauss.wgsl"), &["cs"], "vulkan1.0"),
         ("rawprepare",include_str!("../src/gpu/rawprepare.wgsl"), &["cs"], "vulkan1.0"),
         ("temperature",include_str!("../src/gpu/temperature.wgsl"), &["cs"], "vulkan1.0"),
-        ("colorin",include_str!("../src/gpu/colorin.wgsl"), &["cs"], "vulkan1.0"),
+        ("colorin",concat!(include_str!("../src/gpu/ucrt_math.wgsl"), include_str!("../src/gpu/colorin.wgsl")), &["cs"], "vulkan1.0"),
     ];
     for &(name,source,entries,target) in shaders {
         let module = naga::front::wgsl::parse_str(source).unwrap();

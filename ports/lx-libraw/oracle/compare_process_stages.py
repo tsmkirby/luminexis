@@ -24,6 +24,12 @@ CASES = (
     "wavelet-bayer", "wavelet-four-channel", "wavelet-shrunk", "wavelet-small-bypass",
     "ahd-bayer", "ahd-overlapping-tiles", "ahd-border-only",
     "convert-two-channel",
+    "dcb-zero-iterations", "dcb-one-iteration", "dcb-two-iterations",
+    "mem-image-flip-0", "mem-image-flip-1", "mem-image-flip-2", "mem-image-flip-3",
+    "mem-image-flip-4", "mem-image-flip-5", "mem-image-flip-6", "mem-image-flip-7",
+    "pgm-8-metadata", "pam-16-metadata", "tiff-8", "tiff-16",
+    "thumb-bitmap", "thumb-jpeg-with-exif", "thumb-jpeg-add-exif", "thumb-h265", "thumb-jpegxl",
+    "ppm-16", "tiff-8-icc-gps", "tiff-16-icc", "dcb-enhanced",
 )
 
 

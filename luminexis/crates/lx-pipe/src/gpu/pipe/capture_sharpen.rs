@@ -28,6 +28,68 @@ pub(super) struct Frame<'a> {
 }
 
 impl GpuPipe {
+    /// Replay capture sharpening on the resident mapped Rec.2020 checkpoint
+    /// seeded by upload_mapped_image. The result stays on the device.
+    pub fn run_mapped_sharpening(
+        &mut self,
+        controls: Sharpening,
+        scale: f32,
+        output: Output,
+    ) -> Result<super::RunReport, GpuError> {
+        let settings = Settings {
+            controls,
+            scale,
+            output,
+        };
+        settings.validate()?;
+        let started = std::time::Instant::now();
+        self.alloc_tail()?;
+        self.ensure_bound()?;
+        let images = self.images.as_ref().expect("mapped frame");
+        let source = images.sigmoid.as_ref().unwrap().clone();
+        let working = images.ping.as_ref().unwrap().clone();
+        let extent = [self.width, self.height, self.stride];
+        let bytes = working.size();
+        let lab = self.pooled("mapped sharpening Lab", bytes);
+        let result = self.pooled("mapped sharpening result", bytes);
+        let mut sharpen_time = self.native_lab_convert(&source, &lab, extent, false, false);
+        sharpen_time += self.time_encoder(|this, encoder| {
+            let frame = Frame {
+                src: &lab,
+                dst: &result,
+                extent,
+                scharr: None,
+            };
+            this.encode_sharpening(encoder, settings, frame, Some(0), Some(1));
+        });
+        sharpen_time += self.lab_convert(
+            &result,
+            &working,
+            extent,
+            if settings.is_preview() { 2 } else { 1 },
+            false,
+        );
+        self.pool.recycle(lab, bytes, super::IMAGE);
+        self.pool.recycle(result, bytes, super::IMAGE);
+        let stages = if settings.is_preview() {
+            vec![Stage::Display]
+        } else {
+            vec![Stage::Grade, Stage::Display]
+        };
+        let (_, mut stage_gpu) = self.submit(&stages, &stages)?;
+        if self.timestamps.is_some() {
+            stage_gpu.insert(0, (Stage::Sharpen, sharpen_time));
+        }
+        // A subsequent ordinary mapped render must restore the colour input.
+        self.plan.touch(Stage::Agx);
+        Ok(super::RunReport {
+            stages: std::iter::once(Stage::Sharpen).chain(stages).collect(),
+            wall: started.elapsed(),
+            gpu_total: (!stage_gpu.is_empty()).then(|| stage_gpu.iter().map(|(_, t)| *t).sum()),
+            stage_gpu,
+        })
+    }
+
     /// Select four-control sharpening in the resident graph. RGBA graph
     /// input must be Lab. The native RAW graph converts at its Lab boundary.
     /// The selected Alt output can feed later GPU stages just like Image.
@@ -397,4 +459,63 @@ fn stage(device: &wgpu::Device, entry: &str, bindings: &[(u32, bool)]) -> StageP
         bindings,
         true,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_sharpening_matches_rec2020_cpu_export_stage() {
+        // Odd width exercises row padding on the same mapped checkpoint as Develop.
+        let (w, h) = (101, 73);
+        let image = lx_core::ImageF32 {
+            w,
+            h,
+            channels: 4,
+            data: (0..w * h)
+                .flat_map(|i| {
+                    let x = i % w;
+                    let y = i / w;
+                    let base = if x < 50 { 0.12 } else { 0.56 };
+                    let grain = ((17 * x + 11 * y + x * y) % 127) as f32 / 1600.0;
+                    [base + grain, base * 0.8 + grain, base * 0.6 + grain, 1.0]
+                })
+                .collect(),
+        };
+        let mut pipe = GpuPipe::new().expect("offscreen GPU");
+        pipe.upload_mapped_image(&image).unwrap();
+        let controls = Sharpening {
+            amount: 80.0,
+            radius: 1.7,
+            detail: 50.0,
+            masking: 65.0,
+        };
+        let mut worst = 0.0f32;
+        for scale in [0.2, 1.0] {
+            for output in [
+                Output::Image,
+                Output::Amount,
+                Output::Radius,
+                Output::Detail,
+                Output::Masking,
+            ] {
+                let cpu = controls.render_rec2020(&image, scale, output);
+                pipe.run_mapped_sharpening(controls, scale, output).unwrap();
+                let gpu = pipe
+                    .read_optional(|images| images.ping.as_ref(), "mapped sharpening")
+                    .unwrap();
+                assert_eq!(gpu.len(), cpu.data.len());
+                let max = gpu
+                    .iter()
+                    .zip(&cpu.data)
+                    .map(|(gpu, cpu)| (gpu - cpu).abs())
+                    .fold(0.0f32, f32::max);
+                worst = worst.max(max);
+                assert!(max <= 1.0e-5, "{output:?} at {scale}: {max:e}");
+            }
+        }
+        assert_eq!(pipe.uploads(), 1);
+        eprintln!("mapped sharpening: 10 comparisons, maximum error {worst:e}");
+    }
 }

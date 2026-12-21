@@ -20,7 +20,8 @@ fn reference_matrix(v: vec3<f32>) -> vec3<f32> {
 
 fn reference_inverse(x: f32) -> f32 {
     if x > 6.0 / 29.0 { return hmul(hmul(x, x), x); }
-    return hmul(hadd(hmul(116.0, x), -16.0), 1.0 / kappa);
+    // Match the reference colorout reciprocal of float-rounded kappa.
+    return hmul(hadd(hmul(116.0, x), -16.0), bitcast<f32>(0x3a911aa6u));
 }
 
 @compute @workgroup_size(16, 16)
@@ -42,6 +43,10 @@ fn convert_reference(@builtin(global_invocation_id) id: vec3<u32>) {
         );
     } else {
         let fy = hmul(hadd(v.x, 16.0), 1.0 / 116.0);
+        if p.image.w == 2u {
+            dst[i] = vec4<f32>(vec3<f32>(reference_inverse(fy)), v.w);
+            return;
+        }
         let fx = hadd(hmul(v.y, 1.0 / 500.0), fy);
         let fz = hadd(hmul(v.z, -1.0 / 200.0), fy);
         let xyz = vec3<f32>(

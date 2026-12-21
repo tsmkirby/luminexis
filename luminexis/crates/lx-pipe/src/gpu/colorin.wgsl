@@ -189,7 +189,8 @@ fn to_lab(x0: f32, x1: f32, x2: f32) -> vec4<f32> {
 // LCMS-built linear Rec.2020 working profile before channelmixerrgb.
 fn lab_inverse(x: f32) -> f32 {
     if (x > 6.0 / 29.0) { return hmul(hmul(x, x), x); }
-    return hmul(hadd(hmul(116.0, x), -16.0), 1.0 / (24389.0 / 27.0));
+    // The shipped reciprocal uses kappa rounded to float before division.
+    return hmul(hadd(hmul(116.0, x), -16.0), bitcast<f32>(0x3a911aa6u));
 }
 
 fn rec2020_dot(xyz: vec3<f32>, row: vec3<u32>) -> f32 {

@@ -12,12 +12,8 @@ pub struct Sharpening {
 
 impl Default for Sharpening {
     fn default() -> Self {
-        Self {
-            amount: 0.0,
-            radius: 1.0,
-            detail: 25.0,
-            masking: 55.0,
-        }
+        let [amount, radius, detail, masking] = lx_core::PENDING_REVIEW_SHARPENING_DEFAULTS;
+        Self { amount, radius, detail, masking }
     }
 }
 
@@ -30,6 +26,62 @@ pub enum Output {
     Radius,
     Detail,
     Masking,
+}
+
+impl Sharpening {
+    /// CPU counterpart of the mapped linear Rec.2020 preview. Export uses
+    /// scale 1 before resizing. The Lab stage can also accept a registered
+    /// Scharr plane when the caller operates at the native Lab boundary.
+    pub fn render_rec2020(
+        self,
+        image: &lx_core::ImageF32,
+        scale: f32,
+        output: Output,
+    ) -> lx_core::ImageF32 {
+        if self.amount == 0.0 && output == Output::Image {
+            return image.clone();
+        }
+        use lx_op_filmicrgb::color::LIN_REC2020;
+        const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
+        const KAPPA: f32 = 24389.0 / 27.0;
+        fn matrix(rows: &[[f32; 4]; 4], rgb: &[f32]) -> [f32; 3] {
+            std::array::from_fn(|i| {
+                let r = rows[i];
+                (r[0] * rgb[0] + r[1] * rgb[1]) + r[2] * rgb[2]
+            })
+        }
+        fn inverse(v: f32) -> f32 {
+            if v > 6.0 / 29.0 { v * v * v } else { (116.0 * v - 16.0) / KAPPA }
+        }
+        let mut lab = vec![0.0; image.data.len()];
+        lx_par::par_bands_mut(&mut lab, 4, 4096, |start, band| {
+            for (p, q) in image.data[start * 4..][..band.len()].chunks_exact(4)
+                .zip(band.chunks_exact_mut(4))
+            {
+                let xyz = matrix(&LIN_REC2020.matrix_in, p);
+                let [x, y, z] = std::array::from_fn(|i| {
+                    let v = xyz[i] / WHITE[i];
+                    if v <= 216.0 / 24389.0 { (KAPPA * v + 16.0) / 116.0 } else { v.cbrt() }
+                });
+                q.copy_from_slice(&[116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z), p[3]]);
+            }
+        });
+        let mut data = self.render(&lab, image.w as usize, image.h as usize, scale, output, None);
+        lx_par::par_bands_mut(&mut data, 4, 4096, |_, band| {
+            for p in band.chunks_exact_mut(4) {
+                let y = (p[0] + 16.0) / 116.0;
+                let rgb = if output == Output::Image {
+                    let xyz = [inverse(y + p[1] / 500.0) * WHITE[0], inverse(y),
+                        inverse(y - p[2] / 200.0) * WHITE[2]];
+                    matrix(&LIN_REC2020.matrix_out, &xyz)
+                } else {
+                    [inverse(y); 3]
+                };
+                p[..3].copy_from_slice(&rgb);
+            }
+        });
+        lx_core::ImageF32 { w: image.w, h: image.h, channels: 4, data }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

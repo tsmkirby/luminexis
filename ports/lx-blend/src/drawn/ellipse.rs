@@ -2,8 +2,8 @@
 // Based on darktable develop/masks/ellipse.c.
 
 use super::{
-    PointTransform, RasterError,
-    grid::{rasterize_full, rasterize_grid, validate_plane},
+    PointTransform, RasterError, ShapeGrid,
+    grid::{prepare_shape_grid, rasterize_full, valid_roi, validate_plane},
 };
 use crate::Roi;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -109,10 +109,28 @@ impl Ellipse {
         transform: &impl PointTransform,
         output: &mut [f32],
     ) -> Result<(), RasterError> {
-        let g = self.geometry(image_size, false)?;
         validate_plane(roi, output)?;
-        if output.is_empty() {
-            return Ok(());
+        let (grid, coefficients) = self.prepare_roi(image_size, roi, transform)?;
+        if let Some(grid) = grid {
+            grid.rasterize(roi, output, ellipse_sampler(coefficients));
+        }
+        Ok(())
+    }
+
+    /// Prepare clipped sampling points, squared radii and rotation coefficients.
+    pub fn prepare_roi(
+        self,
+        image_size: [u32; 2],
+        roi: Roi,
+        transform: &impl PointTransform,
+    ) -> Result<(Option<ShapeGrid>, [f32; 8]), RasterError> {
+        let g = self.geometry(image_size, false)?;
+        if !valid_roi(roi) {
+            return Err(RasterError::InvalidGeometry);
+        }
+        let coefficients = g.coefficients();
+        if roi.width == 0 || roi.height == 0 {
+            return Ok((None, coefficients));
         }
         let [x, y] = g.center;
         let [a, b] = g.outer;
@@ -121,7 +139,7 @@ impl Ellipse {
             (std::f64::consts::PI * f64::from(a + b)) * f64::from(perimeter_correction(a, b));
         let count = (perimeter as usize).min(360);
         if count == 0 {
-            return Ok(());
+            return Ok((None, coefficients));
         }
         let step = TAU / count as f32;
         let mut outline: Vec<_> = (0..count)
@@ -136,35 +154,43 @@ impl Ellipse {
         if !transform.forward(&mut outline) {
             return Err(RasterError::TransformFailed);
         }
-        rasterize_grid(roi, transform, output, outline, g.sampler())
+        Ok((prepare_shape_grid(roi, transform, outline)?, coefficients))
     }
 }
 
 impl Geometry {
     fn sampler(&self) -> impl Fn([f32; 2]) -> f32 + Sync + use<> {
+        ellipse_sampler(self.coefficients())
+    }
+
+    fn coefficients(&self) -> [f32; 8] {
         let [x, y] = self.center;
         let [a, b] = self.radii.map(|v| v * v);
         let [ta, tb] = self.outer.map(|v| v * v);
         let (sa, ca) = self.angle.sin_cos();
-        move |[px, py]| {
-            let dx = px - x;
-            let dy = py - y;
-            let l2 = dx * dx + dy * dy;
-            let l = l2.sqrt();
-            let (nx, ny) = if l2 == 0.0 {
-                (0.0, 1.0)
-            } else {
-                (dx / l, dy / l)
-            };
-            let rx = nx * ca + ny * sa;
-            let ry = ny * ca - nx * sa;
-            let cos2 = rx * rx;
-            let sin2 = ry * ry;
-            let inner = (a * b) / (a * sin2 + b * cos2);
-            let outer = (ta * tb) / (ta * sin2 + tb * cos2);
-            let f = ((outer - l2) / (outer - inner)).max(0.0).min(1.0);
-            f * f
-        }
+        [x, y, a, b, ta, tb, sa, ca]
+    }
+}
+
+fn ellipse_sampler([x, y, a, b, ta, tb, sa, ca]: [f32; 8]) -> impl Fn([f32; 2]) -> f32 + Sync {
+    move |[px, py]| {
+        let dx = px - x;
+        let dy = py - y;
+        let l2 = dx * dx + dy * dy;
+        let l = l2.sqrt();
+        let (nx, ny) = if l2 == 0.0 {
+            (0.0, 1.0)
+        } else {
+            (dx / l, dy / l)
+        };
+        let rx = nx * ca + ny * sa;
+        let ry = ny * ca - nx * sa;
+        let cos2 = rx * rx;
+        let sin2 = ry * ry;
+        let inner = (a * b) / (a * sin2 + b * cos2);
+        let outer = (ta * tb) / (ta * sin2 + tb * cos2);
+        let f = ((outer - l2) / (outer - inner)).max(0.0).min(1.0);
+        f * f
     }
 }
 

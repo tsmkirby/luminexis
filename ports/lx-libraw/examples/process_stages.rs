@@ -1,7 +1,12 @@
+use lx_libraw::output::{
+    dcraw_make_mem_image, dcraw_make_mem_thumb, dcraw_ppm_tiff_writer, ExportMetadata, ImageFile,
+    ImageKind, OutputOptions,
+};
 use lx_libraw::processing::{
-    ahd_bayer, bilinear_bayer, convert_to_rgb, fuji_rotate, green_matching, median_filter,
-    ppg_bayer, pre_interpolate_bayer, process_highlights, scale_colors_samples, stretch, vng_bayer,
-    wavelet_denoise, BayerCfa, BayerPreparation, WaveletLevels,
+    ahd_bayer, bilinear_bayer, convert_to_rgb, dcb_bayer, dcb_bayer_enhanced, fuji_rotate,
+    green_matching, median_filter, ppg_bayer, pre_interpolate_bayer, process_highlights,
+    scale_colors_samples, stretch, vng_bayer, wavelet_denoise, BayerCfa, BayerPreparation,
+    WaveletLevels,
 };
 use lx_libraw::raw2image::Image;
 use std::io::{BufWriter, Write};
@@ -75,11 +80,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         colors: 3,
     };
+    if matches!(test, 50..=52 | 73) {
+        for (i, pixel) in image.pixels.iter_mut().enumerate() {
+            let shift = (((i / width) & 7) * 2 + ((i % width) & 1)) * 2;
+            let measured = pixel[((cfa.filters >> shift) & 3) as usize];
+            *pixel = [0; 4];
+            pixel[((cfa.filters >> shift) & 3) as usize] = measured;
+        }
+    }
     let mut mix_green = false;
     let mut histogram = None;
     let mut wavelet_levels = None;
     let mut raw_color = false;
     let start = Instant::now();
+    if (53..=72).contains(&test) {
+        export_test(test, &output, image)?;
+        println!("{:.9}", start.elapsed().as_secs_f64());
+        return Ok(());
+    }
     match test {
         0..=3 | 18..=23 => {
             mix_green = pre_interpolate_bayer(
@@ -179,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             wavelet_levels = Some(levels);
         }
-        46..=48 => {
+        46..=48 | 50..=52 | 73 => {
             mix_green = pre_interpolate_bayer(
                 &mut image,
                 &mut cfa,
@@ -191,16 +209,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     four_color_rgb: false,
                 },
             )?;
-            ahd_bayer(
-                &mut image,
-                cfa,
-                [
-                    [1.37, -0.235, -0.107, 0.13],
-                    [-0.11, 1.67, -0.43, -0.02],
-                    [0.105, -0.52, 1.28, 0.095],
-                ],
-                workers,
-            )?;
+            if test == 73 {
+                dcb_bayer_enhanced(&mut image, cfa, 2)?;
+            } else if test >= 50 {
+                dcb_bayer(&mut image, cfa, (test - 50) as usize)?;
+            } else {
+                ahd_bayer(
+                    &mut image,
+                    cfa,
+                    [
+                        [1.37, -0.235, -0.107, 0.13],
+                        [-0.11, 1.67, -0.43, -0.02],
+                        [0.105, -0.52, 1.28, 0.095],
+                    ],
+                    workers,
+                )?;
+            }
         }
         _ => return Err("invalid case".into()),
     }
@@ -233,6 +257,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             out.write_all(&value.to_le_bytes())?;
         }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn std::error::Error>> {
+    let options = OutputOptions {
+        flip: ((test - 53) & 7) as u8,
+        colors: if test == 61 {
+            1
+        } else if test == 62 {
+            4
+        } else {
+            3
+        },
+        bits: if test % 2 == 1 { 8 } else { 16 },
+        no_auto_bright: test.is_multiple_of(3),
+        bright: if test % 2 == 1 { 1. } else { 0.8 },
+        gamma: if test == 59 { [0., 3.] } else { [0.45, 4.5] },
+        ..OutputOptions::default()
+    };
+    let mut gps = [0; 32];
+    gps[0] = 41;
+    gps[1] = 1;
+    gps[29] = u32::from(b'N');
+    gps[30] = u32::from(b'W');
+    let metadata = ExportMetadata {
+        description: "output probe",
+        make: "LX",
+        model: "Oracle Camera",
+        artist: "Test Operator",
+        shutter: 0.0125,
+        aperture: 5.6,
+        focal_length: 80.,
+        iso: 400.,
+        timestamp: 1234567890,
+        local_date: b"2009:02:13 23:31:30",
+        gps: (test == 71).then_some(&gps),
+        ..ExportMetadata::default()
+    };
+    let mut histogram = std::array::from_fn(|_| vec![0; 8192]);
+    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+        for c in 0..usize::from(options.colors) {
+            if i % 7 == 0 {
+                pixel[c] >>= 2;
+            }
+            histogram[c][usize::from(pixel[c] >> 3)] += 1;
+        }
+    }
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    if (61..=64).contains(&test) || test >= 70 {
+        let format = if matches!(test, 63 | 64 | 71 | 72) {
+            ImageFile::Tiff {
+                icc_profile: if test >= 71 { b"\0\0\0\x08ICC\0" } else { &[] },
+            }
+        } else {
+            ImageFile::Netpbm {
+                include_metadata: test <= 62,
+            }
+        };
+        dcraw_ppm_tiff_writer(&mut out, &image, &histogram, options, &metadata, format)?;
+    } else {
+        let memory = if test >= 65 {
+            let kind = match test {
+                65 => ImageKind::Bitmap,
+                68 => ImageKind::H265,
+                69 => ImageKind::JpegXl,
+                _ => ImageKind::Jpeg,
+            };
+            let mut data = [21; 96];
+            data[95] = 0;
+            if test == 66 {
+                data[6..11].copy_from_slice(b"Exif\0");
+            }
+            dcraw_make_mem_thumb(kind, &data, (8, 4), 3, options.flip, &metadata)?
+        } else {
+            dcraw_make_mem_image(&image, &histogram, options)?
+        };
+        let kind = match memory.kind {
+            ImageKind::Jpeg => 1,
+            ImageKind::Bitmap => 2,
+            ImageKind::H265 => 4,
+            ImageKind::JpegXl => 3,
+        };
+        for value in [
+            kind,
+            u32::from(memory.width),
+            u32::from(memory.height),
+            u32::from(memory.colors),
+            u32::from(memory.bits),
+            memory.data.len() as u32,
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        out.write_all(&memory.data)?;
     }
     out.flush()?;
     Ok(())

@@ -3480,6 +3480,7 @@ dependencies = [
  "lx-op-sigmoid",
  "lx-op-temperature",
  "lx-op-toneequal",
+ "lx-par",
  "lx-rawspeed",
  "naga",
  "pollster",

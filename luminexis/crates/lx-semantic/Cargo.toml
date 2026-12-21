@@ -7,11 +7,11 @@ publish.workspace = true
 description = "Semantic control registry and composition into darktable native params"
 
 [dependencies]
+lx-core = { path = "../lx-core" }
 lx-chroma = { path = "../lx-chroma" }
 lx-grade = { path = "../lx-grade" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dev-dependencies]
-lx-core = { path = "../lx-core" }
 lx-dtbridge = { path = "../lx-dtbridge" }

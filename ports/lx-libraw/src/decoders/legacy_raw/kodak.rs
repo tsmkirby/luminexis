@@ -2,8 +2,149 @@
 // Derived from LibRaw src/decoders/kodak_decoders.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-use crate::tiff::{Order, TiffTag};
-use crate::Error::{self, InvalidRawImage};
+use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
+use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
+
+/// Kodak compression 65000 with a full-colour RGB or YCbCr photometric layout.
+pub struct KodakColor<'a> {
+    pub width: usize,
+    pub height: usize,
+    order: Order,
+    ycbcr: bool,
+    data: &'a [u8],
+    curve: Option<TiffTag<'a>>,
+}
+
+impl<'a> KodakColor<'a> {
+    pub fn open(data: &'a [u8]) -> Result<Self, Error> {
+        let (order, root) = TiffDirectory::header(data)?;
+        let directories = image_directories(data, order, root)?;
+        let root = super::tags(directories.first().ok_or(UnsupportedFormat)?)?;
+        let make = super::field(&root, 271).ok_or(UnsupportedFormat)?.bytes;
+        if !make.starts_with(b"Kodak") && !make.starts_with(b"EASTMAN KODAK") {
+            return Err(UnsupportedFormat);
+        }
+        let mut selected = None;
+        for directory in directories {
+            let tags = super::tags(&directory)?;
+            let field = |id| super::field(&tags, id);
+            let value = |id| field(id).and_then(|tag| tag.unsigned(0));
+            if value(259) != Some(65000) || value(254).unwrap_or(0) != 0 {
+                continue;
+            }
+            let (Some(width), Some(height), Some(at), Some(photo @ (2 | 6))) =
+                (value(256), value(257), value(273), value(262))
+            else {
+                continue;
+            };
+            let ycbcr = photo == 6;
+            let (width, height) = if ycbcr {
+                (width.next_multiple_of(2), height.next_multiple_of(2))
+            } else {
+                (width, height)
+            };
+            if !(22..=64000).contains(&width)
+                || !(22..=64000).contains(&height)
+                || width as u64 * height as u64 * 8 > 2048 * 1024 * 1024
+            {
+                return Err(InvalidRawImage);
+            }
+            if selected
+                .as_ref()
+                .is_none_or(|current: &Self| width * height > current.width * current.height)
+            {
+                selected = Some(Self {
+                    width,
+                    height,
+                    order,
+                    ycbcr,
+                    data: data.get(at..).ok_or(InvalidRawImage)?,
+                    curve: field(50712).or_else(|| super::field(&root, 50712)),
+                });
+            }
+        }
+        selected.ok_or(UnsupportedFormat)
+    }
+
+    pub fn decoder_name(&self) -> &'static str {
+        if self.ycbcr {
+            "kodak_ycbcr_load_raw()"
+        } else {
+            "kodak_rgb_load_raw()"
+        }
+    }
+
+    pub fn unpack(&self) -> Result<Vec<[u16; 4]>, Error> {
+        let mut data = self.data;
+        let mut output = vec![[0; 4]; self.width * self.height];
+        let mut deltas = [0i32; 768];
+        let (rows, cols) = if self.ycbcr { (2, 128) } else { (1, 256) };
+        for y in (0..self.height).step_by(rows) {
+            for x in (0..self.width).step_by(cols) {
+                let width = (self.width - x).min(cols);
+                let len = 3 * width;
+                let block = &mut deltas[..len.next_multiple_of(8)];
+                block.fill(0);
+                let absolute = decode_block(&mut data, self.order, block, len)?;
+                if self.ycbcr {
+                    let (mut luma, mut cb, mut cr) = ([0; 2], 0, 0);
+                    for (pair, samples) in block[..len].as_chunks::<6>().0.iter().enumerate() {
+                        cb += samples[4];
+                        cr += samples[5];
+                        let green = -((cb + cr + 2) >> 2);
+                        let chroma = [green + cr, green, green + cb];
+                        for (row, predictor) in luma.iter_mut().enumerate() {
+                            for col in 0..2 {
+                                *predictor += samples[row * 2 + col];
+                                if !(0..1024).contains(predictor) {
+                                    return Err(InvalidRawImage);
+                                }
+                                let pixel =
+                                    &mut output[(y + row) * self.width + x + 2 * pair + col];
+                                for (slot, offset) in pixel.iter_mut().zip(chroma) {
+                                    *slot = curve_sample(
+                                        self.curve,
+                                        (*predictor + offset).clamp(0, 4095) as usize,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut rgb = [0; 3];
+                    let start = y * self.width + x;
+                    for (pixel, samples) in output[start..start + width]
+                        .iter_mut()
+                        .zip(block[..len].as_chunks::<3>().0)
+                    {
+                        for (slot, (&delta, predictor)) in
+                            pixel.iter_mut().zip(samples.iter().zip(&mut rgb))
+                        {
+                            let sample = if absolute {
+                                delta
+                            } else {
+                                *predictor += delta;
+                                *predictor
+                            };
+                            if !(0..4096).contains(&sample) {
+                                return Err(InvalidRawImage);
+                            }
+                            *slot = sample as u16;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+fn curve_sample(curve: Option<TiffTag<'_>>, index: usize) -> Result<u16, Error> {
+    match curve.filter(|tag| tag.count != 0) {
+        Some(tag) => tag.word(index.min(tag.count - 1)).ok_or(InvalidRawImage),
+        None => Ok(index as u16),
+    }
+}
 
 pub(super) fn decode(
     mut data: &[u8],
@@ -31,10 +172,7 @@ pub(super) fn decode(
                 if index >= 65535 {
                     return Err(InvalidRawImage);
                 }
-                let value = match curve.filter(|tag| tag.count != 0) {
-                    Some(tag) => tag.word(index.min(tag.count - 1)).ok_or(InvalidRawImage)?,
-                    None => index as u16,
-                };
+                let value = curve_sample(curve, index)?;
                 if value > 4095 {
                     return Err(InvalidRawImage);
                 }

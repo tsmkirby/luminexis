@@ -62,6 +62,7 @@ export component ParamSlider inherits Rectangle {
     in property <bool> enabled: true;
     in property <float> step: 0.05;   // arrow-key / wheel step; Shift x10, Alt x0.1
     in property <bool> discrete;
+    in property <bool> alt-preview;
     in property <int> gradient;   // 0 plain, 1 Temp (blue to amber), 2 Tint (green to magenta)
     out property <bool> dragging;
     out property <bool> focused: fs.has-focus;
@@ -71,6 +72,8 @@ export component ParamSlider inherits Rectangle {
     callback committed(float);  // pointer release (history entry)
     callback reset();
     callback variations();
+    callback pointer-drag(bool);
+    callback preview-modifier(bool);
     property <float> drag-value;
     public function focus-slider() { fs.focus(); }
     property <bool> moved;   // a plain click must not commit (it would undo a double-click reset)
@@ -124,6 +127,9 @@ export component ParamSlider inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
+            if (root.alt-preview && root.dragging && e.text == Key.Alt) {
+                root.preview-modifier(true); return accept;
+            }
             if (!e.modifiers.control && (e.text == "v" || e.text == "V")) { root.variations(); return accept; }
             if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
                 root.live(max(root.minimum, min(root.maximum,
@@ -134,6 +140,9 @@ export component ParamSlider inherits Rectangle {
             reject
         }
         key-released(e) => {
+            if (root.alt-preview && root.dragging && e.text == Key.Alt) {
+                root.preview-modifier(false); return accept;
+            }
             if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
                 root.committed(root.value);
                 return accept;
@@ -158,16 +167,21 @@ export component ParamSlider inherits Rectangle {
                 root.moved = false;
                 root.drag-value = root.value;
                 root.last-x = self.mouse-x;
+                if (root.alt-preview) { root.pointer-drag(true); root.preview-modifier(e.modifiers.alt); }
             } else if (e.kind == PointerEventKind.move && root.dragging) {
                 root.drag-value = max(root.minimum, min(root.maximum,
                     root.drag-value + (self.mouse-x - root.last-x) / (root.width - 14px)
-                    * (root.maximum - root.minimum) * (e.modifiers.alt ? 0.1 : 1.0)));
+                    * (root.maximum - root.minimum) * (e.modifiers.alt && !root.alt-preview ? 0.1 : 1.0)));
                 root.last-x = self.mouse-x;
                 root.moved = true;
+                if (root.alt-preview) {
+                    root.preview-modifier(e.modifiers.alt);
+                }
                 root.live(root.discrete ? round(root.drag-value) : root.drag-value);
             } else if ((e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) && root.dragging) {
                 root.dragging = false;
                 if (root.moved) { root.committed(root.discrete ? round(root.drag-value) : root.drag-value); }
+                if (root.alt-preview) { root.pointer-drag(false); }
             }
         }
         double-clicked => { root.reset(); }
@@ -189,6 +203,7 @@ export component ParamRow inherits Rectangle {
     in property <length> label-width: 84px;
     in property <length> value-width: 58px;
     in property <bool> discrete;
+    in property <bool> alt-preview;
     in property <[string]> choices;
     out property <length> slider-x: sl.ax;
     out property <length> slider-y: sl.ay;
@@ -197,6 +212,8 @@ export component ParamRow inherits Rectangle {
     callback committed(float);
     callback reset();
     callback variations();
+    callback pointer-drag(bool);
+    callback preview-modifier(bool);
     callback typed(string);
     height: Tokens.row-h;
     public function focus-slider() { sl.focus-slider(); }
@@ -220,12 +237,15 @@ export component ParamRow inherits Rectangle {
             gradient: root.gradient;
             step: root.step;
             discrete: root.discrete;
+            alt-preview: root.alt-preview;
             minimum: root.minimum;
             maximum: root.maximum;
             value: root.value;
             neutral: root.neutral;
             enabled: root.enabled;
             live(v) => { root.live(v); }
+            pointer-drag(active) => { root.pointer-drag(active); }
+            preview-modifier(alt) => { root.preview-modifier(alt); }
             committed(v) => { root.committed(v); }
             reset => { root.reset(); }
             variations => { root.variations(); }

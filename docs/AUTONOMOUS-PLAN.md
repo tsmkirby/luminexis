@@ -35,7 +35,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`ai`); **P7-05** bridge-free WP5 native pipeline (`bf5`). Done: P5-28 overlap reports, P5-29 DX12/Loupe fixes, P5-30 mixer Auto engine, P7-01 WP1 settings/history (fully native), P7-03 WP3 camera data, P7-04 inventory and rotatepixels.
 
-1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
+1. **Done (engine):** **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
    components with add, subtract and intersect). Engine only.
 2. **AI masks and AI denoise:** port GreyCard's AI segmentation and AI denoise, and darktable's AI segmentation, as
@@ -58,7 +58,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 
 **Done: P6-09** system menu bar (ten menus, 50 commands, Windows-style Alt). Screenshots for the owner's review in `C:\Dev\LUMINEXIS_data\review\menubar-p609`. Proposed additions without a command yet: Copy/Paste Edits, About and a keyboard-shortcut reference, and a Show/Hide Navigator toggle.
 
-**Done: P6-10** Color workspace (wheel, palette, six relationships, Reference comparison, Series via the Color Constellation). Screenshots in `C:\Dev\LUMINEXIS_data\review\color-workspace-p610`. **Done: P6-11** Map workspace (globe-to-map morph, clusters, geotagging, GPX, offline place search; 60 fps at 50,000 photos; screenshots in `C:/Dev/LUMINEXIS_data/review/map-p611`; the generated offline map asset `natural-earth.lxmap` must be staged by the installer) and **P6-12** Print workspace (16/16 pages byte-identical to darktable's print path; unedited JPEG/PNG/TIFF for now, RAW and saved edits after the native pipeline; screenshots in `C:/Dev/LUMINEXIS_data/review/print-p612`). **Done: P6-13** Slideshow (GPU cross-fades, prefetched saved-edit renders; screenshots in `C:/Dev/LUMINEXIS_data/review/slideshow-p613`; video export recorded as a proposal). Every approved workspace now exists. ChromaScope features deliberately left out are listed in `docs/tasks/P6-10-result.md` (owner may want some back: moodboards/automated matching, Looks, 3D colour space, colour cards).
+**Done: P6-10** Color workspace (wheel, palette, six relationships, Reference comparison, Series via the Color Constellation). Screenshots in `C:\Dev\LUMINEXIS_data\review\color-workspace-p610`. **Done: P6-11** Map workspace (globe-to-map morph, clusters, geotagging, GPX, offline place search; 60 fps at 50,000 photos; screenshots in `C:/Dev/LUMINEXIS_data/review/map-p611`; the generated offline map asset `natural-earth.lxmap` must be staged by the installer) and **P6-12** Print workspace (16/16 pages byte-identical to darktable's print path; unedited JPEG/PNG/TIFF for now, RAW and saved edits after the native pipeline; screenshots in `C:/Dev/LUMINEXIS_data/review/print-p612`). **Done: P6-13** Slideshow (GPU cross-fades, prefetched saved-edit renders; screenshots in `C:/Dev/LUMINEXIS_data/review/slideshow-p613`; video export recorded as a proposal). Every approved workspace now exists. **Done: P6-14** Sharpening panel (screenshots in `C:/Dev/LUMINEXIS_data/review/sharpen-panel-p614`; defaults pending owner review). Running: **P5-32** test robustness under load (`testiso`). ChromaScope features deliberately left out are listed in `docs/tasks/P6-10-result.md` (owner may want some back: moodboards/automated matching, Looks, 3D colour space, colour cards).
 
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.
@@ -69,6 +69,11 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 
 - `lx-pipe` test `native_raw_input_matches_shipped_loader` failed once on main under heavy parallel load (2026-12-21) and passed
   three reruns (77 exact, 10 both rejected, 0 differences). Watch for recurrence; if it repeats, capture the failing file.
+- `lx-app` tests `colour_touch_uses_the_full_fit_preview` (screenshot write) and `saved_edit_river_survives_restart`
+  (`load_and_wait` timeout) failed once each in a second back-to-back full-suite run while four agents loaded the
+  machine; both pass alone and the suite passed in the first run. Likely load-sensitive timeouts and file locks. A test
+  isolation pass (per-test data folders, timeouts scaled to load) is worth doing before a release build.
+- A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
 ## Waiting for the owner
 

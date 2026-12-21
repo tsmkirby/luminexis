@@ -8,12 +8,15 @@ use crate::raw2image::Image;
 use crate::Error::{self, InvalidRawImage};
 
 mod ahd;
+mod dcb;
 mod highlights;
 mod rgb;
 mod vng;
 mod wavelet;
 pub use ahd::ahd_bayer;
+pub use dcb::{dcb_bayer, dcb_bayer_enhanced};
 pub use highlights::process_highlights;
+pub(crate) use rgb::convert_to_rgb_with_workers;
 pub use rgb::{convert_to_rgb, RgbHistogram};
 pub use vng::vng_bayer;
 pub use wavelet::{wavelet_denoise, WaveletLevels};
@@ -299,6 +302,10 @@ pub fn scale_colors_samples(
     pattern: Option<(usize, usize, &[u32])>,
 ) -> Result<(), Error> {
     validate_image(image)?;
+    if pattern.is_none() && channel_black == [0; 4] && gains.iter().all(|gain| gain.is_finite()) {
+        scale_without_black(&mut image.pixels, gains, 1);
+        return Ok(());
+    }
     if let Some((rows, cols, levels)) = pattern {
         if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(levels.len()) {
             return Err(InvalidRawImage);
@@ -322,6 +329,27 @@ pub fn scale_colors_samples(
         }
     }
     Ok(())
+}
+
+pub(crate) fn scale_without_black(pixels: &mut [[u16; 4]], gains: [f32; 4], workers: usize) {
+    let scale = |pixels: &mut [[u16; 4]]| {
+        for pixel in pixels {
+            for (sample, gain) in pixel.iter_mut().zip(gains) {
+                *sample = (f32::from(*sample) * gain) as u16;
+            }
+        }
+    };
+    let workers = workers.clamp(1, pixels.len().div_ceil(65536).max(1));
+    if workers == 1 {
+        scale(pixels);
+    } else {
+        let chunk_size = pixels.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for pixels in pixels.chunks_mut(chunk_size) {
+                scope.spawn(move || scale(pixels));
+            }
+        });
+    }
 }
 
 /// Match Bayer's second green to the first in locally flat, unsaturated regions.

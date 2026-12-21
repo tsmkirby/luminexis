@@ -41,6 +41,9 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 - **Rendering characters:** darktable's tone mappers (AgX, Sigmoid, Filmic, Base curve) appear as looks you compare
   side by side, not as parameter sheets.
 - **Your layout:** reorder the editing panels however you like, and they stay that way.
+- **Sharpening, Lightroom-style:** Amount, Radius, Detail and Masking. Hold Alt while dragging to see what each slider
+  affects, on the photo and in the Loupe. Detail blends darktable's sharpening with deconvolution sharpening for fine
+  texture.
 - **Loupe:** hold Z (or press Shift+Z to keep it on) for a circular 100% view under the pointer, large enough to judge
   noise and sharpening. It is rendered from the full-resolution image and never covers the surrounding panels.
 - **Zoom and pan:** the mouse wheel zooms smoothly toward the pointer, up to 1600%. Pan with Space + drag, a trackpad,

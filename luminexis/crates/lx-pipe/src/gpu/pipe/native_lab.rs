@@ -171,8 +171,19 @@ impl GpuPipe {
         &mut self,
         from: &wgpu::Buffer,
         to: &wgpu::Buffer,
-        [width, height, stride]: [u32; 3],
+        extent: [u32; 3],
         from_lab: bool,
+        reference: bool,
+    ) -> Duration {
+        self.lab_convert(from, to, extent, u32::from(from_lab), reference)
+    }
+
+    pub(super) fn lab_convert(
+        &mut self,
+        from: &wgpu::Buffer,
+        to: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        direction: u32, // 0: RGB to Lab; 1: Lab to RGB; 2: neutral L* to RGB.
         reference: bool,
     ) -> Duration {
         let (pipeline, source, entry) = if reference {
@@ -202,13 +213,13 @@ impl GpuPipe {
             .clone();
         let params_buf = param_buffer(&self.core.device, "native Lab matrix", 80);
         let group = bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf]);
-        let matrix = if from_lab {
+        let matrix = if direction != 0 {
             LIN_REC2020.matrix_out
         } else {
             LIN_REC2020.matrix_in
         };
         let mut params = LabParams {
-            image: [width, height, stride, u32::from(from_lab)],
+            image: [width, height, stride, direction],
             band: [0; 4],
             rows: [matrix[0], matrix[1], matrix[2]],
         };

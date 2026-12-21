@@ -4,6 +4,7 @@
 
 pub mod decoders;
 pub mod metadata;
+pub mod output;
 pub mod processing;
 pub mod raw2image;
 mod tiff;

@@ -51,6 +51,49 @@ pub fn rasterize_full(samples: &[Sample]) -> Result<(Roi, Vec<f32>), RasterError
 /// Merge the brush stamp into the caller's ROI plane. Start with zeros for a new mask.
 pub fn rasterize_roi(samples: &[Sample], roi: Roi, output: &mut [f32]) -> Result<(), RasterError> {
     grid::validate_plane(roi, output)?;
+    visit_roi_segments(samples, roi, |segment| {
+        let width = roi.width as i32;
+        let height = roi.height as i32;
+        let [step_x, step_y] = segment.step;
+        let dx = if step_x <= 0.0 { -1 } else { 1 };
+        let dy = if step_y <= 0.0 { -1 } else { 1 };
+        let [mut fx, mut fy] = segment.center.map(|v| v as f32);
+        let mut weight = segment.density;
+        for i in 0..segment.length {
+            let (xx, yy) = (fx as i32, fy as i32);
+            fx += step_x;
+            fy += step_y;
+            if i > segment.solid {
+                weight -= segment.decrement;
+            }
+            if (0..width).contains(&xx) && (0..height).contains(&yy) {
+                super::stroke::stamp(output, roi, xx, yy, weight);
+                super::stroke::stamp(output, roi, xx + dx, yy, weight);
+                super::stroke::stamp(output, roi, xx, yy + dy, weight);
+            }
+        }
+    })
+}
+
+/// One radial brush stamp after ROI registration and clipping.
+pub struct RoiSegment {
+    pub center: [i32; 2],
+    pub step: [f32; 2],
+    pub length: i32,
+    pub solid: i32,
+    pub density: f32,
+    pub decrement: f32,
+}
+
+/// Prepare the radial segments in sample order for the CPU or GPU rasterizer.
+pub fn visit_roi_segments(
+    samples: &[Sample],
+    roi: Roi,
+    mut visit: impl FnMut(RoiSegment),
+) -> Result<(), RasterError> {
+    if !grid::valid_roi(roi) {
+        return Err(RasterError::InvalidGeometry);
+    }
     validate(samples)?;
     let width = roi.width as i32;
     let height = roi.height as i32;
@@ -71,25 +114,15 @@ pub fn rasterize_roi(samples: &[Sample], roi: Roi, output: &mut [f32]) -> Result
         }
         let delta = [bx - x, by - y];
         let length = length(delta)?;
-        let [step_x, step_y] = delta.map(|v| v as f32 / length as f32);
-        let dx = if step_x <= 0.0 { -1 } else { 1 };
-        let dy = if step_y <= 0.0 { -1 } else { 1 };
         let solid = (length as f32 * sample.hardness) as i32;
-        let decrement = sample.density / (length - solid) as f32;
-        let (mut fx, mut fy, mut weight) = (x as f32, y as f32, sample.density);
-        for i in 0..length {
-            let (xx, yy) = (fx as i32, fy as i32);
-            fx += step_x;
-            fy += step_y;
-            if i > solid {
-                weight -= decrement;
-            }
-            if (0..width).contains(&xx) && (0..height).contains(&yy) {
-                super::stroke::stamp(output, roi, xx, yy, weight);
-                super::stroke::stamp(output, roi, xx + dx, yy, weight);
-                super::stroke::stamp(output, roi, xx, yy + dy, weight);
-            }
-        }
+        visit(RoiSegment {
+            center: [x, y],
+            step: delta.map(|v| v as f32 / length as f32),
+            length,
+            solid,
+            density: sample.density,
+            decrement: sample.density / (length - solid) as f32,
+        });
     }
     Ok(())
 }

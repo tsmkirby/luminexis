@@ -245,6 +245,9 @@ impl Controller {
 
     pub(super) fn refresh_probe(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        if ui.get_sharpening_dragging() {
+            return;
+        }
         let (at, visible) = {
             let i = self.inner.borrow();
             if i.photo.gesture.is_some() {
