@@ -1,6 +1,6 @@
 //! Fit preview routing. The bridge remains authoritative for the split and geometry.
 
-use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit, sharpen};
+use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, native, render_at_fit, sharpen};
 use super::mask_fit::{BrushOverlay, MaskFit};
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
@@ -198,6 +198,8 @@ pub(super) struct Hybrid {
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     mask_coverage: crate::masks::CoverageCache,
     mask_gpu: Option<MaskFit>,
+    native_mask_path: std::path::PathBuf,
+    native_doc: Option<Result<native::Document, String>>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full_pipe: Option<GpuPipe>,
@@ -241,6 +243,8 @@ impl Hybrid {
             mask_base: None,
             mask_coverage: Default::default(),
             mask_gpu: None,
+            native_mask_path: Default::default(),
+            native_doc: None,
             mapped: None,
             sharpen_full: None,
             sharpen_full_pipe: None,
@@ -254,12 +258,19 @@ impl Hybrid {
         }
     }
 
+    pub(super) fn open_image(&mut self, path: std::path::PathBuf) {
+        self.reset_image();
+        self.native_mask_path = path;
+    }
+
     pub(super) fn reset_image(&mut self) {
         self.prefix = None;
         self.fit_source = None;
         self.mask_base = None;
         self.mask_coverage = Default::default();
         self.mask_gpu = None;
+        self.native_mask_path.clear();
+        self.native_doc = None;
         self.mapped = None;
         self.sharpen_full = None;
         self.sharpen_full_pipe = None;
@@ -268,6 +279,12 @@ impl Hybrid {
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
+    }
+
+    pub(super) fn native_document(&mut self) -> Result<&mut native::Document, String> {
+        self.native_doc
+            .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
+            .as_mut().map_err(|error| error.clone())
     }
 
     pub(super) fn render_canvas(
@@ -279,7 +296,7 @@ impl Hybrid {
         // The identity bridge frame is the exact input for a subsequent
         // mapped grade. Retain only the canvas, never a speculative trial.
         if let Ok(frame) = &result {
-            if self.enabled && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
+            if self.enabled && frame.info.path == RenderPath::Bridge && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
                 self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
             }
         }
@@ -296,6 +313,9 @@ impl Hybrid {
         lut: &EncodeLut,
         fit: FitBounds,
     ) -> Result<Frame, String> {
+        if crate::masks::native::needed(&state.mask_layers) {
+            return self.native_document()?.frame(state, q, lut, fit);
+        }
         if let Some(error) = &self.gpu_fault {
             return Err(error.clone());
         }
@@ -487,7 +507,9 @@ impl Hybrid {
         let core = (self.enabled && crate::library_viewport::has_shared_device())
             .then(crate::library_viewport::engine_core).flatten();
         if let Some(core) = core.filter(|core| MaskFit::supports(core, &guide, &state.mask_layers)) {
-            return self.render_mask_texture(core, guide, state, q, lut, start).map(Some);
+            let mut frame = self.render_mask_texture(core, guide, state, q, lut, start)?;
+            frame.info.path = RenderPath::Native;
+            return Ok(Some(frame));
         }
         self.mask_gpu = None;
         Ok(None)
@@ -511,7 +533,7 @@ impl Hybrid {
             render_ms, hash: 0, photo: Arc::new(photo),
             info: FrameInfo {
                 render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
-                mask_layers_rendered: rendered.rerendered, ..self.info(RenderPath::Gpu, 0)
+                mask_layers_rendered: rendered.rerendered, gpu: true, ..self.info(RenderPath::Bridge, 0)
             },
         })
     }
@@ -570,9 +592,7 @@ impl Hybrid {
         let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, input);
         self.present_texture = false;
         if let Ok(frame) = &mut result {
-            if frame.info.path == RenderPath::Bridge {
-                frame.info.path = RenderPath::Native;
-            }
+            frame.info.path = RenderPath::Native;
         }
         result
     }
@@ -821,7 +841,7 @@ impl Hybrid {
             texture_submit_ms,
             readback_ms,
             hash_ms,
-            ..self.info(RenderPath::Gpu, pixels.as_bytes().len() as u64)
+            gpu: true, ..self.info(RenderPath::Bridge, pixels.as_bytes().len() as u64)
         };
         Ok(Frame {
             rev: q.rev,

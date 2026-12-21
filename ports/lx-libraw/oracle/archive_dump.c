@@ -470,6 +470,8 @@ int main(int argc, char **argv)
         if (!rc) {
             fputs("PANASONIC metadata 1\n", out);
             write_libraw_panasonic_makernotes_t(out, "panasonic", &raw->makernotes.panasonic);
+            field(out, "panasonic", "LensID", &raw->lens.makernotes.LensID,
+                  sizeof raw->lens.makernotes.LensID);
         }
         libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;

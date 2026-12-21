@@ -326,6 +326,34 @@ public:
     }
 };
 
+static bool dump_bayer_buffer(unsigned test, const char *path) {
+    const unsigned strides[] = {32, 40, 40, 40, 48, 64};
+    const unsigned flags[] = {0, 1, 0, 0, 0, 0x23};
+    const unsigned width = test == 2 ? 30 : 32, height = 24;
+    const unsigned margin = test == 0 ? 0 : 2;
+    std::vector<unsigned char> bytes(strides[test] * height);
+    for (unsigned i = 0; i < bytes.size(); ++i)
+        bytes[i] = test == 5 ? (i * 37 + 17) % 32 : (i * 37 + 17) % 256;
+    LibRaw raw;
+    if (raw.open_bayer(bytes.data(), bytes.size(), width, height, margin, margin,
+                       margin, margin, 22, 0x94, 1, flags[test], 14))
+        return false;
+    const auto &s = raw.imgdata.sizes;
+    const uint32_t state[] = {s.raw_width, s.raw_height, s.width, s.height, static_cast<uint32_t>(s.flip),
+                            raw.imgdata.idata.filters, raw.imgdata.color.maximum,
+                            raw.imgdata.color.black};
+    if (raw.unpack())
+        return false;
+    FILE *out = fopen(path, "wb");
+    if (!out)
+        return false;
+    const uint32_t maximum = raw.imgdata.color.maximum;
+    const bool ok = fwrite(state, sizeof state, 1, out) == 1 &&
+        fwrite(&maximum, sizeof maximum, 1, out) == 1 &&
+        fwrite(raw.imgdata.rawdata.raw_image, sizeof(uint16_t), width * height, out) == width * height;
+    return !fclose(out) && ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4)
         return 2;
@@ -335,6 +363,12 @@ int main(int argc, char **argv) {
     _tzset();
     StageProbe probe;
     const unsigned test = strtoul(argv[1], nullptr, 10);
+    if (test >= 91 && test <= 96) {
+        const auto begin = std::chrono::steady_clock::now();
+        const bool ok = dump_bayer_buffer(test - 91, argv[2]);
+        printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        return !ok;
+    }
     probe.run(test);
     if ((test >= 53 && test <= 72) || (test >= 83 && test <= 90)) {
         const auto begin = std::chrono::steady_clock::now();

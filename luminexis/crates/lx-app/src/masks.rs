@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) mod ai;
+pub(crate) mod adjustments;
+pub(crate) mod native;
 
 pub(crate) fn has_brush(layers: &[Layer]) -> bool {
     layers.iter().any(|layer| layer.components.iter().any(|component| {

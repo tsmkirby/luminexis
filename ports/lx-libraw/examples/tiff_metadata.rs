@@ -80,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         write("FocusStepCount", &note.focus_step_count.to_le_bytes())?;
         write("ZoomPosition", &note.zoom_position.to_le_bytes())?;
         write("LensManufacturer", &note.lens_manufacturer.to_le_bytes())?;
+        write("LensID", &note.lens_id.unwrap_or(u64::MAX).to_le_bytes())?;
         return Ok(out.flush()?);
     }
     if args[1] == "pentax-metadata" {

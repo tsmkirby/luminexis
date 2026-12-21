@@ -1,3 +1,4 @@
+pub mod bayer_buffer;
 pub mod canon;
 pub mod cr3;
 pub mod dng;

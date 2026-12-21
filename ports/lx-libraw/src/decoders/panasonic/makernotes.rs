@@ -17,6 +17,8 @@ pub struct PanasonicMakerNotes {
     pub focus_step_count: i16,
     pub zoom_position: u32,
     pub lens_manufacturer: u32,
+    /// Lens identifier supplied by the CameraIFD, when present.
+    pub lens_id: Option<u64>,
 }
 
 impl Default for PanasonicMakerNotes {
@@ -32,6 +34,7 @@ impl Default for PanasonicMakerNotes {
             focus_step_count: 0,
             zoom_position: 0,
             lens_manufacturer: u32::MAX,
+            lens_id: None,
         }
     }
 }
@@ -86,6 +89,7 @@ impl PanasonicMakerNotes {
         };
         let header = data.first_chunk::<8>().ok_or(InvalidRawImage)?;
         let first = order.u32(&header[4..]) as usize;
+        let mut l_mount = false;
         for tag in TiffDirectory::at(data, order, first)?.0.tags() {
             let tag = tag?;
             match tag.id {
@@ -103,6 +107,21 @@ impl PanasonicMakerNotes {
                 }
                 0x1201 if tag.kind == 258 => {
                     self.lens_manufacturer = tag.long(0).ok_or(InvalidRawImage)?;
+                    l_mount |= self.lens_manufacturer >= 257;
+                }
+                0x1202 if l_mount => {
+                    let code = tag.word(0).ok_or(InvalidRawImage)?;
+                    if code != 0 {
+                        self.lens_id = Some(u64::from(code));
+                    }
+                }
+                0x1202 if !matches!(self.lens_manufacturer, 0xff | u32::MAX) => {
+                    let code = tag.bytes.first_chunk::<2>().ok_or(InvalidRawImage)?;
+                    let code = u16::from_be_bytes(*code);
+                    if code != 0 {
+                        self.lens_id =
+                            Some(u64::from((self.lens_manufacturer << 16) + u32::from(code)));
+                    }
                 }
                 0x2009 if matches!(encoding, 4 | 5) => {
                     self.black_level_dim = tag.count as u16;

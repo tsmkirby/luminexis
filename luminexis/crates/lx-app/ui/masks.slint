@@ -1,5 +1,6 @@
 import { Button, ComboBox, Slider, ScrollView, CheckBox } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
+import { GradeHandle, LiveWheel } from "shell.slint";
 
 export struct MaskParameter { name: string, key: string, value: float, minimum: float, maximum: float, step: float }
 
@@ -7,6 +8,12 @@ export component MasksPanel inherits Rectangle {
     in property <[string]> layers;
     in property <[string]> components;
     in property <[MaskParameter]> range-parameters;
+    in property <[MaskParameter]> adjustment-parameters;
+    in property <int> adjustment-group;
+    in property <[string]> wb-presets;
+    in property <int> wb-preset;
+    in property <image> wheel-image;
+    in property <[GradeHandle]> grade-handles;
     in property <int> layer: -1;
     in property <int> component: -1;
     in property <int> operation;
@@ -27,6 +34,11 @@ export component MasksPanel inherits Rectangle {
     in property <string> license;
     callback action(string, int);
     callback value(string, float, bool);
+    callback grade-drag(int, float, float);
+    callback grade-finish(bool);
+    callback grade-reset(int);
+    callback grade-nudge(int, int, int, bool);
+    callback grade-value(int, int, string);
 
     background: Tokens.bg-bar;
     ScrollView {
@@ -54,6 +66,36 @@ export component MasksPanel inherits Rectangle {
                 HorizontalLayout {
                     CheckBox { text: "Enabled"; checked: root.layer-enabled; toggled => { root.action("enable", 0); } }
                     CheckBox { text: "Overlay"; checked: root.overlay; toggled => { root.action("overlay", 0); } }
+                }
+                ComboBox {
+                    model: ["Basic", "White balance", "Mixer", "Curve", "Grading", "Denoise", "Local contrast", "Sharpening"];
+                    current-index: root.adjustment-group;
+                    selected(_) => { root.action("adjustments", self.current-index); }
+                }
+                if root.adjustment-group == 1: ComboBox {
+                    model: root.wb-presets;
+                    current-index: root.wb-preset;
+                    selected(_) => { root.value("wb.preset", self.current-index, true); }
+                }
+                if root.adjustment-group == 4: LiveWheel {
+                    local: true;
+                    enabled: root.ready;
+                    cloud: root.wheel-image;
+                    handles: root.grade-handles;
+                    harmony-dominant: -1;
+                    drag(n, x, y) => { root.grade-drag(n, x, y); }
+                    finish(commit) => { root.grade-finish(commit); }
+                    reset(n) => { root.grade-reset(n); }
+                    nudge(n, x, y, lum) => { root.grade-nudge(n, x, y, lum); }
+                    value-entered(n, field, value) => { root.grade-value(n, field, value); }
+                }
+                for parameter in (root.adjustment-group == 4 ? [] : root.adjustment-parameters): VerticalLayout {
+                    Text { text: parameter.name + " · " + round(parameter.value * 100) / 100; color: Tokens.text; }
+                    Slider {
+                        value: parameter.value; minimum: parameter.minimum; maximum: parameter.maximum; step: parameter.step;
+                        changed(v) => { root.value(parameter.key, v, false); }
+                        released(v) => { root.value(parameter.key, v, true); }
+                    }
                 }
                 Text { text: "Components"; color: Tokens.text; font-weight: 600; }
                 if root.overlay && root.component >= 0: Button {
@@ -107,10 +149,6 @@ export component MasksPanel inherits Rectangle {
                 Slider { value: root.coverage-opacity; minimum: 0; maximum: 1; step: 0.01; changed(v) => { root.value("opacity", v, false); } released(v) => { root.value("opacity", v, true); } }
                 Text { text: "Refine edge · " + round(root.refine * 100) + "%"; color: Tokens.text; }
                 Slider { value: root.refine; minimum: 0; maximum: 1; step: 0.01; changed(v) => { root.value("refine", v, false); } released(v) => { root.value("refine", v, true); } }
-                Text { text: "Exposure · " + round(root.exposure * 100) / 100 + " EV"; color: Tokens.text; }
-                Slider { value: root.exposure; minimum: -5; maximum: 5; step: 0.01; changed(v) => { root.value("exposure", v, false); } released(v) => { root.value("exposure", v, true); } }
-                Text { text: "Sharpening · " + round(root.sharpening); color: Tokens.text; }
-                Slider { value: root.sharpening; minimum: 0; maximum: 150; step: 1; changed(v) => { root.value("sharpening", v, false); } released(v) => { root.value("sharpening", v, true); } }
                 if root.defringe-enabled: VerticalLayout {
                     Text { text: "Defringe"; color: Tokens.text; }
                     Slider { value: root.defringe; minimum: -100; maximum: 100; step: 1; changed(v) => { root.value("defringe", v, false); } released(v) => { root.value("defringe", v, true); } }

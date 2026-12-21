@@ -48,10 +48,11 @@ impl GpuPipe {
         let lab = self.lab_pipeline(true).pipeline.clone();
         let resize = self.finalscale_pipeline().pipeline.clone();
         let geometry = self.geometry_pipeline().pipeline.clone();
-        let stages: Vec<_> = [border.pipeline, tiles.pipeline, lab, resize, geometry, self.copy_pipe.pipeline.clone(),
-            self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone(),
-        ].into_iter().chain(self.raw.native_bayer_pipelines()
-            .chain(self.cmte.bayer_pipelines()).cloned()).collect();
+        let stages: Vec<_> = [border.pipeline, tiles.pipeline].into_iter()
+            .chain(self.raw.native_bayer_pipelines().cloned())
+            .chain([lab, resize, geometry, self.copy_pipe.pipeline.clone(),
+                self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone()])
+            .chain(self.cmte.bayer_pipelines().into_iter().cloned()).collect();
         Some(std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let next = std::sync::atomic::AtomicUsize::new(0);

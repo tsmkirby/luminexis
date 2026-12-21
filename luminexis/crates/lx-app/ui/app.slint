@@ -358,6 +358,16 @@ export component MainWindow inherits Window {
     in property <[string]> mask-layers;
     in property <[string]> mask-components;
     in property <[MaskParameter]> mask-range-parameters;
+    in property <[MaskParameter]> mask-adjustment-parameters;
+    in property <int> mask-adjustment-group;
+    in property <[string]> mask-wb-presets;
+    in property <int> mask-wb-preset;
+    in property <[GradeHandle]> mask-grade-handles;
+    callback mask-grade-drag(int, float, float);
+    callback mask-grade-finish(bool);
+    callback mask-grade-reset(int);
+    callback mask-grade-nudge(int, int, int, bool);
+    callback mask-grade-value(int, int, string);
     in property <int> mask-layer: -1;
     in property <int> mask-component: -1;
     in property <int> mask-operation;
@@ -1533,6 +1543,10 @@ export component MainWindow inherits Window {
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
                 layers: root.mask-layers; components: root.mask-components;
                 range-parameters: root.mask-range-parameters;
+                adjustment-parameters: root.mask-adjustment-parameters;
+                adjustment-group: root.mask-adjustment-group;
+                wb-presets: root.mask-wb-presets; wb-preset: root.mask-wb-preset;
+                wheel-image: root.wheel-image; grade-handles: root.mask-grade-handles;
                 layer: root.mask-layer; component: root.mask-component; operation: root.mask-operation;
                 inverted: root.mask-inverted; component-inverted: root.mask-component-inverted;
                 layer-enabled: root.mask-enabled; overlay: root.mask-overlay-on; ready: root.has-image;
@@ -1542,6 +1556,11 @@ export component MainWindow inherits Window {
                 message: root.mask-message; license: root.mask-license;
                 action(name, value) => { root.mask-action(name, value); }
                 value(name, v, committed) => { root.mask-value(name, v, committed); }
+                grade-drag(n, x, y) => { root.mask-grade-drag(n, x, y); }
+                grade-finish(commit) => { root.mask-grade-finish(commit); }
+                grade-reset(n) => { root.mask-grade-reset(n); }
+                grade-nudge(n, x, y, lum) => { root.mask-grade-nudge(n, x, y, lum); }
+                grade-value(n, field, v) => { root.mask-grade-value(n, field, v); }
             }
             right-scroll := ScrollView {
                 visible: !root.masks-open;

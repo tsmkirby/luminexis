@@ -6,11 +6,13 @@ from make_legacy_layouts import tiff
 from make_vintage_layouts import WORK, write_fixtures
 
 
-def capture(camera_order, direct_multishot):
+def capture(camera_order, direct_multishot, l_mount=False):
     order = "<"
     camera_fields = [
         (0x1001, 4, 1, 2), (0x1100, 3, 1, 0xFFF5), (0x1101, 3, 1, 77),
-        (0x1105, 4, 1, 901), (0x1201, 3, 1, b"\x06\x17\0\0"),
+        (0x1105, 4, 1, 901),
+        (0x1201, 258, 4, 257) if l_mount else (0x1201, 3, 1, b"\x06\x17\0\0"),
+        (0x1202, 3, 1, 0x0123 if l_mount else b"\x12\x34\0\0"),
         (0x2009, 3, 8, "black"),
     ]
     black = struct.pack(camera_order + "8H", 101, 103, 105, 107, 201, 203, 205, 207)
@@ -37,4 +39,5 @@ if __name__ == "__main__":
     write_fixtures(WORK / "part15-panasonic-metadata", [
         ("panasonic-camera-ifd-be.rw2", capture(">", False)),
         ("panasonic-camera-ifd-le.rw2", capture("<", True)),
+        ("panasonic-camera-ifd-l-mount.rw2", capture("<", True, True)),
     ])

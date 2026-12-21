@@ -43,6 +43,20 @@ impl Document {
             sharpen.output = lx_pipe::sharpening::Output::Image;
         }
         let grade = sharpen.grade(state);
+        if crate::masks::native::needed(&state.mask_layers) {
+            let history = self.masked_history(state)?;
+            let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
+            if sharpen.active() {
+                let (w, h) = self.extent();
+                let scale = (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0);
+                image = sharpen.develop(&image, scale, grade);
+            } else if !grade.is_identity() {
+                let mut data = vec![0.0; image.data.len()];
+                lx_grade::process(&image.data, &mut data, &grade);
+                image.data = data;
+            }
+            return Ok(PhotoFrame::native(image, None));
+        }
         let mut image = if sharpen.active() {
             let image = self.ungraded(state, fit)?;
             let (w, h) = self.extent();
@@ -80,6 +94,9 @@ impl Document {
     pub fn canvas(
         &mut self, hybrid: &mut Hybrid, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        if crate::masks::native::needed(&state.mask_layers) {
+            return self.frame(state, q, lut, fit);
+        }
         if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
             if sharpen::Edit::new(state).active() {
                 return hybrid.native_sharpened_canvas(state, q, lut, fit, self.extent(), || {
@@ -123,17 +140,32 @@ impl Document {
         self.render(state, None, false).map(Arc::new)
     }
 
+    fn masked_history(&mut self, state: &SemanticState) -> Result<History, String> {
+        self.applier.apply_history(&mut self.history, state)?;
+        // Keep per-render instances out of the editable base history. Mask
+        // edits and failed commits can then reuse the same decoded document.
+        let mut history = self.history.clone();
+        crate::masks::native::append(&self.source, &mut history, &state.mask_layers)?;
+        Ok(history)
+    }
+
     pub fn export(
         path: &Path, state: Option<&SemanticState>, settings: &crate::export::Settings,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
         let mut doc = Self::open(path)?;
         let baseline = doc.baseline.clone();
         let state = state.unwrap_or(&baseline);
-        if crate::masks::active(&state.mask_layers) || sharpen::Edit::new(state).controls.amount != 0.0 {
+        let masked = crate::masks::native::needed(&state.mask_layers);
+        let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
+        if sharpened || (!masked && crate::masks::active(&state.mask_layers)) {
             let photo = doc.render(state, None, true)?;
             return crate::export::finish_linear_rec2020(
                 Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
             );
+        }
+        if masked {
+            let history = doc.masked_history(state)?;
+            return crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings);
         }
         doc.applier.apply_history(&mut doc.history, state)?;
         crate::export::render_native_export(&doc.source, &doc.history, state.live_grade(), settings)

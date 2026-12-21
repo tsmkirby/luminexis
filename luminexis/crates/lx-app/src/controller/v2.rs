@@ -165,7 +165,10 @@ pub(super) fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 const SHORT_ZONES: [&str; 5] = ["Blk", "Shd", "Exp", "Hi", "Wh"];
 
 pub(super) fn grade_handle(range: GradeRange, state: &SemanticState) -> GradeHandle {
-    let grade = state.live_wheel_request(range);
+    format_grade_handle(range, state.live_wheel_request(range))
+}
+
+pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) -> GradeHandle {
     let angle = grade.hue.to_radians();
     let neutral_offset = if grade.chroma == 0.0 {
         (range as i32 - 1) as f32 * 24.0

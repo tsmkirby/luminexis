@@ -21,6 +21,8 @@ fn subject_mask_uses_an_installed_model_at_full_resolution() {
         .save(&photo)
         .unwrap();
         let hash = hash_file(&photo).unwrap();
+        // Both children reopen the same photo. Isolate their catalogues even
+        // when the parent suite supplies an explicit library store.
         let consent = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -30,6 +32,7 @@ fn subject_mask_uses_an_installed_model_at_full_resolution() {
             .env("LX_MASK_AI_TEST_INPUT", &photo)
             .env("LX_MASK_AI_TEST_CONSENT", "1")
             .env("LX_DATA", scratch.path().join("consent-app"))
+            .env("LX_LIBRARY_STORE", scratch.path().join("consent-library"))
             .env("XDG_CACHE_HOME", scratch.path().join("empty-cache"))
             .env_remove("LX_MASK_MODELS")
             .status()
@@ -39,6 +42,7 @@ fn subject_mask_uses_an_installed_model_at_full_resolution() {
             .args(["--exact", "subject_mask_uses_an_installed_model_at_full_resolution", "--nocapture"])
             .env("LX_MASK_AI_TEST_INPUT", &photo)
             .env("LX_DATA", scratch.path().join("app"))
+            .env("LX_LIBRARY_STORE", scratch.path().join("model-library"))
             .env("LX_MASK_MODELS", std::env::var_os("LX_MASK_MODELS").unwrap_or_else(|| "C:/Dev/LUMINEXIS_data/models".into()))
             .env("LUMINEXIS_ORT_DYLIB", std::env::var_os("LUMINEXIS_ORT_DYLIB").unwrap_or_else(|| {
                 "C:/Dev/LUMINEXIS_data/runtime/onnxruntime-1.28.0-cpu-windows-x64/onnxruntime.dll".into()

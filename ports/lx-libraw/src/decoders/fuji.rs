@@ -41,6 +41,10 @@ pub struct Raf<'a> {
     raf_sizes: Option<&'a [u8]>,
     black_pattern: Option<TiffTag<'a>>,
     bayer: Option<BayerCfa>,
+    xtrans: Option<[u8; 36]>,
+    rotated_layout: Option<bool>,
+    active_size: Option<(usize, usize)>,
+    raf_black: [u16; 4],
 }
 
 fn big_long(data: &[u8], offset: usize) -> Result<usize, Error> {
@@ -64,6 +68,9 @@ impl<'a> Raf<'a> {
         let mut layout = false;
         let mut xtrans = None;
         let mut raf_sizes = None;
+        let mut rotated_layout = None;
+        let mut active_size = None;
+        let mut raf_black = [0; 4];
         let model = data
             .get(28..60)
             .ok_or(InvalidRawImage)?
@@ -87,11 +94,30 @@ impl<'a> Raf<'a> {
                     height = usize::from(Order::Big.u16(value));
                     width = usize::from(Order::Big.u16(&value[2..]));
                 }
-                0x0130 if length >= 2 => layout = value[0] & 128 != 0,
+                0x0121 if length >= 4 => {
+                    let height = usize::from(Order::Big.u16(value));
+                    let width = usize::from(Order::Big.u16(&value[2..]));
+                    active_size = Some((width, height));
+                }
+                0x0130 if length >= 2 => {
+                    layout = value[0] & 128 != 0;
+                    rotated_layout = (value[1] & 8 == 0).then_some(layout);
+                }
                 0x0131 if length >= 36 => {
                     xtrans = Some(std::array::from_fn(|index| value[35 - index].min(2)));
                 }
                 0xc000 if length > 20000 => raf_sizes = Some(value),
+                0x4000 if matches!(length, 8 | 16) => {
+                    for (target, index) in raf_black.iter_mut().zip([1, 0, 3, 2]) {
+                        let first = Order::Big.u16(&value[index * 2..]);
+                        *target = if length == 8 {
+                            first
+                        } else {
+                            let second = Order::Big.u16(&value[8 + index * 2..]);
+                            ((u32::from(first) + u32::from(second)) / 2) as u16
+                        };
+                    }
+                }
                 _ => {}
             }
         }
@@ -178,6 +204,10 @@ impl<'a> Raf<'a> {
             raf_sizes,
             black_pattern,
             bayer,
+            xtrans,
+            rotated_layout,
+            active_size,
+            raf_black,
         })
     }
 

@@ -7,7 +7,7 @@
 //! would be the wrong domain, so the graph pass is a timestamped no-op and the
 //! mosaic twin runs through `eval_*`.
 
-use super::{bind_n, build_stage, build_stage_cached, f32_from_bytes, param_buffer, read_bytes, LazyPipeline, StagePipe, IMAGE};
+use super::{bind_n, build_stage, build_stage_cached, build_stage_with_module, f32_from_bytes, param_buffer, read_bytes, LazyPipeline, StagePipe, IMAGE};
 use bytemuck::Zeroable;
 use crate::gpu::plan::Stage;
 use crate::gpu::GpuError;
@@ -33,6 +33,7 @@ const HL_RECON: u32 = 6;
 const HL_CLEAR: u32 = 7;
 const HL_GATHER: u32 = 8;
 const HL_COMPACT: u32 = 9;
+const HL_REDUCE_NATIVE_COMPACT: u32 = 10;
 /// 256 band accumulator words, then four bitmasks per colour and 128-pixel tile.
 /// 16 MiB covers about 44 million samples.
 const PARTIALS_BYTES: u64 = 16 * 1024 * 1024;
@@ -286,7 +287,7 @@ struct HlGeom {
 pub(super) struct RawTwins {
     rp: StagePipe,
     tp: StagePipe,
-    hl: [StagePipe; 10],
+    hl: [StagePipe; 11],
     hl_lch: std::sync::OnceLock<StagePipe>,
     hl_inpaint: std::sync::OnceLock<StagePipe>,
     hl_io: std::sync::OnceLock<[StagePipe; 5]>,
@@ -329,8 +330,11 @@ pub(super) struct RawTwins {
 
 impl RawTwins {
     pub(super) fn native_bayer_pipelines(&self) -> impl Iterator<Item = &LazyPipeline> {
-        [&self.rp, &self.tp, &self.cin, &self.noop].into_iter()
-            .chain(self.hl.iter().skip(HL_CLIP_MOSAIC as usize)).map(|stage| &stage.pipeline)
+        [&self.rp, &self.hl[HL_REDUCE_NATIVE_COMPACT as usize], &self.tp].into_iter()
+            .chain(self.hl.iter().enumerate().filter_map(|(op, stage)| {
+                (!matches!(op as u32, HL_CLIP_RGBA | HL_REDUCE | HL_REDUCE_NATIVE_COMPACT)).then_some(stage)
+            }))
+            .chain([&self.cin, &self.noop]).map(|stage| &stage.pipeline)
     }
 
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
@@ -343,22 +347,31 @@ impl RawTwins {
         let tp = build("temperature", TEMPERATURE_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
+        // The opposed passes share WGSL parsing and validation, while each
+        // entry point still gets its own lazy compute pipeline.
+        let opposed = std::sync::Arc::new(std::sync::OnceLock::<wgpu::ShaderModule>::new());
         let hl = std::array::from_fn(|op| {
-            let (source, entry) = match op as u32 {
-                HL_CLIP_RGBA | HL_CLIP_MOSAIC => (include_str!("../highlights_clip.wgsl"), "cs"),
-                HL_MASK => (HIGHLIGHTS_WGSL, "mask_pixels"),
-                HL_DILATE => (HIGHLIGHTS_WGSL, "dilate"),
-                HL_REDUCE => (HIGHLIGHTS_WGSL, "reduce"),
-                HL_FOLD => (HIGHLIGHTS_WGSL, "fold"),
-                HL_RECON => (HIGHLIGHTS_WGSL, "reconstruct"),
-                HL_CLEAR => (HIGHLIGHTS_WGSL, "clear_mask"),
-                HL_GATHER => (HIGHLIGHTS_WGSL, "gather"),
-                HL_COMPACT => (HIGHLIGHTS_WGSL, "compact"),
+            let bindings = &[(0, true), (1, false), (2, false), (3, false), (4, false), (5, true), (6, true)];
+            let entry = match op as u32 {
+                HL_CLIP_RGBA | HL_CLIP_MOSAIC => return build("highlights", include_str!("../highlights_clip.wgsl"), "cs", bindings),
+                HL_MASK => "mask_pixels",
+                HL_DILATE => "dilate",
+                HL_REDUCE => "reduce",
+                HL_FOLD => "fold",
+                HL_RECON => "reconstruct",
+                HL_CLEAR => "clear_mask",
+                HL_GATHER => "gather",
+                HL_COMPACT => "compact",
+                HL_REDUCE_NATIVE_COMPACT => "reduce_native_compact",
                 _ => unreachable!(),
             };
-            build("highlights", source, entry, &[
-                (0, true), (1, false), (2, false), (3, false), (4, false), (5, true), (6, true),
-            ])
+            let opposed = opposed.clone();
+            build_stage_with_module(device, "highlights", entry, bindings, cache.cloned(), move |device, label, _| {
+                opposed.get_or_init(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(HIGHLIGHTS_WGSL.into()),
+                })).clone()
+            })
         });
         let cin = build("colorin", COLORIN_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
@@ -684,6 +697,7 @@ impl super::GpuPipe {
             0,
             begin,
             end,
+            false,
         );
     }
 
@@ -854,6 +868,7 @@ impl super::GpuPipe {
                 roi_out.y as i32,
                 None,
                 None,
+                false,
             );
         }
         let bytes = align_up(out_n as u64 * 4, 16);
@@ -1209,6 +1224,7 @@ impl super::GpuPipe {
         out_y: i32,
         begin: Option<u32>,
         end: Option<u32>,
+        queued: bool,
     ) {
         self.core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&geom.xt));
         self.core.queue.write_buffer(&self.raw.chroma, 0, &[0u8; 16]);
@@ -1267,7 +1283,19 @@ impl super::GpuPipe {
                     steps.push((HL_GATHER, nx, bands.max(1)));
                     steps.push((HL_COMPACT, tpb.div_ceil(8).min(65535) as u32, bands.max(1) * 3));
                 }
-                steps.push((HL_REDUCE, bands, if geom.linear { 1 } else { 3 }));
+                let tiles_per_band = (u64::from(per) * u64::from(width)).div_ceil(u64::from(HL_TILE));
+                let blocks_per_band = tiles_per_band.div_ceil(8);
+                let blocks = u64::from(bands) * 3 * blocks_per_band;
+                let partials = 256 + u64::from(bands) * tiles_per_band * 12 + blocks;
+                let mask_words = u64::from(clear_n) + u64::from(width) * u64::from(height) + blocks * 1024;
+                let reduce = if geom.reference_order && !geom.linear && blocks_per_band <= 65535
+                    && partials <= PARTIALS_BYTES / 4 && mask_words <= mask.size() / 4
+                {
+                    HL_REDUCE_NATIVE_COMPACT
+                } else {
+                    HL_REDUCE
+                };
+                steps.push((reduce, bands, if geom.linear { 1 } else { 3 }));
                 steps.push((HL_FOLD, 1, 1));
             }
             steps.push((HL_RECON, out_w, out_h));
@@ -1280,7 +1308,7 @@ impl super::GpuPipe {
         if let Some(encoder) = encoder {
             self.record_highlight_steps(encoder, src, dst, mask, &steps, begin, end);
         } else {
-            self.dispatch_highlights_eval(src, dst, mask, &steps, &base);
+            self.dispatch_highlights_eval(src, dst, mask, &steps, &base, queued);
         }
     }
 
@@ -1350,12 +1378,26 @@ impl super::GpuPipe {
         mask: &wgpu::Buffer,
         steps: &[(u32, u32, u32)],
         base: &HlBase,
+        queued: bool,
     ) {
+        let submit = |step| {
+            if queued {
+                // Submit each parameter write with its bounded dispatch so
+                // the next write cannot overtake a reader of the shared buffer.
+                let mut encoder = self.core.device.create_command_encoder(&Default::default());
+                self.record_highlight_steps(&mut encoder, src, dst, mask, std::slice::from_ref(&step), None, None);
+                self.core.queue.submit([encoder.finish()]);
+            } else {
+                self.highlights_submit(|encoder, begin, end| {
+                    self.record_highlight_steps(encoder, src, dst, mask, std::slice::from_ref(&step), begin, end);
+                });
+            }
+        };
         for step in steps {
             let before = self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed);
             // Carry each band's ordered floating-point sum between bounded
             // chunks; only the independent bands/colours run in parallel.
-            if matches!(step.0, HL_REDUCE | HL_GATHER) && base.linear == 0 {
+            if matches!(step.0, HL_REDUCE | HL_REDUCE_NATIVE_COMPACT | HL_GATHER) && base.linear == 0 {
                 let (mw, mh, msize) = mask_dims(base.width, base.height);
                 let bands = if base.reference_order { 1 } else { 32.min(base.height) };
                 let per = base.height.div_ceil(bands);
@@ -1372,17 +1414,13 @@ impl super::GpuPipe {
                         let bounded = if step.0 == HL_GATHER {
                             (step.0, (tiles as u32 - offset).min(chunk), bands)
                         } else { *step };
-                        self.highlights_submit(|encoder, begin, end| {
-                            self.record_highlight_steps(encoder, src, dst, mask, std::slice::from_ref(&bounded), begin, end);
-                        });
+                        submit(bounded);
                     }
                     self.highlights_profile_op(step.0, before);
                     continue;
                 }
             }
-            self.highlights_submit(|encoder, begin, end| {
-                self.record_highlight_steps(encoder, src, dst, mask, std::slice::from_ref(step), begin, end);
-            });
+            submit(*step);
             self.highlights_profile_op(step.0, before);
         }
     }
@@ -1390,7 +1428,7 @@ impl super::GpuPipe {
     fn highlights_profile_op(&self, op: u32, before: u64) {
         if self.raw.hl_profile.load(std::sync::atomic::Ordering::Relaxed) {
             let elapsed = self.raw.hl_gpu_ns.load(std::sync::atomic::Ordering::Relaxed) - before;
-            let name = ["clip rgba", "clip mosaic", "mask", "dilate", "reduce", "fold", "reconstruct", "clear", "gather", "compact"][op as usize];
+            let name = ["clip rgba", "clip mosaic", "mask", "dilate", "reduce", "fold", "reconstruct", "clear", "gather", "compact", "native compact reduce"][op as usize];
             eprintln!("  highlights {name}: {:.3} ms GPU", elapsed as f64 / 1e6);
         }
     }
@@ -1657,7 +1695,7 @@ impl super::GpuPipe {
             let (nx, ny) = if op == HL_CLEAR {
                 let span = 8192u32;
                 (span.div_ceil(32), dim_x.div_ceil(span).max(1))
-            } else if op == HL_REDUCE || op == HL_GATHER || op == HL_COMPACT {
+            } else if matches!(op, HL_REDUCE | HL_REDUCE_NATIVE_COMPACT | HL_GATHER | HL_COMPACT) {
                 (dim_x.max(1), dim_y.max(1))
             } else if op == HL_FOLD {
                 (1, 1)
@@ -1794,6 +1832,7 @@ impl super::GpuPipe {
                 0,
                 Some(0),
                 Some(1),
+                false,
             );
         });
         self.release_pair(src, dst, bytes);
@@ -1863,6 +1902,7 @@ impl super::GpuPipe {
                 0,
                 Some(0),
                 Some(1),
+                false,
             );
         });
         let reduce = self.repeat(repeats, |this, encoder| {
@@ -1893,6 +1933,7 @@ impl super::GpuPipe {
                 0,
                 None,
                 None,
+                false,
             );
         }
         self.release_pair(src, dst, bytes);
@@ -2638,18 +2679,24 @@ impl super::GpuPipe {
         let t2=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
         self.trace_native_stage("temperature", &b, [width, height, width, 1])?;
         let geom=&state.highlights;
-        self.set_highlights_profiling(true);
+        let profile = std::env::var_os("LX_PIPELINE_PROBE_STAGE_TIMINGS").is_some();
+        if profile { self.set_highlights_profiling(true); }
         if matches!(geom.reconstruction,mode::LCH | mode::INPAINT) {
             self.dispatch_highlights_modes(&b,&a,geom,width,height,width,height);
         } else {
             let mask=if geom.opposed { self.pooled("native highlights mask",self.hl_eval_mask_bytes(width,height,geom.linear)) } else { self.raw.dummy.clone() };
-            self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,out_w,out_h,width,0,0,output.x,output.y,None,None);
+            self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,out_w,out_h,width,0,0,output.x,output.y,None,None,!profile);
             if geom.opposed { let size=mask.size(); self.pool.recycle(mask,size,IMAGE); }
         }
-        let t3=self.highlights_gpu_time().unwrap_or(Duration::ZERO);
-        self.set_highlights_profiling(false);
+        let mut times = vec![(Stage::RawPrepare, t1), (Stage::Temperature, t2)];
+        if profile {
+            if let Some(time) = self.highlights_gpu_time() {
+                times.push((Stage::Highlights, time));
+            }
+            self.set_highlights_profiling(false);
+        }
         self.pool.recycle(b,bytes,IMAGE);
         self.trace_native_stage("highlights", &a, [out_w, out_h, width, 1])?;
-        Ok((a,vec![(Stage::RawPrepare,t1),(Stage::Temperature,t2),(Stage::Highlights,t3)]))
+        Ok((a, times))
     }
 }

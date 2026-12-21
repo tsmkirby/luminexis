@@ -340,7 +340,7 @@ impl GpuPipe {
         let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
         let grade_buf = grade_param_buffer(device, &core.queue);
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
-        let twins = stages::Twins::new(device, core.info.backend);
+        let twins = stages::Twins::new(&core);
         let raw = rawside::RawTwins::new(device, core.pipeline_cache.as_ref());
         let cmte = cmte::CmTe::new(device, &core.queue, core.pipeline_cache.as_ref());
         if let Some(err) = scope.pop().await {
@@ -1359,7 +1359,7 @@ impl GpuPipe {
             Stage::Grade => unreachable!(),
             Stage::Demosaic | Stage::DenoiseProfile | Stage::RotatePixels | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
-            Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
+            Stage::ColorBalanceRgb => (self.twins.cbr_pipeline(), &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),
             Stage::BaseCurve => (&self.twins.base.pipeline, &binds.basecurve),
             Stage::Sigmoid => (&self.sigmoid_pipe.pipeline, &binds.sigmoid),
@@ -1814,6 +1814,28 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
 }
 
 fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool, cache: Option<wgpu::PipelineCache>) -> StagePipe {
+    let source = source.to_owned();
+    let shader_entry = entry.to_owned();
+    build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
+        if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            filmic::precise_shader(device, label, &source, &shader_entry, bindings)
+        } else {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            })
+        }
+    })
+}
+
+fn build_stage_with_module(
+    device: &wgpu::Device,
+    label: &str,
+    entry: &str,
+    bindings: &[(u32, bool)],
+    cache: Option<wgpu::PipelineCache>,
+    module: impl Fn(&wgpu::Device, &str, &[(u32, bool)]) -> wgpu::ShaderModule + Send + Sync + 'static,
+) -> StagePipe {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
@@ -1833,21 +1855,13 @@ fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &
     });
     let device = device.clone();
     let label = label.to_owned();
-    let source = source.to_owned();
     let entry = entry.to_owned();
     let bind_layout = layout.clone();
     let bindings = bindings.to_vec();
     let pipeline = LazyPipeline::new(move || {
-        let (device, label, source, entry, layout) = (&device, label.as_str(), source.as_str(), entry.as_str(), &bind_layout);
+        let (device, label, entry, layout) = (&device, label.as_str(), entry.as_str(), &bind_layout);
         let start = std::time::Instant::now();
-        let module = if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            filmic::precise_shader(device, label, source, entry, &bindings)
-        } else {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
+        let module = module(device, label, &bindings);
         let shader = start.elapsed();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),

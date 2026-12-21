@@ -1,5 +1,5 @@
-//! The engine worker. The darktable engine is created and driven here, never on
-//! the UI thread. Queued renders are coalesced to the newest (cancellation);
+//! The engine worker owns the selected renderer and its document state.
+//! Rendering runs off the UI thread. Queued renders are coalesced to the newest (cancellation);
 //! an in-flight render cannot be aborted, so its result is dropped by the UI's
 //! `RevisionGate` if a newer frame has already been shown.
 
@@ -148,7 +148,6 @@ pub struct Frame {
 pub enum RenderPath {
     #[default]
     Bridge,
-    Gpu,
     Native,
 }
 
@@ -156,7 +155,6 @@ impl RenderPath {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bridge => "bridge",
-            Self::Gpu => "gpu",
             Self::Native => "native",
         }
     }
@@ -165,6 +163,8 @@ impl RenderPath {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameInfo {
     pub path: RenderPath,
+    /// A GPU stage produced the presented frame. Native otherwise uses the CPU reference.
+    pub gpu: bool,
     /// Prefix qualification attempts, including structural rejections before an export.
     pub prefix_taps: u64,
     pub prefix_uploads: u64,
@@ -779,7 +779,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
                     let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        if native {
+                        if native || crate::masks::native::needed(&state.mask_layers) {
                             let mut doc = native::Document::open(&path)?;
                             let frame = doc.frame(&state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
                             return image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
@@ -789,8 +789,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             engine = Some(start_engine()?);
                         }
                         let eng = engine.as_ref().unwrap();
-                        // Loading makes a separate private engine import. The
-                        // canvas keeps its own image, applier and GPU caches.
+                        // Keep the thumbnail import separate from Develop's history.
                         let id = eng.load(path)?;
                         let (mut edit, _) = Applier::prepare(eng, id)?;
                         edit.apply(eng, id, &state)?;
@@ -806,7 +805,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
                     let result = (|| -> crate::export::Result<_> {
-                        if native { return native::Document::export(&path, state.as_deref(), &settings); }
+                        if native || state.as_ref().is_some_and(|state| crate::masks::native::needed(&state.mask_layers)) {
+                            return native::Document::export(&path, state.as_deref(), &settings);
+                        }
                         if engine.is_none() { engine = Some(start_engine()?); }
                         render_saved_frame(engine.as_ref().unwrap(), path, state.as_deref(), &settings)
                     })();
@@ -814,7 +815,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::SlideshowFrame(request) => {
                     let result = request.render(|path, state, settings| {
-                        if native { return native::Document::export(&path, state, settings); }
+                        if native || state.is_some_and(|state| crate::masks::native::needed(&state.mask_layers)) {
+                            return native::Document::export(&path, state, settings);
+                        }
                         if engine.is_none() { engine = Some(start_engine()?); }
                         render_saved_frame(engine.as_ref().unwrap(), path, state, settings)
                     });
@@ -1056,7 +1059,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         if !crate::controller::same_edit(&selected, &baseline) {
                             prepared.apply(eng, id, &selected)?;
                         }
-                        hybrid.reset_image();
+                        hybrid.open_image(raw.clone());
                         let fit_at = Instant::now();
                         let trace = std::env::var_os("LX_ADVICE_MODULE_TRACE").is_some();
                         if trace { eng.preview_trace(true).map_err(|error| error.to_string())?; }
@@ -1168,7 +1171,8 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                             crate::library_viewport::check_shared_device()?;
                             let doc = document.as_mut().ok_or("Open a photo first")?;
-                            if sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers) {
+                            if sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
+                                && !crate::masks::native::needed(&state.mask_layers) {
                                 return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
                             }
                             let photo = doc.full(&state)?;
@@ -1182,7 +1186,8 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if !crate::masks::active(&state.mask_layers) && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                    if !crate::masks::active(&state.mask_layers) && !crate::masks::native::needed(&state.mask_layers)
+                        && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -1211,6 +1216,11 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
+                        if crate::masks::native::needed(&state.mask_layers) {
+                            let photo = hybrid.native_document()?.full(&state)?;
+                            let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
+                            return Ok((texture, photo));
+                        }
                         if crate::masks::active(&state.mask_layers) {
                             applier.apply(eng, id, &state)?;
                             let result = render_local_full(eng, id, &state);

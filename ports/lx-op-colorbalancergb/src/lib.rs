@@ -19,6 +19,7 @@ use std::time::Instant;
 mod color;
 mod math;
 
+pub use color::{pipe_matrices, y_to_dt_ucs_l_star};
 use color::*;
 use math::*;
 
