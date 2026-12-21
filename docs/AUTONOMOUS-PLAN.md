@@ -101,7 +101,11 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - **Slider focus cue:** make it subtler (faint 1px line under the track).
 - **Import (P6-18, running):** a real Import window - files, folders with subfolders, drag and drop, a preview grid with
   tick/untick, already-imported marked, RAW+JPEG grouped; plus copy from card or camera with date folders, renaming
-  templates, verified copy and an optional backup copy. Apply-on-import and tethering not chosen for now.
+  templates, verified copy and an optional backup copy. Apply-on-import not chosen for now.
+- **Tethering: planned for later** (owner, 2026-12-21). Port darktable's tethering view and its libgphoto2-based
+  camera control (`views/tethering.c`, `common/camera_control.c`; gphoto2 2.5.34 in darktable's MSYS2 build), with a
+  LUMINEXIS UI on top. GreyCard has no tethering (only design notes naming it a goal). On Windows, gphoto2 needs a
+  libusb driver for the camera (for example via Zadig), so camera support and setup need care.
 
 ## Waiting for the owner
 
