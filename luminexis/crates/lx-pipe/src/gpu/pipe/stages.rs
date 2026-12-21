@@ -306,21 +306,40 @@ impl Twins {
         } else {
             ("gauss_v", "gauss_h")
         };
+        let ce_rounding = backend == wgpu::Backend::Vulkan
+            && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        let ce_math = if ce_rounding && device.features().contains(wgpu::Features::SHADER_F64) {
+            include_str!("../colorequal_math.wgsl")
+        } else {
+            r#"
+fn ce_pow(x: f32, y: f32) -> f32 { return pow(x, y); }
+fn ce_atan2(y: f32, x: f32) -> f32 { return atan2(y, x); }
+fn ce_direction(h: f32) -> vec2<f32> { return vec2<f32>(cos(h), sin(h)); }
+fn ce_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
+"#
+        };
+        let ce_source = format!("{CE_WGSL}\n{ce_math}");
+        let ce_stage = |label, entry, bindings: &[(u32, bool)]| {
+            build_stage_with_rounding(device, label, &ce_source, entry, bindings, ce_rounding)
+        };
+        let ce_gauss = |label, entry, bindings: &[(u32, bool)]| {
+            build_stage_with_rounding(device, label, GAUSS_WGSL, entry, bindings, ce_rounding)
+        };
         let ce = CePipes {
-            front: build_stage(device, "ce-front", CE_WGSL, "front", &rw(&[0, 1, 2, 11], &[1, 2])),
-            hsb: build_stage(device, "ce-hsb", CE_WGSL, "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
-            finish: build_stage(device, "ce-finish", CE_WGSL, "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
-            cov_init: build_stage(device, "ce-cov-init", CE_WGSL, "cov_init", &rw(&[1, 4, 12], &[1, 4])),
-            cov_finish: build_stage(device, "ce-cov-finish", CE_WGSL, "cov_finish", &rw(&[1, 4, 12], &[1, 4])),
-            copy_cov: build_stage(device, "ce-copy-cov", CE_WGSL, "copy_cov", &rw(&[4, 5, 12], &[4, 5])),
-            solve: build_stage(device, "ce-solve", CE_WGSL, "solve", &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5])),
-            pre_apply: build_stage(device, "ce-pre", CE_WGSL, "pre_apply", &rw(&[1, 2, 6, 7, 10, 11], &[1, 2, 6, 7])),
-            guide_corr: build_stage(device, "ce-gcorr", CE_WGSL, "guide_corr", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
-            guide_sub: build_stage(device, "ce-gsub", CE_WGSL, "guide_sub", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
-            guide_apply: build_stage(device, "ce-gapply", CE_WGSL, "guide_apply", &rw(&[1, 2, 3, 6, 7, 10, 11], &[1, 2, 3, 6, 7])),
-            bilinear: build_stage(device, "ce-bilinear", CE_WGSL, "bilinear", &rw(&[1, 8, 12], &[1, 8])),
-            gauss_v: build_stage(device, "gauss-v", GAUSS_WGSL, gauss_v, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
-            gauss_h: build_stage(device, "gauss-h", GAUSS_WGSL, gauss_h, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            front: ce_stage("ce-front", "front", &rw(&[0, 1, 2, 11], &[1, 2])),
+            hsb: ce_stage("ce-hsb", "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
+            finish: ce_stage("ce-finish", "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
+            cov_init: ce_stage("ce-cov-init", "cov_init", &rw(&[1, 4, 12], &[1, 4])),
+            cov_finish: ce_stage("ce-cov-finish", "cov_finish", &rw(&[1, 4, 12], &[1, 4])),
+            copy_cov: ce_stage("ce-copy-cov", "copy_cov", &rw(&[4, 5, 12], &[4, 5])),
+            solve: ce_stage("ce-solve", "solve", &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5])),
+            pre_apply: ce_stage("ce-pre", "pre_apply", &rw(&[1, 2, 6, 7, 10, 11], &[1, 2, 6, 7])),
+            guide_corr: ce_stage("ce-gcorr", "guide_corr", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
+            guide_sub: ce_stage("ce-gsub", "guide_sub", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
+            guide_apply: ce_stage("ce-gapply", "guide_apply", &rw(&[1, 2, 3, 6, 7, 10, 11], &[1, 2, 3, 6, 7])),
+            bilinear: ce_stage("ce-bilinear", "bilinear", &rw(&[1, 8, 12], &[1, 8])),
+            gauss_v: ce_gauss("gauss-v", gauss_v, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            gauss_h: ce_gauss("gauss-h", gauss_h, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
             gauss_hold: build_stage(device, "gauss-hold", GAUSS_WGSL, "copy_hold", &rw(&[0, 3, 4], &[0, 4])),
         };
         let rgb_table = vec![0.0f32; 3 * 65536];

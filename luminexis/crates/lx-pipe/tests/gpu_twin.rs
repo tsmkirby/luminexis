@@ -752,6 +752,70 @@ fn colorequal_twin_on_fixtures_and_corpus() {
     p417_ceiling(&vs, "colorequal vs darktable", 1.118183136e-4, 1.835823059e-5, 3.579503298e-1, 0.0, 2.0e-5, 0.05);
 }
 
+#[test]
+fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .expect("headless Vulkan adapter for the Color Equalizer precision test");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Color Equalizer Vulkan parity test"),
+        required_features: wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::SHADER_F64,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("Vulkan passthrough and f64 support for the Color Equalizer precision test");
+    let core = lx_pipe::gpu::Core::from_device(device, queue, adapter.get_info());
+    let mut pipe = GpuPipe::with_core(core).unwrap();
+    let params = CeParams {
+        threshold: 0.1,
+        smoothing_hue: 1.0,
+        contrast: 0.0,
+        white_level: 1.0,
+        chroma_size: 1.5,
+        param_size: 1.0,
+        use_filter: 1,
+        saturation: [1.0; 8],
+        hue: [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        brightness: [1.0; 8],
+        hue_shift: 0.0,
+    };
+    // Include a near-neutral UCS cancellation and a bright round trip on
+    // either side of a spatial edge. The input words come from the Leica tap.
+    let samples = [
+        [0x3f25ad8d, 0x3f25a1b0, 0x3f25ace0, 0x3f000000],
+        [0x40921836, 0x408d9616, 0x407da0ed, 0x3e800000],
+        [0x40a8cf80, 0x40983675, 0x40897308, 0x3f400000],
+        [0x4093fff4, 0x408e8210, 0x407f7715, 0x3f800000],
+    ];
+    let width = 32;
+    let height = 32;
+    let input: Vec<f32> = (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| samples[2 * (y / 16) + (x / 16)].map(f32::from_bits))
+        })
+        .collect();
+    let roi = (1600.0f64 / 5976.0) as f32;
+    let data = lx_op_colorequal::commit_params(&params, Some(&CE_2020));
+    let mut cpu = vec![0.0; input.len()];
+    assert!(ce_process(
+        &data, Some(&CE_2020), &input, &mut cpu, width as i32, height as i32, roi, false,
+    ));
+    let gpu = pipe.eval_colorequal(&input, width as u32, height as u32, &params, &CE_2020, roi).unwrap();
+    for (i, (&expected, &actual)) in cpu.iter().zip(&gpu).enumerate() {
+        if i % 4 == 3 {
+            assert_eq!(expected.to_bits(), actual.to_bits(), "alpha at pixel {}", i / 4);
+        } else {
+            assert!((actual - expected).abs() <= 1.0e-5, "lane {i}: {actual} versus {expected}");
+        }
+    }
+}
+
 fn ce_roi(image: &str, fit: i64) -> f32 {
     match (image, fit) {
         ("leica_m10", 512) => f32::from_bits(0x3daf76eb),
