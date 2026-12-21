@@ -1,12 +1,17 @@
+pub mod canon;
 pub mod cr3;
 pub mod dng;
 pub mod fuji;
+pub mod legacy_raw;
 pub mod minolta;
 pub mod nikon;
 pub mod olympus;
 pub mod panasonic;
 pub mod pentax;
+pub mod phase_one;
+pub mod samsung;
 pub mod sony;
+mod word_bits;
 pub mod x3f;
 
 pub enum Sensor {

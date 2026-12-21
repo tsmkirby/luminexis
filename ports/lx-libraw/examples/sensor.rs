@@ -1,9 +1,14 @@
+use lx_libraw::decoders::canon::Canon;
+use lx_libraw::decoders::dng::{Compression, Dng};
 use lx_libraw::decoders::fuji::Raf;
+use lx_libraw::decoders::legacy_raw::LegacyRaw;
 use lx_libraw::decoders::minolta::Mrw;
 use lx_libraw::decoders::nikon::Nikon;
 use lx_libraw::decoders::olympus::Orf;
 use lx_libraw::decoders::panasonic::Rw2;
 use lx_libraw::decoders::pentax::Pef;
+use lx_libraw::decoders::phase_one::Iiq;
+use lx_libraw::decoders::samsung::Srw;
 use lx_libraw::decoders::sony::Sony;
 use lx_libraw::decoders::Sensor;
 use std::error::Error;
@@ -92,6 +97,72 @@ fn main() -> Result<(), Box<dyn Error>> {
                 pef.decoder.libraw_name(),
                 pef.width,
                 pef.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(iiq) = Iiq::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(iiq.unpack_with_workers(workers)?);
+            (
+                iiq.decoder_name(),
+                iiq.width,
+                iiq.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(srw) = Srw::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(srw.unpack()?);
+            (
+                srw.decoder_name(),
+                srw.width,
+                srw.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(legacy) = LegacyRaw::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let (name, width, height) = (legacy.decoder_name(), legacy.width, legacy.height);
+            let pixels = Sensor::Mosaic(legacy.unpack()?);
+            (
+                name,
+                width,
+                height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(dng) = Dng::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(dng.unpack()?);
+            let name = match dng.compression {
+                Compression::Packed => "packed_dng_load_raw()",
+                Compression::LosslessJpeg => "lossless_dng_load_raw()",
+            };
+            (
+                name,
+                dng.width,
+                dng.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(canon) = Canon::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let (name, width, height) = (canon.decoder_name(), canon.width, canon.height);
+            let pixels = canon.unpack()?;
+            (
+                name,
+                width,
+                height,
                 open_seconds,
                 start.elapsed().as_secs_f64(),
                 pixels,
