@@ -26,7 +26,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 | P4-90 | rsspeed | **Done.** rawspeed faster than darktable in every family, every file exact |
 | P4-91 | libraw | LibRaw full port. **CR3 and Sigma X3F exact** (RAW decoding gaps closed); remaining formats, full metadata and app input path running |
 | P4-92 | rswire | **Done (decoder side).** Lossy DNG and the native RAW input path match darktable's loader exactly. Production wiring needs the native settings model and pipeline, so it continues in bridge-free WP1/WP3/WP5 |
-| P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
+| P4-93 | demosaic | **Done.** Every Bayer demosaic mode exact on the CPU with GPU versions; GPU AMaZE single and CPU LMMSE still slower than darktable CPU |
 | P4-94 | denoise | **Done.** Profiled denoise exact, GPU, faster than darktable |
 | P4-95 | sharpen | **Done (engine).** Lightroom-style sharpening: 24 MP blend 5.6 ms on GPU vs 57 ms darktable OpenCL |
 | P6-08 | exportmeta | **Paused for owner.** ICC (72/72), JPEG streams and pixels match; whole-file parity needs exiv2's exact serialisation |
@@ -58,7 +58,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 
 **Done: P6-09** system menu bar (ten menus, 50 commands, Windows-style Alt). Screenshots for the owner's review in `C:\Dev\LUMINEXIS_data\review\menubar-p609`. Proposed additions without a command yet: Copy/Paste Edits, About and a keyboard-shortcut reference, and a Show/Hide Navigator toggle.
 
-**Done: P6-10** Color workspace (wheel, palette, six relationships, Reference comparison, Series via the Color Constellation). Screenshots in `C:\Dev\LUMINEXIS_data\review\color-workspace-p610`. ChromaScope features deliberately left out are listed in `docs/tasks/P6-10-result.md` (owner may want some back: moodboards/automated matching, Looks, 3D colour space, colour cards).
+**Done: P6-10** Color workspace (wheel, palette, six relationships, Reference comparison, Series via the Color Constellation). Screenshots in `C:\Dev\LUMINEXIS_data\review\color-workspace-p610`. Running: **P6-11** Map workspace (`map`; offline Natural Earth data in `C:/Dev/LUMINEXIS_data/naturalearth`; online tile provider interface only, no provider chosen) and **P6-12** Print workspace (`print`; file and Print-to-PDF output only). ChromaScope features deliberately left out are listed in `docs/tasks/P6-10-result.md` (owner may want some back: moodboards/automated matching, Looks, 3D colour space, colour cards).
 
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.
@@ -80,6 +80,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   perspective, heal and clone. Reports and recommendations: `docs/design/overlap/SUMMARY.md`; dehaze/defringe renders in
   `C:\Dev\LUMINEXIS_data\review\overlap-p528` (one photo only; better test photos would raise confidence).
 - **Final look and feel** of the new panels and workspaces.
+- **Map tile provider:** street-level tiles need a provider whose terms allow this use (OpenStreetMap's own servers are excluded by design). The opt-in setting exists; the provider is the owner's choice.
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
 - **Full lcms2 port:** only after the app is complete (owner decision).
