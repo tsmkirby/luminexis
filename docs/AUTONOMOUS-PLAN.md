@@ -33,7 +33,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
 
-Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`); **P7-04** WP4 inventory done (only `rotatepixels` missing from darktable's default stacks; its port **P7-04b** is running in `bf4`); **P5-30** mixer Auto engine **done** (release-event hook-up waits for WP5); **P5-31** AI masks + AI denoise engines (`ai`; part 1 merged; part 2 running full-model parity with ONNX Runtime 1.28.0 at `C:/Dev/LUMINEXIS_data/runtime`). WP3 camera data **done**.
+Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`ai`); **P7-05** bridge-free WP5 native pipeline (`bf5`). Done: P5-28 overlap reports, P5-29 DX12/Loupe fixes, P5-30 mixer Auto engine, P7-01 WP1 settings/history (fully native), P7-03 WP3 camera data, P7-04 inventory and rotatepixels.
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
@@ -56,7 +56,7 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader
 
 ## Wave 3 (approved designs; interface work, after wave 2 engines land)
 
-Running: **P6-09** system menu bar (`menubar`), with screenshots for the owner's review.
+Running: **P6-09** system menu bar part 2 (`menubar`): fixing the full app suite for the new 32 px menu height and making bare Alt behave as on Windows so it never clashes with Alt as a touch modifier. Screenshots for the owner's review.
 
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.
@@ -67,6 +67,7 @@ Running: **P6-09** system menu bar (`menubar`), with screenshots for the owner's
 
 - **exiv2 full port?** Byte-identical export files (P6-08) need exiv2's exact EXIF/XMP/IPTC serialisation. A full exiv2
   port (also used by darktable to read metadata, so it helps bridge-free work) is a new library port: owner's call.
+- **Loupe ring:** before/after screenshots on dark, light and busy photos in `C:\Dev\LUMINEXIS_data\review\loupe-p529`.
 - **Sharpening review:** calibrated defaults are Amount 0 (off by default), Radius 1, Detail 25, Masking 55. Review renders
   and Alt previews are in `C:\Dev\LUMINEXIS_data\review\sharpen-p495`.
 
