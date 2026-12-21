@@ -1,0 +1,247 @@
+"""Compare the shipped archives and a native dumper, with corpus integrity checks."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import struct
+import subprocess
+import sys
+import time
+
+
+CRATE = Path(__file__).resolve().parents[1]
+WORK = CRATE / "target" / "p491"
+UCRT = Path("C:/msys64/ucrt64/bin")
+CORPUS = Path("C:/Dev/LUMINEXIS_data/corpus")
+
+
+def sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def manifest_cases(root, families):
+    for family in families:
+        directory = root / family
+        manifest = directory / "manifest.json"
+        for item in json.loads(manifest.read_text(encoding="utf-8-sig")):
+            path = directory / item["file"]
+            if path.resolve().parent != directory.resolve():
+                raise ValueError(f"{manifest}: input outside its family directory: {path}")
+            yield family, path, item["sha256"].lower()
+
+
+def first_difference(left, right):
+    with left.open("rb") as a, right.open("rb") as b:
+        if a.readline() != b.readline():
+            return "first line"
+        while True:
+            line = a.readline()
+            if line != b.readline():
+                return f"record {line.rstrip()!r}"
+            if not line:
+                return "end of file"
+            try:
+                name, size_bytes = line.rstrip(b"\n").rsplit(b" ", 1)
+                size = int(size_bytes)
+            except ValueError:
+                return f"text after first line: {line.rstrip()!r}"
+            offset = 0
+            while offset < size + 1:
+                count = min(size + 1 - offset, 1 << 20)
+                lhs, rhs = a.read(count), b.read(count)
+                if lhs != rhs:
+                    delta = next(
+                        (index for index, (x, y) in enumerate(zip(lhs, rhs)) if x != y),
+                        min(len(lhs), len(rhs)),
+                    )
+                    return f"{name.decode('ascii')} byte {offset + delta}"
+                offset += count
+
+
+def stages(path):
+    result = {}
+    with path.open("rb") as source:
+        if source.readline() != b"LXLIBRAW 1\n":
+            raise ValueError(f"invalid full dump: {path}")
+        while header := source.readline():
+            name, size_bytes = header.rstrip(b"\n").rsplit(b" ", 1)
+            size = int(size_bytes)
+            if name.startswith(b"status."):
+                if size != 4:
+                    raise ValueError(f"invalid stage status: {name!r}")
+                result[name.decode("ascii")] = struct.unpack("<i", source.read(size))[0]
+            else:
+                source.seek(size, 1)
+            if source.read(1) != b"\n":
+                raise ValueError(f"truncated record in {path}: {name!r}")
+    return result
+
+
+def crx_track_difference(left, right):
+    with left.open("rb") as a, right.open("rb") as b:
+        while True:
+            line = a.readline()
+            other = b.readline()
+            if line != other:
+                return f"{line.rstrip()!r} vs {other.rstrip()!r}"
+            if not line:
+                return "end of file"
+            if line.startswith(b"qp "):
+                _, width, height = line.split()
+                length = 4 * int(width) * int(height) + 1
+                lhs, rhs = a.read(length), b.read(length)
+                if lhs != rhs:
+                    unequal = next((i for i, (x, y) in enumerate(zip(lhs, rhs)) if x != y),
+                                   min(len(lhs), len(rhs)))
+                    return f"{line.rstrip()!r} byte {unequal}"
+
+
+def run_dumper(executable, mode, photo, out, workers, shot_select):
+    env = {**os.environ, "PATH": str(UCRT) + os.pathsep + os.environ.get("PATH", ""),
+           "OMP_NUM_THREADS": str(workers), "OMP_DYNAMIC": "FALSE"}
+    out.unlink(missing_ok=True)
+    start = time.perf_counter()
+    try:
+        result = subprocess.run(
+            [str(executable), mode, str(photo), str(out), str(workers), str(shot_select)],
+            env=env, capture_output=True, text=True, timeout=600, check=True,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"killed {executable.name} after 600 s on {photo}") from error
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"{executable.name} exited {error.returncode}: {error.stderr.strip()}") from error
+    elapsed = time.perf_counter() - start
+    if not out.is_file() or out.stat().st_size == 0:
+        raise RuntimeError(f"{executable.name} produced no dump")
+    timings = {}
+    if mode == "full" and result.stdout.strip():
+        values = list(map(float, result.stdout.split()))
+        timings = dict(zip(("open", "unpack", "raw2image"), values, strict=True))
+    return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
+
+
+def verify_raw2image(program, baseline, workers):
+    try:
+        result = subprocess.run(
+            [str(program), str(baseline), str(workers)],
+            capture_output=True, text=True, timeout=600, check=True,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"killed {program.name} after 600 s on {baseline}") from error
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"{program.name} exited {error.returncode}: {error.stderr.strip()}") from error
+    return float(result.stdout)
+
+
+def compare_case(args, photo, expected_hash, folder, dumpers):
+    before = sha256(photo)
+    if before != expected_hash:
+        raise ValueError(f"SHA-256 before decode {before}, expected {expected_hash}")
+    folder.mkdir(parents=True, exist_ok=True)
+    runs = {}
+    differences = []
+    raw2image = {}
+    try:
+        for label, program in dumpers:
+            for workers in (1, 8):
+                key = f"{label}-{workers}"
+                out = folder / f"{key}.lxlibraw"
+                runs[key] = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
+        baseline = runs["raw-1"]["sha256"]
+        for key, run in runs.items():
+            if run["sha256"] != baseline:
+                lhs, rhs = folder / "raw-1.lxlibraw", folder / f"{key}.lxlibraw"
+                difference = (first_difference(lhs, rhs) if args.mode == "full"
+                              else crx_track_difference(lhs, rhs))
+                differences.append(f"{key}: {difference}")
+        if args.mode == "full":
+            status = stages(folder / "raw-1.lxlibraw")
+            if args.raw2image_probe:
+                for workers in (1, 8):
+                    raw2image[str(workers)] = verify_raw2image(
+                        args.raw2image_probe, folder / "raw-1.lxlibraw", workers,
+                    )
+        else:
+            with (folder / "raw-1.lxlibraw").open("rb") as archive:
+                projection = archive.readline().decode("ascii").strip()
+                finished = False
+                if projection.startswith("track "):
+                    archive.seek(-len(b"crx end\n"), os.SEEK_END)
+                    finished = archive.read() == b"crx end\n"
+            status = {"crx-track": projection}
+            if not projection.startswith("track ") or not finished:
+                differences.append("oracle did not select a CRX track")
+        if not differences and not args.keep_dumps:
+            for key in runs:
+                (folder / f"{key}.lxlibraw").unlink()
+        return {"status": status, "runs": runs, "differences": differences,
+                "native_raw2image_seconds": raw2image}
+    finally:
+        after = sha256(photo)
+        if before != after:
+            raise ValueError(f"SHA-256 after decode {after}, expected {before}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("full", "crx-track"))
+    parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
+    parser.add_argument("--corpus", type=Path, default=CORPUS)
+    parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
+    parser.add_argument("--oracle-only", action="store_true", help="compare the two shipped archives only")
+    parser.add_argument("--raw2image-probe", type=Path, help="verify native Bayer copy from a CR3 oracle dump")
+    parser.add_argument("--shot-select", type=int, default=0)
+    parser.add_argument("--keep-dumps", action="store_true")
+    args = parser.parse_args()
+    if bool(args.native) == args.oracle_only:
+        parser.error("pass exactly one of --native or --oracle-only")
+    if args.raw2image_probe:
+        args.raw2image_probe = args.raw2image_probe.resolve()
+        if args.mode != "full" or not args.raw2image_probe.is_file():
+            parser.error("--raw2image-probe requires full mode and a built probe")
+    if not 0 <= args.shot_select <= 0xffffffff:
+        parser.error("--shot-select must be an unsigned 32-bit value")
+    cases = list(manifest_cases(args.corpus, args.families))
+    if not cases:
+        parser.error("no manifest inputs")
+    dumpers = [("raw", WORK / "raw-dump.exe"), ("raw_r", WORK / "raw_r-dump.exe")]
+    if args.native:
+        dumpers.append(("native", args.native.resolve()))
+    for _, program in dumpers:
+        if not program.is_file():
+            parser.error(f"missing dumper: {program}")
+
+    scope = "archives" if args.oracle_only else "native"
+    if args.raw2image_probe:
+        scope += "-raw2image"
+    work = WORK / f"{args.mode}-{scope}-shot{args.shot_select}"
+    work.mkdir(parents=True, exist_ok=True)
+    results = []
+    failures = 0
+    for index, (family, photo, digest) in enumerate(cases, 1):
+        folder = work / f"{index:04d}"
+        try:
+            result = compare_case(args, photo, digest, folder, dumpers)
+        except (OSError, ValueError, RuntimeError) as error:
+            result = {"differences": [str(error)]}
+        results.append({"family": family, "file": photo.name, "input_sha256": digest, **result})
+        differences = result["differences"]
+        failures += bool(differences)
+        print(f"{index}/{len(cases)} {photo.name} {'; '.join(differences) or 'match'}", flush=True)
+    report = work / "report.json"
+    report.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    for label, _ in dumpers:
+        for workers in (1, 8):
+            runs = [entry["runs"][f"{label}-{workers}"] for entry in results if "runs" in entry]
+            if runs:
+                print(f"{label}-{workers} median process wall {statistics.median(r['wall'] for r in runs):.6f}s")
+    print(f"{len(cases) - failures}/{len(cases)} matched ({scope}, {args.mode}); {report}")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

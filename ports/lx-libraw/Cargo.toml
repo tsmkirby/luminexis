@@ -1,0 +1,8 @@
+[package]
+name = "lx-libraw"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-only OR CDDL-1.0"
+description = "Native Rust port of the LibRaw bundled with darktable"
+
+[workspace]
