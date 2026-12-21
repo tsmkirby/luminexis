@@ -35,7 +35,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`ai`); **P7-05** bridge-free WP5 native pipeline (`bf5`). Done: P5-28 overlap reports, P5-29 DX12/Loupe fixes, P5-30 mixer Auto engine, P7-01 WP1 settings/history (fully native), P7-03 WP3 camera data, P7-04 inventory and rotatepixels.
 
-1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
+1. **Done (engine):** **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
    components with add, subtract and intersect). Engine only.
 2. **AI masks and AI denoise:** port GreyCard's AI segmentation and AI denoise, and darktable's AI segmentation, as
