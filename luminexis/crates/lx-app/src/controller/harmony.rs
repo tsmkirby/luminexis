@@ -233,13 +233,18 @@ impl Controller {
                     let slot = relation_index(relationship);
                     match &harmony.verified[slot] {
                         Some(Ok(Some(verified))) => {
-                            action = verified.action.clone();
-                            let target = harmony.selected_verified().map_or_else(
+                            let selected = harmony.selected_verified();
+                            let target = selected.map_or_else(
                                 || verified.at_amount(&state, amount),
                                 |v| v.target.clone(),
                             );
-                            let score = harmony
-                                .selected_verified()
+                            // Keep the last confirmed description while an exact render
+                            // is pending. Skin protection can change the applied target.
+                            action = selected.map_or_else(
+                                || ui.get_harmony_advice().to_string(),
+                                |v| v.describe_move(&state),
+                            );
+                            let score = selected
                                 .map(|v| format!("{:.1}%", v.after))
                                 .unwrap_or_else(|| {
                                     if harmony.samples.contains_key(&amount) {
@@ -257,8 +262,8 @@ impl Controller {
                                     .unwrap_or((solved.best_amount, solved.reachable_fit));
                                 best_amount = best;
                                 detail = format!(
-                                    "Ideal {:.1}% · Reachable {:.1}% · Current {}",
-                                    solved.ideal_fit, reachable_fit, score,
+                                    "Ideal {:.1}% · Reachable {:.1}% · Current {:.1}%",
+                                    solved.ideal_fit, reachable_fit, verified.before,
                                 );
                             }
                             enabled = amount != 100
@@ -339,7 +344,9 @@ impl Controller {
         ui.set_harmony_scores(model(scores.into_iter().map(Into::into).collect()));
         ui.set_harmony_summary(summary.into());
         ui.set_harmony_preview_label(preview_label.into());
-        ui.set_harmony_advice(action.into());
+        if ui.get_harmony_advice().as_str() != action {
+            ui.set_harmony_advice(action.into());
+        }
         ui.set_harmony_detail(detail.into());
         ui.set_harmony_targets(model(targets));
         ui.set_harmony_dominant(dominant);

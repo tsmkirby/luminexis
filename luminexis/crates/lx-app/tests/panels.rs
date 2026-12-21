@@ -80,7 +80,14 @@ fn panels_reorder_and_restart() {
         assert!(h.ui.get_rendering_open());
         screenshot(&mut h, "panels-restarted.png");
         // Even the currently unavailable Optics/Detail controls have movable headers.
+        let view_bottom = lx_app::headless::H as f32;
         let (x, y) = handle(&h, 4);
+        if y > view_bottom - 24. {
+            h.scroll(x, view_bottom - 80., view_bottom - 100. - y);
+            settle(&mut h);
+        }
+        let (x, y) = handle(&h, 4);
+        assert!(y < view_bottom, "Optics header must be visible: {y}");
         h.pointer_down(x, y);
         h.pointer_up(x, y);
         use slint::platform::Key;
