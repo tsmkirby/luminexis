@@ -503,7 +503,7 @@ impl Controller {
             return;
         };
         let mut i = self.inner.borrow_mut();
-        if ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
+        if self.mask_interacting() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
             return;
         }
         let (frame, pixels) = if i.before_held {

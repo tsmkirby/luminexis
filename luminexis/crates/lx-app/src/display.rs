@@ -24,6 +24,9 @@ impl EncodeLut {
     pub fn new() -> Self {
         Self((0..=4096).map(|i| (srgb_encode(i as f32 / 4096.0) * 255.0 + 0.5) as u8).collect())
     }
+    pub(crate) fn codes(&self) -> &[u8] {
+        &self.0
+    }
     #[inline]
     fn get(&self, l: f32) -> u8 {
         let i = (l.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;

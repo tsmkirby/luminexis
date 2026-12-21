@@ -18,6 +18,7 @@ pub(super) struct Panel {
     overlay: bool,
     tool: Option<i32>,
     draft: Option<Draft>,
+    live_value: bool,
     touch: Option<(f32, f32)>,
     consent: Option<(AiKind, Option<Pos>, String)>,
     pending: Option<(u64, u64, AiKind)>,
@@ -76,6 +77,7 @@ impl Controller {
             panel.tool = None;
             panel.draft = None;
             panel.touch = None;
+            panel.live_value = false;
         }
         if panel
             .pending
@@ -157,6 +159,24 @@ impl Controller {
         let Some(frame) = inner.last_float.as_ref() else {
             return;
         };
+        if let Some(overlay) = frame.brush_overlays.iter().find(|overlay| {
+            overlay.layer == id && Some(overlay.component) == component
+                && layers[index].components.get(overlay.component) == Some(&overlay.source)
+        }) {
+            self.masks.borrow_mut().overlay_cache = None;
+            ui.set_mask_overlay(Image::try_from(overlay.texture.clone()).expect("shared brush texture"));
+            ui.set_mask_overlay_visible(true);
+            return;
+        }
+        if !inner.gate.settled()
+            && crate::library_viewport::has_shared_device()
+            && component.and_then(|n| layers[index].components.get(n)).is_some_and(|component| {
+                matches!(component.source, Source::Geometry { shape: Shape::Brush { .. } })
+            })
+        {
+            return;
+        }
+        let start = Instant::now();
         let image = frame.mask_guide();
         let relevant = &layers[..=index];
         let mut panel = self.masks.borrow_mut();
@@ -202,6 +222,9 @@ impl Controller {
         } else {
             ui.set_mask_overlay_visible(false);
         }
+        if std::env::var_os("LX_MASK_TIMING").is_some() {
+            eprintln!("Fit mask CPU overlay {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     fn mask_action(&self, action: &str, value: i32) {
@@ -224,6 +247,7 @@ impl Controller {
                 panel.hovered = None;
                 panel.tool = None;
                 panel.consent = None;
+                panel.live_value = false;
                 ui.set_mask_license("".into());
                 ui.set_mask_message("".into());
             }
@@ -434,6 +458,7 @@ impl Controller {
             }
         }
         drop(inner);
+        self.masks.borrow_mut().live_value = !commit;
         if commit {
             self.commit_current();
         } else {
@@ -596,6 +621,13 @@ impl Controller {
         self.ui.upgrade().is_some_and(|ui| ui.get_mask_layer() >= 0)
     }
 
+    pub(super) fn mask_interacting(&self) -> bool {
+        let panel = self.masks.borrow();
+        panel.draft.as_ref().is_some_and(|draft| draft.brush.is_some())
+            || panel.touch.is_some()
+            || panel.live_value
+    }
+
     pub(super) fn nudge_mask_exposure(&self, delta: i32) -> bool {
         let Some(id) = self.masks.borrow().selected else {
             return false;
@@ -632,9 +664,11 @@ impl Controller {
             return false;
         };
         if commit {
+            self.masks.borrow_mut().live_value = false;
             self.commit_current();
         } else {
             self.mask_value("exposure", initial, false);
+            self.masks.borrow_mut().live_value = false;
         }
         true
     }

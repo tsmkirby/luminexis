@@ -20,6 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 mod hybrid;
+mod mask_fit;
 mod sharpen;
 mod harmony;
 use hybrid::Hybrid;
@@ -163,6 +164,10 @@ pub struct FrameInfo {
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
     pub readback_bytes: u64,
+    /// Fit mask preview's image and coverage transfers. Brush segment parameters are separate.
+    pub mask_upload_bytes: u64,
+    pub mask_dirty_pixels: u64,
+    pub mask_layers_rendered: u64,
     pub gpu_ms: f64,
     pub gpu_stage_ms: Option<f64>,
     pub grade_stage_ms: Option<f64>,

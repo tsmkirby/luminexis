@@ -119,7 +119,9 @@ impl SemanticState {
     }
 
     pub fn decode_edit(bytes: &[u8], root: Option<&Self>) -> Result<Self> {
-        let edit: EditV1<'_> = serde_json::from_slice(bytes)?;
+        // Validate once so the JSON reader can borrow its many short field
+        // names and string values without revalidating each one.
+        let edit: EditV1<'_> = serde_json::from_str(std::str::from_utf8(bytes)?)?;
         if edit.mapping_version != MAPPING_VERSION {
             return Err(format!(
                 "Unsupported semantic mapping version {}",

@@ -9,6 +9,12 @@ use std::sync::Arc;
 
 pub(crate) mod ai;
 
+pub(crate) fn has_brush(layers: &[Layer]) -> bool {
+    layers.iter().any(|layer| layer.components.iter().any(|component| {
+        matches!(component.source, Source::Geometry { shape: Shape::Brush { .. } })
+    }))
+}
+
 pub(crate) fn active(layers: &[Layer]) -> bool {
     layers.iter().any(|layer| {
         layer.enabled

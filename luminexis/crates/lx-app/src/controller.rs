@@ -893,6 +893,9 @@ impl Controller {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_render_state("Ready".into());
             }
+            if full && self.mask_scope_active() {
+                self.refresh_instruments();
+            }
             return;
         }
         if i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
