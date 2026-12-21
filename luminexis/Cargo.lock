@@ -3077,6 +3077,7 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
+ "lx-history",
  "lx-jpeg",
  "lx-library",
  "lx-op-colorequal",
@@ -3111,6 +3112,7 @@ dependencies = [
 name = "lx-blend"
 version = "0.1.0"
 dependencies = [
+ "lx-cms",
  "lx-par",
 ]
 
@@ -3440,11 +3442,13 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "lx-ai",
+ "lx-camdata",
  "lx-chroma",
  "lx-cms",
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
+ "lx-history",
  "lx-lensfun",
  "lx-libraw",
  "lx-op-agx",

@@ -16,6 +16,8 @@ lx-dtbridge = { path = "../lx-dtbridge" }
 lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
 lx-libraw = { path = "../../../ports/lx-libraw" }
 lx-core = { path = "../lx-core" }
+lx-camdata = { path = "../lx-camdata" }
+lx-history = { path = "../lx-history" }
 lx-cms = { path = "../lx-cms" }
 lx-chroma = { path = "../lx-chroma" }
 lx-op-denoiseprofile = { path = "../../../ports/lx-op-denoiseprofile" }
@@ -38,6 +40,7 @@ lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 lx-op-shadhi = { path = "../../../ports/lx-op-shadhi" }
 lx-op-bilat = { path = "../../../ports/lx-op-bilat" }
 lx-op-crop = { path = "../../../ports/lx-op-crop" }
+lx-op-flip = { path = "../../../ports/lx-op-flip" }
 lx-op-rotatepixels = { path = "../../../ports/lx-op-rotatepixels" }
 lx-op-gamma = { path = "../../../ports/lx-op-gamma" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
@@ -50,7 +53,6 @@ wgpu = "30"
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 [dev-dependencies]
 lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }
-lx-op-flip = { path = "../../../ports/lx-op-flip" }
 lx-dtbridge = { path = "../lx-dtbridge" }
 lx-core = { path = "../lx-core" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }

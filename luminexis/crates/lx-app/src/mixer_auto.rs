@@ -4,7 +4,7 @@ use lx_chroma::harmony::Harmony;
 use lx_chroma::solve::mixer::{self as solve, Bands, MixerSolution, Pixel};
 use lx_core::ImageF32;
 use lx_grade::GradeV1;
-use lx_pipe::gpu::{AnalysisGpu, AnalysisMixerParams};
+use lx_pipe::gpu::{AnalysisGpu, AnalysisMixerParams, GpuPipe};
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{RenderingCharacter, SemanticState};
 
@@ -197,6 +197,36 @@ impl MixerAuto {
         Ok(())
     }
 
+    /// Run release against a native Fit graph committed for the request's edit.
+    /// The graph must use linear Rec.2020 as its work profile and Sigmoid as its
+    /// only mapper. Keep the same document/edit revision while publishing the solve.
+    pub fn recompute_native_on_release(
+        &mut self,
+        request: &MixerAutoRequest<'_>,
+        pipe: &mut GpuPipe,
+        gpu: &mut AnalysisGpu,
+        params: AnalysisMixerParams,
+        sigmoid: &lx_op_sigmoid::Data,
+        long_edge: u32,
+        loaded_mixer_enabled: bool,
+    ) -> Result<(), String> {
+        self.recompute_on_release(|| {
+            if request.baseline.character() != RenderingCharacter::Sigmoid {
+                return Err("Sigmoid replay requires a Sigmoid baseline".into());
+            }
+            let (working, roi) = pipe.capture_native_pre_mixer().map_err(|e| e.to_string())?;
+            request.solve_sigmoid(
+                gpu,
+                &working,
+                params,
+                roi,
+                sigmoid,
+                long_edge,
+                loaded_mixer_enabled,
+            )
+        })
+    }
+
     pub fn publish(&mut self, revision: u64, result: Option<MixerAutoResult>) -> bool {
         if revision != self.revision || !self.stale {
             return false;
@@ -213,7 +243,7 @@ impl MixerAuto {
 
 #[cfg(test)]
 mod tests {
-    use super::MixerAuto;
+    use super::{AnalysisGpu, GpuPipe, MixerAuto, MixerAutoRequest, SemanticState};
 
     #[test]
     fn mixer_release_retracts_superseded_work() {
@@ -229,5 +259,42 @@ mod tests {
         let failed = auto.recompute_on_release(|| Err("missing checkpoint".into()));
         assert!(failed.is_err());
         assert!(auto.card().1);
+    }
+
+    #[test]
+    fn mixer_release_uses_the_native_graph() {
+        let mut pipe = GpuPipe::new().unwrap();
+        let mut analysis = pipe.analysis().unwrap();
+        let mosaic: Vec<_> = (0..65 * 53)
+            .map(|i| match (i / 65 % 2, i % 65 % 2) {
+                (0, 0) => 0.375,
+                (1, 1) => 0.0625,
+                _ => 0.1875,
+            })
+            .collect();
+        pipe.upload_native_bayer(&mosaic, 65, 53, 0x94949494, 1.0, Default::default())
+            .unwrap();
+        let sigmoid = lx_op_sigmoid::commit_params(&Default::default());
+        pipe.set_sigmoid(&sigmoid);
+        let state = SemanticState::default();
+        let request = MixerAutoRequest {
+            baseline: &state,
+            relationship: None,
+            wheel_grade: None,
+        };
+        let mut auto = MixerAuto::default();
+        let obsolete = auto.release();
+        auto.recompute_native_on_release(
+            &request,
+            &mut pipe,
+            &mut analysis,
+            AnalysisGpu::default_mixer_params(),
+            &sigmoid,
+            256,
+            false,
+        )
+        .unwrap();
+        assert!(!auto.card().1);
+        assert!(!auto.publish(obsolete, None));
     }
 }

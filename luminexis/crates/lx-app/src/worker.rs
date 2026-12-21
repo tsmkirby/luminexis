@@ -22,6 +22,7 @@ mod hybrid;
 mod harmony;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
+pub mod pipeline_probe;
 #[cfg(test)]
 use harmony::scaled_target;
 pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
@@ -260,15 +261,76 @@ struct Applier {
 
 const ADDED_MODULES: [&str; 4] = ["toneequal", "colorbalancergb", "colorequal", "shadhi"];
 
+trait EditHistory {
+    fn module_rows(&self) -> Result<Vec<(String, bool)>, String>;
+    fn get_param(&self, module: &str, field: &str) -> Result<f64, String>;
+    fn add_module(&mut self, module: &str) -> Result<(), String>;
+    fn set_enabled(&mut self, module: &str, enabled: bool) -> Result<(), String>;
+    fn set_param(&mut self, module: &str, field: &str, value: f64) -> Result<(), String>;
+}
+
+struct BridgeHistory<'a>(&'a Engine, ImageId);
+
+impl EditHistory for BridgeHistory<'_> {
+    fn module_rows(&self) -> Result<Vec<(String, bool)>, String> {
+        let rows = self.0.history(self.1).map_err(|error| error.to_string())?;
+        Ok(rows.lines().filter_map(|line| {
+            let mut fields = line.split('\t').skip(1);
+            let enabled = fields.next()? == "1";
+            Some((fields.next()?.to_owned(), enabled))
+        }).collect())
+    }
+
+    fn get_param(&self, module: &str, field: &str) -> Result<f64, String> {
+        self.0.get_param(self.1, module, field).map_err(|error| error.to_string())
+    }
+
+    fn add_module(&mut self, module: &str) -> Result<(), String> {
+        self.0.add_module(self.1, module).map_err(|error| error.to_string())
+    }
+
+    fn set_enabled(&mut self, module: &str, enabled: bool) -> Result<(), String> {
+        self.0.set_enabled(self.1, module, enabled).map_err(|error| error.to_string())
+    }
+
+    fn set_param(&mut self, module: &str, field: &str, value: f64) -> Result<(), String> {
+        self.0.set_param(self.1, module, field, value).map_err(|error| error.to_string())
+    }
+}
+
+impl EditHistory for lx_history::History {
+    fn module_rows(&self) -> Result<Vec<(String, bool)>, String> {
+        Ok(self.active_rows().iter().map(|row| {
+            (row.instance.operation.clone(), row.enabled)
+        }).collect())
+    }
+
+    fn get_param(&self, module: &str, field: &str) -> Result<f64, String> {
+        self.get_param(module, field).map_err(|error| error.to_string())
+    }
+
+    fn add_module(&mut self, module: &str) -> Result<(), String> {
+        self.add_module(module).map_err(|error| error.to_string())
+    }
+
+    fn set_enabled(&mut self, module: &str, enabled: bool) -> Result<(), String> {
+        self.set_enabled(module, enabled).map_err(|error| error.to_string())
+    }
+
+    fn set_param(&mut self, module: &str, field: &str, value: f64) -> Result<(), String> {
+        self.set_param(module, field, value).map_err(|error| error.to_string())
+    }
+}
+
 impl Applier {
     fn prepare(eng: &Engine, id: ImageId) -> Result<(Self, SemanticState), String> {
-        let history = eng.history(id).map_err(|e| e.to_string())?;
+        Self::prepare_history(&mut BridgeHistory(eng, id))
+    }
+
+    fn prepare_history(history: &mut impl EditHistory) -> Result<(Self, SemanticState), String> {
+        let rows = history.module_rows()?;
         let enabled = |module: &str| {
-            history.lines().rev().filter_map(|line| {
-                let mut fields = line.split('\t').skip(1);
-                let flag = fields.next()?;
-                (fields.next()? == module).then_some(flag == "1")
-            }).next().unwrap_or(false)
+            rows.iter().rev().find(|(name, _)| name == module).is_some_and(|(_, enabled)| *enabled)
         };
         // Prefer the workflow default if a loaded history has stacked mappers.
         let active = [RenderingCharacter::Sigmoid, RenderingCharacter::AgX, RenderingCharacter::Filmic,
@@ -276,20 +338,20 @@ impl Applier {
             .find(|c| enabled(c.module())).unwrap_or_default();
         for c in RenderingCharacter::ALL {
             let module = c.module();
-            let present = history.lines().any(|line| line.split('\t').nth(2) == Some(module));
+            let present = rows.iter().any(|(name, _)| name == module);
             if !present {
-                eng.add_module(id, module).map_err(|e| format!("add {module}: {e}"))?;
+                history.add_module(module).map_err(|e| format!("add {module}: {e}"))?;
             }
             if !present || enabled(module) != (c == active) {
-                eng.set_enabled(id, module, c == active)
+                history.set_enabled(module, c == active)
                     .map_err(|e| format!("set {module} enabled: {e}"))?;
             }
         }
         let mut baseline = SemanticState::default();
         baseline.capture_character(active);
-        baseline.capture_baseline(|m, f| eng.get_param(id, m, f).ok());
+        baseline.capture_baseline(|m, f| history.get_param(m, f).ok());
         let loaded_shadhi = if enabled("shadhi") {
-            let original = |field| eng.get_param(id, "shadhi", field).map_err(|error| error.to_string());
+            let original = |field| history.get_param("shadhi", field);
             Some([original("shadows")?, original("highlights")?])
         } else {
             None
@@ -303,6 +365,10 @@ impl Applier {
     }
 
     fn apply(&mut self, eng: &Engine, id: ImageId, st: &SemanticState) -> Result<(), String> {
+        self.apply_history(&mut BridgeHistory(eng, id), st)
+    }
+
+    fn apply_history(&mut self, history: &mut impl EditHistory, st: &SemanticState) -> Result<(), String> {
         let strengths = [st.get(ControlId::Shadows), st.get(ControlId::Highlights)];
         let shadhi_active = strengths != [0.0; 2];
         // Preserve the existing Blacks and Whites bands, with Shadows and
@@ -315,10 +381,10 @@ impl Applier {
             // Clear the cache before editing so a partial failure can be retried.
             self.active_mapper = None;
             for c in RenderingCharacter::ALL.into_iter().filter(|c| !st.mapper_enabled(*c)) {
-                eng.set_enabled(id, c.module(), false).map_err(|e| format!("disable {}: {e}", c.module()))?;
+                history.set_enabled(c.module(), false).map_err(|e| format!("disable {}: {e}", c.module()))?;
             }
             let m = st.character().module();
-            eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
+            history.set_enabled(m, true).map_err(|e| format!("enable {m}: {e}"))?;
             self.active_mapper = Some(st.character());
         }
         for m in ADDED_MODULES {
@@ -329,13 +395,13 @@ impl Applier {
             if let Some((_, enabled)) = self.added.iter_mut().find(|(module, _)| *module == m) {
                 if *enabled != Some(enable) {
                     *enabled = None;
-                    eng.set_enabled(id, m, enable).map_err(|e| format!("enable {m}: {e}"))?;
+                    history.set_enabled(m, enable).map_err(|e| format!("enable {m}: {e}"))?;
                     *enabled = Some(enable);
                 }
             } else if enable {
-                eng.add_module(id, m).map_err(|e| format!("add {m}: {e}"))?;
+                history.add_module(m).map_err(|e| format!("add {m}: {e}"))?;
                 self.added.push((m, None));
-                eng.set_enabled(id, m, true).map_err(|e| format!("enable {m}: {e}"))?;
+                history.set_enabled(m, true).map_err(|e| format!("enable {m}: {e}"))?;
                 self.added.last_mut().expect("added module").1 = Some(true);
             }
         }
@@ -357,7 +423,7 @@ impl Applier {
             if let Some(index) = previous {
                 self.written.swap_remove(index);
             }
-            eng.set_param(id, w.module, w.field, w.value).map_err(|e| format!("{}.{}: {e}", w.module, w.field))?;
+            history.set_param(w.module, w.field, w.value).map_err(|e| format!("{}.{}: {e}", w.module, w.field))?;
             self.written.push(w);
         }
         Ok(())
