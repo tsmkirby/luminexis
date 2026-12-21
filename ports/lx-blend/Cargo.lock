@@ -106,6 +106,7 @@ name = "lx-blend"
 version = "0.1.0"
 dependencies = [
  "lx-cms",
+ "lx-op-demosaic-xtrans",
  "lx-op-flip",
  "lx-par",
 ]
@@ -115,6 +116,13 @@ name = "lx-cms"
 version = "0.1.0"
 dependencies = [
  "lcms2-sys",
+ "lx-par",
+]
+
+[[package]]
+name = "lx-op-demosaic-xtrans"
+version = "0.1.0"
+dependencies = [
  "lx-par",
 ]
 

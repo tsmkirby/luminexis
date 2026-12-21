@@ -3113,6 +3113,7 @@ name = "lx-blend"
 version = "0.1.0"
 dependencies = [
  "lx-cms",
+ "lx-op-demosaic-xtrans",
  "lx-par",
 ]
 
@@ -3442,6 +3443,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "lx-ai",
+ "lx-blend",
  "lx-camdata",
  "lx-chroma",
  "lx-cms",
