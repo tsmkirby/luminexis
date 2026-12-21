@@ -33,7 +33,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
 
-Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-28** overlap comparison reports (Luna, worktree `overlap`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`).
+Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`).
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
@@ -47,7 +47,7 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-28** overlap com
    - WP1: the settings and history model;
    - WP5: the native pipeline;
    - WP6: removing the bridge swaps.
-5. **Overlap comparison reports** for dehaze, defringe, CA correction, crop and perspective, heal and clone (darktable
+5. **Done:** **Overlap comparison reports** for dehaze, defringe, CA correction, crop and perspective, heal and clone (darktable
    vs GreyCard). These are written comparisons with renders only; the choice is the owner's.
 6. **Colour mixer and colour strip "Auto"**, driven by the Live wheel relationship (the solved-advice engine). Engine
    only.
@@ -69,7 +69,8 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-28** overlap com
   and Alt previews are in `C:\Dev\LUMINEXIS_data\review\sharpen-p495`.
 
 - **Overlap decisions:** which implementation (darktable or GreyCard) wins for dehaze, defringe, CA, crop and
-  perspective, heal and clone (after the wave 2 reports).
+  perspective, heal and clone. Reports and recommendations: `docs/design/overlap/SUMMARY.md`; dehaze/defringe renders in
+  `C:\Dev\LUMINEXIS_dataeview\overlap-p528` (one photo only; better test photos would raise confidence).
 - **Final look and feel** of the new panels and workspaces.
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
