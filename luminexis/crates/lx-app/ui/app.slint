@@ -667,6 +667,9 @@ export component MainWindow inherits Window {
     in-out property <bool> mixer-open;
     in-out property <int> mixer-tab: 1;
     in property <int> mixer-changed;
+    in property <bool> mixer-auto-active;
+    in property <bool> mixer-auto-ready;
+    in property <string> mixer-auto-status;
     in property <bool> strip-open;
     in property <string> strip-title;
     in property <[VariantTile]> strip-tiles;
@@ -709,6 +712,8 @@ export component MainWindow inherits Window {
     callback mixer-commit(int, float);
     callback mixer-reset(int);
     callback mixer-typed(int, string);
+    callback mixer-auto-toggle();
+    callback mixer-auto-apply();
     callback variation-open(int);
     callback variation-wheel(int);
     callback variation-apply(int);
@@ -1595,6 +1600,22 @@ export component MainWindow inherits Window {
                             }
                             if root.mixer-open: VerticalLayout {
                                 spacing: 4px; padding: 6px;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Pill {
+                                        label: "Auto"; selected: root.mixer-auto-active; enabled: root.has-image;
+                                        activated => { root.mixer-auto-toggle(); }
+                                    }
+                                    if root.mixer-auto-active: Pill {
+                                        label: "Apply"; enabled: root.mixer-auto-ready && root.has-image;
+                                        activated => { root.mixer-auto-apply(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.mixer-auto-active && root.mixer-auto-status != "": Text {
+                                    text: root.mixer-auto-status; wrap: word-wrap;
+                                    color: Tokens.text-dim; font-size: 11px;
+                                }
                                 HorizontalLayout {
                                     Text { width: 74px; }
                                     for label in ["Hue", "Sat", "Lum"]: Text { text: label; color: Tokens.text-dim; font-size: 11px; horizontal-stretch: 1; }

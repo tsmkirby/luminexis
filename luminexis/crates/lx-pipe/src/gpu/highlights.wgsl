@@ -63,15 +63,12 @@ var<workgroup> tn1: array<f32, 32>;
 var<workgroup> tn2: array<f32, 32>;
 var<workgroup> tcol: array<u32, 32>;
 var<workgroup> reduce_values: array<f32, 1024>;
+var<workgroup> reduce_samples: array<f32, 1024>;
 var<workgroup> reduce_flags: array<u32, 32>;
 
 var<workgroup> tile_hits: array<atomic<u32>, 12>;
 
 const TILE: u32 = 128u;
-
-fn hadd(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }
-fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }
-fn hmul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }
 
 fn cbrt_hl(x: f32) -> f32 {
     if (x == 0.0) { return x; }
@@ -138,6 +135,9 @@ fn fcol(row: u32, col: u32) -> u32 {
 
 fn root_mean(mean: f32, cnt: f32, corr: f32) -> f32 {
     if (!(cnt > 0.0)) { return 0.0; }
+    if params.pad0 != 0.0 {
+        return cbrt_ucrt(hdiv(hmul(corr, mean), cnt));
+    }
     return cbrt_hl(hmul(corr, mean) / cnt);
 }
 
@@ -251,6 +251,8 @@ fn mask_linear_px(x: u32, y: u32) {
 
 fn mask_cell(mcol: u32, mrow: u32) {
     if (mcol >= params.mwidth || mrow >= params.mheight) { return; }
+    // The shipped CPU mask loop stops one coarse cell before either edge.
+    if params.pad0 != 0.0 && (mcol + 1u == params.mwidth || mrow + 1u == params.mheight) { return; }
     var mb0 = 0u;
     var mb1 = 0u;
     var mb2 = 0u;
@@ -351,7 +353,8 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
                     let plane = (color + 3u) * params.msize + cmap;
                     if (plane < params.clear_n && atomicLoad(&mask[plane]) != 0u &&
                         inval < clip_at(color) && inval > lo_at(color)) {
-                        let delta = hsub(inval, refavg(row, col));
+                        let reference = refavg(row, col);
+                        let delta = select(hsub(inval, reference), reference, params.pad0 != 0.0);
                         atomicStore(&mask[params.clear_n + row * params.width + col], bitcast<u32>(delta));
                         atomicOr(&tile_hits[color * 4u + step], 1u << lid);
                     }
@@ -420,8 +423,13 @@ fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id)
     for (var j = 0u; j < 32u; j++) {
         if bits == 0u { break; }
         let site = firstTrailingBit(bits);
-        let delta = atomicLoad(&mask[params.clear_n + start + site]);
-        atomicStore(&mask[dest + offset], delta);
+        let source_index = start + site;
+        if params.pad0 == 0.0 {
+            let delta = atomicLoad(&mask[params.clear_n + source_index]);
+            atomicStore(&mask[dest + offset], delta);
+        } else {
+            atomicStore(&mask[dest + offset], source_index);
+        }
         offset++;
         bits &= bits - 1u;
     }
@@ -444,11 +452,23 @@ fn reduce_compacted(band: u32, color: u32, lid: u32) {
         if n != 0u {
             let base = compact_base(index);
             for (var j = lid; j < n; j += 32u) {
-                reduce_values[j] = bitcast<f32>(atomicLoad(&mask[base + j]));
+                let value = atomicLoad(&mask[base + j]);
+                if params.pad0 == 0.0 {
+                    reduce_values[j] = bitcast<f32>(value);
+                } else {
+                    reduce_values[j] = bitcast<f32>(atomicLoad(&mask[params.clear_n + value]));
+                    reduce_samples[j] = src[(value / params.width) * params.stride + value % params.width];
+                }
             }
             workgroupBarrier();
             if lid == 0u {
-                for (var j = 0u; j < n; j++) { sum += reduce_values[j]; }
+                if params.pad0 == 0.0 {
+                    for (var j = 0u; j < n; j++) { sum += reduce_values[j]; }
+                } else {
+                    for (var j = 0u; j < n; j++) {
+                        sum = hsub(hadd(reduce_samples[j], sum), reduce_values[j]);
+                    }
+                }
                 count += n;
             }
             workgroupBarrier();
@@ -491,6 +511,11 @@ fn reduce_gathered(band: u32, color: u32, lid: u32) {
             if (reduce_flags[step] & (1u << lid)) != 0u {
                 let local = tile * TILE + step * 32u + lid;
                 reduce_values[step * 32u + lid] = bitcast<f32>(atomicLoad(&mask[params.clear_n + start + local]));
+                if params.pad0 != 0.0 {
+                    let index = start + local;
+                    reduce_samples[step * 32u + lid] =
+                        src[(index / params.width) * params.stride + index % params.width];
+                }
             }
         }
         workgroupBarrier();
@@ -500,7 +525,14 @@ fn reduce_gathered(band: u32, color: u32, lid: u32) {
                 count += countOneBits(hits);
                 for (var hit = 0u; hit < 32u; hit++) {
                     if hits == 0u { break; }
-                    sum += reduce_values[step * 32u + firstTrailingBit(hits)];
+                    let site = step * 32u + firstTrailingBit(hits);
+                    let value = reduce_values[site];
+                    if params.pad0 == 0.0 {
+                        sum += value;
+                    } else {
+                        // Shipped one-thread recurrence: (sample + sum) - reference.
+                        sum = hsub(hadd(reduce_samples[site], sum), value);
+                    }
                     hits &= hits - 1u;
                 }
             }
@@ -617,7 +649,9 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                     let cmap = (row / 3u) * params.mwidth + (col / 3u);
                     let plane = (color + 3u) * params.msize + cmap;
                     if (inval < clip_at(color) && inval > lo_at(color) && plane < params.clear_n && atomicLoad(&mask[plane]) != 0u) {
-                        delta = hsub(inval, refavg(row, col));
+                        let reference = refavg(row, col);
+                        delta = select(hsub(inval, reference), reference, params.pad0 != 0.0);
+                        td1[lid] = inval;
                         cnt = 1.0;
                     }
                 }
@@ -630,7 +664,19 @@ fn reduce_band(band: u32, color_group: u32, lid: u32) {
                 let ntake = min(32u, params.width - col0);
                 for (var k = 0u; k < 32u; k = k + 1u) {
                     if (k < ntake && tn0[k] != 0.0) {
-                        take_color(tcol[k], td0[k], &s0, &s1, &s2, &s3, &c0, &c1, &c2, &c3);
+                        let c = tcol[k];
+                        if params.pad0 == 0.0 {
+                            take_color(c, td0[k], &s0, &s1, &s2, &s3, &c0, &c1, &c2, &c3);
+                        } else if c == 0u {
+                            s0 = hsub(hadd(td1[k], s0), td0[k]);
+                            c0 += 1.0;
+                        } else if c == 1u {
+                            s1 = hsub(hadd(td1[k], s1), td0[k]);
+                            c1 += 1.0;
+                        } else if c == 2u {
+                            s2 = hsub(hadd(td1[k], s2), td0[k]);
+                            c2 += 1.0;
+                        }
                     }
                 }
             }
@@ -668,6 +714,11 @@ fn fold_bands() {
     if (c1 > params.gate) { chroma[1] = s1 / c1; }
     if (c2 > params.gate) { chroma[2] = s2 / c2; }
     if (c3 > params.gate) { chroma[3] = s3 / c3; }
+    if params.pad0 != 0.0 {
+        if (c0 > params.gate) { chroma[0] = hdiv(s0, c0); }
+        if (c1 > params.gate) { chroma[1] = hdiv(s1, c1); }
+        if (c2 > params.gate) { chroma[2] = hdiv(s2, c2); }
+    }
 }
 
 fn recon_at(x: u32, y: u32) {

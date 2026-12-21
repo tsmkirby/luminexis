@@ -52,6 +52,7 @@ pub(super) struct NativeInput {
     bayer_preview: Option<BayerPreview>,
     bayer_export_fit: Option<Roi>,
     linear_output: bool,
+    linear_fit: bool,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
@@ -94,8 +95,40 @@ pub(super) struct NativeDisplay {
     pub(super) buf: wgpu::Buffer,
     pub(super) width: u32,
     pub(super) height: u32,
+    lab: bool,
 }
 impl GpuPipe {
+    /// Save packed stage outputs from a native render for offscreen comparisons.
+    pub fn set_native_stage_trace(&mut self, prefix: Option<std::path::PathBuf>) {
+        self.native_trace = prefix;
+    }
+
+    pub(super) fn trace_native_stage(
+        &self,
+        name: &str,
+        buffer: &wgpu::Buffer,
+        [width, height, stride, channels]: [u32; 4],
+    ) -> Result<(), GpuError> {
+        let Some(prefix) = &self.native_trace else {
+            return Ok(());
+        };
+        let filename = prefix.file_name()
+            .ok_or_else(|| GpuError::Message("missing stage trace filename".into()))?
+            .to_string_lossy();
+        let path = prefix.with_file_name(format!("{filename}-{name}.f32"));
+        let row = (width * channels * 4) as usize;
+        let padded = (stride * channels * 4) as usize;
+        super::with_readback(&self.core, buffer, padded as u64 * u64::from(height), |mapped| {
+            use std::io::Write;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+            for line in mapped.chunks_exact(padded) {
+                file.write_all(&line[..row])?;
+            }
+            file.flush()
+        })?
+        .map_err(|error| GpuError::Message(format!("write {name} stage trace: {error}")))
+    }
+
     /// Upload the full-resolution Bayer mosaic at the post-highlights tap.
     /// Repeated edits replay from this device-resident checkpoint.
     pub fn upload_native_bayer(
@@ -266,6 +299,7 @@ impl GpuPipe {
             bayer_preview: None,
             bayer_export_fit: None,
             linear_output: false,
+            linear_fit: false,
             xtrans: None,
             options,
             raw: None,
@@ -305,8 +339,10 @@ impl GpuPipe {
         }
     }
 
-    pub(crate) fn set_native_linear_output(&mut self) {
-        self.native.as_mut().expect("native input installed").linear_output = true;
+    pub(crate) fn set_native_linear_output(&mut self, fit: bool) {
+        let native = self.native.as_mut().expect("native input installed");
+        native.linear_output = true;
+        native.linear_fit = fit;
     }
 
     /// Return floating-point linear Rec.2020 after native finalscale.
@@ -314,14 +350,21 @@ impl GpuPipe {
         let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
         let [w, h] = [frame.width, frame.height];
         let bytes = u64::from(w) * u64::from(h) * 16;
-        let lab = self.pooled("native linear colorout Lab", bytes);
+        let lab = if frame.lab {
+            frame.buf.clone()
+        } else {
+            let lab = self.pooled("native linear colorout Lab", bytes);
+            self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
+            lab
+        };
         let rgb = self.pooled("native linear colorout RGB", bytes);
-        self.native_lab_convert(&frame.buf, &lab, [w, h, w], false);
-        self.native_lab_convert(&lab, &rgb, [w, h, w], true);
+        self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
         let output = super::with_readback(&self.core, &rgb, bytes, |mapped| {
             bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
         });
-        self.pool.recycle(lab, bytes, IMAGE);
+        if !frame.lab {
+            self.pool.recycle(lab, bytes, IMAGE);
+        }
         self.pool.recycle(rgb, bytes, IMAGE);
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }
@@ -626,7 +669,13 @@ impl GpuPipe {
     ) -> Result<RunReport, GpuError> {
         let started = Instant::now();
         let mut times = Vec::new();
-        let (rgba, w, h, scale) = self.native_camera_input(native, &mut times)?;
+        let demosaic_roi = native.bayer_export_fit.map(|output| {
+            native.lens.as_ref().filter(|lens| lens.enabled).map_or(output, |lens| {
+                lens.input_roi(native.pre_lens_dimensions(), output)
+            })
+        });
+        let (rgba, w, h, scale) = self.native_camera_input(native, demosaic_roi, &mut times)?;
+        self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
             let ri = Roi::new(0, 0, w as i32, h as i32, scale);
@@ -640,7 +689,10 @@ impl GpuPipe {
         } else {
             (rgba, w, h)
         };
-        let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
+        let input_roi = demosaic_roi.unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale));
+        let output_roi = native.bayer_export_fit.unwrap_or(input_roi);
+        let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, &mut times)?;
+        let [w, h] = [output_roi.width as u32, output_roi.height as u32];
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         if let Some(layers) = &self.native_exposure_layers {
@@ -683,6 +735,11 @@ impl GpuPipe {
         let (_, prefix) = self.submit(prefix_stages, prefix_stages)?;
         times.extend(prefix);
         self.finish_cmte();
+        let images = self.images.as_ref().expect("native frame");
+        self.trace_native_stage("exposure", &images.exposure, [fw, fh, stride, 4])?;
+        if let Some(tone) = &images.tone {
+            self.trace_native_stage("toneequal", tone, [fw, fh, stride, 4])?;
+        }
         let exposed = self.colorin_source();
         let crop = native.options.crop.map_or(
             lx_op_crop::Roi::new(0, 0, fw as i32, fh as i32),
@@ -739,9 +796,15 @@ impl GpuPipe {
                 .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
         );
         let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
+        let mut fit_lab = None;
         if use_lab {
-            self.run_native_lab(&mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(), sharpening, &mut times)?;
-            if sharpening.is_none_or(|settings| !settings.is_preview()) {
+            fit_lab = self.run_native_lab(
+                &mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(),
+                sharpening, native.linear_fit && native.options.finalscale.is_none() && self.grade.is_identity(),
+                native.linear_output,
+                &mut times,
+            )?;
+            if fit_lab.is_none() && sharpening.is_none_or(|settings| !settings.is_preview()) {
                 let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
                 times.extend(grade);
             }
@@ -754,9 +817,14 @@ impl GpuPipe {
             },
         );
         let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
-        let scaled = self.finalscale_buffer(&mapped, ri, ro, k, 4, cs)?;
+        let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
+        let lab = fit_lab.is_some();
+        if let Some(buffer) = fit_lab {
+            let size = buffer.size();
+            self.pool.recycle(buffer, size, IMAGE);
+        }
         times.push((Stage::Finalscale, self.last_twin_time));
-        let scaled = NativeDisplay { buf: scaled, width: ro.width as u32, height: ro.height as u32 };
+        let scaled = NativeDisplay { buf: scaled?, width: ro.width as u32, height: ro.height as u32, lab };
         if !native.linear_output {
             if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
                 let size = scaled.buf.size();
@@ -791,6 +859,7 @@ impl GpuPipe {
     fn native_camera_input(
         &mut self,
         native: &NativeInput,
+        demosaic_roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
         if let Some(ai) = &native.ai_denoised {
@@ -805,7 +874,13 @@ impl GpuPipe {
         }
         let (iw, ih) = (native.width, native.height);
         let prepared = if let Some(raw) = &native.raw {
-            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters)?;
+            let roi = demosaic_roi.map_or(Roi::new(0, 0, iw as i32, ih as i32, 1.0), bayer_input_roi);
+            if roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0
+                || roi.x + roi.width > iw as i32 || roi.y + roi.height > ih as i32
+            {
+                return Err(GpuError::Message("invalid native demosaic input ROI".into()));
+            }
+            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, roi)?;
             times.extend(prefix);
             Some(buf)
         } else {
@@ -815,8 +890,8 @@ impl GpuPipe {
         let rgba = match (&native.xtrans, native.bayer_preview) {
             (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
                 .map(|buf| (buf, iw, ih, 1.0)),
-            (None, _) if native.bayer_export_fit.is_some() => {
-                self.native_bayer_export_buffer(input, native, native.bayer_export_fit.unwrap())
+            (None, _) if demosaic_roi.is_some() => {
+                self.native_bayer_export_buffer(input, native, demosaic_roi.unwrap())
             }
             (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
             (None, None) => self.bayer_buffer(
@@ -839,20 +914,16 @@ impl GpuPipe {
         native: &NativeInput,
         output_roi: Roi,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
-        let roi = lx_op_demosaic_rcd::Roi::new(
-            0, 0, i64::from(output_roi.width), i64::from(output_roi.height),
-        );
-        let mut roi = roi;
-        roi.scale = output_roi.scale;
-        let input_roi = lx_op_demosaic_rcd::modify_roi_in(&roi);
-        let (w, h) = (input_roi.width as u32, input_roi.height as u32);
+        let input_roi = bayer_input_roi(output_roi);
+        let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
-        let crop = if [w, h] == [native.width, native.height] {
+        let (x, y) = if native.raw.is_some() { (0, 0) } else { (input_roi.x, input_roi.y) };
+        let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
             None
         } else {
             Some(self.geometry_buffer(
-                input, [native.width, native.height, w, h, 1, 0, 0, 0], native.width, w,
+                input, [native.width, native.height, w, h, 1, 0, x as u32, y as u32], native.width, w,
             )?)
         };
         let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
@@ -867,8 +938,14 @@ impl GpuPipe {
             self.last_twin_time = elapsed;
             return Ok((demosaiced, ow, oh, output_roi.scale));
         }
-        let ri = Roi::new(0, 0, w as i32, h as i32, 1.0);
-        let out = self.finalscale_buffer(&demosaiced, ri, output_roi, Interpolator::FRESH_CONFIG, 4, w);
+        // Demosaic uses dt_iop_clip_and_zoom_roi in an export-type pipe.
+        // The output retains its absolute coordinates for lens, while
+        // the resampling plan starts at the origin of its packed input.
+        let resample_input = Roi::new(0, 0, input_roi.width, input_roi.height, 1.0);
+        let resample_output = Roi::new(0, 0, output_roi.width, output_roi.height, output_roi.scale);
+        let out = self.finalscale_buffer(
+            &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, w,
+        );
         let bytes = demosaiced.size();
         self.pool.recycle(demosaiced, bytes, IMAGE);
         self.last_twin_time += elapsed;
@@ -938,7 +1015,7 @@ impl GpuPipe {
         self.pool.recycle(encoded, size, IMAGE);
         let display = display?;
         times.push((Stage::Gamma, self.last_twin_time));
-        if let Some(old) = self.native_display.replace(NativeDisplay { buf: display, width: w, height: h }) {
+        if let Some(old) = self.native_display.replace(NativeDisplay { buf: display, width: w, height: h, lab: false }) {
             let size = old.buf.size();
             self.pool.recycle(old.buf, size, IMAGE);
         }
@@ -992,4 +1069,11 @@ impl GpuPipe {
         });
         Ok(dst)
     }
+}
+
+fn bayer_input_roi(output: Roi) -> Roi {
+    let mut roi = lx_op_demosaic_rcd::Roi::new(i64::from(output.x), i64::from(output.y), i64::from(output.width), i64::from(output.height));
+    roi.scale = output.scale;
+    let input = lx_op_demosaic_rcd::modify_roi_in(&roi);
+    Roi::new(input.x as i32, input.y as i32, input.width as i32, input.height as i32, 1.0)
 }

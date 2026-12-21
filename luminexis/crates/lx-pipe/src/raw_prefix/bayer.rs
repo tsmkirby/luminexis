@@ -37,8 +37,51 @@ pub fn camera_rgb(
 pub fn camera_rgb_stages(
     source: &RawSource,
     history: &History,
-    mut input: RawPrefix,
+    input: RawPrefix,
     fit: Option<[u32; 2]>,
+    interpolation: Interpolator,
+    observe_highlights: impl FnMut(&RawPrefix),
+    observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
+) -> Result<CameraRgb, String> {
+    let output = fit_roi([input.width, input.height], fit)?;
+    camera_rgb_roi(
+        source,
+        history,
+        input,
+        output,
+        1,
+        interpolation,
+        observe_highlights,
+        observe_unscaled,
+    )
+}
+
+pub(super) fn fit_roi(
+    [width, height]: [u32; 2],
+    fit: Option<[u32; 2]>,
+) -> Result<demosaic::Roi, String> {
+    let mut output = demosaic::Roi::new(0, 0, width.into(), height.into());
+    if let Some([limit_width, limit_height]) = fit {
+        // dtbridge.c evaluates the ratios and floors in double.
+        let scale = (f64::from(limit_width) / f64::from(width))
+            .min(f64::from(limit_height) / f64::from(height))
+            .min(1.0);
+        output.width = (scale * f64::from(width)).floor() as i64;
+        output.height = (scale * f64::from(height)).floor() as i64;
+        output.scale = scale as f32;
+    }
+    if output.width == 0 || output.height == 0 {
+        return Err("Fit bounds leave no pixels".into());
+    }
+    Ok(output)
+}
+
+pub(super) fn camera_rgb_roi(
+    source: &RawSource,
+    history: &History,
+    mut input: RawPrefix,
+    roi_out: demosaic::Roi,
+    reference_workers: usize,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
     observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
@@ -65,24 +108,11 @@ pub fn camera_rgb_stages(
             ));
         }
     }
-    let mut roi_out = demosaic::Roi::new(0, 0, input.width.into(), input.height.into());
-    if let Some([limit_width, limit_height]) = fit {
-        // dtbridge.c:712–727 evaluates the ratios and floors in double.
-        let fit_scale = (f64::from(limit_width) / f64::from(input.width))
-            .min(f64::from(limit_height) / f64::from(input.height))
-            .min(1.0);
-        roi_out.width = (fit_scale * f64::from(input.width)).floor() as i64;
-        roi_out.height = (fit_scale * f64::from(input.height)).floor() as i64;
-        roi_out.scale = fit_scale as f32;
-    }
-    if roi_out.width == 0 || roi_out.height == 0 {
-        return Err("Fit bounds leave no pixels".into());
-    }
     let roi_in = demosaic::modify_roi_in(&roi_out);
     let size_in = [roi_in.width as u32, roi_in.height as u32];
-    if input.recover_opposed(source, history, size_in)? {
+    if input.recover_opposed(source, history, &roi_in, reference_workers)? {
         observe_highlights(&input);
-    } else if size_in != [input.width, input.height] {
+    } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
     }
     let state = history
@@ -118,10 +148,16 @@ pub fn camera_rgb_stages(
     observe_unscaled(&roi_in, &pixels);
     if roi_in != roi_out {
         let mut resized = vec![0.0; roi_out.samples() * 4];
-        let input_roi = scale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
+        let input_roi = scale::Roi::new(
+            roi_in.x as i32,
+            roi_in.y as i32,
+            input.width as i32,
+            input.height as i32,
+            1.0,
+        );
         let output_roi = scale::Roi::new(
-            0,
-            0,
+            roi_out.x as i32,
+            roi_out.y as i32,
             roi_out.width as i32,
             roi_out.height as i32,
             roi_out.scale,

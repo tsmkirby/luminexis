@@ -2,12 +2,21 @@ use lx_core::ImageF32;
 use lx_history::{History, Instance};
 use lx_op_colorout as colorout;
 use lx_op_filmicrgb::color::LIN_REC2020;
+use lx_op_finalscale::{self as finalscale, Interpolator, Roi, Sampling};
 use lx_op_sigmoid as sigmoid;
 
 use super::{
-    FrameDimensions, RawSource, camera_rgb, color::lab_to_working, color::mix_channels,
-    colorin_lab, edit_params, pre_colorin, process, require_unblended, word,
+    FrameDimensions, RawSource,
+    bayer::{camera_rgb_roi, fit_roi},
+    color::lab_to_working,
+    color::mix_channels,
+    colorin_lab, edit_params,
+    lens::{LensStage, demosaic_roi},
+    pre_colorin, process, require_unblended, word,
 };
+
+// The shipped bridge scopes Export's highlights reduction to an eight-worker team.
+const EXPORT_REFERENCE_WORKERS: usize = 8;
 
 /// Render the supported Bayer route for the offscreen app probe.
 pub fn render_stock(
@@ -23,9 +32,29 @@ pub fn render_stages(
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
+    observe: impl FnMut(&str, &[f32]),
+) -> Result<ImageF32, String> {
+    render(source, history, fit, None, observe)
+}
+
+/// Evaluate the high-quality export graph through the Lab input to colorout.
+/// The caller supplies the export dimensions and scale from the processed extent.
+pub fn render_export_lab(
+    source: &RawSource,
+    history: &History,
+    output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
+) -> Result<ImageF32, String> {
+    render(source, history, None, Some(&output_roi), |_, _| {})
+}
+
+fn render(
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
     mut observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    let input = process(source, history, |_, _| {})?;
+    let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
     // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
     // piece->iwidth/iheight, before rawprepare removes the sensor margins.
     let dimensions = FrameDimensions {
@@ -35,19 +64,67 @@ pub fn render_stages(
         ),
         prepared: [input.width, input.height],
     };
-    let mut camera = camera_rgb(
+    let [prepared_width, prepared_height] = dimensions.prepared;
+    let export_destination = export_roi
+        .map(|size| size(prepared_width, prepared_height))
+        .transpose()?;
+    let output = if let Some(destination) = export_destination {
+        if destination.x != 0
+            || destination.y != 0
+            || destination.width <= 0
+            || destination.height <= 0
+            || !destination.scale.is_finite()
+            || destination.scale <= 0.0
+        {
+            return Err("invalid native export ROI".into());
+        }
+        let context = finalscale::RoiContext {
+            buf_in_w: prepared_width as i32,
+            buf_in_h: prepared_height as i32,
+            process_cl_ready: false,
+        };
+        let mut requested = finalscale::modify_roi_in(&destination, &context).roi;
+        requested.width = requested.width.min(context.buf_in_w);
+        requested.height = requested.height.min(context.buf_in_h);
+        demosaic_roi(requested)
+    } else {
+        fit_roi(dimensions.prepared, fit)?
+    };
+    let mut lens = LensStage::commit(
+        source,
+        history,
+        dimensions.prepared.map(|n| n as i32),
+        Roi::new(
+            output.x as i32,
+            output.y as i32,
+            output.width as i32,
+            output.height as i32,
+            output.scale,
+        ),
+    )?;
+    let mut camera = camera_rgb_roi(
         source,
         history,
         input,
-        fit,
+        lens.as_ref()
+            .map_or(output, |lens| demosaic_roi(lens.input)),
+        if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
         lx_op_finalscale::Interpolator::FRESH_CONFIG,
-        |_| {},
+        |frame| observe("highlights", &frame.pixels),
+        |_, _| {},
     )?;
+    observe("demosaic", &camera.pixels);
+    if let Some(lens) = &mut lens {
+        lens.process(&mut camera)?;
+        observe("lens", &camera.pixels);
+    }
     pre_colorin(
         source,
         history,
         &mut camera,
         Some(dimensions),
+        lens.as_ref(),
+        export_roi.is_some(),
         |_, _, _| {},
         |name, frame| {
             observe(name, &frame.pixels);
@@ -65,9 +142,9 @@ pub fn render_stages(
         return Err("native color suffix requires linear Rec.2020".into());
     }
 
-    let width = roi.width as usize;
-    let height = roi.height as usize;
-    let samples = width * height;
+    let mut width = roi.width as usize;
+    let mut height = roi.height as usize;
+    let mut samples = width * height;
     let mut in_lab = true;
     let mut output = Vec::new();
     for instance in history
@@ -110,6 +187,34 @@ pub fn render_stages(
             in_lab = needs_lab;
         }
         if operation == "finalscale" {
+            if let Some(destination) = export_destination {
+                let input = Roi::new(0, 0, width as i32, height as i32, 1.0);
+                if destination != input {
+                    width = destination.width as usize;
+                    height = destination.height as usize;
+                    samples = width
+                        .checked_mul(height)
+                        .ok_or("native export size overflow")?;
+                    let len = samples
+                        .checked_mul(4)
+                        .ok_or("native export size overflow")?;
+                    output.clear();
+                    output
+                        .try_reserve_exact(len)
+                        .map_err(|error| error.to_string())?;
+                    output.resize(len, 0.0);
+                    finalscale::process(
+                        Interpolator::FRESH_CONFIG,
+                        Sampling::Export,
+                        &mut output,
+                        &destination,
+                        &pixels,
+                        &input,
+                    )
+                    .map_err(|error| format!("Finalscale: {error:?}"))?;
+                    std::mem::swap(&mut pixels, &mut output);
+                }
+            }
             // Unity finalscale still requests RGB, even when the preceding
             // module (such as shadhi) produced Lab.
             observe(operation, &pixels);
@@ -144,6 +249,7 @@ pub fn render_stages(
                 );
             }
             "shadhi" => {
+                observe("shadhi-input", &pixels);
                 let params = lx_op_shadhi::params_from_history(5, &state.params)
                     .ok_or("invalid shadhi v5 parameters")?;
                 lx_op_shadhi::process(
@@ -244,6 +350,15 @@ pub fn render_stages(
                 );
             }
             "colorout" => {
+                if export_roi.is_some() {
+                    if export_destination.is_some_and(|roi| {
+                        [width, height] != [roi.width as usize, roi.height as usize]
+                    }) {
+                        return Err("native export did not reach finalscale before colorout".into());
+                    }
+                    return ImageF32::new(width as u32, height as u32, 4, pixels)
+                        .map_err(|error| error.to_string());
+                }
                 linear_rec2020_output(&pixels, &mut output)?;
                 observe(operation, &output);
                 return ImageF32::new(width as u32, height as u32, 4, output)

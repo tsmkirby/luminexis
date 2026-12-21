@@ -3,11 +3,12 @@ mod bayer;
 mod color;
 mod edit_params;
 mod gpu;
+mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use color::{camera_adaptation, colorin_lab};
-pub use gpu::render_gpu;
-pub use stock::{render_stages, render_stock, stock_output};
+pub use gpu::{NativeGpuSession, mixer_analysis_settings, prepare_gpu, render_gpu};
+pub use stock::{render_export_lab, render_stages, render_stock, stock_output};
 
 use crate::masks::{
     MaskGeometry, MaskStage,
@@ -48,7 +49,8 @@ impl RawPrefix {
         &mut self,
         source: &RawSource,
         history: &History,
-        size: [u32; 2],
+        roi: &lx_op_demosaic_rcd::Roi,
+        reference_workers: usize,
     ) -> Result<bool, String> {
         if !cfg!(windows) {
             return Err("inpaint-opposed reference requires Windows UCRT cbrtf".into());
@@ -68,8 +70,11 @@ impl RawPrefix {
         {
             return Err("single-thread reference recovery requires mosaic inpaint opposed".into());
         }
-        let [width, height] = size;
-        if width == 0 || height == 0 || width > self.width || height > self.height {
+        let [width, height] = [roi.width as u32, roi.height as u32];
+        if width == 0 || height == 0 || roi.x < 0 || roi.y < 0
+            || roi.x + roi.width > i64::from(self.width)
+            || roi.y + roi.height > i64::from(self.height)
+        {
             return Err("invalid inpaint-opposed output size".into());
         }
         let mut context = highlights::Ctx::mosaic(self.filters);
@@ -87,15 +92,16 @@ impl RawPrefix {
             (context.d65, context.as_shot) = late_white_balance(source)?;
         }
         let input_roi = highlights::Roi::new(0, 0, self.width.into(), self.height.into());
-        let output_roi = highlights::Roi::new(0, 0, width.into(), height.into());
+        let output_roi = highlights::Roi::new(roi.x, roi.y, width.into(), height.into());
         let mut output = vec![0.0; output_roi.samples()];
-        highlights::opposed::process_opposed_single_thread_reference(
+        highlights::opposed::process_opposed_reference(
             &context,
             &input_roi,
             &self.pixels,
             &output_roi,
             &mut output,
             params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
+            reference_workers,
             |x| {
                 // libhighlights.dll imports cbrtf from the UCRT math API.
                 #[cfg(windows)]
@@ -352,7 +358,7 @@ pub fn expose(
     frame: &mut CameraRgb,
     observe: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
 ) -> Result<(), String> {
-    pre_colorin(source, history, frame, None, observe, |_, _| {})
+    pre_colorin(source, history, frame, None, None, false, observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +372,8 @@ fn pre_colorin(
     history: &History,
     frame: &mut CameraRgb,
     dimensions: Option<FrameDimensions>,
+    lens: Option<&lens::LensStage>,
+    export: bool,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
@@ -431,11 +439,29 @@ fn pre_colorin(
             output: roi,
             geometry: MaskGeometry::RawPrepare { left, top },
         });
+        if let Some(lens) = lens {
+            exposure_instances.insert(stages.len(), Instance::base("lens"));
+            stages.push(MaskStage {
+                instance: stages.len() as u64,
+                active: true,
+                writes_raster: false,
+                input: MaskRoi {
+                    x: lens.input.x,
+                    y: lens.input.y,
+                    width: lens.input.width as usize,
+                    height: lens.input.height as usize,
+                    scale: lens.input.scale,
+                },
+                output: roi,
+                geometry: MaskGeometry::Lens { data: &lens.data, pipe: lens.pipe },
+            });
+        }
+        let geometry_count = stages.len();
         stages.extend(
             exposure_instances
                 .iter()
                 .enumerate()
-                .skip(1)
+                .skip(geometry_count)
                 .map(|(i, _)| MaskStage {
                     instance: i as u64,
                     active: true,
@@ -465,6 +491,9 @@ fn pre_colorin(
             .effective(instance)
             .map_err(|error| error.to_string())?;
         if !state.enabled {
+            continue;
+        }
+        if instance.operation == "lens" && instance.priority == 0 && lens.is_some() {
             continue;
         }
         if instance.operation == "flip" {
@@ -502,7 +531,16 @@ fn pre_colorin(
                 instance.operation
             ));
         }
-        let data = commit_exposure(source, &state)?;
+        let highlight_preservation = source.metadata.highlight_preservation_ev;
+        let data = commit_exposure_with_highlight_bias(
+            source,
+            &state,
+            if export {
+                source.export_highlight_bias(highlight_preservation)
+            } else {
+                highlight_preservation
+            },
+        )?;
         output.resize(frame.pixels.len(), 0.0);
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
         if let Some(masks) = &mut masks {
@@ -528,6 +566,14 @@ fn pre_colorin(
 }
 
 fn commit_exposure(source: &RawSource, state: &ModuleDefaults) -> Result<exposure::Data, String> {
+    commit_exposure_with_highlight_bias(source, state, source.metadata.highlight_preservation_ev)
+}
+
+fn commit_exposure_with_highlight_bias(
+    source: &RawSource,
+    state: &ModuleDefaults,
+    highlight_preservation: f32,
+) -> Result<exposure::Data, String> {
     let bytes: &[u8; 28] = state
         .params
         .as_slice()
@@ -546,7 +592,7 @@ fn commit_exposure(source: &RawSource, state: &ModuleDefaults) -> Result<exposur
     let metadata = &source.metadata;
     let bias = exposure::ImageBias {
         exposure_bias: Some(metadata.exposure_bias),
-        highlight_preservation: metadata.highlight_preservation_ev,
+        highlight_preservation,
     };
     let u16_mosaic = matches!(source.input.pixels, RawPixels::MosaicU16(_));
     let channels = metadata

@@ -256,6 +256,7 @@ pub struct GpuPipe {
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
     display_readback: Option<wgpu::Buffer>,
+    native_trace: Option<std::path::PathBuf>,
     presentation_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     images: Option<Images>,
     binds: Option<Binds>,
@@ -412,6 +413,7 @@ impl GpuPipe {
             lut_buf,
             timestamps,
             display_readback: None,
+            native_trace: None,
             presentation_pipeline: Default::default(),
             images: None,
             binds: None,
@@ -653,6 +655,12 @@ impl GpuPipe {
             wall += part;
             stage_gpu.extend(gpu);
             self.finish_cmte();
+            if let Some(working) = self.colorin_output() {
+                self.trace_native_stage("lab-to-working", &working, [self.width, self.height, self.stride, 4])?;
+            }
+            if let Some(mixed) = &self.images.as_ref().expect("native frame").channelmix {
+                self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
+            }
             self.fold_sharpen_into_exposure();
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
@@ -674,11 +682,25 @@ impl GpuPipe {
                 let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
                 wall += part;
                 stage_gpu.extend(gpu);
+                let output = &self.images.as_ref().expect("native frame").exposure;
+                self.trace_native_stage("colorequal", output, [self.width, self.height, self.stride, 4])?;
                 self.free_ce();
             }
             self.alloc_tail()?;
             self.ensure_bound()?;
-            let (part, gpu) = self.submit(&work[at + 1..], &stages)?;
+            let mut tail = &work[at + 1..];
+            if self.native_trace.is_some() {
+                if let Some(index) = tail.iter().position(|stage| *stage == Stage::ColorBalanceRgb) {
+                    let (part, gpu) = self.submit(&tail[..=index], &stages)?;
+                    wall += part;
+                    stage_gpu.extend(gpu);
+                    let output = self.images.as_ref().and_then(|images| images.ping.as_ref())
+                        .expect("color balance output");
+                    self.trace_native_stage("colorbalancergb", output, [self.width, self.height, self.stride, 4])?;
+                    tail = &tail[index + 1..];
+                }
+            }
+            let (part, gpu) = self.submit(tail, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
         } else {
@@ -687,6 +709,17 @@ impl GpuPipe {
             let (part, gpu) = self.submit(&work, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
+        }
+        if self.native_trace.is_some() {
+            let images = self.images.as_ref().expect("native frame");
+            let extent = [self.width, self.height, self.stride, 4];
+            if self.native_history_uses_sigmoid {
+                if let Some(frame) = &images.sigmoid {
+                    self.trace_native_stage("sigmoid", frame, extent)?;
+                }
+            } else if let Some(frame) = &images.ping {
+                self.trace_native_stage("agx", frame, extent)?;
+            }
         }
         if clobber {
             self.restore_source()?;

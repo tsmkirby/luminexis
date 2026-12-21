@@ -1,8 +1,8 @@
 //! Read-only RAW import for the native pipeline.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use lx_camdata::{CameraData, DngCalibration, rawspeed_matrix};
+use lx_camdata::{CameraData, DngCalibration, lens, rawspeed_matrix};
 use lx_history::{History, ImageMetadata, LoadOptions, RawBuffer};
 use lx_libraw::decoders::cr3::{Cr3, TiffDirectory};
 use lx_rawspeed::common::{RawImage, RawImageType};
@@ -16,9 +16,50 @@ pub struct RawSource {
     pub input: RawInput,
     pub metadata: ImageMetadata,
     export_highlight_override: Option<f32>,
+    pub(crate) lens_data: Option<(Arc<lens::Database>, Option<lens::EmbeddedCorrection>)>,
 }
 
 impl RawSource {
+    /// Load the calibration data before constructing the image's history.
+    pub fn load_lens(
+        &mut self,
+        path: &Path,
+        database: Arc<lens::Database>,
+    ) -> std::result::Result<(), String> {
+        let embedded = lens::embedded::extract_embedded(path, lens::embedded::ExifPass::Additional)
+            .map_err(|error| format!("read lens metadata: {error}"))?;
+        let [left, top, right, bottom] = self.input.crop;
+        let dimensions = [
+            (self.input.width - left - right) as i32,
+            (self.input.height - top - bottom) as i32,
+        ];
+        let (defaults, _) = lens::prepare(&database, self.lens_image(dimensions), None, embedded.as_ref());
+        self.metadata.embedded_lens_correction = embedded.is_some();
+        self.metadata.lens_match = Some(lx_history::LensMatch {
+            lens: defaults.lensfun().lens,
+            crop_factor: defaults.crop,
+            scale: defaults.scale,
+            target_geometry: defaults.target_geometry,
+        });
+        self.lens_data = Some((database, embedded));
+        Ok(())
+    }
+
+    pub(crate) fn lens_image(&self, dimensions: [i32; 2]) -> lens::ImageMetadata<'_> {
+        let image = &self.metadata;
+        lens::ImageMetadata {
+            maker: &image.make,
+            model: &image.model,
+            lens: &image.lens,
+            crop: image.exif_crop_factor,
+            focal: image.focal_length,
+            aperture: image.aperture,
+            focus_distance: image.focus_distance,
+            monochrome: image.monochrome,
+            processed_size: dimensions,
+        }
+    }
+
     pub fn history(&self, options: LoadOptions<'_>) -> lx_history::Result<History> {
         History::load(self.metadata.clone(), options)
     }
@@ -82,6 +123,7 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         input,
         metadata,
         export_highlight_override,
+        lens_data: None,
     })
 }
 
@@ -214,6 +256,7 @@ fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {
         exposure: exposure.shutter,
         aperture: exposure.aperture,
         focal_length: exposure.focal_length,
+        lens: String::from_utf8_lossy(&cr3.lens.model).trim_end_matches('\0').to_owned(),
         exposure_bias: number(exif.as_ref(), 0x9204).unwrap_or(0.0) as f32,
         // common/exif.cc derives Develop's Canon highlight compensation from
         // Auto Lighting Optimizer in the file's CMT3 MakerNote, tag 0x4018.

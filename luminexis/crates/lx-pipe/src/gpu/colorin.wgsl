@@ -37,64 +37,6 @@ struct CinParams {
 @group(0) @binding(2) var<storage, read> params: CinParams;
 @group(0) @binding(3) var<storage, read> lut: array<f32>;
 
-fn hadd(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }
-fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }
-fn hmul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }
-fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }
-
-fn ucrt_poly(m: f32) -> f32 {
-    let c1 = bitcast<f32>(0x3e79a416u);
-    let c3 = bitcast<f32>(0x3f754413u);
-    let c4 = bitcast<f32>(0x3e8f2a5au);
-    let c6 = bitcast<f32>(0x3da1a0cfu);
-    let t2a = hmul(m, c1);
-    let t3 = hmul(m, 1.5);
-    let t2b = hadd(t2a, c3);
-    let t0 = hadd(m, c4);
-    let t2c = hmul(t2b, m);
-    let half_m = hmul(m, 0.5);
-    let t2d = hadd(t2c, c6);
-    let t2 = hdiv(t2d, t0);
-    let sq = hmul(t2, t2);
-    let t4 = hadd(hdiv(half_m, t2), sq);
-    let t3b = hadd(hdiv(t3, t4), t2);
-    return hmul(t3b, 0.5);
-}
-
-fn cbrt_ucrt(x: f32) -> f32 {
-    let u = bitcast<u32>(x);
-    let exp = (u >> 23u) & 0xffu;
-    if (exp == 0u || exp == 0xffu) { return x; }
-    let mant = u & 0x7fffffu;
-    var m = bitcast<f32>((0x7eu << 23u) | mant);
-    var bx = i32(exp) - 126;
-    var edi = 0;
-    // A multiple of 3 is at most two increments away. Unrolled so the SPIR-V
-    // has no data-dependent loop; this driver's compiler faults on one here.
-    let q0 = bx / 3;
-    if (q0 * 3 != bx) {
-        bx = bx + 1;
-        edi = edi - 1;
-        let q1 = bx / 3;
-        if (q1 * 3 != bx) {
-            bx = bx + 1;
-            edi = edi - 1;
-        }
-    }
-    if (edi != 0) {
-        let mu = bitcast<u32>(m);
-        let me = i32((mu >> 23u) & 0xffu) + edi;
-        m = bitcast<f32>((mu & 0x807fffffu) | (u32(me) << 23u));
-    }
-    let y = ucrt_poly(m);
-    let quot = bx / 3;
-    let yu = bitcast<u32>(y);
-    let ye = i32((yu >> 23u) & 0xffu) + quot;
-    var out = (yu & 0x807fffffu) | (u32(ye) << 23u);
-    if ((u & 0x80000000u) != 0u) { out = out | 0x80000000u; }
-    return bitcast<f32>(out);
-}
-
 fn lab_f(x: f32) -> f32 {
     if (x > params.epsilon) { return cbrt_ucrt(x); }
     return hmul(hadd(hmul(params.kappa, x), 16.0), params.inv_116);
@@ -247,7 +189,8 @@ fn to_lab(x0: f32, x1: f32, x2: f32) -> vec4<f32> {
 // LCMS-built linear Rec.2020 working profile before channelmixerrgb.
 fn lab_inverse(x: f32) -> f32 {
     if (x > 6.0 / 29.0) { return hmul(hmul(x, x), x); }
-    return hmul(hadd(hmul(116.0, x), -16.0), 1.0 / (24389.0 / 27.0));
+    // The shipped reciprocal uses kappa rounded to float before division.
+    return hmul(hadd(hmul(116.0, x), -16.0), bitcast<f32>(0x3a911aa6u));
 }
 
 fn rec2020_dot(xyz: vec3<f32>, row: vec3<u32>) -> f32 {

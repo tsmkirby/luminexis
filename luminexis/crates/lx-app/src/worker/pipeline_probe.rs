@@ -29,18 +29,37 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
     let trace = std::env::var_os("LX_PIPELINE_PROBE_STAGES").is_some();
+    let stage_output = std::env::var_os("LX_PIPELINE_PROBE_SAVE_STAGES");
+    let trace_cases = std::env::var("LX_PIPELINE_PROBE_TRACE_CASES").ok();
     let sidecar = std::env::var_os("LX_PIPELINE_PROBE_XMP");
+    let lens_database = std::env::var_os("LX_PIPELINE_PROBE_LENS_DB")
+        .map(|installed| {
+            use lx_pipe::raw_input::{LensDatabaseSources, load_lens_database};
+            let sources = LensDatabaseSources {
+                installed: installed.into(),
+                system_updates: Default::default(),
+                user_data: Default::default(),
+            };
+            load_lens_database(&sources).map(std::sync::Arc::new)
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
     for path in paths {
         let result = match &engine {
             Some(engine) => engine.load(path).map_err(|e| e.to_string()).and_then(|id| {
                 if let Some(sidecar) = &sidecar {
                     engine.apply_xmp(id, sidecar).map_err(|e| e.to_string())?;
                     let history = BridgeHistory(engine, id);
-                    snapshot(path, "masked", &history, &[])?;
-                    frame(path, "masked-fit", || {
+                    let case = if history.module_rows()?.iter().any(|(name, enabled)| name == "lens" && *enabled) {
+                        "lens"
+                    } else {
+                        "masked"
+                    };
+                    snapshot(path, case, &history, &[])?;
+                    frame(path, &format!("{case}-fit"), || {
                         engine.preview_render(id, RenderSize::Fit(1600, 1600))
                     });
-                    frame(path, "masked-full", || engine.render(id, RenderSize::Full));
+                    frame(path, &format!("{case}-full"), || engine.render(id, RenderSize::Full));
                     return Ok(());
                 }
                 let mut history = BridgeHistory(engine, id);
@@ -72,7 +91,10 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
             }),
             None => lx_pipe::raw_input::open(Path::new(path), lx_par::threads())
                 .map_err(|e| e.to_string())
-                .and_then(|source| {
+                .and_then(|mut source| {
+                    if let Some(database) = &lens_database {
+                        source.load_lens(Path::new(path), database.clone())?;
+                    }
                     let mut history = if let Some(sidecar) = &sidecar {
                         let xml = std::fs::read_to_string(sidecar).map_err(|e| e.to_string())?;
                         let xmp = lx_history::read_xmp(&xml).map_err(|e| e.to_string())?;
@@ -94,18 +116,30 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             .history(Default::default())
                             .map_err(|e| e.to_string())?
                     };
+                    let mut native = gpu.as_mut()
+                        .map(|pipe| lx_pipe::raw_prefix::NativeGpuSession::new(pipe, &source));
                     let mut render = |history: &lx_history::History, case: &str, bounds| {
                         frame(path, case, || {
-                            if let Some(pipe) = &mut gpu {
-                                return lx_pipe::raw_prefix::render_gpu(
-                                    pipe, &source, history, bounds,
-                                );
+                            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+                            let prefix = stage_output.as_ref()
+                                .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
+                                .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
+                            if let Some(session) = &mut native {
+                                return session.render(history, bounds, prefix);
                             }
-                            lx_pipe::raw_prefix::render_stages(
+                            let mut write_error = None;
+                            let image = lx_pipe::raw_prefix::render_stages(
                                 &source,
                                 history,
                                 bounds,
                                 |stage, pixels| {
+                                    if let Some(prefix) = &prefix {
+                                        let stem = prefix.file_name().unwrap().to_string_lossy();
+                                        let destination = prefix.with_file_name(format!("{stem}-{stage}.f32"));
+                                        if let Err(error) = std::fs::write(destination, bytemuck::cast_slice(pixels)) {
+                                            write_error = Some(format!("write {stage} stage trace: {error}"));
+                                        }
+                                    }
                                     if trace {
                                         use sha2::{Digest, Sha256};
                                         let packed = Sha256::digest(bytemuck::cast_slice(pixels));
@@ -114,13 +148,24 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                                         );
                                     }
                                 },
-                            )
+                            )?;
+                            match write_error {
+                                Some(error) => Err(error),
+                                None => Ok(image),
+                            }
                         });
                     };
                     if sidecar.is_some() {
-                        snapshot(path, "masked", &history, &[])?;
-                        render(&history, "masked-fit", Some([1600, 1600]));
-                        render(&history, "masked-full", None);
+                        let case = if history.effective(&lx_history::Instance::base("lens"))
+                            .is_ok_and(|state| state.enabled)
+                        {
+                            "lens"
+                        } else {
+                            "masked"
+                        };
+                        snapshot(path, case, &history, &[])?;
+                        render(&history, &format!("{case}-fit"), Some([1600, 1600]));
+                        render(&history, &format!("{case}-full"), None);
                         return Ok(());
                     }
                     if frame_mode.is_some() {

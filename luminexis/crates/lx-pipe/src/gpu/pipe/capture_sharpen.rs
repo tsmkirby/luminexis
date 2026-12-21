@@ -52,7 +52,7 @@ impl GpuPipe {
         let bytes = working.size();
         let lab = self.pooled("mapped sharpening Lab", bytes);
         let result = self.pooled("mapped sharpening result", bytes);
-        let mut sharpen_time = self.native_lab_convert(&source, &lab, extent, false);
+        let mut sharpen_time = self.native_lab_convert(&source, &lab, extent, false, false);
         sharpen_time += self.time_encoder(|this, encoder| {
             let frame = Frame {
                 src: &lab,
@@ -67,6 +67,7 @@ impl GpuPipe {
             &working,
             extent,
             if settings.is_preview() { 2 } else { 1 },
+            false,
         );
         self.pool.recycle(lab, bytes, super::IMAGE);
         self.pool.recycle(result, bytes, super::IMAGE);

@@ -9,6 +9,7 @@ mod slideshow;
 mod loupe;
 mod map;
 mod menu;
+mod mixer_auto;
 pub(crate) mod library;
 mod photo_controls;
 mod rendering;
@@ -75,6 +76,7 @@ pub struct Controller {
     rows: Rc<VecModel<RowData>>,
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
+    mixer_auto: mixer_auto::Panel,
     sharpening_rows: Rc<VecModel<RowData>>,
     sharpening_preview: Cell<Option<lx_semantic::sharpening::Control>>,
     grade_handles: Rc<VecModel<GradeHandle>>,
@@ -277,6 +279,7 @@ impl Controller {
             rows: rows.clone(),
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
+            mixer_auto: Default::default(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
             sharpening_rows: Rc::new(VecModel::default()),
@@ -409,6 +412,7 @@ impl Controller {
         self.wire_photo(ui);
         self.wire_rendering(ui);
         self.wire_mixer(ui);
+        self.wire_mixer_auto(ui);
         self.wire_shell(ui);
         self.wire_harmony(ui);
         self.wire_color(ui);
@@ -425,6 +429,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.stale_mixer_auto("Loading photo…");
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
@@ -859,9 +864,13 @@ impl Controller {
 
     fn sync_render(&self, full: bool, origin: Instant) {
         let st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
-        let unchanged = {
+        let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
-            inner.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st))
+            (
+                inner.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st)),
+                inner.last_sent.as_ref().or(inner.shown_state.as_ref())
+                    .is_some_and(|sent| same_edit(sent, &st)),
+            )
         };
         if full {
             let released = self.harmony_dragging();
@@ -873,6 +882,9 @@ impl Controller {
             }
         } else if !unchanged {
             self.stale_harmony();
+        }
+        if !full && !edit_unchanged {
+            self.stale_mixer_auto("Waiting for release…");
         }
         self.clear_river();
         self.clear_range();
@@ -887,9 +899,12 @@ impl Controller {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_render_state("Ready".into());
             }
+            if full { self.recompute_mixer_auto(); }
             return;
         }
         if i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
+            drop(i);
+            if full { self.recompute_mixer_auto(); }
             return;
         }
         let rev = i.gate.next();
@@ -897,6 +912,7 @@ impl Controller {
         i.last_sent = Some(st.clone());
         drop(i);
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
+        if full { self.recompute_mixer_auto(); }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_render_state("Rendering".into());
         }
@@ -1083,6 +1099,7 @@ impl Controller {
                         self.worker.set_fit(fit);
                         self.update_fit();
                     }
+                    self.recompute_mixer_auto();
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
                         "loaded path={} prefix_taps={} prefix_uploads={} baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}",
@@ -1113,6 +1130,7 @@ impl Controller {
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
                 Msg::Amount { rev, amount, result } => self.receive_amount(rev, amount, result),
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
+                Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(canvas_image(texture, pixels).0); }
