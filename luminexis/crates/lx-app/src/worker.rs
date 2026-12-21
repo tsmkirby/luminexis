@@ -43,7 +43,7 @@ fn render_saved_frame(
     if let Some(state) = state.filter(|state| crate::masks::native::needed(&state.mask_layers)) {
         let source = open_native_masks(&path)?;
         let history = native_mask_history(&source, state)?;
-        if sharpen::Edit::new(state).controls.amount != 0.0 {
+        if sharpen::Edit::new(state).controls.amount != 0.0 || crate::masks::has_defringe(state) {
             let image = render_native_masks_with(&source, &history, state, None)?;
             return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
         }
@@ -53,7 +53,7 @@ fn render_saved_frame(
     let (mut applier, baseline) = Applier::prepare(engine, id)?;
     let state = state.unwrap_or(&baseline);
     applier.apply(engine, id, state)?;
-    if crate::masks::active(&state.mask_layers) {
+    if crate::masks::active(&state.mask_layers) || crate::masks::has_defringe(state) {
         let full = render_local_full(engine, id, state)?;
         return crate::export::finish_linear_rec2020(full, settings, None, &Default::default());
     }
@@ -91,17 +91,18 @@ fn render_native_masks_with(
 ) -> Result<ImageF32, String> {
     let mut image = lx_pipe::raw_prefix::render_stock(source, history, fit)?;
     let sharpening = sharpen::Edit::new(state);
+    let [left, top, right, bottom] = source.input.crop;
+    let long_edge = (source.input.width - left - right).max(source.input.height - top - bottom);
+    let scale = (image.w.max(image.h) as f32 / long_edge as f32).min(1.0);
     if sharpening.active() {
-        let [left, top, right, bottom] = source.input.crop;
-        let long_edge = (source.input.width - left - right).max(source.input.height - top - bottom);
-        let scale = (image.w.max(image.h) as f32 / long_edge as f32).min(1.0);
-        return Ok(sharpening.develop(&image, scale, sharpening.grade(state)));
-    }
-    let grade = state.live_grade();
-    if !grade.is_identity() {
+        image = sharpening.develop(&image, scale, sharpening.grade(state));
+    } else if !state.live_grade().is_identity() {
         let mut data = vec![0.0; image.data.len()];
-        lx_grade::process(&image.data, &mut data, &grade);
+        lx_grade::process(&image.data, &mut data, &state.live_grade());
         image.data = data;
+    }
+    if crate::masks::has_defringe(state) {
+        image = crate::masks::apply_defringe(&image, state, scale, &mut Default::default())?;
     }
     Ok(image)
 }
@@ -109,11 +110,14 @@ fn render_native_masks_with(
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
     let render = || engine.render(id, RenderSize::Full).map_err(|error| error.to_string());
     let sharpen = sharpen::Edit::new(state);
-    let base = if sharpen.active() {
+    let mut base = if sharpen.active() {
         sharpen.develop(&render()?, 1.0, state.live_grade())
     } else {
         hybrid::render_graded_with(engine, state, render)?
     };
+    if crate::masks::has_defringe(state) {
+        base = crate::masks::apply_defringe(&base, state, 1.0, &mut Default::default())?;
+    }
     crate::masks::apply(&base, &state.mask_layers)
 }
 
@@ -807,7 +811,12 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             let id = eng.load(path)?;
                             let (mut edit, _) = Applier::prepare(eng, id)?;
                             edit.apply(eng, id, &state)?;
-                            let img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                            let mut img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                            if crate::masks::has_defringe(&state) {
+                                let full = eng.render(id, RenderSize::Full)?;
+                                let scale = img.w.max(img.h) as f32 / full.w.max(full.h) as f32;
+                                img = crate::masks::apply_defringe(&img, &state, scale.min(1.0), &mut Default::default())?;
+                            }
                             if crate::masks::active(&state.mask_layers) {
                                 crate::masks::apply(&img, &state.mask_layers)?
                             } else {
@@ -1071,7 +1080,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if !crate::masks::active(&state.mask_layers) && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                    if !crate::masks::active(&state.mask_layers) && !crate::masks::has_defringe(&state) && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -1105,7 +1114,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                             let texture = crate::loupe::upload(&core, &image, &lut)?;
                             return Ok((texture, Arc::new(PhotoFrame::bridge(image))));
                         }
-                        if crate::masks::active(&state.mask_layers) {
+                        if crate::masks::active(&state.mask_layers) || crate::masks::has_defringe(&state) {
                             applier.apply(eng, id, &state)?;
                             let result = render_local_full(eng, id, &state);
                             applier.apply(eng, id, &main_state)?;

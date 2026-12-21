@@ -6,6 +6,7 @@
 //! comma-separated list such as `sharpen,exposure`. The host owns that call;
 //! this crate does not start the engine.
 
+pub mod defringe;
 pub mod gpu;
 pub mod masks;
 pub mod sharpening;
