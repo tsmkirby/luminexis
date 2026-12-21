@@ -49,6 +49,7 @@ A module is at parity when it meets all four of these:
 | local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
 | Profiled denoise | Bit-exact against shipped single-thread darktable on the synthetic mode and v1–12 history matrix at 1 and 8 Rust workers. Leica RGB and Y0U0V0 wavelets match at Fit and full size. | Complete native GPU stage. Synthetic gate passes on RTX 4090. RAW-backed wavelet precision remains open. | Fit and full corpus comparisons in [P4-94 results](tasks/P4-94-result.md). |
+| Masks and blending (darktable blend.c, masks) | Partial: RAW blend modes, mask opacity and inversion bit-exact at 1 and 8 workers. Lab/RGB blending, drawn and parametric masks, refinement and raster reuse in progress. | RAW and RAW4 WGSL within 2.4e-7 of OpenCL | 0.167 vs 0.062 ms (OpenCL); speed gate open |
 
 CPU ports at parity preserve their output bits across worker counts.
 
