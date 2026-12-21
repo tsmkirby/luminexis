@@ -363,13 +363,26 @@ impl RawImage {
     }
 }
 
-fn allocate<T: Default + Clone>(count: usize) -> Result<Vec<T>> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(count)
+// These sample types all have a valid zero bit pattern.
+trait ZeroSample {}
+impl ZeroSample for u8 {}
+impl ZeroSample for u16 {}
+impl ZeroSample for f32 {}
+
+#[allow(unsafe_code)]
+fn allocate<T: ZeroSample>(count: usize) -> Result<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(count)
         .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
-    result.resize(count, T::default());
-    Ok(result)
+    // Use the global allocator's zeroed path so it can supply fresh pages
+    // directly. The layout matches a Vec of count initialized T elements.
+    let pointer = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if pointer.is_null() {
+        return Err(image_error("memory allocation failed"));
+    }
+    Ok(unsafe { Vec::from_raw_parts(pointer, count, count) })
 }
 
 fn image_error(message: &'static str) -> Error {

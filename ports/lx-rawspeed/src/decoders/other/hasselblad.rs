@@ -43,8 +43,9 @@ pub(super) fn decode(data: Buffer<'_>, image: &mut RawImage) -> Result<()> {
                     let bits = first_len + second_len;
                     if bits != 0 {
                         pump.fill(bits)?;
-                        first += difference(&mut pump, first_len);
-                        second += difference(&mut pump, second_len);
+                        let (a, b) = pump.get_filled_msb_pair(first_len, second_len);
+                        first += difference(a as i32, first_len);
+                        second += difference(b as i32, second_len);
                     }
                     *pair = [first as u16, second as u16];
                 }
@@ -86,17 +87,12 @@ fn validate_difference_lengths(mut input: ByteStream<'_>, selected: usize) -> Re
 }
 
 #[inline]
-fn difference(pump: &mut BitPump<'_>, len: u8) -> i32 {
-    if len == 0 {
-        return 0;
-    }
-    let value = pump.get_filled_msb(len) as i32;
+fn difference(value: i32, len: u8) -> i32 {
+    let limit = 1 << len;
     if value == 65535 {
         -32768
-    } else if value < (1 << (len - 1)) {
-        value - ((1 << len) - 1)
     } else {
-        value
+        value - if value * 2 < limit { limit - 1 } else { 0 }
     }
 }
 

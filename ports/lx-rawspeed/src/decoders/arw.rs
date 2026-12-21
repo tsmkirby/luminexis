@@ -4,7 +4,7 @@
 
 use crate::adt::{NonOverlappingRanges, Point, Rectangle};
 use crate::bitstreams::{BitOrder, BitPump};
-use crate::common::{RawImage, RawImageType};
+use crate::common::RawImage;
 use crate::decoders::{
     decoder_error, DecoderInput, DecoderState, Family, RawDecoder, Registration,
 };
@@ -204,40 +204,77 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
     let samples = image.u16_storage_mut()?;
     let mut bits = BitPump::new(input, BitOrder::Msb)?;
     let mut pred: i32 = 0;
-    for col in (0..w).rev() {
-        let mut row = 0;
-        while row <= h {
-            bits.fill_32()?;
-            if row == h {
-                row = 1;
-            }
-            // The length prefix and residual together consume at most 32 bits.
-            let mut len = 4 - bits.get_filled_msb(2);
-            if len == 3 && bits.get_filled_msb(1) != 0 {
-                len = 0;
-            }
-            if len == 4 {
-                len += u32::from(bits.read_filled_msb_unary(13));
-            }
-            let diff = if len == 0 {
-                0
-            } else {
-                let raw = bits.get_filled_msb(len as u8) as i32;
-                if raw & (1 << (len - 1)) != 0 {
-                    raw
-                } else {
-                    raw - ((1 << len) - 1)
+    const COLUMNS: usize = 16;
+    let mut columns = vec![0; COLUMNS * h];
+    for start in (0..w).step_by(COLUMNS).rev() {
+        let width = (w - start).min(COLUMNS);
+        let scratch = &mut columns[..width * h];
+        scratch.fill(0);
+        let result = scratch.rchunks_exact_mut(h).try_for_each(|column| {
+            for parity in 0..2 {
+                for sample in column[parity..].iter_mut().step_by(2) {
+                    bits.fill_32()?;
+                    let (consumed, diff) = ARW1_SHORT[bits.peek_filled_msb(8) as usize];
+                    if consumed == 0 {
+                        pred += arw1_long_difference(&mut bits);
+                    } else {
+                        bits.skip_filled_msb(consumed);
+                        pred += i32::from(diff);
+                    }
+                    if !(0..4096).contains(&pred) {
+                        return Err(decoder_error("Error decompressing"));
+                    }
+                    *sample = pred as u16;
                 }
-            };
-            pred += diff;
-            if !(0..4096).contains(&pred) {
-                return Err(decoder_error("Error decompressing"));
             }
-            samples[row * stride + col] = pred as u16;
-            row += 2;
+            Ok(())
+        });
+        // Publish the samples decoded before an error as on the direct path.
+        for (y, row) in samples.chunks_exact_mut(stride).enumerate() {
+            for (pixel, column) in row[start..start + width]
+                .iter_mut()
+                .zip(scratch.chunks_exact(h))
+            {
+                *pixel = column[y];
+            }
         }
+        result?;
     }
     Ok(())
+}
+
+// Resolve prefixes and residuals contained in the next eight stream bits.
+const ARW1_SHORT: [(u8, i8); 256] = {
+    let mut table = [(0, 0); 256];
+    let mut prefix = 0;
+    while prefix < table.len() {
+        let (code, len) = match prefix >> 5 {
+            1 => (3, 4),
+            2 => (3, 3),
+            3 => (3, 0),
+            4 | 5 => (2, 2),
+            6 | 7 => (2, 1),
+            _ => (0, 0),
+        };
+        if code != 0 {
+            let raw = (prefix >> (8 - code - len)) as i32 & ((1 << len) - 1);
+            table[prefix] = (code + len, arw1_extend(raw, len) as i8);
+        }
+        prefix += 1;
+    }
+    table
+};
+
+#[inline]
+fn arw1_long_difference(bits: &mut BitPump<'_>) -> i32 {
+    bits.skip_filled_msb(2);
+    let len = 4 + bits.read_filled_msb_unary(13);
+    arw1_extend(bits.get_filled_msb(len) as i32, len)
+}
+
+const fn arw1_extend(raw: i32, len: u8) -> i32 {
+    let limit = 1 << len;
+    raw - if raw * 2 < limit { limit - 1 } else { 0 }
 }
 
 fn arw2(image: &mut RawImage, input: &[u8], lookup: Option<&TableLookup>) -> Result<()> {
@@ -725,8 +762,8 @@ fn decode_ljpeg(state: &mut DecoderState, file: Buffer<'_>, raw: &TiffIfd<'_>) -
     if workers == 1 {
         decode_tiles(image, &tiles)?;
     } else {
-        // The shared JPEG decoder takes an exclusive RawImage. Give each
-        // worker one reusable tile row and a disjoint destination band.
+        let layout = ljpeg::JpegLayout::from(&*image);
+        let cpp = image.cpp();
         let tile_rows_per_worker = (ny as usize).div_ceil(workers);
         let stride = image.pitch() / size_of::<u16>();
         let band_len = stride * th as usize;
@@ -740,15 +777,30 @@ fn decode_ljpeg(state: &mut DecoderState, file: Buffer<'_>, raw: &TiffIfd<'_>) -
                 )
                 .map(|(tile_rows, dest)| {
                     scope.spawn(move || {
-                        let mut band = RawImage::new(RawImageType::U16);
-                        band.dimensions = Point::new(w as i32, th as i32);
-                        band.create_data()?;
                         for (tiles, dest) in tile_rows
                             .chunks(tiles_per_row)
                             .zip(dest.chunks_mut(band_len))
                         {
-                            decode_tiles(&mut band, tiles)?;
-                            dest.copy_from_slice(band.u16_storage_mut()?);
+                            for (column, &data) in tiles.iter().enumerate() {
+                                let first = column * tw as usize * cpp;
+                                let end = first + tw as usize * cpp;
+                                let mut rows: Vec<_> = dest
+                                    .chunks_exact_mut(stride)
+                                    .map(|row| &mut row[first..end])
+                                    .collect();
+                                if let Err(error) = ljpeg::decode_tile_rows(
+                                    ByteStream::new(data, Endianness::Little),
+                                    layout,
+                                    tile_size,
+                                    tile_size,
+                                    false,
+                                    &mut rows,
+                                ) {
+                                    // A failed band was never copied into the image.
+                                    dest.fill(0);
+                                    return Err(tile_error(&error.message));
+                                }
+                            }
                         }
                         Ok(())
                     })

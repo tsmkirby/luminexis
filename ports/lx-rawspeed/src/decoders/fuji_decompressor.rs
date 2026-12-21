@@ -102,7 +102,7 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
     }
     let params = Params::new(h)?;
     // The strip width is a multiple of both CFA periods, so every strip uses
-    // the same sample map. Defer the output commit until all strips succeed.
+    // the same sample map.
     let map = (0..6)
         .map(|y| {
             (0..h.block_size)
@@ -123,51 +123,52 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
-    let strip_width = |block| h.block_size.min(width - block * h.block_size);
-    let decode_batch = |first, batch: &[&[u8]]| {
-        batch
-            .iter()
-            .enumerate()
-            .map(|(i, data)| {
-                let bw = strip_width(first + i);
-                let mut output = vec![0; bw * height];
-                decode_strip(h, &params, data, &mut output, bw, &map)?;
-                Ok(output)
-            })
-            .collect::<Result<Vec<_>>>()
+    let stride = image.pitch() / size_of::<u16>();
+    let pixels = image.u16_storage_mut()?;
+    let mut jobs: Vec<_> = strips
+        .into_iter()
+        .map(|data| (data, Vec::with_capacity(height)))
+        .collect();
+    for row in pixels.chunks_exact_mut(stride) {
+        for ((_, rows), strip_row) in jobs.iter_mut().zip(row[..width].chunks_mut(h.block_size)) {
+            rows.push(strip_row);
+        }
+    }
+    let decode_batch = |batch: &mut [(&[u8], Vec<&mut [u16]>)]| {
+        for (data, rows) in batch {
+            decode_strip(h, &params, data, rows, &map)?;
+        }
+        Ok::<_, Error>(())
     };
-    let workers = crate::decoders::worker_count(strips.len());
-    let decoded = if workers == 1 {
-        decode_batch(0, &strips)?
+    let workers = crate::decoders::worker_count(jobs.len());
+    let result = if workers == 1 {
+        decode_batch(&mut jobs)
     } else {
         std::thread::scope(|scope| {
-            let base = strips.len() / workers;
-            let extra = strips.len() % workers;
+            let base = jobs.len() / workers;
+            let extra = jobs.len() % workers;
+            let mut remaining = &mut jobs[..];
             let handles: Vec<_> = (0..workers)
                 .map(|worker| {
                     // OpenMP's static schedule gives the first workers one
                     // extra strip and keeps the contiguous ranges ordered.
-                    let start = worker * base + worker.min(extra);
-                    let end = start + base + usize::from(worker < extra);
-                    let batch = &strips[start..end];
-                    scope.spawn(move || decode_batch(start, batch))
+                    let batch = remaining
+                        .split_off_mut(..base + usize::from(worker < extra))
+                        .unwrap();
+                    scope.spawn(move || decode_batch(batch))
                 })
                 .collect();
-            let mut decoded = Vec::with_capacity(strips.len());
             for handle in handles {
-                decoded.extend(handle.join().unwrap()?);
+                handle.join().unwrap()?;
             }
-            Ok::<_, Error>(decoded)
-        })?
+            Ok(())
+        })
     };
-    for y in 0..height {
-        let row = image.u16_row_mut(y, false)?;
-        for (block, (dst, strip)) in row.chunks_mut(h.block_size).zip(&decoded).enumerate() {
-            let bw = strip_width(block);
-            dst.copy_from_slice(&strip[y * bw..(y + 1) * bw]);
-        }
+    if result.is_err() {
+        // Compressed RAF starts with a fresh image. Restore it if a strip fails.
+        pixels.fill(0);
     }
-    Ok(())
+    result
 }
 
 struct Params {
@@ -276,11 +277,11 @@ impl<'a> Block<'a> {
         mut interp: i32,
         g: &mut [Pair; 41],
     ) -> Result<i32> {
-        let i = grad.unsigned_abs() as usize;
+        let state = &mut g[grad.unsigned_abs() as usize];
         let n = pump.read_msb_unary()?;
         let (cb, delta) = if n < p.max_bits - p.raw_bits as i32 - 1 {
-            let a = g[i].a.max(1) as u32;
-            let bb = g[i].b.max(1) as u32;
+            let a = state.a.max(1) as u32;
+            let bb = state.b.max(1) as u32;
             let mut bits = (bb.leading_zeros() as i32 - a.leading_zeros() as i32).max(0);
             if bb.checked_shl(bits as u32).unwrap_or(u32::MAX) < a {
                 bits += 1;
@@ -289,21 +290,17 @@ impl<'a> Block<'a> {
         } else {
             (p.raw_bits as u8, 1)
         };
-        let code = if cb == 0 { 0 } else { pump.get(cb)? as i32 } + delta;
+        let code = if cb == 0 { 0 } else { pump.get_msb(cb)? as i32 } + delta;
         if code >= p.total {
             return Err(bad("fuji_decode_sample"));
         }
-        let code = if code & 1 != 0 {
-            -1 - code / 2
-        } else {
-            code / 2
-        };
-        g[i].a += code.abs();
-        if g[i].b == 0x40 {
-            g[i].a >>= 1;
-            g[i].b >>= 1;
+        let code = (code >> 1) ^ -(code & 1);
+        state.a += code.abs();
+        if state.b == 0x40 {
+            state.a >>= 1;
+            state.b >>= 1;
         }
-        g[i].b += 1;
+        state.b += 1;
         interp += if grad < 0 { -code } else { code };
         if interp < 0 {
             interp += p.total
@@ -347,13 +344,12 @@ fn decode_strip(
     h: Header,
     p: &Params,
     data: &[u8],
-    out: &mut [u16],
-    width: usize,
+    out: &mut [&mut [u16]],
     map: &[Vec<usize>],
 ) -> Result<()> {
     let mut b = Block::new(p, data)?;
     b.zero();
-    for (line, group) in out.chunks_exact_mut(6 * width).enumerate() {
+    for (line, group) in out.chunks_exact_mut(6).enumerate() {
         let mut counters = [0usize; 3];
         for row in 0..6 {
             let colors = if row % 2 == 0 {
@@ -373,42 +369,34 @@ fn decode_strip(
                 channels[comp] = base + counters[k];
                 counters[k] += 1;
             }
-            let mut pos = [[0usize; 2]; 2];
+            // For X-Trans, the even samples omitted from the bitstream repeat
+            // every two columns. The masks index the two components per row.
+            const INTERPOLATED: [[u8; 2]; 6] = [[1, 1], [2, 2], [3, 2], [0, 2], [0, 1], [3, 1]];
+            let interp_mask = if h.kind == 16 {
+                INTERPOLATED[row]
+            } else {
+                [0; 2]
+            };
+            let grad_bank = row % 3;
             let half = p.line_width / 2;
             for i in 0..half + 4 {
                 if i < half {
-                    for comp in 0..2 {
-                        let c = channels[comp];
-                        let col = pos[comp][0];
-                        let use_interp = h.kind == 16
-                            && ((comp == 0
-                                && (row == 0
-                                    || (row == 2 && i % 2 == 0)
-                                    || (row == 4 && i % 2 != 0)
-                                    || row == 5))
-                                || (comp == 1
-                                    && (row == 1
-                                        || row == 2
-                                        || (row == 3 && i % 2 != 0)
-                                        || (row == 5 && i % 2 == 0))));
-                        let (g, iv) = b.even_interp(c, col);
-                        let s = if use_interp {
+                    for (comp, c) in channels.into_iter().enumerate() {
+                        let (g, iv) = b.even_interp(c, i);
+                        let s = if interp_mask[i & 1] & (1 << comp) != 0 {
                             iv
                         } else {
-                            Block::sample(p, &mut b.pump, g, iv, &mut b.ge[row % 3])?
+                            Block::sample(p, &mut b.pump, g, iv, &mut b.ge[grad_bank])?
                         };
-                        b.set(c, 1 + 2 * col, s);
-                        pos[comp][0] += 1;
+                        b.set(c, 1 + 2 * i, s);
                     }
                 }
                 if i >= 4 {
-                    for comp in 0..2 {
-                        let c = channels[comp];
-                        let col = pos[comp][1];
+                    let col = i - 4;
+                    for c in channels {
                         let (g, iv) = b.odd_interp(c, col);
-                        let s = Block::sample(p, &mut b.pump, g, iv, &mut b.go[row % 3])?;
+                        let s = Block::sample(p, &mut b.pump, g, iv, &mut b.go[grad_bank])?;
                         b.set(c, 2 + 2 * col, s);
-                        pos[comp][1] += 1;
                     }
                 }
             }
@@ -428,7 +416,7 @@ fn decode_strip(
                 }
             }
         }
-        for (row, indices) in group.chunks_exact_mut(width).zip(map) {
+        for (row, indices) in group.iter_mut().zip(map) {
             for (sample, &index) in row.iter_mut().zip(indices) {
                 *sample = b.lines[index];
             }
@@ -436,7 +424,8 @@ fn decode_strip(
         if line + 1 < h.total_lines {
             for (start, count) in [(0, 5), (5, 8), (13, 5)] {
                 let w = p.line_width + 2;
-                b.lines.copy_within((start + count - 2) * w..(start + count) * w, start * w);
+                b.lines
+                    .copy_within((start + count - 2) * w..(start + count) * w, start * w);
             }
             let w = p.line_width + 2;
             for r in [2, 7, 15] {

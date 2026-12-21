@@ -42,8 +42,8 @@ pub(super) fn apply(
                 defects(image, data.substream(offset, len)?)?;
                 defects_seen = true;
             }
-            0x40b => flat_field(image, data.substream(offset, len)?, 4)?,
-            0x410 => flat_field(image, data.substream(offset, len)?, 2)?,
+            0x40b => flat_field::<4>(image, data.substream(offset, len)?)?,
+            0x410 => flat_field::<2>(image, data.substream(offset, len)?)?,
             0x431 => {
                 if quadrants_seen {
                     return Err(decoder_error(
@@ -96,21 +96,46 @@ fn quadrants(
 
     let width = image.dimensions.x as usize;
     let height = image.dimensions.y as usize;
-    for (qy, ys) in [0..split_row, split_row..height].into_iter().enumerate() {
-        for (qx, xs) in [0..split_col, split_col..width].into_iter().enumerate() {
-            let curve = Spline::new(&points[2 * qy + qx])?.curve_u16();
-            for y in ys.clone() {
-                for pixel in &mut image.u16_row_mut(y, false)?[xs.clone()] {
-                    let diff = u32::from(*pixel).min(black) as u16;
-                    *pixel = curve[usize::from(*pixel - diff)].wrapping_add(diff);
+    let mut curves = Vec::with_capacity(4);
+    for points in &points {
+        let curve = Spline::new(points)?.curve_u16();
+        curves.push(
+            (0..=u16::MAX)
+                .map(|sample| {
+                    let diff = u32::from(sample).min(black) as u16;
+                    curve[usize::from(sample - diff)].wrapping_add(diff)
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let stride = image.pitch() / size_of::<u16>();
+    let pixels = image.u16_storage_mut()?;
+    let remap = |start: usize, band: &mut [u16]| {
+        for (y, row) in band.chunks_exact_mut(stride).enumerate() {
+            let top = 2 * usize::from(start + y >= split_row);
+            let (left, right) = row[..width].split_at_mut(split_col);
+            for (segment, curve) in [(left, &curves[top]), (right, &curves[top + 1])] {
+                for pixel in segment {
+                    *pixel = curve[usize::from(*pixel)];
                 }
             }
         }
+    };
+    let workers = crate::decoders::worker_count(height);
+    if workers == 1 {
+        remap(0, pixels);
+    } else {
+        let rows_per_worker = height.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (batch, band) in pixels.chunks_mut(rows_per_worker * stride).enumerate() {
+                scope.spawn(move || remap(batch * rows_per_worker, band));
+            }
+        });
     }
     Ok(())
 }
 
-fn flat_field(image: &mut RawImage, mut data: ByteStream<'_>, channels: usize) -> Result<()> {
+fn flat_field<const CHANNELS: usize>(image: &mut RawImage, mut data: ByteStream<'_>) -> Result<()> {
     let mut head = [0i32; 8];
     for item in &mut head {
         *item = i32::from(data.get::<u16>()?);
@@ -126,7 +151,7 @@ fn flat_field(image: &mut RawImage, mut data: ByteStream<'_>, channels: usize) -
     let cfa = image.cfa.clone();
     for y in 0..high {
         for node in &mut grid {
-            for c in (0..channels).step_by(2) {
+            for c in (0..CHANNELS).step_by(2) {
                 let gain = f32::from(data.get::<u16>()?) / 32768.0;
                 if y == 0 {
                     node[c] = gain;
@@ -144,16 +169,21 @@ fn flat_field(image: &mut RawImage, mut data: ByteStream<'_>, channels: usize) -
             let pixels = image.u16_row_mut(row as usize, false)?;
             for x in 1..wide {
                 let mut gain = [0.0f32; 4];
-                for c in (0..channels).step_by(2) {
+                for c in (0..CHANNELS).step_by(2) {
                     gain[c] = grid[x - 1][c];
                     gain[c + 1] = (grid[x][c] - gain[c]) / step_x as f32;
                 }
                 let end_x = left + x as i32 * step_x;
                 let max_x = end_x.min(dimensions.x).min(left + width - step_x);
-                for col in end_x - step_x..max_x {
+                let start_x = end_x - step_x;
+                if start_x >= max_x {
+                    continue;
+                }
+                let segment = &mut pixels[start_x as usize..max_x as usize];
+                for (i, pixel) in segment.iter_mut().enumerate() {
                     // The vendored chroma correction passes row as the CFA x coordinate.
-                    let c = if channels == 4 {
-                        cfa.color_at(row, col)? as usize
+                    let c = if CHANNELS == 4 {
+                        cfa.color_at(row, start_x + i as i32)? as usize
                     } else {
                         0
                     };
@@ -161,16 +191,15 @@ fn flat_field(image: &mut RawImage, mut data: ByteStream<'_>, channels: usize) -
                         let factor = gain
                             .get(c)
                             .ok_or_else(|| decoder_error("Invalid chroma CFA color"))?;
-                        let pixel = &mut pixels[col as usize];
                         *pixel = (f32::from(*pixel) * factor) as u16;
                     }
-                    for c in (0..channels).step_by(2) {
+                    for c in (0..CHANNELS).step_by(2) {
                         gain[c] += gain[c + 1];
                     }
                 }
             }
             for node in &mut grid {
-                for c in (0..channels).step_by(2) {
+                for c in (0..CHANNELS).step_by(2) {
                     node[c] += node[c + 1];
                 }
             }

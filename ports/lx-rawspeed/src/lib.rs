@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Rust port of the RawSpeed sources vendored by darktable 5.6.2.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod adt;
 pub mod bitstreams;

@@ -236,10 +236,37 @@ pub(super) fn decode_v2(image: &mut RawImage, input: Buffer<'_>, bits: u32) -> R
                     .zip(base.chunks_exact(4))
                     .zip(lengths)
                 {
-                    for (pixel, base) in dest.iter_mut().zip(reference) {
-                        let diff = signed(&mut pump, length)?;
-                        let value = i32::from(base[lane]) + diff * scale + line.scale;
-                        pixel[lane] = value.clamp(0, max_value) as u16;
+                    if length == 0 {
+                        for (pixel, base) in dest.iter_mut().zip(reference) {
+                            pixel[lane] =
+                                (i32::from(base[lane]) + line.scale).clamp(0, max_value) as u16;
+                        }
+                    } else if length <= 16 {
+                        let shift = 32 - length;
+                        for (out, bases) in dest
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(reference.as_chunks::<2>().0)
+                        {
+                            pump.fill(2 * length)?;
+                            let (first, second) = pump.get_filled_msb_pair(length, length);
+                            let a = ((first << shift) as i32) >> shift;
+                            let b = ((second << shift) as i32) >> shift;
+                            out[0][lane] = (i32::from(bases[0][lane]) + a * scale + line.scale)
+                                .clamp(0, max_value)
+                                as u16;
+                            out[1][lane] = (i32::from(bases[1][lane]) + b * scale + line.scale)
+                                .clamp(0, max_value)
+                                as u16;
+                        }
+                    } else {
+                        for (pixel, base) in dest.iter_mut().zip(reference) {
+                            let diff = signed(&mut pump, length)?;
+                            pixel[lane] = (i32::from(base[lane]) + diff * scale + line.scale)
+                                .clamp(0, max_value)
+                                as u16;
+                        }
                     }
                 }
             }
@@ -295,25 +322,36 @@ impl V2Line {
         }
         let slide = [-4, -2, -2, 0, 0, 2, 4][self.motion];
         let average = matches!(self.motion, 2 | 4);
+        // Both samples of an output pair reference the same column, on
+        // different preceding rows. Row parity selects their order.
+        let start = col + slide + 1 - (row & 1);
+        let count = 15 + 2 * i32::from(average);
+        if start < 0 || start + count > width {
+            return Err(decoder_error(
+                "Samsung V2 motion references a pixel outside the row",
+            ));
+        }
+        let previous = |distance| {
+            let offset = (row - distance) as usize * stride + start as usize;
+            &out[offset..offset + count as usize]
+        };
+        let before = previous(1);
+        let above = previous(2);
+        let (even, odd) = if row & 1 == 0 {
+            (before, above)
+        } else {
+            (above, before)
+        };
         let mut base = [0; 16];
-        for (i, value) in (0i32..).zip(&mut base) {
-            let mut ref_col = col + i + slide;
-            let ref_row = if (row + i) & 1 != 0 {
-                row - 2
+        for (i, pair) in base.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let x = 2 * i;
+            *pair = if average {
+                [
+                    (u32::from(even[x]) + u32::from(even[x + 2])).div_ceil(2) as u16,
+                    (u32::from(odd[x]) + u32::from(odd[x + 2])).div_ceil(2) as u16,
+                ]
             } else {
-                ref_col += if i & 1 != 0 { -1 } else { 1 };
-                row - 1
-            };
-            if ref_col < 0 || ref_col + 2 * i32::from(average) >= width {
-                return Err(decoder_error(
-                    "Samsung V2 motion references a pixel outside the row",
-                ));
-            }
-            let index = ref_row as usize * stride + ref_col as usize;
-            *value = if average {
-                (u32::from(out[index]) + u32::from(out[index + 2])).div_ceil(2) as u16
-            } else {
-                out[index]
+                [even[x], odd[x]]
             };
         }
         Ok(base)

@@ -239,7 +239,7 @@ impl PrefixDecoder {
                 Search::Lookup(levels)
             }
         };
-        let lut = use_lut.then(|| Self::build_lut(&code, mode));
+        let lut = use_lut.then(|| Self::build_lut::<LUT_BITS, LUT_SIZE>(&code, mode));
         Ok(Self {
             code,
             mode,
@@ -257,15 +257,18 @@ impl PrefixDecoder {
         Self::new(code, mode, Backend::Lookup, true)
     }
 
-    fn build_lut(code: &PrefixCode, mode: DecodeMode) -> Box<[i32; LUT_SIZE]> {
+    fn build_lut<const WIDTH: u8, const SIZE: usize>(
+        code: &PrefixCode,
+        mode: DecodeMode,
+    ) -> Box<[i32; SIZE]> {
         // Zero marks a miss. A hit packs a nonzero length, a flag indicating
         // a fully resolved payload, and a signed value in one 32-bit entry.
-        let mut lut = Box::new([0; LUT_SIZE]);
+        let mut lut = Box::new([0; SIZE]);
         for &(symbol, value) in &code.entries {
-            if symbol.len > LUT_BITS {
+            if symbol.len > WIDTH {
                 break;
             }
-            let suffix = LUT_BITS - symbol.len;
+            let suffix = WIDTH - symbol.len;
             let first = (symbol.bits << suffix) as usize;
             for offset in 0..(1 << suffix) {
                 let (bits, flags, decoded) = match mode {
@@ -296,23 +299,36 @@ impl PrefixDecoder {
 
     #[inline(always)]
     pub(crate) fn decode_msb(&self, pump: &mut BitPump<'_>) -> Result<i32> {
-        pump.fill_32()?;
         if let Some(lut) = &self.lut {
-            let entry = lut[pump.peek_filled_msb(LUT_BITS) as usize];
-            // Exactly one skip for a fully resolved symbol, including the
-            // residual bits when they fit in the lookup window.
-            pump.skip_filled_msb((entry & LUT_LENGTH_MASK) as u8);
-            let value = entry >> LUT_VALUE_SHIFT;
-            if entry & LUT_RESOLVED != 0 {
-                return Ok(value);
-            }
-            if entry != 0 {
-                let len = value as u8;
-                return Ok(extend(pump.get_filled_msb(len), len));
-            }
-            return self.decode_fallback(pump, LUT_BITS);
+            return self.decode_msb_lut::<LUT_BITS>(pump, &lut[..]);
         }
+        pump.fill_32()?;
         self.decode_fallback(pump, 0)
+    }
+
+    pub(crate) fn difference_lut<const WIDTH: u8, const SIZE: usize>(&self) -> Box<[i32; SIZE]> {
+        debug_assert!(matches!(self.mode, DecodeMode::Difference { .. }));
+        Self::build_lut::<WIDTH, SIZE>(&self.code, self.mode)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_msb_lut<const WIDTH: u8>(
+        &self,
+        pump: &mut BitPump<'_>,
+        lut: &[i32],
+    ) -> Result<i32> {
+        pump.fill_32()?;
+        let entry = lut[pump.peek_filled_msb(WIDTH) as usize];
+        // A resolved symbol consumes its prefix and residual in one skip.
+        pump.skip_filled_msb((entry & LUT_LENGTH_MASK) as u8);
+        let value = entry >> LUT_VALUE_SHIFT;
+        if entry & LUT_RESOLVED != 0 {
+            return Ok(value);
+        }
+        if entry != 0 {
+            return Ok(extend(pump.get_filled_msb(value as u8), value as u8));
+        }
+        self.decode_fallback(pump, WIDTH)
     }
 
     #[inline(never)]
