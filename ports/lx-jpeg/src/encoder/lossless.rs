@@ -127,7 +127,7 @@ pub fn encode_lossless<T: Copy + Into<u16>>(
         for x in 0..width {
             for (component, &channel) in components.iter().zip(&order) {
                 let (_, bits) = difference(x, y, channel, first);
-                frequencies[component.huffman][usize::from(bits)] += 1;
+                frequencies[component.huffman[0]][usize::from(bits)] += 1;
             }
         }
     }
@@ -164,7 +164,7 @@ pub fn encode_lossless<T: Copy + Into<u16>>(
         for x in 0..width {
             for (component, &channel) in components.iter().zip(&order) {
                 let (value, bits) = difference(x, y, channel, first);
-                let (word, length) = codes[component.huffman][usize::from(bits)];
+                let (word, length) = codes[component.huffman[0]][usize::from(bits)];
                 if bits == 16 {
                     // The modulo-65536 difference 32768 has no additional bits.
                     writer.put(u32::from(word), length);

@@ -5,7 +5,8 @@ mod huffman;
 pub(super) mod lossless;
 pub(super) mod transcode;
 mod progressive;
-mod samples;
+pub(crate) mod samples;
+pub(super) mod scanlines;
 
 use crate::{marker::ZIGZAG, Block, ColorSpace, DctMethod, Error, ErrorKind, QuantizationTable};
 
@@ -132,6 +133,65 @@ impl Default for EncodeOptions<'_> {
     }
 }
 
+/// A JPEG Huffman codebook in DHT order. Counts describe lengths 1 through 16.
+#[derive(Clone, Copy, Debug)]
+pub struct HuffmanTable<'a> {
+    pub counts: [u8; 16],
+    pub symbols: &'a [u8],
+}
+
+/// Huffman table overrides and selectors for DCT compression.
+///
+/// Slots 0 and 1 supply the standard luminance and chrominance tables by
+/// default. Selectors are [DC, AC] pairs in JPEG component order. Optimized
+/// sequential and progressive scans generate codebooks in the selected slots.
+#[derive(Clone, Debug, Default)]
+pub struct HuffmanTables<'a> {
+    pub dc: [Option<HuffmanTable<'a>>; 4],
+    pub ac: [Option<HuffmanTable<'a>>; 4],
+    pub selectors: Option<[[u8; 2]; 4]>,
+}
+
+impl HuffmanTables<'_> {
+    /// Compress tightly packed 8-bit input with these Huffman settings.
+    /// With `abbreviated`, reusable tables go in the companion tables stream.
+    pub fn encode(
+        &self, pixels: &[u8], width: usize, height: usize, input: ColorSpace,
+        options: &EncodeOptions<'_>, abbreviated: bool,
+    ) -> Result<Vec<u8>, Error> {
+        encode_dct(Source::Packed8(pixels), width, height, input, options, abbreviated, self)
+    }
+
+    /// Compress tightly packed 12-bit input with these Huffman settings.
+    pub fn encode_12(
+        &self, pixels: &[u16], width: usize, height: usize, input: ColorSpace,
+        options: &EncodeOptions<'_>, abbreviated: bool,
+    ) -> Result<Vec<u8>, Error> {
+        encode_dct(Source::Packed12(pixels), width, height, input, options, abbreviated, self)
+    }
+
+    /// Emit the quantization and configured Huffman tables for abbreviated DCT streams.
+    pub fn encode_tables(&self, options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+        let mut output = Stream(vec![0xff, 0xd8]);
+        for (index, table) in configured_quantization_tables(options).iter().enumerate() {
+            if let Some(table) = table {
+                validate_quantization_table(table)?;
+                output.quantization_table(table, index);
+            }
+        }
+        if options.arithmetic.is_none() {
+            for index in 0..8 {
+                let configured = if index % 2 == 0 { &self.dc } else { &self.ac };
+                if index < 4 || configured[index / 2].is_some() {
+                    huffman::Table::configured(self, index)?.write(&mut output, index);
+                }
+            }
+        }
+        output.0.extend_from_slice(&[0xff, 0xd9]);
+        Ok(output.0)
+    }
+}
+
 /// Convert IJG quality to a linear quantization scale percentage.
 pub fn quality_scale(quality: i32) -> i32 {
     let quality = quality.clamp(1, 100);
@@ -170,7 +230,7 @@ pub fn encode(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed8(pixels), width, height, input, options, false)
+    HuffmanTables::default().encode(pixels, width, height, input, options, false)
 }
 
 /// Encode tightly packed 12-bit samples, each in the range 0 through 4095.
@@ -181,27 +241,14 @@ pub fn encode_12(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed12(pixels), width, height, input, options, false)
+    HuffmanTables::default().encode_12(pixels, width, height, input, options, false)
 }
 
 /// Write the quantization tables and, for Huffman coding, the standard
 /// Huffman tables in a JPEG tables-only stream. The tables match the image
 /// streams from the same options, including any quantization overrides.
 pub fn encode_tables(options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
-    let mut output = Stream(vec![0xff, 0xd8]);
-    for (index, table) in configured_quantization_tables(options).iter().enumerate() {
-        if let Some(table) = table {
-            validate_quantization_table(table)?;
-            output.quantization_table(table, index);
-        }
-    }
-    if options.arithmetic.is_none() {
-        for index in 0..4 {
-            huffman::Table::standard(index).write(&mut output, index);
-        }
-    }
-    output.0.extend_from_slice(&[0xff, 0xd9]);
-    Ok(output.0)
+    HuffmanTables::default().encode_tables(options)
 }
 
 /// Compress packed 8-bit samples with the tables from [encode_tables] omitted.
@@ -214,7 +261,7 @@ pub fn encode_abbreviated(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed8(pixels), width, height, input, options, true)
+    HuffmanTables::default().encode(pixels, width, height, input, options, true)
 }
 
 /// Compress packed 12-bit samples as in [encode_abbreviated].
@@ -225,7 +272,7 @@ pub fn encode_abbreviated_12(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed12(pixels), width, height, input, options, true)
+    HuffmanTables::default().encode_12(pixels, width, height, input, options, true)
 }
 
 /// A downsampled component plane supplied to the raw compressor.
@@ -249,7 +296,7 @@ pub fn encode_raw(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw8(planes), width, height, color, options, false)
+    encode_dct(Source::Raw8(planes), width, height, color, options, false, &HuffmanTables::default())
 }
 
 /// Encode downsampled 12-bit planes, with the layout of [encode_raw].
@@ -260,7 +307,7 @@ pub fn encode_raw_12(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw12(planes), width, height, color, options, false)
+    encode_dct(Source::Raw12(planes), width, height, color, options, false, &HuffmanTables::default())
 }
 
 enum Source<'a> {
@@ -277,6 +324,7 @@ fn encode_dct(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
     abbreviated: bool,
+    huffman: &HuffmanTables<'_>,
 ) -> Result<Vec<u8>, Error> {
     let precision = match pixels {
         Source::Packed8(_) | Source::Raw8(_) => 8,
@@ -303,6 +351,19 @@ fn encode_dct(
         }
     };
     let mut components = components(jpeg, options)?;
+    if let Some(selectors) = huffman.selectors {
+        if options.arithmetic.is_some() {
+            return Err(error(ErrorKind::UnsupportedProcess));
+        }
+        for (component, pair) in components.iter_mut().zip(selectors) {
+            for index in pair {
+                if index > 3 {
+                    return Err(error(ErrorKind::MissingHuffmanTable { index }));
+                }
+            }
+            component.huffman = pair.map(usize::from);
+        }
+    }
     let all = Scan {
         components: &COMPONENT_INDICES[..components.len()],
         start: 0,
@@ -379,6 +440,7 @@ fn encode_dct(
         script,
         options,
         abbreviated,
+        huffman,
     )
 }
 
@@ -395,6 +457,7 @@ fn write_dct(
     script: &[Scan<'_>],
     options: &EncodeOptions<'_>,
     abbreviated: bool,
+    huffman: &HuffmanTables<'_>,
 ) -> Result<Vec<u8>, Error> {
     let progressive = script[0].start != 0 || script[0].end != 63;
     let max_h = components.iter().map(|c| c.h).max().unwrap();
@@ -424,7 +487,10 @@ fn write_dct(
         #[cfg(feature = "stage-profile")]
         let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
         if precision == 12 {
-            huffman::sequential::<14>(&mut output, components, geometry, script, true, abbreviated)?;
+            let optimize = options.optimize_huffman || huffman::Table::uses_standard(huffman);
+            huffman::sequential::<14>(
+                &mut output, components, geometry, script, optimize, huffman, abbreviated,
+            )?;
         } else {
             huffman::sequential::<10>(
                 &mut output,
@@ -432,6 +498,7 @@ fn write_dct(
                 geometry,
                 script,
                 options.optimize_huffman,
+                huffman,
                 abbreviated,
             )?;
         }
@@ -607,7 +674,7 @@ struct Component {
     h: usize,
     v: usize,
     quant: usize,
-    huffman: usize,
+    huffman: [usize; 2],
     width: usize,
     height: usize,
     blocks: Vec<Block>,
@@ -642,7 +709,7 @@ fn components(color: ColorSpace, options: &EncodeOptions<'_>) -> Result<Vec<Comp
             quant: options
                 .quantization_selectors
                 .map_or(huffman, |selectors| usize::from(selectors[i])),
-            huffman,
+            huffman: [huffman; 2],
             width: 0,
             height: 0,
             blocks: Vec::new(),
@@ -891,7 +958,8 @@ impl Stream {
             width,
             height,
             precision,
-            if sof == 0xc0 && (wide || precision != 8) {
+            if sof == 0xc0 && (wide || precision != 8
+                || components.iter().any(|component| component.huffman.iter().any(|&index| index > 1))) {
                 0xc1
             } else {
                 sof
@@ -915,7 +983,7 @@ impl Stream {
     }
 }
 
-fn validate_image(width: usize, height: usize, options: &EncodeOptions<'_>) -> Result<(), Error> {
+pub(crate) fn validate_dimensions(width: usize, height: usize) -> Result<(), Error> {
     if width == 0 || height == 0 {
         return Err(error(ErrorKind::EmptyImage));
     }
@@ -924,6 +992,11 @@ fn validate_image(width: usize, height: usize, options: &EncodeOptions<'_>) -> R
             maximum: MAX_DIMENSION,
         }));
     }
+    Ok(())
+}
+
+fn validate_image(width: usize, height: usize, options: &EncodeOptions<'_>) -> Result<(), Error> {
+    validate_dimensions(width, height)?;
     if options
         .markers
         .iter()

@@ -29,6 +29,7 @@ pub(crate) struct Conversion {
     operation: Operation,
     order: [usize; 4],
     maximum: u16,
+    opaque: u16,
     #[cfg(target_arch = "x86_64")]
     simd_rgb: Option<RgbRow>,
 }
@@ -50,7 +51,6 @@ impl Conversion {
         options: DecodeOptions,
         precision: u8,
     ) -> Result<Self> {
-        use ColorSpace as Out;
         use Encoded as In;
         let encoded = match image.components.as_slice() {
             [_] => In::Gray,
@@ -65,13 +65,29 @@ impl Conversion {
             [_, _, _, _] => In::Ycck,
             _ => In::Unknown,
         };
+        Self::configure(encoded, image.components.len(), image.lossless, options, precision)
+    }
+
+    pub(crate) fn for_yuv(grayscale: bool, layout: ColorSpace) -> Result<Self> {
+        let encoded = if grayscale { Encoded::Gray } else { Encoded::YCbCr };
+        Self::configure(encoded, if grayscale { 1 } else { 3 }, false, DecodeOptions {
+            color_space: layout,
+            ..DecodeOptions::default()
+        }, 8)
+    }
+
+    fn configure(
+        encoded: Encoded, count: usize, lossless: bool, options: DecodeOptions, precision: u8,
+    ) -> Result<Self> {
+        use ColorSpace as Out;
+        use Encoded as In;
         let output = match (options.color_space, encoded) {
             (Out::Default, In::Gray) => Out::Gray,
             (Out::Default, In::Rgb | In::YCbCr) => Out::Rgb,
             (Out::Default, In::Cmyk | In::Ycck) => Out::Cmyk,
             (other, _) => other,
         };
-        if image.lossless {
+        if lossless {
             let unconverted = matches!(
                 (output, encoded),
                 (Out::Gray, In::Gray)
@@ -91,7 +107,6 @@ impl Conversion {
             (Out::Ycck, In::Ycck) | (Out::Cmyk, In::Cmyk) => (Operation::Copy, 4, 4),
             (Out::Cmyk, In::Ycck) => (Operation::YcckToCmyk, 4, 4),
             (Out::Default | Out::Unknown, In::Unknown) => {
-                let count = image.components.len();
                 (Operation::Copy, count, count)
             }
             (Out::Rgb565, input @ (In::Gray | In::Rgb | In::YCbCr)) => (
@@ -121,6 +136,13 @@ impl Conversion {
             output,
             order: output.rgb_layout().map_or([0, 1, 2, 3], |(order, _)| order),
             maximum: (u32::from(u16::MAX) >> (16 - precision)) as u16,
+            // The reference fills the extra channel with the sample type's
+            // maximum, including predictive streams below that type's precision.
+            opaque: match precision {
+                0..=8 => 255,
+                9..=12 => 4095,
+                _ => u16::MAX,
+            },
             #[cfg(target_arch = "x86_64")]
             simd_rgb: if precision == 8 && std::arch::is_x86_feature_detected!("avx2") {
                 Some(x86_64::rgb_row_avx2)
@@ -208,7 +230,7 @@ impl Conversion {
             }
             Operation::Rgb565 { .. } => unreachable!(),
         };
-        let channels = [rgb[0], rgb[1], rgb[2], self.maximum];
+        let channels = [rgb[0], rgb[1], rgb[2], self.opaque];
         for (sample, &index) in output.iter_mut().zip(&self.order) {
             sample.write(channels[index]);
         }

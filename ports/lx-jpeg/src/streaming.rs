@@ -21,7 +21,7 @@ pub enum ScanStatus {
 /// Completed scans are available for rendering while later scans arrive.
 /// The decoder retains the compressed input and waits for a scan boundary
 /// before entropy decoding that scan. [Self::with_mcu_suspension] also
-/// exposes output rows while a Huffman DCT scan is arriving.
+/// exposes output rows while a scan is arriving.
 pub struct StreamingDecoder {
     data: Vec<u8>,
     max_input_bytes: usize,
@@ -48,9 +48,9 @@ impl StreamingDecoder {
         }
     }
 
-    /// Enables MCU-granular input suspension for Huffman DCT scans. Use
-    /// [Self::render_available] for output during an active scan. Arithmetic
-    /// and predictive lossless scans continue to advance at scan boundaries.
+    /// Enables MCU-granular input suspension for Huffman and arithmetic
+    /// DCT scans and predictive lossless scans. Use [Self::render_available]
+    /// for output during an active scan.
     pub fn with_mcu_suspension(options: DecodeOptions, max_input_bytes: usize) -> Self {
         Self {
             state: DecodeState::with_mcu_suspension(),
@@ -151,7 +151,20 @@ impl StreamingDecoder {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        if let Some((image, rows, dc)) = self.state.partial_image() {
+        if let Some((image, rows)) = self.state.partial_lossless() {
+            if rows == 0 {
+                return Ok(None);
+            }
+            return crate::pixels::render_lossless_rows(
+                image, self.state.lossless_prefix_planes(rows), self.options, rows,
+            ).map(Some);
+        }
+        if let Some((image, rows, dc, all_rows_ready)) = self.state.partial_image() {
+            if all_rows_ready {
+                return crate::pixels::render_dct(
+                    image, self.options, None, self.state.smoothing(),
+                ).map(Some);
+            }
             return crate::pixels::render_prefix(
                 image,
                 self.options,

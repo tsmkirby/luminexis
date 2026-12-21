@@ -140,8 +140,14 @@ fn mcu_suspension_rolls_back_entropy_until_actual_eof() {
     assert!(decoder.warnings().is_empty());
     assert!(decoder.render_available().unwrap().is_none());
     decoder.finish_input();
-    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::ScanCompleted(1));
-    assert_eq!(decoder.render_available().unwrap().unwrap().samples, expected.unwrap().samples);
+    assert_eq!(
+        decoder.advance_scan().unwrap(),
+        ScanStatus::ScanCompleted(1)
+    );
+    assert_eq!(
+        decoder.render_available().unwrap().unwrap().samples,
+        expected.unwrap().samples
+    );
     assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Complete);
     assert_eq!(decoder.warnings(), expected_warnings);
 }
@@ -158,4 +164,73 @@ fn scanline_overread_records_jpeg_warning() {
     let warning = decoder.warnings()[0];
     assert_eq!(warning.kind, WarningKind::TooManyScanlines);
     assert_eq!(warning.kind.jpeg_code(), 126);
+}
+
+#[test]
+fn arithmetic_and_lossless_suspend_and_complete_at_split_eoi() {
+    use lx_jpeg::{
+        encode_lossless, encode_rgb, ArithmeticConditioning, ColorSpace, EncodeOptions,
+        LosslessSettings, Progression, RestartInterval,
+    };
+    let (width, height) = (19, 49);
+    let rgb: Vec<_> = (0..width * height * 3)
+        .map(|n| (n * 31 + n / 17) as u8)
+        .collect();
+    let arithmetic = encode_rgb(
+        &rgb,
+        width,
+        height,
+        &EncodeOptions {
+            arithmetic: Some(ArithmeticConditioning::default()),
+            progression: Progression::DefaultScript,
+            restart: RestartInterval::Rows(2),
+            ..EncodeOptions::default()
+        },
+    )
+    .unwrap();
+    let lossless = encode_lossless(
+        &rgb,
+        width,
+        height,
+        ColorSpace::Rgb,
+        LosslessSettings {
+            predictor: 7,
+            point_transform: 1,
+            ..LosslessSettings::default()
+        },
+        &EncodeOptions {
+            restart: RestartInterval::Rows(2),
+            ..EncodeOptions::default()
+        },
+    )
+    .unwrap();
+
+    for data in [arithmetic, lossless] {
+        let options = DecodeOptions::default();
+        let (reference, warnings) = decode_with_diagnostics(&data, options);
+        for chunk in [1, 37] {
+            let mut stream = StreamingDecoder::with_mcu_suspension(options, data.len());
+            let mut saw_prefix = false;
+            for bytes in data[..data.len() - 1].chunks(chunk) {
+                stream.push(bytes).unwrap();
+                while matches!(stream.advance_scan().unwrap(), ScanStatus::ScanCompleted(_)) {}
+                assert_eq!(stream.advance_scan().unwrap(), ScanStatus::Suspended);
+                if !saw_prefix {
+                    saw_prefix = stream
+                        .render_available()
+                        .unwrap()
+                        .is_some_and(|image| image.height < height as u32);
+                }
+            }
+            assert!(saw_prefix);
+            stream.push(&data[data.len() - 1..]).unwrap();
+            while matches!(stream.advance_scan().unwrap(), ScanStatus::ScanCompleted(_)) {}
+            assert_eq!(stream.advance_scan().unwrap(), ScanStatus::Complete);
+            assert_eq!(
+                stream.render().unwrap().samples,
+                reference.as_ref().unwrap().samples
+            );
+            assert_eq!(stream.warnings(), warnings);
+        }
+    }
 }

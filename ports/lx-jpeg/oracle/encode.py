@@ -1,5 +1,6 @@
 """Compare complete JPEG files from identical packed samples and options."""
 import argparse
+from itertools import product
 from functools import lru_cache
 import hashlib
 import itertools
@@ -170,8 +171,8 @@ def raw_source(width, height, sampling, precision):
 def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                quality=83, baseline=1, sampling="-", restart=0, optimize=0, dct=0,
                custom_scale=-1, icc_size=0, repeats=1, smoothing=0, pattern="noise",
-               source_path=None, output_dir=ENCODE, rust=RUST, action="encode"):
-    precision = 12 if 20 <= optimize <= 35 or 60 <= optimize <= 75 else optimize // 1000 if optimize >= 1000 else 8
+               source_path=None, output_dir=ENCODE, rust=RUST, action="encode", scanlines=False):
+    precision = 12 if 20 <= optimize <= 35 or 60 <= optimize <= 75 or 100 <= optimize <= 115 else optimize // 1000 if optimize >= 1000 else 8
     raw = source_path or (
         raw_source(width, height, sampling, precision) if 40 <= optimize < 76 else
         source(width, height, CHANNELS[input_color], pattern, precision))
@@ -179,7 +180,7 @@ def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                restart, optimize, dct, custom_scale, icc_size, repeats, smoothing)
     dll_output, rust_output = (output_dir / name for name in ("dll.jpg", "rust.jpg"))
     oracle = invoke(ORACLE, action, raw, dll_output, *options, env=env)
-    rust_action = () if action == "encode" else (action,)
+    rust_action = (("scanlines",) if scanlines else ()) + (() if action == "encode" else (action,))
     port = invoke(rust, *rust_action, raw, rust_output, *options)
     expected, actual = dll_output.read_bytes(), rust_output.read_bytes()
     if actual != expected:
@@ -228,6 +229,8 @@ def main():
     parser.add_argument("--raw-input", action="store_true", help="run the raw component compression matrix")
     parser.add_argument("--sequential-scans", action="store_true", help="run the sequential scan script matrix")
     parser.add_argument("--lossy12", action="store_true", help="run the 12-bit lossy matrix")
+    parser.add_argument("--custom-huffman", action="store_true")
+    parser.add_argument("--scanlines", action="store_true")
     parser.add_argument("--previews", action="store_true", help="encode the RAW previews staged by corpus.py")
     parser.add_argument("--stage-profile", action="store_true", help="time stages in the DLL and Rust benchmark builds")
     args = parser.parse_args()
@@ -255,6 +258,38 @@ def main():
                    rust=rust, output_dir=output_dir)
         return
     count = 0
+    if args.custom_huffman:
+        result_dir = WORK / "custom-huffman"
+        result_dir.mkdir(exist_ok=True)
+        count = 0
+        for precision, mode, action, (color, sampling), restart, dct in product(
+            (8, 12), (0, 1, 2, 3, 10, 11, 12, 13), ("encode", "tables", "abbreviated"),
+            ((1, "11"), (3, "211111"), (3, "221111")), (0, -2), (0, 1, 2),
+        ):
+            comparison(env, width=35, height=27, input_color=1 if color == 1 else 2,
+                       jpeg_color=color, sampling=sampling, restart=restart, dct=dct,
+                       optimize=80 + (20 if precision == 12 else 0) + mode, action=action,
+                       output_dir=result_dir)
+            count += 1
+        print(f"{count} byte-identical custom Huffman JPEGs and tables streams")
+        return
+    if args.scanlines:
+        result_dir = WORK / "encode-scanlines"
+        result_dir.mkdir(exist_ok=True)
+        count = 0
+        dct_modes = (0, 1, 2, 4, 5, 10, 20, 21, 22, 24, 25, 30)
+        for mode, action, (input_color, jpeg_color), restart, icc_size in product(
+            (*dct_modes, 8100, 12701, 16701), ("encode", "abbreviated"),
+            ((1, 1), (2, 2)), (0, -3), (0, 12, 65520),
+        ):
+            if action == "abbreviated" and mode >= 1000:
+                continue
+            comparison(env, width=15, height=19, input_color=input_color, jpeg_color=jpeg_color,
+                       optimize=mode, action=action, restart=restart, icc_size=icc_size,
+                       output_dir=result_dir, scanlines=True)
+            count += 1
+        print(f"{count} byte-identical scanline encodes")
+        return
     cases = matrix()
     if args.abbreviated:
         cases = (

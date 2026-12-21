@@ -130,6 +130,39 @@ pub(crate) fn read_transcode_source(
     })
 }
 
+pub(crate) struct Header<'a> {
+    pub(crate) image: CoefficientImage,
+    pub(crate) arithmetic: bool,
+    pub(crate) scan_start: u8,
+    pub(crate) scan_low: u8,
+    pub(crate) jfif: JfifHeader,
+    pub(crate) markers: Vec<Marker<'a>>,
+    pub(crate) warnings: Vec<crate::Warning>,
+}
+
+pub(crate) fn read_header(data: &[u8]) -> Result<Header<'_>> {
+    let mut input = Input::new(data)?;
+    let mut state = DecodeState {
+        header_only: true,
+        marker_ranges: Some(Vec::new()),
+        ..DecodeState::default()
+    };
+    state.advance_inner(&mut input, usize::MAX, None, None, true)?;
+    let frame = state.frame.expect("header reached SOS");
+    let (scan_start, scan_low) = state.header_scan.expect("header parsed SOS");
+    let markers = state.marker_ranges.expect("header saves markers").into_iter()
+        .map(|(code, range)| Marker { code, payload: &data[range] }).collect();
+    Ok(Header {
+        image: frame.image,
+        arithmetic: frame.arithmetic,
+        scan_start,
+        scan_low,
+        jfif: state.jfif,
+        markers,
+        warnings: input.cursor.warnings,
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct DecodeState {
     frame: Option<Frame>,
@@ -145,6 +178,9 @@ pub(crate) struct DecodeState {
     jfif: JfifHeader,
     suspend_mcus: bool,
     active_scan: Option<incremental::ActiveScan>,
+    active_lossless: Option<lossless::ActiveScan>,
+    header_only: bool,
+    header_scan: Option<(u8, u8)>,
 }
 
 impl DecodeState {
@@ -163,13 +199,24 @@ impl DecodeState {
     }
 
     pub(crate) fn in_progress(&self) -> bool {
-        self.active_scan.is_some()
+        self.active_scan.is_some() || self.active_lossless.is_some()
     }
 
-    pub(crate) fn partial_image(&self) -> Option<(&CoefficientImage, usize, bool)> {
+    pub(crate) fn partial_image(&self) -> Option<(&CoefficientImage, usize, bool, bool)> {
         let scan = self.active_scan.as_ref()?;
         let frame = self.frame.as_ref()?;
-        Some((&frame.image, scan.imcu_rows(), scan.is_dc()))
+        Some((&frame.image, scan.imcu_rows(), scan.is_dc(), scan.all_rows_ready()))
+    }
+
+    pub(crate) fn partial_lossless(&self) -> Option<(&CoefficientImage, usize)> {
+        let frame = self.frame.as_ref()?;
+        let rows = self.active_lossless.as_ref()?.rows_ready(frame);
+        Some((&frame.image, rows))
+    }
+
+    pub(crate) fn lossless_prefix_planes(&self, rows: usize) -> Vec<crate::upsample::Plane> {
+        self.lossless.as_ref().expect("active lossless frame")
+            .prefix_planes(self.frame.as_ref().expect("active frame"), rows)
     }
 
     pub(crate) fn smoothing(&self) -> Option<&smoothing::Smoothing> {
@@ -199,7 +246,7 @@ impl DecodeState {
         if self.complete {
             return Ok(ScanStatus::Complete);
         }
-        if self.active_scan.is_some() {
+        if self.in_progress() {
             return self.advance_mcus(input, finished);
         }
         loop {
@@ -216,9 +263,7 @@ impl DecodeState {
                     0xc4 | 0xcc | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => true,
                     _ => false,
                 };
-                let wait_for_entropy = !self.suspend_mcus
-                    || self.lossless.is_some()
-                    || self.frame.as_ref().is_none_or(|frame| frame.arithmetic);
+                let wait_for_entropy = !self.suspend_mcus;
                 if !finished && has_payload && !progress.has_payload(input, marker, wait_for_entropy) {
                     progress.marker = Some(marker);
                     return Ok(ScanStatus::Suspended);
@@ -226,7 +271,7 @@ impl DecodeState {
             }
             match marker {
                 0xc0..=0xc2 | 0xc9 | 0xca if self.frame.is_none() => {
-                    let mut frame = Frame::read(input, marker, max_blocks)?;
+                    let mut frame = Frame::read(input, marker, max_blocks, !self.header_only)?;
                     if self.track_smoothing && frame.image.progressive {
                         frame.smoothing = Some(smoothing::Smoothing::new(&frame.image, input)?);
                     }
@@ -236,10 +281,15 @@ impl DecodeState {
                     self.frame = Some(frame);
                 }
                 0xc3 if self.frame.is_none() => {
-                    let limit =
-                        max_samples.ok_or_else(|| input.error(ErrorKind::UnsupportedProcess))?;
-                    let header = Frame::read(input, marker, max_blocks)?;
-                    self.lossless = Some(lossless::Lossless::new(input, &header, limit)?);
+                    let limit = if self.header_only {
+                        None
+                    } else {
+                        Some(max_samples.ok_or_else(|| input.error(ErrorKind::UnsupportedProcess))?)
+                    };
+                    let header = Frame::read(input, marker, max_blocks, !self.header_only)?;
+                    if let Some(limit) = limit {
+                        self.lossless = Some(lossless::Lossless::new(input, &header, limit)?);
+                    }
                     self.frame = Some(header);
                 }
                 0xc0..=0xc3 | 0xc9 | 0xca => {
@@ -283,16 +333,26 @@ impl DecodeState {
                             }
                         }
                     }
+                    if self.header_only {
+                        self.header_scan = Some((scan.start as u8, scan.low));
+                        return Ok(ScanStatus::Complete);
+                    }
                     if let Some(lossless) = &mut self.lossless {
+                        if self.suspend_mcus {
+                            self.active_lossless = Some(lossless.start_scan(
+                                input, frame, scan, &self.tables.dc, self.restart_interval,
+                            )?);
+                            return self.advance_mcus(input, finished);
+                        }
                         lossless.read_scan(
                             input,
                             frame,
-                            &scan,
+                            scan,
                             &self.tables.dc,
                             self.restart_interval,
                         )?;
                         frame.scans += 1;
-                    } else if self.suspend_mcus && !frame.arithmetic {
+                    } else if self.suspend_mcus {
                         self.active_scan = Some(incremental::ActiveScan::new(
                             input, frame, &self.tables, scan,
                         )?);
@@ -348,10 +408,17 @@ impl DecodeState {
     }
 
     fn advance_mcus(&mut self, input: &mut Input<'_>, finished: bool) -> Result<ScanStatus> {
-        let scan = self.active_scan.as_mut().expect("active scan");
         let frame = self.frame.as_mut().expect("active scan has a frame");
-        if scan.advance(input, frame, &self.tables, self.restart_interval, finished)? {
+        let complete = if let Some(scan) = &mut self.active_lossless {
+            let lossless = self.lossless.as_mut().expect("active lossless frame");
+            scan.advance(input, frame, lossless, &self.tables.dc, finished)?
+        } else {
+            self.active_scan.as_mut().expect("active DCT scan")
+                .advance(input, frame, &self.tables, self.restart_interval, finished)?
+        };
+        if complete {
             self.active_scan = None;
+            self.active_lossless = None;
             frame.scans += 1;
             Ok(ScanStatus::ScanCompleted(frame.scans))
         } else {
@@ -470,7 +537,7 @@ fn huffman_table<'a>(
 }
 
 impl Frame {
-    fn read(input: &mut Input<'_>, marker: u8, max_blocks: usize) -> Result<Self> {
+    fn read(input: &mut Input<'_>, marker: u8, max_blocks: usize, allocate_blocks: bool) -> Result<Self> {
         let progressive = matches!(marker, 0xc2 | 0xca);
         let lossless = marker == 0xc3;
         let unit = if lossless { 1 } else { 8 };
@@ -544,7 +611,7 @@ impl Frame {
                     .ok_or_else(|| input.error(ErrorKind::ResourceLimit))?;
             }
         }
-        if !lossless {
+        if !lossless && allocate_blocks {
             for plane in &mut components {
                 let size = plane.blocks_wide * plane.blocks_high;
                 plane

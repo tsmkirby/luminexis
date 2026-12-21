@@ -287,6 +287,12 @@ pub struct RawComponent {
 /// DCT method and resource limits apply. Upsampling and color conversion are
 /// bypassed, and palette quantization is unavailable with raw output.
 pub fn decode_raw(data: &[u8], options: DecodeOptions) -> Result<RawImage> {
+    decode_raw_layout(data, options, None)
+}
+
+pub(crate) fn decode_raw_layout(
+    data: &[u8], options: DecodeOptions, padded: Option<&[[usize; 2]]>,
+) -> Result<RawImage> {
     if options.desired_colors.is_some() {
         return Err(error(ErrorKind::UnsupportedQuantization));
     }
@@ -297,10 +303,20 @@ pub fn decode_raw(data: &[u8], options: DecodeOptions) -> Result<RawImage> {
     let input_height = usize::from(image.height);
     let mut remaining = options.max_samples;
     let mut components = Vec::with_capacity(image.components.len());
-    for source in &image.components {
-        let (block_size, h, v) = geometry.component_scale(source);
-        let width = (input_width * h).div_ceil(geometry.max_h * 8);
-        let height = (input_height * v).div_ceil(geometry.max_v * 8);
+    for (index, source) in image.components.iter().enumerate() {
+        let (block_size, width, height) = if let Some(dimensions) = padded {
+            let [width, height] = dimensions[index];
+            let size = geometry.size;
+            if width > source.blocks_wide * size || height > source.blocks_high * size {
+                return Err(error(ErrorKind::UnsupportedSampling));
+            }
+            (size, width, height)
+        } else {
+            let (block_size, h, v) = geometry.component_scale(source);
+            let width = (input_width * h).div_ceil(geometry.max_h * 8);
+            let height = (input_height * v).div_ceil(geometry.max_v * 8);
+            (block_size, width, height)
+        };
         remaining = width
             .checked_mul(height)
             .and_then(|count| remaining.checked_sub(count))
@@ -336,6 +352,15 @@ pub(crate) fn render_lossless(
     planes: Vec<Plane>,
     options: DecodeOptions,
 ) -> Result<PixelImage> {
+    render_lossless_rows(image, planes, options, usize::from(image.height))
+}
+
+pub(crate) fn render_lossless_rows(
+    image: &CoefficientImage,
+    planes: Vec<Plane>,
+    options: DecodeOptions,
+    rows: usize,
+) -> Result<PixelImage> {
     let precision = options.output_precision.unwrap_or(image.precision);
     if precision != image.precision && (image.lossless || image.precision != 8 || precision != 12) {
         return Err(error(ErrorKind::UnsupportedPrecision));
@@ -348,7 +373,7 @@ pub(crate) fn render_lossless(
     let raster = DctRaster {
         precision,
         width,
-        height: usize::from(image.height),
+        height: rows,
         x_offset: 0,
         planes,
         conversion,
@@ -356,7 +381,7 @@ pub(crate) fn render_lossless(
     interleave(&raster, options, None, width)
 }
 
-fn interleave(
+pub(crate) fn interleave(
     raster: &DctRaster,
     options: DecodeOptions,
     palette: Option<&[[u16; 3]]>,

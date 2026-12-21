@@ -78,6 +78,8 @@ def compare_case(path, switches, rejection=None, warning=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--regions", action="store_true")
+    parser.add_argument("--drop", action="store_true")
     parser.add_argument("--previews", action="store_true", help="use the RAW previews staged by corpus.py")
     args = parser.parse_args()
     assert hashlib.sha256((WORK / "libjpeg-8.dll").read_bytes()).hexdigest() == DLL_SHA256
@@ -107,6 +109,56 @@ def main():
             rejected += 1
         else:
             count += 1
+
+    if args.drop:
+        for precision, sampling, quality in product((8, 12), (11, 12, 21, 22, 41), (65, 83)):
+            canvas = fixture(f"drop-canvas-{precision}-{sampling}-{quality}", precision=precision,
+                             sampling=sampling, width=97, height=71, quality=quality,
+                             progressive=1, restart=3)
+            for insert_quality, offset, grayscale, trim in product(
+                (quality, 91), ("+0+0", "+3+7", "-0-0", "-7-3"), (False, True), (False, True)
+            ):
+                insert_sampling = 11 if grayscale else sampling
+                # A gray insertion still needs the same luma ratio as the canvas.
+                insert = fixture(f"drop-insert-{precision}-{insert_sampling}-{insert_quality}-{grayscale}",
+                                 precision=precision, width=47, height=39, sampling=insert_sampling,
+                                 quality=insert_quality, input_color=1 if grayscale else 2,
+                                 progressive=int(trim), arithmetic=int(trim))
+                check(canvas, ("-drop", offset, insert) + (("-trim",) if trim else ())
+                      + CODING[count % len(CODING)])
+            check(canvas, ("-drop", "+51+0", insert), invalid_crop)
+        insert = fixture("drop-mismatch-insert", width=47, height=39, sampling=11)
+        canvas = fixture("drop-mismatch-canvas", width=97, height=71, sampling=22)
+        check(canvas, ("-drop", "+0+0", insert),
+              (b"sampling ratio", b"MismatchedDropSampling { component: 1, vertical: false, canvas: [1, 2], insert: [1, 1] }"))
+        print(f"Drop parity: {count} byte-identical JPEGs, {rejected} matching rejections")
+        return
+
+    if args.regions:
+        for i, (precision, sampling, (width, height)) in enumerate(product(
+            (8, 12), (11, 12, 21, 22, 41), ((65, 51), (96, 64))
+        )):
+            path = fixture(f"regions-{precision}-{sampling}-{width}x{height}",
+                           precision=precision, sampling=sampling, width=width, height=height,
+                           progressive=i % 2, arithmetic=(i // 2) % 2, restart=3)
+            for j, (geometry, trim, grayscale) in enumerate(product(
+                ("+0+0", "+1+7", "+17+17", "-9-7", f"+{width - 1}+{height - 1}"),
+                ((), ("-trim",)), ((), ("-grayscale",))
+            )):
+                check(path, ("-roll", geometry) + trim + grayscale + CODING[(i + j) % len(CODING)])
+            for j, (geometry, grayscale) in enumerate(product(
+                ("17x13+5+7", "17fx13-5-7", "17rx13+5+7", "17r+0+0", "17r-0+0",
+                 f"{width - 8}r-0+0", f"{width - 8}r+0+0", "+0+0", "+17-17",
+                 f"1x1+{width - 1}+{height - 1}"),
+                ((), ("-grayscale",))
+            )):
+                check(path, ("-wipe", geometry) + grayscale + CODING[(i + j) % len(CODING)])
+            if width % (sampling // 10 * 8):
+                check(path, ("-roll", "+1+0", "-perfect"), imperfect)
+            check(path, ("-roll", f"+{width}+0"), invalid_crop)
+            check(path, ("-wipe", "0x10"), invalid_crop)
+        print(f"Region transform parity: {count} byte-identical JPEGs, {rejected} matching rejections")
+        return
 
     crops = (
         (), ("-crop", "25x19+5+3"), ("-crop", "25fx19f-5-3"),

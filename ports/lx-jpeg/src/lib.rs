@@ -20,19 +20,21 @@ pub mod profile;
 mod quantize;
 mod scanlines;
 mod streaming;
+pub mod turbojpeg;
 mod upsample;
 
 use std::{error::Error as StdError, fmt};
 
 pub use buffered::BufferedDecoder;
 pub use encoder::lossless::{encode_lossless, LosslessSettings};
+pub use encoder::scanlines::{JpegDestination, ScanlineEncoder, ScanlineEncoding};
 pub use encoder::transcode::{
-    transform, CropMode, CropSpec, MarkerCopy, Transform, TransformOptions,
+    drop_jpeg, transform, CropMode, CropSpec, MarkerCopy, Transform, TransformOptions,
 };
 pub use encoder::{
     encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_raw, encode_raw_12,
     encode_rgb, encode_tables, quality_scale,
-    scale_quantization_table, ArithmeticConditioning, EncodeOptions, JfifHeader, Marker,
+    scale_quantization_table, ArithmeticConditioning, EncodeOptions, HuffmanTable, HuffmanTables, JfifHeader, Marker,
     Progression, RawEncodePlane, RestartInterval, Scan,
 };
 pub use pixels::{decode_raw, RawComponent, RawImage};
@@ -121,6 +123,12 @@ pub enum ErrorKind {
     InvalidScale,
     InvalidCrop,
     ImperfectTransform,
+    MismatchedDropSampling {
+        component: u8,
+        vertical: bool,
+        canvas: [u8; 2],
+        insert: [u8; 2],
+    },
     MismatchedQuantizationTable {
         index: u8,
     },
