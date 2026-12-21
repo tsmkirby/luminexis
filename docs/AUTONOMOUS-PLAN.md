@@ -83,6 +83,17 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   agent ran heavy GPU work; it passed alone twice and in a full rerun. Likely GPU contention.
 - A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
+## Owner decisions (2026-12-21, evening)
+
+- **Temporary work goes to `D:\Dev-temp`** (cargo targets, oracle dumps, renders).
+- **Visual Studio updated** (MSVC 14.52 installed), so the AI WebGPU link can proceed.
+- **exiv2: full port approved** (exiv2 0.28.9 as in darktable's MSYS2 build; source checksum-verified in `spikes/exiv2`). Export
+  metadata (P6-08) resumes on top of it.
+- **Defringe: GreyCard's implementation** (global and per mask layer); Local Defringe leaves its feature flag.
+- **Sharpening default: Amount 40** (Lightroom-like), on the 0-150 Amount scale; other defaults unchanged.
+- **Map tile provider:** research candidates for the owner.
+- **Overlap decisions (dehaze, CA, crop/perspective, heal/clone):** the owner will review the reports.
+
 ## Waiting for the owner
 
 - **Visual Studio update for AI on the GPU:** GreyCard's WebGPU ONNX Runtime must be linked with MSVC toolset 14.51 or newer;

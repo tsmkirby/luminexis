@@ -12,6 +12,11 @@ This report compares the implementations for decision preparation only. It does 
 
 Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wall-time sample per engine are now recorded for dehaze and defringe. The available D750 fixture depicts small metallic components rather than the landscape or fringe cases needed for a quality verdict, and the controls/output pipelines are not equivalent. The other three features remain without comparative renders. Confidence levels are unchanged; see the feature reports for evidence and limits.
 
+## Owner decisions
+
+- **Defringe: GreyCard** (2026-12-21).
+- Dehaze, chromatic aberration, crop and perspective, heal and clone: under owner review.
+
 ## Decision boundary
 
 The recommendations describe proposed product direction. The owner decides whether to accept, change, or defer each one. No implementation work is authorized by this report. Any chosen operator must follow `docs/PORTING.md`: exact darktable port first for parity-bound behavior, shipped darktable 5.6.2 object/DLL as oracle, thread invariance at 1/8 workers, and GPU twin tolerance/throughput gates. The app must remain bridge-free (`docs/BRIDGE-FREE.md`).
