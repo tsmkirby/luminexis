@@ -2,9 +2,9 @@
 use std::{error::Error, fs, time::Instant};
 
 use lx_jpeg::{
-    encode, encode_lossless, scale_quantization_table, ArithmeticConditioning, ColorSpace,
-    DctMethod, EncodeOptions, JfifHeader, LosslessSettings, Marker, Progression, RestartInterval,
-    Scan,
+    encode, encode_12, encode_lossless, encode_raw, encode_raw_12, scale_quantization_table,
+    ArithmeticConditioning, ColorSpace, DctMethod, EncodeOptions, JfifHeader, LosslessSettings,
+    Marker, Progression, RawEncodePlane, RestartInterval, Scan,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ColorSpace::Argb,
     ];
     let pixels = fs::read(input)?;
-    let (width, height) = (width.parse()?, height.parse()?);
+    let (width, height): (usize, usize) = (width.parse()?, height.parse()?);
     let input_color = colors[input_color.parse::<usize>()?];
     let jpeg_color = colors[jpeg_color.parse::<usize>()?];
     let icc: Vec<_> = (0..icc.parse::<usize>()?)
@@ -68,11 +68,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let mode = optimize.parse::<u16>()?;
+    let raw = (40..76).contains(&mode);
+    let mode = if raw { mode - 40 } else { mode };
+    let lossy12 = (20..36).contains(&mode);
+    let mode = if lossy12 { mode - 20 } else { mode };
+    if (10..=15).contains(&mode) {
+        script.clear();
+        let split = if mode < 12 {
+            1
+        } else {
+            count.saturating_sub(1).max(1)
+        };
+        for components in [&indices[split..count], &indices[..split]] {
+            if !components.is_empty() {
+                script.push(Scan {
+                    components,
+                    start: 0,
+                    end: 63,
+                    high: 0,
+                    low: 0,
+                });
+            }
+        }
+    }
     let mut options = EncodeOptions {
         quality: quality.parse()?,
         force_baseline: baseline == "1",
         arithmetic: match mode {
-            4..=6 => Some(ArithmeticConditioning::default()),
+            4..=6 | 14..=15 => Some(ArithmeticConditioning::default()),
             7..=9 => Some(ArithmeticConditioning {
                 dc: [[1, 3], [2, 4]],
                 ac: [3, 12],
@@ -84,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         optimize_huffman: mode % 2 != 0,
         progression: match mode {
             2 | 5 | 8 => Progression::DefaultScript,
-            3 | 6 | 9 => Progression::Custom(&script),
+            3 | 6 | 9 | 10..=15 => Progression::Custom(&script),
             _ => Progression::Sequential,
         },
         smoothing: smoothing.parse()?,
@@ -138,7 +161,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         predictor: (mode / 100 % 10) as u8,
         point_transform: (mode % 100) as u8,
     });
-    let words = lossless.filter(|settings| settings.precision > 8).map(|_| {
+    let words = (lossy12 || lossless.is_some_and(|settings| settings.precision > 8)).then(|| {
         pixels
             .as_chunks::<2>()
             .0
@@ -147,6 +170,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(u16::from_le_bytes)
             .collect::<Vec<_>>()
     });
+    if raw {
+        let sampling = options
+            .sampling
+            .ok_or("raw oracle requires explicit sampling")?;
+        let sampling = &sampling[..count];
+        let max_h = sampling.iter().map(|f| usize::from(f[0])).max().unwrap();
+        let max_v = sampling.iter().map(|f| usize::from(f[1])).max().unwrap();
+        let layout = sampling.iter().map(|&[h, v]| {
+            let stride = (width * usize::from(h)).div_ceil(max_h * 8) * 8 + 3;
+            let rows = height.div_ceil(max_v * 8) * usize::from(v) * 8;
+            (stride, stride * rows)
+        });
+        let encoded = if let Some(words) = &words {
+            encode_raw_12(
+                &raw_planes(words, layout)?,
+                width,
+                height,
+                jpeg_color,
+                &options,
+            )?
+        } else {
+            encode_raw(
+                &raw_planes(&pixels, layout)?,
+                width,
+                height,
+                jpeg_color,
+                &options,
+            )?
+        };
+        fs::write(output, encoded)?;
+        return Ok(());
+    }
     let mut bytes = Vec::new();
     let start = Instant::now();
     for _ in 0..repeats {
@@ -157,7 +212,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             (Some(settings), None) => {
                 encode_lossless(&pixels, width, height, input_color, settings, &options)?
             }
-            (None, _) => encode(&pixels, width, height, input_color, &options)?,
+            (None, Some(words)) => encode_12(words, width, height, input_color, &options)?,
+            (None, None) => encode(&pixels, width, height, input_color, &options)?,
         };
     }
     let elapsed = start.elapsed();
@@ -172,4 +228,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     lx_jpeg::profile::report(repeats, elapsed);
     fs::write(output, bytes)?;
     Ok(())
+}
+
+fn raw_planes<T>(
+    mut samples: &[T],
+    layout: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Vec<RawEncodePlane<'_, T>>, Box<dyn Error>> {
+    let mut planes = Vec::new();
+    for (stride, length) in layout {
+        let (plane, remainder) = samples.split_at_checked(length).ok_or("short raw plane")?;
+        planes.push(RawEncodePlane {
+            samples: plane,
+            stride,
+        });
+        samples = remainder;
+    }
+    if !samples.is_empty() {
+        return Err("trailing raw plane samples".into());
+    }
+    Ok(planes)
 }

@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use crate::color::Conversion;
 use crate::decoder::smoothing::{Component, Smoothing};
 use crate::quantize::{OnePass, Palette, TwoPass};
@@ -365,31 +367,32 @@ fn interleave(
     if count > options.max_samples {
         return Err(error(ErrorKind::ResourceLimit));
     }
-    // Use hot row buffers and fill the reserved image once. In particular,
-    // the 8-bit path returns u16 samples, so pre-zeroing the RGB output
-    // would write 6 * width * height bytes before writing the samples.
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(count)
         .map_err(|_| error(ErrorKind::ResourceLimit))?;
     let mut scratch = vec![vec![0; width]; conversion.planes];
-    let mut color_row = zeroed(width * conversion.components)?;
-    let mut index_row = if quantizer.is_some() {
-        zeroed(width)?
-    } else {
-        Vec::new()
-    };
-    for y in 0..height {
-        write_color_row(planes, &mut scratch, conversion, &mut color_row, y);
-        let row = if let Some(quantizer) = &mut quantizer {
+    if let Some(quantizer) = &mut quantizer {
+        let mut color_row = zeroed(width * conversion.components)?;
+        let mut index_row = zeroed(width)?;
+        for y in 0..height {
+            write_color_row(planes, &mut scratch, conversion, &mut color_row, y);
             quantizer.row(&color_row, &mut index_row, y);
-            &index_row
-        } else {
-            &color_row
-        };
-        #[cfg(feature = "stage-profile")]
-        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::PixelCopy);
-        samples.extend_from_slice(row);
+            #[cfg(feature = "stage-profile")]
+            let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::PixelCopy);
+            samples.extend_from_slice(&index_row);
+        }
+    } else {
+        let stride = width * conversion.components;
+        for (y, row) in samples.spare_capacity_mut()[..count]
+            .chunks_exact_mut(stride)
+            .enumerate()
+        {
+            convert_row(planes, &mut scratch, conversion, row, y);
+        }
+        // Each row conversion initializes all stride samples, including the
+        // scalar tails of SIMD groups. The reserved slice contains height rows.
+        unsafe { samples.set_len(count) };
     }
     let colormap = match two_pass {
         Some(quantizer) => {
@@ -412,6 +415,18 @@ pub(crate) fn write_color_row(
     scratch: &mut [Vec<u16>],
     conversion: &Conversion,
     row: &mut [u16],
+    y: usize,
+) {
+    // MaybeUninit has the same layout as u16. The converter only writes initialized samples.
+    let row = unsafe { std::slice::from_raw_parts_mut(row.as_mut_ptr().cast(), row.len()) };
+    convert_row(planes, scratch, conversion, row, y);
+}
+
+fn convert_row(
+    planes: &[Plane],
+    scratch: &mut [Vec<u16>],
+    conversion: &Conversion,
+    row: &mut [MaybeUninit<u16>],
     y: usize,
 ) {
     #[cfg(feature = "stage-profile")]

@@ -114,6 +114,8 @@ pub(crate) fn islow<const NARROW: bool>(
 }
 
 mod aan;
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 pub(crate) mod scaled;
 mod scaled_kernels;
 #[cfg(target_arch = "x86_64")]
@@ -129,6 +131,8 @@ pub(crate) struct Inverse {
     table: Table,
     precision: Precision,
     x86: bool,
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
 }
 
 impl Inverse {
@@ -146,6 +150,8 @@ impl Inverse {
             table,
             precision,
             x86: precision.bits == 8 && options.match_x86_idct,
+            #[cfg(target_arch = "x86_64")]
+            avx2: is_x86_feature_detected!("avx2"),
         }
     }
 
@@ -157,10 +163,26 @@ impl Inverse {
         stride: usize,
     ) -> bool {
         if let (true, Table::Slow(table)) = (self.x86, &self.table) {
-            sse2::islow(block, table, output, stride);
+            self.islow_simd(block, table, output, stride);
             true
         } else {
             false
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn islow_simd(
+        &self,
+        block: &Block,
+        table: &QuantizationTable,
+        output: &mut [u16],
+        stride: usize,
+    ) {
+        if self.avx2 {
+            // The constructor checked AVX2 support. The kernel checks output bounds.
+            unsafe { avx2::islow(block, table, output, stride) };
+        } else {
+            sse2::islow(block, table, output, stride);
         }
     }
 
@@ -170,7 +192,7 @@ impl Inverse {
                 #[cfg(target_arch = "x86_64")]
                 {
                     let mut output = [[0; 8]; 8];
-                    sse2::islow(block, table, output.as_flattened_mut(), 8);
+                    self.islow_simd(block, table, output.as_flattened_mut(), 8);
                     output
                 }
                 #[cfg(not(target_arch = "x86_64"))]

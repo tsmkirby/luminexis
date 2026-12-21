@@ -79,11 +79,27 @@
 - The uninstrumented medians of three paired runs at 100 iterations each on the existing 1537x1025 quality-85 4:2:0 fixtures were **9.597 ms Rust vs 6.102 ms DLL** for encoding (1.57x) and **11.807 ms Rust vs 8.680 ms DLL** for decoding (1.36x). The encoder produced the identical 1,197,296-byte JPEG and the decoder matched all 4,726,275 output samples. Both speed targets remain open.
 - The default and forced-SSE2 encoder matrices each passed **3,457 cases**, and all **201 RAW preview encodes** matched. The RAW preview decoder matched **201 outputs from 67 previews** and rechecked all 88 original hashes. The decoder matched **113 coefficient files**, **9,894 full-size pixel outputs**, **6,804 RGB565 outputs**, and **102 diagnostic cases**, including 70 matching pixel outputs. The palette, crop and skip, buffered and streaming, raw component, unknown color, lossless, scaling, and 8-to-12-bit matrices also passed. All nine Rust tests and Clippy passed. RawSpeed matched **20/20 corpus comparisons**, **24 synthetic lossy DNGs**, and **one OpcodeList2 fixture**.
 
+## 12-bit lossy compression, sequential scripts and raw input
+
+- Added `encode_12` for packed 12-bit samples in `u16` storage. It uses the shared compressor pipeline with the 12-bit color center, scalar ISLOW, IFAST and FLOAT, and extended Huffman categories. Sequential Huffman uses optimized tables when using the standard table configuration, as in the DLL. The `encode_rgb` API is unchanged.
+- `Progression::Custom` accepts sequential scripts that transmit each component once. Each scan uses its own geometry, restart interval, entropy state and table emission. Both Huffman and arithmetic coding are supported.
+- Added `encode_raw` and `encode_raw_12` for downsampled component planes. Each plane has an explicit sample stride and supplies the padding for partial blocks at the edges. The encoder generates dummy MCU blocks. **324 raw input cases** matched the shipped DLL byte-for-byte, including fractional sampling, nonzero row padding, both precisions, and sequential, progressive and arithmetic output.
+- The shipped DLL matched **645 12-bit lossy cases** in each of default and forced SSE2 dispatch, and **192 sequential script cases**, byte-for-byte. The 12-bit matrix covers packed RGB variants, grayscale, YCbCr, CMYK and YCCK, all three forward transforms, both entropy coders, progressive scripts, smoothing, custom quantizers, restart markers and ICC metadata. The sequential script matrix covers both precisions, optimized and standard Huffman tables, arithmetic coding, reordered scan groups, and restart intervals derived from each scan's MCU width.
+- RawSpeed matched **20/20 corpus comparisons**, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture** on the combined build.
+
+## Huffman, IDCT and output construction
+
+- Ported the AC coefficient shuffle, negative amplitude preparation and zero mask from `jchuff-sse2.asm`. The 3.2.1 x86-64 source uses this SSE2 Huffman kernel on the pinned DLL's AVX2-capable default dispatch.
+- Ported the AVX2 ISLOW IDCT butterfly and inverse transpose from `jidctint-avx2.asm`. The decoder retains the existing SSE2 path for x86-64 systems without AVX2. Fancy h2v1 now uses AVX2 interior groups with the existing SSE2 and scalar edge paths. The full-image decoder writes color output into reserved image storage directly. One-pass quantization still uses an intermediate color row.
+- Three paired 100-iteration runs on the original 1537x1025 quality-85 fixtures measured median times of **9.052 ms Rust vs 5.979 ms DLL** for encoding and **10.826 ms Rust vs 8.446 ms DLL** for decoding. The encoded JPEG matched all 1,197,296 bytes, and the decoded image matched all 4,726,275 samples. Both speed gates remain open. Eight concurrent encodes and decodes matched the complete serial results.
+- The final encoder matched the existing **3,457-case matrix** in each DLL dispatch mode and **201 RAW preview encodes**. The decoder matched **113 coefficient files**, **9,894 full-size pixel outputs**, **6,804 RGB565 outputs**, and **201 RAW preview outputs**. The RAW preview gate rechecked all 88 original hashes. All nine Rust tests passed in debug and release, and Clippy passed with all targets and features.
+- The palette, crop and skip, buffered and streaming, raw component, unknown color, lossless, scaling, and 8-to-12-bit decoder matrices also passed. All **102 diagnostic cases** matched in numeric codes, message classes and parameters. All **70 cases** yielding pixels matched byte-for-byte.
+
 ## Remaining gates
 
 - Phase 1 needs MCU-level input suspension and output before the current scan completes, full error and warning parity, and speed parity across the DLL dispatch matrix. The Rust path shares color and upsampling arithmetic across merged and separate oracle cases. It still needs matching specialized kernels and performance coverage.
-- Compression still needs broader parity coverage, the 12-bit lossy DCT encoder and remaining compressor API coverage, including raw component input and multi-scan sequential scripts. Encoder speed remains above the DLL on the tested Export workload.
-- Lossless transforms and TurboJPEG remain open.
+- Compression still needs broader parity coverage and the remaining compressor API surface. Encoder speed remains above the DLL on the tested Export workload.
+- Lossless transforms and TurboJPEG remain open. The UCRT64 installation includes `libturbojpeg.dll` for the TurboJPEG oracle.
 - A live pixel test held `ports/lx-jpeg/target/release/examples/pixels.exe` open during one Cargo rebuild. The build succeeded after that process exited. The GCC subprocess initially failed silently with UCRT64 missing from PATH; the oracle build script now scopes UCRT64 PATH and temporary-directory settings to the compiler invocation.
 
 ## Reproduce
@@ -99,6 +115,10 @@ cargo clippy --offline --all-targets --manifest-path ports/lx-jpeg/Cargo.toml --
 cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --dll-sse2
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --lossy12
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --lossy12 --dll-sse2
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --sequential-scans
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --raw-input
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --bench 50
 $fixtureDir = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1/testimages'
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/compare.py --pixels --scaling --lossless --rgb565 --one-pass --two-pass --external-palette --scanlines --buffered --raw --unknown "$fixtureDir/testimgari.jpg" "$fixtureDir/testimgint.jpg" "$fixtureDir/monkey12.jpg"

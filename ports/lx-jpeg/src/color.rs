@@ -4,6 +4,8 @@
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
+use std::mem::MaybeUninit;
+
 use crate::{CoefficientImage, ColorSpace, DecodeOptions, DitherMode, Error, ErrorKind, Result};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,7 +19,7 @@ enum Encoded {
 }
 
 #[cfg(target_arch = "x86_64")]
-type RgbRow = unsafe fn(&[&[u16]], &mut [u16], bool) -> usize;
+type RgbRow = unsafe fn(&[&[u16]], &mut [MaybeUninit<u16>], bool) -> usize;
 
 pub(crate) struct Conversion {
     /// Source planes to read, in component order.
@@ -130,9 +132,15 @@ impl Conversion {
         })
     }
 
-    pub(crate) fn row(&self, input: &[&[u16]], output: &mut [u16], y: usize) {
+    pub(crate) fn row(&self, input: &[&[u16]], output: &mut [MaybeUninit<u16>], y: usize) {
+        assert_eq!(output.len() % self.components, 0);
+        debug_assert!(input
+            .iter()
+            .all(|row| row.len() == output.len() / self.components));
         match self.operation {
-            Operation::Copy if self.components == 1 => output.copy_from_slice(input[0]),
+            Operation::Copy if self.components == 1 => {
+                output.write_copy_of_slice(input[0]);
+            }
             Operation::YccToRgb if self.components == 3 => {
                 #[allow(unused_mut)]
                 let mut start = 0;
@@ -151,7 +159,7 @@ impl Conversion {
                     .zip(&input[2][start..])
                 {
                     let [r, g, b] = self.ycc_to_rgb(&[y, cb, cr]);
-                    *pixel = if bgr { [b, g, r] } else { [r, g, b] };
+                    pixel.write_copy_of_slice(&if bgr { [b, g, r] } else { [r, g, b] });
                 }
             }
             Operation::Rgb565 {
@@ -172,10 +180,10 @@ impl Conversion {
         }
     }
 
-    fn pixel(&self, input: &[u16], output: &mut [u16]) {
+    fn pixel(&self, input: &[u16], output: &mut [MaybeUninit<u16>]) {
         let rgb = match self.operation {
             Operation::Copy => {
-                output.copy_from_slice(input);
+                output.write_copy_of_slice(input);
                 return;
             }
             Operation::GrayToRgb => [input[0]; 3],
@@ -184,13 +192,13 @@ impl Conversion {
                 let r = u32::from(input[0]);
                 let g = u32::from(input[1]);
                 let b = u32::from(input[2]);
-                output[0] = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as u16;
+                output[0].write(((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as u16);
                 return;
             }
             Operation::YccToRgb => self.ycc_to_rgb(input),
             Operation::YcckToCmyk => {
                 let [r, g, b] = self.ycc_to_rgb(input);
-                output.copy_from_slice(&[
+                output.write_copy_of_slice(&[
                     self.maximum - r,
                     self.maximum - g,
                     self.maximum - b,
@@ -202,7 +210,7 @@ impl Conversion {
         };
         let channels = [rgb[0], rgb[1], rgb[2], self.maximum];
         for (sample, &index) in output.iter_mut().zip(&self.order) {
-            *sample = channels[index];
+            sample.write(channels[index]);
         }
     }
 
@@ -231,7 +239,7 @@ impl Conversion {
         encoded: Encoded,
         dither: bool,
         input: &[&[u16]],
-        output: &mut [u16],
+        output: &mut [MaybeUninit<u16>],
         y: usize,
     ) {
         const MATRIX: [[i32; 4]; 4] =
@@ -256,7 +264,7 @@ impl Conversion {
                 },
             );
             let b = self.limit(b + offset);
-            *pixel = ((r << 8) & 0xf800) | ((g << 3) & 0x07e0) | (b >> 3);
+            pixel.write(((r << 8) & 0xf800) | ((g << 3) & 0x07e0) | (b >> 3));
         }
     }
 }

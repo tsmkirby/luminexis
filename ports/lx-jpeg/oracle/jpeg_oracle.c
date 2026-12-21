@@ -766,10 +766,38 @@ static int encode_file(char **args, int profile)
     const int input_color = atoi(args[4]), jpeg_color = atoi(args[5]);
     if (input_color < 1 || input_color > 15 || jpeg_color < 1 || jpeg_color > 5)
         return 2;
-    const int mode = atoi(args[10]);
-    const int precision = mode >= 1000 ? mode / 1000 : 8;
+    const int source_mode = atoi(args[10]);
+    const int raw = source_mode >= 40 && source_mode < 76;
+    const int requested_mode = raw ? source_mode - 40 : source_mode;
+    const int lossy12 = requested_mode >= 20 && requested_mode <= 35;
+    const int mode = lossy12 ? requested_mode - 20 : requested_mode;
+    const int precision = lossy12 ? 12 : mode >= 1000 ? mode / 1000 : 8;
     const size_t stride = (size_t)width * widths[input_color] * (precision > 8 ? 2 : 1);
-    const size_t size = stride * height;
+    size_t size = stride * height;
+    size_t raw_strides[4] = {0}, raw_offsets[4] = {0};
+    if (raw) {
+        const int count = widths[jpeg_color];
+        const char *sampling = args[8];
+        unsigned max_h = 1, max_v = 1;
+        if (strlen(sampling) != (size_t)count * 2)
+            return 2;
+        for (int ci = 0; ci < count; ci++) {
+            const unsigned h = sampling[2 * ci] - '0', v = sampling[2 * ci + 1] - '0';
+            if (h < 1 || h > 4 || v < 1 || v > 4)
+                return 2;
+            if (max_h < h) max_h = h;
+            if (max_v < v) max_v = v;
+        }
+        size = 0;
+        for (int ci = 0; ci < count; ci++) {
+            const unsigned h = sampling[2 * ci] - '0', v = sampling[2 * ci + 1] - '0';
+            const size_t blocks = ((size_t)width * h + max_h * 8 - 1) / (max_h * 8);
+            const size_t rows = ((height + max_v * 8 - 1) / (max_v * 8)) * v * 8;
+            raw_offsets[ci] = size;
+            raw_strides[ci] = (blocks * 8 + 3) * (precision > 8 ? 2 : 1);
+            size += rows * raw_strides[ci];
+        }
+    }
     const int repeats = atoi(args[14]);
     if (profile && repeats < 2) return 2;
     const unsigned icc_size = atoi(args[13]);
@@ -856,9 +884,25 @@ static int encode_file(char **args, int profile)
             cinfo.scan_info = script;
             cinfo.num_scans = index;
         }
+        if (mode >= 10 && mode <= 15) {
+            const int count = cinfo.num_components;
+            const int split = count == 1 || mode < 12 ? 1 : count - 1;
+            int index = 0;
+            if (split < count) {
+                script[index] = (jpeg_scan_info){count - split, {0}, 0, 63, 0, 0};
+                for (int ci = split; ci < count; ci++)
+                    script[index].component_index[ci - split] = ci;
+                index++;
+            }
+            script[index] = (jpeg_scan_info){split, {0}, 0, 63, 0, 0};
+            for (int ci = 0; ci < split; ci++)
+                script[index].component_index[ci] = ci;
+            cinfo.scan_info = script;
+            cinfo.num_scans = index + 1;
+        }
         cinfo.dct_method = (J_DCT_METHOD)atoi(args[11]);
         cinfo.smoothing_factor = atoi(args[15]);
-        cinfo.arith_code = mode >= 4 && mode <= 9;
+        cinfo.arith_code = (mode >= 4 && mode <= 9) || (mode >= 14 && mode <= 15);
         if (mode >= 7 && mode <= 9) {
             for (int i = 0; i < 2; i++) {
                 cinfo.arith_dc_L[i] = i + 1;
@@ -874,6 +918,7 @@ static int encode_file(char **args, int profile)
         if (profile && (precision != 8 || mode != 0 || cinfo.dct_method != JDCT_ISLOW ||
                         jpeg_color != JCS_YCbCr || input_color != JCS_RGB))
             ERREXIT(&cinfo, JERR_NOTIMPL);
+        cinfo.raw_data_in = raw;
         jpeg_start_compress(&cinfo, TRUE);
         if (profile)
             install_encode_profile(&cinfo, repeat == 0);
@@ -885,6 +930,28 @@ static int encode_file(char **args, int profile)
             jpeg_write_icc_profile(&cinfo, icc, icc_size);
         }
         while (cinfo.next_scanline < cinfo.image_height) {
+            if (raw) {
+                JSAMPROW rows8[4][32], *planes8[4];
+                J12SAMPROW rows12[4][32], *planes12[4];
+                const unsigned lines = cinfo.max_v_samp_factor * 8;
+                const unsigned imcu = cinfo.next_scanline / lines;
+                for (int ci = 0; ci < cinfo.num_components; ci++) {
+                    const unsigned rows = cinfo.comp_info[ci].v_samp_factor * 8;
+                    for (unsigned y = 0; y < rows; y++) {
+                        unsigned char *sample_row = pixels + raw_offsets[ci] +
+                            (imcu * rows + y) * raw_strides[ci];
+                        rows8[ci][y] = sample_row;
+                        rows12[ci][y] = (J12SAMPROW)sample_row;
+                    }
+                    planes8[ci] = rows8[ci];
+                    planes12[ci] = rows12[ci];
+                }
+                if (precision == 8)
+                    jpeg_write_raw_data(&cinfo, planes8, lines);
+                else
+                    jpeg12_write_raw_data(&cinfo, planes12, lines);
+                continue;
+            }
             JSAMPROW row = pixels + cinfo.next_scanline * stride;
             if (precision <= 8) {
                 jpeg_write_scanlines(&cinfo, &row, 1);

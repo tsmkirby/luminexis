@@ -21,6 +21,11 @@ def source(width, height, channels, pattern, precision):
     if precision != 8:
         rng = random.Random(0x4A504547)
         samples = [rng.randrange(1 << precision) for _ in range(count)]
+        if precision == 12 and pattern == "checker":
+            samples = [4095 * ((x ^ y ^ c) & 1)
+                       for y in range(height) for x in range(width) for c in range(channels)]
+        elif precision == 12 and pattern == "flat":
+            samples = [0, 2048, 4095, 1023][:channels] * (width * height)
         if precision == 16:
             samples[:2] = [0, 32768][:count]
         pixels = bytes(samples) if precision < 8 else struct.pack(f"<{count}H", *samples)
@@ -105,12 +110,71 @@ def matrix():
         yield dict(icc_size=icc_size, jpeg_color=jpeg, width=18, height=27, optimize=1)
 
 
+def lossy12_matrix():
+    for dct, mode, (width, height), sampling in itertools.product(
+            range(3), range(20, 30), ((1, 1), (17, 13), (31, 37)),
+            ("111111", "221111", "411111")):
+        yield dict(width=width, height=height, dct=dct, optimize=mode, sampling=sampling,
+                   quality=(100 if width % 3 else 87), restart=(0, 1, -2)[height % 3],
+                   smoothing=(0, 43, 100)[height % 3])
+    for (source, jpeg), dct, pattern in itertools.product(
+            ((1, 1), (3, 1), (3, 3), (4, 4), (4, 5), (5, 5),
+             *((source, jpeg) for source in (2, *range(6, 16)) for jpeg in (1, 2, 3))),
+            range(3), ("noise", "checker", "flat")):
+        yield dict(input_color=source, jpeg_color=jpeg, dct=dct, pattern=pattern,
+                   width=23, height=18, optimize=20, quality=100)
+    for dct, scale, baseline in itertools.product(range(3), (0, 200, 5000, 20000), (0, 1)):
+        yield dict(custom_scale=scale, baseline=baseline, dct=dct, optimize=23,
+                   width=43, height=39, quality=91, restart=1, icc_size=17)
+
+
+def sequential_matrix():
+    for (source, jpeg, sampling), mode, dct in itertools.product(
+            ((1, 1, "44"), (2, 2, "111111"), (2, 3, "221111"),
+             (2, 3, "441111"), (4, 4, "21111121"), (4, 5, "22111122")),
+            (*range(10, 16), *range(30, 36)), range(3)):
+        if sampling == "441111" and mode % 20 >= 12:
+            continue  # The two-component scan would contain 17 blocks per MCU.
+        yield dict(input_color=source, jpeg_color=jpeg, sampling=sampling,
+                   width=39, height=27, quality=98, optimize=mode, dct=dct, restart=-1)
+
+
+def raw_matrix():
+    for (color, sampling), mode, dct, (width, height) in itertools.product(
+            ((1, "44"), (2, "111111"), (3, "221111"), (3, "322112"),
+             (4, "21111121"), (5, "22111122")),
+            (40, 41, 42, 44, 53, 60, 62, 64, 73), range(3), ((1, 1), (29, 33))):
+        yield dict(input_color=color, jpeg_color=color, sampling=sampling,
+                   width=width, height=height, quality=100, optimize=mode,
+                   dct=dct, restart=-1, smoothing=83)
+
+
+@lru_cache(maxsize=16)
+def raw_source(width, height, sampling, precision):
+    path = ENCODE / f"{width}x{height}-planes-{sampling}-{precision}.raw"
+    factors = list(zip(map(int, sampling[::2]), map(int, sampling[1::2])))
+    max_h, max_v = map(max, zip(*factors))
+    count = sum(
+        (((width * h + max_h * 8 - 1) // (max_h * 8)) * 8 + 3)
+        * ((height + max_v * 8 - 1) // (max_v * 8)) * v * 8
+        for h, v in factors)
+    rng = random.Random(0x4A504547)
+    if precision == 8:
+        pixels = rng.randbytes(count)
+    else:
+        pixels = struct.pack(f"<{count}H", *(rng.randrange(1 << precision) for _ in range(count)))
+    path.write_bytes(pixels)
+    return path
+
+
 def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                quality=83, baseline=1, sampling="-", restart=0, optimize=0, dct=0,
                custom_scale=-1, icc_size=0, repeats=1, smoothing=0, pattern="noise",
                source_path=None, output_dir=ENCODE, rust=RUST):
-    precision = optimize // 1000 if optimize >= 1000 else 8
-    raw = source_path or source(width, height, CHANNELS[input_color], pattern, precision)
+    precision = 12 if 20 <= optimize <= 35 or 60 <= optimize <= 75 else optimize // 1000 if optimize >= 1000 else 8
+    raw = source_path or (
+        raw_source(width, height, sampling, precision) if 40 <= optimize < 76 else
+        source(width, height, CHANNELS[input_color], pattern, precision))
     options = (width, height, input_color, jpeg_color, quality, baseline, sampling,
                restart, optimize, dct, custom_scale, icc_size, repeats, smoothing)
     dll_output, rust_output = (output_dir / name for name in ("dll.jpg", "rust.jpg"))
@@ -159,6 +223,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", type=int, default=0, metavar="REPEATS")
     parser.add_argument("--dll-sse2", action="store_true", help="force the SSE2 DLL dispatch")
+    parser.add_argument("--raw-input", action="store_true", help="run the raw component compression matrix")
+    parser.add_argument("--sequential-scans", action="store_true", help="run the sequential scan script matrix")
+    parser.add_argument("--lossy12", action="store_true", help="run the 12-bit lossy matrix")
     parser.add_argument("--previews", action="store_true", help="encode the RAW previews staged by corpus.py")
     parser.add_argument("--stage-profile", action="store_true", help="time stages in the DLL and Rust benchmark builds")
     args = parser.parse_args()
@@ -186,7 +253,14 @@ def main():
                    rust=rust, output_dir=output_dir)
         return
     count = 0
-    for case in matrix():
+    cases = matrix()
+    if args.raw_input:
+        cases = raw_matrix()
+    elif args.sequential_scans:
+        cases = sequential_matrix()
+    elif args.lossy12:
+        cases = lossy12_matrix()
+    for case in cases:
         comparison(env, **case)
         count += 1
     print(f"{count} byte-identical encoder cases")
