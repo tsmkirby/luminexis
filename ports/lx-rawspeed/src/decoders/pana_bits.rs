@@ -29,14 +29,6 @@ fn dimensions(image: &RawImage, packet_pixels: usize) -> Result<(usize, usize)> 
     Ok((dim.x as usize, dim.y as usize))
 }
 
-pub(super) fn worker_count(jobs: usize) -> usize {
-    std::env::var("OMP_NUM_THREADS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, jobs)
-}
-
 fn decode_image_rows<T: Send>(
     image: &mut RawImage,
     decode: impl Fn(usize, &mut [u16]) -> T + Sync,
@@ -44,7 +36,7 @@ fn decode_image_rows<T: Send>(
     let width = image.dimensions.x as usize;
     let height = image.dimensions.y as usize;
     let stride = image.pitch() / 2;
-    let workers = worker_count(height);
+    let workers = crate::decoders::worker_count(height);
     let output = image.u16_storage_mut()?;
     let decode = &decode;
     let decode_batch = |start, batch: &mut [u16]| {

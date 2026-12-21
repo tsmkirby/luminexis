@@ -140,13 +140,46 @@ impl Scan<'_> {
 /// The shared marker parser. Vendor subclasses supply their scan decoder.
 /// The callback returns the number of entropy bytes consumed before the marker.
 pub fn decode_markers(
-    mut input: ByteStream<'_>,
+    input: ByteStream<'_>,
     image: &mut RawImage,
     mode: DecodeMode,
     implicit_eoi: bool,
     mut decode_scan: impl FnMut(Scan<'_>, &[u8], &mut RawImage) -> Result<u32>,
 ) -> Result<()> {
-    if !image.dimensions.has_positive_area() {
+    parse_markers(
+        input,
+        JpegLayout::from(&*image),
+        mode,
+        implicit_eoi,
+        |scan, bytes| decode_scan(scan, bytes, image),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct JpegLayout {
+    dimensions: Point,
+    cpp: usize,
+    subsampling: Point,
+}
+
+impl From<&RawImage> for JpegLayout {
+    fn from(image: &RawImage) -> Self {
+        Self {
+            dimensions: image.dimensions,
+            cpp: image.cpp(),
+            subsampling: image.metadata.subsampling,
+        }
+    }
+}
+
+fn parse_markers(
+    mut input: ByteStream<'_>,
+    layout: JpegLayout,
+    mode: DecodeMode,
+    implicit_eoi: bool,
+    mut decode_scan: impl FnMut(Scan<'_>, &[u8]) -> Result<u32>,
+) -> Result<()> {
+    if !layout.dimensions.has_positive_area() {
         return Err(decoder_error("Image has zero size"));
     }
     input.set_byte_order(Endianness::Big);
@@ -184,7 +217,7 @@ pub fn decode_markers(
                 if frame.is_some() {
                     return Err(decoder_error("Found second SOF marker"));
                 }
-                frame = Some(parse_sof(segment, image)?);
+                frame = Some(parse_sof(segment, layout)?);
             }
             JpegMarker::SOS => {
                 if saw_scan {
@@ -204,7 +237,7 @@ pub fn decode_markers(
                     restart_mcus: restart.unwrap_or(0),
                     tables: &tables,
                 };
-                let length = decode_scan(scan, input.remaining_bytes(), image)?;
+                let length = decode_scan(scan, input.remaining_bytes())?;
                 input.skip(length)?;
                 saw_scan = true;
                 if implicit_eoi {
@@ -271,7 +304,7 @@ fn parse_dht(
     Ok(())
 }
 
-fn parse_sof(mut data: ByteStream<'_>, image: &RawImage) -> Result<Frame> {
+fn parse_sof(mut data: ByteStream<'_>, layout: JpegLayout) -> Result<Frame> {
     let precision = data.get::<u8>()?;
     let h = i32::from(data.get::<u16>()?);
     let w = i32::from(data.get::<u16>()?);
@@ -285,12 +318,12 @@ fn parse_sof(mut data: ByteStream<'_>, image: &RawImage) -> Result<Frame> {
     if !(1..=4).contains(&count) {
         return Err(decoder_error("Only from 1 to 4 components are supported."));
     }
-    if usize::from(count) < image.cpp() {
+    if usize::from(count) < layout.cpp {
         return Err(decoder_error(
             "Component count should be no less than sample count",
         ));
     }
-    if i32::from(count) > image.dimensions.x {
+    if i32::from(count) > layout.dimensions.x {
         return Err(decoder_error(
             "Component count should be no greater than row length",
         ));
@@ -315,7 +348,7 @@ fn parse_sof(mut data: ByteStream<'_>, image: &RawImage) -> Result<Frame> {
             table: 0,
         });
     }
-    if components[0].sampling != image.metadata.subsampling {
+    if components[0].sampling != layout.subsampling {
         return Err(decoder_error(
             "LJpeg's subsampling does not match image's subsampling.",
         ));
@@ -385,12 +418,59 @@ pub fn decode(
             "Requested tile is larger than tile's maximal dimensions",
         ));
     }
-    decode_markers(
+    decode_scan_with(
         input,
-        image,
+        JpegLayout::from(&*image),
+        maximum,
+        dng_bug_16,
+        |frame, mcu, recipes, restart, bytes| {
+            decompress(image, tile, frame, mcu, recipes, restart, bytes)
+        },
+    )
+}
+
+pub(crate) fn decode_tile_rows(
+    input: ByteStream<'_>,
+    layout: JpegLayout,
+    size: Point,
+    maximum: Point,
+    dng_bug_16: bool,
+    rows: &mut [&mut [u16]],
+) -> Result<()> {
+    decode_scan_with(
+        input,
+        layout,
+        maximum,
+        dng_bug_16,
+        |frame, mcu, recipes, restart, bytes| {
+            let width = check_scan(size, layout.cpp, frame, mcu, recipes, restart)?;
+            decompress_rows(
+                rows.iter_mut().map(|row| &mut **row),
+                size.y as usize,
+                width,
+                frame,
+                mcu,
+                recipes,
+                restart as usize,
+                bytes,
+            )
+        },
+    )
+}
+
+fn decode_scan_with(
+    input: ByteStream<'_>,
+    layout: JpegLayout,
+    maximum: Point,
+    dng_bug_16: bool,
+    mut decompress_scan: impl FnMut(Point, Point, &[(&PrefixDecoder, u16)], i32, &[u8]) -> Result<u32>,
+) -> Result<()> {
+    parse_markers(
+        input,
+        layout,
         DecodeMode::Difference { dng_bug_16 },
         false,
-        |scan, input, image| {
+        |scan, input| {
             if scan.predictor_mode != 1 {
                 return Err(decoder_error(format!(
                     "Unsupported predictor mode: {}",
@@ -407,7 +487,7 @@ pub fn decode(
             }
             let width = maximum
                 .x
-                .checked_mul(image.cpp() as i32)
+                .checked_mul(layout.cpp as i32)
                 .ok_or_else(|| decoder_error("Maximal output tile is too large"))?;
             let size = scan.frame.size;
             let count = scan.frame.components.len() as u64;
@@ -441,7 +521,7 @@ pub fn decode(
             let predictors = (0..count as usize)
                 .map(|c| Ok((scan.table(c)?, scan.initial_predictor())))
                 .collect::<Result<Vec<_>>>()?;
-            decompress(image, tile, size, mcu, &predictors, rows, input)
+            decompress_scan(size, mcu, &predictors, rows, input)
         },
     )
 }
@@ -460,6 +540,47 @@ pub fn decompress(
         return Err(decoder_error("Tile has zero size"));
     }
     check_tile(image, tile)?;
+    let width = check_scan(
+        tile.dimensions,
+        image.cpp(),
+        frame,
+        mcu,
+        recipes,
+        restart_rows,
+    )?;
+    let x_start = tile.position.x as usize * image.cpp();
+    let y_start = tile.position.y as usize;
+    let height = tile.dimensions.y as usize;
+    let pitch = image.pitch() / 2;
+    if !image.is_allocated()
+        || y_start + height > image.uncropped_dimensions().y as usize
+        || x_start + width > image.uncropped_dimensions().x as usize * image.cpp()
+    {
+        return Err(decoder_error("Row outside image"));
+    }
+    let rows = image.u16_storage_mut()?[y_start * pitch..(y_start + height) * pitch]
+        .chunks_exact_mut(pitch)
+        .map(|row| &mut row[x_start..x_start + width]);
+    decompress_rows(
+        rows,
+        height,
+        width,
+        frame,
+        mcu,
+        recipes,
+        restart_rows as usize,
+        bytes,
+    )
+}
+
+fn check_scan(
+    size: Point,
+    cpp: usize,
+    frame: Point,
+    mcu: Point,
+    recipes: &[(&PrefixDecoder, u16)],
+    restart_rows: i32,
+) -> Result<usize> {
     if !frame.has_positive_area() {
         return Err(decoder_error("Frame has zero size"));
     }
@@ -493,32 +614,43 @@ pub fn decompress(
         .y
         .checked_mul(frame.y)
         .ok_or_else(|| decoder_error("LJpeg frame is too big"))?;
-    let width = tile
-        .dimensions
+    let width = size
         .x
-        .checked_mul(image.cpp() as i32)
+        .checked_mul(cpp as i32)
         .ok_or_else(|| decoder_error("Img frame is too big"))?;
-    if tile.dimensions.x < mcu.x || tile.dimensions.y < mcu.y {
+    if size.x < mcu.x || size.y < mcu.y {
         return Err(decoder_error(
             "Tile size is smaller than a single frame MCU",
         ));
     }
-    if tile.dimensions.y % mcu.y != 0 {
+    if size.y % mcu.y != 0 {
         return Err(decoder_error(
             "Output row count is not a multiple of MCU row count",
         ));
     }
-    if frame_width < width || frame_height < tile.dimensions.y {
+    if frame_width < width || frame_height < size.y {
         return Err(decoder_error(format!(
             "LJpeg frame ({frame_width}, {frame_height}) is smaller than expected ({width}, {})",
-            tile.dimensions.y
+            size.y
         )));
     }
+    Ok(width as usize)
+}
+
+fn decompress_rows<'a>(
+    mut output: impl Iterator<Item = &'a mut [u16]>,
+    height: usize,
+    width: usize,
+    frame: Point,
+    mcu: Point,
+    recipes: &[(&PrefixDecoder, u16)],
+    restart_rows: usize,
+    bytes: &[u8],
+) -> Result<u32> {
     let mut input = ByteStream::new(Buffer::new(bytes)?, Endianness::Little);
-    let x_start = tile.position.x as usize * image.cpp();
-    let tile_rows = (tile.dimensions.y / mcu.y) as usize;
-    let restart_rows = restart_rows as usize;
-    let produced_mcus = (width as usize).div_ceil(mcu.x as usize);
+    let tile_rows = height / mcu.y as usize;
+    let group = mcu.x as usize;
+    let produced_mcus = width.div_ceil(group);
     for (interval, first_row) in (0..tile_rows).step_by(restart_rows).enumerate() {
         if interval != 0 {
             let marker = JpegMarker::peek(input)?
@@ -536,34 +668,50 @@ pub fn decompress(
         for (i, (_, predictor)) in recipes.iter().enumerate() {
             first[i] = *predictor;
         }
-        for row in first_row..tile_rows.min(first_row + restart_rows) {
+        for _ in first_row..tile_rows.min(first_row + restart_rows) {
             let mut predictors = first;
-            for x in 0..produced_mcus {
-                for (component, (table, _)) in recipes.iter().enumerate() {
-                    let value =
-                        (i32::from(predictors[component]) + table.decode(&mut pump)?) as u16;
-                    predictors[component] = value;
-                    let x_pos = x * mcu.x as usize + component % mcu.x as usize;
-                    let y_pos = tile.position.y as usize
-                        + row * mcu.y as usize
-                        + component / mcu.x as usize;
+            let top = output.next().expect("validated tile height");
+            if mcu.y == 1 {
+                for (x, samples) in top.chunks_mut(group).enumerate() {
+                    decode_group(samples, recipes, &mut predictors, &mut pump)?;
                     if x == 0 {
-                        first[component] = value;
+                        first = predictors;
                     }
-                    if x_pos < width as usize {
-                        image.u16_row_mut(y_pos, false)?[x_start + x_pos] = value;
+                }
+            } else {
+                let bottom = output.next().expect("validated tile height");
+                for (x, (top, bottom)) in top.chunks_mut(2).zip(bottom.chunks_mut(2)).enumerate() {
+                    decode_group(top, &recipes[..2], &mut predictors[..2], &mut pump)?;
+                    decode_group(bottom, &recipes[2..], &mut predictors[2..], &mut pump)?;
+                    if x == 0 {
+                        first = predictors;
                     }
                 }
             }
             for _ in produced_mcus..frame.x as usize {
                 for (table, _) in recipes {
-                    table.decode(&mut pump)?;
+                    table.decode_msb(&mut pump)?;
                 }
             }
         }
         input.skip(pump.stream_position() as u32)?;
     }
     Ok(input.position())
+}
+
+fn decode_group(
+    samples: &mut [u16],
+    recipes: &[(&PrefixDecoder, u16)],
+    predictors: &mut [u16],
+    pump: &mut BitPump<'_>,
+) -> Result<()> {
+    for (index, (predictor, (table, _))) in predictors.iter_mut().zip(recipes).enumerate() {
+        *predictor = predictor.wrapping_add(table.decode_msb(pump)? as u16);
+        if let Some(sample) = samples.get_mut(index) {
+            *sample = *predictor;
+        }
+    }
+    Ok(())
 }
 
 fn check_image(image: &RawImage) -> Result<()> {

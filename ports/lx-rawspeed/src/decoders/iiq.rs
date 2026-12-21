@@ -165,11 +165,7 @@ fn decompress(image: &mut RawImage, rows: &[&[u8]]) -> Result<()> {
         )));
     }
     image.create_data()?;
-    let workers = std::env::var("OMP_NUM_THREADS")
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, rows.len());
+    let workers = super::worker_count(rows.len());
     let stride = image.pitch() / 2;
     let output = image.u16_storage_mut()?;
     let decode_rows = |input: &[&[u8]], output: &mut [u16]| {
@@ -215,13 +211,14 @@ fn decompress_row(bytes: &[u8], output: &mut [u16]) -> Result<()> {
     let mut pred = [0; 2];
     let full_blocks = output.len() & !7;
     for (x, pixel) in output.iter_mut().enumerate() {
-        pump.fill(32)?;
+        // A length update consumes at most 12 bits, then a sample at most 16.
+        pump.fill_32()?;
         if x >= full_blocks {
             lengths = [14; 2];
         } else if x % 8 == 0 {
             for length in &mut lengths {
                 let mut zeros = 0;
-                while zeros < 5 && pump.get_no_fill(1)? == 0 {
+                while zeros < 5 && pump.get_filled_msb(1) == 0 {
                     zeros += 1;
                 }
                 if x == 0 && zeros < 5 {
@@ -230,16 +227,16 @@ fn decompress_row(bytes: &[u8], output: &mut [u16]) -> Result<()> {
                     ));
                 }
                 if zeros != 0 {
-                    *length = LENGTHS[2 * (zeros - 1) + pump.get_no_fill(1)? as usize];
+                    *length = LENGTHS[2 * (zeros - 1) + pump.get_filled_msb(1) as usize];
                 }
             }
         }
         let length = lengths[x & 1];
         let p = &mut pred[x & 1];
         if length == 14 {
-            *p = pump.get_no_fill(16)? as i32;
+            *p = pump.get_filled_msb(16) as i32;
         } else {
-            *p += pump.get_no_fill(length)? as i32 + 1 - (1 << (length - 1));
+            *p += pump.get_filled_msb(length) as i32 + 1 - (1 << (length - 1));
         }
         *pixel = *p as u16;
     }

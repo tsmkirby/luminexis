@@ -395,6 +395,10 @@ impl<'a> Tiles<'a> {
         predictor: u32,
         fix_ljpeg: bool,
     ) -> Result<()> {
+        let workers = super::worker_count(self.data.len());
+        if compression == 7 && workers > 1 && (1..=3).contains(&image.cpp()) {
+            return self.decode_lossless_tiles(image, order, fix_ljpeg, workers);
+        }
         for (i, data) in self.data.into_iter().enumerate() {
             let pos = Point::new(
                 (i % self.across) as i32 * self.size.x,
@@ -417,13 +421,150 @@ impl<'a> Tiles<'a> {
                 ))),
             };
             if let Err(error) = result {
-                return Err(decoder_error(format!(
-                    "Too many errors encountered. Giving up. First Error:\n{}",
-                    error.message
-                )));
+                return Err(tile_error(error));
             }
         }
         Ok(())
+    }
+
+    fn decode_lossless_tiles(
+        self,
+        image: &mut RawImage,
+        order: Endianness,
+        fix_ljpeg: bool,
+        workers: usize,
+    ) -> Result<()> {
+        let layout = ljpeg::JpegLayout::from(&*image);
+        let cpp = image.cpp();
+        let dim = image.dimensions;
+        let stride = image.pitch() / 2;
+        let mut output = image.u16_storage_mut()?.chunks_exact_mut(stride);
+        let maximum = self.size;
+        let mut jobs = Vec::with_capacity(self.data.len());
+        // TIFF validation establishes a complete grid. Each job borrows only
+        // its own samples, including tiles clipped by the right or bottom edge.
+        for (band, inputs) in self.data.chunks(self.across).enumerate() {
+            let height = maximum.y.min(dim.y - band as i32 * maximum.y);
+            let first = jobs.len();
+            for (column, &data) in inputs.iter().enumerate() {
+                let width = maximum.x.min(dim.x - column as i32 * maximum.x);
+                jobs.push((
+                    data,
+                    Point::new(width, height),
+                    Vec::with_capacity(height as usize),
+                ));
+            }
+            for mut row in output.by_ref().take(height as usize) {
+                for (_, size, rows) in &mut jobs[first..] {
+                    let (tile, rest) = row.split_at_mut(size.x as usize * cpp);
+                    rows.push(tile);
+                    row = rest;
+                }
+            }
+        }
+
+        let batch_size = jobs.len().div_ceil(workers);
+        let first_error = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .chunks_mut(batch_size)
+                .enumerate()
+                .map(|(batch, jobs)| {
+                    scope.spawn(move || {
+                        for (i, (data, size, rows)) in jobs.iter_mut().enumerate() {
+                            let input = ByteStream::new(*data, order);
+                            if let Err(error) = ljpeg::decode_tile_rows(
+                                input, layout, *size, maximum, fix_ljpeg, rows,
+                            ) {
+                                return Some((batch * batch_size + i, error));
+                            }
+                        }
+                        None
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().unwrap())
+                .next()
+        });
+        if let Some((index, error)) = first_error {
+            // Keep the same partially decoded image as serial dispatch on failure.
+            for (_, _, rows) in &mut jobs[index + 1..] {
+                for row in rows {
+                    row.fill(0);
+                }
+            }
+            return Err(tile_error(error));
+        }
+        Ok(())
+    }
+}
+
+fn tile_error(error: crate::Error) -> crate::Error {
+    decoder_error(format!(
+        "Too many errors encountered. Giving up. First Error:\n{}",
+        error.message
+    ))
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+
+    fn zero_differences(precision: u8) -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc4, 0, 20, 0, 1];
+        jpeg.extend([0; 15]);
+        jpeg.extend([0, 0xff, 0xc3, 0, 11, precision, 0, 2, 0, 4, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0]);
+        jpeg.extend([0, 0xff, 0xd9, 0, 0, 0, 0, 0]);
+        jpeg
+    }
+
+    #[test]
+    fn lossless_tiles_share_rows_and_clip_both_edges() {
+        let inputs = [12, 13, 14, 15].map(zero_differences);
+        let tiles = || Tiles {
+            size: Point::new(4, 2),
+            across: 2,
+            data: inputs
+                .iter()
+                .map(|input| Buffer::new(input).unwrap())
+                .collect(),
+        };
+        let image = || {
+            let mut image = RawImage::new(RawImageType::U16);
+            image.dimensions = Point::new(7, 3);
+            image.create_data().unwrap();
+            image
+        };
+        let order = Endianness::Little;
+        let mut serial = image();
+        let mut parallel = image();
+        for (i, data) in tiles().data.into_iter().enumerate() {
+            let position = Point::new(i as i32 % 2 * 4, i as i32 / 2 * 2);
+            let size = Point::new(4.min(7 - position.x), 2.min(3 - position.y));
+            ljpeg::decode(
+                ByteStream::new(data, order),
+                &mut serial,
+                Rectangle::new(position, size),
+                Point::new(4, 2),
+                false,
+            )
+            .unwrap();
+        }
+        tiles()
+            .decode_lossless_tiles(&mut parallel, order, false, 3)
+            .unwrap();
+        for row in 0..3 {
+            assert_eq!(
+                serial.u16_row(row, false).unwrap(),
+                parallel.u16_row(row, false).unwrap()
+            );
+        }
+        assert_eq!(
+            parallel.u16_row(2, false).unwrap(),
+            [8192, 8192, 8192, 8192, 16384, 16384, 16384]
+        );
     }
 }
 

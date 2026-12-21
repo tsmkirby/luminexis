@@ -47,7 +47,7 @@ impl PentaxDecompressor {
             }
             for (x, pixel) in image.u16_row_mut(y, false)?.iter_mut().enumerate() {
                 let value = &mut predictor[x & 1];
-                *value += self.0.decode(&mut bits)?;
+                *value += self.0.decode_msb(&mut bits)?;
                 *pixel = u16::try_from(*value).map_err(|_| {
                     decoder_error(format!("decoded value out of bounds at {x}:{y}"))
                 })?;

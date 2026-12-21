@@ -126,6 +126,56 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                     *sample = u16::from_le_bytes(*bytes);
                 }
             }
+        } else if matches!(self.order, BitOrder::Msb | BitOrder::Lsb)
+            && (matches!(self.bits, 8 | 12) || self.bits == 16 && self.order == BitOrder::Msb)
+        {
+            let input = self.input.remaining_bytes();
+            if input.len() < 4 {
+                return Err(Error::io("Bit stream size is smaller than MaxProcessBytes"));
+            }
+            for (row, bytes) in (y..y + rows).zip(input.chunks_exact(self.pitch as usize)) {
+                // Match the packed-integer branch's upstream column-zero origin.
+                let output = &mut self.image.u16_row_mut(row, false)?[..width];
+                match (self.bits, self.order) {
+                    (8, _) => {
+                        for (sample, &byte) in output.iter_mut().zip(bytes) {
+                            *sample = u16::from(byte);
+                        }
+                    }
+                    (12, BitOrder::Msb) => {
+                        for (samples, &[a, b, c]) in output
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(bytes.as_chunks::<3>().0)
+                        {
+                            *samples = [
+                                u16::from(a) << 4 | u16::from(b >> 4),
+                                u16::from(b & 15) << 8 | u16::from(c),
+                            ];
+                        }
+                    }
+                    (12, BitOrder::Lsb) => {
+                        for (samples, &[a, b, c]) in output
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(bytes.as_chunks::<3>().0)
+                        {
+                            *samples = [
+                                u16::from(b & 15) << 8 | u16::from(a),
+                                u16::from(c) << 4 | u16::from(b >> 4),
+                            ];
+                        }
+                    }
+                    (16, BitOrder::Msb) => {
+                        for (sample, pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                            *sample = u16::from_be_bytes(*pair);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
         } else {
             let mut pump = BitPump::new(self.input.remaining_bytes(), self.order)?;
             for row in y..y + rows {

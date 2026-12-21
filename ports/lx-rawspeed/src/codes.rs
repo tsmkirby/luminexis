@@ -174,19 +174,17 @@ struct LookupLevel {
 }
 
 const LUT_BITS: u8 = 11;
-
-#[derive(Debug, Clone, Copy)]
-enum LutEntry {
-    Complete { bits: u8, value: i32 },
-    Symbol { bits: u8, value: u32 },
-}
+const LUT_SIZE: usize = 1 << LUT_BITS;
+const LUT_LENGTH_MASK: i32 = 31;
+const LUT_NEEDS_DIFFERENCE: i32 = 32;
+const LUT_VALUE_SHIFT: u32 = 6;
 
 #[derive(Debug, Clone)]
 pub struct PrefixDecoder {
     code: PrefixCode,
     mode: DecodeMode,
     search: Search,
-    lut: Option<Vec<Option<LutEntry>>>,
+    lut: Option<Box<[i32; LUT_SIZE]>>,
 }
 
 impl PrefixDecoder {
@@ -259,8 +257,10 @@ impl PrefixDecoder {
         Self::new(code, mode, Backend::Lookup, true)
     }
 
-    fn build_lut(code: &PrefixCode, mode: DecodeMode) -> Vec<Option<LutEntry>> {
-        let mut lut = vec![None; 1 << LUT_BITS];
+    fn build_lut(code: &PrefixCode, mode: DecodeMode) -> Box<[i32; LUT_SIZE]> {
+        // Zero marks a miss. A hit packs a nonzero length, a flag for an
+        // extra difference read, and a signed value in one 32-bit entry.
+        let mut lut = Box::new([0; LUT_SIZE]);
         for &(symbol, value) in &code.entries {
             if symbol.len > LUT_BITS {
                 break;
@@ -268,51 +268,54 @@ impl PrefixDecoder {
             let suffix = LUT_BITS - symbol.len;
             let first = (symbol.bits << suffix) as usize;
             for offset in 0..(1 << suffix) {
-                let entry = match mode {
-                    DecodeMode::Value => LutEntry::Complete {
-                        bits: symbol.len,
-                        value: value as i32,
-                    },
-                    DecodeMode::Difference { dng_bug_16 } if value == 16 => LutEntry::Complete {
-                        bits: symbol.len + if dng_bug_16 { 16 } else { 0 },
-                        value: -32768,
-                    },
+                let (bits, flags, decoded) = match mode {
+                    DecodeMode::Value => (symbol.len, 0, value as i32),
+                    DecodeMode::Difference { dng_bug_16 } if value == 16 => {
+                        (symbol.len + if dng_bug_16 { 16 } else { 0 }, 0, -32768)
+                    }
                     DecodeMode::Difference { .. } if value <= u32::from(suffix) => {
                         let bits = value as u8;
                         let diff = (offset as u32 >> (suffix - bits)) & ((1 << bits) - 1);
-                        LutEntry::Complete {
-                            bits: symbol.len + bits,
-                            value: extend(diff, bits),
-                        }
+                        (symbol.len + bits, 0, extend(diff, bits))
                     }
-                    DecodeMode::Difference { .. } => LutEntry::Symbol {
-                        bits: symbol.len,
-                        value,
-                    },
+                    DecodeMode::Difference { .. } => {
+                        (symbol.len, LUT_NEEDS_DIFFERENCE, value as i32)
+                    }
                 };
-                lut[first + offset] = Some(entry);
+                lut[first + offset] = (decoded << LUT_VALUE_SHIFT) | flags | i32::from(bits);
             }
         }
         lut
     }
 
+    #[inline]
     pub fn decode(&self, pump: &mut BitPump<'_>) -> Result<i32> {
         check_order(pump.order())?;
-        pump.fill(32)?;
+        self.decode_msb(pump)
+    }
+
+    #[inline]
+    pub(crate) fn decode_msb(&self, pump: &mut BitPump<'_>) -> Result<i32> {
+        pump.fill_32()?;
         if let Some(lut) = &self.lut {
-            if let Some(entry) = lut[pump.peek_no_fill(LUT_BITS)? as usize] {
-                return match entry {
-                    LutEntry::Complete { bits, value } => {
-                        pump.skip_no_fill(bits)?;
-                        Ok(value)
-                    }
-                    LutEntry::Symbol { bits, value } => {
-                        pump.skip_no_fill(bits)?;
-                        self.process_value(pump, value)
-                    }
-                };
+            let entry = lut[pump.peek_filled_msb(LUT_BITS) as usize];
+            if entry != 0 {
+                // The symbol and its difference together consume at most 27 bits.
+                pump.skip_filled_msb((entry & LUT_LENGTH_MASK) as u8);
+                let value = entry >> LUT_VALUE_SHIFT;
+                if entry & LUT_NEEDS_DIFFERENCE == 0 {
+                    return Ok(value);
+                }
+                let len = value as u8;
+                let bits = pump.peek_filled_msb(len);
+                pump.skip_filled_msb(len);
+                return Ok(extend(bits, len));
             }
         }
+        self.decode_fallback(pump)
+    }
+
+    fn decode_fallback(&self, pump: &mut BitPump<'_>) -> Result<i32> {
         let value = match &self.search {
             Search::Tree(nodes) => {
                 let mut node = &nodes[0];
@@ -324,12 +327,13 @@ impl PrefixDecoder {
                 node.value.expect("matched leaf")
             }
             Search::Lookup(levels) => {
-                let mut code = 0;
+                let prefix = pump.peek_filled_msb(32);
                 let mut found = None;
-                for level in levels.iter().skip(1) {
-                    code = (code << 1) | pump.get_no_fill(1)?;
+                for (bits, level) in levels.iter().enumerate().skip(1) {
                     if let Some(level) = level {
+                        let code = prefix >> (32 - bits);
                         if (level.first..=level.last).contains(&code) {
+                            pump.skip_filled_msb(bits as u8);
                             found = Some(
                                 self.code.entries
                                     [level.first_index + (code - level.first) as usize]
@@ -338,6 +342,9 @@ impl PrefixDecoder {
                             break;
                         }
                     }
+                }
+                if found.is_none() {
+                    pump.skip_filled_msb((levels.len() - 1) as u8);
                 }
                 found.ok_or_else(invalid_prefix)?
             }

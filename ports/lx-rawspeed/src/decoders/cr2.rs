@@ -255,10 +255,7 @@ impl Cr2Decoder<'_> {
         );
         let input = Array2D::new(&*self.state.image.u16_storage_mut()?, width, height, pitch)
             .ok_or_else(|| decoder_error("Invalid packed sRAW view"))?;
-        let threads = std::env::var("OMP_NUM_THREADS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+        let threads = super::worker_count(height);
         interpolate_cr2_sraw(&mut image, input, coeff, hue, conversion, threads)?;
         self.state.image = image;
         self.exif_shift = 2;
