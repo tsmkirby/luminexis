@@ -1,55 +1,67 @@
-﻿# P4-96 masks engine, part 4
+# P4-96 masks engine, part 5
 
-Part 4 adds CPU mask transport to `lx-pipe` and CPU refinement to `lx-blend`. Path and brush now have repeatable outline captures alongside their single-worker raster references. The Rust rasterizers and the colour, parametric and drawn WGSL twins are pending.
+Part 5 adds bit-exact full-area and ROI path and brush rasterization from sampled outlines, four resident GPU operations, and shared-mask exposure instances in the live native RAW graph. Normalized path and brush sampling, general mask history wiring, the rest of the GPU operators, and bit-identical corpus frames remain open.
 
 ## Delivered
 
-- `MaskRender` composes forward and backward points through the blend stage. Raster transport starts after the publishing instance and ends at the consuming instance's output. It calls the native lens, flip, crop and rotatepixels mask operators with each piece's processed ROIs. A piece that changes ROI requires a mask callback. Rotatepixels produces the zero plane specified by its shipped callback.
-- Each render owns the published masks and cached geometry outputs. Consumers share immutable mask data, apply their own inversion and opacity, and receive zero coverage for a missing reference. Replacing or removing a publication invalidates its derived planes.
-- `lx-blend::refinement` provides tiled guided feather, recursive Gaussian mask blur, white-balance-normalized Scharr, detail thresholding and fixed 9×9 detail blur, registered detail multiplication, and the opacity-aware contrast and brightness curve. `PostRefinement::apply` supports input and output feather guides before or after blur. It crops a larger input guide to the mask ROI and applies tone last.
-- The shipped path and brush function tables supplied eight outline cases per shape across two forms and four transforms. The path outline capture sets two unwritten companion words per control knot to zero and preserves all coordinates, offsets and skip indices.
-
-The ordered mask API is exercised by a synthetic render. Application render entry points still need to drive it from edit history.
+- `lx-blend` rasterizes a sampled path with full-area scan conversion, ROI clipping, border skip markers and feathering. Its brush rasterizer consumes transformed center and border pairs with per-sample hardness and density. Both preserve the shipped single-worker update order.
+- `lx-pipe` provides resident Scene RGB Normal blending, Lab parametric masks, identity-transform circle ROI masks, and mask tone refinement. They use single-channel storage for mask planes. The Lab hue path preserves signed axes and handles subnormal channel pairs.
+- `GpuPipe::set_native_exposure_layers` installs ordered exposure instances after global exposure at the post-flip, pre-crop checkpoint. Each layer shares one combined coverage plane across its instances. It can upload a registered caller-provided plane or generate an identity circle on the device. Each instance applies its own opacity. The graph checks scale and dimensions at render time, and replacing the RAW source clears the layer bindings.
 
 ## Verification
 
-Synthetic inputs only. The offscreen oracle was the shipped darktable 5.6.2 build at `C:/Dev/LUMINEXIS/spikes/s4_dt_build`. The installed `libdarktable.dll` SHA-256 was `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The drivers and binary output went under `target/p496/part4`. GCC used a command-local temporary directory there. No source photos or corpus files were read. No command exceeded ten minutes.
+The oracle was the shipped darktable 5.6.2 build at `C:/Dev/LUMINEXIS/spikes/s4_dt_build`. The installed `libdarktable.dll` SHA-256 was `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The separate capture executable and generated data are under `target/p496/part5`. GCC used `target/p496/part5/gcc-tmp` through command-local environment variables. Verification used synthetic mosaics and fixture planes. Source photos and corpus files stayed unread. All GPU runs were offscreen. No command exceeded ten minutes.
 
-- **Transport.** At each of 1 and 8 workers, 96 point coordinates and 9 raster planes containing 20,727 samples matched the shipped pipe bit-for-bit. This includes active embedded Sony correction with Lanczos3, crop as a consumer, downstream reuse, disabled stages, rotatepixels, a missing distortion hook and a self-reference. Rust checks also cover allocation sharing, independent producer invalidation, removal, a new render and missing-reference opacity. Both worker captures have SHA-256 `cdeef785a9142b3816ff9aef9857bcd74adc4da38d980ef1015bcc0990983778`.
-- **Refinement.** All 84 cases and 531,783 samples matched at each worker count, including guide weights 1, 10 and 100, a tile boundary at 512 pixels, both details polarities, white-balance normalization, scaled blur, opacity cutoffs and four guide placements through the shipped RGB blend dispatcher. Both captures have SHA-256 `dc0fec5446676398c1645d044fed9944f61ab8fbd4057767ef4a8ddd5918c3e4`.
-- **Path and brush.** Both one-worker raster captures reproduced the Part 3 hashes and repeated byte-for-byte. Each shape has 8 full-area and 56 ROI cases. Path has 439,808 full-area samples and 2,740,336 ROI samples. Brush has 307,980 full-area samples and 2,740,336 ROI samples. The eight-worker run differed in 9 path samples across 1 ROI case and 319 brush samples across 35 ROI cases. Part 3 observed 3 path and 144 brush sample differences. Full-area output agreed in both runs. **The raster reference is the one-worker capture.** Its SHA-256 is `0893872c6812334334310a655ff41006503e1251749803e74f7a331c0af40c8d` for path and `17bc302c15eb769fa490d67a1c1ae3b5a8dce53c5ca4ccdc923dda540c071c55` for brush. Outline captures agreed at one and eight workers and on a one-worker repeat. Each path outline file has 80,088 centerline or control coordinate pairs and 80,088 border pairs. Each brush outline file has 88,492 pairs of each type.
-- **CPU regression gates.** Two unit tests passed. At each worker count, RAW matched 10,752 blend, 336 mask and 21 display cases. Scene RGB matched 16,918 blend cases. Display RGB and Lab matched 5,654 blend cases each. Each space matched 726 profile-free preview cases. Seven RGB mask-profile configurations each matched 1,672 cases. Six RGB preview configurations each matched 726 cases. Lab parametric masking matched 1,232 cases. The ranges gate matched 129 cases and 12,384 coefficients. Circle, ellipse and gradient each matched 20 full-area and 140 ROI cases. Groups matched 36 full-area and 146 ROI cases.
-- **Offscreen RAW GPU regression.** RTX 4090 Vulkan matched the saved shipped OpenCL references for 512 blend cases per layout. Maximum absolute errors were `2.3841858e-7` over 1,337,856 RAW1 samples, `1.7881393e-7` over 1,357,824 aligned RAW1 samples and `2.3841858e-7` over 5,351,424 RAW4 samples. All 15,756 mask samples were bit-exact. The aligned fused kernel matched 4 cases and 10,608 samples within `1.1920929e-7`. The comparison used the existing `1e-5` gate.
+- **Stroke rasterization.** Both Rust worker settings matched the shipped one-worker captures on all 8 full-area and 56 ROI cases per shape. Path matched 439,808 full-area and 2,740,336 ROI samples. Brush matched 307,980 full-area and 2,740,336 ROI samples. Regenerated one-worker raster files and the path outline file reproduced the Part 4 bytes. The brush sampler capture includes 88,492 center/control pairs, 88,492 border pairs and 88,492 payload pairs. Its one- and eight-worker captures shared SHA-256 `b90fe929621d90cf4592984e58c1de8e25142ce514508fb3176e204178349326`. As established in Part 4, the shipped eight-worker raster output is scheduling-dependent. The Rust gates for both worker settings use the one-worker raster files.
+- **CPU regression.** Two unit tests passed. At each worker count, RAW matched 10,752 blend, 336 mask and 21 display cases. Scene RGB matched 16,918 blend cases. Lab and display RGB matched 5,654 blend cases each. Each of the three spaces matched 726 profile-free previews. Six profile-backed preview configurations each matched 726 cases. Seven RGB mask-profile configurations each matched 1,672 cases. Lab parametric masks matched 1,232 cases. Circle, ellipse and gradient each matched 20 full-area and 140 ROI cases. Groups matched 36 full-area and 146 ROI cases. Registration matched 96 point coordinates and 20,727 raster samples, and refinement matched 84 cases and 531,783 samples. Prepared ranges matched 129 cases and 12,384 coefficients.
+- **Live native render.** One offscreen integration test processed a 65 × 53 synthetic Bayer mosaic. The test applied two exposure instances with one shared circle plane at 100% and 50% opacity, then checked display invalidation and replay. All 5,892 zero-coverage and 735 full-coverage RGB comparisons were bit-exact against the analytical reference. All 3,708 feathered RGB comparisons met `1e-5`. Generating the circle on the GPU yielded a maximum difference of `1.7881393e-7` over 13,780 pre-mixer RGBA samples against the uploaded CPU circle. The graph rejected a scale mismatch, and clearing the layers restored the original display bytes without uploading the mosaic again.
+
+### Offscreen GPU parity
+
+RTX 4090 Vulkan. The reference for these four operations is the shipped CPU fixture. Results repeated against both saved worker captures.
+
+| Operation | Cases | Samples | Bit-exact samples | Maximum absolute error |
+|---|---:|---:|---:|---:|
+| Scene RGB Normal, forward and reverse | 88 | 600,032 | 556,084 | 4.7683716e-7 |
+| Lab parametric mask | 1,232 | 2,100,112 | 2,039,385 | 5.364418e-7 |
+| Identity-transform circle ROI | 35 | 1,712,710 | 1,624,979 | 1.1622906e-6 |
+| Mask tone | 28 | 177,261 | 159,849 | 2.3841858e-7 |
+
+The existing RAW regression also passed against the saved shipped OpenCL captures. Each layout covered 512 blend cases. Maximum absolute errors were `2.3841858e-7` for RAW1, `1.7881393e-7` for aligned RAW1 and `2.3841858e-7` for RAW4. All 15,756 mask samples were exact. The fused aligned check covered four cases and 10,608 samples within `1.1920929e-7`.
 
 ### Reproduce
 
-Run from the worktree root in PowerShell. The regression commands use the saved synthetic captures from Parts 1–3.
+Run from the worktree root in PowerShell. The cross-operation regressions reuse the saved Part 1–4 synthetic fixtures. For the exact DLL identified above, `nm` reports `_brush_get_pts_border` at `0x1fd759e30` and `objdump -p` reports an image base of `0x1fd5c0000`.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
 $dt = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build'
 $plugins = "$dt/install/lib/darktable/plugins"
-$work = 'target/p496/part4'
 $env:Path = "$dt/install/bin;C:/msys64/ucrt64/bin;$env:Path"
-& C:/msys64/ucrt64/bin/python.exe ports/lx-blend/oracle/build.py $dt $work registration refinement drawn
+$p4 = 'target/p496/part4'
+$p5 = 'target/p496/part5'
+& C:/msys64/ucrt64/bin/python.exe ports/lx-blend/oracle/build.py $dt $p5 drawn
+foreach ($mode in 'path','brush','path-outline') {
+  & "$p5/capture-drawn.exe" 1 "$p5/$mode-1.bin" $mode "$plugins/libflip.dll"
+}
 
 $env:CARGO_TARGET_DIR = "$PWD/target/p496/rust"
 cargo test --offline --release --manifest-path ports/lx-blend/Cargo.toml
 cargo build --offline --release --manifest-path ports/lx-blend/Cargo.toml --examples
 $cpu = "$env:CARGO_TARGET_DIR/release/examples"
 $env:CARGO_TARGET_DIR = "$PWD/target/p496/pipe"
-cargo build --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --example mask_registration_oracle --example raw_blend_oracle
+cargo build --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --example color_mask_oracle --example raw_blend_oracle --example mask_registration_oracle
+cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test native_mask_layers -- --nocapture
 $pipe = "$env:CARGO_TARGET_DIR/release/examples"
 
 foreach ($w in 1,8) {
   $env:LX_THREADS = "$w"
-  & "$work/capture-registration.exe" $w "$work/registration-lens-$w.bin" "$plugins/libflip.dll" "$plugins/libcrop.dll" "$plugins/librotatepixels.dll" "$plugins/liblens.dll"
-  & "$pipe/mask_registration_oracle.exe" "$work/registration-lens-$w.bin"
-  & "$work/capture-refinement.exe" $w "$work/refinement-post-$w.bin"
-  & "$cpu/refinement_oracle.exe" "$work/refinement-post-$w.bin"
-  foreach ($mode in 'path','brush','path-outline','brush-outline') {
-    & "$work/capture-drawn.exe" $w "$work/$mode-$w.bin" $mode "$plugins/libflip.dll"
-  }
+  & "$p5/capture-drawn.exe" $w "$p5/brush-payload-$w.bin" brush-payload "$plugins/libflip.dll" 0x199e30
+  & "$cpu/stroke_oracle.exe" "$p5/path-outline-1.bin" "$p5/path-1.bin"
+  & "$cpu/stroke_oracle.exe" "$p5/brush-payload-$w.bin" "$p5/brush-1.bin"
+  & "$pipe/color_mask_oracle.exe" "target/p496/part3/circle-$w.bin" "target/p496/lab-masks-$w.bin" "target/p496/color-0-$w.bin" "$p4/refinement-post-$w.bin"
+  & "$pipe/mask_registration_oracle.exe" "$p4/registration-lens-$w.bin"
+  & "$cpu/refinement_oracle.exe" "$p4/refinement-post-$w.bin"
   foreach ($mode in 'circle','ellipse','gradient','group','group-full') {
     & "$cpu/drawn_oracle.exe" "target/p496/part3/$mode-$w.bin"
   }
@@ -60,10 +72,6 @@ foreach ($w in 1,8) {
     Where-Object Name -Match '^(rgb-mask|preview)-' |
     ForEach-Object { & "$cpu/color_oracle.exe" $_.FullName }
 }
-foreach ($mode in 'path','brush','path-outline','brush-outline') {
-  & "$work/capture-drawn.exe" 1 "$work/$mode-repeat.bin" $mode "$plugins/libflip.dll"
-}
-& C:/msys64/ucrt64/bin/python.exe ports/lx-blend/oracle/check_strokes.py $work
 & "$cpu/ranges_oracle.exe" 'target/p496/ranges.bin'
 foreach ($layout in 'raw1','raw1-aligned','raw4') {
   & "$pipe/raw_blend_oracle.exe" "target/p496/$layout-cl.bin"
@@ -72,38 +80,45 @@ foreach ($layout in 'raw1','raw1-aligned','raw4') {
 
 ## Speed
 
-2048 × 1536 single-channel ROI, RTX 4090, inverted form at 73.759% opacity followed by Normal blend. Timings cover resident encoding or enqueue through completion. Each round uses five warm-ups and 21 timed calls. Ranges span the three round medians.
+2048 × 1536, i9-13900K and RTX 4090, five warm-ups and 21 timed iterations per round. GPU timings include submission through completion on resident buffers. Darktable uses the CPU producer for drawn shapes in its OpenCL blend pipeline. The circle benchmark covers the identity-transform producer alone. RAW uses an inverted mask at 73.759% opacity and one Normal blend per submission. Ranges span three round medians.
 
-| RAW path | Blends per submission | Median ms per blend | Evidence |
-|---|---:|---:|---|
-| Shipped OpenCL | 1 | 0.061 (0.060–0.061) | Part 4 rerun |
-| Vulkan WGSL, fused with binding reused | 1 | 0.056 (0.054–0.059) | Part 4 rerun |
-| Shipped OpenCL | 1 | 0.066 (0.061–0.070) | Parts 1–2 |
-| Vulkan WGSL, fused with binding reused | 1 | 0.106 (0.066–0.127) | Parts 1–2 |
-| Shipped OpenCL, paired enqueues | 8 | 0.059 (0.055–0.229) | Parts 1–2 |
-| Vulkan WGSL, fused with binding reused | 8 | 0.033 (0.032–0.034) | Parts 1–2 |
+| Operation | Path | Median ms |
+|---|---|---:|
+| Circle ROI | Shipped CPU, 1 worker | 4.895 |
+| Circle ROI | Shipped CPU, 8 workers | 1.947 |
+| Circle ROI | Rust CPU, 1 worker | 7.664 |
+| Circle ROI | Rust CPU, 8 workers | 1.994 |
+| Circle ROI | Vulkan WGSL | 0.090 (0.084–0.103) |
+| RAW mask and Normal | Shipped OpenCL | 0.069 (0.061–0.081) |
+| RAW mask and Normal | Vulkan fused WGSL with reused binding | 0.060 (0.060–0.070) |
 
-The existing fused path met the single-blend comparator in all three Part 4 rounds. The historical and current timings use the same dispatch and show timing variation across sessions.
+The resident circle was faster than the best shipped circle producer in these runs. Fused RAW was faster than shipped OpenCL in two of three matched rounds. CPU circle speed remains behind the shipped CPU at each worker count in this run.
 
 ```powershell
+foreach ($w in 1,8) {
+  $env:LX_THREADS = "$w"
+  & "$p5/capture-drawn.exe" $w unused bench-circle
+  & "$cpu/drawn_oracle.exe" bench-circle
+}
 foreach ($round in 1..3) {
-  & 'target/p496/capture-raw.exe' opencl "$work/raw-bench.bin" "$dt/install/share/darktable" 'target/p496/cl-config' 'target/p496/cl-cache' bench
-  & "$pipe/raw_blend_oracle.exe" "$work/raw-bench.bin" bench-fused
+  & 'target/p496/capture-raw.exe' opencl "$p5/raw-bench.bin" "$dt/install/share/darktable" 'target/p496/cl-config' 'target/p496/cl-cache' bench
+  & "$pipe/raw_blend_oracle.exe" "$p5/raw-bench.bin" bench-fused
+  & "$pipe/color_mask_oracle.exe" bench-circle
 }
 ```
 
 ## Remaining
 
-- **Path and brush rasterizers.** Path still needs native adaptive subdivision, border skip handling, integer scan conversion and ROI falloff. Brush needs a capture of the hardness/density payload next to the centerline and border, followed by the stamp and ROI falloff port. Use the one-worker raster reference for both.
-- **Live render wiring.** Native graph requests need a per-instance blend settings and forms contract. They must supply the processed ROIs, publish masks from the real stages, generate details at demosaic or rawprepare and pass that plane through to consumers. Finalscale, additional ROI-changing stages and tile overlap still require separate transport fixtures.
-- **Colour blend, parametric mask and drawn shape WGSL.** The port needs resident OpenCL colour and parametric fixtures, including profile selection, and a device-side drawn-point and raster path scored against the shipped CPU producer.
-- **Refinement speed and GPU.** Matched shipped OpenCL and native resident benchmarks for feather, blur and detail refinement are needed to establish speed parity.
-- **Legacy data and independent review.** Blend and form migrations still need shipped conversion fixtures. The independent review required by [PORTING.md](../PORTING.md) is outstanding. The source and numerical decisions are indexed in [blend-masks.md](../ports/blend-masks.md).
+- **Path and brush from stored forms.** The Rust rasterizers start at sampled geometry. Normalized knots still need the native adaptive Bézier subdivision, border construction, path self-intersection skip generation, and brush cap and stamp sampling. The captured coordinate and payload pairs provide the exact stage comparator.
+- **GPU operator coverage.** The remaining blend selectors and RGB profile-backed parametric masks need WGSL channel math and shipped OpenCL fixtures. Ellipse, gradient, path and brush need device producers, and transformed circles need registered inverse point traversal. Guided feather, Gaussian blur and details need resident kernels and fixtures for the intermediate planes. Measured speed comparisons for those stages and the complete chains remain open.
+- **General live graph and corpus frames.** Exposure layers accept existing coverage planes and identity circles. The native graph still needs history-to-layer compilation and per-instance blend settings across modules, including live input/output parametric evaluation, drawn and parametric combination, details publication, and transport through geometry and tile overlap. Bit-identical corpus validation requires those paths plus edited single-worker histories and matched native preview and export runs. No corpus frame comparisons were run.
+- **Legacy data and review.** Blend and form migrations still need shipped conversion fixtures. The independent numerical review in [PORTING.md](../PORTING.md) remains open. The source trace is indexed in [blend-masks.md](../ports/blend-masks.md).
 
 ## Proposed STATUS row
 
-| P4-96 | Masks engine | CPU blending, parametric masks, circle/ellipse/gradient, group composition, registered lens/flip/crop/rotatepixels mask transport, raster reuse and refinement match darktable 5.6.2 on synthetic fixtures. Path and brush have single-worker references. Live render wiring and colour, parametric and drawn GPU kernels remain open. Fused RAW Normal measured 0.056 ms versus 0.061 ms for OpenCL on RTX 4090. |
+| P4-96 | Masks engine | CPU path and brush rasterization from sampled outlines matches the single-worker darktable 5.6.2 reference. WGSL Scene RGB Normal, Lab parametric masks, identity circle ROI and mask tone meet the 1e-5 gate. The native RAW graph supports shared-mask exposure instances. Stored-form stroke sampling, additional GPU operators, general history integration and bit-identical corpus frames remain open. |
 
 ## Proposed README text
 
-The native masks engine supports RAW, scene RGB, display RGB and Lab blending, RGB and Lab parametric masks, and full-area and tiled rasterization of circles, ellipses and gradients. Its CPU mask API can carry a published raster mask through lens correction, flip, crop and sensor rotation for reuse by later module instances. Mask refinement includes guided feathering, blur, detail selection, contrast and brightness. RAW mask opacity and Normal blend can run together on the GPU.
+The native masks engine supports CPU blending, parametric ranges, drawn shapes, mask groups, raster reuse and refinement. Sampled path and brush outlines can be rasterized at full size or over a tile. The native RAW exposure stage can apply several exposure instances with one shared mask. Circle masks, Lab parametric masks, scene RGB Normal blending, and mask contrast and brightness have GPU implementations.
+

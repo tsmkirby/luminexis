@@ -22,6 +22,8 @@ pub use bayer::{BayerDualOptions, BayerMode};
 mod xtrans;
 pub use xtrans::{XTrans, XTransMode};
 mod native;
+mod native_masks;
+pub use native_masks::{MaskedExposure, NativeExposureLayer, NativeExposureMask};
 pub use native::{BayerPreview, NativeOptions};
 
 pub use rawside::RawBench;
@@ -286,6 +288,7 @@ pub struct GpuPipe {
     native: Option<native::NativeInput>,
     native_display: Option<native::NativeDisplay>,
     native_running: bool,
+    native_exposure_layers: Option<native_masks::ExposureLayers>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
@@ -438,6 +441,7 @@ impl GpuPipe {
             native: None,
             native_display: None,
             native_running: false,
+            native_exposure_layers: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
@@ -1235,11 +1239,12 @@ impl GpuPipe {
             let group = bind_n(&self.core.device, &self.exposure_pipe.layout, &[
                 &source, &images.exposure, &self.exp_buf,
             ]);
+            let layers = self.native_exposure_layers.as_ref().filter(|_| self.native_running);
             let timestamp_writes = match (begin, end, self.timestamps.as_ref()) {
                 (Some(b), Some(e), Some(ts)) => Some(wgpu::ComputePassTimestampWrites {
                     query_set: &ts.set,
                     beginning_of_pass_write_index: Some(b),
-                    end_of_pass_write_index: Some(e),
+                    end_of_pass_write_index: layers.is_none().then_some(e),
                 }),
                 _ => None,
             };
@@ -1250,6 +1255,20 @@ impl GpuPipe {
             pass.set_pipeline(&self.exposure_pipe.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            drop(pass);
+            if let Some(layers) = layers {
+                layers.encode(&self.core.device, encoder, [self.width, self.height, self.stride], &images.exposure);
+                if let (Some(_), Some(e), Some(ts)) = (begin, end, self.timestamps.as_ref()) {
+                    let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("masked exposure timing end"),
+                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                            query_set: &ts.set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(e),
+                        }),
+                    });
+                }
+            }
             return;
         }
         // Filmic and AgX share the tone-mapper output checkpoint. Only the

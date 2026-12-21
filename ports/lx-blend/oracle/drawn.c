@@ -14,6 +14,10 @@ static void write_bytes(FILE *file, const void *buffer, size_t bytes)
 }
 
 static int shift_kinds;
+typedef int (*brush_sampler_t)(dt_develop_t *, dt_masks_form_t *, double, int,
+                               dt_dev_pixelpipe_t *, float **, int *, float **, int *,
+                               float **, int *, int);
+static brush_sampler_t brush_sampler;
 
 static gboolean forward(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, float *xy, size_t count)
 {
@@ -141,7 +145,7 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path, gboolea
   };
   const char *const magic[] = { "LXD1", "LXE1", "LXT1", "LXP1", "LXB1" };
   const uint32_t meta[] = { shape_counts[shape], outlines ? 0 : G_N_ELEMENTS(rois), 4 };
-  write_bytes(file, outlines ? (shape == 3 ? "LXPO" : "LXBO") : magic[shape], 4);
+  write_bytes(file, outlines ? (shape == 3 ? "LXPO" : brush_sampler ? "LXBP" : "LXBO") : magic[shape], 4);
   write_bytes(file, image, sizeof(image));
   write_bytes(file, meta, sizeof(meta));
   size_t full_samples = 0, roi_samples = 0;
@@ -203,9 +207,16 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path, gboolea
       }
       if(outlines)
       {
-        float *points = NULL, *border = NULL;
-        int points_count = 0, border_count = 0;
-        if(!form.functions->get_points_border(&dev, &form, &points, &points_count,
+        float *points = NULL, *border = NULL, *payload = NULL;
+        int points_count = 0, border_count = 0, payload_count = 0;
+        if(brush_sampler)
+        {
+          if(!brush_sampler(&dev, &form, module.iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL,
+                            &pipe, &points, &points_count, &border, &border_count,
+                            &payload, &payload_count, FALSE)) exit(3);
+          if(!payload || payload_count < border_count) exit(3);
+        }
+        else if(!form.functions->get_points_border(&dev, &form, &points, &points_count,
                                               &border, &border_count, FALSE, &module)) exit(3);
         if(shape == 3)
           for(unsigned i = 0; i < G_N_ELEMENTS(nodes); ++i)
@@ -218,10 +229,12 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path, gboolea
         write_bytes(file, counts, sizeof(counts));
         if(points_count) write_bytes(file, points, (size_t)points_count * 2 * sizeof(float));
         if(border_count) write_bytes(file, border, (size_t)border_count * 2 * sizeof(float));
+        if(payload) write_bytes(file, payload, (size_t)border_count * 2 * sizeof(float));
         full_samples += points_count;
         roi_samples += border_count;
         dt_free_align(points);
         dt_free_align(border);
+        if(payload) dt_free_align(payload);
         continue;
       }
       int bounds[4];
@@ -461,7 +474,7 @@ static void bench_circle(void)
 
 int main(int argc, char **argv)
 {
-  if(argc < 4 || argc > 5) return 2;
+  if(argc < 4 || argc > 6) return 2;
   const int workers = atoi(argv[1]);
   if(workers != 1 && workers != 8) return 2;
   omp_set_dynamic(0);
@@ -481,6 +494,15 @@ int main(int argc, char **argv)
   else if(argc == 5 && !strcmp(argv[3], "brush")) capture_shapes(file, 4, argv[4], FALSE);
   else if(argc == 5 && !strcmp(argv[3], "path-outline")) capture_shapes(file, 3, argv[4], TRUE);
   else if(argc == 5 && !strcmp(argv[3], "brush-outline")) capture_shapes(file, 4, argv[4], TRUE);
+  else if(argc == 6 && !strcmp(argv[3], "brush-payload"))
+  {
+    HMODULE dt = GetModuleHandleA("libdarktable.dll");
+    // Use the RVA of _brush_get_pts_border from this exact DLL's symbol table.
+    const uintptr_t rva = strtoull(argv[5], NULL, 0);
+    if(!dt || !rva) return 4;
+    brush_sampler = (brush_sampler_t)((uintptr_t)dt + rva);
+    capture_shapes(file, 4, argv[4], TRUE);
+  }
   else if(!strcmp(argv[3], "group")) capture_groups(file);
   else if(!strcmp(argv[3], "group-full")) capture_full_groups(file);
   else return 2;
