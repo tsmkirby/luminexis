@@ -2,6 +2,7 @@
 
 use lx_mask::{Mode, Pos, Shape};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +38,22 @@ pub struct Adjustments {
     pub exposure: f32,
     pub sharpening: f32,
     pub defringe: f32,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub local: BTreeMap<String, f32>,
+}
+
+impl Adjustments {
+    pub fn local_value(&self, key: &str) -> f32 {
+        self.local.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn set_local_value(&mut self, key: &str, value: f32) {
+        if value == 0.0 {
+            self.local.remove(key);
+        } else {
+            self.local.insert(key.into(), value);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

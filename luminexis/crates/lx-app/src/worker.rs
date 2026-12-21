@@ -12,7 +12,7 @@ use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
 use lx_semantic::masks::{AiKind, Raster};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -40,6 +40,15 @@ fn render_saved_frame(
     state: Option<&SemanticState>,
     settings: &crate::export::Settings,
 ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+    if let Some(state) = state.filter(|state| crate::masks::native::needed(&state.mask_layers)) {
+        let source = open_native_masks(&path)?;
+        let history = native_mask_history(&source, state)?;
+        if sharpen::Edit::new(state).controls.amount != 0.0 {
+            let image = render_native_masks_with(&source, &history, state, None)?;
+            return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
+        }
+        return crate::export::render_native_export(&source, &history, state.live_grade(), settings);
+    }
     let id = engine.load(path)?;
     let (mut applier, baseline) = Applier::prepare(engine, id)?;
     let state = state.unwrap_or(&baseline);
@@ -56,6 +65,45 @@ fn render_saved_frame(
         return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
     }
     crate::export::render_export(engine, id, state.live_grade(), settings)
+}
+
+fn open_native_masks(path: &Path) -> Result<lx_pipe::raw_input::RawSource, String> {
+    lx_pipe::raw_input::open(path, lx_par::threads())
+        .map_err(|error| format!("Native adjustment masks require a supported RAW photo: {error}"))
+}
+
+fn native_mask_history(
+    source: &lx_pipe::raw_input::RawSource,
+    state: &SemanticState,
+) -> Result<lx_history::History, String> {
+    let mut history = source.history(Default::default()).map_err(|error| error.to_string())?;
+    let (mut applier, _) = Applier::prepare_history(&mut history)?;
+    applier.apply_history(&mut history, state)?;
+    crate::masks::native::append(source, &mut history, &state.mask_layers)?;
+    Ok(history)
+}
+
+fn render_native_masks_with(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    state: &SemanticState,
+    fit: Option<[u32; 2]>,
+) -> Result<ImageF32, String> {
+    let mut image = lx_pipe::raw_prefix::render_stock(source, history, fit)?;
+    let sharpening = sharpen::Edit::new(state);
+    if sharpening.active() {
+        let [left, top, right, bottom] = source.input.crop;
+        let long_edge = (source.input.width - left - right).max(source.input.height - top - bottom);
+        let scale = (image.w.max(image.h) as f32 / long_edge as f32).min(1.0);
+        return Ok(sharpening.develop(&image, scale, sharpening.grade(state)));
+    }
+    let grade = state.live_grade();
+    if !grade.is_identity() {
+        let mut data = vec![0.0; image.data.len()];
+        lx_grade::process(&image.data, &mut data, &grade);
+        image.data = data;
+    }
+    Ok(image)
 }
 
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
@@ -147,6 +195,7 @@ pub enum RenderPath {
     #[default]
     Bridge,
     Gpu,
+    NativeCpu,
 }
 
 impl RenderPath {
@@ -154,6 +203,7 @@ impl RenderPath {
         match self {
             Self::Bridge => "bridge",
             Self::Gpu => "gpu",
+            Self::NativeCpu => "native-cpu",
         }
     }
 }
@@ -744,19 +794,26 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
                     let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        if engine.is_none() {
-                            engine = Some(start_engine()?);
-                        }
-                        let eng = engine.as_ref().unwrap();
-                        // Loading makes a separate private engine import. The
-                        // canvas keeps its own image, applier and GPU caches.
-                        let id = eng.load(path)?;
-                        let (mut edit, _) = Applier::prepare(eng, id)?;
-                        edit.apply(eng, id, &state)?;
-                        let img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
-                        let img = if crate::masks::active(&state.mask_layers) {
-                            crate::masks::apply(&img, &state.mask_layers)?
-                        } else { img };
+                        let img = if crate::masks::native::needed(&state.mask_layers) {
+                            let source = open_native_masks(&path)?;
+                            let history = native_mask_history(&source, &state)?;
+                            render_native_masks_with(&source, &history, &state, Some([edge, edge]))?
+                        } else {
+                            if engine.is_none() {
+                                engine = Some(start_engine()?);
+                            }
+                            let eng = engine.as_ref().unwrap();
+                            // Keep the thumbnail import separate from Develop's history.
+                            let id = eng.load(path)?;
+                            let (mut edit, _) = Applier::prepare(eng, id)?;
+                            edit.apply(eng, id, &state)?;
+                            let img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                            if crate::masks::active(&state.mask_layers) {
+                                crate::masks::apply(&img, &state.mask_layers)?
+                            } else {
+                                img
+                            }
+                        };
                         let mut rgba = vec![0; img.w as usize * img.h as usize * 4];
                         encode_rgba8(&img, &lut, &mut rgba);
                         image::RgbaImage::from_raw(img.w, img.h, rgba).ok_or_else(|| "Invalid edited thumbnail".into())
@@ -916,7 +973,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         if !crate::controller::same_edit(&selected, &baseline) {
                             prepared.apply(eng, id, &selected)?;
                         }
-                        hybrid.reset_image();
+                        hybrid.open_image(raw.clone());
                         let fit_at = Instant::now();
                         let trace = std::env::var_os("LX_ADVICE_MODULE_TRACE").is_some();
                         if trace { eng.preview_trace(true).map_err(|error| error.to_string())?; }
@@ -1043,6 +1100,11 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
+                        if crate::masks::native::needed(&state.mask_layers) {
+                            let image = hybrid.render_native_masks(&state, None)?;
+                            let texture = crate::loupe::upload(&core, &image, &lut)?;
+                            return Ok((texture, Arc::new(PhotoFrame::bridge(image))));
+                        }
                         if crate::masks::active(&state.mask_layers) {
                             applier.apply(eng, id, &state)?;
                             let result = render_local_full(eng, id, &state);

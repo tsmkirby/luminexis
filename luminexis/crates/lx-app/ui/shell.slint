@@ -295,6 +295,7 @@ component GradeSlider inherits HorizontalLayout {
 }
 
 export component LiveWheel inherits Rectangle {
+    in property <bool> local;
     in property <image> cloud;
     in property <[GradeHandle]> handles;
     in property <[GradeHandle]> harmony-targets;
@@ -429,7 +430,7 @@ export component LiveWheel inherits Rectangle {
         if root.handles.length == 3 && (root.handles[0].clamped || root.handles[1].clamped || root.handles[2].clamped): Text {
             text: "! Clamped to available grading range"; color: Tokens.advice; font-size: 11px;
         }
-        for row in 2: HorizontalLayout {
+        for row in (root.local ? 0 : 2): HorizontalLayout {
             spacing: 4px;
             for label[n] in (row == 0 ? ["Auto", "Complementary", "Analogous"] : ["Split-comp.", "Triadic", "Tetradic", "Square"]): Pill {
                 property <int> index: row == 0 ? n : n + 3;
@@ -443,12 +444,13 @@ export component LiveWheel inherits Rectangle {
             }
         }
         harmony-card := Rectangle {
+            visible: !root.local;
             property <bool> preview-requested: root.harmony-can-apply && (advice-focus.has-focus || advice-hit.has-hover);
             changed preview-requested => { root.harmony-hover(self.preview-requested); }
             // Leave room for a wrapped two-sentence move description and keep
             // the slider steady while an asynchronous fit or preview changes.
             property <length> copy-height: 144px;
-            height: self.copy-height + 30px;
+            height: root.local ? 0px : self.copy-height + 30px;
             border-radius: Tokens.radius; border-width: 1px;
             border-color: advice-focus.has-focus || (advice-hit.has-hover && root.harmony-can-apply) ? Tokens.advice : #e9a13b60;
             background: advice-hit.has-hover && root.harmony-can-apply ? #e9a13b12 : transparent;
@@ -498,8 +500,8 @@ export component LiveWheel inherits Rectangle {
         Disclosure { label: "Grading values"; open: root.values-open; reduce-motion: root.reduce-motion; activated => { root.values-open = !root.values-open; } }
         if root.values-open: VerticalLayout {
             spacing: 4px;
-            GradeSlider { label: "Blending"; maximum: 100; value: root.blending; adjust(v) => { root.zones-change(v, root.balance); } finish(ok) => { root.finish(ok); } }
-            GradeSlider { label: "Balance"; minimum: -100; maximum: 100; value: root.balance; adjust(v) => { root.zones-change(root.blending, v); } finish(ok) => { root.finish(ok); } }
+            if !root.local: GradeSlider { label: "Blending"; maximum: 100; value: root.blending; adjust(v) => { root.zones-change(v, root.balance); } finish(ok) => { root.finish(ok); } }
+            if !root.local: GradeSlider { label: "Balance"; minimum: -100; maximum: 100; value: root.balance; adjust(v) => { root.zones-change(root.blending, v); } finish(ok) => { root.finish(ok); } }
             HorizontalLayout {
                 Text { text: "Range"; width: 74px; color: Tokens.text-dim; font-size: 11px; }
                 for field in ["Hue °", "Chroma", "Luminance"]: Text { text: field; color: Tokens.text-dim; font-size: 11px; horizontal-stretch: 1; }
