@@ -488,8 +488,8 @@ mod tests {
     use crate::registry::{SAM, SKY};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
+        let dir = crate::testing::target_dir()
+            .join("tmp")
             .join(format!("move-{name}-{}", std::process::id()));
         crate::testing::remove_dir_retry(&dir);
         std::fs::create_dir_all(&dir).unwrap();

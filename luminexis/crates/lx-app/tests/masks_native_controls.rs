@@ -9,11 +9,13 @@ use lx_semantic::{SemanticState, masks::{Component, Layer, Source}};
 use slint::{ComponentHandle, Model};
 use std::{
     fs,
-    os::windows::fs::OpenOptionsExt,
     path::Path,
     sync::mpsc::channel,
     time::{Duration, Instant},
 };
+
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -52,6 +54,9 @@ fn readonly_original_load_thumbnails_and_export() {
     assert!(fs::metadata(&stale).unwrap().permissions().readonly());
 
     // FILE_SHARE_READ denies write and delete access during every request.
+    // macOS has no mandatory share mode on open. Read-only file permissions
+    // and the hash checks still cover preservation of the original there.
+    #[cfg(windows)]
     let guard = fs::OpenOptions::new().read(true).share_mode(1).open(&photo).unwrap();
     let worker = Worker::spawn_offscreen(paths);
     let (saved, saved_history) = channel();
@@ -81,8 +86,11 @@ fn readonly_original_load_thumbnails_and_export() {
     let (reply, result) = channel();
     worker.tx.send(Req::LibraryThumbnail { path: photo.clone(), edge: 256, reply }).unwrap();
     assert!(result.recv_timeout(WAIT).unwrap().unwrap().width() > 0);
-    let exiv2 = std::env::var_os("LX_EXIV2")
-        .unwrap_or_else(|| r"C:\msys64\ucrt64\bin\exiv2.exe".into());
+    #[cfg(windows)]
+    let default_exiv2 = r"C:\msys64\ucrt64\bin\exiv2.exe";
+    #[cfg(not(windows))]
+    let default_exiv2 = "exiv2";
+    let exiv2 = std::env::var_os("LX_EXIV2").unwrap_or_else(|| default_exiv2.into());
     assert!(Exiv2::new(exiv2).embedded_preview(&photo).unwrap().is_some());
 
     let settings = Box::new(Settings { size: Size::Fit(320, 320), ..Settings::default() });
@@ -115,6 +123,7 @@ fn readonly_original_load_thumbnails_and_export() {
         assert_eq!(hash_file(path).unwrap(), before);
     }
     assert_eq!(hash_file(&original).unwrap(), before);
+    #[cfg(windows)]
     drop(guard);
 }
 
@@ -130,6 +139,7 @@ fn settle(h: &mut Headless) {
 fn drawn_layer_adjustments_render_and_reopen() {
     let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work");
     let review = std::env::var_os("LX_TEST_SCRATCH")
+        .or_else(|| std::env::var_os("LX_DATA"))
         .map_or(bench, std::path::PathBuf::from)
         .join("masks-panel-review");
     fs::create_dir_all(&review).unwrap();
@@ -138,6 +148,7 @@ fn drawn_layer_adjustments_render_and_reopen() {
     let before = hash_file(&original).unwrap();
     let photo = scratch.path().join("Native local adjustments.rw2");
     fs::copy(&original, &photo).unwrap();
+    #[cfg(windows)]
     let _guard = fs::OpenOptions::new().read(true).share_mode(1).open(&photo).unwrap();
     let mut h = Headless::new().unwrap();
     h.load_and_wait(&photo, WAIT).unwrap();

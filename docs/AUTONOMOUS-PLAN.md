@@ -81,6 +81,10 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   isolation pass (per-test data folders, timeouts scaled to load) is worth doing before a release build.
 - `lx-app` `gpu_suffix_at_fit_on_rotated_bridge_working_buffer` failed once (0.6 s, in its isolated child) while the WP5
   agent ran heavy GPU work; it passed alone twice and in a full rerun. Likely GPU contention.
+- **Read-only originals (2026-12-21):** `masks_native_controls::drawn_layer_adjustments_render_and_reopen` fails on main with
+  Access denied when the source RAW carries the read-only attribute (92 corpus files now do). Some load path needs write
+  access to the photo, which violates the read-only rule. Assigned to P7-05 part 11 (root cause + regression test for every
+  load path). It is not caused by the native-pipeline merge, which was held back for its own review.
 - A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
 ## Owner decisions (2026-12-21, evening)
@@ -96,7 +100,38 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   the osm-gps-map 1.2.2 library it is built on), with a LUMINEXIS UI/UX update on top later. **Very low priority: to be
   added later.** osm-gps-map 1.2.2 source is checksum-verified in `spikes/osm-gps-map` (MSYS2 applies no source patches).
   The current Map workspace stays as it is until then. The tile-provider question returns with that port.
-- **Overlap decisions (dehaze, CA, crop/perspective, heal/clone):** the owner will review the reports.
+- **Dehaze: darktable's `hazeremoval`.** A Lightroom-style **Presence** group after Tone: Texture (contrast equalizer,
+  medium-detail bands), Clarity (local contrast) and Dehaze (P5-34, running).
+- **Effects panel (owner, 2026-12-21):** a LUMINEXIS version of Lightroom's Effects panel with post-crop vignetting, grain and
+  glow. Both darktable and GreyCard have all three, so a comparison with renders runs first (P5-35); the owner picks per
+  effect.
+- **Overlap decisions still open (CA, crop/perspective, heal/clone):** the owner will review the reports.
+- **Loupe:** keep the original ring look (P5-29 rim reverted).
+- **Slider focus cue:** make it subtler (faint 1px line under the track).
+- **Import (P6-18, running):** a real Import window - files, folders with subfolders, drag and drop, a preview grid with
+  tick/untick, already-imported marked, RAW+JPEG grouped; plus copy from card or camera with date folders, renaming
+  templates, verified copy and an optional backup copy. Apply-on-import not chosen for now.
+- **Tethering: planned for later** (owner, 2026-12-21). Port darktable's tethering view and its libgphoto2-based
+  camera control (`views/tethering.c`, `common/camera_control.c`; gphoto2 2.5.34 in darktable's MSYS2 build), with a
+  LUMINEXIS UI on top. GreyCard has no tethering (only design notes naming it a goal). On Windows, gphoto2 needs a
+  libusb driver for the camera (for example via Zadig), so camera support and setup need care.
+
+## Owner decisions (2026-12-21, night)
+
+- **Chromatic aberration:** choose ONE of darktable's `cacorrect`/`cacorrectrgb` or GreyCard's RawTherapee-derived raw CA,
+  not both. A comparison with real photos comes first (P5-36).
+- **Apply edits to other photos** (Lightroom-style copy/paste and sync of settings across library photos) and a
+  **Show/Hide Navigator toggle**: approved (P6-19).
+- **Color workspace:** bring back moodboards and automatic matching, the 3D colour space, and colour cards - **in the future**
+  (owner: not now; the spec is kept for later).
+  **Looks** go into Develop in some form, possibly as part of the planned rendering profiles (later).
+- **Screenshots:** Color, Slideshow, menu bar, Sharpening panel and the others are good as scaffolding for further UI/UX
+  refinement. **Print does not meet the innovation bar:** redesign its UX (P6-21, after Import lands). Masks panel
+  screenshots are now in `C:\Dev\LUMINEXIS_data\review\masks-panel-p615` (for review).
+- **AI:** push subject (BiRefNet), depth (DA3) and people (SAM 3) masks onto the GPU (P5-31 part 5).
+- **LibRaw:** stop here; the remaining maker-note long tail is not needed.
+- **Slideshow:** video and GIF export - **in the future** (owner: not now; the spec is kept for later).
+- Still open: crop and perspective, heal and clone overlap choices.
 
 ## Waiting for the owner
 
@@ -105,7 +140,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   already work (bit-identical to GreyCard) on the CPU.
 - **exiv2 full port?** Byte-identical export files (P6-08) need exiv2's exact EXIF/XMP/IPTC serialisation. A full exiv2
   port (also used by darktable to read metadata, so it helps bridge-free work) is a new library port: owner's call.
-- **Loupe ring:** before/after screenshots on dark, light and busy photos in `C:\Dev\LUMINEXIS_data\review\loupe-p529`.
+- **Loupe ring:** decided (owner, 2026-12-21): **keep the original look**; the P5-29 dual-tone rim was reverted. Screenshots were in `C:\Dev\LUMINEXIS_data\review\loupe-p529`.
 - **Sharpening review:** calibrated defaults are Amount 0 (off by default), Radius 1, Detail 25, Masking 55. Review renders
   and Alt previews are in `C:\Dev\LUMINEXIS_data\review\sharpen-p495`.
 
@@ -116,3 +151,21 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
 - **Full lcms2 port:** only after the app is complete (owner decision).
+
+## Job queue (2026-12-21, at most 2 agent jobs at once, owner rule)
+
+Stopped mid-run to cut machine load. Each worktree keeps its work so far, and each job resumes with a "continue" prompt,
+in this order:
+1. P7-05 part 11: read-only safety (running).
+2. P6-23: crop and geometry (test-build blocker).
+3. P6-18: Import window.
+4. P6-26: mask groups, thumbnails, Shift+W/Esc.
+5. P6-19: edit copy/paste/sync, plus the Navigator toggle.
+6. P6-24: heal, clone and AI Remove/Heal.
+7. P6-25: the Effects panel.
+8. P5-34: Presence.
+9. P4-97 part 3: exiv2 makernotes.
+10. P5-31 part 5: AI masks on the GPU.
+
+Inserted after 7 (Effects): **P5-37 chromatic aberration**, exact ports of darktable `cacorrect` and `cacorrectrgb`,
+with GPU twins and a Lightroom-style "Remove chromatic aberration" checkbox in Optics (owner decision).

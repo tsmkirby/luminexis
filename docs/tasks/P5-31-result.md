@@ -1,105 +1,149 @@
 # P5-31 result
 
-## Part 3 Windows WebGPU build
+## Part 4 Windows WebGPU runtime
 
-The supplied Pyke ONNX Runtime 1.28.0 archive matched the `ort-sys` 2.0.0-rc.13 Windows x64 WebGPU pin
-`7e21d6e157b80e910ef6bc336846ed7958f13b9dbdd0b0369d6225a59aebd825`. GreyCard 0.14.1's unmodified
-`ort-dylib` built offline and independently unpacked a workspace copy. All five supplied files matched its
-unpacked files by SHA-256. The archive and supplied extraction were read-only. The Windows recipe requests
-`OrtGetApiBase` as its only export and links the static ONNX Runtime library and Dawn import library.
-On a successful link it stages Dawn, DXC and DXIL alongside the DLL in `release`, `release/deps` and
-`release/examples`.
+GreyCard 0.14.1's unchanged ort-dylib recipe linked the pinned Pyke ONNX Runtime 1.28.0 WebGPU archive twice under MSVC x64 14.52.37025. The selected linker was
+C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/link.exe.
+The toolchain used that installation's x64 libraries and Windows SDK 10.0.26100.0. The new toolchain resolved all 19 STL imports from Part 3. Both links emitted LNK4001 because the recipe links an archive and an import library without a standalone object.
 
-Both links exited with `LNK1120` and the same 19 unresolved C++ STL symbols, including
-`__std_rotate` and `__std_is_sorted_until_8i`. The target paths were
-`target/p531-greycard/ort-dylib/7e21d6e157b80e91/lib/onnxruntime.dll` and
-`target/p531-lx-webgpu/ort-dylib/7e21d6e157b80e91/lib/onnxruntime.dll`. Neither DLL was produced.
-The linker found by GreyCard is
-`C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/link.exe`
-(version 14.44.35217.0). GreyCard's `.github/workflows/release.yml` documents the minimum
-toolset as 14.51.36231 and identifies these same unresolved STL symbols as the older-toolset failure mode.
-`vswhere -all -products '*'` found only Visual Studio 2022 Community 17.14.16. The installed 14.51.36247
-redistributable provides runtime DLLs. The corresponding compiler toolset and link libraries were absent.
-Shell requests to both `aka.ms` and `download.visualstudio.microsoft.com` returned curl exit 7, with
-no connection to port 443.
+The archive SHA-256 was 7e21d6e157b80e910ef6bc336846ed7958f13b9dbdd0b0369d6225a59aebd825. All five files in each local extraction matched the supplied files. The two release trees each have four DLLs in release, release/deps and release/examples. All six copies of each DLL matched by SHA-256. Dumpbin reported the single export OrtGetApiBase. Both DLLs returned version 1.28.0, API table 28, and WebGpuExecutionProvider and CPUExecutionProvider.
 
-The licence entries in [THIRD_PARTY.md](../THIRD_PARTY.md#local-ai-engines-and-model-downloads) cover MIT
-ONNX Runtime, BSD-3-Clause Dawn and Tint, the University of Illinois/NCSA licence for the DXC compiler,
-and the Microsoft binary-release terms for the DXIL validator. GreyCard's
-`packaging/notices/bundled.txt` identifies the terms for the same runtime components.
+| DLL | SHA-256 |
+|---|---|
+| onnxruntime.dll | 1be6cb0213d9ea2b1a9d0f04676c6ad3200573dc9471d7db60435ac66672da3e |
+| webgpu_dawn.dll | e501c2a450ec81bf85f34081570ac2242b1e507101bde576f792b41f21e34a7 |
+| dxcompiler.dll | 0e34fed27b131a851ea6118c328d9ab441d7d08a43e043368e31f2e9d529fd45 |
+| dxil.dll | fda4dde92222ddb8564c3173ce48faa56f7e1c7b46b0b67dada1182ee07a4123 |
 
-### Part 3 verification
+The DLLs are in D:/Dev-temp/luminexis/P5-31/target/stage/{greycard,lx-ai}/release. The same four verified files were placed beside Cargo release executables, dependency test binaries and examples so lx-ai can discover the runtime beside a normal app build. The existing [third-party notices](../THIRD_PARTY.md#local-ai-engines-and-model-downloads) cover the DLL set.
 
-Run from `C:/Dev/LUMINEXIS-ai`. The first link followed verification and copying of the archive to
-`target/p531-greycard/ort-dylib/7e21d6e157b80e91/archive.tar.lzma2`. The second target used the
-same five files and the `.unpacked` stamp with the full archive hash.
+### Link and verification commands
+
+Run from C:/Dev/LUMINEXIS-ai. The wrapper calls Build Tools' vcvars64.bat with -vcvars_ver=14.52. Before linking, each stage received the verified five-file extraction in ort-dylib/7e21d6e157b80e91/src, with the full pin followed by LF in the .unpacked stamp. The stock recipe wrote the .def, linked the DLL and staged its companions.
 
 ~~~powershell
-$env:CARGO_BUILD_JOBS='4'
-$grey='C:/Dev/LUMINEXIS/spikes/s5_greycard/src/Cargo.toml'
-$ortTarget='C:/Dev/LUMINEXIS-ai/target/p531-greycard'
-$dist='C:/Dev/LUMINEXIS_data/runtime/pyke-ort-1.28.0-windows-x64-webgpu'
+$d = 'D:/Dev-temp/luminexis/P5-31/target'
+$env:CARGO_TARGET_DIR = $d
+$env:CARGO_BUILD_JOBS = '4'
+$grey = 'C:/Dev/LUMINEXIS/spikes/s5_greycard/src/Cargo.toml'
+$dist = 'C:/Dev/LUMINEXIS_data/runtime/pyke-ort-1.28.0-windows-x64-webgpu'
 Get-FileHash -LiteralPath "$dist/x86_64-pc-windows-msvc+webgpu.tar.lzma2"
-cargo build --offline --locked --release -p ort-dylib --manifest-path $grey --target-dir $ortTarget
-cargo test --offline --locked --release -p ort-dylib --manifest-path $grey --target-dir $ortTarget
-& "$ortTarget/release/ort-dylib.exe" --target-dir $ortTarget release
-& "$ortTarget/release/ort-dylib.exe" --target-dir target/p531-lx-webgpu release
+& "$d/msvc1452.cmd" cargo build --offline --locked --release -p ort-dylib --manifest-path $grey
+foreach ($name in 'greycard','lx-ai') {
+    & "$d/msvc1452.cmd" "$d/release/ort-dylib.exe" --target-dir "$d/stage/$name" release
+}
+& "$d/msvc1452.cmd" dumpbin /EXPORTS "$d/stage/lx-ai/release/onnxruntime.dll"
 ~~~
 
-The upstream recipe suite passed 9/9 tests. Both links emitted the same 41 unresolved-symbol
-diagnostic lines. The link logs are
-`target/p531-greycard/p531-webgpu-link.log` and `target/p531-lx-webgpu/link.log`.
-No command timed out.
+The link logs, export and dependency lists, provider probe and 24 staged DLL hashes are under the task target root. The supplied archive and all five extracted files retained their input hashes after linking.
 
-### Benchmark driver smoke check
+## WebGPU model parity and speed
 
-The local driver under `target/p531-webgpu-check` extends the part 2 driver with explicit provider
-checks, one warmup per engine, alternation of measurement order and per-case medians. Its strict
-WebGPU mode keeps the bit-equality assertions. The diagnostic modes record both output hashes,
-the bit mismatch count, maximum and mean absolute deltas, threshold crossings and EoMT label flips.
-Fixture-specific qualification of any nondeterministic output is still pending. The driver uses the
-existing generated Fit and full inputs, with per-case before and after hashes. No source photo
-or corpus file was read in part 3.
+The offscreen harness linked GreyCard and lx-ai, used the same DLL in a single process, and asserted the selected provider for each model session, including both halves of SAM 2.1 and SAM 3. The matrix used the Part 2 dimensions, prompts, RAW tiling and output checks. ONNX Runtime may assign individual operations to CPU inside a WebGPU session. Provider assertions apply to the sessions. The host had an RTX 4090 (24,564 MiB, driver 610.88) and was shared. Rayon worker counts control Rust work. ORT manages its own pools. Fit is the input within 1,920 × 1,080. For RAW inference, Fit is a CFA-preserving center crop at the same scale as in Part 2.
+
+The harness copied and hash-checked the existing generated Part 2 inputs. It read no source photo or corpus file. Model copies in a task-local store allowed GreyCard to record provider outcomes while leaving the shared store read-only. Each finished case logged input and output fingerprints, mismatch counts and numerical deltas.
+
+## Engine qualification
+
+GreyCard and lx-ai both hit ONNX Runtime's 16-storage-buffer limit in the original BiRefNet graph at /decoder/Split_33. The graph needs 17 in a single shader. DA3 failed in /backbone/blocks.0/attn/MatMul_1 because Dawn's D3D12 root-signature creation returned DXGI_ERROR_DEVICE_REMOVED (0x887A0005). Both models failed during warm-up. The adapter record uses wgpu's Vulkan probe to identify the NVIDIA card. The DA3 error came from Dawn's D3D12 execution path.
+
+The 20/24 model-and-size pairs that both engines finished on WebGPU matched bit-for-bit. The primary matrix compared 2,303,642,016 f32 values and 94,226,112 EoMT labels across five measured pairs at eight workers and three at one worker. The 20 successful pairs produced identical output fingerprints at one and eight workers. The four blocked cases are original BiRefNet and DA3 at both sizes.
+
+The direct lx-ai CPU versus WebGPU matrix completed 20/24 cases with the same two model failures. It compared 287,955,252 f32 values and 11,778,264 EoMT labels at eight workers. EoMT labels matched throughout. Affected output fields are quantified below.
+
+- **BiRefNet rewrite.** On Fit and full, the rewrite matched GreyCard bit-for-bit on WebGPU. Against the original on CPU, the matte mean absolute differences were 0.010426 and 0.006234. The fractions crossing 0.5 were 0.012045 and 0.006691. GreyCard's published comparison limits are <0.003 and <0.002, respectively. A focused rerun of the rewrite on both providers produced the same CPU and WebGPU matte hashes as the original-to-rewrite comparison. The subject and background app paths use CPU.
+- **EoMT.** On Fit and full, class-logit maxima were 8.21e-5 and 1.18e-4, mask-logit maxima were 2.04e-3 and 1.13e-3, and the sky plane and labels matched. Both providers returned the same sky-gate result on both inputs. On GreyCard's synthetic ridge, the class and mask errors were 5.53e-5 and 7.17e-4, with zero label flips, 4.53e-6 maximum and 1.12e-7 mean sky-plane delta. Both providers accepted the sky and measured 46.86% sky area. The existing limits are 1e-3 on classes, 1e-2 on masks, <1e-3 on label flips, <0.05 on maximum sky weight and <1e-3 on mean sky weight.
+- **SAM 2.1.** The largest Fit and full point/box weight or IOU differences were 6.74e-6 and 1.48e-5, with no 0.5 crossings. The full point mask exceeded the generic 1e-5 comparison by 4.78e-6. GreyCard's model-specific disc assertions passed on WebGPU and CPU. The GPU point averaged 1.000 inside and 0.000 outside, and the box averaged 0.953 inside and 0.000 outside. Both satisfy the upstream >0.8 and <0.1 limits. The two-box, boxes-and-clicks, and background assertions also passed.
+- **SAM 3.** Both providers kept the same number of detections above the cut for all three phrases at both sizes. On Fit, face presence differed by 0.020675, exceeding the 0.02 value used in GreyCard's Python comparison. The direct CPU/WebGPU values are diagnostic on these inputs. The Python reference and person-signature fixture were outside this run. The people app path uses CPU.
+- **RAW denoise.** All 12 RAW cases matched GreyCard bit-for-bit on WebGPU. lx-ai's CPU/WebGPU camera-RGB maximum was at most 4.18e-6 over the 12 cases, within the 1e-5 comparison. The recorded tiling was identical across engines for each case.
+
+## Default provider and implementation
+
+On Windows x64 the app offers WebGPU first to the EoMT sky and SAM 2.1 object tools, then CPU. The existing runtime warms accelerated sessions before keeping them. The explicit CPU model setting continues to offer CPU alone. SAM 2.1 selected WebGPU for both halves with the staged runtime. SAM 2.1 and EoMT selected CPU with the pinned CPU-only runtime while receiving the same WebGPU-first offer. EoMT produced the same sky-area reading of 0.4685628 in the fallback fixture. The app binary uses the runtime's existing shutdown path after inference has loaded ORT.
+
+The EoMT letterbox casts samples in the triangle filter's horizontal pass, avoiding a full-image f32 staging buffer. Mask resampling computes the horizontal offsets and interpolation weights once. Bayer and X-Trans tiles precompute the reflected source-column indices, removing repeated coordinate calculations from their row loops. All three changes retain the original operation order for each output sample. The 32 strict focused retests compared 1,678,379,964 f32 values and 70,669,584 labels and matched the corresponding primary-matrix fingerprints. The four focused CPU retests matched 21,387,737 f32 values and 1,742,040 labels. The focused mask timings overlapped CPU diagnostics or builds. The RAW timing reruns ran in sequence before the final regression build.
+
+### Inference and regression commands
+
+The task-local comparison harness and logs are in D:/Dev-temp/luminexis/P5-31/target/check. The provider unit tests use the matching runtime with LUMINEXIS_REQUIRE_ORT=1. The opt-in extraction test uses the pinned Microsoft package in the shared model store, opened read-only. CARGO_TARGET_DIR also controls the lx-ai test fixture scratch path.
 
 ~~~powershell
-$env:CARGO_BUILD_JOBS='4'
-cargo build --offline --locked --release --manifest-path target/p531-webgpu-check/Cargo.toml --target-dir target/p531-greycard
-$cpu='C:/Dev/LUMINEXIS_data/runtime/onnxruntime-1.28.0-cpu-windows-x64/onnxruntime.dll'
-foreach ($workers in @('1','8')) {
-    & target/p531-webgpu-check/run.ps1 -Runtime $cpu -Mode cpu -Workers $workers -Repeats 3 -Only eomt-bayer-fit
+$rt = "$d/stage/lx-ai/release/onnxruntime.dll"
+& "$d/msvc1452.cmd" cargo build --offline --locked --release --manifest-path "$d/check/Cargo.toml"
+& "$d/check/run.ps1" -Runtime $rt -Mode webgpu-stats -Workers 8 -Repeats 5
+& "$d/check/run.ps1" -Runtime $rt -Mode webgpu-stats -Workers 1 -Repeats 3
+& "$d/check/run.ps1" -Runtime $rt -Mode cpu-webgpu -Workers 8 -Repeats 1 -Internal
+$maskCases = 'birefnet-webgpu-bayer-fit','birefnet-webgpu-bayer-full','eomt-bayer-fit','eomt-bayer-full'
+$rawCases = foreach ($size in 'fit','full') {
+    foreach ($sensor in 'bayer','xtrans') {
+        foreach ($tier in 'fast','balanced','best') { "denoise-$tier-$sensor-$size" }
+    }
 }
+foreach ($workers in '8','1') {
+    & "$d/check/run.ps1" -Runtime $rt -Mode webgpu -Workers $workers -Repeats 3 -Only $maskCases
+    & "$d/check/run.ps1" -Runtime $rt -Mode webgpu -Workers $workers -Repeats 3 -Only $rawCases
+}
+$env:P531_SAME_SUBJECT_GRAPH = '1'
+& "$d/check/run.ps1" -Runtime $rt -Mode cpu-webgpu -Workers 8 -Repeats 1 -Internal -Only @("birefnet-webgpu-bayer-fit","birefnet-webgpu-bayer-full")
+Remove-Item Env:P531_SAME_SUBJECT_GRAPH
+$cpuCases = 'birefnet-webgpu-bayer-fit','eomt-bayer-fit','denoise-fast-bayer-fit','denoise-fast-xtrans-fit'
+& "$d/check/run.ps1" -Runtime $rt -Mode cpu -Workers 8 -Repeats 1 -Only $cpuCases
+$env:LUMINEXIS_ORT_DYLIB = $rt
+$env:LUMINEXIS_REQUIRE_ORT = '1'
+$env:LUMINEXIS_ORT_NUPKG = 'C:/Dev/LUMINEXIS_data/models/_extras-misparsed/microsoft.ml.onnxruntime.1.28.0.nupkg'
+foreach ($workers in '1','8') {
+    $env:RAYON_NUM_THREADS = $workers
+    & "$d/msvc1452.cmd" cargo test --offline --locked --release --manifest-path luminexis/Cargo.toml -p lx-ai -- --include-ignored
+}
+& "$d/msvc1452.cmd" cargo check --offline --locked --release --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe --features lx-pipe/ai-denoise
 ~~~
 
-The EoMT Fit smoke check matched 51,785,286 f32 values and 10,452,240 labels across six
-measured pairs. All output fingerprints matched at one and eight workers, and all input hashes
-matched before and after. CPU medians in seconds for GreyCard / lx-ai were 1.170145 / 1.252845
-at one worker and 0.828617 / 0.769442 at eight workers. Logs are in
-`target/p531-webgpu-check/cpu-1-20261221-074049` and `target/p531-webgpu-check/cpu-8-20261221-074110`.
-After a successful link, passing the staged runtime to the same runner with `-Mode webgpu` and
-omitting `-Only` selects the full matrix and gives five measured pairs per model and size by default.
+The final release suite passed 439/439 tests at each worker setting, including the pinned package extraction test. The release check for lx-app and lx-pipe with ai-denoise passed. The shared bridge DLL was left in place and was neither built nor staged. No per-case timeout fired.
 
-### WebGPU parity and speed
+The standalone provider probe used the same default provider offer as the app. With LUMINEXIS_ORT_DYLIB naming the staged Pyke DLL, p531-sam-gate.exe ran GreyCard's SAM 2.1 disc assertions and p531-sam-gate.exe sky ran the EoMT ridge assertions. Naming the pinned Microsoft CPU DLL and passing cpu or sky-fallback verified each engine's fallback. Logs are sam-gate-webgpu.log, sky-gate.log, sam-gate-cpu-fallback.log and sky-gate-cpu-fallback.log under the task target root.
 
-With no loadable pinned WebGPU DLL, 0/24 model and size pairs were qualified and 0/24 warm median
-comparisons were measured. The same build prerequisite blocks the WebGPU versus CPU deltas
-and the repeatability check at one and eight Rayon workers. The CPU evidence below is from part 2.
+### WebGPU speed against GreyCard
 
-| Model | Fit WebGPU, GreyCard / lx-ai | Full WebGPU, GreyCard / lx-ai |
-|---|---|---|
-| BiRefNet original | Pending | Pending |
-| BiRefNet WebGPU rewrite | Pending | Pending |
-| EoMT classes, logits, sky prior | Pending | Pending |
-| SAM 2.1 encoding and point/box | Pending | Pending |
-| SAM 3 encoding and three phrases | Pending | Pending |
-| Depth Anything 3 and guided depth | Pending | Pending |
-| Bayer Fast | Pending | Pending |
-| Bayer Balanced | Pending | Pending |
-| Bayer Best | Pending | Pending |
-| X-Trans Fast | Pending | Pending |
-| X-Trans Balanced | Pending | Pending |
-| X-Trans Best | Pending | Pending |
+Median wall time in seconds, GreyCard / lx-ai. One warmup per engine preceded alternating timed calls. Session creation and corpus decode are outside the timed interval. RAW timings include noise estimation. Cells for the BiRefNet rewrite, EoMT and RAW tiers use the strict focused retests when available.
 
-The GPL Rust crate lx-ai runs GreyCard's BiRefNet, EoMT, SAM 2.1, SAM 3, Depth Anything 3 and six RAW denoise tiers. The Windows engine loads ONNX Runtime dynamically. Model and runtime downloads are gated by licence acceptance. The native pipeline's optional AI denoise hooks the camera-RGB tap before lens correction.
+| Model | Fit, 1 worker | Fit, 8 workers | Full, 1 worker | Full, 8 workers |
+|---|---:|---:|---:|---:|
+| BiRefNet original | Storage limit | Storage limit | Storage limit | Storage limit |
+| BiRefNet WebGPU rewrite | 0.439 / 0.427 | 0.785 / 0.568 | 0.949 / 0.989 | 1.235 / 1.128 |
+| EoMT classes, logits and sky prior | 1.577 / 1.530 | 0.255 / 0.231 | 2.098 / 2.055 | 0.660 / 0.539 |
+| SAM 2.1 encoding and point/box | 0.123 / 0.108 | 0.125 / 0.119 | 0.171 / 0.165 | 0.111 / 0.107 |
+| SAM 3 encoding and three phrases | 0.842 / 0.793 | 1.054 / 0.917 | 1.170 / 1.170 | 1.062 / 1.019 |
+| Depth Anything 3 and guided depth | Device removed | Device removed | Device removed | Device removed |
+| Bayer Fast | 0.307 / 0.301 | 0.296 / 0.283 | 0.996 / 1.100 | 0.724 / 0.696 |
+| Bayer Balanced | 0.498 / 0.565 | 0.459 / 0.475 | 1.751 / 1.788 | 1.366 / 1.290 |
+| Bayer Best | 0.601 / 0.722 | 0.689 / 0.693 | 3.445 / 3.029 | 1.905 / 1.869 |
+| X-Trans Fast | 0.339 / 0.325 | 0.317 / 0.293 | 2.585 / 1.973 | 1.442 / 1.300 |
+| X-Trans Balanced | 0.598 / 0.636 | 0.443 / 0.435 | 2.519 / 2.583 | 2.038 / 2.052 |
+| X-Trans Best | 0.805 / 0.917 | 0.733 / 0.719 | 3.591 / 3.714 | 2.821 / 2.851 |
+
+lx-ai met the speed target in 10/20 completed cases at 1 Rayon worker.
+lx-ai met the speed target in 16/20 completed cases at 8 Rayon workers.
+
+### lx-ai WebGPU against lx-ai CPU
+
+One measured pair per case after warmup. The CPU and WebGPU sessions use the same Pyke DLL. The BiRefNet variant comparison uses the CPU original and GPU rewrite, as in GreyCard's mixed-provider gate.
+
+| Model | Fit max absolute delta | Full max absolute delta |
+|---|---:|---:|
+| BiRefNet original | Storage limit | Storage limit |
+| BiRefNet WebGPU rewrite | 0.946311 | 0.930217 |
+| EoMT classes, logits and sky prior | 0.00204468 | 0.00112915 |
+| SAM 2.1 encoding and point/box | 6.73532e-06 | 1.4782e-05 |
+| SAM 3 encoding and three phrases | 0.0206748 | 0.00991252 |
+| Depth Anything 3 and guided depth | Device removed | Device removed |
+| Bayer Fast | 1.54972e-06 | 1.78814e-06 |
+| Bayer Balanced | 2.86102e-06 | 3.8147e-06 |
+| Bayer Best | 3.57628e-06 | 2.563e-06 |
+| X-Trans Fast | 2.5034e-06 | 2.6226e-06 |
+| X-Trans Balanced | 3.45707e-06 | 3.69549e-06 |
+| X-Trans Best | 4.17232e-06 | 3.8147e-06 |
+
+EoMT reports mask logits. The BiRefNet rewrite reports the model matte. SAM 3 reports presence, query scores and top-box coordinates. The denoisers report camera RGB.
 
 ## Part 2 CPU results
 
@@ -168,29 +212,24 @@ GreyCard session loads took 0.057–3.463 s.
 lx-ai session loads took 0.017–4.376 s.
 lx-ai had the lower recorded time in 25 of 48 completed comparisons on an Intel Core i9-13900K. ORT managed its internal worker pool independently of RAYON_NUM_THREADS. Early Fit runs shared the host with verification builds and tests.
 
-## WebGPU qualification thresholds
-
-GreyCard defines these fixture-specific gates. They do not change the CPU bit-equality requirement.
-
-- BiRefNet WebGPU rewrite against original on CPU, mean matte difference < 3e-3 and fraction crossing 0.5 < 2e-3. The upstream CPU variant comparison uses max difference ≤ 1e-6. tests/models.rs.
-- EoMT WebGPU versus CPU, maximum class logit difference < 1e-3 and mask logit difference < 1e-2 in the logits fixture. In the prior fixture, identical sky gate, label flips < 1e-3, sky-weight max difference < 0.05 and mean difference < 1e-3. Landscape group area, mean and core deltas each < 2e-3 with identical gate decisions and offer count. tests/sky.rs and tests/landscape.rs.
-- SAM 2.1 uses a mean weight above 0.8 inside a disc and below 0.1 beyond its boundary for point and box prompts. GreyCard supplies no per-value CPU/WebGPU tolerance in that test. tests/models.rs.
-- SAM 3 WebGPU versus Python, aggregate fixture difference < 2e-2 for presence, query scores, best-box coordinates and best-mask mean, with the same number of detections above the cut. The person's signature must pass same_render across CPU and WebGPU. tests/sam3.rs.
-- DA3 WebGPU versus the Torch fixture, max canonical-depth error relative to range < 2e-2, mean normalized-map error < 1e-3 and input-to-map Spearman > 0.98. tests/depth.rs.
-- GreyCard's generic provider probe grades its probe outputs by max delta ≤ 1e-3 × max absolute CPU output. Its denoise tests do not specify a per-value CPU/WebGPU tolerance for the six output tiers. examples/probe.rs and tests/denoise.rs.
-
 ## Remaining items
 
-- CPU timing is limited to one measured call per case after warmup. The at-least-as-fast gate remains open because several observations were slower than GreyCard and the suite has one sample per case. Repeated measurements on an idle host are needed to separate a repeatable difference from run-to-run variation.
-- **Build and stage the pinned WebGPU runtime.** Make the MSVC 14.51.36231 or newer x64 toolset and link libraries available, then rerun the two recorded `ort-dylib` commands. Check the exported API and confirm both staged DLL sets have identical hashes.
-- **Qualify and time WebGPU across both resolutions and worker counts.** A successful pinned runtime link is required before recording repeated GreyCard and lx-ai output fingerprints, applying the existing thresholds to nondeterministic fields, and measuring the paired warmed medians. Model-specific performance changes require those measurements. CUDA and Core ML remain outside this Windows WebGPU run.
-- End-to-end layer publishing needs the pipeline's ROI traversal and render-generation cache plus the editor's layer bindings. The blend API accepts aligned planes today. Worker scheduling, user-facing model licence sheets and app preview/export wiring are still separate integration work.
-- LaMa and both RORem variants need their weight files in the approved model store. Learned highlight fill still needs a standalone published, pinned weight artifact to meet the no-bundling rule. Independent review of the Depth Anything 3 pinned model card and the AI source dossier remains open.
+- **Original BiRefNet and DA3 on WebGPU.** The original graph exceeds the adapter's storage-buffer limit. DA3's attention MatMul fails D3D12 root-signature creation. Both failures prevent inference and timing on this backend at either size.
+- **BiRefNet rewrite and SAM 3 as app defaults.** The rewrite exceeds GreyCard's CPU-to-WebGPU matte limits on both inputs. SAM 3's Fit face presence exceeds the 0.02 fixture limit on the direct CPU-to-WebGPU comparison. The corresponding upstream SAM 3 Python/person-signature reference was unavailable for this run.
+- **Speed across the matrix.** Some warm medians exceed GreyCard's, particularly at one worker. The paired calls include both Rust image work and ORT dispatch, and the shared host's timing spread prevents attributing the residual to a particular stage. The individual timings are retained for stage profiling.
+- **Default RAW denoise in the editor.** The native hook takes a preloaded Denoiser. The app has no model-selection entry point for that hook, so the six verified tiers currently require a caller to provide a model and provider order.
+- **Additional weights and integration.** LaMa and both RORem variants need weights in the approved store. Learned highlight fill needs a published, pinned standalone weight artifact. AI layer publishing across the native pipeline still needs ROI traversal and render-generation cache integration.
+
+## Artifact retention
+
+The final D:/Dev-temp/luminexis/P5-31/target contains 681428886 bytes (0.635 GiB). It retains the staged DLLs, harness executables and source, generated inputs, hashes and logs. The copied models and compiler scratch were removed. To rerun inference, copy the model directories from C:/Dev/LUMINEXIS_data/models into the task's target/models, excluding _extras-misparsed. The C:/Dev/LUMINEXIS-ai/target directory contains 11175934 bytes (10.66 MiB) after removing the duplicate fixtures and stale Part 3 build folders.
+
+PowerShell Remove-Item reported Access denied for the empty D:/Dev-temp/luminexis/P5-31/target/tmp/Intel directory during cleanup. The directory remains and contributes zero file bytes.
 
 ## Proposed STATUS row
 
-| AI masks and RAW denoise | 48/48 CPU comparisons matched at Fit or full resolution. 24/24 model and size pairs matched across 1 and 8 Rayon workers. | Windows CPU verified through ONNX Runtime 1.28.0. The pinned Windows WebGPU build needs MSVC 14.51.36231 or newer. | Registered AI, drawn and parametric mask composition is available. See [P5-31](tasks/P5-31-result.md) for timings. |
+| AI masks and RAW denoise | 48/48 historical CPU cases matched. 20/24 WebGPU cases matched GreyCard bit-for-bit at 1 and 8 Rayon workers. All six RAW tiers were within 1e-5 of CPU at both sizes. | Windows x64 ORT 1.28.0 linked with MSVC 14.52. WebGPU is the default for object and sky masks, with CPU fallback. | BiRefNet original and DA3 fail GPU warm-up on the tested host. See [P5-31](tasks/P5-31-result.md) for CPU/WebGPU deltas and timings. |
 
 ## Proposed README text
 
-The local AI engine provides subject, background, sky, landscape, object, people and depth-range mask components. Registered AI weight planes can be combined with drawn and parametric masks. RAW AI denoise offers Fast, Balanced and Best tiers for Bayer and X-Trans. Models are downloaded after licence confirmation and verified before inference runs on the computer. Windows CPU inference is verified with ONNX Runtime 1.28.0. The native APIs are available while editor controls are under development.
+The local AI engine provides subject, background, sky, landscape, object, people and depth-range mask components. Registered AI weight planes can be combined with drawn and parametric masks. RAW AI denoise supports Fast, Balanced and Best tiers for Bayer and X-Trans. Model downloads require licence confirmation and files are verified before local inference. On Windows x64, the object and sky tools prefer WebGPU when their models can load and warm up, with CPU fallback.

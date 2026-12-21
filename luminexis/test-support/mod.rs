@@ -10,16 +10,24 @@ use std::time::Duration;
 pub const COMPLETION: Duration = Duration::from_secs(480);
 
 pub fn scratch(prefix: &str) -> tempfile::TempDir {
-    // Build the path without `..` components: the Windows shell's file
-    // operations (Recycle Bin) reject such paths with E_INVALIDARG.
-    let root = std::env::var_os("LX_TEST_SCRATCH").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("crate lives two levels below the workspace")
-            .join("target/test-tmp"),
-        std::path::PathBuf::from,
-    );
+    let root = std::env::var_os("LX_TEST_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .ancestors()
+                        .nth(2)
+                        .expect("crate lives two levels below the workspace")
+                        .join("target")
+                })
+                .join("test-tmp")
+        });
+    // Recycle Bin APIs reject paths with `..` components. Normalize the
+    // overrides without introducing canonicalize's verbatim prefix.
+    #[cfg(windows)]
+    let root = std::path::absolute(root).expect("resolve test scratch root");
     std::fs::create_dir_all(&root).expect("create test scratch root");
     tempfile::Builder::new()
         .prefix(prefix)

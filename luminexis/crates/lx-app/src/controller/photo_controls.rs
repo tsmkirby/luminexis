@@ -313,6 +313,9 @@ impl Controller {
 
     fn start_canvas(&self, x: f32, y: f32, sx: f32, sy: f32, ctrl: bool, shift: bool) {
         self.clear_range();
+        if self.pick_defringe(x, y) {
+            return;
+        }
         if self.inner.borrow().before_held {
             self.clear_gesture_chrome();
             return;

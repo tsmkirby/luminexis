@@ -29,6 +29,8 @@ pub use native::{BayerPreview, NativeOptions};
 pub use rawside::RawBench;
 mod stages;
 mod capture_sharpen;
+mod defringe;
+pub use defringe::DefringeGpu;
 mod shadhi;
 mod lens;
 mod native_lens;

@@ -36,6 +36,11 @@ impl Document {
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
     }
 
+    fn scale(&self, image: &ImageF32) -> f32 {
+        let (w, h) = self.extent();
+        (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0)
+    }
+
     fn render(
         &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
     ) -> Result<PhotoFrame, String> {
@@ -44,25 +49,28 @@ impl Document {
             sharpen.output = lx_pipe::sharpening::Output::Image;
         }
         let grade = sharpen.grade(state);
+        let defringe = crate::masks::has_defringe(state);
         if crate::masks::native::needed(&state.mask_layers) {
             let history = self.masked_history(state)?;
             let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
             if sharpen.active() {
-                let (w, h) = self.extent();
-                let scale = (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0);
-                image = sharpen.develop(&image, scale, grade);
+                image = sharpen.develop(&image, self.scale(&image), grade);
             } else if !grade.is_identity() {
                 let mut data = vec![0.0; image.data.len()];
                 lx_grade::process(&image.data, &mut data, &grade);
                 image.data = data;
             }
+            if defringe {
+                let corrected = crate::masks::apply_defringe(
+                    &image, state, self.scale(&image), &mut Default::default(),
+                )?;
+                return Ok(PhotoFrame::native(corrected, Some(Arc::new(image))));
+            }
             return Ok(PhotoFrame::native(image, None));
         }
         let mut image = if sharpen.active() {
             let image = self.ungraded(state, fit)?;
-            let (w, h) = self.extent();
-            let scale = (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0);
-            sharpen.develop(&image, scale, grade)
+            sharpen.develop(&image, self.scale(&image), grade)
         } else {
             self.applier.apply_history(&mut self.history, state)?;
             raw_prefix::render_with_colorout_input(
@@ -75,12 +83,24 @@ impl Document {
                 },
             )?
         };
-        let guide = if crate::masks::active(&state.mask_layers) {
-            let composed = crate::masks::apply(&image, &state.mask_layers)?;
-            Some(Arc::new(std::mem::replace(&mut image, composed)))
+        let scale = self.scale(&image);
+        let mut guide = if defringe {
+            let corrected = crate::masks::apply_defringe(&image, state, scale, &mut Default::default())?;
+            Some(Arc::new(std::mem::replace(&mut image, corrected)))
         } else {
             None
         };
+        if crate::masks::active(&state.mask_layers) {
+            let composed = if defringe {
+                crate::masks::apply_cached(&image, &state.mask_layers, scale, &mut Default::default())?
+            } else {
+                crate::masks::apply(&image, &state.mask_layers)?
+            };
+            let base = std::mem::replace(&mut image, composed);
+            if guide.is_none() {
+                guide = Some(Arc::new(base));
+            }
+        }
         Ok(PhotoFrame::native(image, guide))
     }
 
@@ -92,16 +112,34 @@ impl Document {
         Ok(Self::encode(photo, q, lut, start))
     }
 
+    pub fn fit_readback(
+        &mut self, hybrid: &mut Hybrid, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        // Preview and committed pixels must agree when capture sharpening is active.
+        if sharpen::Edit::new(state).active()
+            && !crate::masks::has_defringe(state)
+            && !crate::masks::native::needed(&state.mask_layers)
+            && !crate::masks::active(&state.mask_layers)
+            && !crate::masks::has_brush(&state.mask_layers)
+        {
+            return hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
+                self.ungraded(state, Some(fit))
+            });
+        }
+        self.frame(state, q, lut, fit)
+    }
+
     pub fn canvas(
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
-        if crate::masks::native::needed(&state.mask_layers) {
+        if crate::masks::native::needed(&state.mask_layers) || crate::masks::has_defringe(state) {
             return self.frame(state, q, lut, fit);
         }
         if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
             if sharpen::Edit::new(state).active() {
-                return hybrid.native_sharpened_canvas(state, q, lut, fit, self.extent(), || {
+                return hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
                     self.ungraded(state, Some(fit))
                 });
             }
@@ -167,6 +205,7 @@ impl Document {
         // Lab boundary, and per-instance masks and sharpening have CPU paths.
         if !state.mask_layers.is_empty() || !state.live_grade().is_identity()
             || sharpen::Edit::new(state).active()
+            || crate::masks::has_defringe(state)
         {
             return Ok(None);
         }
@@ -201,7 +240,7 @@ impl Document {
         let state = state.unwrap_or(&baseline);
         let masked = crate::masks::native::needed(&state.mask_layers);
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
-        if sharpened || (!masked && crate::masks::active(&state.mask_layers)) {
+        if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
             let photo = doc.render(state, None, true)?;
             return crate::export::finish_linear_rec2020(
                 Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),

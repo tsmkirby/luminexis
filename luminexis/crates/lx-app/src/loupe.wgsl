@@ -10,13 +10,7 @@
     let radius = params.z * 0.5;
     let delta = position.xy - vec2(radius + 12.);
     let d = length(delta);
-    let rim = d - radius;
-    let edge = 1. - smoothstep(-0.5, 0.5, rim);
-    // Adjacent coverage bands place both hairlines outside the sampled photo.
-    let inner_edge = 1. - smoothstep(0.5, 1.5, rim);
-    let outer_edge = 1. - smoothstep(1.5, 2.5, rim);
-    let dark = inner_edge - edge;
-    let light = outer_edge - inner_edge;
+    let edge = 1. - smoothstep(radius - 0.5, radius + 0.5, d);
     let shadow = 0.34 * exp(-pow(max(0., length(delta - vec2(0., 3.)) - radius) / 4.5, 2.));
     let pixel = vec2<i32>(params.xy) + vec2<i32>(floor(delta));
     let dimensions = vec2<i32>(textureDimensions(photo));
@@ -28,12 +22,15 @@
             else if colour.r + colour.g + colour.b < 6. / 255. { colour = mix(colour, vec3(79., 140., 255.) / 255., 215. / 255.); }
         }
     }
+    let ring = smoothstep(radius - 1.5, radius - 0.5, d);
+    colour = mix(colour, vec3(0.37), ring);
+    let highlight = 0.22 * (1. - smoothstep(0.2, 1.1, abs(d - radius + 2.2)));
+    colour = mix(colour, vec3(0.85), highlight);
     let a = abs(delta);
     if (min(a.x, a.y) < 0.75 && max(a.x, a.y) > 2. && max(a.x, a.y) < 7.) {
         let contrast = select(0.92, 0.08, dot(colour, vec3(0.2126, 0.7152, 0.0722)) > 0.5);
         colour = mix(colour, vec3(contrast), 0.7);
     }
-    let alpha = outer_edge + (1. - outer_edge) * shadow;
-    let premultiplied = colour * edge + vec3((25. * dark + 209. * light) / 255.);
-    return vec4(premultiplied / max(alpha, 0.0001), alpha);
+    let alpha = edge + (1. - edge) * shadow;
+    return vec4(colour * edge / max(alpha, 0.0001), alpha);
 }

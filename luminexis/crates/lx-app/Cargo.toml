@@ -11,6 +11,7 @@ name = "lx-app"
 path = "src/main.rs"
 
 [features]
+default = ["local-defringe"]
 # Enable Slint's native AccessKit bridge when its dependencies are available
 # in the offline Cargo cache.
 accessibility = ["slint/accessibility"]
@@ -49,6 +50,9 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 blake3 = "1.8.7"
 sha2 = "0.10"
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+lx-ai = { path = "../lx-ai", default-features = false, features = ["webgpu"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_SystemInformation", "Win32_UI_ColorSystem", "Win32_UI_Controls_Dialogs", "Win32_UI_Input"] }

@@ -42,19 +42,22 @@ fn render_saved_frame(
     state: Option<&SemanticState>,
     settings: &crate::export::Settings,
 ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+    let image_state = state
+        .filter(|state| state.sharpening_preview().is_some())
+        .map(|state| state.clone().with_sharpening_preview(None));
+    let state = image_state.as_ref().or(state);
     let id = engine.load(path)?;
     let (mut applier, baseline) = Applier::prepare(engine, id)?;
     let state = state.unwrap_or(&baseline);
     applier.apply(engine, id, state)?;
-    if crate::masks::active(&state.mask_layers) {
+    if crate::masks::active(&state.mask_layers) || crate::masks::has_defringe(state) {
         let full = render_local_full(engine, id, state)?;
         return crate::export::finish_linear_rec2020(full, settings, None, &Default::default());
     }
     let edit = sharpen::Edit::new(state);
     if edit.controls.amount != 0.0 {
         let input = engine.render(id, RenderSize::Full)?;
-        let image = sharpen::Edit { output: lx_pipe::sharpening::Output::Image, ..edit }
-            .develop(&input, 1.0, state.live_grade());
+        let image = edit.develop(&input, 1.0, state.live_grade());
         return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
     }
     crate::export::render_export(engine, id, state.live_grade(), settings)
@@ -63,11 +66,14 @@ fn render_saved_frame(
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
     let render = || engine.render(id, RenderSize::Full).map_err(|error| error.to_string());
     let sharpen = sharpen::Edit::new(state);
-    let base = if sharpen.active() {
+    let mut base = if sharpen.active() {
         sharpen.develop(&render()?, 1.0, state.live_grade())
     } else {
         hybrid::render_graded_with(engine, state, render)?
     };
+    if crate::masks::has_defringe(state) {
+        base = crate::masks::apply_defringe(&base, state, 1.0, &mut Default::default())?;
+    }
     crate::masks::apply(&base, &state.mask_layers)
 }
 
@@ -801,10 +807,17 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let id = eng.load(path)?;
                         let (mut edit, _) = Applier::prepare(eng, id)?;
                         edit.apply(eng, id, &state)?;
-                        let img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                        let mut img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                        if crate::masks::has_defringe(&state) {
+                            let full = eng.render(id, RenderSize::Full)?;
+                            let scale = img.w.max(img.h) as f32 / full.w.max(full.h) as f32;
+                            img = crate::masks::apply_defringe(&img, &state, scale.min(1.0), &mut Default::default())?;
+                        }
                         let img = if crate::masks::active(&state.mask_layers) {
                             crate::masks::apply(&img, &state.mask_layers)?
-                        } else { img };
+                        } else {
+                            img
+                        };
                         let mut rgba = vec![0; img.w as usize * img.h as usize * 4];
                         encode_rgba8(&img, &lut, &mut rgba);
                         image::RgbaImage::from_raw(img.w, img.h, rgba).ok_or_else(|| "Invalid edited thumbnail".into())
@@ -857,10 +870,10 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                                 return Err("Stale advice".into());
                             }
                             let q = RenderReq { rev, full: true };
-                            let mut frame = doc.frame(&request.target, q, &lut, bounds)?;
+                            let mut frame = doc.fit_readback(&mut hybrid, &request.target, q, &lut, bounds)?;
                             if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
                                 request.target = request.baseline.clone();
-                                frame = doc.frame(&request.target, q, &lut, bounds)?;
+                                frame = doc.fit_readback(&mut hybrid, &request.target, q, &lut, bounds)?;
                             }
                             return request.measure(frame);
                         }
@@ -894,14 +907,14 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         }
                         let q = RenderReq { rev, full: true };
                         if request.verify_baseline {
-                            let actual = doc.frame(&request.baseline, q, &lut, bounds)?;
+                            let actual = doc.fit_readback(&mut hybrid, &request.baseline, q, &lut, bounds)?;
                             request.measurement = crate::instruments::measure_harmony(&actual.pixels)
                                 .ok_or("could not measure the baseline render")?;
                             request.pixels = actual.pixels;
                         }
                         let source = doc.ungraded(&request.baseline, Some(bounds))?;
                         harmony::solve(&request, &source, None, &lut, current, |state| {
-                            doc.frame(state, q, &lut, bounds)
+                            doc.fit_readback(&mut hybrid, state, q, &lut, bounds)
                         })
                     })();
                     if current() { let _ = tx.send(Msg::Harmony { rev, result }); }
@@ -958,7 +971,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let Some(doc) = document.as_mut() else { continue };
                         for (tile, state) in states.iter().enumerate() {
                             if strip_rev.load(Ordering::Relaxed) != rev { break; }
-                            let result = doc.frame(state, RenderReq { rev, full: true }, &lut, bounds)
+                            let result = doc.fit_readback(&mut hybrid, state, RenderReq { rev, full: true }, &lut, bounds)
                                 .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) });
                             if strip_rev.load(Ordering::Relaxed) != rev { break; }
                             let _ = tx.send(Msg::Variant { rev, tile, result });
@@ -1189,6 +1202,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             crate::library_viewport::check_shared_device()?;
                             let doc = document.as_mut().ok_or("Open a photo first")?;
                             if sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
+                                && !crate::masks::has_defringe(&state)
                                 && !crate::masks::native::needed(&state.mask_layers) {
                                 return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
                             }
@@ -1204,6 +1218,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
                     if !crate::masks::active(&state.mask_layers) && !crate::masks::native::needed(&state.mask_layers)
+                        && !crate::masks::has_defringe(&state)
                         && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
@@ -1238,7 +1253,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                             return Ok((texture, photo));
                         }
-                        if crate::masks::active(&state.mask_layers) {
+                        if crate::masks::active(&state.mask_layers) || crate::masks::has_defringe(&state) {
                             applier.apply(eng, id, &state)?;
                             let result = render_local_full(eng, id, &state);
                             applier.apply(eng, id, &main_state)?;
@@ -1321,6 +1336,52 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_uses_the_develop_amount_and_preserves_v1_stock_pixels() {
+        use crate::export::{OutputProfile, Settings};
+        use lx_semantic::sharpening::Control;
+
+        if crate::test_support::run_isolated() {
+            return;
+        }
+        let scratch = crate::test_support::scratch("export-develop-sharpening-");
+        let chart = scratch.path().join("chart.png");
+        image::RgbImage::from_fn(96, 64, |x, y| {
+            let grey = if (x + y) % 7 < 3 { 75 } else { 150 };
+            image::Rgb([grey, grey, grey])
+        })
+        .save(&chart)
+        .unwrap();
+        let engine = Engine::start(
+            crate::default_paths().runtime,
+            scratch.path().join("config"),
+            scratch.path().join("cache"),
+        )
+        .unwrap();
+        let id = engine.load(&chart).unwrap();
+        let (_, current) = Applier::prepare(&engine, id).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&current.encode_edit(None).unwrap()).unwrap();
+        legacy["format"] = "luminexis.semantic-edit.v1".into();
+        legacy.as_object_mut().unwrap().remove("sharpening");
+        let legacy =
+            SemanticState::decode_edit(&serde_json::to_vec(&legacy).unwrap(), None).unwrap();
+        let settings = Settings { profile: OutputProfile::Rec2020, ..Settings::default() };
+        let bits = |image: ImageF32| image.data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let render = |state| {
+            bits(render_saved_frame(&engine, chart.clone(), state, &settings).unwrap().0)
+        };
+        let stock = bits(crate::export::render_export(
+            &engine, id, Default::default(), &settings,
+        ).unwrap().0);
+        assert_eq!(render(Some(&legacy)), stock);
+        // Owner decision, 2026-12-21 (P6-16).
+        assert_eq!(current.sharpening().get(Control::Amount), 40.0);
+        let new = render(None);
+        assert_eq!(render(Some(&current)), new);
+        assert_ne!(new, stock);
+    }
 
     /// Warm two exposure edits, then time `n` more. Restores the loaded exposure.
     fn exposure_drag_ms(engine: &Engine, id: ImageId, n: usize) -> (f64, f64, f64) {

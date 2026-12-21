@@ -3168,6 +3168,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-gc-defringe"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "lx-grade"
 version = "0.1.0"
 dependencies = [
@@ -3457,6 +3464,7 @@ dependencies = [
  "lx-cms",
  "lx-core",
  "lx-dtbridge",
+ "lx-gc-defringe",
  "lx-grade",
  "lx-history",
  "lx-lensfun",

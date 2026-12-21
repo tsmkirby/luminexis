@@ -428,6 +428,14 @@ export component MainWindow inherits Window {
     in property <string> panel-announcement;
     in-out property <bool> detail-open;
     in-out property <bool> optics-open;
+    in property <[RowData]> defringe-rows;
+    in property <int> defringe-changed;
+    out property <bool> defringe-dragging;
+    in-out property <bool> defringe-picking;
+    callback defringe-live(int, float);
+    callback defringe-commit(int, float);
+    callback defringe-reset(int);
+    callback defringe-typed(int, string);
     changed light-open => { root.panel-save-open(); }
     changed colour-open => { root.panel-save-open(); }
     changed rendering-open => { root.panel-save-open(); }
@@ -1843,7 +1851,22 @@ export component MainWindow inherits Window {
                             move-panel(delta) => { root.panel-key-move(4, delta); }
                             drag-panel(phase, y) => { root.panel-drag(4, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
-                            label: "Optics"; summary: "Lens corrections and geometry"; enabled: false; open: root.optics-open; reduce-motion: root.reduce-motion;
+                            label: "Optics"; summary: "Defringe"; count: root.defringe-changed;
+                            open: root.optics-open; reduce-motion: root.reduce-motion;
+                            activated => { root.optics-open = !root.optics-open; }
+                            for row[index] in root.defringe-rows: CtlRow {
+                                idx: index; d: row; enabled: root.has-image; label-width: 119px;
+                                c-live(i, v) => { root.defringe-live(i, v); }
+                                c-committed(i, v) => { root.defringe-commit(i, v); }
+                                c-reset(i) => { root.defringe-reset(i); }
+                                c-typed(i, t) => { root.defringe-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.defringe-dragging = active; }
+                            }
+                            Pill {
+                                label: root.defringe-picking ? "Cancel hue sampling" : "Sample fringe hue";
+                                selected: root.defringe-picking; enabled: root.has-image;
+                                activated => { root.defringe-picking = !root.defringe-picking; }
+                            }
                         }
                         if root.panel-dragging: Rectangle {
                             x: 0px; y: root.panel-insertion() + 4px; width: parent.width;

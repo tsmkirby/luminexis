@@ -234,8 +234,7 @@ pub fn letterbox(image: &Rgb8) -> Letterbox {
     let scale = SIZE as f64 / long as f64;
     let width = ((image.width as f64 * scale).round() as usize).clamp(1, SIZE);
     let height = ((image.height as f64 * scale).round() as usize).clamp(1, SIZE);
-    let src: Vec<f32> = image.data.iter().map(|&v| v as f32).collect();
-    let resized = resize_triangle(&src, image.width, image.height, width, height);
+    let resized = resize_triangle(&image.data, image.width, image.height, width, height);
     let mut planes = vec![0.0f32; 3 * SIZE * SIZE];
     for c in 0..3 {
         let pad = -IMAGENET_MEAN[c] / IMAGENET_STD[c];
@@ -258,7 +257,13 @@ pub fn letterbox(image: &Rgb8) -> Letterbox {
 /// Three-channel interleaved `src` (`w` × `h`) resized to `nw` × `nh`
 /// by a triangle filter as wide as the scale when shrinking: bilinear
 /// with antialiasing, separable, rows then columns.
-fn resize_triangle(src: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> Vec<f32> {
+fn resize_triangle<T: Copy + Into<f32> + Sync>(
+    src: &[T],
+    w: usize,
+    h: usize,
+    nw: usize,
+    nh: usize,
+) -> Vec<f32> {
     let taps = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
         let scale = from as f32 / to as f32;
         let support = scale.max(1.0);
@@ -294,9 +299,9 @@ fn resize_triangle(src: &[f32], w: usize, h: usize, nw: usize, nh: usize) -> Vec
                 let mut acc = [0.0f32; 3];
                 for (k, wt) in weights.iter().enumerate() {
                     let i = (lo + k) * 3;
-                    acc[0] += row[i] * wt;
-                    acc[1] += row[i + 1] * wt;
-                    acc[2] += row[i + 2] * wt;
+                    acc[0] += row[i].into() * wt;
+                    acc[1] += row[i + 1].into() * wt;
+                    acc[2] += row[i + 2].into() * wt;
                 }
                 out[x * 3..x * 3 + 3].copy_from_slice(&acc);
             }
