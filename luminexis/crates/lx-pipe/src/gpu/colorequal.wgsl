@@ -228,8 +228,9 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let g = sqrt(gx * gx + gy * gy);
         grad = params.gradient_amp * sq(gmax(0.0, g - 0.02));
     }
-    pack[i] = vec4<f32>(p.x, p.y, bc, grad);
-    corr[i] = vec4<f32>(ch, cs, bc, 0.0);
+    // The Scharr stencil reads neighboring pack entries in this dispatch.
+    // Keep that buffer read-only here and store the gradient with the corrections.
+    corr[i] = vec4<f32>(ch, cs, bc, grad);
     image[i] = vec4<f32>(h, s, bri, alpha);
 }
 
@@ -241,10 +242,9 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = at(gid.y, gid.x, params.stride);
     let hsb = image[i];
     let c = corr[i];
-    let b = pack[i].z;
     var hue = hsb.x + c.x;
     let sat = hsb.y * (1.0 + 2.0 * (c.y - 1.0));
-    let bri = hsb.z * (1.0 + 8.0 * b);
+    let bri = hsb.z * (1.0 + 8.0 * c.z);
     var s = sat;
     var br = bri;
     if (0.0 > s) { s = 0.0; }
@@ -412,12 +412,10 @@ fn guide_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sat = pack[i].x;
     let c = corr[i];
     let wy = 1.0 + cv0 * satweight(sat - params.sat_shift);
-    var grad = pack[i].w;
+    var grad = c.w;
     if (grad >= 0.0) { if (grad > 1.0) { grad = 1.0; } } else { grad = 0.0; }
     let bz = (cv1 * (1.0 - grad)) * satweight(sat - params.bright_shift);
-    corr[i] = vec4<f32>(c.x, wy, 0.0, 0.0);
-    let pk = pack[i];
-    pack[i] = vec4<f32>(pk.x, pk.y, bz, pk.w);
+    corr[i] = vec4<f32>(c.x, wy, bz, 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)

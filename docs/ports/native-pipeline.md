@@ -94,6 +94,10 @@ below pass. Keep the bridge runtime available during WP5.
 - [x] Read those maker-note overrides into the native RAW source as
   export-local metadata. The Pentax AOC and Fujifilm namespaces are
   identified by their TIFF maker-note headers.
+- [x] Route default X-Trans single-pass Markesteijn through the native
+  high-quality export checkpoint on an unscaled, origin-aligned mosaic ROI.
+  Use the CFA phased by rawprepare and keep finalscale after the color stages.
+  The X-T5 produces all seven export files.
 
 ## Per-phase acceptance
 
@@ -301,6 +305,18 @@ distinct from the packed returned-frame gate.
   and flags the one-channel case as monochrome. `imageio/imageio_libraw.c:440–493`
   supplies the corresponding CR3 Bayer fields. The packed input adapters
   retain these layouts.
+- Pinned RawSpeed `RafDecoder.cpp:284–293,343–347` derives the white point
+  from the file's bits per sample and permits only a positive XML override.
+  The GFX100S fixture has a 14-bit white point of 16383 and a zero XML
+  placeholder. Preserving the file value makes its full-resolution native
+  rawprepare and colorout match the shipped packed buffers.
+- The exposure commit needs EXIF import data in addition to the active
+  exposure history row. `common/exif.cc:1179–1186` maps Fujifilm manual
+  DR200 and DR400 to +1 and +2 EV of highlight preservation. Lines
+  1430–1434 read the signed exposure bias. For the DMC-LX7 RW2, the
+  TIFF parser retains the EXIF directory pointer after failing to attach
+  the whole directory. Reading the bias entry at that pointer recovers
+  the original signed rational `-66/100`.
 - `common/exif.cc:1340–1479` resolves EXIF identity and exposure fields.
   `common/image.h:532–554` maps EXIF orientation to flip bits.
   `common/exif.cc:2039–2269` defines the separate DNG embedded matrix.

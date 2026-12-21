@@ -309,7 +309,7 @@ impl Twins {
         let ce = CePipes {
             front: build_stage(device, "ce-front", CE_WGSL, "front", &rw(&[0, 1, 2, 11], &[1, 2])),
             hsb: build_stage(device, "ce-hsb", CE_WGSL, "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
-            finish: build_stage(device, "ce-finish", CE_WGSL, "finish", &rw(&[2, 3, 8, 9, 11], &[2, 3, 8])),
+            finish: build_stage(device, "ce-finish", CE_WGSL, "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
             cov_init: build_stage(device, "ce-cov-init", CE_WGSL, "cov_init", &rw(&[1, 4, 12], &[1, 4])),
             cov_finish: build_stage(device, "ce-cov-finish", CE_WGSL, "cov_finish", &rw(&[1, 4, 12], &[1, 4])),
             copy_cov: build_stage(device, "ce-copy-cov", CE_WGSL, "copy_cov", &rw(&[4, 5, 12], &[4, 5])),

@@ -339,12 +339,14 @@ impl RawDecoder for RafDecoder<'_> {
     fn decode_metadata_internal(&mut self, db: &CameraMetadata) -> Result<()> {
         let iso = self.entry_u32(TiffTag::ISOSPEEDRATINGS)?.unwrap_or(0) as i32;
         self.state.image.metadata.iso_speed = iso;
-        if let Some(bps) = self.entry_u32(TiffTag::FUJI_BITSPERSAMPLE)? {
+        let white_point = if let Some(bps) = self.entry_u32(TiffTag::FUJI_BITSPERSAMPLE)? {
             if bps > 16 {
                 return Err(decoder_error(format!("Unexpected bit depth: {bps}")));
             }
-            self.state.image.white_point = Some(((1u32 << bps) - 1) as i32);
-        }
+            Some(((1u32 << bps) - 1) as i32)
+        } else {
+            self.state.image.white_point
+        };
         let (make, model) = self.root.camera_id()?;
         let mode = self.state.image.metadata.mode.clone();
         let camera = db
@@ -360,6 +362,9 @@ impl RawDecoder for RafDecoder<'_> {
         let metadata_result = self.state.set_metadata(db, &make, &model, &mode, iso, crop);
         self.state.options.apply_crop = apply_crop;
         metadata_result?;
+        // RAF keeps the file's white point unless the XML supplies a positive one.
+        // The generic metadata setter also copies zero XML levels.
+        self.state.image.white_point = white_point;
 
         if let Some(black) = self.root.ifd.entry_recursive(TiffTag::FUJI_BLACKLEVEL) {
             if black.count == 4 {

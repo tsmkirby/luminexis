@@ -11,7 +11,7 @@ pub struct CameraRgb {
     pub pixels: Vec<f32>,
 }
 
-/// Camera-RGB checkpoint for origin-aligned Bayer inputs in the export-type
+/// Camera-RGB checkpoint for origin-aligned mosaics in the export-type
 /// Develop pipe. `None` requests full and `Some` supplies the Fit bounds before
 /// any downstream geometry.
 pub fn camera_rgb(
@@ -33,7 +33,7 @@ pub fn camera_rgb(
     )
 }
 
-/// Also expose the RCD output at sensor scale before the Fit resampler.
+/// Also expose the demosaiced output at sensor scale before the Fit resampler.
 pub fn camera_rgb_stages(
     source: &RawSource,
     history: &History,
@@ -86,8 +86,8 @@ pub(super) fn camera_rgb_roi(
     mut observe_highlights: impl FnMut(&RawPrefix),
     observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
 ) -> Result<CameraRgb, String> {
-    if input.channels != 1 || matches!(input.filters, 0 | 9) || source.metadata.four_bayer {
-        return Err("camera RGB checkpoint requires a standard Bayer mosaic".into());
+    if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
+        return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
     }
     for instance in history
         .order()
@@ -110,6 +110,9 @@ pub(super) fn camera_rgb_roi(
     }
     let roi_in = demosaic::modify_roi_in(&roi_out);
     let size_in = [roi_in.width as u32, roi_in.height as u32];
+    if input.filters == 9 && (roi_in != roi_out || roi_in.x != 0 || roi_in.y != 0) {
+        return Err("X-Trans camera RGB requires an unscaled, origin-aligned ROI".into());
+    }
     if input.recover_opposed(source, history, &roi_in, reference_workers)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
@@ -122,8 +125,32 @@ pub(super) fn camera_rgb_roi(
         demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
     let (data, enabled) =
         demosaic::commit_params(&params, &demosaic::CommitCtx::bayer(input.filters));
-    if !enabled || !state.enabled || data.demosaicing_method != demosaic::method::RCD {
-        return Err("camera RGB checkpoint requires the enabled Bayer RCD method".into());
+    if !enabled || !state.enabled {
+        return Err("camera RGB checkpoint requires an enabled demosaic stage".into());
+    }
+    if input.filters == 9 {
+        if data.demosaicing_method != demosaic::method::MARKESTEIJN
+            || data.color_smoothing != demosaic::smooth::OFF
+            || data.cs_enabled
+            || input.width < 24
+            || input.height < 24
+        {
+            return Err("X-Trans camera RGB requires full-size single-pass Markesteijn without postprocessing".into());
+        }
+        let cfa = input.xtrans.ok_or("missing X-Trans CFA for demosaic")?;
+        let mut pixels = vec![0.0; roi_in.samples() * 4];
+        lx_op_demosaic_xtrans::markesteijn_1pass(
+            &mut pixels,
+            &input.pixels,
+            input.width as usize,
+            input.height as usize,
+            &cfa,
+        );
+        observe_unscaled(&roi_in, &pixels);
+        return Ok(CameraRgb { roi: roi_out, pixels });
+    }
+    if data.demosaicing_method != demosaic::method::RCD {
+        return Err("camera RGB checkpoint requires the Bayer RCD method".into());
     }
     let mut context = demosaic::Ctx::full(input.filters);
     context.full_pipe = false;
