@@ -1,5 +1,5 @@
 use lx_app::controller::Controller;
-use lx_app::{data_dir, default_paths, headless, MainWindow, DEFAULT_RAW};
+use lx_app::{data_dir, default_paths, headless, ImportState, MainWindow, DEFAULT_RAW};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -70,11 +70,34 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     let first = raws[0].clone();
     ctrl.set_photo_roll(raws);
     ctrl.load(&first);
+    let close_after_import = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let weak = ui.as_weak();
+        let close_after_import = close_after_import.clone();
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                let import = ui.global::<ImportState>();
+                if import.get_working() {
+                    close_after_import.set(true);
+                    import.invoke_cancel();
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     let timer = slint::Timer::default();
     {
         let c = ctrl.clone();
+        let weak = ui.as_weak();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
             c.pump();
+            if close_after_import.get()
+                && weak.upgrade().is_some_and(|ui| !ui.global::<ImportState>().get_working())
+            {
+                close_after_import.set(false);
+                let _ = slint::quit_event_loop();
+            }
         });
     }
     ui.invoke_focus_keys();
@@ -85,6 +108,12 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     let mut menu_input = lx_app::WinitMenuInput::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        if let WindowEvent::DroppedFile(path) = event {
+            if let Some(path) = path.to_str() {
+                ui.global::<ImportState>().invoke_drop_path(path.into());
+            }
+            return EventResult::PreventDefault;
+        }
         menu_input.observe(&ui, event);
         if matches!(event, WindowEvent::Focused(false)) { ui.invoke_cancel_pan(); control = false; phased_scroll = false; }
         if let WindowEvent::ModifiersChanged(modifiers) = event { control = modifiers.state().control_key(); }

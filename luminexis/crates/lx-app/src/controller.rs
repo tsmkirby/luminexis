@@ -10,6 +10,7 @@ mod slideshow;
 mod loupe;
 mod map;
 mod menu;
+mod import;
 mod mixer_auto;
 pub(crate) mod library;
 mod photo_controls;
@@ -84,6 +85,7 @@ pub struct Controller {
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
     library: RefCell<Option<library::LibraryController>>,
+    import: RefCell<import::ImportController>,
     library_store: RefCell<Option<PathBuf>>,
     edit_storage: RefCell<EditStorage>,
     edit_key: Cell<u64>,
@@ -289,6 +291,7 @@ impl Controller {
             sharpening_preview: Cell::new(None),
             touch_sample_path: touch_sample_path.clone(),
             library: RefCell::new(None),
+            import: RefCell::default(),
             library_store: RefCell::new(std::env::var_os("LX_LIBRARY_STORE").map(PathBuf::from)
                 .or_else(|| (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")))
                 .or_else(|| lx_library::Catalogue::default_store().ok())),
@@ -422,6 +425,7 @@ impl Controller {
         self.wire_harmony(ui);
         self.wire_color(ui);
         self.wire_library(ui);
+        self.wire_import(ui);
         self.wire_map(ui);
         self.wire_menu(ui);
         let c = self.clone();
@@ -1044,6 +1048,7 @@ impl Controller {
     pub fn pump(&self) -> bool {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
+        any |= self.pump_import();
         any |= self.pump_map();
         any |= self.pump_export();
         any |= self.pump_print();

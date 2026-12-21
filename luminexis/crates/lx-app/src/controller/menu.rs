@@ -62,7 +62,7 @@ const COMMAND_BAR: Entry = item("&Command Bar", "Ctrl+K", MenuGate::CommandBar, 
 
 const MENUS: &[(&str, &[Entry])] = &[
     ("&File", &[
-        item("&Import Folder…", "", MenuGate::Import, Import),
+        item("&Import…", "", MenuGate::Import, Import),
         item("&Export…", "Ctrl+Shift+E", ExportSelection, Export(false)),
         item("&Quick Export", "Ctrl+Alt+Shift+E", ExportSelection, Export(true)),
     ]),
@@ -243,13 +243,7 @@ impl Controller {
         let library = ui.global::<LibraryState>();
         let export = ui.global::<ExportState>();
         match entry.action {
-            Import => {
-                if ui.get_export_mode() { export.invoke_close(0); }
-                if ui.get_map_mode() { self.close_map(true); }
-                ui.set_color_mode(false);
-                if !ui.get_library_mode() { ui.invoke_toggle_library(); }
-                library.invoke_browse_folder();
-            }
+            Import => self.open_import(),
             Export(quick) => {
                 let scope = i32::from(ui.get_library_mode());
                 if quick { export.invoke_quick_export(scope); }
