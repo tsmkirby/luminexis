@@ -1,0 +1,64 @@
+// Derived from libjpeg-turbo 3.2.1 jdsample.c.
+// See LICENSE.md and README.ijg.
+
+pub(crate) struct Plane {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) samples: Vec<u16>,
+    pub(crate) horizontal: usize,
+    pub(crate) vertical: usize,
+    pub(crate) fancy: bool,
+}
+
+impl Plane {
+    fn row(&self, y: usize) -> &[u16] {
+        &self.samples[y * self.width..(y + 1) * self.width]
+    }
+
+    pub(crate) fn output_row<'a>(&'a self, y: usize, scratch: &'a mut [u16]) -> &'a [u16] {
+        let sy = y / self.vertical;
+        let near = self.row(sy);
+        if !self.fancy {
+            if self.horizontal == 1 {
+                return &near[..scratch.len()];
+            }
+            for (out, &sample) in scratch.chunks_mut(self.horizontal).zip(near) {
+                out.fill(sample);
+            }
+            return scratch;
+        }
+
+        if self.vertical == 1 {
+            for (i, pair) in scratch.chunks_mut(2).enumerate() {
+                let value = 3 * near[i];
+                pair[0] = (value + near[i.saturating_sub(1)] + 1) >> 2;
+                if pair.len() == 2 {
+                    pair[1] = (value + near[(i + 1).min(near.len() - 1)] + 2) >> 2;
+                }
+            }
+        } else {
+            let other = if y.is_multiple_of(2) {
+                sy.saturating_sub(1)
+            } else {
+                (sy + 1).min(self.height - 1)
+            };
+            let far = self.row(other);
+            if self.horizontal == 1 {
+                let bias = 1 + (y % 2) as u16;
+                for ((sample, &near), &far) in scratch.iter_mut().zip(near).zip(far) {
+                    *sample = (3 * near + far + bias) >> 2;
+                }
+            } else {
+                let mixed = |x| 3 * near[x] + far[x];
+                for (x, pair) in scratch.chunks_mut(2).enumerate() {
+                    let value = 3 * mixed(x);
+                    pair[0] = (value + mixed(x.saturating_sub(1)) + 8) >> 4;
+                    if pair.len() == 2 {
+                        pair[1] = (value + mixed((x + 1).min(near.len() - 1)) + 7) >> 4;
+                    }
+                }
+            }
+        }
+        scratch
+    }
+}

@@ -64,3 +64,5 @@ P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and int
   - Hasselblad X2D 100C (105.3 MP, 16-bit 3FR).
 
   All four decode in darktable 5.6.2.
+
+- libjpeg-turbo 3.2.1 (IJG and Modified BSD terms for the ported modules), with MSYS2 3.2.1-1 compatibility patches. Rust translations in ports/lx-jpeg retain attribution and upstream license files. The IJG-derived code is based in part on the work of the Independent JPEG Group.
