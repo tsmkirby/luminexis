@@ -105,7 +105,7 @@ fn bayer_modes_and_preview() {
                         filters,
                         &[[0; 6]; 6],
                     ),
-                    BayerMode::Rcd | BayerMode::RcdDual => unreachable!(),
+                    _ => unreachable!(),
                 }
                 let out = pipe
                     .eval_bayer(&input, width, height, filters, 1.0, mode)
@@ -150,6 +150,61 @@ fn bayer_modes_and_preview() {
                     .eval_bayer_preview(&input, [width, height], [ow, oh], filters, scale, mode)
                     .unwrap();
                 compare(&expected, &out, 1e-5, (mode, filters, scale));
+            }
+        }
+    }
+}
+
+#[test]
+fn lmmse_refinements_and_tile_boundaries() {
+    use lx_op_demosaic_rcd::{Ctx, Data, ImgFacts, method, process};
+
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for [width, height] in [[15, 17], [16, 17], [32, 37], [39, 42], [119, 95], [128, 130], [289, 257], [689, 689]] {
+        let mut input = mosaic(width, height);
+        if width == 689 { input.iter_mut().for_each(|v| *v += 0.375); }
+        let roi = Roi::new(0, 0, width.into(), height.into());
+        for filters in PHASES {
+            let scaler = 1.25;
+            let ctx = Ctx { processed_maximum: [scaler; 4], ..Ctx::full(filters) };
+            for refine in 0..=4 {
+                let data = Data {
+                    demosaicing_method: method::LMMSE,
+                    lmmse_refine: refine as i32,
+                    ..Data::default()
+                };
+                let mut expected = vec![0.0; input.len() * 4];
+                process(&data, &ctx, &ImgFacts::default(), &roi, &input, &roi, &mut expected).unwrap();
+                let out = pipe.eval_lmmse(&input, [width, height], filters, scaler, refine).unwrap();
+                compare(&expected, &out, 1e-5, ("LMMSE", [width, height], filters, refine));
+            }
+        }
+    }
+}
+
+#[test]
+fn amaze_primary_dual_and_small_halo() {
+    use lx_op_demosaic_rcd::{Ctx, Data, ImgFacts, process};
+
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for [width, height] in [[15, 17], [16, 17], [29, 151], [151, 31], [33, 35], [49, 35], [119, 95], [131, 135], [289, 257], [689, 689]] {
+        let mut input = mosaic(width, height);
+        if width == 689 { input.iter_mut().for_each(|v| *v += 0.375); }
+        if width == 49 { input.iter_mut().for_each(|v| *v = 0.45 + *v * 1e-6); }
+        let roi = Roi::new(0, 0, width.into(), height.into());
+        for filters in PHASES {
+            for (mode, threshold, mask) in [(BayerMode::Amaze, 0.0, false),
+                                           (BayerMode::AmazeDual, 0.2, false),
+                                           (BayerMode::AmazeDual, 0.0, true)] {
+                let clip = if width == 689 { 1.25 } else { 1.0 };
+                let dual = BayerDualOptions { threshold, white_balance: Some([2.2, 1.0, 1.6]), show_mask: mask };
+                let ctx = Ctx { processed_maximum: [clip, 1.8, 1.6, 0.0], white_balance: dual.white_balance,
+                                show_dual_mask: mask, ..Ctx::full(filters) };
+                let data = Data { demosaicing_method: mode as i32, dual_thrs: threshold, ..Data::default() };
+                let mut expected = vec![0.0; input.len() * 4];
+                process(&data, &ctx, &ImgFacts::default(), &roi, &input, &roi, &mut expected).unwrap();
+                let out = pipe.eval_bayer_with_dual(&input, width, height, filters, clip, mode, dual).unwrap();
+                compare(&expected, &out, 1e-5, (mode, [width, height], filters, mask));
             }
         }
     }
@@ -224,6 +279,8 @@ fn native_bayer_selection_invalidates_demosaic() {
         BayerMode::Ppg,
         BayerMode::Vng4,
         BayerMode::RcdDual,
+        BayerMode::Amaze,
+        BayerMode::AmazeDual,
         BayerMode::Rcd,
     ] {
         pipe.set_native_demosaicing_method(mode as i32).unwrap();
@@ -232,7 +289,17 @@ fn native_bayer_selection_invalidates_demosaic() {
     }
     assert!(pipe.run().unwrap().stages.is_empty());
     assert_eq!(pipe.uploads(), 1);
-    assert!(pipe.set_native_demosaicing_method(6).is_err());
+    pipe.set_native_demosaicing_method(6).unwrap();
+    assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
+    pipe.set_native_lmmse_refine(4).unwrap();
+    assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
+    assert!(pipe.set_native_lmmse_refine(5).is_err());
+    assert!(pipe.run().unwrap().stages.is_empty());
+    pipe.set_native_demosaicing_method(2049).unwrap();
+    pipe.run().unwrap();
+    pipe.set_native_bayer_dual_options(BayerDualOptions { threshold: 0.37, ..Default::default() }).unwrap();
+    assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
+    assert_eq!(pipe.uploads(), 1);
 }
 
 #[test]
@@ -274,7 +341,7 @@ fn native_preview_selects_bayer_route_and_scales_geometry() {
     let mut expected = vec![0; half.len()];
     lx_pipe::gpu::encode_rgba8(&mapped, &lx_pipe::gpu::EncodeLut::new(), &mut expected);
     assert_eq!(half, expected);
-    for mode in [BayerMode::Ppg, BayerMode::PhotositeColor, BayerMode::RcdDual] {
+    for mode in [BayerMode::Ppg, BayerMode::PhotositeColor, BayerMode::RcdDual, BayerMode::AmazeDual, BayerMode::Lmmse] {
         pipe.set_native_bayer_mode(mode).unwrap();
         pipe.run().unwrap();
         assert_eq!(pipe.read_display().unwrap(), half);

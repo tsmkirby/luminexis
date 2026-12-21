@@ -8,7 +8,12 @@ const TILE: u32 = 112;
 const VALID: u32 = 92;
 const SHADER: &str = include_str!("../rcd.wgsl");
 // CPU port's proven rcpss mantissas, copied from rcp_table.rs, little-endian.
-const RCP: &[u8; 8192] = include_bytes!("../rcd_rcp.bin");
+pub(super) const RCP: &[u8; 8192] = include_bytes!("../rcd_rcp.bin");
+
+pub(super) enum PpgMode {
+    Standalone(f32),
+    LmmseBorder,
+}
 
 /// A post-rawprepare Bayer word has one red, two green, and one blue site.
 pub(super) fn standard_bayer(filters: u32) -> bool {
@@ -120,7 +125,7 @@ impl GpuPipe {
         height: u32,
         filters: u32,
         scaler: f32,
-        ppg_threshold: Option<f32>,
+        ppg: Option<PpgMode>,
     ) -> Result<wgpu::Buffer, GpuError> {
         let dst_bytes = u64::from(width) * u64::from(height) * 16;
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
@@ -158,7 +163,7 @@ impl GpuPipe {
             })
             .clone();
         let dst = self.pooled("rcd rgba", dst_bytes);
-        let ppg_only = ppg_threshold.is_some();
+        let ppg_only = ppg.is_some();
         let border = if ppg_only {
             self.ppg_render.get_or_insert_with(|| {
                 build_stage_with_rounding(&self.core.device, "PPG", SHADER, "ppg_render", bindings, true)
@@ -166,7 +171,12 @@ impl GpuPipe {
         } else {
             border
         };
-        let use_median = ppg_threshold.is_some_and(|threshold| threshold > 0.0);
+        let (threshold, border_step) = match ppg {
+            Some(PpgMode::Standalone(threshold)) => (threshold, 1),
+            Some(PpgMode::LmmseBorder) => (0.0, 7),
+            None => (scaler, 0),
+        };
+        let use_median = ppg_only && threshold > 0.0;
         let work_bytes = if use_median {
             dst_bytes / 4
         } else if ppg_only {
@@ -189,13 +199,13 @@ impl GpuPipe {
             width,
             height,
             filters,
-            ppg_threshold.unwrap_or(scaler).to_bits(),
+            threshold.to_bits(),
             (1.0 / scaler).to_bits(),
             tx,
             ty,
             0,
             0,
-            u32::from(ppg_only),
+            border_step,
         ];
         let border_params = param_buffer(&self.core.device, "rcd border params", 40);
         self.core

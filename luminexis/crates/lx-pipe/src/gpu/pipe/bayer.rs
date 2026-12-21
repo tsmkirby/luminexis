@@ -1,7 +1,7 @@
 //! Bayer demosaic modes on device-resident linear camera mosaics.
 use super::{
     GpuError, GpuPipe, IMAGE, bind_n, build_stage_with_rounding, f32_from_bytes, param_buffer,
-    read_bytes,
+    read_bytes, rcd::PpgMode, StagePipe,
 };
 pub use lx_op_demosaic_xtrans::DualOptions as BayerDualOptions;
 use std::time::Duration;
@@ -12,11 +12,14 @@ use std::time::Duration;
 pub enum BayerMode {
     /// Patterned Pixel Grouping.
     Ppg = 0,
+    Amaze = 1,
     Vng4 = 2,
     Monochrome = 3,
     PhotositeColor = 4,
     #[default]
     Rcd = 5,
+    Lmmse = 6,
+    AmazeDual = 2049,
     RcdDual = 2053,
 }
 
@@ -24,10 +27,13 @@ impl BayerMode {
     pub fn from_method(method: i32) -> Option<Self> {
         match method {
             0 => Some(Self::Ppg),
+            1 => Some(Self::Amaze),
             2 => Some(Self::Vng4),
             3 => Some(Self::Monochrome),
             4 => Some(Self::PhotositeColor),
             5 => Some(Self::Rcd),
+            6 => Some(Self::Lmmse),
+            2049 => Some(Self::AmazeDual),
             2053 => Some(Self::RcdDual),
             _ => None,
         }
@@ -68,7 +74,18 @@ impl GpuPipe {
         dual: BayerDualOptions,
     ) -> Result<Vec<f32>, GpuError> {
         let src = self.upload_bayer_eval(input, width, height, filters)?;
-        let out = self.bayer_buffer(&src, width, height, filters, scaler, mode, 0.0, dual);
+        let out = self.bayer_buffer(&src, width, height, filters, scaler, mode, 0.0, 1, dual);
+        self.pool.recycle(src, input.len() as u64 * 4, IMAGE);
+        self.read_bayer_eval(out?, [width, height])
+    }
+
+    /// Evaluate LMMSE with one of the five version-6 refinement settings.
+    pub fn eval_lmmse(
+        &mut self, input: &[f32], [width, height]: [u32; 2], filters: u32, scaler: f32, refine: u32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let src = self.upload_bayer_eval(input, width, height, filters)?;
+        let out = self.bayer_buffer(&src, width, height, filters, scaler, BayerMode::Lmmse,
+                                    0.0, refine, BayerDualOptions::DEFAULT);
         self.pool.recycle(src, input.len() as u64 * 4, IMAGE);
         self.read_bayer_eval(out?, [width, height])
     }
@@ -94,6 +111,7 @@ impl GpuPipe {
             1.0,
             BayerMode::Ppg,
             threshold,
+            1,
             BayerDualOptions::DEFAULT,
         );
         self.pool.recycle(src, input.len() as u64 * 4, IMAGE);
@@ -109,6 +127,45 @@ impl GpuPipe {
         mode: BayerMode,
         repeats: usize,
     ) -> Result<Vec<Duration>, GpuError> {
+        self.bench_bayer_with_refinement(input, [width, height], filters, mode, 1, repeats)
+    }
+
+    /// Time Bayer demosaic with an explicit LMMSE refinement setting.
+    pub fn bench_bayer_with_refinement(
+        &mut self,
+        input: &[f32],
+        [width, height]: [u32; 2],
+        filters: u32,
+        mode: BayerMode,
+        refine: u32,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        self.bench_bayer_mode(input, [width, height], filters, mode, refine, BayerDualOptions::DEFAULT, repeats)
+    }
+
+    /// Time Bayer demosaic with an explicit dual threshold, white balance and mask setting.
+    pub fn bench_bayer_with_dual(
+        &mut self,
+        input: &[f32],
+        dimensions: [u32; 2],
+        filters: u32,
+        mode: BayerMode,
+        dual: BayerDualOptions,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        self.bench_bayer_mode(input, dimensions, filters, mode, 1, dual, repeats)
+    }
+
+    fn bench_bayer_mode(
+        &mut self,
+        input: &[f32],
+        [width, height]: [u32; 2],
+        filters: u32,
+        mode: BayerMode,
+        refine: u32,
+        dual: BayerDualOptions,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
         if !self.core.timestamps {
             return Err(GpuError::Message("Bayer GPU timestamps unavailable".into()));
         }
@@ -116,7 +173,7 @@ impl GpuPipe {
         let times = (0..repeats)
             .map(|_| {
                 let dst = self.bayer_buffer(
-                    &src, width, height, filters, 1.0, mode, 0.0, BayerDualOptions::DEFAULT,
+                    &src, width, height, filters, 1.0, mode, 0.0, refine, dual,
                 )?;
                 let bytes = dst.size();
                 self.pool.recycle(dst, bytes, IMAGE);
@@ -268,6 +325,7 @@ impl GpuPipe {
         scaler: f32,
         mode: BayerMode,
         ppg_threshold: f32,
+        lmmse_refine: u32,
         dual: BayerDualOptions,
     ) -> Result<wgpu::Buffer, GpuError> {
         if !self.bayer_dispatch_fits(width, height) {
@@ -276,7 +334,8 @@ impl GpuPipe {
             ));
         }
         let mode = if (width < 16 || height < 16)
-            && matches!(mode, BayerMode::Rcd | BayerMode::RcdDual | BayerMode::Ppg)
+            && matches!(mode, BayerMode::Rcd | BayerMode::RcdDual | BayerMode::Ppg |
+                        BayerMode::Lmmse | BayerMode::Amaze | BayerMode::AmazeDual)
         {
             BayerMode::Vng4
         } else {
@@ -284,8 +343,14 @@ impl GpuPipe {
         };
         match mode {
             BayerMode::Rcd => self.rcd_buffer(src, width, height, filters, scaler),
-            BayerMode::RcdDual => {
-                let dst = self.rcd_buffer(src, width, height, filters, scaler)?;
+            BayerMode::Amaze => self.amaze_buffer(src, width, height, filters, scaler),
+            BayerMode::Lmmse => self.lmmse_buffer(src, width, height, filters, scaler, lmmse_refine),
+            BayerMode::RcdDual | BayerMode::AmazeDual => {
+                let dst = if mode == BayerMode::AmazeDual {
+                    self.amaze_buffer(src, width, height, filters, scaler)?
+                } else {
+                    self.rcd_buffer(src, width, height, filters, scaler)?
+                };
                 if dual.threshold > 0.0 || dual.show_mask {
                     let mut params = [0; 44];
                     params[0] = width as i32;
@@ -309,7 +374,7 @@ impl GpuPipe {
                 Ok(dst)
             }
             BayerMode::Ppg => {
-                self.rcd_or_ppg_buffer(src, width, height, filters, 1.0, Some(ppg_threshold))
+                self.rcd_or_ppg_buffer(src, width, height, filters, 1.0, Some(PpgMode::Standalone(ppg_threshold)))
             }
             BayerMode::Vng4 => self.bayer_vng_buffer(src, width, height, filters),
             BayerMode::Monochrome | BayerMode::PhotositeColor => {
@@ -320,6 +385,60 @@ impl GpuPipe {
                 ))
             }
         }
+    }
+
+    // Each pass starts after the previous tile has finished writing the same
+    // scratch allocation. Keep it resident across bounded queue submissions.
+    pub(super) fn record_ordered_bayer_passes<const N: usize>(
+        &mut self,
+        stage: &StagePipe,
+        src: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        work: &wgpu::Buffer,
+        tables: Option<&wgpu::Buffer>,
+        passes: &[([u32; 2], [u32; N])],
+        passes_per_submission: usize,
+    ) -> Duration {
+        let device = self.core.device.clone();
+        let settings_size = (N * size_of::<u32>()) as u64;
+        let alignment = u64::from(device.limits().min_storage_buffer_offset_alignment);
+        let stride = settings_size.next_multiple_of(alignment);
+        let mut parameters = vec![0u8; passes.len() * stride as usize];
+        for ((_, words), bytes) in passes.iter().zip(parameters.chunks_exact_mut(stride as usize)) {
+            bytes[..settings_size as usize].copy_from_slice(bytemuck::cast_slice(words));
+        }
+        let settings = param_buffer(&device, "Bayer tile params", parameters.len() as u64);
+        self.core.queue.write_buffer(&settings, 0, &parameters);
+        let mut elapsed = Duration::ZERO;
+        for (batch, chunk) in passes.chunks(passes_per_submission).enumerate() {
+            let groups: Vec<_> = chunk.iter().enumerate().map(|(i, (size, _))| {
+                let index = batch * passes_per_submission + i;
+                let params = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &settings, offset: index as u64 * stride,
+                    size: wgpu::BufferSize::new(settings_size),
+                });
+                let entries = [
+                    wgpu::BindGroupEntry { binding: 0, resource: src.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: work.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: params },
+                    wgpu::BindGroupEntry { binding: 4, resource: tables.unwrap_or(work).as_entire_binding() },
+                ];
+                let count = 4 + usize::from(tables.is_some());
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Bayer tile pass"), layout: &stage.layout, entries: &entries[..count],
+                });
+                (*size, group)
+            }).collect();
+            elapsed += self.time_encoder(|this, encoder| {
+                if batch == 0 { encoder.clear_buffer(work, 0, None); }
+                for (i, ([nx, ny], group)) in groups.iter().enumerate() {
+                    this.record(encoder, &stage.pipeline, group, *nx, *ny,
+                                (i == 0).then_some(0), (i + 1 == groups.len()).then_some(1));
+                }
+            });
+        }
+        elapsed
     }
 
     pub(super) fn bayer_sampling_buffer(&mut self, src: &wgpu::Buffer, params: [u32; 8]) -> wgpu::Buffer {

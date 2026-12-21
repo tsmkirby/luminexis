@@ -1,4 +1,4 @@
-use crate::rcd::{EPS, EPSSQ, W1, W2, W3, W4};
+use crate::{lmmse::RefinePass, rcd::{EPS, EPSSQ, W1, W2, W3, W4}};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
@@ -27,6 +27,71 @@ impl Kernel {
             crate::lmmse::refine_reciprocal(value)
         }
     }
+
+    /// Run the four-site lowering, leaving the two-site and scalar groups to Rust.
+    pub(crate) fn lmmse_refine_row(
+        self, planes: &mut [Vec<f32>; 6], start: usize, span: usize, stride: usize,
+        c: usize, phase: RefinePass,
+    ) -> usize {
+        let groups = span.saturating_sub(1) / 8;
+        let reciprocal = |d: V| {
+            // NaNs and subnormals use the scalar table fallback. Weights for
+            // finite CFA input normally stay well inside the hardware range.
+            // SAFETY: constructing Kernel verified SSE support.
+            let all_normal = unsafe {
+                let normal = _mm_cmpge_ps(d.0, _mm_set1_ps(f32::MIN_POSITIVE));
+                let finite = _mm_cmplt_ps(d.0, _mm_set1_ps(f32::INFINITY));
+                _mm_movemask_ps(_mm_and_ps(normal, finite)) == 0xf
+            };
+            if all_normal {
+                V::splat(1.0).ratio(d)
+            } else {
+                let mut lanes = [0.0; 4];
+                d.store(&mut lanes, 0);
+                let lanes = lanes.map(|value| self.reciprocal(value));
+                V::load(&lanes, 0)
+            }
+        };
+        for i in (start..start + groups * 8).step_by(8) {
+            let correction = |center: usize, across: usize, color: usize| {
+                let g = |plane: usize, j| V::gather(&planes[plane], j);
+                let dh = (g(across, i + 1) - g(across, i - 1)).abs();
+                let dv = (g(across, i + stride) - g(across, i - stride)).abs();
+                let center_value = g(center, i);
+                let one = V::splat(1.0);
+                let weight = |j, d| {
+                    let near = (g(center, j) - center_value).abs();
+                    reciprocal(if center == 1 { near + (d + one) } else { (near + d) + one })
+                };
+                let left = weight(i - 2, dh);
+                let right = weight(i + 2, dh);
+                let up = weight(i - 2 * stride, dv);
+                let down = weight(i + 2 * stride, dv);
+                let diff = |j| g(1, j) - g(color, j);
+                let l = diff(i - 1) * left;
+                let r = diff(i + 1) * right;
+                let u = diff(i - stride) * up;
+                let d = diff(i + stride) * down;
+                if center == 1 {
+                    ((l + u) + (r + d)) * reciprocal((left + up) + (right + down))
+                } else {
+                    ((l + r) + (u + d)) * reciprocal((left + right) + (up + down))
+                }
+            };
+            match phase {
+                RefinePass::Green => (V::gather(&planes[c], i) + correction(c, 1, c)).scatter(&mut planes[1], i),
+                RefinePass::ChromaAtGreen => {
+                    let g = V::gather(&planes[1], i);
+                    let red = g - correction(1, 0, 0);
+                    let blue = g - correction(1, 2, 2);
+                    red.scatter(&mut planes[0], i);
+                    blue.scatter(&mut planes[2], i);
+                }
+                RefinePass::Opposite => (V::gather(&planes[1], i) - correction(c, 1, 2 - c)).scatter(&mut planes[2 - c], i),
+            }
+        }
+        groups * 4
+    }
 }
 
 // Packed values are constructed only by the kernel, after SSE has been verified.
@@ -49,6 +114,66 @@ packed_op!(Add, add, _mm_add_ps);
 packed_op!(Sub, sub, _mm_sub_ps);
 packed_op!(Mul, mul, _mm_mul_ps);
 packed_op!(Div, div, _mm_div_ps);
+
+/// Compute the complete eight-column groups where both Bayer phases use
+/// the shipped four-site association. The unmatched phase at the tail is
+/// handled together with the scalar tail.
+pub(crate) fn lmmse_difference_row(
+    cfa: &[f32],
+    [horizontal, vertical]: [&mut [f32]; 2],
+    start: usize,
+    end: usize,
+    stride: usize,
+    green_first: bool,
+) -> usize {
+    if !is_x86_feature_detected!("sse") {
+        return start;
+    }
+    let green = if green_first { V::lane_mask::<0b0101>() } else { V::lane_mask::<0b1010>() };
+    let zero = V::splat(0.0);
+    let one = V::splat(1.0);
+    let half = V::splat(0.5);
+    let quarter = V::splat(0.25);
+    let end = start + (end - start - 2) / 8 * 8;
+    for i in (start..end).step_by(4) {
+        let at = |j| V::load(cfa, j);
+        let center = at(i);
+        let upper = at(i - stride - 1) + at(i - stride + 1);
+        let lower = at(i + stride - 1) + at(i + stride + 1);
+        let diagonal = (upper + lower) * V::splat(0.0625) + center * quarter;
+        let difference = |step| {
+            let near = at(i - step);
+            let far = at(i + step);
+            let outer = (at(i - 2 * step) + at(i + 2 * step)) * quarter;
+            let inner = if step == stride { ((near + far) + center) * half }
+                        else { ((center + far) + near) * half };
+            let value = inner - outer;
+            let highlights = V::less_than(V::splat(1.75) * (value * half + diagonal), center);
+            let bounded = value.min(near).max(value.max(near).min(far));
+            let rb = V::select(highlights, bounded, value.max(zero).min(one)) - center;
+            let green_value = (outer - inner).max(V::splat(-1.0)).min(zero) + center;
+            V::select(green, green_value, rb)
+        };
+        difference(1).store(horizontal, i);
+        difference(stride).store(vertical, i);
+    }
+    end
+}
+
+/// Apply the same ordered median network to four adjacent windows.
+pub(crate) fn lmmse_median_row(lines: [&[f32]; 3], dest: &mut [f32]) -> usize {
+    let mut i = 1;
+    if !is_x86_feature_detected!("sse") {
+        return i;
+    }
+    while i + 4 < dest.len() {
+        let samples = std::array::from_fn(|j| V::load(lines[j / 3], i + j % 3 - 1));
+        let result = crate::lmmse::median_network(samples, V::min, V::max);
+        result.store(dest, i);
+        i += 4;
+    }
+    i
+}
 
 /// Apply the shipped nine-tap LMMSE low pass at four contiguous sites.
 pub(crate) fn lmmse_low_pass_row(

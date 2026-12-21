@@ -16,6 +16,8 @@ mod gamma;
 mod finalscale;
 mod bayer;
 mod rcd;
+mod lmmse;
+mod amaze;
 pub use bayer::{BayerDualOptions, BayerMode};
 mod xtrans;
 pub use xtrans::{XTrans, XTransMode};
@@ -277,6 +279,8 @@ pub struct GpuPipe {
     ppg_median: Option<StagePipe>,
     ppg_render: Option<StagePipe>,
     bayer_sampling: Option<StagePipe>,
+    lmmse: Option<(StagePipe, wgpu::Buffer)>,
+    amaze: Option<StagePipe>,
     xtrans: xtrans::Pipelines,
     last_twin_time: Duration,
     native: Option<native::NativeInput>,
@@ -427,6 +431,8 @@ impl GpuPipe {
             ppg_median: None,
             ppg_render: None,
             bayer_sampling: None,
+            lmmse: None,
+            amaze: None,
             xtrans: xtrans::Pipelines::default(),
             last_twin_time: Duration::ZERO,
             native: None,

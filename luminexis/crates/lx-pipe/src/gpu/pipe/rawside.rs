@@ -1037,6 +1037,7 @@ impl super::GpuPipe {
             let raw = native.raw.as_mut().ok_or_else(|| GpuError::Message("highlights edit requires the native RAW source".into()))?;
             raw.highlights=geom;
             native.scaler=ctx.processed_maximum[..3].iter().copied().fold(1.0f32,f32::max);
+            native.amaze_clip=lx_op_demosaic_rcd::processed_minimum(&ctx.processed_maximum);
             self.plan.touch(Stage::Highlights);
             return Ok(());
         }
@@ -2520,6 +2521,7 @@ impl super::GpuPipe {
         self.core.queue.write_buffer(&src,0,bytemuck::cast_slice(input));
         self.install_native_mosaic(src,width,height,filters,scaler,options);
         let native = self.native.as_mut().unwrap();
+        native.amaze_clip = lx_op_demosaic_rcd::processed_minimum(&highlights_ctx.processed_maximum);
         native.xtrans = xtrans.map(|cfa| (cfa, super::XTransMode::default()));
         native.raw=Some(NativeRawState {call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom});
         self.plan.touch(Stage::RawPrepare);

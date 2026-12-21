@@ -43,6 +43,7 @@
 mod amaze;
 pub mod basics;
 mod lmmse;
+pub use lmmse::lmmse_gamma_tables;
 pub mod ppg;
 pub mod preview;
 pub mod rcd;
@@ -921,10 +922,6 @@ pub fn process(
         }
         lmmse::demosaic(out, src, width, height, filters, d.lmmse_refine, procmax);
     } else if meth == method::AMAZE {
-        // The reference's fixed corner halo reads up to coordinate 32.
-        if width < 33 || height < 33 {
-            return Err(Error::NotPorted("AMaZE corner halo for dimensions 16 through 32"));
-        }
         amaze::demosaic(
             out, src, width, height, filters, processed_minimum(&ctx.processed_maximum),
         );
