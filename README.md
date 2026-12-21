@@ -91,6 +91,10 @@ LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It 
 fits it to six classic colour relationships. It powers the Live wheel's cloud and suggestions and the colour strip, and
 it will power the Library's Color Constellation.
 
+The **Color** workspace puts this analysis on a full screen: a large colour-cloud wheel and palette, the six
+relationships compared side by side with their fit scores, comparison against a reference image or an earlier version,
+and colour consistency across a shoot.
+
 ### Fast, and exact
 Every darktable module is first ported **exactly**: its output matches the shipped darktable build bit for bit. Only
 then is it multithreaded and given a GPU version, without changing the result. The goal is to be at least as fast as
