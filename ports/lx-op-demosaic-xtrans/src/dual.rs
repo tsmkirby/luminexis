@@ -1,7 +1,7 @@
 // GPL-3.0-or-later. From darktable dual.c, basics.c and develop/masks/detail.c.
 use crate::{markesteijn_3pass, vng::LinearInterpolation, XTrans};
 
-/// Parameters of the dual Markesteijn/VNG blend.
+/// Parameters of the dual demosaic blend.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DualOptions {
     /// Darktable's dual threshold slider, in 0..=1.
@@ -36,6 +36,48 @@ pub fn markesteijn_3pass_dual(
     options: DualOptions,
 ) {
     markesteijn_3pass(out, input, width, height, pattern);
+    blend_dual(out, width, height, options, || {
+        let mut low = vec![[0.0; 3]; input.len()];
+        let interpolate = LinearInterpolation::<false>::new(pattern, width as i32, height as i32);
+        lx_par::par_bands_mut(&mut low, width, 8, |start, band| {
+            for (offset, row) in band.chunks_exact_mut(width).enumerate() {
+                let y = (start + offset) as i32;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = interpolate.pixel(input, y, x as i32);
+                }
+            }
+        });
+        low
+    });
+}
+
+/// Blend a Bayer primary result with the twice-smoothed linear VNG4 image.
+/// The caller applies the primary algorithm before entering this function.
+pub fn blend_bayer_dual(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    options: DualOptions,
+) {
+    blend_dual(out, width, height, options, || {
+        let mut rgba = vec![0.0; input.len() * 4];
+        crate::vng_bayer(&mut rgba, input, width, height, filters, true);
+        rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect()
+    });
+}
+
+fn blend_dual(
+    out: &mut [f32],
+    width: usize,
+    height: usize,
+    options: DualOptions,
+    linear_low: impl FnOnce() -> Vec<[f32; 3]>,
+) {
+    if width < 16 || height < 16 {
+        return;
+    }
     if options.threshold <= 0.0 && !options.show_mask {
         return;
     }
@@ -49,16 +91,7 @@ pub fn markesteijn_3pass_dual(
         return;
     }
 
-    let mut low = vec![[0.0; 3]; input.len()];
-    let interpolate = LinearInterpolation::<false>::new(pattern, width as i32, height as i32);
-    lx_par::par_bands_mut(&mut low, width, 8, |start, band| {
-        for (offset, row) in band.chunks_exact_mut(width).enumerate() {
-            let y = (start + offset) as i32;
-            for (x, pixel) in row.iter_mut().enumerate() {
-                *pixel = interpolate.pixel(input, y, x as i32);
-            }
-        }
-    });
+    let mut low = linear_low();
     smooth_chroma(&mut low, width, height);
     lx_par::par_bands_mut(out, 4, 4096, |start, band| {
         for ((high, low), &blend) in band

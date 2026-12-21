@@ -6,12 +6,12 @@ mod fdc_tables;
 mod markesteijn;
 mod passthrough;
 mod vng;
-pub use dual::{dual_gaussian_coefficients, markesteijn_3pass_dual, DualOptions};
+pub use dual::{blend_bayer_dual, dual_gaussian_coefficients, markesteijn_3pass_dual, DualOptions};
 pub use fdc::{fdc_hybrid, fdc_pure, prepare_fdc_tiles, PreparedFdcTile};
 pub use fdc_tables::{KERNELS as FDC_KERNELS, MODULATION as FDC_MODULATION};
 pub use markesteijn::{markesteijn_1pass, markesteijn_3pass};
 pub use passthrough::{mask_preview_box3, monochrome, photosite_color};
-pub use vng::vng;
+pub use vng::{vng, vng_bayer};
 
 pub type XTrans = [[u8; 6]; 6];
 pub const TILESIZE: i32 = 122;

@@ -360,15 +360,18 @@ fn the_full_scale_decision_follows_the_pipe_type() {
 
 #[test]
 fn the_dispatcher_reaches_the_fallbacks_the_captures_show() {
-    // (DM:672-674) below 16 pixels every method becomes VNG, and VNG is not ported, so the
-    // dispatcher must refuse rather than run RCD on a geometry the source never used.
+    // (DM:672-674) below 16 pixels the RCD request falls back to VNG4.
     let d = Data::from_bytes(&Data::default().to_bytes()).unwrap();
     let ctx = Ctx::full(0x94949494);
     let img = ImgFacts::default();
     let roi = Roi::new(0, 0, 15, 209);
     let input = vec![0.1f32; 15 * 209];
     let mut out = vec![0f32; 15 * 209 * 4];
-    assert_eq!(process(&d, &ctx, &img, &roi, &input, &roi, &mut out), Err(Error::NotPorted("VNG4 (vng.c)")));
+    let outcome = process(&d, &ctx, &img, &roi, &input, &roi, &mut out).unwrap();
+    assert_eq!(outcome, Outcome { method: method::VNG4, approximate_zoom: false, camera_rgb: true });
+    let mut vng = vec![0.0; out.len()];
+    lx_op_demosaic_xtrans::vng_bayer(&mut vng, &input, 15, 209, ctx.filters, false);
+    assert!(out.iter().zip(vng).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     // A scaled output takes `clip_and_zoom_roi`, which is not ported.
     let roi_out = Roi { scale: 0.5, ..roi };
@@ -376,11 +379,12 @@ fn the_dispatcher_reaches_the_fallbacks_the_captures_show() {
 
     // And a preview at scale 0.5 for a Bayer sensor is not a full demosaic (DM:284-285).
     let preview = Ctx { preview_pipe: true, full_pipe: false, ..ctx };
-    let half = Roi { scale: 0.5, ..roi };
-    assert_eq!(
-        process(&d, &preview, &img, &half, &input, &half, &mut out),
-        Err(Error::NotPorted("approximate-zoom clip and zoom"))
-    );
+    let half = Roi { scale: 0.5, ..Roi::new(0, 0, 7, 104) };
+    let flat = vec![0.125f32; roi.samples()];
+    let outcome = process(&d, &preview, &img, &roi, &flat, &half, &mut out).unwrap();
+    assert_eq!(outcome, Outcome { method: method::VNG4, approximate_zoom: true, camera_rgb: true });
+    assert_eq!(<[f32; 4]>::try_from(&out[..4]).unwrap().map(f32::to_bits),
+        [0.125f32, 0.125, 0.125, 0.0].map(f32::to_bits));
     // At scale 1 the same preview does take the full algorithm.
     let mut big_out = vec![0f32; 32 * 32 * 4];
     let big = Roi::new(0, 0, 32, 32);

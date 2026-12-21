@@ -3,16 +3,35 @@ const VNG_BLOCK: i32 = 16;
 const HALO: i32 = VNG_BLOCK + 4;
 var<workgroup> linear: array<vec4<f32>, 400>;
 
+fn vng_color(row: i32, col: i32, bayer: bool) -> u32 {
+    if bayer {
+        return bayer_color4(row, col, bitcast<u32>(params[6]));
+    }
+    return fc(row, col);
+}
+
+fn vng_pixel(pixel: vec4<f32>, bayer: bool) -> vec4<f32> {
+    if bayer {
+        return vec4<f32>(max(vec3<f32>(pixel.r, (pixel.g + pixel.a) * 0.5, pixel.b), vec3<f32>(0.0)), 0.0);
+    }
+    return vec4<f32>(max(pixel.rgb, vec3<f32>(0.0)), 0.0);
+}
+
 @compute @workgroup_size(16, 16)
 fn vng(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     rounding_lane = lane;
+    let bayer = params[5] != 0;
     let first_row = i32(block.y) * VNG_BLOCK + params[2];
     let first_col = i32(block.x) * VNG_BLOCK;
     for (var p = i32(lane); p < HALO * HALO; p += VNG_BLOCK * VNG_BLOCK) {
         let y = first_row + p / HALO - 2;
         let x = first_col + p % HALO - 2;
         if inside(y, x) {
-            linear[p] = vec4<f32>(linear_pixel(y, x), 0.0);
+            if bayer {
+                linear[p] = bayer_linear(y, x, bitcast<u32>(params[6]));
+            } else {
+                linear[p] = vec4<f32>(linear_pixel(y, x), 0.0);
+            }
         }
     }
     workgroupBarrier();
@@ -25,10 +44,10 @@ fn vng(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index)
     let center = linear[p];
     let dst = row * params[0] + col;
     if row < 2 || col < 2 || row >= params[1] - 2 || col >= params[0] - 2 {
-        output[dst] = center;
+        output[dst] = vng_pixel(center, bayer);
         return;
     }
-    let phase = (row % 6 * 6 + col % 6) * 2;
+    let phase = select((row % 6 * 6 + col % 6) * 2, ((row & 7) * 2 + (col & 1)) * 2, bayer);
     var gradients = array<f32, 8>();
     // Terms are packed per phase in the order used by the CPU worker.
     let first = lookup[phase];
@@ -49,32 +68,33 @@ fn vng(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index)
         high = max(high, gradients[d]);
     }
     if high == 0.0 {
-        output[dst] = center;
+        output[dst] = vng_pixel(center, bayer);
         return;
     }
     let threshold = low + high * 0.5;
-    let color = fc(row, col);
+    let color = vng_color(row, col, bayer);
     let neighbors = array<vec2<i32>, 8>(
         vec2(-1, -1), vec2(0, -1), vec2(1, -1), vec2(1, 0),
         vec2(1, 1), vec2(0, 1), vec2(-1, 1), vec2(-1, 0));
-    var sum = vec3<f32>(0.0);
+    var sum = vec4<f32>(0.0);
     var count = 0;
     for (var d = 0; d < 8; d++) {
         if gradients[d] > threshold { continue; }
         let n = neighbors[d];
         let delta = n.y * HALO + n.x;
-        var pixel = linear[p + delta].rgb;
-        if fc(row + n.y, col + n.x) != color && fc(row + 2 * n.y, col + 2 * n.x) == color {
+        var pixel = linear[p + delta];
+        if vng_color(row + n.y, col + n.x, bayer) != color
+            && vng_color(row + 2 * n.y, col + 2 * n.x, bayer) == color {
             pixel[color] = (center[color] + linear[p + 2 * delta][color]) * 0.5;
         }
         sum += pixel;
         count++;
     }
     let scale = divide(1.0, f32(count));
-    var result = vec3<f32>(0.0);
-    for (var c = 0u; c < 3u; c++) {
-        result[c] = max(0.0, center[color] + mul(sum[c] - sum[color], scale));
+    var result = vec4<f32>(0.0);
+    for (var c = 0u; c < select(3u, 4u, bayer); c++) {
+        result[c] = center[color] + mul(sum[c] - sum[color], scale);
     }
     result[color] = center[color];
-    output[dst] = vec4<f32>(result, 0.0);
+    output[dst] = vng_pixel(result, bayer);
 }

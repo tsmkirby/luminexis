@@ -2,7 +2,7 @@
 //! shared device; the existing RGBA graph supplies the colour operations.
 use super::{
     GpuError, GpuPipe, IMAGE, RunReport, Stage, bind_n, build_stage, pack_display, param_buffer,
-    XTrans, XTransMode,
+    BayerDualOptions, BayerMode, XTrans, XTransMode,
 };
 use lx_op_finalscale::{Interpolator, Roi};
 use std::time::{Duration, Instant};
@@ -32,6 +32,9 @@ pub(super) struct NativeInput {
     pub(super) height: u32,
     pub(super) filters: u32,
     pub(super) scaler: f32,
+    bayer_mode: BayerMode,
+    bayer_dual: BayerDualOptions,
+    ppg_threshold: f32,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
@@ -96,9 +99,57 @@ impl GpuPipe {
 
     /// Translate the demosaic module's version-6 method parameter.
     pub fn set_native_demosaicing_method(&mut self, method: i32) -> Result<(), GpuError> {
-        let mode = XTransMode::from_method(method)
-            .ok_or_else(|| GpuError::Message(format!("unsupported X-Trans demosaic method {method}")))?;
-        self.set_native_xtrans_mode(mode)
+        let input = self.native.as_ref()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        if input.xtrans.is_some() {
+            let mode = XTransMode::from_method(method)
+                .ok_or_else(|| GpuError::Message(format!("unsupported X-Trans demosaic method {method}")))?;
+            self.set_native_xtrans_mode(mode)
+        } else {
+            let mode = BayerMode::from_method(method)
+                .ok_or_else(|| GpuError::Message(format!("unsupported Bayer demosaic method {method}")))?;
+            self.set_native_bayer_mode(mode)
+        }
+    }
+
+    /// Select a full-resolution Bayer mode and replay from demosaic on the next render.
+    pub fn set_native_bayer_mode(&mut self, mode: BayerMode) -> Result<(), GpuError> {
+        let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        if input.bayer_mode != mode {
+            input.bayer_mode = mode;
+            self.plan.touch(Stage::Demosaic);
+        }
+        Ok(())
+    }
+
+    /// Set the threshold and mask options used by a native Bayer dual mode.
+    pub fn set_native_bayer_dual_options(&mut self, options: BayerDualOptions) -> Result<(), GpuError> {
+        let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        if input.bayer_dual != options {
+            input.bayer_dual = options;
+            if input.bayer_mode == BayerMode::RcdDual {
+                self.plan.touch(Stage::Demosaic);
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the green median threshold used by native PPG.
+    pub fn set_native_ppg_threshold(&mut self, threshold: f32) -> Result<(), GpuError> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(GpuError::Message("invalid PPG median threshold".into()));
+        }
+        let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        if input.ppg_threshold != threshold {
+            input.ppg_threshold = threshold;
+            if input.bayer_mode == BayerMode::Ppg {
+                self.plan.touch(Stage::Demosaic);
+            }
+        }
+        Ok(())
     }
 
     /// Select an X-Trans mode after applying image-specific settings such as
@@ -129,6 +180,9 @@ impl GpuPipe {
             height,
             filters,
             scaler,
+            bayer_mode: BayerMode::default(),
+            bayer_dual: BayerDualOptions::DEFAULT,
+            ppg_threshold: 0.0,
             xtrans: None,
             options,
             raw: None,
@@ -238,7 +292,10 @@ impl GpuPipe {
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
         let rgba = match &native.xtrans {
             Some((cfa, mode)) => self.xtrans_buffer(input, w, h, cfa, *mode),
-            None => self.rcd_buffer(input, w, h, native.filters, native.scaler),
+            None => self.bayer_buffer(
+                input, w, h, native.filters, native.scaler, native.bayer_mode,
+                native.ppg_threshold, native.bayer_dual,
+            ),
         };
         if let Some(buf) = prepared {
             let size = buf.size();

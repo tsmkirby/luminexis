@@ -173,18 +173,60 @@ fn tiles(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation_
     }
 }
 fn value(x:i32,y:i32)->f32 { return raw[u32(y*i32(p.width)+x)]; }
+fn ppg_value(x:i32,y:i32)->f32 {
+    if p.step==1u && p.scale>0.0 { return at(0,0,y*i32(p.width)+x); }
+    return value(x,y);
+}
+
+// Darktable basics.c pre_median_b, as used by standalone PPG.
+@compute @workgroup_size(16,16)
+fn ppg_median(@builtin(global_invocation_id) id:vec3<u32>) {
+    let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
+    if (!inside(x,y,w,h,0)) { return; }
+    var center=value(x,y);
+    if (inside(x,y,w,h,3) && (fc(y,x)&1)==1) {
+        var samples:array<f32,9>;
+        var count=0;
+        var k=0;
+        for (var dy=-2; dy<=2; dy++) {
+            let radius=2-abs(dy);
+            for (var dx=-radius; dx<=radius; dx+=2) {
+                let tap=value(x+dx,y+dy);
+                if (abs(tap-center)<p.scale) {
+                    count++;
+                    samples[k]=tap;
+                } else {
+                    samples[k]=64.0+tap;
+                }
+                k++;
+            }
+        }
+        for (var i=0; i<8; i++) {
+            for (var j=i+1; j<9; j++) {
+                if (samples[i]>samples[j]) {
+                    let tap=samples[i];
+                    samples[i]=samples[j];
+                    samples[j]=tap;
+                }
+            }
+        }
+        center=select(samples[(count-1)/2],samples[4]-64.0,count==1);
+    }
+    put(0,0,y*w+x,center);
+}
+
 fn ppg_axis(x:i32,y:i32,dx:i32,dy:i32,pc:f32)->vec2<f32> {
-    let m1=value(x-dx,y-dy); let p1=value(x+dx,y+dy);
-    let m2=value(x-2*dx,y-2*dy); let p2=value(x+2*dx,y+2*dy);
-    let m3=value(x-3*dx,y-3*dy); let p3=value(x+3*dx,y+3*dy);
+    let m1=ppg_value(x-dx,y-dy); let p1=ppg_value(x+dx,y+dy);
+    let m2=ppg_value(x-2*dx,y-2*dy); let p2=ppg_value(x+2*dx,y+2*dy);
+    let m3=ppg_value(x-3*dx,y-3*dy); let p3=ppg_value(x+3*dx,y+3*dy);
     var middle=add(p1,add(m1,pc));
-    if (dy!=0 && y+13<i32(p.height)) { middle=add(pc,add(m1,p1)); }
+    if (dy!=0 && p.step==0u && y+13<i32(p.height)) { middle=add(pc,add(m1,p1)); }
     let guess=sub(mul(middle,2.0),add(p2,m2));
     let diff=add(mul(add(abs(sub(m3,m1)),abs(sub(p3,p1))),2.0),mul(add(abs(sub(m1,p1)),add(abs(sub(p2,pc)),abs(sub(m2,pc)))),3.0));
     return vec2<f32>(clamp(guess*0.25,min(m1,p1),max(m1,p1)),diff);
 }
 fn ppg_seed(x:i32,y:i32)->vec3<f32> {
-    let w=i32(p.width); let h=i32(p.height); let c=fc(y,x); let pc=value(x,y);
+    let w=i32(p.width); let h=i32(p.height); let c=fc(y,x);
     if (x<3 || x>=w-3 || y<3 || y>=h-3) {
         var sums=vec4<f32>(0.0); var counts=vec4<f32>(0.0);
         for (var yy=max(0,y-1); yy<=min(h-1,y+1); yy++) {
@@ -193,11 +235,13 @@ fn ppg_seed(x:i32,y:i32)->vec3<f32> {
             }
         }
         var rgb=vec3<f32>(0.0);
+        let pc=value(x,y);
         for (var k=0; k<3; k++) {
             rgb[k]=max(0.0,select(pc,divide(sums[k],counts[k]),k!=c && counts[k]>0.0));
         }
         return rgb;
     }
+    let pc=ppg_value(x,y);
     var result=vec3<f32>(0.0);
     if ((c&1)==1) { result.y=max(0.0,pc); }
     else {
@@ -214,7 +258,7 @@ fn border(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation
     lane=lid;
     let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
     if (x>=w || y>=h) { return; }
-    if (w>=20 && h>=20 && inside(x,y,w,h,9)) { return; }
+    if (p.step==0u && w>=20 && h>=20 && inside(x,y,w,h,9)) { return; }
     var rgb=ppg_seed(x,y); let c=fc(y,x); let g=rgb.y;
     if (inside(x,y,w,h,1)) {
         if ((c&1)==1) {

@@ -131,7 +131,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 
 **Working today:**
 - **Processing:** darktable's core processing modules, ported exactly and with GPU versions:
-  - demosaic and highlight reconstruction;
+  - Bayer RCD, PPG, VNG4, RCD dual and both photosite passthrough modes in the native pipeline;
+  - highlight reconstruction;
   - white balance and colour input/output;
   - exposure;
   - the tone mappers;
@@ -149,6 +150,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 **In progress:**
 
 **Next:**
+- **Bayer demosaic:** AMaZE, AMaZE dual, LMMSE and preview pipeline integration.
 - **More modules:** denoise and detail.
 - **Masks:** local adjustments with masks.
 - **AI denoise.**
