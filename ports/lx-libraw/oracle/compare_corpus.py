@@ -271,6 +271,11 @@ def main():
             runs = [entry["runs"][f"{label}-{workers}"] for entry in results if "runs" in entry]
             if runs:
                 print(f"{label}-{workers} median process wall {statistics.median(r['wall'] for r in runs):.6f}s")
+                successful = [entry["runs"][f"{label}-{workers}"]["stages_seconds"]["unpack"]
+                              for entry in results
+                              if entry.get("status", {}).get("crx-mosaic", "").startswith("CRX mosaic ")]
+                if successful:
+                    print(f"{label}-{workers} median CRX unpack {statistics.median(successful) * 1000:.2f} ms")
     print(f"{len(cases) - failures}/{len(cases)} matched ({scope}, {args.mode}); {report}")
     return int(failures != 0 or rejection_count_mismatch)
 
