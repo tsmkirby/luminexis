@@ -268,6 +268,37 @@ impl<'a> Input<'a> {
         Some(word >> (64 - count * 8))
     }
 
+    #[inline]
+    pub(crate) fn fast_entropy(&mut self) -> Option<u64> {
+        self.plain_entropy(6).or_else(|| self.stuffed_entropy())
+    }
+
+    #[cold]
+    fn stuffed_entropy(&mut self) -> Option<u64> {
+        if self.cursor.pending_marker.is_some() {
+            return None;
+        }
+        // jdhuff.c's 64-bit fast refill reads six data bytes. Twelve input
+        // bytes suffice even if each byte is stuffed. A marker or short
+        // buffer leaves the cursor untouched for the ordinary reader.
+        let input = self.data.get(self.cursor.offset..)?.first_chunk::<12>()?;
+        let mut offset = 0;
+        let mut word = 0;
+        for _ in 0..6 {
+            let byte = input[offset];
+            offset += 1;
+            if byte == 0xff {
+                if input[offset] != 0 {
+                    return None;
+                }
+                offset += 1;
+            }
+            word = (word << 8) | u64::from(byte);
+        }
+        self.cursor.offset += offset;
+        Some(word)
+    }
+
     /// Reads a stuffed entropy byte or records the marker ending the segment.
     pub(crate) fn entropy_byte(&mut self) -> Result<Option<u8>> {
         if self.cursor.pending_marker.is_some() {

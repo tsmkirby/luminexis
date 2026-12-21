@@ -107,6 +107,24 @@ impl Converter {
                     cr.push(v);
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            Operation::Ycc(order) if self.channels == 4 => {
+                let [luma, cb, cr] = planes.as_mut_slice() else {
+                    unreachable!()
+                };
+                let output = [
+                    &mut luma.spare_capacity_mut()[..count],
+                    &mut cb.spare_capacity_mut()[..count],
+                    &mut cr.spare_capacity_mut()[..count],
+                ];
+                x86_64::convert_four_channels(pixels, output, order);
+                // The converter initializes all count samples in each plane.
+                unsafe {
+                    luma.set_len(count);
+                    cb.set_len(count);
+                    cr.set_len(count);
+                }
+            }
             Operation::Ycc(order) => {
                 for pixel in pixels.chunks_exact(self.channels) {
                     let ycc = ycc(pixel[order[0]], pixel[order[1]], pixel[order[2]]);
@@ -252,18 +270,21 @@ pub(super) fn blocks(
     );
     let smooth = i32::from(smoothing);
     #[cfg(target_arch = "x86_64")]
-    let avx2_downsample = smooth == 0 && h == 2 && v <= 2 && is_x86_feature_detected!("avx2");
+    let simd_downsample = smooth == 0 && h == 2 && v <= 2;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = simd_downsample && is_x86_feature_detected!("avx2");
     for by in 0..rows {
         for bx in 0..columns {
             #[cfg(target_arch = "x86_64")]
-            if avx2_downsample && bx * 16 + 16 <= width && by * 8 * v + 8 * v <= height {
+            if simd_downsample && bx * 16 + 16 <= width && by * 8 * v + 8 * v <= height {
                 let start = by * 8 * v * width + bx * 16;
-                // Dispatch requires AVX2 and the complete 16-by-(8*v) rectangle is present.
+                // The complete 16-by-(8*v) rectangle is present. AVX2 is checked above.
                 let block = unsafe {
-                    if v == 2 {
-                        x86_64::downsample_block::<true>(&plane[start..], width)
-                    } else {
-                        x86_64::downsample_block::<false>(&plane[start..], width)
+                    match (avx2, v) {
+                        (true, 2) => x86_64::downsample_block::<true>(&plane[start..], width),
+                        (true, _) => x86_64::downsample_block::<false>(&plane[start..], width),
+                        (false, 2) => x86_64::downsample_block_sse2::<true>(&plane[start..], width),
+                        (false, _) => x86_64::downsample_block_sse2::<false>(&plane[start..], width),
                     }
                 };
                 blocks.push(transform.block(block));
@@ -286,7 +307,8 @@ pub(super) fn blocks(
                     row[..actual].copy_from_slice(&plane[start..start + actual]);
                     row[actual..].fill(plane[start + actual - 1]);
                 }
-            } else if smooth == 0
+            } else if cfg!(not(target_arch = "x86_64"))
+                && smooth == 0
                 && h == 2
                 && v == 2
                 && bx * 16 + 16 <= width

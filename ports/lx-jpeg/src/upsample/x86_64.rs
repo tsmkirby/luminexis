@@ -1,5 +1,47 @@
 use std::arch::x86_64::*;
 
+// jdsample uses the same horizontal duplication for h2v1 and h2v2. Plane
+// selection already reuses the same source row on the second h2v2 output row.
+pub(super) fn box_2x(source: &[u16], output: &mut [u16]) {
+    let end = source.len().min(output.len() / 2);
+    let mut x = 0;
+    if end >= 16 && is_x86_feature_detected!("avx2") {
+        // The CPU supports AVX2 and end bounds all source and destination lanes.
+        x = unsafe { box_2x_avx2(source, output, end) };
+    }
+    // SSE2 is baseline on x86-64. Each iteration reads eight words and writes 16.
+    unsafe {
+        while x + 8 <= end {
+            let samples = _mm_loadu_si128(source.as_ptr().add(x).cast());
+            let dest = output.as_mut_ptr().add(2 * x);
+            _mm_storeu_si128(dest.cast(), _mm_unpacklo_epi16(samples, samples));
+            _mm_storeu_si128(dest.add(8).cast(), _mm_unpackhi_epi16(samples, samples));
+            x += 8;
+        }
+    }
+    for (pair, &sample) in output[2 * x..].chunks_mut(2).zip(&source[x..]) {
+        pair.fill(sample);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn box_2x_avx2(source: &[u16], output: &mut [u16], end: usize) -> usize {
+    let mut x = 0;
+    // Each iteration reads 16 words and writes 32, both within end.
+    unsafe {
+        while x + 16 <= end {
+            let samples = _mm256_loadu_si256(source.as_ptr().add(x).cast());
+            let lo = _mm256_unpacklo_epi16(samples, samples);
+            let hi = _mm256_unpackhi_epi16(samples, samples);
+            let dest = output.as_mut_ptr().add(2 * x);
+            _mm256_storeu_si256(dest.cast(), _mm256_permute2x128_si256::<0x20>(lo, hi));
+            _mm256_storeu_si256(dest.add(16).cast(), _mm256_permute2x128_si256::<0x31>(lo, hi));
+            x += 16;
+        }
+    }
+    x
+}
+
 pub(super) fn fancy_2x2_interior(near: &[u16], far: &[u16], output: &mut [u16]) -> usize {
     let end = (near.len().min(far.len()) - 1).min(output.len() / 2);
     let mut x = 1;

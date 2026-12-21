@@ -19,7 +19,7 @@ enum Encoded {
 }
 
 #[cfg(target_arch = "x86_64")]
-type RgbRow = unsafe fn(&[&[u16]], &mut [MaybeUninit<u16>], bool) -> usize;
+type RgbRow = unsafe fn(&[&[u16]], &mut [MaybeUninit<u16>], [usize; 4]) -> usize;
 
 pub(crate) struct Conversion {
     /// Source planes to read, in component order.
@@ -155,10 +155,14 @@ impl Conversion {
                 _ => u16::MAX,
             },
             #[cfg(target_arch = "x86_64")]
-            simd_rgb: if precision == 8 && std::arch::is_x86_feature_detected!("avx2") {
-                Some(x86_64::rgb_row_avx2)
-            } else if precision == 8 && std::arch::is_x86_feature_detected!("ssse3") {
-                Some(x86_64::rgb_row)
+            simd_rgb: if precision == 8 && matches!(operation, Operation::YccToRgb) {
+                match (components, std::arch::is_x86_feature_detected!("avx2")) {
+                    (3, true) => Some(x86_64::rgb_row_avx2::<3>),
+                    (4, true) => Some(x86_64::rgb_row_avx2::<4>),
+                    (3, false) => Some(x86_64::rgb_row::<3>),
+                    (4, false) => Some(x86_64::rgb_row::<4>),
+                    _ => None,
+                }
             } else {
                 None
             },
@@ -174,25 +178,25 @@ impl Conversion {
             Operation::Copy if self.components == 1 => {
                 output.write_copy_of_slice(input[0]);
             }
-            Operation::YccToRgb if self.components == 3 => {
+            Operation::YccToRgb => {
                 #[allow(unused_mut)]
                 let mut start = 0;
-                let bgr = self.order[0] == 2;
                 #[cfg(target_arch = "x86_64")]
                 if let Some(convert) = self.simd_rgb {
                     // Construction checked the selected kernel's CPU features.
-                    start = unsafe { convert(input, output, bgr) };
+                    start = unsafe { convert(input, output, self.order) };
                 }
-                for (((pixel, &y), &cb), &cr) in output[3 * start..]
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
+                for (((pixel, &y), &cb), &cr) in output[self.components * start..]
+                    .chunks_exact_mut(self.components)
                     .zip(&input[0][start..])
                     .zip(&input[1][start..])
                     .zip(&input[2][start..])
                 {
                     let [r, g, b] = self.ycc_to_rgb(&[y, cb, cr]);
-                    pixel.write_copy_of_slice(&if bgr { [b, g, r] } else { [r, g, b] });
+                    let channels = [r, g, b, self.opaque];
+                    for (sample, &index) in pixel.iter_mut().zip(&self.order) {
+                        sample.write(channels[index]);
+                    }
                 }
             }
             Operation::Rgb565 {
@@ -329,5 +333,45 @@ impl ColorSpace {
             Self::Abgr | Self::Xbgr => ([3, 2, 1, 0], 4),
             _ => return None,
         })
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_ycc_simd_matches_scalar_in_every_layout() {
+        use ColorSpace::*;
+
+        let y: [u16; 35] = std::array::from_fn(|x| ((x * 91 + 117) % 256) as u16);
+        let cb: [u16; 35] = std::array::from_fn(|x| ((x * 55 + 37) % 256) as u16);
+        let cr: [u16; 35] = std::array::from_fn(|x| ((x * 29 + 163) % 256) as u16);
+        let input: &[&[u16]] = &[&y, &cb, &cr];
+        for layout in [
+            Rgb, ExtRgb, Bgr, Rgbx, Bgrx, Xrgb, Xbgr, Rgba,
+            Bgra, Argb, Abgr,
+        ] {
+            let mut conversion = Conversion::for_yuv(false, layout).unwrap();
+            let selected = conversion.simd_rgb;
+            let length = y.len() * conversion.components;
+            let render = |conversion: &Conversion| {
+                let mut output = vec![MaybeUninit::uninit(); length];
+                conversion.row(input, &mut output, 0);
+                output.into_iter().map(|sample| {
+                    // Conversion::row initializes the entire output row.
+                    unsafe { sample.assume_init() }
+                }).collect::<Vec<_>>()
+            };
+            conversion.simd_rgb = None;
+            let expected = render(&conversion);
+            conversion.simd_rgb = Some(match conversion.components {
+                3 => x86_64::rgb_row::<3>,
+                _ => x86_64::rgb_row::<4>,
+            });
+            assert_eq!(render(&conversion), expected, "{layout:?} SSE2");
+            conversion.simd_rgb = selected;
+            assert_eq!(render(&conversion), expected, "{layout:?} native dispatch");
+        }
     }
 }

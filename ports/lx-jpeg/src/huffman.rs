@@ -134,7 +134,7 @@ impl<'a, 'data> Bits<'a, 'data> {
         const TARGET: u8 = 57;
         let bytes = (TARGET - self.remaining).div_ceil(8);
         if let Some(word) = self.input.plain_entropy(bytes) {
-            self.accumulator = ((self.accumulator << (bytes * 8 - 1)) << 1) | word;
+            self.accumulator |= word << (64 - self.remaining - bytes * 8);
             self.remaining += bytes * 8;
             return Ok(());
         }
@@ -145,12 +145,11 @@ impl<'a, 'data> Bits<'a, 'data> {
                         self.input.warn(WarningKind::PrematureEntropyMarker);
                         self.insufficient_data = true;
                     }
-                    self.accumulator <<= TARGET - self.remaining;
                     self.remaining = TARGET;
                 }
                 break;
             };
-            self.accumulator = (self.accumulator << 8) | u64::from(byte);
+            self.accumulator |= u64::from(byte) << (56 - self.remaining);
             self.remaining += 8;
         }
         Ok(())
@@ -167,6 +166,7 @@ impl<'a, 'data> Bits<'a, 'data> {
         {
             self.insufficient_data = false;
         }
+        self.accumulator = 0;
         self.remaining = 0;
         Ok(())
     }
@@ -180,9 +180,17 @@ impl<'a, 'data> Bits<'a, 'data> {
         if self.remaining < count {
             self.fill(count)?;
         }
+        let value = if count == 0 { 0 } else { self.accumulator >> (64 - count) };
+        self.consume(count);
+        Ok(value as u16)
+    }
+
+    // Unread bits occupy the high end of the word. Cleared low bits also
+    // supply the zero padding used after a premature marker.
+    #[inline]
+    fn consume(&mut self, count: u8) {
+        self.accumulator <<= count;
         self.remaining -= count;
-        let mask = (1u64 << count) - 1;
-        Ok(((self.accumulator >> self.remaining) & mask) as u16)
     }
 
     #[inline]
@@ -199,10 +207,10 @@ impl<'a, 'data> Bits<'a, 'data> {
             self.fill(0)?;
         }
         if self.remaining >= 8 {
-            let prefix = ((self.accumulator >> (self.remaining - 8)) & 255) as usize;
+            let prefix = (self.accumulator >> 56) as usize;
             let entry = table.lookahead[prefix];
             if entry != 0 {
-                self.remaining -= (entry >> 8) as u8;
+                self.consume((entry >> 8) as u8);
                 return Ok(entry as u8);
             }
         }
@@ -254,45 +262,64 @@ impl<'a, 'data> Bits<'a, 'data> {
             .as_deref()
             .expect("sequential AC lookup");
         let mut position = 1;
+        let mut reservoir = self.accumulator;
+        let mut remaining = self.remaining;
         while position < 64 {
-            if self.fast_ac && self.remaining <= 16 {
-                if let Some(word) = self.input.plain_entropy(6) {
-                    self.accumulator = (self.accumulator << 48) | word;
-                    self.remaining += 48;
+            if self.fast_ac && remaining <= 16 {
+                if let Some(word) = self.input.fast_entropy() {
+                    reservoir |= word << (16 - remaining);
+                    remaining += 48;
                 }
             }
-            let entry = if self.remaining >= AC_LOOKAHEAD {
-                let shift = self.remaining - AC_LOOKAHEAD;
-                lookup[((self.accumulator >> shift) & ((1 << AC_LOOKAHEAD) - 1)) as usize]
+            let entry = if remaining >= AC_LOOKAHEAD {
+                lookup[(reservoir >> (64 - AC_LOOKAHEAD)) as usize]
             } else {
                 0
             };
-            let (run, coefficient) = if entry == 0 {
+            let first = entry as u32;
+            let second = (entry >> 32) as u32;
+            let first_bits = (first >> 24) as u8;
+            let first_run = usize::from((first >> 16) as u8);
+            // A short second code still triggers the ordinary refill when
+            // fewer than eight bits remain after consuming the first code.
+            let first_position = position + first_run;
+            if second != 0 && first_position < 63 && remaining - first_bits >= 8 {
+                let second_position = first_position + 1 + usize::from((second >> 16) as u8);
+                let consumed = first_bits + (second >> 24) as u8;
+                reservoir <<= consumed;
+                remaining -= consumed;
+                write_ac(block, first_position, first as i16);
+                write_ac(block, second_position, second as i16);
+                position = second_position + 1;
+                continue;
+            }
+
+            let (run, coefficient) = if first == 0 {
+                // The generic symbol reader also owns the marker and warning state.
+                self.accumulator = reservoir;
+                self.remaining = remaining;
                 let symbol = self.symbol(table)?;
-                (symbol >> 4, self.signed(symbol & 15)?)
+                let coefficient = self.signed(symbol & 15)?;
+                reservoir = self.accumulator;
+                remaining = self.remaining;
+                (usize::from(symbol >> 4), coefficient)
             } else {
-                self.remaining -= (entry >> 24) as u8;
-                ((entry >> 16) as u8, entry as i16)
+                reservoir <<= first_bits;
+                remaining -= first_bits;
+                (first_run, first as i16)
             };
             if coefficient != 0 {
-                position += usize::from(run);
+                position += run;
                 write_ac(block, position, coefficient);
                 position += 1;
-                let second = (entry >> 32) as u32;
-                // A short second code still triggers the ordinary refill
-                // when fewer than eight bits remain in the reservoir.
-                if second != 0 && position < 64 && self.remaining >= 8 {
-                    self.remaining -= (second >> 24) as u8;
-                    position += usize::from((second >> 16) as u8);
-                    write_ac(block, position, second as i16);
-                    position += 1;
-                }
             } else if run == 15 {
                 position += 16;
             } else {
                 break;
             }
         }
+        self.accumulator = reservoir;
+        self.remaining = remaining;
         Ok(())
     }
 
