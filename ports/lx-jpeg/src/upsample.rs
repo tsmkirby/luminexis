@@ -32,13 +32,7 @@ impl Plane {
         }
 
         if self.vertical == 1 {
-            for (i, pair) in scratch.chunks_mut(2).enumerate() {
-                let value = 3 * near[i];
-                pair[0] = (value + near[i.saturating_sub(1)] + 1) >> 2;
-                if pair.len() == 2 {
-                    pair[1] = (value + near[(i + 1).min(near.len() - 1)] + 2) >> 2;
-                }
-            }
+            fancy_2x1(near, scratch);
         } else {
             let other = if y.is_multiple_of(2) {
                 sy.saturating_sub(1)
@@ -56,6 +50,26 @@ impl Plane {
             }
         }
         scratch
+    }
+}
+
+fn fancy_2x1(near: &[u16], output: &mut [u16]) {
+    let write_pair = |x: usize, pair: &mut [u16]| {
+        let value = 3 * near[x];
+        pair[0] = (value + near[x.saturating_sub(1)] + 1) >> 2;
+        if pair.len() == 2 {
+            pair[1] = (value + near[(x + 1).min(near.len() - 1)] + 2) >> 2;
+        }
+    };
+    #[allow(unused_mut)]
+    let mut start = 0;
+    #[cfg(target_arch = "x86_64")]
+    if near.len() >= 10 && output.len() >= 18 {
+        write_pair(0, &mut output[..2]);
+        start = x86_64::fancy_2x1_interior(near, output);
+    }
+    for (x, pair) in output.chunks_mut(2).enumerate().skip(start) {
+        write_pair(x, pair);
     }
 }
 

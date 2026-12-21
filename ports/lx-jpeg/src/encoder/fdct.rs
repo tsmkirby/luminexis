@@ -97,10 +97,17 @@ impl Transform {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn strided_block(&self, samples: &[u8], stride: usize) -> Option<Block> {
+        self.simd
+            .as_ref()
+            .map(|divisors| sse2::block(samples, stride, divisors))
+    }
+
     pub(super) fn block(&self, samples: [u8; 64]) -> Block {
         #[cfg(target_arch = "x86_64")]
         if let Some(divisors) = &self.simd {
-            return sse2::block(samples, divisors);
+            return sse2::block(&samples, 8, divisors);
         }
         if self.method == DctMethod::Float {
             let mut data = samples.map(|sample| f32::from(sample) - 128.0);

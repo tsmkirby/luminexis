@@ -621,7 +621,11 @@ impl Frame {
                                 }
                                 Entropy::Huffman(bits) => {
                                     if !progressive {
-                                        block.fill(0);
+                                        // Visible blocks begin zeroed. Clear them only
+                                        // when a later sequential scan can revisit them.
+                                        if self.scans != 0 {
+                                            block.fill(0);
+                                        }
                                         bits.dc_first(block, dc.unwrap(), predictor, 0)?;
                                         bits.ac_sequential(block, ac.unwrap())?;
                                     } else if scan.start == 0 {

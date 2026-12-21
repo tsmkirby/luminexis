@@ -24,10 +24,7 @@ const MASKS: [[[i8; 16]; 3]; 3] = [
 
 #[target_feature(enable = "ssse3")]
 pub(super) unsafe fn rgb_row(input: &[&[u16]], output: &mut [u16], bgr: bool) -> usize {
-    let count = (output.len() / 3)
-        .min(input[0].len())
-        .min(input[1].len())
-        .min(input[2].len());
+    let count = pixel_count(input, output);
     let end = count / 8 * 8;
     // SAFETY: Every input load is within eight samples and every store is
     // within the corresponding 24-word output group. SSSE3 is enabled above.
@@ -72,6 +69,74 @@ pub(super) unsafe fn rgb_row(input: &[&[u16]], output: &mut [u16], bgr: bool) ->
                     _mm_shuffle_epi8(last, c),
                 );
                 _mm_storeu_si128(output.as_mut_ptr().add(3 * x + 8 * store).cast(), words);
+            }
+        }
+    }
+    end
+}
+
+fn pixel_count(input: &[&[u16]], output: &[u16]) -> usize {
+    (output.len() / 3)
+        .min(input[0].len())
+        .min(input[1].len())
+        .min(input[2].len())
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn rgb_row_avx2(input: &[&[u16]], output: &mut [u16], bgr: bool) -> usize {
+    let end = pixel_count(input, output) / 16 * 16;
+    // Each load is within 16 samples. The stores cover the corresponding
+    // 48 output words, with one eight-word group from each vector lane.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let center = _mm256_set1_epi16(128);
+        let max = _mm256_set1_epi16(255);
+        let round = _mm256_set1_epi32(32768);
+        let green_factors = _mm256_set1_epi32(i32::from(-22554i16 as u16) | (18734 << 16));
+        let limit = |x| _mm256_min_epi16(_mm256_max_epi16(x, zero), max);
+        let masks = MASKS.map(|store| {
+            store.map(|mask| _mm256_broadcastsi128_si256(_mm_loadu_si128(mask.as_ptr().cast())))
+        });
+        for x in (0..end).step_by(16) {
+            let y = _mm256_loadu_si256(input[0].as_ptr().add(x).cast());
+            let cb = _mm256_sub_epi16(_mm256_loadu_si256(input[1].as_ptr().add(x).cast()), center);
+            let cr = _mm256_sub_epi16(_mm256_loadu_si256(input[2].as_ptr().add(x).cast()), center);
+            // Use the same rounded fixed-point products as the SSSE3 kernel.
+            let frac = |value, factor| {
+                let doubled = _mm256_slli_epi16::<1>(value);
+                let high = _mm256_mulhi_epi16(doubled, _mm256_set1_epi16(factor));
+                _mm256_srai_epi16::<1>(_mm256_add_epi16(high, _mm256_set1_epi16(1)))
+            };
+            let green = |terms| {
+                _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                    _mm256_madd_epi16(terms, green_factors),
+                    round,
+                ))
+            };
+            let g_delta = _mm256_sub_epi16(
+                _mm256_packs_epi32(
+                    green(_mm256_unpacklo_epi16(cb, cr)),
+                    green(_mm256_unpackhi_epi16(cb, cr)),
+                ),
+                cr,
+            );
+            let r_delta = _mm256_add_epi16(cr, frac(cr, 26345));
+            let b_delta = _mm256_add_epi16(_mm256_slli_epi16::<1>(cb), frac(cb, -14942));
+            let r = limit(_mm256_add_epi16(y, r_delta));
+            let g = limit(_mm256_add_epi16(y, g_delta));
+            let b = limit(_mm256_add_epi16(y, b_delta));
+            let (first, last) = if bgr { (b, r) } else { (r, b) };
+            for (store, [a, b, c]) in masks.into_iter().enumerate() {
+                let words = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_shuffle_epi8(first, a), _mm256_shuffle_epi8(g, b)),
+                    _mm256_shuffle_epi8(last, c),
+                );
+                let destination = output.as_mut_ptr().add(3 * x + 8 * store);
+                _mm_storeu_si128(destination.cast(), _mm256_castsi256_si128(words));
+                _mm_storeu_si128(
+                    destination.add(24).cast(),
+                    _mm256_extracti128_si256::<1>(words),
+                );
             }
         }
     }

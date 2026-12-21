@@ -3,6 +3,10 @@ use std::arch::x86_64::*;
 pub(super) fn fancy_2x2_interior(near: &[u16], far: &[u16], output: &mut [u16]) -> usize {
     let end = (near.len().min(far.len()) - 1).min(output.len() / 2);
     let mut x = 1;
+    if end >= 17 && std::is_x86_feature_detected!("avx2") {
+        // The CPU feature was detected and end bounds both input and output.
+        x = unsafe { fancy_2x2_avx2(near, far, output, end) };
+    }
     // SAFETY: x86-64 includes SSE2. Each load of eight source samples lies
     // within the common source length, and each store writes eight of the
     // 16 destination samples reserved for this group.
@@ -19,6 +23,67 @@ pub(super) fn fancy_2x2_interior(near: &[u16], far: &[u16], output: &mut [u16]) 
             let after = _mm_add_epi16(mix(x + 1), _mm_set1_epi16(7));
             let even = _mm_srli_epi16::<4>(_mm_add_epi16(current, before));
             let odd = _mm_srli_epi16::<4>(_mm_add_epi16(current, after));
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(2 * x).cast(),
+                _mm_unpacklo_epi16(even, odd),
+            );
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(2 * x + 8).cast(),
+                _mm_unpackhi_epi16(even, odd),
+            );
+            x += 8;
+        }
+    }
+    x
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn fancy_2x2_avx2(near: &[u16], far: &[u16], output: &mut [u16], end: usize) -> usize {
+    let mut x = 1;
+    // End leaves a right neighbor available and bounds every destination pair.
+    unsafe {
+        let times_three = |x| _mm256_add_epi16(x, _mm256_slli_epi16::<1>(x));
+        let mix = |x| {
+            let a = _mm256_loadu_si256(near.as_ptr().add(x).cast());
+            let b = _mm256_loadu_si256(far.as_ptr().add(x).cast());
+            _mm256_add_epi16(times_three(a), b)
+        };
+        while x + 16 <= end {
+            let current = times_three(mix(x));
+            let before = _mm256_add_epi16(mix(x - 1), _mm256_set1_epi16(8));
+            let after = _mm256_add_epi16(mix(x + 1), _mm256_set1_epi16(7));
+            let even = _mm256_srli_epi16::<4>(_mm256_add_epi16(current, before));
+            let odd = _mm256_srli_epi16::<4>(_mm256_add_epi16(current, after));
+            let lo = _mm256_unpacklo_epi16(even, odd);
+            let hi = _mm256_unpackhi_epi16(even, odd);
+            _mm256_storeu_si256(
+                output.as_mut_ptr().add(2 * x).cast(),
+                _mm256_permute2x128_si256::<0x20>(lo, hi),
+            );
+            _mm256_storeu_si256(
+                output.as_mut_ptr().add(2 * x + 16).cast(),
+                _mm256_permute2x128_si256::<0x31>(lo, hi),
+            );
+            x += 16;
+        }
+    }
+    x
+}
+
+pub(super) fn fancy_2x1_interior(near: &[u16], output: &mut [u16]) -> usize {
+    let end = (near.len() - 1).min(output.len() / 2);
+    let mut x = 1;
+    // SSE2 is available on x86-64. The interior groups have complete
+    // left and right neighbors and enough space for all output pairs.
+    unsafe {
+        let load = |x| _mm_loadu_si128(near.as_ptr().add(x).cast());
+        while x + 8 <= end {
+            let center = load(x);
+            let center = _mm_add_epi16(center, _mm_slli_epi16::<1>(center));
+            let before = _mm_add_epi16(load(x - 1), _mm_set1_epi16(1));
+            let after = _mm_add_epi16(load(x + 1), _mm_set1_epi16(2));
+            let even = _mm_srli_epi16::<2>(_mm_add_epi16(center, before));
+            let odd = _mm_srli_epi16::<2>(_mm_add_epi16(center, after));
             _mm_storeu_si128(
                 output.as_mut_ptr().add(2 * x).cast(),
                 _mm_unpacklo_epi16(even, odd),

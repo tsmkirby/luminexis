@@ -146,31 +146,57 @@ fn transpose([a, b, c, d, e, f, g, h]: [__m128i; 8]) -> [__m128i; 8] {
     }
 }
 
-pub(super) fn islow(block: &Block, quantization: &QuantizationTable) -> [[u16; 8]; 8] {
-    let mut output = [[0u16; 8]; 8];
-    // SAFETY: SSE2 is required by the x86-64 target. Each unaligned vector
-    // load and store addresses exactly one eight-word row of its array.
+pub(super) fn islow(
+    block: &Block,
+    quantization: &QuantizationTable,
+    output: &mut [u16],
+    stride: usize,
+) {
+    assert!(stride >= 8 && output.len() >= 7 * stride + 8);
+    // SSE2 is required by x86-64. Each load reads one row of an input
+    // array. The asserted bounds cover all eight output stores.
     unsafe {
+        let coefficients: [__m128i; 8] =
+            std::array::from_fn(|row| _mm_loadu_si128(block.as_ptr().add(row * 8).cast()));
+        let even = _mm_or_si128(
+            _mm_or_si128(coefficients[2], coefficients[4]),
+            _mm_or_si128(coefficients[6], coefficients[7]),
+        );
+        let odd = _mm_or_si128(
+            _mm_or_si128(coefficients[1], coefficients[3]),
+            coefficients[5],
+        );
+        let zero = _mm_setzero_si128();
         let dequantize = |row: usize| {
-            let first = row * 8;
             _mm_mullo_epi16(
-                _mm_loadu_si128(block.as_ptr().add(first).cast()),
-                _mm_loadu_si128(quantization.as_ptr().add(first).cast()),
+                coefficients[row],
+                _mm_loadu_si128(quantization.as_ptr().add(row * 8).cast()),
             )
         };
-        let first = if block[8..].iter().all(|&coefficient| coefficient == 0) {
-            [_mm_slli_epi16::<2>(dequantize(0)); 8]
+        let vertical_ac = _mm_or_si128(even, odd);
+        let first = if _mm_movemask_epi8(_mm_cmpeq_epi8(vertical_ac, zero)) == 0xffff {
+            let dc_row = _mm_slli_epi16::<2>(dequantize(0));
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_srli_si128::<2>(dc_row), zero)) == 0xffff {
+                // Apply the same signed word dequantization, then the final
+                // rounded shift and saturation of the two-pass kernel.
+                let dc = i32::from(_mm_cvtsi128_si32(dc_row) as i16);
+                let sample = (((dc + 16) >> 5) + 128).clamp(0, 255) as i16;
+                let words = _mm_set1_epi16(sample);
+                for row in 0..8 {
+                    _mm_storeu_si128(output.as_mut_ptr().add(row * stride).cast(), words);
+                }
+                return;
+            }
+            [dc_row; 8]
         } else {
             inverse_1d::<11>(std::array::from_fn(dequantize))
         };
         let second = transpose(inverse_1d::<18>(transpose(first)));
         let offset = _mm_set1_epi8(i8::MIN);
-        let zero = _mm_setzero_si128();
-        for (row, samples) in output.iter_mut().zip(second) {
+        for (row, samples) in second.into_iter().enumerate() {
             let bytes = _mm_add_epi8(_mm_packs_epi16(samples, samples), offset);
             let words = _mm_unpacklo_epi8(bytes, zero);
-            _mm_storeu_si128(row.as_mut_ptr().cast(), words);
+            _mm_storeu_si128(output.as_mut_ptr().add(row * stride).cast(), words);
         }
     }
-    output
 }
