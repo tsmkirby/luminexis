@@ -159,6 +159,9 @@ static void p705_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
             self->dev->image_storage.exif_highlight_preservation);
     p705_demosaic_lanes("P705_EXPOSURE_RGB", output, roi_out);
   }
+  if(p705_phase && g_getenv("P705_DETAIL") && !strcmp(self->op, "toneequal")
+     && piece->dsc_out.datatype == TYPE_FLOAT && piece->dsc_out.channels == 4)
+    p705_demosaic_lanes("P705_TONEEQUAL_RGB", output, roi_out);
   if(demosaic && g_getenv("P705_SPLIT_DEMOSAIC") && roi_in->scale != roi_out->scale)
   {
     float *unscaled = dt_calloc_align_float((size_t)roi_in->width * roi_in->height * 4);

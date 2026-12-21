@@ -11,6 +11,18 @@ pub fn colorin_lab(
     history: &History,
     input: &CameraRgb,
 ) -> Result<Vec<f32>, String> {
+    let (piece, correction) = commit_colorin(source, history)?;
+    let mut output = vec![0.0; input.pixels.len()];
+    if !piece.process(&input.pixels, &mut output, correction) {
+        return Err("colorin could not process the camera input profile matrix".into());
+    }
+    Ok(output)
+}
+
+pub(super) fn commit_colorin(
+    source: &RawSource,
+    history: &History,
+) -> Result<(colorin::Piece, [f32; 4]), String> {
     let state = history
         .effective(&Instance::base("colorin"))
         .map_err(|error| error.to_string())?;
@@ -69,11 +81,7 @@ pub fn colorin_lab(
     } else {
         [1.0; 4]
     };
-    let mut output = vec![0.0; input.pixels.len()];
-    if !piece.process(&input.pixels, &mut output, correction) {
-        return Err("colorin could not process the camera input profile matrix".into());
-    }
-    Ok(output)
+    Ok((piece, correction))
 }
 
 /// Convert Lab to the linear Rec.2020 working profile and run the base CAT.
@@ -89,12 +97,42 @@ pub fn camera_adaptation(
     if word(&input.params, 528) != ProfileKind::LinRec2020 as u32 {
         return Err("camera adaptation checkpoint requires linear Rec.2020".into());
     }
+    let working = lab_to_working(lab);
+    observe_working(&working);
+    mix_channels(
+        source,
+        history,
+        &Instance::base("channelmixerrgb"),
+        &working,
+    )
+}
+
+pub(super) fn mix_channels(
+    source: &RawSource,
+    history: &History,
+    instance: &Instance,
+    working: &[f32],
+) -> Result<Vec<f32>, String> {
+    let (params, context, profiles) = commit_channel_context(source, history, instance)?;
+    let piece = cat::commit_params(&params, &context);
+    let mut output = vec![0.0; working.len()];
+    cat::process(&piece, &context, &profiles, working, &mut output)
+        .map_err(|error| error.to_string())?;
+    Ok(output)
+}
+
+pub(super) fn commit_channel_context(
+    source: &RawSource,
+    history: &History,
+    instance: &Instance,
+) -> Result<(cat::Params, cat::CommitContext, cat::Profiles), String> {
     let state = history
-        .effective(&Instance::base("channelmixerrgb"))
+        .effective(instance)
         .map_err(|error| error.to_string())?;
     if !state.enabled {
         return Err("camera adaptation checkpoint requires channelmixerrgb".into());
     }
+    super::require_unblended(&state, instance)?;
     let params = cat::Params::from_bytes(&state.params).map_err(|error| error.to_string())?;
     let metadata = &source.metadata;
     let (d65, as_shot) = late_white_balance(source)?;
@@ -132,8 +170,12 @@ pub fn camera_adaptation(
         rgb_to_xyz: LIN_REC2020.matrix_in,
         xyz_to_rgb: LIN_REC2020.matrix_out,
     };
+    Ok((params, context, profiles))
+}
+
+pub(super) fn lab_to_working(lab: &[f32]) -> Vec<f32> {
     let columns: [[f32; 4]; 3] =
-        std::array::from_fn(|c| std::array::from_fn(|r| profiles.xyz_to_rgb[r][c]));
+        std::array::from_fn(|c| std::array::from_fn(|r| LIN_REC2020.matrix_out[r][c]));
     let mut working = vec![0.0; lab.len()];
     for (lab, rgb) in lab.chunks_exact(4).zip(working.chunks_exact_mut(4)) {
         let pixel = [lab[0], lab[1], lab[2], lab[3]];
@@ -142,10 +184,5 @@ pub fn camera_adaptation(
         rgb[..3].copy_from_slice(&converted[..3]);
         rgb[3] = lab[3];
     }
-    observe_working(&working);
-    let piece = cat::commit_params(&params, &context);
-    let mut output = vec![0.0; lab.len()];
-    cat::process(&piece, &context, &profiles, &working, &mut output)
-        .map_err(|error| error.to_string())?;
-    Ok(output)
+    working
 }

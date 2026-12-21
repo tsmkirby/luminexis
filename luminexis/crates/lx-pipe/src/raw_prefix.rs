@@ -1,12 +1,20 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
 mod color;
+mod edit_params;
+mod gpu;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use color::{camera_adaptation, colorin_lab};
-pub use stock::{render_stock, stock_output};
+pub use gpu::render_gpu;
+pub use stock::{render_stages, render_stock, stock_output};
 
-use lx_history::{History, Instance, ModuleDefaults};
+use crate::masks::{
+    MaskGeometry, MaskStage,
+    history::{BlendStage, HistoryMasks},
+};
+use lx_blend::{Roi as MaskRoi, rgb_mask::RgbMaskSpace};
+use lx_history::{BlendParams, History, Instance, ModuleDefaults};
 use lx_op_exposure as exposure;
 use lx_op_highlights as highlights;
 use lx_op_rawprepare as rawprepare;
@@ -177,46 +185,10 @@ fn prepare(
     state: &ModuleDefaults,
     frame: &mut RawPrefix,
 ) -> Result<(), String> {
-    let bytes: &[u8; 32] = state
-        .params
-        .as_slice()
-        .try_into()
-        .map_err(|_| "invalid rawprepare v2 parameter size")?;
-    let params = rawprepare::Params {
-        crop: std::array::from_fn(|i| word(bytes, i * 4)),
-        black: std::array::from_fn(|i| {
-            let offset = 16 + 2 * i;
-            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
-        }),
-        white: u16::from_le_bytes(bytes[24..26].try_into().unwrap()),
-        flat_field: word(bytes, 28) as i32,
-    };
-    if params.flat_field == rawprepare::FLAT_FIELD_EMBEDDED {
-        return Err("rawprepare needs embedded GainMap samples".into());
-    }
-    let [left, top, right, bottom] = params.crop;
-    let extent = |size: u32, first, last| {
-        size.checked_sub(first)
-            .and_then(|n| n.checked_sub(last))
-            .filter(|&n| n != 0)
-            .ok_or("rawprepare crop leaves no pixels")
-    };
-    let width = extent(frame.width, left, right)?;
-    let height = extent(frame.height, top, bottom)?;
-    let data = rawprepare::commit_params(
-        &params,
-        frame.filters,
-        source.metadata.hdr,
-        [frame.width, frame.height],
-        &[],
-    );
-    let origin = [left as usize, top as usize];
-    let call = rawprepare::Call::new(
-        width as usize,
-        height as usize,
-        frame.width as usize,
-        origin,
-    );
+    let (data, call) = commit_rawprepare(source, state)?;
+    let width = call.width as u32;
+    let height = call.height as u32;
+    let origin = call.crop_origin;
     let pixels = match &source.input.pixels {
         RawPixels::MosaicU16(samples) => rawprepare::Src::U16(samples),
         RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => {
@@ -251,20 +223,60 @@ fn prepare(
     Ok(())
 }
 
-fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), String> {
-    let bytes: &[u8; 20] = state
+fn commit_rawprepare(
+    source: &RawSource,
+    state: &ModuleDefaults,
+) -> Result<(rawprepare::Data, rawprepare::Call), String> {
+    let input = &source.input;
+    let params = rawprepare_params(state)?;
+    if params.flat_field == rawprepare::FLAT_FIELD_EMBEDDED {
+        return Err("rawprepare needs embedded GainMap samples".into());
+    }
+    let [left, top, right, bottom] = params.crop;
+    let extent = |size: u32, first, last| {
+        size.checked_sub(first)
+            .and_then(|n| n.checked_sub(last))
+            .filter(|&n| n != 0)
+            .ok_or("rawprepare crop leaves no pixels")
+    };
+    let width = extent(input.width, left, right)?;
+    let height = extent(input.height, top, bottom)?;
+    let data = rawprepare::commit_params(
+        &params,
+        input.filters,
+        source.metadata.hdr,
+        [input.width, input.height],
+        &[],
+    );
+    let origin = [left as usize, top as usize];
+    let call = rawprepare::Call::new(
+        width as usize,
+        height as usize,
+        input.width as usize,
+        origin,
+    );
+    Ok((data, call))
+}
+
+fn rawprepare_params(state: &ModuleDefaults) -> Result<rawprepare::Params, String> {
+    let bytes: &[u8; 32] = state
         .params
         .as_slice()
         .try_into()
-        .map_err(|_| "invalid temperature v4 parameter size")?;
-    let params = temperature::Params {
-        red: f32::from_bits(word(bytes, 0)),
-        green: f32::from_bits(word(bytes, 4)),
-        blue: f32::from_bits(word(bytes, 8)),
-        various: f32::from_bits(word(bytes, 12)),
-        preset: word(bytes, 16) as i32,
-    };
-    let data = temperature::commit_params(&params, state.enabled, state.hide_enable_button);
+        .map_err(|_| "invalid rawprepare v2 parameter size")?;
+    Ok(rawprepare::Params {
+        crop: std::array::from_fn(|i| word(bytes, i * 4)),
+        black: std::array::from_fn(|i| {
+            let offset = 16 + 2 * i;
+            u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+        }),
+        white: u16::from_le_bytes(bytes[24..26].try_into().unwrap()),
+        flat_field: word(bytes, 28) as i32,
+    })
+}
+
+fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), String> {
+    let data = commit_temperature(state)?;
     let cfa = frame
         .xtrans
         .as_ref()
@@ -287,6 +299,26 @@ fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), St
     frame.temperature = Some(data);
     frame.pixels = output;
     Ok(())
+}
+
+fn commit_temperature(state: &ModuleDefaults) -> Result<temperature::Data, String> {
+    let bytes: &[u8; 20] = state
+        .params
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid temperature v4 parameter size")?;
+    let params = temperature::Params {
+        red: f32::from_bits(word(bytes, 0)),
+        green: f32::from_bits(word(bytes, 4)),
+        blue: f32::from_bits(word(bytes, 8)),
+        various: f32::from_bits(word(bytes, 12)),
+        preset: word(bytes, 16) as i32,
+    };
+    Ok(temperature::commit_params(
+        &params,
+        state.enabled,
+        state.hide_enable_button,
+    ))
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -318,17 +350,117 @@ pub fn expose(
     source: &RawSource,
     history: &History,
     frame: &mut CameraRgb,
-    mut observe: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
+    observe: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
+) -> Result<(), String> {
+    pre_colorin(source, history, frame, None, observe, |_, _| {})
+}
+
+#[derive(Clone, Copy)]
+struct FrameDimensions {
+    sensor: (i64, i64),
+    prepared: [u32; 2],
+}
+
+fn pre_colorin(
+    source: &RawSource,
+    history: &History,
+    frame: &mut CameraRgb,
+    dimensions: Option<FrameDimensions>,
+    mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
+    mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
     let mut output = Vec::new();
-    for instance in history
+    let instances = history
         .order()
         .entries()
         .iter()
         .skip_while(|instance| instance.operation != "demosaic")
         .skip(1)
-        .take_while(|instance| instance.operation != "colorin")
+        .take_while(|instance| instance.operation != "colorin");
+    let mut exposure_instances = Vec::new();
+    let mut needs_masks = false;
+    for instance in instances
+        .clone()
+        .filter(|instance| instance.operation == "exposure")
     {
+        let state = history
+            .effective(instance)
+            .map_err(|error| error.to_string())?;
+        if state.enabled {
+            let blend = history
+                .blend_params(instance)
+                .map_err(|error| error.to_string())?;
+            if blend.mask_mode & BlendParams::UNIFORM != 0 {
+                if !matches!(blend.space, 3 | 4)
+                    || blend
+                        .raster_source
+                        .as_ref()
+                        .is_some_and(|source| source.operation != "exposure")
+                {
+                    return Err(
+                        "CPU exposure mask needs RGB blending and an exposure raster producer"
+                            .into(),
+                    );
+                }
+                needs_masks = true;
+            }
+            exposure_instances.push(instance.clone());
+        }
+    }
+    let roi = MaskRoi {
+        x: frame.roi.x as i32,
+        y: frame.roi.y as i32,
+        width: frame.roi.width as usize,
+        height: frame.roi.height as usize,
+        scale: frame.roi.scale,
+    };
+    let mut stages = Vec::new();
+    let mut masks = None;
+    let mut camera_profile = None;
+    if needs_masks {
+        let dimensions = dimensions.ok_or("exposure masks require original frame dimensions")?;
+        let id = Instance::base("rawprepare");
+        let raw = history.effective(&id).map_err(|error| error.to_string())?;
+        let [left, top, ..] = rawprepare_params(&raw)?.crop;
+        exposure_instances.insert(0, id);
+        stages.push(MaskStage {
+            instance: 0,
+            active: raw.enabled,
+            writes_raster: false,
+            input: roi,
+            output: roi,
+            geometry: MaskGeometry::RawPrepare { left, top },
+        });
+        stages.extend(
+            exposure_instances
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, _)| MaskStage {
+                    instance: i as u64,
+                    active: true,
+                    writes_raster: true,
+                    input: roi,
+                    output: roi,
+                    geometry: MaskGeometry::None,
+                }),
+        );
+        masks = Some(
+            HistoryMasks::new(
+                history,
+                [dimensions.sensor.0 as u32, dimensions.sensor.1 as u32],
+                &stages,
+                &exposure_instances,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let (piece, _) = color::commit_colorin(source, history)?;
+        camera_profile = Some(lx_blend::mask_profile::MaskProfile::new(
+            piece.camera_to_lab(),
+            [None; 3],
+        ));
+    }
+    for instance in instances {
         let state = history
             .effective(instance)
             .map_err(|error| error.to_string())?;
@@ -343,46 +475,97 @@ pub fn expose(
                 continue;
             }
         }
+        if instance.operation == "toneequal" {
+            require_unblended(&state, instance)?;
+            let dimensions = dimensions.ok_or("toneequal requires unscaled dimensions")?;
+            let params = lx_op_toneequal::Params::from_bytes(&state.params)
+                .ok_or("invalid toneequal v2 parameter size")?;
+            let mut data = lx_op_toneequal::commit_params(&params);
+            let r = frame.roi;
+            let roi = lx_op_toneequal::Roi::new(r.x, r.y, r.width, r.height, r.scale);
+            lx_op_toneequal::modify_roi_in(&mut data, dimensions.sensor, &roi);
+            output.resize(frame.pixels.len(), 0.0);
+            lx_op_toneequal::process_single_thread_reference(
+                &data,
+                &frame.pixels,
+                &mut output,
+                &roi,
+            )
+            .map_err(|error| error.to_string())?;
+            std::mem::swap(&mut output, &mut frame.pixels);
+            observe("toneequal", frame);
+            continue;
+        }
         if instance.operation != "exposure" {
             return Err(format!(
                 "unsupported pre-colorin stage {}",
                 instance.operation
             ));
         }
-        let bytes: &[u8; 28] = state
-            .params
-            .as_slice()
-            .try_into()
-            .map_err(|_| "invalid exposure v7 parameter size")?;
-        let value = |offset| f32::from_bits(word(bytes, offset));
-        let params = exposure::Params {
-            mode: word(bytes, 0) as i32,
-            black: value(4),
-            exposure: value(8),
-            deflicker_percentile: value(12),
-            deflicker_target_level: value(16),
-            compensate_exposure_bias: word(bytes, 20) != 0,
-            compensate_hilite_pres: word(bytes, 24) != 0,
-        };
-        let metadata = &source.metadata;
-        let bias = exposure::ImageBias {
-            exposure_bias: Some(metadata.exposure_bias),
-            highlight_preservation: metadata.highlight_preservation_ev,
-        };
-        let u16_mosaic = matches!(source.input.pixels, RawPixels::MosaicU16(_));
-        let channels = metadata
-            .raw_buffer
-            .as_ref()
-            .map_or(0, |buffer| buffer.channels);
-        let data =
-            exposure::commit_params(&params, bias, metadata.raw, channels as u32, u16_mosaic);
-        if data.deflicker {
-            return Err("exposure deflicker requires the RAW histogram".into());
-        }
+        let data = commit_exposure(source, &state)?;
         output.resize(frame.pixels.len(), 0.0);
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
+        if let Some(masks) = &mut masks {
+            masks
+                .apply(
+                    instance,
+                    BlendStage {
+                        input: &frame.pixels,
+                        output: &mut output,
+                        input_scale: 1.0,
+                        scene: RgbMaskSpace::Scene(camera_profile.as_ref()),
+                        display: RgbMaskSpace::Display(None),
+                        details: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
         std::mem::swap(&mut output, &mut frame.pixels);
-        observe(instance, &data, frame);
+        observe_exposure(instance, &data, frame);
+        observe("exposure", frame);
+    }
+    Ok(())
+}
+
+fn commit_exposure(source: &RawSource, state: &ModuleDefaults) -> Result<exposure::Data, String> {
+    let bytes: &[u8; 28] = state
+        .params
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid exposure v7 parameter size")?;
+    let value = |offset| f32::from_bits(word(bytes, offset));
+    let params = exposure::Params {
+        mode: word(bytes, 0) as i32,
+        black: value(4),
+        exposure: value(8),
+        deflicker_percentile: value(12),
+        deflicker_target_level: value(16),
+        compensate_exposure_bias: word(bytes, 20) != 0,
+        compensate_hilite_pres: word(bytes, 24) != 0,
+    };
+    let metadata = &source.metadata;
+    let bias = exposure::ImageBias {
+        exposure_bias: Some(metadata.exposure_bias),
+        highlight_preservation: metadata.highlight_preservation_ev,
+    };
+    let u16_mosaic = matches!(source.input.pixels, RawPixels::MosaicU16(_));
+    let channels = metadata
+        .raw_buffer
+        .as_ref()
+        .map_or(0, |buffer| buffer.channels);
+    let data = exposure::commit_params(&params, bias, metadata.raw, channels as u32, u16_mosaic);
+    if data.deflicker {
+        return Err("exposure deflicker requires the RAW histogram".into());
+    }
+    Ok(data)
+}
+
+fn require_unblended(state: &ModuleDefaults, instance: &Instance) -> Result<(), String> {
+    if !state.blend.is_empty() && word(&state.blend, 0) != 0 {
+        return Err(format!(
+            "unsupported blend for {}[{}]",
+            instance.operation, instance.priority
+        ));
     }
     Ok(())
 }

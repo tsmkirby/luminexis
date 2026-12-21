@@ -5,7 +5,7 @@
 //! Box mean uses the separately rounded scalar reciprocal from `box_filters.cc`.
 //! Both fixed-downsample filters reject geometries that would produce empty buffers.
 
-use crate::native::{oracle_chunks, packed_div, packed_sqrt};
+use crate::native::{FIXTURE_TEAM, oracle_chunks, packed_div, packed_sqrt};
 
 /// `dt_iop_guided_filter_blending_t` (`FGF:42-46`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +168,28 @@ pub fn variance_analyse(
     radius: usize,
     feathering: f32,
 ) {
+    variance_analyse_with_team(
+        guide,
+        mask,
+        ab,
+        width,
+        height,
+        radius,
+        feathering,
+        FIXTURE_TEAM,
+    )
+}
+
+fn variance_analyse_with_team(
+    guide: &[f32],
+    mask: &[f32],
+    ab: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    feathering: f32,
+    team: usize,
+) {
     let _pass = crate::profile::Pass::new("guided_stats_inclusive");
     if width == 0 || height == 0 || ab.len() < width * height * 2 {
         return;
@@ -187,10 +209,10 @@ pub fn variance_analyse(
     });
     box_mean(&mut input, height, width, 4, radius, 1);
     // GIMPLE 2908–3393, object 2abc–2ad7: packed Newton division,
-    // scalar final lane uses divss. Intersect physical bands with the 32 virtual
+    // scalar final lane uses divss. Intersect physical bands with the virtual
     // chunks so the packed/scalar decision never depends on the worker count.
     lx_par::par_bands_mut(&mut ab[..n * 2], 2, 4096, |start, band| {
-        for range in oracle_chunks(n) {
+        for range in oracle_chunks(n, team) {
             let packed = range.len() / 2 * 2;
             let lo = range.start.max(start);
             let hi = range.end.min(start + band.len() / 2);
@@ -227,12 +249,21 @@ pub fn apply_linear_blending(image: &mut [f32], ab: &[f32], num_elem: usize) {
 
 /// `apply_linear_blending_w_geomean` (`FGF:220-232`).
 pub fn apply_linear_blending_w_geomean(image: &mut [f32], ab: &[f32], num_elem: usize) {
+    apply_linear_blending_w_geomean_with_team(image, ab, num_elem, FIXTURE_TEAM)
+}
+
+fn apply_linear_blending_w_geomean_with_team(
+    image: &mut [f32],
+    ab: &[f32],
+    num_elem: usize,
+    team: usize,
+) {
     let _pass = crate::profile::Pass::new("geomean_blend");
     if num_elem == 0 || image.len() < num_elem || ab.len() < num_elem * 2 {
         return;
     }
     lx_par::par_bands_mut(&mut image[..num_elem], 1, 4096, |start, band| {
-        for range in oracle_chunks(num_elem) {
+        for range in oracle_chunks(num_elem, team) {
             let packed = range.len() / 2 * 2;
             let lo = range.start.max(start);
             let hi = range.end.min(start + band.len());
@@ -266,10 +297,40 @@ pub fn fast_surface_blur(
     feathering: f32,
     iterations: i32,
     filter: Blending,
+    scale: f32,
+    quantization: f32,
+    quantize_min: f32,
+    quantize_max: f32,
+) -> bool {
+    fast_surface_blur_with_team(
+        image,
+        width,
+        height,
+        radius,
+        feathering,
+        iterations,
+        filter,
+        scale,
+        quantization,
+        quantize_min,
+        quantize_max,
+        FIXTURE_TEAM,
+    )
+}
+
+pub(crate) fn fast_surface_blur_with_team(
+    image: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    feathering: f32,
+    iterations: i32,
+    filter: Blending,
     _scale: f32,
     quantization: f32,
     quantize_min: f32,
     quantize_max: f32,
+    team: usize,
 ) -> bool {
     if width < 4 || height < 4 || image.len() < width * height || iterations < 1 {
         return false;
@@ -298,8 +359,8 @@ pub fn fast_surface_blur(
             );
             &ds_mask
         };
-        variance_analyse(
-            guide, &ds_image, &mut ds_ab, ds_width, ds_height, ds_radius, feathering,
+        variance_analyse_with_team(
+            guide, &ds_image, &mut ds_ab, ds_width, ds_height, ds_radius, feathering, team,
         );
         box_mean(&mut ds_ab, ds_height, ds_width, 2, ds_radius, 1);
         if i != iterations - 1 {
@@ -309,7 +370,9 @@ pub fn fast_surface_blur(
     interpolate_bilinear(&ds_ab, ds_width, ds_height, &mut ab, width, height, 2);
     match filter {
         Blending::Linear => apply_linear_blending(image, &ab, width * height),
-        Blending::Geomean => apply_linear_blending_w_geomean(image, &ab, width * height),
+        Blending::Geomean => {
+            apply_linear_blending_w_geomean_with_team(image, &ab, width * height, team)
+        }
     }
     true
 }
@@ -328,10 +391,40 @@ pub fn fast_eigf_surface_blur(
     feathering: f32,
     iterations: i32,
     filter: Blending,
+    scale: f32,
+    quantization: f32,
+    quantize_min: f32,
+    quantize_max: f32,
+) -> bool {
+    fast_eigf_surface_blur_with_team(
+        image,
+        width,
+        height,
+        sigma,
+        feathering,
+        iterations,
+        filter,
+        scale,
+        quantization,
+        quantize_min,
+        quantize_max,
+        FIXTURE_TEAM,
+    )
+}
+
+pub(crate) fn fast_eigf_surface_blur_with_team(
+    image: &mut [f32],
+    width: usize,
+    height: usize,
+    sigma: f32,
+    feathering: f32,
+    iterations: i32,
+    filter: Blending,
     _scale: f32,
     quantization: f32,
     quantize_min: f32,
     quantize_max: f32,
+    team: usize,
 ) -> bool {
     if width == 0 || height == 0 || image.len() < width * height || iterations < 1 {
         return false;
@@ -371,11 +464,11 @@ pub fn fast_eigf_surface_blur(
                 &ds_mask, &ds_image, &mut ds_av, ds_width, ds_height, ds_sigma,
             );
             interpolate_bilinear(&ds_av, ds_width, ds_height, &mut av, width, height, 4);
-            eigf_blending(image, &mask, &av, n, blend, feathering);
+            eigf_blending(image, &mask, &av, n, blend, feathering, team);
         } else {
             eigf_variance_no_mask(&ds_image, &mut ds_av, ds_width, ds_height, ds_sigma);
             interpolate_bilinear(&ds_av, ds_width, ds_height, &mut av, width, height, 2);
-            eigf_blending_no_mask(image, &av, n, blend, feathering);
+            eigf_blending_no_mask(image, &av, n, blend, feathering, team);
         }
     }
     true
@@ -388,11 +481,12 @@ fn eigf_blending(
     n: usize,
     filter: Blending,
     feathering: f32,
+    team: usize,
 ) {
     let _pass = crate::profile::Pass::new("eigf_blend");
     // Shipped eigf_blending._omp_fn.0, object 200–2b4 and 60d–697.
     lx_par::par_bands_mut(&mut image[..n], 1, 4096, |start, band| {
-        for range in oracle_chunks(n) {
+        for range in oracle_chunks(n, team) {
             let packed = range.len() / 2 * 2;
             let lo = range.start.max(start);
             let hi = range.end.min(start + band.len());
@@ -427,11 +521,12 @@ fn eigf_blending_no_mask(
     n: usize,
     filter: Blending,
     feathering: f32,
+    team: usize,
 ) {
     let _pass = crate::profile::Pass::new("eigf_blend");
     // Shipped eigf_blending_no_mask._omp_fn.0, object ec5–f3d.
     lx_par::par_bands_mut(&mut image[..n], 1, 4096, |start, band| {
-        for range in oracle_chunks(n) {
+        for range in oracle_chunks(n, team) {
             let packed = range.len() / 2 * 2;
             let lo = range.start.max(start);
             let hi = range.end.min(start + band.len());

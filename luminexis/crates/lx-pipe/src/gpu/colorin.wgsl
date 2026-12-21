@@ -25,7 +25,7 @@ struct CinParams {
     kappa: f32,
     inv_116: f32,
     blue_gain: f32,
-    pad0: f32,
+    rec2020: u32,
     cm: array<f32, 16>,
     nm: array<f32, 16>,
     lm: array<f32, 16>,
@@ -243,6 +243,30 @@ fn to_lab(x0: f32, x1: f32, x2: f32) -> vec4<f32> {
     return vec4<f32>(l, a, b, 0.0);
 }
 
+// The export-type history pipe converts the Lab colorin result to the
+// LCMS-built linear Rec.2020 working profile before channelmixerrgb.
+fn lab_inverse(x: f32) -> f32 {
+    if (x > 6.0 / 29.0) { return hmul(hmul(x, x), x); }
+    return hmul(hadd(hmul(116.0, x), -16.0), 1.0 / (24389.0 / 27.0));
+}
+
+fn rec2020_dot(xyz: vec3<f32>, row: vec3<u32>) -> f32 {
+    return hadd(hadd(hmul(xyz.x, bitcast<f32>(row.x)), hmul(xyz.y, bitcast<f32>(row.y))),
+        hmul(xyz.z, bitcast<f32>(row.z)));
+}
+
+fn lab_to_rec2020(lab: vec4<f32>) -> vec4<f32> {
+    let fy = hmul(hadd(lab.x, 16.0), 1.0 / 116.0);
+    let fx = hadd(hmul(lab.y, 1.0 / 500.0), fy);
+    let fz = hadd(hmul(lab.z, -1.0 / 200.0), fy);
+    let xyz = vec3<f32>(hmul(0.9642, lab_inverse(fx)), lab_inverse(fy), hmul(0.8249, lab_inverse(fz)));
+    return vec4<f32>(
+        rec2020_dot(xyz, vec3<u32>(0x3fd2d919u, 0xbec98954u, 0xbe71a27bu)),
+        rec2020_dot(xyz, vec3<u32>(0xbf2ebff7u, 0x3fd2e4dfu, 0x3c51edd2u)),
+        rec2020_dot(xyz, vec3<u32>(0x3cf320b1u, 0xbd80e9c0u, 0x3fa07f4du)),
+        0.0);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
@@ -297,5 +321,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         x1 = row_of(2u, 1u, n0, n1, n2, params.sum_l);
         x2 = row_of(2u, 2u, n0, n1, n2, params.sum_l);
     }
-    dst[i] = to_lab(x0, x1, x2);
+    let lab = to_lab(x0, x1, x2);
+    if (params.rec2020 != 0u) {
+        dst[i] = lab_to_rec2020(lab);
+    } else {
+        dst[i] = lab;
+    }
 }

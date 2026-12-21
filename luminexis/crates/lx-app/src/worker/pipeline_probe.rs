@@ -6,8 +6,8 @@ use lx_semantic::{ControlId, RenderingCharacter, mixer};
 use std::path::Path;
 use std::time::Instant;
 
-/// Probe the same semantic edit sequence on either history backend. Native
-/// mode opens only the native RAW source and can run without the bridge DLL.
+/// Probe the same semantic edit sequence on each render path. The native
+/// modes open the RAW source without loading the bridge DLL.
 pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
     if paths.is_empty() {
         return Err("usage: lx-app --pipeline-probe PATH [PATH ...]".into());
@@ -20,13 +20,29 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                     .map_err(|error| error.to_string())?,
             )
         }
-        "native" => None,
+        "native" | "native-gpu" => None,
         backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
     };
+    let mut gpu = (backend == Some("native-gpu"))
+        .then(lx_pipe::gpu::GpuPipe::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
+    let trace = std::env::var_os("LX_PIPELINE_PROBE_STAGES").is_some();
+    let sidecar = std::env::var_os("LX_PIPELINE_PROBE_XMP");
     for path in paths {
         let result = match &engine {
             Some(engine) => engine.load(path).map_err(|e| e.to_string()).and_then(|id| {
+                if let Some(sidecar) = &sidecar {
+                    engine.apply_xmp(id, sidecar).map_err(|e| e.to_string())?;
+                    let history = BridgeHistory(engine, id);
+                    snapshot(path, "masked", &history, &[])?;
+                    frame(path, "masked-fit", || {
+                        engine.preview_render(id, RenderSize::Fit(1600, 1600))
+                    });
+                    frame(path, "masked-full", || engine.render(id, RenderSize::Full));
+                    return Ok(());
+                }
                 let mut history = BridgeHistory(engine, id);
                 if frame_mode.is_some() {
                     // Record stock reference frames even if settings replay fails.
@@ -57,14 +73,56 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
             None => lx_pipe::raw_input::open(Path::new(path), lx_par::threads())
                 .map_err(|e| e.to_string())
                 .and_then(|source| {
-                    let mut history = source
-                        .history(Default::default())
+                    let mut history = if let Some(sidecar) = &sidecar {
+                        let xml = std::fs::read_to_string(sidecar).map_err(|e| e.to_string())?;
+                        let xmp = lx_history::read_xmp(&xml).map_err(|e| e.to_string())?;
+                        let history = lx_history::History::load_import(
+                            source.metadata.clone(),
+                            Default::default(),
+                            xmp,
+                        )
                         .map_err(|e| e.to_string())?;
-                    let render = |history: &lx_history::History, case: &str, bounds| {
+                        if !history.import_issues().is_empty() {
+                            return Err(format!(
+                                "invalid masked history {:?}",
+                                history.import_issues()
+                            ));
+                        }
+                        history
+                    } else {
+                        source
+                            .history(Default::default())
+                            .map_err(|e| e.to_string())?
+                    };
+                    let mut render = |history: &lx_history::History, case: &str, bounds| {
                         frame(path, case, || {
-                            lx_pipe::raw_prefix::render_stock(&source, history, bounds)
+                            if let Some(pipe) = &mut gpu {
+                                return lx_pipe::raw_prefix::render_gpu(
+                                    pipe, &source, history, bounds,
+                                );
+                            }
+                            lx_pipe::raw_prefix::render_stages(
+                                &source,
+                                history,
+                                bounds,
+                                |stage, pixels| {
+                                    if trace {
+                                        use sha2::{Digest, Sha256};
+                                        let packed = Sha256::digest(bytemuck::cast_slice(pixels));
+                                        println!(
+                                            "native-stage\t{path}\t{case}\t{stage}\t{packed:x}"
+                                        );
+                                    }
+                                },
+                            )
                         });
                     };
+                    if sidecar.is_some() {
+                        snapshot(path, "masked", &history, &[])?;
+                        render(&history, "masked-fit", Some([1600, 1600]));
+                        render(&history, "masked-full", None);
+                        return Ok(());
+                    }
                     if frame_mode.is_some() {
                         render(&history, "fit", Some([1600, 1600]));
                         if frame_mode.as_deref() == Some("warm") {
@@ -172,7 +230,19 @@ fn frame<E: std::fmt::Display>(
     match render() {
         Ok(image) => {
             let elapsed = started.elapsed().as_micros();
-            let hash = blake3::hash(bytemuck::cast_slice(&image.data));
+            let pixels = bytemuck::cast_slice(&image.data);
+            let hash = blake3::hash(pixels);
+            if let Some(dir) = std::env::var_os("LX_PIPELINE_PROBE_SAVE_FRAMES") {
+                let name = Path::new(path)
+                    .file_name()
+                    .expect("photo filename")
+                    .to_string_lossy();
+                let destination = Path::new(&dir).join(format!("{name}-{size}.f32"));
+                if let Err(error) = std::fs::write(destination, pixels) {
+                    println!("frame-error\t{path}\t{size}\t{error}");
+                    return;
+                }
+            }
             println!(
                 "frame\t{path}\t{size}\t{}\t{}\t{hash}\t{elapsed}",
                 image.w, image.h

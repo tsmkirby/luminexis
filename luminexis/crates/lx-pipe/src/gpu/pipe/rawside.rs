@@ -228,7 +228,7 @@ struct CinParams {
     kappa: f32,
     inv_116: f32,
     blue_gain: f32,
-    pad0: f32,
+    rec2020: u32,
     cm: [f32; 16],
     nm: [f32; 16],
     lm: [f32; 16],
@@ -1063,12 +1063,29 @@ impl super::GpuPipe {
         corr: [f32; 4],
         curve: Option<[f64; 5]>,
     ) -> Result<(), GpuError> {
+        self.set_colorin_output(piece, corr, curve, false)
+    }
+
+    pub(crate) fn set_colorin_rec2020(
+        &mut self, piece: &Piece, corr: [f32; 4],
+    ) -> Result<(), GpuError> {
+        self.set_colorin_output(piece, corr, None, true)
+    }
+
+    fn set_colorin_output(
+        &mut self,
+        piece: &Piece,
+        corr: [f32; 4],
+        curve: Option<[f64; 5]>,
+        rec2020: bool,
+    ) -> Result<(), GpuError> {
         self.require_f64("colorin")?;
-        let (params, lut) = if !piece.lab_copy && !piece.matrix_valid {
+        let (mut params, lut) = if !piece.lab_copy && !piece.matrix_valid {
             (colorin_zeros(), Vec::new())
         } else {
             pack_colorin(piece, corr, curve, 1, 1, 1)?
         };
+        params.rec2020 = u32::from(rec2020);
         let key = hash_bytes(bytemuck::bytes_of(&params)) ^ hash_f32(&lut);
         self.raw.cin_state = Some(CinState { params, lut });
         self.raw.live[CIN] = true;
@@ -2423,7 +2440,7 @@ fn pack_colorin(
         kappa: f32::from_bits(0x4461_d2f7),
         inv_116: 1.0f32 / 116.0,
         blue_gain: f32::from_bits(0x3e61_47ae),
-        pad0: 0.0,
+        rec2020: 0,
         cm: piece.cmatrix,
         nm: piece.nmatrix,
         lm: piece.lmatrix,
@@ -2477,8 +2494,9 @@ fn colorin_zeros() -> CinParams {
 /// Committed raw-side uniforms for a native mosaic source. The original raw
 /// buffer remains resident and this state is replayed before demosaicing.
 pub(super) struct NativeRawState {
+    pub(super) sensor_dimensions: [u32; 2],
     call: Call,
-    crop: [u32;4],
+    pub(super) crop: [u32;4],
     params: RpParams,
     gain: Vec<f32>,
     temperature: TpData,
@@ -2523,7 +2541,10 @@ impl super::GpuPipe {
         let native = self.native.as_mut().unwrap();
         native.amaze_clip = lx_op_demosaic_rcd::processed_minimum(&highlights_ctx.processed_maximum);
         native.xtrans = xtrans.map(|cfa| (cfa, super::XTransMode::default()));
-        native.raw=Some(NativeRawState {call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom});
+        native.raw=Some(NativeRawState {
+            sensor_dimensions: [call.in_stride as u32, (input.len() / call.in_stride) as u32],
+            call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom,
+        });
         self.plan.touch(Stage::RawPrepare);
         self.uploads+=1;
         Ok(())

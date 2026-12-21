@@ -50,6 +50,8 @@ pub(super) struct NativeInput {
     ppg_threshold: f32,
     lmmse_refine: u32,
     bayer_preview: Option<BayerPreview>,
+    bayer_export_fit: Option<Roi>,
+    linear_output: bool,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
@@ -262,6 +264,8 @@ impl GpuPipe {
             ppg_threshold: 0.0,
             lmmse_refine: 1,
             bayer_preview: None,
+            bayer_export_fit: None,
+            linear_output: false,
             xtrans: None,
             options,
             raw: None,
@@ -275,6 +279,53 @@ impl GpuPipe {
         });
         self.plan.touch(Stage::Demosaic);
     }
+    /// Request the export-type Bayer Fit path, which resamples full RCD.
+    pub(crate) fn set_native_bayer_export_fit(&mut self, roi: Roi) -> Result<(), GpuError> {
+        let native = self.native.as_mut().ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        native.bayer_export_fit = Some(roi);
+        self.plan.touch(Stage::Demosaic);
+        Ok(())
+    }
+
+    /// Clear optional controls before replacing the graph state from history.
+    pub(crate) fn reset_native_history_controls(&mut self) {
+        self.twins.live.fill(false);
+        self.sharpening = None;
+        self.set_grade(Default::default());
+        self.disable_toneequal();
+        self.disable_filmic();
+        self.binds = None;
+        self.plan.touch(Stage::Demosaic);
+    }
+
+    pub(crate) fn set_native_history_sigmoid(&mut self, enabled: bool) {
+        if self.native_history_uses_sigmoid != enabled {
+            self.native_history_uses_sigmoid = enabled;
+            self.plan.touch(Stage::Sigmoid);
+        }
+    }
+
+    pub(crate) fn set_native_linear_output(&mut self) {
+        self.native.as_mut().expect("native input installed").linear_output = true;
+    }
+
+    /// Return floating-point linear Rec.2020 after native finalscale.
+    pub(crate) fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+        let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
+        let [w, h] = [frame.width, frame.height];
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        let lab = self.pooled("native linear colorout Lab", bytes);
+        let rgb = self.pooled("native linear colorout RGB", bytes);
+        self.native_lab_convert(&frame.buf, &lab, [w, h, w], false);
+        self.native_lab_convert(&lab, &rgb, [w, h, w], true);
+        let output = super::with_readback(&self.core, &rgb, bytes, |mapped| {
+            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
+        });
+        self.pool.recycle(lab, bytes, IMAGE);
+        self.pool.recycle(rgb, bytes, IMAGE);
+        ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
+    }
+
     /// Update geometry and display parameters without uploading the source.
     pub fn set_native_options(&mut self, options: NativeOptions) -> Result<(), GpuError> {
         let native = self
@@ -465,6 +516,7 @@ impl GpuPipe {
     }
 
     pub(super) fn clear_native(&mut self) {
+        self.native_history_uses_sigmoid = true;
         self.native_exposure_layers = None;
         if let Some(input) = self.native.take() {
             let size = input.mosaic.size();
@@ -605,6 +657,13 @@ impl GpuPipe {
             use crate::masks::MaskGeometry;
             let start = Instant::now();
             let mut geometry = Vec::new();
+            let image_size = if let Some(raw) = &native.raw {
+                let [left, top, ..] = raw.crop;
+                geometry.push(("rawprepare", MaskGeometry::RawPrepare { left, top }));
+                raw.sensor_dimensions
+            } else {
+                [native.width, native.height]
+            };
             if let Some((data, _)) = native.rotatepixels {
                 geometry.push(("rotatepixels", MaskGeometry::RotatePixels {
                     data, buffer_scale: 1.0, input_scale: 1.0,
@@ -615,7 +674,7 @@ impl GpuPipe {
                 geometry.push(("lens", lens.mask_geometry(dimensions)));
             }
             geometry.push(("flip", MaskGeometry::Flip { orientation: o, buffer_dimensions: dimensions }));
-            history.render(self, [native.width, native.height], scale, geometry)?;
+            history.render(self, image_size, scale, geometry)?;
             times.push((Stage::Exposure, start.elapsed()));
             &[Stage::ToneEqual]
         } else {
@@ -698,10 +757,12 @@ impl GpuPipe {
         let scaled = self.finalscale_buffer(&mapped, ri, ro, k, 4, cs)?;
         times.push((Stage::Finalscale, self.last_twin_time));
         let scaled = NativeDisplay { buf: scaled, width: ro.width as u32, height: ro.height as u32 };
-        if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
-            let size = scaled.buf.size();
-            self.pool.recycle(scaled.buf, size, IMAGE);
-            return Err(error);
+        if !native.linear_output {
+            if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
+                let size = scaled.buf.size();
+                self.pool.recycle(scaled.buf, size, IMAGE);
+                return Err(error);
+            }
         }
         if let Some(old) = self.native_scaled.replace(scaled) {
             let size = old.buf.size();
@@ -715,7 +776,7 @@ impl GpuPipe {
         };
         let stages = Stage::NATIVE_ALL
             .into_iter()
-            .filter(|s| *s >= first && *s <= Stage::Gamma)
+            .filter(|s| *s >= first && *s <= if native.linear_output { Stage::Finalscale } else { Stage::Gamma })
             .flat_map(|stage| {
                 let denoise = (stage == Stage::Demosaic && native.denoiseprofile.is_some())
                     .then_some(Stage::DenoiseProfile);
@@ -754,6 +815,9 @@ impl GpuPipe {
         let rgba = match (&native.xtrans, native.bayer_preview) {
             (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
                 .map(|buf| (buf, iw, ih, 1.0)),
+            (None, _) if native.bayer_export_fit.is_some() => {
+                self.native_bayer_export_buffer(input, native, native.bayer_export_fit.unwrap())
+            }
             (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
             (None, None) => self.bayer_buffer(
                 input, iw, ih, native.filters, native.bayer_scaler(native.bayer_mode), native.bayer_mode,
@@ -767,6 +831,48 @@ impl GpuPipe {
         let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
         Ok((rgba, w, h, scale))
+    }
+
+    fn native_bayer_export_buffer(
+        &mut self,
+        input: &wgpu::Buffer,
+        native: &NativeInput,
+        output_roi: Roi,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let roi = lx_op_demosaic_rcd::Roi::new(
+            0, 0, i64::from(output_roi.width), i64::from(output_roi.height),
+        );
+        let mut roi = roi;
+        roi.scale = output_roi.scale;
+        let input_roi = lx_op_demosaic_rcd::modify_roi_in(&roi);
+        let (w, h) = (input_roi.width as u32, input_roi.height as u32);
+        let ow = output_roi.width as u32;
+        let oh = output_roi.height as u32;
+        let crop = if [w, h] == [native.width, native.height] {
+            None
+        } else {
+            Some(self.geometry_buffer(
+                input, [native.width, native.height, w, h, 1, 0, 0, 0], native.width, w,
+            )?)
+        };
+        let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
+        let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, native.filters, native.scaler);
+        if let Some(crop) = crop {
+            let bytes = crop.size();
+            self.pool.recycle(crop, bytes, IMAGE);
+        }
+        let demosaiced = demosaiced?;
+        elapsed += self.last_twin_time;
+        if [w, h] == [ow, oh] && output_roi.scale == 1.0 {
+            self.last_twin_time = elapsed;
+            return Ok((demosaiced, ow, oh, output_roi.scale));
+        }
+        let ri = Roi::new(0, 0, w as i32, h as i32, 1.0);
+        let out = self.finalscale_buffer(&demosaiced, ri, output_roi, Interpolator::FRESH_CONFIG, 4, w);
+        let bytes = demosaiced.size();
+        self.pool.recycle(demosaiced, bytes, IMAGE);
+        self.last_twin_time += elapsed;
+        Ok((out?, ow, oh, output_roi.scale))
     }
 
     fn native_bayer_preview_buffer(

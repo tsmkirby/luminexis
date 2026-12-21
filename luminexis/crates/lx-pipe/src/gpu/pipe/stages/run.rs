@@ -714,6 +714,12 @@ impl GpuPipe {
         self.plan.set_key(StageKey::ColorEqual, self.twins.keys[1]);
     }
 
+    pub(crate) fn set_colorequal_reference(&mut self, params: &lx_op_colorequal::Params, profile: &CeProfile, roi: f32) {
+        self.twins.store_ce_reference(params, profile, roi, true);
+        self.engage(super::LIVE_CE, StageKey::ColorEqual);
+        self.plan.set_key(StageKey::ColorEqual, self.twins.keys[1]);
+    }
+
     /// Max abs of the three 512-entry adjustment tables, legacy serial solve versus the exact native commit LUTs. The GPU now uploads the latter.
     pub fn colorequal_lut_delta(params: &lx_op_colorequal::Params) -> [f32; 3] {
         let native = super::super::super::native_lut::native_adjustment_luts(
