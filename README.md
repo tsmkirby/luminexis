@@ -77,11 +77,12 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 ### Export
 Export JPEG, TIFF (8-bit, 16-bit, 32-bit float) or PNG with a built-in or custom RGB profile, size, output sharpening, metadata and
 privacy options, file-name templates and presets, from a background queue that renders your saved edits. Exports
-match darktable's own exports pixel for pixel on nearly every test photo; JPEG image data is byte-identical to
-darktable's, written by our own port of the same JPEG library. The five built-in colour profiles embed the same ICC
-tags as darktable. The All metadata option carries standard camera EXIF, such as camera make, exposure and capture
-date, from supported originals. Copyright and Contact limits the export to identity fields, and None omits camera
-and catalogue metadata.
+match darktable's rendered pixels on nearly every photo in the export test corpus. The Rust JPEG encoder produces
+the same compressed image data on the four photos in the metadata comparison. The five built-in colour profiles
+embed the same ICC tags as darktable, and LittleCMS reserializes custom RGB profiles. All carries standard camera
+EXIF and supported IPTC records. All-mode TIFF also records the export path. Copyright and Contact limits the
+export to identity fields, and None omits camera and catalogue metadata. Whole exported files can differ in
+metadata and container layout.
 
 ### Colour intelligence
 LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It measures the photo's colour make-up and

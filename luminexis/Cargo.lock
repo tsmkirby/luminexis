@@ -2986,6 +2986,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "chrono",
+ "flate2",
  "image",
  "lx-chroma",
  "lx-cms",

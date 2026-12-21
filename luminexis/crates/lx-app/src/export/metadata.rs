@@ -1,7 +1,7 @@
 use super::{MetadataMode, Result, Settings};
 use chrono::{DateTime, Utc};
 use lx_library::{Flag, PhotoMetadata};
-use std::fmt::Write;
+use std::{fmt::Write, path::Path};
 
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
@@ -43,7 +43,7 @@ impl Metadata {
         DateTime::from_timestamp_micros(self.photo.capture_us?.checked_add(offset)?)
     }
 
-    pub(crate) fn xmp(&self, settings: &Settings) -> Option<String> {
+    pub(crate) fn xmp(&self, settings: &Settings, source: &Path) -> Option<String> {
         if settings.metadata == MetadataMode::None {
             return None;
         }
@@ -52,7 +52,8 @@ impl Metadata {
             "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" ",
             "xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" ",
             "xmlns:aux=\"http://ns.adobe.com/exif/1.0/aux/\" xmlns:Iptc4xmpCore=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\" ",
-            "xmlns:Iptc4xmpExt=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\">",
+            "xmlns:Iptc4xmpExt=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\" ",
+            "xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\">",
         ));
         if !self.creator.is_empty() {
             list(&mut xmp, "dc:creator", "Seq", [&self.creator]);
@@ -70,6 +71,9 @@ impl Metadata {
             xmp.push_str("</Iptc4xmpCore:CreatorContactInfo>");
         }
         if settings.metadata == MetadataMode::All {
+            if let Some(name) = source.file_name() {
+                value(&mut xmp, "xmpMM:DerivedFrom", &name.to_string_lossy());
+            }
             if let Some(rating) = self.rating {
                 value(&mut xmp, "xmp:Rating", &rating.to_string());
             }

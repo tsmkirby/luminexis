@@ -3,6 +3,7 @@
 mod encode;
 mod exif;
 mod icc;
+mod iptc;
 mod metadata;
 pub(crate) mod queue;
 mod render;
@@ -58,25 +59,7 @@ pub fn publish(
         )?);
     }
     let name = settings::expand_name(&settings.filename, source, metadata, sequence)?;
-    let camera_exif = if settings.metadata == MetadataMode::All {
-        exif::Exif::from_source(source, settings, metadata, image.w, image.h)
-    } else {
-        None
-    };
     fs::create_dir_all(&folder)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".luminexis-export-")
-        .tempfile_in(&folder)?;
-    encode::write(
-        temporary.as_file_mut(),
-        image,
-        icc,
-        settings,
-        metadata,
-        camera_exif,
-        cancelled,
-    )?;
-    temporary.as_file().sync_all()?;
     for suffix in 0..100_000 {
         check_cancelled(cancelled)?;
         let stem = if suffix == 0 {
@@ -85,11 +68,27 @@ pub fn publish(
             format!("{name}-{suffix}")
         };
         let path = folder.join(format!("{stem}.{}", settings.format.extension()));
+        if path.try_exists()? {
+            continue;
+        }
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".luminexis-export-")
+            .tempfile_in(&folder)?;
+        encode::write(
+            temporary.as_file_mut(),
+            image,
+            icc,
+            settings,
+            metadata,
+            source,
+            &path,
+            cancelled,
+        )?;
+        temporary.as_file().sync_all()?;
+        check_cancelled(cancelled)?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => return Ok(path),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                temporary = error.file
-            }
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(error.error.into()),
         }
     }

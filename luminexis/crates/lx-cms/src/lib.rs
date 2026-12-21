@@ -154,23 +154,36 @@ impl Profile {
     ) -> Result<Self, Error> {
         let context = Context::new()?;
         let xy = |(x, y)| ffi::CIExyY { x, y, Y: 1.0 };
-        let primaries = ffi::CIExyYTRIPLE { Red: xy(primaries[0]), Green: xy(primaries[1]), Blue: xy(primaries[2]) };
+        let primaries = ffi::CIExyYTRIPLE {
+            Red: xy(primaries[0]),
+            Green: xy(primaries[1]),
+            Blue: xy(primaries[2]),
+        };
         let curve = unsafe {
             match curve {
                 RgbCurve::Gamma(gamma) => ffi::cmsBuildGamma(context.0, gamma),
-                RgbCurve::Parametric(parameters) => ffi::cmsBuildParametricToneCurve(context.0, 4, parameters.as_ptr()),
+                RgbCurve::Parametric(parameters) => {
+                    ffi::cmsBuildParametricToneCurve(context.0, 4, parameters.as_ptr())
+                }
             }
         };
-        if curve.is_null() { return Err(Error::InvalidProfile); }
+        if curve.is_null() {
+            return Err(Error::InvalidProfile);
+        }
         let raw = unsafe {
             let curves = [curve.cast_const(); 3];
-            let raw = ffi::cmsCreateRGBProfileTHR(context.0, &xy(white), &primaries, curves.as_ptr());
+            let raw =
+                ffi::cmsCreateRGBProfileTHR(context.0, &xy(white), &primaries, curves.as_ptr());
             ffi::cmsFreeToneCurve(curve);
             raw
         };
-        if raw.is_null() { return Err(Error::InvalidProfile); }
+        if raw.is_null() {
+            return Err(Error::InvalidProfile);
+        }
         let handle = Handle(raw);
-        unsafe { ffi::cmsSetProfileVersion(handle.0, 2.4); }
+        unsafe {
+            ffi::cmsSetProfileVersion(handle.0, 2.4);
+        }
         Self::from_bytes(&Self::serialize_handle(&handle)?)
     }
     fn open(&self, context: &Context) -> Result<Handle, Error> {
@@ -234,6 +247,43 @@ impl Profile {
     }
     /// Return the original or generated RGB profile for embedding in an image.
     pub fn rgb_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.with_rgb_handle(|handle| match &self.0 {
+            ProfileSource::Bytes(bytes) => Ok(bytes.to_vec()),
+            _ => Self::serialize_handle(handle),
+        })
+    }
+
+    /// Open and save an RGB profile, using LittleCMS's ICC header and tag encoding.
+    pub fn serialize_rgb(&self) -> Result<Vec<u8>, Error> {
+        self.with_rgb_handle(Self::serialize_handle)
+    }
+
+    /// Read the ICC description in US English using LittleCMS's locale fallback.
+    pub fn description_ascii(&self) -> Result<Vec<u8>, Error> {
+        let context = Context::new()?;
+        let handle = self.open(&context)?;
+        let mut bytes = [0u8; 512];
+        unsafe {
+            ffi::cmsGetProfileInfoASCII(
+                handle.0,
+                ffi::InfoType::Description,
+                c"en".as_ptr(),
+                c"US".as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as u32,
+            );
+        }
+        Ok(bytes
+            .split(|&byte| byte == 0)
+            .next()
+            .unwrap_or_default()
+            .to_vec())
+    }
+
+    fn with_rgb_handle<T>(
+        &self,
+        operation: impl FnOnce(&Handle) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let context = Context::new()?;
         let handle = self.open(&context)?;
         let color: Result<ffi::ColorSpaceSignature, _> =
@@ -241,10 +291,7 @@ impl Profile {
         if !matches!(color, Ok(ffi::ColorSpaceSignature::RgbData)) {
             return Err(Error::InvalidProfile);
         }
-        match &self.0 {
-            ProfileSource::Bytes(bytes) => Ok(bytes.to_vec()),
-            _ => Self::serialize_handle(&handle),
-        }
+        operation(&handle)
     }
     fn serialized(&self) -> Result<Vec<u8>, Error> {
         let context = Context::new()?;

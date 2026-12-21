@@ -1,70 +1,69 @@
 # P6-08 · Export metadata
 
-## Delivered
+## Result
 
-- Export writes native ICC v2.4 profiles for sRGB, Adobe RGB, linear Rec.2020, Display P3 and linear ProPhoto RGB. The Rust writer uses the ported LittleCMS colour matrices and tone curves. It emits darktable's descriptions, copyright, manufacturer, embedded flag, linked curve entries and padding. The stored darktable profiles have zero ICC IDs, and darktable's built-in constructor does not call `cmsMD5computeID`. The writer uses the LittleCMS zero ID and the current UTC creation time.
-- All mode reads standard camera EXIF through read-only Rust code on TIFF-based originals, JPEG APP1 and RAF previews. It reconstructs image, camera and optional GPS directories. It drops thumbnail and maker-note data, resets orientation and output colour space, sets the output dimensions where applicable and honours the GPS strip option. JPEG uses APP1, PNG uses the legacy `Raw profile type exif` text chunk for camera EXIF, and TIFF writes linked EXIF and GPS directories. Copyright and Contact uses the existing identity fields. None omits camera and catalogue metadata.
-- Export has no new darktable bridge dependency or call. The standard EXIF writer is independent of Exiv2. The existing colour-transform library and the bridge renderer are still used where required by the render path.
+The shipped darktable 5.6.2 Windows CLI completed 72 CPU exports from the four RAWs in `bench/work/corpus`. The matrix covers JPEG, all three TIFF depths, both PNG depths and three metadata modes. Whole-file parity remains open.
 
-## Verification
+- The five native built-in ICC writers retain the Part 1 byte-exact LittleCMS results at a shared creation time. Part 1 also checked 368 stored Rec.2020 profiles at their recorded creation times. The application now reserializes custom RGB profiles through its existing LittleCMS library. A synthetic custom profile with an `APPL` platform, a fixed creation date and extra bytes after the declared profile yielded an exact 904-byte match to the profile embedded by darktable. Both serializers kept the creation date and removed the trailing bytes.
+- Rust exports standard camera EXIF from supported containers and adds the original basename as XMP `DerivedFrom` in All mode. Rust also reads supported IPTC IIM from JPEG Photoshop blocks and TIFF-based inputs. In a synthetic fixture with an object name, a caption and repeated keywords, the JPEG APP13 payload and the TIFF IIM tag matched Exiv2 byte for byte. The PNG zTXt text matched after decompression. The compressed bytes differed. The four RAWs contained no IPTC according to Exiv2.
+- PNG now writes native eXIf, a named iCCP profile, iTXt and applicable cICP in the observed Exiv2 0.28.9 order. IPTC, when present, precedes iCCP. PNG uses 8192-byte IDAT chunks and omits pHYs, as in the reference.
+- TIFF uses libtiff's default strip row calculation, NewSubfileType and PlanarConfiguration, SHORT dimensions where representable, an UNDEFINED ICC field and the final absolute DocumentName path in All. Publishing still uses an atomic no-clobber operation. If another export takes the selected filename, the retry embeds the new final path.
+- The existing exposure highlight-bias bridge remains in use. No darktable bridge dependency or entry point was added.
 
-The five built-in profiles matched all bytes from LittleCMS 2.20 when compared at the same creation time. Their output at 1 and 8 Rust workers matched 5/5. Of the stored Rec.2020 ICC profiles, 368/368 matched after using each reference's creation time. With the probe's fixed time (`2026-12-20T23:55:20Z`), one JPEG ICC matched as stored. Export timestamps are generated at runtime and therefore vary across runs.
+## Whole-file counts
 
-| Format | Stored ICC match at the same creation time | Newly exported ICC match at the same creation time | Whole files equal, unmodified |
-| --- | ---: | ---: | ---: |
-| JPEG | 90/90 | 2/2 | 0/2 |
-| TIFF 8-bit | 1/1 | 1/1 | 0/1 |
-| TIFF 16-bit | 90/90 | 2/2 | 0/2 |
-| TIFF 32-bit float | 7/7 | 1/1 | 0/1 |
-| PNG 8-bit | 90/90 | 2/2 | 0/2 |
-| PNG 16-bit | 90/90 | 2/2 | 0/2 |
-| TIFF 32-bit float, 2048 px | 0 references | 0 pairs | 0 pairs |
+Each cell reports the exact count and the wall-clock-masked count, in that order. Every denominator is four. The comparison includes the remaining metadata and layout bytes.
 
-The whole-file pairs are Nikon D750 and Canon EOS D30 where references exist. Both JPEGs matched compressed image bytes from DQT through EOI. For the Nikon D750, the decoded RGB from 1- and 8-worker exports matched bit for bit in all seven export cases, including full-size and resized float TIFF. Exiv2 independently read the Nikon camera make, 1/30 s exposure and uncalibrated colour-space flag from JPEG, PNG and the three TIFF depths. As in darktable, the pixel dimension tag was present for JPEG and PNG and absent from uncompressed TIFF. The fixture runner verified hashes of the source and any adjacent sidecar before and after each source run. The corpus comparator verified SHA-256 before and after each oracle-file read. Generated fixtures and outputs are under `target/`.
+| Format | All exact / masked | Some exact / masked | None exact / masked |
+| --- | --- | --- | --- |
+| JPEG | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+| TIFF 8-bit | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+| TIFF 16-bit | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+| TIFF 32-bit float | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+| PNG 8-bit | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+| PNG 16-bit | 0/4 · 0/4 | 0/4 · 0/4 | 0/4 · 0/4 |
+
+All 72 embedded built-in ICC profiles matched after normalizing their creation date. All 12 JPEGs matched from DQT through EOI. In None mode all 24 decoded CPU comparisons matched, including IEEE-754 bit patterns in float TIFF. The Nikon D750 at 1 versus 8 workers matched in decoded RGB for all 18 format and mode combinations.
+
+The CLI has no All, Some and None labels. All uses EXIF, catalogue metadata, geotags, flat and hierarchical tags, history, private tags and synonyms (`3003f`). Some clears those flags and selects creator, publisher and rights through export formulas. None sets the same zero flags with no formulas. In the four None references for JPEG, source XMP survives the zero-flag export. LUMINEXIS omits camera and catalogue metadata in None. The comparator keeps those packet differences. TIFF All embeds the actual export path. The matrix uses separate CLI and Rust output directories, and retains those differing path bytes too.
+
+### Masked fields
+
+1. Built-in ICC header creation date and time at offsets 24–35 inclusive, consisting of six big-endian 16-bit UTC values for year, month, day, hour, minute and second. The mask applies to JPEG ICC APP2, TIFF tag 34675 and the profile inside PNG iCCP. The custom ICC comparison used no mask.
+2. EXIF IFD0 `DateTime` (tag `0x0132` / 306). It uses the local wall clock as `YYYY:MM:DD HH:MM:SS`. The mask replaces the 19 characters in JPEG APP1, TIFF IFD0 and PNG eXIf and preserves the terminator and the TIFF structure.
+
+PNG normalizes iCCP only when zlib reproduces the original compressed payload before the replacement. The comparator then regenerates the affected PNG chunk length and CRC. It updates the eXIf CRC after replacing the EXIF timestamp. XMP dates, capture and digitization dates, subsecond fields, maker-note dates, software, DocumentName and all other container bytes remain part of the comparison. Repeated darktable exports of Nikon JPEG and PNG8, and of TIFF8 to the same output path, matched 3/3 after the masks and 0/3 as stored.
+
+## Verification commands
+
+- `C:/msys64/ucrt64/bin/python.exe -B bench/p608_export_oracle.py C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/darktable-cli.exe` captured the 72 references in `bench/work/export-oracle-p608/cpu`. It set `--apply-custom-presets true` to use the explicit export masks, used Rec.2020 and the same sharpen edit for every image, and used a private config/cache under `target/p608/oracle-cli`, an in-memory library and `write_sidecar_files=never`. The manifest records duration, status and source SHA-256. The capture checked each source and both adjacent sidecar names before and after every invocation.
+- Built `export_fixture` and `export_compare` with `cargo build --offline --manifest-path luminexis/Cargo.toml -p lx-app --example export_fixture --example export_compare`. Ran `export_fixture <source> <generated XMP> <source-filename> --metadata-matrix` with `LX_THREADS` and `OMP_NUM_THREADS` set to 8 for the four RAWs and to 1 for Nikon D750. The runner verified the original and adjacent XMP hashes. A final `--tiff-only` pass captured the updated TIFF tags in `target/p608/final-tiff-8` and `target/p608/final-tiff-1`.
+- `C:/msys64/ucrt64/bin/python.exe -B bench/p608_compare_exports.py bench/work/export-oracle-p608/cpu target/p608/matrix-8/lx --tiff-candidate target/p608/final-tiff-8/lx` compares the complete files and their ICC profiles. `export_compare --self-test` passed. The two-file form of `export_compare` produced the decoded CPU and worker comparisons. The comparison runners checked input SHA-256 before and after reading.
+- Added `--source d750.nef --format jpeg --mode none --custom-icc target/p608/custom-probe/p608-user.icc` to the oracle command for the custom profile. `cargo run --offline --manifest-path target/p608/custom-probe/Cargo.toml -- target/p608/custom-probe/p608-user.icc target/p608/custom-probe/rust.icc` saved the Rust ICC. The test compared against the extracted CLI APP2 profile with no masking.
+- The synthetic IPTC commands are in `target/p608/capture_iptc.py` and `target/p608/compare_iptc.py`. `export_fixture target/p608/iptc/source.jpg bench/work/export-oracle-p608/xmp/canon.cr3.xmp synthetic --metadata-matrix` published the Rust test images. JPEG APP13 matched 88/88 bytes, TIFF IIM matched 64/64 bytes including zero padding, and PNG matched the complete decompressed text. All three Rust containers omitted that IPTC input in Some and None.
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app -p lx-cms --lib --test api --test export_workflow --no-fail-fast -- --test-threads=1` passed 47 app unit tests, three LittleCMS API tests and the offscreen export workflow. Five pre-existing explicitly gated tests remained ignored by their definitions. The existing edit-storage test had measured reopen p95 of 23.41 ms and 23.58 ms on two earlier runs, above its 20 ms limit. The final run passed the same assertion. Builds used `CARGO_BUILD_JOBS=4` and `CARGO_TARGET_DIR=target/p608/build`. Compiler temporary directories were scoped to the build commands under `target/p608/tmp`. No command reached the ten-minute timeout.
 
 ## Speed
 
-ICC generation medians in µs over 101 iterations per profile. Rust used a release build. The DLL was called through Python `ctypes`, which adds call and buffer overhead to its measurements.
+Nikon D750, None, wall seconds. Rust is a debug build and times render plus encode. Darktable includes CLI initialization. These measurements do not establish end-to-end release speed parity.
 
-| ICC profile | Rust, 1 worker | Rust, 8 workers | LittleCMS DLL through ctypes |
-| --- | ---: | ---: | ---: |
-| sRGB | 69.4 | 91.7 | 196.0 |
-| Adobe RGB | 2.9 | 3.3 | 142.0 |
-| Linear Rec.2020 | 3.2 | 3.8 | 20.4 |
-| Display P3 | 90.0 | 88.5 | 196.8 |
-| Linear ProPhoto RGB | 3.7 | 3.5 | 36.7 |
+| Format | Rust 1 worker | Rust 8 workers | Darktable CPU, 8 threads | Darktable warm OpenCL |
+| --- | ---: | ---: | ---: | ---: |
+| JPEG | 19.527 | 10.698 | 1.909 | 14.300 |
+| TIFF 8-bit | 9.204 | 4.610 | 2.363 | — |
+| TIFF 16-bit | 9.454 | 4.818 | 3.040 | — |
+| TIFF 32-bit float | 9.295 | 4.630 | 6.096 | — |
+| PNG 8-bit | 15.552 | 7.387 | 3.349 | — |
+| PNG 16-bit | 36.617 | 25.350 | 7.705 | — |
 
-Nikon D750 wall-clock diagnostics in seconds. The LUMINEXIS debug measurements are render plus encode, with setup and source hashing excluded. The stored darktable CPU CLI timings include process setup. The different build and timing boundaries prevent a speed-parity verdict.
-
-| Format | LUMINEXIS, 1 worker | LUMINEXIS, 8 workers | Stored darktable CPU |
-| --- | ---: | ---: | ---: |
-| JPEG | 19.232 | 12.501 | 3.000 |
-| TIFF 8-bit | 11.198 | 5.542 | 3.328 |
-| TIFF 16-bit | 11.329 | 5.776 | 4.303 |
-| TIFF 32-bit float | 10.775 | 5.168 | 8.201 |
-| PNG 8-bit | 14.148 | 9.017 | 4.599 |
-| PNG 16-bit | 30.887 | 25.814 | 10.108 |
-| TIFF 32-bit float, 2048 px | 7.606 | 2.047 | 2.753 |
-
-The offscreen darktable 5.6.2 source-build OpenCL probe used the RTX 4090 for the same Nikon JPEG recipe. Its warmed CLI run used 8.338 s including OpenCL startup, with 0.368 s in pixelpipe processing. The reference build's Exiv2 0.28.9 differs from the stored Windows oracle's 0.27.7, so this is a timing diagnostic. The generated JPEG and OpenCL trace are under `target/p608/dt-opencl/`.
-
-## Commands
-
-- `cargo test --manifest-path luminexis/Cargo.toml --offline -p lx-cms` passed both API tests.
-- `cargo test --manifest-path luminexis/Cargo.toml --offline -p lx-app --lib --test export_workflow -- --test-threads=1` passed 46 app unit tests and the offscreen workflow in the final run. Five existing gated tests were ignored by the test suite. The existing storage timing assertion had failed on an earlier run at 29.56 ms against its unchanged 20 ms reopen limit.
-- `cargo test --manifest-path ports/lx-op-colorout/Cargo.toml --offline --locked` passed 33 unit and capture-gate tests. The ICC test initially stopped at a missing fixture path. The same test passed with `cargo test --manifest-path target/p608/icc-check/ports/lx-op-colorout/Cargo.toml --offline`, using the unchanged test source and hash-verified synthetic DLL captures copied from the main worktree into `target/`.
-- `cargo build --manifest-path luminexis/Cargo.toml --offline -p lx-app --example export_fixture --example export_compare`. Ran `export_fixture <original> target/p608/sharpen.xmp <oracle-stem> --metadata-all` with `LX_EXPORT_ORACLE_DIR` under `target/p608` and `LX_THREADS`/`OMP_NUM_THREADS` set to 1 or 8. The XMP was generated with `bench/make_xmp.py` and the P6-07 `sharpen_params(1.0, 0.35, 0.5)` recipe. `export_compare --self-test` passed, followed by seven 1/8-worker decoded comparisons on the Nikon.
-- Ran `cargo run --manifest-path target/p608/probe/Cargo.toml --offline --release -- target/p608/icc1` with `LX_THREADS=1`, then ran the probe with `LX_THREADS=8` and `target/p608/icc8`. The scratch manifest points its binary at `../../../bench/p608_icc_probe.rs` and depends on `chrono` 0.4 with `std` and the local `../../../ports/lx-op-colorout`.
-- `C:/msys64/ucrt64/bin/python.exe bench/p608_icc_oracle.py C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/liblcms2-2.dll target/p608/icc8` produced the five full ICC comparisons. `C:/msys64/ucrt64/bin/python.exe bench/p608_corpus_metadata.py bench/work/export-oracle/dt target/p608/icc8/rec2020.icc` counted stored profiles. Adding `--exports target/p608/final8/lx --paired-only` counted complete and embedded-ICC matches for new pairs.
-- `C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/darktable-cli.exe <Nikon D750 original> <sharpen.xmp> <target/p608/dt-opencl/nikon-warm.jpg> --hq true --icc-type LIN_REC2020 --icc-intent RELATIVE_COLORIMETRIC --apply-custom-presets false --core --configdir <target/p608/dt-opencl/config> --cachedir <target/p608/dt-opencl/cache> --library :memory: --conf write_sidecar_files=never --conf opencl=TRUE --conf plugins/imageio/format/jpeg/quality=95 --conf plugins/imageio/format/jpeg/subsample=1 -d opencl -d perf` ran the OpenCL diagnostic. Input and output paths passed to the CLI used forward slashes. The source and sidecar hashes matched before and after.
-
-Builds used `CARGO_BUILD_JOBS=4`, `CARGO_TARGET_DIR` in the worktree, and compiler temporary paths under `target/p608/tmp`. One build collided with the running `export_compare.exe` in the worktree and Windows denied replacement. The executable finished and the build was retried. The tests and render runs used offscreen entry points. The first OpenCL invocation misparsed a mixed-separator Windows output path and created a nested directory in the worktree. That directory and its JPEG were moved into ignored `target/p608/first-opencl-output/`. The warm invocation used a forward-slash absolute path and wrote directly into `target/p608/dt-opencl/`.
+The JPEG OpenCL run used `--source d750.nef --format jpeg --mode none --opencl`. On the RTX 4090 the warmed pixelpipe took 0.574 s. The cold CLI run took 63.407 s. Its warmed JPEG had 4,137 decoded samples different from the darktable CPU JPEG, with a maximum absolute error of three 8-bit levels. Container metadata itself has no GPU implementation. The Part 1 built-in ICC generation medians were 3–92 µs in Rust release.
 
 ## Remaining
 
-- **Whole files and creation time.** ICC creation time and EXIF modification time are runtime values. Historical references require an oracle with a controlled clock for strict full-file equality. TIFF strip and IFD layout and PNG filtering, zlib output and chunk layout also differ from libtiff/libpng and Exiv2. The stored tree lacks all resized TIFF references and most full-size TIFF8/TIFF32 references. Ten full-file pairs were checked in this pass.
-- **EXIF parity.** The standard tag set is ported. Exact relocation and rewriting of maker notes, vendor-specific directories and unsupported source containers such as Canon CRW/CIFF are open. Catalogued location normalization and the complete Exiv2 tag and encoding rules remain to be ported.
-- **XMP and IPTC.** Existing LUMINEXIS XMP is generated from its own catalogue fields. The oracle includes Exiv2 packet serialization, source and sidecar merges, and the darktable history including module and blend parameter blobs. That export history is unavailable from the current native settings model. IPTC IIM import, database merge and per-container output are open. The stored corpus contains no separate Some or None references.
-- **Custom ICC.** Export preserves the original validated RGB profile bytes. Darktable opens and reserializes its profile handle. Arbitrary custom ICC tag and header reserialization has no differential oracle coverage in this pass.
-- **Highlight-bias bridge.** Removing `dtb_export_highlight_bias` requires a Rust Pentax/Fujifilm maker-note parser and a way to supply the override to the existing renderer at the same point before exposure commit. Existing production calls are unchanged.
-- **Performance gate.** Metadata serialization is CPU-only. The single Nikon OpenCL timing is diagnostic. A comparable end-to-end release corpus run using the reference Exiv2 build and identical timing boundaries is still needed to establish speed parity.
+- **XMP packet parity.** The native catalogue emits XMP fields and source basename, but has no Exiv2 source/sidecar merge or Adobe packet serializer. The app cannot supply the resolved darktable module and blend parameter bytes, history numbering, masks or module order from its native settings. The distinction is visible even with flag zero, which leaves source XMP in the CLI output.
+- **Maker notes and complete EXIF.** The Nikon D750 maker note shrinks from 145,420 source bytes to 31,590 in the CLI JPEG, and changes its Nikon header revision. The Z 6 II shrinks from 197,436 to 62,696 bytes. The Leica note is dropped. These cases require vendor-specific filtering, offset relocation and container support, including Canon CR3. Exact source and catalogue tag conversion also remains open.
+- **IPTC coverage.** The native code covers structurally valid IIM import from the supported TIFF and Photoshop JPEG representations. Exiv2's IPTC typing and canonicalization, other source containers, and catalogue and formula merges are open. The PNG compressed text stream still needs matching zlib output.
+- **ICC coverage.** The custom matrix-profile probe is exact. A fixture set for LUT profiles, unusual tag types and link structures is still needed to qualify every supported custom profile.
+- **TIFF and PNG layout.** Exiv2 writes TIFF IFD0 at offset 8 and relocates values and strips. The Rust TIFF encoder writes IFD0 after image strips and retains its default Predictor entry. Its strip byte-count tag can also use a different integer type. PNG IDAT still uses a different filtering and deflate implementation, and its metadata deflate can differ. Equal decoded pixels do not close these serialized layout differences.
+- **Highlight compensation.** The existing bridge rereads Pentax and Fujifilm maker notes to reproduce Exiv2 0.27 behavior and sets the bias before pipeline commit. A qualified Rust parser and native pipeline commit path are needed to remove that call without changing affected renders. This four-image corpus has neither camera family.
+- **Performance gate.** Equivalent release timing boundaries and a qualified native render against the best shipped OpenCL path are still needed. No speed threshold or pixel tolerance changed.

@@ -1,15 +1,16 @@
 use super::{
-    Format, JpegSubsampling, Metadata, Result, Settings, TiffCompression, TiffDepth,
-    check_cancelled,
+    Format, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings,
+    TiffCompression, TiffDepth, check_cancelled,
     exif::{Exif, Ifd},
+    iptc::Iptc,
 };
+use flate2::{Compression as ZlibLevel, write::ZlibEncoder};
 use lx_core::ImageF32;
 use lx_jpeg::{DctMethod, EncodeOptions, JfifHeader, Marker, encode_rgb};
 use std::{
-    borrow::Cow,
-    fmt::Write as _,
     fs::File,
     io::{BufWriter, Write},
+    path::Path,
     sync::atomic::AtomicBool,
 };
 use tiff::{
@@ -26,11 +27,20 @@ pub(super) fn write(
     icc: &[u8],
     settings: &Settings,
     metadata: &Metadata,
-    camera_exif: Option<Exif>,
+    source: &Path,
+    output: &Path,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let mut writer = BufWriter::new(file);
-    let xmp = metadata.xmp(settings);
+    let xmp = metadata.xmp(settings, source);
+    let (camera_exif, iptc) = if settings.metadata == MetadataMode::All {
+        (
+            Exif::from_source(source, settings, metadata, image.w, image.h),
+            Iptc::from_source(source),
+        )
+    } else {
+        (None, None)
+    };
     match settings.format {
         Format::Jpeg {
             quality,
@@ -70,7 +80,11 @@ pub(super) fn write(
                 rgb.extend(samples(row).map(u8_sample));
             }
             let jpeg = encode_rgb(&rgb, image.w as usize, image.h as usize, &options)?;
-            writer.write_all(&jpeg)?;
+            if let Some(iptc) = &iptc {
+                iptc.write_jpeg(&mut writer, &jpeg)?;
+            } else {
+                writer.write_all(&jpeg)?;
+            }
         }
         Format::Png { sixteen_bit } => {
             let mut info = png::Info::with_size(image.w, image.h);
@@ -80,27 +94,36 @@ pub(super) fn write(
             } else {
                 png::BitDepth::Eight
             };
-            info.icc_profile = Some(Cow::Borrowed(icc));
-            let camera_exif = camera_exif.map(|exif| exif.packet(true));
-            if camera_exif.is_none() {
-                info.exif_metadata = metadata.exif(settings.metadata).map(Cow::Owned);
+            let mut encoder = png::Encoder::with_info(&mut writer, info)?.write_header()?;
+            let exif = camera_exif
+                .map(|exif| exif.packet(false))
+                .or_else(|| metadata.exif(settings.metadata));
+            if let Some(exif) = exif {
+                encoder.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)?;
             }
-            let ppm = (f64::from(settings.ppi) / 0.0254).round() as u32;
-            info.pixel_dims = Some(png::PixelDimensions {
-                xppu: ppm,
-                yppu: ppm,
-                unit: png::Unit::Meter,
-            });
-            let mut encoder = png::Encoder::with_info(&mut writer, info)?;
-            if let Some(camera_exif) = camera_exif {
-                encoder
-                    .add_ztxt_chunk("Raw profile type exif".into(), png_exif_text(&camera_exif))?;
+            if let Some(iptc) = &iptc {
+                let mut packet =
+                    ZlibEncoder::new(b"Raw profile type iptc\0\0".to_vec(), ZlibLevel::best());
+                packet.write_all(iptc.png_text().as_bytes())?;
+                encoder.write_chunk(png::chunk::ChunkType(*b"zTXt"), &packet.finish()?)?;
             }
+            encoder.write_chunk(png::chunk::ChunkType(*b"iCCP"), &png_icc(icc)?)?;
             if let Some(xmp) = xmp {
-                encoder.add_itxt_chunk("XML:com.adobe.xmp".into(), xmp)?;
+                encoder.write_text_chunk(&png::text_metadata::ITXtChunk::new(
+                    "XML:com.adobe.xmp",
+                    xmp,
+                ))?;
             }
-            let mut png = encoder.write_header()?;
-            let mut stream = png.stream_writer()?;
+            let cicp = match settings.profile {
+                OutputProfile::Srgb => Some([1, 13, 0, 1]),
+                OutputProfile::Rec2020 => Some([9, 8, 0, 1]),
+                OutputProfile::DisplayP3 => Some([12, 13, 0, 1]),
+                _ => None,
+            };
+            if let Some(cicp) = cicp {
+                encoder.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp)?;
+            }
+            let mut stream = encoder.stream_writer_with_size(8192)?;
             let mut bytes = Vec::with_capacity(image.w as usize * if sixteen_bit { 6 } else { 3 });
             for row in image.data.chunks_exact(image.w as usize * 4) {
                 check_cancelled(cancelled)?;
@@ -113,7 +136,7 @@ pub(super) fn write(
                 stream.write_all(&bytes)?;
             }
             stream.finish()?;
-            png.finish()?;
+            encoder.finish()?;
         }
         Format::Tiff { depth, compression } => {
             let compression = match compression {
@@ -142,11 +165,31 @@ pub(super) fn write(
                 (None, None)
             };
             macro_rules! write_tiff {
-                ($color:ty, $convert:expr) => {{
+                ($color:ty, $convert:expr, $sample_size:expr) => {{
                     let mut tiff = encoder.new_image::<$color>(image.w, image.h)?;
+                    let strip_rows = (8192 / (u64::from(image.w) * 3 * $sample_size)).max(1) as u32;
+                    tiff.rows_per_strip(strip_rows)?;
                     let dir = tiff.encoder();
-                    dir.write_tag(Tag::IccProfile, icc)?;
-                    dir.write_tag(Tag::Orientation, 1u16)?;
+                    write_raw_tiff_tag(dir, Tag::IccProfile, Type::UNDEFINED, icc)?;
+                    dir.write_tag(Tag::NewSubfileType, 0u32)?;
+                    dir.write_tag(Tag::PlanarConfiguration, 1u16)?;
+                    if let Ok(width) = u16::try_from(image.w) {
+                        dir.write_tag(Tag::ImageWidth, width)?;
+                    }
+                    if let Ok(height) = u16::try_from(image.h) {
+                        dir.write_tag(Tag::ImageLength, height)?;
+                    }
+                    dir.write_tag(Tag::RowsPerStrip, strip_rows as u16)?;
+                    if settings.metadata == MetadataMode::All {
+                        dir.write_tag(Tag::Orientation, 1u16)?;
+                        let absolute = std::path::absolute(output)?;
+                        let name = absolute.to_string_lossy();
+                        #[cfg(windows)]
+                        let name = name.replace('\\', "/");
+                        let mut name = name.as_bytes().to_vec();
+                        name.push(0);
+                        write_raw_tiff_tag(dir, Tag::Unknown(269), Type::ASCII, &name)?;
+                    }
                     dir.write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch.to_u16())?;
                     dir.write_tag(
                         Tag::XResolution,
@@ -164,6 +207,15 @@ pub(super) fn write(
                     )?;
                     if let Some(xmp) = &xmp {
                         dir.write_tag(Tag::Unknown(700), xmp.as_bytes())?;
+                    }
+                    if let Some(iptc) = &iptc {
+                        // Exiv2 stores the IIM byte stream padded to a TIFF LONG boundary.
+                        write_raw_tiff_tag(
+                            dir,
+                            Tag::Unknown(33723),
+                            Type::LONG,
+                            &iptc.tiff_data(),
+                        )?;
                     }
                     if let Some(exif) = &camera_exif {
                         write_exif_ifd(dir, &exif.image, false)?;
@@ -188,9 +240,9 @@ pub(super) fn write(
                 }};
             }
             match depth {
-                TiffDepth::Eight => write_tiff!(colortype::RGB8, u8_sample),
-                TiffDepth::Sixteen => write_tiff!(colortype::RGB16, u16_sample),
-                TiffDepth::Float => write_tiff!(colortype::RGB32Float, |sample| sample),
+                TiffDepth::Eight => write_tiff!(colortype::RGB8, u8_sample, 1),
+                TiffDepth::Sixteen => write_tiff!(colortype::RGB16, u16_sample, 2),
+                TiffDepth::Float => write_tiff!(colortype::RGB32Float, |sample| sample, 4),
             }
         }
     }
@@ -198,18 +250,32 @@ pub(super) fn write(
     Ok(())
 }
 
-// The Windows oracle uses Exiv2 0.27.7 and stores EXIF in a legacy zTXt chunk.
-fn png_exif_text(exif: &[u8]) -> String {
-    let mut text = format!("\nexif\n{:8}", exif.len() + 6);
-    let bytes = b"Exif\0\0".iter().chain(exif);
-    for (index, byte) in bytes.enumerate() {
-        if index % 36 == 0 {
-            text.push('\n');
+fn png_icc(icc: &[u8]) -> Result<Vec<u8>> {
+    let description = lx_cms::Profile::from_bytes(icc)?.description_ascii()?;
+    // PNG keywords permit Latin-1 but exclude controls and repeated spaces.
+    let mut keyword = Vec::with_capacity(81);
+    for word in description.split(|byte| !matches!(byte, 33..=126 | 161..=255)) {
+        if word.is_empty() {
+            continue;
         }
-        let _ = write!(text, "{byte:02x}");
+        if !keyword.is_empty() && keyword.len() < 79 {
+            keyword.push(b' ');
+        }
+        keyword.extend(word.iter().take(79 - keyword.len()));
+        if keyword.len() == 79 {
+            break;
+        }
     }
-    text.push('\n');
-    text
+    if keyword.last() == Some(&b' ') {
+        keyword.pop();
+    }
+    if keyword.is_empty() {
+        keyword.extend_from_slice(b"icc");
+    }
+    keyword.extend_from_slice(&[0, 0]);
+    let mut compressed = ZlibEncoder::new(keyword, ZlibLevel::default());
+    compressed.write_all(icc)?;
+    Ok(compressed.finish()?)
 }
 
 fn write_exif_ifd<W: Write + std::io::Seek, K: TiffKind>(
@@ -227,6 +293,19 @@ fn write_exif_ifd<W: Write + std::io::Seek, K: TiffKind>(
             directory.extend([(Tag::from_u16_exhaustive(tag), entry)]);
         }
     }
+    encoder.extend_from(&directory);
+    Ok(())
+}
+
+fn write_raw_tiff_tag<W: Write + std::io::Seek, K: TiffKind>(
+    encoder: &mut DirectoryEncoder<'_, W, K>,
+    tag: Tag,
+    kind: Type,
+    bytes: &[u8],
+) -> Result<()> {
+    let entry = encoder.write_entry_bytes(kind, bytes)?;
+    let mut directory = Directory::empty();
+    directory.extend([(tag, entry)]);
     encoder.extend_from(&directory);
     Ok(())
 }

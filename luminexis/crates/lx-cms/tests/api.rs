@@ -1,6 +1,24 @@
 use lx_cms::{Error, Flags, Format, Intent, MAX_PROFILE_SIZE, Profile, Transform};
 
 #[test]
+fn rgb_serialization_preserves_the_source_creation_time() {
+    let mut bytes = Profile::srgb().rgb_bytes().unwrap();
+    let created = [0x07, 0xea, 0, 12, 0, 21, 0, 12, 0, 30, 0, 45];
+    bytes[24..36].copy_from_slice(&created);
+    let original_len = bytes.len();
+    bytes.extend_from_slice(b"trailing file bytes");
+    let profile = Profile::from_bytes(&bytes).unwrap();
+    let serialized = profile.serialize_rgb().unwrap();
+    assert_eq!(profile.rgb_bytes().unwrap(), bytes);
+    assert_eq!(serialized.len(), original_len);
+    assert_eq!(serialized[24..36], created);
+    assert!(matches!(
+        Profile::lab().serialize_rgb(),
+        Err(Error::InvalidProfile)
+    ));
+}
+
+#[test]
 fn capped_untrusted_profiles_and_buffer_lengths() {
     assert!(matches!(Profile::from_bytes(&[]), Err(Error::ProfileSize)));
     assert!(matches!(

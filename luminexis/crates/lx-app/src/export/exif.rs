@@ -67,26 +67,8 @@ impl Exif {
         w: u32,
         h: u32,
     ) -> Option<Self> {
-        let mut file = File::open(path).ok()?;
-        let end = file.metadata().ok()?.len();
-        let (base, end) = locate(&mut file, end)?;
-        let mut header = [0; 8];
-        read_at(&mut file, base, &mut header)?;
-        let order = match &header[..4] {
-            b"II\x2a\0" | b"IIRO" | b"IIRS" | b"IIU\0" => Order::Little,
-            b"MM\0\x2a" | b"MMOR" => Order::Big,
-            _ => return None,
-        };
-        if end - base < 8 {
-            return None;
-        }
-        let mut reader = Tiff {
-            file,
-            base,
-            end,
-            order,
-        };
-        let mut image = reader.ifd(order.u32(header[4..].try_into().ok()?), image_tag)?;
+        let (mut reader, root) = Tiff::open(path)?;
+        let mut image = reader.ifd(root, image_tag)?;
         let mut photo = reader.sub_ifd(&mut image, PHOTO, photo_tag);
         let mut gps = Ifd::new();
         if !settings.strip_gps {
@@ -264,7 +246,38 @@ struct Tiff {
     order: Order,
 }
 
+pub(super) fn iptc_tags(path: &Path) -> Option<Ifd> {
+    let (mut reader, root) = Tiff::open(path)?;
+    reader.ifd(root, |tag| matches!(tag, 33723 | 34377))
+}
+
 impl Tiff {
+    fn open(path: &Path) -> Option<(Self, u32)> {
+        let mut file = File::open(path).ok()?;
+        let end = file.metadata().ok()?.len();
+        let (base, end) = locate(&mut file, end)?;
+        if end - base < 8 {
+            return None;
+        }
+        let mut header = [0; 8];
+        read_at(&mut file, base, &mut header)?;
+        let order = match &header[..4] {
+            b"II\x2a\0" | b"IIRO" | b"IIRS" | b"IIU\0" => Order::Little,
+            b"MM\0\x2a" | b"MMOR" => Order::Big,
+            _ => return None,
+        };
+        let root = order.u32(header[4..].try_into().ok()?);
+        Some((
+            Self {
+                file,
+                base,
+                end,
+                order,
+            },
+            root,
+        ))
+    }
+
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Option<()> {
         let start = self.base + u64::from(offset);
         if start.checked_add(bytes.len() as u64)? > self.end {

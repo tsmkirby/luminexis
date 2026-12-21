@@ -16,15 +16,18 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let (source, xmp, name, flags) = match args.as_slice() {
         [source, xmp, name, flags @ ..]
-            if flags
-                .iter()
-                .all(|flag| flag == "--jpeg-only" || flag == "--metadata-all") =>
+            if flags.iter().all(|flag| {
+                flag == "--jpeg-only"
+                    || flag == "--metadata-all"
+                    || flag == "--metadata-matrix"
+                    || flag == "--tiff-only"
+            }) =>
         {
             (source, xmp, name, flags)
         }
         _ => {
             return Err(
-                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--jpeg-only] [--metadata-all]".into(),
+                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--jpeg-only | --tiff-only] [--metadata-all | --metadata-matrix]".into(),
             );
         }
     };
@@ -47,12 +50,34 @@ fn main() -> Result<()> {
         .then(|| lx_library::hash_file(&sidecar))
         .transpose()?;
     let jpeg_only = flags.iter().any(|flag| flag == "--jpeg-only");
+    let tiff_only = flags.iter().any(|flag| flag == "--tiff-only");
+    if tiff_only && jpeg_only {
+        return Err("Choose one format filter".into());
+    }
     let metadata = if flags.iter().any(|flag| flag == "--metadata-all") {
         MetadataMode::All
     } else {
         MetadataMode::None
     };
-    let result = render(source, Path::new(xmp), name, &root, jpeg_only, metadata);
+    let matrix = flags.iter().any(|flag| flag == "--metadata-matrix");
+    let modes: &[_] = if matrix {
+        &[
+            ("all", MetadataMode::All),
+            ("some", MetadataMode::CopyrightAndContact),
+            ("none", MetadataMode::None),
+        ]
+    } else {
+        &[("", metadata)]
+    };
+    let result = render(
+        source,
+        Path::new(xmp),
+        name,
+        &root,
+        jpeg_only,
+        tiff_only,
+        modes,
+    );
     assert_eq!(original, lx_library::hash_file(source)?);
     assert_eq!(
         original_sidecar,
@@ -70,7 +95,8 @@ fn render(
     name: &str,
     root: &Path,
     jpeg_only: bool,
-    metadata: MetadataMode,
+    tiff_only: bool,
+    modes: &[(&str, MetadataMode)],
 ) -> Result<()> {
     let paths = lx_app::default_paths();
     let scratch = tempfile::tempdir_in(root)?;
@@ -87,7 +113,7 @@ fn render(
     let mut settings = Settings {
         profile: OutputProfile::Rec2020,
         intent: Intent::Relative,
-        metadata,
+        strip_gps: modes.len() == 1 && Settings::default().strip_gps,
         filename: name.to_owned(),
         ..Settings::default()
     };
@@ -133,28 +159,37 @@ fn render(
         ("png8", Format::Png { sixteen_bit: false }),
         ("png16", Format::Png { sixteen_bit: true }),
     ] {
-        settings.destination = root.join("lx").join(label);
+        if tiff_only && !matches!(format, Format::Tiff { .. }) {
+            continue;
+        }
         settings.format = format;
-        let started = Instant::now();
-        let output = publish(
-            &frame,
-            &icc,
-            &settings,
-            &Metadata::default(),
-            source,
-            1,
-            &cancelled,
-        )?;
-        let encode = started.elapsed();
-        println!(
-            "{label} {:.3}s encode, {:.3}s render + encode, {}",
-            encode.as_secs_f64(),
-            (render_elapsed + encode).as_secs_f64(),
-            output.display()
-        );
+        for &(mode, metadata) in modes {
+            settings.destination = root.join("lx").join(mode).join(label);
+            settings.metadata = metadata;
+            let started = Instant::now();
+            let output = publish(
+                &frame,
+                &icc,
+                &settings,
+                &Metadata::default(),
+                source,
+                1,
+                &cancelled,
+            )?;
+            let encode = started.elapsed();
+            println!(
+                "{mode}/{label} {:.3}s encode, {:.3}s render + encode, {}",
+                encode.as_secs_f64(),
+                (render_elapsed + encode).as_secs_f64(),
+                output.display()
+            );
+        }
         if jpeg_only {
             return Ok(());
         }
+    }
+    if modes.len() > 1 {
+        return Ok(());
     }
     settings.size = Size::LongEdge(2048);
     settings.format = Format::Tiff {
