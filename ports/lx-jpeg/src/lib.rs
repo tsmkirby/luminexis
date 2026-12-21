@@ -9,6 +9,7 @@
 mod buffered;
 mod color;
 mod decoder;
+mod dimensions;
 mod encoder;
 mod huffman;
 mod idct;
@@ -26,7 +27,15 @@ mod upsample;
 use std::{error::Error as StdError, fmt};
 
 pub use buffered::BufferedDecoder;
+pub use dimensions::{
+    calc_jpeg_dimensions, calc_output_dimensions, core_output_dimensions, ComponentDimensions,
+    CoreOutputDimensions, JpegDimensions, OutputDimensions,
+};
+pub use encoder::coefficients::{
+    copy_critical_parameters, write_coefficients, CriticalComponent, CriticalParameters,
+};
 pub use encoder::lossless::{encode_lossless, LosslessSettings};
+pub use encoder::raw::RawEncoder;
 pub use encoder::scanlines::{JpegDestination, ScanlineEncoder, ScanlineEncoding};
 pub use encoder::transcode::{
     drop_jpeg, transform, CropMode, CropSpec, MarkerCopy, Transform, TransformOptions,
@@ -35,9 +44,10 @@ pub use encoder::{
     encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_raw, encode_raw_12,
     encode_rgb, encode_tables, quality_scale,
     scale_quantization_table, ArithmeticConditioning, EncodeOptions, HuffmanTable, HuffmanTables, JfifHeader, Marker,
-    Progression, RawEncodePlane, RestartInterval, Scan,
+    Progression, RawEncodePlane, RestartInterval, Scan, SentTables,
 };
-pub use pixels::{decode_raw, RawComponent, RawImage};
+pub use marker::{RestartAction, RestartMismatch, SavedMarker};
+pub use pixels::{decode_raw, RawComponent, RawDecoder, RawImage, RawImcu};
 pub use scanlines::{HorizontalCrop, ScanlineDecoder};
 pub use streaming::{ScanStatus, StreamingDecoder};
 

@@ -1,10 +1,12 @@
 //! In-memory JPEG compression. Algorithms follow libjpeg-turbo 3.2.1.
 mod arithmetic;
+pub(super) mod coefficients;
 mod fdct;
 mod huffman;
 pub(super) mod lossless;
 pub(super) mod transcode;
 mod progressive;
+pub(super) mod raw;
 pub(crate) mod samples;
 pub(super) mod scanlines;
 
@@ -152,6 +154,53 @@ pub struct HuffmanTables<'a> {
     pub selectors: Option<[[u8; 2]; 4]>,
 }
 
+/// Table emission state for a series of DCT images with shared tables.
+/// Each Huffman pair is ordered DC, AC. Clear a slot's sent flag after
+/// changing its configured table, and use a fresh state to discard generated
+/// Huffman codebooks.
+#[derive(Clone, Default)]
+pub struct SentTables {
+    pub quantization: [bool; 4],
+    pub huffman: [[bool; 2]; 4],
+    generated: [Option<huffman::Table>; 8],
+}
+
+impl SentTables {
+    pub fn suppress_all(&mut self, suppress: bool) {
+        self.quantization.fill(suppress);
+        self.huffman.fill([suppress; 2]);
+    }
+
+    /// Replace an optimized codebook with its configured codebook, marking
+    /// the slot for emission on the next use.
+    pub fn reset_huffman_slot(&mut self, slot: usize, ac: bool) -> Result<(), Error> {
+        let flags = self.huffman.get_mut(slot)
+            .ok_or_else(|| error(ErrorKind::MissingHuffmanTable { index: slot.try_into().unwrap_or(255) }))?;
+        flags[usize::from(ac)] = false;
+        self.generated[slot * 2 + usize::from(ac)] = None;
+        Ok(())
+    }
+
+    fn initial(abbreviated: bool) -> Self {
+        let mut state = Self::default();
+        state.suppress_all(abbreviated);
+        state
+    }
+
+    fn huffman_table(&self, configured: &HuffmanTables<'_>, index: usize) -> Result<huffman::Table, Error> {
+        match &self.generated[index] {
+            Some(table) => Ok(table.clone()),
+            None => huffman::Table::configured(configured, index),
+        }
+    }
+
+    fn emit_huffman(&mut self, output: &mut Stream, table: &huffman::Table, index: usize) {
+        if !std::mem::replace(&mut self.huffman[index / 2][index % 2], true) {
+            table.write(output, index);
+        }
+    }
+}
+
 impl HuffmanTables<'_> {
     /// Compress tightly packed 8-bit input with these Huffman settings.
     /// With `abbreviated`, reusable tables go in the companion tables stream.
@@ -159,7 +208,7 @@ impl HuffmanTables<'_> {
         &self, pixels: &[u8], width: usize, height: usize, input: ColorSpace,
         options: &EncodeOptions<'_>, abbreviated: bool,
     ) -> Result<Vec<u8>, Error> {
-        encode_dct(Source::Packed8(pixels), width, height, input, options, abbreviated, self)
+        encode_dct(Source::Packed8(pixels), width, height, input, options, &mut SentTables::initial(abbreviated), self)
     }
 
     /// Compress tightly packed 12-bit input with these Huffman settings.
@@ -167,27 +216,63 @@ impl HuffmanTables<'_> {
         &self, pixels: &[u16], width: usize, height: usize, input: ColorSpace,
         options: &EncodeOptions<'_>, abbreviated: bool,
     ) -> Result<Vec<u8>, Error> {
-        encode_dct(Source::Packed12(pixels), width, height, input, options, abbreviated, self)
+        encode_dct(Source::Packed12(pixels), width, height, input, options, &mut SentTables::initial(abbreviated), self)
+    }
+
+    /// Encode using per-slot sent flags and retain state on success.
+    pub fn encode_with_table_state(
+        &self, pixels: &[u8], width: usize, height: usize, input: ColorSpace,
+        options: &EncodeOptions<'_>, state: &mut SentTables,
+    ) -> Result<Vec<u8>, Error> {
+        let mut next = state.clone();
+        let jpeg = encode_dct(Source::Packed8(pixels), width, height, input, options, &mut next, self)?;
+        *state = next;
+        Ok(jpeg)
+    }
+
+    /// The 12-bit equivalent of [Self::encode_with_table_state].
+    pub fn encode_12_with_table_state(
+        &self, pixels: &[u16], width: usize, height: usize, input: ColorSpace,
+        options: &EncodeOptions<'_>, state: &mut SentTables,
+    ) -> Result<Vec<u8>, Error> {
+        let mut next = state.clone();
+        let jpeg = encode_dct(Source::Packed12(pixels), width, height, input, options, &mut next, self)?;
+        *state = next;
+        Ok(jpeg)
     }
 
     /// Emit the quantization and configured Huffman tables for abbreviated DCT streams.
     pub fn encode_tables(&self, options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+        self.encode_tables_with_state(options, &mut SentTables::default())
+    }
+
+    /// Emit only unsent table slots and mark each emitted slot as sent.
+    pub fn encode_tables_with_state(
+        &self, options: &EncodeOptions<'_>, state: &mut SentTables,
+    ) -> Result<Vec<u8>, Error> {
+        let mut next = state.clone();
         let mut output = Stream(vec![0xff, 0xd8]);
         for (index, table) in configured_quantization_tables(options).iter().enumerate() {
             if let Some(table) = table {
                 validate_quantization_table(table)?;
-                output.quantization_table(table, index);
+                if !std::mem::replace(&mut next.quantization[index], true) {
+                    output.quantization_table(table, index);
+                }
             }
         }
         if options.arithmetic.is_none() {
             for index in 0..8 {
                 let configured = if index % 2 == 0 { &self.dc } else { &self.ac };
-                if index < 4 || configured[index / 2].is_some() {
-                    huffman::Table::configured(self, index)?.write(&mut output, index);
+                if (index < 4 || configured[index / 2].is_some() || next.generated[index].is_some())
+                    && !next.huffman[index / 2][index % 2]
+                {
+                    let table = next.huffman_table(self, index)?;
+                    next.emit_huffman(&mut output, &table, index);
                 }
             }
         }
         output.0.extend_from_slice(&[0xff, 0xd9]);
+        *state = next;
         Ok(output.0)
     }
 }
@@ -296,7 +381,7 @@ pub fn encode_raw(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw8(planes), width, height, color, options, false, &HuffmanTables::default())
+    encode_dct(Source::Raw8(planes), width, height, color, options, &mut SentTables::default(), &HuffmanTables::default())
 }
 
 /// Encode downsampled 12-bit planes, with the layout of [encode_raw].
@@ -307,7 +392,7 @@ pub fn encode_raw_12(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw12(planes), width, height, color, options, false, &HuffmanTables::default())
+    encode_dct(Source::Raw12(planes), width, height, color, options, &mut SentTables::default(), &HuffmanTables::default())
 }
 
 enum Source<'a> {
@@ -323,7 +408,7 @@ fn encode_dct(
     height: usize,
     input: ColorSpace,
     options: &EncodeOptions<'_>,
-    abbreviated: bool,
+    state: &mut SentTables,
     huffman: &HuffmanTables<'_>,
 ) -> Result<Vec<u8>, Error> {
     let precision = match pixels {
@@ -439,7 +524,7 @@ fn encode_dct(
         },
         script,
         options,
-        abbreviated,
+        state,
         huffman,
     )
 }
@@ -456,7 +541,7 @@ fn write_dct(
     FrameParameters { dimensions, precision, color }: FrameParameters,
     script: &[Scan<'_>],
     options: &EncodeOptions<'_>,
-    abbreviated: bool,
+    state: &mut SentTables,
     huffman: &HuffmanTables<'_>,
 ) -> Result<Vec<u8>, Error> {
     let progressive = script[0].start != 0 || script[0].end != 63;
@@ -478,18 +563,19 @@ fn write_dct(
         (false, true) => 0xc2,
         (false, false) => 0xc0,
     };
-    output.frame(components, quant, dimensions, precision, sof, abbreviated);
+    output.frame(components, quant, dimensions, precision, sof, state);
     if let Some(conditioning) = options.arithmetic {
         arithmetic::write(&mut output, components, geometry, script, conditioning)?;
     } else if progressive {
-        progressive::write(&mut output, components, geometry, script, precision)?;
+        progressive::write(&mut output, components, geometry, script, precision, state)?;
     } else {
         #[cfg(feature = "stage-profile")]
         let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
         if precision == 12 {
-            let optimize = options.optimize_huffman || huffman::Table::uses_standard(huffman);
+            let optimize = options.optimize_huffman
+                || state.generated.iter().all(Option::is_none) && huffman::Table::uses_standard(huffman);
             huffman::sequential::<14>(
-                &mut output, components, geometry, script, optimize, huffman, abbreviated,
+                &mut output, components, geometry, script, optimize, huffman, state,
             )?;
         } else {
             huffman::sequential::<10>(
@@ -499,7 +585,7 @@ fn write_dct(
                 script,
                 options.optimize_huffman,
                 huffman,
-                abbreviated,
+                state,
             )?;
         }
     }
@@ -935,19 +1021,18 @@ impl Stream {
         [width, height]: [u16; 2],
         precision: u8,
         sof: u8,
-        abbreviated: bool,
+        state: &mut SentTables,
     ) {
-        let mut sent = [false; 4];
+        let mut visited = [false; 4];
         let mut wide = false;
         for component in components {
             let index = component.quant;
-            if sent[index] {
+            if std::mem::replace(&mut visited[index], true) {
                 continue;
             }
-            sent[index] = true;
             let table = quant[index].as_ref().unwrap();
             // The table's precision affects SOF even when the DQT is suppressed.
-            wide |= if abbreviated {
+            wide |= if std::mem::replace(&mut state.quantization[index], true) {
                 table.iter().any(|&q| q > 255)
             } else {
                 self.quantization_table(table, index)

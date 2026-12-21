@@ -8,6 +8,23 @@ use crate::{
     CoefficientImage, CoefficientPlane, DecodeOptions, Error, ErrorKind, PixelImage, Result,
 };
 
+pub(crate) fn validate_external_palette(
+    image: &CoefficientImage,
+    options: DecodeOptions,
+    entries: &[[u16; 3]],
+) -> Result<()> {
+    if image.lossless {
+        return Err(error(ErrorKind::UnsupportedQuantization));
+    }
+    let precision = dct_precision(image, options)?.bits;
+    let conversion = Conversion::new(image, options, precision)?;
+    if conversion.components != 3 {
+        return Err(error(ErrorKind::UnsupportedQuantization));
+    }
+    TwoPass::new(conversion.output, precision, Palette::External(entries))?;
+    Ok(())
+}
+
 pub(crate) fn render(
     image: &CoefficientImage,
     options: DecodeOptions,
@@ -102,13 +119,9 @@ impl Geometry {
     fn component_scale(&self, source: &CoefficientPlane) -> (usize, usize, usize) {
         let component_h = usize::from(source.horizontal_sampling);
         let component_v = usize::from(source.vertical_sampling);
-        let mut block_size = self.size;
-        while block_size < 8
-            && (self.max_h * self.size).is_multiple_of(component_h * block_size * 2)
-            && (self.max_v * self.size).is_multiple_of(component_v * block_size * 2)
-        {
-            block_size *= 2;
-        }
+        let block_size = crate::dimensions::component_block_size(
+            self.size, [self.max_h, self.max_v], [component_h, component_v],
+        );
         (
             block_size,
             component_h * block_size,
@@ -244,7 +257,7 @@ impl DctRaster {
                 samples: reconstruct(
                     source,
                     &s,
-                    x_offset / s.horizontal / s.block_size,
+                    [x_offset / s.horizontal / s.block_size, 0],
                     precision,
                     options,
                     smoothing.map(|state| &state.components[i]),
@@ -271,7 +284,7 @@ pub struct RawImage {
     pub components: Vec<RawComponent>,
 }
 
-/// One raw component, without the right and bottom padding of an iMCU row.
+/// One raw component plane. The parent image or group defines its padding.
 #[derive(Debug)]
 pub struct RawComponent {
     pub id: u8,
@@ -281,6 +294,99 @@ pub struct RawComponent {
     pub vertical_sampling: u8,
     pub samples_per_block: u8,
     pub samples: Vec<u16>,
+}
+
+/// One iMCU row of reconstructed samples. Planes include the full sample
+/// blocks at the right and bottom boundaries, excluding dummy blocks.
+#[derive(Debug)]
+pub struct RawImcu {
+    pub first_scanline: u32,
+    pub lines: u32,
+    pub components: Vec<RawComponent>,
+}
+
+/// Reads raw data one iMCU at a time. Entropy input is decoded when opened,
+/// while IDCT and sample allocation are performed per group.
+pub struct RawDecoder {
+    image: CoefficientImage,
+    options: DecodeOptions,
+    precision: crate::idct::Precision,
+    geometry: Geometry,
+    next_scanline: u32,
+}
+
+impl RawDecoder {
+    pub fn new(data: &[u8], options: DecodeOptions) -> Result<Self> {
+        if options.desired_colors.is_some() {
+            return Err(error(ErrorKind::UnsupportedQuantization));
+        }
+        let image = crate::decode_coefficients_with_limit(data, options.max_blocks)?;
+        let precision = dct_precision(&image, options)?;
+        let geometry = Geometry::new(&image, options)?;
+        let mut remaining = options.max_samples;
+        for component in &image.components {
+            let (size, _, _) = geometry.component_scale(component);
+            remaining = component.blocks_wide
+                .checked_mul(component.blocks_high)
+                .and_then(|count| count.checked_mul(size * size))
+                .and_then(|count| remaining.checked_sub(count))
+                .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+        }
+        Ok(Self { image, options, precision, geometry, next_scanline: 0 })
+    }
+
+    pub fn width(&self) -> u32 {
+        (u32::from(self.image.width) * self.geometry.size as u32).div_ceil(8)
+    }
+
+    pub fn height(&self) -> u32 {
+        (u32::from(self.image.height) * self.geometry.size as u32).div_ceil(8)
+    }
+
+    pub fn precision(&self) -> u8 {
+        self.precision.bits
+    }
+
+    pub fn next_scanline(&self) -> u32 {
+        self.next_scanline
+    }
+
+    pub fn lines_per_imcu(&self) -> u32 {
+        (self.geometry.max_v * self.geometry.size) as u32
+    }
+
+    /// Reconstruct the next iMCU group, or return `None` at the end of the
+    /// image. The cursor advances only after all planes are available.
+    pub fn read_imcu(&mut self) -> Result<Option<RawImcu>> {
+        if self.next_scanline >= self.height() {
+            return Ok(None);
+        }
+        let lines = self.lines_per_imcu();
+        let group = (self.next_scanline / lines) as usize;
+        let mut components = Vec::with_capacity(self.image.components.len());
+        for source in &self.image.components {
+            let (block_size, _, _) = self.geometry.component_scale(source);
+            let group_blocks = usize::from(source.vertical_sampling);
+            let first_row = group * group_blocks;
+            let width = source.blocks_wide * block_size;
+            let height = (source.blocks_high - first_row).min(group_blocks) * block_size;
+            let sampling = Sampling {
+                block_size, width, height, full_width: width, horizontal: 1, vertical: 1,
+            };
+            components.push(RawComponent {
+                id: source.id,
+                width: width as u32,
+                height: height as u32,
+                horizontal_sampling: source.horizontal_sampling,
+                vertical_sampling: source.vertical_sampling,
+                samples_per_block: block_size as u8,
+                samples: reconstruct(source, &sampling, [0, first_row], self.precision, self.options, None)?,
+            });
+        }
+        let first_scanline = self.next_scanline;
+        self.next_scanline += lines;
+        Ok(Some(RawImcu { first_scanline, lines, components }))
+    }
 }
 
 /// Decodes DCT components at their native sampling ratios. Scale, precision,
@@ -336,7 +442,7 @@ pub(crate) fn decode_raw_layout(
             horizontal_sampling: source.horizontal_sampling,
             vertical_sampling: source.vertical_sampling,
             samples_per_block: block_size as u8,
-            samples: reconstruct(source, &sampling, 0, precision, options, None)?,
+            samples: reconstruct(source, &sampling, [0, 0], precision, options, None)?,
         });
     }
     Ok(RawImage {
@@ -507,7 +613,7 @@ fn convert_row(
 fn reconstruct(
     plane: &CoefficientPlane,
     sampling: &Sampling,
-    first_block: usize,
+    [first_block, first_row]: [usize; 2],
     precision: crate::idct::Precision,
     options: DecodeOptions,
     smoothing: Option<&Component>,
@@ -531,13 +637,13 @@ fn reconstruct(
     let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
     let inverse = crate::idct::Inverse::new(table, precision, options);
     for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide)
-        .take(height.div_ceil(block_size)).enumerate() {
+        .skip(first_row).take(height.div_ceil(block_size)).enumerate() {
         let blocks = &row[first_block..first_block + width.div_ceil(block_size)];
         let y = by * block_size;
         for (bx, block) in blocks.iter().enumerate() {
             let smoothed;
             let block = if let Some(state) = smoothing {
-                smoothed = state.block(plane, first_block + bx, by, first_block);
+                smoothed = state.block(plane, first_block + bx, first_row + by, first_block);
                 &smoothed
             } else {
                 block

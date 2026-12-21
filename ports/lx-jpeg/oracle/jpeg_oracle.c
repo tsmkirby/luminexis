@@ -544,7 +544,7 @@ prefix_done:
         reveal_input_byte(cinfo);
 }
 
-static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int force12)
+static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int force12, int imcu)
 {
     cinfo->dct_method = (J_DCT_METHOD)atoi(args[0]);
     cinfo->scale_num = atoi(args[1]);
@@ -582,6 +582,30 @@ static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int forc
         word(out, component->h_samp_factor);
         word(out, component->v_samp_factor);
         word(out, component->DCT_h_scaled_size);
+    }
+    if (imcu) {
+        JDIMENSION lines = cinfo->max_v_samp_factor * cinfo->min_DCT_v_scaled_size;
+        for (JDIMENSION group = 0; cinfo->output_scanline < cinfo->output_height; group++) {
+            word(out, cinfo->output_scanline);
+            JDIMENSION consumed = cinfo->data_precision <= 8 ?
+                jpeg_read_raw_data(cinfo, planes8, lines) : jpeg12_read_raw_data(cinfo, planes12, lines);
+            word(out, consumed);
+            for (int c = 0; c < cinfo->num_components; c++) {
+                const jpeg_component_info *component = &cinfo->comp_info[c];
+                JDIMENSION width = component->width_in_blocks * component->DCT_h_scaled_size;
+                JDIMENSION total = component->height_in_blocks * component->DCT_v_scaled_size;
+                JDIMENSION rows = total - group * rows_per_group[c];
+                if (rows > rows_per_group[c])
+                    rows = rows_per_group[c];
+                word(out, width);
+                word(out, rows);
+                for (JDIMENSION y = 0; y < rows; y++)
+                    for (JDIMENSION x = 0; x < width; x++)
+                        word(out, cinfo->data_precision <= 8 ? planes8[c][y][x] : planes12[c][y][x]);
+            }
+        }
+        jpeg_finish_decompress(cinfo);
+        return;
     }
     long long offsets[MAX_COMPONENTS];
     long long next = _ftelli64(out);
@@ -644,7 +668,7 @@ static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int t
     if (dump_coefficients)
         coefficients(&cinfo, out);
     else if (raw)
-        raw_samples(&cinfo, out, args, raw == 12);
+        raw_samples(&cinfo, out, args, raw % 100 == 12, raw >= 100);
     else
         pixels(&cinfo, out, args, trace, force12, dither, colors, two_pass, external, region, scan, prefix != 0);
     jpeg_destroy_decompress(&cinfo);
@@ -1055,8 +1079,431 @@ static int encode_file(char **args, int profile, const char *action)
     return status;
 }
 
+static void emit_blob(FILE *out, const unsigned char *data, unsigned long length)
+{
+    for (int i = 0; i < 4; i++)
+        fputc((length >> (i * 8)) & 255, out);
+    fwrite(data, 1, length, out);
+}
+
+static int table_state(char **args)
+{
+    FILE *out = fopen(args[0], "wb");
+    if (!out)
+        return 2;
+    int precision = atoi(args[1]);
+    int optimized = atoi(args[2]);
+    struct jpeg_compress_struct encoder;
+    struct jpeg_decompress_struct decoder;
+    struct jpeg_error_mgr encoder_errors, decoder_errors;
+    encoder.err = jpeg_std_error(&encoder_errors);
+    decoder.err = jpeg_std_error(&decoder_errors);
+    jpeg_create_compress(&encoder);
+    jpeg_create_decompress(&decoder);
+    encoder.image_width = 19;
+    encoder.image_height = 17;
+    encoder.in_color_space = JCS_RGB;
+    encoder.input_components = 3;
+    jpeg_set_defaults(&encoder);
+    encoder.data_precision = precision;
+    encoder.optimize_coding = optimized;
+    if (optimized == 2)
+        jpeg_simple_progression(&encoder);
+    unsigned char *data = NULL;
+    unsigned long size = 0;
+    for (int pass = 0; pass < 5; pass++) {
+        data = NULL;
+        size = 0;
+        if (pass == 3) {
+            size = 4096;
+            data = malloc(size);
+            if (!data)
+                return 2;
+        }
+        jpeg_mem_dest(&encoder, &data, &size);
+        if (pass == 0 || pass == 1) {
+            jpeg_write_tables(&encoder);
+            emit_blob(out, data, size);
+            jpeg_mem_src(&decoder, data, size);
+            if (jpeg_read_header(&decoder, FALSE) != JPEG_HEADER_TABLES_ONLY)
+                return 2;
+            if (pass == 0) {
+                jpeg_suppress_tables(&encoder, TRUE);
+                encoder.quant_tbl_ptrs[1]->sent_table = FALSE;
+                encoder.ac_huff_tbl_ptrs[0]->sent_table = FALSE;
+            }
+        } else {
+            if (pass == 2) {
+                encoder.quant_tbl_ptrs[0]->sent_table = FALSE;
+                encoder.dc_huff_tbl_ptrs[1]->sent_table = FALSE;
+            }
+            if (pass == 3) {
+                jpeg_start_compress(&encoder, FALSE);
+                jpeg_abort_compress(&encoder);
+                free(data);
+                continue;
+            }
+            if (pass == 4)
+                jpeg_suppress_tables(&encoder, FALSE);
+            jpeg_start_compress(&encoder, FALSE);
+            while (encoder.next_scanline < encoder.image_height) {
+                JSAMPLE bytes[57];
+                J12SAMPLE words[57];
+                for (int x = 0; x < 57; x++) {
+                    unsigned int sample = x * 53 + encoder.next_scanline * 193 + x * encoder.next_scanline;
+                    bytes[x] = sample & 255;
+                    words[x] = sample & 4095;
+                }
+                if (precision == 8) {
+                    JSAMPROW row = bytes;
+                    jpeg_write_scanlines(&encoder, &row, 1);
+                } else {
+                    J12SAMPROW row = words;
+                    jpeg12_write_scanlines(&encoder, &row, 1);
+                }
+            }
+            jpeg_finish_compress(&encoder);
+            emit_blob(out, data, size);
+            jpeg_mem_src(&decoder, data, size);
+            jpeg_read_header(&decoder, TRUE);
+            jpeg_start_decompress(&decoder);
+            while (decoder.output_scanline < decoder.output_height) {
+                if (precision == 8) {
+                    JSAMPLE row[57];
+                    JSAMPROW ptr = row;
+                    jpeg_read_scanlines(&decoder, &ptr, 1);
+                    for (int x = 0; x < 57; x++)
+                        word(out, row[x]);
+                } else {
+                    J12SAMPLE row[57];
+                    J12SAMPROW ptr = row;
+                    jpeg12_read_scanlines(&decoder, &ptr, 1);
+                    for (int x = 0; x < 57; x++)
+                        word(out, row[x]);
+                }
+            }
+            if (pass == 2)
+                jpeg_abort_decompress(&decoder);
+            else
+                jpeg_finish_decompress(&decoder);
+        }
+        free(data);
+    }
+    jpeg_destroy_decompress(&decoder);
+    jpeg_destroy_compress(&encoder);
+    return fclose(out) != 0;
+}
+
+struct hook_context {
+    FILE *out;
+    int restart_action;
+};
+
+static int source_byte(j_decompress_ptr cinfo)
+{
+    if (cinfo->src->bytes_in_buffer == 0 && !(*cinfo->src->fill_input_buffer)(cinfo))
+        ERREXIT(cinfo, JERR_CANT_SUSPEND);
+    cinfo->src->bytes_in_buffer--;
+    return *cinfo->src->next_input_byte++;
+}
+
+static boolean inspect_marker(j_decompress_ptr cinfo)
+{
+    struct hook_context *context = cinfo->client_data;
+    int length = source_byte(cinfo) << 8;
+    length += source_byte(cinfo) - 2;
+    word(context->out, cinfo->unread_marker);
+    word(context->out, length);
+    while (length-- > 0)
+        word(context->out, source_byte(cinfo));
+    return TRUE;
+}
+
+static boolean inspect_restart(j_decompress_ptr cinfo, int desired)
+{
+    struct hook_context *context = cinfo->client_data;
+    if (context->restart_action == 3) {
+        for (;;) {
+            int marker = cinfo->unread_marker;
+            word(context->out, marker);
+            word(context->out, desired);
+            if (marker == JPEG_RST0 + desired) {
+                cinfo->unread_marker = 0;
+                return TRUE;
+            }
+            if (marker < JPEG_RST0 || marker >= JPEG_RST0 + 8)
+                return TRUE;
+            do {
+                while (source_byte(cinfo) != 0xff) {}
+                do {
+                    marker = source_byte(cinfo);
+                } while (marker == 0xff);
+            } while (marker == 0);
+            cinfo->unread_marker = marker;
+        }
+    }
+    word(context->out, cinfo->unread_marker);
+    word(context->out, desired);
+    if (context->restart_action == 1)
+        cinfo->unread_marker = 0;
+    else if (context->restart_action == 0)
+        return jpeg_resync_to_restart(cinfo, desired);
+    return TRUE;
+}
+
+static void quiet_message(j_common_ptr cinfo, int level)
+{
+    (void)cinfo;
+    (void)level;
+}
+
+static int decoder_hooks(char **args)
+{
+    FILE *in = fopen(args[0], "rb");
+    FILE *out = fopen(args[1], "wb");
+    if (!in || !out)
+        return 2;
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr errors;
+    struct hook_context context = { out, atoi(args[2]) };
+    cinfo.err = jpeg_std_error(&errors);
+    cinfo.err->emit_message = quiet_message;
+    jpeg_create_decompress(&cinfo);
+    cinfo.client_data = &context;
+    jpeg_stdio_src(&cinfo, in);
+    cinfo.src->resync_to_restart = inspect_restart;
+    jpeg_save_markers(&cinfo, JPEG_APP0, 1);
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 3);
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 14, 1);
+    jpeg_save_markers(&cinfo, JPEG_COM, 65535);
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 8);
+    jpeg_set_marker_processor(&cinfo, JPEG_APP0 + 1, inspect_marker);
+    if (atoi(args[3]))
+        jpeg_set_marker_processor(&cinfo, JPEG_APP0 + 14, inspect_marker);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.buffered_image = TRUE;
+    jpeg_start_decompress(&cinfo);
+    while (jpeg_consume_input(&cinfo) != JPEG_REACHED_EOI) {}
+    jpeg_start_output(&cinfo, cinfo.input_scan_number);
+    word(out, 0xffff);
+    for (jpeg_saved_marker_ptr marker = cinfo.marker_list; marker; marker = marker->next) {
+        word(out, marker->marker);
+        word(out, marker->original_length);
+        word(out, marker->data_length);
+        for (unsigned int i = 0; i < marker->data_length; i++)
+            word(out, marker->data[i]);
+    }
+    word(out, 0xffff);
+    size_t stride = (size_t)cinfo.output_width * cinfo.output_components;
+    void *row = malloc(stride * sizeof(J12SAMPLE));
+    if (!row)
+        return 2;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        if (cinfo.data_precision <= 8) {
+            JSAMPROW samples = row;
+            jpeg_read_scanlines(&cinfo, &samples, 1);
+            for (size_t x = 0; x < stride; x++)
+                word(out, samples[x]);
+        } else {
+            J12SAMPROW samples = row;
+            jpeg12_read_scanlines(&cinfo, &samples, 1);
+            for (size_t x = 0; x < stride; x++)
+                word(out, samples[x]);
+        }
+    }
+    jpeg_finish_output(&cinfo);
+    jpeg_finish_decompress(&cinfo);
+    free(row);
+    jpeg_destroy_decompress(&cinfo);
+    fclose(in);
+    return fclose(out) != 0;
+}
+
+static int write_coefficients(char **args)
+{
+    FILE *in = fopen(args[0], "rb");
+    FILE *out = fopen(args[1], "wb");
+    if (!in || !out)
+        return 2;
+    struct jpeg_decompress_struct input;
+    struct jpeg_compress_struct output;
+    struct jpeg_error_mgr input_errors, output_errors;
+    input.err = jpeg_std_error(&input_errors);
+    output.err = jpeg_std_error(&output_errors);
+    jpeg_create_decompress(&input);
+    jpeg_create_compress(&output);
+    jpeg_stdio_src(&input, in);
+    jpeg_stdio_dest(&output, out);
+    jpeg_read_header(&input, TRUE);
+    jvirt_barray_ptr *arrays = jpeg_read_coefficients(&input);
+    jpeg_copy_critical_parameters(&input, &output);
+    output.optimize_coding = atoi(args[2]);
+    output.arith_code = atoi(args[3]);
+    output.restart_in_rows = atoi(args[4]);
+    if (atoi(args[5]))
+        jpeg_simple_progression(&output);
+    if (atoi(args[6])) {
+        for (int c = 0; c < input.num_components; c++) {
+            jpeg_component_info *component = &input.comp_info[c];
+            for (JDIMENSION y = 0; y < component->height_in_blocks; y++) {
+                JBLOCKARRAY row = (*input.mem->access_virt_barray)(
+                    (j_common_ptr)&input, arrays[c], y, 1, TRUE);
+                for (JDIMENSION x = 0; x < component->width_in_blocks; x++) {
+                    memset(row[0][x], 0, sizeof(JBLOCK));
+                    row[0][x][0] = (int)((x * 13 + y * 17 + c * 11) % 101) - 50;
+                    row[0][x][1] = (int)((x * 5 + y * 7 + c * 3) % 31) - 15;
+                    row[0][x][63] = (int)((x * 7 + y * 5 + c * 13) % 17) - 8;
+                }
+            }
+        }
+    }
+    jpeg_write_coefficients(&output, arrays);
+    jpeg_write_marker(&output, JPEG_COM, (const JOCTET *)"coefficient oracle", 18);
+    jpeg_finish_compress(&output);
+    jpeg_finish_decompress(&input);
+    jpeg_destroy_compress(&output);
+    jpeg_destroy_decompress(&input);
+    fclose(in);
+    return fclose(out) != 0;
+}
+
+static int replace_palette(char **args)
+{
+    FILE *in = fopen(args[0], "rb");
+    FILE *out = fopen(args[1], "wb");
+    if (!in || !out)
+        return 2;
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr errors;
+    cinfo.err = jpeg_std_error(&errors);
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, in);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.buffered_image = TRUE;
+    cinfo.quantize_colors = TRUE;
+    cinfo.enable_external_quant = TRUE;
+    cinfo.dither_mode = atoi(args[2]);
+    jpeg_start_decompress(&cinfo);
+    while (jpeg_consume_input(&cinfo) != JPEG_REACHED_EOI) {}
+    void *row = malloc(cinfo.output_width * sizeof(J12SAMPLE));
+    if (!row)
+        return 2;
+    for (int i = 0; i < 3; i++) {
+        const int colors = i == 1 ? 61 : (i == 2 ? 17 : 37);
+        set_external_palette(&cinfo, colors);
+        /* Reorder entries to verify that the old inverse map is discarded. */
+        for (int c = 0; c < 3; c++)
+            for (int x = 0; x < colors / 2; x++) {
+                int opposite = colors - x - 1;
+                if (i != 1)
+                    continue;
+                if (cinfo.data_precision <= 8) {
+                    JSAMPROW samples = cinfo.colormap[c];
+                    JSAMPLE temp = samples[x];
+                    samples[x] = samples[opposite];
+                    samples[opposite] = temp;
+                } else {
+                    J12SAMPROW samples = ((J12SAMPARRAY)cinfo.colormap)[c];
+                    J12SAMPLE temp = samples[x];
+                    samples[x] = samples[opposite];
+                    samples[opposite] = temp;
+                }
+            }
+        jpeg_new_colormap(&cinfo);
+        jpeg_start_output(&cinfo, cinfo.input_scan_number);
+        word(out, cinfo.actual_number_of_colors);
+        for (int c = 0; c < 3; c++)
+            for (int x = 0; x < colors; x++)
+                word(out, cinfo.data_precision <= 8 ? cinfo.colormap[c][x] :
+                     ((J12SAMPARRAY)cinfo.colormap)[c][x]);
+        while (cinfo.output_scanline < cinfo.output_height) {
+            if (cinfo.data_precision <= 8) {
+                JSAMPROW samples = row;
+                jpeg_read_scanlines(&cinfo, &samples, 1);
+                for (JDIMENSION x = 0; x < cinfo.output_width; x++)
+                    word(out, samples[x]);
+            } else {
+                J12SAMPROW samples = row;
+                jpeg12_read_scanlines(&cinfo, &samples, 1);
+                for (JDIMENSION x = 0; x < cinfo.output_width; x++)
+                    word(out, samples[x]);
+            }
+        }
+        jpeg_finish_output(&cinfo);
+    }
+    jpeg_finish_decompress(&cinfo);
+    free(row);
+    jpeg_destroy_decompress(&cinfo);
+    fclose(in);
+    return fclose(out) != 0;
+}
+
+static int dimensions(char **args)
+{
+    if (!strcmp(args[0], "compress")) {
+        struct jpeg_compress_struct cinfo;
+        struct jpeg_error_mgr errors;
+        cinfo.err = jpeg_std_error(&errors);
+        jpeg_create_compress(&cinfo);
+        cinfo.image_width = strtoul(args[1], NULL, 10);
+        cinfo.image_height = strtoul(args[2], NULL, 10);
+        cinfo.input_components = 1;
+        cinfo.in_color_space = JCS_GRAYSCALE;
+        jpeg_set_defaults(&cinfo);
+        if (atoi(args[3]))
+            jpeg_enable_lossless(&cinfo, 1, 0);
+        jpeg_calc_jpeg_dimensions(&cinfo);
+        printf("%u %u %d %d\n", cinfo.jpeg_width, cinfo.jpeg_height,
+               cinfo.min_DCT_h_scaled_size, cinfo.min_DCT_v_scaled_size);
+        jpeg_destroy_compress(&cinfo);
+        return 0;
+    }
+    struct jpeg_decompress_struct cinfo;
+    struct jpeg_error_mgr errors;
+    FILE *in = fopen(args[1], "rb");
+    if (!in)
+        return 2;
+    cinfo.err = jpeg_std_error(&errors);
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, in);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.scale_num = strtoul(args[2], NULL, 10);
+    cinfo.scale_denom = strtoul(args[3], NULL, 10);
+    if (!strcmp(args[0], "core")) {
+        jpeg_core_output_dimensions(&cinfo);
+    } else {
+        if (atoi(args[4]) >= 0)
+            cinfo.out_color_space = (J_COLOR_SPACE)atoi(args[4]);
+        cinfo.do_fancy_upsampling = atoi(args[5]);
+        cinfo.quantize_colors = atoi(args[6]);
+        jpeg_calc_output_dimensions(&cinfo);
+        printf("%d %d %d\n", cinfo.out_color_components, cinfo.output_components,
+               cinfo.rec_outbuf_height);
+    }
+    printf("%u %u %d %d\n", cinfo.output_width, cinfo.output_height,
+           cinfo.min_DCT_h_scaled_size, cinfo.min_DCT_v_scaled_size);
+    for (int i = 0; i < cinfo.num_components; i++) {
+        const jpeg_component_info *c = &cinfo.comp_info[i];
+        printf("%d %d %u %u\n", c->DCT_h_scaled_size, c->DCT_v_scaled_size,
+               c->downsampled_width, c->downsampled_height);
+    }
+    jpeg_destroy_decompress(&cinfo);
+    fclose(in);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "table-state"))
+        return table_state(argv + 2);
+    if (argc == 6 && !strcmp(argv[1], "decoder-hooks"))
+        return decoder_hooks(argv + 2);
+    if (argc == 9 && !strcmp(argv[1], "write-coefficients"))
+        return write_coefficients(argv + 2);
+    if (argc == 5 && !strcmp(argv[1], "replace-palette"))
+        return replace_palette(argv + 2);
+    if ((argc == 6 || argc == 9) && !strcmp(argv[1], "dimensions"))
+        return dimensions(argv + 2);
     const int profile = getenv("LX_JPEG_PROFILE") != NULL;
     if (argc == 18 && (!strcmp(argv[1], "encode") || !strcmp(argv[1], "tables") ||
                        !strcmp(argv[1], "abbreviated")))
@@ -1084,7 +1531,9 @@ int main(int argc, char **argv)
         colors = abs(colors);
     }
     int raw = argc == 7 && !strcmp(argv[1], "raw") ? 8 :
-              argc == 7 && !strcmp(argv[1], "raw12") ? 12 : 0;
+              argc == 7 && !strcmp(argv[1], "raw12") ? 12 :
+              argc == 7 && !strcmp(argv[1], "raw-imcu") ? 108 :
+              argc == 7 && !strcmp(argv[1], "raw-imcu12") ? 112 : 0;
     int gen = argc == 17 && !strcmp(argv[1], "gen");
     if (!coeff && !pix && !gen && !region && scan == 0 && !raw) {
         fprintf(stderr,

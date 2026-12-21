@@ -171,7 +171,7 @@ def raw_source(width, height, sampling, precision):
 def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                quality=83, baseline=1, sampling="-", restart=0, optimize=0, dct=0,
                custom_scale=-1, icc_size=0, repeats=1, smoothing=0, pattern="noise",
-               source_path=None, output_dir=ENCODE, rust=RUST, action="encode", scanlines=False):
+               source_path=None, output_dir=ENCODE, rust=RUST, action="encode", scanlines=False, raw_imcu=False):
     precision = 12 if 20 <= optimize <= 35 or 60 <= optimize <= 75 or 100 <= optimize <= 115 else optimize // 1000 if optimize >= 1000 else 8
     raw = source_path or (
         raw_source(width, height, sampling, precision) if 40 <= optimize < 76 else
@@ -180,7 +180,7 @@ def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                restart, optimize, dct, custom_scale, icc_size, repeats, smoothing)
     dll_output, rust_output = (output_dir / name for name in ("dll.jpg", "rust.jpg"))
     oracle = invoke(ORACLE, action, raw, dll_output, *options, env=env)
-    rust_action = (("scanlines",) if scanlines else ()) + (() if action == "encode" else (action,))
+    rust_action = (("scanlines",) if scanlines else ("raw-imcu",) if raw_imcu else ()) + (() if action == "encode" else (action,))
     port = invoke(rust, *rust_action, raw, rust_output, *options)
     expected, actual = dll_output.read_bytes(), rust_output.read_bytes()
     if actual != expected:
@@ -226,6 +226,7 @@ def main():
     parser.add_argument("--bench", type=int, default=0, metavar="REPEATS")
     parser.add_argument("--dll-sse2", action="store_true", help="force the SSE2 DLL dispatch")
     parser.add_argument("--abbreviated", action="store_true", help="run the tables-only and abbreviated image matrix")
+    parser.add_argument("--raw-imcu", action="store_true", help="submit each raw input in iMCU rows")
     parser.add_argument("--raw-input", action="store_true", help="run the raw component compression matrix")
     parser.add_argument("--sequential-scans", action="store_true", help="run the sequential scan script matrix")
     parser.add_argument("--lossy12", action="store_true", help="run the 12-bit lossy matrix")
@@ -302,14 +303,14 @@ def main():
                 (-1, 25, 250), (0, 1, 2, 3, 4, 5, 7, 10, 11, 14),
             )
         )
-    elif args.raw_input:
+    elif args.raw_input or args.raw_imcu:
         cases = raw_matrix()
     elif args.sequential_scans:
         cases = sequential_matrix()
     elif args.lossy12:
         cases = lossy12_matrix()
     for case in cases:
-        comparison(env, **case)
+        comparison(env, raw_imcu=args.raw_imcu, **case)
         count += 1
     print(f"{count} byte-identical encoder cases")
 

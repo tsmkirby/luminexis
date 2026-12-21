@@ -45,6 +45,22 @@ enum Operation {
     Rgb565 { input: Encoded, dither: bool },
 }
 
+pub(crate) fn encoded_color(image: &CoefficientImage) -> ColorSpace {
+    match image.components.as_slice() {
+        [_] => ColorSpace::Gray,
+        [_, _, _] if image.saw_jfif => ColorSpace::YCbCr,
+        [_, _, _] if image.adobe_transform == Some(0) => ColorSpace::Rgb,
+        [r, g, b] if image.adobe_transform.is_none() && [r.id, g.id, b.id] == *b"RGB" => {
+            ColorSpace::Rgb
+        }
+        [_, _, _] if image.lossless && image.adobe_transform.is_none() => ColorSpace::Rgb,
+        [_, _, _] => ColorSpace::YCbCr,
+        [_, _, _, _] if image.adobe_transform.unwrap_or(0) == 0 => ColorSpace::Cmyk,
+        [_, _, _, _] => ColorSpace::Ycck,
+        _ => ColorSpace::Unknown,
+    }
+}
+
 impl Conversion {
     pub(crate) fn new(
         image: &CoefficientImage,
@@ -52,17 +68,12 @@ impl Conversion {
         precision: u8,
     ) -> Result<Self> {
         use Encoded as In;
-        let encoded = match image.components.as_slice() {
-            [_] => In::Gray,
-            [_, _, _] if image.saw_jfif => In::YCbCr,
-            [_, _, _] if image.adobe_transform == Some(0) => In::Rgb,
-            [r, g, b] if image.adobe_transform.is_none() && [r.id, g.id, b.id] == *b"RGB" => {
-                In::Rgb
-            }
-            [_, _, _] if image.lossless && image.adobe_transform.is_none() => In::Rgb,
-            [_, _, _] => In::YCbCr,
-            [_, _, _, _] if image.adobe_transform.unwrap_or(0) == 0 => In::Cmyk,
-            [_, _, _, _] => In::Ycck,
+        let encoded = match encoded_color(image) {
+            ColorSpace::Gray => In::Gray,
+            ColorSpace::Rgb => In::Rgb,
+            ColorSpace::YCbCr => In::YCbCr,
+            ColorSpace::Cmyk => In::Cmyk,
+            ColorSpace::Ycck => In::Ycck,
             _ => In::Unknown,
         };
         Self::configure(encoded, image.components.len(), image.lossless, options, precision)
@@ -308,7 +319,7 @@ impl ColorSpace {
         Some((order, channels))
     }
 
-    fn rgb_layout(self) -> Option<([usize; 4], usize)> {
+    pub(crate) fn rgb_layout(self) -> Option<([usize; 4], usize)> {
         Some(match self {
             Self::Rgb | Self::ExtRgb => ([0, 1, 2, 3], 3),
             Self::Bgr => ([2, 1, 0, 3], 3),

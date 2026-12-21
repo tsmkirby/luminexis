@@ -4,7 +4,7 @@ use crate::{marker::ZIGZAG, Block, ColorSpace, Error, ErrorKind};
 use super::{
     error,
     huffman::{amplitude, Bits, Table},
-    visit_mcu, Component, Scan, ScanGeometry, Stream, COMPONENT_INDICES,
+    visit_mcu, Component, Scan, ScanGeometry, SentTables, Stream, COMPONENT_INDICES,
 };
 
 pub(super) fn script(color: ColorSpace, count: usize) -> Vec<Scan<'static>> {
@@ -117,6 +117,7 @@ pub(super) fn write(
     geometry: ScanGeometry,
     script: &[Scan<'_>],
     precision: u8,
+    state: &mut SentTables,
 ) -> Result<(), Error> {
     let mut last_restart = 0;
     for &scan in script {
@@ -143,8 +144,10 @@ pub(super) fn write(
                 let index = components[ci].huffman[class] * 2 + class;
                 if !sent[index] {
                     let table = Table::optimal(frequencies[index]);
-                    table.write(output, index);
+                    state.huffman[index / 2][index % 2] = false;
+                    state.emit_huffman(output, &table, index);
                     codes[index] = table.codes();
+                    state.generated[index] = Some(table);
                     sent[index] = true;
                 }
             }

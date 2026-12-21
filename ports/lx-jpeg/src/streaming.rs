@@ -58,6 +58,25 @@ impl StreamingDecoder {
         }
     }
 
+    /// Load tables for a subsequent abbreviated stream, before pushing input.
+    pub fn load_tables(&mut self, tables: &[u8]) -> Result<()> {
+        if !self.data.is_empty() || self.finished || self.failure.is_some() {
+            return Err(Error { kind: ErrorKind::InvalidFrame, offset: self.data.len() });
+        }
+        self.state.load_tables(tables)
+    }
+
+    /// Abandon queued input and current output while retaining coding tables
+    /// and the configured input and rendering limits.
+    pub fn abort(&mut self) {
+        self.data.clear();
+        self.state.reset();
+        self.cursor = None;
+        self.progress = StreamProgress::default();
+        self.finished = false;
+        self.failure = None;
+    }
+
     /// Provides more input. A temporary shortage is represented by calling
     /// `advance_scan` without supplying any more bytes.
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {

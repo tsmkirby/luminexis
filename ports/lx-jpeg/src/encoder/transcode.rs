@@ -32,7 +32,7 @@ pub enum Transform {
 }
 
 impl Transform {
-    fn transposes(self) -> bool {
+    pub(crate) fn transposes(self) -> bool {
         matches!(
             self,
             Self::Transpose | Self::Transverse | Self::Rotate90 | Self::Rotate270
@@ -64,7 +64,7 @@ pub enum MarkerCopy {
 }
 
 impl MarkerCopy {
-    fn selects(self, code: u8) -> bool {
+    pub(crate) fn selects(self, code: u8) -> bool {
         match self {
             Self::None => false,
             Self::Comments => code == 0xfe,
@@ -535,7 +535,34 @@ fn transcode(
     insert: Option<(&TranscodeSource<'_>, [(u32, bool); 2])>,
 ) -> Result<Vec<u8>> {
     let mut source = read_transcode_source(data, options.max_blocks, options.crop.is_some())?;
+    transcode_source(&mut source, options, insert, None)
+}
+
+pub(crate) struct FilterRow<'a> {
+    pub component: usize,
+    pub row: usize,
+    pub width: usize,
+    pub height: usize,
+    pub blocks: &'a mut [Block],
+}
+
+pub(crate) type TranscodeFilter<'a> = dyn FnMut(FilterRow<'_>) -> Result<()> + 'a;
+
+pub(crate) struct TranscodeOutput<'a> {
+    pub filter: Option<&'a mut TranscodeFilter<'a>>,
+    pub no_output: bool,
+    pub multiple: bool,
+    pub exif: Option<&'a mut [u8]>,
+}
+
+pub(crate) fn transcode_source(
+    source: &mut TranscodeSource<'_>,
+    options: &TransformOptions<'_>,
+    insert: Option<(&TranscodeSource<'_>, [(u32, bool); 2])>,
+    mut output: Option<TranscodeOutput<'_>>,
+) -> Result<Vec<u8>> {
     let image = &source.image;
+    let mut quantization = source.quantization;
     let color = source_color(image);
     let first = &image.components[0];
     let output_color = if options.grayscale {
@@ -573,19 +600,8 @@ fn transcode(
         conditioning.validate()?;
     }
 
-    for (plane, &id) in image.components.iter().zip(&source.quantization_ids) {
-        let slot = source
-            .quantization
-            .get(id)
-            .copied()
-            .flatten()
-            .ok_or_else(|| error(ErrorKind::MissingQuantizationTable { index: id as u8 }))?;
-        if plane.quantization.is_some_and(|latched| latched != slot) {
-            return Err(error(ErrorKind::MismatchedQuantizationTable {
-                index: id as u8,
-            }));
-        }
-    }
+    validate_quantization_slots(source)?;
+
     let adobe = matches!(
         output_color,
         ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck
@@ -600,16 +616,24 @@ fn transcode(
                 && (options.icc_profile.is_empty() || marker.code != 0xe2)
         })
         .collect();
+    let dimensions = [width as u16, height as u16];
     let mut exif = Vec::new();
-    if let Some(marker) = markers.first_mut() {
-        if marker.code == 0xe1 && marker.payload.starts_with(b"Exif\0\0") {
+    if let Some(output) = &mut output {
+        if let Some(state) = output.exif.take() {
             jfif = false;
-            let dimensions = [width as u16, height as u16];
             if dimensions != [image.width, image.height] {
-                exif.extend_from_slice(marker.payload);
-                adjust_exif(&mut exif[6..], dimensions);
-                marker.payload = &exif;
+                adjust_exif(&mut state[6..], dimensions);
             }
+            if let Some(marker) = markers.first_mut().filter(|m| is_exif(m)) {
+                marker.payload = state;
+            }
+        }
+    } else if let Some(marker) = markers.first_mut().filter(|m| is_exif(m)) {
+        jfif = false;
+        if dimensions != [image.width, image.height] {
+            exif.extend_from_slice(marker.payload);
+            adjust_exif(&mut exif[6..], dimensions);
+            marker.payload = &exif;
         }
     }
     markers.retain(|marker| {
@@ -671,7 +695,7 @@ fn transcode(
                 }
             }
         } else if geometry.extend.contains(&true) {
-            extend(&source, ci, &geometry, &mut component)?;
+            extend(source, ci, &geometry, &mut component)?;
         } else {
             let mirror_end = [
                 geometry.full[0] / geometry.mcu[0] * h,
@@ -696,7 +720,7 @@ fn transcode(
             }
         }
         if let Some((insert, placement)) = &insert {
-            let dest_quant = source.quantization[component.quant].as_mut().expect("validated quantizer");
+            let dest_quant = quantization[component.quant].as_mut().expect("validated quantizer");
             let overlay = insert.image.components.get(ci).map(|plane| {
                 let quant = plane.quantization.as_ref().ok_or_else(|| {
                     error(ErrorKind::MissingQuantizationTable { index: insert.quantization_ids[ci] as u8 })
@@ -715,7 +739,7 @@ fn transcode(
         components.push(component);
     }
     if geometry.transpose {
-        for table in source.quantization.iter_mut().flatten() {
+        for table in quantization.iter_mut().flatten() {
             for y in 0..8 {
                 for x in 0..y {
                     table.swap(y * 8 + x, x * 8 + y);
@@ -724,6 +748,115 @@ fn transcode(
         }
     }
 
+    if let Some(output) = &mut output {
+        if let Some(filter) = &mut output.filter {
+            let aliases_source = match options.operation {
+                Transform::None => geometry.offset == [0; 2] && !geometry.extend.contains(&true),
+                Transform::FlipHorizontal => !output.multiple && geometry.offset[1] == 0,
+                _ => false,
+            };
+            for (index, component) in components.iter_mut().enumerate() {
+                let width = component.width;
+                let height = component.height;
+                for (row, blocks) in component.blocks.chunks_exact_mut(width).enumerate() {
+                    filter(FilterRow {
+                        component: index,
+                        row,
+                        width,
+                        height,
+                        blocks,
+                    })?;
+                }
+                let plane = &mut source.image.components[index];
+                let mut dummy = vec![[0; 64]; width];
+                let h = component.h;
+                let v = component.v;
+                let [x_start, y_start] = [geometry.offset[0] * h, geometry.offset[1] * v];
+                for row in height..height.next_multiple_of(v) {
+                    for (x, block) in dummy.iter_mut().enumerate() {
+                        let ([sx, sy], [flip_x, flip_y]) = if geometry.extend.contains(&true) {
+                            let sx = if geometry.extend[0] {
+                                x.checked_sub(x_start)
+                            } else {
+                                Some(x + x_start)
+                            };
+                            let sy = if geometry.extend[1] {
+                                row.checked_sub(y_start)
+                            } else {
+                                Some(row + y_start)
+                            };
+                            let (Some(sx), Some(sy)) = (sx, sy) else {
+                                *block = [0; 64];
+                                continue;
+                            };
+                            ([sx, sy], [false, false])
+                        } else {
+                            let (x, y) = (x + x_start, row + y_start);
+                            let mirror_x = geometry.full[0] / geometry.mcu[0] * h;
+                            let mirror_y = geometry.full[1] / geometry.mcu[1] * v;
+                            let flip_x = geometry.mirror[0] && x < mirror_x;
+                            let flip_y = geometry.mirror[1] && y < mirror_y;
+                            let x = if flip_x { mirror_x - x - 1 } else { x };
+                            let y = if flip_y { mirror_y - y - 1 } else { y };
+                            (axes([x, y], geometry.transpose), [flip_x, flip_y])
+                        };
+                        let original = if sy < plane.blocks_high && sx < plane.blocks_wide {
+                            plane.blocks[sy * plane.blocks_wide + sx]
+                        } else {
+                            source.padding.get(&(index, sx, sy)).copied().unwrap_or([0; 64])
+                        };
+                        *block = transform_block(&original, geometry.transpose, flip_x, flip_y);
+                    }
+                    filter(FilterRow {
+                        component: index,
+                        row,
+                        width,
+                        height,
+                        blocks: &mut dummy,
+                    })?;
+                    if aliases_source {
+                        for (x, &block) in dummy.iter().enumerate() {
+                            if row < plane.blocks_high && x < plane.blocks_wide {
+                                plane.blocks[row * plane.blocks_wide + x] = block;
+                            } else {
+                                source.padding.insert((index, x, row), block);
+                            }
+                        }
+                    }
+                }
+                if aliases_source && output.multiple {
+                    for (dest, edited) in plane.blocks.chunks_exact_mut(plane.blocks_wide)
+                        .zip(component.blocks.chunks_exact(width))
+                    {
+                        dest[..width].copy_from_slice(edited);
+                    }
+                }
+            }
+        }
+        if output.no_output {
+            return Ok(Vec::new());
+        }
+    }
+
+    write_transcoded(
+        &components,
+        &quantization,
+        FrameParameters {
+            dimensions: [width as u16, height as u16],
+            precision: source.image.precision,
+            color: output_color,
+        },
+        &encode,
+    )
+}
+
+pub(super) fn write_transcoded(
+    components: &[Component],
+    quantization: &[Option<QuantizationTable>; 4],
+    frame: FrameParameters,
+    encode: &EncodeOptions<'_>,
+) -> Result<Vec<u8>> {
+    let count = components.len();
     let all = Scan {
         components: &COMPONENT_INDICES[..count],
         start: 0,
@@ -732,10 +865,10 @@ fn transcode(
         low: 0,
     };
     let default_script;
-    let script = match options.progression {
+    let script = match encode.progression {
         Progression::Sequential => std::slice::from_ref(&all),
         Progression::DefaultScript => {
-            default_script = progressive::script(output_color, count);
+            default_script = progressive::script(frame.color, count);
             &default_script
         }
         Progression::Custom(script) => script,
@@ -744,26 +877,33 @@ fn transcode(
         .first()
         .is_some_and(|scan| scan.start != 0 || scan.end != 63)
     {
-        progressive::validate(script, count, image.precision)?;
+        progressive::validate(script, count, frame.precision)?;
     } else {
         validate_sequential(script, count)?;
     }
     for scan in script {
-        validate_mcu(&components, scan.components)?;
+        validate_mcu(components, scan.components)?;
     }
     write_dct(
-        &components,
-        &source.quantization,
-        FrameParameters {
-            dimensions: [width as u16, height as u16],
-            precision: image.precision,
-            color: output_color,
-        },
-        script,
-        &encode,
-        false,
-        &super::HuffmanTables::default(),
+        components, quantization, frame, script, encode, &mut super::SentTables::default(), &super::HuffmanTables::default(),
     )
+}
+
+pub(super) fn validate_quantization_slots(source: &TranscodeSource<'_>) -> Result<()> {
+    for (plane, &id) in source.image.components.iter().zip(&source.quantization_ids) {
+        let slot = source
+            .quantization
+            .get(id)
+            .copied()
+            .flatten()
+            .ok_or_else(|| error(ErrorKind::MissingQuantizationTable { index: id as u8 }))?;
+        if plane.quantization.is_some_and(|latched| latched != slot) {
+            return Err(error(ErrorKind::MismatchedQuantizationTable {
+                index: id as u8,
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn transform_block(block: &Block, transpose: bool, flip_x: bool, flip_y: bool) -> Block {
@@ -855,6 +995,10 @@ fn extend(
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_exif(marker: &crate::Marker<'_>) -> bool {
+    marker.code == 0xe1 && marker.payload.starts_with(b"Exif\0\0")
 }
 
 fn adjust_exif(data: &mut [u8], dimensions: [u16; 2]) {

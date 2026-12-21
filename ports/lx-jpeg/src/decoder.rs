@@ -180,10 +180,42 @@ pub(crate) struct DecodeState {
     active_scan: Option<incremental::ActiveScan>,
     active_lossless: Option<lossless::ActiveScan>,
     header_only: bool,
+    tables_only: bool,
     header_scan: Option<(u8, u8)>,
 }
 
 impl DecodeState {
+    pub(crate) fn load_tables(&mut self, data: &[u8]) -> Result<()> {
+        // Parse into a separate state so an invalid replacement stream
+        // cannot change any previously installed tables.
+        let mut input = Input::new(data)?;
+        let mut parsed = Self { header_only: true, tables_only: true, ..Self::default() };
+        parsed.advance_inner(&mut input, usize::MAX, None, None, true)?;
+        for slot in 0..4 {
+            if let Some(table) = parsed.tables.quantization[slot].take() {
+                self.tables.quantization[slot] = Some(table);
+            }
+            if let Some(table) = parsed.tables.dc[slot].take() {
+                self.tables.dc[slot] = Some(table);
+            }
+            if let Some(table) = parsed.tables.ac[slot].take() {
+                self.tables.ac[slot] = Some(table);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        let mut tables = std::mem::take(&mut self.tables);
+        tables.conditioning = arithmetic::Conditioning::default();
+        *self = Self {
+            tables,
+            track_smoothing: self.track_smoothing,
+            suspend_mcus: self.suspend_mcus,
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn buffered() -> Self {
         Self {
             track_smoothing: true,
@@ -268,6 +300,9 @@ impl DecodeState {
                     progress.marker = Some(marker);
                     return Ok(ScanStatus::Suspended);
                 }
+            }
+            if self.tables_only && matches!(marker, 0xc0..=0xc3 | 0xc9 | 0xca | 0xda) {
+                return Err(input.error(ErrorKind::InvalidFrame));
             }
             match marker {
                 0xc0..=0xc2 | 0xc9 | 0xca if self.frame.is_none() => {
@@ -364,6 +399,10 @@ impl DecodeState {
                 }
                 0xd9 => {
                     match &self.frame {
+                        None if self.tables_only && !input.cursor.warnings.iter().any(|w| {
+                            w.kind == WarningKind::PrematureEndOfFile
+                        }) => {}
+                        None if self.tables_only => return Err(input.error(ErrorKind::Truncated)),
                         None => return Err(input.error(ErrorKind::NoImage)),
                         Some(frame) if frame.scans == 0 => {
                             return Err(input.error(ErrorKind::MissingSos));
@@ -375,6 +414,9 @@ impl DecodeState {
                 }
                 0xe0..=0xef | 0xfe => {
                     let bytes = input.segment()?;
+                    if !input.process_marker(marker, bytes)? {
+                        continue;
+                    }
                     if let Some(ranges) = &mut self.marker_ranges {
                         let end = input.cursor.offset;
                         ranges.push((marker, end - bytes.len()..end));

@@ -73,20 +73,29 @@ impl ScanlineDecoder {
         if let Some((x_offset, image)) =
             DctRaster::quantized_scanlines(image, options, crop, smoothing)?
         {
-            return Ok(Self {
-                width: image.width as usize,
-                height: image.height as usize,
-                components: image.components,
-                precision: image.precision,
-                x_offset,
-                cursor: 0,
-                can_skip,
-                output: Output::Quantized(image),
-                warnings,
-            });
+            return Ok(Self::from_indexed(image, x_offset, can_skip, warnings));
         }
         let raster = DctRaster::new(image, options, crop, smoothing)?;
         Self::from_raster(raster, options, can_skip, warnings)
+    }
+
+    pub(crate) fn from_indexed(
+        image: PixelImage,
+        x_offset: usize,
+        can_skip: bool,
+        warnings: Vec<Warning>,
+    ) -> Self {
+        Self {
+            width: image.width as usize,
+            height: image.height as usize,
+            components: image.components,
+            precision: image.precision,
+            x_offset,
+            cursor: 0,
+            can_skip,
+            output: Output::Quantized(image),
+            warnings,
+        }
     }
 
     pub(crate) fn from_lossless(

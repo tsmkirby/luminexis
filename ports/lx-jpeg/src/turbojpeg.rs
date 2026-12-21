@@ -1,5 +1,18 @@
 //! Safe Rust counterparts to the TurboJPEG 3 buffer and packed compression APIs.
 
+mod image_file;
+mod transform;
+
+pub use image_file::{
+    load_image, read_image, save_image, write_image, ImageFileFormat, ImageLoadOptions,
+    ImagePrecision, ImageSaveOptions, LoadedImage,
+};
+
+pub use transform::{
+    transform, transform_buffer_size, CoefficientFilter, CoefficientRegion, TransformCrop,
+    TransformRequest, TransformSettings,
+};
+
 use std::{borrow::Cow, os::raw::c_ulong};
 
 use crate::RawEncodePlane;
