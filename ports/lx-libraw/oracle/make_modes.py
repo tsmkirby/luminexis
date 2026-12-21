@@ -138,7 +138,8 @@ def ifd0():
     )
 
 
-def fixture(width, height, tile_width, tile_height, planes, levels, encoding, layout, partial, rounding):
+def fixture(width, height, tile_width, tile_height, planes, levels, encoding, layout, partial, rounding,
+            median_bits=None):
     headers, body = raw_media(width, height, tile_width, tile_height, planes, levels, partial, rounding)
     scale = 2 if planes == 4 else 1
     flags = (0x80 if width > tile_width and levels else 0) | (0x40 if height > tile_height and levels else 0)
@@ -147,6 +148,11 @@ def fixture(width, height, tile_width, tile_height, planes, levels, encoding, la
         tile_width * scale, tile_height * scale, 14 if planes == 4 else 8,
         (planes << 4) | layout, (encoding << 4) | levels, flags, len(headers),
     )
+    if median_bits is not None:
+        compression = bytearray(compression.ljust(85, b"\0"))
+        compression[32] = 0x80
+        compression[56] = 0x40
+        compression[84] = median_bits
     ftyp = atom(b"ftyp", b"crx \0\0\0\0crx ")
     mdat = atom(b"mdat", headers + body)
     stsz = atom(b"stsz", struct.pack(">III", 0, len(headers) + len(body), 1))
@@ -168,6 +174,7 @@ def main():
         "rounded-2": (23, 25, 23, 25, 4, 0, 0, 3, True, 2),
         "rounded-4": (23, 25, 23, 25, 4, 0, 0, 0, True, 3),
         "type3": (23, 25, 23, 25, 4, 0, 3, 1, False, 0),
+        "type3-tiled-median": (47, 47, 24, 24, 4, 0, 3, 2, False, 0, 12),
         "tiles-level1": (47, 47, 24, 24, 4, 1, 3, 2, True, 0),
         "tiles-level2": (47, 47, 24, 24, 4, 2, 0, 3, True, 0),
         "tiles-level3": (47, 47, 24, 24, 4, 3, 0, 0, True, 0),

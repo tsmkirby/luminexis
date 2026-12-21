@@ -213,58 +213,114 @@ fn undo_prediction(high: i32, left: i32, right: i32) -> i32 {
     high.wrapping_add(left.wrapping_add(right) >> 1)
 }
 
-fn inverse_axis(axis: Axis, low: &Band, high: &Band, horizontal: bool) -> Result<Band, Error> {
-    let size = axis.size;
-    let low_count = size.div_ceil(2) + usize::from(axis.after && size.is_multiple_of(2));
-    let high_count = size / 2 + usize::from(axis.before) + usize::from(axis.after);
-    if horizontal {
-        if low.width < low_count || (size > 1 && high.width < high_count) {
+struct Horizontal<'a> {
+    low: &'a Band,
+    high: &'a Band,
+    low_count: usize,
+    high_count: usize,
+    high_start: usize,
+    pairs: usize,
+}
+
+impl<'a> Horizontal<'a> {
+    fn new(axis: Axis, low: &'a Band, high: &'a Band) -> Result<Self, Error> {
+        let (low_count, high_count, high_start) = lifting_counts(axis);
+        if low.width < low_count || (axis.size > 1 && high.width < high_count) {
             return Err(InvalidCrxMedia);
         }
-        let rows = low.values.len() / low.width;
-        let mut values = Vec::with_capacity(size * rows);
-        for y in 0..rows {
-            let lo = low.row(y)?;
-            if size == 1 {
-                values.push(lo[0]);
-                continue;
-            }
-            let hi = high.row(y)?;
-            let start = usize::from(axis.before);
-            let mut even = undo_update(lo[0], hi[0], hi[start]);
-            values.push(even);
-            for (i, &low) in lo.iter().enumerate().take(low_count).skip(1) {
-                let current = start + i - 1;
-                let next = (current + 1).min(high_count - 1);
-                let next_even = undo_update(low, hi[current], hi[next]);
-                values.push(undo_prediction(hi[current], even, next_even));
-                if 2 * i < size {
-                    values.push(next_even);
-                }
-                even = next_even;
-            }
-            if size.is_multiple_of(2) && !axis.after {
-                values.push(even.wrapping_add(hi[start + size / 2 - 1]));
-            }
-        }
-        return Ok(Band {
-            width: size,
-            values,
-        });
+        let pairs = if axis.size == 1 {
+            0
+        } else {
+            (low_count - 1)
+                .min(high_count - high_start - 1)
+                .min((axis.size - 1) / 2)
+        };
+        Ok(Self {
+            low,
+            high,
+            low_count,
+            high_count,
+            high_start,
+            pairs,
+        })
     }
 
-    let width = low.width;
+    fn row(&self, y: usize, output: &mut [i32]) -> Result<(), Error> {
+        let lo = self.low.row(y)?;
+        let size = output.len();
+        if size == 1 {
+            output[0] = lo[0];
+            return Ok(());
+        }
+        let hi = self.high.row(y)?;
+        let start = self.high_start;
+        let pairs = self.pairs;
+        let mut even = undo_update(lo[0], hi[0], hi[start]);
+        output[0] = even;
+        for (((pair, &low), &high), &next) in output[1..1 + 2 * pairs]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&lo[1..])
+            .zip(&hi[start..])
+            .zip(&hi[start + 1..])
+        {
+            let next_even = undo_update(low, high, next);
+            *pair = [undo_prediction(high, even, next_even), next_even];
+            even = next_even;
+        }
+        if pairs + 1 < self.low_count {
+            let current = start + pairs;
+            let next = (current + 1).min(self.high_count - 1);
+            let next_even = undo_update(lo[pairs + 1], hi[current], hi[next]);
+            output[2 * pairs + 1] = undo_prediction(hi[current], even, next_even);
+            if 2 * pairs + 2 < size {
+                output[2 * pairs + 2] = next_even;
+            }
+        } else if size.is_multiple_of(2) {
+            output[size - 1] = even.wrapping_add(hi[start + size / 2 - 1]);
+        }
+        Ok(())
+    }
+}
+
+fn lifting_counts(axis: Axis) -> (usize, usize, usize) {
+    let low = axis.size.div_ceil(2) + usize::from(axis.after && axis.size.is_multiple_of(2));
+    let start = usize::from(axis.before);
+    let high = axis.size / 2 + start + usize::from(axis.after);
+    (low, high, start)
+}
+
+fn inverse_level(
+    x: Axis,
+    y: Axis,
+    ll: &Band,
+    hl: &Band,
+    lh: &Band,
+    hh: &Band,
+) -> Result<Band, Error> {
+    let width = x.size;
+    let size = y.size;
+    let low = Horizontal::new(x, ll, hl)?;
     let mut values = vec![0; size * width];
     if size == 1 {
-        values.copy_from_slice(low.row(0)?);
+        low.row(0, &mut values)?;
         return Ok(Band { width, values });
     }
-    let start = usize::from(axis.before);
-    let mut even = vec![0; width];
-    let left = high.row(0)?;
-    let right = high.row(start)?;
-    let lo = low.row(0)?;
-    if axis.before {
+    let high = Horizontal::new(x, lh, hh)?;
+    let mut output = values.chunks_exact_mut(width);
+    let mut even = output.next().ok_or(InvalidCrxMedia)?;
+    let (low_count, high_count, start) = lifting_counts(y);
+
+    // Only the current low row and two adjacent high rows contribute to each
+    // pair of output rows. Keep horizontal reconstruction in these buffers.
+    let mut lo = vec![0; width];
+    let mut left = vec![0; width];
+    let mut right = vec![0; width];
+    low.row(0, &mut lo)?;
+    high.row(start, &mut right)?;
+    if y.before {
+        high.row(0, &mut left)?;
         // Top-neighbor initialization advances the second horizontal high-pass
         // pointer through its interior pairs before doing the vertical update.
         // The tail runs directly into the first reconstructed even row.
@@ -279,36 +335,48 @@ fn inverse_axis(axis: Axis, low: &Band, high: &Band, horizontal: bool) -> Result
             even[x] = undo_update(lo[x], left[x], coefficient);
         }
     } else {
-        for x in 0..width {
-            even[x] = undo_update(lo[x], left[x], right[x]);
+        for ((even, &lo), &right) in even.iter_mut().zip(&lo).zip(&right) {
+            *even = undo_update(lo, right, right);
         }
     }
-    values[..width].copy_from_slice(&even);
+
     for i in 1..low_count {
         let current = start + i - 1;
-        let left = high.row(current)?;
-        let right = high.row((current + 1).min(high_count - 1))?;
-        let lo = low.row(i)?;
-        let odd_row = (2 * i - 1) * width;
-        for x in 0..width {
-            let next_even = undo_update(lo[x], left[x], right[x]);
-            values[odd_row + x] = undo_prediction(left[x], even[x], next_even);
-            even[x] = next_even;
-        }
-        if 2 * i < size {
-            values[odd_row + width..odd_row + 2 * width].copy_from_slice(&even);
+        std::mem::swap(&mut left, &mut right);
+        let next = if current + 1 < high_count {
+            high.row(current + 1, &mut right)?;
+            &right
+        } else {
+            &left
+        };
+        low.row(i, &mut lo)?;
+        let odd = output.next().ok_or(InvalidCrxMedia)?;
+        let sources = even.iter().zip(&lo).zip(&left).zip(next);
+        if let Some(next_even) = output.next() {
+            for ((odd, next_even), (((&even, &lo), &left), &right)) in
+                odd.iter_mut().zip(next_even.iter_mut()).zip(sources)
+            {
+                *next_even = undo_update(lo, left, right);
+                *odd = undo_prediction(left, even, *next_even);
+            }
+            even = next_even;
+        } else {
+            for (odd, (((&even, &lo), &left), &right)) in odd.iter_mut().zip(sources) {
+                *odd = undo_prediction(left, even, undo_update(lo, left, right));
+            }
         }
     }
-    if size.is_multiple_of(2) && !axis.after {
-        let last = high.row(start + size / 2 - 1)?;
-        for (value, (even, high)) in values[(size - 1) * width..]
+    if size.is_multiple_of(2) && !y.after {
+        for (value, (&even, &high)) in output
+            .next()
+            .ok_or(InvalidCrxMedia)?
             .iter_mut()
-            .zip(even.into_iter().zip(last))
+            .zip(even.iter().zip(&right))
         {
-            *value = even.wrapping_add(*high);
+            *value = even.wrapping_add(high);
         }
     }
-    if axis.after {
+    if y.after {
         // With a bottom neighbor, LibRaw stops writing its five output taps
         // at the first even row at or beyond height - 3. GetLine still
         // traverses the ring, so the final rows reuse earlier taps.
@@ -382,9 +450,14 @@ pub(super) fn decode_component(
         } else {
             ys[level - 1].0.size
         };
-        let low = inverse_axis(Axis { size: width, ..x }, &ll, &hl, true)?;
-        let high = inverse_axis(Axis { size: width, ..x }, &lh, &hh, true)?;
-        ll = inverse_axis(Axis { size: height, ..y }, &low, &high, false)?;
+        ll = inverse_level(
+            Axis { size: width, ..x },
+            Axis { size: height, ..y },
+            &ll,
+            &hl,
+            &lh,
+            &hh,
+        )?;
     }
     Ok(ll.values)
 }
