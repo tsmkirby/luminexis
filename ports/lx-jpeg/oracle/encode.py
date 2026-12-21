@@ -108,14 +108,14 @@ def matrix():
 def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                quality=83, baseline=1, sampling="-", restart=0, optimize=0, dct=0,
                custom_scale=-1, icc_size=0, repeats=1, smoothing=0, pattern="noise",
-               source_path=None, output_dir=ENCODE):
+               source_path=None, output_dir=ENCODE, rust=RUST):
     precision = optimize // 1000 if optimize >= 1000 else 8
     raw = source_path or source(width, height, CHANNELS[input_color], pattern, precision)
     options = (width, height, input_color, jpeg_color, quality, baseline, sampling,
                restart, optimize, dct, custom_scale, icc_size, repeats, smoothing)
     dll_output, rust_output = (output_dir / name for name in ("dll.jpg", "rust.jpg"))
     oracle = invoke(ORACLE, "encode", raw, dll_output, *options, env=env)
-    port = invoke(RUST, raw, rust_output, *options)
+    port = invoke(rust, raw, rust_output, *options)
     expected, actual = dll_output.read_bytes(), rust_output.read_bytes()
     if actual != expected:
         offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
@@ -124,7 +124,11 @@ def comparison(env, width=17, height=13, input_color=2, jpeg_color=3,
                              f"DLL {expected[offset:offset+12].hex()} ({len(expected)} bytes), "
                              f"Rust {actual[offset:offset+12].hex()} ({len(actual)} bytes)")
     if repeats > 1:
-        print("DLL", oracle.stdout.decode().strip(), "| Rust", port.stdout.decode().strip())
+        if rust == RUST:
+            print("DLL", oracle.stdout.decode().strip(), "| Rust", port.stdout.decode().strip())
+        else:
+            print("DLL", oracle.stdout.decode().strip())
+            print("Rust", port.stdout.decode().strip())
 
 
 def compare_previews(env):
@@ -156,18 +160,30 @@ def main():
     parser.add_argument("--bench", type=int, default=0, metavar="REPEATS")
     parser.add_argument("--dll-sse2", action="store_true", help="force the SSE2 DLL dispatch")
     parser.add_argument("--previews", action="store_true", help="encode the RAW previews staged by corpus.py")
+    parser.add_argument("--stage-profile", action="store_true", help="time stages in the DLL and Rust benchmark builds")
     args = parser.parse_args()
+    if args.stage_profile and args.bench < 2:
+        parser.error("--stage-profile requires --bench with at least two repeats")
     if hashlib.sha256((WORK / "libjpeg-8.dll").read_bytes()).hexdigest() != DLL_SHA256:
         raise RuntimeError("unexpected oracle DLL")
     ENCODE.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("JSIMD_")}
+    env.pop("LX_JPEG_PROFILE", None)
     if args.dll_sse2:
         env["JSIMD_FORCESSE2"] = "1"
     if args.previews:
         compare_previews(env)
         return
     if args.bench:
-        comparison(env, width=1537, height=1025, quality=85, repeats=args.bench)
+        rust = RUST
+        output_dir = ENCODE
+        if args.stage_profile:
+            env["LX_JPEG_PROFILE"] = "1"
+            rust = ROOT / "target" / "stage-profile" / "release" / "examples" / "encode.exe"
+            output_dir = ENCODE / "stage-profile"
+            output_dir.mkdir(exist_ok=True)
+        comparison(env, width=1537, height=1025, quality=85, repeats=args.bench,
+                   rust=rust, output_dir=output_dir)
         return
     count = 0
     for case in matrix():

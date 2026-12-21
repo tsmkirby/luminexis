@@ -1,5 +1,7 @@
 // Integer LL&M and integer/float AA&N transforms from jfdct{int,fst,flt}.c.
 #[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
 mod sse2;
 
 use crate::{Block, DctMethod, QuantizationTable};
@@ -70,6 +72,8 @@ pub(super) struct Transform {
     float: [f32; 64],
     #[cfg(target_arch = "x86_64")]
     simd: Option<sse2::Divisors>,
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
 }
 
 impl Transform {
@@ -91,6 +95,8 @@ impl Transform {
             simd: (method == DctMethod::Islow)
                 .then(|| sse2::Divisors::new(&integer))
                 .flatten(),
+            #[cfg(target_arch = "x86_64")]
+            avx2: is_x86_feature_detected!("avx2"),
             float: std::array::from_fn(|i| {
                 (1.0 / (f64::from(quant[i]) * AAN_FLOAT[i / 8] * AAN_FLOAT[i % 8] * 8.0)) as f32
             }),
@@ -101,14 +107,29 @@ impl Transform {
     pub(super) fn strided_block(&self, samples: &[u8], stride: usize) -> Option<Block> {
         self.simd
             .as_ref()
-            .map(|divisors| sse2::block(samples, stride, divisors))
+            .map(|divisors| self.simd_block(samples, stride, divisors))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn simd_block(&self, samples: &[u8], stride: usize, divisors: &sse2::Divisors) -> Block {
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
+        if self.avx2 {
+            assert!(stride >= 8 && samples.len() >= 7 * stride + 8);
+            // The transform checked AVX2 support and the slice contains eight full rows.
+            unsafe { avx2::block(samples, stride, divisors) }
+        } else {
+            sse2::block(samples, stride, divisors)
+        }
     }
 
     pub(super) fn block(&self, samples: [u8; 64]) -> Block {
         #[cfg(target_arch = "x86_64")]
         if let Some(divisors) = &self.simd {
-            return sse2::block(&samples, 8, divisors);
+            return self.simd_block(&samples, 8, divisors);
         }
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
         if self.method == DctMethod::Float {
             let mut data = samples.map(|sample| f32::from(sample) - 128.0);
             two_pass(

@@ -365,20 +365,31 @@ fn interleave(
     if count > options.max_samples {
         return Err(error(ErrorKind::ResourceLimit));
     }
-    let mut samples = zeroed(count)?;
+    // Use hot row buffers and fill the reserved image once. In particular,
+    // the 8-bit path returns u16 samples, so pre-zeroing the RGB output
+    // would write 6 * width * height bytes before writing the samples.
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(count)
+        .map_err(|_| error(ErrorKind::ResourceLimit))?;
     let mut scratch = vec![vec![0; width]; conversion.planes];
-    let mut color_row = if quantizer.is_some() {
-        zeroed(width * conversion.components)?
+    let mut color_row = zeroed(width * conversion.components)?;
+    let mut index_row = if quantizer.is_some() {
+        zeroed(width)?
     } else {
         Vec::new()
     };
-    for (y, row) in samples.chunks_exact_mut(width * components).enumerate() {
-        if let Some(quantizer) = &mut quantizer {
-            write_color_row(planes, &mut scratch, conversion, &mut color_row, y);
-            quantizer.row(&color_row, row, y);
+    for y in 0..height {
+        write_color_row(planes, &mut scratch, conversion, &mut color_row, y);
+        let row = if let Some(quantizer) = &mut quantizer {
+            quantizer.row(&color_row, &mut index_row, y);
+            &index_row
         } else {
-            write_color_row(planes, &mut scratch, conversion, row, y);
-        }
+            &color_row
+        };
+        #[cfg(feature = "stage-profile")]
+        let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::PixelCopy);
+        samples.extend_from_slice(row);
     }
     let colormap = match two_pass {
         Some(quantizer) => {
@@ -403,10 +414,16 @@ pub(crate) fn write_color_row(
     row: &mut [u16],
     y: usize,
 ) {
+    #[cfg(feature = "stage-profile")]
+    let stage_timer = crate::profile::Timer::start(crate::profile::Stage::Sampling);
     let mut input = [&[][..]; 10];
     for ((input_row, plane), scratch_row) in input.iter_mut().zip(planes).zip(scratch) {
         *input_row = plane.output_row(y, scratch_row);
     }
+    #[cfg(feature = "stage-profile")]
+    drop(stage_timer);
+    #[cfg(feature = "stage-profile")]
+    let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Color);
     conversion.row(&input[..conversion.planes], row, y);
 }
 
@@ -433,6 +450,8 @@ fn reconstruct(
         samples.fill(1 << (precision.bits - 1));
         return Ok(samples);
     };
+    #[cfg(feature = "stage-profile")]
+    let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
     let inverse = crate::idct::Inverse::new(table, precision, options);
     for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide).enumerate() {
         let blocks = &row[first_block..first_block + width.div_ceil(block_size)];
@@ -496,6 +515,8 @@ fn copy_block<const N: usize>(
 }
 
 fn zeroed(count: usize) -> Result<Vec<u16>> {
+    #[cfg(feature = "stage-profile")]
+    let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::PixelAllocation);
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(count)

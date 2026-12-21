@@ -28,7 +28,7 @@ An APP1 payload includes the caller's identifier, such as `Exif\0\0` for EXIF, f
 - `encode` accepts alternate packed channel orders and compatible grayscale, YCbCr, RGB, CMYK, and YCCK conversions. `sampling` supplies horizontal and vertical factors per JPEG component. The port supports the DLL's integral downsampling ratios and component-count and MCU-size limits.
 - `optimize_huffman` enables an optimized table pass for sequential DCT output. `progression` accepts the default script or a custom component and coefficient schedule. Progressive Huffman uses optimized tables per scan. `arithmetic` selects standard or caller-defined conditioning thresholds for sequential and progressive DCT output.
 - `encode_lossless` takes packed `u8` or `u16` samples, a precision from 2 to 16 bits, a predictor from 1 to 7, and a point transform. It uses the input layout to select the stored color space and applies the metadata and restart fields of `EncodeOptions`. Restart intervals must span whole sample rows.
-- On x86-64, the encoder uses SSE2 for 8-bit ISLOW and sequential Huffman nonzero detection. Packed RGB-to-YCbCr uses AVX2 when available, with an SSSE3 fallback. Its IFAST and FLOAT transforms match the pinned DLL's dispatched arithmetic. The encoder holds complete input planes and coefficient planes. Benchmarks and current parity limits are in [P4-88-result.md](../tasks/P4-88-result.md).
+- On x86-64, the encoder uses AVX2 for 8-bit ISLOW and reciprocal quantization, with an SSE2 fallback. Complete h2v1 and h2v2 blocks use AVX2 downsampling when available. Sequential Huffman nonzero detection uses SSE2. Packed RGB-to-YCbCr uses AVX2 when available, with an SSSE3 fallback. Its IFAST and FLOAT transforms match the pinned DLL's dispatched arithmetic. The encoder holds complete input planes and coefficient planes. Benchmarks and current parity limits are in [P4-88-result.md](../tasks/P4-88-result.md).
 
 ## Encoder source map
 
@@ -56,6 +56,27 @@ An APP1 payload includes the caller's identifier, such as `Exif\0\0` for EXIF, f
 ## Oracle strategy
 
 Compare coefficient planes before IDCT and pixel postprocessing. Use separate CPU-default, forced SSE2, and forced scalar oracle processes for pixel tests. Coefficient parity does not exercise SIMD. A pixel gate must include the selected kernels and their rounding and saturation boundaries.
+
+To profile the default speed fixtures, build the instrumented Rust examples in their own ignored target directory. Keep ordinary release examples for end-to-end timings.
+
+```powershell
+$env:CARGO_BUILD_JOBS = '4'
+$env:PYTHONDONTWRITEBYTECODE = '1'
+& ports/lx-jpeg/oracle/build.ps1
+cargo build --offline --release --examples --features stage-profile --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/stage-profile
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --bench 100 --stage-profile
+$o = 'ports/lx-jpeg/target/oracle'
+& "$o/jpeg_oracle.exe" gen "$o/speed-1536.jpg" 1537 1025 2 -1 8 0 0 85 22 0 0 0 0 0
+$env:LX_JPEG_PROFILE = '1'
+try {
+    & "$o/jpeg_oracle.exe" bench "$o/speed-1536.jpg" 100
+} finally {
+    Remove-Item Env:LX_JPEG_PROFILE
+}
+& ports/lx-jpeg/target/stage-profile/release/examples/timing.exe "$o/speed-1536.jpg" 100
+```
+
+The DLL profiler uses JPEG 8 internal method pointers from the pinned build. It covers the sequential 8-bit Huffman RGB/YCbCr benchmarks and subtracts the mean cost of an empty clock interval per callback. The Rust encoder fuses ISLOW and quantization and reports their combined time. Decoder timing also reports allocation and row copies for the full-image output. Callback overhead, buffering, and the different sample storage widths of the two implementations affect stage comparisons.
 
 ## Dispatch observed on the oracle machine
 

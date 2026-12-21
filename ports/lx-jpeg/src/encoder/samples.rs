@@ -90,16 +90,20 @@ impl Converter {
                 };
                 #[cfg(target_arch = "x86_64")]
                 if std::is_x86_feature_detected!("ssse3") {
-                    luma.resize(count, 0);
-                    cb.resize(count, 0);
-                    cr.resize(count, 0);
-                    // Both dispatches receive one output byte per source pixel.
-                    if std::is_x86_feature_detected!("avx2") {
-                        // AVX2 was detected above.
-                        unsafe { x86_64::convert_avx2(pixels, luma, cb, cr) };
-                    } else {
-                        // SSSE3 was detected above.
-                        unsafe { x86_64::convert(pixels, luma, cb, cr) };
+                    let y_out = &mut luma.spare_capacity_mut()[..count];
+                    let cb_out = &mut cb.spare_capacity_mut()[..count];
+                    let cr_out = &mut cr.spare_capacity_mut()[..count];
+                    // Both dispatches initialize every sample, including the scalar tail.
+                    // The output slices have one byte per validated input pixel.
+                    unsafe {
+                        if std::is_x86_feature_detected!("avx2") {
+                            x86_64::convert_avx2(pixels, y_out, cb_out, cr_out);
+                        } else {
+                            x86_64::convert(pixels, y_out, cb_out, cr_out);
+                        }
+                        luma.set_len(count);
+                        cb.set_len(count);
+                        cr.set_len(count);
                     }
                     return Ok(planes);
                 }
@@ -162,8 +166,24 @@ pub(super) fn blocks(
     let smooth = i32::from(smoothing);
     // With no smoothing context, the prep controller repeats its last downsampled row.
     let last_row = sample_rows - 1;
+    #[cfg(target_arch = "x86_64")]
+    let avx2_downsample = smooth == 0 && h == 2 && v <= 2 && is_x86_feature_detected!("avx2");
     for by in 0..rows {
         for bx in 0..columns {
+            #[cfg(target_arch = "x86_64")]
+            if avx2_downsample && bx * 16 + 16 <= width && by * 8 * v + 8 * v <= height {
+                let start = by * 8 * v * width + bx * 16;
+                // Dispatch requires AVX2 and the complete 16-by-(8*v) rectangle is present.
+                let block = unsafe {
+                    if v == 2 {
+                        x86_64::downsample_block::<true>(&plane[start..], width)
+                    } else {
+                        x86_64::downsample_block::<false>(&plane[start..], width)
+                    }
+                };
+                blocks.push(transform.block(block));
+                continue;
+            }
             let mut block = [0; 64];
             if smooth == 0 && h == 1 && v == 1 {
                 let x = bx * 8;

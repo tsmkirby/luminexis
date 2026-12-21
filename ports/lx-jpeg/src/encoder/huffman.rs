@@ -125,18 +125,23 @@ impl<'a> Bits<'a> {
     }
 
     pub(super) fn put(&mut self, value: u32, count: u8) {
-        if self.count + count > 64 {
-            self.emit_bytes();
+        let available = 64 - self.count;
+        if count < available {
+            self.buffer = (self.buffer << count) | u64::from(value);
+            self.count += count;
+        } else {
+            // jchuff-sse2's EMIT_QWORD fills the whole word with the leading
+            // bits of this symbol. Only the low `count - available` bits remain live.
+            self.count = count - available;
+            let word = (self.buffer << available) | u64::from(value >> self.count);
+            self.buffer = u64::from(value);
+            self.emit_word(word, 8);
         }
-        self.buffer = (self.buffer << count) | u64::from(value);
-        self.count += count;
     }
 
-    fn emit_bytes(&mut self) {
-        let length = usize::from(self.count / 8);
-        let word = self.buffer << (64 - self.count);
+    #[inline]
+    fn emit_word(&mut self, word: u64, length: usize) {
         let bytes = word.to_be_bytes();
-        self.count %= 8;
         let bytes = &bytes[..length];
         // Find 0xff in any lane, including when a full reservoir is emitted.
         let inverted = !word;
@@ -159,7 +164,11 @@ impl<'a> Bits<'a> {
             self.put((1 << pad) - 1, pad);
         }
         if self.count != 0 {
-            self.emit_bytes();
+            self.emit_word(
+                self.buffer << (64 - self.count),
+                usize::from(self.count / 8),
+            );
+            self.count = 0;
         }
     }
     pub(super) fn restart(&mut self, index: u8) {
@@ -169,12 +178,7 @@ impl<'a> Bits<'a> {
 }
 
 enum Event {
-    Symbol {
-        table: usize,
-        code: u8,
-        value: u32,
-        bits: u8,
-    },
+    Symbol { table: usize, code: u8, value: u32 },
     Restart(u8),
 }
 
@@ -205,7 +209,14 @@ pub(super) fn sequential(
             Table::standard(i)
         };
         table.write(output, i);
-        codes[i] = table.codes();
+        // Prepend the Huffman word to an empty amplitude field. The category
+        // is the DC symbol itself or the low nibble of the AC run/category symbol.
+        for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
+            if length != 0 {
+                let category = if i % 2 == 0 { symbol } else { symbol & 15 };
+                codes[i][symbol] = (u32::from(word) << category, length + category as u8);
+            }
+        }
     }
     if restart > 0 {
         output.segment(0xdd, &restart.to_be_bytes());
@@ -220,17 +231,12 @@ pub(super) fn sequential(
     let mut writer = Bits::new(output);
     sequential_events(components, columns, rows, restart, |event| {
         match event {
-            Event::Symbol {
-                table,
-                code,
-                value,
-                bits,
-            } => {
+            Event::Symbol { table, code, value } => {
                 let (code, size) = codes[table][usize::from(code)];
                 if size == 0 {
                     return Err(error(ErrorKind::InvalidHuffmanCode));
                 }
-                writer.put((u32::from(code) << bits) | value, size + bits);
+                writer.put(code | value, size);
             }
             Event::Restart(index) => writer.restart(index),
         }
@@ -291,7 +297,6 @@ fn block_events(
         table,
         code: bits,
         value,
-        bits,
     })?;
 
     let table = table + 1;
@@ -306,7 +311,6 @@ fn block_events(
                 table,
                 code: 0xf0,
                 value: 0,
-                bits: 0,
             })?;
             run -= 16;
         }
@@ -318,7 +322,6 @@ fn block_events(
             table,
             code: ((run as u8) << 4) | bits,
             value,
-            bits,
         })?;
         next = index + 1;
     }
@@ -327,7 +330,6 @@ fn block_events(
             table,
             code: 0,
             value: 0,
-            bits: 0,
         })?;
     }
     Ok(())

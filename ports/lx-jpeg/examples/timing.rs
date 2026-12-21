@@ -22,7 +22,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             sum += u64::from(row[0]) + u64::from(row[row.len() - 1]);
         }
     }
-    let elapsed = now.elapsed().as_secs_f64() * 1000.0 / f64::from(repeats);
+    let total = now.elapsed();
+    let elapsed = total.as_secs_f64() * 1000.0 / f64::from(repeats);
     println!("{elapsed:.3} ms/decode sum={sum}");
+    #[cfg(feature = "stage-profile")]
+    lx_jpeg::profile::report(repeats, total);
     Ok(())
 }
