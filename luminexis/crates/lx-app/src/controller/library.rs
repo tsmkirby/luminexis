@@ -976,7 +976,7 @@ impl Controller {
         }
         Ok(())
     }
-    fn toggle_library(&self) {
+    pub(super) fn toggle_library(&self) {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -1028,6 +1028,10 @@ impl Controller {
                 lib.catalogue_changed = true;
             }
         }
+    }
+
+    pub(super) fn library_export_added(&self) {
+        if let Some(lib) = self.library.borrow_mut().as_mut() { lib.catalogue_changed = true; }
     }
     pub(super) fn wire_library(self: &Rc<Self>, ui: &MainWindow) {
         let state = ui.global::<LibraryState>();

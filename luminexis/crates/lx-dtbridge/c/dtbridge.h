@@ -57,6 +57,10 @@ DTB_API int dtb_render(int32_t id, int32_t max_w, int32_t max_h,
 DTB_API int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
                               float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h);
 
+/* High-quality CPU export. A positive scale overrides the bounding box. */
+DTB_API int dtb_render_export(int32_t id, int32_t max_w, int32_t max_h, int32_t upscale, double scale,
+                             float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h);
+
 /* P2-03: append `module` to the history with default params, enabled, at its
    darktable iop_order position. No-op if it is already in the history. */
 DTB_API int dtb_add_module(int32_t id, const char *module);

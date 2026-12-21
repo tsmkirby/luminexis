@@ -124,11 +124,16 @@ impl EditStorage {
 
     /// For shutdown and the offscreen restart test. UI callbacks never wait here.
     pub fn flush(&self, timeout: Duration) -> Result<(), String> {
+        self.fence()?.recv_timeout(timeout).map_err(|e| e.to_string())
+    }
+
+    /// Enqueue an acknowledgement after all edit writes already submitted.
+    pub fn fence(&self) -> Result<mpsc::Receiver<()>, String> {
         let (reply, done) = mpsc::channel();
         self.tx
             .send(Request::Flush(reply))
             .map_err(|e| e.to_string())?;
-        done.recv_timeout(timeout).map_err(|e| e.to_string())
+        Ok(done)
     }
 }
 

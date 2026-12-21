@@ -31,11 +31,12 @@ INC="$INC -isystem /ucrt64/include/GraphicsMagick"
 mkdir -p build
 echo "gcc: $(gcc --version | head -1)"
 echo "link: $INSTALL/bin/libdarktable.dll"
+g++ -std=c++17 -O2 -c $(pkg-config --cflags exiv2) c/export_exif.cc -o build/export_exif.o
 # -DDTB_BUILD matches the header; c/dtbridge.c also defines it before the include.
 gcc -DHAVE_CONFIG_H -DHAVE_OPENCL -DUSE_LUA -D_USE_MATH_DEFINES -D__USE_MINGW_ANSI_STDIO=1 \
-  -DGDK_DISABLE_DEPRECATED -std=gnu99 -O2 -shared \
-  $INC c/dtbridge.c -o build/dtbridge.dll \
-  "$INSTALL/bin/libdarktable.dll" $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0)
+  -DGDK_DISABLE_DEPRECATED -std=gnu99 -O2 -shared -fopenmp \
+  $INC c/dtbridge.c build/export_exif.o -o build/dtbridge.dll \
+  "$INSTALL/bin/libdarktable.dll" $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0 exiv2) -lstdc++
 ls -l build/dtbridge.dll
 echo "exports:"
 objdump -x build/dtbridge.dll | grep -E "dtb_" || true

@@ -482,8 +482,14 @@ static int f_write(dt_imageio_module_data_t *d, const char *fn, const void *in,
   return 0;
 }
 
-int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
-                      float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h)
+/* The engine serializes renders. This flag only changes dispatch while the
+   dedicated export pipe is running, leaving Develop's demosaic hook installed. */
+static gboolean g_exact_export;
+extern float dtb_export_highlight_bias(const char *path, float native_bias);
+
+static int render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
+                         gboolean high_quality, gboolean upscale, double scale,
+                         float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h)
 {
   if(!g_inited) return fail("dtb_init has not been called");
   if(!dt_is_valid_imgid(id)) return fail("invalid image id");
@@ -493,7 +499,6 @@ int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filt
   /* Flush param edits so this export reads them. Keep the develop cached. */
   if(g_dev_open && g_dev_id == id) dt_dev_write_history(&g_dev);
 
-  const int full = (max_w <= 0 && max_h <= 0);
   g_ctx.out = out_ptr;
   g_ctx.cap = out_len;
   g_ctx.w = g_ctx.h = 0;
@@ -531,10 +536,10 @@ int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filt
       id, "dtbridge.f32", &fmt, fd,
       TRUE,   /* ignore_exif */
       FALSE,  /* display_byteorder */
-      full ? TRUE : FALSE, /* high_quality: full-res matches the S4 stub; preview downscales early */
-      FALSE,  /* upscale */
-      FALSE,  /* is_scaling */
-      1.0,
+      high_quality,
+      upscale,
+      scale > 0.0, /* is_scaling */
+      scale > 0.0 ? scale : 1.0,
       FALSE,  /* thumbnail_export */
       use_filter,
       FALSE,  /* copy_metadata */
@@ -563,6 +568,61 @@ int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filt
     return -1;
   }
   return 0;
+}
+
+int dtb_render_filter(int32_t id, int32_t max_w, int32_t max_h, const char *filter,
+                      float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h)
+{
+  return render_filter(id, max_w, max_h, filter, max_w <= 0 && max_h <= 0,
+                       FALSE, 0.0, out_ptr, out_len, out_w, out_h);
+}
+
+static void set_highlight_bias(int32_t id, float bias)
+{
+  dt_image_t *image = dt_image_cache_get(id, 'w');
+  if(image)
+  {
+    image->exif_highlight_preservation = bias;
+    dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
+  }
+}
+
+int dtb_render_export(int32_t id, int32_t max_w, int32_t max_h, int32_t upscale, double scale,
+                      float *out_ptr, size_t out_len, int32_t *out_w, int32_t *out_h)
+{
+  if(!g_inited) return fail("dtb_init has not been called");
+  if(!dt_is_valid_imgid(id)) return fail("invalid image id");
+  // CPU reductions, including highlight reconstruction, can depend on the
+  // number of workers. Use the reference team size for every export.
+  const int previous_threads = omp_get_max_threads();
+  omp_set_num_threads(MIN(8, dt_get_num_threads()));
+  // Decode first. The initial mipmap load refreshes the camera metadata.
+  dt_mipmap_buffer_t raw;
+  dt_mipmap_cache_get(&raw, id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+  dt_mipmap_cache_release(&raw);
+  const dt_image_t *image = dt_image_cache_get(id, 'r');
+  const float native_bias = image ? image->exif_highlight_preservation : 0.0f;
+  const gboolean needs_compatibility = image
+      && (g_ascii_strcasecmp(image->camera_maker, "Fujifilm") == 0
+          || g_ascii_strcasecmp(image->camera_maker, "Pentax") == 0
+          || g_ascii_strcasecmp(image->camera_maker, "Ricoh") == 0);
+  if(image) dt_image_cache_read_release(image);
+  float export_bias = native_bias;
+  if(needs_compatibility)
+  {
+    char path[PATH_MAX] = { 0 };
+    gboolean from_cache = FALSE;
+    dt_image_full_path(id, path, sizeof(path), &from_cache);
+    export_bias = dtb_export_highlight_bias(path, native_bias);
+  }
+  if(export_bias != native_bias) set_highlight_bias(id, export_bias);
+  g_exact_export = TRUE;
+  const int result = render_filter(id, max_w, max_h, NULL, TRUE, upscale != 0,
+                                   scale, out_ptr, out_len, out_w, out_h);
+  g_exact_export = FALSE;
+  if(export_bias != native_bias) set_highlight_bias(id, native_bias);
+  omp_set_num_threads(previous_threads);
+  return result;
 }
 
 /* ---- P2-05: persistent, cached preview pipe -------------------------------
@@ -915,7 +975,8 @@ static void dtb_swapped_process(struct dt_iop_module_t *self, struct dt_dev_pixe
 {
   g_rw_lock_reader_lock(&g_swap.lock);
   dtb_swap_slot *slot = (self && self->op[0]) ? slot_by_op(self->op) : NULL;
-  if(!slot || !slot->fn || !piece || !roi_in || !roi_out)
+  if(!slot || !slot->fn || !piece || !roi_in || !roi_out
+     || (g_exact_export && strcmp(slot->op, "demosaic") == 0))
   {
     dtb_plain_fn orig = slot ? slot->orig_plain : NULL;
     g_rw_lock_reader_unlock(&g_swap.lock);
