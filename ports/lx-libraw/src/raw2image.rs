@@ -34,6 +34,26 @@ pub fn copy_bayer(
     shrink: bool,
     workers: usize,
 ) -> Result<Image, Error> {
+    copy_bayer_inner::<false>(mosaic, geometry, shrink, [0; 4], workers)
+}
+
+pub(crate) fn copy_bayer_subtract_black(
+    mosaic: &[u16],
+    geometry: BayerGeometry,
+    shrink: bool,
+    black: [u16; 4],
+    workers: usize,
+) -> Result<Image, Error> {
+    copy_bayer_inner::<true>(mosaic, geometry, shrink, black, workers)
+}
+
+fn copy_bayer_inner<const SUBTRACT_BLACK: bool>(
+    mosaic: &[u16],
+    geometry: BayerGeometry,
+    shrink: bool,
+    black: [u16; 4],
+    workers: usize,
+) -> Result<Image, Error> {
     let pitch = geometry.pitch_bytes as usize / 2;
     let raw_width = usize::from(geometry.raw_width);
     let raw_height = usize::from(geometry.raw_height);
@@ -89,7 +109,11 @@ pub fn copy_bayer(
                 for (column, value) in mosaic[input..input + copy_width].iter().enumerate() {
                     let bit = (((row & 7) << 1) | (column & 1)) << 1;
                     let channel = ((geometry.filters >> bit) & 3) as usize;
-                    output_row[column >> shift][channel] = *value;
+                    output_row[column >> shift][channel] = if SUBTRACT_BLACK {
+                        value.saturating_sub(black[channel])
+                    } else {
+                        *value
+                    };
                 }
             }
         }

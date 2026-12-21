@@ -2,10 +2,12 @@
 // Derived from LibRaw src/metadata/tiff.cpp and src/metadata/exif_gps.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-//! Shared classic TIFF readers for LibRaw's standard EXIF and parsed GPS fields.
+//! LibRaw's standard EXIF colour-space and parsed GPS fields.
 
 use crate::tiff::{Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidAtom};
+
+pub use crate::decoders::canon::ciff::CiffMetadata;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -36,11 +38,22 @@ pub struct TiffMetadata {
 }
 
 impl TiffMetadata {
-    /// Read standard fields from a classic TIFF container in IFD entry order.
+    /// Read standard fields from a classic TIFF or Canon CIFF container in directory order.
     pub fn read(data: &[u8]) -> Result<Self, Error> {
+        if data.get(6..14) == Some(b"HEAPCCDR") {
+            crate::decoders::canon::Canon::open(data)?;
+            return Ok(Self::default());
+        }
         let (order, next) = match data.get(..4) {
             Some(b"IIRO" | b"MMOR" | b"IIRS" | b"MMSR") => crate::decoders::olympus::header(data)?,
-            _ => TiffDirectory::header(data)?,
+            _ => match TiffDirectory::header(data) {
+                Ok(header) => header,
+                Err(_) if crate::decoders::canon::Canon::open(data).is_ok() => {
+                    // Canon's recognized headerless dumps have no TIFF or CIFF metadata.
+                    return Ok(Self::default());
+                }
+                Err(error) => return Err(error),
+            },
         };
         let mut next = next;
         let mut metadata = Self::default();

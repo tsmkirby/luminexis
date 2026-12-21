@@ -7,6 +7,27 @@
 use crate::raw2image::Image;
 use crate::Error::{self, InvalidRawImage};
 
+mod ahd;
+mod highlights;
+mod rgb;
+mod vng;
+mod wavelet;
+pub use ahd::ahd_bayer;
+pub use highlights::process_highlights;
+pub use rgb::{convert_to_rgb, RgbHistogram};
+pub use vng::vng_bayer;
+pub use wavelet::{wavelet_denoise, WaveletLevels};
+
+/// Average the two interpolated green channels after four-colour processing.
+pub fn mix_green(image: &mut Image, colors: &mut usize) -> Result<(), Error> {
+    validate_image(image)?;
+    *colors = 3;
+    for pixel in &mut image.pixels {
+        pixel[1] = ((u32::from(pixel[1]) + u32::from(pixel[3])) >> 1) as u16;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BayerCfa {
     pub filters: u32,
@@ -23,6 +44,10 @@ impl BayerCfa {
             return Err(InvalidRawImage);
         }
         Ok(())
+    }
+
+    fn is_three_color_bayer(self) -> bool {
+        self.colors == 3 && [0x16161616, 0x61616161, 0x49494949, 0x94949494].contains(&self.filters)
     }
 }
 
@@ -157,11 +182,7 @@ pub fn ppg_bayer(image: &mut Image, cfa: BayerCfa) -> Result<(), Error> {
     validate_image(image)?;
     cfa.validate()?;
     // The reference dispatch only reaches PPG for ordinary three-colour Bayer.
-    if cfa.colors != 3
-        || ![0x16161616, 0x61616161, 0x49494949, 0x94949494].contains(&cfa.filters)
-        || image.width < 7
-        || image.height < 7
-    {
+    if !cfa.is_three_color_bayer() || image.width < 7 || image.height < 7 {
         return Err(InvalidRawImage);
     }
     let (width, height) = (image.width, image.height);

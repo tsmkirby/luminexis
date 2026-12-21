@@ -1,13 +1,49 @@
 use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw};
-use lx_libraw::metadata::TiffMetadata;
+use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
 use std::io::{BufWriter, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 6 || args[1] != "tiff-metadata" || args[5] != "0" {
-        return Err("usage: tiff_metadata tiff-metadata input output workers 0".into());
+    if args.len() != 6
+        || (args[1] != "tiff-metadata" && args[1] != "ciff-metadata")
+        || args[5] != "0"
+    {
+        return Err(
+            "usage: tiff_metadata tiff-metadata|ciff-metadata input output workers 0".into(),
+        );
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "ciff-metadata" {
+        let metadata = CiffMetadata::read(&input)?;
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "CIFF metadata 1")?;
+        for (name, value) in [
+            ("artist", metadata.artist.as_slice()),
+            ("firmware", metadata.firmware.as_slice()),
+            ("body_serial", metadata.body_serial.as_bytes()),
+        ] {
+            writeln!(out, "ciff.{name} {}", value.len())?;
+            out.write_all(value)?;
+            writeln!(out)?;
+        }
+        writeln!(out, "ciff.values 32")?;
+        for value in [
+            metadata.iso_speed.to_bits(),
+            metadata.shutter.to_bits(),
+            metadata.aperture.to_bits(),
+            metadata.focal_len.to_bits(),
+            metadata.flash_used.to_bits(),
+            metadata.canon_ev.to_bits(),
+            metadata.shot_order,
+            metadata
+                .color_space
+                .map_or(0, |color_space| color_space as u32),
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        writeln!(out)?;
+        return Ok(out.flush()?);
+    }
     let metadata = if input.starts_with(b"\0MRM") {
         Mrw::open(&input)?.standard_tiff_metadata()?
     } else if input.get(4..12) == Some(b"ftypcrx ") {

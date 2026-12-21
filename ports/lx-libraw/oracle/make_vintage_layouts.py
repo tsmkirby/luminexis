@@ -192,6 +192,46 @@ def write_fixtures(directory, fixtures):
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
+def quicktake(width, height, portrait):
+    offset = 738 if portrait else 736
+    header = bytearray(offset)
+    header[:4] = b"qktk"
+    dimensions = (width, height) if portrait else (height, width)
+    struct.pack_into(">HHIH", header, 544, *dimensions, 0, 30 if portrait else 0)
+    size = (width * height * 3 + 7) // 8
+    return header + random.Random(100 + width).randbytes(size + 16)
+
+
+def ciff_metadata(order, color_space):
+    def directory(records, prefix=b""):
+        heap = bytearray(prefix)
+        entries = bytearray(struct.pack(order + "H", len(records)))
+        for tag, payload in records:
+            if isinstance(payload, int):
+                entries.extend(struct.pack(order + "HII", tag, payload, 0))
+            else:
+                entries.extend(struct.pack(order + "HII", tag, len(payload), len(heap)))
+                heap.extend(payload)
+        return heap + entries + struct.pack(order + "I", len(heap))
+
+    camera = directory([
+        (0x080a, b"Canon\0Canon EOS D30\0"),
+        (0x0810, b"Fixture Artist\0" + bytes(50)),
+        (0x080b, b"Firmware Version  1.2.3\0"),
+        (0x1031, struct.pack(order + "23H", 0, 128, 96, *([0] * 20))),
+        (0x1810, struct.pack(order + "IIfI", 128, 96, 1., 0)),
+        (0x1835, struct.pack(order + "I", 0)),
+        (0x102a, struct.pack(order + "8H", 0, 5, 127, 0, 183, 247, 0, 1) + bytes(34)),
+        (0x580b, 0x12400035),
+        (0x5029, (1600 << 16) | 2),
+        (0x5813, 0x3f800000),
+        (0x5814, 0x4099999a),
+        (0x5817, 13),
+        (0x10b4, struct.pack(order + "H", color_space)),
+    ])
+    return (b"II" if order == "<" else b"MM") + struct.pack(order + "I", 26) + b"HEAPCCDR" + bytes(12) + directory([(0x3004, camera)], bytes(0x4000))
+
+
 def main():
     write_fixtures(WORK / "part9-layouts", [
         ("nokia-byte.raw", nokia(8)),
@@ -212,6 +252,17 @@ def main():
         ("sinar-four-shot.sti", sinar_four_shot()),
     ])
     write_fixtures(WORK / "part9-smal-holes", [("smal-v9-holes.raw", smal(9, 0b0010_1000))])
+    write_fixtures(WORK / "part11-quicktake", [
+        ("quicktake-full.qtk", quicktake(640, 480, False)),
+        ("quicktake-portrait.qtk", quicktake(321, 241, True)),
+    ])
+    write_fixtures(WORK / "part11-rd175", [
+        ("rd175.mdc", bytes(513) + random.Random(175).randbytes(1138688 - 513)),
+    ])
+    write_fixtures(WORK / "part11-ciff-metadata", [
+        ("ciff-srgb-le.crw", ciff_metadata("<", 1)),
+        ("ciff-adobe-rgb-be.crw", ciff_metadata(">", 2)),
+    ])
 
 
 if __name__ == "__main__":

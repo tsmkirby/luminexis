@@ -85,3 +85,13 @@ extern "C" int dump_crx_track(FILE *out, libraw_data_t *raw)
         h.hasTileRows, h.mdatHdrSize, h.medianBits);
     return dump_crx_media(out, owner->get_internal_data_pointer()->internal_data.input, h);
 }
+
+extern "C" void dump_process_histogram(FILE *out, libraw_data_t *raw)
+{
+    auto *owner = static_cast<LibRaw *>(raw->parent_class);
+    const auto *histogram = owner->get_internal_data_pointer()->output_data.histogram;
+    const size_t bytes = 4 * sizeof(*histogram);
+    std::fprintf(out, "result.histogram %zu\n", bytes);
+    std::fwrite(histogram, 1, bytes, out);
+    std::fputc('\n', out);
+}

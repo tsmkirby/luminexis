@@ -3,7 +3,7 @@
 // src/decoders/{decoders_dcraw,generic}.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-mod ciff;
+pub(crate) mod ciff;
 
 use super::dng::lossless_jpeg::Image;
 use super::Sensor;

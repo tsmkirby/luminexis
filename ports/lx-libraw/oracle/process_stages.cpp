@@ -3,23 +3,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 
 // Call the shipped archive's stages on fully initialized rasters.
 class StageProbe : public LibRaw {
+    bool dump_wavelet_levels = false;
+
 public:
     void run(unsigned test) {
         auto &s = imgdata.sizes;
         auto &p = imgdata.params;
         auto &id = imgdata.idata;
         auto &internal = libraw_internal_data.internal_output_params;
-        s.width = 123;
-        s.height = 101;
+        s.width = test == 44 ? 163 : test == 45 ? 64 : test == 47 ? 529 : test == 48 ? 10 : 123;
+        s.height = test == 44 ? 145 : test == 45 ? 67 : test == 47 ? 523 : test == 48 ? 9 : 101;
         id.filters = test % 2 ? 0x1e1e1e1e : 0xb4b4b4b4;
         id.colors = 3;
-        internal.shrink = test == 2 || test == 3 || test == 17;
-        p.half_size = test == 3;
-        p.four_color_rgb = test == 1;
+        internal.shrink = test == 2 || test == 3 || test == 17 || test == 23 || test == 27 || test == 44;
+        p.half_size = test == 3 || test == 23;
+        p.four_color_rgb = test == 1 || test == 22;
         s.iwidth = internal.shrink ? (s.width + 1) / 2 : s.width;
         s.iheight = internal.shrink ? (s.height + 1) / 2 : s.height;
         imgdata.image = static_cast<ushort (*)[4]>(calloc(s.iwidth * s.iheight, sizeof(*imgdata.image)));
@@ -31,6 +34,13 @@ public:
                 imgdata.image[i][c] = test >= 15 && test <= 17
                     ? (i % 199 == 0 ? 65535 : 1000 + 80 * c + value % 59)
                     : i % 199 == 0 && test >= 12 ? 0 : value;
+                if (test >= 26 && test <= 28) {
+                    const unsigned seed_values[] = {27000, 20000, 0, 24500};
+                    bool seed = test != 28 && ((i / s.iwidth / 8 + i % s.iwidth / 8) % 6 == 0);
+                    imgdata.image[i][c] = c == 2
+                        ? (seed ? 31000 : 65000 - value % 500)
+                        : (seed ? seed_values[c] + value % 100 : 55000 + value % 10000);
+                }
             }
         auto start = std::chrono::steady_clock::now();
         switch (test) {
@@ -83,6 +93,76 @@ public:
             pre_interpolate();
             ppg_interpolate();
             break;
+        case 21: case 22:
+            pre_interpolate();
+            vng_interpolate();
+            break;
+        case 23:
+            pre_interpolate();
+            id.colors = 3;
+            for (unsigned i = 0; i < unsigned(s.width) * s.height; ++i)
+                imgdata.image[i][1] = (imgdata.image[i][1] + imgdata.image[i][3]) >> 1;
+            break;
+        case 24: case 25: case 26: case 27: case 28: case 29: {
+            const float gains[] = {0.53f, 0.41f, 1.f, 0.61f};
+            const int modes[] = {2, 2, 3, 6, 4, 1};
+            memcpy(imgdata.color.pre_mul, gains, sizeof(gains));
+            id.colors = test == 25 || test == 27 ? 4 : 3;
+            p.highlight = modes[test - 24];
+            s.width = s.iwidth;
+            s.height = s.iheight;
+            if (p.highlight == 2)
+                blend_highlights();
+            if (p.highlight > 2)
+                recover_highlights();
+            break;
+        }
+        case 30: case 31: case 32: case 33: case 34: case 35:
+        case 36: case 37: case 38: case 39: case 40: case 41: case 49: {
+            id.colors = test == 49 ? 2 : test == 39 ? 1 : test % 2 == 0 ? 4 : 3;
+            id.filters = 0;
+            internal.raw_color = test == 40;
+            p.output_color = test == 38 ? 0 : test == 39 || test == 40 || test == 49 ? 1 : test == 41 ? 9 : test - 29;
+            const float matrix[3][4] = {
+                {1.37f, -0.235f, -0.107f, 0.13f},
+                {-0.11f, 1.67f, -0.43f, -0.02f},
+                {0.105f, -0.52f, 1.28f, 0.095f},
+            };
+            memcpy(imgdata.color.rgb_cam, matrix, sizeof(matrix));
+            libraw_internal_data.output_data.histogram =
+                static_cast<int (*)[LIBRAW_HISTOGRAM_SIZE]>(calloc(4, sizeof(int[LIBRAW_HISTOGRAM_SIZE])));
+            convert_to_rgb();
+            break;
+        }
+        case 42: case 43: case 44: case 45: {
+            if (test == 43) {
+                id.filters = 0;
+                id.colors = 4;
+            }
+            const float gains[] = {2.1f, 1.f, 1.6f, 1.07f};
+            const unsigned black[] = {17, 29, 31, 33};
+            imgdata.color.maximum = test == 43 ? 65535 : 8191;
+            imgdata.color.black = 23;
+            memcpy(imgdata.color.pre_mul, gains, sizeof(gains));
+            memcpy(imgdata.color.cblack, black, sizeof(black));
+            p.threshold = test == 44 ? 10000.f : 120.f;
+            wavelet_denoise();
+            s.width = s.iwidth;
+            s.height = s.iheight;
+            dump_wavelet_levels = true;
+            break;
+        }
+        case 46: case 47: case 48: {
+            const float matrix[3][4] = {
+                {1.37f, -0.235f, -0.107f, 0.13f},
+                {-0.11f, 1.67f, -0.43f, -0.02f},
+                {0.105f, -0.52f, 1.28f, 0.095f},
+            };
+            memcpy(imgdata.color.rgb_cam, matrix, sizeof(matrix));
+            pre_interpolate();
+            ahd_interpolate();
+            break;
+        }
         }
         printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
@@ -92,8 +172,21 @@ public:
             static_cast<uint32_t>(imgdata.idata.colors),
             static_cast<uint32_t>(libraw_internal_data.internal_output_params.mix_green)};
         size_t count = size_t(state[0]) * state[1];
-        return fwrite(state, sizeof(uint32_t), 5, out) == 5
-            && fwrite(imgdata.image, sizeof(*imgdata.image), count, out) == count;
+        if (fwrite(state, sizeof(uint32_t), 5, out) != 5
+            || fwrite(imgdata.image, sizeof(*imgdata.image), count, out) != count)
+            return false;
+        const auto *histogram = libraw_internal_data.output_data.histogram;
+        if (dump_wavelet_levels) {
+            const auto &color = imgdata.color;
+            uint32_t levels[] = {color.maximum, color.black,
+                color.cblack[0], color.cblack[1], color.cblack[2], color.cblack[3]};
+            return fwrite(levels, sizeof(uint32_t), 6, out) == 6;
+        }
+        if (!histogram)
+            return true;
+        uint32_t raw = libraw_internal_data.internal_output_params.raw_color;
+        return fwrite(&raw, sizeof(raw), 1, out) == 1
+            && fwrite(histogram, sizeof(*histogram), 4, out) == 4;
     }
 };
 
