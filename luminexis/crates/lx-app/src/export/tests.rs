@@ -13,6 +13,117 @@ fn hash(path: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn camera_exif_respects_metadata_modes() {
+    use exif::{Exif, Ifd, Value};
+    use image::ImageDecoder;
+
+    let folder = scratch();
+    let source = folder.path().join("camera.tif");
+    let original = Exif {
+        image: Ifd::from([(
+            0x010f,
+            Value {
+                kind: 2,
+                bytes: b"Camera maker\0".to_vec(),
+            },
+        )]),
+        photo: Ifd::from([
+            (
+                0x829a,
+                Value {
+                    kind: 5,
+                    bytes: [1u32, 125].into_iter().flat_map(u32::to_ne_bytes).collect(),
+                },
+            ),
+            (
+                0x927c,
+                Value {
+                    kind: 7,
+                    bytes: b"Private maker note".to_vec(),
+                },
+            ),
+        ]),
+        gps: Ifd::from([(
+            1,
+            Value {
+                kind: 2,
+                bytes: b"N\0".to_vec(),
+            },
+        )]),
+    }
+    .packet(true);
+    fs::write(&source, original).unwrap();
+    let before = hash(&source);
+    let metadata = Metadata {
+        creator: "Photographer".into(),
+        ..Metadata::default()
+    };
+    let icc = icc::builtin(
+        lx_op_colorout::ProfileType::Srgb,
+        "2026-12-20T23:55:20Z".parse().unwrap(),
+    )
+    .unwrap();
+    let image = ImageF32 {
+        w: 1,
+        h: 1,
+        channels: 4,
+        data: vec![0.5, 0.5, 0.5, 0.0],
+    };
+    let mut settings = Settings {
+        destination: folder.path().into(),
+        format: Format::Jpeg {
+            quality: 95,
+            subsampling: JpegSubsampling::S444,
+        },
+        strip_gps: true,
+        ..Settings::default()
+    };
+    for mode in [
+        MetadataMode::All,
+        MetadataMode::CopyrightAndContact,
+        MetadataMode::None,
+    ] {
+        settings.metadata = mode;
+        let output = publish(
+            &image,
+            &icc,
+            &settings,
+            &metadata,
+            &source,
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut jpeg =
+            image::codecs::jpeg::JpegDecoder::new(BufReader::new(fs::File::open(output).unwrap()))
+                .unwrap();
+        let packet = jpeg.exif_metadata().unwrap();
+        assert_eq!(jpeg.icc_profile().unwrap().as_deref(), Some(icc.as_slice()));
+        if mode == MetadataMode::None {
+            assert!(packet.is_none());
+            continue;
+        }
+        let packet = packet.unwrap();
+        assert!(packet.windows(12).any(|bytes| bytes == b"Photographer"));
+        assert_eq!(
+            packet.windows(12).any(|bytes| bytes == b"Camera maker"),
+            mode == MetadataMode::All
+        );
+        assert!(
+            !packet
+                .windows(18)
+                .any(|bytes| bytes == b"Private maker note")
+        );
+        assert!(
+            !packet
+                .windows(2)
+                .any(|bytes| bytes == exif::GPS.to_le_bytes())
+        );
+    }
+    assert_eq!(hash(&source), before);
+}
+
+#[test]
 fn encode_readback_and_preserve_source() {
     let folder = scratch();
     let source = folder.path().join("source.tif");
@@ -227,7 +338,9 @@ fn templates_preferences_and_sizes_round_trip() {
         },
         ..Settings::default()
     };
-    preferences.presets.insert("JPEG 4:4:0".into(), jpeg.clone());
+    preferences
+        .presets
+        .insert("JPEG 4:4:0".into(), jpeg.clone());
     preferences
         .presets
         .insert("My archive".into(), settings.clone());

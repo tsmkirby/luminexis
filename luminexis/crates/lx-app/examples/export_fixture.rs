@@ -14,12 +14,17 @@ use std::{
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (source, xmp, name, jpeg_only) = match args.as_slice() {
-        [source, xmp, name] => (source, xmp, name, false),
-        [source, xmp, name, flag] if flag == "--jpeg-only" => (source, xmp, name, true),
+    let (source, xmp, name, flags) = match args.as_slice() {
+        [source, xmp, name, flags @ ..]
+            if flags
+                .iter()
+                .all(|flag| flag == "--jpeg-only" || flag == "--metadata-all") =>
+        {
+            (source, xmp, name, flags)
+        }
         _ => {
             return Err(
-                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--jpeg-only]".into(),
+                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--jpeg-only] [--metadata-all]".into(),
             );
         }
     };
@@ -41,7 +46,13 @@ fn main() -> Result<()> {
         .exists()
         .then(|| lx_library::hash_file(&sidecar))
         .transpose()?;
-    let result = render(source, Path::new(xmp), name, &root, jpeg_only);
+    let jpeg_only = flags.iter().any(|flag| flag == "--jpeg-only");
+    let metadata = if flags.iter().any(|flag| flag == "--metadata-all") {
+        MetadataMode::All
+    } else {
+        MetadataMode::None
+    };
+    let result = render(source, Path::new(xmp), name, &root, jpeg_only, metadata);
     assert_eq!(original, lx_library::hash_file(source)?);
     assert_eq!(
         original_sidecar,
@@ -53,7 +64,14 @@ fn main() -> Result<()> {
     result
 }
 
-fn render(source: &Path, xmp: &Path, name: &str, root: &Path, jpeg_only: bool) -> Result<()> {
+fn render(
+    source: &Path,
+    xmp: &Path,
+    name: &str,
+    root: &Path,
+    jpeg_only: bool,
+    metadata: MetadataMode,
+) -> Result<()> {
     let paths = lx_app::default_paths();
     let scratch = tempfile::tempdir_in(root)?;
     let engine = Engine::start(
@@ -69,7 +87,7 @@ fn render(source: &Path, xmp: &Path, name: &str, root: &Path, jpeg_only: bool) -
     let mut settings = Settings {
         profile: OutputProfile::Rec2020,
         intent: Intent::Relative,
-        metadata: MetadataMode::None,
+        metadata,
         filename: name.to_owned(),
         ..Settings::default()
     };

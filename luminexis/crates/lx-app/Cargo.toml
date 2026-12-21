@@ -44,7 +44,7 @@ pollster = "0.4"
 blake3 = "1.8.7"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Input"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_UI_Input"] }
 
 [build-dependencies]
 slint-build = "1.19"
