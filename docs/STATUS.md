@@ -42,8 +42,9 @@ A module is at parity when it meets all four of these:
 | RAW decoding: LibRaw 0.22.0, full port in progress | CR3 track selection, CMP1, compressed media headers and quantization tables match the shipped archives on 12 files at 1 and 8 workers. The Bayer raw2image copy matches using archive-decoded pixels. Entropy decoding, full metadata, thumbnails and app integration are pending. | Pending | Bayer raw2image median 50 / 39 ms at 1 / 8 workers. End-to-end native decode timing pending. |
 | local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
+| Profiled denoise | Partial. Rust NLM, RGB and Y0U0V0 wavelets, profile lookup and history migration. Synthetic output is stable at 1 and 8 workers. Denoised pixels still differ from the shipped CPU DLL. | WGSL wavelet band decomposition and synthesis only | Synthetic CPU timings in [P4-94 results](tasks/P4-94-result.md). Fit/full speed gate pending. |
 
-Every CPU port is multithreaded (`ports/lx-par`) without changing a single output bit.
+CPU ports at parity preserve their output bits across worker counts.
 
 **Notes on darktable's own behaviour found while porting:**
 - **Undefined cases:** a few darktable cases are undefined. For example, Base curve with two curve nodes at the same

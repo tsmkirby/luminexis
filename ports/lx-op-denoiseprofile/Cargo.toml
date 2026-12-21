@@ -1,0 +1,10 @@
+[package]
+name = "lx-op-denoiseprofile"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+rayon = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }

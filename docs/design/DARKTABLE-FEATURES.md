@@ -24,6 +24,8 @@ Neither is the default.
 | Soft proof and gamut warning | darktable's, ported exactly, with an interactive GPU preview |
 | Masks and local adjustments | Local adjustment layers carrying **GreyCard's masks (including its AI masks) and darktable's drawn, parametric and AI segmentation masks** (darktable's ported exactly, behind an interface redesigned for LUMINEXIS). See `MASKS.md`. |
 
+In the Develop Detail panel, expose **Profiled denoise** and **AI denoise (GreyCard)** as separate choices. Profiled denoise uses the camera and effective ISO to select a noise profile. Y0U0V0 wavelets provide independent luma and chroma controls. Save the chosen method and its settings with the edit history. Place profiled denoise after demosaic and before lens correction and input color conversion. The GreyCard option owns its model lifecycle.
+
 **To weigh:** both projects implement these, and each needs a side-by-side comparison.
 
 | Feature | darktable | GreyCard | Notes for the comparison |
@@ -88,7 +90,7 @@ are designed once, for LUMINEXIS.
 | Feature | Photographer benefit | darktable location | LUMINEXIS status (evidence) | Value | Effort | Recommendation |
 |---|---|---|---|---|---|---|
 | Capture sharpening | Restores crispness lost in capture/demosaicing. | `iop/sharpen.c` | **Ported-exact** CPU/GPU per `docs/STATUS.md`. | High | S | **Adapt** — place in Detail with a 1:1 photo check and simple strength; preserve exact advanced values. |
-| Profiled raw denoise | Reduces sensor noise using camera/ISO calibration. | `iop/denoiseprofile.c` | **Planned** next detail work in `docs/PORT-FOCUS.md`. | High | L | **Port as is** — high-ISO everyday value; finish exact module and make ISO-aware preview easy. |
+| Profiled raw denoise | Reduces sensor noise using camera/ISO calibration. | `iop/denoiseprofile.c` | **Partial** native CPU implementation and WGSL wavelet band kernels. Parity and integration pending. | High | L | **Port as is** — high-ISO everyday value; finish exact module and make ISO-aware preview easy. |
 | Raw denoise / NLM / diffuse | Denoises raw data or image detail through spatial/diffusion methods. | `iop/rawdenoise.c`, `nlmeans.c`, `diffuse.c` | **Missing** except roadmap notes for learned denoise; darktable AI path requires `USE_AI` oracle/model setup (`docs/PORT-FOCUS.md`). | High | L–XL | **Port as is** darktable modes; provide explicit quality tiers and local model/licence disclosure for AI. |
 | Hot pixels, raw overexposure and overexposure diagnostic | Removes sensor hot pixels, handles raw clipping, or shows clipped output. | `iop/hotpixels.c`, `rawoverexposed.c`, `overexposed.c` | **Missing**; clipping diagnostics are part of accepted UI concept (`docs/ui/V2-DESIGN.md`). | Med | M | **Adapt** — diagnostics as photo overlays; automatic hot-pixel repair with an expert toggle. |
 | Lens correction and vignetting | Corrects distortion, shading, TCA and lens-specific geometry. | `iop/lens.cc`; lensfun integration | **Partial/planned** — lensfun 0.3.4 library exact as foundation; darktable lens logic/manual corrections planned (`docs/STATUS.md`, `docs/PORT-FOCUS.md`). | High | L | **Adapt** — detect camera/lens, show source, separate distortion/shading/CA controls, provide manual override. |
