@@ -42,6 +42,8 @@ struct Score {
     samples: usize,
     exact: usize,
     max_error: f32,
+    failures: usize,
+    first_failure: Option<String>,
 }
 
 impl Score {
@@ -71,11 +73,15 @@ impl Score {
                 let actual = f32::from_le_bytes(actual.try_into().unwrap());
                 let expected = f32::from_le_bytes(expected.try_into().unwrap());
                 let error = (actual - expected).abs();
-                assert!(
-                    error <= 1e-5,
-                    "case {}, sample {i}: {actual} vs {expected} ({error})",
-                    self.cases
-                );
+                if !(error <= 1e-5) {
+                    self.failures += 1;
+                    if self.first_failure.is_none() {
+                        self.first_failure = Some(format!(
+                            "case {}, sample {i}: {actual} vs {expected} ({error})",
+                            self.cases
+                        ));
+                    }
+                }
                 self.max_error = self.max_error.max(error);
                 self.exact += usize::from(actual.to_bits() == expected.to_bits());
             }
@@ -89,6 +95,12 @@ impl Score {
         println!(
             "{label}: {} cases, {} samples, {} exact, maximum absolute error {}",
             self.cases, self.samples, self.exact, self.max_error
+        );
+        assert_eq!(
+            self.failures,
+            0,
+            "{label}: {}",
+            self.first_failure.as_deref().unwrap_or("")
         );
     }
 }
@@ -513,8 +525,14 @@ fn gaussian(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bo
     score.report("Mask Gaussian against shipped OpenCL");
 }
 
-fn scene_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
-    assert_eq!(bytes.split_off(..4).unwrap(), b"LXSC");
+fn blend_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bool) {
+    use lx_blend::ColorSpace;
+    let space = match bytes.split_off(..4).unwrap() {
+        b"LXSC" => ColorSpace::SceneRgb,
+        b"LXLC" => ColorSpace::Lab,
+        b"LXDC" => ColorSpace::DisplayRgb,
+        _ => unreachable!(),
+    };
     let [width, height, x, y, iw, ih, cases] = std::array::from_fn(|_| word(&mut bytes));
     let pixels = (width * height) as usize;
     let size = pixels * 16;
@@ -544,11 +562,41 @@ fn scene_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
             exposure: f32::from_bits(word(&mut bytes)),
             inherit_mask_display: word(&mut bytes) != 0,
         };
+        if bench {
+            assert_eq!(cases, 1);
+            let mut times = Vec::new();
+            for run in 0..26 {
+                let start = std::time::Instant::now();
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                kernels.color_blend(
+                    &core.device,
+                    &mut encoder,
+                    region,
+                    space,
+                    settings,
+                    &input,
+                    &processed,
+                    &weights,
+                    &output,
+                );
+                core.queue.submit([encoder.finish()]);
+                core.wait();
+                if run >= 5 {
+                    times.push(start.elapsed());
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "{space:?} Normal {width}x{height}: WGSL median {:.3} ms",
+                times[10].as_secs_f64() * 1000.0
+            );
+        }
         let mut encoder = core.device.create_command_encoder(&Default::default());
-        kernels.scene_blend(
+        kernels.color_blend(
             &core.device,
             &mut encoder,
             region,
+            space,
             settings,
             &input,
             &processed,
@@ -559,7 +607,191 @@ fn scene_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
         score.compare(core, encoder, &staging, bytes.split_off(..size).unwrap());
     }
     assert!(bytes.is_empty());
-    score.report("Scene RGB selectors against shipped OpenCL");
+    score.report(&format!("{space:?} selectors against shipped OpenCL"));
+}
+
+fn gradient(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
+    use lx_blend::drawn::{PointTransform, gradient::Gradient};
+    struct Backtransform {
+        kind: u32,
+        image: [u32; 2],
+    }
+    impl PointTransform for Backtransform {
+        fn forward(&self, _: &mut [[f32; 2]]) -> bool {
+            unreachable!("the gradient ROI only backtransforms its grid");
+        }
+
+        fn backward(&self, points: &mut [[f32; 2]]) -> bool {
+            if self.kind == 3 {
+                lx_op_flip::distort_backtransform(
+                    lx_op_flip::orientation::ROTATE_CCW_90_DEG,
+                    self.image[0] as i32,
+                    self.image[1] as i32,
+                    points.as_flattened_mut(),
+                );
+            } else {
+                for point in points {
+                    let [x, y] = *point;
+                    *point = match self.kind {
+                        0 => [x, y],
+                        1 => [x + 42.25, y + 27.125],
+                        _ => [160.0 - y, x - 17.5],
+                    };
+                }
+            }
+            true
+        }
+    }
+
+    assert_eq!(bytes.split_off(..4).unwrap(), b"LXT1");
+    let image = std::array::from_fn(|_| word(&mut bytes));
+    let [shapes, tiles, transforms] = std::array::from_fn(|_| word(&mut bytes));
+    let mut score = Score::default();
+    for kind in 0..transforms {
+        let transform = Backtransform { kind, image };
+        for _ in 0..shapes {
+            let [x, y, rotation_degrees, compression, curvature] =
+                std::array::from_fn(|_| f32::from_bits(word(&mut bytes)));
+            let gradient = Gradient {
+                anchor: [x, y],
+                rotation_degrees,
+                compression,
+                curvature,
+                sigmoidal: word(&mut bytes) != 0,
+            };
+            let [_, _, width, height] = std::array::from_fn(|_| word(&mut bytes));
+            bytes.split_off(..(width * height * 4) as usize).unwrap();
+            for _ in 0..tiles {
+                let [x, y, width, height, scale] = std::array::from_fn(|_| word(&mut bytes));
+                let size = u64::from(width) * u64::from(height) * 4;
+                let roi = Roi {
+                    x: x as i32,
+                    y: y as i32,
+                    width: width as usize,
+                    height: height as usize,
+                    scale: f32::from_bits(scale),
+                };
+                let mask = buffer(
+                    core,
+                    size,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                );
+                let staging = buffer(
+                    core,
+                    size,
+                    wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                );
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                kernels
+                    .gradient(
+                        &core.device,
+                        &mut encoder,
+                        gradient,
+                        image,
+                        roi,
+                        &transform,
+                        &mask,
+                    )
+                    .unwrap();
+                encoder.copy_buffer_to_buffer(&mask, 0, &staging, 0, size);
+                score.compare(
+                    core,
+                    encoder,
+                    &staging,
+                    bytes.split_off(..size as usize).unwrap(),
+                );
+            }
+        }
+    }
+    assert!(bytes.is_empty());
+    score.report("Gradient ROI with four point transforms");
+}
+
+fn detail_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
+    assert_eq!(bytes.split_off(..4).unwrap(), b"LXDT");
+    let cases = word(&mut bytes);
+    let mut scores = std::array::from_fn::<_, 5, _>(|_| Score::default());
+    for _ in 0..cases {
+        let extent = std::array::from_fn(|_| word(&mut bytes));
+        let size = (extent[0] * extent[1] * 4) as usize;
+        let image = upload(core, bytes.split_off(..4 * size).unwrap());
+        let region = ColorMaskRegion {
+            extent,
+            input_offset: [0, 0],
+            input_stride: extent[0],
+            output_stride: extent[0],
+        };
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let planes = std::array::from_fn::<_, 4, _>(|_| buffer(core, size as u64, usage));
+        let [luminance, scharr, response, detail] = &planes;
+        let staging = buffer(
+            core,
+            size as u64,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        for _ in 0..2 {
+            let temperature = std::array::from_fn(|_| f32::from_bits(word(&mut bytes)));
+            let level = f32::from_bits(word(&mut bytes));
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            kernels
+                .detail_source(
+                    &core.device,
+                    &mut encoder,
+                    region,
+                    Some(temperature),
+                    &image,
+                    luminance,
+                    scharr,
+                )
+                .unwrap();
+            assert!(kernels.detail_mask(
+                &core.device,
+                &mut encoder,
+                extent,
+                level,
+                scharr,
+                response,
+                detail
+            ));
+            assert!(!kernels.detail_mask(
+                &core.device,
+                &mut encoder,
+                extent,
+                0.0,
+                scharr,
+                response,
+                detail
+            ));
+            core.queue.submit([encoder.finish()]);
+            let mut detail_reference = &[][..];
+            for (plane, score) in planes.iter().zip(&mut scores) {
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(plane, 0, &staging, 0, size as u64);
+                detail_reference = bytes.split_off(..size).unwrap();
+                score.compare(core, encoder, &staging, detail_reference);
+            }
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            let form = vec![0.625f32; size / 4];
+            let weights = upload(core, bytemuck::cast_slice(&form));
+            kernels.apply_detail(&core.device, &mut encoder, extent, detail, &weights);
+            encoder.copy_buffer_to_buffer(&weights, 0, &staging, 0, size as u64);
+            let expected: Vec<_> = detail_reference
+                .chunks_exact(4)
+                .map(|chunk| 0.625 * f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            scores[4].compare(core, encoder, &staging, bytemuck::cast_slice(&expected));
+        }
+    }
+    assert!(bytes.is_empty());
+    for (score, label) in scores.iter().zip([
+        "Details luminance",
+        "Details Scharr",
+        "Details response",
+        "Details blur",
+        "Details apply",
+    ]) {
+        score.report(label);
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -569,6 +801,15 @@ fn main() -> std::io::Result<()> {
     while let Some(path) = args.next() {
         if path == "bench-circle" {
             bench_circle(&core, &kernels);
+            continue;
+        }
+        if path == "bench-blend" {
+            blend_cl(
+                &core,
+                &kernels,
+                &std::fs::read(args.next().expect("blend benchmark capture"))?,
+                true,
+            );
             continue;
         }
         if path == "bench-gauss" {
@@ -587,8 +828,12 @@ fn main() -> std::io::Result<()> {
             tone(&core, &kernels, &bytes);
         } else if bytes.starts_with(b"LXGB") {
             gaussian(&core, &kernels, &bytes, false);
-        } else if bytes.starts_with(b"LXSC") {
-            scene_cl(&core, &kernels, &bytes);
+        } else if bytes.starts_with(b"LXT1") {
+            gradient(&core, &kernels, &bytes);
+        } else if bytes.starts_with(b"LXDT") {
+            detail_cl(&core, &kernels, &bytes);
+        } else if matches!(bytes.get(..4), Some(b"LXSC" | b"LXLC" | b"LXDC")) {
+            blend_cl(&core, &kernels, &bytes, false);
         } else {
             color(&core, &kernels, &bytes);
         }

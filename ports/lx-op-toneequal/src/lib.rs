@@ -25,12 +25,12 @@
 pub mod apply;
 mod boxfilter;
 mod crt;
+mod gauss;
 pub mod guided;
 pub mod lut;
 pub mod mask;
 mod native;
 mod profile;
-mod gauss;
 
 pub use apply::{apply_toneequalizer, display_luminance_mask, round_half_away};
 pub use boxfilter::box_mean;
@@ -381,7 +381,13 @@ pub struct Roi {
 
 impl Roi {
     pub fn new(x: i64, y: i64, width: i64, height: i64, scale: f32) -> Self {
-        Self { x, y, width, height, scale }
+        Self {
+            x,
+            y,
+            width,
+            height,
+            scale,
+        }
     }
     pub fn samples(&self) -> usize {
         (self.width.max(0) * self.height.max(0)) as usize
@@ -437,6 +443,27 @@ impl std::error::Error for Error {}
 /// is what the source's index arithmetic does when the two are equal and is the only case the
 /// fixtures exercise. A larger `roi_in` needs an explicit crop, exactly as Sol's review says.
 pub fn process(d: &Data, input: &[f32], output: &mut [f32], roi: &Roi) -> Result<(), Error> {
+    process_with_team(d, input, output, roi, native::FIXTURE_TEAM)
+}
+
+/// Use the shipped single-thread OpenMP lane partition independently of the
+/// Rust worker pool. The existing module fixtures retain their captured team.
+pub fn process_single_thread_reference(
+    d: &Data,
+    input: &[f32],
+    output: &mut [f32],
+    roi: &Roi,
+) -> Result<(), Error> {
+    process_with_team(d, input, output, roi, 1)
+}
+
+fn process_with_team(
+    d: &Data,
+    input: &[f32],
+    output: &mut [f32],
+    roi: &Roi,
+    team: usize,
+) -> Result<(), Error> {
     let width = roi.width.max(0) as usize;
     let height = roi.height.max(0) as usize;
     if width == 0 || height == 0 {
@@ -448,8 +475,7 @@ pub fn process(d: &Data, input: &[f32], output: &mut [f32], roi: &Roi) -> Result
     }
 
     let mut luminance = vec![0.0f32; num_elem];
-    mask::compute_luminance_mask(input, width, height, d, &mut luminance)?;
+    mask::compute_luminance_mask_with_team(input, width, height, d, &mut luminance, team)?;
     apply::apply_toneequalizer(input, &luminance, output, num_elem, &d.correction_lut);
     Ok(())
 }
-

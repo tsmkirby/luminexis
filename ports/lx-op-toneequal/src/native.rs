@@ -1,11 +1,12 @@
 //! Hardware-defined SSE arithmetic from the oracle Intel CPU and virtual OpenMP chunks.
 
-// Capture team width: the outlined OpenMP loops distribute the remainder to
-// the first workers. The last odd lane uses scalar SSE, independent of LX_THREADS.
-pub(crate) fn oracle_chunks(n: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
-    (0..32).map(move |worker| {
-        let start = worker * (n / 32) + worker.min(n % 32);
-        let end = start + n / 32 + usize::from(worker < n % 32);
+// The shipped OpenMP loops distribute the remainder to the first workers.
+pub(crate) const FIXTURE_TEAM: usize = 32;
+
+pub(crate) fn oracle_chunks(n: usize, team: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..team).map(move |worker| {
+        let start = worker * (n / team) + worker.min(n % team);
+        let end = start + n / team + usize::from(worker < n % team);
         start..end
     })
 }

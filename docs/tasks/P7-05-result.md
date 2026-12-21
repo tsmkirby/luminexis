@@ -1,88 +1,100 @@
-# P7-05 Native pipeline, part 3
+# P7-05 Native pipeline, part 4
 
-**Partial.** The offscreen native CPU route returns exact packed stock
-and reset Fit and full frames for the four Bayer smoke inputs. The
-production Develop and Export routes use the bridge. Packed parity at
-the full demosaic and exposure boundaries, the edited renders, Export,
-Mixer Auto editor wiring, and performance qualification remain open.
+**Partial.** The offscreen CPU pipeline matches **40/40** unmasked and
+**8/8** drawn-mask Fit and full frames at each of one and eight workers
+against the shipped darktable 5.6.2 one-worker reference. The offscreen
+GPU route rendered the same 48 cases. Its packed output met the
+`1e-5` absolute ceiling in **16/40** unmasked cases and **4/8** drawn-mask
+cases. Production Develop, Export and Mixer Auto use the existing routes.
 
 ## What is done
 
-- Resolved the fourth lane in the shipped RCD path. Its interior writes
-  +0. On a direct full render the outer three-pixel PPG ring leaves lane 4
-  as it found it in the destination allocation. A finite sentinel survived
-  at all **235,620** full stock border pixels, with **zero** survivors
-  elsewhere. In all **20** unseeded full smoke captures, nonzero fourth
-  words were confined to that ring. The **four** executed stock Fit
-  demosaic calls returned zero fourth words.
-- Exposure reads and writes that lane. Changing the sentinel changed
-  packed exposure on **4/4** full stock frames. Packed colorin and every
-  later stock module output matched the unseeded trace. The native
-  buffer starts initialized. All comparisons retain the packed gate,
-  with RGB and the exact downstream recovery reported separately.
-- Fixed the Canon and Leica Fit RGB residual in the shared CPU resampler
-  using the shipped reciprocal and tap-count instruction sequence.
-  RCD at the unscaled Fit extent already matched **4/4**.
-- Committed exposure, camera matrix colorin, Lab-to-working conversion,
-  camera adaptation, Sigmoid, unity finalscale on full, working-to-Lab
-  conversion and relative-colorimetric linear Rec.2020 colorout from the
-  supported Bayer history. Canon CR3 import now reads Auto Lighting
-  Optimizer in CMT3. The smoke file's +0.50 EV highlight compensation
-  restored its expected exposure and colorin output.
-- The offscreen app probe can return supported native frames and report
-  native errors for active stages outside the current route. It uses
-  the same semantic replay on both backends.
-- The shipped stock order captured for these inputs is rawprepare,
-  temperature, highlights, demosaic, exposure, colorin, channelmixerrgb,
-  sigmoid, finalscale on full, then colorout. The edited reference also
-  executes toneequal, colorequal, colorbalancergb, shadhi and AgX.
-  Lens, nonidentity flip, crop and gamma did not execute in this smoke trace.
-
-The source trace and instruction-level reasoning are in
-[the native pipeline dossier](../ports/native-pipeline.md#bayer-demosaic-resampling-and-exposure).
+- The CPU probe executes history-ordered exposure, toneequal,
+  channelmixerrgb, colorequal, colorbalancergb, shadhi, and the selected
+  Sigmoid or AgX with their serialized parameters. The suffix also accepts
+  sharpen, rgbcurve, Filmic RGB and basecurve history. The 40-frame gate
+  exercises Sigmoid and AgX. The four additional branches have no new frame
+  qualification in this slice.
+- Toneequal uses the original sensor extent and one virtual reference
+  chunk for the shipped packed/scalar tail selection. Colorequal commits
+  the gamut LUT in the shipped one-thread accumulation order. Existing
+  fixture entry points retain their original reference settings. At full
+  size, finalscale requests working RGB even when the preceding shadhi
+  produced Lab. Fit passes that Lab directly to colorout.
+- Native RCD explicitly starts with +0 in lane 4. In the supported
+  unmasked Bayer path, exposure and toneequal have no cross-lane
+  dependence on the fourth word. Camera-matrix colorin discards it.
+  Deliberately seeding the shipped fourth lane changed packed exposure
+  on **20/20** full frames and packed toneequal on **12/12** edited full
+  frames, while preserving packed colorin and colorout on **20/20** full
+  frames. The seed replay preserved **40/40** canonical unmasked frames
+  and **8/8** drawn-mask frames. The stage trace retains the upstream packed
+  difference. [Port dossier](../ports/native-pipeline.md#visibility-of-the-unwritten-demosaic-lane)
+- `tools/p705_circle_mask.xmp` adds a drawn exposure case for all four
+  photos at both sizes. The CPU route uses P4-96 history masks and
+  transports normalized form coordinates from the original sensor
+  through rawprepare's left and top offsets. The GPU graph uses the
+  same registration for stored exposure masks.
+- `LX_PIPELINE=native-gpu` enables the offscreen raw graph with
+  GPU rawprepare, temperature, opposed highlights, RCD, and the selected
+  working-color stages. Export-type Fit uses full RCD at the requested
+  input ROI before resampling. GPU colorin converts Lab to working
+  Rec.2020 before channelmixerrgb. The graph bypasses disabled Sigmoid
+  for AgX and returns float Rec.2020 without display gamma. History-driven
+  GPU exposure masks currently use P4-96's CPU mask and blend path with
+  readback and upload at the exposure boundary.
 
 ## Verification
 
-- The isolated lane trace reproduced all **40/40** saved one-worker
-  returned frame BLAKE3 digests and dimensions. The canonical corpus from
-  part 2 contains **20 Fit and 20 full** sample files and stock digests for
-  **95** decodable inputs plus **11** paired no-buffer outcomes.
-- Native workers 1 and 8 produced byte-identical diagnostic TSVs, with
-  **112** records each. Compared with the canonical one-worker darktable
-  traces, each run matched all **8/8** at rawprepare, temperature,
-  highlights, colorin, Lab-to-working conversion, channelmixerrgb,
-  sigmoid, working-to-Lab conversion, colorout and the saved returned
-  frame. Full finalscale matched **4/4**. Demosaic and exposure each
-  matched packed **4/8**, all Fit. The supplementary RGB digests at both
-  stages matched **8/8**. The two packed stage gates leave the complete
-  stage check at exit code 1.
-- Finalscale's existing **29** tests passed, including the full-resolution
-  timing test and thread-invariance suite. The expanded pixel gate passed
-  **7/7**, including a regression for Canon Fit column 1003 whose
-  previous tap extent differed. Colorin passed **13/13** tests. The
-  offscreen pipe unit suite passed **29/29**, including its explicit GPU
-  checks. Both existing Mixer Auto release tests passed.
-- The app probe matched the strict one-worker CPU reference on all
-  **16/16** cold and repeated stock frames at each native worker count,
-  including the full returned buffer and dimensions. All **20/20**
-  history snapshots matched as well. The raw one-versus-eight bridge
-  comparison differed on 12/16 frame records because it uses the
-  unmodified parallel highlights reduction.
-- The edited probe matched **16/40** saved frames at each worker count,
-  comprising **8/8** stock and **8/8** reset. Both runs produced the same
-  **24** errors, `unsupported pre-colorin stage toneequal`, for tone,
-  mixer and AgX. The native-only probes ran with an absent runtime path.
-- The reference, stage, timing and edit captures verified **24**
-  matching before-and-after source SHA-256 snapshot pairs. The staged
-  oracle matches the S4 library SHA-256
+- The canonical 40-frame matrix is four Bayer photos × five histories
+  (stock, tone, mixer, AgX and reset) × two sizes. At eight workers the
+  native CPU capture matched **40/40** dimensions and packed BLAKE3
+  digests. At one worker it matched **40/40** when the last photo's
+  completed retry was combined with the first capture. Its overlapping
+  Z6 II records matched the retry.
+- A one-thread shipped oracle replay of the drawn exposure XMP returned
+  eight frames. Native CPU matched **8/8** at both worker counts. Coverage
+  includes sensors with and without a rawprepare offset.
+- The GPU frame comparator used the saved one-thread oracle float words
+  and checked every lane at its existing `1e-5` absolute ceiling. In the
+  unmasked matrix the D750 passed **10/10** and Canon passed **6/10**
+  (stock, reset and tone at both sizes). Leica and Z6 II exceeded the
+  ceiling on all ten frames each. The largest unmasked error was
+  **0.0110477805**, in full-size Leica blue. Canon's four remaining
+  mixer and AgX errors were between **1.26e-5** and **2.11e-5**. In the
+  drawn-mask matrix Canon and D750 passed both sizes. Leica and Z6 II
+  exceeded the ceiling at both sizes, with a maximum of **0.014030814**
+  on full-size Leica blue. GPU returned hashes were identical at one and
+  eight workers on the original **40/40** cases. The final rebuilt app
+  reproduced **10/10** Canon GPU frame digests.
+- Toneequal standalone tests passed **11/11** and colorequal standalone
+  tests passed **3/3** at both one and eight workers. The two native
+  mask-layer tests passed, and all three toneequal GPU tests passed,
+  including the existing full-frame timing test. The 22 toneequal
+  GPU fixtures retained zero maximum absolute and ULP error. The offscreen
+  pipe unit suite passed **29/29** and the Mixer Auto release tests passed
+  **2/2**, including its native graph checkpoint test.
+- Source photos and the sidecar were SHA-256 checked before and after
+  their capture runs. The GPU comparator also verified saved oracle
+  frame SHA-256 before and after comparison. The separate oracle shim
+  used S4 `libdarktable.dll` SHA-256
   `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
-  The shared bridge SHA-256 is
+  The shared bridge remained at SHA-256
   `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
-  No command reached the ten-minute cutoff.
+- Two one-worker matrix attempts hit the harness's 590-second cutoff
+  under concurrent diagnostics. The harness terminated both and verified
+  the source snapshots in its cleanup. A separate Z6 II retry completed
+  in 170 seconds and closed the 40-frame CPU gate. Cargo also encountered a
+  Windows executable lock at
+  `C:/Dev/LUMINEXIS-bf5/target/p705/build/debug/lx-app.exe`.
+  After the capture released that path the build succeeded. Subsequent
+  captures used copies under `target/p705` so Cargo could relink.
 
 ### Reproduction
 
-Use fresh capture names when rerunning a directory-producing command.
+Use the saved canonical `target/p705/oracle/smoke-1` reference or capture
+it at one darktable thread with `p705_oracle.py`. Use fresh output names.
+The fragment below runs the CPU gates and the GPU tolerance comparison.
 
 ```powershell
 $py = 'C:/msys64/ucrt64/bin/python.exe'
@@ -90,105 +102,110 @@ $env:CARGO_BUILD_JOBS = '4'
 $env:QT_QPA_PLATFORM = 'offscreen'
 $o = 'target/p705/oracle'
 $b = 'target/p705/build'
-$smoke = 'bench/work/corpus'
+$photos = 'bench/work/corpus'
 $opts = @('lx-op-demosaic-rcd','lx-op-finalscale','lx-op-colorin','lx-op-colorout',
-          'lx-op-exposure','lx-op-channelmixerrgb','lx-op-sigmoid','sha2') |
+          'lx-op-exposure','lx-op-channelmixerrgb','lx-op-sigmoid','sha2',
+          'lx-op-toneequal','lx-op-colorequal','lx-op-colorbalancergb','lx-op-shadhi',
+          'lx-op-agx','lx-bilateral-grid','lx-op-rgbcurve','lx-op-basecurve',
+          'lx-op-filmicrgb','lx-op-sharpen') |
   ForEach-Object { '--config'; "profile.dev.package.$_.opt-level=3" }
 cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b @opts -p lx-app
-cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b @opts -p lx-pipe --example native_raw_prefix
-& $py -B tools/p705_oracle.py --runtime-name runtime-part3 build
-& $py -B tools/p705_oracle.py --runtime-name runtime-part3 capture part3-lanes 1 $smoke --trace --detail --split-demosaic --jobs 2
-& $py -B tools/p705_oracle.py --runtime-name runtime-part3 capture part3-seed 1 $smoke --trace --detail --seed-demosaic --stock --jobs 2
-& $py -B tools/p705_oracle.py --runtime-name runtime-part3 capture part3-exposure 1 $smoke --trace --detail --stock --jobs 2
-& $py -B tools/p705_oracle.py native-prefix part3-output-1 1 $smoke
-& $py -B tools/p705_oracle.py native-prefix part3-output-8 8 $smoke
-& $py -B tools/p705_oracle.py check-prefix "$o/part3-lanes" "$o/part3-output-1" --saved-frames "$o/smoke-1"
-& $py -B tools/p705_oracle.py check-prefix "$o/part3-lanes" "$o/part3-output-8" --saved-frames "$o/smoke-1"
-& $py -B tools/p705_oracle.py check-prefix "$o/part3-exposure" "$o/part3-output-8" --saved-frames "$o/smoke-1"
-& C:/msys64/ucrt64/bin/objdump.exe -d --start-address=0x1fd675bd0 --stop-address=0x1fd675ccb C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/libdarktable.dll
-& $py -B tools/p705_probe.py "$b/debug/lx-app.exe" "$o/runtime-part3" "$o/part3-warm" $smoke --warm-frames
-& $py -B tools/p705_oracle.py --runtime-name runtime-part3 capture part3-warm-opencl-8 8 $smoke --warm --opencl
-cargo test --offline --locked --manifest-path ports/lx-op-finalscale/Cargo.toml --target-dir $b
-cargo test --offline --locked --manifest-path ports/lx-op-finalscale/Cargo.toml --target-dir $b --test gate3
-cargo test --offline --locked --manifest-path ports/lx-op-colorin/Cargo.toml --target-dir $b
+$app = 'target/p705/part4-repro.exe'
+Copy-Item "$b/debug/lx-app.exe" $app
+$unused = "$o/unused-native-runtime"
+
+& $py -B tools/p705_oracle.py --runtime-name runtime-part4 build
+& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-seeded 1 $photos --jobs 2 --trace --detail --seed-demosaic
+& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-mask 1 $photos --jobs 2 --xmp tools/p705_circle_mask.xmp --save
+& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-mask-seeded 1 $photos --jobs 2 --xmp tools/p705_circle_mask.xmp --trace --detail --seed-demosaic
+foreach ($w in 1,8) {
+  & $py -B tools/p705_probe.py $app $unused "$o/repro-cpu-$w" $photos --backend native --workers $w --edited-frames --per-photo
+  $captures = @(Get-ChildItem "$o/repro-cpu-$w" -Recurse -Filter capture.tsv | ForEach-Object FullName)
+  & $py -B tools/p705_oracle.py check-frames "$o/smoke-1" @captures
+  $env:LX_PIPELINE_PROBE_XMP = (Resolve-Path tools/p705_circle_mask.xmp).Path
+  & $py -B tools/p705_probe.py $app $unused "$o/repro-mask-$w" $photos --backend native --workers $w
+  & $py -B tools/p705_oracle.py check-frames "$o/repro-mask" "$o/repro-mask-$w/native-$w/capture.tsv"
+  Remove-Item Env:LX_PIPELINE_PROBE_XMP
+}
+
+rustc --edition 2024 -O tools/p705_compare_frames.rs -o target/p705/p705_compare_frames.exe
+$env:LX_PIPELINE_PROBE_SAVE_FRAMES = (New-Item -ItemType Directory "$o/repro-gpu-f32").FullName
+& $py -B tools/p705_probe.py $app $unused "$o/repro-gpu" $photos --backend native-gpu --workers 8 --edited-frames
+& $py -B tools/p705_oracle.py check-gpu "$o/smoke-1" "$o/repro-gpu/native-gpu-8/capture.tsv" "$o/repro-gpu-f32" target/p705/p705_compare_frames.exe
+Remove-Item Env:LX_PIPELINE_PROBE_SAVE_FRAMES
+& $py -B tools/p705_probe.py $app $unused "$o/repro-gpu-warm" $photos --backend native-gpu --workers 8 --warm-frames
+& $py -B tools/p705_probe.py $app $unused "$o/repro-cpu-warm" $photos --backend native --workers 8 --warm-frames
+
+foreach ($w in 1,8) {
+  $env:LX_THREADS = "$w"
+  cargo test --offline --locked --release --manifest-path ports/lx-op-toneequal/Cargo.toml --target-dir target/p705/port-tests -- --test-threads=1
+  cargo test --offline --locked --release --manifest-path ports/lx-op-colorequal/Cargo.toml --target-dir target/p705/port-tests -- --test-threads=1
+}
+cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-pipe --test native_mask_layers --test toneequal_twin -- --include-ignored --nocapture --test-threads=1
 cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-pipe --lib -- --include-ignored --test-threads=1
 cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-app --lib mixer_auto::tests -- --test-threads=1
 ```
 
-The edited native captures use the same app probe and compare to the
-saved one-thread BLAKE3 records by source, edit and size.
-
-```powershell
-@'
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-import sys
-sys.path.insert(0, "tools")
-from p705_probe import capture
-photos = sorted(Path("bench/work/corpus").resolve().iterdir())
-root = Path("target/p705/oracle").resolve()
-app = Path("target/p705/build/debug/lx-app.exe").resolve()
-with ThreadPoolExecutor(max_workers=2) as pool:
-    jobs = [pool.submit(capture, app, root / "part3-edits", root / "unused-native-runtime",
-                        photos, "native", workers, "all") for workers in (1, 8)]
-    for job in jobs:
-        job.result()
-'@ | & $py -B -
-```
-
 ## Speed
 
-Medians in milliseconds across four stock photos. The timer starts after
-source load and excludes frame hashing and file writes. Each repeat uses
-the same source, history and size. The bridge keeps its Fit cache and
-reconstructs the full pipe. The native diagnostic recomputes both sizes.
-The Rust binary uses the selectively optimized development profile in the
-reproduction commands. The OpenCL run recorded 84/84 successful device
-events on the RTX 4090 for each photo. Native eight-worker first renders
-took 3.07× the OpenCL Fit time and 8.17× the OpenCL full time.
+Median milliseconds across four stock photos, Fit bounds 1600 × 1600.
+The app timer starts after source load and stops before hashing, file
+writes or comparison. GPU timings include upload and float readback
+on the RTX 4090 Vulkan device. The first photo also starts lazy GPU
+pipeline compilation. The darktable reference rows are the part 3
+captures of the same workload. Darktable retains the Fit cache on the
+repeat, while the native probes reprocess the frame.
 
-| Path | Workers | First Fit, 1600 × 1600 | First full | Repeated Fit | Repeated full |
+| Path | Workers | First Fit | First full | Repeated Fit | Repeated full |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Darktable CPU | 1 | 1,516.469 | 4,780.456 | 19.178 | 4,729.849 |
-| Darktable CPU | 8 | 502.985 | 1,319.721 | 17.683 | 1,270.299 |
+| Darktable CPU | 8 | 502.985 | 1,319.721 | 17.683 | 1,270.298 |
 | Darktable OpenCL | 8 | 482.771 | 674.986 | 16.028 | 655.262 |
-| Native CPU | 1 | 5,529.723 | 10,523.177 | 5,655.031 | 10,678.246 |
-| Native CPU | 8 | 1,480.851 | 5,517.642 | 1,458.562 | 5,371.723 |
+| Native CPU | 8 | 1,535.757 | 5,450.956 | 1,490.572 | 5,574.089 |
+| Native GPU | 8 | 318.750 | 592.193 | 299.667 | 478.140 |
+
+The Vulkan medians were approximately **34% lower at Fit** and **12%
+lower at full** for first stock renders. Cold first-photo Canon Fit
+took **1,863.771 ms**, including lazy pipeline compilation. The GPU
+performance qualification remains open because the frame parity gate
+fails and repeated Fit remains slower.
 
 ## Remaining items and blockers
 
-- **Packed full-stage parity.** The shipped output ring has no initialized
-  value to reproduce. Agreement is needed on how to qualify the packed
-  boundary while exposure still consumes all four words and colorin is the
-  first proven downstream normalization point. A comparison limited to
-  RGB would lose the observed exposure difference.
-- **Semantic edits and full corpus.** The stock route rejects enabled
-  toneequal before colorin. Its native kernel still needs a committed
-  pipeline radius and the input from the exposure boundary. The graph
-  also lacks dispatch for colorequal, colorbalancergb, shadhi and alternate
-  tone mappers. General ROI and profile propagation must cover lens,
-  rotation, crop, masks, X-Trans, non-Bayer input, embedded ICCs and
-  GainMaps. The broader corpus needs native render and no-buffer outcome
-  coverage.
-- **Export.** No encoded pairs were compared and both production bridge
-  calls remain. Native RAW import already retains the part 2 export-local
-  Pentax/Fujifilm override. The exporter needs export-local exposure,
-  size and upscale handling, finalscale before colorout and the encoder
-  handoff for the existing 630-pair gate.
-- **Mixer Auto.** The editor release still needs a worker-owned native
-  session that exposes the committed pre-colorequal buffer, preserves
-  manual overrides and rejects stale document revisions.
-- **Speed and promotion.** The full gate requires paired cold and warm
-  timings, a qualified native GPU route and parity under the edit and
-  geometry matrix. The stock diagnostic has no graph cache.
+- **GPU parity and promotion.** Leica and Z6 II exceed the ceiling
+  even on stock frames, before semantic edits are necessary. Compare
+  their GPU rawprepare, opposed highlights, RCD and colorin planes against
+  the matched CPU stages to locate the upstream residual. Canon also
+  needs a color equalizer stage comparison for the mixer and AgX
+  histories. The drawn-mask result has the same camera split. Broader
+  masked edits need draws, parametric channels and raster reuse in the
+  RAW frame matrix, with device-side exposure blending to remove the
+  history path's readback and upload.
+- **Lens and broader CPU/GPU coverage.** Lens remains outside the
+  supported Develop probe histories. It needs per-image Lensfun database
+  and embedded calibration inputs, plus the reverse lens ROI propagated
+  to demosaic on Fit. Native sharpen needs an ordered Lab checkpoint
+  before colorequal on GPU. Edited rgbcurve, Filmic RGB, basecurve and
+  sharpen need their own packed frame comparisons. Crop, orientation,
+  non-Bayer input, embedded ICCs, GainMaps and the full 106-source stock
+  corpus still need qualification.
+- **Export.** The exporter still needs a native high-quality request with
+  export-local exposure bias, finalscale ROI and upscaling, profile
+  and encoder handoff, and the existing 630-pair export gate. No encoded
+  pairs were compared in part 4.
+- **Mixer Auto editor.** The native graph already exposes the pre-mixer
+  checkpoint. The editor still needs a worker-owned, qualified native
+  render session to provide that checkpoint for the current document
+  revision and preserve manual overrides and stale-result rejection.
 
 ## Proposed STATUS row
 
-| P7-05 | Native pipeline, preview and full render | Partial | The native CPU probe matches all 16 stock and reset Bayer Fit and full frames at one and eight workers. Darktable leaves the full demosaic border's fourth lane unwritten and exposure reads it. Develop and Export use the bridge while stage, edit, export and speed gates remain open. |
+| P7-05 | Native pipeline, preview and full render | Partial | Native CPU matches 40 unmasked and eight drawn-mask Bayer frames at one and eight workers. The offscreen GPU graph meets the first-render median speed target, with GPU frame parity, lens, Export and Mixer Auto editor integration open. |
 
 ## Proposed README text
 
-The offscreen `lx-app --pipeline-probe` command can render stock Bayer
-photos through the native CPU path in linear Rec.2020. Set
-`LX_PIPELINE=native` and `LX_PIPELINE_PROBE_FRAMES=stock` to capture Fit
-and full frames. Develop and Export use the darktable bridge.
+The offscreen `lx-app --pipeline-probe` command offers native Bayer
+previews in linear Rec.2020. `LX_PIPELINE=native` selects the CPU
+reference for stock, tone, mixer, AgX, reset and drawn exposure-mask
+frames. `LX_PIPELINE=native-gpu` selects the experimental Vulkan route.
+Develop and Export use the existing darktable path.

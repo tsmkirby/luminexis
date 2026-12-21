@@ -11,6 +11,11 @@ pub mod history;
 /// The committed geometry, with the full buffer metadata used by its point hook.
 pub enum MaskGeometry<'a> {
     None,
+    /// Unit-scale rawprepare point offset. Raster producers start after it.
+    RawPrepare {
+        left: u32,
+        top: u32,
+    },
     RotatePixels {
         data: lx_op_rotatepixels::Committed,
         buffer_scale: f32,
@@ -35,6 +40,17 @@ impl MaskGeometry<'_> {
     fn transform(&self, points: &mut [[f32; 2]], backward: bool) {
         match *self {
             Self::None => {}
+            Self::RawPrepare { left, top } => {
+                for point in points {
+                    if backward {
+                        point[0] += left as f32;
+                        point[1] += top as f32;
+                    } else {
+                        point[0] -= left as f32;
+                        point[1] -= top as f32;
+                    }
+                }
+            }
             Self::RotatePixels {
                 data,
                 buffer_scale,
@@ -88,6 +104,7 @@ impl MaskGeometry<'_> {
         let error = |_| MaskTransportError::Distortion;
         match *self {
             Self::None => unreachable!(),
+            Self::RawPrepare { .. } => return Err(MaskTransportError::MissingDistortion),
             Self::RotatePixels { .. } => {
                 let roi = lx_op_rotatepixels::Roi::new(ro.x, ro.y, ow, oh, ro.scale);
                 lx_op_rotatepixels::distort_mask(&mut output, roi)

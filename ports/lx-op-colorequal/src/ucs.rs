@@ -181,10 +181,20 @@ fn in_unit(t: f32) -> bool {
 /// chunks of 800 samples. Accumulate those same chunks in a fixed order
 /// independently of the current worker count.
 pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
+    build_gamut_lut_with_chunks::<32>(input, lut);
+}
+
+pub(super) fn build_gamut_lut_single_thread(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
+    build_gamut_lut_with_chunks::<1>(input, lut);
+}
+
+fn build_gamut_lut_with_chunks<const CHUNKS: usize>(
+    input: &[[f32; 4]; 4],
+    lut: &mut [f32; LUT_ELEM],
+) {
     lut.fill(0.0);
     let mut sampler = [0.0f32; LUT_ELEM];
-    const CAPTURE_CHUNKS: usize = 32;
-    let mut partial = [[0.0f32; LUT_ELEM]; CAPTURE_CHUNKS];
+    let mut partial = [[0.0f32; LUT_ELEM]; CHUNKS];
     let d65 = [0.31271f64 as f32, 0.32902f64 as f32];
 
     let red = xyz_to_xyy(dot_matrix([1.0, 0.0, 0.0], input));
@@ -226,7 +236,7 @@ pub fn build_gamut_lut(input: &[[f32; 4]; 4], lut: &mut [f32; LUT_ELEM]) {
             index -= LUT_ELEM as i32;
         }
         let index = index as usize;
-        partial[i / (steps / CAPTURE_CHUNKS)][index] += uv[0] * uv[0] + uv[1] * uv[1];
+        partial[i / (steps / CHUNKS)][index] += uv[0] * uv[0] + uv[1] * uv[1];
         sampler[index] += 1.0;
     }
     for k in 0..LUT_ELEM {

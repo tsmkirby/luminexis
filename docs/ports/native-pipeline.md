@@ -100,10 +100,11 @@ below pass. Keep the bridge runtime available during WP5.
 - The first-phase diagnostic is `tools/p705_probe.py`. It captures exact
   field words and chronological rows for stock, tone, mixer, AgX and reset.
   Its optional frame modes record Fit/full hashes and render times for
-  both backends. The native CPU route currently covers the stock Bayer
-  path through linear Rec.2020 colorout. The stock smoke suite matches
-  all eight saved returned frames at each worker count. The complete edit
-  sequence and corpus remain qualification gates.
+  both backends. The native CPU route covers the Bayer smoke matrix through
+  linear Rec.2020 colorout, with 40 packed unmasked and eight packed
+  drawn-mask frames matching at one and eight workers. The GPU route is
+  available for offscreen comparison. Its returned-frame tolerance and the
+  full corpus remain qualification gates.
 - Compare CPU float words and dimensions against the pinned reference for
   stock history and a fixed edit matrix across `bench/work/corpus`, the RawSpeed
   corpus and the LibRaw corpus. Keep a per-file row even when decoding fails.
@@ -226,6 +227,59 @@ and [blend masks](blend-masks.md).
   `0x4018[2]`. `common/exif.cc:1146–1177` maps the Standard state to
   +0.50 EV. Committing the Canon exposure with this import bias
   reproduces the shipped 1.2 EV and scale word `4012f373`.
+
+### Edited Bayer RGB and mask handoffs
+
+The CPU Develop probe resolves enabled instances in history order up to
+colorout. Tone equalizer runs after exposure in camera RGB.
+`develop/pixelpipe_hb.c:365?377,524?531` assigns the original sensor extent
+to `piece->iwidth/iheight`, before rawprepare crops the margins.
+`iop/toneequal.c:1178?1193` uses that extent and the requested ROI scale
+to compute the filter radius. The single-thread entry uses one virtual
+OpenMP chunk for the shipped packed operations and scalar tail. Rust still
+distributes independent bands across its worker pool. The standalone
+toneequal fixtures retain their captured 32-chunk partition.
+
+`common/iop_order.c:558?650` and the executed smoke traces place colorin,
+channelmixerrgb, colorequal, colorbalancergb, the selected mapper, and
+shadhi in that order. Stage color-space requirements determine where the
+pipe converts between Lab and working linear Rec.2020. The high-quality
+full path converts shadhi's Lab output back to working RGB for finalscale,
+even at unity, and converts that RGB to Lab again for colorout. Fit
+skips finalscale and passes the existing Lab directly to colorout.
+Color equalizer uses the serial gamut accumulation from
+`common/darktable_ucs_22_helpers.h:57?110` for the one-thread reference.
+The operator and GPU fixture APIs retain the existing 32-chunk commit.
+
+Stored exposure masks use the original sensor dimensions for normalized
+form coordinates (`develop/masks/circle.c:1170?1190`).
+`iop/rawprepare.c:203?250` translates those points by the left and top
+crop before exposure masks rasterize at the output ROI scale. The same
+translation is registered in the CPU and GPU history mask paths.
+Raster producers in these paths start at exposure.
+
+### Visibility of the unwritten demosaic lane
+
+On the supported unmasked camera matrix path, exposure operates on each
+lane independently (`iop/exposure.c:551?562`). Tone equalizer derives its
+gain from RGB only (`common/luminance_mask.h:37?291`) and broadcasts the
+gain to the four lanes (`iop/toneequal.c:778?801`). The camera matrix path
+forms XYZ from the first three input lanes
+(`iop/colorin.c:822?849`,
+`common/colorspaces_inline_conversions.h:121?129,592?609`).
+It discards the incoming fourth lane when writing packed Lab. Fit
+resampling also applies identical tap weights independently to each
+lane. The native allocation initializes the unwritten ring to +0 before
+full RCD or Fit resampling.
+
+The separate S4 shim seeded demosaic output with the finite pattern
+`3eaaaaab`. All 20 paired full exposure outputs and all 12 paired full
+toneequal outputs changed in the packed trace. Packed colorin and
+colorout matched in all 20 full pairs. The seeded returned buffers and
+dimensions matched all 40 canonical frames. The drawn-exposure seed replay
+also matched all eight unseeded returned frames. Packed demosaic and
+exposure stage comparisons remain
+distinct from the packed returned-frame gate.
 
 ## D. Promotion and WP6
 

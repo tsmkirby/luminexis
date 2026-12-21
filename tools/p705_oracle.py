@@ -132,6 +132,9 @@ def capture(photo, folder, args):
     for name in ("P705_FRAME_DIR", "P705_TRACE", "P705_SERIAL_MODULE", "P705_DETAIL", "P705_OPENCL",
                  "P705_SEED_DEMOSAIC", "P705_SPLIT_DEMOSAIC"):
         environment.pop(name, None)
+    environment.pop("LX_PIPELINE_PROBE_XMP", None)
+    if args.xmp is not None:
+        environment["LX_PIPELINE_PROBE_XMP"] = str(args.xmp.resolve())
     if args.save:
         environment["P705_FRAME_DIR"] = str(folder)
     if args.trace:
@@ -146,7 +149,8 @@ def capture(photo, folder, args):
         environment["P705_SPLIT_DEMOSAIC"] = "1"
     if args.serial_module:
         environment["P705_SERIAL_MODULE"] = args.serial_module
-    before = snapshot([photo], folder / "before.json")
+    inputs = [photo] if args.xmp is None else [photo, args.xmp.resolve()]
+    before = snapshot(inputs, folder / "before.json")
     try:
         with (folder / "capture.tsv").open("wb") as stdout, (folder / "stderr.txt").open("wb") as stderr:
             with subprocess.Popen([APP, "--pipeline-probe", photo], env=environment,
@@ -162,7 +166,7 @@ def capture(photo, folder, args):
                     process.wait()
                     raise RuntimeError(f"{photo} exceeded 590 seconds")
     finally:
-        if before != snapshot([photo], folder / "after.json"):
+        if before != snapshot(inputs, folder / "after.json"):
             raise RuntimeError(f"source bytes changed: {photo}")
     diagnostics = (folder / "stderr.txt").read_text(encoding="utf-8", errors="replace")
     team = "\t".join(["P705_THREADS", *([str(args.workers)] * 3)])
@@ -288,9 +292,82 @@ def check_prefix(reference, native, saved_frames=None):
     return int(any(not row["exact"] for row in results) or not results)
 
 
+def check_frames(reference, capture_paths):
+    """Compare dimensions and packed float frame digests to the canonical save."""
+    expected = {}
+    for manifest in sorted(reference.glob("*/frames.json")):
+        capture = json.loads(manifest.read_text(encoding="utf-8"))
+        if capture["workers"] != 1:
+            raise RuntimeError(f"expected a single-thread reference: {manifest}")
+        for frame in capture["frames"]:
+            if "blake3" in frame:
+                key = (Path(capture["source"]).name, frame["case"])
+                expected[key] = [str(frame["width"]), str(frame["height"]), frame["blake3"]]
+    actual = {}
+    errors = {}
+    for capture_tsv in capture_paths:
+        _, source_errors, frames = read_capture(capture_tsv)
+        errors.update(source_errors)
+        for (photo, case), frame in frames.items():
+            key = (Path(photo).name, case)
+            if key in actual and actual[key] != frame[:3]:
+                raise RuntimeError(f"conflicting native captures for {key}: {capture_tsv}")
+            actual[key] = frame[:3]
+    exact = 0
+    for key in sorted(expected.keys() | actual.keys()):
+        if key in expected and expected[key] == actual.get(key):
+            exact += 1
+            continue
+        outcome = actual.get(key)
+        reason = outcome[0] if outcome and len(outcome) == 1 else "packed frame differs" if outcome else "missing frame"
+        if key not in expected:
+            reason = "missing reference"
+        print(f"{key[0]} {key[1]}: {reason}")
+    print(f"Packed frames: {exact}/{len(expected)}, captures: {len(actual)}, source errors: {len(errors)}")
+    return int(not expected or exact != len(expected) or len(actual) != len(expected) or bool(errors))
+
+
+def check_gpu(reference, capture_tsv, frames_dir, comparator):
+    """Compare saved GPU RGBA words at the fixed 1e-5 absolute ceiling."""
+    _, errors, frames = read_capture(capture_tsv)
+    actual = {(Path(photo).name, case): frame for (photo, case), frame in frames.items()}
+    expected = exact = 0
+    for manifest in sorted(reference.glob("*/frames.json")):
+        capture = json.loads(manifest.read_text(encoding="utf-8"))
+        if capture["workers"] != 1:
+            raise RuntimeError(f"expected a single-thread reference: {manifest}")
+        photo = Path(capture["source"]).name
+        for frame in capture["frames"]:
+            if "sha256" not in frame:
+                raise RuntimeError(f"expected a saved reference frame: {manifest}")
+            expected += 1
+            case = frame["case"]
+            row = actual.get((photo, case), [])
+            if row[:2] != [str(frame["width"]), str(frame["height"])]:
+                print(f"{photo} {case}: missing frame or dimensions differ")
+                continue
+            source = manifest.parent / frame["file"]
+            output = frames_dir / f"{photo}-{case}.f32"
+            def reference_hash():
+                with source.open("rb") as handle:
+                    return hashlib.file_digest(handle, "sha256").hexdigest()
+            if reference_hash() != frame["sha256"]:
+                raise RuntimeError(f"reference frame has changed: {source}")
+            try:
+                result = subprocess.run([comparator, source, output], capture_output=True, text=True,
+                                        timeout=590)
+            finally:
+                if reference_hash() != frame["sha256"]:
+                    raise RuntimeError(f"reference frame has changed: {source}")
+            print(f"{photo} {case}: {(result.stdout or result.stderr).strip()}", flush=True)
+            exact += result.returncode == 0
+    print(f"GPU frames within 1e-5: {exact}/{expected}, captures: {len(actual)}, source errors: {len(errors)}")
+    return int(not expected or exact != expected or len(actual) != expected or bool(errors))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-name", choices=("runtime", "runtime-isolation", "runtime-part3"),
+    parser.add_argument("--runtime-name", choices=("runtime", "runtime-isolation", "runtime-part3", "runtime-part4"),
                         default="runtime")
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("build")
@@ -301,6 +378,7 @@ def main():
     run.add_argument("--jobs", type=int, default=1)
     run.add_argument("--save", action="store_true")
     run.add_argument("--trace", action="store_true")
+    run.add_argument("--xmp", type=Path, help="render this masked sidecar at Fit and full")
     run.add_argument("--detail", action="store_true")
     run.add_argument("--seed-demosaic", action="store_true")
     run.add_argument("--split-demosaic", action="store_true")
@@ -320,18 +398,30 @@ def main():
     check.add_argument("reference", type=Path)
     check.add_argument("native", type=Path)
     check.add_argument("--saved-frames", type=Path)
+    check_render = subcommands.add_parser("check-frames")
+    check_render.add_argument("reference", type=Path)
+    check_render.add_argument("capture_tsv", nargs="+", type=Path)
+    gpu = subcommands.add_parser("check-gpu")
+    gpu.add_argument("reference", type=Path)
+    gpu.add_argument("capture_tsv", type=Path)
+    gpu.add_argument("frames_dir", type=Path)
+    gpu.add_argument("comparator", type=Path)
     args = parser.parse_args()
     args.runtime = WORK / args.runtime_name
     if args.command == "build":
         build(args.runtime)
         return
+    if args.command == "check-gpu":
+        return check_gpu(args.reference, args.capture_tsv, args.frames_dir, args.comparator)
+    if args.command == "check-frames":
+        return check_frames(args.reference, args.capture_tsv)
     if args.command == "check-prefix":
         if not args.native.resolve().is_relative_to(WORK):
             parser.error("native output must be within the oracle directory")
         return check_prefix(args.reference, args.native, args.saved_frames)
 
     output = WORK / args.name
-    if output.parent != WORK or output.name in (".", "..", "runtime", "runtime-isolation", "runtime-part3", "tmp"):
+    if output.parent != WORK or output.name in (".", "..", "runtime", "runtime-isolation", "runtime-part3", "runtime-part4", "tmp"):
         parser.error("name must be a new directory name within the oracle output")
     photos = set()
     for entry in args.inputs:

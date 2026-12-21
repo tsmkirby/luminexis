@@ -389,9 +389,8 @@ impl ExposureHistory {
         )?;
         let mut output = vec![0.0; input.len()];
         for (instance, data) in instances[prefix..].iter().zip(&self.exposures) {
-            lx_op_exposure::process(data, &input, area, 4, &mut output);
             masks
-                .apply(
+                .process(
                     instance,
                     BlendStage {
                         input: &input,
@@ -401,6 +400,7 @@ impl ExposureHistory {
                         display: RgbMaskSpace::Display(None),
                         details: None,
                     },
+                    |input, output| lx_op_exposure::process(data, input, area, 4, output),
                 )
                 .map_err(history_error)?;
             std::mem::swap(&mut input, &mut output);

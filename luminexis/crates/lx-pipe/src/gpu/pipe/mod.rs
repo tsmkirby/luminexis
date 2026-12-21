@@ -288,6 +288,7 @@ pub struct GpuPipe {
     native: Option<native::NativeInput>,
     native_display: Option<native::NativeDisplay>,
     native_running: bool,
+    native_history_uses_sigmoid: bool,
     native_exposure_layers: Option<native_masks::ExposureLayers>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
@@ -441,6 +442,7 @@ impl GpuPipe {
             native: None,
             native_display: None,
             native_running: false,
+            native_history_uses_sigmoid: true,
             native_exposure_layers: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
@@ -1361,7 +1363,11 @@ impl GpuPipe {
             Stage::BaseCurve if !live[stages::LIVE_BASE] => {
                 Some((images.exposure.clone(), images.base.clone()?))
             }
-            Stage::Sigmoid if self.filmic.is_some() => Some((images.base.clone()?, images.sigmoid.clone()?)),
+            Stage::Sigmoid if self.filmic.is_some()
+                || (self.native_running && !self.native_history_uses_sigmoid) =>
+            {
+                Some((images.base.clone()?, images.sigmoid.clone()?))
+            }
             Stage::Agx if self.filmic.is_none() && !live[stages::LIVE_AGX] => {
                 Some((images.sigmoid.clone()?, images.ping.clone()?))
             }

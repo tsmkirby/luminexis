@@ -5,15 +5,17 @@ use super::{PointTransform, RasterError};
 use crate::Roi;
 
 pub(super) fn validate_plane(roi: Roi, output: &[f32]) -> Result<(), RasterError> {
-    if roi.area() != Some(output.len())
-        || !roi.scale.is_finite()
-        || roi.scale <= 0.0
-        || roi.width > i32::MAX as usize - 4
-        || roi.height > i32::MAX as usize - 4
-    {
+    if roi.area() != Some(output.len()) || !valid_roi(roi) {
         return Err(RasterError::InvalidGeometry);
     }
     Ok(())
+}
+
+pub(super) fn valid_roi(roi: Roi) -> bool {
+    roi.scale.is_finite()
+        && roi.scale > 0.0
+        && roi.width <= i32::MAX as usize - 4
+        && roi.height <= i32::MAX as usize - 4
 }
 
 pub(super) fn rasterize_full(
@@ -91,15 +93,13 @@ pub(super) fn roi_step(scale: f32) -> usize {
     (((10.0 * scale + 2.0) * (1.0 / 3.0)) as usize).clamp(1, 4)
 }
 
-pub(super) fn sample_grid(
+pub(super) fn grid_points(
     roi: Roi,
     transform: &impl PointTransform,
-    output: &mut [f32],
     grid: usize,
     [left, top]: [usize; 2],
     [right, bottom]: [usize; 2],
-    weight_at: impl Fn([f32; 2]) -> f32,
-) -> Result<(), RasterError> {
+) -> Result<Vec<[f32; 2]>, RasterError> {
     let scale = 1.0 / roi.scale;
     let columns = right - left + 1;
     let rows = bottom - top + 1;
@@ -118,7 +118,21 @@ pub(super) fn sample_grid(
     if !transform.backward(&mut samples) {
         return Err(RasterError::TransformFailed);
     }
-    let weights: Vec<_> = samples.into_iter().map(|point| weight_at(point)).collect();
+    Ok(samples)
+}
+
+pub(super) fn sample_grid(
+    roi: Roi,
+    transform: &impl PointTransform,
+    output: &mut [f32],
+    grid: usize,
+    [left, top]: [usize; 2],
+    [right, bottom]: [usize; 2],
+    weight_at: impl Fn([f32; 2]) -> f32,
+) -> Result<(), RasterError> {
+    let samples = grid_points(roi, transform, grid, [left, top], [right, bottom])?;
+    let columns = right - left + 1;
+    let weights: Vec<_> = samples.into_iter().map(weight_at).collect();
     let end_x = roi.width.min(right * grid);
     let end_y = roi.height.min(bottom * grid);
     let inverse_grid_area = 1.0 / (grid * grid) as f32;

@@ -26,7 +26,7 @@
 //! which the DLL spells as `subss; mulss; addss; maxss`, so a NaN becomes `MIN_FLOAT`.
 //!
 use crate::crt;
-use crate::{details, method, Error};
+use crate::{Error, details, method};
 use lx_par::par_bands_mut;
 
 /// `linear_contrast` (`LUM:71-76`).
@@ -150,6 +150,24 @@ pub fn compute_luminance_mask(
     d: &crate::Data,
     luminance: &mut [f32],
 ) -> Result<(), Error> {
+    compute_luminance_mask_with_team(
+        input,
+        width,
+        height,
+        d,
+        luminance,
+        crate::native::FIXTURE_TEAM,
+    )
+}
+
+pub(crate) fn compute_luminance_mask_with_team(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    d: &crate::Data,
+    luminance: &mut [f32],
+    team: usize,
+) -> Result<(), Error> {
     let quantize_min = crate::exp2(-14.0);
     let quantize_max = 4.0f32;
     let unbuffered = |lum: &mut [f32]| -> Result<(), Error> {
@@ -189,7 +207,7 @@ pub fn compute_luminance_mask(
         details::NONE => unbuffered(luminance)?,
         details::AVG_GUIDED => {
             unbuffered(luminance)?;
-            if !crate::guided::fast_surface_blur(
+            if !crate::guided::fast_surface_blur_with_team(
                 luminance,
                 width,
                 height,
@@ -201,13 +219,14 @@ pub fn compute_luminance_mask(
                 d.quantization,
                 quantize_min,
                 quantize_max,
+                team,
             ) {
                 return Err(Error::DegenerateGeometry);
             }
         }
         details::GUIDED => {
             buffered(luminance)?;
-            if !crate::guided::fast_surface_blur(
+            if !crate::guided::fast_surface_blur_with_team(
                 luminance,
                 width,
                 height,
@@ -219,13 +238,14 @@ pub fn compute_luminance_mask(
                 d.quantization,
                 quantize_min,
                 quantize_max,
+                team,
             ) {
                 return Err(Error::DegenerateGeometry);
             }
         }
         details::AVG_EIGF => {
             unbuffered(luminance)?;
-            if !crate::guided::fast_eigf_surface_blur(
+            if !crate::guided::fast_eigf_surface_blur_with_team(
                 luminance,
                 width,
                 height,
@@ -237,13 +257,14 @@ pub fn compute_luminance_mask(
                 d.quantization,
                 quantize_min,
                 quantize_max,
+                team,
             ) {
                 return Err(Error::DegenerateGeometry);
             }
         }
         details::EIGF => {
             buffered(luminance)?;
-            if !crate::guided::fast_eigf_surface_blur(
+            if !crate::guided::fast_eigf_surface_blur_with_team(
                 luminance,
                 width,
                 height,
@@ -255,6 +276,7 @@ pub fn compute_luminance_mask(
                 d.quantization,
                 quantize_min,
                 quantize_max,
+                team,
             ) {
                 return Err(Error::DegenerateGeometry);
             }
