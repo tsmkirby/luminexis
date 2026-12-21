@@ -78,6 +78,33 @@ fn conceals_a_truncated_scan_and_reports_the_input_and_entropy_warnings() {
 }
 
 #[test]
+fn marker_inside_fast_mcu_retries_with_the_original_state() {
+    let pixels = (0..16 * 16 * 3)
+        .map(|i| ((i * 71 + i / 7 * 19) & 255) as u8)
+        .collect::<Vec<_>>();
+    let jpeg = lx_jpeg::encode_rgb(&pixels, 16, 16, &lx_jpeg::EncodeOptions::default()).unwrap();
+    let sos = jpeg
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xda])
+        .unwrap();
+    let header = u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]) as usize;
+    for prefix in [9, 17, 37] {
+        let mut short = jpeg[..sos + 2 + header + prefix].to_vec();
+        short.extend([0xff, 0xd9]);
+        let (expected, warnings) = decode_with_diagnostics(&short, DecodeOptions::default());
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.kind == WarningKind::PrematureEntropyMarker));
+
+        // Bytes after EOI count toward the fast-path window but are never image data.
+        let mut long = short;
+        long.resize(long.len() + 6 * 512, 0);
+        let (actual, actual_warnings) = decode_with_diagnostics(&long, DecodeOptions::default());
+        assert_eq!(actual.unwrap().samples, expected.unwrap().samples);
+        assert_eq!(actual_warnings, warnings);
+    }
+}
+#[test]
 fn streaming_resumes_across_split_lengths_and_marker_prefixes() {
     let mut data = gray_jpeg();
     data.splice(2..2, [1, 2, 0xff, 0, 3, 0xff]);

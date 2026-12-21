@@ -847,6 +847,57 @@ impl Frame {
         Ok(PreparedComponent { selector, sampling, tables: [dc, ac], predictor: 0 })
     }
 
+    fn decode_mcu_fast(
+        &mut self,
+        bits: &mut Bits<'_, '_>,
+        scan: &mut [PreparedComponent<'_>],
+        mx: usize,
+        my: usize,
+        blocks: usize,
+    ) -> bool {
+        let Some(mut mcu) = bits.fast_mcu(blocks) else {
+            return false;
+        };
+        // Padding has its own controller state. Keep it on the ordinary path.
+        if scan.iter().any(|component| {
+            let [h, v] = component.sampling;
+            let plane = &self.image.components[component.selector.index];
+            (mx + 1) * h > plane.blocks_wide || (my + 1) * v > plane.blocks_high
+        }) {
+            return false;
+        }
+        let mut predictors = [0; 10];
+        for (component, predictor) in scan.iter().zip(&mut predictors) {
+            let [h, v] = component.sampling;
+            let [dc, ac] = component.tables;
+            let plane = &mut self.image.components[component.selector.index];
+            *predictor = component.predictor;
+            for by in my * v..(my + 1) * v {
+                let start = by * plane.blocks_wide + mx * h;
+                for block in &mut plane.blocks[start..start + h] {
+                    if mcu.block(block, dc.unwrap(), ac.unwrap(), predictor).is_none() {
+                        // The first sequential scan started with zeroed planes.
+                        // Restore even the partially decoded block before retry.
+                        for component in scan.iter() {
+                            let [h, v] = component.sampling;
+                            let plane = &mut self.image.components[component.selector.index];
+                            for by in my * v..(my + 1) * v {
+                                let start = by * plane.blocks_wide + mx * h;
+                                plane.blocks[start..start + h].fill([0; 64]);
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        for (component, predictor) in scan.iter_mut().zip(predictors) {
+            component.predictor = predictor;
+        }
+        bits.commit_mcu(mcu);
+        true
+    }
+
     fn read_scan(
         &mut self,
         input: &mut Input<'_>,
@@ -856,6 +907,8 @@ impl Frame {
     ) -> Result<()> {
         let (mut scan_components, [columns, rows]) = self.prepare_scan(input, scan, tables)?;
         let progressive = self.image.progressive;
+        let fast = !progressive && restart_interval == 0 && self.scans == 0;
+        let blocks = scan_components.iter().map(|c| c.sampling[0] * c.sampling[1]).sum();
         let mut entropy = if self.arithmetic {
             Entropy::Arithmetic(Box::new(arithmetic::Arithmetic::new(
                 input,
@@ -887,6 +940,13 @@ impl Frame {
                 }
                 if matches!(&entropy, Entropy::Huffman(bits) if bits.insufficient_data()) {
                     continue;
+                }
+                if fast {
+                    if let Entropy::Huffman(bits) = &mut entropy {
+                        if self.decode_mcu_fast(bits, &mut scan_components, mx, my, blocks) {
+                            continue;
+                        }
+                    }
                 }
                 for component in &mut scan_components {
                     let [h, v] = component.sampling;

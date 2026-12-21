@@ -157,8 +157,8 @@ impl Conversion {
             #[cfg(target_arch = "x86_64")]
             simd_rgb: if precision == 8 && matches!(operation, Operation::YccToRgb) {
                 match (components, std::arch::is_x86_feature_detected!("avx2")) {
-                    (3, true) => Some(x86_64::rgb_row_avx2::<3>),
-                    (4, true) => Some(x86_64::rgb_row_avx2::<4>),
+                    (3, true) => Some(x86_64::rgb_row_avx2::<3, false>),
+                    (4, true) => Some(x86_64::rgb_row_avx2::<4, false>),
                     (3, false) => Some(x86_64::rgb_row::<3>),
                     (4, false) => Some(x86_64::rgb_row::<4>),
                     _ => None,
@@ -169,6 +169,65 @@ impl Conversion {
         })
     }
 
+    pub(crate) fn merged_2x(
+        &self,
+        planes: &[crate::upsample::Plane],
+        output: &mut [MaybeUninit<u16>],
+        y: usize,
+    ) -> bool {
+        if !matches!(self.operation, Operation::YccToRgb) || self.maximum != 255 {
+            return false;
+        }
+        let [luma, cb, cr] = planes else {
+            return false;
+        };
+        if luma.horizontal != 1 || luma.vertical != 1
+            || cb.horizontal != 2 || cr.horizontal != 2
+            || cb.vertical != cr.vertical || !matches!(cb.vertical, 1 | 2)
+            || cb.fancy || cr.fancy
+        {
+            return false;
+        }
+        let count = output.len() / self.components;
+        let chroma_width = count.div_ceil(2);
+        let chroma_y = y / cb.vertical;
+        let input = [
+            &luma.row(y)[..count],
+            &cb.row(chroma_y)[..chroma_width],
+            &cr.row(chroma_y)[..chroma_width],
+        ];
+        #[cfg(feature = "stage-profile")]
+        let _timer = crate::profile::Timer::start(crate::profile::Stage::Color);
+        #[allow(unused_mut)]
+        let mut start = 0;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // The output layout has three or four components and AVX2 was checked.
+            start = unsafe {
+                match self.components {
+                    3 => x86_64::rgb_row_avx2::<3, true>(&input, output, self.order),
+                    4 => x86_64::rgb_row_avx2::<4, true>(&input, output, self.order),
+                    _ => unreachable!(),
+                }
+            };
+        }
+        for (((pair, ys), &cb), &cr) in output[start * self.components..]
+            .chunks_mut(2 * self.components)
+            .zip(input[0][start..].chunks(2))
+            .zip(&input[1][start / 2..])
+            .zip(&input[2][start / 2..])
+        {
+            let delta = self.ycc_to_rgb_unclamped(&[0, cb, cr]);
+            for (pixel, &y) in pair.chunks_exact_mut(self.components).zip(ys) {
+                let [r, g, b] = delta.map(|term| (i32::from(y) + term).clamp(0, 255) as u16);
+                let channels = [r, g, b, self.opaque];
+                for (sample, &index) in pixel.iter_mut().zip(&self.order) {
+                    sample.write(channels[index]);
+                }
+            }
+        }
+        true
+    }
     pub(crate) fn row(&self, input: &[&[u16]], output: &mut [MaybeUninit<u16>], y: usize) {
         assert_eq!(output.len() % self.components, 0);
         debug_assert!(input

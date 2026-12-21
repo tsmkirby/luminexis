@@ -190,20 +190,10 @@ impl<'a> Bits<'a> {
     }
 
     pub(super) fn put(&mut self, value: u32, count: u8) {
-        let available = 64 - self.count;
-        if count < available {
-            self.buffer = (self.buffer << count) | u64::from(value);
-            self.count += count;
-        } else {
-            // jchuff-sse2's EMIT_QWORD fills the whole word with the leading
-            // bits of this symbol. Only the low `count - available` bits remain live.
-            self.count = count - available;
-            let word = (self.buffer << available) | u64::from(value >> self.count);
-            self.buffer = u64::from(value);
+        if let Some(word) = put_word(&mut self.buffer, &mut self.count, value, count) {
             self.emit_word(word, 8);
         }
     }
-
     #[inline]
     fn emit_word(&mut self, word: u64, length: usize) {
         let bytes = word.to_be_bytes();
@@ -244,9 +234,65 @@ impl<'a> Bits<'a> {
     }
 }
 
-enum Event {
-    Symbol { table: usize, code: u8, value: u32 },
-    Restart(u8),
+#[inline(always)]
+fn put_word(buffer: &mut u64, count: &mut u8, value: u32, size: u8) -> Option<u64> {
+    let available = 64 - *count;
+    if size < available {
+        *buffer = (*buffer << size) | u64::from(value);
+        *count += size;
+        None
+    } else {
+        // jchuff-sse2 EMIT_QWORD: flush the leading bits and retain the suffix.
+        *count = size - available;
+        let word = (*buffer << available) | u64::from(value >> *count);
+        *buffer = u64::from(value);
+        Some(word)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_block<const MAX_AC_BITS: u8>(
+    writer: &mut Bits<'_>,
+    block: &Block,
+    last_dc: &mut i16,
+    [dc, ac]: [usize; 2],
+    codes: &[[(u32, u8); 256]; 8],
+) -> Result<(), Error> {
+    // jchuff.c's BUFSIZE covers up to 64 pairs of 16-bit codes/amplitudes
+    // including worst-case byte stuffing. Allow one extra word for carried bits.
+    const BLOCK_SPACE: usize = 64 * 8 + 16;
+    writer.output.reserve(BLOCK_SPACE);
+    let start = writer.output.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let mut cursor = start;
+    let mut buffer = writer.buffer;
+    let mut count = writer.count;
+    let tables = [&codes[dc * 2], &codes[ac * 2 + 1]];
+    block_events::<MAX_AC_BITS>(block, last_dc, [0, 0], &mut |event| {
+        let Event { table, code, value } = event;
+        let (word, size) = tables[table][usize::from(code)];
+        if size == 0 {
+            return Err(error(ErrorKind::InvalidHuffmanCode));
+        }
+        if let Some(word) = put_word(&mut buffer, &mut count, word | value, size) {
+            // BLOCK_SPACE covers every write, including the speculative stores.
+            unsafe { cursor = sse2::emit_qword(cursor, word) };
+        }
+        Ok(())
+    })?;
+    writer.buffer = buffer;
+    writer.count = count;
+    // All bytes before cursor have been initialized by emit_qword.
+    unsafe {
+        writer
+            .output
+            .set_len(writer.output.len() + cursor.offset_from(start) as usize)
+    };
+    Ok(())
+}
+struct Event {
+    table: usize,
+    code: u8,
+    value: u32,
 }
 
 pub(super) fn sequential<const MAX_AC_BITS: u8>(
@@ -268,9 +314,8 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
         if optimize {
             sent.fill(false);
             sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
-                if let Event::Symbol { table, code, .. } = event {
-                    frequencies[table][usize::from(code)] += 1;
-                }
+                let Event { table, code, .. } = event;
+                frequencies[table][usize::from(code)] += 1;
                 Ok(())
             })?;
         }
@@ -320,18 +365,25 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
         output.segment(0xda, &data);
 
         let mut writer = Bits::new(output);
-        sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
-            match event {
-                Event::Symbol { table, code, value } => {
+        walk_sequential(components, selected, grid, interval, |item| match item {
+            McuItem::Restart(number) => {
+                writer.restart(number);
+                Ok(())
+            }
+            McuItem::Block(block, last_dc, tables) => {
+                #[cfg(target_arch = "x86_64")]
+                return write_block::<MAX_AC_BITS>(&mut writer, block, last_dc, tables, &codes);
+                #[cfg(not(target_arch = "x86_64"))]
+                block_events::<MAX_AC_BITS>(block, last_dc, tables, &mut |event| {
+                    let Event { table, code, value } = event;
                     let (code, size) = codes[table][usize::from(code)];
                     if size == 0 {
                         return Err(error(ErrorKind::InvalidHuffmanCode));
                     }
                     writer.put(code | value, size);
-                }
-                Event::Restart(index) => writer.restart(index),
+                    Ok(())
+                })
             }
-            Ok(())
         })?;
         writer.flush();
     }
@@ -341,9 +393,29 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
 fn sequential_events<const MAX_AC_BITS: u8>(
     components: &[Component],
     selected: &[usize],
-    [columns, rows]: [usize; 2],
+    grid: [usize; 2],
     interval: u16,
     mut visit: impl FnMut(Event) -> Result<(), Error>,
+) -> Result<(), Error> {
+    walk_sequential(components, selected, grid, interval, |item| match item {
+        McuItem::Restart(_) => Ok(()),
+        McuItem::Block(block, last_dc, tables) => {
+            block_events::<MAX_AC_BITS>(block, last_dc, tables, &mut visit)
+        }
+    })
+}
+
+enum McuItem<'a> {
+    Restart(u8),
+    Block(&'a Block, &'a mut i16, [usize; 2]),
+}
+
+fn walk_sequential(
+    components: &[Component],
+    selected: &[usize],
+    [columns, rows]: [usize; 2],
+    interval: u16,
+    mut visit: impl FnMut(McuItem<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut dc = [0i16; super::COMPONENT_INDICES.len()];
     let mut remaining = interval;
@@ -351,14 +423,14 @@ fn sequential_events<const MAX_AC_BITS: u8>(
     for my in 0..rows {
         for mx in 0..columns {
             if interval != 0 && remaining == 0 {
-                visit(Event::Restart(number))?;
+                visit(McuItem::Restart(number))?;
                 number = (number + 1) & 7;
                 dc.fill(0);
                 remaining = interval;
             }
             remaining = remaining.saturating_sub(1);
             visit_mcu(components, selected, mx, my, |ci, block| {
-                block_events::<MAX_AC_BITS>(block, &mut dc[ci], components[ci].huffman, &mut visit)
+                visit(McuItem::Block(block, &mut dc[ci], components[ci].huffman))
             })?;
         }
     }
@@ -371,6 +443,7 @@ pub(super) fn amplitude(value: i32) -> (u32, u8) {
     (bits, size)
 }
 
+#[inline]
 fn block_events<const MAX_AC_BITS: u8>(
     block: &Block,
     last_dc: &mut i16,
@@ -382,7 +455,7 @@ fn block_events<const MAX_AC_BITS: u8>(
         return Err(error(ErrorKind::InvalidHuffmanCode));
     }
     *last_dc = block[0];
-    visit(Event::Symbol {
+    visit(Event {
         table: dc * 2,
         code: bits,
         value,
@@ -396,7 +469,7 @@ fn block_events<const MAX_AC_BITS: u8>(
         nonzero &= nonzero - 1;
         let mut run = index - next;
         while run >= 16 {
-            visit(Event::Symbol {
+            visit(Event {
                 table,
                 code: 0xf0,
                 value: 0,
@@ -410,7 +483,7 @@ fn block_events<const MAX_AC_BITS: u8>(
         if bits > MAX_AC_BITS {
             return Err(error(ErrorKind::InvalidHuffmanCode));
         }
-        visit(Event::Symbol {
+        visit(Event {
             table,
             code: ((run as u8) << 4) | bits,
             value,
@@ -418,7 +491,7 @@ fn block_events<const MAX_AC_BITS: u8>(
         next = index + 1;
     }
     if next != 63 {
-        visit(Event::Symbol {
+        visit(Event {
             table,
             code: 0,
             value: 0,

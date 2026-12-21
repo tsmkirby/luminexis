@@ -597,6 +597,9 @@ fn convert_row(
     row: &mut [MaybeUninit<u16>],
     y: usize,
 ) {
+    if conversion.merged_2x(planes, row, y) {
+        return;
+    }
     #[cfg(feature = "stage-profile")]
     let stage_timer = crate::profile::Timer::start(crate::profile::Stage::Sampling);
     let mut input = [&[][..]; 10];

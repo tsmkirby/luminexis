@@ -250,6 +250,10 @@ impl<'a> Input<'a> {
         0xd9
     }
 
+    pub(crate) fn entropy_window(&self, minimum: usize) -> Option<&'a [u8]> {
+        let input = self.data.get(self.cursor.offset..)?;
+        (self.cursor.pending_marker.is_none() && input.len() >= minimum).then_some(input)
+    }
     /// Takes up to eight plain entropy bytes, or leaves input untouched when
     /// a stuffed byte, marker, or the end of the slice may be encountered.
     #[inline]
@@ -282,19 +286,7 @@ impl<'a> Input<'a> {
         // bytes suffice even if each byte is stuffed. A marker or short
         // buffer leaves the cursor untouched for the ordinary reader.
         let input = self.data.get(self.cursor.offset..)?.first_chunk::<12>()?;
-        let mut offset = 0;
-        let mut word = 0;
-        for _ in 0..6 {
-            let byte = input[offset];
-            offset += 1;
-            if byte == 0xff {
-                if input[offset] != 0 {
-                    return None;
-                }
-                offset += 1;
-            }
-            word = (word << 8) | u64::from(byte);
-        }
+        let (word, offset) = unstuff_six(input)?;
         self.cursor.offset += offset;
         Some(word)
     }
@@ -481,3 +473,22 @@ impl StreamProgress {
         false
     }
 }
+
+#[cold]
+pub(crate) fn unstuff_six(input: &[u8; 12]) -> Option<(u64, usize)> {
+    let mut offset = 0;
+    let mut word = 0;
+    for _ in 0..6 {
+        let byte = input[offset];
+        offset += 1;
+        if byte == 0xff {
+            if input[offset] != 0 {
+                return None;
+            }
+            offset += 1;
+        }
+        word = (word << 8) | u64::from(byte);
+    }
+    Some((word, offset))
+}
+

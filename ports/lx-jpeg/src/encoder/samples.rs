@@ -279,6 +279,8 @@ pub(super) fn blocks(
             if simd_downsample && bx * 16 + 16 <= width && by * 8 * v + 8 * v <= height {
                 let start = by * 8 * v * width + bx * 16;
                 // The complete 16-by-(8*v) rectangle is present. AVX2 is checked above.
+                #[cfg(feature = "stage-profile")]
+                let timer = crate::profile::Timer::start(crate::profile::Stage::Downsample);
                 let block = unsafe {
                     match (avx2, v) {
                         (true, 2) => x86_64::downsample_block::<true>(&plane[start..], width),
@@ -287,6 +289,8 @@ pub(super) fn blocks(
                         (false, _) => x86_64::downsample_block_sse2::<false>(&plane[start..], width),
                     }
                 };
+                #[cfg(feature = "stage-profile")]
+                drop(timer);
                 blocks.push(transform.block(block));
                 continue;
             }
@@ -327,6 +331,8 @@ pub(super) fn blocks(
                     }
                 }
             } else {
+                #[cfg(feature = "stage-profile")]
+                let _timer = crate::profile::Timer::start(crate::profile::Stage::Downsample);
                 block =
                     std::array::from_fn(|i| downsample.at(bx * 8 + i % 8, by * 8 + i / 8) as u8);
             }
