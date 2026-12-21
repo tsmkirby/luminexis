@@ -11,6 +11,7 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 | lensfun 0.3.4 (library, ported to Rust) | `ports/lx-lensfun` | LGPL-3.0-or-later | A Rust port of the lensfun library as darktable 5.6.2 ships it (MSYS2 `mingw-w64-ucrt-x86_64-lensfun` 0.3.4-8). Attribution kept in the source; licence texts in the crate. Verified against the shipped `liblensfun.dll`, which is not linked into LUMINEXIS. |
 | lensfun lens database | darktable's `share/lensfun/version_1` (used by tests; not yet bundled) | CC BY-SA 3.0 | Calibration data. If bundled or downloaded later, it keeps its licence and attribution. |
 | LibRaw 0.22.0 as bundled with darktable 5.6.2 | `ports/lx-libraw` | LGPL-2.1-only OR CDDL-1.0 | Rust translations retain LibRaw LLC attribution. The crate carries `COPYRIGHT`, `LICENSE.LGPL` and `LICENSE.CDDL`. The bundled `libraw.a` and `libraw_r.a` are linked into test executables. |
+| X3F tools (Roland Karlsson), bundled in LibRaw | `ports/lx-libraw/src/decoders/x3f` | BSD-3-Clause | Rust translation of LibRaw's bundled X3F decoder; the crate carries `LICENSE.X3F`. |
 | `dtbridge` C shim | `luminexis/crates/lx-dtbridge/c/` | GPL-3.0-or-later | Original LUMINEXIS code (from spike S6). It is not a copy of darktable sources. The build reads darktable's internal headers from `spikes/s4_dt_build` and does not write there. |
 | Instrument Sans, regular variable font | `luminexis/crates/lx-app/ui/fonts/InstrumentSans.ttf` and `InstrumentSans-OFL.txt` | SIL Open Font License 1.1 | Unmodified [Google Fonts distribution](https://github.com/google/fonts/tree/main/ofl/instrumentsans), font SHA-256 `b24f1812584816958afcf22e22d08e44318c5e51651e25d2438efdde389b33b1`. |
 | Geist Mono, regular variable font | `luminexis/crates/lx-app/ui/fonts/GeistMono.ttf` and `GeistMono-OFL.txt` | SIL Open Font License 1.1 | Unmodified [Google Fonts distribution](https://github.com/google/fonts/tree/main/ofl/geistmono), font SHA-256 `d00e590b8eb3a59acc329b2d044fd143ae935090b7da33199ebee27cc7de8196`. |
@@ -57,7 +58,8 @@ P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and int
   (Nikon, Sony/Minolta, Fujifilm, Canon CR2/CRW, DNG, Panasonic/Leica, Olympus/OM, Pentax, Samsung/Phase One/Leaf,
   Hasselblad/Kodak/Epson/Sinar), for the rawspeed port. They are stored outside the repo, read-only, and SHA-256
   verified against the site's published checksums. Manifests are in
-  `C:\Dev\LUMINEXIS_data\corpusawspeed\<family>\manifest.json`.
+  `C:\Dev\LUMINEXIS_data\corpus
+awspeed\<family>\manifest.json`.
 - **High-resolution corpus (2026-12-20), CC0-1.0 from raw.pixls.us** (stored outside the repo, read-only, SHA-256
   verified against the site's published checksums). Manifests are in `C:\Dev\LUMINEXIS_data\corpus\<maker>\manifest.json`:
   - Sony ILCE-7RM5 (61.2 MP, 14-bit compressed ARW);
