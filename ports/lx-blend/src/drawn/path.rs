@@ -4,6 +4,10 @@
 use super::{RasterError, grid, stroke};
 use crate::Roi;
 
+#[path = "path_stored.rs"]
+mod stored;
+pub use stored::{Knot, SampledPath, sample_stored};
+
 #[derive(Clone, Copy, Debug)]
 pub enum Border {
     Point([f32; 2]),

@@ -1,0 +1,482 @@
+//! Resolve stored blend settings at native CPU processing stages.
+
+use std::{collections::HashMap, sync::Arc};
+
+use lx_blend::{
+    BlendError, BlendMode, ColorSpace, MaskPlane, Roi,
+    drawn::{self, GroupChild, PointTransform, RasterError},
+    ranges::Parameters,
+    refinement::{self, FeatherGuide, PostRefinement, RefinementImages},
+    rgb_mask::{MaskSettings, RgbMaskSpace},
+};
+use lx_history::{BlendParams, History, HistoryError, Instance, StoredForm, modules};
+
+use super::{MaskInstance, MaskRender, MaskStage, MaskTransportError, prepare_raster};
+
+const BLEND_RASTER_ID: i32 = 0;
+
+#[derive(Debug)]
+pub enum HistoryMaskError {
+    History(HistoryError),
+    Blend(BlendError),
+    Transport(MaskTransportError),
+    InvalidForm(i32),
+    UnsupportedForm { id: i32, kind: u32, version: i32 },
+    Drawn { id: i32, source: RasterError },
+    UnsupportedColorSpace(i32),
+}
+
+impl std::fmt::Display for HistoryMaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for HistoryMaskError {}
+
+impl From<BlendError> for HistoryMaskError {
+    fn from(error: BlendError) -> Self {
+        Self::Blend(error)
+    }
+}
+
+impl From<MaskTransportError> for HistoryMaskError {
+    fn from(error: MaskTransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+struct Binding {
+    raster_key: MaskInstance,
+    active: bool,
+    drawn_allowed: bool,
+    params: BlendParams,
+    input: Roi,
+    output: Roi,
+}
+
+/// One tile's history-driven mask state. Recreate it after a cursor or stage change.
+pub struct HistoryMasks<'a> {
+    bindings: HashMap<Instance, Binding>,
+    raster: MaskRender<'a>,
+    forms: Forms<'a>,
+}
+
+/// Live module buffers must already be in the history-selected blend space.
+pub struct BlendStage<'a> {
+    pub input: &'a [f32],
+    pub output: &'a mut [f32],
+    pub input_scale: f32,
+    pub scene: RgbMaskSpace<'a>,
+    pub display: RgbMaskSpace<'a>,
+    /// Thresholded, filtered detail coverage transported to this stage.
+    pub details: Option<MaskPlane<'a>>,
+}
+
+impl<'a> HistoryMasks<'a> {
+    /// Bind each native stage to its darktable operation and multi-instance priority.
+    pub fn new(
+        history: &'a History,
+        image_size: [u32; 2],
+        stages: &'a [MaskStage<'a>],
+        instances: &[Instance],
+    ) -> Result<Self, HistoryMaskError> {
+        if stages.len() != instances.len() {
+            return Err(MaskTransportError::Registration.into());
+        }
+        let raster = MaskRender::new(stages)?;
+        let mut bindings = HashMap::with_capacity(stages.len());
+        for (stage, instance) in stages.iter().zip(instances) {
+            let effective = history
+                .effective(instance)
+                .map_err(HistoryMaskError::History)?;
+            let module = &modules()[instance.operation.as_str()];
+            let binding = Binding {
+                raster_key: stage.instance,
+                active: stage.active && effective.enabled && module.flags & (1 << 1) != 0,
+                drawn_allowed: module.flags & (1 << 10) == 0,
+                params: history
+                    .blend_params(instance)
+                    .map_err(HistoryMaskError::History)?,
+                input: stage.input,
+                output: stage.output,
+            };
+            if bindings.insert(instance.clone(), binding).is_some() {
+                return Err(MaskTransportError::DuplicateInstance.into());
+            }
+        }
+        Ok(Self {
+            bindings,
+            raster,
+            forms: Forms::new(history, image_size),
+        })
+    }
+
+    /// Blend a freshly processed stage and publish its final weights for subsequent stages.
+    pub fn apply(
+        &mut self,
+        instance: &Instance,
+        buffers: BlendStage<'_>,
+    ) -> Result<bool, HistoryMaskError> {
+        let binding = self
+            .bindings
+            .get(instance)
+            .ok_or(MaskTransportError::UnknownInstance)?;
+        let p = &binding.params;
+        if !binding.active || p.mask_mode & BlendParams::UNIFORM == 0 {
+            return Ok(false);
+        }
+        let space = match p.space {
+            1 => None,
+            2 => Some(ColorSpace::Lab),
+            3 => Some(ColorSpace::DisplayRgb),
+            4 => Some(ColorSpace::SceneRgb),
+            other => return Err(HistoryMaskError::UnsupportedColorSpace(other)),
+        };
+        let ro = binding.output;
+        let ri = binding.input;
+        let area = ro
+            .width
+            .checked_mul(ro.height)
+            .ok_or(BlendError::BufferSize)?;
+        let mut weights = vec![0.0; area];
+        let opacity = (p.opacity * 0.01).clamp(0.0, 1.0);
+        if p.mask_mode == BlendParams::UNIFORM {
+            weights.fill(opacity);
+        } else {
+            if p.mask_mode & BlendParams::RASTER != 0 {
+                let source = p
+                    .raster_source
+                    .as_ref()
+                    .and_then(|id| self.bindings.get(id));
+                let raster = match source {
+                    Some(source) => {
+                        self.raster
+                            .raster(source.raster_key, p.raster_id, binding.raster_key)?
+                    }
+                    None => None,
+                };
+                prepare_raster(
+                    &mut weights,
+                    ro,
+                    raster.as_ref().map(super::RasterMask::plane),
+                    p.opacity,
+                    p.raster_invert,
+                )?;
+                if raster.is_some() {
+                    apply_details(&mut weights, ro, buffers.details, p.details)?;
+                }
+            } else {
+                let inclusive = p.combine & BlendParams::INCLUSIVE != 0;
+                let draw_invert = p.combine & BlendParams::DRAWN_INVERT != 0;
+                if p.mask_mode & BlendParams::DRAWN != 0 && binding.drawn_allowed {
+                    let points = self.raster.points_through(binding.raster_key)?;
+                    if self.forms.rasterize(p.form_id, &points, ro, &mut weights)? {
+                        if draw_invert {
+                            for weight in &mut weights {
+                                *weight = 1.0 - *weight;
+                            }
+                        }
+                    } else {
+                        weights.fill(if draw_invert { 0.0 } else { 1.0 });
+                    }
+                } else {
+                    weights.fill(if inclusive { 0.0 } else { 1.0 });
+                }
+                apply_details(&mut weights, ro, buffers.details, p.details)?;
+                let settings = MaskSettings {
+                    opacity_percent: p.opacity,
+                    conditional: p.mask_mode & BlendParams::PARAMETRIC != 0,
+                    inclusive,
+                    invert: p.combine & BlendParams::INVERT != 0,
+                };
+                let ranges = Parameters {
+                    flags: p.channel_flags,
+                    points: p.ranges,
+                    boosts: p.boosts,
+                };
+                match space {
+                    Some(ColorSpace::Lab) => lx_blend::lab::make_parametric_mask(
+                        buffers.input,
+                        ri,
+                        buffers.output,
+                        ro,
+                        &mut weights,
+                        &ranges,
+                        settings,
+                    )?,
+                    Some(space) => lx_blend::rgb_mask::make_parametric_mask(
+                        buffers.input,
+                        ri,
+                        buffers.output,
+                        ro,
+                        &mut weights,
+                        &ranges,
+                        settings,
+                        match space {
+                            ColorSpace::SceneRgb => buffers.scene,
+                            _ => buffers.display,
+                        },
+                    )?,
+                    None => lx_blend::raw::prepare_mask(&mut weights, p.opacity, settings.invert),
+                }
+            }
+            let post = PostRefinement {
+                opacity_percent: p.opacity,
+                feather_radius: p.feather_radius,
+                feather_guide: match p.feather_guide {
+                    1 => FeatherGuide::InputBeforeBlur,
+                    2 => FeatherGuide::OutputBeforeBlur,
+                    6 => FeatherGuide::OutputAfterBlur,
+                    _ => FeatherGuide::InputAfterBlur,
+                },
+                feather_version: p.feather_version,
+                blur_radius: p.blur_radius,
+                contrast: p.contrast,
+                brightness: p.brightness,
+            };
+            let images = space.map(|space| RefinementImages {
+                input: buffers.input,
+                input_roi: ri,
+                output: buffers.output,
+                channels: 4,
+                space,
+            });
+            post.apply(&mut weights, ro, buffers.input_scale, images)?;
+        }
+        let plane = MaskPlane::new(ro, &weights)?;
+        let mode = BlendMode::from_bits(p.mode);
+        match space {
+            None => {
+                lx_blend::raw::blend(buffers.input, ri, buffers.output, ro, plane, mode, false)?
+            }
+            Some(ColorSpace::Lab) => {
+                lx_blend::lab::blend(buffers.input, ri, buffers.output, ro, plane, mode, false)?
+            }
+            Some(ColorSpace::DisplayRgb) => {
+                lx_blend::display::blend(buffers.input, ri, buffers.output, ro, plane, mode, false)?
+            }
+            Some(ColorSpace::SceneRgb) => lx_blend::scene::blend(
+                buffers.input,
+                ri,
+                buffers.output,
+                ro,
+                plane,
+                lx_blend::scene::Settings {
+                    mode,
+                    exposure: p.parameter,
+                    inherit_mask_display: false,
+                },
+            )?,
+        }
+        if self.bindings.values().any(|consumer| {
+            consumer.active
+                && consumer.params.mask_mode & BlendParams::UNIFORM != 0
+                && consumer.params.raster_id == BLEND_RASTER_ID
+                && consumer.params.raster_source.as_ref() == Some(instance)
+        }) {
+            self.raster
+                .publish(binding.raster_key, BLEND_RASTER_ID, ro, Arc::from(weights))?;
+        }
+        Ok(true)
+    }
+
+    /// Native operations can publish their own raster planes into the same render.
+    pub fn publish(
+        &mut self,
+        instance: &Instance,
+        id: i32,
+        plane: MaskPlane<'_>,
+    ) -> Result<(), HistoryMaskError> {
+        let binding = self
+            .bindings
+            .get(instance)
+            .ok_or(MaskTransportError::UnknownInstance)?;
+        self.raster.publish(
+            binding.raster_key,
+            id,
+            plane.roi(),
+            Arc::from(plane.weights()),
+        )?;
+        Ok(())
+    }
+}
+
+fn apply_details(
+    weights: &mut [f32],
+    roi: Roi,
+    detail: Option<MaskPlane<'_>>,
+    level: f32,
+) -> Result<(), BlendError> {
+    if level.abs() > 1e-6
+        && let Some(detail) = detail
+    {
+        refinement::apply_detail(weights, roi, detail)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct Forms<'a> {
+    forms: HashMap<i32, &'a StoredForm>,
+    image_size: [u32; 2],
+}
+
+impl<'a> Forms<'a> {
+    pub(crate) fn new(history: &'a History, image_size: [u32; 2]) -> Self {
+        let mut forms = HashMap::new();
+        for form in history.active_forms() {
+            forms.entry(form.id).or_insert(form);
+        }
+        Self { forms, image_size }
+    }
+
+    /// Returns false only for an absent root form.
+    pub(crate) fn rasterize(
+        &self,
+        id: i32,
+        transform: &impl PointTransform,
+        roi: Roi,
+        output: &mut [f32],
+    ) -> Result<bool, HistoryMaskError> {
+        if !self.forms.contains_key(&id) {
+            return Ok(false);
+        }
+        self.render(id, transform, roi, output, &mut Vec::new())?;
+        Ok(true)
+    }
+
+    fn render(
+        &self,
+        id: i32,
+        transform: &impl PointTransform,
+        roi: Roi,
+        output: &mut [f32],
+        ancestors: &mut Vec<i32>,
+    ) -> Result<(), HistoryMaskError> {
+        let form = self.forms[&id];
+        let kind = form.kind & !((1 << 3) | (1 << 7));
+        let unsupported = || HistoryMaskError::UnsupportedForm {
+            id,
+            kind: form.kind,
+            version: form.version,
+        };
+        if form.version != 6 {
+            return Err(unsupported());
+        }
+        let stride = match kind {
+            1 | 4 => 16,
+            16 | 32 => 28,
+            2 => 36,
+            64 => 44,
+            _ => return Err(unsupported()),
+        };
+        if form.point_count.checked_mul(stride) != Some(form.points.len())
+            || (!matches!(kind, 2 | 4 | 64) && form.point_count != 1)
+        {
+            return Err(HistoryMaskError::InvalidForm(id));
+        }
+        let draw_error = |source| HistoryMaskError::Drawn { id, source };
+        let bytes = &form.points;
+        let pair = |offset| [float(bytes, offset), float(bytes, offset + 4)];
+        match kind {
+            1 => drawn::circle::Circle {
+                center: pair(0),
+                radius: float(bytes, 8),
+                feather: float(bytes, 12),
+            }
+            .rasterize_roi(self.image_size, roi, transform, output)
+            .map_err(draw_error)?,
+            2 => {
+                let knots: Vec<_> = bytes
+                    .chunks_exact(stride)
+                    .map(|knot| {
+                        let pair = |offset| [float(knot, offset), float(knot, offset + 4)];
+                        drawn::path::Knot {
+                            corner: pair(0),
+                            incoming: pair(8),
+                            outgoing: pair(16),
+                            border: pair(24),
+                        }
+                    })
+                    .collect();
+                let samples = drawn::path::sample_stored(&knots, self.image_size, transform)
+                    .map_err(draw_error)?;
+                samples
+                    .outline()
+                    .rasterize_roi(roi, output)
+                    .map_err(draw_error)?;
+            }
+            16 => drawn::gradient::Gradient {
+                anchor: pair(0),
+                rotation_degrees: float(bytes, 8),
+                compression: float(bytes, 12),
+                curvature: float(bytes, 20),
+                sigmoidal: word(bytes, 24) == 2,
+            }
+            .rasterize_roi(self.image_size, roi, transform, output)
+            .map_err(draw_error)?,
+            32 => drawn::ellipse::Ellipse {
+                center: pair(0),
+                radii: pair(8),
+                rotation_degrees: float(bytes, 16),
+                feather: float(bytes, 20),
+                proportional_feather: word(bytes, 24) & 1 != 0,
+            }
+            .rasterize_roi(self.image_size, roi, transform, output)
+            .map_err(draw_error)?,
+            64 => {
+                let knots: Vec<_> = bytes
+                    .chunks_exact(stride)
+                    .map(|knot| {
+                        let pair = |offset| [float(knot, offset), float(knot, offset + 4)];
+                        drawn::brush::Knot {
+                            corner: pair(0),
+                            incoming: pair(8),
+                            outgoing: pair(16),
+                            border: pair(24),
+                            density: float(knot, 32),
+                            hardness: float(knot, 36),
+                        }
+                    })
+                    .collect();
+                let samples = drawn::brush::sample_stored(&knots, self.image_size, transform)
+                    .map_err(draw_error)?;
+                drawn::brush::rasterize_roi(&samples, roi, output).map_err(draw_error)?;
+            }
+            4 => {
+                if ancestors.contains(&id) || ancestors.len() >= 64 {
+                    return Err(HistoryMaskError::InvalidForm(id));
+                }
+                ancestors.push(id);
+                let mut scratch = vec![0.0; output.len()];
+                for child in bytes.chunks_exact(stride) {
+                    let child_id = word(child, 0) as i32;
+                    if self.forms.contains_key(&child_id) {
+                        scratch.fill(0.0);
+                        self.render(child_id, transform, roi, &mut scratch, ancestors)?;
+                        drawn::combine_group_roi(
+                            roi,
+                            output,
+                            &[GroupChild {
+                                plane: MaskPlane::new(roi, &scratch)?,
+                                state: word(child, 8),
+                                opacity: float(child, 12),
+                            }],
+                        )?;
+                    }
+                }
+                ancestors.pop();
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn float(bytes: &[u8], offset: usize) -> f32 {
+    f32::from_bits(word(bytes, offset))
+}

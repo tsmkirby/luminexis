@@ -94,11 +94,49 @@ impl Score {
 }
 
 fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
-    let masks = bytes.starts_with(b"LXM1");
+    use lx_blend::mask_profile::{InputCurve, MaskProfile};
+    let rgb = bytes.starts_with(b"LXC3");
+    let masks = bytes.starts_with(b"LXM1") || rgb;
     assert!(masks || bytes.starts_with(b"LXC2"));
     bytes = &bytes[4..];
-    assert_eq!(word(&mut bytes), if masks { 2 } else { 0 });
+    let space = word(&mut bytes);
+    if rgb {
+        assert!(space <= 1);
+    } else {
+        assert_eq!(space, if masks { 2 } else { 0 });
+    }
     let shapes = word(&mut bytes);
+    let rgb_profile = if rgb {
+        assert_eq!(word(&mut bytes), 1);
+        let kind = word(&mut bytes);
+        let tables;
+        let profile = if kind == 0 {
+            None
+        } else {
+            assert!(kind <= 2);
+            let matrix =
+                std::array::from_fn(|_| std::array::from_fn(|_| f32::from_bits(word(&mut bytes))));
+            tables = std::array::from_fn::<_, 3, _>(|_| {
+                std::array::from_fn::<_, 8, _>(|_| f32::from_bits(word(&mut bytes)))
+            });
+            let coefficients: [[f32; 3]; 3] =
+                std::array::from_fn(|_| std::array::from_fn(|_| f32::from_bits(word(&mut bytes))));
+            let curves = std::array::from_fn(|i| {
+                if kind == 2 {
+                    InputCurve::new(&tables[i], coefficients[i])
+                } else {
+                    None
+                }
+            });
+            Some(MaskProfile::new(matrix, curves))
+        };
+        Some(ColorMaskKernels::prepare_rgb_profile(
+            &core.device,
+            profile.as_ref(),
+        ))
+    } else {
+        None
+    };
     let boosts = std::array::from_fn(|_| f32::from_bits(word(&mut bytes)));
     let mut score = Score::default();
     for _ in 0..shapes {
@@ -142,17 +180,35 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
                     inclusive: combine & 2 != 0,
                     invert: combine & 1 != 0,
                 };
-                kernels.lab_mask(
-                    &core.device,
-                    &mut encoder,
-                    region,
-                    &ranges,
-                    settings,
-                    &input,
-                    &processed,
-                    &form,
-                    &result,
-                );
+                if let Some(profile) = &rgb_profile {
+                    kernels
+                        .rgb_mask(
+                            &core.device,
+                            &mut encoder,
+                            region,
+                            &ranges,
+                            settings,
+                            profile,
+                            space == 0,
+                            &input,
+                            &processed,
+                            &form,
+                            &result,
+                        )
+                        .unwrap();
+                } else {
+                    kernels.lab_mask(
+                        &core.device,
+                        &mut encoder,
+                        region,
+                        &ranges,
+                        settings,
+                        &input,
+                        &processed,
+                        &form,
+                        &result,
+                    );
+                }
             } else if flags & 255 == 0x18 && mode == 0 {
                 kernels.scene_normal(
                     &core.device,
@@ -175,7 +231,11 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
         }
     }
     assert!(bytes.is_empty());
-    score.report(if masks {
+    score.report(if rgb && space == 0 {
+        "Scene RGB parametric mask"
+    } else if rgb {
+        "Display RGB parametric mask"
+    } else if masks {
         "Lab parametric mask"
     } else {
         "Scene RGB Normal"
@@ -185,6 +245,7 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
 fn tone(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
     assert_eq!(bytes.split_off(..4).unwrap(), b"LXR2");
     let mut score = Score::default();
+    let mut blur_score = Score::default();
     for _ in 0..word(&mut bytes) {
         let [width, height, scale] = std::array::from_fn(|_| word(&mut bytes));
         let roi = Roi {
@@ -199,13 +260,29 @@ fn tone(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
             .into_iter()
             .map(f32::from_bits)
             .collect();
-        bytes.split_off(..14 * count * 4).unwrap();
+        let blurred = bytes.split_off(..count * 4).unwrap();
+        bytes.split_off(..13 * count * 4).unwrap();
         let size = (count * 4) as u64;
         let staging = buffer(
             core,
             size,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+        let scratch = buffer(core, size, wgpu::BufferUsages::STORAGE);
+        let mask = upload(core, bytemuck::cast_slice(&base));
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        kernels
+            .blur(
+                &core.device,
+                &mut encoder,
+                [width, height],
+                2.375 * roi.scale,
+                &mask,
+                &scratch,
+            )
+            .unwrap();
+        encoder.copy_buffer_to_buffer(&mask, 0, &staging, 0, size);
+        blur_score.compare(core, encoder, &staging, blurred);
         for (i, (brightness, opacity)) in [0.0, 0.435, -0.742, 1.0, -1.0, 0.0, 0.93]
             .into_iter()
             .zip([77.17, 59.3, 92.7, 100.0, 100.0, 0.01, 0.009])
@@ -217,7 +294,31 @@ fn tone(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
             } else {
                 lx_blend::raw::prepare_mask(&mut current, opacity, i == 0 || i == 2);
             }
+            // Keep the independent tone gate and exercise the resident blur-to-tone chain.
             if i == 1 {
+                let chain = upload(core, bytemuck::cast_slice(&current));
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                kernels
+                    .blur(
+                        &core.device,
+                        &mut encoder,
+                        [width, height],
+                        2.375 * roi.scale,
+                        &chain,
+                        &scratch,
+                    )
+                    .unwrap();
+                kernels.tone(
+                    &core.device,
+                    &mut encoder,
+                    [width, height],
+                    -0.667,
+                    brightness,
+                    opacity,
+                    &chain,
+                );
+                encoder.copy_buffer_to_buffer(&chain, 0, &staging, 0, size);
+                blur_score.compare(core, encoder, &staging, &bytes[..size as usize]);
                 lx_blend::refinement::blur(&mut current, roi, 2.375, 1.0).unwrap();
             }
             let mask = upload(core, bytemuck::cast_slice(&current));
@@ -243,6 +344,7 @@ fn tone(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
     }
     assert!(bytes.is_empty());
     score.report("Mask tone");
+    blur_score.report("Mask blur and resident blur-to-tone");
 }
 
 fn circle(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
@@ -337,12 +439,145 @@ fn bench_circle(core: &Core, kernels: &ColorMaskKernels) {
     );
 }
 
+fn gaussian(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bool) {
+    assert_eq!(bytes.split_off(..4).unwrap(), b"LXGB");
+    let mut score = Score::default();
+    for _ in 0..word(&mut bytes) {
+        let extent = [word(&mut bytes), word(&mut bytes)];
+        let sigma = f32::from_bits(word(&mut bytes));
+        let size = u64::from(extent[0]) * u64::from(extent[1]) * 4;
+        let input = bytes.split_off(..size as usize).unwrap();
+        let reference = bytes.split_off(..size as usize).unwrap();
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let mask = buffer(core, size, usage);
+        let scratch = buffer(core, size, wgpu::BufferUsages::STORAGE);
+        let staging = buffer(
+            core,
+            size,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        if bench {
+            let mut gpu = Vec::new();
+            let mut cpu = Vec::new();
+            let original: Vec<_> = input
+                .chunks_exact(4)
+                .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
+            let roi = Roi {
+                x: 0,
+                y: 0,
+                width: extent[0] as usize,
+                height: extent[1] as usize,
+                scale: 1.0,
+            };
+            let mut working = original.clone();
+            for run in 0..26 {
+                working.copy_from_slice(&original);
+                let start = std::time::Instant::now();
+                lx_blend::refinement::blur(&mut working, roi, sigma, 1.0).unwrap();
+                let cpu_time = start.elapsed();
+                core.queue.write_buffer(&mask, 0, input);
+                core.queue.submit([]);
+                core.wait();
+                let start = std::time::Instant::now();
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                kernels
+                    .blur(&core.device, &mut encoder, extent, sigma, &mask, &scratch)
+                    .unwrap();
+                core.queue.submit([encoder.finish()]);
+                core.wait();
+                if run >= 5 {
+                    cpu.push(cpu_time);
+                    gpu.push(start.elapsed());
+                }
+            }
+            cpu.sort_unstable();
+            gpu.sort_unstable();
+            println!(
+                "Mask Gaussian CPU {:.3} ms, resident WGSL {:.3} ms",
+                cpu[10].as_secs_f64() * 1000.0,
+                gpu[10].as_secs_f64() * 1000.0
+            );
+        }
+        core.queue.write_buffer(&mask, 0, input);
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        kernels
+            .blur(&core.device, &mut encoder, extent, sigma, &mask, &scratch)
+            .unwrap();
+        encoder.copy_buffer_to_buffer(&mask, 0, &staging, 0, size);
+        score.compare(core, encoder, &staging, reference);
+    }
+    assert!(bytes.is_empty());
+    score.report("Mask Gaussian against shipped OpenCL");
+}
+
+fn scene_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
+    assert_eq!(bytes.split_off(..4).unwrap(), b"LXSC");
+    let [width, height, x, y, iw, ih, cases] = std::array::from_fn(|_| word(&mut bytes));
+    let pixels = (width * height) as usize;
+    let size = pixels * 16;
+    let region = ColorMaskRegion {
+        extent: [width, height],
+        input_offset: [x, y],
+        input_stride: iw,
+        output_stride: width,
+    };
+    let input = upload(core, bytes.split_off(..(iw * ih * 16) as usize).unwrap());
+    let processed = upload(core, bytes.split_off(..size).unwrap());
+    let weights = upload(core, bytes.split_off(..pixels * 4).unwrap());
+    let output = buffer(
+        core,
+        size as u64,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let staging = buffer(
+        core,
+        size as u64,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    );
+    let mut score = Score::default();
+    for _ in 0..cases {
+        let settings = lx_blend::scene::Settings {
+            mode: lx_blend::BlendMode::from_bits(word(&mut bytes)),
+            exposure: f32::from_bits(word(&mut bytes)),
+            inherit_mask_display: word(&mut bytes) != 0,
+        };
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        kernels.scene_blend(
+            &core.device,
+            &mut encoder,
+            region,
+            settings,
+            &input,
+            &processed,
+            &weights,
+            &output,
+        );
+        encoder.copy_buffer_to_buffer(&output, 0, &staging, 0, size as u64);
+        score.compare(core, encoder, &staging, bytes.split_off(..size).unwrap());
+    }
+    assert!(bytes.is_empty());
+    score.report("Scene RGB selectors against shipped OpenCL");
+}
+
 fn main() -> std::io::Result<()> {
     let core = Core::headless().expect("offscreen GPU");
     let kernels = ColorMaskKernels::new(&core.device);
-    for path in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(path) = args.next() {
         if path == "bench-circle" {
             bench_circle(&core, &kernels);
+            continue;
+        }
+        if path == "bench-gauss" {
+            gaussian(
+                &core,
+                &kernels,
+                &std::fs::read(args.next().expect("Gaussian benchmark capture"))?,
+                true,
+            );
             continue;
         }
         let bytes = std::fs::read(path)?;
@@ -350,6 +585,10 @@ fn main() -> std::io::Result<()> {
             circle(&core, &kernels, &bytes);
         } else if bytes.starts_with(b"LXR2") {
             tone(&core, &kernels, &bytes);
+        } else if bytes.starts_with(b"LXGB") {
+            gaussian(&core, &kernels, &bytes, false);
+        } else if bytes.starts_with(b"LXSC") {
+            scene_cl(&core, &kernels, &bytes);
         } else {
             color(&core, &kernels, &bytes);
         }

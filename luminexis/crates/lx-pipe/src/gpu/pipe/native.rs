@@ -59,6 +59,7 @@ pub(super) struct NativeInput {
     denoiseprofile: Option<NativeDenoiseProfile>,
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
+    pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
 }
 
 impl NativeInput {
@@ -270,6 +271,7 @@ impl GpuPipe {
             denoiseprofile: None,
             ai_denoised: None,
             rotatepixels: None,
+            exposure_history: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -599,10 +601,27 @@ impl GpuPipe {
         times.push((Stage::Flip, self.last_twin_time));
         self.replace_graph_source(flipped?, fw, fh)?;
         self.prepare_cmte(&[Stage::Exposure, Stage::ToneEqual])?;
-        let (_, prefix) = self.submit(
-            &[Stage::Exposure, Stage::ToneEqual],
-            &[Stage::Exposure, Stage::ToneEqual],
-        )?;
+        let prefix_stages: &[Stage] = if let Some(history) = &native.exposure_history {
+            use crate::masks::MaskGeometry;
+            let start = Instant::now();
+            let mut geometry = Vec::new();
+            if let Some((data, _)) = native.rotatepixels {
+                geometry.push(("rotatepixels", MaskGeometry::RotatePixels {
+                    data, buffer_scale: 1.0, input_scale: 1.0,
+                }));
+            }
+            let dimensions = native.pre_lens_dimensions();
+            if let Some(lens) = native.lens.as_ref().filter(|lens| lens.enabled) {
+                geometry.push(("lens", lens.mask_geometry(dimensions)));
+            }
+            geometry.push(("flip", MaskGeometry::Flip { orientation: o, buffer_dimensions: dimensions }));
+            history.render(self, [native.width, native.height], scale, geometry)?;
+            times.push((Stage::Exposure, start.elapsed()));
+            &[Stage::ToneEqual]
+        } else {
+            &[Stage::Exposure, Stage::ToneEqual]
+        };
+        let (_, prefix) = self.submit(prefix_stages, prefix_stages)?;
         times.extend(prefix);
         self.finish_cmte();
         let exposed = self.colorin_source();

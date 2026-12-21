@@ -4,6 +4,9 @@
 use super::{RasterError, grid};
 use crate::Roi;
 
+mod stored;
+pub use stored::{Knot, sample_stored};
+
 /// One pair of transformed outline samples and its interpolated stroke payload.
 /// Pass only the sampled outline, omitting the three control pairs per knot.
 #[derive(Clone, Copy, Debug)]

@@ -68,6 +68,7 @@ fn main() {
                 history_end: 1,
                 order: IopOrder::builtin(OrderVersion::V50Jpeg).unwrap(),
                 auto_presets_applied: true,
+                masks_history: Vec::new(),
             },
         )
         .unwrap();

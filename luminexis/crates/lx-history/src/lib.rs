@@ -3,6 +3,7 @@
 
 mod defaults;
 mod legacy;
+mod masks;
 mod order;
 mod presets;
 mod registry;
@@ -15,6 +16,7 @@ pub use defaults::{
     WhiteBalance, resolve_defaults,
 };
 pub use order::{IopOrder, OrderVersion};
+pub use masks::{BlendParams, MaskSnapshot, StoredForm};
 pub use presets::{
     FOR_HDR, FOR_LDR, FOR_MATRIX, FOR_NOT_COLOR, FOR_NOT_MONO, FOR_RAW, Preset, PresetSelection,
     select_presets, shipped_presets, shipped_presets_for,
@@ -131,6 +133,7 @@ pub struct History {
     live_writes: BTreeMap<Instance, Vec<u8>>,
     preset_decisions: Vec<PresetDecision>,
     import_issues: Vec<HistoryError>,
+    mask_snapshots: Vec<MaskSnapshot>,
 }
 
 impl History {
@@ -154,9 +157,11 @@ impl History {
         let imported_cursor = imported.as_ref().map_or(0, |history| history.history_end);
         let mut auto_apply = true;
         let mut imported_rows = Vec::new();
+        let mut mask_snapshots = Vec::new();
         let imported_order = imported.map(|history| {
             auto_apply = !history.auto_presets_applied;
             imported_rows = history.rows;
+            mask_snapshots = history.masks_history;
             history.order
         });
         image.temperature_has_cat |= imported_rows
@@ -197,6 +202,7 @@ impl History {
             live_writes: BTreeMap::new(),
             preset_decisions: Vec::new(),
             import_issues: Vec::new(),
+            mask_snapshots: Vec::new(),
         };
         if let Some(preset) = order_preset {
             history.record_preset(preset, 0);
@@ -300,15 +306,24 @@ impl History {
             )?;
         }
         history.cursor = history.rows.len();
+        mask_snapshots.sort_by_key(|snapshot| snapshot.row);
+        let mut mask_snapshots = mask_snapshots.into_iter().peekable();
         for (index, input) in imported_rows.into_iter().enumerate() {
-            let Some(iop_order) = history.order.position(&input.instance) else {
+            let old_len = history.rows.len();
+            if let Some(iop_order) = history.order.position(&input.instance) {
+                history.push_loaded(input, iop_order)?;
+            } else {
                 history
                     .import_issues
                     .push(HistoryError::UnknownModule(input.instance.operation));
-                continue;
-            };
-            let old_len = history.rows.len();
-            history.push_loaded(input, iop_order)?;
+            }
+            while mask_snapshots.peek().is_some_and(|snapshot| snapshot.row == index) {
+                let mut snapshot = mask_snapshots.next().unwrap();
+                if history.rows.len() > old_len {
+                    snapshot.row = old_len;
+                    history.mask_snapshots.push(snapshot);
+                }
+            }
             if index < imported_cursor {
                 history.cursor += history.rows.len() - old_len;
             }
@@ -381,6 +396,14 @@ impl History {
     pub fn active_rows(&self) -> &[HistoryRow] {
         &self.rows[..self.cursor]
     }
+    /// Latest forms snapshot at the active history cursor.
+    pub fn active_forms(&self) -> &[StoredForm] {
+        self.mask_snapshots
+            .iter()
+            .rev()
+            .find(|snapshot| snapshot.row < self.cursor && !snapshot.forms.is_empty())
+            .map_or(&[], |snapshot| snapshot.forms.as_slice())
+    }
     pub fn order(&self) -> &IopOrder {
         &self.order
     }
@@ -432,6 +455,15 @@ impl History {
             state.params.clone_from(params);
         }
         Ok(state)
+    }
+
+    /// Resolve the blend record and its module-specific default colorspace.
+    pub fn blend_params(&self, id: &Instance) -> Result<BlendParams> {
+        let mut params = BlendParams::from_bytes(&self.effective(id)?.blend)?;
+        if params.space == 0 && params.mask_mode & BlendParams::UNIFORM != 0 {
+            params.space = BlendParams::from_bytes(&self.defaults(id)?.blend)?.space;
+        }
+        Ok(params)
     }
 
     /// Bridge-compatible add. Existing active history for this operation is a no-op.
@@ -508,6 +540,7 @@ impl History {
 
     fn append(&mut self, row: HistoryRow) {
         self.rows.truncate(self.cursor);
+        self.mask_snapshots.retain(|snapshot| snapshot.row < self.cursor);
         self.live_writes.remove(&row.instance);
         self.rows.push(row);
         self.cursor = self.rows.len();

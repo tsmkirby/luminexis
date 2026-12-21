@@ -20,6 +20,18 @@ pub(super) struct NativeLens {
 }
 
 impl NativeLens {
+    pub(super) fn mask_geometry(&self, dimensions: [i32; 2]) -> crate::masks::MaskGeometry<'_> {
+        crate::masks::MaskGeometry::Lens {
+            data: &self.committed,
+            pipe: Pipe {
+                dimensions,
+                interpolation: DEFAULT_WARP_INTERPOLATOR,
+                monochrome: self.monochrome,
+                mask_display: 0,
+            },
+        }
+    }
+
     pub(super) fn recommit(&mut self, dimensions: [i32; 2]) {
         let mut defaults = self.defaults.clone();
         self.committed.commit(

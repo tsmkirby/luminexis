@@ -40,17 +40,35 @@ struct Params {
 
 pub struct ColorMaskKernels {
     lab_mask: wgpu::ComputePipeline,
+    rgb_mask: wgpu::ComputePipeline,
     normal: wgpu::ComputePipeline,
+    scene_blend: wgpu::ComputePipeline,
     tone: wgpu::ComputePipeline,
     exposure: wgpu::ComputePipeline,
     circle: wgpu::ComputePipeline,
+    blur: wgpu::ComputePipeline,
 }
 
 impl ColorMaskKernels {
     pub fn new(device: &wgpu::Device) -> Self {
+        let has_f64 = device.features().contains(wgpu::Features::SHADER_F64);
+        let source = include_str!("color_mask.wgsl");
+        let shader_source = if has_f64 {
+            format!("{source}\n{}", include_str!("mask_math64.wgsl"))
+        } else {
+            format!(
+                "{source}\n
+                fn mask_add(a: f32, b: f32) -> f32 {{ return a + b; }}
+                fn mask_sub(a: f32, b: f32) -> f32 {{ return a - b; }}
+                fn mask_mul(a: f32, b: f32) -> f32 {{ return a * b; }}
+                fn mask_div(a: f32, b: f32) -> f32 {{ return a / b; }}
+                fn mask_pow(base: f32, power: f32) -> f32 {{ return pow(base, power); }}
+            "
+            )
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("color and mask"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("color_mask.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -64,11 +82,108 @@ impl ColorMaskKernels {
         };
         Self {
             lab_mask: pipeline("lab_mask"),
+            rgb_mask: pipeline("rgb_mask"),
             normal: pipeline("scene_normal"),
+            scene_blend: pipeline("scene_blend"),
             tone: pipeline("mask_tone"),
             exposure: pipeline("masked_exposure"),
             circle: pipeline("circle_roi"),
+            blur: pipeline("mask_blur"),
         }
+    }
+
+    /// Upload the luminance matrix row and optional nonlinear input curves once.
+    pub fn prepare_rgb_profile(
+        device: &wgpu::Device,
+        profile: Option<&lx_blend::mask_profile::MaskProfile<'_>>,
+    ) -> wgpu::Buffer {
+        let (gray, curves) = profile.map_or(([0.3, 0.59, 0.11], [None; 3]), |profile| {
+            profile.luminance_coefficients()
+        });
+        let mut data = vec![0.0; 25];
+        data[..3].copy_from_slice(&gray);
+        if let Some(profile) = profile {
+            data[15] = 1.0;
+            data[16..25].copy_from_slice(profile.xyz_d65_matrix().as_flattened());
+        }
+        for (channel, curve) in curves.into_iter().enumerate() {
+            if let Some(curve) = curve {
+                let (lut, extrapolate) = curve.coefficients();
+                data[3 + channel] = f32::from_bits(lut.len() as u32);
+                data[6 + channel * 3..9 + channel * 3].copy_from_slice(&extrapolate);
+                data.extend_from_slice(lut);
+            }
+        }
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("RGB masking profile"),
+            contents: bytemuck::cast_slice(&data),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    /// Combine a resident drawn form with matrix-profile or profile-free RGB ranges.
+    pub fn rgb_mask(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        ranges: &Parameters,
+        settings: MaskSettings,
+        profile: &wgpu::Buffer,
+        scene_referred: bool,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        form: &wgpu::Buffer,
+        weights: &wgpu::Buffer,
+    ) -> Result<(), super::GpuError> {
+        if scene_referred
+            && settings.conditional
+            && ranges.flags & 0x7700 != 0
+            && !device.features().contains(wgpu::Features::SHADER_F64)
+        {
+            return Err(super::GpuError::Message(
+                "scene perceptual mask channels require GPU f64 rounding".into(),
+            ));
+        }
+        let space = if scene_referred {
+            ColorSpace::SceneRgb
+        } else {
+            ColorSpace::DisplayRgb
+        };
+        let coefficients = ranges.prepare(space).map(|range| range.coefficients());
+        let range_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("RGB blend ranges"),
+            contents: bytemuck::bytes_of(&coefficients),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let channels = 0x77ff;
+        let polarities =
+            ((ranges.flags >> 16) ^ if settings.inclusive { channels } else { 0 }) & channels;
+        let flags = u32::from(settings.conditional)
+            | (u32::from(settings.inclusive) << 1)
+            | (u32::from(settings.invert) << 2)
+            | (u32::from(scene_referred) << 3);
+        dispatch(
+            device,
+            encoder,
+            &self.rgb_mask,
+            Params {
+                active: ranges.flags & channels,
+                polarities,
+                flags,
+                opacity: (settings.opacity_percent * 0.01).clamp(0.0, 1.0),
+                ..Params::from(region)
+            },
+            &[
+                (1, input),
+                (2, processed),
+                (3, form),
+                (4, weights),
+                (5, &range_buffer),
+                (7, profile),
+            ],
+        );
+        Ok(())
     }
 
     /// Combine a resident form with the Lab input and output ranges.
@@ -138,6 +253,32 @@ impl ColorMaskKernels {
             &self.normal,
             Params {
                 flags: u32::from(reverse) | (u32::from(inherit_mask) << 1),
+                ..Params::from(region)
+            },
+            &[(1, input), (2, processed), (3, weights), (6, output)],
+        );
+    }
+
+    /// Scene RGB selectors and mask alpha semantics from the scene OpenCL kernel.
+    pub fn scene_blend(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        settings: lx_blend::scene::Settings,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        weights: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) {
+        dispatch(
+            device,
+            encoder,
+            &self.scene_blend,
+            Params {
+                flags: settings.mode.bits(),
+                active: u32::from(settings.inherit_mask_display),
+                exposure_scale: settings.exposure.exp2(),
                 ..Params::from(region)
             },
             &[(1, input), (2, processed), (3, weights), (6, output)],
@@ -252,6 +393,52 @@ impl ColorMaskKernels {
             &[(4, weights)],
         );
     }
+
+    /// Apply the order-zero Gaussian to a resident, tightly packed mask.
+    pub fn blur(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        extent: [u32; 2],
+        sigma: f32,
+        weights: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+    ) -> Result<(), lx_blend::BlendError> {
+        let bytes = u64::from(extent[0])
+            .checked_mul(u64::from(extent[1]))
+            .and_then(|size| size.checked_mul(4))
+            .ok_or(lx_blend::BlendError::BufferSize)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if weights == scratch || bytes > weights.size() || bytes > scratch.size() {
+            return Err(lx_blend::BlendError::BufferSize);
+        }
+        if !sigma.is_finite() || sigma <= 0.0 {
+            return Err(lx_blend::BlendError::IncompatibleRoi);
+        }
+        let coefficients = super::native_lut::gauss_coeffs(sigma);
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mask Gaussian coefficients"),
+            contents: bytemuck::bytes_of(&coefficients),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        for (axis, src, dst) in [(0, weights, scratch), (1, scratch, weights)] {
+            dispatch_groups(
+                device,
+                encoder,
+                &self.blur,
+                Params {
+                    extent,
+                    flags: axis as u32,
+                    ..Default::default()
+                },
+                &[(3, src), (4, dst), (5, &buffer)],
+                [extent[axis].div_ceil(16), 1],
+            );
+        }
+        Ok(())
+    }
 }
 
 impl From<ColorMaskRegion> for Params {
@@ -276,6 +463,25 @@ fn dispatch(
     if params.extent.contains(&0) {
         return;
     }
+    let [width, height] = params.extent;
+    dispatch_groups(
+        device,
+        encoder,
+        pipeline,
+        params,
+        buffers,
+        [width.div_ceil(16), height.div_ceil(8)],
+    );
+}
+
+fn dispatch_groups(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    params: Params,
+    buffers: &[(u32, &wgpu::Buffer)],
+    [x, y]: [u32; 2],
+) {
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("color and mask parameters"),
         contents: bytemuck::bytes_of(&params),
@@ -302,9 +508,5 @@ fn dispatch(
     let mut pass = encoder.begin_compute_pass(&Default::default());
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bindings, &[]);
-    pass.dispatch_workgroups(
-        params.extent[0].div_ceil(16),
-        params.extent[1].div_ceil(8),
-        1,
-    );
+    pass.dispatch_workgroups(x, y, 1);
 }

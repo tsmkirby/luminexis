@@ -1,10 +1,13 @@
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::ZlibDecoder;
 use roxmltree::{Document, Node};
 
-use crate::{HistoryError, Instance, IopOrder, OrderVersion, Result, registry::decode_hex};
+use crate::{
+    HistoryError, Instance, IopOrder, MaskSnapshot, OrderVersion, Result, StoredForm,
+    registry::decode_hex,
+};
 
 const DT: &str = "http://darktable.sf.net/";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -28,6 +31,7 @@ pub struct ImportedHistory {
     pub history_end: usize,
     pub order: IopOrder,
     pub auto_presets_applied: bool,
+    pub masks_history: Vec<MaskSnapshot>,
 }
 
 fn property<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -75,7 +79,68 @@ fn blob(value: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// Parse version 4/5 sidecars from memory. Drawn masks require a separate mask importer.
+fn sequence<'a, 'input>(
+    description: Node<'a, 'input>,
+    name: &str,
+) -> Result<Option<Node<'a, 'input>>> {
+    description
+        .children()
+        .find(|node| node.has_tag_name((DT, name)))
+        .map(|field| {
+            field
+                .children()
+                .find(|node| node.has_tag_name((RDF, "Seq")))
+                .ok_or_else(|| HistoryError::InvalidXmp(format!("{name} has no RDF sequence")))
+        })
+        .transpose()
+}
+
+fn records<'a, 'input>(sequence: Node<'a, 'input>) -> impl Iterator<Item = Node<'a, 'input>> {
+    sequence
+        .children()
+        .filter(|node| node.has_tag_name((RDF, "li")))
+        .map(|li| {
+            li.children()
+                .find(|node| node.has_tag_name((RDF, "Description")))
+                .unwrap_or(li)
+        })
+}
+
+fn read_forms(description: Node<'_, '_>, numbers: &[i32]) -> Result<Vec<MaskSnapshot>> {
+    let mut snapshots = BTreeMap::<usize, Vec<StoredForm>>::new();
+    if let Some(sequence) = sequence(description, "masks_history")? {
+        for record in records(sequence) {
+            let number = integer(record, "mask_num", -1)?;
+            let Some(row) = numbers.iter().position(|&n| n == number) else {
+                continue;
+            };
+            let id = integer(record, "mask_id", -1)?;
+            let kind = integer(record, "mask_type", 0)? as u32;
+            let version = integer(record, "mask_version", 0)?;
+            let point_count = usize::try_from(integer(record, "mask_nb", -1)?)
+                .map_err(|_| HistoryError::InvalidBlob)?;
+            let points = blob(property(record, "mask_points").unwrap_or(""))?;
+            let source = blob(property(record, "mask_src").unwrap_or(""))?
+                .try_into()
+                .map_err(|_| HistoryError::InvalidBlob)?;
+            snapshots.entry(row).or_default().push(StoredForm {
+                id,
+                kind,
+                name: property(record, "mask_name").unwrap_or("").into(),
+                version,
+                point_count,
+                points,
+                source,
+            });
+        }
+    }
+    Ok(snapshots
+        .into_iter()
+        .map(|(row, forms)| MaskSnapshot { row, forms })
+        .collect())
+}
+
+/// Parse version 4/5 sidecars, including their stored form snapshots.
 pub fn read_xmp(xml: &str) -> Result<ImportedHistory> {
     let doc = Document::parse(xml).map_err(|error| HistoryError::InvalidXmp(error.to_string()))?;
     let description = doc
@@ -91,16 +156,6 @@ pub fn read_xmp(xml: &str) -> Result<ImportedHistory> {
             version,
         });
     }
-    if description.children().any(|node| {
-        node.has_tag_name((DT, "masks_history"))
-            && node
-                .descendants()
-                .any(|child| child.has_tag_name((RDF, "li")))
-    }) {
-        return Err(HistoryError::InvalidXmp(
-            "drawn masks are unsupported".into(),
-        ));
-    }
     let order = if let Some(text) = property(description, "iop_order_list") {
         let mut order = IopOrder::from_text(text)?;
         order.migrate_missing();
@@ -113,23 +168,8 @@ pub fn read_xmp(xml: &str) -> Result<ImportedHistory> {
         )?)?)?
     };
     let mut numbered = Vec::new();
-    if let Some(history) = description
-        .children()
-        .find(|node| node.has_tag_name((DT, "history")))
-    {
-        let seq = history
-            .children()
-            .find(|node| node.has_tag_name((RDF, "Seq")))
-            .ok_or_else(|| HistoryError::InvalidXmp("history has no RDF sequence".into()))?;
-        for (index, li) in seq
-            .children()
-            .filter(|node| node.has_tag_name((RDF, "li")))
-            .enumerate()
-        {
-            let source = li
-                .children()
-                .find(|node| node.has_tag_name((RDF, "Description")))
-                .unwrap_or(li);
+    if let Some(seq) = sequence(description, "history")? {
+        for (index, source) in records(seq).enumerate() {
             let op = property(source, "operation")
                 .ok_or_else(|| HistoryError::InvalidXmp("history operation".into()))?;
             let priority = integer(source, "multi_priority", 0)?;
@@ -162,10 +202,13 @@ pub fn read_xmp(xml: &str) -> Result<ImportedHistory> {
         .min(numbered.len() as i32) as usize;
     let auto_presets_applied =
         history_end > 0 && integer(description, "auto_presets_applied", 0)? > 0;
+    let numbers: Vec<_> = numbered.iter().map(|(number, _)| *number).collect();
+    let masks_history = read_forms(description, &numbers)?;
     Ok(ImportedHistory {
         rows: numbered.into_iter().map(|(_, row)| row).collect(),
         history_end,
         order,
         auto_presets_applied,
+        masks_history,
     })
 }
