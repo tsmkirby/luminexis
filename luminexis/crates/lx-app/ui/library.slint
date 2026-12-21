@@ -11,6 +11,9 @@ export struct LibraryTile {
 export struct FilterChoice { term: string, label: string, count: int, density: float, selected: bool, negated: bool }
 export struct LibraryTributary { start: float, end: float, bank: float }
 export global LibraryState {
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <bool> can-undo-removal;
     in-out property <[LibraryTile]> tiles;
     in-out property <image> stage-image;
     in-out property <int> stage-generation;

@@ -1,0 +1,35 @@
+export enum MenuGate {
+    always, library, selection, removal, import, undo, redo, develop, image, zoom,
+    library-workspace, develop-workspace, export-workspace, export-selection, command-bar
+}
+
+export struct AppMenuItem {
+    id: int,
+    title: string,
+    gate: MenuGate,
+}
+
+export struct AppMenuGroup {
+    title: string,
+    items: [AppMenuItem],
+}
+
+export struct MenuLabelParts {
+    prefix: string,
+    mnemonic: string,
+    suffix: string,
+}
+
+export global MenuState {
+    in property <[AppMenuGroup]> groups;
+    in-out property <bool> fallback;
+    in-out property <bool> alt-pending;
+    in-out property <int> open-index: -1;
+    callback item-selected(int);
+    in-out property <int> requested-index: -1;
+    pure callback label(string) -> string;
+    pure callback label-parts(string) -> MenuLabelParts;
+    pure callback shortcut(string) -> string;
+    pure callback menu-index(string) -> int;
+    pure callback item-index(int, string) -> int;
+}

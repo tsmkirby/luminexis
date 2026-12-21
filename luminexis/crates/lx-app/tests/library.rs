@@ -252,8 +252,9 @@ fn offscreen_library_modes_and_import() {
         .install_library(synthetic_catalogue(temp.path()))
         .unwrap();
     h.render();
-    h.pointer_down(165., 24.);
-    h.pointer_up(165., 24.);
+    let menu_height = h.ui.get_system_menu_height();
+    h.pointer_down(165., 24. + menu_height);
+    h.pointer_up(165., 24. + menu_height);
     assert!(h.ui.get_library_mode());
     h.render();
     h.key_special(Key::Delete, true);
@@ -272,13 +273,13 @@ fn offscreen_library_modes_and_import() {
     h.pointer_up(1100., 1040.);
     assert!(h.ui.global::<LibraryState>().get_position() > 0.5);
     let extent = h.ui.global::<LibraryState>().get_extent();
-    h.scroll(750., 145., 60.);
+    h.scroll(750., 145. + menu_height, 60.);
     assert!(h.ui.global::<LibraryState>().get_extent() < extent);
     press(&h, "-");
     let before_drag = h.ui.global::<LibraryState>().get_position();
-    h.pointer_down(750., 145.);
-    h.pointer_move(600., 145.);
-    h.pointer_up(600., 145.);
+    h.pointer_down(750., 145. + menu_height);
+    h.pointer_move(600., 145. + menu_height);
+    h.pointer_up(600., 145. + menu_height);
     assert!(h.ui.global::<LibraryState>().get_position() > before_drag);
     h.ui.global::<LibraryState>().invoke_scrub(0.42);
     capture(&mut h, "river");

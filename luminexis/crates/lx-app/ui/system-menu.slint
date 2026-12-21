@@ -1,0 +1,153 @@
+// In-window presentation of the same system menu model used by MenuBar.
+import { Tokens } from "tokens.slint";
+import { MenuState, MenuGate, AppMenuItem, MenuLabelParts } from "menu-state.slint";
+
+component MenuLabel {
+    in property <string> title;
+    in property <color> foreground: Tokens.text;
+    in property <bool> centered;
+    property <bool> show-mnemonic: MenuState.open-index >= 0 || MenuState.alt-pending;
+    property <MenuLabelParts> parts: MenuState.label-parts(root.title);
+
+    HorizontalLayout {
+        alignment: root.centered ? center : start;
+        Text { text: root.parts.prefix; color: root.foreground; vertical-alignment: center; }
+        letter := Text {
+            text: root.parts.mnemonic; color: root.foreground; vertical-alignment: center;
+            Rectangle {
+                visible: root.show-mnemonic; y: (parent.height + Tokens.fs) / 2;
+                width: parent.width; height: 1px; background: root.foreground;
+            }
+        }
+        Text { text: root.parts.suffix; color: root.foreground; vertical-alignment: center; }
+    }
+}
+
+export component SystemMenu inherits Rectangle {
+    pure callback item-enabled(MenuGate) -> bool;
+    property <[AppMenuItem]> rows: MenuState.open-index >= 0 ? MenuState.groups[MenuState.open-index].items : [];
+    property <int> current: -1;
+    property <bool> popup-open: popup.is-open;
+    property <int> request: MenuState.requested-index;
+    changed popup-open => {
+        if !self.popup-open { MenuState.open-index = -1; }
+    }
+    background: Tokens.bg-bar;
+    accessible-role: navigation;
+    accessible-label: "System menu";
+
+    function show-menu(index: int) {
+        if index >= 0 && index < MenuState.groups.length {
+            if popup.is-open { popup.close(); }
+            MenuState.open-index = index;
+            current = -1;
+            popup.show();
+        }
+    }
+
+    function choose(index: int) {
+        if index >= 0 && index < rows.length && root.item-enabled(rows[index].gate) {
+            let row = rows[index];
+            popup.close();
+            MenuState.item-selected(row.id);
+        }
+    }
+
+    // Global callbacks let the window forward Alt without taking focus from
+    // the active workspace until the popup is actually opened.
+    changed request => {
+        if self.request >= 0 {
+            root.show-menu(self.request);
+            MenuState.requested-index = -1;
+        }
+    }
+
+    Rectangle { height: 1px; y: parent.height - 1px; background: Tokens.border; }
+    HorizontalLayout {
+        alignment: start;
+        padding-left: 8px;
+        for entry[index] in MenuState.groups: Rectangle {
+            width: 76px;
+            background: MenuState.open-index == index || hit.has-hover ? Tokens.bg-raised : transparent;
+            border-radius: 4px;
+            accessible-role: button;
+            accessible-label: MenuState.label(entry.title);
+            accessible-action-default => { root.show-menu(index); }
+            MenuLabel { title: entry.title; centered: true; }
+            hit := TouchArea {
+                clicked => {
+                    if MenuState.open-index == index { popup.close(); }
+                    else { root.show-menu(index); }
+                }
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 8px + max(0, MenuState.open-index) * 76px;
+        y: root.height;
+        width: 302px;
+        height: 10px + root.rows.length * 28px;
+        close-policy: close-on-click-outside;
+
+        popup-keys := FocusScope {
+            init => { self.focus(); }
+            key-pressed(e) => {
+                if e.text == Key.Escape || e.text == Key.Alt {
+                    popup.close();
+                } else if e.text == Key.RightArrow || e.text == Key.LeftArrow {
+                    root.show-menu(Math.mod(MenuState.open-index + (e.text == Key.RightArrow ? 1 : -1), MenuState.groups.length));
+                } else if e.text == Key.DownArrow || e.text == Key.UpArrow {
+                    let step = e.text == Key.DownArrow ? 1 : -1;
+                    root.current = root.current < 0 && step < 0 ? root.rows.length - 1 : Math.mod(root.current + step, max(1, root.rows.length));
+                } else if e.text == Key.Return || e.text == " " {
+                    root.choose(root.current);
+                } else if e.modifiers.alt {
+                    root.show-menu(MenuState.menu-index(e.text));
+                } else {
+                    root.choose(MenuState.item-index(MenuState.open-index, e.text));
+                }
+                return accept;
+            }
+
+            Rectangle {
+                background: Tokens.bg-panel;
+                border-width: 1px;
+                border-color: Tokens.border-strong;
+                border-radius: Tokens.radius;
+                accessible-role: list;
+                accessible-label: MenuState.open-index < 0 ? "" : MenuState.label(MenuState.groups[MenuState.open-index].title);
+
+                VerticalLayout {
+                    padding: 5px;
+                    for entry[index] in root.rows: row := Rectangle {
+                        property <bool> enabled-row: root.item-enabled(entry.gate);
+                        height: 28px;
+                        border-radius: 3px;
+                        background: index == root.current ? Tokens.focus-dim : row-hit.has-hover ? Tokens.bg-raised : transparent;
+                        accessible-role: button;
+                        accessible-label: MenuState.label(entry.title);
+                        accessible-enabled: self.enabled-row;
+                        accessible-action-default => { root.choose(index); }
+                        HorizontalLayout {
+                            padding-left: 9px; padding-right: 9px; spacing: 12px;
+                            MenuLabel {
+                                title: entry.title;
+                                foreground: row.enabled-row ? Tokens.text : Tokens.text-disabled;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: MenuState.shortcut(entry.title);
+                                color: row.enabled-row ? Tokens.text-dim : Tokens.text-disabled;
+                                font-family: Tokens.number-font;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        row-hit := TouchArea { enabled: row.enabled-row; clicked => { root.choose(index); } }
+                    }
+                }
+            }
+        }
+    }
+}

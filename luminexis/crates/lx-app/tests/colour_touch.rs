@@ -588,6 +588,7 @@ fn colour_touch_uses_the_full_fit_preview() {
     h.key_special(Key::Alt, false);
     assert_eq!(h.ui.get_photo_mode(), 0);
     assert_eq!(h.ctrl.state(), still);
+    special(&h, Key::Escape); // Dismiss the system menu opened by bare Alt.
 
     // C targets the probe. Shift selects luminance and Alt gives quarter steps.
     tap(&h, "i");

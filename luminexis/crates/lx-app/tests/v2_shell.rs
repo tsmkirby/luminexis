@@ -77,7 +77,7 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
         assert!(fw as f32 + 1.0 >= h.ui.get_photo_w());
         assert!(fh as f32 + 1.0 >= h.ui.get_photo_h());
         if wide {
-            assert_eq!(h.ui.get_ribbon_y(), 48.0);
+            assert_eq!(h.ui.get_ribbon_y(), 48.0 + h.ui.get_system_menu_height());
             assert_eq!(h.ui.get_wide_rail_width(), 344.0);
         }
     }
