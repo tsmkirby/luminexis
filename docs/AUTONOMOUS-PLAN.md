@@ -102,6 +102,9 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   The current Map workspace stays as it is until then. The tile-provider question returns with that port.
 - **Dehaze: darktable's `hazeremoval`.** A Lightroom-style **Presence** group after Tone: Texture (contrast equalizer,
   medium-detail bands), Clarity (local contrast) and Dehaze (P5-34, running).
+- **Effects panel (owner, 2026-12-21):** a LUMINEXIS version of Lightroom's Effects panel with post-crop vignetting, grain and
+  glow. Both darktable and GreyCard have all three, so a comparison with renders runs first (P5-35); the owner picks per
+  effect.
 - **Overlap decisions still open (CA, crop/perspective, heal/clone):** the owner will review the reports.
 - **Loupe:** keep the original ring look (P5-29 rim reverted).
 - **Slider focus cue:** make it subtler (faint 1px line under the track).
