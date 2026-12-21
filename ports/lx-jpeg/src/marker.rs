@@ -15,13 +15,21 @@ pub(crate) struct Input<'a> {
     data: &'a [u8],
     pub(crate) offset: usize,
     pub(crate) warnings: Vec<Warning>,
+    pending_marker: Option<u8>,
+    discarded_bytes: usize,
+    eof_reported: bool,
+    dht_eof_low_byte: bool,
 }
 
 impl<'a> Input<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Result<Self> {
         if !data.starts_with(&[0xff, 0xd8]) {
             return Err(Error {
-                kind: ErrorKind::MissingSoi,
+                kind: if data.is_empty() {
+                    ErrorKind::EmptyInput
+                } else {
+                    ErrorKind::MissingSoi
+                },
                 offset: 0,
             });
         }
@@ -29,6 +37,10 @@ impl<'a> Input<'a> {
             data,
             offset: 2,
             warnings: Vec::new(),
+            pending_marker: None,
+            discarded_bytes: 0,
+            eof_reported: false,
+            dht_eof_low_byte: false,
         })
     }
 
@@ -53,55 +65,139 @@ impl<'a> Input<'a> {
         Ok(bytes)
     }
 
-    /// Reads a stuffed entropy byte, leaving a marker for the marker reader.
-    pub(crate) fn entropy_byte(&mut self) -> Result<Option<u8>> {
-        let offset = self.offset;
-        let value = self.byte()?;
-        if value == 0xff && self.after_ff()? != 0 {
-            self.offset = offset;
-            Ok(None)
-        } else {
-            Ok(Some(value))
+    pub(crate) fn warn(&mut self, kind: WarningKind) {
+        self.warnings.push(Warning {
+            kind,
+            offset: self.offset,
+        });
+    }
+
+    fn eof_marker(&mut self) -> u8 {
+        if !self.eof_reported {
+            self.warn(WarningKind::PrematureEndOfFile);
+            self.eof_reported = true;
         }
+        0xd9
+    }
+
+    /// Takes up to eight plain entropy bytes, or leaves input untouched when
+    /// a stuffed byte, marker, or the end of the slice may be encountered.
+    #[inline]
+    pub(crate) fn plain_entropy(&mut self, count: u8) -> Option<u64> {
+        if self.pending_marker.is_some() {
+            return None;
+        }
+        let bytes = self.data.get(self.offset..)?.first_chunk::<8>()?;
+        let word = u64::from_be_bytes(*bytes);
+        let inverted = !word;
+        // Detect a zero byte in the inverted word, hence an FF in the input.
+        if inverted.wrapping_sub(0x0101_0101_0101_0101) & !inverted & 0x8080_8080_8080_8080 != 0 {
+            return None;
+        }
+        self.offset += usize::from(count);
+        Some(word >> (64 - count * 8))
+    }
+
+    /// Reads a stuffed entropy byte or records the marker ending the segment.
+    pub(crate) fn entropy_byte(&mut self) -> Result<Option<u8>> {
+        if self.pending_marker.is_some() {
+            return Ok(None);
+        }
+        if self.offset == self.data.len() {
+            self.pending_marker = Some(self.eof_marker());
+            return Ok(None);
+        }
+        let value = self.byte()?;
+        if value == 0xff {
+            let marker = self.after_ff_or_eoi()?;
+            if marker != 0 {
+                self.pending_marker = Some(marker);
+                return Ok(None);
+            }
+        }
+        Ok(Some(value))
     }
 
     pub(crate) fn marker(&mut self) -> Result<u8> {
-        let start = self.offset;
-        let mut discarded = 0;
-        loop {
-            let value = self.byte()?;
-            if value != 0xff {
-                discarded += 1;
-                continue;
-            }
-            let marker = self.after_ff()?;
-            if marker == 0 {
-                discarded += 2;
-                continue;
-            }
-            if discarded != 0 {
-                self.warnings.push(Warning {
-                    kind: WarningKind::ExtraneousBytes {
-                        count: discarded,
-                        next_marker: marker,
-                    },
-                    offset: start,
-                });
-            }
+        if let Some(marker) = self.pending_marker.take() {
             return Ok(marker);
+        }
+        let start = self.offset;
+        let marker = loop {
+            if self.offset == self.data.len() {
+                break self.eof_marker();
+            }
+            if self.byte()? != 0xff {
+                self.discarded_bytes += 1;
+                continue;
+            }
+            let marker = self.after_ff_or_eoi()?;
+            if marker != 0 {
+                break marker;
+            }
+            self.discarded_bytes += 2;
+        };
+        let count = std::mem::take(&mut self.discarded_bytes);
+        if count != 0 {
+            self.warnings.push(Warning {
+                kind: WarningKind::ExtraneousBytes {
+                    count,
+                    next_marker: marker,
+                },
+                offset: start,
+            });
+        }
+        Ok(marker)
+    }
+
+    /// Returns whether resynchronization left an unread marker for later.
+    pub(crate) fn restart(&mut self, expected: u8, discarded: usize) -> Result<bool> {
+        self.discarded_bytes += discarded;
+        let mut marker = self.marker()?;
+        if marker == 0xd0 + expected {
+            return Ok(false);
+        }
+        self.warn(WarningKind::RestartResync {
+            actual: marker,
+            expected,
+        });
+        loop {
+            let restart = (0xd0..=0xd7).contains(&marker);
+            let distance = marker.wrapping_sub(0xd0 + expected) & 7;
+            if marker < 0xc0 || restart && matches!(distance, 6 | 7) {
+                marker = self.marker()?;
+                continue;
+            }
+            if !restart || matches!(distance, 1 | 2) {
+                self.pending_marker = Some(marker);
+                return Ok(true);
+            }
+            return Ok(false);
         }
     }
 
-    pub(crate) fn at_eof(&self) -> bool {
-        self.offset == self.data.len()
-    }
-
-    pub(crate) fn after_ff(&mut self) -> Result<u8> {
+    fn after_ff_or_eoi(&mut self) -> Result<u8> {
         loop {
+            if self.offset == self.data.len() {
+                return Ok(self.eof_marker());
+            }
             let byte = self.byte()?;
             if byte != 0xff {
                 return Ok(byte);
             }
+        }
+    }
+
+    pub(crate) fn dht_byte(&mut self) -> Result<u8> {
+        if self.offset < self.data.len() {
+            return self.byte();
+        }
+        self.dht_eof_low_byte = !self.dht_eof_low_byte;
+        if self.dht_eof_low_byte {
+            self.warn(WarningKind::PrematureEndOfFile);
+            Ok(0xff)
+        } else {
+            Ok(0xd9)
         }
     }
 

@@ -1,4 +1,4 @@
-"""Compare standalone Rust JPEG pixels with the archive's synthetic DNG pixels."""
+"""Compare the RawSpeed lossy DNG dispatch with the archive oracle."""
 import argparse
 import hashlib
 import json
@@ -11,9 +11,10 @@ from compare import PIXELS, WORK, fixture, invoke
 
 RAWSPEED = Path(__file__).resolve().parents[2] / "lx-rawspeed"
 sys.path.insert(0, str(RAWSPEED / "oracle"))
-from compare_dng import write_dng
+from compare_dng import opcode, pack, write_dng
 
 ARCHIVE = RAWSPEED / "target" / "p485" / "archive_dump.exe"
+COMPARE = RAWSPEED / "target" / "release" / "examples" / "compare_image.exe"
 
 
 def rust_tile(path, output):
@@ -124,8 +125,23 @@ def main():
                 expected = expected_pixels(width, height, 3, [pixels] * copies, (23, 17))
                 if expected != actual:
                     raise AssertionError(f"Does not match archive pixels: {wrapped.name}")
+                invoke(COMPARE, wrapped, dumped, WORK / f"{name}-{width}.rust", env=env)
                 count += 1
-    print(f"RawSpeed archive parity with standalone Rust JPEG pixels: {count} cases")
+    print(f"RawSpeed archive parity through the lossy DNG decoder: {count} cases")
+
+    width, height = 23, 17
+    tile = fixture("dng-list2-tile", width=width, height=height, sampling=22)
+    region = pack("8I", 0, 0, height, width, 0, 3, 1, 1)
+    deltas = pack("I", height) + pack(f"{height}f", *[0.0125 * (y % 5 - 2) for y in range(height)])
+    list2 = pack("I", 1) + opcode(10, region + deltas)
+    wrapped = WORK / "dng-list2.dng"
+    dumped = WORK / "dng-list2.archive"
+    write_dng(wrapped, bps=8, format_=1, cpp=3, size=(width, height),
+              blocks=[tile.read_bytes()], compression=0x884c,
+              extra={51009: (7, list2)})
+    invoke(ARCHIVE, RAWSPEED / "data" / "cameras.xml", wrapped, dumped, env=env)
+    invoke(COMPARE, wrapped, dumped, WORK / "dng-list2.rust", env=env)
+    print("RawSpeed lossy DNG OpcodeList2 parity: 1 case")
 
 
 if __name__ == "__main__":

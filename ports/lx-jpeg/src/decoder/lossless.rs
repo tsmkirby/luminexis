@@ -8,6 +8,7 @@ use crate::marker::Input;
 use crate::upsample::Plane;
 use crate::{ErrorKind, Result};
 
+#[derive(Clone)]
 pub(super) struct Lossless {
     samples: Vec<Vec<u16>>,
     point_transforms: Vec<Option<u8>>,
@@ -105,6 +106,15 @@ impl Lossless {
             if restart {
                 bits.restart(next_restart)?;
                 next_restart = (next_restart + 1) % 8;
+            }
+            if bits.insufficient_data() {
+                for &(index, _, v, _) in &components {
+                    let stride = frame.image.components[index].blocks_wide;
+                    let start = my * v * stride;
+                    let end = ((my + 1) * v * stride).min(self.samples[index].len());
+                    self.samples[index][start..end].fill(initial);
+                }
+                continue;
             }
             for mx in 0..columns {
                 for &(index, h, v, table) in &components {

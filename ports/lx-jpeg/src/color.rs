@@ -1,7 +1,10 @@
-// Derived from libjpeg-turbo 3.2.1 jdapimin.c, jdcolor.c and jdcolext.c.
+// Derived from libjpeg-turbo 3.2.1 jdapimin.c, jdcolor.c, jdcolext.c and jdcol565.c.
 // See LICENSE.md and README.ijg.
 
-use crate::{CoefficientImage, ColorSpace, Error, ErrorKind, Result};
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
+use crate::{CoefficientImage, ColorSpace, DecodeOptions, DitherMode, Error, ErrorKind, Result};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoded {
@@ -17,9 +20,12 @@ pub(crate) struct Conversion {
     /// Source planes to read, in component order.
     pub(crate) planes: usize,
     pub(crate) components: usize,
+    pub(crate) output: ColorSpace,
     operation: Operation,
     order: [usize; 4],
     maximum: u16,
+    #[cfg(target_arch = "x86_64")]
+    simd_rgb: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -30,12 +36,13 @@ enum Operation {
     RgbToGray,
     YccToRgb,
     YcckToCmyk,
+    Rgb565 { input: Encoded, dither: bool },
 }
 
 impl Conversion {
     pub(crate) fn new(
         image: &CoefficientImage,
-        requested: ColorSpace,
+        options: DecodeOptions,
         precision: u8,
     ) -> Result<Self> {
         use ColorSpace as Out;
@@ -53,7 +60,7 @@ impl Conversion {
             [_, _, _, _] => In::Ycck,
             _ => In::Unknown,
         };
-        let output = match (requested, encoded) {
+        let output = match (options.color_space, encoded) {
             (Out::Default, In::Gray) => Out::Gray,
             (Out::Default, In::Rgb | In::YCbCr) => Out::Rgb,
             (Out::Default, In::Cmyk | In::Ycck) => Out::Cmyk,
@@ -66,7 +73,7 @@ impl Conversion {
                     | (Out::Cmyk, In::Cmyk)
                     | (Out::YCbCr, In::YCbCr)
                     | (Out::Ycck, In::Ycck)
-                    | (Out::Default, In::Unknown)
+                    | (Out::Default | Out::Unknown, In::Unknown)
             ) || encoded == In::Rgb && output.rgb_layout().is_some();
             if !unconverted {
                 return Err(unsupported());
@@ -78,10 +85,18 @@ impl Conversion {
             (Out::YCbCr, In::YCbCr) => (Operation::Copy, 3, 3),
             (Out::Ycck, In::Ycck) | (Out::Cmyk, In::Cmyk) => (Operation::Copy, 4, 4),
             (Out::Cmyk, In::Ycck) => (Operation::YcckToCmyk, 4, 4),
-            (Out::Default, In::Unknown) => {
+            (Out::Default | Out::Unknown, In::Unknown) => {
                 let count = image.components.len();
                 (Operation::Copy, count, count)
             }
+            (Out::Rgb565, input @ (In::Gray | In::Rgb | In::YCbCr)) => (
+                Operation::Rgb565 {
+                    input,
+                    dither: options.dither_mode != DitherMode::None,
+                },
+                if input == In::Gray { 1 } else { 3 },
+                1,
+            ),
             (layout, input) if layout.rgb_layout().is_some() => {
                 let operation = match input {
                     In::Gray => Operation::GrayToRgb,
@@ -98,25 +113,43 @@ impl Conversion {
             planes,
             components,
             operation,
+            output,
             order: output.rgb_layout().map_or([0, 1, 2, 3], |(order, _)| order),
             maximum: (u32::from(u16::MAX) >> (16 - precision)) as u16,
+            #[cfg(target_arch = "x86_64")]
+            simd_rgb: precision == 8 && std::arch::is_x86_feature_detected!("ssse3"),
         })
     }
 
-    pub(crate) fn row(&self, input: &[&[u16]], output: &mut [u16]) {
+    pub(crate) fn row(&self, input: &[&[u16]], output: &mut [u16], y: usize) {
         match self.operation {
             Operation::Copy if self.components == 1 => output.copy_from_slice(input[0]),
-            Operation::YccToRgb if self.order == [0, 1, 2, 3] && self.components == 3 => {
-                for (((pixel, &y), &cb), &cr) in output
+            Operation::YccToRgb if self.components == 3 => {
+                #[allow(unused_mut)]
+                let mut start = 0;
+                let bgr = self.order[0] == 2;
+                #[cfg(target_arch = "x86_64")]
+                if self.simd_rgb {
+                    // SAFETY: Conversion construction checked SSSE3 support.
+                    start = unsafe { x86_64::rgb_row(input, output, bgr) };
+                }
+                for (((pixel, &y), &cb), &cr) in output[3 * start..]
                     .as_chunks_mut::<3>()
                     .0
                     .iter_mut()
-                    .zip(input[0])
-                    .zip(input[1])
-                    .zip(input[2])
+                    .zip(&input[0][start..])
+                    .zip(&input[1][start..])
+                    .zip(&input[2][start..])
                 {
-                    pixel.copy_from_slice(&self.ycc_to_rgb(&[y, cb, cr]));
+                    let [r, g, b] = self.ycc_to_rgb(&[y, cb, cr]);
+                    *pixel = if bgr { [b, g, r] } else { [r, g, b] };
                 }
+            }
+            Operation::Rgb565 {
+                input: encoded,
+                dither,
+            } => {
+                self.rgb565_row(encoded, dither, input, output, y);
             }
             _ => {
                 let mut components = [0; 10];
@@ -156,6 +189,7 @@ impl Conversion {
                 ]);
                 return;
             }
+            Operation::Rgb565 { .. } => unreachable!(),
         };
         let channels = [rgb[0], rgb[1], rgb[2], self.maximum];
         for (sample, &index) in output.iter_mut().zip(&self.order) {
@@ -164,6 +198,11 @@ impl Conversion {
     }
 
     fn ycc_to_rgb(&self, input: &[u16]) -> [u16; 3] {
+        self.ycc_to_rgb_unclamped(input)
+            .map(|value| self.limit(value))
+    }
+
+    fn ycc_to_rgb_unclamped(&self, input: &[u16]) -> [i32; 3] {
         let y = i32::from(input[0]);
         let center = i32::from(self.maximum / 2 + 1);
         let cb = i32::from(input[1]) - center;
@@ -171,7 +210,45 @@ impl Conversion {
         let r = (91881 * cr + 32768) >> 16;
         let g = (-22554 * cb - 46802 * cr + 32768) >> 16;
         let b = (116130 * cb + 32768) >> 16;
-        [r, g, b].map(|delta| (y + delta).clamp(0, i32::from(self.maximum)) as u16)
+        [y + r, y + g, y + b]
+    }
+
+    fn limit(&self, value: i32) -> u16 {
+        value.clamp(0, i32::from(self.maximum)) as u16
+    }
+
+    fn rgb565_row(
+        &self,
+        encoded: Encoded,
+        dither: bool,
+        input: &[&[u16]],
+        output: &mut [u16],
+        y: usize,
+    ) {
+        const MATRIX: [[i32; 4]; 4] =
+            [[10, 2, 8, 0], [6, 14, 4, 12], [9, 1, 11, 3], [5, 13, 7, 15]];
+        let offsets = if dither { MATRIX[y % 4] } else { [0; 4] };
+        for (x, pixel) in output.iter_mut().enumerate() {
+            let [r, g, b] = match encoded {
+                Encoded::Gray => [i32::from(input[0][x]); 3],
+                Encoded::Rgb => [input[0][x], input[1][x], input[2][x]].map(i32::from),
+                Encoded::YCbCr => {
+                    self.ycc_to_rgb_unclamped(&[input[0][x], input[1][x], input[2][x]])
+                }
+                _ => unreachable!(),
+            };
+            let offset = offsets[x % 4];
+            let r = self.limit(r + offset);
+            let g = self.limit(
+                g + if encoded == Encoded::Gray {
+                    offset
+                } else {
+                    offset / 2
+                },
+            );
+            let b = self.limit(b + offset);
+            *pixel = ((r << 8) & 0xf800) | ((g << 3) & 0x07e0) | (b >> 3);
+        }
     }
 }
 
@@ -185,7 +262,7 @@ fn unsupported() -> Error {
 impl ColorSpace {
     fn rgb_layout(self) -> Option<([usize; 4], usize)> {
         Some(match self {
-            Self::Rgb => ([0, 1, 2, 3], 3),
+            Self::Rgb | Self::ExtRgb => ([0, 1, 2, 3], 3),
             Self::Bgr => ([2, 1, 0, 3], 3),
             Self::Rgba | Self::Rgbx => ([0, 1, 2, 3], 4),
             Self::Bgra | Self::Bgrx => ([2, 1, 0, 3], 4),

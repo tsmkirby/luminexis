@@ -56,3 +56,21 @@ fn reports_marker_warnings_and_returns_pixels() {
     );
     assert_eq!(warnings[1].kind, WarningKind::PrematureEndOfFile);
 }
+
+#[test]
+fn conceals_a_truncated_scan_and_reports_the_input_and_entropy_warnings() {
+    let mut jpeg = gray_jpeg();
+    jpeg.truncate(jpeg.len() - 3);
+    let (image, warnings) = decode_with_diagnostics(&jpeg, DecodeOptions::default());
+    assert_eq!(image.unwrap().samples, [128]);
+    assert_eq!(
+        warnings
+            .iter()
+            .map(|warning| warning.kind)
+            .collect::<Vec<_>>(),
+        [
+            WarningKind::PrematureEndOfFile,
+            WarningKind::PrematureEntropyMarker
+        ]
+    );
+}

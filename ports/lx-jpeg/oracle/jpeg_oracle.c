@@ -132,7 +132,26 @@ static void trace_pipeline(j_decompress_ptr cinfo)
     putchar('\n');
 }
 
-static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, int force12)
+static void set_external_palette(j_decompress_ptr cinfo, int colors)
+{
+    j_common_ptr common = (j_common_ptr)cinfo;
+    int mask = (1 << cinfo->data_precision) - 1;
+    cinfo->colormap = (*cinfo->mem->alloc_small)(common, JPOOL_IMAGE, 3 * sizeof(JSAMPROW));
+    cinfo->actual_number_of_colors = colors;
+    for (int c = 0; c < 3; c++) {
+        void *row = (*cinfo->mem->alloc_large)(common, JPOOL_IMAGE, colors * sizeof(J12SAMPLE));
+        cinfo->colormap[c] = row;
+        for (int j = 0; j < colors; j++) {
+            unsigned int value = (j * (c + 1) * 59 + c * 123) & mask;
+            if (cinfo->data_precision <= 8)
+                ((JSAMPROW)row)[j] = (JSAMPLE)value;
+            else
+                ((J12SAMPROW)row)[j] = (J12SAMPLE)value;
+        }
+    }
+}
+
+static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan)
 {
     cinfo->dct_method = (J_DCT_METHOD)atoi(args[0]);
     cinfo->do_fancy_upsampling = atoi(args[1]);
@@ -140,25 +159,82 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
     cinfo->scale_denom = atoi(args[3]);
     if (atoi(args[4]) >= 0)
         cinfo->out_color_space = (J_COLOR_SPACE)atoi(args[4]);
+    if (dither >= 0)
+        cinfo->dither_mode = (J_DITHER_MODE)dither;
     if (force12)
         cinfo->data_precision = 12;
+    if (colors >= 0) {
+        cinfo->quantize_colors = TRUE;
+        cinfo->two_pass_quantize = two_pass;
+        cinfo->desired_number_of_colors = colors;
+        if (external)
+            set_external_palette(cinfo, colors);
+    }
+    if (scan != 0) {
+        cinfo->buffered_image = TRUE;
+        cinfo->do_block_smoothing = scan < 0;
+        scan = abs(scan);
+    }
     jpeg_start_decompress(cinfo);
+    if (scan > 0) {
+        int status;
+        do {
+            status = jpeg_consume_input(cinfo);
+        } while (status != JPEG_REACHED_EOI &&
+                 (status != JPEG_SCAN_COMPLETED || cinfo->input_scan_number < scan));
+        jpeg_start_output(cinfo, scan);
+    }
     if (trace)
         trace_pipeline(cinfo);
+    JDIMENSION x = 0;
+    JDIMENSION end_row = cinfo->output_height;
+    if (region) {
+        x = strtoul(region[0], NULL, 10);
+        JDIMENSION width = strtoul(region[1], NULL, 10);
+        JDIMENSION skip = strtoul(region[2], NULL, 10);
+        JDIMENSION rows = strtoul(region[3], NULL, 10);
+        if (cinfo->data_precision <= 8) {
+            jpeg_crop_scanline(cinfo, &x, &width);
+            jpeg_skip_scanlines(cinfo, skip);
+        } else {
+            jpeg12_crop_scanline(cinfo, &x, &width);
+            jpeg12_skip_scanlines(cinfo, skip);
+        }
+        if (rows < end_row - cinfo->output_scanline)
+            end_row = cinfo->output_scanline + rows;
+    }
     word(out, cinfo->output_width);
-    word(out, cinfo->output_height);
+    word(out, end_row - cinfo->output_scanline);
     word(out, cinfo->data_precision);
-    word(out, cinfo->output_components);
+    const int packed = cinfo->out_color_space == JCS_RGB565;
+    /* Serialize packed RGB565 as one little-endian word per pixel. */
+    word(out, packed ? 1 : cinfo->output_components);
+    if (region)
+        word(out, x);
 
     const size_t stride = (size_t)cinfo->output_width * cinfo->output_components;
+    if (colors >= 0) {
+        word(out, cinfo->out_color_components);
+        word(out, cinfo->actual_number_of_colors);
+        for (int c = 0; c < cinfo->out_color_components; c++) {
+            for (int j = 0; j < cinfo->actual_number_of_colors; j++) {
+                if (cinfo->data_precision <= 8) {
+                    word(out, cinfo->colormap[c][j]);
+                } else {
+                    J12SAMPARRAY palette = (J12SAMPARRAY)cinfo->colormap;
+                    word(out, palette[c][j]);
+                }
+            }
+        }
+    }
     /* Allocate through the jpeg memory manager so error_exit can destroy it. */
     J16SAMPROW row = (*cinfo->mem->alloc_large)(
         (j_common_ptr)cinfo, JPOOL_IMAGE, stride * sizeof(J16SAMPLE));
-    while (cinfo->output_scanline < cinfo->output_height) {
+    while (cinfo->output_scanline < end_row) {
         if (cinfo->data_precision <= 8) {
             JSAMPROW row8 = (JSAMPROW)row;
             jpeg_read_scanlines(cinfo, &row8, 1);
-            fwrite(row8, 1, stride, out);
+            fwrite(row8, 1, packed ? 2 * cinfo->output_width : stride, out);
         } else {
             if (cinfo->data_precision <= 12) {
                 J12SAMPROW row12 = (J12SAMPROW)row;
@@ -166,14 +242,103 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
             } else {
                 jpeg16_read_scanlines(cinfo, &row, 1);
             }
-            for (size_t i = 0; i < stride; i++)
-                word(out, row[i]);
+            if (packed) {
+                /* The 12-bit kernels advance in 16-bit samples after each
+                   packed pair. Skip the two unwritten words between pairs. */
+                for (size_t x = 0; x < cinfo->output_width; x++)
+                    word(out, row[2 * x - (x % 2)]);
+            } else {
+                for (size_t i = 0; i < stride; i++)
+                    word(out, row[i]);
+            }
         }
+    }
+    if (region && cinfo->output_scanline < cinfo->output_height) {
+        JDIMENSION remaining = cinfo->output_height - cinfo->output_scanline;
+        if (cinfo->data_precision <= 8)
+            jpeg_skip_scanlines(cinfo, remaining);
+        else
+            jpeg12_skip_scanlines(cinfo, remaining);
+    }
+    if (scan > 0) {
+        jpeg_finish_output(cinfo);
+        while (!jpeg_input_complete(cinfo))
+            jpeg_consume_input(cinfo);
     }
     jpeg_finish_decompress(cinfo);
 }
 
-static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12)
+static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int force12)
+{
+    cinfo->dct_method = (J_DCT_METHOD)atoi(args[0]);
+    cinfo->scale_num = atoi(args[1]);
+    cinfo->scale_denom = atoi(args[2]);
+    cinfo->raw_data_out = TRUE;
+    if (force12)
+        cinfo->data_precision = 12;
+    jpeg_start_decompress(cinfo);
+    word(out, cinfo->output_width);
+    word(out, cinfo->output_height);
+    word(out, cinfo->data_precision);
+    word(out, cinfo->num_components);
+
+    JSAMPARRAY planes8[MAX_COMPONENTS];
+    J12SAMPARRAY planes12[MAX_COMPONENTS];
+    JDIMENSION rows_per_group[MAX_COMPONENTS];
+    for (int c = 0; c < cinfo->num_components; c++) {
+        jpeg_component_info *component = &cinfo->comp_info[c];
+        JDIMENSION width = component->width_in_blocks * component->DCT_h_scaled_size;
+        JDIMENSION rows = component->v_samp_factor * component->DCT_v_scaled_size;
+        rows_per_group[c] = rows;
+        j_common_ptr common = (j_common_ptr)cinfo;
+        if (cinfo->data_precision <= 8) {
+            planes8[c] = (*cinfo->mem->alloc_small)(common, JPOOL_IMAGE, rows * sizeof(JSAMPROW));
+            for (JDIMENSION y = 0; y < rows; y++)
+                planes8[c][y] = (*cinfo->mem->alloc_large)(common, JPOOL_IMAGE, width);
+        } else {
+            planes12[c] = (*cinfo->mem->alloc_small)(common, JPOOL_IMAGE, rows * sizeof(J12SAMPROW));
+            for (JDIMENSION y = 0; y < rows; y++)
+                planes12[c][y] = (*cinfo->mem->alloc_large)(common, JPOOL_IMAGE, width * sizeof(J12SAMPLE));
+        }
+        word(out, component->component_id);
+        word(out, component->downsampled_width);
+        word(out, component->downsampled_height);
+        word(out, component->h_samp_factor);
+        word(out, component->v_samp_factor);
+        word(out, component->DCT_h_scaled_size);
+    }
+    long long offsets[MAX_COMPONENTS];
+    long long next = _ftelli64(out);
+    for (int c = 0; c < cinfo->num_components; c++) {
+        const jpeg_component_info *component = &cinfo->comp_info[c];
+        offsets[c] = next;
+        next += 2LL * component->downsampled_width * component->downsampled_height;
+    }
+
+    JDIMENSION group = 0;
+    JDIMENSION lines = cinfo->max_v_samp_factor * cinfo->min_DCT_v_scaled_size;
+    while (cinfo->output_scanline < cinfo->output_height) {
+        if (cinfo->data_precision <= 8)
+            jpeg_read_raw_data(cinfo, planes8, lines);
+        else
+            jpeg12_read_raw_data(cinfo, planes12, lines);
+        for (int c = 0; c < cinfo->num_components; c++) {
+            const jpeg_component_info *component = &cinfo->comp_info[c];
+            if (_fseeki64(out, offsets[c], SEEK_SET))
+                ERREXIT(cinfo, JERR_FILE_WRITE);
+            for (JDIMENSION y = 0; y < rows_per_group[c] &&
+                 group * rows_per_group[c] + y < component->downsampled_height; y++) {
+                for (JDIMENSION x = 0; x < component->downsampled_width; x++)
+                    word(out, cinfo->data_precision <= 8 ? planes8[c][y][x] : planes12[c][y][x]);
+                offsets[c] += 2LL * component->downsampled_width;
+            }
+        }
+        group++;
+    }
+    jpeg_finish_decompress(cinfo);
+}
+
+static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int raw)
 {
     /* Objects modified by libjpeg must survive longjmp. */
     static struct jpeg_decompress_struct cinfo;
@@ -190,8 +355,10 @@ static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int t
     jpeg_read_header(&cinfo, TRUE);
     if (dump_coefficients)
         coefficients(&cinfo, out);
+    else if (raw)
+        raw_samples(&cinfo, out, args, raw == 12);
     else
-        pixels(&cinfo, out, args, trace, force12);
+        pixels(&cinfo, out, args, trace, force12, dither, colors, two_pass, external, region, scan);
     jpeg_destroy_decompress(&cinfo);
     return 0;
 }
@@ -330,14 +497,31 @@ int main(int argc, char **argv)
         return benchmark(argv[2], strtoul(argv[3], NULL, 10));
     int coeff = argc == 4 && !strcmp(argv[1], "coeff");
     int trace = argc == 9 && !strcmp(argv[1], "paths");
-    int force12 = argc == 9 && !strcmp(argv[1], "pixels12");
-    int pix = argc == 9 && (!strcmp(argv[1], "pixels") || trace || force12);
+    int force12 = (argc >= 9 && argc <= 12) && !strcmp(argv[1], "pixels12");
+    int pix = ((argc >= 9 && argc <= 12) && !strcmp(argv[1], "pixels")) ||
+              trace || force12;
+    char **region = (argc == 14 || argc == 15) && !strcmp(argv[1], "region")
+                    ? argv + 10 : NULL;
+    int scan = argc == 11 && !strcmp(argv[1], "buffered") ? atoi(argv[10]) : 0;
+    int dither = (pix || region || scan != 0) && argc >= 10 ? atoi(argv[9]) : -1;
+    int colors = pix && argc >= 11 ? atoi(argv[10]) : 0;
+    int external = pix && argc == 12 && !strcmp(argv[11], "external");
+    int two_pass = colors < 0;
+    colors = pix && argc >= 11 ? abs(colors) : -1;
+    if (region && argc == 15)
+        colors = atoi(argv[14]);
+    int raw = argc == 7 && !strcmp(argv[1], "raw") ? 8 :
+              argc == 7 && !strcmp(argv[1], "raw12") ? 12 : 0;
     int gen = argc == 17 && !strcmp(argv[1], "gen");
-    if (!coeff && !pix && !gen) {
+    if (!coeff && !pix && !gen && !region && scan == 0 && !raw) {
         fprintf(stderr,
                 "bench INPUT REPEATS\n"
                 "coeff INPUT OUTPUT\n"
-                "pixels|pixels12|paths INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR\n"
+                "pixels|pixels12|paths INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR [DITHER [SIGNED_COLORS [external]]]\n"
+                "region INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER "
+                "X WIDTH SKIP ROWS [ONE_PASS_COLORS]\n"
+                "buffered INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER SIGNED_SCAN\n"
+                "raw|raw12 INPUT OUTPUT DCT SCALE_NUM SCALE_DENOM\n"
                 "gen OUTPUT WIDTH HEIGHT IN_COLOR JPEG_COLOR PRECISION PREDICTOR "
                 "POINT_TRANSFORM QUALITY SAMPLING RESTART PROGRESSIVE ARITH OPTIMIZE DCT\n");
         return 2;
@@ -355,7 +539,7 @@ int main(int argc, char **argv)
             fclose(in);
         return 2;
     }
-    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12);
+    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12, dither, colors, two_pass, external, region, scan, raw);
     int failed = ferror(out);
     if (fclose(out) || failed)
         result = 2;

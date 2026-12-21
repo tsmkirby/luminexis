@@ -35,10 +35,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-jpeg"
+version = "0.1.0"
+
+[[package]]
 name = "lx-rawspeed"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "lx-jpeg",
  "roxmltree",
 ]
 

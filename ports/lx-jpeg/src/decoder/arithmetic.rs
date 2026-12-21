@@ -6,7 +6,7 @@
 use super::probability::STATES;
 use super::{Scan, ScanComponent};
 use crate::marker::{Input, ZIGZAG};
-use crate::{Block, ErrorKind, Result};
+use crate::{Block, ErrorKind, Result, WarningKind};
 
 #[derive(Clone)]
 pub(super) struct Conditioning {
@@ -143,6 +143,7 @@ pub(super) struct Arithmetic<'a, 'data> {
     ac: [[u8; 256]; 16],
     contexts: [usize; 10],
     predictors: [i16; 10],
+    insufficient_data: bool,
 }
 
 impl<'a, 'data> Arithmetic<'a, 'data> {
@@ -161,15 +162,14 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
             ac: [[0; 256]; 16],
             contexts: [0; 10],
             predictors: [0; 10],
+            insufficient_data: false,
         }
     }
 
     pub(super) fn restart(&mut self, expected: u8) -> Result<()> {
         self.finish()?;
-        let input = &mut *self.coder.input;
-        if input.marker()? != 0xd0 + expected {
-            return Err(input.error(ErrorKind::BadRestart));
-        }
+        self.coder.input.restart(expected, 0)?;
+        self.insufficient_data = false;
         self.coder.code = 0;
         self.coder.interval = 0;
         self.coder.count = -16;
@@ -183,7 +183,7 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {
-        while !self.coder.pending_marker {
+        while !self.coder.pending_marker && !self.insufficient_data {
             if self.coder.input.entropy_byte()?.is_none() {
                 self.coder.pending_marker = true;
             }
@@ -192,6 +192,26 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
     }
 
     pub(super) fn block(
+        &mut self,
+        block: &mut Block,
+        selector: &ScanComponent,
+        scan: &Scan,
+        progressive: bool,
+    ) -> Result<()> {
+        if self.insufficient_data {
+            return Ok(());
+        }
+        match self.decode_block(block, selector, scan, progressive) {
+            Err(error) if error.kind == ErrorKind::InvalidArithmeticCode => {
+                self.coder.input.warn(WarningKind::InvalidArithmeticCode);
+                self.insufficient_data = true;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn decode_block(
         &mut self,
         block: &mut Block,
         selector: &ScanComponent,

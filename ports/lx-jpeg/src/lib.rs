@@ -5,15 +5,22 @@
 //! order. See the P4-88 task log for implemented and verified coverage.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod buffered;
 mod color;
 mod decoder;
 mod huffman;
 mod idct;
 mod marker;
 mod pixels;
+mod quantize;
+mod scanlines;
 mod upsample;
 
 use std::{error::Error as StdError, fmt};
+
+pub use buffered::BufferedDecoder;
+pub use pixels::{decode_raw, RawComponent, RawImage};
+pub use scanlines::{HorizontalCrop, ScanlineDecoder};
 
 pub type Block = [i16; 64];
 pub type QuantizationTable = [u16; 64];
@@ -21,12 +28,18 @@ pub type QuantizationTable = [u16; 64];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ErrorKind {
+    EmptyInput,
     MissingSoi,
     Truncated,
     InvalidMarker,
+    UnknownMarker { marker: u8 },
     InvalidFrame,
     InvalidScan,
+    InvalidComponentId { id: u8 },
+    NoOutputScan,
     InvalidTable,
+    InvalidHuffmanTable,
+    InvalidHuffmanTableIndex { index: u8 },
     MissingTable,
     InvalidHuffmanCode,
     InvalidArithmeticCode,
@@ -35,6 +48,13 @@ pub enum ErrorKind {
     UnsupportedColorConversion,
     UnsupportedSampling,
     InvalidScale,
+    InvalidCrop,
+    UnsupportedScanlineOperation,
+    UnsupportedQuantization,
+    InvalidColormap,
+    TooManyQuantizationComponents,
+    TooFewQuantizationColors { minimum: u16 },
+    TooManyQuantizationColors { maximum: u16 },
     UnsupportedPrecision,
     ResourceLimit,
 }
@@ -59,7 +79,29 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 pub enum WarningKind {
     PrematureEndOfFile,
-    ExtraneousBytes { count: usize, next_marker: u8 },
+    PrematureEntropyMarker,
+    InvalidArithmeticCode,
+    InvalidProgression {
+        component: usize,
+        coefficient: usize,
+    },
+    NonSequentialScan,
+    UnknownAdobeTransform {
+        transform: u8,
+    },
+    UnknownJfifRevision {
+        major: u8,
+        minor: u8,
+    },
+    InvalidHuffmanCode,
+    RestartResync {
+        actual: u8,
+        expected: u8,
+    },
+    ExtraneousBytes {
+        count: usize,
+        next_marker: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +150,7 @@ pub fn decode_coefficients_with_limit(data: &[u8], max_blocks: usize) -> Result<
     }
 }
 
-/// Output color space for the full-size decoder.
+/// Output color space for the decoder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ColorSpace {
@@ -116,6 +158,7 @@ pub enum ColorSpace {
     Default,
     Gray,
     Rgb,
+    ExtRgb,
     YCbCr,
     Cmyk,
     Ycck,
@@ -128,6 +171,19 @@ pub enum ColorSpace {
     Bgra,
     Abgr,
     Argb,
+    /// One packed RGB565 word per pixel.
+    Rgb565,
+    /// Pass through components of a JPEG whose color space is unknown.
+    Unknown,
+}
+
+/// Dithering mode. RGB565 uses ordered dithering for both non-None modes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DitherMode {
+    None,
+    Ordered,
+    #[default]
+    FloydSteinberg,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -141,6 +197,14 @@ pub enum DctMethod {
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeOptions {
     pub color_space: ColorSpace,
+    pub dither_mode: DitherMode,
+    /// Request palette quantization with this upper bound on colors.
+    pub desired_colors: Option<u16>,
+    /// Use an image-adaptive palette for three-component output.
+    /// Other supported layouts use one-pass quantization.
+    pub two_pass_quantization: bool,
+    /// Estimate unresolved low-frequency coefficients in buffered output.
+    pub block_smoothing: bool,
     pub fancy_upsampling: bool,
     pub dct_method: DctMethod,
     /// Output precision override. An 8-bit DCT JPEG can be rendered at 12 bits.
@@ -157,6 +221,10 @@ impl Default for DecodeOptions {
     fn default() -> Self {
         Self {
             color_space: ColorSpace::Default,
+            dither_mode: DitherMode::default(),
+            desired_colors: None,
+            two_pass_quantization: true,
+            block_smoothing: true,
             fancy_upsampling: true,
             dct_method: DctMethod::Islow,
             output_precision: None,
@@ -175,8 +243,11 @@ pub struct PixelImage {
     pub height: u32,
     pub precision: u8,
     pub components: usize,
-    /// Interleaved unsigned samples, from the top-left pixel.
+    /// Interleaved unsigned samples, from the top-left pixel. For RGB565,
+    /// each element holds a packed word regardless of the sample precision.
     pub samples: Vec<u16>,
+    /// Component-major palette. When present, each sample is a palette index.
+    pub colormap: Option<Vec<Vec<u16>>>,
 }
 
 /// Renders a DCT or Huffman predictive lossless JPEG.
@@ -190,13 +261,35 @@ pub fn decode_with_diagnostics(
     data: &[u8],
     options: DecodeOptions,
 ) -> (Result<PixelImage>, Vec<Warning>) {
+    decode_pixels(data, options, None)
+}
+
+/// Renders a DCT JPEG with a caller-supplied palette in output component order.
+/// The output must have three color components, such as RGB or BGR.
+pub fn decode_with_palette(
+    data: &[u8],
+    options: DecodeOptions,
+    palette: &[[u16; 3]],
+) -> Result<PixelImage> {
+    decode_pixels(data, options, Some(palette)).0
+}
+
+fn decode_pixels(
+    data: &[u8],
+    options: DecodeOptions,
+    palette: Option<&[[u16; 3]]>,
+) -> (Result<PixelImage>, Vec<Warning>) {
     let mut input = match marker::Input::new(data) {
         Ok(input) => input,
         Err(error) => return (Err(error), Vec::new()),
     };
     let result = decoder::decode_stream(&mut input, options.max_blocks, Some(options.max_samples))
         .and_then(|decoded| match decoded {
-            decoder::Decoded::Dct(image) => pixels::render(&image, options),
+            decoder::Decoded::Dct(image) => pixels::render(&image, options, palette),
+            decoder::Decoded::Lossless(..) if palette.is_some() => Err(Error {
+                kind: ErrorKind::UnsupportedQuantization,
+                offset: 0,
+            }),
             decoder::Decoded::Lossless(image, planes) => {
                 pixels::render_lossless(&image, planes, options)
             }

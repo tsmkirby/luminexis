@@ -8,3 +8,4 @@ publish = false
 [dependencies]
 roxmltree = '=0.21.3'
 flate2 = '=1.1.11'
+lx-jpeg = { path = "../lx-jpeg" }

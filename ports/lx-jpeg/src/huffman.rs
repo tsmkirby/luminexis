@@ -2,17 +2,20 @@
 // See LICENSE.md and README.ijg for copyrights and distribution terms.
 
 use crate::marker::{Input, ZIGZAG};
-use crate::{Block, ErrorKind, Result};
+use crate::{Block, ErrorKind, Result, WarningKind};
 
 pub(crate) struct Table {
     // The JPEG canonical code space reserves the all-ones code.
     ranges: [(i32, i32); 16],
     symbols: Vec<u8>,
     lookahead: [u16; 256],
+    sequential_ac: Option<Box<[u64]>>,
 }
 
+const AC_LOOKAHEAD: u8 = 13;
+
 impl Table {
-    pub(crate) fn new(counts: &[u8], symbols: &[u8]) -> Option<Self> {
+    pub(crate) fn new(counts: &[u8], symbols: &[u8], ac: bool) -> Option<Self> {
         if symbols.len() > 256 {
             return None;
         }
@@ -20,6 +23,7 @@ impl Table {
             ranges: [(0, 0); 16],
             symbols: symbols.to_vec(),
             lookahead: [0; 256],
+            sequential_ac: ac.then(|| vec![0; 1 << AC_LOOKAHEAD].into_boxed_slice()),
         };
         let mut code = 0;
         let mut symbol = 0;
@@ -38,8 +42,40 @@ impl Table {
                     table.lookahead[start..start + (1 << (8 - width))].fill(replicated);
                 }
             }
+            if let Some(lookup) = &mut table.sequential_ac {
+                for (delta, code) in (code..upper).enumerate() {
+                    let value = symbols[symbol as usize + delta];
+                    let magnitude_bits = value & 15;
+                    let bits = width + usize::from(magnitude_bits);
+                    if bits <= usize::from(AC_LOOKAHEAD) {
+                        let suffix = usize::from(AC_LOOKAHEAD) - bits;
+                        for encoded in 0..(1 << magnitude_bits) {
+                            let coefficient = extend(encoded, magnitude_bits);
+                            let entry = ((bits as u32) << 24)
+                                | (u32::from(value >> 4) << 16)
+                                | u32::from(coefficient as u16);
+                            let start =
+                                (((code as usize) << magnitude_bits) | encoded as usize) << suffix;
+                            lookup[start..start + (1 << suffix)].fill(u64::from(entry));
+                        }
+                    }
+                }
+            }
             code = upper << 1;
             symbol += i32::from(count);
+        }
+        if let Some(lookup) = &mut table.sequential_ac {
+            for prefix in 0..lookup.len() {
+                let first = lookup[prefix] as u32;
+                let bits = (first >> 24) as u8;
+                if first as i16 != 0 && bits < AC_LOOKAHEAD {
+                    let suffix = (prefix << bits) & (lookup.len() - 1);
+                    let second = lookup[suffix] as u32;
+                    if second as i16 != 0 && bits + ((second >> 24) as u8) <= AC_LOOKAHEAD {
+                        lookup[prefix] |= u64::from(second) << 32;
+                    }
+                }
+            }
         }
         Some(table)
     }
@@ -47,8 +83,10 @@ impl Table {
 
 pub(crate) struct Bits<'a, 'data> {
     pub(crate) input: &'a mut Input<'data>,
-    accumulator: u32,
+    accumulator: u64,
     remaining: u8,
+    insufficient_data: bool,
+    fast_ac: bool,
 }
 
 impl<'a, 'data> Bits<'a, 'data> {
@@ -57,16 +95,36 @@ impl<'a, 'data> Bits<'a, 'data> {
             input,
             accumulator: 0,
             remaining: 0,
+            insufficient_data: false,
+            fast_ac: false,
         }
     }
 
-    fn fill(&mut self, count: u8) -> Result<()> {
-        while self.remaining < count {
-            let byte = self
-                .input
-                .entropy_byte()?
-                .ok_or_else(|| self.input.error(ErrorKind::Truncated))?;
-            self.accumulator = (self.accumulator << 8) | u32::from(byte);
+    pub(crate) fn enable_fast_ac(&mut self) {
+        self.fast_ac = true;
+    }
+
+    fn fill(&mut self, required: u8) -> Result<()> {
+        const TARGET: u8 = 57;
+        let bytes = (TARGET - self.remaining).div_ceil(8);
+        if let Some(word) = self.input.plain_entropy(bytes) {
+            self.accumulator = ((self.accumulator << (bytes * 8 - 1)) << 1) | word;
+            self.remaining += bytes * 8;
+            return Ok(());
+        }
+        while self.remaining < TARGET {
+            let Some(byte) = self.input.entropy_byte()? else {
+                if self.remaining < required {
+                    if !self.insufficient_data {
+                        self.input.warn(WarningKind::PrematureEntropyMarker);
+                        self.insufficient_data = true;
+                    }
+                    self.accumulator <<= TARGET - self.remaining;
+                    self.remaining = TARGET;
+                }
+                break;
+            };
+            self.accumulator = (self.accumulator << 8) | u64::from(byte);
             self.remaining += 8;
         }
         Ok(())
@@ -77,37 +135,44 @@ impl<'a, 'data> Bits<'a, 'data> {
     }
 
     pub(crate) fn restart(&mut self, expected: u8) -> Result<()> {
-        self.remaining = 0;
-        if self.input.marker()? != 0xd0 + expected {
-            return Err(self.input.error(ErrorKind::BadRestart));
+        if !self
+            .input
+            .restart(expected, usize::from(self.remaining / 8))?
+        {
+            self.insufficient_data = false;
         }
+        self.remaining = 0;
         Ok(())
     }
 
+    pub(crate) fn insufficient_data(&self) -> bool {
+        self.insufficient_data
+    }
+
+    #[inline]
     fn value(&mut self, count: u8) -> Result<u16> {
-        self.fill(count)?;
+        if self.remaining < count {
+            self.fill(count)?;
+        }
         self.remaining -= count;
-        let mask = (1u32 << count) - 1;
+        let mask = (1u64 << count) - 1;
         Ok(((self.accumulator >> self.remaining) & mask) as u16)
     }
 
+    #[inline]
     fn signed(&mut self, count: u8) -> Result<i16> {
-        if count == 0 {
-            return Ok(0);
-        }
         if count > 16 {
             return Err(self.input.error(ErrorKind::InvalidHuffmanCode));
         }
-        let value = i32::from(self.value(count)?);
-        Ok(if value < 1 << (count - 1) {
-            (value + 1 - (1 << count)) as i16
-        } else {
-            value as i16
-        })
+        Ok(extend(i32::from(self.value(count)?), count))
     }
 
+    #[inline]
     fn symbol(&mut self, table: &Table) -> Result<u8> {
-        if self.fill(8).is_ok() {
+        if self.remaining < 8 {
+            self.fill(0)?;
+        }
+        if self.remaining >= 8 {
             let prefix = ((self.accumulator >> (self.remaining - 8)) & 255) as usize;
             let entry = table.lookahead[prefix];
             if entry != 0 {
@@ -115,14 +180,18 @@ impl<'a, 'data> Bits<'a, 'data> {
                 return Ok(entry as u8);
             }
         }
-        let mut code = 0;
-        for &(upper, offset) in &table.ranges {
-            code = (code << 1) | i32::from(self.bit()?);
+        // The lookahead miss guarantees a code of at least nine bits. Pull
+        // those bits together, preserving the refill boundary used in IJG.
+        let width = if self.remaining >= 8 { 9 } else { 1 };
+        let mut code = i32::from(self.value(width)?);
+        for &(upper, offset) in &table.ranges[usize::from(width - 1)..] {
             if code <= upper {
                 return Ok(table.symbols[(code + offset) as usize]);
             }
+            code = (code << 1) | i32::from(self.bit()?);
         }
-        Err(self.input.error(ErrorKind::InvalidHuffmanCode))
+        self.input.warn(WarningKind::InvalidHuffmanCode);
+        Ok(0)
     }
 
     pub(crate) fn difference(&mut self, table: &Table) -> Result<u16> {
@@ -152,6 +221,55 @@ impl<'a, 'data> Bits<'a, 'data> {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn ac_sequential(&mut self, block: &mut Block, table: &Table) -> Result<()> {
+        let lookup = table
+            .sequential_ac
+            .as_deref()
+            .expect("sequential AC lookup");
+        let mut position = 1;
+        while position < 64 {
+            if self.fast_ac && self.remaining <= 16 {
+                if let Some(word) = self.input.plain_entropy(6) {
+                    self.accumulator = (self.accumulator << 48) | word;
+                    self.remaining += 48;
+                }
+            }
+            let entry = if self.remaining >= AC_LOOKAHEAD {
+                let shift = self.remaining - AC_LOOKAHEAD;
+                lookup[((self.accumulator >> shift) & ((1 << AC_LOOKAHEAD) - 1)) as usize]
+            } else {
+                0
+            };
+            let (run, coefficient) = if entry == 0 {
+                let symbol = self.symbol(table)?;
+                (symbol >> 4, self.signed(symbol & 15)?)
+            } else {
+                self.remaining -= (entry >> 24) as u8;
+                ((entry >> 16) as u8, entry as i16)
+            };
+            if coefficient != 0 {
+                position += usize::from(run);
+                write_ac(block, position, coefficient);
+                position += 1;
+                let second = (entry >> 32) as u32;
+                // A short second code still triggers the ordinary refill
+                // when fewer than eight bits remain in the reservoir.
+                if second != 0 && position < 64 && self.remaining >= 8 {
+                    self.remaining -= (second >> 24) as u8;
+                    position += usize::from((second >> 16) as u8);
+                    write_ac(block, position, second as i16);
+                    position += 1;
+                }
+            } else if run == 15 {
+                position += 16;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn ac_first(
         &mut self,
         block: &mut Block,
@@ -172,10 +290,8 @@ impl<'a, 'data> Bits<'a, 'data> {
             let size = symbol & 15;
             if size != 0 {
                 k += usize::from(run);
-                let position = band
-                    .get(k)
-                    .ok_or_else(|| self.input.error(ErrorKind::InvalidHuffmanCode))?;
-                block[*position] = self.signed(size)? << low;
+                let position = band.get(k).copied().unwrap_or(63);
+                block[position] = self.signed(size)? << low;
                 k += 1;
             } else if run == 15 {
                 k += 16;
@@ -255,4 +371,21 @@ impl<'a, 'data> Bits<'a, 'data> {
     }
 }
 
-pub(crate) const SEQUENTIAL_AC: &[usize] = ZIGZAG.split_at(1).1;
+#[inline]
+fn write_ac(block: &mut Block, position: usize, coefficient: i16) {
+    let natural = ZIGZAG[position.min(63)];
+    // SAFETY: Every entry in the fixed zigzag table is below 64.
+    unsafe { *block.get_unchecked_mut(natural) = coefficient };
+}
+
+#[inline]
+fn extend(value: i32, bits: u8) -> i16 {
+    if bits == 0 {
+        return 0;
+    }
+    if value < 1 << (bits - 1) {
+        (value + 1 - (1 << bits)) as i16
+    } else {
+        value as i16
+    }
+}
