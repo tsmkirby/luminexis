@@ -28,8 +28,7 @@ struct Phase {
 }
 
 impl Phase {
-    fn new(pattern: &XTrans, row: i32, col: i32, width: i32) -> Self {
-        let sampled = |y, x| fc(pattern, row + y, col + x);
+    fn new(sampled: impl Fn(i32, i32) -> usize, width: i32) -> Self {
         let color = sampled(0, 0);
         let mut terms = Vec::new();
         for [y1, x1, y2, x2, weight, directions] in TERMS {
@@ -69,7 +68,7 @@ impl Phase {
         }
     }
 
-    fn interpolate(&self, linear: &[[f32; 3]], p: i32) -> [f32; 3] {
+    fn interpolate<const COLORS: usize>(&self, linear: &[[f32; COLORS]], p: i32) -> [f32; COLORS] {
         let pixel = |delta| linear[(p + delta) as usize];
         let center = pixel(0);
         let mut gradients = [0.0; 8];
@@ -89,7 +88,7 @@ impl Phase {
             return center;
         }
         let threshold = min + max * 0.5;
-        let mut sum = [0.0; 3];
+        let mut sum = [0.0; COLORS];
         let mut count = 0;
         for (d, gradient) in gradients.into_iter().enumerate() {
             if gradient <= threshold {
@@ -98,7 +97,7 @@ impl Phase {
                 if same != 0 {
                     neighbor[self.color] = (center[self.color] + pixel(same)[self.color]) * 0.5;
                 }
-                for c in 0..3 {
+                for c in 0..COLORS {
                     sum[c] += neighbor[c];
                 }
                 count += 1;
@@ -111,7 +110,7 @@ impl Phase {
             if c == self.color {
                 sampled
             } else {
-                (sampled + (sum[c] - sum[self.color]) * scale).max(0.0)
+                sampled + (sum[c] - sum[self.color]) * scale
             }
         })
     }
@@ -260,7 +259,7 @@ pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern:
     let (w, h) = (width as i32, height as i32);
     let interpolate = LinearInterpolation::<false>::new(pattern, w, h);
     let phases: [[Phase; 6]; 6] = std::array::from_fn(|y| {
-        std::array::from_fn(|x| Phase::new(pattern, y as i32, x as i32, w))
+        std::array::from_fn(|x| Phase::new(|dy, dx| fc(pattern, y as i32 + dy, x as i32 + dx), w))
     });
     // Each band owns its output and reads its own linear pixels with a two-row halo.
     const BAND_ROWS: usize = 32;
@@ -286,7 +285,9 @@ pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern:
                 } else {
                     linear[p as usize]
                 };
-                out[..3].copy_from_slice(&result);
+                for (dst, value) in out[..3].iter_mut().zip(result) {
+                    *dst = value.max(0.0);
+                }
                 out[3] = 0.0;
             }
         }
@@ -302,6 +303,70 @@ pub fn vng(out: &mut [f32], input: &[f32], width: usize, height: usize, pattern:
     if !tail.is_empty() {
         render(complete * BAND_ROWS, tail);
     }
+}
+
+/// Bayer VNG with the two green photosite phases kept separate until output.
+/// `linear_only` selects the low-detail input of darktable's dual demosaic.
+/// The filter word must encode regular Bayer with both greens in lane 1.
+pub fn vng_bayer(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    linear_only: bool,
+) {
+    assert_eq!(input.len(), width * height);
+    assert_eq!(out.len(), input.len() * 4);
+    let filters4 = filters | if filters & 3 == 1 { 0x03030303 } else { 0x0c0c0c0c };
+    let color = |y: i32, x: i32| ((filters4 >> ((((y * 2) & 14) + (x & 1)) * 2)) & 3) as usize;
+    let (w, h) = (width as i32, height as i32);
+    let mut linear = vec![[0.0; 4]; input.len()];
+    lx_par::par_bands_mut(&mut linear, width, 8, |start, band| {
+        for (y, row) in band.chunks_exact_mut(width).enumerate() {
+            let y = (start + y) as i32;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let x = x as i32;
+                let center = color(y, x);
+                let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                let mut sum = [0.0; 4];
+                let mut weight = [0; 4];
+                for yy in (y - 1).max(0)..=(y + 1).min(h - 1) {
+                    for xx in (x - 1).max(0)..=(x + 1).min(w - 1) {
+                        let c = color(yy, xx);
+                        if c != center {
+                            let k = if !edge && (yy == y || xx == x) { 2 } else { 1 };
+                            sum[c] += input[(yy * w + xx) as usize].max(0.0) * k as f32;
+                            weight[c] += k;
+                        }
+                    }
+                }
+                let sampled = input[(y * w + x) as usize].max(0.0);
+                *pixel = std::array::from_fn(|c| {
+                    if weight[c] == 0 { sampled } else { sum[c] / weight[c] as f32 }
+                });
+            }
+        }
+    });
+    let phases: [[Phase; 2]; 8] = std::array::from_fn(|y| {
+        std::array::from_fn(|x| Phase::new(|dy, dx| color(y as i32 + dy, x as i32 + dx), w))
+    });
+    lx_par::par_bands_mut(out, width * 4, 8, |start, band| {
+        for (y, row) in band.chunks_exact_mut(width * 4).enumerate() {
+            let y = (start + y) as i32;
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let index = y * w + x as i32;
+                let [r, g1, b, g2] = if !linear_only && (2..h - 2).contains(&y)
+                    && (2..w - 2).contains(&(x as i32))
+                {
+                    phases[y as usize % 8][x % 2].interpolate(&linear, index)
+                } else {
+                    linear[index as usize]
+                };
+                pixel.copy_from_slice(&[r.max(0.0), (0.5 * (g1 + g2)).max(0.0), b.max(0.0), 0.0]);
+            }
+        }
+    });
 }
 
 // Ordered gradient terms from vng.c:151?167.

@@ -13,15 +13,14 @@
 
 use crate::fcol_bayer;
 
-/// `passthrough_monochrome` (passthrough.c:20-37): every lane takes the site's sample.
+/// `passthrough_monochrome` (passthrough.c:20-37): copy the photosite to RGB.
 pub fn passthrough_monochrome(out: &mut [f32], input: &[f32], width: usize, height: usize) {
-    for k in 0..width * height {
-        let v = input[k];
-        out[k * 4] = v;
-        out[k * 4 + 1] = v;
-        out[k * 4 + 2] = v;
-        out[k * 4 + 3] = 0.0;
-    }
+    let input = &input[..width * height];
+    lx_par::par_bands_mut(&mut out[..input.len() * 4], 4, 4096, |start, band| {
+        for (pixel, &sample) in band.chunks_exact_mut(4).zip(&input[start..]) {
+            pixel.copy_from_slice(&[sample, sample, sample, 0.0]);
+        }
+    });
 }
 
 /// `passthrough_color` (passthrough.c:39-59): the sample goes to its own CFA lane only.
@@ -33,22 +32,23 @@ pub fn passthrough_color(
     filters: u32,
     xtrans: &[[u8; 6]; 6],
 ) {
-    for row in 0..height {
-        for col in 0..width {
-            let val = input[col + row * width];
-            let offset = 4 * (row * width + col);
-            let ch = if filters == 9 {
-                crate::fc_xtrans(xtrans, row as i64, col as i64)
-            } else {
-                fcol_bayer(filters, row as i64, col as i64)
-            };
-            out[offset] = 0.0;
-            out[offset + 1] = 0.0;
-            out[offset + 2] = 0.0;
-            out[offset + 3] = 0.0;
-            out[offset + ch] = val;
+    let color = |row, col| {
+        if filters == 9 {
+            crate::fc_xtrans(xtrans, row, col)
+        } else {
+            fcol_bayer(filters, row, col)
         }
-    }
+    };
+    lx_par::par_bands_mut(&mut out[..width * height * 4], width * 4, 8, |start, band| {
+        for (y, line) in band.chunks_exact_mut(width * 4).enumerate() {
+            let row = start + y;
+            let samples = &input[row * width..(row + 1) * width];
+            for (col, (pixel, &sample)) in line.chunks_exact_mut(4).zip(samples).enumerate() {
+                pixel.fill(0.0);
+                pixel[color(row as i64, col as i64)] = sample;
+            }
+        }
+    });
 }
 
 /// `color_smoothing` (basics.c:92-147): a 3x3 median of the colour-difference planes, with

@@ -22,11 +22,13 @@
 //! - `green_equilibration_lavg` (basics.c:148-197);
 //! - `demosaic_box3` (rcd.c:86-117) for the detail-mask display.
 //!
-//! Not ported, and reported as [`Error::NotPorted`] rather than approximated: VNG4 and VNG
-//! (vng.c), AMaZE (amaze.cc), LMMSE (lmmse.c), Markesteijn and FDC (xtrans.c), dual
-//! demosaicing (dual.c), capture sharpening (capture.c), `green_equilibration_favg`
+//! Regular Bayer VNG4 and RCD dual use the shared VNG and dual-blend implementations
+//! in lx-op-demosaic-xtrans.
+//!
+//! Still outside this CPU dispatcher: X-Trans VNG, AMaZE (amaze.cc), LMMSE (lmmse.c),
+//! Markesteijn and FDC (xtrans.c), capture sharpening (capture.c), `green_equilibration_favg`
 //! (basics.c:199-234, whose `f64` sums are reduced in OpenMP thread order), the
-//! approximate-zoom clip-and-zoom kernels, `clip_and_zoom_roi` for a scaled output, the
+//! X-Trans approximate-zoom kernel, `clip_and_zoom_roi` following full demosaic, the
 //! Scharr detail mask, four-colour Bayer and true-monochrome sensor plumbing.
 //!
 //! # Environment
@@ -39,6 +41,7 @@
 
 pub mod basics;
 pub mod ppg;
+pub mod preview;
 pub mod rcd;
 #[allow(unsafe_code)]
 mod simd;
@@ -713,6 +716,10 @@ pub struct Ctx {
     pub thumb_high_quality: bool,
     /// `pipe->want_detail_mask`.
     pub want_detail_mask: bool,
+    /// White balance already applied to the mosaic, when enabled upstream.
+    pub white_balance: Option<[f32; 3]>,
+    /// Display the dual threshold mask in the fourth lane.
+    pub show_dual_mask: bool,
     /// `pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU`.
     pub mask_passthru: bool,
 }
@@ -731,6 +738,8 @@ impl Ctx {
             thumb_pipe: false,
             thumb_high_quality: true,
             want_detail_mask: false,
+            white_balance: None,
+            show_dual_mask: false,
             mask_passthru: false,
         }
     }
@@ -762,9 +771,9 @@ pub fn demosaic_full(ctx: &Ctx, is_4bayer: bool, true_monochrome: bool, roi_out:
 /// What `process` did, so a caller can carry the side effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// The method the dispatcher actually ran, after the `< 16` fallback.
+    /// The primary method selected after the `< 16` fallback.
     pub method: i32,
-    /// `true` when the result is the approximate-zoom resample (never: not ported).
+    /// `true` when the result is the approximate-zoom resample.
     pub approximate_zoom: bool,
     /// `true` when the output is in camera RGB (always, for the ported paths).
     pub camera_rgb: bool,
@@ -773,8 +782,8 @@ pub struct Outcome {
 /// `process` (DM:641-903) for the CPU.
 ///
 /// `input` is one `f32` per `roi_in` sample of a CFA mosaic. `output` is four lanes per
-/// `roi_out` sample. `roi_in` must be at the input origin and `roi_in.scale ==
-/// roi_out.scale`, which is the `direct` case; a scaled output returns [`Error::Scaled`].
+/// `roi_out` sample. Full demosaic currently requires identical input and output
+/// sizes and scales. Reduced-resolution Bayer preview uses the output scale.
 pub fn process(
     d: &Data,
     ctx: &Ctx,
@@ -809,7 +818,12 @@ pub fn process(
 
     // (DM:661) the approximate-zoom branch takes the clip-and-zoom kernels.
     if !demosaic_full(ctx, is_4bayer, true_monochrome, roi_out) {
-        return Err(Error::NotPorted("approximate-zoom clip and zoom"));
+        if is_xtrans {
+            return Err(Error::NotPorted("X-Trans approximate-zoom clip and zoom"));
+        }
+        let monochrome = matches!(meth, method::PASSTHROUGH_MONOCHROME | method::PASSTHROUGH_COLOR);
+        preview::clip_and_zoom(output, input, roi_in, roi_out, filters, monochrome)?;
+        return Ok(Outcome { method: meth, approximate_zoom: true, camera_rgb: true });
     }
 
     let run_fast = ctx.fast_pipe || ctx.preview_pipe;
@@ -878,8 +892,13 @@ pub fn process(
         basics::passthrough_color(out, src, width, height, filters, &ctx.xtrans);
     } else if is_xtrans {
         return Err(Error::NotPorted("X-Trans demosaicing (xtrans.c / vng.c)"));
-    } else if meth == method::VNG4 || is_4bayer {
-        return Err(Error::NotPorted("VNG4 (vng.c)"));
+    } else if is_4bayer {
+        return Err(Error::NotPorted("four-color Bayer VNG and camera conversion"));
+    } else if meth == method::VNG4 {
+        if width < 5 || height < 5 {
+            return Err(Error::NotPorted("VNG4 below 5 pixels"));
+        }
+        lx_op_demosaic_xtrans::vng_bayer(out, &src[..width * height], width, height, filters, false);
     } else if meth == method::RCD {
         // `rcd_demosaic` tiles from the origin of the buffer `process` hands it (rcd.c:154), and
         // darktable hands it the *input ROI*, so a windowed or strip render starts its grid at
@@ -900,7 +919,14 @@ pub fn process(
     }
 
     if dual {
-        return Err(Error::NotPorted("dual demosaicing (dual.c)"));
+        lx_op_demosaic_xtrans::blend_bayer_dual(
+            out, &src[..width * height], width, height, filters,
+            lx_op_demosaic_xtrans::DualOptions {
+                threshold: d.dual_thrs,
+                white_balance: ctx.white_balance,
+                show_mask: ctx.show_dual_mask,
+            },
+        );
     }
 
     // (DM:894-895) colour smoothing, after the optional mask/detail work.

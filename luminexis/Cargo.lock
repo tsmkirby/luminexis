@@ -3169,6 +3169,7 @@ dependencies = [
 name = "lx-op-demosaic-rcd"
 version = "0.1.0"
 dependencies = [
+ "lx-op-demosaic-xtrans",
  "lx-par",
 ]
 

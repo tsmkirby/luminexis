@@ -10,7 +10,13 @@ fn dual_linear(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invo
     let y = i32(id.y);
     if x >= params[0] || y >= params[4] { return; }
     let p = (y * params[0] + x) * 4;
-    let rgb = linear_pixel(y + params[3], x);
+    var rgb: vec3<f32>;
+    if params[7] == 0 {
+        rgb = linear_pixel(y + params[3], x);
+    } else {
+        let pixel = bayer_linear(y + params[3], x, bitcast<u32>(params[7]));
+        rgb = vec3<f32>(pixel.r, (pixel.g + pixel.a) * 0.5, pixel.b);
+    }
     scratch[p] = rgb.r;
     scratch[p + 1] = rgb.g;
     scratch[p + 2] = rgb.b;

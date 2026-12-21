@@ -14,7 +14,9 @@ mod rawside;
 mod geometry;
 mod gamma;
 mod finalscale;
+mod bayer;
 mod rcd;
+pub use bayer::{BayerDualOptions, BayerMode};
 mod xtrans;
 pub use xtrans::{XTrans, XTransMode};
 mod native;
@@ -270,6 +272,8 @@ pub struct GpuPipe {
     gamma: Option<StagePipe>,
     finalscale: Option<StagePipe>,
     rcd: Option<(StagePipe, StagePipe)>,
+    ppg_median: Option<StagePipe>,
+    bayer_sampling: Option<StagePipe>,
     xtrans: xtrans::Pipelines,
     last_twin_time: Duration,
     native: Option<native::NativeInput>,
@@ -415,6 +419,8 @@ impl GpuPipe {
             gamma: None,
             finalscale: None,
             rcd: None,
+            ppg_median: None,
+            bayer_sampling: None,
             xtrans: xtrans::Pipelines::default(),
             last_twin_time: Duration::ZERO,
             native: None,

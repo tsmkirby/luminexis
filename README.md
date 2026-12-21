@@ -134,7 +134,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 
 **Working today:**
 - **Processing:** darktable's core processing modules, ported exactly and with GPU versions:
-  - demosaic and highlight reconstruction;
+  - Bayer RCD, PPG, VNG4, RCD dual and both photosite passthrough modes in the native pipeline;
+  - highlight reconstruction;
   - white balance and colour input/output;
   - exposure;
   - the tone mappers;
@@ -157,6 +158,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **Native RAW decoding:** the LibRaw port starts with Canon CR3. The current Rust code reads the selected RAW track and its compression headers. CR3 pixel decoding in the app still uses darktable.
 
 **Next:**
+- **Bayer demosaic:** AMaZE, AMaZE dual, LMMSE and preview pipeline integration.
 - **More detail controls.**
 - **Masks:** local adjustments with masks.
 - **AI denoise.**

@@ -1,0 +1,186 @@
+use lx_op_demosaic_rcd::{Roi, basics, ppg, preview};
+use lx_pipe::gpu::{BayerDualOptions, BayerMode, GpuPipe, NativeOptions, Stage};
+
+const PHASES: [u32; 4] = [0x94949494, 0x61616161, 0x49494949, 0x16161616];
+
+fn mosaic(width: u32, height: u32) -> Vec<f32> {
+    (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |x| (((17 * x + 31 * y + 7 * x * y) % 173) as f32 - 42.0) / 128.0)
+        })
+        .collect()
+}
+
+fn compare(expected: &[f32], actual: &[f32], tolerance: f32, context: impl std::fmt::Debug) {
+    assert_eq!(actual.len(), expected.len());
+    let mut max = 0.0f32;
+    let mut distinct = 0;
+    for (lane, (&cpu, &gpu)) in expected.iter().zip(actual).enumerate() {
+        let error = (gpu - cpu).abs();
+        distinct += usize::from(gpu.to_bits() != cpu.to_bits());
+        max = max.max(error);
+        assert!(
+            if tolerance == 0.0 {
+                gpu.to_bits() == cpu.to_bits()
+            } else {
+                error <= tolerance
+            },
+            "{context:?} lane {lane}: CPU {cpu}, GPU {gpu}, error {error}"
+        );
+    }
+    println!(
+        "{context:?}: {distinct}/{} lanes differ, max {max:e}",
+        actual.len()
+    );
+}
+
+#[test]
+fn bayer_modes_and_preview() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for (width, height, ow, oh, scale) in [
+        (63, 47, 31, 23, 0.5),
+        (62, 48, 23, 18, 0.371),
+        (113, 91, 15, 12, 0.137),
+    ] {
+        let input = mosaic(width, height);
+        let (w, h) = (width as usize, height as usize);
+        for filters in PHASES {
+            let mut expected = vec![0.0; w * h * 4];
+            for mode in [
+                BayerMode::Ppg,
+                BayerMode::Vng4,
+                BayerMode::Monochrome,
+                BayerMode::PhotositeColor,
+            ] {
+                match mode {
+                    BayerMode::Ppg => {
+                        ppg::demosaic_ppg(&mut expected, &input, w, h, filters, 0.0, 100000)
+                    }
+                    BayerMode::Vng4 => lx_op_demosaic_xtrans::vng_bayer(
+                        &mut expected,
+                        &input,
+                        w,
+                        h,
+                        filters,
+                        false,
+                    ),
+                    BayerMode::Monochrome => {
+                        basics::passthrough_monochrome(&mut expected, &input, w, h)
+                    }
+                    BayerMode::PhotositeColor => basics::passthrough_color(
+                        &mut expected,
+                        &input,
+                        w,
+                        h,
+                        filters,
+                        &[[0; 6]; 6],
+                    ),
+                    BayerMode::Rcd | BayerMode::RcdDual => unreachable!(),
+                }
+                let out = pipe
+                    .eval_bayer(&input, width, height, filters, 1.0, mode)
+                    .unwrap();
+                compare(
+                    &expected,
+                    &out,
+                    if matches!(mode, BayerMode::Ppg | BayerMode::Vng4) {
+                        1e-5
+                    } else {
+                        0.0
+                    },
+                    (mode, filters, width),
+                );
+            }
+            ppg::demosaic_ppg(&mut expected, &input, w, h, filters, 0.25, 100000);
+            let out = pipe
+                .eval_bayer_ppg(&input, width, height, filters, 0.25)
+                .unwrap();
+            compare(&expected, &out, 1e-5, ("PPG median", filters, width));
+            let ri = Roi::new(0, 0, w as i64, h as i64);
+            let ro = Roi {
+                scale,
+                ..Roi::new(0, 0, ow as i64, oh as i64)
+            };
+            expected.resize(ro.samples() * 4, 0.0);
+            for mode in [
+                BayerMode::Rcd,
+                BayerMode::Monochrome,
+                BayerMode::PhotositeColor,
+            ] {
+                preview::clip_and_zoom(
+                    &mut expected,
+                    &input,
+                    &ri,
+                    &ro,
+                    filters,
+                    mode != BayerMode::Rcd,
+                )
+                .unwrap();
+                let out = pipe
+                    .eval_bayer_preview(&input, [width, height], [ow, oh], filters, scale, mode)
+                    .unwrap();
+                compare(&expected, &out, 1e-5, (mode, filters, scale));
+            }
+        }
+    }
+}
+
+#[test]
+fn rcd_dual_blend_and_mask_match_cpu() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    let (width, height) = (119, 95);
+    let input = mosaic(width, height);
+    let (w, h) = (width as usize, height as usize);
+    for filters in PHASES {
+        for (threshold, white_balance, show_mask) in [
+            (0.0, None, false),
+            (0.2, None, false),
+            (0.37, Some([2.2, 1.0, 1.6]), false),
+            (0.0, Some([2.2, 1.0, 1.6]), true),
+        ] {
+            let options = BayerDualOptions {
+                threshold,
+                white_balance,
+                show_mask,
+            };
+            let mut expected = vec![0.0; input.len() * 4];
+            lx_op_demosaic_rcd::rcd::rcd_demosaic(&mut expected, &input, w, h, filters, 1.0);
+            lx_op_demosaic_xtrans::blend_bayer_dual(&mut expected, &input, w, h, filters, options);
+            let actual = pipe
+                .eval_bayer_with_dual(
+                    &input,
+                    width,
+                    height,
+                    filters,
+                    1.0,
+                    BayerMode::RcdDual,
+                    options,
+                )
+                .unwrap();
+            compare(&expected, &actual, 1e-5, (filters, options));
+        }
+    }
+}
+
+#[test]
+fn native_bayer_selection_invalidates_demosaic() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    let input = mosaic(63, 47);
+    pipe.upload_native_bayer(&input, 63, 47, PHASES[0], 1.0, NativeOptions::default())
+        .unwrap();
+    for mode in [
+        BayerMode::Monochrome,
+        BayerMode::PhotositeColor,
+        BayerMode::Ppg,
+        BayerMode::Vng4,
+        BayerMode::RcdDual,
+        BayerMode::Rcd,
+    ] {
+        pipe.set_native_demosaicing_method(mode as i32).unwrap();
+        let report = pipe.run().unwrap();
+        assert!(report.stages.contains(&Stage::Demosaic));
+    }
+    assert!(pipe.run().unwrap().stages.is_empty());
+    assert_eq!(pipe.uploads(), 1);
+    assert!(pipe.set_native_demosaicing_method(6).is_err());
+}

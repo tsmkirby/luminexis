@@ -110,6 +110,18 @@ impl GpuPipe {
         filters: u32,
         scaler: f32,
     ) -> Result<wgpu::Buffer, GpuError> {
+        self.rcd_or_ppg_buffer(src, width, height, filters, scaler, None)
+    }
+
+    pub(super) fn rcd_or_ppg_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        filters: u32,
+        scaler: f32,
+        ppg_threshold: Option<f32>,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let dst_bytes = u64::from(width) * u64::from(height) * 16;
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if dst_bytes == 0
@@ -146,11 +158,19 @@ impl GpuPipe {
             })
             .clone();
         let dst = self.pooled("rcd rgba", dst_bytes);
-        let work_bytes = u64::from(BATCH * TILE * TILE * 9 * 4);
+        let ppg_only = ppg_threshold.is_some();
+        let use_median = ppg_threshold.is_some_and(|threshold| threshold > 0.0);
+        let work_bytes = if use_median {
+            dst_bytes / 4
+        } else if ppg_only {
+            4
+        } else {
+            u64::from(BATCH * TILE * TILE * 9 * 4)
+        };
         let work = self.pooled("rcd scratch", work_bytes);
         let table = param_buffer(&self.core.device, "rcd reciprocal", 8192);
         self.core.queue.write_buffer(&table, 0, RCP);
-        let (tx, ty) = if width >= 20 && height >= 20 {
+        let (tx, ty) = if !ppg_only && width >= 20 && height >= 20 {
             (
                 (width - 20).max(1).div_ceil(VALID),
                 (height - 20).max(1).div_ceil(VALID),
@@ -162,13 +182,13 @@ impl GpuPipe {
             width,
             height,
             filters,
-            scaler.to_bits(),
+            ppg_threshold.unwrap_or(scaler).to_bits(),
             (1.0 / scaler).to_bits(),
             tx,
             ty,
             0,
             0,
-            0,
+            u32::from(ppg_only),
         ];
         let border_params = param_buffer(&self.core.device, "rcd border params", 40);
         self.core
@@ -179,7 +199,19 @@ impl GpuPipe {
             &border.layout,
             &[src, &dst, &work, &border_params, &table],
         );
-        self.last_twin_time = self.time_encoder(|this, encoder| {
+        let mut median_time = std::time::Duration::ZERO;
+        if use_median {
+            let median = self.ppg_median.get_or_insert_with(|| {
+                build_stage_with_rounding(&self.core.device, "PPG green median", SHADER, "ppg_median", bindings, true)
+            }).clone();
+            let median_group = bind_n(
+                &self.core.device, &median.layout, &[src, &dst, &work, &border_params, &table],
+            );
+            median_time = self.time_encoder(|this, encoder| {
+                this.record(encoder, &median.pipeline, &median_group, width.div_ceil(16), height.div_ceil(16), Some(0), Some(1));
+            });
+        }
+        self.last_twin_time = median_time + self.time_encoder(|this, encoder| {
             this.record(
                 encoder,
                 &border.pipeline,

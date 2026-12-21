@@ -209,20 +209,20 @@ fn markesteijn_lookup(
     lookup
 }
 
-fn vng_lookup(cfa: &XTrans) -> Vec<i32> {
-    let mut result = vec![0; 72];
-    for y in 0..6 {
-        for x in 0..6 {
-            let index = ((y * 6 + x) * 2) as usize;
+fn vng_lookup(rows: i32, cols: i32, color_at: impl Fn(i32, i32) -> i32) -> Vec<i32> {
+    let mut result = vec![0; (rows * cols * 2) as usize];
+    for y in 0..rows {
+        for x in 0..cols {
+            let index = ((y * cols + x) * 2) as usize;
             result[index] = result.len() as i32;
             for [y1, x1, y2, x2, weight, directions] in TERMS {
-                let color = fc(cfa, y + y1, x + x1);
-                let diag = if fc(cfa, y, x + 1) == color && fc(cfa, y + 1, x) == color {
+                let color = color_at(y + y1, x + x1);
+                let diag = if color_at(y, x + 1) == color && color_at(y + 1, x) == color {
                     2
                 } else {
                     1
                 };
-                if fc(cfa, y + y2, x + x2) == color
+                if color_at(y + y2, x + x2) == color
                     && ((y1 - y2).abs() != diag || (x1 - x2).abs() != diag)
                 {
                     result.extend([y1 * 20 + x1, y2 * 20 + x2, weight * 4 + color, directions]);
@@ -235,6 +235,56 @@ fn vng_lookup(cfa: &XTrans) -> Vec<i32> {
 }
 
 impl GpuPipe {
+    pub(super) fn bayer_vng_buffer(
+        &mut self, src: &wgpu::Buffer, width: u32, height: u32, filters: u32,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let filters4 = filters | if filters & 3 == 1 { 0x03030303 } else { 0x0c0c0c0c };
+        let table = vng_lookup(8, 2, |y, x| {
+            ((filters4 >> ((((y * 2) & 14) + (x & 1)) * 2)) & 3) as i32
+        });
+        let mut params = [0; 44];
+        params[0] = width as i32;
+        params[1] = height as i32;
+        params[5] = 1;
+        params[6] = filters4 as i32;
+        let bytes = u64::from(width) * u64::from(height) * 16;
+        let dst = self.pooled("Bayer VNG RGBA", bytes);
+        match self.dispatch_vng(src, &dst, params, &table) {
+            Ok(time) => {
+                self.last_twin_time = time;
+                Ok(dst)
+            }
+            Err(error) => {
+                self.pool.recycle(dst, bytes, IMAGE);
+                Err(error)
+            }
+        }
+    }
+
+    fn dispatch_vng(
+        &mut self, src: &wgpu::Buffer, dst: &wgpu::Buffer, mut params: [i32; 44], table: &[i32],
+    ) -> Result<Duration, GpuError> {
+        let (width, height) = (params[0] as u32, params[1] as u32);
+        let stage = self.xtrans.vng.get_or_insert_with(|| {
+            build_stage_with_rounding(
+                &self.core.device, "VNG demosaic", &format!("{COMMON}\n{VNG}"), "vng",
+                &[(0, true), (1, false), (2, true), (3, false), (4, true)], true,
+            )
+        }).clone();
+        let uniform = param_buffer(&self.core.device, "VNG parameters", 176);
+        let lookup = param_buffer(&self.core.device, "VNG phases", (table.len() * 4) as u64);
+        self.core.queue.write_buffer(&lookup, 0, bytemuck::cast_slice(table));
+        let dummy = param_buffer(&self.core.device, "unused VNG scratch", 4);
+        let group = bind_n(&self.core.device, &stage.layout, &[src, dst, &uniform, &dummy, &lookup]);
+        let mut elapsed = Duration::ZERO;
+        for row in (0..height).step_by(VNG_ROWS as usize) {
+            params[2] = row as i32;
+            self.core.queue.write_buffer(&uniform, 0, bytemuck::cast_slice(&params));
+            elapsed += self.xtrans_batch(&stage, &group, width.div_ceil(16), (height - row).min(VNG_ROWS).div_ceil(16))?;
+        }
+        Ok(elapsed)
+    }
+
     pub(crate) fn supports_fdc_hybrid_gpu(&self) -> bool {
         self.core
             .device
@@ -519,52 +569,12 @@ impl GpuPipe {
         for (dest, &value) in params[8..].iter_mut().zip(cfa.iter().flatten()) {
             *dest = i32::from(value);
         }
+        if mode == XTransMode::Vng {
+            let table = vng_lookup(6, 6, |y, x| fc(cfa, y, x));
+            return self.dispatch_vng(src, dst, params, &table);
+        }
         let uniform = param_buffer(&self.core.device, "X-Trans parameters", 176);
         let mut elapsed = Duration::ZERO;
-        if mode == XTransMode::Vng {
-            let stage = self
-                .xtrans
-                .vng
-                .get_or_insert_with(|| {
-                    build_stage_with_rounding(
-                        &self.core.device,
-                        "X-Trans VNG",
-                        &format!("{COMMON}\n{VNG}"),
-                        "vng",
-                        &[(0, true), (1, false), (2, true), (3, false), (4, true)],
-                        true,
-                    )
-                })
-                .clone();
-            let table = vng_lookup(cfa);
-            let lookup = param_buffer(
-                &self.core.device,
-                "X-Trans VNG phases",
-                (table.len() * 4) as u64,
-            );
-            self.core
-                .queue
-                .write_buffer(&lookup, 0, bytemuck::cast_slice(&table));
-            let dummy = param_buffer(&self.core.device, "unused X-Trans VNG scratch", 4);
-            let group = bind_n(
-                &self.core.device,
-                &stage.layout,
-                &[src, dst, &uniform, &dummy, &lookup],
-            );
-            for row in (0..height).step_by(VNG_ROWS as usize) {
-                params[2] = row as i32;
-                self.core
-                    .queue
-                    .write_buffer(&uniform, 0, bytemuck::cast_slice(&params));
-                elapsed += self.xtrans_batch(
-                    &stage,
-                    &group,
-                    width.div_ceil(16),
-                    (height - row).min(VNG_ROWS).div_ceil(16),
-                )?;
-            }
-            return Ok(elapsed);
-        }
         if width > 2 * pad && height > 2 * pad {
             let stage = self
                 .xtrans
@@ -650,12 +660,12 @@ impl GpuPipe {
             )?;
         }
         if mode == XTransMode::Dual && (dual.threshold > 0.0 || dual.show_mask) {
-            elapsed += self.dispatch_xtrans_dual(src, dst, width, height, &mut params, dual)?;
+            elapsed += self.dispatch_dual(src, dst, width, height, &mut params, dual)?;
         }
         Ok(elapsed)
     }
 
-    fn dispatch_xtrans_dual(
+    pub(super) fn dispatch_dual(
         &mut self,
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,

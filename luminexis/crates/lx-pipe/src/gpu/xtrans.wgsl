@@ -79,3 +79,32 @@ fn border(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocatio
         output[row * params[0] + col] = vec4<f32>(linear_pixel(row, col), 0.0);
     }
 }
+
+fn bayer_color4(row: i32, col: i32, filters4: u32) -> u32 {
+    let shift = 2 * (((row * 2) & 14) + (col & 1));
+    return (filters4 >> u32(shift)) & 3u;
+}
+
+fn bayer_linear(row: i32, col: i32, filters4: u32) -> vec4<f32> {
+    let edge = row == 0 || col == 0 || row == params[1] - 1 || col == params[0] - 1;
+    let color = bayer_color4(row, col, filters4);
+    var sum = vec4<f32>(0.0);
+    var count = vec4<i32>(0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if !inside(row + y, col + x) { continue; }
+            let c = bayer_color4(row + y, col + x, filters4);
+            if c == color { continue; }
+            let weight = select(1 << (u32(y == 0) + u32(x == 0)), 1, edge);
+            sum[c] = add(sum[c], mul(sample(row + y, col + x), f32(weight)));
+            count[c] += weight;
+        }
+    }
+    var result = vec4<f32>(sample(row, col));
+    for (var c = 0u; c < 4u; c++) {
+        if count[c] != 0 {
+            result[c] = divide(sum[c], f32(count[c]));
+        }
+    }
+    return result;
+}
