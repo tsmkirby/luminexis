@@ -86,6 +86,13 @@ tags as darktable, and custom RGB profiles are carried over. The All metadata op
 and IPTC records from supported originals. Copyright and Contact limits the export to identity fields, and None
 omits camera and catalogue metadata.
 
+### Map and Print
+- **Map:** your photos on a 3D globe that flattens into a map as you zoom in, with clusters, geotagging by drag, place
+  search or a GPS track, and selections that become Library filters. Locations are stored in the catalogue only, never
+  in your files. The world and country views work offline.
+- **Print:** colour-managed printing with page layouts, margins, borders and presets, a soft proof of how the print
+  will look, and output to your printer or to a TIFF or PDF at printer resolution.
+
 ### Colour intelligence
 LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It measures the photo's colour make-up and
 fits it to six classic colour relationships. It powers the Live wheel's cloud and suggestions and the colour strip, and
