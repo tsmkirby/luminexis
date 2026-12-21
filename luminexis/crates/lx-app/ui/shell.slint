@@ -12,6 +12,7 @@ export struct RollPhoto { title: string, image: image, current: bool }
 export component Pill inherits Rectangle {
     in property <string> label;
     in property <string> key-label;
+    in property <string> tooltip;
     in property <bool> selected;
     in property <bool> enabled: true;
     in property <bool> rounded: true;
@@ -37,6 +38,12 @@ export component Pill inherits Rectangle {
         }
     }
     hit := TouchArea { enabled: root.enabled; clicked => { button-focus.focus(); root.activated(); } }
+    if root.tooltip != "" && (hit.has-hover || button-focus.has-focus): Rectangle {
+        height: 22px; y: -24px; width: tip.preferred-width + 12px; x: root.width - self.width;
+        border-radius: Tokens.radius; border-width: 1px; border-color: Tokens.border-strong;
+        background: Tokens.bg-raised;
+        tip := Text { x: 6px; text: root.tooltip; color: Tokens.text; font-size: 11px; vertical-alignment: center; }
+    }
 }
 
 export component StagePills inherits HorizontalLayout {

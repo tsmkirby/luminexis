@@ -25,6 +25,7 @@ enum Action {
     Workspace(i32),
     Slideshow(bool),
     CommandBar,
+    Masks,
 }
 
 struct Entry {
@@ -113,6 +114,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Inspect Photo", "I", Image, Stage(2)),
     ]),
     ("&View", &[
+        item("&Masks", "Shift+W", Image, Masks),
         item("&Fit", "Ctrl+0", MenuGate::Zoom, Zoom(0.0)),
         item("Fi&ll", "", MenuGate::Zoom, Zoom(-1.0)),
         item("&100% Zoom", "Ctrl+1", MenuGate::Zoom, Zoom(1.0)),
@@ -289,6 +291,7 @@ impl Controller {
             }
             Slideshow(play) => ui.global::<SlideshowState>().invoke_open(play),
             CommandBar => ui.set_cmd_open(true),
+            Masks => ui.invoke_mask_action("toggle".into(), 0),
         }
         true
     }

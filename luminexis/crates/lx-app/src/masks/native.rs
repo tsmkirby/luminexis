@@ -4,15 +4,16 @@ use super::adjustments::{CURVE, DENOISE, LOCAL_CONTRAST, WB_PRESET, WHEELS};
 use lx_history::{BlendParams, History, Instance, StoredForm};
 use lx_mask::{Mode, Pos};
 use lx_pipe::raw_input::RawSource;
-use lx_semantic::masks::{Adjustments, Layer, Source};
+use lx_semantic::masks::{Adjustments, Layer, Source, tree_order};
 use lx_semantic::{ControlId, Grade, GradeRange, NativeWrite, SemanticState, mixer};
 use std::collections::BTreeMap;
 
 pub(crate) fn needed(layers: &[Layer]) -> bool {
-    layers.iter().any(|layer| {
-        layer.enabled
+    tree_order(layers).into_iter().any(|(i, _, enabled)| {
+        let layer = &layers[i];
+        enabled
             && layer.opacity > 0.0
-            && !layer.components.is_empty()
+            && layer.has_coverage()
             && !layer.adjustments.local.is_empty()
     })
 }
@@ -23,19 +24,23 @@ pub(crate) fn append(
     layers: &[Layer],
 ) -> Result<(), String> {
     let registration = Registration::new(source, history)?;
-    let mut forms = Forms::default();
+    let mut forms = Forms {
+        next: history.active_forms().iter().map(|form| form.id).max().unwrap_or(0),
+        ..Default::default()
+    };
     // A duplicate is inserted immediately after the base. Reverse insertion
     // keeps same-operation instances in the catalogue's layer order.
-    for layer in layers.iter().rev().filter(|layer| {
-        layer.enabled
-            && layer.opacity > 0.0
-            && !layer.components.is_empty()
-            && (!layer.adjustments.local.is_empty()
-                || layer.adjustments.exposure != 0.0
-                || layer.adjustments.sharpening != 0.0)
-    }) {
-        let group = forms.group(layer, layers, &registration)?;
-        for (module, writes) in module_writes(&layer.adjustments) {
+    for (index, _, enabled) in tree_order(layers).into_iter().rev() {
+        let layer = &layers[index];
+        if !enabled || layer.opacity <= 0.0 || !layer.has_coverage() {
+            continue;
+        }
+        let writes_by_module = module_writes(&layer.adjustments);
+        if writes_by_module.is_empty() {
+            continue;
+        }
+        let Some(group) = forms.group(layer, layers, &registration)? else { continue };
+        for (module, writes) in writes_by_module {
             let base = Instance::base(module);
             let defaults = history.defaults(&base).map_err(error)?;
             let mut blend = BlendParams::from_bytes(&defaults.blend).map_err(error)?;
@@ -236,7 +241,7 @@ impl Registration {
 struct Forms {
     next: i32,
     pending: Vec<StoredForm>,
-    groups: BTreeMap<u64, i32>,
+    groups: BTreeMap<u64, Option<i32>>,
 }
 
 impl Forms {
@@ -262,9 +267,29 @@ impl Forms {
         layer: &Layer,
         layers: &[Layer],
         reg: &Registration,
-    ) -> Result<i32, String> {
+    ) -> Result<Option<i32>, String> {
         if let Some(&id) = self.groups.get(&layer.id) {
             return Ok(id);
+        }
+        if layer.group {
+            let id = self.id();
+            let mut children = Vec::new();
+            for child in layers.iter().filter(|child| child.parent == Some(layer.id) && child.enabled && child.opacity > 0.0) {
+                if let Some(form) = self.group(child, layers, reg)? {
+                    let state = 3 | (1 << 3) | (u32::from(child.invert) << 2);
+                    append_child(&mut children, form, id, state, (child.opacity * 100.0 * 0.01).min(1.0));
+                }
+            }
+            let count = children.len() / 16;
+            let group = (count > 0).then_some(id);
+            if count > 0 {
+                self.push(id, 4, count, children);
+            }
+            self.groups.insert(layer.id, group);
+            return Ok(group);
+        }
+        if layer.components.is_empty() {
+            return Ok(None);
         }
         if layer.refine > 0.0 {
             return Err("Native adjustments require a drawn mask without Refine edge".into());
@@ -283,10 +308,10 @@ impl Forms {
                         .ok_or("Missing mask layer")?;
                     let earlier = layers[..index]
                         .iter()
-                        .find(|candidate| candidate.id == *previous)
+                        .find(|candidate| candidate.id == *previous && !candidate.group)
                         .ok_or("Missing reused mask layer")?;
                     (
-                        self.group(earlier, &layers[..index], reg)?,
+                        self.group(earlier, &layers[..index], reg)?.ok_or("Empty reused mask")?,
                         earlier.invert,
                         earlier.opacity,
                     )
@@ -308,14 +333,11 @@ impl Forms {
                 } else {
                     0
                 };
-            children.extend(child.to_le_bytes());
-            children.extend(id.to_le_bytes());
-            children.extend((state as u32).to_le_bytes());
-            children.extend(opacity.to_le_bytes());
+            append_child(&mut children, child, id, state, opacity);
         }
         self.push(id, 4, layer.components.len(), children);
-        self.groups.insert(layer.id, id);
-        Ok(id)
+        self.groups.insert(layer.id, Some(id));
+        Ok(Some(id))
     }
 
     fn shape(&mut self, source: &Source, reg: &Registration) -> Result<i32, String> {
@@ -372,6 +394,13 @@ impl Forms {
         self.push(id, kind, count, bytes);
         Ok(id)
     }
+}
+
+fn append_child(bytes: &mut Vec<u8>, child: i32, parent: i32, state: u32, opacity: f32) {
+    bytes.extend(child.to_le_bytes());
+    bytes.extend(parent.to_le_bytes());
+    bytes.extend(state.to_le_bytes());
+    bytes.extend(opacity.to_le_bytes());
 }
 
 fn floats<const N: usize>(values: [f32; N]) -> Vec<u8> {

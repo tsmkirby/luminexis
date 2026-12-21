@@ -76,7 +76,7 @@ impl MaskFit {
             <= u64::from(core.device.limits().max_storage_buffer_binding_size)
             && layers
                 .iter()
-                .all(|layer| !layer.enabled || layer.adjustments.sharpening == 0.0)
+                .all(|layer| !layer.group && (!layer.enabled || layer.adjustments.sharpening == 0.0))
     }
 
     pub(super) fn new(core: Core, lut: &[u8]) -> Self {

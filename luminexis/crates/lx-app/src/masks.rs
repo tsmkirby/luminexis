@@ -4,7 +4,7 @@ use lx_blend::{BlendMode, MaskCombine, MaskPlane, Roi, drawn, refinement, scene}
 use lx_core::ImageF32;
 use lx_pipe::{defringe, masks::{MaskGeometry, MaskRender, MaskStage}};
 use lx_mask::{Mode, Sample, Shape, WeightContext};
-use lx_semantic::masks::{AiKind, Component, DepthRange, Layer, Raster, Source};
+use lx_semantic::masks::{AiKind, Component, DepthRange, Layer, Raster, Source, tree_order};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ pub(crate) fn active(layers: &[Layer]) -> bool {
     layers.iter().any(|layer| {
         layer.enabled
             && (layer.adjustments.exposure != 0.0 || layer.adjustments.sharpening != 0.0)
-            && !layer.components.is_empty()
+            && layer.has_coverage()
     })
 }
 
@@ -30,7 +30,7 @@ fn fringe_layer(layer: &Layer) -> bool {
     cfg!(feature = "local-defringe")
         && layer.enabled
         && layer.opacity > 0.0
-        && !layer.components.is_empty()
+        && layer.has_coverage()
         && layer.adjustments.defringe != 0.0
 }
 
@@ -55,7 +55,9 @@ pub(crate) fn apply_defringe(
     let mut result = source.clone();
     defringe::process(&mut result, &options);
     let layers = &state.mask_layers;
-    let instances: Vec<_> = layers.iter().filter(|layer| fringe_layer(layer)).collect();
+    let instances: Vec<_> = tree_order(layers).into_iter()
+        .filter_map(|(i, _, enabled)| (enabled && fringe_layer(&layers[i])).then_some(&layers[i]))
+        .collect();
     if instances.is_empty() {
         return Ok(result);
     }
@@ -100,6 +102,10 @@ impl CoverageCache {
             .take_while(|(old, new)| same_mask(old, new))
             .count();
         if unchanged != self.layers.len() || unchanged != layers.len() {
+            // Group coverage can depend on a row anywhere in catalogue order.
+            for group in self.layers.iter().filter(|layer| layer.group) {
+                self.combined.remove(&group.id);
+            }
             for layer in &self.layers[unchanged..] {
                 self.combined.remove(&layer.id);
             }
@@ -110,6 +116,9 @@ impl CoverageCache {
 
 pub(crate) fn same_mask(a: &Layer, b: &Layer) -> bool {
     a.id == b.id
+        && a.group == b.group
+        && a.parent == b.parent
+        && a.enabled == b.enabled
         && a.components == b.components
         && a.opacity == b.opacity
         && a.invert == b.invert
@@ -130,9 +139,10 @@ pub(crate) fn apply_cached(
     let mut coverage = Coverage::new(source);
     std::mem::swap(&mut coverage.combined, &mut cache.combined);
     let mut processed = vec![0.0; result.data.len()];
-    for layer in layers {
-        if !layer.enabled
-            || layer.components.is_empty()
+    for (index, _, enabled) in tree_order(layers) {
+        let layer = &layers[index];
+        if !enabled
+            || !layer.has_coverage()
             || (layer.adjustments.exposure == 0.0 && layer.adjustments.sharpening == 0.0)
         {
             continue;
@@ -214,6 +224,21 @@ impl<'a> Coverage<'a> {
             .ok_or("Missing mask layer")?;
         let layer = &layers[index];
         let mut combined = vec![0.0; self.image.data.len() / 4];
+        if layer.group {
+            let mut planes = Vec::new();
+            for child in layers.iter().filter(|child| child.parent == Some(id) && child.enabled) {
+                planes.push(self.layer(layers, child.id)?);
+            }
+            let children = planes.iter().map(|plane| Ok(drawn::GroupChild {
+                plane: MaskPlane::new(self.roi, plane).map_err(error)?,
+                state: 1 << 3, // DT_MASKS_STATE_UNION
+                opacity: 1.0,
+            })).collect::<Result<Vec<_>, String>>()?;
+            drawn::combine_group_roi(self.roi, &mut combined, &children).map_err(error)?;
+            let weights: Arc<[f32]> = combined.into();
+            self.combined.insert(id, weights.clone());
+            return Ok(weights);
+        }
         let mut planes = Vec::with_capacity(layer.components.len());
         for component in &layer.components {
             planes.push(self.component(&layers[..index], component)?);
@@ -424,7 +449,12 @@ impl<'a> Coverage<'a> {
                     plane = detail;
                 }
             }
-            Source::Reuse { layer } => plane.copy_from_slice(&self.layer(earlier, *layer)?),
+            Source::Reuse { layer } => {
+                if !earlier.iter().any(|source| source.id == *layer && !source.group) {
+                    return Err("Missing reused mask".into());
+                }
+                plane.copy_from_slice(&self.layer(earlier, *layer)?);
+            }
             Source::Ai { kind, map, depth } => sample_raster(
                 map,
                 (*kind == AiKind::Depth).then_some(*depth),
