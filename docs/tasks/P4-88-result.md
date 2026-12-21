@@ -145,12 +145,38 @@
 - The encoder regression matched **3,457 complete JPEGs** and **600 tables-only or abbreviated files**. The existing jpegtran comparisons matched **2,640 JPEGs and 104 rejections**, **800 roll/wipe JPEGs and 50 rejections**, and **640 drop JPEGs and 21 rejections**. All **104 damaged-input outcomes** and all **70 corresponding pixel outputs** matched. The 12 Rust tests passed in both debug and release, and Clippy passed with all targets and features. The `encode_rgb` API and output defaults used by Export stayed stable.
 - The RawSpeed gate passed **20/20 corpus DNG comparisons** at one and eight workers, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture**.
 
+## Standalone call sequencing, diagnostics and SSE2 continuation
+
+- `turbojpeg::Handle` persists all 26 numeric parameter values, validates their mode and version constraints, and reuses JPEG tables across packed calls. The installed DLL matched **7,396 state, operation and diagnostic observations** and **17 encoded or decoded outputs**. This includes both restart setters, repeated compression, persistent scaling and crop, scan-limit failure and recovery, error-string consumption, retained ICC metadata after tables-only input, and decoding an abbreviated image with retained tables. The suite also checks eight allocation sizes, including zero and capacity overflow.
+- The JPEG 8 diagnostic catalog covers **129 codes**. The shipped DLL matched **413 formatting and callback observations**, including integer and string parameters, unknown-code fallback, first-warning suppression, trace thresholds, resets, and a custom emit callback that selectively forwards to the configured output callback.
+- `TransformWorkspace` lets callers request geometry before coefficient reading, then adjust parameters, copy markers, and execute. The standalone driver calls the upstream helpers against the shipped DLL. It compared `jpeg_has_multiple_scans` after header input and `jpeg_input_complete` after coefficient input, workspace geometry, adjusted component sampling and quantizers, and **1,380 complete JPEGs**. **240 imperfect workspace requests** matched. A JPEG 8 scale probe on a 39?35 file produced a byte-identical 20?18 top-left crop at 1/2 and failed with `Bogus virtual array access` at 2/1.
+- The extra TurboJPEG planar matrix covers all 16 scale factors, odd and tiny dimensions, all nine subsampling modes, both output layouts, and sequential and progressive input. **3,864 rasters matched**. The probe records **744 differing outcomes** where requested padded plane extents exceed reconstructed block samples. For example, a 1?1 4:2:2 image at 1/8 scale has one reconstructed luma sample per row, while the DLL's planar copy requests two. Rust rejects this geometry.
+- Ported the 8-bit IFAST SSE2 forward and inverse DCT butterflies. The encoder reuses the SSE2 reciprocal quantization path when the divisors permit it. The decoder writes full IFAST blocks through the same strided interface as ISLOW. Both preserve the reference's signed high-word multiply and saturation rules. Export retains the `encode_rgb` API and its default ISLOW path.
+
+## Continuation regression and speed
+
+- The release encoder matched **3,457 JPEGs in each of default and forced SSE2 DLL dispatch**. The decoder matched **110 generated coefficient files**, **9,624 full-size rasters**, **6,804 RGB565 rasters**, and **104 damaged-input outcomes**, including all 70 rasters from the damaged-input set. The TurboJPEG transform oracle passed **1,100 results and 40 rejections** after the marker refactor. All 12 Rust tests passed in debug and release. Clippy passed with all targets and features.
+- RawSpeed matched **20/20 corpus DNG comparisons** across one and eight workers, **24 synthetic lossy DNGs**, and the **OpcodeList2 fixture**.
+- The final numbers are medians of three paired release runs of 100 iterations on the 1537?1025 quality-85 4:2:0 fixtures with default DLL dispatch. Each encoder comparison verified all **1,197,296 bytes**. A separate full-raster comparison verified all **4,726,275 samples** on the decode fixture.
+
+| Operation | Rust (ms) | DLL (ms) | Rust / DLL |
+| --- | ---: | ---: | ---: |
+| ISLOW encode | 8.951 | 5.892 | 1.52? |
+| ISLOW decode | 10.807 | 8.457 | 1.28? |
+
 ## Remaining gates
 
-- Implement custom source and destination manager lifecycles, including destination suspension during compression. Add full diagnostic callbacks and a complete diagnostic catalog. Finish the standalone decoder queries and finish-output sequencing.
-- Complete standalone transupp workspace and parameter interfaces and investigate coefficient-domain resize for the pinned ABI.
-- Add persistent TurboJPEG handle parameters and complete error behavior, tables-only TurboJPEG header input, and additional scaled planar edge cases. TurboJPEG allocation behavior and uncommon malformed or warning-producing transform inputs still need dedicated coverage.
-- Port the remaining x86-64 kernels and close the speed gates. The previous paired release medians were **9.052 vs 5.979 ms** for encoding and **10.826 vs 8.446 ms** for decoding. This continuation did not remeasure them.
+The [port checklist](../ports/libjpeg-turbo.md#port-completion-checklist) has **31 of 40** checked. The nine open gates are:
+
+- **Compressor lifecycle and scanline suspension.** `ScanlineEncoder` buffers the raster through finish. Returning the DLL's accepted-row count during suspension requires an incremental compressor with transactional MCU output and restart state.
+- **Destination managers.** `JpegDestination` retries writes from a completed JPEG. Custom init, refill and termination need to run inside the incremental codec to match header, entropy and finish boundaries.
+- **Source managers.** `StreamingDecoder` accepts caller-pushed bytes. It needs parser-driven init/refill/skip/term calls on a stable source and restart callbacks that retain their checkpoint on suspension.
+- **Decoder sequencing.** The standalone header and EOI queries are covered. The input controller needs a resumable next-SOS phase for `jpeg_finish_output`, `jpeg_finish_decompress` and the finer `jpeg_consume_input` return states.
+- **Diagnostics.** The catalog and callback policy match independently. The encoder and decoder still need to deliver trace events and error/warning hooks at each codec call site.
+- **Transupp.** Staged ordinary transforms, marker copying, and perfect checks matched. Drop still uses a combined convenience entry point. The pinned ABI's scale fields did not provide a reference resampler in the probe. The 1/2 operation retained a cropped coefficient grid and the 2/1 operation tried to access unavailable blocks.
+- **TurboJPEG handles.** The parameter store and tested packed paths match. The memory cap and no-reallocation policy still need codec support. Warning interruption during packed entropy decoding and the stateful planar, transform, and image-file entry points remain open.
+- **TurboJPEG planar decode.** The scaled block-bound discrepancy above prevents whole-buffer parity at the affected dimensions. Uncommon error and warning outcomes also remain open.
+- **Speed.** The release ISLOW path still trails the DLL. Stage profiling found entropy and scan setup dominated both Rust fixtures. The IFAST kernels address a separate dispatch path. The remaining x86-64 kernels and ISLOW throughput gap stay open.
 
 ## Reproduce
 
@@ -160,6 +186,7 @@ From the worktree root in PowerShell:
 $env:CARGO_BUILD_JOBS = '4'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 & ports/lx-jpeg/oracle/build.ps1
+& ports/lx-jpeg/oracle/build.ps1 -OutputSubdir oracle-steps
 cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml
 cargo clippy --offline --all-targets --manifest-path ports/lx-jpeg/Cargo.toml -- -D warnings
 cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml
@@ -185,6 +212,10 @@ cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.t
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --regions
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --drop
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbojpeg.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbojpeg.py --planar-edges
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbo_handle.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/diagnostics.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transupp_steps.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py --arithmetic
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py --lossless

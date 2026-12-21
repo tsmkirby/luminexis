@@ -87,7 +87,7 @@ impl Transform {
             method,
             integer,
             #[cfg(target_arch = "x86_64")]
-            simd: (method == DctMethod::Islow)
+            simd: (method != DctMethod::Float)
                 .then(|| sse2::Divisors::new(&integer))
                 .flatten(),
             #[cfg(target_arch = "x86_64")]
@@ -107,12 +107,14 @@ impl Transform {
     fn simd_block(&self, samples: &[u8], stride: usize, divisors: &sse2::Divisors) -> Block {
         #[cfg(feature = "stage-profile")]
         let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
-        if self.avx2 {
+        if self.method == DctMethod::Ifast {
+            sse2::block::<true>(samples, stride, divisors)
+        } else if self.avx2 {
             assert!(stride >= 8 && samples.len() >= 7 * stride + 8);
             // The transform checked AVX2 support and the slice contains eight full rows.
             unsafe { avx2::block(samples, stride, divisors) }
         } else {
-            sse2::block(samples, stride, divisors)
+            sse2::block::<false>(samples, stride, divisors)
         }
     }
 

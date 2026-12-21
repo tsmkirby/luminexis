@@ -510,6 +510,174 @@ fn insert_component(
     }
 }
 
+struct TransformPlan {
+    geometry: Geometry,
+    count: usize,
+    output_color: ColorSpace,
+}
+
+fn plan_transform(image: &CoefficientImage, options: &TransformOptions<'_>) -> Result<TransformPlan> {
+    let color = source_color(image);
+    let first = &image.components[0];
+    let output_color = if options.grayscale {
+        if !matches!(color, ColorSpace::Gray | ColorSpace::YCbCr)
+            || image.components.iter().any(|p| {
+                p.horizontal_sampling > first.horizontal_sampling
+                    || p.vertical_sampling > first.vertical_sampling
+            })
+        {
+            return Err(error(ErrorKind::UnsupportedColorConversion));
+        }
+        ColorSpace::Gray
+    } else {
+        color
+    };
+    let count = if output_color == ColorSpace::Gray {
+        1
+    } else {
+        image.components.len()
+    };
+    let geometry = Geometry::new(image, count, options)?;
+    Ok(TransformPlan { geometry, count, output_color })
+}
+
+fn transpose_quantization(quantization: &mut [Option<QuantizationTable>; 4]) {
+    for table in quantization.iter_mut().flatten() {
+        for y in 0..8 {
+            for x in 0..y {
+                table.swap(y * 8 + x, x * 8 + y);
+            }
+        }
+    }
+}
+
+/// A transupp workspace request made from the JPEG header, before reading coefficients.
+pub struct TransformWorkspace<'data, 'options> {
+    jpeg: &'data [u8],
+    options: TransformOptions<'options>,
+    plan: TransformPlan,
+    source_size: [u16; 2],
+}
+
+impl<'data, 'options> TransformWorkspace<'data, 'options> {
+    pub fn request(jpeg: &'data [u8], options: TransformOptions<'options>) -> Result<Self> {
+        let header = crate::decoder::read_header(jpeg)?;
+        let image = &header.image;
+        if image.lossless {
+            return Err(error(ErrorKind::UnsupportedProcess));
+        }
+        let plan = plan_transform(image, &options)?;
+        let [width, height] = plan.geometry.size;
+        validate_image(width, height, &EncodeOptions::default())?;
+        Ok(Self { jpeg, options, plan, source_size: [image.width, image.height] })
+    }
+
+    pub fn output_dimensions(&self) -> [u16; 2] {
+        self.plan.geometry.size.map(|size| size as u16)
+    }
+
+    pub fn imcu_dimensions(&self) -> [usize; 2] {
+        self.plan.geometry.mcu
+    }
+
+    pub fn imcu_offset(&self) -> [usize; 2] {
+        self.plan.geometry.offset
+    }
+
+    pub fn source_dimensions(&self) -> [u16; 2] {
+        self.source_size
+    }
+
+    /// Reads coefficients with the workspace's limits and optional edge padding.
+    pub fn read_coefficients(self) -> Result<TransformCoefficients<'data, 'options>> {
+        let source = read_transcode_source(self.jpeg, self.options.max_blocks, self.options.crop.is_some())?;
+        Ok(TransformCoefficients { workspace: self, source })
+    }
+}
+
+/// Coefficients obtained after accepting a transupp workspace request.
+pub struct TransformCoefficients<'data, 'options> {
+    workspace: TransformWorkspace<'data, 'options>,
+    source: TranscodeSource<'data>,
+}
+
+impl<'data, 'options> TransformCoefficients<'data, 'options> {
+    pub fn coefficients(&self) -> &CoefficientImage {
+        &self.source.image
+    }
+
+    /// Computes the destination dimensions, sampling factors and quantizers.
+    pub fn adjust_parameters(self) -> Result<AdjustedTransform<'data, 'options>> {
+        validate_quantization_slots(&self.source)?;
+        let TransformPlan { geometry, output_color, count } = &self.workspace.plan;
+        let [width, height] = self.workspace.output_dimensions();
+        let mut quantization = self.source.quantization;
+        if geometry.transpose {
+            transpose_quantization(&mut quantization);
+        }
+        let components = self.source.image.components.iter().zip(&self.source.quantization_ids)
+            .take(*count).map(|(plane, &slot)| super::coefficients::CriticalComponent {
+                id: if self.workspace.options.grayscale { 1 } else { plane.id },
+                sampling: if *count == 1 { [1, 1] } else {
+                    axes([plane.horizontal_sampling, plane.vertical_sampling], geometry.transpose)
+                },
+                quantization_slot: slot as u8,
+            }).collect();
+        let parameters = super::coefficients::CriticalParameters {
+            width, height, precision: self.source.image.precision, color: *output_color,
+            components, quantization, jfif: self.source.jfif,
+        };
+        Ok(AdjustedTransform { coefficients: self, parameters })
+    }
+}
+
+/// A transform whose destination parameters have been adjusted.
+pub struct AdjustedTransform<'data, 'options> {
+    coefficients: TransformCoefficients<'data, 'options>,
+    parameters: super::coefficients::CriticalParameters,
+}
+
+impl<'data, 'options> AdjustedTransform<'data, 'options> {
+    pub fn parameters(&self) -> &super::coefficients::CriticalParameters {
+        &self.parameters
+    }
+
+    /// Applies the marker copy policy, automatic-header suppression and EXIF update.
+    pub fn copy_markers(self) -> TransformWithMarkers<'data, 'options> {
+        let workspace = &self.coefficients.workspace;
+        let source = &self.coefficients.source;
+        let markers = prepare_markers(
+            source,
+            &workspace.options,
+            workspace.plan.output_color,
+            workspace.output_dimensions(),
+            None,
+        );
+        TransformWithMarkers { adjusted: self, markers }
+    }
+}
+
+/// An adjusted transform with its marker copying decisions applied.
+pub struct TransformWithMarkers<'data, 'options> {
+    adjusted: AdjustedTransform<'data, 'options>,
+    markers: CopiedMarkers<'data>,
+}
+
+impl TransformWithMarkers<'_, '_> {
+    /// The copied APP and COM markers in output order.
+    pub fn markers(&self) -> impl Iterator<Item = crate::Marker<'_>> {
+        self.markers.iter()
+    }
+
+    /// Executes the coefficient rearrangement and writes the configured JPEG.
+    pub fn execute(self) -> Result<Vec<u8>> {
+        let TransformCoefficients { workspace, mut source } = self.adjusted.coefficients;
+        transcode_planned(
+            &mut source, &workspace.options, None, None, workspace.plan, Some(self.markers),
+        )
+    }
+}
+
 /// Transcode a DCT JPEG by rearranging its existing quantized coefficients.
 /// The crop is applied in destination coordinates. Output defaults to
 /// sequential Huffman with jpegtran's default comment copying policy.
@@ -559,31 +727,87 @@ pub(crate) fn transcode_source(
     source: &mut TranscodeSource<'_>,
     options: &TransformOptions<'_>,
     insert: Option<(&TranscodeSource<'_>, [(u32, bool); 2])>,
+    output: Option<TranscodeOutput<'_>>,
+) -> Result<Vec<u8>> {
+    let plan = plan_transform(&source.image, options)?;
+    transcode_planned(source, options, insert, output, plan, None)
+}
+
+struct CopiedMarkers<'a> {
+    items: Vec<crate::Marker<'a>>,
+    exif: Vec<u8>,
+    jfif: Option<super::JfifHeader>,
+    adobe: bool,
+}
+
+impl CopiedMarkers<'_> {
+    fn iter(&self) -> impl Iterator<Item = crate::Marker<'_>> {
+        self.items.iter().copied().enumerate().map(|(index, mut marker)| {
+            if index == 0 && !self.exif.is_empty() {
+                marker.payload = &self.exif;
+            }
+            marker
+        })
+    }
+}
+
+fn prepare_markers<'a>(
+    source: &TranscodeSource<'a>,
+    options: &TransformOptions<'_>,
+    output_color: ColorSpace,
+    dimensions: [u16; 2],
+    external_exif: Option<Option<&'a mut [u8]>>,
+) -> CopiedMarkers<'a> {
+    let image = &source.image;
+    let adobe = matches!(
+        output_color,
+        ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck
+    );
+    let mut jfif = matches!(output_color, ColorSpace::Gray | ColorSpace::YCbCr);
+    let mut markers: Vec<_> = source
+        .markers
+        .iter()
+        .copied()
+        .filter(|marker| {
+            options.copy_markers.selects(marker.code)
+                && (options.icc_profile.is_empty() || marker.code != 0xe2)
+        })
+        .collect();
+    let mut exif = Vec::new();
+    if let Some(state) = external_exif {
+        if let Some(state) = state {
+            jfif = false;
+            if dimensions != [image.width, image.height] {
+                adjust_exif(&mut state[6..], dimensions);
+            }
+            if let Some(marker) = markers.first_mut().filter(|m| is_exif(m)) {
+                marker.payload = state;
+            }
+        }
+    } else if let Some(marker) = markers.first().filter(|m| is_exif(m)) {
+        jfif = false;
+        if dimensions != [image.width, image.height] {
+            exif.extend_from_slice(marker.payload);
+            adjust_exif(&mut exif[6..], dimensions);
+        }
+    }
+    markers.retain(|marker| {
+        !(jfif && marker.code == 0xe0 && marker.payload.starts_with(b"JFIF\0")
+            || adobe && marker.code == 0xee && marker.payload.starts_with(b"Adobe"))
+    });
+    CopiedMarkers { items: markers, exif, jfif: jfif.then_some(source.jfif), adobe }
+}
+
+fn transcode_planned(
+    source: &mut TranscodeSource<'_>,
+    options: &TransformOptions<'_>,
+    insert: Option<(&TranscodeSource<'_>, [(u32, bool); 2])>,
     mut output: Option<TranscodeOutput<'_>>,
+    TransformPlan { geometry, count, output_color }: TransformPlan,
+    markers: Option<CopiedMarkers<'_>>,
 ) -> Result<Vec<u8>> {
     let image = &source.image;
     let mut quantization = source.quantization;
-    let color = source_color(image);
-    let first = &image.components[0];
-    let output_color = if options.grayscale {
-        if !matches!(color, ColorSpace::Gray | ColorSpace::YCbCr)
-            || image.components.iter().any(|p| {
-                p.horizontal_sampling > first.horizontal_sampling
-                    || p.vertical_sampling > first.vertical_sampling
-            })
-        {
-            return Err(error(ErrorKind::UnsupportedColorConversion));
-        }
-        ColorSpace::Gray
-    } else {
-        color
-    };
-    let count = if output_color == ColorSpace::Gray {
-        1
-    } else {
-        image.components.len()
-    };
-    let geometry = Geometry::new(image, count, options)?;
     let insert = if let Some((insert, offset)) = insert {
         let placement = Placement::new(&geometry, image, &insert.image, count, offset)?;
         (!placement.size.contains(&0)).then_some((insert, placement))
@@ -602,47 +826,14 @@ pub(crate) fn transcode_source(
 
     validate_quantization_slots(source)?;
 
-    let adobe = matches!(
-        output_color,
-        ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck
-    );
-    let mut jfif = matches!(output_color, ColorSpace::Gray | ColorSpace::YCbCr);
-    let mut markers: Vec<_> = source
-        .markers
-        .iter()
-        .copied()
-        .filter(|marker| {
-            options.copy_markers.selects(marker.code)
-                && (options.icc_profile.is_empty() || marker.code != 0xe2)
-        })
-        .collect();
-    let dimensions = [width as u16, height as u16];
-    let mut exif = Vec::new();
-    if let Some(output) = &mut output {
-        if let Some(state) = output.exif.take() {
-            jfif = false;
-            if dimensions != [image.width, image.height] {
-                adjust_exif(&mut state[6..], dimensions);
-            }
-            if let Some(marker) = markers.first_mut().filter(|m| is_exif(m)) {
-                marker.payload = state;
-            }
-        }
-    } else if let Some(marker) = markers.first_mut().filter(|m| is_exif(m)) {
-        jfif = false;
-        if dimensions != [image.width, image.height] {
-            exif.extend_from_slice(marker.payload);
-            adjust_exif(&mut exif[6..], dimensions);
-            marker.payload = &exif;
-        }
-    }
-    markers.retain(|marker| {
-        !(jfif && marker.code == 0xe0 && marker.payload.starts_with(b"JFIF\0")
-            || adobe && marker.code == 0xee && marker.payload.starts_with(b"Adobe"))
-    });
+    let copied = markers.unwrap_or_else(|| prepare_markers(
+        source, options, output_color, [width as u16, height as u16],
+        output.as_mut().map(|output| output.exif.take()),
+    ));
+    let markers: Vec<_> = copied.iter().collect();
     let encode = EncodeOptions {
-        jfif: Some(jfif.then_some(source.jfif)),
-        adobe: Some(adobe),
+        jfif: Some(copied.jfif),
+        adobe: Some(copied.adobe),
         markers: &markers,
         progression: options.progression,
         optimize_huffman: options.optimize_huffman,
@@ -739,13 +930,7 @@ pub(crate) fn transcode_source(
         components.push(component);
     }
     if geometry.transpose {
-        for table in quantization.iter_mut().flatten() {
-            for y in 0..8 {
-                for x in 0..y {
-                    table.swap(y * 8 + x, x * 8 + y);
-                }
-            }
-        }
+        transpose_quantization(&mut quantization);
     }
 
     if let Some(output) = &mut output {

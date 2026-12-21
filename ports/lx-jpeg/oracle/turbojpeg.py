@@ -1,4 +1,5 @@
 """Compare Rust TurboJPEG helpers and packed compression with the installed DLL."""
+import argparse
 import ctypes as c
 import hashlib
 from itertools import product
@@ -276,7 +277,7 @@ def planar_compression(dll):
 
 
 
-def planar_decompression(dll):
+def planar_decompression(dll, edges=False):
     class Factor(c.Structure):
         _fields_ = [("num", c.c_int), ("den", c.c_int)]
 
@@ -292,11 +293,15 @@ def planar_decompression(dll):
     separate = signature(dll, "tj3DecompressToYUVPlanes8", c.c_int, c.c_void_p, c.c_void_p,
                          c.c_size_t, c.POINTER(c.c_void_p), c.POINTER(c.c_int))
     count = 0
+    outside_blocks = 0
     output = WORK / "turbojpeg" / "decompressed.yuv"
     sampling = (11, 21, 22, 0, 12, 41, 14, 42, 24)
+    sizes = ((1, 1), (7, 9), (16, 15), (33, 17)) if edges else ((41, 35), (64, 64))
+    scales = ((2, 1), (15, 8), (7, 4), (13, 8), (3, 2), (11, 8), (5, 4), (9, 8),
+              (1, 1), (7, 8), (3, 4), (5, 8), (1, 2), (3, 8), (1, 4), (1, 8)) if edges else (
+                  (1, 1), (1, 2), (13, 8))
     for sub, (width, height), (num, den), alignment, layout, progressive in product(
-        range(9), ((41, 35), (64, 64)), ((1, 1), (1, 2), (13, 8)),
-        (1, 8), ("contiguous", "planes"), (0, 1)
+        range(9), sizes, scales, (1, 8), ("contiguous", "planes"), (0, 1)
     ):
         path = fixture(f"tj-yuv-{sub}-{width}-{height}-{progressive}", width=width, height=height,
                        sampling=sampling[sub], input_color=1 if sub == 3 else 2,
@@ -307,8 +312,15 @@ def planar_decompression(dll):
         strides = (c.c_int * 3)()
         offsets = [0, 0, 0]
         span = 0
+        beyond_blocks = False
+        max_h, max_v = divmod(sampling[sub] or 11, 10)
+        block = 8 * num // den
         for i in range(1 if sub == 3 else 3):
             cw, ch = pw(i, w, sub), ph(i, h, sub)
+            h_samp, v_samp = (max_h, max_v) if i == 0 else (1, 1)
+            blocks_w = (width * h_samp + 8 * max_h - 1) // (8 * max_h)
+            blocks_h = (height * v_samp + 8 * max_v - 1) // (8 * max_v)
+            beyond_blocks |= cw > blocks_w * block or ch > blocks_h * block
             strides[i] = (cw + alignment - 1) // alignment * alignment if layout == "contiguous" else cw + alignment + i
             offsets[i] = span
             span += strides[i] * ch
@@ -327,6 +339,13 @@ def planar_decompression(dll):
             assert result == 0, (sub, width, height, num, den, alignment, layout, progressive, get_error(handle))
         finally:
             destroy(handle)
+        if edges and beyond_blocks:
+            # The DLL requests padding past a component's reconstructed blocks
+            # here. The safe Rust API currently rejects this geometry.
+            rejection = invoke(RUST, "yuv-decompress", path, output, alignment, num, den, layout, check=False)
+            assert rejection.returncode != 0 and b"UnsupportedSampling" in rejection.stderr, rejection
+            outside_blocks += 1
+            continue
         invoke(RUST, "yuv-decompress", path, output, alignment, num, den, layout)
         actual = output.read_bytes()
         expected = bytes(storage)
@@ -337,6 +356,8 @@ def planar_decompression(dll):
                                   actual[first:first + 16].hex(), expected[first:first + 16].hex()))
         count += 1
     print(f"TurboJPEG planar decompression: {count} byte-identical rasters")
+    if edges:
+        print(f"TurboJPEG planar scaled padding beyond component block bounds: {outside_blocks} differing outcomes")
 
 
 
@@ -414,7 +435,13 @@ def planar_conversion(dll):
 
 if __name__ == "__main__":
     assert hashlib.sha256(DLL.read_bytes()).hexdigest() == SHA256
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--planar-edges", action="store_true")
+    args = parser.parse_args()
     oracle = c.CDLL(str(DLL))
+    if args.planar_edges:
+        planar_decompression(oracle, edges=True)
+        raise SystemExit
     geometry(oracle)
     compression(oracle)
     decompression(oracle)

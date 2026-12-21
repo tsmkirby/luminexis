@@ -137,6 +137,11 @@ impl StreamingDecoder {
         result
     }
 
+    /// Whether the input controller has reached the image's EOI.
+    pub fn input_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
     pub fn coefficients(&self) -> Option<&CoefficientImage> {
         (self.failure.is_none() && !self.state.in_progress())
             .then(|| self.state.current_image())?

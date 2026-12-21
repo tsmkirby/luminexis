@@ -1,12 +1,13 @@
 param(
     [string]$Dll = 'C:/Dev/LUMINEXIS/luminexis/runtime/darktable/bin/libjpeg-8.dll',
     [string]$Toolchain = 'C:/msys64/ucrt64',
-    [string]$Source = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1'
+    [string]$Source = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$OutputSubdir = 'oracle'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$out = New-Item -ItemType Directory -Force (Join-Path $root 'target/oracle')
+$out = New-Item -ItemType Directory -Force (Join-Path $root "target/$OutputSubdir")
 $tempDir = New-Item -ItemType Directory -Force (Join-Path $out.FullName 'temp')
 $version = '3.2.1'
 $config = (Get-Content "$Source/src/jconfigint.h.in" -Raw).
@@ -36,6 +37,10 @@ try {
         "$Source/src/transupp.c" "$Toolchain/lib/libjpeg.dll.a" `
         -o (Join-Path $out.FullName 'jpegtran_oracle.exe')
     if ($LASTEXITCODE) { throw "jpegtran GCC exited with code $LASTEXITCODE" }
+    & "$Toolchain/bin/gcc.exe" -O2 "-I$Toolchain/include" "-I$($out.FullName)" "-I$Source/src" `
+        "$PSScriptRoot/transupp_steps.c" "$Source/src/transupp.c" "$Toolchain/lib/libjpeg.dll.a" `
+        -o (Join-Path $out.FullName 'transupp_steps.exe')
+    if ($LASTEXITCODE) { throw "transupp steps GCC exited with code $LASTEXITCODE" }
 } finally {
     $env:Path = $oldPath
     foreach ($name in 'TMP', 'TEMP', 'TMPDIR') {

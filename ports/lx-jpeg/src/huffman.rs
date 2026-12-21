@@ -4,6 +4,7 @@
 use crate::marker::{Input, ZIGZAG};
 use crate::{Block, ErrorKind, Result, WarningKind};
 
+#[derive(Clone)]
 pub(crate) struct Table {
     // The JPEG canonical code space reserves the all-ones code.
     ranges: [(i32, i32); 16],

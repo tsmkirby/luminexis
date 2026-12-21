@@ -5,6 +5,11 @@ use crate::{
     Marker, RestartAction, RestartMismatch, SavedMarker, Warning,
 };
 
+/// Reads through the first SOS and reports whether libjpeg expects multiple scans.
+pub fn has_multiple_scans(data: &[u8]) -> Result<bool> {
+    Ok(crate::decoder::read_header(data)?.multiple_scans)
+}
+
 /// A buffered decoder over a complete input slice. The caller advances by
 /// complete scans and can render the current coefficient state at any point.
 pub struct BufferedDecoder<'a> {
@@ -67,6 +72,11 @@ impl<'a> BufferedDecoder<'a> {
     }
 
     /// The accumulated DCT coefficients as of the current scan.
+    /// Whether the input controller has reached the image's EOI.
+    pub fn input_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
     pub fn coefficients(&self) -> Option<&CoefficientImage> {
         if self.failed.is_some() {
             return None;

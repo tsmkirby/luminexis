@@ -162,12 +162,12 @@ impl Inverse {
         output: &mut [u16],
         stride: usize,
     ) -> bool {
-        if let (true, Table::Slow(table)) = (self.x86, &self.table) {
-            self.islow_simd(block, table, output, stride);
-            true
-        } else {
-            false
+        match (self.x86, &self.table) {
+            (true, Table::Slow(table)) => self.islow_simd(block, table, output, stride),
+            (true, Table::Fast(table)) => sse2::ifast(block, table, self.precision.scale, output, stride),
+            _ => return false,
         }
+        true
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -202,7 +202,16 @@ impl Inverse {
             }
             (Table::Slow(table), false, _) => islow::<false>(block, table, self.precision),
             (Table::Fast(table), true, _) => {
-                aan::fast::<true, true>(block, table, self.precision.scale)
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut output = [[0; 8]; 8];
+                    sse2::ifast(block, table, self.precision.scale, output.as_flattened_mut(), 8);
+                    output
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    aan::fast::<true, true>(block, table, self.precision.scale)
+                }
             }
             (Table::Fast(table), false, 8) => {
                 aan::fast::<true, false>(block, table, self.precision.scale)

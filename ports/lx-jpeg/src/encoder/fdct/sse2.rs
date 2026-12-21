@@ -24,7 +24,7 @@ impl Divisors {
     }
 }
 
-pub(super) fn block(samples: &[u8], stride: usize, divisors: &Divisors) -> Block {
+pub(super) fn block<const FAST: bool>(samples: &[u8], stride: usize, divisors: &Divisors) -> Block {
     assert!(stride >= 8 && samples.len() >= 7 * stride + 8);
     // SSE2 is available on x86-64. Each unaligned load and store is contained
     // within a complete row of its array.
@@ -35,7 +35,11 @@ pub(super) fn block(samples: &[u8], stride: usize, divisors: &Divisors) -> Block
             let bytes = _mm_loadl_epi64(samples.as_ptr().add(i * stride).cast());
             _mm_sub_epi16(_mm_unpacklo_epi8(bytes, zero), center)
         });
-        let rows = butterfly::<false>(transpose(butterfly::<true>(transpose(rows))));
+        let rows = if FAST {
+            ifast_1d(transpose(ifast_1d(transpose(rows))))
+        } else {
+            butterfly::<false>(transpose(butterfly::<true>(transpose(rows))))
+        };
         let mut output = [0; 64];
         for (i, values) in rows.into_iter().enumerate() {
             let index = i * 8;
@@ -161,5 +165,51 @@ fn descale<const ROW: bool>(a: [__m128i; 2], b: [__m128i; 2]) -> __m128i {
         } else {
             _mm_packs_epi32(_mm_srai_epi32::<15>(sum(0)), _mm_srai_epi32::<15>(sum(1)))
         }
+    }
+}
+
+// From jfdctfst-sse2.asm. The two-bit pre-shift and signed high-word
+// product reproduce its truncation for negative rotator terms.
+#[inline]
+fn ifast_1d([a, b, c, d, e, f, g, h]: [__m128i; 8]) -> [__m128i; 8] {
+    // SAFETY: SSE2 is required by x86-64.
+    unsafe {
+        let add = |a, b| _mm_add_epi16(a, b);
+        let sub = |a, b| _mm_sub_epi16(a, b);
+        let mul =
+            |a, factor: i16| _mm_mulhi_epi16(_mm_slli_epi16::<2>(a), _mm_set1_epi16(factor << 6));
+        let s0 = add(a, h);
+        let s1 = add(b, g);
+        let s2 = add(c, f);
+        let s3 = add(d, e);
+        let d0 = sub(a, h);
+        let d1 = sub(b, g);
+        let d2 = sub(c, f);
+        let d3 = sub(d, e);
+
+        let sum0 = add(s0, s3);
+        let sum1 = add(s1, s2);
+        let diff0 = sub(s0, s3);
+        let diff1 = sub(s1, s2);
+        let z1 = mul(add(diff0, diff1), 181);
+        let odd0 = add(d3, d2);
+        let odd2 = add(d1, d0);
+        let z5 = mul(sub(odd0, odd2), 98);
+        let z2 = add(mul(odd0, 139), z5);
+        let z4 = add(mul(odd2, 334), z5);
+        let z3 = mul(add(d2, d1), 181);
+        let z11 = add(d0, z3);
+        let z13 = sub(d0, z3);
+
+        [
+            add(sum0, sum1),
+            add(z11, z4),
+            add(diff0, z1),
+            sub(z13, z2),
+            sub(sum0, sum1),
+            add(z13, z2),
+            sub(diff0, z1),
+            sub(z11, z4),
+        ]
     }
 }

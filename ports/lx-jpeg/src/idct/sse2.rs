@@ -200,3 +200,86 @@ pub(super) fn islow(
         }
     }
 }
+
+// SSE2 IFAST uses wrapping word butterflies and signed high-word products.
+#[inline]
+fn ifast_1d([a, b, c, d, e, f, g, h]: [__m128i; 8]) -> [__m128i; 8] {
+    // SAFETY: SSE2 is required by the x86-64 target.
+    unsafe {
+        let add = |a, b| _mm_add_epi16(a, b);
+        let sub = |a, b| _mm_sub_epi16(a, b);
+        let mul =
+            |a, factor: i16| _mm_mulhi_epi16(_mm_slli_epi16::<2>(a), _mm_set1_epi16(factor << 6));
+        let even_sum = add(a, e);
+        let even_diff = sub(a, e);
+        let even_ac = add(c, g);
+        let even_rot = sub(mul(sub(c, g), 362), even_ac);
+        let even0 = add(even_sum, even_ac);
+        let even1 = add(even_diff, even_rot);
+        let even2 = sub(even_diff, even_rot);
+        let even3 = sub(even_sum, even_ac);
+
+        let z13 = add(f, d);
+        let z10 = sub(f, d);
+        let z11 = add(b, h);
+        let z12 = sub(b, h);
+        let odd7 = add(z11, z13);
+        let odd11 = mul(sub(z11, z13), 362);
+        let z5 = mul(add(z10, z12), 473);
+        let odd10 = sub(mul(z12, 277), z5);
+        let odd12 = add(sub(mul(z10, -413), z10), z5);
+        let odd6 = sub(odd12, odd7);
+        let odd5 = sub(odd11, odd6);
+        let odd4 = add(odd10, odd5);
+
+        [
+            add(even0, odd7),
+            add(even1, odd6),
+            add(even2, odd5),
+            sub(even3, odd4),
+            add(even3, odd4),
+            sub(even2, odd5),
+            sub(even1, odd6),
+            sub(even0, odd7),
+        ]
+    }
+}
+
+pub(super) fn ifast(
+    block: &Block,
+    table: &[i32; 64],
+    scale: i32,
+    output: &mut [u16],
+    stride: usize,
+) {
+    assert!(stride >= 8 && output.len() >= 7 * stride + 8);
+    // SAFETY: SSE2 is required by x86-64. Each load reads within a row of its
+    // array and the asserted bounds cover all output stores.
+    unsafe {
+        let rows = std::array::from_fn(|row| {
+            let offset = row * 8;
+            let coefficients = _mm_loadu_si128(block.as_ptr().add(offset).cast());
+            let table = table.as_ptr().add(offset);
+            let multipliers = _mm_packs_epi32(
+                _mm_loadu_si128(table.cast()),
+                _mm_loadu_si128(table.add(4).cast()),
+            );
+            let input = _mm_mullo_epi16(coefficients, multipliers);
+            if scale == 1 {
+                input
+            } else {
+                _mm_mullo_epi16(input, _mm_set1_epi16(scale as i16))
+            }
+        });
+        let rows = transpose(ifast_1d(transpose(ifast_1d(rows))));
+        let center = _mm_set1_epi16(128);
+        for (row, vector) in rows.into_iter().enumerate() {
+            let samples = _mm_add_epi16(_mm_srai_epi16::<5>(vector), center);
+            let samples = _mm_max_epi16(
+                _mm_setzero_si128(),
+                _mm_min_epi16(samples, _mm_set1_epi16(255)),
+            );
+            _mm_storeu_si128(output.as_mut_ptr().add(row * stride).cast(), samples);
+        }
+    }
+}
