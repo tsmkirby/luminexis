@@ -3,10 +3,10 @@ use lx_libraw::output::{
     ImageKind, OutputOptions,
 };
 use lx_libraw::processing::{
-    ahd_bayer, bilinear_bayer, convert_to_rgb, dcb_bayer, dcb_bayer_enhanced, fuji_rotate,
-    green_matching, median_filter, ppg_bayer, pre_interpolate_bayer, process_highlights,
-    scale_colors_samples, stretch, vng_bayer, wavelet_denoise, BayerCfa, BayerPreparation,
-    WaveletLevels,
+    aahd_bayer, ahd_bayer, bilinear_bayer, convert_to_rgb, dcb_bayer, dcb_bayer_enhanced,
+    dht_bayer, fuji_rotate, green_matching, median_filter, ppg_bayer, pre_interpolate_bayer,
+    process_highlights, scale_colors_samples, stretch, vng_bayer, wavelet_denoise, BayerCfa,
+    BayerPreparation, WaveletLevels,
 };
 use lx_libraw::raw2image::Image;
 use std::io::{BufWriter, Write};
@@ -63,6 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             1000 + 80 * c as u16 + value % 59
                         }
+                    } else if matches!(test, 76 | 77 | 80 | 81) {
+                        if i % 199 == 0 {
+                            value
+                        } else {
+                            64 + c as u16 * 7 + value % 31
+                        }
                     } else if i % 199 == 0 && test >= 12 {
                         0
                     } else {
@@ -80,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         colors: 3,
     };
-    if matches!(test, 50..=52 | 73) {
+    if matches!(test, 50..=52 | 73..=81) {
         for (i, pixel) in image.pixels.iter_mut().enumerate() {
             let shift = (((i / width) & 7) * 2 + ((i % width) & 1)) * 2;
             let measured = pixel[((cfa.filters >> shift) & 3) as usize];
@@ -197,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             wavelet_levels = Some(levels);
         }
-        46..=48 | 50..=52 | 73 => {
+        46..=48 | 50..=52 | 73..=81 => {
             mix_green = pre_interpolate_bayer(
                 &mut image,
                 &mut cfa,
@@ -209,21 +215,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     four_color_rgb: false,
                 },
             )?;
-            if test == 73 {
+            let matrix = [
+                [1.37, -0.235, -0.107, 0.13],
+                [-0.11, 1.67, -0.43, -0.02],
+                [0.105, -0.52, 1.28, 0.095],
+            ];
+            if test >= 78 {
+                aahd_bayer(&mut image, cfa, matrix)?;
+            } else if test >= 74 {
+                dht_bayer(&mut image, cfa)?;
+            } else if test == 73 {
                 dcb_bayer_enhanced(&mut image, cfa, 2)?;
             } else if test >= 50 {
                 dcb_bayer(&mut image, cfa, (test - 50) as usize)?;
             } else {
-                ahd_bayer(
-                    &mut image,
-                    cfa,
-                    [
-                        [1.37, -0.235, -0.107, 0.13],
-                        [-0.11, 1.67, -0.43, -0.02],
-                        [0.105, -0.52, 1.28, 0.095],
-                    ],
-                    workers,
-                )?;
+                ahd_bayer(&mut image, cfa, matrix, workers)?;
             }
         }
         _ => return Err("invalid case".into()),

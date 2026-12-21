@@ -8,8 +8,9 @@ use super::tables::{CALIBRATIONS, MODEL_IDS, SENSOR_GEOMETRY};
 use super::{read_metadata, Metadata, TiffDirectory};
 use crate::decoders::cr3::{Media, Mosaic};
 use crate::processing::{
-    ahd_bayer, convert_to_rgb_with_workers, dcb_bayer, dcb_bayer_enhanced, mix_green,
-    pre_interpolate_bayer, scale_without_black, stretch, BayerCfa, BayerPreparation, RgbHistogram,
+    aahd_bayer, ahd_bayer, convert_to_rgb_with_workers, dcb_bayer, dcb_bayer_enhanced,
+    default_scale_gains, dht_bayer, mix_green, pre_interpolate_bayer, scale_without_black, stretch,
+    BayerCfa, BayerPreparation, RgbHistogram,
 };
 use crate::raw2image::{self, BayerGeometry, Image};
 use crate::{open_crx_media, Error};
@@ -580,17 +581,17 @@ impl UnpackedCr3<'_> {
         &self,
         workers: usize,
     ) -> Result<(Image, RgbHistogram), Error> {
-        self.process_pixels(true, false, None, workers)
+        self.process_pixels(true, false, Demosaic::Ahd, workers)
     }
 
     /// Process full-size camera-space pixels using AHD with auto scale disabled.
     pub fn process_ahd_camera_space(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
-        self.process_pixels(false, false, None, workers)
+        self.process_pixels(false, false, Demosaic::Ahd, workers)
     }
 
     /// Run the default CR3 pixel processing path through linear sRGB and its histogram.
     pub fn process_srgb(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
-        self.process_pixels(false, true, None, workers)
+        self.process_pixels(false, true, Demosaic::Ahd, workers)
     }
 
     /// Process full-size linear sRGB using DCB (quality 4).
@@ -600,14 +601,32 @@ impl UnpackedCr3<'_> {
         enhance: bool,
         workers: usize,
     ) -> Result<(Image, RgbHistogram), Error> {
-        self.process_pixels(false, true, Some((iterations, enhance)), workers)
+        self.process_pixels(
+            false,
+            true,
+            Demosaic::Dcb {
+                iterations,
+                enhance,
+            },
+            workers,
+        )
+    }
+
+    /// Process full-size linear sRGB using DHT (quality 11).
+    pub fn process_srgb_dht(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
+        self.process_pixels(false, true, Demosaic::Dht, workers)
+    }
+
+    /// Process full-size linear sRGB using AAHD (quality 12).
+    pub fn process_srgb_aahd(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
+        self.process_pixels(false, true, Demosaic::Aahd, workers)
     }
 
     fn process_pixels(
         &self,
         half_size: bool,
         srgb: bool,
-        dcb: Option<(usize, bool)>,
+        demosaic: Demosaic,
         workers: usize,
     ) -> Result<(Image, RgbHistogram), Error> {
         if self.idata.colors != 3 {
@@ -645,22 +664,7 @@ impl UnpackedCr3<'_> {
             if measured < maximum && measured as f32 > maximum as f32 * 0.75 {
                 maximum = measured;
             }
-            let mut gains = self.color.pre_mul;
-            if gains[1] == 0. {
-                gains[1] = 1.;
-            }
-            if gains[3] == 0. {
-                gains[3] = gains[1];
-            }
-            let min = gains.into_iter().fold(f32::INFINITY, f32::min);
-            gains = if f64::from(min) > 0.00001 && maximum > 0 {
-                // The archive forms two reciprocals, then scales the normalized gains.
-                let normalize = 1. / min;
-                let white = (1. / maximum as f32) * 65535.;
-                gains.map(|gain| (gain * normalize) * white)
-            } else {
-                [1.; 4]
-            };
+            let gains = default_scale_gains(self.color.pre_mul, maximum);
             scale_without_black(&mut image.pixels, gains, workers);
         }
         let mut cfa = BayerCfa {
@@ -679,10 +683,18 @@ impl UnpackedCr3<'_> {
             },
         )?;
         if !half_size {
-            match dcb {
-                Some((iterations, true)) => dcb_bayer_enhanced(&mut image, cfa, iterations)?,
-                Some((iterations, false)) => dcb_bayer(&mut image, cfa, iterations)?,
-                None => ahd_bayer(&mut image, cfa, self.color.rgb_cam, workers)?,
+            match demosaic {
+                Demosaic::Ahd => ahd_bayer(&mut image, cfa, self.color.rgb_cam, workers)?,
+                Demosaic::Dcb {
+                    iterations,
+                    enhance: true,
+                } => dcb_bayer_enhanced(&mut image, cfa, iterations)?,
+                Demosaic::Dcb {
+                    iterations,
+                    enhance: false,
+                } => dcb_bayer(&mut image, cfa, iterations)?,
+                Demosaic::Dht => dht_bayer(&mut image, cfa)?,
+                Demosaic::Aahd => aahd_bayer(&mut image, cfa, self.color.rgb_cam)?,
             }
         }
         if mixed {
@@ -702,4 +714,11 @@ impl UnpackedCr3<'_> {
         }
         Ok((image, histogram))
     }
+}
+
+enum Demosaic {
+    Ahd,
+    Dcb { iterations: usize, enhance: bool },
+    Dht,
+    Aahd,
 }

@@ -51,6 +51,10 @@ pub struct TiffTag<'a> {
 }
 
 impl<'a> TiffTag<'a> {
+    pub(crate) fn order(self) -> Order {
+        self.order
+    }
+
     pub(crate) fn unsigned(self, index: usize) -> Option<usize> {
         self.unsigned_short(index)
             .map(usize::from)

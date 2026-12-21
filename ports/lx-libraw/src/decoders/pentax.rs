@@ -280,7 +280,23 @@ pub struct PentaxMakerNotes {
     pub camera_temperature: f32,
     pub current_aperture: f32,
     pub current_focal_length: f32,
+    pub secondary_focus_mode: u16,
+    pub secondary_af_point: u16,
+    pub af_point_mode: u8,
+    pub multi_exposure: u8,
+    pub af_info: Vec<PentaxAfInfo>,
+    pub white_balance: [[i32; 4]; 256],
+    pub white_balance_temperatures: [[f32; 5]; 64],
 }
+
+#[derive(Debug)]
+pub struct PentaxAfInfo {
+    pub tag: u16,
+    pub little_endian: bool,
+    pub bytes: Vec<u8>,
+}
+
+const WB_PRESETS: [usize; 9] = [1, 11, 10, 3, 12, 13, 14, 4, 16];
 
 impl PentaxMakerNotes {
     pub fn read(data: &[u8]) -> Result<Self, Error> {
@@ -307,6 +323,13 @@ impl PentaxMakerNotes {
             camera_temperature: -1000.,
             current_aperture: 0.,
             current_focal_length: 0.,
+            secondary_focus_mode: u16::MAX,
+            secondary_af_point: u16::MAX,
+            af_point_mode: u8::MAX,
+            multi_exposure: 0,
+            af_info: Vec::new(),
+            white_balance: [[0; 4]; 256],
+            white_balance_temperatures: [[0.; 5]; 64],
         };
         if make.starts_with(b"SAMSUNG") && tag(&root, 50706).is_none() {
             // Samsung's non-DNG dispatch populates its own maker-note record.
@@ -363,13 +386,80 @@ impl PentaxMakerNotes {
                 0x005c => note.image_stabilization = *entry.bytes.get(1).ok_or(InvalidRawImage)?,
                 0x0069 => note.dynamic_range_expansion = bytes()?,
                 0x0072 => note.af_adjustment = word()? as i16,
+                0x0205 | 0x0245 if note.af_info.len() < 4 => {
+                    let payload = entry.bytes.get(..entry.count).ok_or(InvalidRawImage)?;
+                    if entry.id == 0x0205 && (11..25).contains(&payload.len()) {
+                        note.af_point_mode = payload[3] >> 4;
+                        note.secondary_focus_mode = u16::from(payload[3] & 15);
+                        note.secondary_af_point = entry.order().u16(&payload[4..]);
+                        note.multi_exposure = payload[10] & 15;
+                    }
+                    note.af_info.push(PentaxAfInfo {
+                        tag: entry.id,
+                        little_endian: matches!(entry.order(), Order::Little),
+                        bytes: payload.to_vec(),
+                    });
+                }
+                0x020d..=0x0214 => {
+                    note.white_balance[WB_PRESETS[usize::from(entry.id - 0x020d)]] =
+                        white_balance(entry.bytes, entry.order())?;
+                }
                 // K-3, K-1, K-3 II and K-1 Mark II use a different AF record.
                 0x021f if !matches!(camera_id, 0x12fc0 | 0x13092 | 0x1309c | 0x13240) => {
                     if let Some(&mask) = entry.bytes.get(11) {
                         note.set_af_mask(u32::from(mask), 0, 4);
                     }
                 }
+                0x0221 => {
+                    let count = usize::from(word()?);
+                    if let Some(rows) = note.white_balance_temperatures.get_mut(..count) {
+                        let records = entry.bytes.get(2..2 + 8 * count).ok_or(InvalidRawImage)?;
+                        for (row, record) in rows.iter_mut().zip(records.as_chunks::<8>().0) {
+                            let order = entry.order();
+                            *row = [
+                                0xcfc6u32.wrapping_sub(u32::from(order.u16(record))) as f32,
+                                f32::from(order.u16(&record[4..])),
+                                8192.,
+                                f32::from(order.u16(&record[6..])),
+                                8192.,
+                            ];
+                        }
+                    }
+                }
+                0x022d => {
+                    let mut bytes = entry.bytes.get(1..).ok_or(InvalidRawImage)?;
+                    for _ in WB_PRESETS {
+                        let Some((&preset, rest)) = bytes.split_first() else {
+                            break;
+                        };
+                        bytes = rest;
+                        if let Some(&index) = WB_PRESETS.get(usize::from(preset)) {
+                            let (record, rest) =
+                                bytes.split_at_checked(8).ok_or(InvalidRawImage)?;
+                            note.white_balance[index] = white_balance(record, entry.order())?;
+                            bytes = rest;
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+        // SetStandardIlluminants supplies the missing rows before the open-time
+        // GX20 adjustment in LibRaw::open.
+        note.white_balance[17] = note.white_balance[3];
+        note.white_balance[21] = note.white_balance[13];
+        if camera_id == 0x12cd4 {
+            for coefficients in &mut note.white_balance[..=24] {
+                if coefficients[1] != 0 {
+                    coefficients[0] = (coefficients[0] as f32 * 1.0503) as i32;
+                    coefficients[2] = (coefficients[2] as f32 * 2.2867) as i32;
+                }
+            }
+            for row in &mut note.white_balance_temperatures {
+                if row[0] > 0. {
+                    row[1] *= 1.0503;
+                    row[3] *= 2.2867;
+                }
             }
         }
         Ok(note)
@@ -381,6 +471,11 @@ impl PentaxMakerNotes {
             self.af_mask_version = version;
         }
     }
+}
+
+fn white_balance(bytes: &[u8], order: Order) -> Result<[i32; 4], Error> {
+    let values = bytes.first_chunk::<8>().ok_or(InvalidRawImage)?;
+    Ok([0, 2, 6, 4].map(|offset| i32::from(order.u16(&values[offset..]))))
 }
 
 struct Bits<'a> {

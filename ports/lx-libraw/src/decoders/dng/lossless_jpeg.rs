@@ -538,7 +538,11 @@ impl<'a> Image<'a> {
 }
 
 #[inline]
-fn difference(table: &Huffman<'_>, bits: &mut Bits<'_>, version: u32) -> Result<i32, Error> {
+pub(in crate::decoders) fn difference(
+    table: &Huffman<'_>,
+    bits: &mut Bits<'_>,
+    version: u32,
+) -> Result<i32, Error> {
     let category = table.symbol(bits)?;
     Ok(match category {
         0 => 0,

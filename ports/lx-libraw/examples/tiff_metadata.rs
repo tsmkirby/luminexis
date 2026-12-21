@@ -46,6 +46,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out.write_all(&note.drive)?;
         writeln!(out, "\npentax.range 4")?;
         out.write_all(&note.dynamic_range_expansion)?;
+        writeln!(out, "\npentax.af 20")?;
+        for value in [
+            u32::from(note.secondary_focus_mode),
+            u32::from(note.secondary_af_point),
+            u32::from(note.af_point_mode),
+            u32::from(note.multi_exposure),
+            note.af_info.len() as u32,
+        ] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        for item in note.af_info {
+            writeln!(out, "\naf_info.layout 8")?;
+            out.write_all(&u32::from(item.tag).to_le_bytes())?;
+            let order = if item.little_endian {
+                0x4949u32
+            } else {
+                0x4d4d
+            };
+            out.write_all(&order.to_le_bytes())?;
+            writeln!(out, "\naf_info.bytes {}", item.bytes.len())?;
+            out.write_all(&item.bytes)?;
+        }
+        writeln!(out, "\npentax.wb 4096")?;
+        for value in note.white_balance.into_iter().flatten() {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        writeln!(out, "\npentax.cct 1280")?;
+        for value in note.white_balance_temperatures.into_iter().flatten() {
+            out.write_all(&value.to_le_bytes())?;
+        }
         writeln!(out)?;
         return Ok(out.flush()?);
     }

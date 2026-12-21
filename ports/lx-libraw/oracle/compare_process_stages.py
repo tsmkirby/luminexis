@@ -1,8 +1,10 @@
 """Check fully initialized processing stage inputs against both shipped archives."""
 
+import hashlib
 import json
 import os
 import subprocess
+import struct
 import sys
 
 from compare_corpus import CRATE, UCRT, WORK, sha256
@@ -30,7 +32,35 @@ CASES = (
     "pgm-8-metadata", "pam-16-metadata", "tiff-8", "tiff-16",
     "thumb-bitmap", "thumb-jpeg-with-exif", "thumb-jpeg-add-exif", "thumb-h265", "thumb-jpegxl",
     "ppm-16", "tiff-8-icc-gps", "tiff-16-icc", "dcb-enhanced",
+    "dht-phase-one", "dht-phase-two", "dht-hotspots-phase-one", "dht-hotspots-phase-two",
+    "aahd-phase-one", "aahd-phase-two", "aahd-hotspots-phase-one", "aahd-hotspots-phase-two",
 )
+
+
+def defined_gps_tiff(path, oracle):
+    """Replace the two address-derived oracle values with the fixture inputs."""
+    data = bytearray(path.read_bytes())
+    if data[:4] != b"II\x2a\0":
+        raise ValueError(f"expected a little-endian TIFF in {path}")
+
+    def entries(offset):
+        count, = struct.unpack_from("<H", data, offset)
+        for entry in range(offset + 2, offset + 2 + 12 * count, 12):
+            tag, kind, size = struct.unpack_from("<HHI", data, entry)
+            yield tag, kind, size, entry + 8
+
+    ifd, = struct.unpack_from("<I", data, 4)
+    gps_pointer, = [value for tag, kind, count, value in entries(ifd)
+                    if (tag, kind, count) == (34853, 4, 1)]
+    gps_ifd, = struct.unpack_from("<I", data, gps_pointer)
+    for tag, expected in ((1, b"N\0\0\0"), (3, b"W\0\0\0")):
+        value, = [value for code, kind, count, value in entries(gps_ifd)
+                  if (code, kind, count) == (tag, 2, 2)]
+        if oracle:
+            data[value:value + 4] = expected
+        elif data[value:value + 4] != expected:
+            raise ValueError(f"incorrect inline ASCII value for GPS tag {tag} in {path}")
+    return data
 
 
 def main():
@@ -60,11 +90,20 @@ def main():
                     raise RuntimeError(f"killed {program.name} after 600 s on {name}") from error
                 if output.stat().st_size <= 20:
                     raise ValueError(f"missing raster in {output}")
-                digest = sha256(output)
+                if name == "tiff-8-icc-gps":
+                    raster = defined_gps_tiff(output, oracle=label != "native")
+                    digest = hashlib.sha256(raster).hexdigest()
+                else:
+                    digest = sha256(output)
                 runs[key] = {"sha256": digest, "seconds": float(result.stdout)}
                 if digest != runs["raw-1"]["sha256"]:
-                    left = (out_dir / f"{name}-raw-1.bin").read_bytes()
-                    right = output.read_bytes()
+                    reference = out_dir / f"{name}-raw-1.bin"
+                    if name == "tiff-8-icc-gps":
+                        left = defined_gps_tiff(reference, oracle=True)
+                        right = raster
+                    else:
+                        left = reference.read_bytes()
+                        right = output.read_bytes()
                     offset = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
                                   min(len(left), len(right)))
                     failed.append(f"{key} at byte {offset}")

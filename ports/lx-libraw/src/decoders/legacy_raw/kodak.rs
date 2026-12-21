@@ -2,6 +2,7 @@
 // Derived from LibRaw src/decoders/kodak_decoders.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
+use crate::decoders::dng::lossless_jpeg::{difference, Bits, Huffman};
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
@@ -137,6 +138,93 @@ impl<'a> KodakColor<'a> {
         }
         Ok(output)
     }
+}
+
+pub(super) fn decode_dc120(data: &[u8], width: usize, height: usize) -> Result<Vec<u16>, Error> {
+    let stream = data.get(..width * height).ok_or(InvalidRawImage)?;
+    let mut pixels = Vec::with_capacity(stream.len());
+    for (y, row) in stream.chunks_exact(width).enumerate() {
+        let phase = y & 3;
+        let shift = (y * [162, 192, 187, 92][phase] + [0, 636, 424, 212][phase]) % width;
+        let (left, right) = row.split_at(shift);
+        pixels.extend(right.iter().chain(left).copied().map(u16::from));
+    }
+    Ok(pixels)
+}
+
+pub(super) fn decode_262(
+    data: &[u8],
+    offset: usize,
+    width: usize,
+    height: usize,
+    curve: Option<TiffTag<'_>>,
+) -> Result<Vec<u16>, Error> {
+    const TREES: [[u8; 26]; 2] = [
+        [
+            0, 1, 5, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+        ],
+        [
+            0, 3, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+        ],
+    ];
+    let trees = [
+        Huffman::read(&mut TREES[0].as_slice())?,
+        Huffman::read(&mut TREES[1].as_slice())?,
+    ];
+    let table = data
+        .get(offset..)
+        .and_then(|tail| tail.get(..4 * ((height + 63) >> 5)))
+        .ok_or(InvalidRawImage)?;
+    let mut pixels = Vec::with_capacity(width * height);
+    let mut strip = vec![0; width * 32];
+    let stride = width as isize;
+    for (index, entry) in table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(height.div_ceil(32))
+        .enumerate()
+    {
+        let start = Order::Big.u32(entry) as usize;
+        let mut bits = Bits::new_unstuffed(data.get(start..).ok_or(InvalidRawImage)?);
+        let rows = 32.min(height - index * 32);
+        for y in 0..rows {
+            for x in 0..width {
+                let position = (y * width + x) as isize;
+                let chess = (y + x) & 1;
+                let (mut a, mut b) = if chess == 1 {
+                    (position - 2, position - 2 * stride)
+                } else {
+                    (position - stride - 1, position - stride + 1)
+                };
+                if x <= chess {
+                    a = -1;
+                }
+                if a < 0 {
+                    a = b;
+                }
+                if b < 0 {
+                    b = a;
+                }
+                if a < 0 && x > 1 {
+                    a = position - 2;
+                    b = a;
+                }
+                let predictor = if a < 0 {
+                    0
+                } else {
+                    (strip[a as usize] + strip[b as usize]) >> 1
+                };
+                let sample = predictor + difference(&trees[chess], &mut bits, 0)?;
+                if !(0..256).contains(&sample) {
+                    return Err(InvalidRawImage);
+                }
+                strip[position as usize] = sample;
+                pixels.push(curve_sample(curve, sample as usize)?);
+            }
+        }
+    }
+    Ok(pixels)
 }
 
 fn curve_sample(curve: Option<TiffTag<'_>>, index: usize) -> Result<u16, Error> {

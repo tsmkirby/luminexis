@@ -12,7 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let srgb = mode == "cr3-process-srgb";
     let enhanced = mode == "cr3-process-dcb-enhanced";
     let dcb = enhanced || mode == "cr3-process-dcb";
-    if !half_size && !srgb && !dcb && mode != "cr3-process-ahd" {
+    let dht = mode == "cr3-process-dht";
+    let aahd = mode == "cr3-process-aahd";
+    if !half_size && !srgb && !dcb && !dht && !aahd && mode != "cr3-process-ahd" {
         return Err("invalid CR3 processing mode".into());
     }
     let workers = workers.to_str().ok_or("invalid worker count")?.parse()?;
@@ -25,6 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decoded = Instant::now();
     let (image, histogram) = if dcb {
         unpacked.process_srgb_dcb(2, enhanced, workers)?
+    } else if dht {
+        unpacked.process_srgb_dht(workers)?
+    } else if aahd {
+        unpacked.process_srgb_aahd(workers)?
     } else if srgb {
         unpacked.process_srgb(workers)?
     } else if half_size {
@@ -45,6 +51,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("enhanced", unpacked.darktable_filters())
     } else if dcb {
         ("dcb", unpacked.darktable_filters())
+    } else if dht {
+        ("dht", unpacked.darktable_filters())
+    } else if aahd {
+        ("aahd", unpacked.darktable_filters())
     } else if srgb {
         ("srgb", unpacked.darktable_filters())
     } else if half_size {

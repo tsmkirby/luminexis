@@ -95,7 +95,7 @@ pub fn ahd_bayer(
 
 struct Lab {
     transfer: Vec<f32>,
-    matrix: [[f32; 3]; 3],
+    columns: [[f32; 3]; 3],
 }
 
 impl Lab {
@@ -111,7 +111,7 @@ impl Lab {
             })
             .collect();
         let white = [0.95047f32, 1., 1.08883];
-        let matrix = std::array::from_fn(|i| {
+        let matrix: [[f32; 3]; 3] = std::array::from_fn(|i| {
             std::array::from_fn(|j| {
                 (0..3)
                     .map(|k| {
@@ -122,20 +122,27 @@ impl Lab {
                     .sum()
             })
         });
-        Self { transfer, matrix }
+        Self {
+            transfer,
+            columns: std::array::from_fn(|c| [matrix[0][c], matrix[1][c], matrix[2][c]]),
+        }
     }
 
     fn convert(&self, rgb: [u16; 3]) -> [i16; 3] {
-        let rgb = rgb.map(f32::from);
-        let [x, y, z] = self.matrix.map(|row| {
-            let value = (0..3).fold(0.5, |sum, c| sum + row[c] * rgb[c]);
-            self.transfer[usize::from(value as u16)]
-        });
+        let [x, y, z] = self.xyz_indices(rgb).map(|index| self.transfer[index]);
         [
             (64. * (116. * y - 16.)) as i16,
             (32000. * (x - y)) as i16,
             (12800. * (y - z)) as i16,
         ]
+    }
+
+    fn xyz_indices(&self, rgb: [u16; 3]) -> [usize; 3] {
+        let [r, g, b] = rgb.map(f32::from);
+        let [red, green, blue] = self.columns;
+        std::array::from_fn(|i| {
+            usize::from(((0.5 + red[i] * r) + green[i] * g + blue[i] * b) as u16)
+        })
     }
 }
 
@@ -152,62 +159,60 @@ fn interpolate_tile(
     let color = |y, x| cfa.channel(top + y, left + x);
     let directions = [1, stride as isize];
     for (candidate, step) in rgb.iter_mut().zip(directions) {
-        for y in 0..height {
-            for x in 0..width {
-                let c = color(y, x);
-                if c == 1 {
-                    continue;
-                }
-                let i = (top + y) * stride + left + x;
-                let at = |d| i32::from(mosaic[i.wrapping_add_signed(d)]);
-                let (previous, next) = (at(-step), at(step));
-                let green = (2 * (previous + at(0) + next) - at(-2 * step) - at(2 * step)) >> 2;
-                candidate[y * width + x][1] =
-                    green.clamp(previous.min(next), previous.max(next)) as u16;
+        for (y, row) in candidate.chunks_exact_mut(width).enumerate() {
+            let start = (top + y) * stride + left;
+            let [outer_left, previous, center, next, outer_right] =
+                [-2 * step, -step, 0, step, 2 * step].map(|delta| {
+                    let index = start.wrapping_add_signed(delta);
+                    &mosaic[index..index + width]
+                });
+            let phase = usize::from(color(y, 0) == 1);
+            for x in (phase..width).step_by(2) {
+                let (a, b) = (i32::from(previous[x]), i32::from(next[x]));
+                let green = (2 * (a + i32::from(center[x]) + b)
+                    - i32::from(outer_left[x])
+                    - i32::from(outer_right[x]))
+                    >> 2;
+                row[x][1] = green.clamp(a.min(b), a.max(b)) as u16;
             }
         }
     }
     let mut cie = [0, 1].map(|_| vec![[0i16; 3]; width * height]);
     for (candidate, cie) in rgb.iter_mut().zip(&mut cie) {
         for y in 1..height - 1 {
+            let start = (top + y) * stride + left;
+            let north = &mosaic[start - stride..start - stride + width];
+            let center = &mosaic[start..start + width];
+            let south = &mosaic[start + stride..start + stride + width];
+            let first = (y - 1) * width;
+            let rows = &mut candidate[first..first + 3 * width];
+            let (above, rows) = rows.split_at_mut(width);
+            let (row, below) = rows.split_at_mut(width);
+            let out = &mut cie[y * width..(y + 1) * width];
+            let phase = usize::from(color(y, 0) == 1);
+            let chroma = color(y, phase);
             for x in 1..width - 1 {
-                let i = (top + y) * stride + left + x;
-                let j = y * width + x;
-                let c = color(y, x);
-                let at = |d| i32::from(mosaic[i.wrapping_add_signed(d)]);
-                let green = |d| i32::from(candidate[j.wrapping_add_signed(d)][1]);
-                let mut pixel = candidate[j];
-                if c == 1 {
-                    let vertical = color(y + 1, x);
-                    for (neighbor, raw_step, tile_step) in [
-                        (2 - vertical, 1, 1),
-                        (vertical, stride as isize, width as isize),
-                    ] {
-                        let value = at(0)
-                            + ((at(-raw_step) + at(raw_step)
-                                - green(-tile_step)
-                                - green(tile_step))
-                                >> 1);
-                        pixel[neighbor] = value.clamp(0, 65535) as u16;
-                    }
+                let mut pixel = row[x];
+                if x & 1 != phase {
+                    let h = (i32::from(center[x - 1]) - i32::from(row[x - 1][1]))
+                        + (i32::from(center[x + 1]) - i32::from(row[x + 1][1]));
+                    let v = (i32::from(north[x]) - i32::from(above[x][1]))
+                        + (i32::from(south[x]) - i32::from(below[x][1]));
+                    let green = i32::from(center[x]);
+                    pixel[chroma] = (green + (h >> 1)).clamp(0, 65535) as u16;
+                    pixel[2 - chroma] = (green + (v >> 1)).clamp(0, 65535) as u16;
+                    pixel[1] = center[x];
                 } else {
-                    let s = stride as isize;
-                    let w = width as isize;
-                    let sum: i32 = [
-                        (-s - 1, -w - 1),
-                        (-s + 1, -w + 1),
-                        (s - 1, w - 1),
-                        (s + 1, w + 1),
-                    ]
-                    .into_iter()
-                    .map(|(raw, tile)| at(raw) - green(tile))
-                    .sum();
-                    let value = green(0) + ((sum + 1) >> 2);
-                    pixel[2 - c] = value.clamp(0, 65535) as u16;
+                    let sum = (i32::from(north[x - 1]) - i32::from(above[x - 1][1]))
+                        + (i32::from(north[x + 1]) - i32::from(above[x + 1][1]))
+                        + (i32::from(south[x - 1]) - i32::from(below[x - 1][1]))
+                        + (i32::from(south[x + 1]) - i32::from(below[x + 1][1]));
+                    let value = i32::from(pixel[1]) + ((sum + 1) >> 2);
+                    pixel[2 - chroma] = value.clamp(0, 65535) as u16;
+                    pixel[chroma] = center[x];
                 }
-                pixel[c] = mosaic[i];
-                candidate[j] = pixel;
-                cie[j] = lab.convert(pixel);
+                row[x] = pixel;
+                out[x] = lab.convert(pixel);
             }
         }
     }

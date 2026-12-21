@@ -34,7 +34,9 @@ public:
                 imgdata.image[i][c] = test >= 15 && test <= 17
                     ? (i % 199 == 0 ? 65535 : 1000 + 80 * c + value % 59)
                     : i % 199 == 0 && test >= 12 ? 0 : value;
-                if (((test >= 50 && test <= 52) || test == 73) &&
+                if ((test >= 76 && test <= 77) || test >= 80)
+                    imgdata.image[i][c] = i % 199 == 0 ? value : 64 + c * 7 + value % 31;
+                if (((test >= 50 && test <= 52) || test >= 73) &&
                     c != unsigned(FC(i / s.iwidth, i % s.iwidth)))
                     imgdata.image[i][c] = 0;
                 if (test >= 26 && test <= 28) {
@@ -170,6 +172,21 @@ public:
             pre_interpolate();
             dcb(test == 73 ? 2 : test - 50, test == 73);
             break;
+        case 74: case 75: case 76: case 77:
+            pre_interpolate();
+            dht_interpolate();
+            break;
+        case 78: case 79: case 80: case 81: {
+            const float matrix[3][4] = {
+                {1.37f, -0.235f, -0.107f, 0.13f},
+                {-0.11f, 1.67f, -0.43f, -0.02f},
+                {0.105f, -0.52f, 1.28f, 0.095f},
+            };
+            memcpy(imgdata.color.rgb_cam, matrix, sizeof(matrix));
+            pre_interpolate();
+            aahd_interpolate();
+            break;
+        }
         }
         if (test < 53 || test >= 73)
             printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());

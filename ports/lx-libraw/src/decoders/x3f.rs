@@ -7,7 +7,10 @@
 mod entropy;
 mod models;
 
-use crate::processing::{convert_to_rgb_with_workers, RgbHistogram};
+use crate::processing::{
+    camera_coefficients, convert_to_rgb_with_workers, default_scale_gains, scale_without_black,
+    RgbHistogram,
+};
 use crate::raw2image::Image;
 use crate::Error::{self, InvalidX3f};
 use std::borrow::Cow;
@@ -311,6 +314,51 @@ impl<'a> X3f<'a> {
             bytes,
         }))
     }
+
+    /// Process the raster returned by this capture's `unpack` through its default linear sRGB conversion.
+    pub fn process_srgb(
+        &self,
+        raw: &X3fRaw,
+        workers: usize,
+    ) -> Result<(Image, RgbHistogram), Error> {
+        let mut image = raw.black_subtracted(self.black)?;
+        let mut gains = [1., 1., 1., 0.];
+        let mut rgb_cam = [[0.; 4]; 3];
+        let matrix = if self.make == "Sigma" {
+            models::SIGMA_MATRICES
+                .iter()
+                .find_map(|(prefix, coefficients)| {
+                    self.model
+                        .get(..prefix.len())
+                        .filter(|model| model.eq_ignore_ascii_case(prefix))
+                        .map(|_| coefficients)
+                })
+        } else if self.make.eq_ignore_ascii_case("Polaroid")
+            && self.model.eq_ignore_ascii_case("x530")
+        {
+            Some(&models::X530_MATRIX)
+        } else {
+            None
+        };
+        if let Some(matrix) = matrix {
+            let mut xyz = [[0.; 3]; 4];
+            for (row, coefficients) in xyz.iter_mut().zip(matrix.as_chunks::<3>().0) {
+                *row = coefficients.map(|value| f32::from(value) * 0.0001);
+            }
+            camera_coefficients(xyz, &mut gains, &mut rgb_cam);
+        }
+        let gains = default_scale_gains(gains, self.maximum.wrapping_sub(self.black));
+        scale_without_black(&mut image.pixels, gains, workers);
+        let histogram = convert_to_rgb_with_workers(
+            &mut image,
+            &mut 3,
+            rgb_cam,
+            1,
+            &mut matrix.is_none(),
+            workers,
+        )?;
+        Ok((image, histogram))
+    }
 }
 
 impl X3fRaw {
@@ -339,6 +387,13 @@ impl X3fRaw {
         black: u32,
         workers: usize,
     ) -> Result<(Image, RgbHistogram), Error> {
+        let mut image = self.black_subtracted(black)?;
+        let histogram =
+            convert_to_rgb_with_workers(&mut image, &mut 3, [[0.; 4]; 3], 0, &mut true, workers)?;
+        Ok((image, histogram))
+    }
+
+    fn black_subtracted(&self, black: u32) -> Result<Image, Error> {
         let mut image = self.raw2image()?;
         let black = u16::try_from(black).map_err(|_| InvalidX3f)?;
         for pixel in &mut image.pixels {
@@ -347,9 +402,7 @@ impl X3fRaw {
                 *sample = if corrected as i16 >= 0 { corrected } else { 0 };
             }
         }
-        let histogram =
-            convert_to_rgb_with_workers(&mut image, &mut 3, [[0.; 4]; 3], 0, &mut true, workers)?;
-        Ok((image, histogram))
+        Ok(image)
     }
 }
 
