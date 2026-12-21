@@ -280,17 +280,44 @@ fn median_pass(
     bounds: [usize; 4],
     filters: u32,
 ) {
-    for row in 1..rows - 1 {
-        for c in [0, 2] {
-            for col in 1..cols - 1 {
-                let i = row * STRIDE + col;
-                let first = i - STRIDE - 1;
-                let differences = std::array::from_fn(|j| {
-                    let k = first + (j / 3) * STRIDE + j % 3;
-                    planes[c][k] - planes[1][k]
-                });
-                planes[3 + c / 2][i] = median9(differences);
+    let [red, green, blue, red_median, blue_median, _] = planes;
+    // Adjacent 3-by-3 windows share six color differences. Cache the
+    // subtractions for three rows and keep the shipped median operand order.
+    let mut line_a = [0.0; STRIDE];
+    let mut line_b = [0.0; STRIDE];
+    let mut line_c = [0.0; STRIDE];
+    let mut lines = [&mut line_a, &mut line_b, &mut line_c];
+    for (color, medians) in [(red, red_median), (blue, blue_median)] {
+        let difference_row = |row, dest: &mut [f32]| {
+            let offset = row * STRIDE;
+            for ((value, color), green) in dest[..cols]
+                .iter_mut()
+                .zip(&color[offset..offset + cols])
+                .zip(&green[offset..offset + cols])
+            {
+                *value = color - green;
             }
+        };
+        difference_row(0, lines[0]);
+        difference_row(1, lines[1]);
+        for row in 1..rows - 1 {
+            difference_row(row + 1, lines[2]);
+            let dest = &mut medians[row * STRIDE..row * STRIDE + cols];
+            let [top, center, bottom] = &lines;
+            for col in 1..cols - 1 {
+                dest[col] = median9([
+                    top[col - 1],
+                    top[col],
+                    top[col + 1],
+                    center[col - 1],
+                    center[col],
+                    center[col + 1],
+                    bottom[col - 1],
+                    bottom[col],
+                    bottom[col + 1],
+                ]);
+            }
+            lines.rotate_left(1);
         }
     }
     let [top, bottom, left, right] = bounds;

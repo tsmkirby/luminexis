@@ -141,6 +141,31 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   does. The probe compares the lanes defined by each pass in the current tile.
   Both scalar and packed gradients use
   `(abs(next2 - center) + abs(next1 - previous1)) + (abs(center - previous2) + eps)`.
+- **AMaZE directional and Nyquist scratch** (`amaze.cc:408–633,693–777,887–1050`).
+  The shipped worker associates the CFA subtraction with the first weighted
+  contribution in the adaptive cardinal path. The Hamilton–Adams fallback
+  subtracts the CFA after combining both contributions. The saturation
+  pass uses already updated neighbors on its left and above. Some halo cells
+  carry data from later passes of a previous tile through the scratch aliases.
+  The isolated saturation gate supplies those cells from the shipped
+  pre-pass capture and calculates the written rectangle in Rust. The diagonal
+  passes use one half-resolution slot per horizontal CFA pair, with absolute
+  gradients from the red or blue site and squared differences from green.
+  The preferred diagonal-weight pass reads weights that it has already
+  updated on the preceding row. Nyquist scoring uses GCC's pairwise tap sums
+  and interleaves the color-difference and CFA-gradient terms. The fixed
+  16-row lower fill can spill beyond the CFA plane and its 128-byte padding.
+  For the 289 × 257 probe this writes into the primary Nyquist plane on
+  tiles beginning at row 112. Twenty-five score-negative sites retain raw
+  bytes from that spill, which also contribute to the majority filter.
+- **Directional scratch probes.** The pinned worker instruction offsets are
+  `0x1264` for adaptive cardinal differences, `0x19ee` for bounded differences,
+  `0x23a3` for the secondary Nyquist mask, `0x2a04` for diagonal gradients
+  and retained Nyquist scores and primary flags, `0x3291` for diagonal
+  interpolation, and `0x3443` for combined red plus blue. The test checks
+  their written regions across 13 tiles, all four Bayer phases and three
+  clipping points. The AMaZE stages remain under the crate's test module while
+  full RGB reconstruction is in development.
 - **LMMSE** (`lmmse.c:79–112,120–571`) first calls PPG with margin 4.
   Each worker allocates and clears six 136×136 f32 planes once. Tiles step
   by 112, with 128 interior samples before trimming their overlap. Gamma
