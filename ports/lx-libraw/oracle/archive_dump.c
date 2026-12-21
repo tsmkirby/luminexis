@@ -303,7 +303,10 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor")
                        && strcmp(argv[1], "dng-float") && strcmp(argv[1], "tiff-metadata")
                        && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
-                       && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb"))) {
+                       && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
+                       && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
+                       && strcmp(argv[1], "pentax-metadata")
+                       && strcmp(argv[1], "x3f-process"))) {
         fprintf(stderr, "usage: archive_dump MODE input output workers shot_select\n");
         return 2;
     }
@@ -323,19 +326,26 @@ int main(int argc, char **argv)
 
     const int half_size = !strcmp(argv[1], "cr3-process-half");
     const int srgb = !strcmp(argv[1], "cr3-process-srgb");
-    if (half_size || srgb || !strcmp(argv[1], "cr3-process-ahd")) {
+    const int enhanced = !strcmp(argv[1], "cr3-process-dcb-enhanced");
+    const int dcb = enhanced || !strcmp(argv[1], "cr3-process-dcb");
+    const int x3f = !strcmp(argv[1], "x3f-process");
+    if (half_size || srgb || dcb || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
         size_t size = 0;
         void *bytes = read_input(argv[2], &size);
         const double begin = sensor_time();
         int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
         const double opened = sensor_time();
-        if (!rc && strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()"))
+        if (!rc && strcmp(libraw_unpack_function_name(raw), x3f ? "x3f_load_raw()" : "crxLoadRaw()"))
             rc = -1;
         if (!rc)
             rc = libraw_unpack(raw);
         const double unpacked = sensor_time();
         raw->params.half_size = half_size;
-        if (!srgb) {
+        if (dcb) {
+            raw->params.user_qual = 4;
+            raw->params.dcb_iterations = 2;
+            raw->params.dcb_enhance_fl = enhanced;
+        } else if (!srgb) {
             raw->params.user_qual = 3;
             raw->params.no_auto_scale = 1;
             raw->params.output_color = 0;
@@ -346,7 +356,11 @@ int main(int argc, char **argv)
         if (!rc) {
             const uint32_t shape[] = {raw->sizes.width, raw->sizes.height,
                 (uint32_t)raw->idata.colors, raw->idata.filters};
-            fprintf(out, "CR3 process %s 1\n", srgb ? "srgb" : half_size ? "half" : "ahd");
+            if (x3f)
+                fprintf(out, "X3F process 1\n");
+            else
+                fprintf(out, "CR3 process %s 1\n",
+                    enhanced ? "enhanced" : dcb ? "dcb" : srgb ? "srgb" : half_size ? "half" : "ahd");
             field(out, "result", "shape", shape, sizeof shape);
             field(out, "result", "pixels", raw->image, (size_t)shape[0] * shape[1] * sizeof(*raw->image));
             dump_process_histogram(out, raw);
@@ -354,6 +368,28 @@ int main(int argc, char **argv)
         }
         libraw_close(raw);
         free(bytes);
+        return fclose(out) || rc ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "pentax-metadata")) {
+        const int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            const libraw_pentax_makernotes_t *note = &raw->makernotes.pentax;
+            const uint32_t values[] = {
+                note->Quality, note->FocusMode[0], note->FocusPosition,
+                note->AFPointSelected[0], note->AFPointSelected_Area, note->AFPointsInFocus,
+                (uint32_t)note->AFPointsInFocus_version, (uint16_t)note->AFAdjustment,
+                (uint16_t)raw->shootinginfo.MeteringMode, (uint8_t)raw->shootinginfo.ImageStabilization,
+                (uint32_t)raw->makernotes.common.ColorSpace,
+            };
+            const float readings[] = {raw->makernotes.common.CameraTemperature,
+                raw->lens.makernotes.CurAp, raw->lens.makernotes.CurFocal};
+            fprintf(out, "PENTAX metadata 1\n");
+            field(out, "pentax", "values", values, sizeof values);
+            field(out, "pentax", "readings", readings, sizeof readings);
+            field(out, "pentax", "drive", note->DriveMode, 4);
+            field(out, "pentax", "range", note->DynamicRangeExpansion, 4);
+        }
+        libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;
     }
     if (!strcmp(argv[1], "ciff-metadata")) {

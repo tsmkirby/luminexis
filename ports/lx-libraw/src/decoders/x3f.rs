@@ -7,6 +7,7 @@
 mod entropy;
 mod models;
 
+use crate::processing::{convert_to_rgb_with_workers, RgbHistogram};
 use crate::raw2image::Image;
 use crate::Error::{self, InvalidX3f};
 use std::borrow::Cow;
@@ -329,6 +330,26 @@ impl X3fRaw {
             height: s.height,
             pixels,
         })
+    }
+
+    /// Process camera-space X3F pixels with automatic scaling disabled.
+    /// Supply the scalar black level obtained from the X3F identification.
+    pub fn process_camera_space(
+        &self,
+        black: u32,
+        workers: usize,
+    ) -> Result<(Image, RgbHistogram), Error> {
+        let mut image = self.raw2image()?;
+        let black = u16::try_from(black).map_err(|_| InvalidX3f)?;
+        for pixel in &mut image.pixels {
+            for sample in pixel {
+                let corrected = sample.saturating_sub(black);
+                *sample = if corrected as i16 >= 0 { corrected } else { 0 };
+            }
+        }
+        let histogram =
+            convert_to_rgb_with_workers(&mut image, &mut 3, [[0.; 4]; 3], 0, &mut true, workers)?;
+        Ok((image, histogram))
     }
 }
 

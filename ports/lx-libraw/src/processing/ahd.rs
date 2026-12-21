@@ -6,7 +6,9 @@ use super::{
     border_interpolate, rgb::XYZ_RGB, validate_image, BayerCfa, Error, Image, InvalidRawImage,
 };
 
-const TILE: usize = 512;
+// Each output pixel uses a three-pixel halo. Smaller tiles keep both directional
+// candidates and their CIELab values in cache while exposing more worker jobs.
+const TILE: usize = 256;
 
 /// Adaptive Homogeneity-Directed interpolation for three-colour Bayer after pre-interpolation.
 pub fn ahd_bayer(
@@ -27,19 +29,42 @@ pub fn ahd_bayer(
     let (width, height) = (image.width, image.height);
     // All neighbouring reads in the tile stages use the original CFA sample.
     // Copying that band-independent plane lets workers own disjoint output rows.
-    let mut mosaic = Vec::with_capacity(image.pixels.len());
-    for (y, row) in image.pixels.chunks_exact(width).enumerate() {
-        let channels = [cfa.channel(y, 0), cfa.channel(y, 1)];
-        mosaic.extend(
-            row.iter()
+    let mut mosaic = vec![0; image.pixels.len()];
+    let extract = |start: usize, source: &[[u16; 4]], plane: &mut [u16]| {
+        for (offset, (row, samples)) in source
+            .chunks_exact(width)
+            .zip(plane.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let channels = [
+                cfa.channel(start + offset, 0),
+                cfa.channel(start + offset, 1),
+            ];
+            for (x, (pixel, sample)) in row.iter().zip(samples).enumerate() {
+                *sample = pixel[channels[x & 1]];
+            }
+        }
+    };
+    let mosaic_workers = workers.clamp(1, mosaic.len().div_ceil(262144).max(1));
+    if mosaic_workers == 1 {
+        extract(0, &image.pixels, &mut mosaic);
+    } else {
+        let rows = height.div_ceil(mosaic_workers);
+        std::thread::scope(|scope| {
+            for (i, (source, plane)) in image
+                .pixels
+                .chunks(rows * width)
+                .zip(mosaic.chunks_mut(rows * width))
                 .enumerate()
-                .map(|(x, pixel)| pixel[channels[x & 1]]),
-        );
+            {
+                scope.spawn(move || extract(i * rows, source, plane));
+            }
+        });
     }
     let lab = Lab::new(rgb_cam);
     let band = TILE - 6;
     let bands = (height - 10).div_ceil(band);
-    let worker_bands = bands.div_ceil(workers.clamp(1, bands));
+    let workers = workers.clamp(1, bands);
     let fill = |output: &mut [[u16; 4]], first_band| {
         for (i, rows) in output.chunks_mut(width * band).enumerate() {
             let top = 2 + (first_band + i) * band;
@@ -50,12 +75,18 @@ pub fn ahd_bayer(
         }
     };
     let output = &mut image.pixels[5 * width..(height - 5) * width];
-    if worker_bands == bands {
+    if workers == 1 {
         fill(output, 0);
     } else {
+        let jobs = std::sync::Mutex::new(output.chunks_mut(width * band).enumerate());
         std::thread::scope(|scope| {
-            for (i, rows) in output.chunks_mut(width * band * worker_bands).enumerate() {
-                scope.spawn(move || fill(rows, i * worker_bands));
+            for _ in 0..workers {
+                let jobs = &jobs;
+                scope.spawn(move || loop {
+                    let job = jobs.lock().unwrap().next();
+                    let Some((band, rows)) = job else { break };
+                    fill(rows, band);
+                });
             }
         });
     }
@@ -181,54 +212,60 @@ fn interpolate_tile(
         }
     }
 
-    let w = width as isize;
-    let adjacent = [-1, 1, -w, w];
-    let mut homo = vec![[0u8; 2]; width * height];
+    // The combine pass only needs the difference of the two homogeneity sums.
+    let mut homo = vec![0i8; width * height];
+    let measure = |i, j| {
+        [
+            difference(cie[0][i], cie[0][j]),
+            difference(cie[1][i], cie[1][j]),
+        ]
+    };
+    let mut upper: Vec<_> = (2..width - 2)
+        .map(|x| measure(width + x, 2 * width + x))
+        .collect();
     for y in 2..height - 2 {
-        for x in 2..width - 2 {
-            let i = y * width + x;
-            let [(l0, ab0), (l1, ab1)] = cie.each_ref().map(|pixels| {
-                let diff = adjacent.map(|d| {
-                    let [l, a, b] = std::array::from_fn(|c| {
-                        i32::from(pixels[i][c]) - i32::from(pixels[i.wrapping_add_signed(d)][c])
-                    });
-                    (
-                        l.unsigned_abs(),
-                        a.unsigned_abs()
-                            .wrapping_pow(2)
-                            .wrapping_add(b.unsigned_abs().wrapping_pow(2)),
-                    )
-                });
-                (diff.map(|d| d.0), diff.map(|d| d.1))
+        let start = y * width + 2;
+        let mut left = measure(start - 1, start);
+        for (x, up) in upper.iter_mut().enumerate() {
+            let i = start + x;
+            let right = measure(i, i + 1);
+            let down = measure(i, i + width);
+            let l_max = left[0].0.max(right[0].0).min(up[1].0.max(down[1].0));
+            let ab_max = left[0].1.max(right[0].1).min(up[1].1.max(down[1].1));
+            let qualifies = |(l, ab)| i8::from((l <= l_max) & (ab <= ab_max));
+            let [horizontal, vertical] = [0, 1].map(|d| {
+                qualifies(left[d]) + qualifies(right[d]) + qualifies(up[d]) + qualifies(down[d])
             });
-            let l_max = l0[0].max(l0[1]).min(l1[2].max(l1[3]));
-            let ab_max = ab0[0].max(ab0[1]).min(ab1[2].max(ab1[3]));
-            homo[i] = [(l0, ab0), (l1, ab1)].map(|(l, ab)| {
-                l.into_iter()
-                    .zip(ab)
-                    .filter(|&(l, ab)| l <= l_max && ab <= ab_max)
-                    .count() as u8
-            });
+            homo[i] = horizontal - vertical;
+            left = right;
+            *up = down;
         }
     }
     for y in 3..height - 3 {
-        for x in 3..width - 3 {
+        let output_row = &mut output_rows[(y - 3) * stride + left + 3..][..width - 6];
+        for (x, pixel) in (3..width - 3).zip(output_row) {
             let i = y * width + x;
-            let mut sum = [0u8; 2];
-            for line in [i - width, i, i + width] {
-                for &[a, b] in &homo[line - 1..=line + 1] {
-                    sum[0] += a;
-                    sum[1] += b;
-                }
-            }
-            let output = if sum[0] == sum[1] {
+            let [above, center, below] = [i - width, i, i + width].map(|line| {
+                let [a, b, c] = homo[line - 1..][..3].try_into().unwrap();
+                a + b + c
+            });
+            let sum: i8 = above + center + below;
+            let output = if sum == 0 {
                 std::array::from_fn(|c| {
                     ((u32::from(rgb[0][i][c]) + u32::from(rgb[1][i][c])) >> 1) as u16
                 })
             } else {
-                rgb[usize::from(sum[1] > sum[0])][i]
+                rgb[usize::from(sum < 0)][i]
             };
-            output_rows[(y - 3) * stride + left + x][..3].copy_from_slice(&output);
+            pixel[..3].copy_from_slice(&output);
         }
     }
+}
+
+fn difference(a: [i16; 3], b: [i16; 3]) -> (u32, u32) {
+    let [l, a, b] = std::array::from_fn(|i| i32::from(a[i]) - i32::from(b[i]));
+    (
+        l.unsigned_abs(),
+        a.wrapping_mul(a).wrapping_add(b.wrapping_mul(b)) as u32,
+    )
 }

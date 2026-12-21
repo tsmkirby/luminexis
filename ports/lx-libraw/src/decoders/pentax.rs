@@ -205,29 +205,7 @@ impl<'a> Pef<'a> {
 }
 
 fn read_table(data: &[u8], order: Order, root: &[TiffTag<'_>]) -> Result<[u16; 4096], Error> {
-    let exif = tag(root, 34665)
-        .and_then(|entry| entry.unsigned(0))
-        .ok_or(InvalidRawImage)?;
-    let exif = TiffDirectory::at(data, order, exif)?
-        .0
-        .tags()
-        .collect::<Result<Vec<_>, _>>()?;
-    let note = tag(&exif, 37500).ok_or(InvalidRawImage)?;
-    let offset = note.offset.ok_or(InvalidRawImage)?;
-    let (base, first) = if note.bytes.starts_with(b"PENTAX \0") {
-        (&data[offset..], 10)
-    } else if note.bytes.starts_with(b"AOC\0") {
-        (data, offset + 6)
-    } else {
-        return Err(UnsupportedFormat);
-    };
-    let note_order = match base.get(first - 2..first) {
-        Some(b"II") => Order::Little,
-        Some(b"MM") => Order::Big,
-        _ => order,
-    };
-    let dirs = TiffDirectory::at(base, note_order, first)?
-        .0
+    let dirs = maker_note(data, order, root)?
         .tags()
         .collect::<Result<Vec<_>, _>>()?;
     let lut = tag(&dirs, 0x220).ok_or(InvalidRawImage)?.bytes;
@@ -252,6 +230,157 @@ fn read_table(data: &[u8], order: Order, root: &[TiffTag<'_>]) -> Result<[u16; 4
         }
     }
     Ok(table)
+}
+
+fn maker_note<'a>(
+    data: &'a [u8],
+    order: Order,
+    root: &[TiffTag<'a>],
+) -> Result<TiffDirectory<'a>, Error> {
+    let exif = tag(root, 34665)
+        .and_then(|entry| entry.unsigned(0))
+        .ok_or(InvalidRawImage)?;
+    let exif = TiffDirectory::at(data, order, exif)?
+        .0
+        .tags()
+        .collect::<Result<Vec<_>, _>>()?;
+    let note = tag(&exif, 37500).ok_or(InvalidRawImage)?;
+    let offset = note.offset.ok_or(InvalidRawImage)?;
+    let (base, first) = if note.bytes.starts_with(b"PENTAX \0") {
+        (&data[offset..], 10)
+    } else if note.bytes.starts_with(b"AOC\0") {
+        (data, offset + 6)
+    } else {
+        return Err(UnsupportedFormat);
+    };
+    let note_order = match base.get(first - 2..first) {
+        Some(b"II") => Order::Little,
+        Some(b"MM") => Order::Big,
+        _ => order,
+    };
+    Ok(TiffDirectory::at(base, note_order, first)?.0)
+}
+
+/// Selected Pentax maker-note fields as reported at open.
+#[derive(Debug)]
+pub struct PentaxMakerNotes {
+    pub quality: u16,
+    pub focus_mode: u16,
+    pub focus_position: u16,
+    pub af_point: u16,
+    pub af_area: u16,
+    pub af_mask: u32,
+    pub af_mask_version: u8,
+    pub af_adjustment: i16,
+    pub drive: [u8; 4],
+    pub dynamic_range_expansion: [u8; 4],
+    pub metering_mode: u16,
+    pub image_stabilization: u8,
+    pub color_space: u8,
+    pub camera_temperature: f32,
+    pub current_aperture: f32,
+    pub current_focal_length: f32,
+}
+
+impl PentaxMakerNotes {
+    pub fn read(data: &[u8]) -> Result<Self, Error> {
+        let (order, first) = TiffDirectory::header(data)?;
+        let root = TiffDirectory::at(data, order, first)?
+            .0
+            .tags()
+            .collect::<Result<Vec<_>, _>>()?;
+        let make = tag(&root, 271).ok_or(UnsupportedFormat)?.bytes;
+        let mut note = Self {
+            quality: 0,
+            focus_mode: u16::MAX,
+            focus_position: 0,
+            af_point: 0,
+            af_area: u16::MAX,
+            af_mask: u32::MAX,
+            af_mask_version: 0,
+            af_adjustment: 0,
+            drive: [0; 4],
+            dynamic_range_expansion: [0; 4],
+            metering_mode: u16::MAX,
+            image_stabilization: u8::MAX,
+            color_space: 0,
+            camera_temperature: -1000.,
+            current_aperture: 0.,
+            current_focal_length: 0.,
+        };
+        if make.starts_with(b"SAMSUNG") && tag(&root, 50706).is_none() {
+            // Samsung's non-DNG dispatch populates its own maker-note record.
+            return Ok(note);
+        }
+        if !make.starts_with(b"PENTAX") && !make.starts_with(b"RICOH") {
+            return Err(UnsupportedFormat);
+        }
+        let mut camera_id = 0;
+        for entry in maker_note(data, order, &root)?.tags() {
+            let entry = entry?;
+            let word = || entry.word(0).ok_or(InvalidRawImage);
+            let long = || entry.long(0).ok_or(InvalidRawImage);
+            let bytes = || {
+                entry
+                    .bytes
+                    .first_chunk::<4>()
+                    .copied()
+                    .ok_or(InvalidRawImage)
+            };
+            match entry.id {
+                0x0005 => camera_id = long()?,
+                0x0008 => note.quality = word()?,
+                0x000d => note.focus_mode = word()?,
+                0x000e => {
+                    note.af_point = word()?;
+                    if entry.count == 2 {
+                        note.af_area = entry.word(1).ok_or(InvalidRawImage)?;
+                    }
+                }
+                0x000f if entry.kind == 3 => {
+                    note.set_af_mask(u32::from(word()?), u32::from(u16::MAX), 2);
+                }
+                0x000f if entry.kind == 4 => note.set_af_mask(long()?, 0, 3),
+                0x0010 => note.focus_position = word()?,
+                0x0013 => note.current_aperture = f32::from(word()?) / 10.,
+                0x0017 => note.metering_mode = word()?,
+                0x001d => note.current_focal_length = long()? as f32 / 100.,
+                0x0034 => note.drive = bytes()?,
+                0x0037 => {
+                    note.color_space = match word()? {
+                        0 => 1,
+                        1 => 2,
+                        _ => 255,
+                    }
+                }
+                0x003c if entry.kind == 7 && entry.count == 4 => {
+                    note.set_af_mask(long()? & 0x7ff, 0, 1);
+                }
+                0x0047 => {
+                    note.camera_temperature =
+                        f32::from(*entry.bytes.first().ok_or(InvalidRawImage)?)
+                }
+                0x005c => note.image_stabilization = *entry.bytes.get(1).ok_or(InvalidRawImage)?,
+                0x0069 => note.dynamic_range_expansion = bytes()?,
+                0x0072 => note.af_adjustment = word()? as i16,
+                // K-3, K-1, K-3 II and K-1 Mark II use a different AF record.
+                0x021f if !matches!(camera_id, 0x12fc0 | 0x13092 | 0x1309c | 0x13240) => {
+                    if let Some(&mask) = entry.bytes.get(11) {
+                        note.set_af_mask(u32::from(mask), 0, 4);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(note)
+    }
+
+    fn set_af_mask(&mut self, mask: u32, unset: u32, version: u8) {
+        self.af_mask = if mask == unset { u32::MAX } else { mask };
+        if mask != unset {
+            self.af_mask_version = version;
+        }
+    }
 }
 
 struct Bits<'a> {

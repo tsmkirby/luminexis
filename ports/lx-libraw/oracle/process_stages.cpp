@@ -34,6 +34,9 @@ public:
                 imgdata.image[i][c] = test >= 15 && test <= 17
                     ? (i % 199 == 0 ? 65535 : 1000 + 80 * c + value % 59)
                     : i % 199 == 0 && test >= 12 ? 0 : value;
+                if (((test >= 50 && test <= 52) || test == 73) &&
+                    c != unsigned(FC(i / s.iwidth, i % s.iwidth)))
+                    imgdata.image[i][c] = 0;
                 if (test >= 26 && test <= 28) {
                     const unsigned seed_values[] = {27000, 20000, 0, 24500};
                     bool seed = test != 28 && ((i / s.iwidth / 8 + i % s.iwidth / 8) % 6 == 0);
@@ -163,8 +166,93 @@ public:
             ahd_interpolate();
             break;
         }
+        case 50: case 51: case 52: case 73:
+            pre_interpolate();
+            dcb(test == 73 ? 2 : test - 50, test == 73);
+            break;
         }
-        printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        if (test < 53 || test >= 73)
+            printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    }
+
+    bool export_test(const char *path, unsigned test) {
+        auto &s = imgdata.sizes;
+        auto &p = imgdata.params;
+        auto &id = imgdata.idata;
+        auto &metadata = imgdata.other;
+        imgdata.progress_flags = LIBRAW_PROGRESS_FUJI_ROTATE;
+        s.pixel_aspect = 1.;
+        s.flip = (test - 53) & 7;
+        id.colors = test == 61 ? 1 : test == 62 ? 4 : 3;
+        p.output_bps = test % 2 ? 8 : 16;
+        p.no_auto_bright = test % 3 == 0;
+        p.bright = test % 2 ? 1.f : 0.8f;
+        if (test == 59) {
+            p.gamm[0] = 0;
+            p.gamm[1] = 3;
+        }
+        p.output_tiff = test == 63 || test == 64 || test == 71 || test == 72;
+        p.output_flags = test == 61 || test == 62 ? LIBRAW_OUTPUT_FLAGS_PPMMETA : 0;
+        strcpy(id.make, "LX");
+        strcpy(id.model, "Oracle Camera");
+        strcpy(id.cdesc, "RGBG");
+        strcpy(metadata.desc, "output probe");
+        strcpy(metadata.artist, "Test Operator");
+        metadata.iso_speed = 400;
+        metadata.shutter = 0.0125f;
+        metadata.aperture = 5.6f;
+        metadata.focal_len = 80.f;
+        metadata.timestamp = 1234567890;
+        auto *hist = static_cast<int (*)[LIBRAW_HISTOGRAM_SIZE]>(calloc(4, sizeof(int[LIBRAW_HISTOGRAM_SIZE])));
+        libraw_internal_data.output_data.histogram = hist;
+        for (unsigned i = 0; i < unsigned(s.width) * s.height; ++i)
+            for (int c = 0; c < id.colors; c++) {
+                if (i % 7 == 0)
+                    imgdata.image[i][c] >>= 2;
+                hist[c][imgdata.image[i][c] >> 3]++;
+            }
+        if (test == 71 || test == 72) {
+            auto *profile = static_cast<unsigned *>(malloc(8));
+            const unsigned char payload[] = {0, 0, 0, 8, 'I', 'C', 'C', 0};
+            memcpy(profile, payload, sizeof payload);
+            libraw_internal_data.output_data.oprof = profile;
+            if (test == 71) {
+                metadata.gpsdata[0] = 41;
+                metadata.gpsdata[1] = 1;
+                metadata.gpsdata[29] = 'N';
+                metadata.gpsdata[30] = 'W';
+            }
+        }
+        if ((test >= 61 && test <= 64) || test >= 70)
+            return dcraw_ppm_tiff_writer(path) == 0;
+        libraw_processed_image_t *memory = nullptr;
+        if (test >= 65) {
+            auto &thumb = imgdata.thumbnail;
+            thumb.tlength = 96;
+            thumb.twidth = 8;
+            thumb.theight = 4;
+            thumb.tcolors = 3;
+            thumb.tformat = test == 65 ? LIBRAW_THUMBNAIL_BITMAP :
+                test == 68 ? LIBRAW_THUMBNAIL_H265 :
+                test == 69 ? LIBRAW_THUMBNAIL_JPEGXL : LIBRAW_THUMBNAIL_JPEG;
+            thumb.thumb = static_cast<char *>(malloc(thumb.tlength));
+            memset(thumb.thumb, 21, thumb.tlength);
+            if (test == 66)
+                memcpy(thumb.thumb + 6, "Exif", 5);
+            thumb.thumb[thumb.tlength - 1] = 0;
+            memory = dcraw_make_mem_thumb(nullptr);
+        } else {
+            memory = dcraw_make_mem_image(nullptr);
+        }
+        if (!memory)
+            return false;
+        FILE *out = fopen(path, "wb");
+        const uint32_t layout[] = {memory->type, memory->width, memory->height, memory->colors,
+                                   memory->bits, memory->data_size};
+        const bool ok = out && fwrite(layout, sizeof layout, 1, out) == 1 &&
+            fwrite(memory->data, 1, memory->data_size, out) == memory->data_size;
+        dcraw_clear_mem(memory);
+        return out && !fclose(out) && ok;
     }
 
     bool dump(FILE *out) const {
@@ -195,8 +283,17 @@ int main(int argc, char **argv) {
         return 2;
     omp_set_dynamic(0);
     omp_set_num_threads(atoi(argv[3]));
+    _putenv_s("TZ", "UTC0");
+    _tzset();
     StageProbe probe;
-    probe.run(strtoul(argv[1], nullptr, 10));
+    const unsigned test = strtoul(argv[1], nullptr, 10);
+    probe.run(test);
+    if (test >= 53 && test <= 72) {
+        const auto begin = std::chrono::steady_clock::now();
+        const bool ok = probe.export_test(argv[2], test);
+        printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+        return !ok;
+    }
     FILE *out = fopen(argv[2], "wb");
     if (!out)
         return 2;
