@@ -65,6 +65,11 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - The Sharpening and Masks panels, built to the recorded designs. Screenshots are kept for the owner's review before
   anything is called final.
 
+## Known intermittent issues
+
+- `lx-pipe` test `native_raw_input_matches_shipped_loader` failed once on main under heavy parallel load (2026-12-21) and passed
+  three reruns (77 exact, 10 both rejected, 0 differences). Watch for recurrence; if it repeats, capture the failing file.
+
 ## Waiting for the owner
 
 - **Visual Studio update for AI on the GPU:** GreyCard's WebGPU ONNX Runtime must be linked with MSVC toolset 14.51 or newer;
