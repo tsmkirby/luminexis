@@ -10,6 +10,7 @@ use lx_core::ImageF32;
 use lx_dtbridge::{Engine, ImageId, PreparedRuntime, RenderSize};
 use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
+use lx_semantic::masks::{AiKind, Raster};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,10 @@ fn render_saved_frame(
     let (mut applier, baseline) = Applier::prepare(engine, id)?;
     let state = state.unwrap_or(&baseline);
     applier.apply(engine, id, state)?;
+    if crate::masks::active(&state.mask_layers) {
+        let full = render_local_full(engine, id, state)?;
+        return crate::export::finish_linear_rec2020(full, settings, None, &Default::default());
+    }
     let edit = sharpen::Edit::new(state);
     if edit.controls.amount != 0.0 {
         let input = engine.render(id, RenderSize::Full)?;
@@ -48,6 +53,17 @@ fn render_saved_frame(
         return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
     }
     crate::export::render_export(engine, id, state.live_grade(), settings)
+}
+
+fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
+    let render = || engine.render(id, RenderSize::Full).map_err(|error| error.to_string());
+    let sharpen = sharpen::Edit::new(state);
+    let base = if sharpen.active() {
+        sharpen.develop(&render()?, 1.0, state.live_grade())
+    } else {
+        hybrid::render_graded_with(engine, state, render)?
+    };
+    crate::masks::apply(&base, &state.mask_layers)
 }
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
@@ -100,6 +116,7 @@ pub enum Req {
     Render(RenderReq, Box<SemanticState>),
     Before,
     Loupe { token: u64, state: Box<SemanticState> },
+    MaskAi { token: u64, kind: AiKind, point: Option<[f32; 2]>, consent: Option<String> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
     Amount(Box<AmountRequest>),
@@ -163,6 +180,7 @@ pub enum Msg {
     Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
+    MaskAi { token: u64, result: Result<Raster, String> },
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
@@ -670,6 +688,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
     let mut baseline_state = SemanticState::default();
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
+    let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
     let (detail_source, detail_cache) = channel::<(ImageId, SemanticState, Arc<ImageF32>)>();
     let mut pending: Vec<Req> = Vec::new();
     loop {
@@ -725,6 +744,9 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         let (mut edit, _) = Applier::prepare(eng, id)?;
                         edit.apply(eng, id, &state)?;
                         let img = hybrid::render_graded(eng, id, &state, (edge, edge))?;
+                        let img = if crate::masks::active(&state.mask_layers) {
+                            crate::masks::apply(&img, &state.mask_layers)?
+                        } else { img };
                         let mut rgba = vec![0; img.w as usize * img.h as usize * 4];
                         encode_rgba8(&img, &lut, &mut rgba);
                         image::RgbaImage::from_raw(img.w, img.h, rgba).ok_or_else(|| "Invalid edited thumbnail".into())
@@ -960,12 +982,28 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         Err(error) => { let _ = tx.send(Msg::Failed(error)); }
                     }
                 }
+                Req::MaskAi { token, kind, point, consent } => {
+                    if mask_ai_job.as_ref().is_some_and(|job| !job.is_finished()) {
+                        let _ = tx.send(Msg::MaskAi { token, result: Err("An AI mask is still processing.".into()) });
+                        continue;
+                    }
+                    if let Some(job) = mask_ai_job.take() { let _ = job.join(); }
+                    let source = match (engine.as_ref(), image) {
+                        (Some(eng), Some(id)) => eng.render(id, RenderSize::Full).map_err(|e| e.to_string()),
+                        _ => Err("Open a photo first".into()),
+                    };
+                    let reply = tx.clone();
+                    mask_ai_job = Some(thread::spawn(move || {
+                        let result = source.and_then(|image| crate::masks::ai::run(&image, kind, point, consent));
+                        let _ = reply.send(Msg::MaskAi { token, result });
+                    }));
+                }
                 Req::Loupe { token, state } => {
                     let (Some(eng), Some(id)) = (engine.as_ref(), image) else { continue };
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                    if !crate::masks::active(&state.mask_layers) && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -994,6 +1032,14 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
+                        if crate::masks::active(&state.mask_layers) {
+                            applier.apply(eng, id, &state)?;
+                            let result = render_local_full(eng, id, &state);
+                            applier.apply(eng, id, &main_state)?;
+                            let image = result?;
+                            let texture = crate::loupe::upload(&core, &image, &lut)?;
+                            return Ok((texture, Arc::new(PhotoFrame::bridge(image))));
+                        }
                         if sharpen::Edit::new(&state).active() {
                             applier.apply(eng, id, &state)?;
                             let result = hybrid.render_sharpened_full(eng, id, &state, core);

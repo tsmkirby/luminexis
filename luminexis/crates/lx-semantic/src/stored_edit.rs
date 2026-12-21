@@ -19,6 +19,8 @@ struct EditV1<'a> {
     controls: BTreeMap<ControlId, f64>,
     #[serde(default, skip_serializing_if = "sharpening::Values::is_default")]
     sharpening: sharpening::Values,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mask_layers: Vec<masks::Layer>,
     #[serde(borrow)]
     mixer: BTreeMap<&'a str, f64>,
     native_grades_shadows_midtones_highlights: [Option<Grade>; 3],
@@ -84,6 +86,7 @@ impl SemanticState {
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
             sharpening: self.sharpening,
+            mask_layers: self.mask_layers.clone(),
             controls: ALL
                 .into_iter()
                 .map(|id| (id, self.get(id)))
@@ -147,6 +150,7 @@ impl SemanticState {
         };
         let mut state = Self {
             baseline,
+            mask_layers: edit.mask_layers,
             sharpening: sharpening::Values::default(),
             sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,

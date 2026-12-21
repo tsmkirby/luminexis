@@ -16,6 +16,8 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView, Palette } from "std-widgets.slint";
+import { MaskParameter, MasksPanel } from "masks.slint";
+export { MaskParameter }
 import { MenuState, MenuGate } from "menu-state.slint";
 import { SystemMenu } from "system-menu.slint";
 export { MenuState, MenuGate, AppMenuGroup, AppMenuItem, MenuLabelParts } from "menu-state.slint";
@@ -136,7 +138,7 @@ export component MainWindow inherits Window {
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
-    property <bool> dark-widgets: root.print-mode || root.export-mode || root.color-mode || root.map-mode;
+    property <bool> dark-widgets: root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -352,6 +354,34 @@ export component MainWindow inherits Window {
     out property <float> loupe-stage-w: canvas.width / 1px;
     out property <float> loupe-stage-h: canvas.height / 1px;
     in property <image> loupe-image;
+    in property <string> mask-scope: "Global";
+    in property <[string]> mask-layers;
+    in property <[string]> mask-components;
+    in property <[MaskParameter]> mask-range-parameters;
+    in property <int> mask-layer: -1;
+    in property <int> mask-component: -1;
+    in property <int> mask-operation;
+    in property <bool> mask-inverted;
+    in property <bool> mask-component-inverted;
+    in property <bool> mask-enabled;
+    in property <bool> mask-overlay-on;
+    in property <bool> mask-overlay-visible;
+    in property <bool> mask-drawing;
+    in property <bool> local-defringe;
+    in property <float> mask-opacity;
+    in property <float> mask-refine;
+    in property <float> mask-exposure;
+    in property <float> mask-sharpening;
+    in property <float> mask-feather;
+    in property <bool> mask-has-feather;
+    in property <float> mask-defringe;
+    in property <image> mask-overlay;
+    in property <string> mask-message;
+    in property <string> mask-license;
+    in-out property <bool> masks-open;
+    callback mask-action(string, int);
+    callback mask-value(string, float, bool);
+    callback mask-pointer(int, float, float);
     in property <bool> loupe-ready;
     in property <string> loupe-status: "Loading detail?";
     in property <float> loupe-x;
@@ -1017,7 +1047,7 @@ export component MainWindow inherits Window {
                 padding-right: 14px; spacing: parent.header-gap;
                 Rectangle {
                     width: 69px;
-                    Pill { y: 10px; label: "● Global"; enabled: false; }
+                    Pill { y: 10px; label: "● " + root.mask-scope; enabled: false; }
                 }
                 Rectangle {
                     width: top-bar.command-width;
@@ -1104,6 +1134,10 @@ export component MainWindow inherits Window {
                             y: photo.y; width: photo.x + photo.width - self.x; height: photo.height; clip: true;
                             Image { x: photo.x - parent.x; width: photo.width; height: photo.height; source: root.range-mask; image-fit: fill; }
                         }
+                        if root.mask-overlay-visible && !root.before-view && !root.compare-open && root.river-preview-index < 0: Image {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            source: root.mask-overlay; image-fit: fill;
+                        }
                         if !root.has-image: Text {
                             text: root.message == "" ? "Loading..." : root.message;
                             color: Tokens.bg-app;
@@ -1164,7 +1198,10 @@ export component MainWindow inherits Window {
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
                                     if (root.space-held && self.on-photo) { root.pan-live = true; self.last-x = self.mouse-x; self.last-y = self.mouse-y; }
-                                    else if (self.on-photo && (!root.zoomed || root.zoom-ready) && !root.split && root.photo-mode != 1) {
+                                    else if (self.on-photo && root.mask-drawing && !root.before-view && !root.split && (!root.zoomed || root.zoom-ready)) {
+                                        root.gesture-live = true;
+                                        root.mask-pointer(0, self.px, self.py);
+                                    } else if (self.on-photo && (!root.zoomed || root.zoom-ready) && !root.split && root.photo-mode != 1) {
                                         root.gesture-live = true;
                                         root.canvas-press(self.px, self.py, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
                                     } else if (self.on-photo && (!root.zoomed || root.zoom-ready) && !root.split && root.photo-mode == 1) {
@@ -1177,15 +1214,21 @@ export component MainWindow inherits Window {
                                 }
                                 if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.pan-live = false; }
                                 if (root.gesture-live && e.kind == PointerEventKind.move) {
-                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
+                                    if (root.mask-drawing) { root.mask-pointer(1, self.px, self.py); }
+                                    else { root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt); }
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                    root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
-                                    root.canvas-release(true);
+                                    if (root.mask-drawing) { root.mask-pointer(2, self.px, self.py); root.gesture-live = false; }
+                                    else {
+                                        root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
+                                        root.canvas-release(true);
+                                    }
                                     if (!self.on-photo || !self.has-hover) { root.probe-leave(); }
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.cancel) {
-                                    root.canvas-release(false); root.probe-leave();
+                                    if (root.mask-drawing) { root.mask-pointer(3, self.px, self.py); root.gesture-live = false; }
+                                    else { root.canvas-release(false); }
+                                    root.probe-leave();
                                 }
                             }
                         }
@@ -1286,7 +1329,7 @@ export component MainWindow inherits Window {
                                 Text { text: root.probe-tone; color: Tokens.text; font-weight: 600; }
                                 Text { text: root.probe-hue; color: Tokens.text-dim; wrap: word-wrap; }
                                 Text { text: root.probe-clip; color: Tokens.text-dim; }
-                                Text { text: "Mask · Global   ·   Click for controls"; color: Tokens.text-dim; }
+                                Text { text: "Mask · " + root.mask-scope + "   ·   Click for controls"; color: Tokens.text-dim; }
                             }
                         }
                         if root.split && !root.before-view && !root.compare-open: Rectangle {
@@ -1460,8 +1503,15 @@ export component MainWindow inherits Window {
             Rectangle { x: 0px; width: 1px; background: Tokens.border; }
             Rectangle {
                 y: 0px; height: 59px;
-                Text { x: 16px; y: 25px; text: "Global"; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                Text { x: 16px; y: 25px; text: root.mask-scope; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                Pill {
+                    y: 24px; width: self.preferred-width; x: parent.width - self.width - 12px;
+                    label: root.masks-open ? "Adjustments" : "Masks";
+                    activated => { root.masks-open = !root.masks-open; if (!root.masks-open) { root.mask-action("scope", -1); } }
+                }
                 Text {
+                    visible: !root.masks-open;
+                    y: 8px;
                     x: parent.width - self.width - 16px; width: self.preferred-width;
                     text: root.changed-count > 0 ? root.changed-count + " changed" : "no changes";
                     color: Tokens.text-dim; font-family: Tokens.number-font; font-size: 11px; vertical-alignment: center;
@@ -1474,7 +1524,22 @@ export component MainWindow inherits Window {
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
             }
+            if root.masks-open: MasksPanel {
+                x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
+                layers: root.mask-layers; components: root.mask-components;
+                range-parameters: root.mask-range-parameters;
+                layer: root.mask-layer; component: root.mask-component; operation: root.mask-operation;
+                inverted: root.mask-inverted; component-inverted: root.mask-component-inverted;
+                layer-enabled: root.mask-enabled; overlay: root.mask-overlay-on; ready: root.has-image;
+                coverage-opacity: root.mask-opacity; refine: root.mask-refine; exposure: root.mask-exposure;
+                sharpening: root.mask-sharpening; feather: root.mask-feather; has-feather: root.mask-has-feather;
+                defringe: root.mask-defringe; defringe-enabled: root.local-defringe;
+                message: root.mask-message; license: root.mask-license;
+                action(name, value) => { root.mask-action(name, value); }
+                value(name, v, committed) => { root.mask-value(name, v, committed); }
+            }
             right-scroll := ScrollView {
+                visible: !root.masks-open;
                 y: 59px; height: parent.height - self.y; width: parent.width;
                 horizontal-scrollbar-policy: always-off;
                 content-width: self.visible-width;
@@ -1801,7 +1866,7 @@ export component MainWindow inherits Window {
                 readouts: root.tone-readouts;
                 marker: root.tone-marker;
                 probe-region: root.probe-visible && photo-touch.enabled ? root.tone-probe-zone : -1;
-                    vertical: root.wide; enabled: root.has-image;
+                    vertical: root.wide; enabled: root.has-image && root.mask-layer < 0;
                     range-hover(s, n) => { root.range-region(s, n); }
                     press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
                     slide(y, fine) => { root.ribbon-move(y, fine); }
@@ -1818,7 +1883,7 @@ export component MainWindow inherits Window {
                 probe-region: root.probe-visible && photo-touch.enabled ? root.colour-probe-band : -1;
                 values: [0, 0, 0, 0, 0, 0, 0, 0];
                 labels: ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
-                    vertical: root.wide; enabled: root.has-image;
+                    vertical: root.wide; enabled: root.has-image && root.mask-layer < 0;
                     range-hover(s, n) => { root.range-region(s, n); }
                     press(s, n, c, y) => { root.ribbon-press(s, n, c, y); }
                     slide(y, fine) => { root.ribbon-move(y, fine); }

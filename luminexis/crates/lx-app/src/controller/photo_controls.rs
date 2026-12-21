@@ -317,6 +317,9 @@ impl Controller {
             self.clear_gesture_chrome();
             return;
         }
+        if self.begin_mask_touch(sy) {
+            return;
+        }
         self.update_probe(x, y, false);
         let (Some(ui), Some(frame)) = (self.ui.upgrade(), self.probe_frame()) else {
             self.clear_gesture_chrome();
@@ -347,6 +350,9 @@ impl Controller {
     }
 
     fn move_canvas(&self, x: f32, y: f32, alt: bool) {
+        if self.move_mask_touch(y, alt) {
+            return;
+        }
         enum Kind { Tone, Colour, Rejected }
         struct Step {
             kind: Kind,
@@ -452,6 +458,10 @@ impl Controller {
     }
 
     fn end_canvas(&self, commit: bool) {
+        if self.end_mask_touch(commit) {
+            self.clear_gesture_chrome();
+            return;
+        }
         let gesture = self.inner.borrow_mut().photo.gesture.take();
         self.clear_gesture_chrome();
         let Some(gesture) = gesture else { return };
@@ -501,7 +511,7 @@ impl Controller {
     }
 
     fn nudge_colour(&self, dir: i32, shift: bool, ctrl: bool, alt: bool) {
-        if dir == 0 || self.inner.borrow().before_held || !self.is_loaded() {
+        if dir == 0 || self.inner.borrow().before_held || !self.is_loaded() || self.mask_scope_active() {
             return;
         }
         let channel = if ctrl { MixerChannel::Hue } else if shift { MixerChannel::Lum } else { MixerChannel::Sat };
@@ -530,6 +540,9 @@ impl Controller {
 
     fn nudge_tone(&self, delta: i32) {
         if self.inner.borrow().before_held {
+            return;
+        }
+        if self.nudge_mask_exposure(delta) {
             return;
         }
         if let Some(probe) = self.probe_readout() {

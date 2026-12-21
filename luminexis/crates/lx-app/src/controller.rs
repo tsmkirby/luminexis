@@ -3,6 +3,7 @@
 
 mod color;
 mod harmony;
+mod masks;
 mod export;
 mod print;
 mod slideshow;
@@ -94,6 +95,7 @@ pub struct Controller {
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
+    masks: RefCell<masks::Panel>,
     inner: RefCell<Inner>,
 }
 
@@ -111,6 +113,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_mixer(b)
         && a.same_grading(b)
         && a.sharpening() == b.sharpening()
+        && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
 
@@ -296,6 +299,7 @@ impl Controller {
             slideshow: RefCell::default(),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
+            masks: RefCell::default(),
             color: RefCell::default(),
             map: RefCell::default(),
             inner: RefCell::new(Inner {
@@ -342,6 +346,7 @@ impl Controller {
         c.wire_print(ui);
         c.wire_slideshow(ui);
         c.wire_loupe(ui);
+        c.wire_masks(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
         ui.on_panel_save_open(move || {
@@ -425,6 +430,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.reset_masks();
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
@@ -904,6 +910,7 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        self.show_masks();
         let sharpening_changed = self.show_sharpening();
         if let Some(ui) = self.ui.upgrade() {
             let inner = self.inner.borrow();
@@ -1026,6 +1033,7 @@ impl Controller {
             any = true;
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
+                Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history, prefetch_full } => {
                     self.set_loupe_prefetch(prefetch_full);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
@@ -1226,6 +1234,7 @@ impl Controller {
                 .is_some_and(|s| s.sharpening_preview().is_some()));
         }
         self.refresh_canvas();
+        self.show_mask_overlay();
         self.inner.borrow_mut().last_frame_info.image_handoff_ms = handoff_start.elapsed().as_secs_f64() * 1e3;
         let ms = input.map(|t| t.elapsed().as_secs_f64() * 1e3);
         if let Some(ms) = ms {
