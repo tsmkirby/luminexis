@@ -1,14 +1,16 @@
 //! Full-resolution Bayer RCD, with bounded batches of 112-pixel tiles.
 use super::{
-    GpuError, GpuPipe, IMAGE, bind_n, build_stage_with_rounding, f32_from_bytes, param_buffer,
+    GpuError, GpuPipe, IMAGE, Stage, bind_n, build_stage_cached, build_stage_with_rounding, f32_from_bytes, param_buffer,
     read_bytes,
 };
 const BATCH: u32 = 32;
+const BATCHES_PER_SUBMISSION: usize = 8;
 const TILE: u32 = 112;
 const VALID: u32 = 92;
 const SHADER: &str = include_str!("../rcd.wgsl");
 // CPU port's proven rcpss mantissas, copied from rcp_table.rs, little-endian.
 pub(super) const RCP: &[u8; 8192] = include_bytes!("../rcd_rcp.bin");
+const RCD_BINDINGS: &[(u32, bool)] = &[(0, true), (1, false), (2, false), (3, true), (4, true)];
 
 pub(super) enum PpgMode {
     Standalone(f32),
@@ -29,6 +31,40 @@ pub(super) fn standard_bayer(filters: u32) -> bool {
 }
 
 impl GpuPipe {
+    /// Compile the stock Bayer source, resampling and color kernels before the first render.
+    pub fn prewarm_native_bayer(&mut self) {
+        if !self.core.device.features().contains(wgpu::Features::SHADER_F64) {
+            return;
+        }
+        let (tiles, border) = self.rcd_pipelines().clone();
+        let lab = self.lab_pipeline(true).pipeline.clone();
+        let resize = self.finalscale_pipeline().pipeline.clone();
+        let geometry = self.geometry_pipeline().pipeline.clone();
+        let stages: Vec<_> = self.raw.native_bayer_pipelines()
+            .chain(self.cmte.bayer_pipelines()).cloned().chain([
+            tiles.pipeline, border.pipeline, lab, resize, geometry, self.copy_pipe.pipeline.clone(),
+            self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone(),
+        ]).collect();
+        std::thread::scope(|scope| {
+            for partition in stages.chunks(stages.len().div_ceil(4)) {
+                scope.spawn(move || {
+                    for stage in partition {
+                        stage.prewarm();
+                    }
+                });
+            }
+        });
+    }
+
+    fn rcd_pipelines(&mut self) -> &(super::StagePipe, super::StagePipe) {
+        self.rcd.get_or_insert_with(|| {
+            let build = |label, entry| build_stage_cached(
+                &self.core.device, label, SHADER, entry, RCD_BINDINGS, true,
+                self.core.pipeline_cache.clone(),
+            );
+            (build("rcd tiles", "tiles"), build("rcd border", "border"))
+        })
+    }
     pub fn eval_rcd(
         &mut self,
         input: &[f32],
@@ -138,30 +174,8 @@ impl GpuPipe {
         {
             return Err(GpuError::Message("invalid RCD device input".into()));
         }
-        let bindings = &[(0, true), (1, false), (2, false), (3, true), (4, true)];
-        let (tiles, border) = self
-            .rcd
-            .get_or_insert_with(|| {
-                (
-                    build_stage_with_rounding(
-                        &self.core.device,
-                        "rcd tiles",
-                        SHADER,
-                        "tiles",
-                        bindings,
-                        true,
-                    ),
-                    build_stage_with_rounding(
-                        &self.core.device,
-                        "rcd border",
-                        SHADER,
-                        "border",
-                        bindings,
-                        true,
-                    ),
-                )
-            })
-            .clone();
+        let bindings = RCD_BINDINGS;
+        let (tiles, border) = self.rcd_pipelines().clone();
         let dst = self.pooled("rcd rgba", dst_bytes);
         let ppg_only = ppg.is_some();
         let border = if ppg_only {
@@ -239,44 +253,75 @@ impl GpuPipe {
                 Some(1),
             )
         });
-        for first in (0..tx * ty).step_by(BATCH as usize) {
-            let n = BATCH.min(tx * ty - first);
-            let mut groups = Vec::with_capacity(6);
-            for step in 0..6 {
-                let mut params = params;
-                params[7] = first;
-                params[8] = n;
-                params[9] = step;
+        let tile_count = tx * ty;
+        let batches_per_submission = if self.timestamps.is_some() && self.core.timestamp_period > 0.0 {
+            BATCHES_PER_SUBMISSION
+        } else {
+            1
+        };
+        let slots = (tile_count.div_ceil(BATCH) as usize).min(batches_per_submission);
+        let bindings: Vec<[_; 6]> = (0..slots).map(|_| {
+            std::array::from_fn(|_| {
                 let uniform = param_buffer(&self.core.device, "rcd tile params", 40);
-                self.core
-                    .queue
-                    .write_buffer(&uniform, 0, bytemuck::cast_slice(&params));
                 let group = bind_n(
-                    &self.core.device,
-                    &tiles.layout,
-                    &[src, &dst, &work, &uniform, &table],
+                    &self.core.device, &tiles.layout, &[src, &dst, &work, &uniform, &table],
                 );
-                groups.push(group);
-            }
-            let elapsed = self.time_encoder(|this, encoder| {
-                for (step, group) in groups.iter().enumerate() {
-                    this.record(
-                        encoder,
-                        &tiles.pipeline,
-                        group,
-                        n * 7,
-                        7,
-                        (step == 0).then_some(0),
-                        (step == 5).then_some(1),
-                    );
+                (uniform, group)
+            })
+        }).collect();
+        let tiles_per_submission = BATCH * batches_per_submission as u32;
+        for first in (0..tile_count).step_by(tiles_per_submission as usize) {
+            let batch_count = (tile_count - first).min(tiles_per_submission).div_ceil(BATCH);
+            let batch_start = |index: usize| first + index as u32 * BATCH;
+            let batch_size = |index| BATCH.min(tile_count - batch_start(index));
+            let active = &bindings[..batch_count as usize];
+            for (index, bindings) in active.iter().enumerate() {
+                for (step, (uniform, _)) in bindings.iter().enumerate() {
+                    let mut params = params;
+                    params[7] = batch_start(index);
+                    params[8] = batch_size(index);
+                    params[9] = step as u32;
+                    self.core.queue.write_buffer(uniform, 0, bytemuck::cast_slice(&params));
                 }
-            });
-            if elapsed >= std::time::Duration::from_millis(100) {
-                self.pool.recycle(work, work_bytes, IMAGE);
-                self.pool.recycle(dst, dst_bytes, IMAGE);
-                return Err(GpuError::Message("RCD tile batch exceeded 100 ms".into()));
             }
-            self.last_twin_time += elapsed;
+            let encode = |this: &Self, encoder: &mut wgpu::CommandEncoder| {
+                for (index, bindings) in active.iter().enumerate() {
+                    for (step, (_, group)) in bindings.iter().enumerate() {
+                        this.record(
+                            encoder, &tiles.pipeline, group, batch_size(index) * 7, 7,
+                            (step == 0).then_some(2 * index as u32),
+                            (step == 5).then_some(2 * index as u32 + 1),
+                        );
+                    }
+                }
+            };
+            let timings = if let Some(ts) = self.timestamps.as_ref().filter(|_| batch_count > 1) {
+                let started = std::time::Instant::now();
+                let mut encoder = self.core.device.create_command_encoder(&Default::default());
+                encode(self, &mut encoder);
+                let queries = 2 * batch_count;
+                encoder.resolve_query_set(&ts.set, 0..queries, &ts.resolve, 0);
+                encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, u64::from(queries) * 8);
+                let submission = self.core.queue.submit([encoder.finish()]);
+                self.read_timestamps(
+                    &[Stage::Demosaic; BATCHES_PER_SUBMISSION][..batch_count as usize], queries, submission,
+                ).map(|times| {
+                    if times.is_empty() { vec![started.elapsed()] }
+                    else { times.into_iter().map(|(_, elapsed)| elapsed).collect() }
+                })
+            } else {
+                Ok(vec![self.time_encoder(encode)])
+            };
+            match timings {
+                Ok(times) if times.iter().all(|time| *time < std::time::Duration::from_millis(100)) => {
+                    self.last_twin_time += times.into_iter().sum::<std::time::Duration>();
+                }
+                other => {
+                    self.pool.recycle(work, work_bytes, IMAGE);
+                    self.pool.recycle(dst, dst_bytes, IMAGE);
+                    return Err(other.err().unwrap_or_else(|| GpuError::Message("RCD tile batch exceeded 100 ms".into())));
+                }
+            }
         }
         self.pool.recycle(work, work_bytes, IMAGE);
         Ok(dst)

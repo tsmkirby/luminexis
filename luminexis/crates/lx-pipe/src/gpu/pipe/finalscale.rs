@@ -1,7 +1,7 @@
 //! Finalscale shares the CPU port's precomputed interpolation plans. The
 //! horizontal and vertical accumulators run on the device in CPU tap order.
 use super::{
-    GpuError, GpuPipe, IMAGE, bind_n, build_stage_with_rounding, f32_from_bytes, param_buffer, read_bytes,
+    GpuError, GpuPipe, IMAGE, StagePipe, bind_n, build_stage_cached, f32_from_bytes, param_buffer, read_bytes,
 };
 use lx_op_finalscale::{AxisPlan, Interpolator, Roi, Sampling, prepare_plan};
 
@@ -27,6 +27,14 @@ fn packed_plan(plan: &AxisPlan) -> Result<(Vec<u32>, u32), GpuError> {
 }
 
 impl GpuPipe {
+    pub(super) fn finalscale_pipeline(&mut self) -> &StagePipe {
+        self.finalscale.get_or_insert_with(|| build_stage_cached(
+            &self.core.device, "finalscale", include_str!("../finalscale.wgsl"), "cs",
+            &[(0, true), (1, false), (2, true), (3, true)], true,
+            self.core.pipeline_cache.clone(),
+        ))
+    }
+
     /// Whether the standalone full-frame resize fits this device's storage bindings.
     pub fn finalscale_fits(&self, input: Roi, output: Roi, channels: u32) -> bool {
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
@@ -203,19 +211,7 @@ impl GpuPipe {
             .unwrap();
         let h = packed_plan(&h)?;
         let v = packed_plan(&v)?;
-        let pipe = self
-            .finalscale
-            .get_or_insert_with(|| {
-                build_stage_with_rounding(
-                    &self.core.device,
-                    "finalscale",
-                    include_str!("../finalscale.wgsl"),
-                    "cs",
-                    &[(0, true), (1, false), (2, true), (3, true)],
-                    true,
-                )
-            })
-            .clone();
+        let pipe = self.finalscale_pipeline().clone();
         let tmp = self.pooled("finalscale-temp", temp_bytes);
         let dst = self.pooled("finalscale-dst", dst_bytes);
         self.last_twin_time = std::time::Duration::ZERO;

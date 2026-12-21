@@ -7,7 +7,7 @@
 //! would be the wrong domain, so the graph pass is a timestamped no-op and the
 //! mosaic twin runs through `eval_*`.
 
-use super::{bind_n, build_stage, f32_from_bytes, param_buffer, read_bytes, StagePipe, IMAGE};
+use super::{bind_n, build_stage, build_stage_cached, f32_from_bytes, param_buffer, read_bytes, LazyPipeline, StagePipe, IMAGE};
 use bytemuck::Zeroable;
 use crate::gpu::plan::Stage;
 use crate::gpu::GpuError;
@@ -138,7 +138,7 @@ struct RpParams {
     mw2: u32,
     mw3: u32,
     gain_len: u32,
-    pad_g0: u32,
+    packed_u16: u32,
     pad_g1: u32,
     pad_g2: u32,
     pad_g3: u32,
@@ -328,11 +328,19 @@ pub(super) struct RawTwins {
 }
 
 impl RawTwins {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
-        let rp = build_stage(device, "rawprepare", RAWPREPARE_WGSL, "cs", &[
+    pub(super) fn native_bayer_pipelines(&self) -> impl Iterator<Item = &LazyPipeline> {
+        [&self.rp, &self.tp, &self.cin].into_iter()
+            .chain(self.hl[HL_MASK as usize..].iter()).map(|stage| &stage.pipeline)
+    }
+
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+        let build = |label, shader, entry, bindings| {
+            build_stage_cached(device, label, shader, entry, bindings, false, cache.cloned())
+        };
+        let rp = build("rawprepare", RAWPREPARE_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
-        let tp = build_stage(device, "temperature", TEMPERATURE_WGSL, "cs", &[
+        let tp = build("temperature", TEMPERATURE_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
         let hl = std::array::from_fn(|op| {
@@ -348,11 +356,11 @@ impl RawTwins {
                 HL_COMPACT => (HIGHLIGHTS_WGSL, "compact"),
                 _ => unreachable!(),
             };
-            build_stage(device, "highlights", source, entry, &[
+            build("highlights", source, entry, &[
                 (0, true), (1, false), (2, false), (3, false), (4, false), (5, true), (6, true),
             ])
         });
-        let cin = build_stage(device, "colorin", COLORIN_WGSL, "cs", &[
+        let cin = build("colorin", COLORIN_WGSL, "cs", &[
             (0, true), (1, false), (2, true), (3, true),
         ]);
         let noop = build_stage(device, "raw-noop", NOOP_WGSL, "cs", &[]);
@@ -2209,7 +2217,7 @@ fn pack_rawprepare(
         mw2: mws[2],
         mw3: mws[3],
         gain_len: gain.len() as u32,
-        pad_g0: 0,
+        packed_u16: 0,
         pad_g1: 0,
         pad_g2: 0,
         pad_g3: 0,
@@ -2520,8 +2528,22 @@ impl super::GpuPipe {
         temperature: &TpData, highlights: &HlData, highlights_ctx: &HlCtx,
         scaler: f32, options: super::NativeOptions,
     ) -> Result<(),GpuError> {
+        self.upload_native_raw_samples(
+            lx_op_rawprepare::Src::F32(input), data, call, ctx, temperature, highlights,
+            highlights_ctx, scaler, options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_native_raw_samples(
+        &mut self, input: lx_op_rawprepare::Src<'_>, data: &RpData, call: &Call, ctx: &RpCtx<'_>,
+        temperature: &TpData, highlights: &HlData, highlights_ctx: &HlCtx,
+        scaler: f32, options: super::NativeOptions,
+    ) -> Result<(), GpuError> {
+        use lx_op_rawprepare::Src;
         self.require_f64("rawprepare")?;
-        let rows=readable_rows(call,input.len(),1).min(call.height);
+        let len = match input { Src::F32(input) => input.len(), Src::U16(input) => input.len() };
+        let rows=readable_rows(call,len,1).min(call.height);
         let width=call.width as u32; let height=rows as u32;
         let filters=highlights_ctx.filters;
         let geom=classify_highlights(highlights,highlights_ctx)?;
@@ -2538,18 +2560,31 @@ impl super::GpuPipe {
         if !geom.passthru && matches!(geom.reconstruction,mode::LAPLACIAN | mode::SEGMENTS) {
             return Err(GpuError::Message("native RAW requires a fully GPU highlights mode".into()));
         }
-        let (params,gain)=pack_rawprepare(data,call,1,rows,ctx,input.len());
-        let bytes=align_up(input.len() as u64*4,16);
+        let (mut params, gain) = pack_rawprepare(data, call, 1, rows, ctx, len);
+        let packed = matches!(input, Src::U16(_));
+        params.packed_u16 = u32::from(packed);
+        let bytes = align_up(len as u64 * if packed { 2 } else { 4 }, 16);
         let limit=u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if bytes>limit || u64::from(width)*u64::from(height)*16>limit { return Err(GpuError::Message("native RAW exceeds storage binding limit".into())); }
         let src=self.pooled("native RAW source",bytes);
-        self.core.queue.write_buffer(&src,0,bytemuck::cast_slice(input));
+        match input {
+            Src::F32(input) => self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input)),
+            Src::U16(input) => {
+                let paired = len & !1;
+                if paired != 0 {
+                    self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&input[..paired]));
+                }
+                if let Some(&last) = input.get(paired) {
+                    self.core.queue.write_buffer(&src, paired as u64 * 2, &u32::from(last).to_le_bytes());
+                }
+            }
+        }
         self.install_native_mosaic(src,width,height,filters,scaler,options);
         let native = self.native.as_mut().unwrap();
         native.amaze_clip = lx_op_demosaic_rcd::processed_minimum(&highlights_ctx.processed_maximum);
         native.xtrans = xtrans.map(|cfa| (cfa, super::XTransMode::default()));
         native.raw=Some(NativeRawState {
-            sensor_dimensions: [call.in_stride as u32, (input.len() / call.in_stride) as u32],
+            sensor_dimensions: [call.in_stride as u32, (len / call.in_stride) as u32],
             call:*call,crop:data.crop,params,gain,temperature:*temperature,highlights:geom,
         });
         self.plan.touch(Stage::RawPrepare);

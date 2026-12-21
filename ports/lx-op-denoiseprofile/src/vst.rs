@@ -68,7 +68,9 @@ impl Vst {
                 }
             }
         });
-        let strength = d.strength * if use_yuv { 2.5 } else { 1.0 } * scale;
+        // The shipped wavelet caller multiplies strength by in_scale before
+        // the Y0U0V0 factor (libdenoiseprofile.dll, 0x278b78e89–0x278b78e92).
+        let strength = (d.strength * scale) * if use_yuv { 2.5 } else { 1.0 };
         let exponent = p.map(|v| 1.0 - v / 2.0);
         let inverse_exponent = exponent.map(|v| 1.0 / v);
         let a = d.coefficients.a[1];

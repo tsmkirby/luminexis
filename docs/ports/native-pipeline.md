@@ -259,8 +259,9 @@ Stored exposure masks use the original sensor dimensions for normalized
 form coordinates (`develop/masks/circle.c:1170?1190`).
 `iop/rawprepare.c:203?250` translates those points by the left and top
 crop before exposure masks rasterize at the output ROI scale. The same
-translation is registered in the CPU and GPU history mask paths.
-Raster producers in these paths start at exposure.
+translation is registered in the CPU and GPU history mask paths. GPU history
+mask producers start at exposure. The CPU path also registers upstream blend
+stages, including profiled denoise in the raw order.
 
 ### Visibility of the unwritten demosaic lane
 
@@ -327,5 +328,119 @@ distinct from the packed returned-frame gate.
 - `lx_history::History::active_rows` supplies chronology, and
   `History::get_param`, `add_module`, `set_enabled` and `set_param` back the
   offscreen semantic applier. Incidental reset behavior stays shared with the
-  bridge. Render compilation still needs `History::order` and `effective`
-  to connect this state to the graph's typed commit interfaces.
+  bridge. The CPU render uses `History::order` and `effective` to connect
+  those rows to the graph's typed commit interfaces.
+
+## Part 8 source checks
+
+Darktable assigns a duplicate the next multi-priority and initially inserts it before
+the highest-priority predecessor (`common/iop_order.c:2416–2444`). Its interactive
+duplicate then moves the new instance immediately after the selected source
+(`develop/develop.c:3539–3621`). The Masks panel creates copies from the base
+operation. A temperature instance cannot be duplicated or blended
+(`iop/temperature.c:260–263`). Use Color Calibration (`channelmixerrgb`) for
+local WB. Exposure, Tone Equalizer, Color Equalizer, Color Balance RGB, RGB Curve,
+profiled denoise and local contrast support blending in their module flags.
+
+The CPU pipe processes each module before applying its blend and carries the
+resulting blend color space to the next stage (`develop/pixelpipe_hb.c:1566–1629`).
+Mask transforms use the ordered upstream geometry. Packed Fit and full outputs
+must match the explicitly single-threaded shipped pipe at native worker counts
+one and eight.
+
+### Public per-instance mask API
+
+`lx_history::History::add_masked_instance` appends an enabled instance and returns
+its `Instance` key, which contains the operation and multi-priority. The stage
+goes immediately after the base. Adding a second extra instance places it between
+the base and the first extra. Chronological history remains in edit order. The
+creation row owns the mask snapshot and participates in cursor undo and redo.
+
+Pass current-version module bytes to commit a fully configured instance in one
+history row. Pass `None` to use the additional instance's per-image defaults.
+`set_instance_param` appends a numeric edit by instance key and retains the mask.
+`blend_params` returns the effective blend configuration for that key and
+`BlendParams::to_bytes` encodes the version-14 record. Supply a drawn form group
+ID in `BlendParams::form_id`. The relevant `StoredForm` entries can already be
+active or be supplied with the creation call. Form IDs belong to the image
+history. A raster reference names an enabled upstream instance, and its order
+is checked before adding the consumer.
+
+```rust
+use lx_history::{BlendParams, History, Instance, StoredForm};
+
+fn add_local_exposure(
+    history: &mut History,
+    group_id: i32,
+    forms: &[StoredForm],
+) -> lx_history::Result<Instance> {
+    let mut blend = history.blend_params(&Instance::base("exposure"))?;
+    blend.mask_mode = BlendParams::UNIFORM | BlendParams::DRAWN;
+    blend.form_id = group_id;
+    blend.opacity = 70.0;
+
+    let id = history.add_masked_instance("exposure", "Subject".into(), None, &blend, forms)?;
+    history.set_instance_param(&id, "exposure", 1.25)?;
+    Ok(id)
+}
+```
+
+The same history feeds `lx_pipe::raw_prefix::render_stock` for CPU Fit and full
+frames. One mask transport spans camera RGB and working-color stages so a
+consumer can resolve an earlier instance by key. Exposure and Tone Equalizer
+blend before Color Input. Color Equalizer, Color Calibration, RGB Curve and
+Color Balance RGB blend afterward. Profiled denoise uses camera RGB in the raw
+order. Local contrast uses Lab and explicitly selects the one-worker bilateral
+partition when running that mode. GPU history scheduling currently exposes the
+existing exposure-instance path. Detail coverage requires a distinct upstream
+detail plane.
+
+Profiled denoise multiplies strength by the ROI scale before multiplying by
+the Y0U0V0 compensation factor, as lowered in the shipped
+`libdenoiseprofile.dll` at `0x278b78e89–0x278b78e92`. The order affects Fit
+even when the full-size stage matches. Both native worker counts match the
+shipped unblended Fit buffer after this correction.
+
+`lx-history/tests/model.rs` checks instance placement, atomic rejection of
+an invalid form reference, parameter isolation, serialization and undo. Run the
+packed-frame gate with the private S4 diagnostic runtime and a smoke RAW:
+
+```powershell
+C:/msys64/ucrt64/bin/python.exe -B tools/p705_mask_instances.py target/p705/build/debug/lx-app.exe target/p705/oracle/runtime-part4 bench/work/corpus/canon.cr3
+```
+
+The gate stores generated histories and digests in
+`target/p705/mask-instance-oracle` and uses `--threads 1` for darktable. Native
+counts of one and eight must produce identical RGBA words and dimensions.
+
+### Linear RAW and sensor geometry in Export
+
+The filterless sRAW loader packs four float lanes
+(`imageio/imageio_rawspeed.cc:496–608`). Highlights uses the linear opposed
+branch and requests the downstream rectangle at sensor scale
+(`iop/highlights.c:356–388,884–907`). The native camera-RGB handoff keeps that
+rectangle through highlights and omits Bayer demosaic for that buffer type.
+`iop/temperature.c:1447–1487` falls back to matrix-derived daylight
+coefficients when the as-shot WB is missing.
+
+The full-resolution CPU path propagates the diagonal sensor's extent forward
+and requests an input ROI backward through Rotate Pixels and Flip.
+Rotate Pixels uses the ordinary interpolation preference
+(`iop/rotatepixels.c:191–308`, `common/interpolation.c:686–711`).
+Flip swaps extents when the transpose bit is set and permutes the packed lanes
+before Color Input. The export size callback uses the processed extent.
+When TIFF IFD1 carries CFA data, its orientation overrides IFD0
+(`common/exif.cc:1737–1750`), as on the Sinar STI sample.
+
+### Vulkan first-render probes
+
+Set `LX_PIPELINE_PROBE_PREWARM=1` with `LX_PIPELINE=native-gpu` to compile
+the stock Bayer pipelines while the first source imports. The pipe shares its
+Vulkan pipeline cache across dispatches on the same device. Raw Prepare reads
+packed integer source samples and expands them before subtracting the black
+level and normalizing. Its float-source entry uses the same stage and ROI.
+
+Use `LX_PIPELINE_PROBE_FRAMES=full-first` to time full resolution with a fresh
+pipe and `warm` to time Fit and full in one session.
+`LX_PIPELINE_PROBE_GPU_TIMINGS=1` records per-stage timing and colorout plus
+readback. The per-frame timing excludes setup completed before render entry.

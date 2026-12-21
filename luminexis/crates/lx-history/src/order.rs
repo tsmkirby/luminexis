@@ -187,6 +187,15 @@ impl IopOrder {
         Ok(())
     }
 
+    pub(crate) fn insert_after_base(&mut self, instance: Instance) -> Result<()> {
+        let base = Instance::base(&instance.operation);
+        let index = self.entries.iter().position(|entry| *entry == base)
+            .filter(|index| *index + 1 < self.entries.len())
+            .ok_or(HistoryError::InvalidOrder)?;
+        self.entries.insert(index + 1, instance);
+        Ok(())
+    }
+
     pub(crate) fn migrate_missing(&mut self) {
         for (before, op) in [
             ("nlmeans", "negadoctor"),

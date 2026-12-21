@@ -235,6 +235,10 @@ const P_MM: u8 = 11;
 const P_QUANT: u8 = 12;
 
 impl CmTe {
+    pub(super) fn bayer_pipelines(&self) -> [&super::LazyPipeline; 2] {
+        [&self.cm_fast, &self.cm_precise]
+    }
+
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let (cm_layout, cm_pipes) = build_multi(
             device,

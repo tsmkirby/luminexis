@@ -699,11 +699,15 @@ impl GpuPipe {
             layers.check_registration(fw, fh, scale)?;
         }
         let stride = super::super::layout::row_stride(fw);
-        let flipped = self.geometry_buffer(&rgba, [w, h, fw, fh, 4, o as u32, 0, 0], w, stride);
-        self.pool
-            .recycle(rgba, u64::from(w) * u64::from(h) * 16, IMAGE);
-        times.push((Stage::Flip, self.last_twin_time));
-        self.replace_graph_source(flipped?, fw, fh)?;
+        let oriented = if o == 0 && w == stride {
+            rgba
+        } else {
+            let flipped = self.geometry_buffer(&rgba, [w, h, fw, fh, 4, o as u32, 0, 0], w, stride);
+            self.pool.recycle(rgba, u64::from(w) * u64::from(h) * 16, IMAGE);
+            times.push((Stage::Flip, self.last_twin_time));
+            flipped?
+        };
+        self.replace_graph_source(oriented, fw, fh)?;
         self.prepare_cmte(&[Stage::Exposure, Stage::ToneEqual])?;
         let prefix_stages: &[Stage] = if let Some(history) = &native.exposure_history {
             use crate::masks::MaskGeometry;
@@ -740,7 +744,6 @@ impl GpuPipe {
         if let Some(tone) = &images.tone {
             self.trace_native_stage("toneequal", tone, [fw, fh, stride, 4])?;
         }
-        let exposed = self.colorin_source();
         let crop = native.options.crop.map_or(
             lx_op_crop::Roi::new(0, 0, fw as i32, fh as i32),
             |crop| {
@@ -764,28 +767,30 @@ impl GpuPipe {
             (crop.x, crop.y)
         };
         let cs = super::super::layout::row_stride(cw);
-        let cropped = self.geometry_buffer(
-            &exposed,
-            [fw, fh, cw, ch, 4, 0, dx as u32, dy as u32],
-            stride,
-            cs,
-        )?;
-        times.push((Stage::Crop, self.last_twin_time));
-        drop(exposed);
-        self.replace_graph_source(cropped, cw, ch)?;
-        // The cropped toneequal output is the input to colorin. Remove the
-        // full-frame tone checkpoint even if crop kept the same dimensions.
-        if let Some(tone) = self.images.as_mut().unwrap().tone.take() {
-            let size = tone.size();
-            self.pool.recycle(tone, size, IMAGE);
+        if [cw, ch] != [fw, fh] || self.images.as_ref().unwrap().tone.is_some() {
+            let exposed = self.colorin_source();
+            let cropped = self.geometry_buffer(
+                &exposed,
+                [fw, fh, cw, ch, 4, 0, dx as u32, dy as u32],
+                stride,
+                cs,
+            )?;
+            times.push((Stage::Crop, self.last_twin_time));
+            drop(exposed);
+            self.replace_graph_source(cropped, cw, ch)?;
+            // The cropped toneequal output is the input to colorin.
+            if let Some(tone) = self.images.as_mut().unwrap().tone.take() {
+                let size = tone.size();
+                self.pool.recycle(tone, size, IMAGE);
+            }
+            self.restore_native_exposure();
         }
-        self.restore_native_exposure();
         self.plan.take();
         self.plan.touch(Stage::ColorIn);
         let sharpening = self.sharpening.filter(|settings| settings.active());
         let use_lab = native.shadhi.is_some() || native.local_contrast.is_some() || sharpening.is_some();
         let mut pre_mixer = None;
-        let report = self.run_graph(use_lab, checkpoint.is_some().then_some(&mut pre_mixer))?;
+        let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
         if let Some(checkpoint) = checkpoint {
             *checkpoint = pre_mixer.map(|frame| (frame, scale));
         }

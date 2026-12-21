@@ -4,6 +4,51 @@ use lx_history::{
 };
 
 #[test]
+fn masked_duplicates_follow_the_base_and_keep_independent_edits() {
+    use lx_history::{BlendParams, HistoryError, StoredForm};
+    let mut history = History::load(ImageMetadata::default(), LoadOptions::default()).unwrap();
+    history.add_module("exposure").unwrap();
+    let base = Instance::base("exposure");
+    let mut blend = history.blend_params(&base).unwrap();
+    blend.mask_mode = BlendParams::UNIFORM | BlendParams::DRAWN;
+    blend.form_id = 42;
+    blend.opacity = 65.0;
+    let cursor = history.rows().len();
+    assert_eq!(
+        history.add_masked_instance("exposure", "missing".into(), None, &blend, &[]),
+        Err(HistoryError::InvalidMaskReference)
+    );
+    assert_eq!(history.rows().len(), cursor);
+    let circle = StoredForm {
+        id: 42, kind: 1, name: "Circle".into(), version: 6, point_count: 1,
+        points: [0.5f32, 0.5, 0.2, 0.1].into_iter().flat_map(f32::to_le_bytes).collect(),
+        source: [0; 8],
+    };
+    let first = history.add_masked_instance(
+        "exposure", "Subject".into(), None, &blend, std::slice::from_ref(&circle),
+    ).unwrap();
+    let second = history.add_masked_instance("exposure", "Backdrop".into(), None, &blend, &[]).unwrap();
+    let ids: Vec<_> = history.order().entries().iter()
+        .filter(|id| id.operation == "exposure").cloned().collect();
+    assert_eq!(ids, [base.clone(), second.clone(), first.clone()]);
+    assert_eq!(history.active_forms(), &[circle]);
+    assert_eq!(history.blend_params(&first).unwrap(), blend);
+    let previous = history.effective(&base).unwrap();
+    history.set_instance_param(&first, "exposure", 0.75).unwrap();
+    assert_eq!(history.effective(&base).unwrap(), previous);
+    assert_ne!(history.effective(&first).unwrap().params, history.effective(&second).unwrap().params);
+    assert_eq!(history.blend_params(&first).unwrap(), blend);
+    assert!(matches!(
+        history.add_masked_instance("temperature", "Local WB".into(), None, &blend, &[]),
+        Err(HistoryError::NoAdditionalInstance(_))
+    ));
+    history.set_cursor(cursor).unwrap();
+    assert!(history.active_forms().is_empty());
+    assert!(!history.effective(&first).unwrap().enabled);
+    assert!(!history.effective(&second).unwrap().enabled);
+}
+
+#[test]
 fn orders_round_trip_every_registered_module() {
     assert_eq!(modules().len(), 93);
     for version in [

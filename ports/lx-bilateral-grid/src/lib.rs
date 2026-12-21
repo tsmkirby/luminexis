@@ -10,6 +10,7 @@ pub use float_mode::FloatMode;
 #[derive(Clone, Copy)]
 pub enum Oracle {
     LocalContrast,
+    LocalContrastSingleThread,
     ShadowsHighlights,
 }
 
@@ -58,7 +59,7 @@ impl Grid {
         assert!(width > 0 && height > 0);
         assert_eq!(input.len(), width * height * 4);
         let denormals = match oracle {
-            Oracle::LocalContrast => FloatMode::denormals(),
+            Oracle::LocalContrast | Oracle::LocalContrastSingleThread => FloatMode::denormals(),
             Oracle::ShadowsHighlights => FloatMode::flushed_denormals(),
         };
         let _mode = FloatMode::with_denormals(denormals);
@@ -112,7 +113,7 @@ impl Grid {
         let stride = self.x * self.z;
         let slices = match self.oracle {
             Oracle::LocalContrast => 6,
-            Oracle::ShadowsHighlights => 1,
+            Oracle::LocalContrastSingleThread | Oracle::ShadowsHighlights => 1,
         };
         let slice_height = height.div_ceil(slices);
         let rows = if slices == 1 {

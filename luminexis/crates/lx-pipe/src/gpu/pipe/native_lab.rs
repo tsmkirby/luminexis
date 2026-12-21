@@ -1,7 +1,7 @@
 //! Display-referred Lab modules in the native linear Rec.2020 graph.
 
 use super::{
-    GpuError, GpuPipe, IMAGE, Stage, StagePipe, bind_n, build_stage_with_rounding, param_buffer,
+    GpuError, GpuPipe, IMAGE, Stage, StagePipe, bind_n, build_stage_cached, param_buffer,
 };
 use lx_op_filmicrgb::color::LIN_REC2020;
 use lx_op_shadhi::{Data, Params, commit};
@@ -178,14 +178,7 @@ impl GpuPipe {
         self.lab_convert(from, to, extent, u32::from(from_lab), reference)
     }
 
-    pub(super) fn lab_convert(
-        &mut self,
-        from: &wgpu::Buffer,
-        to: &wgpu::Buffer,
-        [width, height, stride]: [u32; 3],
-        direction: u32, // 0: RGB to Lab; 1: Lab to RGB; 2: neutral L* to RGB.
-        reference: bool,
-    ) -> Duration {
+    pub(super) fn lab_pipeline(&mut self, reference: bool) -> &StagePipe {
         let (pipeline, source, entry) = if reference {
             (
                 &mut self.native_lab.reference,
@@ -199,20 +192,29 @@ impl GpuPipe {
         } else {
             (&mut self.native_lab.convert, include_str!("../native_lab.wgsl"), "convert")
         };
-        let stage = pipeline
+        pipeline
             .get_or_insert_with(|| {
-                build_stage_with_rounding(
+                build_stage_cached(
                     &self.core.device,
                     "native Lab conversion",
                     source,
                     entry,
                     &[(0, true), (1, false), (2, true)],
                     true,
+                    self.core.pipeline_cache.clone(),
                 )
             })
-            .clone();
-        let params_buf = param_buffer(&self.core.device, "native Lab matrix", 80);
-        let group = bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf]);
+    }
+
+    pub(super) fn lab_convert(
+        &mut self,
+        from: &wgpu::Buffer,
+        to: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        direction: u32, // 0: RGB to Lab; 1: Lab to RGB; 2: neutral L* to RGB.
+        reference: bool,
+    ) -> Duration {
+        let stage = self.lab_pipeline(reference).clone();
         let matrix = if direction != 0 {
             LIN_REC2020.matrix_out
         } else {
@@ -223,26 +225,27 @@ impl GpuPipe {
             band: [0; 4],
             rows: [matrix[0], matrix[1], matrix[2]],
         };
-        let mut elapsed = Duration::ZERO;
         let rows = (4_000_000 / width / 16).max(1) * 16;
+        let mut bands = Vec::with_capacity(height.div_ceil(rows) as usize);
         for start in (0..height).step_by(rows as usize) {
             let count = rows.min(height - start);
+            let params_buf = param_buffer(&self.core.device, "native Lab matrix", 80);
             params.band = [start, count, 0, 0];
-            self.core
-                .queue
-                .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
-            elapsed += self.time_encoder(|this, encoder| {
+            self.core.queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+            bands.push((count, bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf])));
+        }
+        self.time_encoder(|this, encoder| {
+            for (index, (count, group)) in bands.iter().enumerate() {
                 this.record(
                     encoder,
                     &stage.pipeline,
-                    &group,
+                    group,
                     width.div_ceil(16),
                     count.div_ceil(16),
-                    Some(0),
-                    Some(1),
+                    (index == 0).then_some(0),
+                    (index + 1 == bands.len()).then_some(1),
                 );
-            });
-        }
-        elapsed
+            }
+        })
     }
 }

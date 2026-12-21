@@ -8,6 +8,7 @@ pub(crate) fn process(
     h: usize,
     p: &Params,
     scale: f32,
+    oracle: Oracle,
 ) {
     if w == 0 || h == 0 {
         return;
@@ -18,7 +19,7 @@ pub(crate) fn process(
         h,
         p.sigma_s / scale,
         p.sigma_r,
-        Oracle::LocalContrast,
+        oracle,
     );
     grid.slice(input, output, p.detail, |mut pixel, l| {
         pixel[0] = l;
