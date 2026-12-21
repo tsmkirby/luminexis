@@ -1,36 +1,23 @@
-# P4-91 part 14 result
+﻿# P4-91 part 15 result
+
+**The full LibRaw dossier checklist is still open.** The portable one-worker CR3 sRGB target is met. Whole-corpus native processing, full maker-note and lens parity, and the remaining decoder and public API branches have the blockers below.
 
 ## Completed
 
-- The DHT gate compares Rust at both worker counts to the complete one-worker `libraw.a` dump, and checks `libraw_r.a` at one worker against the same reference. The stage and corpus gates pass **83/83** and **12/12**. The two eight-worker archive runs remain in each report and are compared independently to their own one-worker outputs. Both archives changed the same eight PowerShot files and both generated hotspot cases. The [dossier](../ports/libraw.md#dht-archive-worker-comparison) gives the first pixel, channel and sample values for each difference.
-- Added whole-corpus archive `dcraw_process` probes for default sRGB, camera-space AHD and camera-space half size. The probes retain the signed stage return codes, dimensions, colour count, CFA, all four u16 channels and histogram. The worker audit reports each archive's one- versus eight-worker differences and checks one-worker agreement across the shipped variants.
-- Added a maker-note archive projection for the complete `libraw_makernotes_t` and `libraw_lensinfo_t` at open, unpack and default thumbnail stages. It uses the existing generated field writers, including pointer payloads and declared array lengths. All **112/112** shipped-archive entries and **2/2** separately enabled X3Fs agree across their archive worker counts. The 114 entries contain 113 successful opens, 112 successful unpacks and 109 successful default thumbnails.
-- Extended native Pentax open-time metadata with explicit and inferred lens IDs, LensInfo layouts 1–5, focal-length fallback, aperture bounds, lens stops and focus fields. Both shipped archives match the complete extended Pentax projection on **7/7** entries at both worker counts.
-- Ported native Kodak RADC for the Kodak DC40 and DC50, Apple QuickTake 150 and 200 and Logitech Fotoman Pixtura. All **5/5** generated cases match **1,492,992** u16 samples at one and eight workers against both archives. Fixtures cover five- and six-bit literals, signed residuals, continuing repeat runs, changing gains and both QuickTake data offsets. The shipped RADC curve uses a hoisted reciprocal and combines its constant terms. Matching that lowering resolved the last one-unit differences.
-- Ported the byte-swapped JPEG variant of Kodak DC120 using the existing native `lx-jpeg` crate. Both archives and Rust agree on **2/2** generated captures and **1,655,296** samples at one and eight workers. The probes use 4:4:4 and 4:2:0 streams.
-- Extended the packed DNG decoder to unsigned LinearRaw with three or four samples per pixel. Both archives match **3/3** generated strips or tiled frames, covering **22,815** four-channel pixels, 12- and 16-bit storage, both byte orders and a nonidentity curve.
-- Reworked the portable CR3 processing hot path with paired Bayer copies, a shared CIELab transfer, separable homogeneity sums and a three-channel sRGB loop. Kept 256-pixel tiles after a portable three-file trial found them faster than 160-pixel tiles. Added a 259×81 AHD case that exercises the short strip at the right tile boundary.
+- Kept AHD's candidate arithmetic and Lab and homogeneity thresholds exact while reusing per-worker tile buffers, computing the signed chroma-minus-green difference once per direction and CFA site, and specializing red and blue reconstruction by row. The RGB transform and histogram now use separate cache-sized passes. The portable build uses default release settings.
+- Added RFC 1950 Deflate for floating-point DNG strips and tiles through the Rust `flate2` backend. The loader handles the three predictor strides, byte-plane order, edge padding and 16-, 24- and 32-bit sample representations. Default integer conversion covers both uncompressed and Deflate inputs. The gate includes all retained samples, the applicable sensor representation, float and integer white levels, normalization factor and pitch.
+- Added 8-bit, three-channel lossy JPEG LinearRaw DNG through the existing native `lx-jpeg` decoder. It handles a single JPEG strip and tiled JPEG, with inverse sRGB as the default and one MapPolynomial table per RGB channel when OpcodeList2 is present.
+- Ported the full Panasonic-specific open-time maker-note structure for RW2 and RWL, including signed focus steps, zoom, lens manufacturer, RAW compression, gamma, high-ISO multipliers, multi-shot and the CameraIFD black levels. The parser follows the nested directory's byte order and applies LibRaw's unset lens-manufacturer sentinel.
 
 ## Verification
 
-The archive probes link the two objects pinned in the dossier. Their SHA-256 hashes matched the documented values. The X3F-enabled archive is built separately under the ignored target directory. Corpus runners verify each manifest and hash every image before and after the reader processes. The shared darktable bridge was untouched.
+Both shipped archives matched their SHA-256 values in the [dossier](../ports/libraw.md). The C probes were linked in `target/p491/part15-archive`. X3F comparisons used the separately built X3F-enabled archive. Corpus comparisons and the repeated benchmark checked every source photo against its manifest before and after reading. The shared darktable bridge was untouched. No command reached the ten-minute timeout.
 
-- Offline formatting check, Clippy with warnings denied, all-target tests and portable release examples passed. The unit suite passed **5/5**. The generated sensor gate passed **15/15** across RADC, both DC120 layouts, LinearRaw and Kodak compression 262 and 65000. The original CFA DNG sensor regression passed **10/10**.
-- CR3 native camera-space AHD, half size and default sRGB each matched **12/12** at both worker counts. Default sRGB and AHD each cover **231,353,475** four-channel pixels. Half size covers **57,844,088** pixels. The CR3 import regression also matched **12/12**.
-- Sigma X3F native default sRGB, full-size camera space and half-size camera space each matched **2/2** at one and eight workers, including **24,420,621** pixels and the histogram per mode.
-- During overlapping runs, several archive dump commands exited 2. Targeted reruns recovered the CR3 sRGB comparison, both Fujifilm AHD inputs and the Hasselblad and Leica sRGB inputs. The runner now discards each evaluated worker dump immediately when requested, and the C probe reports output write failures with the dump path. No dumper hit its 600-second timeout.
-
-### Whole-corpus archive evidence
-
-The sweep covers **114 entries across 16 manifests**. The shipped archives cover 112 entries and the separately enabled archive covers both X3Fs. For each mode the available one-worker references agree on **114/114** entries, including **112** completed rasters and two signed rejections. The Nikon Z 8 8-bit file returned `-2` at unpack and the Sony ILCE-7M5 file returned `-2` at open in all three modes.
-
-| Mode | Completed rasters | Signed rejections | Archive one-worker agreement | Inputs with archive worker differences |
-|---|---:|---:|---:|---:|
-| Default sRGB | 112 | 2 | 114/114 | 8 |
-| Camera-space AHD | 112 | 2 | 114/114 | 8 |
-| Camera-space half size | 112 | 2 | 114/114 | 8 |
-
-The same eight Fujifilm X-Trans files changed between archive worker counts in every mode. The files are the X-T5, both X-T30 III inputs, X-E5, X30, X100T, X-T4 and X-S10. The observed first byte varies with scheduling. The original `process-*-archives-shot0` reports retain these differences, and the `process-*-archives-worker-audit-shot0` reports retain the targeted reruns. `part14-whole-corpus.json` combines the completed entries for all three modes. Native processing verification covers the positive CR3 and X3F subsets.
+- Formatting, offline Clippy with warnings denied, offline all-target tests and portable release examples passed. The unit suite passed **5/5**.
+- The processing stage suite passed **83/83**. Its DHT audit reproduced the two existing archive worker differences. All three CR3 processing modes passed **12/12** at one and eight native workers. AHD and default sRGB each compared **231,353,475** four-channel pixels. Half size compared **57,844,088**. Each of the three X3F modes passed **2/2**, covering **24,420,621** pixels per mode. All process comparisons include the histogram.
+- The full Panasonic-specific open structure matched **10/10** RW2/RWL files and **2/2** generated CameraIFDs at both worker counts. The generated fixtures exercise both CameraIFD byte orders, explicit and supplementary multi-shot fields, and populated focus, lens, zoom and black-level fields.
+- The lossy DNG sensor gate matched **3/3** generated cases and **22,815** four-channel pixels. The packed LinearRaw regression matched **3/3** and the original CFA DNG corpus matched **10/10**. The lossy fixtures use 4:4:4 and 4:2:0 JPEG, partial edge tiles, both TIFF byte orders and per-channel mapping polynomials.
+- Retained-float and default-integer DNG each matched **10/10** generated cases and **391,280** samples at both worker counts. The set includes six uncompressed and four Deflate files. It covers declared and derived white points, normalization and bypass, positive and negative input, edge padding and a partial predictor group in a 47-pixel tile.
 
 ### Replay
 
@@ -41,6 +28,7 @@ $p = 'ports/lx-libraw'
 $m = "$p/Cargo.toml"
 $e = "$p/target/release/examples"
 $w = "$p/target/p491"
+$a = "$w/part15-archive"
 $py = 'C:/msys64/ucrt64/bin/python.exe'
 $g = "$p/oracle/compare_corpus.py"
 
@@ -48,72 +36,62 @@ cargo fmt --manifest-path $m --check
 cargo clippy --offline --manifest-path $m --all-targets -- -D warnings
 cargo test --offline --manifest-path $m --all-targets
 cargo build --offline --release --manifest-path $m --examples
-& "$p/oracle/build-archive.ps1"
+& "$p/oracle/build-archive.ps1" -WorkDirectory $a
 & "$p/oracle/build-archive.ps1" -X3f
-& $py -B "$p/oracle/compare_process_stages.py"
-foreach ($mode in 'cr3-process-srgb','cr3-process-ahd','cr3-process-half','cr3-process-dht') {
-    & $py -B $g $mode libraw/cr3 --native "$e/cr3_process.exe" --discard-failed-dumps
-}
-& $py -B $g cr3-import libraw/cr3 --native "$e/cr3_import.exe" --discard-failed-dumps
-foreach ($mode in 'x3f-process-srgb','x3f-process','x3f-process-half') {
-    & $py -B $g $mode libraw/x3f --native "$e/x3f_pixels.exe" --x3f-oracle
-}
-& $py -B $g pentax-metadata rawspeed/pentax --native "$e/tiff_metadata.exe"
-& $py -B "$p/oracle/make_radc.py"
-& $py -B "$p/oracle/make_kodak_legacy.py"
-& $py -B "$p/oracle/make_linear_dng.py"
-& $py -B $g sensor part14-radc part14-dc120-jpeg part14-linear-dng part13-kodak part12-kodak-color --corpus "$w/synthetic" --native "$e/sensor.exe"
-& $py -B $g dng-sensor rawspeed/dng --native "$e/dng_sensor.exe"
+& $py -B "$p/oracle/compare_process_stages.py" --archive-dir $a --native "$e/process_stages.exe"
 
-$corpus = 'C:/Dev/LUMINEXIS_data/corpus'
-$families = @(Get-ChildItem $corpus -Recurse -Filter manifest.json |
-    ForEach-Object { $_.DirectoryName.Substring($corpus.Length + 1).Replace('\','/') } |
-    Where-Object { $_ -ne 'libraw/x3f' })
-& $py -B $g maker-notes @families --oracle-only --discard-failed-dumps
-& $py -B $g maker-notes libraw/x3f --oracle-only --x3f-oracle --discard-failed-dumps
-foreach ($mode in 'process-srgb','process-ahd','process-half') {
-    & $py -B $g $mode @families --oracle-only --audit-archive-workers --discard-failed-dumps
-    & $py -B $g $mode libraw/x3f --oracle-only --x3f-oracle --discard-failed-dumps
+foreach ($mode in 'cr3-process-srgb','cr3-process-ahd','cr3-process-half') {
+    & $py -B $g $mode libraw/cr3 --archive-dir $a --native "$e/cr3_process.exe" --discard-failed-dumps
 }
+foreach ($mode in 'x3f-process-srgb','x3f-process','x3f-process-half') {
+    & $py -B $g $mode libraw/x3f --native "$e/x3f_pixels.exe" --x3f-oracle --discard-failed-dumps
+}
+& $py -B "$p/oracle/make_panasonic_metadata.py"
+& $py -B $g panasonic-metadata rawspeed/panasonic --archive-dir $a --native "$e/tiff_metadata.exe"
+& $py -B $g panasonic-metadata part15-panasonic-metadata --corpus "$w/synthetic" --archive-dir $a --native "$e/tiff_metadata.exe"
+
+& $py -B "$p/oracle/make_float_dng.py"
+foreach ($mode in 'dng-float','dng-float-int') {
+    & $py -B $g $mode part10-float-dng part15-deflate-dng --corpus "$w/synthetic" --archive-dir $a --native "$e/dng_float.exe"
+}
+& $py -B "$p/oracle/make_linear_dng.py"
+& $py -B "$p/oracle/make_lossy_dng.py"
+& $py -B $g sensor part15-lossy-dng part14-linear-dng --corpus "$w/synthetic" --archive-dir $a --native "$e/sensor.exe"
+& $py -B $g dng-sensor rawspeed/dng --archive-dir $a --native "$e/dng_sensor.exe" --discard-failed-dumps
+
+& $py -B "$p/oracle/bench_cr3_srgb.py" --archive-dir $a --native "$e/cr3_process.exe" --output "$w/part15-srgb-final.json"
 ```
 
 ## Speed
 
-The process timers cover in-memory `dcraw_process` and exclude open, unpack, writes and hashing. The benchmark pairs both archives and the standard portable Rust build at one and eight workers.
+Each value is the corpus median in milliseconds for the in-memory processing stage. The repeated CR3 sRGB run alternated the `libraw.a` and Rust processes three times on each input, verified each complete output hash and used the per-file median. Other rows come from the exact processing corpus gates. X3F timings use the X3F-enabled archive. The timing excludes open, unpack, writes and hashing.
 
 | Mode | libraw.a 1 | libraw.a 8 | libraw_r.a 1 | libraw_r.a 8 | Rust 1 | Rust 8 |
 |---|---:|---:|---:|---:|---:|---:|
-| CR3 default sRGB | 1765.05 | 429.32 | 1585.45 | 427.70 | 1757.71 | 425.97 |
-| CR3 default sRGB, one-worker confirmation | 1477.84 | — | — | — | 1531.10 | — |
-| CR3 default sRGB, portable thin LTO | 1334.29 | 347.78 | 1163.18 | 368.31 | 1352.95 | 293.64 |
-| CR3 camera-space AHD | 1303.59 | 293.86 | 1170.33 | 279.32 | 1280.73 | 268.26 |
-| CR3 camera-space half size | 93.45 | 37.33 | 102.88 | 36.23 | 49.29 | 24.93 |
-| CR3 DHT sRGB | 3342.85 | 811.74 | 3289.71 | 728.29 | 2632.54 | 2333.91 |
-| X3F default sRGB | 96.05 | 93.45 | — | — | 108.61 | 54.51 |
-| X3F full-size camera space | 65.23 | 66.12 | — | — | 45.33 | 35.13 |
-| X3F half-size camera space | 60.11 | 62.58 | — | — | 46.94 | 40.99 |
+| CR3 default sRGB, final repeated run | 831.65 | — | — | — | 641.34 | — |
+| CR3 default sRGB, earlier repeated run | 1450.72 | — | — | — | 967.30 | — |
+| CR3 default sRGB, worker gate | 1335.64 | 357.50 | 1381.57 | 366.16 | 1009.18 | 221.65 |
+| CR3 camera-space AHD | 1539.10 | 344.02 | 1331.62 | 303.78 | 898.98 | 225.42 |
+| CR3 camera-space half size | 108.58 | 35.12 | 110.80 | 36.45 | 44.40 | 24.71 |
+| X3F default sRGB | 157.02 | 177.09 | — | — | 154.76 | 58.78 |
+| X3F full-size camera space | 90.71 | 97.58 | — | — | 63.05 | 39.68 |
+| X3F half-size camera space | 100.16 | 91.72 | — | — | 51.24 | 49.52 |
 
-Values are median milliseconds across each manifest. The X3F rows use the separate X3F-enabled archive. The standard portable build used default Cargo release flags and no host CPU tuning. CR3 default sRGB and camera-space AHD met the `libraw.a` one-worker median by 7.34 ms and 22.86 ms respectively in the first paired runs. They met the per-file target on 7/12 and 5/12 cases respectively. Timing load varied while the larger archive audit was running. Half size and DHT met the one-worker target on 12/12. The eight-worker DHT archive timings correspond to the worker-dependent output measured by the DHT audit.
+The final portable Rust build used **22.88% less processing time** than one-worker `libraw.a` across the corpus and was faster on **12/12** files. The earlier repeated run also met the target on **12/12**, with **33.32% less processing time** under a different machine load. The preliminary scratch-buffer and RGB-loop trial trailed `libraw.a`. Reusing the CFA colour differences in AHD closed the gap. The report files are `part15-srgb-final.json`, `part15-srgb-confirm.json` and `part15-srgb-trial.json` under `target/p491`.
 
-The one-worker confirmation ran after the whole-corpus sweep. It repeated each standard portable/default-sRGB and `libraw.a` pair three times in alternating order and compared every output hash. The table uses the median of each file's three times and then the corpus median. Rust was 3.60% slower across the corpus and met the target on 2/12 files. The repeat evidence is in `part14-portable-srgb-confirm.json`.
+## Remaining blockers
 
-The thin LTO trial used `CARGO_PROFILE_RELEASE_LTO=thin` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` with the same offline release build for `--example cr3_process` in a separate target directory. It matched all 12 files at both worker counts and met the per-file one-worker target on 4/12. The matching reports are under `ports/lx-libraw/target/p491`, including `part14-portable-cr3-process-srgb.json`, `part14-portable-cr3-process-ahd.json`, `part14-portable-lto-srgb.json` and `part14-dht-dossier-cr3.json`.
-
-A trial that scaled only the populated Bayer channel matched 12/12 outputs at both worker counts. Its one-worker median was 1264.45 ms against 1202.85 ms for `libraw.a`, and a three-file comparison against the existing scaler gave mixed results. The code retains the existing scaler. The trial reports are `part14-final-portable-srgb.json` and `part14-bayer-scale-trial.json`.
-
-## Remaining work
-
-- **Whole-corpus native processing.** The native positive paths cover Canon CR3 and Sigma X3F. The other families still need resolved unpack-to-process state for crop, CFA, channel and pattern black levels, white point, camera coefficients and masks. X-Trans and other non-Bayer routes also need their respective demosaic or shrink logic, plus qualification against the observed worker-dependent archive behavior.
-- **Full maker-note parity.** The complete paired archive projections are available. Rust still needs matching typed Nikon, Sony, Fujifilm, Panasonic/Leica, Olympus, Samsung, Kodak, Leaf/Phase One, Hasselblad, CR3 and X3F fields and post-identification normalization. Pentax Ricoh dispatch, DNG overrides and native unpack and thumbnail snapshots also remain open.
-- **Portable CR3 speed.** The repeated default-sRGB measurement remains above the `libraw.a` target. Instrumented checks place most of the time in AHD, which includes candidate reconstruction, CIELab conversion and homogeneity scoring.
-- **Remaining decoders.** Older Kodak KDC, Mamiya, multi-plane Leaf and Hasselblad, Fuji SuperCCD, Sony SRF/SR2 and additional ARQ/YCbCr, Nikon legacy/HE, older Canon and Pentax multi-shot, and further CR3/X3F branches need loader implementations or positive fixtures that select them. Deflate float DNG, default float-to-int and lossy JPEG DNG need native unpack-state comparisons. RADC, both DC120 layouts and packed integer LinearRaw currently have generated sensor coverage. Camera-authored metadata and previews for those variants remain unqualified.
-- **Public lifecycle and export.** Raw-handle lifecycle, progress/error ordering, profiles and LCMS transforms, caller-stride BGR copying and the thumbnail file writer still require their own gates.
-- **GPU.** GPU twins and comparison with darktable's fastest applicable OpenCL path remain open. The speed table compares equivalent pinned CPU archive stages.
+- **Whole-corpus processing.** Part 14's archive sweep covers 114 entries, of which 112 process successfully. All 14 CR3 and X3F positives now have replayed native qualification for all three modes. The other 98 positive inputs need native unpack-to-process state for active crop, filters, black pattern, white point, colour coefficients and masks before the stage routines can be qualified. Phase One corrections enter at `preprocessing/raw2image.cpp:76–79,328–331`. X-Trans needs its own shrink and demosaic implementation with one-worker source ordering. Eight Fujifilm inputs change between one and eight archive workers in all three modes, so the one-worker archive is the required pixel reference. The Nikon Z 8 8-bit unpack rejection and Sony ILCE-7M5 open rejection still need unified native status gates.
+- **Whole-corpus maker notes.** The archived maker and lens projections exist at open, unpack and default thumbnail. The remaining native gap is typed parsing and post-identification normalization for Nikon, Sony, Fujifilm, Olympus, Samsung, Kodak, Leaf/Phase One, Hasselblad, CR3, X3F and Ricoh and DNG variants. Panasonic has open-time coverage for its own substructure. Its lens records and later snapshots still need qualification. CR3 needs Canon CameraInfo, lens normalization and AF payloads. X3F needs the complete legacy and Quattro CAMF and public lens mapping.
+- **Decoder branches.** The older Kodak KDC routes, Mamiya, multi-plane Leaf and Hasselblad, Fuji SuperCCD, Sony SRF/SR2 and additional ARQ and YCbCr, Nikon legacy and HE, and older Canon and Pentax multi-shot need loader implementations or a verified positive fixture that selects the branch. The shipped Nikon HE entry point is an unsupported stub. CR3 extended tile-boundary quantizers, H.265 previews and damaged JPEG headers, and the remaining X3F layouts still need independent positive or rejection fixtures. The DNG checks cover generated sensor data. DNG opcode inheritance, complete black-level normalization, camera-authored previews and metadata, and optional SDK codecs lack corresponding native gates.
+- **Remaining dispatch and identification.** RIFF recursion, the full model-dependent headerless table, and caller-supplied camera strings need native identification paths and fixtures keyed to the selected loader. The vintage and medium-format sensor gates cover the specific tested layouts. A loader and thumbnail dispatch audit still needs to account for each remaining assignment in `metadata/identify.cpp`, `metadata/tiff.cpp` and `decoders/unpack_thumb.cpp`.
+- **Public API and output.** A shared raw-handle state machine is needed to reproduce callback and progress ordering, caller-stride BGR copying, thumbnail file output and recycle, reopen and ordering errors. Profile application and the optional integrations still need their own qualified paths.
+- **GPU and darktable baseline.** The table covers equivalent LibRaw CPU stages. GPU twins and the comparison against the fastest applicable darktable OpenCL or CPU path still need an equivalent stage probe.
 
 ## Proposed STATUS row
 
-| RAW decoding, LibRaw 0.22.0 | CR3 DHT matches the one-worker archive at both native worker counts. Pentax lens metadata, Kodak RADC, DC120 JPEG and packed LinearRaw have native differential coverage. Full processing and maker-note parity remain in progress. | Pending | [Verification and timings](tasks/P4-91-result.md) |
+| RAW decoding, LibRaw 0.22.0 | CR3 sRGB, camera-space AHD and half-size processing match at one and eight workers. Portable one-worker CR3 sRGB takes 23% less processing time than the pinned single-worker archive. Panasonic maker notes and float and lossy DNG have native differential coverage. | Pending | [Verification and timings](tasks/P4-91-result.md) |
 
 ## Proposed README text
 
-The native Rust LibRaw port processes Canon CR3 and Sigma X3F, reads Pentax lens metadata and decodes Kodak RADC, both DC120 layouts and packed LinearRaw DNG. The CR3 DHT path matches the shipped single-worker reference at one and eight workers. Full processing and maker-note coverage for the remaining camera families is in progress.
+The Rust LibRaw port processes Canon CR3 and Sigma X3F in sRGB and camera space, reads Panasonic and Leica RAW maker notes, and decodes floating-point and lossy JPEG LinearRaw DNG. On the tested CR3 corpus, its portable one-worker sRGB processing takes 23% less time than the pinned one-worker LibRaw archive. Processing and maker-note coverage for the remaining camera families is in progress.

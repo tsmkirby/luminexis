@@ -3221,6 +3221,7 @@ dependencies = [
 name = "lx-libraw"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "lx-jpeg",
 ]
 

@@ -336,7 +336,7 @@ impl<'a> Raster<'a> {
         } else {
             (height, width)
         };
-        let curve = gamma_curve(options.gamma, limit);
+        let curve = gamma_curve(options.gamma, limit, 65536, false);
         Ok(Self {
             image,
             options,
@@ -382,7 +382,12 @@ impl<'a> Raster<'a> {
     }
 }
 
-fn gamma_curve([power, slope]: [f64; 2], limit: i32) -> Vec<u16> {
+pub(crate) fn gamma_curve(
+    [power, slope]: [f64; 2],
+    limit: i32,
+    entries: i32,
+    inverse: bool,
+) -> Vec<u16> {
     let mut bounds = [0., 0.];
     bounds[usize::from(slope >= 1.)] = 1.;
     let (mut transition, mut breakpoint, mut offset) = (0., 0., 0.);
@@ -401,11 +406,19 @@ fn gamma_curve([power, slope]: [f64; 2], limit: i32) -> Vec<u16> {
             offset = transition * (1. / power - 1.);
         }
     }
-    (0..65536)
+    (0..entries)
         .map(|i| {
             let r = f64::from(i) / f64::from(limit);
             if r < 1. {
-                let mapped = if r < breakpoint {
+                let mapped = if inverse {
+                    if r < transition {
+                        r / slope
+                    } else if power != 0. {
+                        ((r + offset) / (1. + offset)).powf(1. / power)
+                    } else {
+                        ((r - 1.) / transition).exp()
+                    }
+                } else if r < breakpoint {
                     r * slope
                 } else if power != 0. {
                     r.powf(power) * (1. + offset) - offset

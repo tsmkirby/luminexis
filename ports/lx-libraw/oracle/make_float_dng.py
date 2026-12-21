@@ -1,19 +1,20 @@
 """Build endian, strip, tile, and EXIF/GPS fixtures for the LibRaw probes."""
 
 import struct
+import zlib
 
 from make_legacy_layouts import WORK, tiff
 from make_vintage_layouts import write_fixtures
 
 
-def fixture(order, bits, channels, tiled, exif_space, interop):
+def fixture(order, bits, channels, tiled, exif_space, interop, predictor=0, white=0, tile_width=64):
     width, height = 146, 134
     # Four tile offsets trigger LibRaw's Sinar four-shot identification branch.
-    block_width, block_height = (64, 80) if tiled else (width, 64)
+    block_width, block_height = (tile_width, 80) if tiled else (width, 64)
     bytes_per_sample = bits // 8
     shift = {16: 10, 24: 16, 32: 23}[bits]
     bias = {16: 15, 24: 63, 32: 127}[bits]
-    endian = "little" if order == "<" else "big"
+    endian = "little" if order == "<" and not predictor else "big"
     patterns = [0, 1 << (bits - 1), 1, (1 << shift) - 1, bias << shift,
                 ((bias + 2) << shift) + 45, (1 << (bits - 1)) + (bias << shift)]
     if bits != 32:
@@ -31,6 +32,21 @@ def fixture(order, bits, channels, tiled, exif_space, interop):
                         if top + row < height and left + col >= width:
                             value = ((2 * bias) << shift) + 79
                         block.extend(value.to_bytes(bytes_per_sample, endian))
+            if predictor:
+                words = block_width * channels
+                row_bytes = words * bytes_per_sample
+                factor = {3: 1, 34894: 2, 34895: 4}[predictor]
+                distance = channels * factor
+                predicted = (block_width // factor) * distance * bytes_per_sample
+                delta = bytearray()
+                for row_start in range(0, len(block), row_bytes):
+                    row = block[row_start:row_start + row_bytes]
+                    planar = b"".join(row[i::bytes_per_sample] for i in range(bytes_per_sample))
+                    delta.extend(planar[:distance])
+                    delta.extend((planar[i] - planar[i - distance]) % 256
+                                 for i in range(distance, predicted))
+                    delta.extend(planar[max(distance, predicted):])
+                block = zlib.compress(delta)
             blocks.append(block)
     count = len(blocks)
     chunks = {
@@ -49,11 +65,15 @@ def fixture(order, bits, channels, tiled, exif_space, interop):
     }
     fields = [
         (254, 4, 1, 0), (256, 4, 1, width), (257, 4, 1, height),
-        (258, 3, 1, bits), (259, 3, 1, 1), (262, 3, 1, 32803 if channels == 1 else 34892),
+        (258, 3, 1, bits), (259, 3, 1, 8 if predictor else 1), (262, 3, 1, 32803 if channels == 1 else 34892),
         (271, 2, 8, "make"), (272, 2, 10, "model"), (277, 3, 1, channels),
         (284, 3, 1, 1), (339, 3, 1, 3),
         (34665, 4, 1, "exif"), (34853, 4, 1, "gps"), (50706, 1, 4, b"\x01\x04\0\0"),
     ]
+    if predictor:
+        fields.append((317, 3, 1, predictor))
+    if white:
+        fields.append((50717, 4, 1, white))
     if channels == 1:
         fields.extend([(33421, 3, 2, struct.pack(order + "HH", 2, 2)), (33422, 1, 4, b"\0\1\1\2")])
     if tiled:
@@ -90,4 +110,10 @@ if __name__ == "__main__":
         ("float32-rgb-be-tiles.dng", fixture(">", 32, 3, True, 2, b"R98\0")),
         ("float16-rgbg-be-tiles.dng", fixture(">", 16, 4, True, 65535, b"\0" * 4)),
         ("float32-cfa-le-strips.dng", fixture("<", 32, 1, False, 1, b"R03\0")),
+    ])
+    write_fixtures(WORK / "part15-deflate-dng", [
+        ("float16-cfa-le-strips.dng", fixture("<", 16, 1, False, 1, b"R98\0", 3)),
+        ("float24-rgb-be-tiles.dng", fixture(">", 24, 3, True, 1, b"R98\0", 34894)),
+        ("float32-rgbg-le-tiles.dng", fixture("<", 32, 4, True, 1, b"R98\0", 34895, 8000)),
+        ("float24-cfa-be-odd-tiles.dng", fixture(">", 24, 1, True, 1, b"R98\0", 34894, tile_width=47)),
     ])
