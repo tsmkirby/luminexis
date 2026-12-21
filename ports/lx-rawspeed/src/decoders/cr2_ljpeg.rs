@@ -151,20 +151,43 @@ fn decode_scan(
         *table = scan.table(component)?;
     }
 
+    let initial = scan.initial_predictor();
+    match (count, luma) {
+        (2, 1) => decode_strips::<2, 1>(image, strips, frame_width, recipes, initial, bytes),
+        (4, 1) => decode_strips::<4, 1>(image, strips, frame_width, recipes, initial, bytes),
+        (3, 2) => decode_strips::<4, 2>(image, strips, frame_width, recipes, initial, bytes),
+        (3, 4) => decode_strips::<6, 4>(image, strips, frame_width, recipes, initial, bytes),
+        _ => unreachable!("validated component count and sampling"),
+    }
+}
+
+fn decode_strips<const GROUP: usize, const LUMA: usize>(
+    image: &mut RawImage,
+    strips: Vec<(usize, usize)>,
+    frame_width: usize,
+    recipes: [&PrefixDecoder; 4],
+    initial: u16,
+    bytes: &[u8],
+) -> Result<u32> {
     let mut pump = BitPump::new(bytes, BitOrder::Jpeg)?;
-    let mut predictors = [scan.initial_predictor(); 4];
+    let mut predictors = [initial; 4];
     let mut next_predictor = predictors;
 
     let mut frame_col = 0;
     for (left, right) in strips {
-        for y in 0..height {
+        for y in 0..image.dimensions.y as usize {
             let row = image.u16_row_mut(y, false)?;
-            for output in row[left * group..right * group].chunks_exact_mut(group) {
+            for output in row[left * GROUP..right * GROUP].as_chunks_mut::<GROUP>().0 {
                 if frame_col == frame_width {
                     predictors = next_predictor;
                     frame_col = 0;
                 }
-                decode_group(output, luma, &recipes, &mut predictors, &mut pump)?;
+                for (sample, value) in output.iter_mut().enumerate() {
+                    let component = (sample + 1).saturating_sub(LUMA);
+                    let diff = recipes[component].decode_msb(&mut pump)? as u16;
+                    predictors[component] = predictors[component].wrapping_add(diff);
+                    *value = predictors[component];
+                }
                 if frame_col == 0 {
                     // For sRAW, the luma table updates several samples per MCU.
                     // The next frame row starts from the first one.
@@ -176,22 +199,6 @@ fn decode_scan(
         }
     }
     Ok(pump.stream_position() as u32)
-}
-
-fn decode_group(
-    output: &mut [u16],
-    luma: usize,
-    tables: &[&PrefixDecoder; 4],
-    predictors: &mut [u16; 4],
-    pump: &mut BitPump<'_>,
-) -> Result<()> {
-    for (sample, value) in output.iter_mut().enumerate() {
-        let component = (sample + 1).saturating_sub(luma);
-        predictors[component] =
-            predictors[component].wrapping_add(tables[component].decode_msb(pump)? as u16);
-        *value = predictors[component];
-    }
-    Ok(())
 }
 
 // Slices contain frame-height rows. Output columns contain image-height rows,

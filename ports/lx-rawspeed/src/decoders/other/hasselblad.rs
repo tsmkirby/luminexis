@@ -38,10 +38,14 @@ pub(super) fn decode(data: Buffer<'_>, image: &mut RawImage) -> Result<()> {
                 let mut second = initial;
                 let row = image.u16_row_mut(y, false)?;
                 for pair in row[..width].as_chunks_mut::<2>().0 {
-                    let first_len = table.decode_msb(&mut pump)?;
-                    let second_len = table.decode_msb(&mut pump)?;
-                    first += difference(&mut pump, first_len)?;
-                    second += difference(&mut pump, second_len)?;
+                    let first_len = table.decode_msb(&mut pump)? as u8;
+                    let second_len = table.decode_msb(&mut pump)? as u8;
+                    let bits = first_len + second_len;
+                    if bits != 0 {
+                        pump.fill(bits)?;
+                        first += difference(&mut pump, first_len);
+                        second += difference(&mut pump, second_len);
+                    }
                     *pair = [first as u16, second as u16];
                 }
             }
@@ -81,18 +85,19 @@ fn validate_difference_lengths(mut input: ByteStream<'_>, selected: usize) -> Re
     }
 }
 
-fn difference(pump: &mut BitPump<'_>, len: i32) -> Result<i32> {
+#[inline]
+fn difference(pump: &mut BitPump<'_>, len: u8) -> i32 {
     if len == 0 {
-        return Ok(0);
+        return 0;
     }
-    let value = pump.get(len as u8)? as i32;
-    Ok(if value == 65535 {
+    let value = pump.get_filled_msb(len) as i32;
+    if value == 65535 {
         -32768
     } else if value < (1 << (len - 1)) {
         value - ((1 << len) - 1)
     } else {
         value
-    })
+    }
 }
 
 #[cfg(test)]

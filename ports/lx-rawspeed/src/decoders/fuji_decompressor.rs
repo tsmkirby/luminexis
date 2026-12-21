@@ -137,12 +137,18 @@ pub(super) fn decode(mut input: ByteStream<'_>, image: &mut RawImage) -> Result<
     let decoded = if workers == 1 {
         decode_batch(0, &strips)?
     } else {
-        let batch_size = strips.len().div_ceil(workers);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = strips
-                .chunks(batch_size)
-                .enumerate()
-                .map(|(i, batch)| scope.spawn(move || decode_batch(i * batch_size, batch)))
+            let base = strips.len() / workers;
+            let extra = strips.len() % workers;
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    // OpenMP's static schedule gives the first workers one
+                    // extra strip and keeps the contiguous ranges ordered.
+                    let start = worker * base + worker.min(extra);
+                    let end = start + base + usize::from(worker < extra);
+                    let batch = &strips[start..end];
+                    scope.spawn(move || decode_batch(start, batch))
+                })
                 .collect();
             let mut decoded = Vec::with_capacity(strips.len());
             for handle in handles {

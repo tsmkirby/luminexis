@@ -140,22 +140,33 @@ impl RafDecoder<'_> {
         rotated.white_point = source.white_point;
         rotated.black_areas.clone_from(&source.black_areas);
         rotated.create_data()?;
-        for y in 0..crop_size.y {
-            for x in 0..crop_size.x {
-                let (h, w) = if alt {
-                    (
-                        rotated_size - (crop_size.y + 1 - y + (x >> 1)),
-                        ((x + 1) >> 1) + y,
-                    )
-                } else {
-                    (crop_size.x - 1 - x + (y >> 1), ((y + 1) >> 1) + x)
-                };
-                if h < rotated.dimensions.y && w < rotated.dimensions.x {
-                    let value = source.u16_row((crop_pos.y + y) as usize, false)?
-                        [(crop_pos.x + x) as usize];
-                    rotated.u16_row_mut(h as usize, false)?[w as usize] = value;
-                } else {
-                    return Err(decoder_error("Trying to write out of bounds"));
+        let stride = rotated.pitch() / size_of::<u16>();
+        let output = rotated.u16_storage_mut()?;
+        // Each source coordinate maps to a unique output coordinate. Tiling
+        // keeps the strided destination writes close together in memory.
+        const TILE: i32 = 32;
+        for top in (0..crop_size.y).step_by(TILE as usize) {
+            for left in (0..crop_size.x).step_by(TILE as usize) {
+                let right = (left + TILE).min(crop_size.x);
+                for y in top..(top + TILE).min(crop_size.y) {
+                    let row = source.u16_row((crop_pos.y + y) as usize, false)?;
+                    let samples = row
+                        .get((crop_pos.x + left) as usize..(crop_pos.x + right) as usize)
+                        .ok_or_else(|| decoder_error("Trying to read out of bounds"))?;
+                    for (x, &value) in (left..right).zip(samples) {
+                        let (h, w) = if alt {
+                            (
+                                rotated_size - (crop_size.y + 1 - y + (x >> 1)),
+                                ((x + 1) >> 1) + y,
+                            )
+                        } else {
+                            (crop_size.x - 1 - x + (y >> 1), ((y + 1) >> 1) + x)
+                        };
+                        if !(0..rotated_size - 1).contains(&h) || !(0..rotated_size).contains(&w) {
+                            return Err(decoder_error("Trying to write out of bounds"));
+                        }
+                        output[h as usize * stride + w as usize] = value;
+                    }
                 }
             }
         }

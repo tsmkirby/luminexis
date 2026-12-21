@@ -3,8 +3,10 @@
 // Copyright (C) 2009-2014 Klaus Post
 // Copyright (C) 2017-2025 Roman Lebedev
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -442,14 +444,26 @@ type CameraId = (String, String, String);
 
 #[derive(Debug, Default)]
 pub struct CameraMetadata {
+    data: Arc<CameraDatabase>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CameraDatabase {
     cameras: BTreeMap<CameraId, Camera>,
     chdk: BTreeMap<u32, CameraId>,
 }
 
 impl CameraMetadata {
-    /// Load the exact camera database copied from darktable's vendored RawSpeed.
+    /// Share the bundled database, parsed on first use. Disabling cameras is
+    /// local to the returned handle.
     pub fn bundled() -> Result<Self> {
-        Self::from_xml(include_str!("../data/cameras.xml"))
+        static DATABASE: OnceLock<Result<CameraMetadata>> = OnceLock::new();
+        match DATABASE.get_or_init(|| Self::from_xml(include_str!("../data/cameras.xml"))) {
+            Ok(db) => Ok(Self {
+                data: Arc::clone(&db.data),
+            }),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -466,53 +480,26 @@ impl CameraMetadata {
         let doc = Document::parse_with_options(contents, options)
             .map_err(|error| metadata_error(error.to_string()))?;
         let root = doc.root_element();
-        let mut db = Self::default();
+        let mut data = CameraDatabase::default();
         if !root.has_tag_name("Cameras") {
-            return Ok(db);
+            return Ok(Self::default());
         }
         for node in root.children().filter(|node| node.has_tag_name("Camera")) {
-            let camera = Camera::parse(node)?;
-            if !db.add(camera.clone())? {
-                continue;
-            }
-            for (alias, canonical) in &camera.aliases {
-                let mut entry = camera.clone();
-                entry.model.clone_from(alias);
-                entry.canonical_alias.clone_from(canonical);
-                entry.aliases.clear();
-                db.add(entry)?;
-            }
+            data.add_camera(Camera::parse(node)?)?;
         }
-        Ok(db)
-    }
-
-    fn add(&mut self, camera: Camera) -> Result<bool> {
-        let id = camera_id(&camera.make, &camera.model, &camera.mode);
-        if self.cameras.contains_key(&id) {
-            return Ok(false);
-        }
-        if camera.mode.contains("chdk") {
-            if let Some(size) = camera
-                .hints
-                .get("filesize")
-                .filter(|value| !value.is_empty())
-            {
-                let size =
-                    decimal_prefix(size).ok_or_else(|| metadata_error("Invalid CHDK filesize"))?;
-                self.chdk.insert(size as u32, id.clone());
-            }
-        }
-        self.cameras.insert(id, camera);
-        Ok(true)
+        Ok(Self {
+            data: Arc::new(data),
+        })
     }
 
     pub fn camera(&self, make: &str, model: &str, mode: &str) -> Option<&Camera> {
-        self.cameras.get(&camera_id(make, model, mode))
+        self.data.cameras.get(&camera_id(make, model, mode))
     }
 
     pub fn camera_any_mode(&self, make: &str, model: &str) -> Option<&Camera> {
         let id = camera_id(make, model, "");
-        self.cameras
+        self.data
+            .cameras
             .range(id.clone()..)
             .next()
             .filter(|(key, _)| key.0 == id.0 && key.1 == id.1)
@@ -520,15 +507,18 @@ impl CameraMetadata {
     }
 
     pub fn chdk_camera(&self, size: u32) -> Option<&Camera> {
-        self.chdk.get(&size).and_then(|id| self.cameras.get(id))
+        self.data
+            .chdk
+            .get(&size)
+            .and_then(|id| self.data.cameras.get(id))
     }
 
     pub fn cameras(&self) -> impl Iterator<Item = &Camera> {
-        self.cameras.values()
+        self.data.cameras.values()
     }
 
     pub fn disable_make(&mut self, make: &str) {
-        for camera in self
+        for camera in Arc::make_mut(&mut self.data)
             .cameras
             .values_mut()
             .filter(|camera| camera.make == make)
@@ -538,13 +528,56 @@ impl CameraMetadata {
     }
 
     pub fn disable_camera(&mut self, make: &str, model: &str) {
-        for camera in self
+        for camera in Arc::make_mut(&mut self.data)
             .cameras
             .values_mut()
             .filter(|camera| camera.make == make && camera.model == model)
         {
             camera.support = SupportStatus::Unsupported;
         }
+    }
+}
+
+impl CameraDatabase {
+    fn add_camera(&mut self, mut camera: Camera) -> Result<()> {
+        let aliases = std::mem::take(&mut camera.aliases);
+        let Some(camera) = Self::insert(&mut self.cameras, &mut self.chdk, camera)? else {
+            return Ok(());
+        };
+        // Insert the base model first so duplicate keys keep their original meaning.
+        let entries: Vec<_> = aliases
+            .iter()
+            .map(|(alias, canonical)| {
+                let mut entry = camera.clone();
+                entry.model.clone_from(alias);
+                entry.canonical_alias.clone_from(canonical);
+                entry
+            })
+            .collect();
+        camera.aliases = aliases;
+        for entry in entries {
+            Self::insert(&mut self.cameras, &mut self.chdk, entry)?;
+        }
+        Ok(())
+    }
+
+    fn insert<'a>(
+        cameras: &'a mut BTreeMap<CameraId, Camera>,
+        chdk: &mut BTreeMap<u32, CameraId>,
+        camera: Camera,
+    ) -> Result<Option<&'a mut Camera>> {
+        let id = camera_id(&camera.make, &camera.model, &camera.mode);
+        let Entry::Vacant(entry) = cameras.entry(id) else {
+            return Ok(None);
+        };
+        if camera.mode.contains("chdk") {
+            if let Some(size) = camera.hints.get("filesize").filter(|value| !value.is_empty()) {
+                let size =
+                    decimal_prefix(size).ok_or_else(|| metadata_error("Invalid CHDK filesize"))?;
+                chdk.insert(size as u32, entry.key().clone());
+            }
+        }
+        Ok(Some(entry.insert(camera)))
     }
 }
 
@@ -608,6 +641,19 @@ fn cfa_error(message: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_handles_share_data_until_a_camera_is_disabled() {
+        let mut first = CameraMetadata::bundled().unwrap();
+        let second = CameraMetadata::bundled().unwrap();
+        assert!(Arc::ptr_eq(&first.data, &second.data));
+        first.disable_make("Canon");
+        let supported_canon = |camera: &Camera| {
+            camera.make == "Canon" && camera.support == SupportStatus::Supported
+        };
+        assert!(second.cameras().any(supported_canon));
+        assert!(!first.cameras().any(supported_canon));
+    }
 
     #[test]
     fn shipped_camera_xml_loads_and_preserves_bayer_and_xtrans() {

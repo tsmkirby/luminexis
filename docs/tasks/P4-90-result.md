@@ -1,82 +1,100 @@
-# P4-90 RawSpeed performance pass
+# P4-90 RawSpeed performance
 
-## Decoder changes
+## Results
 
-- RAF dispatches independent compressed Fujifilm strips in parallel. Workers own their predictors and output, the decoder commits completed strips in image order, and the CFA sample map is reused across strips. Predictor-row copies no longer allocate per row group.
-- Lossless DNG JPEG tiles decode concurrently into disjoint output slices. The decoder clips edge tiles and preserves the first error in tile order. The common lossless JPEG decoder acquires output rows once per MCU row and retains restart and predictor order.
-- The prefix decoder uses a compact lookup table and consumes already-buffered bits on the fast path. Canon, Nikon, Pentax and Hasselblad use that path. Olympus and Phase One also reuse validated cache widths. Sony ARW2 reads complete packets using fixed fields and retains the original dither order.
-- Uncompressed 8- and 12-bit byte-packed rows and big-endian 16-bit rows use direct unpacking. Fixed-size groups and iterator loops let the compiler vectorize or unroll the unpacking in safe Rust.
-- The internal worker setting honors `LX_THREADS`, then `OMP_NUM_THREADS`, then the process's available parallelism. This also controls the existing Sony, Panasonic, Phase One and Canon sRAW work. Implementation changes are confined to the decoder internals and oracle tooling.
+At eight workers, in-memory decode was 11.3% faster than Part 1 across the 79 successful decodes. It took 1.29× the archive time in aggregate. Olympus was effectively tied with the archive and nine folders remained slower. All 264 corpus comparisons passed.
 
-## Exactness
+The Rust decoder shares the bundled camera database across calls through a process-wide lazy cache. Each handle still supports local camera overrides. Custom XML loads retain their existing behavior.
 
-The baseline and final releases each passed **264 of 264 comparisons** against the shipped darktable 5.6.2 `librawspeed.a`. The ten supplied corpus folders contain 88 files, with 79 successful decodes and nine matching typed rejections. The gate compared sample bytes and serialized metadata for every successful decode at each worker count. SHA-256 of each final Rust dump matched across 1, 8 and 16 workers, including the rejection dumps. Every corpus compare and benchmark checked the source photo hashes before and after reading them.
+The previous fresh-process benchmark showed a 28.3% improvement over the original Rust port and a 1.79× ratio to the shipped archive at eight workers. Stage timing identifies dump serialization as the largest cost outside decode in the Rust tool before this pass.
 
-The archive comes from `C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/lib/darktable/rawspeed/librawspeed.a`. The existing `archive_dump.exe` matched the executable in the main worktree, with SHA-256 `3e5add911efc0757cc0fdeb9e194db1da7db9045072aaa61ad5c3be656f24532`. Its build enables OpenMP. The RAW decoder is CPU-only.
+The changes keep pixel and metadata arithmetic intact. Sony reads standalone maker-note directories directly from their original buffers. Fujifilm's SuperCCD rotation uses cache-sized tiles, and compressed Fujifilm strips use contiguous static worker ranges. The bit pump keeps MSB bits in the same alignment as upstream RawSpeed. Hasselblad reads paired residuals from the shared cache, Canon specializes its supported JPEG component layouts, and Panasonic V8 resolves short Huffman symbols and their residuals in one lookup. Fixed four-sample groups replace per-sample bit reads for byte-packed 10- and 14-bit rows. Bad-pixel interpolation skips map bytes with no marked pixels.
+
+The dump writer reuses a fixed row buffer and writes little-endian sample bits in place. Its speedup affects the oracle tooling.
+
+## Stage timings
+
+The probes run whole decodes in process. Each invocation loads the database and reads one source file, then reuses the database and in-memory bytes for three decodes. The first decode primes process caches. The other two supply timing samples. At eight workers, the runner took three interleaved rounds on an Intel Core i9-13900K, with `LX_THREADS` and `OMP_NUM_THREADS` set to the same value. Each table entry sums per-file medians in milliseconds, shown as archive / final Rust. This stage table includes the nine typed rejections.
+
+Camera XML is the cold database initialization. Rust parses embedded XML, while the archive reads and parses that same content from disk. File read measures a warmed filesystem cache. Parse / metadata includes decoder dispatch, camera support checks, and post-decode metadata operations such as SuperCCD rotation. Decompress covers `decode_raw` / `decodeRaw`, including output allocation and bad-pixel handling. Dump includes serialization and close to the Windows null device.
+
+Across all folders, Rust dump time fell from 4,710 ms to 362 ms. Archive dump time was 250 ms. The final Rust file-read total was 1,023 ms versus 979 ms for the archive. Cold database initialization totaled 1,160 ms for Rust and 698 ms for the archive across 88 fresh processes. In the app, repeated calls to `CameraMetadata::bundled()` share the parsed database through a reference-counted handle.
+
+| Corpus folder | Files | Camera XML | File read | Parse / metadata | Decompress | Dump |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| canon | 10 | 63.51 / 86.65 | 61.69 / 49.54 | 0.44 / 0.28 | 285.31 / 393.74 | 8.01 / 19.12 |
+| dng | 10 | 63.01 / 106.59 | 107.48 / 108.76 | 0.70 / 0.37 | 431.36 / 548.04 | 18.66 / 37.33 |
+| fujifilm | 10 | 76.76 / 115.56 | 90.48 / 93.24 | 25.72 / 26.00 | 444.96 / 575.74 | 7.01 / 26.53 |
+| nikon | 10 | 75.30 / 108.76 | 61.31 / 63.76 | 0.69 / 0.59 | 386.93 / 583.60 | 5.24 / 27.79 |
+| olympus | 5 | 38.95 / 66.02 | 62.34 / 65.05 | 0.42 / 0.26 | 411.88 / 411.42 | 3.98 / 20.37 |
+| other | 6 | 52.74 / 100.02 | 121.73 / 138.40 | 0.42 / 0.35 | 352.00 / 558.16 | 6.36 / 41.38 |
+| panasonic | 10 | 90.68 / 159.24 | 159.26 / 159.38 | 1.09 / 0.60 | 822.21 / 915.87 | 82.27 / 65.44 |
+| pentax | 7 | 68.02 / 128.67 | 109.42 / 113.02 | 0.69 / 0.48 | 560.85 / 718.79 | 6.89 / 46.91 |
+| samsung-phaseone | 10 | 94.39 / 162.58 | 125.18 / 146.19 | 0.85 / 0.43 | 1435.76 / 1924.39 | 106.64 / 52.13 |
+| sony | 10 | 74.36 / 125.47 | 80.47 / 85.68 | 0.88 / 0.82 | 174.71 / 254.45 | 5.14 / 24.88 |
+
+## In-memory decode
+
+These times cover bytes in memory through a completed `RawImage`, with the camera database already loaded. They include dispatch, support checks, decompression, and metadata. The table counts successful decodes only. The 16-worker run used two interleaved rounds on the same host. Values are milliseconds.
+
+| Corpus folder | Decodes | Archive (8) | Part 1 (8) | Final Rust (8) | Final / archive (8) | Archive (16) | Final Rust (16) | Final / archive (16) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| canon | 9 | 285.73 | 466.52 | 394.03 | 1.38× | 356.26 | 494.07 | 1.39× |
+| dng | 10 | 432.17 | 710.82 | 548.42 | 1.27× | 501.30 | 621.03 | 1.24× |
+| fujifilm | 8 | 470.67 | 680.61 | 581.87 | 1.24× | 347.44 | 436.30 | 1.26× |
+| nikon | 10 | 387.65 | 569.99 | 584.19 | 1.51× | 443.26 | 683.63 | 1.54× |
+| olympus | 5 | 412.31 | 432.18 | 411.67 | 1.00× | 372.73 | 366.32 | 0.98× |
+| other | 6 | 352.43 | 647.70 | 558.52 | 1.58× | 278.11 | 431.19 | 1.55× |
+| panasonic | 10 | 823.34 | 1203.65 | 916.54 | 1.11× | 683.10 | 683.64 | 1.00× |
+| pentax | 7 | 561.81 | 699.32 | 719.29 | 1.28× | 483.32 | 650.78 | 1.35× |
+| samsung-phaseone | 7 | 1435.37 | 2043.64 | 1924.77 | 1.34× | 1162.30 | 1464.12 | 1.26× |
+| sony | 7 | 175.34 | 322.10 | 255.21 | 1.46× | 150.53 | 215.20 | 1.43× |
+| **Total** | 79 | 5336.82 | 7776.54 | 6894.50 | 1.29× | 4778.35 | 6046.28 | 1.27× |
+
+Nikon and Pentax took about 3% longer than Part 1 in the eight-worker run. At sixteen workers, Olympus was 1.7% faster than the archive and Panasonic was effectively tied.
+
+## Verification
+
+The Rust debug and release suites each passed 52 tests. The archive gate passed **264 of 264 comparisons** over the 88-file corpus at 1, 8, and 16 workers, including 79 bit-exact decodes and nine matching typed rejections at each worker count. Every corpus compare and benchmark hashed each photo before and after reading it.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
-cargo test --offline --all-targets --manifest-path ports/lx-rawspeed/Cargo.toml
-cargo test --offline --release --manifest-path ports/lx-rawspeed/Cargo.toml
-cargo build --offline --release --examples --manifest-path ports/lx-rawspeed/Cargo.toml
-foreach ($family in Get-ChildItem C:/Dev/LUMINEXIS_data/corpus/rawspeed -Directory) {
-    & ports/lx-rawspeed/oracle/compare_family.ps1 -Folder $family.FullName -Workers 1,8,16
+$port = 'ports/lx-rawspeed'
+$corpus = 'C:/Dev/LUMINEXIS_data/corpus/rawspeed'
+& "$port/oracle/build-archive.ps1"
+cargo test --offline --all-targets --manifest-path "$port/Cargo.toml"
+cargo test --offline --release --manifest-path "$port/Cargo.toml"
+cargo build --offline --release --examples --manifest-path "$port/Cargo.toml"
+foreach ($family in Get-ChildItem $corpus -Directory) {
+    & "$port/oracle/compare_family.ps1" -Folder $family.FullName -Workers 1,8,16
 }
-$env:PATH = "C:/msys64/ucrt64/bin;$env:PATH"
-C:/msys64/ucrt64/bin/python.exe ports/lx-rawspeed/oracle/compare_dng.py synthetic
+& C:/msys64/ucrt64/bin/python.exe -B "$port/oracle/benchmark_stages.py" $corpus `
+    --workers 8 --rounds 3 --baseline "$port/target/p490/stage-baseline.exe"
+& C:/msys64/ucrt64/bin/python.exe -B "$port/oracle/benchmark_stages.py" $corpus `
+    --workers 16 --rounds 2
 ```
 
-Both Rust test builds passed all 50 tests. The new DNG regression compares serial and parallel lossless decoding on a grid with both edges clipped. The existing DNG oracle passed 152 comparisons across 76 synthetic inputs at 1 and 8 workers. At the same worker counts, `orf/oracle_tests.py` passed 64 Olympus cases, `pef/oracle_tests.py` passed 63 Pentax cases, and `pana_oracle_tests.py` passed 64 Panasonic cases. Calling `fixtures()` and `verify_case()` from `oracle/sony_gate.py` passed 16 Sony cases.
+The Part 1 timing executable was built with the same probe before the decoder changes. Both oracle modes link the shipped darktable 5.6.2 archive at `C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/lib/darktable/rawspeed/librawspeed.a` (SHA-256 `f6d06063c0dc7a8716148b4aef00716a9f844e07da3e0272fb91b8362a369170`). Both timing drivers used the crate's bundled XML content. The copy matches the shipped XML after normalizing line endings. The CPU-only decoder has no OpenCL path.
 
-## Wall time
-
-The benchmark used release executables on an Intel Core i9-13900K with eight workers for both implementations. Each sample times the whole folder across sequential file invocations. Each tool starts a fresh process per photo, loads camera data, reads and decodes the image, and serializes the result to the Windows null device. The table reports the median of five runs with the archive, baseline Rust and final Rust interleaved. It measures process wall time, including serialization. Smaller values are faster.
-
-| Corpus folder | Files | Archive (s) | Baseline Rust (s) | Final Rust (s) | Rust wall-time change | Final / archive |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| canon | 10 | 0.687 | 1.610 | 1.276 | −20.7% | 1.86× |
-| dng | 10 | 1.572 | 4.294 | 3.060 | −28.7% | 1.95× |
-| fujifilm | 10 | 0.777 | 3.869 | 1.384 | −64.2% | 1.78× |
-| nikon | 10 | 0.714 | 1.554 | 1.381 | −11.1% | 1.94× |
-| olympus | 5 | 0.571 | 1.092 | 0.904 | −17.2% | 1.58× |
-| other | 6 | 0.492 | 1.466 | 0.986 | −32.7% | 2.00× |
-| panasonic | 10 | 0.994 | 1.654 | 1.787 | +8.0% | 1.80× |
-| pentax | 7 | 0.550 | 1.431 | 1.016 | −29.0% | 1.85× |
-| samsung-phaseone | 10 | 1.318 | 2.240 | 1.882 | −16.0% | 1.43× |
-| sony | 10 | 0.353 | 0.852 | 0.710 | −16.6% | 2.01× |
-| **Sum of folder medians** | **88** | **8.026** | **20.062** | **14.386** | **−28.3%** | **1.79×** |
-
-The rows follow the ten supplied corpus folders, several of which cover multiple decoder families. Nine folders improved over the Rust baseline, and all ten remained slower than the archive. Panasonic took 8.0% longer in the full run. A second five-round run of Panasonic alone reversed the result at 1.916 s final versus 2.099 s baseline and 0.999 s archive, so its before/after change is inconclusive.
-
-At 16 workers, a separate five-round run interleaved the archive and final Rust release.
-
-| Corpus folder | Archive (s) | Final Rust (s) | Final / archive |
-| --- | ---: | ---: | ---: |
-| canon | 0.695 | 1.322 | 1.90× |
-| dng | 0.812 | 1.709 | 2.10× |
-| fujifilm | 0.644 | 1.069 | 1.66× |
-| nikon | 0.583 | 1.118 | 1.92× |
-| olympus | 0.494 | 0.774 | 1.57× |
-| other | 0.487 | 1.183 | 2.43× |
-| panasonic | 0.978 | 1.532 | 1.57× |
-| pentax | 0.594 | 1.168 | 1.96× |
-| samsung-phaseone | 1.425 | 2.237 | 1.57× |
-| sony | 0.380 | 0.803 | 2.11× |
-| **Sum of folder medians** | **7.093** | **12.916** | **1.82×** |
+SHA-256 matched across 1, 8, and 16 workers for all 88 Rust dump triplets. The synthetic oracle suites also passed at 1 and 8 workers. DNG passed 152 comparisons over 76 fixtures. Olympus passed 64 cases, Pentax 63, Panasonic 64, and Sony 16.
 
 ```powershell
-C:/msys64/ucrt64/bin/python.exe ports/lx-rawspeed/oracle/benchmark_families.py `
-    C:/Dev/LUMINEXIS_data/corpus/rawspeed `
-    --baseline ports/lx-rawspeed/target/p490/baseline.exe --workers 8
-C:/msys64/ucrt64/bin/python.exe ports/lx-rawspeed/oracle/benchmark_families.py `
-    C:/Dev/LUMINEXIS_data/corpus/rawspeed --workers 16
+$env:PATH = "C:/msys64/ucrt64/bin;$env:PATH"
+$python = 'C:/msys64/ucrt64/bin/python.exe'
+& $python -B "$port/oracle/compare_dng.py" synthetic
+& $python -B "$port/src/decoders/orf/oracle_tests.py"
+& $python -B "$port/src/decoders/pef/oracle_tests.py"
+& $python -B "$port/src/decoders/pana_oracle_tests.py"
+& $python -B "$port/target/p490/part2-sony-synthetic.py"
 ```
 
-The baseline executable was saved from the release build before the changes. Baseline and final comparison logs, Rust dump hash results, synthetic results and benchmark samples are under `ports/lx-rawspeed/target/p490/`.
+The Sony runner calls `fixtures()` and `verify_case()` from `oracle/sony_gate.py` directly because the legacy manifest expected by its CLI is absent in this worktree. The full Sony corpus was checked by `compare_family.ps1`.
 
 ## Remaining work
 
-- **Serial entropy streams.** CR2, compressed NEF, ORF, PEF and Hasselblad depend on the preceding entropy position and reconstruction state. Row boundaries alone cannot seed independent workers. Closing their residual gaps requires faster serial entropy kernels or a validated way to recover the exact bit and predictor state at split points.
-- **DNG variants.** Deflate and VC-5 still use serial scheduling. VC-5 needs a Rust wavelet task graph and a real GoPro VC-5 corpus sample for a representative throughput gate. The upstream-compatible packed-integer unpacker can write horizontal tiles at column zero. Parallel scheduling for those tiles needs staging that preserves write order.
-- **Fujifilm.** The largest remaining RAF deltas were the X-E5 and X-T4 lossless files. Predictor and gradient state are continuous within each strip, which limits concurrency to the available strips. Closing the gap requires reducing the serial cost of each strip.
-- **Per-codec profiling.** The whole-process measurement combines camera XML parsing, file I/O, entropy, pixel reconstruction and dump serialization. A stage-level timing probe and instruction profile are needed to attribute the remaining gaps in Panasonic, Phase One/Samsung and Sony, and to choose kernels for explicit SIMD.
+- **Canon, Nikon, Pentax, and Hasselblad.** The largest deltas within these folders include the EOS D30 CRW, both lossless Z fc NEFs, the 645D PEF, and the H3D 3FR. Their entropy streams carry forward bit position and predictor state. Row-level parallelism needs validated restart or checkpoint state. The remaining serial kernels need instruction-level profiles to distinguish refill, prefix lookup, and predictor costs.
+- **DNG and Fujifilm.** The Leica M10-R lossless DNG and the X-E5 and X-T4 lossless RAFs still dominate their respective gaps. The existing tile and strip boundaries already provide parallel work. Additional concurrency needs verified independent segments within those streams, or direct writes from Fuji strips into disjoint row slices while preserving the existing error behavior.
+- **Panasonic and Samsung.** Older Leica RWLs still carry most of the measured Panasonic deficit. The NX1 and NX500 SRWs dominate the Samsung and Phase One folder deficit. The older Panasonic packet path and Samsung motion and residual loops need instruction-level measurements before further changes. Samsung row prediction and entropy alignment prevent an independent row split.
+- **Sony.** The ZV-E10M2, DSLR-A200, and A7R III account for most of the gap. ARW1 writes in column order and carries its predictor across samples. The other two require a profile of the packed-row and image-allocation paths to determine how much time goes to unpacking versus memory traffic.
+
+Raw benchmark samples and verification logs are under `ports/lx-rawspeed/target/p490/`.
