@@ -98,7 +98,8 @@ fn inverse_vst(p: vec4<f32>) -> vec4<f32> {
     if params.kind == 2u {
         rgb = (p.g * params.to_rgb[1] + p.r * params.to_rgb[0]) + p.b * params.to_rgb[2];
     }
-    let x = max(vec4<f32>(0.0), rgb);
+    // SSE MAXPS selects its zero operand for NaN and negative zero.
+    let x = select(vec4<f32>(0.0), rgb, rgb > vec4<f32>(0.0));
     let base = (x + sqrt(max(vec4<f32>(0.0), x * x + params.bias))) * params.inverse_scale;
     if params.kind == 2u {
         return denoise_pow(base, params.inverse_exponent) - params.b;
@@ -220,7 +221,9 @@ fn wavelet_tap(center: vec3<f32>, offset: u32, coefficient: f32) -> Tap {
     let distance = square_difference(center, neighbor.rgb) * bands.entries[0].inv_variance;
     let exponent = max(0.0, distance * 0.02 - 9.0);
     let bits = 1065353216.0 - exponent * 8388608.0;
-    let weight = coefficient * select(0.0, bitcast<f32>(u32(bits)), bits >= 8388608.0);
+    let scaled_weight = coefficient * select(0.0, bitcast<f32>(u32(bits)), bits >= 8388608.0);
+    // The shipped SSE worker flushes this product before multiplying the tap.
+    let weight = select(0.0, scaled_weight, scaled_weight >= 1.17549435e-38);
     return Tap(weight * neighbor, weight);
 }
 
@@ -257,10 +260,22 @@ fn decompose(@builtin(global_invocation_id) id: vec3<u32>) {
 fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.extent) { return; }
     let i = index(id.xy);
-    var sum = vec4<f32>(0.0);
+    var previous = vec4<f32>(0.0);
     if bands.entries[0].band != 0u {
-        sum = output[i];
+        previous = output[i];
     }
+    output[i] = accumulate_bands(i, previous);
+}
+
+@compute @workgroup_size(8, 8)
+fn finish_wavelets(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let i = index(id.xy);
+    output[i] = inverse_vst(accumulate_bands(i, vec4<f32>(0.0)) + residual[i]);
+}
+
+fn accumulate_bands(i: u32, previous: vec4<f32>) -> vec4<f32> {
+    var sum = previous;
     let stat_stride = 7u * params.chunks + 3u;
     for (var slot = 0u; slot < bands.count; slot++) {
         let d = detail[slot * params.pixel_count + i];
@@ -268,7 +283,9 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
         let t = bitcast<vec4<f32>>(vec4<u32>(
             statistics[offset].x, statistics[offset + 1u].x, statistics[offset + 2u].x, 0u));
         let amount = min(d + t, vec4<f32>(0.0)) + max(d - t, vec4<f32>(0.0));
-        sum += amount;
+        // A NaN detail contributes zero in the shipped SSE clamps.
+        let nan = (bitcast<vec4<u32>>(d) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+        sum += select(amount, vec4<f32>(0.0), nan);
     }
-    output[i] = sum;
+    return sum;
 }

@@ -4,6 +4,7 @@ use lx_op_denoiseprofile::{
     BANDS, Committed, Geometry,
     gpu::{Filter, prepare},
 };
+use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
 use super::GpuError;
@@ -61,6 +62,8 @@ pub struct DenoiseProfile {
     nlm: wgpu::ComputePipeline,
     decompose: wgpu::ComputePipeline,
     accumulate: wgpu::ComputePipeline,
+    finish_wavelets: wgpu::ComputePipeline,
+    preview_scratch: Mutex<Option<WaveletScratch>>,
     estimate_chunks: wgpu::ComputePipeline,
     estimate_prefixes: wgpu::ComputePipeline,
     round_chunks: wgpu::ComputePipeline,
@@ -110,7 +113,9 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                 .chain(
                     power_tables
                         .as_ref()
-                        .filter(|_| matches!(entry, "forward" | "inverse" | "nlm"))
+                        .filter(|_| {
+                            matches!(entry, "forward" | "inverse" | "nlm" | "finish_wavelets")
+                        })
                         .map(|_| 8),
                 )
                 .map(|binding| (binding, matches!(binding, 1 | 4 | 5 | 8)))
@@ -172,6 +177,8 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             nlm: pipeline("nlm", &[1, 2, 5]),
             decompose: pipeline("decompose", &[1, 2, 3, 6]),
             accumulate: pipeline("accumulate", &[2, 3, 6, 7]),
+            finish_wavelets: pipeline("finish_wavelets", &[2, 3, 4, 6, 7]),
+            preview_scratch: Mutex::new(None),
             estimate_chunks: pipeline("estimate_chunks", &[3, 6, 7]),
             estimate_prefixes: pipeline("estimate_prefixes", &[6, 7]),
             round_chunks: pipeline("round_chunks", &[3, 6, 7]),
@@ -273,20 +280,20 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
         }
 
         let power = self.power_tables.as_ref().map(|table| (8, table));
-        let first = storage(device, size);
-        let mut bindings = Vec::with_capacity(4);
-        bindings.extend([(1, input), (2, &first)]);
-        bindings.extend(power);
-        compute(
-            device,
-            &mut pass,
-            &self.forward,
-            &uniform,
-            &bindings,
-            dispatch,
-        );
+        let mut bindings = Vec::with_capacity(6);
         match filter {
             Filter::Nlm { offsets, .. } => {
+                let first = storage(device, size);
+                bindings.extend([(1, input), (2, &first)]);
+                bindings.extend(power);
+                compute(
+                    device,
+                    &mut pass,
+                    &self.forward,
+                    &uniform,
+                    &bindings,
+                    dispatch,
+                );
                 let shifts = upload(
                     device,
                     bytemuck::cast_slice(&offsets),
@@ -298,19 +305,46 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                 compute(device, &mut pass, &self.nlm, &uniform, &bindings, dispatch);
             }
             Filter::Wavelets(bands) => {
-                let second = storage(device, size);
-                let denoised = storage(device, size);
-                // Small previews can keep all the detail planes resident and
+                // Small previews can keep every detail plane resident and
                 // run the ordered variance passes for several levels together.
                 const DETAIL_BUDGET: u64 = 160 << 20;
                 let batch_size =
                     (DETAIL_BUDGET.min(u64::from(limits.max_storage_buffer_binding_size)) / size)
                         .max(1)
                         .min(bands.len() as u64) as usize;
-                let detail = storage(device, size * batch_size as u64);
                 let chunks = params.chunks;
-                let statistics =
-                    storage(device, (u64::from(chunks) * 7 + 3) * 16 * batch_size as u64);
+                let single_batch = batch_size == bands.len();
+                let scratch = if single_batch {
+                    // Each encoded operator initializes every scratch range it
+                    // reads. Complete operators execute in queue order, so an
+                    // in-flight submission can share these buffers.
+                    let mut cache = self.preview_scratch.lock().unwrap();
+                    let key = (size, batch_size);
+                    if cache.as_ref().is_none_or(|scratch| scratch.key != key) {
+                        *cache = Some(WaveletScratch::new(device, size, chunks, batch_size));
+                    }
+                    cache.as_ref().unwrap().clone()
+                } else {
+                    WaveletScratch::new(device, size, chunks, batch_size)
+                };
+                let WaveletScratch {
+                    first,
+                    second,
+                    detail,
+                    statistics,
+                    ..
+                } = scratch;
+                let denoised = (!single_batch).then(|| storage(device, size));
+                bindings.extend([(1, input), (2, &first)]);
+                bindings.extend(power);
+                compute(
+                    device,
+                    &mut pass,
+                    &self.forward,
+                    &uniform,
+                    &bindings,
+                    dispatch,
+                );
                 let inv_count = 1.0 / (count as f32 - 1.0);
                 let (mut current, mut coarse) = (&first, &second);
                 for (batch_index, levels) in bands.chunks(batch_size).enumerate() {
@@ -385,35 +419,79 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                         &bindings,
                         [3, 1, depth],
                     );
+                    if let Some(denoised) = &denoised {
+                        compute(
+                            device,
+                            &mut pass,
+                            &self.accumulate,
+                            &uniform,
+                            &[
+                                (2, denoised),
+                                (3, &detail),
+                                (6, &band_uniform),
+                                (7, &statistics),
+                            ],
+                            dispatch,
+                        );
+                    } else {
+                        let bindings: Vec<_> = [
+                            (2, output),
+                            (3, &detail),
+                            (4, current),
+                            (6, &band_uniform),
+                            (7, &statistics),
+                        ]
+                        .into_iter()
+                        .chain(power)
+                        .collect();
+                        compute(
+                            device,
+                            &mut pass,
+                            &self.finish_wavelets,
+                            &uniform,
+                            &bindings,
+                            dispatch,
+                        );
+                    }
+                }
+                if let Some(denoised) = &denoised {
+                    bindings.clear();
+                    bindings.extend([(1, denoised), (2, output), (4, current)]);
+                    bindings.extend(power);
                     compute(
                         device,
                         &mut pass,
-                        &self.accumulate,
+                        &self.inverse,
                         &uniform,
-                        &[
-                            (2, &denoised),
-                            (3, &detail),
-                            (6, &band_uniform),
-                            (7, &statistics),
-                        ],
+                        &bindings,
                         dispatch,
                     );
                 }
-                bindings.clear();
-                bindings.extend([(1, &denoised), (2, output), (4, current)]);
-                bindings.extend(power);
-                compute(
-                    device,
-                    &mut pass,
-                    &self.inverse,
-                    &uniform,
-                    &bindings,
-                    dispatch,
-                );
             }
             Filter::Copy => unreachable!(),
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct WaveletScratch {
+    key: (u64, usize),
+    first: wgpu::Buffer,
+    second: wgpu::Buffer,
+    detail: wgpu::Buffer,
+    statistics: wgpu::Buffer,
+}
+
+impl WaveletScratch {
+    fn new(device: &wgpu::Device, size: u64, chunks: u32, depth: usize) -> Self {
+        Self {
+            key: (size, depth),
+            first: storage(device, size),
+            second: storage(device, size),
+            detail: storage(device, size * depth as u64),
+            statistics: storage(device, (u64::from(chunks) * 7 + 3) * 16 * depth as u64),
+        }
     }
 }
 
