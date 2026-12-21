@@ -100,6 +100,33 @@ impl GpuPipe {
         self.read_bayer_eval(out?, [width, height])
     }
 
+    /// Time full-resolution demosaic on a resident mosaic using device timestamps.
+    pub fn bench_bayer(
+        &mut self,
+        input: &[f32],
+        [width, height]: [u32; 2],
+        filters: u32,
+        mode: BayerMode,
+        repeats: usize,
+    ) -> Result<Vec<Duration>, GpuError> {
+        if !self.core.timestamps {
+            return Err(GpuError::Message("Bayer GPU timestamps unavailable".into()));
+        }
+        let src = self.upload_bayer_eval(input, width, height, filters)?;
+        let times = (0..repeats)
+            .map(|_| {
+                let dst = self.bayer_buffer(
+                    &src, width, height, filters, 1.0, mode, 0.0, BayerDualOptions::DEFAULT,
+                )?;
+                let bytes = dst.size();
+                self.pool.recycle(dst, bytes, IMAGE);
+                Ok(self.last_twin_time)
+            })
+            .collect();
+        self.pool.recycle(src, input.len() as u64 * 4, IMAGE);
+        times
+    }
+
     /// Evaluate darktable's CPU-compatible reduced-resolution Bayer sampler.
     /// Both passthrough modes use the mono sampler, as in the CPU dispatcher.
     pub fn eval_bayer_preview(
@@ -148,7 +175,7 @@ impl GpuPipe {
         Ok(times)
     }
 
-    fn bayer_preview_params(
+    pub(super) fn bayer_preview_params(
         &self,
         dimensions: [u32; 2],
         output: [u32; 2],
@@ -295,7 +322,7 @@ impl GpuPipe {
         }
     }
 
-    fn bayer_sampling_buffer(&mut self, src: &wgpu::Buffer, params: [u32; 8]) -> wgpu::Buffer {
+    pub(super) fn bayer_sampling_buffer(&mut self, src: &wgpu::Buffer, params: [u32; 8]) -> wgpu::Buffer {
         let stage = self
             .bayer_sampling
             .get_or_insert_with(|| {

@@ -26,6 +26,17 @@ impl Default for NativeOptions {
         }
     }
 }
+
+/// The demosaic output geometry requested by a native Bayer preview pipe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BayerPreview {
+    pub scale: f32,
+    /// Interpolation used after full demosaic, including above the half-size cutoff.
+    pub interpolation: Interpolator,
+    /// A downstream detail-mask request forces the full demosaic route.
+    pub want_detail_mask: bool,
+}
+
 pub(super) struct NativeInput {
     pub(super) mosaic: wgpu::Buffer,
     pub(super) width: u32,
@@ -35,6 +46,7 @@ pub(super) struct NativeInput {
     bayer_mode: BayerMode,
     bayer_dual: BayerDualOptions,
     ppg_threshold: f32,
+    bayer_preview: Option<BayerPreview>,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
     pub(super) raw: Option<super::rawside::NativeRawState>,
@@ -123,6 +135,21 @@ impl GpuPipe {
         Ok(())
     }
 
+    /// Set the preview pipe's scale. The Bayer stage chooses its own sampler
+    /// from the scale, method and detail-mask request. Pass `None` for full-pipe behavior.
+    pub fn set_native_bayer_preview(&mut self, preview: Option<BayerPreview>) -> Result<(), GpuError> {
+        if preview.is_some_and(|p| !p.scale.is_finite() || !(0.0 < p.scale && p.scale <= 1.0)) {
+            return Err(GpuError::Message("invalid native Bayer preview scale".into()));
+        }
+        let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        if input.bayer_preview != preview {
+            input.bayer_preview = preview;
+            self.plan.touch(Stage::Demosaic);
+        }
+        Ok(())
+    }
+
     /// Set the threshold and mask options used by a native Bayer dual mode.
     pub fn set_native_bayer_dual_options(&mut self, options: BayerDualOptions) -> Result<(), GpuError> {
         let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
@@ -183,6 +210,7 @@ impl GpuPipe {
             bayer_mode: BayerMode::default(),
             bayer_dual: BayerDualOptions::DEFAULT,
             ppg_threshold: 0.0,
+            bayer_preview: None,
             xtrans: None,
             options,
             raw: None,
@@ -281,7 +309,7 @@ impl GpuPipe {
     fn run_native_inner(&mut self, native: &NativeInput) -> Result<RunReport, GpuError> {
         let started = Instant::now();
         let mut times = Vec::new();
-        let (w, h) = (native.width, native.height);
+        let (iw, ih) = (native.width, native.height);
         let prepared = if let Some(raw) = &native.raw {
             let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters)?;
             times.extend(prefix);
@@ -290,20 +318,22 @@ impl GpuPipe {
             None
         };
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
-        let rgba = match &native.xtrans {
-            Some((cfa, mode)) => self.xtrans_buffer(input, w, h, cfa, *mode),
-            None => self.bayer_buffer(
-                input, w, h, native.filters, native.scaler, native.bayer_mode,
+        let rgba = match (&native.xtrans, native.bayer_preview) {
+            (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
+                .map(|buf| (buf, iw, ih, 1.0)),
+            (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
+            (None, None) => self.bayer_buffer(
+                input, iw, ih, native.filters, native.scaler, native.bayer_mode,
                 native.ppg_threshold, native.bayer_dual,
-            ),
+            ).map(|buf| (buf, iw, ih, 1.0)),
         };
         if let Some(buf) = prepared {
             let size = buf.size();
             self.pool.recycle(buf, size, IMAGE);
         }
-        let rgba = rgba?;
+        let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
-        let rgba = self.run_native_lens(rgba, native, &mut times)?;
+        let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         let stride = super::super::layout::row_stride(fw);
@@ -320,10 +350,19 @@ impl GpuPipe {
         times.extend(prefix);
         self.finish_cmte();
         let exposed = self.colorin_source();
-        let crop = native
-            .options
-            .crop
-            .unwrap_or(lx_op_crop::Roi::new(0, 0, fw as i32, fh as i32));
+        let crop = native.options.crop.map_or(
+            lx_op_crop::Roi::new(0, 0, fw as i32, fh as i32),
+            |crop| {
+                if scale == 1.0 {
+                    return crop;
+                }
+                let scaled = |n: i32| (n as f32 * scale) as i32;
+                let (x, y) = (scaled(crop.x), scaled(crop.y));
+                let width = scaled(crop.x.saturating_add(crop.width)) - x;
+                let height = scaled(crop.y.saturating_add(crop.height)) - y;
+                lx_op_crop::Roi::new(x, y, width, height)
+            },
+        );
         if crop.width <= 0 || crop.height <= 0 {
             return Err(GpuError::Message("empty native crop".into()));
         }
@@ -369,10 +408,13 @@ impl GpuPipe {
                 times.extend(grade);
             }
         }
-        let (ro, k) = native.options.finalscale.unwrap_or((
-            Roi::new(0, 0, cw as i32, ch as i32, 1.0),
-            Interpolator::Bilinear,
-        ));
+        let (ro, k) = native.options.finalscale.map_or(
+            (Roi::new(0, 0, cw as i32, ch as i32, 1.0), Interpolator::Bilinear),
+            |(mut roi, kernel)| {
+                roi.scale /= scale;
+                (roi, kernel)
+            },
+        );
         let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
         let scaled = self.finalscale_buffer(&mapped, ri, ro, k, 4, cs)?;
         times.push((Stage::Finalscale, self.last_twin_time));
@@ -397,6 +439,46 @@ impl GpuPipe {
             .filter(|s| *s >= first && *s <= Stage::Gamma)
             .collect();
         Ok(self.native_report(stages, started, times))
+    }
+
+    fn native_bayer_preview_buffer(
+        &mut self,
+        input: &wgpu::Buffer,
+        native: &NativeInput,
+        preview: BayerPreview,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let (w, h) = (native.width, native.height);
+        let scale = preview.scale;
+        let extent = |n| ((n as f32 * scale) as u32).max(1);
+        let (ow, oh) = (extent(w), extent(h));
+        let mode = if native.bayer_mode == BayerMode::RcdDual {
+            BayerMode::Rcd
+        } else {
+            native.bayer_mode
+        };
+        if scale <= 0.5 && !preview.want_detail_mask {
+            // Darktable's OpenCL preview dispatch uses half-size for photosite color.
+            let sampling_mode = if mode == BayerMode::PhotositeColor { BayerMode::Rcd } else { mode };
+            let params = self.bayer_preview_params([w, h], [ow, oh], native.filters, scale, sampling_mode)?;
+            let out = self.bayer_sampling_buffer(input, params);
+            return Ok((out, ow, oh, scale));
+        }
+
+        let full = self.bayer_buffer(
+            input, w, h, native.filters, native.scaler, mode,
+            native.ppg_threshold, BayerDualOptions::DEFAULT,
+        )?;
+        if scale == 1.0 {
+            return Ok((full, w, h, scale));
+        }
+        let elapsed = self.last_twin_time;
+        let ri = Roi::new(0, 0, w as i32, h as i32, 1.0);
+        let ro = Roi::new(0, 0, ow as i32, oh as i32, scale);
+        let out = self.finalscale_buffer(&full, ri, ro, preview.interpolation, 4, w);
+        let bytes = full.size();
+        self.pool.recycle(full, bytes, IMAGE);
+        self.last_twin_time += elapsed;
+        Ok((out?, ow, oh, scale))
     }
 
     fn native_report(&self, stages: Vec<Stage>, started: Instant, mut times: Vec<(Stage, Duration)>) -> RunReport {

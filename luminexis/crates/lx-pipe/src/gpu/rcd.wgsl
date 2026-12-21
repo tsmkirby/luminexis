@@ -253,25 +253,59 @@ fn ppg_seed(x:i32,y:i32)->vec3<f32> {
 }
 fn ppg_guess(a:vec3<f32>,b:vec3<f32>,g:f32,c:i32)->f32 { return sub(add(add(a[c],b[c]),mul(2.0,g)),add(a.y,b.y)); }
 fn ppg_diff(a:vec3<f32>,b:vec3<f32>,g:f32,c:i32)->f32 { return add(abs(sub(a[c],b[c])),add(abs(sub(a.y,g)),abs(sub(b.y,g)))); }
-@compute @workgroup_size(16,16)
-fn border(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation_index) lid:u32) {
-    lane=lid;
-    let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
-    if (x>=w || y>=h) { return; }
-    if (p.step==0u && w>=20 && h>=20 && inside(x,y,w,h,9)) { return; }
-    var rgb=ppg_seed(x,y); let c=fc(y,x); let g=rgb.y;
+var<workgroup> ppg_seeds:array<vec3<f32>,324>;
+
+fn ppg_neighbor(x:i32,y:i32,center:i32,dx:i32,dy:i32)->vec3<f32> {
+    if (center>=0) { return ppg_seeds[center+dy*18+dx]; }
+    return ppg_seed(x+dx,y+dy);
+}
+
+fn ppg_finish(x:i32,y:i32,w:i32,h:i32,center:i32) {
+    var rgb=ppg_neighbor(x,y,center,0,0); let c=fc(y,x); let g=rgb.y;
     if (inside(x,y,w,h,1)) {
         if ((c&1)==1) {
             let hc=fc(y,x+1); let vc=2-hc;
-            rgb[hc]=ppg_guess(ppg_seed(x-1,y),ppg_seed(x+1,y),g,hc)*0.5;
-            rgb[vc]=ppg_guess(ppg_seed(x,y-1),ppg_seed(x,y+1),g,vc)*0.5;
+            rgb[hc]=ppg_guess(ppg_neighbor(x,y,center,-1,0),ppg_neighbor(x,y,center,1,0),g,hc)*0.5;
+            rgb[vc]=ppg_guess(ppg_neighbor(x,y,center,0,-1),ppg_neighbor(x,y,center,0,1),g,vc)*0.5;
         } else {
             let ch=2-c;
-            let nw=ppg_seed(x-1,y-1); let se=ppg_seed(x+1,y+1); let ne=ppg_seed(x+1,y-1); let sw=ppg_seed(x-1,y+1);
+            let nw=ppg_neighbor(x,y,center,-1,-1); let se=ppg_neighbor(x,y,center,1,1);
+            let ne=ppg_neighbor(x,y,center,1,-1); let sw=ppg_neighbor(x,y,center,-1,1);
             let d1=ppg_diff(nw,se,g,ch); let d2=ppg_diff(ne,sw,g,ch);
             let q1=ppg_guess(nw,se,g,ch); let q2=ppg_guess(ne,sw,g,ch);
             rgb[ch]=select(select(mul(add(q1,q2),0.25),q1*0.5,d1<d2),q2*0.5,d1>d2);
         }
     }
     output[u32(y*w+x)]=vec4<f32>(max(rgb,vec3<f32>(0.0)),0.0);
+}
+
+@compute @workgroup_size(16,16)
+fn border(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation_index) lid:u32) {
+    lane=lid;
+    let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
+    if (x>=w || y>=h || (w>=20 && h>=20 && inside(x,y,w,h,9))) { return; }
+    ppg_finish(x,y,w,h,-1);
+}
+
+@compute @workgroup_size(16,16)
+fn ppg_render(
+    @builtin(workgroup_id) group:vec3<u32>,
+    @builtin(local_invocation_id) local:vec3<u32>,
+    @builtin(local_invocation_index) lid:u32
+) {
+    lane=lid;
+    let origin=vec2<i32>(group.xy*16u);
+    let w=i32(p.width); let h=i32(p.height);
+    // Share the green reconstruction with adjacent output sites, including the halo.
+    for (var i=lid; i<324u; i+=256u) {
+        let at=origin+vec2<i32>(i32(i%18u)-1,i32(i/18u)-1);
+        if (inside(at.x,at.y,w,h,0)) {
+            ppg_seeds[i]=ppg_seed(at.x,at.y);
+        }
+    }
+    workgroupBarrier();
+    let at=origin+vec2<i32>(local.xy);
+    if (inside(at.x,at.y,w,h,0)) {
+        ppg_finish(at.x,at.y,w,h,i32((local.y+1u)*18u+local.x+1u));
+    }
 }

@@ -143,6 +143,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
   - the tone equalizer;
   - local contrast and shadows and highlights;
   - X-Trans demosaic for Fujifilm, every mode exact, with GPU versions;
+  - Bayer RCD, RCD dual, PPG, VNG4 and photosite passthrough, with GPU versions and native Bayer preview selection;
   - lens correction, including the correction data cameras store in their RAW files;
   - geometry and output scaling.
 - **Sharpening engine.** Amount, Radius, Detail and Masking control a darktable unsharp-mask base and a fine-detail
@@ -159,7 +160,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **Native RAW decoding:** the LibRaw port reconstructs Canon CR3 sensor mosaics and extracts embedded previews. All 12 CR3 reference files match LibRaw pixel for pixel. The app still uses darktable for CR3 decoding while the native metadata and processing APIs are completed.
 
 **Next:**
-- **Bayer demosaic:** AMaZE, AMaZE dual, LMMSE and preview pipeline integration.
+- **Bayer demosaic:** AMaZE, AMaZE dual and LMMSE.
 - **More detail controls.**
 - **Masks:** local adjustments with masks.
 - **AI denoise.**

@@ -1,5 +1,5 @@
 use lx_op_demosaic_rcd::{Roi, basics, ppg, preview};
-use lx_pipe::gpu::{BayerDualOptions, BayerMode, GpuPipe, NativeOptions, Stage};
+use lx_pipe::gpu::{BayerDualOptions, BayerMode, BayerPreview, GpuPipe, NativeOptions, Stage};
 
 const PHASES: [u32; 4] = [0x94949494, 0x61616161, 0x49494949, 0x16161616];
 
@@ -163,6 +163,26 @@ fn rcd_dual_blend_and_mask_match_cpu() {
 }
 
 #[test]
+fn rcd_dual_matches_across_bands() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    let (width, height, filters) = (119, 271, PHASES[2]);
+    let (w, h) = (width as usize, height as usize);
+    let input = mosaic(width, height);
+    let options = BayerDualOptions {
+        threshold: 0.37,
+        white_balance: Some([2.2, 1.0, 1.6]),
+        show_mask: false,
+    };
+    let mut expected = vec![0.0; input.len() * 4];
+    lx_op_demosaic_rcd::rcd::rcd_demosaic(&mut expected, &input, w, h, filters, 1.0);
+    lx_op_demosaic_xtrans::blend_bayer_dual(&mut expected, &input, w, h, filters, options);
+    let actual = pipe.eval_bayer_with_dual(
+        &input, width, height, filters, 1.0, BayerMode::RcdDual, options,
+    ).unwrap();
+    compare(&expected, &actual, 1e-5, "RCD dual across bands");
+}
+
+#[test]
 fn native_bayer_selection_invalidates_demosaic() {
     let mut pipe = GpuPipe::new().expect("headless wgpu device");
     let input = mosaic(63, 47);
@@ -183,4 +203,71 @@ fn native_bayer_selection_invalidates_demosaic() {
     assert!(pipe.run().unwrap().stages.is_empty());
     assert_eq!(pipe.uploads(), 1);
     assert!(pipe.set_native_demosaicing_method(6).is_err());
+}
+
+#[test]
+fn native_preview_selects_bayer_route_and_scales_geometry() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    let (w, h, filters) = (77, 63, PHASES[0]);
+    let src = mosaic(w, h);
+    let options = NativeOptions {
+        orientation: 5,
+        crop: Some(lx_op_crop::Roi::new(4, 6, 42, 52)),
+        ..Default::default()
+    };
+    pipe.upload_native_bayer(&src, w, h, filters, 1.0, options).unwrap();
+    let preview = BayerPreview {
+        scale: 0.5,
+        interpolation: lx_op_finalscale::Interpolator::Bilinear,
+        want_detail_mask: false,
+    };
+    pipe.set_native_bayer_preview(Some(preview)).unwrap();
+    pipe.set_native_bayer_mode(BayerMode::Rcd).unwrap();
+    assert!(pipe.run().unwrap().stages.contains(&Stage::Demosaic));
+    assert_eq!((pipe.width(), pipe.height()), (21, 26));
+    let half = pipe.read_display().unwrap();
+    let sampled = pipe.eval_bayer_preview(&src, [w, h], [38, 31], filters, 0.5, BayerMode::Rcd).unwrap();
+    let mut flipped = vec![0.0; sampled.len()];
+    lx_op_flip::process(5, lx_op_flip::Rect::new(38, 31), 4, &sampled, &mut flipped).unwrap();
+    let mut exposed = vec![0.0; sampled.len()];
+    lx_op_exposure::process(
+        &lx_op_exposure::Data::from_committed(0.0, 0.0, 50.0, -4.0, false),
+        &flipped, 38 * 31, 4, &mut exposed,
+    );
+    let mut cropped = vec![0.0; 21 * 26 * 4];
+    lx_op_crop::process(
+        &exposed, &lx_op_crop::Roi::new(0, 0, 31, 38),
+        &mut cropped, &lx_op_crop::Roi::new(2, 3, 21, 26),
+    ).unwrap();
+    let sigmoid = lx_op_sigmoid::commit_params(&lx_op_sigmoid::Params::default());
+    let mapped = pipe.eval_sigmoid(&cropped, 21, 26, &sigmoid).unwrap();
+    let mut expected = vec![0; half.len()];
+    lx_pipe::gpu::encode_rgba8(&mapped, &lx_pipe::gpu::EncodeLut::new(), &mut expected);
+    assert_eq!(half, expected);
+    for mode in [BayerMode::Ppg, BayerMode::PhotositeColor, BayerMode::RcdDual] {
+        pipe.set_native_bayer_mode(mode).unwrap();
+        pipe.run().unwrap();
+        assert_eq!(pipe.read_display().unwrap(), half);
+    }
+    pipe.set_native_bayer_mode(BayerMode::Monochrome).unwrap();
+    pipe.run().unwrap();
+    assert_ne!(pipe.read_display().unwrap(), half);
+
+    pipe.set_native_bayer_mode(BayerMode::RcdDual).unwrap();
+    pipe.set_native_bayer_preview(Some(BayerPreview { want_detail_mask: true, ..preview })).unwrap();
+    pipe.run().unwrap();
+    let full = pipe.read_display().unwrap();
+    assert_ne!(full, half);
+    pipe.set_native_bayer_mode(BayerMode::Rcd).unwrap();
+    pipe.run().unwrap();
+    assert_eq!(pipe.read_display().unwrap(), full);
+
+    pipe.set_native_bayer_preview(Some(BayerPreview { scale: 0.6, ..preview })).unwrap();
+    pipe.run().unwrap();
+    let above_cutoff = pipe.read_display().unwrap();
+    pipe.set_native_bayer_preview(Some(BayerPreview { scale: 0.6, want_detail_mask: true, ..preview })).unwrap();
+    pipe.run().unwrap();
+    assert_eq!(pipe.read_display().unwrap(), above_cutoff);
+    assert!(pipe.run().unwrap().stages.is_empty());
+    assert_eq!(pipe.uploads(), 1);
 }

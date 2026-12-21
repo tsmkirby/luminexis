@@ -674,8 +674,9 @@ impl GpuPipe {
         params: &mut [i32; 44],
         dual: DualOptions,
     ) -> Result<Duration, GpuError> {
-        const ROWS: u32 = 64;
         const HALO: u32 = 4;
+        let bayer = params[7] != 0;
+        let rows = if bayer { 256 } else { 64 };
         let stages = self
             .xtrans
             .dual
@@ -718,7 +719,7 @@ impl GpuPipe {
         self.core
             .queue
             .write_buffer(&constants, 0, bytemuck::cast_slice(&values));
-        let bytes = u64::from(width) * u64::from(height.min(ROWS + 2 * HALO)) * 4;
+        let bytes = u64::from(width) * u64::from(height.min(rows + 2 * HALO)) * 4;
         let linear = self.pooled("X-Trans dual linear", 4 * bytes);
         let smooth = self.pooled("X-Trans dual smooth", 4 * bytes);
         let mask_bytes = u64::from(width) * u64::from(height) * 4;
@@ -758,9 +759,10 @@ impl GpuPipe {
         let result = (|| {
             // Scharr must see the unblended high-detail frame, including pixels
             // on the earlier side of every band boundary.
-            for row in (0..height).step_by(ROWS as usize) {
+            let scharr_rows = if bayer { height } else { rows };
+            for row in (0..height).step_by(scharr_rows as usize) {
                 params[2] = row as i32;
-                params[5] = height.min(row + ROWS) as i32;
+                params[5] = height.min(row + scharr_rows) as i32;
                 self.core
                     .queue
                     .write_buffer(&uniform, 0, bytemuck::cast_slice(params));
@@ -771,8 +773,8 @@ impl GpuPipe {
                     (params[5] as u32 - row).div_ceil(16),
                 )?;
             }
-            for row in (0..height).step_by(ROWS as usize) {
-                let end = height.min(row + ROWS);
+            for row in (0..height).step_by(rows as usize) {
+                let end = height.min(row + rows);
                 let start = row.saturating_sub(HALO);
                 let band_rows = height.min(end + HALO) - start;
                 params[2] = row as i32;
@@ -782,6 +784,19 @@ impl GpuPipe {
                 self.core
                     .queue
                     .write_buffer(&uniform, 0, bytemuck::cast_slice(params));
+                if bayer && !dual.show_mask {
+                    let x = width.div_ceil(16);
+                    let time = self.time_encoder(|this, encoder| {
+                        this.record(encoder, &stages[0].pipeline, &groups[0], x, band_rows.div_ceil(16), Some(0), None);
+                        this.record(encoder, &stages[1].pipeline, &groups[1], x, band_rows.div_ceil(16), None, None);
+                        this.record(encoder, &stages[3].pipeline, &groups[3], x, (end - row).div_ceil(16), None, Some(1));
+                    });
+                    if time >= Duration::from_millis(100) {
+                        return Err(GpuError::Message("Bayer dual GPU batch exceeded 100 ms".into()));
+                    }
+                    elapsed += time;
+                    continue;
+                }
                 for index in [0, 1, 3] {
                     if dual.show_mask && index != 3 {
                         continue;
