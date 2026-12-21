@@ -1,41 +1,47 @@
-# P4-92 — Rust RAW decode and pipeline inputs
+﻿# P4-92 — Native RAW decode and app inputs
 
-**Partial.** The lossy DNG port and the native RAW input adapter are complete. The app still obtains RAW frames from the existing bridge render pipeline.
+**Partial.** The native adapter passes the packed RAW input gate. The app’s render entry points still need a native input handoff.
 
 ## Delivered
 
-- Moved the existing in-progress lossy DNG decoder into `ports/lx-rawspeed/src/decoders/dng/jpeg.rs`. It uses `lx-jpeg` with default libjpeg output conversion, reads all rows of each JPEG slice, and clips the copy to the uncropped RAW buffer. The decoder registry, metadata handling and opcodes retain their existing behavior.
-- Added `lx_pipe::raw_input::decode`, using the bundled RawSpeed camera database. It provides tightly packed integer or float mosaics or linear RGBA plus crop margins, black and white levels, Bayer/X-Trans CFA and WB. The adapter has no bridge calls.
-- Added `lx-pipe/tests/rawspeed_inputs.rs` and extended the existing shipped DLL probe to expose separate black levels and the X-Trans pattern. The test compares decoded sample bits and metadata and hashes the input files before and after each batch.
-- Changed the bridge's two stock-render oracle tests to invoke the pinned darktable CLI directly and read its float TIFF with Rust. The same linear Rec.2020, HQ, OpenCL-off parameters and exact comparison apply. This removes the test harness's dependency on a ChromaScope Python virtual environment that points to a missing Python 3.12 executable.
+- The Fuji even-sample interpolation index is evaluated as `2 * col`. This is the signed C++ expression `1 + 2 * (col - 1) + 1`, including the left-border sample at column zero. The worktree already contained the simplified expression. The port now documents the equivalence and uses a checked subtraction in the compressed RAF header validation to reproduce the signed C++ width comparison, followed by the existing block-count checks. The malformed-header regression covers a rounded width smaller than the source width.
+- Added a DLL-independent debug corpus test. It trips on any decoder panic, including a worker panic, and checks the SHA-256 of each source before and after decoding. The two compressed RAFs both decode successfully and match the shipped loader bit for bit.
+- `lx_pipe::raw_input::decode` now reuses decoded mosaic storage. Unpadded rows need no copy. Padded rows compact in their existing allocation. Four-channel float input reuses that allocation while clearing alpha to the shipped value. Integer linear RAW keeps the shipped reciprocal multiplication. The existing process-wide `OnceLock` loads the camera XML once.
+- Part 1 delivered lossy JPEG DNG and the packed adapter oracle. All 24 synthetic JPEG strip/tile cases plus one OpcodeList2 case passed at one and eight workers. The 11 local DNGs contained zero lossy cases.
 
 ## Verification
 
-- `cargo test --offline --manifest-path ports/lx-rawspeed/Cargo.toml --all-targets` passed 49 tests.
-- `C:/msys64/ucrt64/bin/python.exe -B ports/lx-jpeg/oracle/dng.py --corpus bench/work/corpus C:/Dev/LUMINEXIS_data/corpus` found **0 lossy DNGs among 11 DNGs**. It passed all 24 synthetic strip or tiled cases and one OpcodeList2 case at one and eight workers. It compared complete Rust and archive dumps and verified each corpus DNG's before/after SHA-256.
-- `ports/lx-rawspeed/oracle/build-dll.ps1` built the probe against the shipped DLL, SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The bundled camera XML matches the shipped XML after CRLF normalization.
-- `cargo test --offline --release --manifest-path target/p492/rawprobe/Cargo.toml --test rawspeed_inputs -- --nocapture` ran the same checked-in adapter and test through a small workspace-local harness. With `OMP_NUM_THREADS` and `OMP_THREAD_LIMIT` set to one and then eight, each run had **77 bit-exact successes and 10 matching rejection decisions across 87 files**. The inputs came from `bench/work/corpus` and `bench/work/fullcorpus/rawspeed`. Both runs checked the photos' SHA-256 before and after.
-- To reproduce the gate from the app workspace after building the probe, run `cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test rawspeed_inputs -- --nocapture` at the same two worker counts.
-- The workspace test with overflow checks enabled ran all 87 inputs at one and eight workers. Each run recorded 75 exact matches, 10 matching rejections and two compressed RAF decoder panics (`Fujifilm X-E5` and `X-T4`).
-- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app --no-fail-fast -- --test-threads=1` completed with 73 passed, one failed and 16 pre-existing ignored tests. The edit-storage reopen timing measured 20.90 ms against the existing 20 ms limit, then 39.95 ms under concurrent test load. The isolated `-p lx-app --lib edit_storage_timings_and_full_state -- --nocapture` retry passed at 10.27 ms after the GPU suite finished. The `lx-app` run verified all 113 corpus input hashes before and after.
-- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-dtbridge --no-fail-fast -- --test-threads=1` completed with 13 passed. The two stock full renders (Leica M10 and Nikon D750) had zero RGB difference against the pinned CLI. All 113 corpus input hashes matched before and after.
-- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-pipe --no-fail-fast -- --test-threads=1` hit the 590-second watchdog during `gpu_twin`. The remaining targets were rerun with `-p lx-pipe --test gpu_twin` and `-p lx-pipe --test <target>` selections under the same test profile. The combined result was 84 passed, one failed and 21 pre-existing ignored tests. The only failure was the new RAW input gate on the two debug RAF panics. All 113 corpus hashes matched across the suite runs.
+The decoder oracle is the darktable 5.6.2 DLL from the shipped S4 build. Its SHA-256 is `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The RAW gate reads four files in `bench/work/corpus` and the RAW files in `bench/work/fullcorpus/rawspeed`. Suite and benchmark runs also snapshot the external corpus. Source files are read-only and SHA-256 snapshots are stored with the logs under `target/p492`.
 
-All Cargo invocations set `CARGO_BUILD_JOBS=4`. The workspace tests used `profile.test.package.lx-rawspeed.opt-level=3` and `profile.test.package.sha2.opt-level=3`, with debug overflow checks still enabled. GCC used the probe build script's workspace-local temporary directory. The app and bridge tests use offscreen or headless entry points. Logs and hash snapshots are under `target/p492`. The final SHA-256 check after all suite processes stopped matched all 113 original corpus files.
+- `cargo test --offline --manifest-path ports/lx-rawspeed/Cargo.toml --lib` passed 51 tests in debug and 51 with `--release`.
+- `cargo test --offline --manifest-path target/p492/rawprobe/Cargo.toml --test rawspeed_inputs -- --nocapture --test-threads=1` passed 2 tests in debug and 1 with `--release`, at both one and eight workers. Each oracle run had 77 exact decodes, 10 matching rejections and zero differences. Each debug-only test checked all 87 files with overflow checks enabled. The eight-worker run of `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-pipe --test rawspeed_inputs -- --nocapture --test-threads=1` reproduced those counts in debug and with `--release`. All 113 source hashes matched before and after each invocation.
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-dtbridge --no-fail-fast -- --test-threads=1` passed all 13 tests in debug and all 13 with `--release`, including the two stock full renders against the pinned CLI.
+- The same command for `lx-app` passed 75 tests with 16 existing ignored in release and on the full debug rerun. The first debug run recorded 74 passed and one failure because edit-storage reopen p95 reached 20.82 ms against the unchanged 20 ms threshold. The isolated selection recorded 21.78 ms during the release build and passed at 15.60 ms after the build finished.
+- The same command for `lx-pipe` passed 88 tests in release, with 21 existing ignored tests. The single-command debug run reached the 590-second watchdog during `gpu_twin`. The first termination attempt left Cargo descendants running. They were stopped through PowerShell and all 113 source hashes matched after confirming exit. Completed tests plus focused `--test` runs covered the entire debug suite with 89 passed and 21 existing ignored. The focused runs covered the ten GPU cases still pending at the deadline, the RAW gate, `lens_bridge`, and eleven other targets.
+
+All Cargo commands used `CARGO_BUILD_JOBS=4`. RAW worker counts set `LX_THREADS`, `OMP_NUM_THREADS` and `OMP_THREAD_LIMIT` to the same value. The debug workspace tests optimized `lx-rawspeed` and `sha2` at level 3 with debug overflow checks enabled. App tests ran offscreen.
 
 ## Speed
 
-These are aggregate decode wall times for the 77 matching inputs, including packing and metadata. Oracle timing is from the shipped loader in the probe. These runs overlapped other test and build work and give an indicative comparison. They do not measure Develop, Export, GPU processing, or a tuned speed gate.
+Paired release profiling used the same decoder for both adapters and alternated the order of the two adapters per image. The timed adaptation phase covers decoded metadata normalization and packed pixel construction. File reads and decoder work were timed separately. The rows sum the 77 successful decodes.
 
-| Workers | Shipped RawSpeed loader | Rust release adapter | Rust / shipped |
-|---:|---:|---:|---:|
-| 1 | 14.239 s | 21.059 s | 1.48× |
-| 8 | 8.389 s | 18.025 s | 2.15× |
+| Workers | Adaptation before | Adaptation after | File read before / after | Decoder before / after |
+|---:|---:|---:|---:|---:|
+| 1 | 843.17 ms | 161.40 ms | 854.12 / 864.26 ms | 10.364 / 10.352 s |
+| 8 | 794.97 ms | 134.77 ms | 784.24 / 787.26 ms | 7.533 / 7.450 s |
+
+The eight-worker adaptation phase took 17% of its previous time. Camera XML initialization remains once per process. The profile harness is under `target/p492/rawprobe` and the release profiler logs are under `target/p492`.
+
+| Workers | Shipped loader, previous run | Rust adapter, previous run | Shipped loader, current run | Rust adapter, current run | Current Rust / shipped |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 14.239 s | 21.059 s | 14.494 s | 15.800 s | 1.09× |
+| 8 | 8.389 s | 18.025 s | 9.469 s | 10.908 s | 1.15× |
+
+These are whole-loader wall times from the release parity gate. The two runs used different worktree states and overlapped other builds or tests. The eight-worker workspace release gate measured 8.483 s native and 6.973 s shipped (1.22×). The paired adaptation profile isolates the change more directly. Full app render and GPU speed gates remain open.
 
 ## Remaining work and blockers
 
-- **App runtime decode and final Develop parity.** Import, preview, Develop and Export still ask the bridge for image IDs or renders. Darktable's `src/common/mipmap_cache.c:1003` internally calls `dt_imageio_open` on a full cache miss. The shipped bridge has no supported entry point to supply a decoded native image and its metadata to that cache. The native GPU graph accepts pixel buffers and explicit module state, but the app still obtains default history, presets and prefix renders from darktable. A native image record and render handoff covering those call sites is required before comparing final renders from the two decoders.
-- **Reject-only fallback.** Canon CR3 and Sigma X3F need the LibRaw port. The fallback cannot be restricted until successful native loads serve the app render paths.
-- **Debug-profile corpus parity.** The existing compressed Fujifilm decoder subtracts `1` from a zero `usize` column in `ports/lx-rawspeed/src/decoders/fuji_decompressor.rs:270`. Overflow checking panics before the intended wrapping index arithmetic. The corpus test treats this as a failure. The release run passed. The fix belongs in the separately owned RawSpeed decoder internals.
-- **Real lossy DNG coverage.** The available corpora have no such camera files. The archive gate covers the synthetic cases only.
-- **Speed and GPU gate.** The measured Rust release adapter is slower than the shipped CPU loader in both runs. App-level and GPU render timing depend on the native render handoff.
+- **Production decode and the reject-only fallback.** The app's existing image IDs come from `Engine::load` and `dtb_load`. The pinned darktable library's `src/common/mipmap_cache.c:1003` calls `dt_imageio_open` itself on a full-cache miss. There is no image-source injection entry point in the shipped bridge API. The worker's open and edited thumbnails, harmony, calibration and Export use those IDs. The Library's render fallback does too. Ordinary Library catalog metadata and embedded previews come from Exiv2 independently of RAW pixel decode. A native image and render-source contract must carry the decoded pixels plus geometry, camera/profile data and history across those paths before bridge decode can be restricted to one reject-only function. Canon CR3 and Sigma X3F still need LibRaw.
+- **Final Fit and full Develop parity.** The app's Fit path uses bridge prefix renders and defaults before the native GPU suffix. Full render and Export consume the darktable full cache. The native GPU RAW graph takes explicit module state, which the app currently gets from the bridge and does not yet construct for native images. The 87-file gate compares packed RAW buffers and decode metadata. A corpus comparison of final Fit and full renders requires both decoder sources to drive the app pipeline.
+- **Speed gate.** The current eight-worker release gate still measured 1.15× the shipped CPU loader's wall time. Decoder work dominates the paired profile at 7.45 s out of 8.37 s and belongs to the separate decoder speed pass. An end-to-end comparison with darktable's OpenCL path requires the app render handoff.
+- **Real lossy DNG coverage.** A camera sample using JPEG compression `0x884c` is needed for a real-file gate.
