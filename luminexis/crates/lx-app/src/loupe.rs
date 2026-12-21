@@ -240,7 +240,7 @@ mod tests {
         let target = renderer.render(&source, [0.5, 0.25], 64, false, 1).unwrap();
         let pixels = readback(&core, &target).unwrap();
         let center = extent(64) / 2;
-        for (dx, dy) in [(0, 0), (1, 1), (-10, 9), (10, -9), (11, 10)] {
+        for (dx, dy) in [(0, 0), (1, 1), (-10, 9), (10, -9), (11, 10), (31, 0)] {
             let x = (center as i32 + dx) as usize;
             let y = (center as i32 + dy) as usize;
             let index = (y * extent(64) as usize + x) * 4;
@@ -248,6 +248,10 @@ mod tests {
             let sy = (64 + dy) as u8;
             assert_eq!(&pixels[index..index+4], &[sx, sy, sx ^ sy, 255]);
         }
+        let dark = ((center * extent(64) + center + 32) * 4) as usize;
+        let light = dark + 4;
+        assert_eq!(&pixels[dark..dark + 4], &[25, 25, 25, 255]);
+        assert_eq!(&pixels[light..light + 4], &[209, 209, 209, 255]);
         assert!(pixels[3] < 8, "transparent outside circle");
 
         for (mode, level) in [(0, 5), (1, 119), (2, 244)] {

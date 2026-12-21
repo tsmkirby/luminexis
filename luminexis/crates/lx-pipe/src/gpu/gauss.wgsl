@@ -311,6 +311,18 @@ fn gauss_h(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocat
     gauss_fast(gid, lid.x, false);
 }
 
+// FXC rejects the workgroup barrier in the tiled fast path. The existing
+// line recurrence covers the same chunks without workgroup memory.
+@compute @workgroup_size(32, 1, 1)
+fn gauss_v_line(@builtin(global_invocation_id) gid: vec3<u32>) {
+    gauss_line(gid, true);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn gauss_h_line(@builtin(global_invocation_id) gid: vec3<u32>) {
+    gauss_line(gid, false);
+}
+
 @compute @workgroup_size(32, 1, 1)
 fn copy_hold(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.y >= op.prefix || gid.x >= op.width) { return; }

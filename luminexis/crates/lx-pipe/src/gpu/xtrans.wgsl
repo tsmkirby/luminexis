@@ -46,8 +46,8 @@ fn divide(a: f32, b: f32) -> f32 {
 fn linear_pixel(row: i32, col: i32) -> vec3<f32> {
     let edge = row == 0 || col == 0 || row == params[1] - 1 || col == params[0] - 1;
     let color = fc(row, col);
-    var sum = vec3<f32>(0.0);
-    var count = vec3<i32>(0);
+    var sum: array<f32, 3>;
+    var count: array<i32, 3>;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if !inside(row + y, col + x) { continue; }
@@ -59,13 +59,13 @@ fn linear_pixel(row: i32, col: i32) -> vec3<f32> {
         }
     }
     let center = sample(row, col);
-    var result = vec3<f32>(center);
+    var result = array<f32, 3>(center, center, center);
     for (var c = 0u; c < 3u; c++) {
         if c != color && (!edge || count[c] != 0) {
             result[c] = max(0.0, divide(sum[c], f32(count[c])));
         }
     }
-    return result;
+    return vec3<f32>(result[0], result[1], result[2]);
 }
 
 @compute @workgroup_size(16, 16)
@@ -88,8 +88,8 @@ fn bayer_color4(row: i32, col: i32, filters4: u32) -> u32 {
 fn bayer_linear(row: i32, col: i32, filters4: u32) -> vec4<f32> {
     let edge = row == 0 || col == 0 || row == params[1] - 1 || col == params[0] - 1;
     let color = bayer_color4(row, col, filters4);
-    var sum = vec4<f32>(0.0);
-    var count = vec4<i32>(0);
+    var sum: array<f32, 4>;
+    var count: array<i32, 4>;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if !inside(row + y, col + x) { continue; }
@@ -100,11 +100,12 @@ fn bayer_linear(row: i32, col: i32, filters4: u32) -> vec4<f32> {
             count[c] += weight;
         }
     }
-    var result = vec4<f32>(sample(row, col));
+    let center = sample(row, col);
+    var result = array<f32, 4>(center, center, center, center);
     for (var c = 0u; c < 4u; c++) {
         if count[c] != 0 {
             result[c] = divide(sum[c], f32(count[c]));
         }
     }
-    return result;
+    return vec4<f32>(result[0], result[1], result[2], result[3]);
 }

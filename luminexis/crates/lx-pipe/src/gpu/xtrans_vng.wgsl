@@ -85,16 +85,17 @@ fn vng(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index)
         var pixel = linear[p + delta];
         if vng_color(row + n.y, col + n.x, bayer) != color
             && vng_color(row + 2 * n.y, col + 2 * n.x, bayer) == color {
-            pixel[color] = (center[color] + linear[p + 2 * delta][color]) * 0.5;
+            let average = (center[color] + linear[p + 2 * delta][color]) * 0.5;
+            pixel = select(pixel, vec4<f32>(average), vec4<u32>(color) == vec4<u32>(0u, 1u, 2u, 3u));
         }
         sum += pixel;
         count++;
     }
     let scale = divide(1.0, f32(count));
-    var result = vec4<f32>(0.0);
+    var result: array<f32, 4>;
     for (var c = 0u; c < select(3u, 4u, bayer); c++) {
         result[c] = center[color] + mul(sum[c] - sum[color], scale);
     }
     result[color] = center[color];
-    output[dst] = vng_pixel(result, bayer);
+    output[dst] = vng_pixel(vec4<f32>(result[0], result[1], result[2], result[3]), bayer);
 }

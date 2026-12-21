@@ -13,6 +13,8 @@ struct Params {
 @group(0) @binding(0) var<storage, read> raw: array<f32>;
 @group(0) @binding(1) var<storage, read_write> rgba: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> p: Params;
+const native_rounding = false;
+var<workgroup> positions: array<atomic<u32>, 256>;
 
 fn color(x: u32, y: u32) -> u32 {
     return (p.filters >> (2u * (((y * 2u) & 14u) + (x & 1u)))) & 3u;
@@ -33,8 +35,13 @@ struct Axis {
     complete: bool,
 }
 
-fn axis(index: u32, extent: u32, phase: u32, step: u32) -> Axis {
-    let position = f32(index) * p.footprint;
+fn axis(index: u32, extent: u32, phase: u32, step: u32, lane: u32) -> Axis {
+    var position = f32(index) * p.footprint;
+    // Align and subtract from the same rounded position on WGSL-only devices.
+    if !native_rounding {
+        atomicStore(&positions[lane], bitcast<u32>(position));
+        position = bitcast<f32>(atomicLoad(&positions[lane]));
+    }
     let mask = ~(step - 1u);
     let aligned = u32(position) & mask;
     let start = min(aligned, (extent - 3u * step) & mask) + phase;
@@ -50,7 +57,7 @@ fn divisor(a: Axis) -> f32 {
     return f32((a.last - a.start) / 2u + 1u) - a.fraction;
 }
 
-fn preview(index: vec2<u32>) -> vec3<f32> {
+fn preview(index: vec2<u32>, lane: u32) -> vec3<f32> {
     let step = select(2u, 1u, p.mode == 2u);
     var phase = vec2<u32>(0u);
     if step == 2u {
@@ -59,8 +66,8 @@ fn preview(index: vec2<u32>) -> vec3<f32> {
             phase = vec2<u32>(phase.x ^ 1u, 1u);
         }
     }
-    let x = axis(index.x, p.width, phase.x, step);
-    let y = axis(index.y, p.height, phase.y, step);
+    let x = axis(index.x, p.width, phase.x, step, lane);
+    let y = axis(index.y, p.height, phase.y, step, lane);
     let left = 1.0 - x.fraction;
     let top = 1.0 - y.fraction;
     var sum = (left * top) * sample_at(x.start, y.start, step);
@@ -101,20 +108,20 @@ fn preview(index: vec2<u32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     if id.x >= p.output_width || id.y >= p.output_height {
         return;
     }
     var rgb: vec3<f32>;
     if p.mode >= 2u {
-        rgb = preview(id.xy);
+        rgb = preview(id.xy, lane);
     } else {
         let v = raw[id.y * p.width + id.x];
         if p.mode == 0u {
             rgb = vec3<f32>(v);
         } else {
-            rgb = vec3<f32>(0.0);
-            rgb[color(id.x, id.y)] = v;
+            let c = color(id.x, id.y);
+            rgb = select(vec3<f32>(0.0), vec3<f32>(v), vec3<u32>(c) == vec3<u32>(0u, 1u, 2u));
         }
     }
     rgba[id.y * p.output_width + id.x] = vec4<f32>(rgb, 0.0);

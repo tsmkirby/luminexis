@@ -136,7 +136,9 @@ fn solitary(t: Tile, p: i32, row: i32, col: i32, candidate_base: i32) {
             let a = p + delta;
             let b = p - delta;
             let g = sub(sub(mul(2.0, rgb(t, d, p, 1)), rgb(t, d, a, 1)), rgb(t, d, b, 1));
-            colors[k][c / 2] = add(rgb(t, d, a, c), rgb(t, d, b, c)) + g;
+            let color = add(rgb(t, d, a, c), rgb(t, d, b, c)) + g;
+            if c == 0 { colors[k].x = color; }
+            else { colors[k].y = color; }
             if k > 1 {
                 let ga = rgb(t, d, a, 1);
                 let gb = rgb(t, d, b, 1);
@@ -315,7 +317,8 @@ fn markesteijn(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocatio
         var src = vec3<f32>(0.0);
         if inset(t, y, x, 0) {
             let c = fc(top + y, left + x);
-            src[c] = mirrored_sample(top + y, left + x, c);
+            let value = mirrored_sample(top + y, left + x, c);
+            src = select(vec3<f32>(0.0), vec3<f32>(value), vec3<u32>(c) == vec3<u32>(0u, 1u, 2u));
         }
         for (var d = 0; d < 4; d++) {
             for (var c = 0; c < 3; c++) { put(t, d, p, c, src[c]); }

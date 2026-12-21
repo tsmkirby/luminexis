@@ -11,6 +11,36 @@ fn mosaic(width: u32, height: u32) -> Vec<f32> {
         .collect()
 }
 
+#[test]
+fn rcd_and_ppg_output_bit_hash() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let mut lanes = 0;
+    for (width, height) in [(2, 1), (19, 23), (20, 20), (119, 95), (173, 211)] {
+        let input = mosaic(width, height);
+        for filters in PHASES {
+            for output in [
+                pipe.eval_rcd(&input, width, height, filters, 1.0).unwrap(),
+                pipe.eval_bayer_ppg(&input, width, height, filters, 0.0).unwrap(),
+                pipe.eval_bayer_ppg(&input, width, height, filters, 0.25).unwrap(),
+            ] {
+                assert_eq!(output.len(), input.len() * 4);
+                lanes += output.len();
+                for sample in output {
+                    for byte in sample.to_bits().to_le_bytes() {
+                        digest ^= u64::from(byte);
+                        digest = digest.wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+        }
+    }
+    println!("RCD/PPG FNV-1a {digest:016x} across {lanes} f32 lanes");
+    if let Ok(expected) = std::env::var("LX_RCD_EXPECTED_HASH") {
+        assert_eq!(format!("{digest:016x}"), expected);
+    }
+}
+
 fn compare(expected: &[f32], actual: &[f32], tolerance: f32, context: impl std::fmt::Debug) {
     assert_eq!(actual.len(), expected.len());
     let mut max = 0.0f32;
