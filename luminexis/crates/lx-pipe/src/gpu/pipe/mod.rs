@@ -22,6 +22,7 @@ pub use native::NativeOptions;
 
 pub use rawside::RawBench;
 mod stages;
+mod capture_sharpen;
 mod shadhi;
 mod lens;
 mod native_lens;
@@ -260,6 +261,7 @@ pub struct GpuPipe {
     exposure: ExposureData,
     sigmoid: SigmoidData,
     twins: stages::Twins,
+    capture_sharpen: std::sync::OnceLock<StagePipe>,
     filmic: Option<filmic::FilmicStage>,
     filmic_pipelines: [Option<StagePipe>; 2],
     filmic_recon: Option<filmic_recon::ReconPipes>,
@@ -404,6 +406,7 @@ impl GpuPipe {
             exposure,
             sigmoid,
             twins,
+            capture_sharpen: std::sync::OnceLock::new(),
             filmic: None,
             filmic_pipelines: [None,None],
             filmic_recon: None,
@@ -1636,11 +1639,15 @@ fn ds_scratch_bytes(width: u32, height: u32, sigma: f32) -> u64 {
 
 impl GpuPipe {
     fn scratch_pair(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<(wgpu::Buffer, wgpu::Buffer, u64, u32), GpuError> {
+        self.eval_pair(rgba, width, height, true)
+    }
+
+    fn eval_pair(&mut self, rgba: &[f32], width: u32, height: u32, borrow_checkpoints: bool) -> Result<(wgpu::Buffer, wgpu::Buffer, u64, u32), GpuError> {
         rgba_bytes(rgba, width, height)?;
         let stride = super::layout::row_stride(width);
         let bytes = u64::from(stride) * u64::from(height) * 16;
         let padded = super::layout::pad_rows(rgba, width, height, stride);
-        let borrowed = self.images.as_ref().and_then(|images| {
+        let borrowed = self.images.as_ref().filter(|_| borrow_checkpoints).and_then(|images| {
             if images.f32_bytes != bytes || self.width != width || self.height != height {
                 return None;
             }

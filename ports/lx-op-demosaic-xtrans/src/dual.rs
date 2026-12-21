@@ -115,7 +115,7 @@ fn blend_mask(high: &[f32], width: usize, height: usize, options: DualOptions) -
             }
         }
     });
-    gaussian_mask(&response, width, height)
+    smooth_detail_mask(&response, width, height)
 }
 
 fn smooth_chroma(low: &mut [[f32; 3]], width: usize, height: usize) {
@@ -211,7 +211,8 @@ pub fn dual_gaussian_coefficients() -> [f32; 25] {
     core::array::from_fn(|i| kernel[4 + i / 5][4 + i % 5] * scale)
 }
 
-fn gaussian_mask(input: &[f32], w: usize, h: usize) -> Vec<f32> {
+/// Darktable's sigma-two single-channel detail-mask blur.
+pub fn smooth_detail_mask(input: &[f32], w: usize, h: usize) -> Vec<f32> {
     let k = dual_gaussian_coefficients();
     let mut out = vec![0.0; w * h];
     lx_par::par_bands_mut(&mut out, w.max(1), 4, |y0, band| {

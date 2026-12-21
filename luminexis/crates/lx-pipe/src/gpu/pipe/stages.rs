@@ -6,7 +6,7 @@ pub(super) mod run;
 // The shaders do the per-pixel work and colorequal's guided filter.
 
 use super::super::native_lut;
-use super::{build_stage, param_buffer, StagePipe};
+use super::{build_stage, build_stage_with_rounding, param_buffer, StagePipe};
 use crate::gpu::plan::{Plan, Stage};
 use bytemuck::Zeroable;
 use lx_op_agx::{commit_params as agx_commit, Params as AgxParamsIn, WORK_REC2020 as AGX_2020};
@@ -294,8 +294,8 @@ fn rw(bindings: &[u32], writers: &[u32]) -> Vec<(u32, bool)> {
 
 impl Twins {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let sharp_v = build_stage(device, "sharpen-v", SHARP_WGSL, "vertical", &rw(&[0, 1, 3, 4], &[1]));
-        let sharp_h = build_stage(device, "sharpen-h", SHARP_WGSL, "horizontal", &rw(&[0, 1, 2, 3, 4], &[1, 2]));
+        let sharp_v = build_stage_with_rounding(device, "sharpen-v", SHARP_WGSL, "vertical", &rw(&[0, 1, 3, 4], &[1]), true);
+        let sharp_h = build_stage_with_rounding(device, "sharpen-h", SHARP_WGSL, "horizontal", &rw(&[0, 1, 2, 3, 4], &[1, 2]), true);
         let cbr = build_stage(device, "colorbalance", CBR_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let rgb = build_stage(device, "rgbcurve", RGB_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let base = build_stage(device, "basecurve", BASE_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
@@ -399,7 +399,7 @@ impl Twins {
         plan.set_key(Stage::Agx, self.keys[5]);
     }
 
-    pub(super) fn upload(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
+    fn upload_sharpen(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
         let mut sharp = self.sharp;
         sharp.width = width;
         sharp.height = height;
@@ -410,6 +410,10 @@ impl Twins {
         }
         queue.write_buffer(&self.sharp_params, 0, bytemuck::bytes_of(&sharp));
         queue.write_buffer(&self.sharp_kernel, 0, bytemuck::cast_slice(&self.kernel));
+    }
+
+    pub(super) fn upload(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
+        self.upload_sharpen(queue, width, height, stride);
         let mut cbr = self.cbr_gpu;
         cbr.width = width; cbr.height = height; cbr.stride = stride;
         queue.write_buffer(&self.cbr_params, 0, bytemuck::bytes_of(&cbr));

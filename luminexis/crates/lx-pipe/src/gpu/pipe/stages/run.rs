@@ -690,9 +690,11 @@ impl GpuPipe {
     }
 
     pub fn eval_sharpen(&mut self, rgba: &[f32], width: u32, height: u32, params: &lx_op_sharpen::Params, roi: f32, iscale: f32) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        let saved = (self.twins.sharp, self.twins.kernel, self.twins.keys[0]);
+        let (src, dst, bytes, stride) = self.eval_pair(rgba, width, height, false)?;
         self.twins.store_sharpen(params, roi, iscale);
-        let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
-        self.twins.upload(&self.core.queue, width, height, stride);
+        self.twins.upload_sharpen(&self.core.queue, width, height, stride);
+        (self.twins.sharp, self.twins.kernel, self.twins.keys[0]) = saved;
         let line = u64::from(stride) * u64::from(height) * 4;
         let temp = self.pooled("sharp-temp", line);
         let device = self.core.device.clone();

@@ -38,6 +38,7 @@ name = "lx-op-sharpen"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "rayon",
 ]
 
 [[package]]
