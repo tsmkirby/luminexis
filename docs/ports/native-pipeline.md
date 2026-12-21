@@ -43,8 +43,9 @@ below pass. Keep the bridge runtime available during WP5.
   serial chroma reduction and UCRT cube root.
 - [ ] Qualify the Bayer camera-RGB checkpoint at Fit and full. The
   diagnostic uses the export pipe's full RCD followed by early resampling
-  for Fit. Compare RGB and the fourth lane separately while tracking
-  any residuals in the complete packed output.
+  for Fit. All four stock Fit captures match packed RGBA. The three-pixel
+  full-frame border retains allocation contents in lane 4. Packed full-frame
+  comparisons remain required.
 - [ ] Replace `dtb_preview_open` / `dtb_preview_render` in the worker and hybrid
   source/fallback with native Fit and full render. Resolve effective instances
   from active history and execute by `lx-history::IopOrder`, including base
@@ -98,9 +99,11 @@ below pass. Keep the bridge runtime available during WP5.
 
 - The first-phase diagnostic is `tools/p705_probe.py`. It captures exact
   field words and chronological rows for stock, tone, mixer, AgX and reset.
-  Its optional frame modes record bridge Fit/full hashes and wall times
-  for stock history or the complete edit sequence. Phase B still needs the
-  native frame producer for those comparisons.
+  Its optional frame modes record Fit/full hashes and render times for
+  both backends. The native CPU route currently covers the stock Bayer
+  path through linear Rec.2020 colorout. The stock smoke suite matches
+  all eight saved returned frames at each worker count. The complete edit
+  sequence and corpus remain qualification gates.
 - Compare CPU float words and dimensions against the pinned reference for
   stock history and a fixed edit matrix across `bench/work/corpus`, the RawSpeed
   corpus and the LibRaw corpus. Keep a per-file row even when decoding fails.
@@ -186,6 +189,43 @@ in the canonical serial schedule. Path and brush masks have initial
 one-worker full-area and ROI captures. See [X-Trans](demosaic-xtrans.md),
 [denoiseprofile](denoiseprofile.md), [AMaZE](../tasks/P4-93-result.md)
 and [blend masks](blend-masks.md).
+
+### Bayer demosaic, resampling and exposure
+
+- `iop/demosaicing/rcd.c:125` calls PPG before the RCD tiles.
+  `iop/demosaicing/ppg.c:28–55` assigns only RGB on the outer three-pixel
+  ring. PPG initializes its inner pixels' fourth lane at lines 128–133,
+  and the RCD interior store at `rcd.c:376–380` writes +0 in lane 4.
+  `iop/demosaic.c:762` uses the caller's output for direct processing.
+  The aligned storage allocated in `develop/pixelpipe_cache.c:323–340`
+  has no initialization contract.
+- Seeding the shipped demosaic destination's fourth lane with word
+  `3eaaaaab` preserved the seed at all 235,620 ring positions across the
+  four full stock frames and overwrote it everywhere else. Unseeded
+  traces of all 20 full smoke frames showed nonzero words confined to
+  that ring. Fit used a separate allocated intermediate, then
+  `demosaic.c:898–902` called the RGBA ROI resampler. All four observed
+  stock Fit destinations had zero fourth-lane words. Those zeros were
+  observed under the canonical CPU run.
+- `iop/exposure.c:551–562` reads and writes all four lanes. Seeding the
+  ring changed the packed full exposure hashes on all four stock photos.
+  The packed colorin output and every later stock module output were
+  identical to the unseeded traces. The stock matrix-path colorin is a
+  boundary for this residual, including after the exposure operation.
+  RGB hashes are supplementary diagnostics. The packed gate still
+  exposes the upstream full-frame mismatch.
+- Replaying the shipped RCD on the unscaled Fit extent isolated the
+  Canon and Leica RGB differences to the resampler. The installed
+  `_prepare_resampling_plan.part.0.constprop.0` downscale loop in
+  `libdarktable.dll` uses a reciprocal multiply to locate the first tap,
+  and computes the tap count from `((width + xout) - xin * scale) * inv_scale`.
+  The tap phase itself is `xin * scale - xout`. For Canon Fit column 1003
+  this yields 19 taps starting at column 3436. The direct divisions
+  in the prior Rust port selected 20 starting at column 3435.
+- Canon CR3's CMT3 MakerNote contains the Auto Lighting Optimizer at
+  `0x4018[2]`. `common/exif.cc:1146–1177` maps the Standard state to
+  +0.50 EV. Committing the Canon exposure with this import bias
+  reproduces the shipped 1.2 EV and scale word `4012f373`.
 
 ## D. Promotion and WP6
 

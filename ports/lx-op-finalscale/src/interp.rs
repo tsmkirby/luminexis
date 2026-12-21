@@ -241,13 +241,23 @@ impl Interpolator {
     /// `_compute_downsampling_kernel` (`INTERP:448-481`): tap count, first index, taps.
     ///
     /// The kernel norm is not requested here (`norm` is NULL in the source's plan loop), and the
-    /// tap count is `(int)((w - t) / ratio)`, a truncation toward zero.
-    fn downsampling_kernel(self, scratch: &mut [f32], outoinratio: f32, xout: i32) -> (usize, i32) {
+    /// The shipped plan loop hoists the reciprocal and reassociates the tap
+    /// count numerator to `(w + xout) - xin * ratio`. The tap phase still uses
+    /// `xin * ratio - xout`. See libdarktable's downscale loop at 0x1fd675c4d.
+    fn downsampling_kernel(
+        self,
+        scratch: &mut [f32],
+        outoinratio: f32,
+        inv_scale: f32,
+        xout: i32,
+    ) -> (usize, i32) {
         let w = self.half_width() as f32;
-        let xin = ceil_fast((xout as f32 - w) / outoinratio);
+        let xout = xout as f32;
+        let xin = ceil_fast((xout - w) * inv_scale);
         let first = xin as i32;
-        let t = xin * outoinratio - xout as f32;
-        let num_taps = ((w - t) / outoinratio) as i32;
+        let center = xin * outoinratio;
+        let t = center - xout;
+        let num_taps = (((w + xout) - center) * inv_scale) as i32;
         let num_taps = num_taps.max(0) as usize;
         let width = self.half_width() as f32;
         self.make_taps(scratch, num_taps, width, t, outoinratio);
@@ -468,8 +478,9 @@ pub fn prepare_plan(itor: Interpolator, inp: i32, out: i32, shift: i32, scale: f
             }
         }
     } else {
+        let inv_scale = 1.0 / scale;
         for x in 0..out {
-            let (taps, first) = itor.downsampling_kernel(&mut scratch, scale, shift + x);
+            let (taps, first) = itor.downsampling_kernel(&mut scratch, scale, inv_scale, shift + x);
             let tap_first = 0usize;
             let tap_last = taps;
             plan.meta.push([plan.lengths.len() as i32, plan.kernel.len() as i32, plan.index.len() as i32]);

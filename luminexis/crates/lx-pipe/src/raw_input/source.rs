@@ -215,6 +215,19 @@ fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {
         aperture: exposure.aperture,
         focal_length: exposure.focal_length,
         exposure_bias: number(exif.as_ref(), 0x9204).unwrap_or(0.0) as f32,
+        // common/exif.cc derives Develop's Canon highlight compensation from
+        // Auto Lighting Optimizer in the file's CMT3 MakerNote, tag 0x4018.
+        highlight_preservation_ev: cr3.metadata.maker_note
+            .and_then(|data| TiffDirectory::from_cr3(data).ok())
+            .and_then(|directory| directory.tags().filter_map(|tag| tag.ok())
+                .find(|tag| tag.id == 0x4018))
+            .and_then(|tag| tag.real(2))
+            .map_or(0.0, |state| match state {
+                0.0 => 0.50,
+                1.0 => 0.33,
+                2.0 => 0.66,
+                _ => 0.0,
+            }),
         orientation: lx_op_flip::exif_to_flip_bits(orientation),
         standard_camera_matrix: Some(std::array::from_fn(|i| cr3.color.cam_xyz[i / 3][i % 3])),
         ..Default::default()

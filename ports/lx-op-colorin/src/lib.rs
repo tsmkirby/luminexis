@@ -309,6 +309,20 @@ fn xyz_to_lab(xyz: [f32; 4]) -> [f32; 4] {
     lab
 }
 
+/// Linear working RGB to Lab, as used at the CPU colour-space boundary in
+/// `common/iop_profile.c`. The matrix rows map working RGB to XYZ D50.
+pub fn linear_rgb_to_lab(matrix: &[[f32; 4]; 4], input: &[f32], output: &mut [f32]) {
+    let n = (input.len().min(output.len()) / 4) * 4;
+    let rows: [f32; 16] = std::array::from_fn(|i| matrix[i / 4][i % 4]);
+    lx_par::par_bands_mut(&mut output[..n], 4, 1024, |start, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let offset = (start + i) * 4;
+            let rgb = [input[offset], input[offset + 1], input[offset + 2], 0.0];
+            dst.copy_from_slice(&xyz_to_lab(mul_rows(&rows, rgb, Sum::Fast)));
+        }
+    });
+}
+
 fn clip4(mut v: [f32; 4]) -> [f32; 4] {
     for c in 0..4 {
         v[c] = crt::min(crt::max(v[c], 0.0), 1.0);

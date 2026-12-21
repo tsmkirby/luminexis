@@ -1,8 +1,13 @@
-//! CPU source stages for the native pixelpipe, through temperature at unit scale.
+//! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
-pub use bayer::{CameraRgb, camera_rgb};
+mod color;
+mod stock;
+pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
+pub use color::{camera_adaptation, colorin_lab};
+pub use stock::{render_stock, stock_output};
 
 use lx_history::{History, Instance, ModuleDefaults};
+use lx_op_exposure as exposure;
 use lx_op_highlights as highlights;
 use lx_op_rawprepare as rawprepare;
 use lx_op_temperature as temperature;
@@ -71,23 +76,7 @@ impl RawPrefix {
             context.late_correction = temperature.preset == lx_op_temperature::TEMP_PRESET_D65_LATE;
         }
         if context.late_correction {
-            let image = &source.metadata;
-            let d65 = image
-                .daylight_multipliers
-                .or_else(|| {
-                    lx_camdata::daylight_multipliers(
-                        image.standard_camera_matrix,
-                        image.embedded_camera_matrix,
-                    )
-                })
-                .ok_or("missing camera daylight multipliers")?;
-            let as_shot = image
-                .camera_white_balance
-                .filter(|wb| wb[..3].iter().all(|value| value.is_normal()))
-                .ok_or("missing as-shot white balance multipliers")?;
-            let normalize = |[r, g, b, fourth]: [f64; 4]| [r / g, 1.0, b / g, fourth / g];
-            context.d65 = normalize(d65);
-            context.as_shot = normalize(as_shot.map(f64::from));
+            (context.d65, context.as_shot) = late_white_balance(source)?;
         }
         let input_roi = highlights::Roi::new(0, 0, self.width.into(), self.height.into());
         let output_roi = highlights::Roi::new(0, 0, width.into(), height.into());
@@ -302,4 +291,98 @@ fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), St
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn late_white_balance(source: &RawSource) -> Result<([f64; 4], [f64; 4]), String> {
+    let image = &source.metadata;
+    let d65 = image
+        .daylight_multipliers
+        .or_else(|| {
+            lx_camdata::daylight_multipliers(
+                image.standard_camera_matrix,
+                image.embedded_camera_matrix,
+            )
+        })
+        .ok_or("missing camera daylight multipliers")?;
+    let as_shot = image
+        .camera_white_balance
+        .filter(|wb| wb[..3].iter().all(|value| value.is_normal()))
+        .ok_or("missing as-shot white balance multipliers")?;
+    let normalize = |[r, g, b, fourth]: [f64; 4]| [r / g, 1.0, b / g, fourth / g];
+    Ok((normalize(d65), normalize(as_shot.map(f64::from))))
+}
+
+/// Run enabled exposure instances between the Bayer checkpoint and colorin.
+/// The offscreen Develop route uses the source's import bias.
+pub fn expose(
+    source: &RawSource,
+    history: &History,
+    frame: &mut CameraRgb,
+    mut observe: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
+) -> Result<(), String> {
+    let mut output = Vec::new();
+    for instance in history
+        .order()
+        .entries()
+        .iter()
+        .skip_while(|instance| instance.operation != "demosaic")
+        .skip(1)
+        .take_while(|instance| instance.operation != "colorin")
+    {
+        let state = history
+            .effective(instance)
+            .map_err(|error| error.to_string())?;
+        if !state.enabled {
+            continue;
+        }
+        if instance.operation == "flip" {
+            let params = lx_op_flip::Params::from_bytes(&state.params)
+                .ok_or("invalid flip parameter size")?;
+            let (_, enabled) = lx_op_flip::commit_params(&params, source.metadata.orientation);
+            if !enabled {
+                continue;
+            }
+        }
+        if instance.operation != "exposure" {
+            return Err(format!(
+                "unsupported pre-colorin stage {}",
+                instance.operation
+            ));
+        }
+        let bytes: &[u8; 28] = state
+            .params
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid exposure v7 parameter size")?;
+        let value = |offset| f32::from_bits(word(bytes, offset));
+        let params = exposure::Params {
+            mode: word(bytes, 0) as i32,
+            black: value(4),
+            exposure: value(8),
+            deflicker_percentile: value(12),
+            deflicker_target_level: value(16),
+            compensate_exposure_bias: word(bytes, 20) != 0,
+            compensate_hilite_pres: word(bytes, 24) != 0,
+        };
+        let metadata = &source.metadata;
+        let bias = exposure::ImageBias {
+            exposure_bias: Some(metadata.exposure_bias),
+            highlight_preservation: metadata.highlight_preservation_ev,
+        };
+        let u16_mosaic = matches!(source.input.pixels, RawPixels::MosaicU16(_));
+        let channels = metadata
+            .raw_buffer
+            .as_ref()
+            .map_or(0, |buffer| buffer.channels);
+        let data =
+            exposure::commit_params(&params, bias, metadata.raw, channels as u32, u16_mosaic);
+        if data.deflicker {
+            return Err("exposure deflicker requires the RAW histogram".into());
+        }
+        output.resize(frame.pixels.len(), 0.0);
+        exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
+        std::mem::swap(&mut output, &mut frame.pixels);
+        observe(instance, &data, frame);
+    }
+    Ok(())
 }

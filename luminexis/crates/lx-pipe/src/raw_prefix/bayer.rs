@@ -17,10 +17,31 @@ pub struct CameraRgb {
 pub fn camera_rgb(
     source: &RawSource,
     history: &History,
+    input: RawPrefix,
+    fit: Option<[u32; 2]>,
+    interpolation: Interpolator,
+    observe_highlights: impl FnMut(&RawPrefix),
+) -> Result<CameraRgb, String> {
+    camera_rgb_stages(
+        source,
+        history,
+        input,
+        fit,
+        interpolation,
+        observe_highlights,
+        |_, _| {},
+    )
+}
+
+/// Also expose the RCD output at sensor scale before the Fit resampler.
+pub fn camera_rgb_stages(
+    source: &RawSource,
+    history: &History,
     mut input: RawPrefix,
     fit: Option<[u32; 2]>,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
+    observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
 ) -> Result<CameraRgb, String> {
     if input.channels != 1 || matches!(input.filters, 0 | 9) || source.metadata.four_bayer {
         return Err("camera RGB checkpoint requires a standard Bayer mosaic".into());
@@ -91,6 +112,7 @@ pub fn camera_rgb(
         &mut pixels,
     )
     .map_err(|error| error.to_string())?;
+    observe_unscaled(&roi_in, &pixels);
     if roi_in != roi_out {
         let mut resized = vec![0.0; roi_out.samples() * 4];
         let input_roi = scale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);

@@ -14,8 +14,21 @@
 mod common;
 
 use common::{bit_eq, f32s, f32_of, interp_name, load};
-use lx_op_finalscale::{distort_mask, pipe, process, Interpolator, Roi, Sampling};
+use lx_op_finalscale::{distort_mask, pipe, prepare_plan, process, Interpolator, Roi, Sampling};
 use std::path::PathBuf;
+
+#[test]
+fn canon_fit_uses_the_shipped_downscale_tap_extent() {
+    // The shipped interpolation plan starts output column 1003 at input
+    // column 3436. Direct division rounds the preceding phase to 3435.
+    let scale = (1600.0_f64 / 5496.0) as f32;
+    let plan = prepare_plan(Interpolator::Lanczos3, 5492, 1599, 0, scale)
+        .unwrap()
+        .unwrap();
+    let [length, _, index] = plan.meta[1003];
+    assert_eq!(plan.lengths[length as usize], 19);
+    assert_eq!(plan.index[index as usize], 3436);
+}
 
 fn roi(v: &serde_json::Value) -> Roi {
     Roi::new(
