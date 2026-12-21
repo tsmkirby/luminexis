@@ -270,6 +270,7 @@ pub struct GpuPipe {
     filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
     geometry: Option<StagePipe>,
+    rotatepixels: Option<StagePipe>,
     gamma: Option<StagePipe>,
     finalscale: Option<StagePipe>,
     rcd: Option<(StagePipe, StagePipe)>,
@@ -326,7 +327,7 @@ impl GpuPipe {
         let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
         let grade_buf = grade_param_buffer(device, &core.queue);
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
-        let twins = stages::Twins::new(device);
+        let twins = stages::Twins::new(device, core.info.backend);
         let raw = rawside::RawTwins::new(device);
         let cmte = cmte::CmTe::new(device, &core.queue);
         if let Some(err) = scope.pop().await {
@@ -419,6 +420,7 @@ impl GpuPipe {
             filmic_recon: None,
             raw,
             geometry: None,
+            rotatepixels: None,
             gamma: None,
             finalscale: None,
             rcd: None,
@@ -1275,7 +1277,7 @@ impl GpuPipe {
         let binds = self.binds.as_ref().expect("stages are bound before encode");
         let (pipeline, group) = match stage {
             Stage::Grade => unreachable!(),
-            Stage::Demosaic | Stage::DenoiseProfile | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
+            Stage::Demosaic | Stage::DenoiseProfile | Stage::RotatePixels | Stage::Lens | Stage::Flip | Stage::Crop | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Finalscale | Stage::ColorOut | Stage::Gamma => unreachable!("native graph dispatch"),
             Stage::Exposure => unreachable!("exposure binds its own group"),
             Stage::ColorBalanceRgb => (&self.twins.cbr.pipeline, &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),

@@ -343,6 +343,49 @@ impl GpuPipe {
         }
     }
 
+    /// Replace the three node curves and their brightness-dependent constants
+    /// between candidates within one command buffer. The profile/gamut and
+    /// spatial filters were committed once by the analysis checkpoint.
+    pub(in crate::gpu::pipe) fn upload_colorequal_candidate(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &lx_op_colorequal::Params,
+        profile: &CeProfile,
+        roi: f32,
+    ) {
+        use wgpu::util::DeviceExt as _;
+
+        let data = lx_op_colorequal::commit_params(params, None);
+        let mut packed = pack_ce(&data, profile, roi);
+        packed.width = self.width;
+        packed.height = self.height;
+        packed.stride = self.stride;
+        let tables = [data.lut_saturation, data.lut_hue, data.lut_brightness];
+        for (destination, bytes) in [
+            (&self.twins.ce_params, bytemuck::bytes_of(&packed)),
+            (&self.twins.ce_luts, bytemuck::cast_slice(tables.as_flattened())),
+        ] {
+            let upload = self.core.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("analysis colorequal candidate"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+            encoder.copy_buffer_to_buffer(&upload, 0, destination, 0, upload.size());
+        }
+    }
+
+    pub(in crate::gpu::pipe) fn plan_colorequal_batch(&self) -> impl Fn(&mut wgpu::CommandEncoder, bool) + '_ {
+        let mut jobs = Vec::new();
+        self.plan_colorequal(&mut jobs);
+        let split = jobs.iter().position(|job| job.kind == K_HSB).expect("colorequal HSB pass");
+        move |encoder, prefilter| {
+            let jobs = if prefilter { &jobs[..split] } else { &jobs[split..] };
+            for job in jobs {
+                self.record(encoder, self.kind_pipeline(job.kind), &job.group, job.nx, job.ny, None, None);
+            }
+        }
+    }
+
     fn kind_pipeline(&self, kind: u8) -> &wgpu::ComputePipeline {
         let ce = &self.twins.ce;
         match kind {

@@ -7,6 +7,7 @@ publish = false
 description = "CPU port of darktable 5.6.2 iop/channelmixerrgb.c (color calibration)"
 
 [dependencies]
+lx-op-demosaic-rcd = { path = "../lx-op-demosaic-rcd" }
 lx-par = { path = "../lx-par" }
 
 [dev-dependencies]

@@ -24,13 +24,18 @@ impl Core {
     pub(super) async fn open() -> Result<Self, GpuError> {
         quiet_crashes_if_requested();
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
+        let backends = if warp {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
+        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN },
+            backends,
             flags: (if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() })
                 - wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter = pick_adapter(&instance).await.ok_or(GpuError::NoAdapter)?;
+        let adapter = pick_adapter(&instance, backends, warp).await.ok_or(GpuError::NoAdapter)?;
         let info = adapter.get_info();
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let shader_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
@@ -296,11 +301,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-async fn pick_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
-    let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
-    let adapters: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(if warp { wgpu::Backends::DX12 } else { wgpu::Backends::DX12 | wgpu::Backends::VULKAN })
-        .await;
+async fn pick_adapter(instance: &wgpu::Instance, backends: wgpu::Backends, warp: bool) -> Option<wgpu::Adapter> {
+    let adapters = instance.enumerate_adapters(backends).await;
     // LX_GPU_ADAPTER=warp selects a CPU (software) adapter such as DX12 WARP, so new
     // shaders can be tested without any risk of hanging or resetting the real GPU.
     if warp {

@@ -27,13 +27,13 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 | P4-91 | libraw | LibRaw full port. **CR3 and Sigma X3F exact** (RAW decoding gaps closed); remaining formats, full metadata and app input path running |
 | P4-92 | rswire | **Done (decoder side).** Lossy DNG and the native RAW input path match darktable's loader exactly. Production wiring needs the native settings model and pipeline, so it continues in bridge-free WP1/WP3/WP5 |
 | P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
-| P4-94 | denoise | darktable profiled denoise: exact, GPU, speed |
+| P4-94 | denoise | **Done.** Profiled denoise exact, GPU, faster than darktable |
 | P4-95 | sharpen | **Done (engine).** Lightroom-style sharpening: 24 MP blend 5.6 ms on GPU vs 57 ms darktable OpenCL |
 | P6-08 | exportmeta | **Paused for owner.** ICC (72/72), JPEG streams and pixels match; whole-file parity needs exiv2's exact serialisation |
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
 
-Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`); **P7-04** WP4 inventory done (only `rotatepixels` missing from darktable's default stacks; its port **P7-04b** is running in `bf4`); **P5-30** mixer Auto engine (`mixerauto`); **P5-31** AI masks + AI denoise engines (`ai`; models downloaded and verified in `C:/Dev/LUMINEXIS_data/models`). WP3 camera data **done**.
+Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader fix + Loupe ring (`fixes`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`); **P7-04** WP4 inventory done (only `rotatepixels` missing from darktable's default stacks; its port **P7-04b** is running in `bf4`); **P5-30** mixer Auto engine **done** (release-event hook-up waits for WP5); **P5-31** AI masks + AI denoise engines (`ai`; part 1 merged; part 2 running full-model parity with ONNX Runtime 1.28.0 at `C:/Dev/LUMINEXIS_data/runtime`). WP3 camera data **done**.
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
@@ -55,6 +55,8 @@ Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-29** DX12 shader
 8. **DX12 shader fix:** the existing RCD WGSL fails FXC compilation on the DirectX 12 backend (found in P4-95).
 
 ## Wave 3 (approved designs; interface work, after wave 2 engines land)
+
+Running: **P6-09** system menu bar (`menubar`), with screenshots for the owner's review.
 
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.

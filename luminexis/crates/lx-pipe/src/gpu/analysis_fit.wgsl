@@ -112,7 +112,8 @@ fn evaluate_fit(relationship: u32, lane: u32) {
             let packed = params.geometry[relationship * 360u + i];
             let outside = packed >> 2u;
             if outside == 0u {
-                shares[packed & 3u] += weight;
+                let node = vec4<u32>(packed & 3u);
+                shares += select(vec4<u32>(0u), vec4<u32>(weight), node == vec4<u32>(0u, 1u, 2u, 3u));
             }
             deviation += f32(weight) * f32(outside);
         }

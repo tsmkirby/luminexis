@@ -83,11 +83,25 @@ def main():
     parser.add_argument("--corpus", type=Path, default=Path("C:/Dev/LUMINEXIS_data/corpus"))
     parser.add_argument("--raster-only", action="store_true")
     parser.add_argument("--workflow-only", choices=["display", "none"], help="capture workflow preset rows without opening photos")
+    parser.add_argument("--legacy", action="store_true", help="capture legacy callback fixtures without opening photos")
     parser.add_argument("--workers", type=int, choices=[1, 8], required=True)
     args = parser.parse_args()
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join([str(RUNTIME / "bin"), str(MSYS), env["PATH"]])
     env["P701_CAPTURE_EDITS"] = "1"
+    if args.legacy:
+        label = f"legacy-{args.workers}"
+        config = WORK / f"config-{label}"
+        config.mkdir(parents=True, exist_ok=True)
+        cases = Path(__file__).with_name("legacy-layouts.txt").read_text(encoding="utf-8")
+        layouts = WORK / "legacy-layouts.txt"
+        layouts.write_text("\n".join(line for line in cases.splitlines() if line and not line.startswith("#")),
+                           encoding="ascii")
+        with (WORK / f"{label}.tsv").open("wb") as output:
+            subprocess.run([WORK / "history-oracle.exe", RUNTIME / "share/darktable", RUNTIME / "lib/darktable",
+                            config, str(args.workers), "--legacy", layouts], cwd=ROOT, env=env,
+                           stdout=output, check=True, timeout=600)
+        return
     if args.workflow_only:
         env["P701_WORKFLOW"] = "display-referred (legacy)" if args.workflow_only == "display" else "none"
         label = f"presets-{args.workflow_only}"

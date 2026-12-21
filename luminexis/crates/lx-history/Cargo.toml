@@ -9,6 +9,13 @@ description = "Native settings, history and read-only darktable sidecar import"
 [dependencies]
 base64 = "0.23.1"
 flate2 = "1.1.11"
+lx-camdata = { path = "../lx-camdata" }
+lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
+lx-op-crop = { path = "../../../ports/lx-op-crop" }
+lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }
 lx-op-denoiseprofile = { path = "../../../ports/lx-op-denoiseprofile" }
+lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
+lx-op-lens = { path = "../../../ports/lx-op-lens" }
+lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 regex = "1.13.2"
 roxmltree = "0.21.3"

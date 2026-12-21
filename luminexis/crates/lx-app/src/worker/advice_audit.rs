@@ -52,6 +52,111 @@ fn capture_before_sigmoid(
     (frame, source, roi)
 }
 
+#[test]
+#[ignore = "explicit offscreen GPU and darktable corpus oracle"]
+fn mixer_auto_corpus() {
+    use crate::mixer_auto::MixerAutoRequest;
+
+    let paths = crate::default_paths();
+    let data = crate::data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let scratch = tempfile::tempdir_in(&data).unwrap();
+    let engine = Engine::start(paths.runtime, scratch.path().join("config"), scratch.path().join("cache")).unwrap();
+    let mut worker = Hybrid::new();
+    let mut gpu = AnalysisGpu::new(Core::headless().unwrap()).unwrap();
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus");
+    let lut = EncodeLut::new();
+    let fit = (256, 192);
+    for (name, relationship) in [
+        ("d750.nef", Harmony::Square),
+        ("z62.nef", Harmony::Triadic),
+        ("leica.dng", Harmony::Square),
+        ("canon.cr3", Harmony::Complementary),
+    ] {
+        let original = corpus.join(name);
+        let hash = lx_library::hash_file(&original).unwrap();
+        let copy = scratch.path().join(name);
+        std::fs::copy(&original, &copy).unwrap();
+        let id = engine.load(copy).unwrap();
+        let (mut applier, state) = Applier::prepare(&engine, id).unwrap();
+        worker.reset_image();
+        let (frame, working, roi) = capture_before_sigmoid(&engine, id, &state, &mut worker, fit);
+        let input = frame.photo.grade_input(state.live_grade()).unwrap();
+        let before = score(&frame, relationship);
+        let request = HarmonySearch {
+            rev: 0,
+            relationship,
+            baseline: state.clone(),
+            measurement: crate::instruments::measure_harmony(&frame.pixels).unwrap(),
+            pixels: frame.pixels,
+            verify_baseline: false,
+        };
+        let render_req = RenderReq { rev: 0, full: true };
+        let mut run_wheel = || harmony::solve(&request, &input, Some(&gpu), &lut, || true, |target| {
+            worker.render(&engine, id, target, render_req, &lut, fit)
+        }).unwrap();
+        let cold = Instant::now();
+        run_wheel();
+        let wheel_first_ms = cold.elapsed().as_secs_f64() * 1e3;
+        let start = Instant::now();
+        let wheel = run_wheel();
+        let wheel_ms = start.elapsed().as_secs_f64() * 1e3;
+        let wheel_state = wheel.as_ref().map_or_else(|| state.clone(), |wheel| wheel.at_amount(&state, 200));
+        let wheel_fit = score(&worker.render(&engine, id, &wheel_state, render_req, &lut, fit).unwrap(), relationship);
+        let sigmoid = hybrid::sigmoid_data(&state);
+        let run = |gpu: &mut AnalysisGpu, wheel_grade| MixerAutoRequest { baseline: &state, relationship: Some(relationship), wheel_grade }
+            .solve_sigmoid(gpu, &working, AnalysisGpu::default_mixer_params(), roi, &sigmoid, 256, false)
+            .unwrap().unwrap();
+
+        // Warm the kernels before measuring the interactive recompute path.
+        let first = run(&mut gpu, None);
+        let start = Instant::now();
+        let mixer = run(&mut gpu, None);
+        let mixer_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(first.fit, mixer.fit);
+        let start = Instant::now();
+        let both = run(&mut gpu, Some(wheel_state.live_grade()));
+        let both_ms = start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(both.fit, run(&mut gpu, Some(wheel_state.live_grade())).fit);
+        assert_eq!(mixer.fit.rotation, both.fit.rotation);
+        assert_eq!(mixer.fit.ideal_fit, both.fit.ideal_fit);
+        assert_eq!(mixer.fit.reference_fit, both.fit.reference_fit);
+        for result in [&mixer, &both] {
+            let mut previous = result.fit.protected_fit;
+            for step in result.fit.upper_steps() {
+                assert!(step.fit > previous);
+                previous = step.fit;
+            }
+            assert_eq!(previous, result.fit.reachable_fit);
+        }
+        let mut actual = |target: &SemanticState| {
+            applier.apply(&engine, id, target).unwrap();
+            score(&worker.render(&engine, id, target, render_req, &lut, fit).unwrap(), relationship)
+        };
+        let mixer_fit = actual(&mixer.state_at(mixer.fit.best_amount));
+        let combined_fit = actual(&both.state_at(both.fit.best_amount));
+        assert!(mixer_fit > before, "{name}: {mixer_fit} <= {before}");
+        assert!(combined_fit > wheel_fit.max(mixer_fit), "{name}: {combined_fit} <= max({wheel_fit}, {mixer_fit})");
+        use std::hash::{Hash, Hasher};
+        let mut fingerprint = std::hash::DefaultHasher::new();
+        for solution in [&mixer.fit, &both.fit] {
+            [solution.rotation, solution.ideal_fit, solution.reference_fit, solution.current_fit,
+                solution.protected_fit, solution.reachable_fit].map(f64::to_bits).hash(&mut fingerprint);
+            for amount in 0..=200 {
+                solution.bands(amount).map(|channel| channel.map(f64::to_bits)).hash(&mut fingerprint);
+                solution.verified_fit(amount).map(f64::to_bits).hash(&mut fingerprint);
+            }
+        }
+        let fingerprint = fingerprint.finish();
+        eprintln!(
+            "P530 {name} {relationship:?} base={before:.5} wheel={wheel_fit:.5} mixer={mixer_fit:.5} both={combined_fit:.5} replay_base={:.5} replay_wheel={:.5} replay_mixer={:.5} replay_both={:.5} protected={:.5}/{:.5} upper={}/{} wheel_ms={wheel_ms:.2} mixer_ms={mixer_ms:.2} both_ms={both_ms:.2} wheel_first_ms={wheel_first_ms:.2} bits={fingerprint:016x}",
+            mixer.fit.current_fit, both.fit.current_fit, mixer.fit.reachable_fit, both.fit.reachable_fit,
+            mixer.fit.protected_fit, both.fit.protected_fit, mixer.fit.upper_steps().len(), both.fit.upper_steps().len()
+        );
+        assert_eq!(lx_library::hash_file(&original).unwrap(), hash);
+    }
+}
+
 fn edit_for(state: &SemanticState) -> (Option<AnalysisMixerEdit>, lx_grade::GradeV1) {
     let mixer = state.required_modules().contains(&"colorequal").then(|| {
         let native =

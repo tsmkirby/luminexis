@@ -1,5 +1,4 @@
-//! Compare the isolated oracle capture. Run with `--resolved-camera` to verify
-//! history assembly across the boundary for camera defaults still owned by WP3.
+//! Compare complete history and default bytes from decoded image metadata.
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -9,7 +8,7 @@ use std::{
 };
 
 use lx_history::{
-    ChromaticAdaptation, History, ImageMetadata, Instance, LoadOptions, ModuleDefaults, read_xmp,
+    DngGainMap, History, ImageMetadata, Instance, LoadOptions, ModuleDefaults, RawBuffer, read_xmp,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -26,6 +25,7 @@ struct Comparison {
     exact_snapshots: usize,
     rejects: usize,
     defaults_count: usize,
+    daylight_count: usize,
     mismatches: BTreeMap<String, usize>,
     default_mismatches: BTreeMap<String, usize>,
     rust_times: BTreeMap<String, Vec<Duration>>,
@@ -127,7 +127,19 @@ impl Comparison {
                 self.defaults_count += 1;
                 let id = Instance::new(&line[1], line[4].parse().unwrap());
                 let oracle = module_defaults(line);
-                if history.defaults(&id).unwrap() != oracle {
+                let native = history.defaults(&id).unwrap();
+                if native != oracle {
+                    if std::env::var_os("P701_DIFF").is_some() {
+                        let differences: Vec<_> = native
+                            .params
+                            .chunks(4)
+                            .zip(oracle.params.chunks(4))
+                            .enumerate()
+                            .filter(|(_, (a, b))| a != b)
+                            .map(|(i, (a, b))| (i * 4, format!("{a:02x?}"), format!("{b:02x?}")))
+                            .collect();
+                        eprintln!("{} {} {differences:?}", block[0][1], id.operation);
+                    }
                     *self
                         .default_mismatches
                         .entry(id.operation.clone())
@@ -156,25 +168,41 @@ fn module_defaults(line: &[String]) -> ModuleDefaults {
     }
 }
 
-fn metadata(block: &[Vec<String>], resolved: bool) -> ImageMetadata {
+fn float_words<const N: usize>(value: &str) -> [f32; N] {
+    let bytes = hex(value);
+    assert_eq!(bytes.len(), N * 4);
+    std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
+}
+
+fn metadata(block: &[Vec<String>]) -> ImageMetadata {
+    use lx_camdata::profiles::{ExifColorSpace, RasterProfile};
+
     let d = block.iter().find(|line| line[0] == "D").unwrap();
     let x = block.iter().find(|line| line[0] == "X").unwrap();
     let y = block.iter().find(|line| line[0] == "Y").unwrap();
-    let defaults = |op: &str| {
-        module_defaults(
-            block
-                .iter()
-                .find(|line| line[0] == "M" && line[1] == op && line[4] == "0")
-                .unwrap(),
-        )
-    };
-    let raw = defaults("rawprepare");
-    let profile = defaults("colorin");
-    let int = |data: &[u8], i| i32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-    let cat = defaults("channelmixerrgb");
-    let float = |data: &[u8], i| f32::from_bits(int(data, i) as u32);
-    let wb = hex(&y[8]);
-    let daylight = hex(&y[9]);
+    let c = block.iter().find(|line| line[0] == "C").unwrap();
+    let standard_matrix = float_words::<12>(&c[9]);
+    let embedded_matrix = float_words::<9>(&c[10]);
+    let gain_maps = block
+        .iter()
+        .filter(|line| line[0] == "G")
+        .map(|line| {
+            let word = |i: usize| line[i].parse::<u32>().unwrap();
+            let bytes = hex(&line[12]);
+            let double = |i: usize| f64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+            DngGainMap {
+                plane: word(1),
+                planes: word(2),
+                map_planes: word(3),
+                row_pitch: word(4),
+                col_pitch: word(5),
+                points: [word(6), word(7)],
+                region: [word(8), word(9), word(10), word(11)],
+                spacing: [double(0), double(1)],
+                origin: [double(2), double(3)],
+            }
+        })
+        .collect();
     ImageMetadata {
         raw_prepare: d[1] == "1",
         raw: d[2] == "1",
@@ -208,47 +236,107 @@ fn metadata(block: &[Vec<String>], resolved: bool) -> ImageMetadata {
         embedded_lens_correction: y.get(12).is_some_and(|value| value == "1"),
         lens_match: None,
         user_crop_tlbr: Some(std::array::from_fn(|i| y[3 + i].parse().unwrap())),
-        camera_white_balance: Some(std::array::from_fn(|i| float(&wb, 4 * i))),
-        daylight_multipliers: (y[7] == "1").then(|| {
-            std::array::from_fn(|i| {
-                f64::from_le_bytes(daylight[i * 8..i * 8 + 8].try_into().unwrap())
-            })
+        camera_white_balance: Some(float_words(&y[8])),
+        standard_camera_matrix: standard_matrix[0].is_finite().then_some(standard_matrix),
+        embedded_camera_matrix: embedded_matrix[0].is_finite().then_some(embedded_matrix),
+        raw_buffer: Some(RawBuffer {
+            width: c[6].parse().unwrap(),
+            height: c[7].parse().unwrap(),
+            channels: c[1].parse().unwrap(),
+            floating_point: c[2] == "1",
+            hdr_flag: c[8] == "1",
+            gain_maps,
         }),
-        // Decode metadata classification at the boundary. The oracle's module
-        // choice is used here for decisions not yet exported by the RAW decoder.
-        embedded_d65_matrix: int(&profile.params, 0) == 10,
-        embedded_gain_maps: int(&raw.params, 28) == 1,
-        normalized_raw: d[1] == "1" && !raw.enabled,
-        input_profile_type: Some(int(&profile.params, 0)).filter(|value| matches!(value, 2 | 9)),
-        camera_basecurve: false,
-        white_balance: None,
-        chromatic_adaptation: resolved.then(|| ChromaticAdaptation {
-            illuminant: int(&cat.params, 120),
-            adaptation: int(&cat.params, 132),
-            x: float(&cat.params, 136),
-            y: float(&cat.params, 140),
-            temperature: float(&cat.params, 144),
-        }),
+        ldr: c[4] == "1",
+        exif_colorspace: match c[3].as_str() {
+            "1" => ExifColorSpace::Srgb,
+            "2" => ExifColorSpace::AdobeRgb,
+            _ => ExifColorSpace::Unspecified,
+        },
+        raster_profile: if c[5] == "1" {
+            RasterProfile::Icc
+        } else {
+            RasterProfile::None
+        },
+        ..ImageMetadata::default()
     }
 }
 
-fn process_image(block: &[Vec<String>], comparison: &mut Comparison, resolved: bool) {
-    if block.iter().any(|line| line[0] == "E") {
-        comparison.rejects += 1;
-        if !block.iter().any(|line| line[0] == "O") {
-            return;
-        }
-    }
+fn expected_reject(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Sigma_-_DP0_Quattro.X3F"
+        | "Sigma_-_DP1_-_3_2.X3F"
+        | "Nikon_-_Z_8_-_8bit_8bit_compressed_(3x2).NEF"
+        | "Canon_-_Canon_PowerShot_ELPH_180_-_CHDK_ver._1.5.0.CRW"
+        | "Fujifilm_-_X-S10_-_14bit_14bit_compressed_(3_2).RAF"
+        | "Fujifilm_-_X-T30_III_-_14bit_compressed_(3_2).RAF"
+        | "Hasselblad_-_Lunar_-_12bit_(3_2).ARW" => "image load status 3",
+        "Leaf_-_Aptus_22_-_16bit_(4_3).mos"
+        | "Leaf_-_Credo_40_-_IIQ_Sv2_(4_3).IIQ"
+        | "Phase_One_-_IQ180_-_IIQ_Sv2_(4_3).IIQ"
+        | "Sony_-_ILCE-7M5_-_14bit_(3_2).ARW"
+        | "Sony_-_ILME-FX2_-_4_3.ARW" => "image load status 5",
+        _ => return None,
+    })
+}
+
+fn process_image(block: &[Vec<String>], comparison: &mut Comparison) {
     comparison.images += 1;
     comparison.exact_current_image = true;
     let path = Path::new(&block[0][1]);
+    let expected = expected_reject(path.file_name().and_then(|name| name.to_str()).unwrap());
+    let actual = block
+        .iter()
+        .find(|line| line[0] == "E")
+        .map(|row| row[1].as_str());
+    if expected != actual {
+        comparison.mismatch(format!(
+            "unexpected decoder result for {}: {actual:?}",
+            path.display()
+        ));
+    }
+    if actual.is_some() {
+        comparison.rejects += 1;
+        if !block.iter().any(|line| line == &["R", "0", "0", "0", "0"]) {
+            comparison.mismatch("decoder reject full mipmap".into());
+        }
+        if !block.iter().any(|line| line[0] == "O") {
+            comparison.mismatch("decoder reject missing fallback history".into());
+            return;
+        }
+    }
     let splits: Vec<_> = block
         .iter()
         .enumerate()
         .filter_map(|(i, line)| (line[0] == "A").then_some(i))
         .collect();
     let load = &block[..splits.first().copied().unwrap_or(block.len())];
-    let image = metadata(load, resolved);
+    let image = metadata(load);
+    let y = load.iter().find(|line| line[0] == "Y").unwrap();
+    let daylight = lx_camdata::daylight_multipliers(
+        image.standard_camera_matrix,
+        image.embedded_camera_matrix,
+    );
+    if daylight.is_some() != (y[7] == "1") {
+        comparison.mismatch("D65 multiplier availability".into());
+    }
+    if let Some(native) = daylight {
+        let expected = hex(&y[9]);
+        // The C embedded-matrix branch initializes only three of its four rows.
+        let lanes = if image.embedded_camera_matrix.is_some() {
+            3
+        } else {
+            4
+        };
+        comparison.daylight_count += lanes;
+        if !native[..lanes]
+            .iter()
+            .zip(expected.as_chunks::<8>().0)
+            .all(|(lane, bytes)| lane.to_le_bytes() == *bytes)
+        {
+            comparison.mismatch("D65 multiplier bytes".into());
+        }
+    }
     let options = LoadOptions::default();
     let imported = path
         .file_name()
@@ -295,14 +383,17 @@ fn process_image(block: &[Vec<String>], comparison: &mut Comparison, resolved: b
 
 fn main() {
     let path = std::env::args().nth(1).expect("capture TSV path");
-    let resolved = std::env::args().any(|arg| arg == "--resolved-camera");
+    let raster_only = std::env::args().nth(2).is_some_and(|arg| {
+        assert_eq!(arg, "--raster-only");
+        true
+    });
     let reader = BufReader::new(File::open(path).unwrap());
     let mut comparison = Comparison::default();
     let mut block = Vec::new();
     for line in reader.lines() {
         let line = line.unwrap();
         if line.starts_with("S\t") && !block.is_empty() {
-            process_image(&block, &mut comparison, resolved);
+            process_image(&block, &mut comparison);
             block.clear();
         }
         if !block.is_empty() || line.starts_with("S\t") {
@@ -310,7 +401,7 @@ fn main() {
         }
     }
     if !block.is_empty() {
-        process_image(&block, &mut comparison, resolved);
+        process_image(&block, &mut comparison);
     }
     println!(
         "exact images {}/{}; exact snapshots {}/{}; rejects {}; defaults inspected {}",
@@ -323,6 +414,10 @@ fn main() {
     );
     println!("snapshot mismatches: {:?}", comparison.mismatches);
     println!("default mismatches: {:?}", comparison.default_mismatches);
+    println!(
+        "D65 multiplier lanes inspected: {}",
+        comparison.daylight_count
+    );
     for (action, rust) in &mut comparison.rust_times {
         let Some(dt) = comparison.dt_times.get_mut(action) else {
             continue;
@@ -336,9 +431,19 @@ fn main() {
             dt[dt.len() / 2].as_secs_f64() * 1e6
         );
     }
+    let expected_counts = if raster_only {
+        (6, 24, 559, 0)
+    } else {
+        (124, 496, 11_533, 12)
+    };
     if !comparison.mismatches.is_empty()
         || !comparison.default_mismatches.is_empty()
-        || comparison.rejects > 0
+        || (
+            comparison.images,
+            comparison.snapshots,
+            comparison.defaults_count,
+            comparison.rejects,
+        ) != expected_counts
     {
         std::process::exit(1);
     }

@@ -293,7 +293,7 @@ fn rw(bindings: &[u32], writers: &[u32]) -> Vec<(u32, bool)> {
 }
 
 impl Twins {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, backend: wgpu::Backend) -> Self {
         let sharp_v = build_stage_with_rounding(device, "sharpen-v", SHARP_WGSL, "vertical", &rw(&[0, 1, 3, 4], &[1]), true);
         let sharp_h = build_stage_with_rounding(device, "sharpen-h", SHARP_WGSL, "horizontal", &rw(&[0, 1, 2, 3, 4], &[1, 2]), true);
         let cbr = build_stage(device, "colorbalance", CBR_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
@@ -301,6 +301,11 @@ impl Twins {
         let base = build_stage(device, "basecurve", BASE_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let agx = build_stage(device, "agx", AGX_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
         let agx_fast = build_stage(device, "agx-fast", AGX_FAST_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
+        let (gauss_v, gauss_h) = if backend == wgpu::Backend::Dx12 {
+            ("gauss_v_line", "gauss_h_line")
+        } else {
+            ("gauss_v", "gauss_h")
+        };
         let ce = CePipes {
             front: build_stage(device, "ce-front", CE_WGSL, "front", &rw(&[0, 1, 2, 11], &[1, 2])),
             hsb: build_stage(device, "ce-hsb", CE_WGSL, "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
@@ -314,8 +319,8 @@ impl Twins {
             guide_sub: build_stage(device, "ce-gsub", CE_WGSL, "guide_sub", &rw(&[1, 3, 5, 12], &[1, 3, 5])),
             guide_apply: build_stage(device, "ce-gapply", CE_WGSL, "guide_apply", &rw(&[1, 2, 3, 6, 7, 10, 11], &[1, 2, 3, 6, 7])),
             bilinear: build_stage(device, "ce-bilinear", CE_WGSL, "bilinear", &rw(&[1, 8, 12], &[1, 8])),
-            gauss_v: build_stage(device, "gauss-v", GAUSS_WGSL, "gauss_v", &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
-            gauss_h: build_stage(device, "gauss-h", GAUSS_WGSL, "gauss_h", &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            gauss_v: build_stage(device, "gauss-v", GAUSS_WGSL, gauss_v, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
+            gauss_h: build_stage(device, "gauss-h", GAUSS_WGSL, gauss_h, &rw(&[0, 1, 2, 3, 4], &[0, 1, 4])),
             gauss_hold: build_stage(device, "gauss-hold", GAUSS_WGSL, "copy_hold", &rw(&[0, 3, 4], &[0, 4])),
         };
         let rgb_table = vec![0.0f32; 3 * 65536];

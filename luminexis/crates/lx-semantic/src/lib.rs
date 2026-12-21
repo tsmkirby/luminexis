@@ -317,6 +317,17 @@ impl SemanticState {
         let spec = mixer::spec(id);
         mixer::native_value(self.baseline.get("colorequal", spec.field), self.mixer(id), &spec)
     }
+    /// The interval with a native response, including the current setting if
+    /// a loaded native baseline makes part of the slider range redundant.
+    pub fn mixer_solve_bounds(&self, id: MixerId) -> [f64; 2] {
+        let spec = mixer::spec(id);
+        let loaded = self.baseline.get("colorequal", spec.field);
+        let current = self.mixer(id);
+        [
+            ((spec.native_min - loaded) / spec.gain).max(spec.min).min(current),
+            ((spec.native_max - loaded) / spec.gain).min(spec.max).max(current),
+        ]
+    }
     pub fn hue_shift(&self) -> f32 {
         self.baseline.get("colorequal", "hue_shift") as f32
     }

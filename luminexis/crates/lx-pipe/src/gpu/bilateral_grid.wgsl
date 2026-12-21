@@ -98,9 +98,10 @@ fn splat_sliced(@builtin(global_invocation_id) id: vec3<u32>) {
     let bins = vec4<u32>(range_index) + vec4<u32>(0u, 1u, 2u, 3u);
     var sum = vec4<f32>(0.0);
     if p.band.z != 0u {
-        for (var k = 0u; k < 4u; k++) {
-            if bins[k] < p.grid.z { sum[k] = splat_output[base + k]; }
-        }
+        if bins.x < p.grid.z { sum.x = splat_output[base]; }
+        if bins.y < p.grid.z { sum.y = splat_output[base + 1u]; }
+        if bins.z < p.grid.z { sum.z = splat_output[base + 2u]; }
+        if bins.w < p.grid.z { sum.w = splat_output[base + 3u]; }
     }
     if y < p.grid.y {
         let xs = bounds[x];

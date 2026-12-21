@@ -8,6 +8,29 @@ use crate::tables::{ADOBE, CANON_MODEL_IDS, ILLUMINANTS};
 pub type Matrix3 = [f32; 9];
 pub type Matrix4 = [f32; 12];
 
+/// Camera multipliers from `colorspaces.c:dt_colorspaces_conversion_matrices_rgb`.
+/// An embedded matrix supplies three channels. The C code leaves its fourth row
+/// uninitialized, so use a zero row when there is no fourth-channel calibration.
+pub fn daylight_multipliers(standard: Option<Matrix4>, embedded: Option<Matrix3>) -> Option<[f64; 4]> {
+    let matrix = if let Some(embedded) = embedded.filter(|matrix| matrix[0].is_finite()) {
+        std::array::from_fn(|i| embedded.get(i).copied().unwrap_or(0.0))
+    } else {
+        standard.filter(|matrix| matrix[0].is_finite())?
+    };
+    const RGB_TO_XYZ: [[f64; 3]; 3] = [
+        [0.412453, 0.357580, 0.180423],
+        [0.212671, 0.715160, 0.072169],
+        [0.019334, 0.119193, 0.950227],
+    ];
+    Some(std::array::from_fn(|i| {
+        let [x, y, z] = std::array::from_fn(|j| f64::from(matrix[i * 3 + j]));
+        let column = |j: usize| {
+            x * RGB_TO_XYZ[0][j] + y * RGB_TO_XYZ[1][j] + z * RGB_TO_XYZ[2][j]
+        };
+        1.0 / (column(0) + (column(1) + column(2)))
+    }))
+}
+
 const IDENTITY: Matrix3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 const UNKNOWN: usize = 0;
 const D65: usize = 21;

@@ -11,7 +11,8 @@ mod xmp;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use defaults::{
-    ChromaticAdaptation, DefaultOverrides, ImageMetadata, LensMatch, WhiteBalance, resolve_defaults,
+    ChromaticAdaptation, DefaultOverrides, DngGainMap, ImageMetadata, LensMatch, RawBuffer,
+    WhiteBalance, resolve_defaults,
 };
 pub use order::{IopOrder, OrderVersion};
 pub use presets::{
@@ -146,7 +147,7 @@ impl History {
     }
 
     fn initialize(
-        image: ImageMetadata,
+        mut image: ImageMetadata,
         options: LoadOptions<'_>,
         imported: Option<ImportedHistory>,
     ) -> Result<Self> {
@@ -158,6 +159,9 @@ impl History {
             imported_rows = history.rows;
             history.order
         });
+        image.temperature_has_cat |= imported_rows
+            .iter()
+            .any(|row| row.instance.operation == "channelmixerrgb" && row.enabled);
         let explicit_order = options.order.or(imported_order);
         let builtins = if auto_apply && options.include_shipped_presets {
             shipped_presets_for(options.workflow)
@@ -396,6 +400,8 @@ impl History {
         self.image.matrix_correction
             && !self.image.monochrome
             && self.image.chromatic_adaptation.is_none()
+            && self.image.standard_camera_matrix.is_none()
+            && self.image.embedded_camera_matrix.is_none()
             && !self
                 .overrides
                 .contains_key(&Instance::base("channelmixerrgb"))

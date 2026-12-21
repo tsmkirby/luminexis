@@ -225,27 +225,39 @@ fn ppg_axis(x:i32,y:i32,dx:i32,dy:i32,pc:f32)->vec2<f32> {
     let diff=add(mul(add(abs(sub(m3,m1)),abs(sub(p3,p1))),2.0),mul(add(abs(sub(m1,p1)),add(abs(sub(p2,pc)),abs(sub(m2,pc)))),3.0));
     return vec2<f32>(clamp(guess*0.25,min(m1,p1),max(m1,p1)),diff);
 }
+fn ppg_border_channel(pc:f32,sum:f32,count:f32,interpolate:bool)->f32 {
+    return max(0.0,select(pc,divide(sum,count),interpolate && count>0.0));
+}
 fn ppg_seed(x:i32,y:i32)->vec3<f32> {
     let w=i32(p.width); let h=i32(p.height); let c=fc(y,x);
     if (x<3 || x>=w-3 || y<3 || y>=h-3) {
-        var sums=vec4<f32>(0.0); var counts=vec4<f32>(0.0);
-        for (var yy=max(0,y-1); yy<=min(h-1,y+1); yy++) {
-            for (var xx=max(0,x-1); xx<=min(w-1,x+1); xx++) {
-                let color=fc(yy,xx); sums[color]+=value(xx,yy); counts[color]+=1.0;
+        var sums=vec3<f32>(0.0); var counts=vec3<f32>(0.0);
+        // Fixed 3x3 bounds and static lane writes keep FXC from having to
+        // unroll dynamically indexed assignments. Keep row-major sum order.
+        for (var dy=-1; dy<=1; dy++) {
+            for (var dx=-1; dx<=1; dx++) {
+                let xx=x+dx; let yy=y+dy;
+                if (!inside(xx,yy,w,h,0)) { continue; }
+                let sample=value(xx,yy);
+                switch fc(yy,xx) {
+                    case 0: { sums.x+=sample; counts.x+=1.0; }
+                    case 1: { sums.y+=sample; counts.y+=1.0; }
+                    case 2: { sums.z+=sample; counts.z+=1.0; }
+                    default: {}
+                }
             }
         }
-        var rgb=vec3<f32>(0.0);
         let pc=value(x,y);
-        for (var k=0; k<3; k++) {
-            rgb[k]=max(0.0,select(pc,divide(sums[k],counts[k]),k!=c && counts[k]>0.0));
-        }
-        return rgb;
+        return vec3<f32>(ppg_border_channel(pc,sums.x,counts.x,c!=0),
+                         ppg_border_channel(pc,sums.y,counts.y,c!=1),
+                         ppg_border_channel(pc,sums.z,counts.z,c!=2));
     }
     let pc=ppg_value(x,y);
     var result=vec3<f32>(0.0);
     if ((c&1)==1) { result.y=max(0.0,pc); }
     else {
-        result[c]=max(0.0,pc);
+        if (c==0) { result.x=max(0.0,pc); }
+        else { result.z=max(0.0,pc); }
         let gx=ppg_axis(x,y,1,0,pc); let gy=ppg_axis(x,y,0,1,pc);
         result.y=max(0.0,select(gx.x,gy.x,gx.y>gy.y));
     }
@@ -255,25 +267,28 @@ fn ppg_guess(a:vec3<f32>,b:vec3<f32>,g:f32,c:i32)->f32 { return sub(add(add(a[c]
 fn ppg_diff(a:vec3<f32>,b:vec3<f32>,g:f32,c:i32)->f32 { return add(abs(sub(a[c],b[c])),add(abs(sub(a.y,g)),abs(sub(b.y,g)))); }
 var<workgroup> ppg_seeds:array<vec3<f32>,324>;
 
-fn ppg_neighbor(x:i32,y:i32,center:i32,dx:i32,dy:i32)->vec3<f32> {
-    if (center>=0) { return ppg_seeds[center+dy*18+dx]; }
+fn ppg_neighbor(x:i32,y:i32,center:i32,shared_seeds:bool,dx:i32,dy:i32)->vec3<f32> {
+    if (shared_seeds) { return ppg_seeds[center+dy*18+dx]; }
     return ppg_seed(x+dx,y+dy);
 }
 
-fn ppg_finish(x:i32,y:i32,w:i32,h:i32,center:i32) {
-    var rgb=ppg_neighbor(x,y,center,0,0); let c=fc(y,x); let g=rgb.y;
+fn ppg_finish(x:i32,y:i32,w:i32,h:i32,center:i32,shared_seeds:bool) {
+    var rgb=ppg_neighbor(x,y,center,shared_seeds,0,0); let c=fc(y,x); let g=rgb.y;
     if (inside(x,y,w,h,1)) {
         if ((c&1)==1) {
             let hc=fc(y,x+1); let vc=2-hc;
-            rgb[hc]=ppg_guess(ppg_neighbor(x,y,center,-1,0),ppg_neighbor(x,y,center,1,0),g,hc)*0.5;
-            rgb[vc]=ppg_guess(ppg_neighbor(x,y,center,0,-1),ppg_neighbor(x,y,center,0,1),g,vc)*0.5;
+            let horizontal=ppg_guess(ppg_neighbor(x,y,center,shared_seeds,-1,0),ppg_neighbor(x,y,center,shared_seeds,1,0),g,hc)*0.5;
+            let vertical=ppg_guess(ppg_neighbor(x,y,center,shared_seeds,0,-1),ppg_neighbor(x,y,center,shared_seeds,0,1),g,vc)*0.5;
+            rgb=vec3<f32>(select(vertical,horizontal,hc==0),g,select(horizontal,vertical,hc==0));
         } else {
             let ch=2-c;
-            let nw=ppg_neighbor(x,y,center,-1,-1); let se=ppg_neighbor(x,y,center,1,1);
-            let ne=ppg_neighbor(x,y,center,1,-1); let sw=ppg_neighbor(x,y,center,-1,1);
+            let nw=ppg_neighbor(x,y,center,shared_seeds,-1,-1); let se=ppg_neighbor(x,y,center,shared_seeds,1,1);
+            let ne=ppg_neighbor(x,y,center,shared_seeds,1,-1); let sw=ppg_neighbor(x,y,center,shared_seeds,-1,1);
             let d1=ppg_diff(nw,se,g,ch); let d2=ppg_diff(ne,sw,g,ch);
             let q1=ppg_guess(nw,se,g,ch); let q2=ppg_guess(ne,sw,g,ch);
-            rgb[ch]=select(select(mul(add(q1,q2),0.25),q1*0.5,d1<d2),q2*0.5,d1>d2);
+            let opposite=select(select(mul(add(q1,q2),0.25),q1*0.5,d1<d2),q2*0.5,d1>d2);
+            if (ch==0) { rgb.x=opposite; }
+            else { rgb.z=opposite; }
         }
     }
     output[u32(y*w+x)]=vec4<f32>(max(rgb,vec3<f32>(0.0)),0.0);
@@ -284,7 +299,7 @@ fn border(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation
     lane=lid;
     let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
     if (x>=w || y>=h || (w>=20 && h>=20 && inside(x,y,w,h,9))) { return; }
-    ppg_finish(x,y,w,h,-1);
+    ppg_finish(x,y,w,h,0,false);
 }
 
 @compute @workgroup_size(16,16)
@@ -306,6 +321,6 @@ fn ppg_render(
     workgroupBarrier();
     let at=origin+vec2<i32>(local.xy);
     if (inside(at.x,at.y,w,h,0)) {
-        ppg_finish(at.x,at.y,w,h,i32((local.y+1u)*18u+local.x+1u));
+        ppg_finish(at.x,at.y,w,h,i32((local.y+1u)*18u+local.x+1u),true);
     }
 }
