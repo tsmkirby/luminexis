@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "common/darktable.h"
 #include "common/database.h"
+#include "common/dng_opcode.h"
 #include "common/exif.h"
 #include "common/film.h"
 #include "common/image_cache.h"
 #include "common/introspection.h"
+#include "common/mipmap_cache.h"
 #include "develop/blend.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -141,6 +143,81 @@ static void edit_sequence(dt_develop_t *dev)
   snapshot(dev, FALSE, FALSE);
 }
 
+static void legacy_fixtures(const char *cases)
+{
+  FILE *input = fopen(cases, "r");
+  if(!input) exit(2);
+  dt_develop_t dev;
+  dt_dev_init(&dev, FALSE);
+  dev.iop = dt_iop_load_modules(&dev);
+  char operation[32];
+  int version, size;
+  while(fscanf(input, "%31s%d%d", operation, &version, &size) == 3)
+  {
+    dt_iop_module_t *module = NULL;
+    for(GList *l = dev.iop; l; l = l->next)
+    {
+      dt_iop_module_t *candidate = l->data;
+      if(!strcmp(candidate->op, operation)) { module = candidate; break; }
+    }
+    if(!module || version >= module->version() || size <= 0) exit(2);
+    // The denoise v9/v10 callback copies the full current struct before
+    // selecting the old fields. Allocate a guard for its out-of-bounds read.
+    const size_t storage = !strcmp(operation, "denoiseprofile") && (version == 9 || version == 10)
+      ? MAX(size, module->params_size) : size;
+    unsigned char *old = calloc(storage, 1);
+    for(int pattern = 0; pattern < 3; ++pattern)
+    {
+      for(int offset = 0; offset + 4 <= size; offset += 4)
+      {
+        // Each word carries a distinct finite float and contains a zero byte.
+        // Fixed-size strings stay terminated when a callback views the same bytes as text.
+        const float value = (pattern == 1 ? -1.0f : 1.0f) * (1.0f + (offset / 4 % 251) / 256.0f);
+        if(pattern) memcpy(old + offset, &value, sizeof(value));
+      }
+      if(!strcmp(operation, "colorout") && version > 1 && pattern)
+      {
+        const char *name = pattern == 1 ? "linear_rgb" : "camera-profile.icc";
+        snprintf((char *)old + (version == 4 ? 4 : 0), 100, "%s", name);
+      }
+      if(!strcmp(operation, "borders") && version > 1 && pattern == 2)
+      {
+        const float constant = -1.0f;
+        memcpy(old + 12, &constant, sizeof(constant));
+        if(version == 3) memset(old + 112, 0, 4);
+      }
+      if(!strcmp(operation, "clipping") && version == 2 && pattern == 2)
+      {
+        const uint32_t horizontal = 0x40000000u | 0x3e800000u;
+        memcpy(old + 20, &horizontal, sizeof(horizontal));
+      }
+      if(!strcmp(operation, "colorin") && pattern)
+      {
+        const char *input_profile = pattern == 1 && version <= 3 ? "eprofile" : "camera-profile.icc";
+        snprintf((char *)old + (version <= 3 ? 0 : 4), version == 6 ? 512 : 100, "%s", input_profile);
+        if(version >= 5)
+        {
+          const int working_type = pattern == 1 ? DT_COLORSPACE_LIN_REC709 : DT_COLORSPACE_FILE;
+          memcpy(old + (version == 5 ? 116 : 528), &working_type, sizeof(working_type));
+          snprintf((char *)old + (version == 5 ? 120 : 532), version == 5 ? 100 : 512,
+                   "%s", "unknown-working-profile.icc");
+        }
+      }
+      void *migrated = g_memdup2(module->default_params, module->params_size);
+      const int status = dt_iop_legacy_params(module, old, storage, version, &migrated, module->version());
+      printf("V\t%s\t%d\t%d\t%d\t%d\t", operation, version, module->version(), pattern, status);
+      hex(old, size);
+      putchar('\t');
+      if(status != 1) hex(migrated, module->params_size);
+      putchar('\n');
+      g_free(migrated);
+    }
+    free(old);
+  }
+  fclose(input);
+  dt_dev_cleanup(&dev);
+}
+
 int main(int argc, char **argv)
 {
   if(argc < 5)
@@ -162,6 +239,12 @@ int main(int argc, char **argv)
   }
   if(dt_init(options, args, FALSE, FALSE, NULL)) return 2;
   printf("W\t%d\n", darktable.num_openmp_threads);
+  if(argc == 7 && !strcmp(argv[5], "--legacy"))
+  {
+    legacy_fixtures(argv[6]);
+    dt_cleanup();
+    return 0;
+  }
   presets();
   for(int i = 5; i < argc; ++i)
   {
@@ -188,6 +271,27 @@ int main(int argc, char **argv)
     if(im->load_status != DT_IMAGEIO_OK)
     {
       printf("E\timage load status %d\n", im->load_status);
+      dt_mipmap_buffer_t full;
+      dt_mipmap_cache_get(&full, id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+      printf("R\t%d\t%d\t%d\t%d\n", full.loader_status, !!full.buf, full.width, full.height);
+      dt_mipmap_cache_release(&full);
+    }
+    printf("C\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t", im->buf_dsc.channels,
+           im->buf_dsc.datatype == TYPE_FLOAT, im->colorspace, dt_image_is_ldr(im),
+           !!im->profile_size, im->width, im->height, !!(im->flags & DT_IMAGE_HDR));
+    hex(im->adobe_XYZ_to_CAM, sizeof(im->adobe_XYZ_to_CAM));
+    putchar('\t');
+    hex(im->d65_color_matrix, sizeof(im->d65_color_matrix));
+    putchar('\n');
+    for(const GList *l = im->dng_gain_maps; l; l = l->next)
+    {
+      const dt_dng_gain_map_t *g = l->data;
+      printf("G\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t",
+             g->plane, g->planes, g->map_planes, g->row_pitch, g->col_pitch, g->map_points_v,
+             g->map_points_h, g->top, g->left, g->bottom, g->right);
+      const double geometry[] = { g->map_spacing_v, g->map_spacing_h, g->map_origin_v, g->map_origin_h };
+      hex(geometry, sizeof(geometry));
+      putchar('\n');
     }
     printf("D\t%d\t%d\t%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%d\n",
            dt_image_is_rawprepare_supported(im), dt_image_is_raw(im), dt_image_is_mono_sraw(im),

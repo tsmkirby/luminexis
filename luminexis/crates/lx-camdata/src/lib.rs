@@ -13,8 +13,8 @@ use lx_rawspeed::metadata::CameraMetadata;
 
 pub use lx_op_denoiseprofile::{ProfileMatch as NoiseMatch, ProfileSource as NoiseSource};
 pub use matrices::{
-    DngCalibration, DngIlluminant, Matrix3, Matrix4, canon_libraw_matrix, libraw_adobe_matrix,
-    rawspeed_matrix,
+    DngCalibration, DngIlluminant, Matrix3, Matrix4, canon_libraw_matrix, daylight_multipliers,
+    libraw_adobe_matrix, rawspeed_matrix,
 };
 pub use white_balance::WhiteBalanceDatabase;
 

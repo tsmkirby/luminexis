@@ -1,5 +1,10 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
+use lx_camdata::profiles::{ExifColorSpace, ImageProfile, RasterProfile};
+use lx_camdata::{CameraIdentity, IdentitySource, Matrix3, Matrix4, WhiteBalanceDatabase};
+use lx_op_channelmixerrgb::{
+    CameraImage, Params, check_if_close_to_daylight, find_temperature_from_raw_coeffs,
+};
 use regex::{Regex, RegexBuilder};
 
 use crate::{HistoryError, Instance, Module, ModuleDefaults, Result, Workflow, modules};
@@ -26,6 +31,71 @@ pub struct LensMatch {
     pub crop_factor: f32,
     pub scale: f32,
     pub target_geometry: i32,
+}
+
+/// Geometry from a DNG GainMap opcode, before rawprepare tests its applicability.
+#[derive(Clone, Copy, Debug)]
+pub struct DngGainMap {
+    pub plane: u32,
+    pub planes: u32,
+    pub map_planes: u32,
+    pub row_pitch: u32,
+    pub col_pitch: u32,
+    pub points: [u32; 2],
+    pub region: [u32; 4],
+    pub spacing: [f64; 2],
+    pub origin: [f64; 2],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RawBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub floating_point: bool,
+    pub hdr_flag: bool,
+    pub gain_maps: Vec<DngGainMap>,
+}
+
+impl RawBuffer {
+    fn normalized(&self, white_point: u32) -> bool {
+        if self.hdr_flag {
+            matches!(white_point, 1 | 0x3f800000)
+        } else {
+            self.channels == 1 && self.floating_point
+        }
+    }
+
+    // rawprepare.c:_check_gain_maps requires one matching full-image map per CFA position.
+    fn has_gain_maps(&self) -> bool {
+        let [first, _, _, _] = self.gain_maps.as_slice() else {
+            return false;
+        };
+        let mut filters = 0;
+        self.gain_maps.iter().all(|map| {
+            let [top, left, bottom, right] = map.region;
+            if map.plane != 0
+                || map.planes != 1
+                || map.map_planes != 1
+                || map.row_pitch != 2
+                || map.col_pitch != 2
+                || map.points.iter().any(|&n| n < 2)
+                || top > 1
+                || left > 1
+                || bottom != self.height
+                || right != self.width
+                || map.points != first.points
+                || map.spacing != first.spacing
+                || map.origin != first.origin
+            {
+                return false;
+            }
+            let filter = 1 << (2 * top + left);
+            let fresh = filters & filter == 0;
+            filters |= filter;
+            fresh
+        })
+    }
 }
 
 /// Metadata and upstream camera/profile decisions supplied by the image loader.
@@ -60,10 +130,16 @@ pub struct ImageMetadata {
     pub sensor_white_point: u32,
     pub embedded_gain_maps: bool,
     pub normalized_raw: bool,
+    pub raw_buffer: Option<RawBuffer>,
     pub fuji_rotation: u32,
     /// A profile type resolved from embedded ICC/CICP or EXIF before colorin's fallback.
     pub input_profile_type: Option<i32>,
+    pub raster_profile: RasterProfile,
+    pub exif_colorspace: ExifColorSpace,
+    pub ldr: bool,
     pub embedded_d65_matrix: bool,
+    pub embedded_camera_matrix: Option<Matrix3>,
+    pub standard_camera_matrix: Option<Matrix4>,
     pub orientation: i32,
     pub user_crop_tlbr: Option<[f32; 4]>,
     pub camera_white_balance: Option<[f32; 4]>,
@@ -75,6 +151,14 @@ pub struct ImageMetadata {
     pub lens_match: Option<LensMatch>,
     pub white_balance: Option<WhiteBalance>,
     pub chromatic_adaptation: Option<ChromaticAdaptation>,
+    /// Priority of the Color Calibration instance registered as the CAT owner.
+    pub cat_owner: Option<i32>,
+    /// An enabled Color Calibration row was already present at develop load.
+    pub temperature_has_cat: bool,
+    /// Processed dimensions stored in the library, used to repair legacy crops.
+    pub processed_size: Option<[i32; 2]>,
+    /// File paths of ICC profiles accepted by the color service as working RGB spaces.
+    pub working_icc_profiles: Vec<String>,
 }
 
 /// Version-checked extended defaults for modules resolved by the camera/profile service.
@@ -143,18 +227,32 @@ fn temperature(image: &ImageMetadata, workflow: Workflow) -> Option<WhiteBalance
         .camera_white_balance
         .filter(|wb| wb[..count].iter().all(|value| value.is_normal()));
     let normalize = |[r, g, b, fourth]: [f64; 4]| [r / g, 1.0, b / g, fourth / g];
-    let daylight = image.daylight_multipliers.map(normalize);
+    let daylight = image
+        .daylight_multipliers
+        .or_else(|| {
+            lx_camdata::daylight_multipliers(
+                image.standard_camera_matrix,
+                image.embedded_camera_matrix,
+            )
+        })
+        .map(normalize);
     let next = valid_camera.map(|wb| wb.map(f64::from)).or(daylight);
     let values = if let Some(values) = next {
         values
-    } else if let Some(&[r, g, b]) =
-        WB_FALLBACK.get(&(image.camera_make.as_str(), image.camera_model.as_str()))
-    {
+    } else if let Some(preset) = WB_PRESETS.first(&CameraIdentity {
+        maker: (&*image.camera_make).into(),
+        model: (&*image.camera_model).into(),
+        alias: (&*image.camera_alias).into(),
+        source: IdentitySource::Exif,
+    }) {
+        let [r, g, b, _] = preset.channels;
         [r, g, b, 0.0]
     } else {
         [2.0, 1.0, 1.5, 1.0]
     };
-    let preset = if workflow == Workflow::SceneReferred && daylight.is_some() {
+    let preset = if (workflow == Workflow::SceneReferred || image.temperature_has_cat)
+        && daylight.is_some()
+    {
         4
     } else {
         0
@@ -165,21 +263,35 @@ fn temperature(image: &ImageMetadata, workflow: Workflow) -> Option<WhiteBalance
     })
 }
 
-type WhiteBalancePresets = BTreeMap<(&'static str, &'static str), [f64; 3]>;
+static WB_PRESETS: LazyLock<WhiteBalanceDatabase> = LazyLock::new(WhiteBalanceDatabase::bundled);
 
-static WB_FALLBACK: LazyLock<WhiteBalancePresets> = LazyLock::new(|| {
-    let mut presets = BTreeMap::new();
-    for line in include_str!("../data/wb-fallback.tsv")
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-    {
-        let columns: Vec<_> = line.split('\t').collect();
-        presets
-            .entry((columns[0], columns[1]))
-            .or_insert_with(|| std::array::from_fn(|i| columns[i + 2].parse().unwrap()));
+fn camera_adaptation(image: &ImageMetadata) -> Option<ChromaticAdaptation> {
+    if image.chromatic_adaptation.is_some() || !image.matrix_correction {
+        return image.chromatic_adaptation;
     }
-    presets
-});
+    let camera = CameraImage {
+        wb_coeffs: image.camera_white_balance.unwrap_or([f32::NAN; 4]),
+        adobe_xyz_to_cam: std::array::from_fn(|row| {
+            let matrix = image.standard_camera_matrix.unwrap_or([f32::NAN; 12]);
+            std::array::from_fn(|column| matrix[row * 3 + column])
+        }),
+        d65_color_matrix: image.embedded_camera_matrix.unwrap_or([f32::NAN; 9]),
+        four_bayer: image.four_bayer,
+        matrix_correction_supported: true,
+    };
+    // Reload runs with unity live WB, so _get_white_balance_coeff supplies unity.
+    let baseline = Params::default();
+    let (x, y) =
+        find_temperature_from_raw_coeffs(&camera, None).unwrap_or((baseline.x, baseline.y));
+    let (temperature, illuminant, adaptation) = check_if_close_to_daylight(x, y);
+    Some(ChromaticAdaptation {
+        illuminant: illuminant as i32,
+        adaptation: adaptation as i32,
+        x,
+        y,
+        temperature,
+    })
+}
 
 struct BaseCurve {
     camera: bool,
@@ -266,7 +378,13 @@ fn native_defaults(
     let p = &mut defaults.params;
     match module.operation {
         "rawprepare" => {
-            defaults.enabled = image.raw_prepare && !image.normalized_raw;
+            let normalized = image
+                .raw_buffer
+                .as_ref()
+                .map_or(image.normalized_raw, |buffer| {
+                    buffer.normalized(image.sensor_white_point)
+                });
+            defaults.enabled = image.raw_prepare && !normalized;
             for (i, value) in image.crop_ltrb.iter().enumerate() {
                 word(p, 4 * i, *value as u32);
             }
@@ -274,7 +392,11 @@ fn native_defaults(
                 p[16 + 2 * i..18 + 2 * i].copy_from_slice(&value.to_le_bytes());
             }
             p[24..26].copy_from_slice(&(image.sensor_white_point as u16).to_le_bytes());
-            word(p, 28, u32::from(image.embedded_gain_maps));
+            let gain_maps = image
+                .raw_buffer
+                .as_ref()
+                .map_or(image.embedded_gain_maps, RawBuffer::has_gain_maps);
+            word(p, 28, u32::from(gain_maps));
         }
         "demosaic" => {
             defaults.enabled = image.raw || image.mono_sraw;
@@ -328,12 +450,14 @@ fn native_defaults(
                 word(p, 16, wb.preset as u32);
             }
         }
-        "channelmixerrgb" if image.monochrome || priority > 0 => {
+        "channelmixerrgb"
+            if image.monochrome || image.cat_owner.is_some_and(|owner| owner != priority) =>
+        {
             word(p, 120, 0_u32);
             word(p, 132, 4_u32);
         }
         "channelmixerrgb" => {
-            if let Some(cat) = image.chromatic_adaptation {
+            if let Some(cat) = camera_adaptation(image) {
                 word(p, 120, cat.illuminant as u32);
                 word(p, 132, cat.adaptation as u32);
                 word(p, 136, cat.x.to_bits());
@@ -351,20 +475,21 @@ fn native_defaults(
             word(p, 20, u32::from(scene_raw));
         }
         "colorin" => {
-            let profile = image.input_profile_type.unwrap_or({
-                if image.four_bayer {
-                    4
-                } else if image.monochrome {
-                    3
-                } else if image.embedded_d65_matrix {
-                    10
-                } else if image.matrix_correction {
-                    11
-                } else if image.hdr {
-                    3
-                } else {
-                    1
-                }
+            let profile = image.input_profile_type.unwrap_or_else(|| {
+                let input = ImageProfile {
+                    raster: image.raster_profile,
+                    exif: image.exif_colorspace,
+                    four_bayer: image.four_bayer,
+                    monochrome: image.monochrome,
+                    ldr: image.ldr,
+                    raw: image.matrix_correction,
+                    hdr: image.hdr,
+                    embedded_matrix: image
+                        .embedded_camera_matrix
+                        .or_else(|| image.embedded_d65_matrix.then_some([0.0; 9])),
+                    standard_matrix: image.standard_camera_matrix,
+                };
+                input.default_kind() as i32
             });
             word(p, 0, profile as u32);
         }

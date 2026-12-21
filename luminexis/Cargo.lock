@@ -3174,7 +3174,14 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "flate2",
+ "lx-camdata",
+ "lx-op-channelmixerrgb",
+ "lx-op-crop",
+ "lx-op-demosaic-rcd",
  "lx-op-denoiseprofile",
+ "lx-op-highlights",
+ "lx-op-lens",
+ "lx-op-toneequal",
  "regex",
  "roxmltree",
 ]
@@ -3245,6 +3252,7 @@ dependencies = [
 name = "lx-op-channelmixerrgb"
 version = "0.1.0"
 dependencies = [
+ "lx-op-demosaic-rcd",
  "lx-par",
 ]
 

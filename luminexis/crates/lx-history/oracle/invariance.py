@@ -7,8 +7,8 @@ import json
 
 from run import WORK
 
-STATE = {b"P", b"K", b"S", b"Q", b"E", b"O", b"I", b"M", b"F", b"H", b"A"}
-METADATA = {b"D", b"X", b"Y"}
+STATE = {b"P", b"K", b"S", b"Q", b"E", b"R", b"O", b"I", b"M", b"F", b"H", b"A"}
+METADATA = {b"C", b"D", b"G", b"X", b"Y"}
 
 
 def capture(workers):

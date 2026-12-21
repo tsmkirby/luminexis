@@ -51,6 +51,12 @@ pub mod rcd;
 mod simd;
 mod rcp_table;
 
+/// Intel SSE reciprocal estimate followed by the Newton step GCC emits for
+/// packed division in the pinned darktable build.
+pub fn intel_sse_reciprocal_refined(value: f32) -> f32 {
+    rcp_table::newton(value, rcp_table::rcpss(value))
+}
+
 /// `DT_DEMOSAIC_XTRANS` (DM:52).
 pub const XTRANS_BIT: i32 = 1024;
 /// `DT_DEMOSAIC_DUAL` (DM:53).
