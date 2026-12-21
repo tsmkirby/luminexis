@@ -331,9 +331,9 @@ impl Drop for NativeTransform {
         unsafe { ffi::cmsDeleteTransform(self.raw) }
     }
 }
-// Only packed float formats are exposed. lcms2 2.20 cmsxform.c FloatXFORM and
-// NullFloatXFORM use stack-local pixel state and immutable pipelines, without
-// mutable transform caches. No plugins or context changes are allowed after creation.
+// LittleCMS's FloatXFORM and CachedXFORM use stack-local pixel state and
+// immutable pipelines. CachedXFORM copies its initial cache before processing.
+// No plugins or context changes are allowed after creation.
 unsafe impl Send for NativeTransform {}
 unsafe impl Sync for NativeTransform {}
 
@@ -498,4 +498,84 @@ impl Transform {
 
 pub fn version() -> i32 {
     unsafe { ffi::cmsGetEncodedCMMversion() }
+}
+
+/// Packed RGB input accepted by darktable's printer transform.
+pub enum PrinterInput<'a> {
+    Rgb8(&'a [u8]),
+    Rgb16(&'a [u16]),
+}
+
+/// Convert the exported RGB codes to packed printer RGB8 using printprof's
+/// descriptors, intent, and BPC flag. A row starts with LCMS's initial cache.
+pub fn printer_rgb8(
+    input: PrinterInput<'_>,
+    width: usize,
+    source: &Profile,
+    printer: &Profile,
+    intent: Intent,
+    black_point_compensation: bool,
+) -> Result<Vec<u8>, Error> {
+    let stride = width.checked_mul(3).ok_or(Error::BufferSize)?;
+    let count = u32::try_from(width).map_err(|_| Error::BufferSize)?;
+    let (format, len) = match input {
+        PrinterInput::Rgb8(data) => (ffi::PixelFormat::RGB_8, data.len()),
+        PrinterInput::Rgb16(data) => (ffi::PixelFormat::RGB_16, data.len()),
+    };
+    if stride == 0 || len == 0 || len % stride != 0 {
+        return Err(Error::BufferSize);
+    }
+    let context = Context::default_context();
+    let source = source.open(&context)?;
+    let printer = printer.open(&context)?;
+    if unsafe { ffi::cmsGetColorSpace(printer.0) } != ffi::ColorSpaceSignature::RgbData {
+        return Err(Error::Transform);
+    }
+    let flags = if black_point_compensation {
+        Flags::BLACK_POINT_COMPENSATION
+    } else {
+        Flags::NONE
+    };
+    let raw = unsafe {
+        ffi::cmsCreateTransform(
+            source.0,
+            format,
+            printer.0,
+            ffi::PixelFormat::RGB_8,
+            intent.raw(),
+            flags.0,
+        )
+    };
+    if raw.is_null() {
+        return Err(Error::Transform);
+    }
+    let transform = NativeTransform {
+        raw,
+        _context: context,
+    };
+    let mut out = vec![0; len];
+    // LCMS's default integer CachedXFORM maintains its mutable cache on the
+    // stack, like the float transform's local pixel state.
+    lx_par::par_bands_mut(&mut out, stride, 1, |row, band| {
+        do_printer_rows(&transform, &input, row, stride, count, band);
+    });
+    Ok(out)
+}
+
+fn do_printer_rows(
+    transform: &NativeTransform,
+    input: &PrinterInput<'_>,
+    row: usize,
+    stride: usize,
+    count: u32,
+    output: &mut [u8],
+) {
+    for (offset, dst) in output.chunks_exact_mut(stride).enumerate() {
+        let start = (row + offset) * stride;
+        let src = match input {
+            PrinterInput::Rgb8(data) => data[start..].as_ptr().cast(),
+            PrinterInput::Rgb16(data) => data[start..].as_ptr().cast(),
+        };
+        unsafe { ffi::cmsDoTransform(transform.raw, src, dst.as_mut_ptr().cast(), count) };
+    }
 }

@@ -229,7 +229,7 @@ impl Controller {
         });
     }
 
-    fn export_photos(&self, scope: i32, limit: usize) -> Vec<(Source, PathBuf, Metadata)> {
+    pub(super) fn export_photos(&self, scope: i32, limit: usize) -> Vec<(Source, PathBuf, Metadata)> {
         if scope == 0 {
             return self
                 .export
@@ -276,6 +276,7 @@ impl Controller {
     fn refresh_export(&self, ui: &MainWindow) {
         let view = ui.global::<ExportState>();
         let scope = self.export.borrow().scope;
+        view.set_library_source(scope != 0);
         let photos = self.export_photos(scope, 1);
         let count = if scope == 0 {
             photos.len()

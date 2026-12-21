@@ -1,0 +1,164 @@
+import { CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Pill } from "shell.slint";
+import { Tokens } from "tokens.slint";
+
+export global PrintState {
+    in-out property <int> paper;
+    in-out property <bool> landscape;
+    in-out property <string> top: "10";
+    in-out property <string> right: "10";
+    in-out property <string> bottom: "10";
+    in-out property <string> left: "10";
+    in-out property <string> gap: "4";
+    in-out property <string> border: "0";
+    in-out property <string> columns: "1";
+    in-out property <string> rows: "1";
+    in-out property <int> alignment: 4;
+    in-out property <int> intent;
+    in-out property <bool> bpc: true;
+    in-out property <string> icc;
+    in-out property <string> dpi: "300";
+    in-out property <[string]> presets;
+    in-out property <int> active-preset;
+    in-out property <string> preset-name;
+    in-out property <string> destination;
+    in-out property <string> source-label;
+    in-out property <string> message;
+    in-out property <image> preview-image;
+    in-out property <bool> preview-ready;
+    in-out property <bool> busy;
+    in-out property <bool> can-print;
+    callback open(bool);
+    callback close(int);
+    callback preset(int);
+    callback save-preset();
+    callback render(int);
+    public function invalidate() { self.preview-ready = false; self.active-preset = 0; }
+}
+
+component Caption inherits Text { color: Tokens.text-dim; font-size: 12px; }
+component Heading inherits Text { color: Tokens.text; font-size: 16px; font-weight: 600; }
+component Field inherits VerticalLayout {
+    in property <string> label;
+    spacing: 5px;
+    vertical-stretch: 0;
+    Caption { text: root.label; }
+    @children
+}
+component NumberField inherits Field {
+    in-out property <string> value;
+    horizontal-stretch: 1;
+    LineEdit { min-width: 56px; text <=> root.value; edited => { PrintState.invalidate(); } }
+}
+
+export component PrintSpace inherits Rectangle {
+    background: Tokens.bg-app;
+    VerticalLayout {
+        Rectangle {
+            height: 50px; background: Tokens.bg-bar;
+            HorizontalLayout {
+                padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 10px; spacing: 12px;
+                Text { text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; width: 132px; }
+                Pill { label: "Library"; activated => { PrintState.close(0); } }
+                Pill { label: "Develop"; activated => { PrintState.close(1); } }
+                Pill { label: "Color"; activated => { PrintState.close(2); } }
+                Pill { label: "Export"; activated => { PrintState.close(3); } }
+                Pill { label: "Print"; selected: true; }
+                Rectangle { horizontal-stretch: 1; }
+                Caption { text: PrintState.source-label; vertical-alignment: center; }
+            }
+        }
+        HorizontalLayout {
+            padding: 24px; spacing: 20px;
+            Rectangle {
+                horizontal-stretch: 1; background: Tokens.bg-panel;
+                border-width: 1px; border-color: Tokens.border; border-radius: 10px;
+                VerticalLayout {
+                    padding: 20px; spacing: 10px;
+                    HorizontalLayout {
+                        Heading { text: PrintState.icc == "" ? "Page preview" : "Soft proof"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Pill { label: "Update preview"; enabled: !PrintState.busy; activated => { PrintState.render(0); } }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Tokens.bg-app; border-radius: 6px;
+                        if PrintState.preview-ready: Image {
+                            x: 18px; y: 18px; width: parent.width - 36px; height: parent.height - 36px;
+                            source: PrintState.preview-image; image-fit: contain;
+                        }
+                        if !PrintState.preview-ready: Caption {
+                            width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
+                            text: PrintState.busy ? "Rendering page…" : "Update preview to show the page";
+                        }
+                    }
+                    Caption { text: PrintState.message; wrap: word-wrap; }
+                }
+            }
+            Rectangle {
+                width: 394px; background: Tokens.bg-panel;
+                border-width: 1px; border-color: Tokens.border; border-radius: 10px;
+                ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        padding: 18px; padding-right: 24px; spacing: 12px; alignment: start;
+                        Field { label: "Print preset"; ComboBox { model: PrintState.presets; current-index <=> PrintState.active-preset; selected => { PrintState.preset(self.current-index); } } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { text <=> PrintState.preset-name; placeholder-text: "Preset name"; }
+                            Pill { label: "Save preset"; enabled: !PrintState.busy; activated => { PrintState.save-preset(); } }
+                        }
+                        Heading { text: "Page setup"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field { label: "Paper"; ComboBox { min-width: 110px; model: ["A4", "US Letter", "A3", "4 × 6 in"]; current-index <=> PrintState.paper; selected => { PrintState.invalidate(); } } }
+                            CheckBox { text: "Landscape"; checked <=> PrintState.landscape; toggled => { PrintState.invalidate(); } }
+                            NumberField { label: "Resolution (dpi)"; value <=> PrintState.dpi; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            NumberField { label: "Top (mm)"; value <=> PrintState.top; }
+                            NumberField { label: "Right (mm)"; value <=> PrintState.right; }
+                            NumberField { label: "Bottom (mm)"; value <=> PrintState.bottom; }
+                            NumberField { label: "Left (mm)"; value <=> PrintState.left; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            NumberField { label: "Columns"; value <=> PrintState.columns; }
+                            NumberField { label: "Rows"; value <=> PrintState.rows; }
+                            NumberField { label: "Gap (mm)"; value <=> PrintState.gap; }
+                            NumberField { label: "Border (mm)"; value <=> PrintState.border; }
+                        }
+                        Field {
+                            label: "Image alignment";
+                            ComboBox {
+                                model: ["Top left", "Top center", "Top right", "Middle left", "Center", "Middle right", "Bottom left", "Bottom center", "Bottom right"];
+                                current-index <=> PrintState.alignment;
+                                selected => { PrintState.invalidate(); }
+                            }
+                        }
+                        Heading { text: "Colour management"; }
+                        Field { label: "Printer ICC profile"; LineEdit { text <=> PrintState.icc; placeholder-text: "ICC file path"; edited => { PrintState.invalidate(); } } }
+                        Field {
+                            label: "Rendering intent";
+                            ComboBox {
+                                model: ["Perceptual", "Relative colorimetric", "Saturation", "Absolute colorimetric"];
+                                current-index <=> PrintState.intent;
+                                selected => { PrintState.invalidate(); }
+                            }
+                        }
+                        CheckBox { text: "Black-point compensation"; checked <=> PrintState.bpc; toggled => { PrintState.invalidate(); } }
+                        Heading { text: "Output"; }
+                        Field { label: "File path (.tif or .pdf)"; LineEdit { text <=> PrintState.destination; } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Pill { label: "Save file"; enabled: !PrintState.busy && PrintState.destination != ""; activated => { PrintState.render(1); } }
+                            if PrintState.can-print: Pill { label: "Print…"; enabled: !PrintState.busy; activated => { PrintState.render(2); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

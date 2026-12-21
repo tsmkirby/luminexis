@@ -1069,3 +1069,30 @@ pub fn commit_icc(profile_type: ProfileType, profile: &lx_cms::Profile, intent: 
     piece.icc = Some(transform);
     Ok(piece)
 }
+
+/// Build the existing Lab-to-display soft proof with explicitly selected print settings.
+pub fn commit_print_proof(
+    display: &lx_cms::Profile,
+    printer: &lx_cms::Profile,
+    intent: lx_cms::Intent,
+    black_point_compensation: bool,
+) -> Result<Piece, lx_cms::Error> {
+    use lx_cms::{Flags, Format, Profile, Transform};
+    let reference = printer.temporary()?;
+    let mut flags = Flags::SOFT_PROOFING | Flags::NO_CACHE;
+    if black_point_compensation {
+        flags = flags | Flags::BLACK_POINT_COMPENSATION;
+    }
+    let transform = Transform::proofing(
+        &Profile::lab(), Format::LabA, display, Format::Rgba,
+        intent, flags, Some(&reference), lx_cms::Intent::RelativeColorimetric, None,
+    )?;
+    let mut piece = commit_lab();
+    piece.profile_type = ProfileType::Srgb as i32;
+    piece.mode = ProfileMode::Softproof as i32;
+    piece.has_lcms_transform = true;
+    piece.process_cl_ready = false;
+    piece.unbounded = [[-1.0, 0.0, 0.0]; 3];
+    piece.icc = Some(transform);
+    Ok(piece)
+}
