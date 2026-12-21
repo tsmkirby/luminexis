@@ -36,7 +36,8 @@ A module is at parity when it meets all four of these:
 | Bayer PPG, VNG4, monochrome and photosite color passthrough | bit-exact on shipped synthetic cases at 1 and 8 workers | Native full-resolution selection, bit-exact on tested GPU cases | See [P4-93](tasks/P4-93-result.md) |
 | Bayer RCD dual | bit-exact on shipped threshold, mask and white-balance cases | Native full-resolution selection, within 1e-5 | See [P4-93](tasks/P4-93-result.md) |
 | Bayer demosaic previews | Half-size and mono paths bit-exact on shipped synthetic cases | Native preview selects the sampler and scales downstream geometry. Standalone WGSL samplers within 1e-5 of CPU | See [P4-93](tasks/P4-93-result.md) |
-| Bayer AMaZE, AMaZE dual and LMMSE | Shipped-worker captures available for all modes. Multi-tile outputs differ between 1 and 8 OpenMP workers | Pending CPU port | See [P4-93](tasks/P4-93-result.md) |
+| Bayer LMMSE | all five refinement settings bit-exact against darktable's single-thread result (260 synthetic captures, 5 full frames) at 1 and 8 workers | GPU pending | CPU still slower than darktable; see [P4-93](tasks/P4-93-result.md) |
+| Bayer AMaZE and AMaZE dual | in progress: tile initialisation and cardinal gradients exact (darktable is non-deterministic across threads on multi-tile images; its single-thread result is the reference) | pending | see [P4-93](tasks/P4-93-result.md) |
 | flip, crop, gamma | bit-exact | âœ” bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
 | finalscale (4 resampling filters) | bit-exact | âœ” bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
 | X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | âœ” every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
