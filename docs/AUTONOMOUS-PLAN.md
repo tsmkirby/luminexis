@@ -56,7 +56,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 
 ## Wave 3 (approved designs; interface work, after wave 2 engines land)
 
-Running: **P6-09** system menu bar part 2 (`menubar`): fixing the full app suite for the new 32 px menu height and making bare Alt behave as on Windows so it never clashes with Alt as a touch modifier. Screenshots for the owner's review.
+**Done: P6-09** system menu bar (ten menus, 50 commands, Windows-style Alt). Screenshots for the owner's review in `C:\Dev\LUMINEXIS_data\review\menubar-p609`. Proposed additions without a command yet: Copy/Paste Edits and About.
 
 - The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
 - The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.

@@ -45,6 +45,9 @@ It maps them onto darktable's modules underneath. You never need to know that "S
   noise and sharpening. It is rendered from the full-resolution image and never covers the surrounding panels.
 - **Zoom and pan:** the mouse wheel zooms smoothly toward the pointer, up to 1600%. Pan with Space + drag, a trackpad,
   or the Navigator mini-map. Every zoom level is a real render, never a stretched preview.
+- **System menu and command bar:** every catalogue, editing and export command is in the menu bar, with its shortcut.
+  Unavailable commands stay visible and dimmed. Press and release Alt on its own to open the menus from the keyboard, or
+  use Ctrl+K to run any command by name.
 
 | Edits shown on both strips | Adjusting a colour's saturation |
 |---|---|
