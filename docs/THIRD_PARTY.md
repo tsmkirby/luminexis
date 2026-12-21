@@ -5,6 +5,8 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 | Component | Where | Licence | Notes |
 |---|---|---|---|
 | darktable 5.6.2, commit `20891f6c6fa7be995e5bf9dff9d1ee5062051773` | Staged at `luminexis/runtime/darktable/` (git-ignored; not committed) | GPL-3.0-or-later | Built in the read-only tree `spikes/s4_dt_build`. The runtime holds `libdarktable.dll`, `lib/darktable` modules, `share/darktable` data, and `LICENSE` / `AUTHORS` from that install. |
+| darktable 5.6.2 camera and profile data | `luminexis/crates/lx-camdata`, `ports/lx-op-denoiseprofile/data/noiseprofiles.json` | GPL-3.0-or-later | Pinned WB and noise JSON, EXIF illuminant/adaptation and measured profile tables, LibRaw-facing aliases, resolution logic, and the test-only capture harness. The WB data credits Udi Fuchs and other UFRaw/darktable contributors. |
+| LibRaw 0.22.0 camera coefficient and Canon ID tables | `luminexis/crates/lx-camdata/src/tables.rs` | LGPL-2.1-only OR CDDL-1.0 | From the LibRaw source in the pinned darktable build. Attribution and extraction script accompany the plain-text tables. Licence texts are in `ports/lx-libraw`. |
 | darktable toneequal, channelmixerrgb and opposed highlights algorithms | `luminexis/crates/lx-pipe/src/gpu/{toneequal,channelmixerrgb,highlights}.wgsl` | GPL-3.0-or-later | WGSL translations through the in-repo CPU ports. The source mapping is recorded in `docs/ports/toneequal.md`, `docs/ports/channelmixerrgb.md` and `docs/tasks/P4-44-result.md`. |
 | MSYS2 UCRT64 runtime DLLs | Same runtime directory, `bin/` | The MinGW-w64 / MSYS2 package each DLL came from (GPL, LGPL, and permissive; see the MSYS2 package metadata) | Resolved with `ldd` from `dtbridge.dll`, `libdarktable.dll`, and the darktable modules. Listed in `luminexis/runtime/darktable/dll-manifest.txt` and `docs/tasks/P1-01-result.md`. Not committed. |
 | Little CMS 2.20 (`lcms2-sys` 4.2.0) | `luminexis/crates/lx-cms` | MIT | Bundled upstream source built statically; sole native ICC wrapper. P4-69 oracle captures also use the existing shipped darktable runtime DLL. |
@@ -57,7 +59,8 @@ P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and int
   (Nikon, Sony/Minolta, Fujifilm, Canon CR2/CRW, DNG, Panasonic/Leica, Olympus/OM, Pentax, Samsung/Phase One/Leaf,
   Hasselblad/Kodak/Epson/Sinar), for the rawspeed port. They are stored outside the repo, read-only, and SHA-256
   verified against the site's published checksums. Manifests are in
-  `C:\Dev\LUMINEXIS_data\corpusawspeed\<family>\manifest.json`.
+  `C:\Dev\LUMINEXIS_data\corpus
+awspeed\<family>\manifest.json`.
 - **High-resolution corpus (2026-12-20), CC0-1.0 from raw.pixls.us** (stored outside the repo, read-only, SHA-256
   verified against the site's published checksums). Manifests are in `C:\Dev\LUMINEXIS_data\corpus\<maker>\manifest.json`:
   - Sony ILCE-7RM5 (61.2 MP, 14-bit compressed ARW);
