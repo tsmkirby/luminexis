@@ -26,6 +26,12 @@ remains only in test and oracle code.
 
 ## Checklist
 
+**Added after the audit (2026-12-20): Export.** Export (P6-07) renders through darktable's pipeline using the new
+`dtb_render_export` (with our `colorout` swapped in, and `finalscale` before `colorout`). It reads two maker-note
+fields for exposure's highlight compensation through exiv2 (`dtb_export_highlight_bias` in `c/export_exif.cc`). Both
+belong to work package 5 (native pipeline: export) and package 2 (native metadata), and must be replaced there. The
+Export corpus comparison (`luminexis/target/p607-oracle`) is the oracle to keep: 87-89 of 90 photos exact per format.
+
 Read-only audit of every bridge call path (2026-12-20). The work packages are ordered by dependency.
 
 ﻿# Bridge-free milestone audit

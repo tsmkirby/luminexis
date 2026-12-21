@@ -74,6 +74,12 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 
 ![The Library's Time River with burst decks and the culling keys](docs/readme/library-river.png)
 
+### Export
+Export JPEG, TIFF (8-bit, 16-bit, 32-bit float) or PNG with any colour profile, size, output sharpening, metadata and
+privacy options, file-name templates and presets, from a background queue that renders your saved edits. Exports
+match darktable's own exports pixel for pixel on nearly every test photo. JPEG files will be byte-identical once our
+JPEG encoder port lands.
+
 ### Colour intelligence
 LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It measures the photo's colour make-up and
 fits it to six classic colour relationships. It powers the Live wheel's cloud and suggestions and the colour strip, and
