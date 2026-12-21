@@ -3,6 +3,8 @@ import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
 import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
+import { PrintSpace, PrintState } from "print.slint";
+export { PrintState }
 import { ColorSpace, ColorState } from "color-workspace.slint";
 export { ColorState, ColorFrame, ColorSwatch, ColorFit, ColorDelta, ColorSeriesRow } from "color-workspace.slint";
 import "fonts/InstrumentSans.ttf";
@@ -120,11 +122,12 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: root.print-mode ? "LUMINEXIS - Print" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
+    in-out property <bool> print-mode;
     in-out property <bool> color-mode;
-    property <bool> dark-widgets: root.export-mode || root.color-mode;
+    property <bool> dark-widgets: root.print-mode || root.export-mode || root.color-mode;
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -161,9 +164,9 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        let library = root.library-mode && !root.export-mode && !root.color-mode;
+        let library = root.library-mode && !root.export-mode && !root.color-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
-        let develop = !root.library-mode && !root.export-mode && !root.color-mode;
+        let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.print-mode;
         let image = develop && root.has-image && !root.compare-open && !root.strip-open && !root.gesture-live;
         if LibraryState.delete-open && library { return false; }
         if gate == MenuGate.library { return culling; }
@@ -752,6 +755,10 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if root.settings-open && e.text == Key.Escape { root.settings-open = false; return accept; }
+            if (root.print-mode) {
+                if (e.text == Key.Escape) { PrintState.close(root.export-mode ? 3 : root.color-mode ? 2 : root.library-mode ? 0 : 1); return accept; }
+                return reject;
+            }
             if (root.export-mode) {
                 if (e.text == Key.Escape) { ExportState.close(root.color-mode ? 2 : root.library-mode ? 0 : 1); return accept; }
                 return reject;
@@ -935,6 +942,11 @@ export component MainWindow inherits Window {
                     width: export-tab.preferred-width + 12px;
                     export-tab := Tab { y: 9px; height: 30px; label: "Export"; accessible-role: button; accessible-label: "Export"; }
                     TouchArea { clicked => { ExportState.open(0); } }
+                }
+                Rectangle {
+                    width: print-tab.preferred-width + 12px;
+                    print-tab := Tab { y: 9px; height: 30px; label: "Print"; accessible-role: button; accessible-label: "Print"; }
+                    TouchArea { clicked => { PrintState.open(false); } }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -1746,8 +1758,10 @@ export component MainWindow inherits Window {
             develop => { root.color-mode = false; root.focus-keys(); }
             library => { root.color-mode = false; root.toggle-library(); }
             export-workspace => { ExportState.open(0); }
+            print-workspace => { PrintState.open(root.library-mode); }
         }
         if root.export-mode: ExportSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 4; }
+        if root.print-mode: PrintSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 5; }
 
         if root.settings-open: Rectangle {
             x: root.width - self.width - 92px; y: Tokens.top-h;

@@ -3,6 +3,7 @@ import { Tokens } from "tokens.slint";
 import { ColorState } from "color-workspace.slint";
 import { Pill, Card } from "shell.slint";
 import { ExportState } from "export.slint";
+import { PrintState } from "print.slint";
 
 export struct LibraryTile {
     index: int, x: float, y: float, count: int, stacked: bool,
@@ -181,6 +182,7 @@ export component LibrarySpace inherits Rectangle {
             LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
             LibraryButton { label: "Color"; activated => { ColorState.open(); } }
             LibraryButton { label: "Export filter"; activated => { ExportState.open(2); } }
+            LibraryButton { label: "Print selection"; activated => { PrintState.open(true); } }
             Rectangle { width: 14px; }
             for label[i] in ["Time river", "Color constellation", "Decision lanes", "Grid"]: LibraryButton {
                 label: label; key-label: i == 0 ? "R" : i == 1 ? "C" : i == 2 ? "L" : "G";

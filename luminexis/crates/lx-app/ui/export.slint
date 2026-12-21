@@ -1,6 +1,7 @@
 import { ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
+import { PrintState } from "print.slint";
 
 export struct ExportRow { id: int, name: string, status: string, progress: float, active: bool }
 
@@ -38,6 +39,7 @@ export global ExportState {
     in-out property <bool> open-folder;
     in-out property <bool> add-to-library;
     in-out property <bool> has-source;
+    in-out property <bool> library-source;
     in-out property <bool> has-jobs;
     callback open(int);
     callback quick-export(int);
@@ -77,6 +79,7 @@ export component ExportSpace inherits Rectangle {
                 Pill { label: "Develop"; activated => { ExportState.close(1); } }
                 Pill { label: "Color"; activated => { ExportState.close(2); } }
                 Pill { label: "Export"; selected: true; }
+                    Pill { label: "Print"; activated => { PrintState.open(ExportState.library-source); } }
                 Rectangle { horizontal-stretch: 1; }
                 Caption { text: ExportState.source-label; vertical-alignment: center; }
             }

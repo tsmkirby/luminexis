@@ -4,6 +4,7 @@
 mod color;
 mod harmony;
 mod export;
+mod print;
 mod loupe;
 mod menu;
 pub(crate) mod library;
@@ -82,6 +83,7 @@ pub struct Controller {
     edit_save_error: RefCell<Option<String>>,
     offscreen: bool,
     export: RefCell<export::ExportController>,
+    print: RefCell<print::PrintController>,
     color: RefCell<color::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
@@ -276,6 +278,7 @@ impl Controller {
             edit_save_error: RefCell::new(None),
             offscreen,
             export: RefCell::new(export::ExportController::new(touch_sample_path.with_file_name("export.json"), worker.tx.clone())),
+            print: RefCell::new(print::PrintController::new(touch_sample_path.with_file_name("print.json"))),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             color: RefCell::default(),
@@ -320,6 +323,7 @@ impl Controller {
         c.show_all();
         c.wire(ui);
         c.wire_export(ui);
+        c.wire_print(ui);
         c.wire_loupe(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
@@ -988,6 +992,7 @@ impl Controller {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_export();
+        any |= self.pump_print();
         if self.is_loaded() { self.update_fit(); }
         if self.ui.upgrade().is_some_and(|ui| ui.get_split_active() || ui.get_before_view()) {
             self.request_before();

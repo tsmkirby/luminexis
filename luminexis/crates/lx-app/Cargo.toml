@@ -17,7 +17,7 @@ accessibility = ["slint/accessibility"]
 
 [dependencies]
 lx-library = { path = "../lx-library" }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 lx-chroma = { path = "../lx-chroma" }
 lx-grade = { path = "../lx-grade" }
@@ -46,7 +46,7 @@ pollster = "0.4"
 blake3 = "1.8.7"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_UI_Input"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_SystemInformation", "Win32_UI_ColorSystem", "Win32_UI_Controls_Dialogs", "Win32_UI_Input"] }
 
 [build-dependencies]
 slint-build = "1.19"
