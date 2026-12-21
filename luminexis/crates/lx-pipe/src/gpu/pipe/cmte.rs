@@ -149,6 +149,7 @@ struct TeGpu {
     scale_x: f32,
     scale_y: f32,
     quant_reciprocal: f32,
+    reference_team: u32,
 }
 
 struct TonePipes {
@@ -183,6 +184,7 @@ struct CmState {
 struct TeState {
     data: TeData,
     scale: f32,
+    piece_extent: Option<u32>,
 }
 
 pub(super) struct ToneScratch {
@@ -603,6 +605,7 @@ struct ToneGeom {
     filtered: bool,
     guided: bool,
     quant_table: Vec<f32>,
+    reference_team: u32,
 }
 
 fn tone_geom_from(
@@ -612,7 +615,18 @@ fn tone_geom_from(
     stride: u32,
     scale: f32,
 ) -> Result<ToneGeom, GpuError> {
-    let max_size = width.max(height) as f32;
+    tone_geom_for_reference(data, width, height, stride, scale, None)
+}
+
+fn tone_geom_for_reference(
+    data: &TeData,
+    width: u32,
+    height: u32,
+    stride: u32,
+    scale: f32,
+    piece_extent: Option<u32>,
+) -> Result<ToneGeom, GpuError> {
+    let max_size = piece_extent.unwrap_or(width.max(height)) as f32;
     let diameter = data.blending * max_size * scale;
     let radius = ((diameter - 1.0) / 2.0) as i32;
     let guided = matches!(data.details, details::GUIDED | details::AVG_GUIDED);
@@ -669,6 +683,7 @@ fn tone_geom_from(
         filtered,
         guided,
         quant_table: quant_table(data.quantization),
+        reference_team: if piece_extent.is_some() { 1 } else { 32 },
     })
 }
 
@@ -744,6 +759,7 @@ fn te_base(g: &ToneGeom) -> TeGpu {
         scale_x: 0.0,
         scale_y: 0.0,
         quant_reciprocal: 1.0 / g.quantization,
+        reference_team: g.reference_team,
     }
 }
 
@@ -808,6 +824,15 @@ impl GpuPipe {
     }
 
     pub fn set_toneequal(&mut self, params: &TeParamsIn, roi_scale: f32) -> Result<(), GpuError> {
+        self.set_toneequal_reference(params, roi_scale, None)
+    }
+
+    pub(crate) fn set_toneequal_reference(
+        &mut self,
+        params: &TeParamsIn,
+        roi_scale: f32,
+        piece_extent: Option<u32>,
+    ) -> Result<(), GpuError> {
         self.require_f64("toneequal")?;
         let data = te_commit(params);
         let bytes = params.to_bytes();
@@ -816,10 +841,12 @@ impl GpuPipe {
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
             .collect::<Vec<_>>();
         words.push(roi_scale.to_bits());
+        words.push(piece_extent.unwrap_or(0));
         let key = mix_key(&words);
         self.cmte.te = Some(TeState {
             data,
             scale: roi_scale,
+            piece_extent,
         });
         if !self.cmte.te_live {
             self.cmte.te_live = true;
@@ -910,14 +937,16 @@ impl GpuPipe {
             self.free_scratch(old);
         }
         if work.contains(&Stage::ToneEqual) && self.cmte.te_live {
-            let data = self.cmte.te.as_ref().expect("toneequal state").data.clone();
-            let scale = self.cmte.te.as_ref().expect("toneequal state").scale;
+            let state = self.cmte.te.as_ref().expect("toneequal state");
+            let scale = state.scale;
+            let piece_extent = state.piece_extent;
+            let data = state.data.clone();
             self.core.queue.write_buffer(
                 &self.cmte.lut,
                 0,
                 bytemuck::cast_slice(&data.correction_lut),
             );
-            let geom = tone_geom_from(&data, self.width, self.height, self.stride, scale)?;
+            let geom = tone_geom_for_reference(&data, self.width, self.height, self.stride, scale, piece_extent)?;
             self.alloc_tone_out()?;
             let scratch = self.alloc_named_scratch(&geom)?;
             let src = self.images.as_ref().unwrap().exposure.clone();

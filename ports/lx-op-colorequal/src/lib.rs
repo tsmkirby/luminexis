@@ -105,6 +105,19 @@ pub struct Data {
 /// gamut build, leaving `lut_inited` false and `gamut_lut` zero. The adjustment
 /// LUTs do not depend on the profile.
 pub fn commit_params(p: &Params, profile: Option<&Profile>) -> Data {
+    commit(p, profile, ucs::build_gamut_lut)
+}
+
+/// Commit using the single-thread darktable gamut accumulation order.
+pub fn commit_single_thread_reference(p: &Params, profile: Option<&Profile>) -> Data {
+    commit(p, profile, ucs::build_gamut_lut_single_thread)
+}
+
+fn commit(
+    p: &Params,
+    profile: Option<&Profile>,
+    build_gamut: fn(&[[f32; 4]; 4], &mut [f32; LUT_ELEM]),
+) -> Data {
     let sat = p.saturation;
     let bright = p.brightness;
     let mut max_brightness = 1.0f32;
@@ -135,7 +148,7 @@ pub fn commit_params(p: &Params, profile: Option<&Profile>) -> Data {
 
     if let Some(profile) = profile {
         let input = ucs::mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
-        ucs::build_gamut_lut(&input, &mut data.gamut_lut);
+        build_gamut(&input, &mut data.gamut_lut);
         data.lut_inited = true;
     }
     data

@@ -544,7 +544,15 @@ impl Twins {
     }
 
     fn store_ce(&mut self, params: &CeParamsIn, profile: &CeProfile, roi: f32) {
-        let data = ce_commit(params, Some(profile));
+        self.store_ce_reference(params, profile, roi, false);
+    }
+
+    fn store_ce_reference(&mut self, params: &CeParamsIn, profile: &CeProfile, roi: f32, single_thread: bool) {
+        let data = if single_thread {
+            lx_op_colorequal::commit_single_thread_reference(params, Some(profile))
+        } else {
+            ce_commit(params, Some(profile))
+        };
         let mut table = Vec::with_capacity(2048);
         table.extend_from_slice(&data.lut_saturation);
         table.extend_from_slice(&data.lut_hue);
@@ -569,6 +577,7 @@ impl Twins {
             params.use_filter as u32,
             params.hue_shift.to_bits(),
             roi.to_bits(),
+            u32::from(single_thread),
         ];
         parts.extend(params.saturation.map(f32::to_bits));
         parts.extend(params.hue.map(f32::to_bits));

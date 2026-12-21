@@ -99,6 +99,9 @@ pub fn camera_rgb_stages(
     context.full_pipe = false;
     context.processed_maximum = input.processed_maximum;
     context.exif_iso = source.metadata.iso as i32;
+    // RCD leaves lane 4 unwritten on the outer three-pixel ring. Initialize it
+    // before direct processing and Fit resampling. In this camera-matrix path,
+    // exposure and toneequal keep that lane separate and colorin discards it.
     let mut pixels = vec![0.0; roi_in.samples() * 4];
     // _demosaic_full selects full RCD for an export-type pipe even at Fit
     // scales. It resamples the finished camera RGB with the export preference.

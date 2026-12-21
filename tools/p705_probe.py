@@ -43,7 +43,9 @@ def capture(app, output, runtime, paths, backend, workers, frames):
     environment.pop("LX_PIPELINE_PROBE_FRAMES", None)
     if frames:
         environment["LX_PIPELINE_PROBE_FRAMES"] = frames
-    before = snapshot(paths, folder / "before.json")
+    sidecar = environment.get("LX_PIPELINE_PROBE_XMP")
+    inputs = [*paths, Path(sidecar).resolve()] if sidecar else paths
+    before = snapshot(inputs, folder / "before.json")
     try:
         started = perf_counter()
         with (folder / "capture.tsv").open("wb") as stdout, (folder / "stderr.txt").open("wb") as stderr:
@@ -64,12 +66,12 @@ def capture(app, output, runtime, paths, backend, workers, frames):
                     raise RuntimeError(f"{backend} at {workers} workers exceeded 590 seconds")
         elapsed = perf_counter() - started
     finally:
-        after = snapshot(paths, folder / "after.json")
+        after = snapshot(inputs, folder / "after.json")
         if before != after:
             raise RuntimeError(f"corpus files changed in {folder}")
     if exit_code:
         raise RuntimeError(f"{backend} exited {exit_code}. See {folder / 'stderr.txt'}")
-    print(f"{backend} at {workers} workers: {elapsed:.3f} s, {len(before)} unchanged originals", flush=True)
+    print(f"{backend} at {workers} workers: {elapsed:.3f} s, {len(paths)} unchanged originals", flush=True)
     return read_capture(folder / "capture.tsv")
 
 
@@ -110,7 +112,13 @@ def main():
                              help="also hash stock and edited Fit and full frames")
     frame_modes.add_argument("--warm-frames", action="store_const", const="warm", dest="frames",
                              help="also repeat stock Fit and full renders in the same session")
+    parser.add_argument("--backend", choices=("native", "native-gpu", "bridge"),
+                        help="capture one backend for comparison against saved references")
+    parser.add_argument("--workers", type=int, choices=(1, 8), default=8)
+    parser.add_argument("--per-photo", action="store_true", help="give each photo its own probe process")
     args = parser.parse_args()
+    if args.per_photo and not args.backend:
+        parser.error("--per-photo requires --backend")
     paths = set()
     for corpus in args.corpora:
         entries = [corpus] if corpus.is_file() else corpus.rglob("*")
@@ -120,6 +128,15 @@ def main():
             parser.error(f"no corpus photos found in {corpus}")
         paths.update(inputs)
     output = args.output.resolve()
+    if args.backend:
+        groups = [[path] for path in sorted(paths)] if args.per_photo else [sorted(paths)]
+        failed = False
+        for i, inputs in enumerate(groups):
+            destination = output / f"{i:03d}-{inputs[0].name}" if args.per_photo else output
+            _, errors, frames = capture(args.app.resolve(), destination, args.runtime.resolve(),
+                                        inputs, args.backend, args.workers, args.frames)
+            failed |= bool(errors) or any(len(frame) == 1 for frame in frames.values())
+        return int(failed)
     runs = {
         (backend, workers): capture(args.app.resolve(), output, args.runtime.resolve(),
                                     sorted(paths), backend, workers,

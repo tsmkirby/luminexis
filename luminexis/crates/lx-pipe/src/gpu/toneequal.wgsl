@@ -41,6 +41,7 @@ struct TeParams {
     scale_x: f32,
     scale_y: f32,
     quant_reciprocal: f32,
+    reference_team: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
@@ -55,8 +56,8 @@ fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }
 
 // Oracle virtual OpenMP chunk tails use scalar SSE instead of packed estimates.
 fn packed_lane(k: u32, n: u32) -> bool {
-    let q = n / 32u;
-    let r = n % 32u;
+    let q = n / params.reference_team;
+    let r = n % params.reference_team;
     let boundary = (q + 1u) * r;
     if (k < boundary) { return (q % 2u == 1u) || (k % (q + 1u) != q); }
     return (q % 2u == 0u) || ((k - boundary) % max(q, 1u) != q - 1u);
