@@ -38,7 +38,7 @@ def capture(app, output, runtime, paths, backend, workers, frames):
     environment = dict(
         os.environ, LX_PIPELINE=backend, LX_RUNTIME=str(runtime),
         LX_DATA=str(folder), LX_THREADS=str(workers), OMP_NUM_THREADS=str(workers),
-        OMP_THREAD_LIMIT=str(workers),
+        OMP_THREAD_LIMIT=str(workers), OMP_DYNAMIC="FALSE",
     )
     environment.pop("LX_PIPELINE_PROBE_FRAMES", None)
     if frames:
@@ -48,16 +48,18 @@ def capture(app, output, runtime, paths, backend, workers, frames):
         started = perf_counter()
         with (folder / "capture.tsv").open("wb") as stdout, (folder / "stderr.txt").open("wb") as stderr:
             with subprocess.Popen(
-                [app, "--pipeline-probe", *paths], env=environment, stdout=stdout, stderr=stderr
+                [app, "--pipeline-probe", *paths], env=environment, stdout=stdout, stderr=stderr,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             ) as process:
                 try:
                     exit_code = process.wait(timeout=590)
                 except subprocess.TimeoutExpired:
                     subprocess.run(
                         ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                        check=False, capture_output=True,
+                        check=False, capture_output=True, timeout=10,
                     )
-                    process.kill()
+                    if process.poll() is None:
+                        process.kill()
                     process.wait()
                     raise RuntimeError(f"{backend} at {workers} workers exceeded 590 seconds")
         elapsed = perf_counter() - started
@@ -103,9 +105,11 @@ def main():
     parser.add_argument("corpora", nargs="+", type=Path)
     frame_modes = parser.add_mutually_exclusive_group()
     frame_modes.add_argument("--frames", action="store_const", const="stock", dest="frames",
-                             help="also hash stock bridge Fit and full frames")
+                             help="also hash stock Fit and full frames")
     frame_modes.add_argument("--edited-frames", action="store_const", const="all", dest="frames",
-                             help="also hash stock and edited bridge Fit and full frames")
+                             help="also hash stock and edited Fit and full frames")
+    frame_modes.add_argument("--warm-frames", action="store_const", const="warm", dest="frames",
+                             help="also repeat stock Fit and full renders in the same session")
     args = parser.parse_args()
     paths = set()
     for corpus in args.corpora:
@@ -119,7 +123,7 @@ def main():
     runs = {
         (backend, workers): capture(args.app.resolve(), output, args.runtime.resolve(),
                                     sorted(paths), backend, workers,
-                                    args.frames if backend == "bridge" else None)
+                                    args.frames)
         for workers in (1, 8) for backend in ("bridge", "native")
     }
     checks = {
@@ -130,8 +134,13 @@ def main():
         checks[f"history-{backend}-invariance"] = compare(runs[backend, 1][0], runs[backend, 8][0])
         checks[f"errors-{backend}-invariance"] = compare(runs[backend, 1][1], runs[backend, 8][1])
     if args.frames:
-        frames = lambda workers: {key: value[:3] for key, value in runs["bridge", workers][2].items()}
-        checks["frames-bridge-invariance"] = compare(frames(1), frames(8))
+        def frames(backend, workers):
+            return {key: value[:3] for key, value in runs[backend, workers][2].items()}
+        checks["frames-bridge-invariance"] = compare(frames("bridge", 1), frames("bridge", 8))
+        checks["frames-native-invariance"] = compare(frames("native", 1), frames("native", 8))
+        for workers in (1, 8):
+            checks[f"frames-native-vs-bridge-1-{workers}"] = compare(
+                frames("native", workers), frames("bridge", 1))
     (output / "differences.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
     print(json.dumps({key: len(differences) for key, differences in checks.items()}))
     return int(any(checks.values()) or any(errors for _, errors, _ in runs.values()))

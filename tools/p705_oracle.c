@@ -45,17 +45,35 @@ static char *p705_digest(const void *pixels, const dt_iop_roi_t *roi, const dt_i
   return g_compute_checksum_for_data(G_CHECKSUM_SHA256, pixels, bytes);
 }
 
-static void p705_demosaic_lanes(const float *pixels, const dt_iop_roi_t *roi)
+static void p705_demosaic_lanes(const char *label, const float *pixels, const dt_iop_roi_t *roi)
 {
   GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
   float *rgb = g_new(float, (size_t)roi->width * 3);
+  size_t border = 0, interior = 0, marker_border = 0, marker_interior = 0;
   for(int y = 0; y < roi->height; ++y)
   {
     for(int x = 0; x < roi->width; ++x)
-      memcpy(rgb + 3*x, pixels + 4*((size_t)y*roi->width+x), 3*sizeof(float));
+    {
+      const float *pixel = pixels + 4*((size_t)y*roi->width+x);
+      memcpy(rgb + 3*x, pixel, 3*sizeof(float));
+      uint32_t fourth;
+      memcpy(&fourth, pixel + 3, sizeof(fourth));
+      if(x < 3 || y < 3 || x >= roi->width - 3 || y >= roi->height - 3)
+      {
+        border += fourth != 0;
+        marker_border += fourth == UINT32_C(0x3eaaaaab);
+      }
+      else
+      {
+        interior += fourth != 0;
+        marker_interior += fourth == UINT32_C(0x3eaaaaab);
+      }
+    }
     g_checksum_update(hash, (const guchar *)rgb, (size_t)roi->width*3*sizeof(float));
   }
-  fprintf(stderr, "P705_RGB\t%s\t%u\t%s\n", p705_phase, p705_attempt, g_checksum_get_string(hash));
+  fprintf(stderr, "%s\t%s\t%u\t%s\n", label, p705_phase, p705_attempt, g_checksum_get_string(hash));
+  fprintf(stderr, "P705_FOURTH\t%s\t%s\t%u\t%zu\t%zu\t%zu\t%zu\n",
+          label, p705_phase, p705_attempt, border, interior, marker_border, marker_interior);
   g_free(rgb);
   g_checksum_free(hash);
 }
@@ -98,6 +116,8 @@ static void p705_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   const size_t index = p705_hook_index(self);
   const gboolean trace = p705_phase && g_getenv("P705_TRACE");
+  const gboolean demosaic = p705_phase && !strcmp(self->op, "demosaic")
+                            && piece->dsc_out.datatype == TYPE_FLOAT && piece->dsc_out.channels == 4;
   const char *serial = g_getenv("P705_SERIAL_MODULE");
   const gboolean force_serial = serial && dt_str_commasubstring(serial, self->op);
   char *before = trace ? p705_digest(input, roi_in, &piece->dsc_in) : NULL;
@@ -119,12 +139,38 @@ static void p705_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
             piece->pipe->dsc.temperature.coeffs[0], piece->pipe->dsc.temperature.coeffs[1],
             piece->pipe->dsc.temperature.coeffs[2]);
   }
+  if(demosaic && g_getenv("P705_SEED_DEMOSAIC"))
+    for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; ++k)
+      ((float *)output)[4*k + 3] = 0x1.555556p-2f;
   p705_hooks[index].original(self, piece, input, output, roi_in, roi_out);
   if(force_serial)
     p705_restore_threads(previous);
-  if(p705_phase && g_getenv("P705_DETAIL") && !strcmp(self->op, "demosaic")
+  if(demosaic && g_getenv("P705_DETAIL"))
+    p705_demosaic_lanes("P705_RGB", output, roi_out);
+  if(p705_phase && g_getenv("P705_DETAIL") && !strcmp(self->op, "exposure")
      && piece->dsc_out.datatype == TYPE_FLOAT && piece->dsc_out.channels == 4)
-    p705_demosaic_lanes(output, roi_out);
+  {
+    float exposure, black, scale;
+    memcpy(&exposure, (const char *)piece->data + 8, sizeof(exposure));
+    memcpy(&black, (const char *)piece->data + 32, sizeof(black));
+    memcpy(&scale, (const char *)piece->data + 36, sizeof(scale));
+    fprintf(stderr, "P705_EXPOSURE\t%s\t%u\t%a\t%a\t%a\t%a\t%a\n", p705_phase, p705_attempt,
+            exposure, black, scale, self->dev->image_storage.exif_exposure_bias,
+            self->dev->image_storage.exif_highlight_preservation);
+    p705_demosaic_lanes("P705_EXPOSURE_RGB", output, roi_out);
+  }
+  if(demosaic && g_getenv("P705_SPLIT_DEMOSAIC") && roi_in->scale != roi_out->scale)
+  {
+    float *unscaled = dt_calloc_align_float((size_t)roi_in->width * roi_in->height * 4);
+    float *resampled = dt_calloc_align_float((size_t)roi_out->width * roi_out->height * 4);
+    g_assert(unscaled && resampled);
+    p705_hooks[index].original(self, piece, input, unscaled, roi_in, roi_in);
+    p705_demosaic_lanes("P705_UNSCALED_RGB", unscaled, roi_in);
+    dt_iop_clip_and_zoom_roi(resampled, unscaled, roi_out, roi_in);
+    p705_demosaic_lanes("P705_REPLAY_RGB", resampled, roi_out);
+    dt_free_align(resampled);
+    dt_free_align(unscaled);
+  }
   if(trace)
   {
     char *after = p705_digest(output, roi_out, &piece->dsc_out);
@@ -142,7 +188,8 @@ static void p705_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 static void p705_install_hooks(void)
 {
   const char *serial = g_getenv("P705_SERIAL_MODULE");
-  if(!g_getenv("P705_TRACE") && !g_getenv("P705_DETAIL") && !serial) return;
+  if(!g_getenv("P705_TRACE") && !g_getenv("P705_DETAIL") &&
+     !g_getenv("P705_SEED_DEMOSAIC") && !g_getenv("P705_SPLIT_DEMOSAIC") && !serial) return;
   p705_hook_count = 0;
   for(GList *item = darktable.iop; item; item = g_list_next(item))
   {

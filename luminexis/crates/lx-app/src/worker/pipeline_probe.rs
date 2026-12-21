@@ -33,9 +33,17 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                     frame(path, "fit", || {
                         engine.preview_render(id, RenderSize::Fit(1600, 1600))
                     });
+                    if frame_mode.as_deref() == Some("warm") {
+                        frame(path, "warm-fit", || {
+                            engine.preview_render(id, RenderSize::Fit(1600, 1600))
+                        });
+                    }
                     frame(path, "full", || engine.render(id, RenderSize::Full));
+                    if frame_mode.as_deref() == Some("warm") {
+                        frame(path, "warm-full", || engine.render(id, RenderSize::Full));
+                    }
                 }
-                replay(path, &mut history, |case| {
+                replay(path, &mut history, |case, _| {
                     if frame_mode.as_deref() == Some("all") {
                         frame(path, &format!("{case}-fit"), || {
                             engine.preview_render(id, RenderSize::Fit(1600, 1600))
@@ -49,11 +57,31 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
             None => lx_pipe::raw_input::open(Path::new(path), lx_par::threads())
                 .map_err(|e| e.to_string())
                 .and_then(|source| {
-                    source
+                    let mut history = source
                         .history(Default::default())
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|mut history| replay(path, &mut history, |_| {})),
+                        .map_err(|e| e.to_string())?;
+                    let render = |history: &lx_history::History, case: &str, bounds| {
+                        frame(path, case, || {
+                            lx_pipe::raw_prefix::render_stock(&source, history, bounds)
+                        });
+                    };
+                    if frame_mode.is_some() {
+                        render(&history, "fit", Some([1600, 1600]));
+                        if frame_mode.as_deref() == Some("warm") {
+                            render(&history, "warm-fit", Some([1600, 1600]));
+                        }
+                        render(&history, "full", None);
+                        if frame_mode.as_deref() == Some("warm") {
+                            render(&history, "warm-full", None);
+                        }
+                    }
+                    replay(path, &mut history, |case, history| {
+                        if frame_mode.as_deref() == Some("all") {
+                            render(history, &format!("{case}-fit"), Some([1600, 1600]));
+                            render(history, &format!("{case}-full"), None);
+                        }
+                    })
+                }),
         };
         if let Err(error) = result {
             println!("error\t{path}\t{error}");
@@ -62,10 +90,10 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn replay(
+fn replay<H: EditHistory>(
     path: &str,
-    history: &mut impl EditHistory,
-    mut edited_frame: impl FnMut(&str),
+    history: &mut H,
+    mut edited_frame: impl FnMut(&str, &H),
 ) -> Result<(), String> {
     snapshot(path, "stock", history, &[])?;
     let (mut applier, baseline) = Applier::prepare_history(history)?;
@@ -88,7 +116,7 @@ fn replay(
     ] {
         applier.apply_history(history, &state)?;
         snapshot(path, case, history, &applier.written)?;
-        edited_frame(case);
+        edited_frame(case, history);
     }
     Ok(())
 }
@@ -135,10 +163,10 @@ fn snapshot(
     Ok(())
 }
 
-fn frame(
+fn frame<E: std::fmt::Display>(
     path: &str,
     size: &str,
-    render: impl FnOnce() -> Result<lx_core::ImageF32, lx_dtbridge::Error>,
+    render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
 ) {
     let started = Instant::now();
     match render() {

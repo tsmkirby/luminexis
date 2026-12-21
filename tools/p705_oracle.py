@@ -128,8 +128,9 @@ def capture(photo, folder, args):
                        LX_DATA=str(folder), LX_THREADS=str(args.workers),
                        OMP_NUM_THREADS=str(args.workers), OMP_THREAD_LIMIT=str(args.workers),
                        OMP_DYNAMIC="FALSE",
-                       LX_PIPELINE_PROBE_FRAMES="stock" if args.stock else "all")
-    for name in ("P705_FRAME_DIR", "P705_TRACE", "P705_SERIAL_MODULE", "P705_DETAIL", "P705_OPENCL"):
+                       LX_PIPELINE_PROBE_FRAMES="warm" if args.warm else "stock" if args.stock else "all")
+    for name in ("P705_FRAME_DIR", "P705_TRACE", "P705_SERIAL_MODULE", "P705_DETAIL", "P705_OPENCL",
+                 "P705_SEED_DEMOSAIC", "P705_SPLIT_DEMOSAIC"):
         environment.pop(name, None)
     if args.save:
         environment["P705_FRAME_DIR"] = str(folder)
@@ -139,6 +140,10 @@ def capture(photo, folder, args):
         environment["P705_DETAIL"] = "1"
     if args.opencl:
         environment["P705_OPENCL"] = "1"
+    if args.seed_demosaic:
+        environment["P705_SEED_DEMOSAIC"] = "1"
+    if args.split_demosaic:
+        environment["P705_SPLIT_DEMOSAIC"] = "1"
     if args.serial_module:
         environment["P705_SERIAL_MODULE"] = args.serial_module
     before = snapshot([photo], folder / "before.json")
@@ -220,7 +225,7 @@ def capture_native(photos, destination, workers, bias_only, runtime, native_app)
             raise RuntimeError("source bytes changed during native RAW prefix probe")
 
 
-def check_prefix(reference, native):
+def check_prefix(reference, native, saved_frames=None):
     records = (native / "stages.tsv").read_text(encoding="utf-8").splitlines()
     stages, rgb = {}, {}
     for line in records:
@@ -232,25 +237,49 @@ def check_prefix(reference, native):
             _, source, size, digest = fields
             rgb[str(Path(source)), size] = digest
     results = []
+    lanes = {
+        "P705_RGB": ("{size}", "demosaic-rgb"),
+        "P705_UNSCALED_RGB": ("{size}-unscaled", "rcd-unscaled-rgb"),
+        "P705_EXPOSURE_RGB": ("{size}-exposure-0", "exposure-rgb"),
+    }
+    conversions = {"channelmixerrgb": "lab-to-working", "colorout": "working-to-lab"}
     for folder in sorted(reference.iterdir()):
         data = json.loads((folder / "frames.json").read_text(encoding="utf-8"))
         source = str(Path(data["source"]))
         for line in (folder / "stderr.txt").read_text(encoding="utf-8", errors="replace").splitlines():
             fields = line.split("\t")
-            if fields[0] == "P705_RGB" and fields[2] == "0":
+            if fields[0] in lanes and fields[2] == "0":
                 _, size, _, digest = fields
-                results.append({"source": source, "size": size, "stage": "demosaic-rgb",
-                                "exact": rgb.get((source, size)) == digest})
+                key, stage = lanes[fields[0]]
+                results.append({"source": source, "size": size, "stage": stage,
+                                "exact": rgb.get((source, key.format(size=size))) == digest})
             if fields[0] != "P705_STAGE" or fields[2] != "0":
                 continue
-            _, size, _, stage, _, _, _, _, roi, channels, digest = fields
-            if stage not in ("rawprepare", "temperature", "highlights", "demosaic"):
+            _, size, _, stage, priority, roi_in, channels_in, digest_in, roi, channels, digest = fields
+            if stage in conversions:
+                conversion = conversions[stage]
+                expected = [*roi_in.split(",")[2:4], channels_in, digest_in]
+                actual = stages.get((source, f"{size}-{conversion}"))
+                results.append({"source": source, "size": size, "stage": conversion,
+                                "exact": actual == expected, "expected": expected, "actual": actual})
+            if stage not in ("rawprepare", "temperature", "highlights", "demosaic", "exposure",
+                             "colorin", "channelmixerrgb", "sigmoid", "finalscale", "colorout"):
                 continue
-            key = f"{size}-{stage}" if stage in ("highlights", "demosaic") else stage
+            key = stage if stage in ("rawprepare", "temperature") else f"{size}-{stage}"
+            if stage == "exposure":
+                key += f"-{priority}"
             expected = [*roi.split(",")[2:4], channels, digest]
             actual = stages.get((source, key))
             results.append({"source": source, "size": size, "stage": stage,
                             "exact": actual == expected, "expected": expected, "actual": actual})
+        if saved_frames is not None:
+            manifest = json.loads((saved_frames / folder.name / "frames.json").read_text(encoding="utf-8"))
+            for size in ("fit", "full"):
+                frame = next(row for row in manifest["frames"] if row["case"] == size)
+                expected = [str(frame["width"]), str(frame["height"]), "4", frame["sha256"]]
+                actual = stages.get((source, f"{size}-colorout"))
+                results.append({"source": source, "size": size, "stage": "returned-frame",
+                                "exact": actual == expected, "expected": expected, "actual": actual})
     report = native / f"compare-{reference.name}.json"
     report.write_text(json.dumps(results, indent=2), encoding="utf-8")
     for stage in sorted({row["stage"] for row in results}):
@@ -261,7 +290,8 @@ def check_prefix(reference, native):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-name", choices=("runtime", "runtime-isolation"), default="runtime")
+    parser.add_argument("--runtime-name", choices=("runtime", "runtime-isolation", "runtime-part3"),
+                        default="runtime")
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("build")
     run = subcommands.add_parser("capture")
@@ -272,9 +302,14 @@ def main():
     run.add_argument("--save", action="store_true")
     run.add_argument("--trace", action="store_true")
     run.add_argument("--detail", action="store_true")
+    run.add_argument("--seed-demosaic", action="store_true")
+    run.add_argument("--split-demosaic", action="store_true")
     run.add_argument("--opencl", action="store_true", help="timing only, never a CPU frame reference")
     run.add_argument("--serial-module", help="comma-separated modules to run serially")
-    run.add_argument("--stock", action="store_true")
+    frame_modes = run.add_mutually_exclusive_group()
+    frame_modes.add_argument("--stock", action="store_true")
+    frame_modes.add_argument("--warm", action="store_true",
+                             help="time the first and repeated stock Fit and full frames")
     native = subcommands.add_parser("native-prefix")
     native.add_argument("name")
     native.add_argument("workers", choices=(1, 8), type=int)
@@ -284,6 +319,7 @@ def main():
     check = subcommands.add_parser("check-prefix")
     check.add_argument("reference", type=Path)
     check.add_argument("native", type=Path)
+    check.add_argument("--saved-frames", type=Path)
     args = parser.parse_args()
     args.runtime = WORK / args.runtime_name
     if args.command == "build":
@@ -292,10 +328,10 @@ def main():
     if args.command == "check-prefix":
         if not args.native.resolve().is_relative_to(WORK):
             parser.error("native output must be within the oracle directory")
-        return check_prefix(args.reference, args.native)
+        return check_prefix(args.reference, args.native, args.saved_frames)
 
     output = WORK / args.name
-    if output.parent != WORK or output.name in (".", "..", "runtime", "runtime-isolation", "tmp"):
+    if output.parent != WORK or output.name in (".", "..", "runtime", "runtime-isolation", "runtime-part3", "tmp"):
         parser.error("name must be a new directory name within the oracle output")
     photos = set()
     for entry in args.inputs:
