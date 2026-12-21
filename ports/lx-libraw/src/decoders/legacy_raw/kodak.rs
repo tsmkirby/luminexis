@@ -6,19 +6,51 @@ use crate::decoders::dng::lossless_jpeg::{difference, Bits, Huffman};
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
-/// Kodak compression 65000 with a full-colour RGB or YCbCr photometric layout.
+#[derive(Clone, Copy)]
+enum ColorPacking {
+    Rgb65000,
+    Ycbcr65000,
+    C330 { skip_blocks: bool },
+    C603,
+}
+
+/// Kodak full-colour TIFF and headerless YCbCr layouts.
 pub struct KodakColor<'a> {
     pub width: usize,
     pub height: usize,
     order: Order,
-    ycbcr: bool,
+    packing: ColorPacking,
     data: &'a [u8],
     curve: Option<TiffTag<'a>>,
 }
 
 impl<'a> KodakColor<'a> {
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
-        let (order, root) = TiffDirectory::header(data)?;
+        let (order, root) = match TiffDirectory::header(data) {
+            Ok(header) => header,
+            Err(_) => {
+                let (width, height, packing) = match data.len() {
+                    2_247_168 | 3_370_752 => (
+                        1216,
+                        912,
+                        ColorPacking::C330 {
+                            skip_blocks: data.len() == 3_370_752,
+                        },
+                    ),
+                    460_800 => (640, 480, ColorPacking::C603),
+                    9_116_448 => (2848, 2134, ColorPacking::C603),
+                    _ => return Err(UnsupportedFormat),
+                };
+                return Ok(Self {
+                    width,
+                    height,
+                    order: Order::Little,
+                    packing,
+                    data,
+                    curve: None,
+                });
+            }
+        };
         let directories = image_directories(data, order, root)?;
         let root = super::tags(directories.first().ok_or(UnsupportedFormat)?)?;
         let make = super::field(&root, 271).ok_or(UnsupportedFormat)?.bytes;
@@ -58,7 +90,11 @@ impl<'a> KodakColor<'a> {
                     width,
                     height,
                     order,
-                    ycbcr,
+                    packing: if ycbcr {
+                        ColorPacking::Ycbcr65000
+                    } else {
+                        ColorPacking::Rgb65000
+                    },
                     data: data.get(at..).ok_or(InvalidRawImage)?,
                     curve: field(50712).or_else(|| super::field(&root, 50712)),
                 });
@@ -68,18 +104,24 @@ impl<'a> KodakColor<'a> {
     }
 
     pub fn decoder_name(&self) -> &'static str {
-        if self.ycbcr {
-            "kodak_ycbcr_load_raw()"
-        } else {
-            "kodak_rgb_load_raw()"
+        match self.packing {
+            ColorPacking::Rgb65000 => "kodak_rgb_load_raw()",
+            ColorPacking::Ycbcr65000 => "kodak_ycbcr_load_raw()",
+            ColorPacking::C330 { .. } | ColorPacking::C603 => "kodak_yrgb_load_raw()",
         }
     }
 
     pub fn unpack(&self) -> Result<Vec<[u16; 4]>, Error> {
+        let ycbcr = match self.packing {
+            ColorPacking::C330 { skip_blocks } => return self.unpack_8bit(Some(skip_blocks)),
+            ColorPacking::C603 => return self.unpack_8bit(None),
+            ColorPacking::Ycbcr65000 => true,
+            ColorPacking::Rgb65000 => false,
+        };
         let mut data = self.data;
         let mut output = vec![[0; 4]; self.width * self.height];
         let mut deltas = [0i32; 768];
-        let (rows, cols) = if self.ycbcr { (2, 128) } else { (1, 256) };
+        let (rows, cols) = if ycbcr { (2, 128) } else { (1, 256) };
         for y in (0..self.height).step_by(rows) {
             for x in (0..self.width).step_by(cols) {
                 let width = (self.width - x).min(cols);
@@ -87,7 +129,7 @@ impl<'a> KodakColor<'a> {
                 let block = &mut deltas[..len.next_multiple_of(8)];
                 block.fill(0);
                 let absolute = decode_block(&mut data, self.order, block, len)?;
-                if self.ycbcr {
+                if ycbcr {
                     let (mut luma, mut cb, mut cr) = ([0; 2], 0, 0);
                     for (pair, samples) in block[..len].as_chunks::<6>().0.iter().enumerate() {
                         cb += samples[4];
@@ -133,6 +175,42 @@ impl<'a> KodakColor<'a> {
                             *slot = sample as u16;
                         }
                     }
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn unpack_8bit(&self, c330: Option<bool>) -> Result<Vec<[u16; 4]>, Error> {
+        let curve = crate::output::gamma_curve([0., 3.875], 255, 256, true);
+        let mut output = vec![[0; 4]; self.width * self.height];
+        for (row, line) in output.chunks_exact_mut(self.width).enumerate() {
+            let stripe = if let Some(skip) = c330 {
+                const RAW_WIDTH: usize = 1232;
+                let start = row * RAW_WIDTH * 2 + usize::from(skip) * (row / 32) * RAW_WIDTH * 32;
+                self.data.get(start..start + RAW_WIDTH * 2)
+            } else {
+                let start = (row / 2) * self.width * 3;
+                self.data.get(start..start + self.width * 3)
+            }
+            .ok_or(InvalidRawImage)?;
+            for (col, pixel) in line.iter_mut().enumerate() {
+                let (y, cb, cr) = if c330.is_some() {
+                    let chroma = (col & !1) * 2;
+                    (stripe[2 * col], stripe[chroma + 1], stripe[chroma + 3])
+                } else {
+                    let chroma = self.width + (col & !1);
+                    (
+                        stripe[(row & 1) * self.width * 2 + col],
+                        stripe[chroma],
+                        stripe[chroma + 1],
+                    )
+                };
+                let cb = i32::from(cb) - 128;
+                let cr = i32::from(cr) - 128;
+                let green = i32::from(y) - ((cb + cr + 2) >> 2);
+                for (sample, value) in pixel.iter_mut().zip([green + cr, green, green + cb]) {
+                    *sample = curve[value.clamp(0, 255) as usize];
                 }
             }
         }

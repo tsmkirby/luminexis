@@ -5,6 +5,8 @@
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
+mod process;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Packed,
@@ -31,6 +33,9 @@ pub struct Pef<'a> {
     order: Order,
     precision: usize,
     table: Option<[u16; 4096]>,
+    data: &'a [u8],
+    root: Vec<TiffTag<'a>>,
+    raw_tags: Vec<TiffTag<'a>>,
 }
 
 fn tag<'a>(tags: &[TiffTag<'a>], id: u16) -> Option<TiffTag<'a>> {
@@ -136,6 +141,9 @@ impl<'a> Pef<'a> {
             order,
             precision,
             table,
+            data,
+            root,
+            raw_tags: tags,
         })
     }
 
@@ -237,6 +245,23 @@ fn maker_note<'a>(
     order: Order,
     root: &[TiffTag<'a>],
 ) -> Result<TiffDirectory<'a>, Error> {
+    if let Some(note) = tag(root, 50740) {
+        let start = if note.bytes.starts_with(b"PENTAX \0") {
+            Some(8)
+        } else if note.bytes.starts_with(b"RICOH\0") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(start) = start {
+            let order = match note.bytes.get(start..start + 2) {
+                Some(b"II") => Order::Little,
+                Some(b"MM") => Order::Big,
+                _ => return Err(InvalidRawImage),
+            };
+            return Ok(TiffDirectory::at(note.bytes, order, start + 2)?.0);
+        }
+    }
     let exif = tag(root, 34665)
         .and_then(|entry| entry.unsigned(0))
         .ok_or(InvalidRawImage)?;
@@ -323,6 +348,15 @@ pub struct PentaxAfInfo {
 }
 
 const WB_PRESETS: [usize; 9] = [1, 11, 10, 3, 12, 13, 14, 4, 16];
+
+pub(super) fn camera_id(data: &[u8], order: Order, root: &[TiffTag<'_>]) -> Option<u32> {
+    maker_note(data, order, root)
+        .ok()?
+        .tags()
+        .filter_map(Result::ok)
+        .find(|tag| tag.id == 5)?
+        .long(0)
+}
 
 impl PentaxMakerNotes {
     pub fn read(data: &[u8]) -> Result<Self, Error> {

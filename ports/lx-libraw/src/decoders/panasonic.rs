@@ -7,6 +7,7 @@ use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod c8;
 mod makernotes;
+mod process;
 pub use makernotes::PanasonicMakerNotes;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +42,7 @@ pub struct Rw2<'a> {
     payload: &'a [u8],
     rotation: usize,
     c8: Option<c8::Frame<'a>>,
+    tags: Vec<TiffTag<'a>>,
 }
 
 fn tag<'a>(tags: &[TiffTag<'a>], id: u16) -> Option<TiffTag<'a>> {
@@ -102,6 +104,7 @@ impl<'a> Rw2<'a> {
             payload,
             rotation,
             c8,
+            tags,
         })
     }
 

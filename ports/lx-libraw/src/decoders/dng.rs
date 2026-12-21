@@ -7,6 +7,7 @@ use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 pub(super) mod lossless_jpeg;
 pub mod lossy_jpeg;
+mod process;
 pub mod uncompressed_float;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub struct Dng<'a> {
     offsets: TiffTag<'a>,
     tile: Option<(usize, usize)>,
     curve: Option<TiffTag<'a>>,
+    tags: Vec<TiffTag<'a>>,
+    root_tags: Vec<TiffTag<'a>>,
 }
 
 impl<'a> Dng<'a> {
@@ -40,6 +43,7 @@ impl<'a> Dng<'a> {
             order,
             version,
             tags,
+            root_tags,
             root_curve,
             inherited_curve,
         } = select_directory(data)?;
@@ -94,6 +98,8 @@ impl<'a> Dng<'a> {
                 .or(root_curve)
                 .filter(|tag| tag.count != 0)
                 .or(inherited_curve),
+            tags,
+            root_tags,
         })
     }
 
@@ -232,6 +238,7 @@ struct Directory<'a> {
     order: Order,
     version: u32,
     tags: Vec<TiffTag<'a>>,
+    root_tags: Vec<TiffTag<'a>>,
     root_curve: Option<TiffTag<'a>>,
     inherited_curve: Option<TiffTag<'a>>,
 }
@@ -242,6 +249,7 @@ fn select_directory(data: &[u8]) -> Result<Directory<'_>, Error> {
     let mut version = 0;
     let mut selected = None;
     let mut root_curve = None;
+    let mut root_tags = Vec::new();
     let mut inherited_curve = None;
     for (index, directory) in directories.iter().enumerate() {
         let tags = directory.tags().collect::<Result<Vec<_>, _>>()?;
@@ -259,6 +267,7 @@ fn select_directory(data: &[u8]) -> Result<Directory<'_>, Error> {
             .copied();
         if index == 0 {
             root_curve = curve;
+            root_tags.clone_from(&tags);
         }
         inherited_curve = curve.filter(|tag| tag.count != 0).or(inherited_curve);
         if selected.is_none()
@@ -275,6 +284,7 @@ fn select_directory(data: &[u8]) -> Result<Directory<'_>, Error> {
         order,
         version,
         tags,
+        root_tags,
         root_curve,
         inherited_curve,
     })

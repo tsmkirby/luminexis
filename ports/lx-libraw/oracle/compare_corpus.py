@@ -21,7 +21,7 @@ CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-p
 X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
 PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
-METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata")
+METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata", "olympus-metadata")
 FLOAT_DNG = ("dng-float", "dng-float-int")
 
 
@@ -363,6 +363,11 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                     differences.append("unexpected unsupported sensor input")
             elif photo.name in args.expect_sensor_open_unsupported:
                 differences.append("expected unsupported sensor input")
+            elif projection == "Sensor unpack status -2" and not pixel_record:
+                if photo.name not in args.expect_sensor_unpack_unsupported:
+                    differences.append("unexpected unsupported sensor unpack")
+            elif photo.name in args.expect_sensor_unpack_unsupported:
+                differences.append("expected unsupported sensor unpack")
             elif not projection.startswith("Sensor ") or not pixel_record.startswith("pixels."):
                 differences.append("unexpected sensor projection")
         else:
@@ -410,6 +415,8 @@ def main():
                         help="require this exact number of -3 unpack results in crx-mosaic mode")
     parser.add_argument("--expect-sensor-open-unsupported", action="append", default=[],
                         help="sensor filename that must return -2 at open, repeatable")
+    parser.add_argument("--expect-sensor-unpack-unsupported", action="append", default=[],
+                        help="sensor filename that must return -2 at unpack after successful open, repeatable")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--keep-dumps", action="store_true")
     storage.add_argument("--discard-failed-dumps", action="store_true",
@@ -447,11 +454,16 @@ def main():
         cases = [case for case in cases if case[1].name in names]
     if not cases:
         parser.error("no manifest inputs")
-    if args.expect_sensor_open_unsupported and (
+    open_unsupported = set(args.expect_sensor_open_unsupported)
+    unpack_unsupported = set(args.expect_sensor_unpack_unsupported)
+    if open_unsupported & unpack_unsupported:
+        parser.error("a sensor input can fail at only one stage")
+    expected_unsupported = open_unsupported | unpack_unsupported
+    if expected_unsupported and (
         args.mode != "sensor"
-        or not set(args.expect_sensor_open_unsupported) <= {photo.name for _, photo, _ in cases}
+        or not expected_unsupported <= {photo.name for _, photo, _ in cases}
     ):
-        parser.error("--expect-sensor-open-unsupported requires a selected sensor filename")
+        parser.error("expected unsupported results require selected sensor filenames")
     archive_dir = args.archive_dir.resolve()
     dumpers = [("raw", archive_dir / "raw-dump.exe"), ("raw_r", archive_dir / "raw_r-dump.exe")]
     if args.x3f_oracle:

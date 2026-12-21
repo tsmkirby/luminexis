@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #endif
 
@@ -271,8 +273,6 @@ static void x3f_pixels(FILE *out, libraw_data_t *raw, int rc, double timings[3])
         cr3_preview(out, -1, rc, &raw->thumbnail);
 }
 
-#undef PROJECT
-#undef PROJECT_TEXT
 
 static void *read_input(const char *path, size_t *length)
 {
@@ -299,6 +299,7 @@ int main(int argc, char **argv)
 {
     const int corpus_process = argc == 6 && (!strcmp(argv[1], "process-srgb") ||
         !strcmp(argv[1], "process-ahd") || !strcmp(argv[1], "process-half"));
+    const int process_state = argc == 6 && !strcmp(argv[1], "process-state");
     if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track")
                        && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
@@ -308,14 +309,19 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
                        && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
-                       && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "panasonic-metadata") && strcmp(argv[1], "maker-notes")
-                       && !corpus_process
+                       && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "panasonic-metadata") && strcmp(argv[1], "olympus-metadata") && strcmp(argv[1], "maker-notes")
+                       && !corpus_process && !process_state
                        && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
                        && strcmp(argv[1], "x3f-process-srgb"))) {
         fprintf(stderr, "usage: archive_dump MODE input output workers shot_select\n");
         return 2;
     }
-    FILE *out = fopen(argv[3], "wb");
+    const int stream = corpus_process && !strcmp(argv[3], "-");
+    FILE *out = stream ? stdout : fopen(argv[3], "wb");
+#ifdef _WIN32
+    if (stream && _setmode(_fileno(out), _O_BINARY) < 0)
+        return 2;
+#endif
     if (!out)
         return 2;
     omp_set_dynamic(0);
@@ -338,6 +344,34 @@ int main(int argc, char **argv)
     const int dht = !strcmp(argv[1], "cr3-process-dht");
     const int aahd = !strcmp(argv[1], "cr3-process-aahd");
     const int x3f = !strncmp(argv[1], "x3f-process", 11);
+    if (process_state) {
+        size_t size = 0;
+        void *bytes = read_input(argv[2], &size);
+        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
+        if (!rc)
+            rc = libraw_unpack(raw);
+        if (!rc) {
+            const libraw_image_sizes_t *s = &raw->sizes;
+            const libraw_colordata_t *c = &raw->color;
+            fprintf(out, "%s\n%u %u %u %u %u %u %u %08x %d %.17g\n",
+                libraw_unpack_function_name(raw), s->raw_width, s->raw_height,
+                s->width, s->height, s->left_margin, s->top_margin, s->raw_pitch,
+                raw->idata.filters, raw->idata.colors, s->pixel_aspect);
+            fprintf(out, "%u %u", c->maximum, c->black);
+            const uint64_t levels = 6 + (uint64_t)c->cblack[4] * c->cblack[5];
+            for (unsigned i = 0; i < levels && i < LIBRAW_CBLACK_SIZE; ++i)
+                fprintf(out, " %u", c->cblack[i]);
+            for (int i = 0; i < 4; ++i)
+                fprintf(out, " %a", c->pre_mul[i]);
+            fputc('\n', out);
+            for (int i = 0; i < 3; ++i)
+                fprintf(out, "%a %a %a %a\n", c->rgb_cam[i][0], c->rgb_cam[i][1],
+                    c->rgb_cam[i][2], c->rgb_cam[i][3]);
+        }
+        libraw_close(raw);
+        free(bytes);
+        return fclose(out) || rc ? 2 : 0;
+    }
     if (corpus_process || half_size || srgb || dcb || dht || aahd || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
         size_t size = 0;
         void *bytes = read_input(argv[2], &size);
@@ -392,7 +426,8 @@ int main(int argc, char **argv)
             field(out, "result", "shape", shape, sizeof shape);
             field(out, "result", "pixels", raw->image, (size_t)shape[0] * shape[1] * sizeof(*raw->image));
             dump_process_histogram(out, raw);
-            printf("%.9f %.9f %.9f\n", opened - begin, unpacked - opened, processed - unpacked);
+            fprintf(stream ? stderr : stdout, "%.9f %.9f %.9f\n",
+                opened - begin, unpacked - opened, processed - unpacked);
         }
         libraw_close(raw);
         free(bytes);
@@ -406,6 +441,28 @@ int main(int argc, char **argv)
             return 2;
         }
         return 0;
+    }
+    if (!strcmp(argv[1], "olympus-metadata")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            const libraw_makernotes_lens_t *lens = &raw->lens.makernotes;
+            fputs("OLYMPUS metadata 1\n", out);
+            PROJECT("lens", lens, LensID);
+            PROJECT("lens", lens, LensMount);
+            PROJECT("lens", lens, LensFormat);
+            PROJECT_TEXT("lens", &raw->lens, LensSerial);
+            PROJECT_TEXT("lens", lens, Lens);
+            PROJECT("lens", lens, MinFocal);
+            PROJECT("lens", lens, MaxFocal);
+            PROJECT("lens", lens, MaxAp4MinFocal);
+            PROJECT("lens", lens, MaxAp4MaxFocal);
+            PROJECT("lens", lens, MaxAp4CurFocal);
+            PROJECT("lens", lens, TeleconverterID);
+            PROJECT_TEXT("lens", lens, Teleconverter);
+            PROJECT_TEXT("lens", lens, Attachment);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
     }
     if (!strcmp(argv[1], "panasonic-metadata")) {
         int rc = libraw_open_file(raw, argv[2]);
@@ -507,7 +564,9 @@ int main(int argc, char **argv)
             begin = sensor_time();
             rc = libraw_unpack(raw);
             unpack_seconds = sensor_time() - begin;
-            if (!rc && (!(float_dng || float_int) || !strcmp(decoder, "uncompressed_fp_dng_load_raw()")
+            if (rc == LIBRAW_FILE_UNSUPPORTED && !(float_dng || float_int)) {
+                complete = fprintf(out, "Sensor unpack status %d\n", rc) >= 0;
+            } else if (!rc && (!(float_dng || float_int) || !strcmp(decoder, "uncompressed_fp_dng_load_raw()")
                         || !strcmp(decoder, "deflate_dng_load_raw()"))) {
                 fprintf(out, "Sensor %s %u %u\n", decoder, raw->rawdata.sizes.raw_width,
                         raw->rawdata.sizes.raw_height);

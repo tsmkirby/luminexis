@@ -20,6 +20,7 @@ pub enum Decoder {
     PaddedPacked,
     StripedPacked,
     Packed14,
+    HighEfficiency,
 }
 
 impl Decoder {
@@ -32,6 +33,7 @@ impl Decoder {
             Self::PaddedPacked => "nikon_load_padded_packed_raw()",
             Self::StripedPacked => "nikon_load_striped_packed_raw()",
             Self::Packed14 => "nikon_14bit_load_raw()",
+            Self::HighEfficiency => "nikon_he_load_raw()",
         }
     }
 }
@@ -201,12 +203,7 @@ impl<'a> Nikon<'a> {
         } else {
             0
         };
-        if (number(&tags, 262) != Some(32803) && packed14_channels != 3)
-            || (compression == 34713
-                && data
-                    .get(offset..)
-                    .is_some_and(|payload| payload.starts_with(&[0xff, 0x10, 0xff, 0x50])))
-        {
+        if number(&tags, 262) != Some(32803) && packed14_channels != 3 {
             return Err(UnsupportedFormat);
         }
         let decoder = match compression {
@@ -251,6 +248,16 @@ impl<'a> Nikon<'a> {
                     && (width * 3 / 2).next_multiple_of(16) * height == bytes =>
             {
                 Decoder::PaddedPacked
+            }
+            34713
+                if strips.is_none()
+                    && offset != 0
+                    && matches!(normalized, b"Z 9" | b"Z 8" | b"Z f" | b"Z6_3")
+                    && data
+                        .get(offset..)
+                        .is_some_and(|payload| payload.starts_with(&[0xff, 0x10, 0xff, 0x50])) =>
+            {
+                Decoder::HighEfficiency
             }
             34713 if matches!(precision, 12 | 14) => {
                 let curve = nikon_curve(data, order, &root)?.ok_or(UnsupportedFormat)?;
@@ -297,6 +304,7 @@ impl<'a> Nikon<'a> {
         let data = self.data.get(self.offset..).ok_or(InvalidRawImage)?;
         let count = self.width * self.height;
         let pixels = match self.decoder {
+            Decoder::HighEfficiency => return Err(UnsupportedFormat),
             Decoder::Packed => packed(data, self.width, self.height, self.packing)?,
             Decoder::PaddedPacked => padded_packed(data, self.width, self.height)?,
             Decoder::StripedPacked => {

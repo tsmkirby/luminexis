@@ -48,6 +48,33 @@ The TRUE entropy decoder uses a prefix table derived from the source Huffman tre
 
 ## Comparison and determinism
 
+### Integer Bayer DNG processing
+
+- `metadata/tiff.cpp:782–815,1079–1093,1674–1684,1921–1937` selects the CFA and active area. `metadata/identify.cpp:1026–1031,1248–1270,1701–1740` and `utils/open.cpp:898–922,1002–1014` apply model crops, split the greens and align Bayer margins. This path uses the active rectangle for processing. The optional default inset crop is a separate field.
+- `metadata/tiff.cpp:1436–1509,1743–1759` builds a fallback camera matrix from the last matrix and calibration tags in the directory using doubles. `metadata/identify.cpp:1331–1417` prefers a D65 or other daylight calibration when both illuminants and colour matrices belong to the same IFD. The preferred path uses coefficients first rounded to floats. `utils/utils_dcraw.cpp:282–312` computes daylight gains and the camera-to-RGB matrix from the resolved coefficients.
+- `metadata/tiff.cpp:1105–1123,1265–1345` reads repeat dimensions, truncates CFA black values and adds the averaged horizontal and vertical deltas. `utils/utils_dcraw.cpp:183–245` allows masked sensor samples to replace the declared black levels. `utils/utils_libraw.cpp:469–524` folds 1×1 through 2×2 CFA black patterns into channels before subtracting the common black from the white point. `preprocessing/raw2image.cpp:274–306,425–434,555–561` subtracts the channel levels during active-area copy and measures the maximum before scaling. Larger repeat patterns retain their residual for `scale_colors_loop`.
+- `metadata/tiff.cpp:1519–1651` and `metadata/makernotes.cpp:130–148` route camera-authored Pentax and Ricoh private blocks to a note-relative directory. This supplies the Pentax camera ID for the K-r/K-x crop.
+
+### PEF processing
+
+- `metadata/identify.cpp:1701–1817,1948–1949` applies the Pentax model and sensor-size crops. `utils/open.cpp:898–922` aligns the 645D's odd top margin and shifts its CFA by the same row. `metadata/pentax.cpp:413–414` converts black-level tag 0x0200 from RGGB to RGBG channel order. `tables/colordata.cpp:1209–1277,1875–1907` holds the prefix-ordered calibration and the 645D white limit. A missing Samsung GX-1L calibration uses the initial identity transform and unit gains.
+
+### RW2 and RWL processing
+
+- `metadata/tiff.cpp:151–211,452–478` reads the PanasonicRaw CFA and both sensor borders. `metadata/identify.cpp:2912–2943` adds the left and right border coordinates for the active width, grows the height by 12 up to the sensor height, and maps the CFA enumerator. `metadata/normalize_model.cpp:535–550,809–817` maps the Leica aliases for the Panasonic tables.
+- `utils/open.cpp:635–650,1244–1262` selects per-channel Panasonic black and the applicable white limit. C6–C8 use the largest adjusted linearity limit and original black values. RawFormat 4 adds 15 to nonzero RGB levels, while the calibration can supply a default scalar 15. `utils/utils_dcraw.cpp:161–181` repairs zero CFA samples in traversal order before `preprocessing/subtract_black.cpp:24–83` subtracts black and measures the maximum. The repair also runs on the shrunk raw2image layout in half-size mode.
+
+### Olympus Equipment and caller-stride output
+
+- `metadata/exif_gps.cpp:322–325` and `metadata/identify.cpp:2248–2317` resolve the ORF CFA and active dimensions. The maker-note black fields come from `metadata/olympus.cpp:402–405,605–608,691–694` and use RGBG channel order. `tables/colordata.cpp:1057–1058,1089–1090,1156–1157,1184–1190` supplies daylight calibration and the E-10 white limit.
+- `metadata/olympus.cpp:18–95,118–195,649–652` reads the body ID and Equipment IFD lens IDs, serial, focal lengths, apertures, teleconverter and attachment. `metadata/normalize_model.cpp:1486–1498` resolves fixed-lens and unknown-mount fields. In the pinned Olympus object, the three aperture reads call `expf`. The optimized GIMPLE multiplies the bounded exponent by `0.3465735614299774f` first.
+- `postprocessing/mem_image.cpp:193–269` walks the oriented raster with a signed output stride and reverses all active channels for BGR. `utils/curves.cpp:121–142` lowers table-index division to a reciprocal multiply in the pinned object, then converts the table entry to an unsigned short. The four-channel padded-output fixture reaches a white-point boundary where the rounded reciprocal puts the normalized sample just below 1 and the table value wraps to zero.
+- `metadata/tiff.cpp:2251–2267` identifies Nikon HE by its JPEG XS marker after the other Nikon 34713 layouts. The pinned `decoders/decoders_libraw_dcrdefs.cpp:18–23` loader is an unsupported stub. Open succeeds and unpack returns `LIBRAW_FILE_UNSUPPORTED`.
+
+### Kodak headerless colour dumps
+
+- `metadata/identify.cpp:393–398,735–775,3209–3224` maps the full-colour C330 and C603 files by length and selects their 8-bit YCbCr loaders. C330 uses a padded sensor row and, for the larger file, skips 32 sensor-width bytes every 32 rows. C603 reads two luma rows around a shared chroma row. `decoders/kodak_decoders.cpp:255–310` applies the integer green correction and the inverse logarithmic curve from `gamma_curve(0, 3.875, 1, 255)`.
+
 ### Additional dcraw processing and CIFF
 
 - `postprocessing/dcraw_process.cpp:35–125,230–261` crops the unpacked X3F colour3 raster, subtracts the resolved black level, then clears values that are negative when interpreted as a signed short. The X3F camera-space gate uses `no_auto_scale=1` and `output_color=0`. Its three-channel image and 8,192-bin histograms use the X3F-enabled archive.

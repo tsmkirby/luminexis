@@ -100,7 +100,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else if let Ok(nikon) = Nikon::open(&data) {
             let open_seconds = start.elapsed().as_secs_f64();
             let start = Instant::now();
-            let pixels = nikon.unpack_with_workers(workers)?;
+            let pixels = match nikon.unpack_with_workers(workers) {
+                Ok(pixels) => pixels,
+                Err(lx_libraw::Error::UnsupportedFormat) => {
+                    let mut out = BufWriter::new(File::create(&args[3])?);
+                    writeln!(out, "Sensor unpack status -2")?;
+                    out.flush()?;
+                    println!("{open_seconds:.9} {:.9}", start.elapsed().as_secs_f64());
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
             (
                 nikon.decoder.libraw_name(),
                 nikon.width,

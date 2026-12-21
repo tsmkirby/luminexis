@@ -1,3 +1,4 @@
+use lx_libraw::decoders::olympus::EquipmentLens;
 use lx_libraw::decoders::panasonic::PanasonicMakerNotes;
 use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw, pentax::PentaxMakerNotes};
 use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
@@ -9,14 +10,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || (args[1] != "tiff-metadata"
             && args[1] != "ciff-metadata"
             && args[1] != "pentax-metadata"
-            && args[1] != "panasonic-metadata")
+            && args[1] != "panasonic-metadata"
+            && args[1] != "olympus-metadata")
         || args[5] != "0"
     {
         return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata input output workers 0".into(),
+            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata|olympus-metadata input output workers 0".into(),
         );
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "olympus-metadata" {
+        let lens = EquipmentLens::read(&input)?;
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "OLYMPUS metadata 1")?;
+        let mut write = |name, bytes: &[u8]| -> std::io::Result<()> {
+            writeln!(out, "lens.{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)
+        };
+        write("LensID", &lens.id.to_le_bytes())?;
+        write("LensMount", &lens.mount.to_le_bytes())?;
+        write("LensFormat", &lens.format.to_le_bytes())?;
+        write("LensSerial", &lens.serial)?;
+        write("Lens", &lens.name)?;
+        write("MinFocal", &lens.minimum_focal_length.to_le_bytes())?;
+        write("MaxFocal", &lens.maximum_focal_length.to_le_bytes())?;
+        write(
+            "MaxAp4MinFocal",
+            &lens.maximum_aperture_at_minimum_focal_length.to_le_bytes(),
+        )?;
+        write(
+            "MaxAp4MaxFocal",
+            &lens.maximum_aperture_at_maximum_focal_length.to_le_bytes(),
+        )?;
+        write(
+            "MaxAp4CurFocal",
+            &lens.maximum_aperture_at_current_focal_length.to_le_bytes(),
+        )?;
+        write("TeleconverterID", &lens.teleconverter_id.to_le_bytes())?;
+        write("Teleconverter", &lens.teleconverter)?;
+        write("Attachment", &lens.attachment)?;
+        return Ok(out.flush()?);
+    }
     if args[1] == "panasonic-metadata" {
         let note = PanasonicMakerNotes::read(&input)?;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);

@@ -125,12 +125,23 @@ pub fn dcraw_make_mem_image(
         .data
         .try_reserve_exact(raster.size)
         .map_err(|_| Error::InvalidRawImage)?;
-    let mut row = Vec::with_capacity(raster.row_bytes());
-    for y in 0..raster.height {
-        raster.row(y, Endian::Native, &mut row);
-        output.data.extend_from_slice(&row);
-    }
+    output.data.resize(raster.size, 0);
+    raster.copy_memory(&mut output.data, raster.row_bytes() as isize, false)?;
     Ok(output)
+}
+
+/// Apply the export curve and orientation to caller-owned memory. A negative
+/// stride places the first logical row at the highest row offset in `output`.
+/// Row padding is retained, and 16-bit samples use native byte order.
+pub fn copy_mem_image(
+    image: &Image,
+    histogram: &RgbHistogram,
+    options: OutputOptions,
+    output: &mut [u8],
+    stride: isize,
+    bgr: bool,
+) -> Result<(), Error> {
+    Raster::new(image, histogram, options)?.copy_memory(output, stride, bgr)
 }
 
 /// Copy an unpacked thumbnail into the memory result used by LibRaw.
@@ -229,7 +240,7 @@ pub fn dcraw_ppm_tiff_writer(
     };
     let mut row = Vec::with_capacity(raster.row_bytes());
     for y in 0..raster.height {
-        raster.row(y, endian, &mut row);
+        raster.row(y, endian, false, &mut row);
         output.write_all(&row)?;
     }
     Ok(())
@@ -351,7 +362,27 @@ impl<'a> Raster<'a> {
         self.size / self.height
     }
 
-    fn row(&self, y: usize, endian: Endian, bytes: &mut Vec<u8>) {
+    fn copy_memory(&self, output: &mut [u8], stride: isize, bgr: bool) -> Result<(), Error> {
+        let pitch = stride.unsigned_abs();
+        let row_bytes = self.row_bytes();
+        if pitch < row_bytes
+            || (self.height - 1)
+                .checked_mul(pitch)
+                .and_then(|start| start.checked_add(row_bytes))
+                .is_none_or(|length| length > output.len())
+        {
+            return Err(Error::InvalidRawImage);
+        }
+        let mut row = Vec::with_capacity(row_bytes);
+        for y in 0..self.height {
+            let start = if stride < 0 { self.height - 1 - y } else { y } * pitch;
+            self.row(y, Endian::Native, bgr, &mut row);
+            output[start..start + row_bytes].copy_from_slice(&row);
+        }
+        Ok(())
+    }
+
+    fn row(&self, y: usize, endian: Endian, bgr: bool, bytes: &mut Vec<u8>) {
         bytes.clear();
         for x in 0..self.width {
             let (mut row, mut col) = if self.options.flip & 4 == 0 {
@@ -366,7 +397,9 @@ impl<'a> Raster<'a> {
                 col = self.image.width - 1 - col;
             }
             let pixel = self.image.pixels[row * self.image.width + col];
-            for &sample in &pixel[..usize::from(self.options.colors)] {
+            let colors = usize::from(self.options.colors);
+            for index in 0..colors {
+                let sample = pixel[if bgr { colors - 1 - index } else { index }];
                 let value = self.curve[usize::from(sample)];
                 if self.options.bits == 8 {
                     bytes.push((value >> 8) as u8);
@@ -406,9 +439,10 @@ pub(crate) fn gamma_curve(
             offset = transition * (1. / power - 1.);
         }
     }
+    let reciprocal_limit = 1. / f64::from(limit);
     (0..entries)
         .map(|i| {
-            let r = f64::from(i) / f64::from(limit);
+            let r = f64::from(i) * reciprocal_limit;
             if r < 1. {
                 let mapped = if inverse {
                     if r < transition {
@@ -425,7 +459,7 @@ pub(crate) fn gamma_curve(
                 } else {
                     r.ln() * transition + 1.
                 };
-                (65536. * mapped) as u16
+                (65536. * mapped) as i32 as u16
             } else {
                 65535
             }
