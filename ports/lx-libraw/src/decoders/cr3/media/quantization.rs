@@ -12,50 +12,68 @@ pub struct QuantizationStep {
     pub values: Vec<u32>,
 }
 
-struct Bits<'a> {
+pub(in crate::decoders::cr3) struct Bits<'a> {
     bytes: &'a [u8],
-    pending: u32,
+    pending: u64,
     count: u32,
 }
 
 impl Bits<'_> {
     fn fill(&mut self) -> Result<(), Error> {
-        while self.count <= 24 && !self.bytes.is_empty() {
-            self.pending = (self.pending << 8) | u32::from(self.bytes[0]);
-            self.bytes = &self.bytes[1..];
-            self.count += 8;
+        if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
+            self.pending = (self.pending << 32) | u64::from(u32::from_be_bytes(*word));
+            self.bytes = rest;
+            self.count += 32;
+        } else {
+            for &byte in self.bytes {
+                self.pending = (self.pending << 8) | u64::from(byte);
+                self.count += 8;
+            }
+            self.bytes = &[];
         }
         (self.count != 0).then_some(()).ok_or(InvalidCrxMedia)
     }
 
-    fn read(&mut self, bits: u32) -> Result<u32, Error> {
-        self.fill()?;
+    #[inline]
+    pub(in crate::decoders::cr3) fn read(&mut self, bits: u32) -> Result<u32, Error> {
+        if self.count < bits {
+            self.fill()?;
+        }
         if self.count < bits {
             return Err(InvalidCrxMedia);
         }
         self.count -= bits;
-        Ok((self.pending >> self.count) & ((1 << bits) - 1))
+        Ok((self.pending >> self.count) as u32 & ((1 << bits) - 1))
     }
 
-    fn unary(&mut self) -> Result<u32, Error> {
+    #[inline]
+    fn unary(&mut self, escape: u32) -> Result<u32, Error> {
         let mut zeros = 0;
         loop {
-            self.fill()?;
-            let current = self.pending << (32 - self.count);
+            if self.count == 0 {
+                self.fill()?;
+            }
+            let current = self.pending << (64 - self.count);
             let leading = current.leading_zeros();
             if leading < self.count {
                 self.count -= leading + 1;
                 return Ok(zeros + leading);
             }
-            zeros = (zeros + self.count).min(23);
+            zeros = (zeros + self.count).min(escape);
             self.count = 0;
         }
     }
 
-    fn read_qp(&mut self, k: u32) -> Result<u32, Error> {
-        let unary = self.unary()?;
-        if unary >= 23 {
-            self.read(8)
+    #[inline]
+    pub(in crate::decoders::cr3) fn rice(
+        &mut self,
+        k: u32,
+        escape: u32,
+        literal: u32,
+    ) -> Result<u32, Error> {
+        let unary = self.unary(escape)?;
+        if unary >= escape {
+            self.read(literal)
         } else if k == 0 {
             Ok(unary)
         } else {
@@ -64,25 +82,37 @@ impl Bits<'_> {
     }
 }
 
-fn predict_k(k: u32, code: u32) -> u32 {
-    let quotient = code >> k;
-    (k - u32::from(code < ((1 << k) >> 1)) + u32::from(quotient > 2) + u32::from(quotient > 5))
-        .min(7)
+impl<'a> Bits<'a> {
+    pub(in crate::decoders::cr3) fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pending: 0,
+            count: 0,
+        }
+    }
 }
 
-fn prediction(left: i32, top: i32, horizontal: i32, vertical: i32) -> i32 {
-    let sum = left + horizontal;
+#[inline]
+pub(in crate::decoders::cr3) fn predict_k(k: u32, code: u32) -> u32 {
+    let quotient = code >> k;
+    k - u32::from(code < ((1 << k) >> 1)) + u32::from(quotient > 2) + u32::from(quotient > 5)
+}
+
+#[inline]
+pub(in crate::decoders::cr3) fn prediction(
+    left: i32,
+    top: i32,
+    horizontal: i32,
+    vertical: i32,
+) -> i32 {
+    let sum = left.wrapping_add(horizontal);
     let index = (usize::from((vertical < 0) ^ (horizontal < 0)) << 1)
         | usize::from((left < top) ^ (horizontal < 0));
     [sum, sum, left, top][index]
 }
 
 fn decode_qp(bytes: &[u8], width: usize, height: usize) -> Result<Vec<i32>, Error> {
-    let mut stream = Bits {
-        bytes,
-        pending: 0,
-        count: 0,
-    };
+    let mut stream = Bits::new(bytes);
     let mut k = 0;
     let mut table = Vec::new();
     let mut previous = vec![0i32; width + 2];
@@ -101,7 +131,7 @@ fn decode_qp(bytes: &[u8], width: usize, height: usize) -> Result<Vec<i32>, Erro
                     previous[x - 1] - line[x - 1],
                 )
             };
-            let qp = stream.read_qp(k)?;
+            let qp = stream.rice(k, 23, 8)?;
             line[x] = predicted + (-((qp & 1) as i32) ^ (qp >> 1) as i32);
             let k_code = if y > 0 && x < width {
                 horizontal = previous[x + 1] - previous[x];
@@ -109,7 +139,7 @@ fn decode_qp(bytes: &[u8], width: usize, height: usize) -> Result<Vec<i32>, Erro
             } else {
                 qp
             };
-            k = predict_k(k, k_code);
+            k = predict_k(k, k_code).min(7);
             table.push(line[x] + 4);
         }
         line[width + 1] = line[width] + 1;

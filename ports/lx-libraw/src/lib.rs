@@ -1,5 +1,5 @@
-//! Native LibRaw port. The current entry point exposes the CR3 container and
-//! selected CRX media, before LibRaw's identification and pixel decoding.
+//! Native LibRaw port. The CR3 entry point exposes the selected CRX sample
+//! and reconstructs its sensor mosaic.
 
 #![forbid(unsafe_code)]
 
