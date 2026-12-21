@@ -41,6 +41,9 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 - **Rendering characters:** darktable's tone mappers (AgX, Sigmoid, Filmic, Base curve) appear as looks you compare
   side by side, not as parameter sheets.
 - **Your layout:** reorder the editing panels however you like, and they stay that way.
+- **Masks:** local adjustment layers built from brushes, gradients, shapes, colour and tone ranges, and AI selections
+  (subject, sky, background, people, objects, depth), combined with add, subtract and intersect. AI models run on your
+  computer and are downloaded only after you accept their licence.
 - **Sharpening, Lightroom-style:** Amount, Radius, Detail and Masking. Hold Alt while dragging to see what each slider
   affects, on the photo and in the Loupe. Detail blends darktable's sharpening with deconvolution sharpening for fine
   texture.
