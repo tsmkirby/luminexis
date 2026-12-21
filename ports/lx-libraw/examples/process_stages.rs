@@ -1,6 +1,6 @@
 use lx_libraw::output::{
-    dcraw_make_mem_image, dcraw_make_mem_thumb, dcraw_ppm_tiff_writer, ExportMetadata, ImageFile,
-    ImageKind, OutputOptions,
+    copy_mem_image, dcraw_make_mem_image, dcraw_make_mem_thumb, dcraw_ppm_tiff_writer,
+    ExportMetadata, ImageFile, ImageKind, OutputOptions,
 };
 use lx_libraw::processing::{
     aahd_bayer, ahd_bayer, bilinear_bayer, convert_to_rgb, dcb_bayer, dcb_bayer_enhanced,
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut wavelet_levels = None;
     let mut raw_color = false;
     let start = Instant::now();
-    if (53..=72).contains(&test) {
+    if matches!(test, 53..=72 | 83..=85) {
         export_test(test, &output, image)?;
         println!("{:.9}", start.elapsed().as_secs_f64());
         return Ok(());
@@ -271,7 +271,7 @@ fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn st
         flip: ((test - 53) & 7) as u8,
         colors: if test == 61 {
             1
-        } else if test == 62 {
+        } else if matches!(test, 62 | 85) {
             4
         } else {
             3
@@ -311,6 +311,23 @@ fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn st
         }
     }
     let mut out = BufWriter::new(std::fs::File::create(path)?);
+    if (83..=85).contains(&test) {
+        let (width, height) = if options.flip & 4 == 0 {
+            (image.width, image.height)
+        } else {
+            (image.height, image.width)
+        };
+        let pitch = width * usize::from(options.bits / 8) * usize::from(options.colors) + 14;
+        let mut data = vec![0xa5; height * pitch];
+        let stride = if test == 84 {
+            -(pitch as isize)
+        } else {
+            pitch as isize
+        };
+        copy_mem_image(&image, &histogram, options, &mut data, stride, test != 85)?;
+        out.write_all(&data)?;
+        return Ok(out.flush()?);
+    }
     if (61..=64).contains(&test) || test >= 70 {
         let format = if matches!(test, 63 | 64 | 71 | 72) {
             ImageFile::Tiff {

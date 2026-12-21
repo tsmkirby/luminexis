@@ -72,3 +72,11 @@ if __name__ == "__main__":
         ("kodak-rgb-absolute.dcr", color_file(2, ">", absolute=True)),
         ("kodak-ycbcr.dcr", color_file(6, "<")),
     ])
+    write_fixtures(WORK / "part16-kodak-color", [
+        (name, bytes((73 * x + 91) & 255 for x in range(size)))
+        for name, size in (
+            ("c330-color.raw", 2_247_168),
+            ("c330-color-padded.raw", 3_370_752),
+            ("c603-color.raw", 460_800),
+        )
+    ])

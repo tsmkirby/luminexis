@@ -5,6 +5,8 @@
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
+mod process;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Packed,
@@ -31,6 +33,9 @@ pub struct Orf<'a> {
     order: Order,
     packing: usize,
     coding: Coding,
+    data: &'a [u8],
+    root: Vec<TiffTag<'a>>,
+    raw_tags: Vec<TiffTag<'a>>,
 }
 
 #[derive(Default)]
@@ -48,6 +53,173 @@ pub(crate) fn header(data: &[u8]) -> Result<(Order, usize), Error> {
         Some(b"IIRO" | b"MMOR") => TiffDirectory::header_with_magic(data, 0x4f52),
         Some(b"IIRS" | b"MMSR") => TiffDirectory::header_with_magic(data, 0x5352),
         _ => Err(UnsupportedFormat),
+    }
+}
+
+/// Lens fields supplied by the Olympus and OM System Equipment maker-note IFD.
+#[derive(Debug)]
+pub struct EquipmentLens {
+    pub id: u64,
+    pub mount: u16,
+    pub format: u16,
+    pub serial: Vec<u8>,
+    pub name: Vec<u8>,
+    pub minimum_focal_length: f32,
+    pub maximum_focal_length: f32,
+    pub maximum_aperture_at_minimum_focal_length: f32,
+    pub maximum_aperture_at_maximum_focal_length: f32,
+    pub maximum_aperture_at_current_focal_length: f32,
+    pub teleconverter_id: u64,
+    pub teleconverter: Vec<u8>,
+    pub attachment: Vec<u8>,
+}
+
+impl EquipmentLens {
+    pub fn read(data: &[u8]) -> Result<Self, Error> {
+        let (order, first) = header(data)?;
+        let root = TiffDirectory::at(data, order, first)?
+            .0
+            .tags()
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut lens = Self {
+            id: u64::MAX,
+            mount: 0,
+            format: 0,
+            serial: Vec::new(),
+            name: Vec::new(),
+            minimum_focal_length: 0.,
+            maximum_focal_length: 0.,
+            maximum_aperture_at_minimum_focal_length: 0.,
+            maximum_aperture_at_maximum_focal_length: 0.,
+            maximum_aperture_at_current_focal_length: 0.,
+            teleconverter_id: 0,
+            teleconverter: Vec::new(),
+            attachment: Vec::new(),
+        };
+        let mut body = None;
+        if let Some((base, order, maker)) = maker_directory(data, order, &root)? {
+            for field in maker.tags() {
+                let field = field?;
+                match field.id {
+                    0x0207 if body.is_none() => body = lens.read_body(field),
+                    0x2010 => {
+                        for entry in maker_subdirectory(base, order, field)?.tags() {
+                            let entry = entry?;
+                            if entry.id == 0x0100 && body.is_none() {
+                                body = lens.read_body(entry);
+                            } else {
+                                lens.read_field(entry)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((mount, format)) = body {
+            if mount == 43 && format != 0 {
+                lens.format = format;
+            }
+            if lens.mount == 0 {
+                lens.mount = if mount != 43 && lens.id == u64::MAX {
+                    44
+                } else {
+                    mount
+                };
+            }
+        }
+        Ok(lens)
+    }
+
+    fn read_body(&mut self, entry: TiffTag<'_>) -> Option<(u16, u16)> {
+        let bytes = entry.bytes.get(..entry.bytes.len().min(5))?;
+        let id = bytes
+            .split(|byte| *byte == 0 || byte.is_ascii_whitespace())
+            .next()?;
+        if id.is_empty() {
+            return None;
+        }
+        if matches!(id, b"D4040" | b"D4041" | b"K0055") || id.starts_with(b"S0") {
+            let original = matches!(
+                id,
+                b"D4040" | b"D4041" | b"S0023" | b"S0029" | b"S0030" | b"S0033"
+            ) || (b"S0003".as_slice()..=b"S0018".as_slice()).contains(&id);
+            Some((if original { 9 } else { 10 }, 8))
+        } else {
+            self.mount = 43; // LIBRAW_MOUNT_FixedLens
+            let format = match id {
+                b"D4546" | b"D4585" | b"D4586" | b"D4593" | b"D4603" | b"D4605" => 6,
+                b"D4531" | b"D4572" => 7,
+                _ => 0,
+            };
+            Some((43, format))
+        }
+    }
+
+    fn read_field(&mut self, entry: TiffTag<'_>) -> Result<(), Error> {
+        let number = || entry.word(0).map(f32::from).ok_or(InvalidRawImage);
+        let aperture = || {
+            let exponent = number()? / 256.;
+            Ok(if exponent > 64. {
+                0.
+            } else {
+                // The pinned object lowers powf(sqrtf(2), x) to expf(x * logf(sqrtf(2))).
+                (exponent * 0.346_573_56).exp()
+            })
+        };
+        let text = || {
+            let length = entry.bytes.len().min(128).saturating_sub(1);
+            entry.bytes[..length]
+                .split(|&byte| byte == 0)
+                .next()
+                .unwrap_or_default()
+                .to_vec()
+        };
+        match entry.id {
+            0x0201 => {
+                let &[maker, _, model, submodel] =
+                    entry.bytes.first_chunk::<4>().ok_or(InvalidRawImage)?;
+                self.id = u64::from(u32::from_be_bytes([0, maker, model, submodel]));
+                self.format = 8; // LIBRAW_FORMAT_FT
+                self.mount = if !(0x20000..=0x4ffff).contains(&self.id) && self.id & 0x10 != 0 {
+                    10 // LIBRAW_MOUNT_mFT
+                } else {
+                    9 // LIBRAW_MOUNT_FT
+                };
+            }
+            0x0202 if self.serial.is_empty() => self.serial = text(),
+            0x0203 => self.name = text(),
+            0x0205 => self.maximum_aperture_at_minimum_focal_length = aperture()?,
+            0x0206 => self.maximum_aperture_at_maximum_focal_length = aperture()?,
+            0x0207 => self.minimum_focal_length = number()?,
+            0x0208 => {
+                let value = number()?;
+                self.maximum_focal_length = if value > 1000. {
+                    self.minimum_focal_length
+                } else {
+                    value
+                };
+            }
+            0x020a => self.maximum_aperture_at_current_focal_length = aperture()?,
+            0x0301 => {
+                let &[maker, _, model] = entry.bytes.first_chunk::<3>().ok_or(InvalidRawImage)?;
+                self.teleconverter_id = u64::from(u16::from_be_bytes([maker, model]));
+            }
+            0x0303 => {
+                self.teleconverter = text();
+                if self.teleconverter.is_empty() && self.name.contains(&b'+') {
+                    if let Some(label) = [b"MC-20", b"MC-14", b"EC-20", b"EC-14"]
+                        .into_iter()
+                        .find(|label| self.name.windows(label.len()).any(|part| part == *label))
+                    {
+                        self.teleconverter = label.to_vec();
+                    }
+                }
+            }
+            0x0403 => self.attachment = text(),
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -154,6 +326,9 @@ impl<'a> Orf<'a> {
             order,
             packing,
             coding,
+            data,
+            root,
+            raw_tags: raw,
         })
     }
 
@@ -227,55 +402,75 @@ impl<'a> Orf<'a> {
     }
 }
 
+type MakerDirectory<'a> = (&'a [u8], Order, TiffDirectory<'a>);
+
+fn maker_directory<'a>(
+    data: &'a [u8],
+    order: Order,
+    root: &[TiffTag<'_>],
+) -> Result<Option<MakerDirectory<'a>>, Error> {
+    let Some(exif) = tag(root, 34665).and_then(|entry| entry.unsigned(0)) else {
+        return Ok(None);
+    };
+    let directory = TiffDirectory::at(data, order, exif)?.0;
+    for field in directory.tags() {
+        let field = field?;
+        if field.id != 37500 {
+            continue;
+        }
+        let offset = field.offset.ok_or(InvalidRawImage)?;
+        let (base, first, order) =
+            if field.bytes.starts_with(b"OM SYS") || field.bytes.starts_with(b"OLYMPUS\0") {
+                let first = if field.bytes.starts_with(b"OM SYS") {
+                    16
+                } else {
+                    12
+                };
+                let bytes = field
+                    .bytes
+                    .get(first - 4..first - 2)
+                    .ok_or(InvalidRawImage)?;
+                let order = match bytes {
+                    b"II" => Order::Little,
+                    b"MM" => Order::Big,
+                    _ => return Err(InvalidRawImage),
+                };
+                (&data[offset..], first, order)
+            } else if field.bytes.starts_with(b"OLYMP\0") {
+                (data, offset + 8, order)
+            } else {
+                (data, offset, order)
+            };
+        let maker = TiffDirectory::at(base, order, first)?.0;
+        return Ok(Some((base, order, maker)));
+    }
+    Ok(None)
+}
+fn maker_subdirectory<'a>(
+    base: &'a [u8],
+    order: Order,
+    entry: TiffTag<'_>,
+) -> Result<TiffDirectory<'a>, Error> {
+    let offset = if matches!(entry.kind, 4 | 13) {
+        entry.long(0).map(|value| value as usize)
+    } else {
+        entry.offset
+    }
+    .ok_or(InvalidRawImage)?;
+    Ok(TiffDirectory::at(base, order, offset)?.0)
+}
+
 impl Coding {
     fn read(data: &[u8], order: Order, root: &[TiffTag<'_>]) -> Result<Self, Error> {
         let mut result = Self::default();
-        let Some(exif) = tag(root, 34665).and_then(|entry| entry.unsigned(0)) else {
-            return Ok(result);
-        };
-        let directory = TiffDirectory::at(data, order, exif)?.0;
-        for field in directory.tags() {
-            let field = field?;
-            if field.id != 37500 {
-                continue;
-            }
-            let offset = field.offset.ok_or(InvalidRawImage)?;
-            let (base, first, order) =
-                if field.bytes.starts_with(b"OM SYS") || field.bytes.starts_with(b"OLYMPUS\0") {
-                    let first = if field.bytes.starts_with(b"OM SYS") {
-                        16
-                    } else {
-                        12
-                    };
-                    let bytes = field
-                        .bytes
-                        .get(first - 4..first - 2)
-                        .ok_or(InvalidRawImage)?;
-                    let order = match bytes {
-                        b"II" => Order::Little,
-                        b"MM" => Order::Big,
-                        _ => return Err(InvalidRawImage),
-                    };
-                    (&data[offset..], first, order)
-                } else if field.bytes.starts_with(b"OLYMP\0") {
-                    (data, offset + 8, order)
-                } else {
-                    (data, offset, order)
-                };
-            let maker = TiffDirectory::at(base, order, first)?.0;
+        if let Some((base, order, maker)) = maker_directory(data, order, root)? {
             for entry in maker.tags() {
                 let entry = entry?;
                 if entry.id == 0x102c {
                     result.valid_bits = entry.word(0).ok_or(InvalidRawImage)?;
                 }
                 if entry.id == 0x2040 {
-                    let offset = if matches!(entry.kind, 4 | 13) {
-                        entry.long(0).map(|value| value as usize)
-                    } else {
-                        entry.offset
-                    }
-                    .ok_or(InvalidRawImage)?;
-                    for item in TiffDirectory::at(base, order, offset)?.0.tags() {
+                    for item in maker_subdirectory(base, order, entry)?.tags() {
                         let item = item?;
                         match item.id {
                             0x611 => result.valid_bits = item.word(0).ok_or(InvalidRawImage)?,

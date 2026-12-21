@@ -37,6 +37,7 @@ CASES = (
     "dht-phase-one", "dht-phase-two", "dht-hotspots-phase-one", "dht-hotspots-phase-two",
     "aahd-phase-one", "aahd-phase-two", "aahd-hotspots-phase-one", "aahd-hotspots-phase-two",
     "ahd-short-final-tile",
+    "mem-copy-bgr-8-padded", "mem-copy-bgr-16-negative-stride", "mem-copy-rgb-four-channel-padded",
 )
 
 

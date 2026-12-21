@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <vector>
 
 // Call the shipped archive's stages on fully initialized rasters.
 class StageProbe : public LibRaw {
@@ -36,7 +37,7 @@ public:
                     : i % 199 == 0 && test >= 12 ? 0 : value;
                 if (test == 76 || test == 77 || test == 80 || test == 81)
                     imgdata.image[i][c] = i % 199 == 0 ? value : 64 + c * 7 + value % 31;
-                if (((test >= 50 && test <= 52) || test >= 73) &&
+                if (((test >= 50 && test <= 52) || (test >= 73 && test <= 82)) &&
                     c != unsigned(FC(i / s.iwidth, i % s.iwidth)))
                     imgdata.image[i][c] = 0;
                 if (test >= 26 && test <= 28) {
@@ -188,7 +189,7 @@ public:
             break;
         }
         }
-        if (test < 53 || test >= 73)
+        if (test < 53 || (test >= 73 && test <= 82))
             printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
 
@@ -200,7 +201,7 @@ public:
         imgdata.progress_flags = LIBRAW_PROGRESS_FUJI_ROTATE;
         s.pixel_aspect = 1.;
         s.flip = (test - 53) & 7;
-        id.colors = test == 61 ? 1 : test == 62 ? 4 : 3;
+        id.colors = test == 61 ? 1 : test == 62 || test == 85 ? 4 : 3;
         p.output_bps = test % 2 ? 8 : 16;
         p.no_auto_bright = test % 3 == 0;
         p.bright = test % 2 ? 1.f : 0.8f;
@@ -239,6 +240,21 @@ public:
                 metadata.gpsdata[29] = 'N';
                 metadata.gpsdata[30] = 'W';
             }
+        }
+        if (test >= 83 && test <= 85) {
+            int width, height, colors, bits;
+            get_mem_image_format(&width, &height, &colors, &bits);
+            const int pitch = width * colors * (bits / 8) + 14;
+            std::vector<unsigned char> buffer(size_t(height) * pitch, 0xa5);
+            const bool reverse = test == 84;
+            auto *first = buffer.data() + (reverse ? (height - 1) * pitch : 0);
+            if (copy_mem_image(first, reverse ? -pitch : pitch, test != 85))
+                return false;
+            FILE *out = fopen(path, "wb");
+            if (!out)
+                return false;
+            const bool ok = fwrite(buffer.data(), 1, buffer.size(), out) == buffer.size();
+            return !fclose(out) && ok;
         }
         if ((test >= 61 && test <= 64) || test >= 70)
             return dcraw_ppm_tiff_writer(path) == 0;
@@ -305,7 +321,7 @@ int main(int argc, char **argv) {
     StageProbe probe;
     const unsigned test = strtoul(argv[1], nullptr, 10);
     probe.run(test);
-    if (test >= 53 && test <= 72) {
+    if ((test >= 53 && test <= 72) || (test >= 83 && test <= 85)) {
         const auto begin = std::chrono::steady_clock::now();
         const bool ok = probe.export_test(argv[2], test);
         printf("%.9f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
