@@ -40,7 +40,23 @@ P4-91 covers the LibRaw 0.22.0 Release source bundled with darktable 5.6.2, incl
 
 The X3F directory and image dispatch come from `x3f_utils_patched.cpp:346` and `:659`. TRUE uses four parity predictors per channel and 16-byte-aligned plane starts (`:964`, `:1319`). The Quattro split layout places two half-resolution planes into even rows and columns and retains the full third plane. The autofocus correction in `x3f_parse_process.cpp:429` runs before the red/green expansion at `:397`. The `x3f-pixels` projection compares the sensor buffer, cropped four-channel bitmap and default preview bytes without numeric tolerances. Full-dump comparisons against this rebuilt archive at one and eight workers provide the broader metadata reference.
 
+### Native pipeline RAW input
+
+`lx_pipe::raw_input::decode_libraw` builds the CR3 pipeline input from the native unpack snapshot. The test variant of `ports/lx-rawspeed/oracle/dll_dump.c` calls `dt_imageio_open_libraw` directly in the shipped darktable DLL. Both corpus X3Fs return `DT_IMAGEIO_UNSUPPORTED_FORMAT` in that build. Even with X3F enabled, the darktable loader requires `raw_image`, while LibRaw's X3F unpack supplies `color3_image`. The enabled archive remains the positive reference for X3F pixels and speed.
+
+The TRUE entropy decoder uses a prefix table derived from the source Huffman tree. Near the end of a plane, it pads only the lookup key and still requires every bit consumed by the selected symbol and its residual. The legacy Huffman path retains its separate tree decoder.
+
 ## Comparison and determinism
+
+### Classic TIFF and packed integer DNG
+
+- `metadata/tiff.cpp:22,1763` reads the ordered classic TIFF IFD chain and visits SubIFDs in entry order (`:684`). The first IFD offset and each directory's next pointer use the file byte order. CR3's CMT TIFF wrapper still requires the first directory at offset 8.
+- `metadata/tiff.cpp:1836` collects dimension-valid main DNG IFDs with CFA or LinearRaw photometric interpretation. `metadata/identify.cpp:997` assigns the packed integer loader for compression 0 or 1 and dispatches compression 7 to lossless JPEG.
+- `decoders/dng.cpp:138` reads the strip path as a continuous raster from the first strip offset. It resets the entropy reader per row, reads packed bits most significant first and uses TIFF byte order for 16-bit words. `decoders/decoders_libraw_dcrdefs.cpp:25` reads multiple tiles in raster order, with full tile row stride and edge clipping.
+- `decoders/dng.cpp:37` applies the linearization curve on sample copy. `utils/curves.cpp:145` caps the table at 65536 entries and extends the final value. The projection compares sensor dimensions and each unsigned 16-bit sample for the default single-channel CFA path.
+- `decoders/decoders_dcraw.cpp:280,361,447` reads SOF3, DHT, SOS and restart markers, uses DHT table indices in component order, reconstructs each component with the selected predictor and retains reduced-precision samples when SOS specifies a point transform. Category 16 yields −32768 without reading extra bits for DNG version 1.1 or newer. `decoders/dng.cpp:105` copies the interleaved JPEG samples into the single-channel RAW raster, wrapping rows at the tile width or raw width, whichever is reached first.
+- [x] The `dng-sensor` comparison matches both shipped archives at one and eight workers for the ten DNG manifest files, covering six packed CFA strips and four lossless JPEG CFA strip or tile cases.
+- [ ] Qualify the remaining DNG loader variants, metadata, raw2image and preview behavior. Extend the shared TIFF route to the vendor decoder families.
 
 ### CR3 implementation milestones
 

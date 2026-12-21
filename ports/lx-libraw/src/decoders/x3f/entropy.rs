@@ -29,6 +29,73 @@ impl Bits<'_> {
 
 struct Huffman(Vec<Node>);
 
+struct TrueBits<'a> {
+    rest: &'a [u8],
+    value: u64,
+    available: u32,
+}
+
+impl TrueBits<'_> {
+    #[inline]
+    fn fill(&mut self, count: u32) -> Result<(), Error> {
+        if self.available < count {
+            if self.available <= 16 {
+                if let Some((bytes, rest)) = self.rest.split_first_chunk::<2>() {
+                    self.rest = rest;
+                    self.value = (self.value << 16) | u64::from(u16::from_be_bytes(*bytes));
+                    self.available += 16;
+                }
+            }
+            while self.available < count {
+                let (&byte, rest) = self.rest.split_first().ok_or(InvalidX3f)?;
+                self.rest = rest;
+                self.value = (self.value << 8) | u64::from(byte);
+                self.available += 8;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn peek(&self, count: u32) -> u32 {
+        (self.value >> (self.available - count)) as u32 & ((1 << count) - 1)
+    }
+
+    #[inline]
+    fn read(&mut self, count: u32) -> Result<u32, Error> {
+        self.fill(count)?;
+        let value = self.peek(count);
+        self.available -= count;
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TrueCode {
+    length: u32,
+    count: u32,
+}
+
+impl TrueCode {
+    fn table(tree: &Huffman) -> [Self; 256] {
+        std::array::from_fn(|prefix| {
+            let mut node = &tree.0[0];
+            let mut length = 0;
+            while node.branch != [None; 2] {
+                length += 1;
+                let Some(next) = node.branch[(prefix >> (8 - length)) & 1] else {
+                    return Self { length, count: 0 };
+                };
+                node = &tree.0[next];
+            }
+            Self {
+                length,
+                count: node.value as u32,
+            }
+        })
+    }
+}
+
 impl Huffman {
     fn new() -> Self {
         Self(vec![Node::default()])
@@ -199,6 +266,7 @@ pub(super) fn true_image(
         word(input, 8)? as usize,
     ];
     input = &input[12..];
+    let lookup = TrueCode::table(&tree);
     let mut result = allocate(image)?;
     let mut offset = 0;
     for (channel, (columns, rows)) in planes.into_iter().enumerate() {
@@ -217,11 +285,15 @@ pub(super) fn true_image(
             .get(offset..)
             .and_then(|tail| tail.get(..sizes[channel]))
             .ok_or(InvalidX3f)?;
-        let mut bits = Bits { data, position: 0 };
+        let mut bits = TrueBits {
+            rest: data,
+            value: 0,
+            available: 0,
+        };
         let step = if subsampled { 2 } else { 1 };
         decode_plane(
             &mut bits,
-            &tree,
+            &lookup,
             (columns, rows),
             seeds[channel],
             |x, y, value| {
@@ -374,8 +446,8 @@ fn interpolate_sd_af(
 }
 
 fn decode_plane(
-    bits: &mut Bits<'_>,
-    tree: &Huffman,
+    bits: &mut TrueBits<'_>,
+    lookup: &[TrueCode; 256],
     (columns, rows): (usize, usize),
     seed: u16,
     mut store: impl FnMut(usize, usize, u16),
@@ -385,17 +457,21 @@ fn decode_plane(
         let initial = &mut starts[y & 1];
         let mut predictors = *initial;
         for x in 0..columns {
-            let count = tree.read(bits)?.unwrap_or(0);
+            // Zero-pad the lookup alone near EOF. The consumption check still
+            // requires every bit belonging to the selected code.
+            let _ = bits.fill(8);
+            let prefix = if bits.available >= 8 {
+                bits.peek(8)
+            } else {
+                bits.peek(bits.available) << (8 - bits.available)
+            };
+            let TrueCode { length, count } = lookup[prefix as usize];
+            bits.available = bits.available.checked_sub(length).ok_or(InvalidX3f)?;
             let mut value = 0;
             if count != 0 {
-                let first = bits.bit()? as i32;
-                value = first;
-                for _ in 1..count {
-                    value = (value << 1) + bits.bit()? as i32;
-                }
-                if first == 0 {
-                    value -= (1 << count) - 1;
-                }
+                value = bits.read(count)? as i32;
+                let mask = ((1u32 << count) - 1) as i32;
+                value -= ((value >> (count - 1)) - 1) & mask;
             }
             let predictor = &mut predictors[x & 1];
             *predictor = predictor.wrapping_add(value);

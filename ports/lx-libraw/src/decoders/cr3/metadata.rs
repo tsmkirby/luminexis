@@ -10,13 +10,12 @@ mod canon;
 mod color;
 mod import;
 mod tables;
-mod tiff;
+pub use crate::tiff::{TiffDirectory, TiffTag};
 pub use canon::{CanonSettings, LensInfo, Other, ShootingInfo};
 pub use color::{CanonColor, Color};
 pub use import::{
     CanonSensor, Cr3, Identification, InsetCrop, Raw2ImageOptions, Sizes, UnpackedCr3,
 };
-pub use tiff::{TiffDirectory, TiffTag};
 
 const CANON_UUID: &[u8; 16] = b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48";
 const PREVIEW_UUID: &[u8; 16] = b"\xea\xf4\x2b\x5e\x1c\x98\x4b\x88\xb9\xfb\xb7\xdc\x40\x6e\x4d\x16";

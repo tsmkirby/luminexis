@@ -48,6 +48,67 @@ pub fn decode(path: &Path) -> Result<RawInput> {
     RawInput::from_image(&mut decoder.state().image)
 }
 
+/// Decode the LibRaw formats accepted by darktable's RAW input loader.
+/// Sigma X3F has three-channel sensor data and the loader requires a Bayer
+/// buffer. Its native sensor data is available through `lx_libraw::decoders::x3f`.
+pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
+    use lx_libraw::decoders::cr3::Cr3;
+
+    let ext = path.extension().and_then(|ext| ext.to_str());
+    if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("x3f")) {
+        return Err(Error::new(
+            ErrorKind::RawDecoder,
+            "Sigma X3F has no Bayer RAW input",
+        ));
+    }
+    if !ext.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
+        return Err(Error::new(
+            ErrorKind::RawDecoder,
+            "Unsupported LibRaw RAW input",
+        ));
+    }
+
+    let bytes = io::read_file(path)?;
+    let raw = Cr3::open(&bytes, 0)
+        .and_then(|cr3| cr3.unpack(workers))
+        .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
+    let color = raw.color;
+    let bayer = raw.sizes.bayer;
+    if color.cam_mul[0] == 0.0 || color.cam_mul[0].is_nan() || raw.idata.colors != 3 {
+        return Err(Error::new(
+            ErrorKind::RawDecoder,
+            "Unsupported LibRaw Bayer data",
+        ));
+    }
+    let width = u32::from(bayer.raw_width);
+    let height = u32::from(bayer.raw_height);
+    let left = u32::from(bayer.left_margin);
+    let top = u32::from(bayer.top_margin);
+    let filters = raw.idata.filters;
+    let white = if color.linear_max[0] != 0 {
+        color.linear_max[0] as u32
+    } else {
+        color.maximum
+    };
+    Ok(RawInput {
+        pixels: RawPixels::MosaicU16(raw.mosaic.pixels),
+        width,
+        height,
+        crop: [
+            left,
+            top,
+            width - left - u32::from(bayer.width),
+            height - top - u32::from(bayer.height),
+        ],
+        black: color.black as u16,
+        black_separate: color.cblack.map(|black| (color.black + black) as u16),
+        white,
+        filters: filters & !((filters & 0x5555_5555) << 1),
+        xtrans: None,
+        white_balance: color.cam_mul,
+    })
+}
+
 impl RawInput {
     fn from_image(image: &mut RawImage) -> Result<Self> {
         let size = image.uncropped_dimensions();

@@ -3338,6 +3338,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-grade",
  "lx-lensfun",
+ "lx-libraw",
  "lx-op-agx",
  "lx-op-basecurve",
  "lx-op-bilat",
