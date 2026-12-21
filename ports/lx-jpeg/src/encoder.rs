@@ -3,6 +3,7 @@ mod arithmetic;
 mod fdct;
 mod huffman;
 pub(super) mod lossless;
+pub(super) mod transcode;
 mod progressive;
 mod samples;
 
@@ -169,7 +170,7 @@ pub fn encode(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed8(pixels), width, height, input, options)
+    encode_dct(Source::Packed8(pixels), width, height, input, options, false)
 }
 
 /// Encode tightly packed 12-bit samples, each in the range 0 through 4095.
@@ -180,7 +181,51 @@ pub fn encode_12(
     input: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Packed12(pixels), width, height, input, options)
+    encode_dct(Source::Packed12(pixels), width, height, input, options, false)
+}
+
+/// Write the quantization tables and, for Huffman coding, the standard
+/// Huffman tables in a JPEG tables-only stream. The tables match the image
+/// streams from the same options, including any quantization overrides.
+pub fn encode_tables(options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+    let mut output = Stream(vec![0xff, 0xd8]);
+    for (index, table) in configured_quantization_tables(options).iter().enumerate() {
+        if let Some(table) = table {
+            validate_quantization_table(table)?;
+            output.quantization_table(table, index);
+        }
+    }
+    if options.arithmetic.is_none() {
+        for index in 0..4 {
+            huffman::Table::standard(index).write(&mut output, index);
+        }
+    }
+    output.0.extend_from_slice(&[0xff, 0xd9]);
+    Ok(output.0)
+}
+
+/// Compress packed 8-bit samples with the tables from [encode_tables] omitted.
+/// Optimized Huffman tables and arithmetic conditioning are still embedded.
+/// Use the same options for this image and the companion tables-only stream.
+pub fn encode_abbreviated(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    input: ColorSpace,
+    options: &EncodeOptions<'_>,
+) -> Result<Vec<u8>, Error> {
+    encode_dct(Source::Packed8(pixels), width, height, input, options, true)
+}
+
+/// Compress packed 12-bit samples as in [encode_abbreviated].
+pub fn encode_abbreviated_12(
+    pixels: &[u16],
+    width: usize,
+    height: usize,
+    input: ColorSpace,
+    options: &EncodeOptions<'_>,
+) -> Result<Vec<u8>, Error> {
+    encode_dct(Source::Packed12(pixels), width, height, input, options, true)
 }
 
 /// A downsampled component plane supplied to the raw compressor.
@@ -204,7 +249,7 @@ pub fn encode_raw(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw8(planes), width, height, color, options)
+    encode_dct(Source::Raw8(planes), width, height, color, options, false)
 }
 
 /// Encode downsampled 12-bit planes, with the layout of [encode_raw].
@@ -215,7 +260,7 @@ pub fn encode_raw_12(
     color: ColorSpace,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, Error> {
-    encode_dct(Source::Raw12(planes), width, height, color, options)
+    encode_dct(Source::Raw12(planes), width, height, color, options, false)
 }
 
 enum Source<'a> {
@@ -231,6 +276,7 @@ fn encode_dct(
     height: usize,
     input: ColorSpace,
     options: &EncodeOptions<'_>,
+    abbreviated: bool,
 ) -> Result<Vec<u8>, Error> {
     let precision = match pixels {
         Source::Packed8(_) | Source::Raw8(_) => 8,
@@ -322,53 +368,71 @@ fn encode_dct(
             options,
         })?,
     }
-    let columns = if components.len() == 1 {
-        components[0].width
-    } else {
-        width.div_ceil(max_h * 8)
-    };
-    let rows = if components.len() == 1 {
-        components[0].height
-    } else {
-        height.div_ceil(max_v * 8)
-    };
+    write_dct(
+        &components,
+        &quant,
+        FrameParameters {
+            dimensions: [width as u16, height as u16],
+            precision,
+            color: jpeg,
+        },
+        script,
+        options,
+        abbreviated,
+    )
+}
+
+struct FrameParameters {
+    dimensions: [u16; 2],
+    precision: u8,
+    color: ColorSpace,
+}
+
+fn write_dct(
+    components: &[Component],
+    quant: &[Option<QuantizationTable>; 4],
+    FrameParameters { dimensions, precision, color }: FrameParameters,
+    script: &[Scan<'_>],
+    options: &EncodeOptions<'_>,
+    abbreviated: bool,
+) -> Result<Vec<u8>, Error> {
+    let progressive = script[0].start != 0 || script[0].end != 63;
+    let max_h = components.iter().map(|c| c.h).max().unwrap();
+    let max_v = components.iter().map(|c| c.v).max().unwrap();
     let geometry = ScanGeometry {
-        interleaved: [columns, rows],
+        interleaved: [
+            usize::from(dimensions[0]).div_ceil(max_h * 8),
+            usize::from(dimensions[1]).div_ceil(max_v * 8),
+        ],
         restart: options.restart,
     };
-
     let mut output = Stream(Vec::new());
     output.0.extend_from_slice(&[0xff, 0xd8]);
-    output.metadata(jpeg, options);
+    output.metadata(color, options);
     let sof = match (options.arithmetic.is_some(), progressive) {
         (true, true) => 0xca,
         (true, false) => 0xc9,
         (false, true) => 0xc2,
         (false, false) => 0xc0,
     };
-    output.frame(
-        &components,
-        &quant,
-        [width as u16, height as u16],
-        precision,
-        sof,
-    );
+    output.frame(components, quant, dimensions, precision, sof, abbreviated);
     if let Some(conditioning) = options.arithmetic {
-        arithmetic::write(&mut output, &components, geometry, script, conditioning)?;
+        arithmetic::write(&mut output, components, geometry, script, conditioning)?;
     } else if progressive {
-        progressive::write(&mut output, &components, geometry, script, precision)?;
+        progressive::write(&mut output, components, geometry, script, precision)?;
     } else {
         #[cfg(feature = "stage-profile")]
         let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Entropy);
         if precision == 12 {
-            huffman::sequential::<14>(&mut output, &components, geometry, script, true)?;
+            huffman::sequential::<14>(&mut output, components, geometry, script, true, abbreviated)?;
         } else {
             huffman::sequential::<10>(
                 &mut output,
-                &components,
+                components,
                 geometry,
                 script,
                 options.optimize_huffman,
+                abbreviated,
             )?;
         }
     }
@@ -588,7 +652,7 @@ fn components(color: ColorSpace, options: &EncodeOptions<'_>) -> Result<Vec<Comp
 }
 
 fn validate_sequential(script: &[Scan<'_>], components: usize) -> Result<(), Error> {
-    let mut sent = [false; 4];
+    let mut sent = [false; COMPONENT_INDICES.len()];
     for scan in script {
         if (scan.start, scan.end, scan.high, scan.low) != (0, 63, 0, 0)
             || scan.components.is_empty()
@@ -633,6 +697,9 @@ impl ScanGeometry {
 }
 
 fn validate_mcu(components: &[Component], selected: &[usize]) -> Result<(), Error> {
+    if selected.len() > 4 {
+        return Err(error(ErrorKind::TooManyComponents { count: selected.len() as u8, maximum: 4 }));
+    }
     if selected.len() > 1
         && selected
             .iter()
@@ -648,7 +715,7 @@ fn validate_mcu(components: &[Component], selected: &[usize]) -> Result<(), Erro
     Ok(())
 }
 
-const COMPONENT_INDICES: [usize; 4] = [0, 1, 2, 3];
+const COMPONENT_INDICES: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 fn visit_mcu(
     components: &[Component],
@@ -683,16 +750,28 @@ fn visit_mcu(
     Ok(())
 }
 
-fn quantization_tables(
-    options: &EncodeOptions<'_>,
-    components: &[Component],
-) -> Result<[Option<QuantizationTable>; 4], Error> {
+fn configured_quantization_tables(options: &EncodeOptions<'_>) -> [Option<QuantizationTable>; 4] {
     let mut tables = options.quantization_tables;
     for (i, base) in [&LUMA, &CHROMA].into_iter().enumerate() {
         tables[i].get_or_insert_with(|| {
             scale_quantization_table(base, quality_scale(options.quality), options.force_baseline)
         });
     }
+    tables
+}
+
+fn validate_quantization_table(table: &QuantizationTable) -> Result<(), Error> {
+    if table.iter().any(|&q| !(1..=32767).contains(&q)) {
+        return Err(error(ErrorKind::InvalidTable));
+    }
+    Ok(())
+}
+
+fn quantization_tables(
+    options: &EncodeOptions<'_>,
+    components: &[Component],
+) -> Result<[Option<QuantizationTable>; 4], Error> {
+    let tables = configured_quantization_tables(options);
     for component in components {
         let index = component.quant as u8;
         let table = tables
@@ -700,9 +779,7 @@ fn quantization_tables(
             .ok_or_else(|| error(ErrorKind::InvalidQuantizationTableIndex { index }))?
             .as_ref()
             .ok_or_else(|| error(ErrorKind::MissingQuantizationTable { index }))?;
-        if table.iter().any(|&q| !(1..=32767).contains(&q)) {
-            return Err(error(ErrorKind::InvalidTable));
-        }
+        validate_quantization_table(table)?;
     }
     Ok(tables)
 }
@@ -772,6 +849,18 @@ impl Stream {
         }
     }
 
+    fn quantization_table(&mut self, table: &QuantizationTable, index: usize) -> bool {
+        let wide = table.iter().any(|&q| q > 255);
+        let mut data = Vec::with_capacity(129);
+        data.push((u8::from(wide) << 4) | index as u8);
+        for i in ZIGZAG {
+            let bytes = table[i].to_be_bytes();
+            data.extend_from_slice(if wide { &bytes } else { &bytes[1..] });
+        }
+        self.segment(0xdb, &data);
+        wide
+    }
+
     fn frame(
         &mut self,
         components: &[Component],
@@ -779,6 +868,7 @@ impl Stream {
         [width, height]: [u16; 2],
         precision: u8,
         sof: u8,
+        abbreviated: bool,
     ) {
         let mut sent = [false; 4];
         let mut wide = false;
@@ -789,15 +879,12 @@ impl Stream {
             }
             sent[index] = true;
             let table = quant[index].as_ref().unwrap();
-            let is_wide = table.iter().any(|&q| q > 255);
-            wide |= is_wide;
-            let mut data = Vec::with_capacity(129);
-            data.push((u8::from(is_wide) << 4) | index as u8);
-            for i in ZIGZAG {
-                let bytes = table[i].to_be_bytes();
-                data.extend_from_slice(if is_wide { &bytes } else { &bytes[1..] });
-            }
-            self.segment(0xdb, &data);
+            // The table's precision affects SOF even when the DQT is suppressed.
+            wide |= if abbreviated {
+                table.iter().any(|&q| q > 255)
+            } else {
+                self.quantization_table(table, index)
+            };
         }
         self.sof(
             components,

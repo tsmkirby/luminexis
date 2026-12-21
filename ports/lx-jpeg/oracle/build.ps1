@@ -8,6 +8,17 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $out = New-Item -ItemType Directory -Force (Join-Path $root 'target/oracle')
 $tempDir = New-Item -ItemType Directory -Force (Join-Path $out.FullName 'temp')
+$version = '3.2.1'
+$config = (Get-Content "$Source/src/jconfigint.h.in" -Raw).
+    Replace('@BUILD@', '20261026').Replace('@HIDDEN@', '').
+    Replace('@INLINE@', 'inline').Replace('@THREAD_LOCAL@', '__thread').
+    Replace('@CMAKE_PROJECT_NAME@', 'libjpeg-turbo').Replace('@VERSION@', $version).
+    Replace('@SIZE_T@', '8').Replace('@SIMD_ARCHITECTURE@', 'x86_64') -replace
+    '(?m)^#cmakedefine (C_ARITH_CODING_SUPPORTED|D_ARITH_CODING_SUPPORTED|WITH_SIMD) 1', '#define $1 1' -replace
+    '(?m)^#cmakedefine .*', ''
+Set-Content -Path (Join-Path $out.FullName 'jconfigint.h') -Value $config -Encoding ascii
+(Get-Content "$Source/src/jversion.h.in" -Raw).Replace('@COPYRIGHT_YEAR@', '2026') |
+    Set-Content -Path (Join-Path $out.FullName 'jversion.h') -Encoding ascii
 $old = @{}
 foreach ($name in 'TMP', 'TEMP', 'TMPDIR') {
     $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -20,6 +31,11 @@ try {
         "-I$Toolchain/include" "-I$Source/src" "-I$Source/simd" "$Toolchain/lib/libjpeg.dll.a" `
         -o (Join-Path $out.FullName 'jpeg_oracle.exe')
     if ($LASTEXITCODE) { throw "GCC exited with code $LASTEXITCODE" }
+    & "$Toolchain/bin/gcc.exe" -O2 -DUSE_SETMODE "-I$Toolchain/include" "-I$($out.FullName)" `
+        "$Source/src/jpegtran.c" "$Source/src/cdjpeg.c" "$Source/src/rdswitch.c" `
+        "$Source/src/transupp.c" "$Toolchain/lib/libjpeg.dll.a" `
+        -o (Join-Path $out.FullName 'jpegtran_oracle.exe')
+    if ($LASTEXITCODE) { throw "jpegtran GCC exited with code $LASTEXITCODE" }
 } finally {
     $env:Path = $oldPath
     foreach ($name in 'TMP', 'TEMP', 'TMPDIR') {

@@ -113,8 +113,8 @@ pub(super) fn write(
 struct Statistics {
     dc: [[u8; 64]; 2],
     ac: [[u8; 256]; 2],
-    predictors: [i16; 4],
-    context: [usize; 4],
+    predictors: [i16; super::COMPONENT_INDICES.len()],
+    context: [usize; super::COMPONENT_INDICES.len()],
 }
 
 impl Default for Statistics {
@@ -122,8 +122,8 @@ impl Default for Statistics {
         Self {
             dc: [[0; 64]; 2],
             ac: [[0; 256]; 2],
-            predictors: [0; 4],
-            context: [0; 4],
+            predictors: [0; super::COMPONENT_INDICES.len()],
+            context: [0; super::COMPONENT_INDICES.len()],
         }
     }
 }

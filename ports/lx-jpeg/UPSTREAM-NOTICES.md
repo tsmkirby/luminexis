@@ -1,4 +1,4 @@
-﻿# Upstream notices
+# Upstream notices
 
 Translated from libjpeg-turbo 3.2.1 and modified for LUMINEXIS in 2026.
 This software is based in part on the work of the Independent JPEG Group.
@@ -914,6 +914,38 @@ See the accompanying LICENSE.md and README.ijg.
 ```text
 /*
  * jstdhuff.c
+ */
+```
+
+## transupp.c
+
+```text
+/*
+ * transupp.c
+ *
+ * This file was part of the Independent JPEG Group's software:
+ * Copyright (C) 1997-2019, Thomas G. Lane, Guido Vollbeding.
+ * libjpeg-turbo Modifications:
+ * Copyright (C) 2010, 2017, 2021-2022, 2024, 2026, D. R. Commander.
+ * Copyright (C) 2026, Ricardo M. Ferreira.
+ * For conditions of distribution and use, see the accompanying README.ijg
+ * file.
+ */
+```
+
+## jctrans.c
+
+```text
+/*
+ * jctrans.c
+ *
+ * This file was part of the Independent JPEG Group's software:
+ * Copyright (C) 1995-1998, Thomas G. Lane.
+ * Modified 2000-2009 by Guido Vollbeding.
+ * libjpeg-turbo Modifications:
+ * Copyright (C) 2020, 2022, D. R. Commander.
+ * For conditions of distribution and use, see the accompanying README.ijg
+ * file.
  */
 ```
 

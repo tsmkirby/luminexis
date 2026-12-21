@@ -59,6 +59,8 @@ def marker_cases():
     yield "unknown-scan-id", change(scan + 5, b"\x44")
     yield "duplicate-scan-id", change(scan + 7, data[scan + 5:scan + 6])
     yield "missing-huffman", change(scan + 6, b"\x30")
+    yield "missing-ac-huffman", change(scan + 6, b"\x03")
+    yield "out-of-range-ac-huffman", change(scan + 6, b"\x0f")
     yield "nonsequential-parameters", change(scan + 4 + data[scan + 4] * 2 + 2, b"\x3e")
     yield "unknown-jfif-version", change(data.index(b"JFIF\x00") + 5, b"\x03\x04")
     yield "unknown-marker", data[:2] + bytes.fromhex("fff0") + data[2:]

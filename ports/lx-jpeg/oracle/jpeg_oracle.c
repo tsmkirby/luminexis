@@ -392,7 +392,7 @@ static void set_external_palette(j_decompress_ptr cinfo, int colors)
     }
 }
 
-static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan)
+static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int prefix)
 {
     cinfo->dct_method = (J_DCT_METHOD)atoi(args[0]);
     cinfo->do_fancy_upsampling = atoi(args[1]);
@@ -418,7 +418,13 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
     }
     while (!jpeg_start_decompress(cinfo))
         reveal_input_byte(cinfo);
-    if (scan > 0) {
+    if (prefix) {
+        while (cinfo->input_scan_number < scan)
+            if (jpeg_consume_input(cinfo) == JPEG_SUSPENDED)
+                ERREXIT(cinfo, JERR_INPUT_EOF);
+        if (!jpeg_start_output(cinfo, scan))
+            ERREXIT(cinfo, JERR_INPUT_EOF);
+    } else if (scan > 0) {
         int status;
         do {
             status = jpeg_consume_input(cinfo);
@@ -480,14 +486,20 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
     while (cinfo->output_scanline < end_row) {
         if (cinfo->data_precision <= 8) {
             JSAMPROW row8 = (JSAMPROW)row;
-            while (!jpeg_read_scanlines(cinfo, &row8, 1))
+            while (!jpeg_read_scanlines(cinfo, &row8, 1)) {
+                if (prefix)
+                    goto prefix_done;
                 reveal_input_byte(cinfo);
+            }
             fwrite(row8, 1, packed ? 2 * cinfo->output_width : stride, out);
         } else {
             if (cinfo->data_precision <= 12) {
                 J12SAMPROW row12 = (J12SAMPROW)row;
-                while (!jpeg12_read_scanlines(cinfo, &row12, 1))
+                while (!jpeg12_read_scanlines(cinfo, &row12, 1)) {
+                    if (prefix)
+                        goto prefix_done;
                     reveal_input_byte(cinfo);
+                }
             } else {
                 jpeg16_read_scanlines(cinfo, &row, 1);
             }
@@ -501,6 +513,13 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
                     word(out, row[i]);
             }
         }
+    }
+prefix_done:
+    if (prefix) {
+        if (fseek(out, 2, SEEK_SET))
+            ERREXIT(cinfo, JERR_FILE_WRITE);
+        word(out, cinfo->output_scanline);
+        return;
     }
     if (region && cinfo->output_scanline < cinfo->output_height) {
         JDIMENSION remaining = cinfo->output_height - cinfo->output_scanline;
@@ -591,7 +610,7 @@ static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int forc
     jpeg_finish_decompress(cinfo);
 }
 
-static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int raw, int suspending)
+static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int raw, int suspending, size_t prefix)
 {
     /* Objects modified by libjpeg must survive longjmp. */
     static struct jpeg_decompress_struct cinfo;
@@ -604,10 +623,18 @@ static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int t
         return 1;
     }
     jpeg_create_decompress(&cinfo);
-    if (suspending)
+    if (suspending || prefix) {
         start_suspending_source(&cinfo, in);
-    else
+        if (prefix) {
+            struct suspending_source *source = (struct suspending_source *)cinfo.src;
+            if (prefix > (size_t)(source->end - source->pub.next_input_byte))
+                ERREXIT(&cinfo, JERR_INPUT_EOF);
+            source->end = source->pub.next_input_byte + prefix;
+            source->pub.bytes_in_buffer = prefix;
+        }
+    } else {
         jpeg_stdio_src(&cinfo, in);
+    }
     while (jpeg_read_header(&cinfo, TRUE) == JPEG_SUSPENDED)
         reveal_input_byte(&cinfo);
     if (dump_coefficients)
@@ -615,7 +642,7 @@ static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int t
     else if (raw)
         raw_samples(&cinfo, out, args, raw == 12);
     else
-        pixels(&cinfo, out, args, trace, force12, dither, colors, two_pass, external, region, scan);
+        pixels(&cinfo, out, args, trace, force12, dither, colors, two_pass, external, region, scan, prefix != 0);
     jpeg_destroy_decompress(&cinfo);
     return 0;
 }
@@ -759,7 +786,7 @@ static int benchmark(const char *path, unsigned repeats, int profile)
 }
 
 /* Same packed source bytes and options as examples/encode.rs. */
-static int encode_file(char **args, int profile)
+static int encode_file(char **args, int profile, const char *action)
 {
     const int widths[] = {0, 1, 3, 3, 4, 4, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4};
     const unsigned width = atoi(args[2]), height = atoi(args[3]);
@@ -919,7 +946,18 @@ static int encode_file(char **args, int profile)
                         jpeg_color != JCS_YCbCr || input_color != JCS_RGB))
             ERREXIT(&cinfo, JERR_NOTIMPL);
         cinfo.raw_data_in = raw;
-        jpeg_start_compress(&cinfo, TRUE);
+        if (strcmp(action, "encode")) {
+            jpeg_write_tables(&cinfo);
+            if (!strcmp(action, "tables")) {
+                jpeg_destroy_compress(&cinfo);
+                break;
+            }
+            free(encoded);
+            encoded = NULL;
+            length = 0;
+            jpeg_mem_dest(&cinfo, &encoded, &length);
+        }
+        jpeg_start_compress(&cinfo, !strcmp(action, "encode"));
         if (profile)
             install_encode_profile(&cinfo, repeat == 0);
         if (icc_size) {
@@ -988,8 +1026,9 @@ static int encode_file(char **args, int profile)
 int main(int argc, char **argv)
 {
     const int profile = getenv("LX_JPEG_PROFILE") != NULL;
-    if (argc == 18 && !strcmp(argv[1], "encode"))
-        return encode_file(argv + 2, profile);
+    if (argc == 18 && (!strcmp(argv[1], "encode") || !strcmp(argv[1], "tables") ||
+                       !strcmp(argv[1], "abbreviated")))
+        return encode_file(argv + 2, profile, argv[1]);
     if (argc == 4 && !strcmp(argv[1], "bench"))
         return benchmark(argv[2], strtoul(argv[3], NULL, 10), profile);
     int coeff = argc == 4 && !strcmp(argv[1], "coeff");
@@ -1000,7 +1039,8 @@ int main(int argc, char **argv)
     char **region = (argc == 14 || argc == 15) && !strcmp(argv[1], "region")
                     ? argv + 10 : NULL;
     int suspending = argc == 11 && !strcmp(argv[1], "buffered-stream");
-    int scan = argc == 11 && (!strcmp(argv[1], "buffered") || suspending) ? atoi(argv[10]) : 0;
+    size_t prefix = argc == 12 && !strcmp(argv[1], "buffered-prefix") ? strtoul(argv[11], NULL, 10) : 0;
+    int scan = (argc == 11 && (!strcmp(argv[1], "buffered") || suspending)) || prefix ? atoi(argv[10]) : 0;
     int dither = (pix || region || scan != 0) && argc >= 10 ? atoi(argv[9]) : -1;
     int colors = pix && argc >= 11 ? atoi(argv[10]) : 0;
     int external = pix && argc == 12 && !strcmp(argv[11], "external");
@@ -1022,6 +1062,7 @@ int main(int argc, char **argv)
                 "region INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER "
                 "X WIDTH SKIP|- ROWS [SIGNED_COLORS]\n"
                 "buffered|buffered-stream INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER SIGNED_SCAN\n"
+                "buffered-prefix INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER SIGNED_SCAN BYTES\n"
                 "raw|raw12 INPUT OUTPUT DCT SCALE_NUM SCALE_DENOM\n"
                 "gen OUTPUT WIDTH HEIGHT IN_COLOR JPEG_COLOR PRECISION PREDICTOR "
                 "POINT_TRANSFORM QUALITY SAMPLING RESTART PROGRESSIVE ARITH OPTIMIZE DCT\n");
@@ -1040,7 +1081,7 @@ int main(int argc, char **argv)
             fclose(in);
         return 2;
     }
-    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12, dither, colors, two_pass, external, region, scan, raw, suspending);
+    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12, dither, colors, two_pass, external, region, scan, raw, suspending, prefix);
     int failed = ferror(out);
     if (fclose(out) || failed)
         result = 2;

@@ -32,6 +32,18 @@ An APP1 payload includes the caller's identifier, such as `Exif\0\0` for EXIF, f
 - `encode_lossless` takes packed `u8` or `u16` samples, a precision from 2 to 16 bits, a predictor from 1 to 7, and a point transform. It uses the input layout to select the stored color space and applies the metadata and restart fields of `EncodeOptions`. Restart intervals must span whole sample rows.
 - On x86-64, the encoder uses AVX2 for 8-bit ISLOW and reciprocal quantization, with an SSE2 fallback. Complete h2v1 and h2v2 blocks use AVX2 downsampling when available. Sequential Huffman uses the SSE2 AC shuffle, signed amplitude preparation and zero mask from the upstream x86-64 kernel. Packed RGB-to-YCbCr uses AVX2 when available, with an SSSE3 fallback. Its IFAST and FLOAT transforms match the pinned DLL's dispatched arithmetic. The encoder holds complete input planes and coefficient planes. Benchmarks and current parity limits are in [P4-88-result.md](../tasks/P4-88-result.md).
 
+- `encode_tables` writes a tables-only JPEG stream. `encode_abbreviated` and `encode_abbreviated_12` write packed DCT images that use those external quantization and standard Huffman tables. Use the same options for both streams and load the tables first in the receiving decoder. Image-specific optimized Huffman tables and arithmetic conditioning stay in the image stream.
+
+## Coefficient-domain transforms
+
+`transform(jpeg, &TransformOptions)` implements jpegtran's rotate, flip, transpose, transverse, crop, and grayscale operations. It transcodes quantized DCT blocks and supports 8- and 12-bit DCT input. Transposing also transposes the quantization tables. Set `perfect` to reject a transform that cannot move whole iMCUs and `trim` to discard the affected partial edge iMCUs.
+
+`CropSpec` parses jpegtran geometry in destination coordinates. For example, `"25fx19-5+3".parse()?` keeps the requested width after aligning the origin, measures the horizontal offset from the right edge, and measures the vertical offset from the top. Crop extension supports neutral fill, horizontal edge-DC fill (`f`), and horizontal reflection (`r`). Grayscale preserves the source luminance coefficients and requires either grayscale input or YCbCr with full-resolution luminance.
+
+The default output is sequential Huffman with COM copying. `MarkerCopy` controls APP and COM selection. Automatic JFIF and Adobe markers follow the output color space, with duplicate suppression and the same first-saved-EXIF dimension update as jpegtran. An optional replacement ICC profile is written after copied markers. `TransformOptions` also selects progressive scripts, optimized Huffman, arithmetic conditioning, and restart intervals.
+
+The transform oracle is the pinned upstream `jpegtran.c` driver and `transupp.c`, compiled with `cdjpeg.c` and `rdswitch.c` against the UCRT64 JPEG 8 import library. The driver loads the staged copy of the shipped `libjpeg-8.dll`. The DLL supplies decoding and coefficient compression. The upstream driver supplies the transformations and marker copy helpers. `oracle/transform.py` compares whole files and checks diagnostic classes for rejected options.
+
 ## Encoder source map
 
 - `jcparam.c`, `jcmaster.c`, and `jcmarker.c` define defaults, scripts, scan geometry and marker order. `jccolor.c`, `jcprepct.c`, `jcsample.c`, and `jccoefct.c` define color conversion, row padding, downsampling and dummy blocks.
@@ -51,7 +63,8 @@ An APP1 payload includes the caller's identifier, such as `Exif\0\0` for EXIF, f
 - `ScanlineDecoder` writes complete rows into caller-owned storage, supports horizontal crop rounded to an iMCU boundary, and advances the output cursor for vertical skip. It entropy-decodes the slice up front and reconstructs the required DCT columns. Two-pass output builds the palette at startup, then serves indexed scanlines. Cropping uses the DLL's saved-row behavior. Two-pass requests reject vertical skips.
 - `BufferedDecoder` advances a complete input slice scan by scan and renders the loaded state with optional progressive block smoothing, either as a full image or through `start_scanlines`. `decode_raw` returns the visible downsampled DCT samples of each component, with the applied sampling factors and transform size.
 
-- `StreamingDecoder` accepts compressed chunks and reports suspension, completed scans, or EOI. It retains the stream up to the caller-supplied byte limit. Call `finish_input` only at source EOF to enable truncation recovery. Completed scans can be rendered or opened as independent scanline readers during a later suspension. Input is currently buffered to scan boundaries.
+- `StreamingDecoder::new` accepts compressed chunks and reports suspension, completed scans, or EOI. It retains the stream up to the caller-supplied byte limit and decodes at scan boundaries. Completed scans can be rendered or opened as independent scanline readers during a later suspension. Call `finish_input` at source EOF to enable truncation recovery.
+- `StreamingDecoder::with_mcu_suspension` can advance a Huffman DCT scan while it arrives. `render_available` returns the prefix of the current raster whose coefficients and context rows are ready. The image height is the number of rows returned, starting from row zero on each call. The active scan can suspend before any output and waits for the full scan for a two-pass palette. Arithmetic and predictive lossless scans still decode at scan boundaries. Use the existing complete-scan render or scanline methods at `ScanCompleted`.
 - `ErrorKind::jpeg_code` and `WarningKind::jpeg_code` expose known message codes for the pinned JPEG 8 ABI. The diagnostic oracle compares numeric codes alongside message classes and parameters.
 
 

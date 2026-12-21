@@ -1,14 +1,18 @@
 // Derived from libjpeg-turbo 3.2.1 jdinput.c, jdcoefct.c, jdmarker.c,
 // jdhuff.c and jdphuff.c. See LICENSE.md and README.ijg.
 
+use std::{collections::BTreeMap, ops::Range};
+
 use crate::huffman::{Bits, Table};
 use crate::marker::{Input, StreamProgress, ZIGZAG};
 use crate::{
-    Block, CoefficientImage, CoefficientPlane, ErrorKind, QuantizationTable, Result, ScanStatus,
+    Block, CoefficientImage, CoefficientPlane, ErrorKind, JfifHeader, Marker, QuantizationTable,
+    Result, ScanStatus,
     WarningKind,
 };
 
 mod arithmetic;
+mod incremental;
 pub(crate) mod lossless;
 pub(crate) mod probability;
 pub(crate) mod smoothing;
@@ -38,12 +42,21 @@ struct Frame {
     arithmetic: bool,
     smoothing: Option<smoothing::Smoothing>,
     progression: Vec<[i8; 64]>,
+    transcode_padding: Option<PaddingBlocks>,
 }
 
+#[derive(Clone, Copy)]
 struct ScanComponent {
     index: usize,
     dc: usize,
     ac: usize,
+}
+
+struct PreparedComponent<'a> {
+    selector: ScanComponent,
+    sampling: [usize; 2],
+    tables: [Option<&'a Table>; 2],
+    predictor: i16,
 }
 
 struct Scan {
@@ -77,6 +90,46 @@ pub(crate) fn decode_stream(
     Ok(state.finish())
 }
 
+pub(crate) type PaddingBlocks = BTreeMap<(usize, usize, usize), Block>;
+
+pub(crate) struct TranscodeSource<'a> {
+    pub(crate) image: CoefficientImage,
+    pub(crate) quantization_ids: Vec<usize>,
+    pub(crate) quantization: Tables<QuantizationTable>,
+    pub(crate) markers: Vec<Marker<'a>>,
+    pub(crate) jfif: JfifHeader,
+    pub(crate) padding: PaddingBlocks,
+}
+
+pub(crate) fn read_transcode_source(
+    data: &[u8],
+    max_blocks: usize,
+    keep_padding: bool,
+) -> Result<TranscodeSource<'_>> {
+    let mut input = Input::new(data)?;
+    let mut state = DecodeState {
+        marker_ranges: Some(Vec::new()),
+        keep_padding,
+        ..DecodeState::default()
+    };
+    while state.advance(&mut input, max_blocks, None)? {}
+    let frame = state.frame.expect("EOI requires a decoded scan");
+    let markers = state
+        .marker_ranges
+        .unwrap()
+        .into_iter()
+        .map(|(code, range)| Marker { code, payload: &data[range] })
+        .collect();
+    Ok(TranscodeSource {
+        image: frame.image,
+        quantization_ids: frame.quantization_ids,
+        quantization: state.tables.quantization,
+        markers,
+        jfif: state.jfif,
+        padding: frame.transcode_padding.unwrap_or_default(),
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct DecodeState {
     frame: Option<Frame>,
@@ -87,6 +140,11 @@ pub(crate) struct DecodeState {
     adobe_transform: Option<u8>,
     complete: bool,
     track_smoothing: bool,
+    marker_ranges: Option<Vec<(u8, Range<usize>)>>,
+    keep_padding: bool,
+    jfif: JfifHeader,
+    suspend_mcus: bool,
+    active_scan: Option<incremental::ActiveScan>,
 }
 
 impl DecodeState {
@@ -95,6 +153,23 @@ impl DecodeState {
             track_smoothing: true,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_mcu_suspension() -> Self {
+        Self {
+            suspend_mcus: true,
+            ..Self::buffered()
+        }
+    }
+
+    pub(crate) fn in_progress(&self) -> bool {
+        self.active_scan.is_some()
+    }
+
+    pub(crate) fn partial_image(&self) -> Option<(&CoefficientImage, usize, bool)> {
+        let scan = self.active_scan.as_ref()?;
+        let frame = self.frame.as_ref()?;
+        Some((&frame.image, scan.imcu_rows(), scan.is_dc()))
     }
 
     pub(crate) fn smoothing(&self) -> Option<&smoothing::Smoothing> {
@@ -124,6 +199,9 @@ impl DecodeState {
         if self.complete {
             return Ok(ScanStatus::Complete);
         }
+        if self.active_scan.is_some() {
+            return self.advance_mcus(input, finished);
+        }
         loop {
             let marker = if let Some(marker) = progress.as_mut().and_then(|p| p.marker.take()) {
                 marker
@@ -138,7 +216,10 @@ impl DecodeState {
                     0xc4 | 0xcc | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => true,
                     _ => false,
                 };
-                if !finished && has_payload && !progress.has_payload(input, marker) {
+                let wait_for_entropy = !self.suspend_mcus
+                    || self.lossless.is_some()
+                    || self.frame.as_ref().is_none_or(|frame| frame.arithmetic);
+                if !finished && has_payload && !progress.has_payload(input, marker, wait_for_entropy) {
                     progress.marker = Some(marker);
                     return Ok(ScanStatus::Suspended);
                 }
@@ -148,6 +229,9 @@ impl DecodeState {
                     let mut frame = Frame::read(input, marker, max_blocks)?;
                     if self.track_smoothing && frame.image.progressive {
                         frame.smoothing = Some(smoothing::Smoothing::new(&frame.image, input)?);
+                    }
+                    if self.keep_padding {
+                        frame.transcode_padding = Some(BTreeMap::new());
                     }
                     self.frame = Some(frame);
                 }
@@ -208,6 +292,11 @@ impl DecodeState {
                             self.restart_interval,
                         )?;
                         frame.scans += 1;
+                    } else if self.suspend_mcus && !frame.arithmetic {
+                        self.active_scan = Some(incremental::ActiveScan::new(
+                            input, frame, &self.tables, scan,
+                        )?);
+                        return self.advance_mcus(input, finished);
                     } else {
                         frame.read_scan(input, &scan, &self.tables, self.restart_interval)?;
                     }
@@ -224,10 +313,22 @@ impl DecodeState {
                     self.complete = true;
                     return Ok(ScanStatus::Complete);
                 }
-                0xe0 => {
+                0xe0..=0xef | 0xfe => {
                     let bytes = input.segment()?;
-                    if bytes.len() >= 14 && bytes.starts_with(b"JFIF\0") {
+                    if let Some(ranges) = &mut self.marker_ranges {
+                        let end = input.cursor.offset;
+                        ranges.push((marker, end - bytes.len()..end));
+                    }
+                    if marker == 0xe0 && bytes.len() >= 14 && bytes.starts_with(b"JFIF\0") {
                         self.saw_jfif = true;
+                        self.jfif = JfifHeader {
+                            version: if bytes[5] == 1 { [1, bytes[6]] } else { [1, 1] },
+                            density_unit: bytes[7],
+                            density: [
+                                u16::from_be_bytes([bytes[8], bytes[9]]),
+                                u16::from_be_bytes([bytes[10], bytes[11]]),
+                            ],
+                        };
                         if bytes[5] != 1 {
                             input.warn(WarningKind::UnknownJfifRevision {
                                 major: bytes[5],
@@ -235,20 +336,26 @@ impl DecodeState {
                             });
                         }
                     }
-                }
-                0xee => {
-                    let bytes = input.segment()?;
-                    if bytes.len() >= 12 && bytes.starts_with(b"Adobe") {
+                    if marker == 0xee && bytes.len() >= 12 && bytes.starts_with(b"Adobe") {
                         self.adobe_transform = Some(bytes[11]);
                     }
-                }
-                0xe1..=0xed | 0xef | 0xfe => {
-                    input.segment()?;
                 }
                 0xd8 => return Err(input.error(ErrorKind::DuplicateSoi)),
                 0x01 | 0xd0..=0xd7 => {}
                 _ => return Err(input.error(ErrorKind::UnknownMarker { marker })),
             }
+        }
+    }
+
+    fn advance_mcus(&mut self, input: &mut Input<'_>, finished: bool) -> Result<ScanStatus> {
+        let scan = self.active_scan.as_mut().expect("active scan");
+        let frame = self.frame.as_mut().expect("active scan has a frame");
+        if scan.advance(input, frame, &self.tables, self.restart_interval, finished)? {
+            self.active_scan = None;
+            frame.scans += 1;
+            Ok(ScanStatus::ScanCompleted(frame.scans))
+        } else {
+            Ok(ScanStatus::Suspended)
         }
     }
 
@@ -465,6 +572,7 @@ impl Frame {
             single_scan_expected: false,
             arithmetic: matches!(marker, 0xc9 | 0xca),
             smoothing: None,
+            transcode_padding: None,
             progression: if progressive {
                 vec![[-1; 64]; usize::from(count)]
             } else {
@@ -473,13 +581,12 @@ impl Frame {
         })
     }
 
-    fn read_scan(
+    fn prepare_scan<'a>(
         &mut self,
         input: &mut Input<'_>,
         scan: &Scan,
-        tables: &CodingTables,
-        restart_interval: usize,
-    ) -> Result<()> {
+        tables: &'a CodingTables,
+    ) -> Result<(Vec<PreparedComponent<'a>>, [usize; 2])> {
         let progressive = self.image.progressive;
         if progressive {
             for component in &scan.components {
@@ -509,8 +616,7 @@ impl Frame {
             input.warn(WarningKind::NonSequentialScan);
         }
         let mut scan_components = Vec::with_capacity(scan.components.len());
-        let mut blocks_per_mcu = 0;
-        for component in &scan.components {
+        for &component in &scan.components {
             let plane = &mut self.image.components[component.index];
             if plane.quantization.is_none() {
                 let index = self.quantization_ids[component.index];
@@ -525,37 +631,17 @@ impl Frame {
                         })?,
                 );
             }
-            let dc_table =
-                if !self.arithmetic && (!progressive || scan.start == 0 && scan.high == 0) {
-                    Some(huffman_table(input, &tables.dc, component.dc)?)
-                } else {
-                    None
-                };
-            let ac_table = if !self.arithmetic && (!progressive || scan.start != 0) {
-                Some(
-                    tables.ac[component.ac]
-                        .as_ref()
-                        .ok_or_else(|| input.error(ErrorKind::MissingTable))?,
-                )
-            } else {
-                None
-            };
-            let (h, v) = if scan.components.len() == 1 {
-                (1, 1)
-            } else {
-                (
-                    usize::from(plane.horizontal_sampling),
-                    usize::from(plane.vertical_sampling),
-                )
-            };
-            blocks_per_mcu += h * v;
-            scan_components.push((component, h, v, dc_table, ac_table, 0i16));
+            scan_components.push(self.prepare_component(input, scan, tables, component)?);
         }
+        let blocks_per_mcu: usize = scan_components
+            .iter()
+            .map(|component| component.sampling[0] * component.sampling[1])
+            .sum();
         if blocks_per_mcu > 10 {
             return Err(input.error(ErrorKind::InterleavedMcuTooLarge));
         }
         let (columns, rows) = if scan_components.len() == 1 {
-            let plane = &self.image.components[scan_components[0].0.index];
+            let plane = &self.image.components[scan_components[0].selector.index];
             (plane.blocks_wide, plane.blocks_high)
         } else {
             (
@@ -564,6 +650,58 @@ impl Frame {
             )
         };
 
+        Ok((scan_components, [columns, rows]))
+    }
+
+    fn scan_components<'a>(
+        &self,
+        input: &Input<'_>,
+        scan: &Scan,
+        tables: &'a CodingTables,
+    ) -> Result<Vec<PreparedComponent<'a>>> {
+        scan.components
+            .iter()
+            .map(|&component| self.prepare_component(input, scan, tables, component))
+            .collect()
+    }
+
+    fn prepare_component<'a>(
+        &self,
+        input: &Input<'_>,
+        scan: &Scan,
+        tables: &'a CodingTables,
+        selector: ScanComponent,
+    ) -> Result<PreparedComponent<'a>> {
+        let plane = &self.image.components[selector.index];
+        let dc = if !self.arithmetic
+            && (!self.image.progressive || scan.start == 0 && scan.high == 0)
+        {
+            Some(huffman_table(input, &tables.dc, selector.dc)?)
+        } else {
+            None
+        };
+        let ac = if !self.arithmetic && (!self.image.progressive || scan.start != 0) {
+            Some(huffman_table(input, &tables.ac, selector.ac)?)
+        } else {
+            None
+        };
+        let sampling = if scan.components.len() == 1 {
+            [1, 1]
+        } else {
+            [usize::from(plane.horizontal_sampling), usize::from(plane.vertical_sampling)]
+        };
+        Ok(PreparedComponent { selector, sampling, tables: [dc, ac], predictor: 0 })
+    }
+
+    fn read_scan(
+        &mut self,
+        input: &mut Input<'_>,
+        scan: &Scan,
+        tables: &CodingTables,
+        restart_interval: usize,
+    ) -> Result<()> {
+        let (mut scan_components, [columns, rows]) = self.prepare_scan(input, scan, tables)?;
+        let progressive = self.image.progressive;
         let mut entropy = if self.arithmetic {
             Entropy::Arithmetic(Box::new(arithmetic::Arithmetic::new(
                 input,
@@ -590,14 +728,16 @@ impl Frame {
                     restarts = (restarts + 1) & 7;
                     eob_run = 0;
                     for component in &mut scan_components {
-                        component.5 = 0;
+                        component.predictor = 0;
                     }
                 }
                 if matches!(&entropy, Entropy::Huffman(bits) if bits.insufficient_data()) {
                     continue;
                 }
-                for &mut (component, h, v, dc, ac, ref mut predictor) in &mut scan_components {
-                    let plane = &mut self.image.components[component.index];
+                for component in &mut scan_components {
+                    let [h, v] = component.sampling;
+                    let ci = component.selector.index;
+                    let plane = &mut self.image.components[ci];
                     for by in my * v..(my + 1) * v {
                         for bx in mx * h..(mx + 1) * h {
                             let visible = bx < plane.blocks_wide && by < plane.blocks_high;
@@ -606,10 +746,12 @@ impl Frame {
                             } else {
                                 self.smoothing
                                     .as_mut()
-                                    .map(|state| state.components[component.index].padding(bx, by))
+                                    .map(|state| state.components[ci].padding(bx, by))
                             };
                             let block = if visible {
                                 &mut plane.blocks[by * plane.blocks_wide + bx]
+                            } else if let Some(padding) = &mut self.transcode_padding {
+                                padding.entry((ci, bx, by)).or_insert([0; 64])
                             } else {
                                 dummy.fill(0);
                                 dummy[0] = padding.as_deref().copied().unwrap_or(0);
@@ -617,44 +759,12 @@ impl Frame {
                             };
                             match &mut entropy {
                                 Entropy::Arithmetic(arithmetic) => {
-                                    arithmetic.block(block, component, scan, progressive)?;
+                                    arithmetic.block(block, &component.selector, scan, progressive)?;
                                 }
                                 Entropy::Huffman(bits) => {
-                                    if !progressive {
-                                        // Visible blocks begin zeroed. Clear them only
-                                        // when a later sequential scan can revisit them.
-                                        if self.scans != 0 {
-                                            block.fill(0);
-                                        }
-                                        bits.dc_first(block, dc.unwrap(), predictor, 0)?;
-                                        bits.ac_sequential(block, ac.unwrap())?;
-                                    } else if scan.start == 0 {
-                                        if let Some(table) = dc {
-                                            bits.dc_first(block, table, predictor, scan.low)?;
-                                        } else {
-                                            bits.dc_refine(block, scan.low)?;
-                                        }
-                                    } else {
-                                        let band = &ZIGZAG[scan.start..=scan.end];
-                                        if scan.high == 0 {
-                                            bits.ac_first(
-                                                block,
-                                                ac.unwrap(),
-                                                band,
-                                                scan.low,
-                                                true,
-                                                &mut eob_run,
-                                            )?;
-                                        } else {
-                                            bits.ac_refine(
-                                                block,
-                                                ac.unwrap(),
-                                                band,
-                                                scan.low,
-                                                &mut eob_run,
-                                            )?;
-                                        }
-                                    }
+                                    component.decode_block(
+                                        bits, block, scan, progressive, self.scans != 0, &mut eob_run,
+                                    )?;
                                 }
                             }
                             if let Some(saved) = padding {
@@ -673,6 +783,41 @@ impl Frame {
         }
         self.scans += 1;
         Ok(())
+    }
+}
+
+impl PreparedComponent<'_> {
+    fn decode_block(
+        &mut self,
+        bits: &mut Bits<'_, '_>,
+        block: &mut Block,
+        scan: &Scan,
+        progressive: bool,
+        clear_sequential: bool,
+        eob_run: &mut u16,
+    ) -> Result<()> {
+        let [dc, ac] = self.tables;
+        if !progressive {
+            // First-scan visible blocks start zeroed.
+            if clear_sequential {
+                block.fill(0);
+            }
+            bits.dc_first(block, dc.unwrap(), &mut self.predictor, 0)?;
+            bits.ac_sequential(block, ac.unwrap())
+        } else if scan.start == 0 {
+            if let Some(table) = dc {
+                bits.dc_first(block, table, &mut self.predictor, scan.low)
+            } else {
+                bits.dc_refine(block, scan.low)
+            }
+        } else {
+            let band = &ZIGZAG[scan.start..=scan.end];
+            if scan.high == 0 {
+                bits.ac_first(block, ac.unwrap(), band, scan.low, true, eob_run)
+            } else {
+                bits.ac_refine(block, ac.unwrap(), band, scan.low, eob_run)
+            }
+        }
     }
 }
 

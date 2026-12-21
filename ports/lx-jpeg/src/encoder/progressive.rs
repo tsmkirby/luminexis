@@ -37,11 +37,18 @@ pub(super) fn script(color: ColorSpace, count: usize) -> Vec<Scan<'static>> {
             ac(0, 1, 63, 1, 0),
         ]
     } else {
-        let mut script = vec![dc(0, 1)];
+        let dc_scans = |high, low| {
+            if count <= 4 {
+                vec![dc(high, low)]
+            } else {
+                (0..count).map(|ci| ac(ci, 0, 0, high, low)).collect()
+            }
+        };
+        let mut script = dc_scans(0, 1);
         for (start, end, high, low) in [(1, 5, 0, 2), (6, 63, 0, 2), (1, 63, 2, 1)] {
             script.extend((0..count).map(|ci| ac(ci, start, end, high, low)));
         }
-        script.push(dc(1, 0));
+        script.extend(dc_scans(1, 0));
         script.extend((0..count).map(|ci| ac(ci, 1, 63, 1, 0)));
         script
     }
@@ -49,7 +56,7 @@ pub(super) fn script(color: ColorSpace, count: usize) -> Vec<Scan<'static>> {
 
 pub(super) fn validate(script: &[Scan<'_>], components: usize, precision: u8) -> Result<(), Error> {
     let max_approximation = if precision == 12 { 13 } else { 10 };
-    let mut positions = [[None; 64]; 4];
+    let mut positions = [[None; 64]; COMPONENT_INDICES.len()];
     for &Scan {
         components: selected,
         start,
@@ -208,7 +215,7 @@ fn events(
         run: 0,
         correction: Vec::new(),
     };
-    let mut predictors = [0i16; 4];
+    let mut predictors = [0i16; COMPONENT_INDICES.len()];
     let mut remaining = interval;
     let mut number = 0;
     for y in 0..rows {
@@ -218,7 +225,7 @@ fn events(
                 emit(Event::Restart(number))?;
                 number = (number + 1) & 7;
                 remaining = interval;
-                predictors = [0; 4];
+                predictors.fill(0);
             }
             remaining = remaining.saturating_sub(1);
             if scan.start != 0 {

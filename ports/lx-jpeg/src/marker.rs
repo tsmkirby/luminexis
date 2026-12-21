@@ -14,6 +14,7 @@ pub(crate) const ZIGZAG: [usize; 64] = [
 pub(crate) struct Input<'a> {
     data: &'a [u8],
     pub(crate) cursor: Cursor,
+    pub(crate) suspend_entropy: bool,
 }
 
 pub(crate) struct Cursor {
@@ -26,9 +27,19 @@ pub(crate) struct Cursor {
     marker_search: Option<MarkerSearch>,
 }
 
+#[derive(Clone, Copy)]
 struct MarkerSearch {
     start: usize,
     after_ff: bool,
+}
+
+pub(crate) struct EntropyCheckpoint {
+    offset: usize,
+    pending_marker: Option<u8>,
+    discarded_bytes: usize,
+    eof_reported: bool,
+    marker_search: Option<MarkerSearch>,
+    warnings: usize,
 }
 
 #[derive(Default)]
@@ -51,6 +62,7 @@ impl<'a> Input<'a> {
         }
         Ok(Self {
             data,
+            suspend_entropy: false,
             cursor: Cursor {
                 offset: 2,
                 warnings: Vec::new(),
@@ -64,7 +76,27 @@ impl<'a> Input<'a> {
     }
 
     pub(crate) fn resume(data: &'a [u8], cursor: Cursor) -> Self {
-        Self { data, cursor }
+        Self { data, cursor, suspend_entropy: false }
+    }
+
+    pub(crate) fn entropy_checkpoint(&self) -> EntropyCheckpoint {
+        EntropyCheckpoint {
+            offset: self.cursor.offset,
+            pending_marker: self.cursor.pending_marker,
+            discarded_bytes: self.cursor.discarded_bytes,
+            eof_reported: self.cursor.eof_reported,
+            marker_search: self.cursor.marker_search,
+            warnings: self.cursor.warnings.len(),
+        }
+    }
+
+    pub(crate) fn restore_entropy(&mut self, checkpoint: EntropyCheckpoint) {
+        self.cursor.offset = checkpoint.offset;
+        self.cursor.pending_marker = checkpoint.pending_marker;
+        self.cursor.discarded_bytes = checkpoint.discarded_bytes;
+        self.cursor.eof_reported = checkpoint.eof_reported;
+        self.cursor.marker_search = checkpoint.marker_search;
+        self.cursor.warnings.truncate(checkpoint.warnings);
     }
 
     pub(crate) fn error(&self, kind: ErrorKind) -> Error {
@@ -127,6 +159,9 @@ impl<'a> Input<'a> {
             return Ok(None);
         }
         if self.cursor.offset == self.data.len() {
+            if self.suspend_entropy {
+                return Err(self.error(ErrorKind::Truncated));
+            }
             self.cursor.pending_marker = Some(self.eof_marker());
             return Ok(None);
         }
@@ -142,7 +177,8 @@ impl<'a> Input<'a> {
     }
 
     pub(crate) fn marker(&mut self) -> Result<u8> {
-        Ok(self.read_marker(true)?.expect("EOF supplies an EOI marker"))
+        self.read_marker(!self.suspend_entropy)?
+            .ok_or_else(|| self.error(ErrorKind::Truncated))
     }
 
     pub(crate) fn read_marker(&mut self, finished: bool) -> Result<Option<u8>> {
@@ -215,6 +251,9 @@ impl<'a> Input<'a> {
     fn after_ff_or_eoi(&mut self) -> Result<u8> {
         loop {
             if self.cursor.offset == self.data.len() {
+                if self.suspend_entropy {
+                    return Err(self.error(ErrorKind::Truncated));
+                }
                 return Ok(self.eof_marker());
             }
             let byte = self.byte()?;
@@ -249,7 +288,7 @@ impl<'a> Input<'a> {
 impl StreamProgress {
     // The entropy engines use synthetic EOI when a slice ends. Wait for a
     // real scan boundary before running them on a source that can still grow.
-    pub(crate) fn has_payload(&mut self, input: &Input<'_>, marker: u8) -> bool {
+    pub(crate) fn has_payload(&mut self, input: &Input<'_>, marker: u8, wait_for_entropy: bool) -> bool {
         let offset = input.cursor.offset;
         let Some(length) = input.data[offset..].first_chunk::<2>() else {
             return false;
@@ -262,7 +301,7 @@ impl StreamProgress {
         if end > input.data.len() {
             return false;
         }
-        if marker != 0xda {
+        if marker != 0xda || !wait_for_entropy {
             return true;
         }
 
