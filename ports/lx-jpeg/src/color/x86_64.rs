@@ -1,0 +1,79 @@
+use std::arch::x86_64::*;
+
+// Three stores of eight words each consume the RGB triples of eight pixels.
+const fn channel_mask(store: usize, channel: usize) -> [i8; 16] {
+    let mut mask = [-1; 16];
+    let mut i = 0;
+    while i < 8 {
+        let word = store * 8 + i;
+        if word % 3 == channel {
+            let lane = (word / 3 * 2) as i8;
+            mask[2 * i] = lane;
+            mask[2 * i + 1] = lane + 1;
+        }
+        i += 1;
+    }
+    mask
+}
+
+const MASKS: [[[i8; 16]; 3]; 3] = [
+    [channel_mask(0, 0), channel_mask(0, 1), channel_mask(0, 2)],
+    [channel_mask(1, 0), channel_mask(1, 1), channel_mask(1, 2)],
+    [channel_mask(2, 0), channel_mask(2, 1), channel_mask(2, 2)],
+];
+
+#[target_feature(enable = "ssse3")]
+pub(super) unsafe fn rgb_row(input: &[&[u16]], output: &mut [u16], bgr: bool) -> usize {
+    let count = (output.len() / 3)
+        .min(input[0].len())
+        .min(input[1].len())
+        .min(input[2].len());
+    let end = count / 8 * 8;
+    // SAFETY: Every input load is within eight samples and every store is
+    // within the corresponding 24-word output group. SSSE3 is enabled above.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let center = _mm_set1_epi16(128);
+        let max = _mm_set1_epi16(255);
+        let round = _mm_set1_epi32(32768);
+        let green_factors = _mm_set1_epi32(i32::from(-22554i16 as u16) | (18734 << 16));
+        let limit = |x| _mm_min_epi16(_mm_max_epi16(x, zero), max);
+        let masks = MASKS.map(|store| store.map(|mask| _mm_loadu_si128(mask.as_ptr().cast())));
+        for x in (0..end).step_by(8) {
+            let y = _mm_loadu_si128(input[0].as_ptr().add(x).cast());
+            let cb = _mm_sub_epi16(_mm_loadu_si128(input[1].as_ptr().add(x).cast()), center);
+            let cr = _mm_sub_epi16(_mm_loadu_si128(input[2].as_ptr().add(x).cast()), center);
+            // Split the coefficients into integer and fractional parts. The
+            // fractional single-products round via the signed high half.
+            let frac = |value, factor| {
+                let doubled = _mm_slli_epi16::<1>(value);
+                let high = _mm_mulhi_epi16(doubled, _mm_set1_epi16(factor));
+                _mm_srai_epi16::<1>(_mm_add_epi16(high, _mm_set1_epi16(1)))
+            };
+            let green = |terms| {
+                _mm_srai_epi32::<16>(_mm_add_epi32(_mm_madd_epi16(terms, green_factors), round))
+            };
+            let g_delta = _mm_sub_epi16(
+                _mm_packs_epi32(
+                    green(_mm_unpacklo_epi16(cb, cr)),
+                    green(_mm_unpackhi_epi16(cb, cr)),
+                ),
+                cr,
+            );
+            let r_delta = _mm_add_epi16(cr, frac(cr, 26345));
+            let b_delta = _mm_add_epi16(_mm_slli_epi16::<1>(cb), frac(cb, -14942));
+            let r = limit(_mm_add_epi16(y, r_delta));
+            let g = limit(_mm_add_epi16(y, g_delta));
+            let b = limit(_mm_add_epi16(y, b_delta));
+            let (first, last) = if bgr { (b, r) } else { (r, b) };
+            for (store, [a, b, c]) in masks.into_iter().enumerate() {
+                let words = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(first, a), _mm_shuffle_epi8(g, b)),
+                    _mm_shuffle_epi8(last, c),
+                );
+                _mm_storeu_si128(output.as_mut_ptr().add(3 * x + 8 * store).cast(), words);
+            }
+        }
+    }
+    end
+}

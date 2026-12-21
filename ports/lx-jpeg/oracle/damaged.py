@@ -1,6 +1,7 @@
 """Measure diagnostic coverage on deterministic damaged JPEG inputs."""
 from collections import Counter
 import random
+import re
 
 from compare import ORACLE, PIXELS, WORK, fixture, invoke
 
@@ -36,6 +37,40 @@ def classify(result):
     return "clean", diagnostic
 
 
+def oracle_diagnostic(line):
+    _, _, message = line.split(" ", 2)
+    names = {
+        "Empty input file": "EmptyInput",
+        "Premature end of JPEG file": "PrematureEndOfFile",
+        "Corrupt JPEG data: premature end of data segment": "PrematureEntropyMarker",
+        "Corrupt JPEG data: bad Huffman code": "InvalidHuffmanCode",
+        "Corrupt JPEG data: bad arithmetic code": "InvalidArithmeticCode",
+        "Bogus Huffman table definition": "InvalidHuffmanTable",
+    }
+    if message in names:
+        return (names[message],)
+    if message.startswith("Not a JPEG file"):
+        return ("MissingSoi",)
+    patterns = {
+        r"Unsupported marker type 0x([0-9a-f]+)": ("UnknownMarker", (16,)),
+        r"Corrupt JPEG data: found marker 0x([0-9a-f]+) instead of RST(\d+)": ("RestartResync", (16, 10)),
+        r"Corrupt JPEG data: (\d+) extraneous bytes before marker 0x([0-9a-f]+)": ("ExtraneousBytes", (10, 16)),
+    }
+    for pattern, (name, bases) in patterns.items():
+        match = re.fullmatch(pattern, message)
+        if match is not None:
+            return (name, *(int(value, base) for value, base in zip(match.groups(), bases)))
+    return (message,)
+
+
+def rust_diagnostic(line):
+    if line.startswith("warning "):
+        message = line.removeprefix("warning ").rsplit(" at byte ", 1)[0]
+    else:
+        message = line.split("kind: ", 1)[1].rsplit(", offset: ", 1)[0]
+    return (message.split(" ", 1)[0], *(int(n) for n in re.findall(r": (\d+)", message)))
+
+
 def main():
     counts = Counter()
     input_file = WORK / "damaged.jpg"
@@ -48,9 +83,11 @@ def main():
         c_status, c_diag = classify(c)
         rust_status, rust_diag = classify(rust)
         counts[c_status, rust_status] += 1
-        if c_status == rust_status == "clean":
-            counts["clean_pixel_match", reference.read_bytes() == decoded.read_bytes()] += 1
-        if c_status != rust_status and not name.startswith("entropy-flip"):
+        if c_status == rust_status and c_status != "fatal":
+            counts[f"{c_status}_pixel_match", reference.read_bytes() == decoded.read_bytes()] += 1
+        diagnostics_match = list(map(oracle_diagnostic, c_diag)) == list(map(rust_diagnostic, rust_diag))
+        counts["diagnostics_match", diagnostics_match] += 1
+        if not diagnostics_match or c_status != rust_status:
             print(f"{name}: DLL {c_status} {c_diag}; Rust {rust_status} {rust_diag}")
     for result, count in sorted(counts.items()):
         print(f"{result}: {count}")

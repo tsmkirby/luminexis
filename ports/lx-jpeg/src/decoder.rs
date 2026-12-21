@@ -1,13 +1,16 @@
 // Derived from libjpeg-turbo 3.2.1 jdinput.c, jdcoefct.c, jdmarker.c,
 // jdhuff.c and jdphuff.c. See LICENSE.md and README.ijg.
 
-use crate::huffman::{Bits, Table, SEQUENTIAL_AC};
+use crate::huffman::{Bits, Table};
 use crate::marker::{Input, ZIGZAG};
-use crate::{Block, CoefficientImage, CoefficientPlane, ErrorKind, QuantizationTable, Result};
+use crate::{
+    Block, CoefficientImage, CoefficientPlane, ErrorKind, QuantizationTable, Result, WarningKind,
+};
 
 mod arithmetic;
 mod lossless;
 mod probability;
+pub(crate) mod smoothing;
 
 #[derive(Default)]
 struct CodingTables {
@@ -31,6 +34,8 @@ struct Frame {
     max_v: usize,
     scans: usize,
     arithmetic: bool,
+    smoothing: Option<smoothing::Smoothing>,
+    progression: Vec<[i8; 64]>,
 }
 
 struct ScanComponent {
@@ -65,89 +70,168 @@ pub(crate) fn decode_stream(
     max_blocks: usize,
     max_samples: Option<usize>,
 ) -> Result<Decoded> {
-    let mut frame: Option<Frame> = None;
-    let mut lossless = None;
-    let mut tables = CodingTables::default();
-    let mut restart_interval = 0;
-    let mut saw_jfif = false;
-    let mut adobe_transform = None;
-    loop {
-        let marker = if input.at_eof() && frame.as_ref().is_some_and(|frame| frame.scans != 0) {
-            input.warnings.push(crate::Warning {
-                kind: crate::WarningKind::PrematureEndOfFile,
-                offset: input.offset,
-            });
-            0xd9
-        } else {
-            input.marker()?
-        };
-        match marker {
-            0xc0..=0xc2 | 0xc9 | 0xca if frame.is_none() => {
-                frame = Some(Frame::read(input, marker, max_blocks)?);
-            }
-            0xc3 if frame.is_none() => {
-                let limit =
-                    max_samples.ok_or_else(|| input.error(ErrorKind::UnsupportedProcess))?;
-                let header = Frame::read(input, marker, max_blocks)?;
-                lossless = Some(lossless::Lossless::new(input, &header, limit)?);
-                frame = Some(header);
-            }
-            0xc5..=0xc7 | 0xcb | 0xcd..=0xcf => {
-                return Err(input.error(ErrorKind::UnsupportedProcess));
-            }
-            0xc4 => read_huffman(input, &mut tables.dc, &mut tables.ac)?,
-            0xdb => read_quantization(input, &mut tables.quantization)?,
-            0xcc => tables.conditioning.read(input)?,
-            0xdd => {
-                let bytes = input.segment()?;
-                let value = bytes
-                    .try_into()
-                    .map_err(|_| input.error(ErrorKind::InvalidMarker))?;
-                restart_interval = usize::from(u16::from_be_bytes(value));
-            }
-            0xda => {
-                let frame = frame
-                    .as_mut()
-                    .ok_or_else(|| input.error(ErrorKind::InvalidScan))?;
-                if frame.scans == 0 {
-                    frame.image.saw_jfif = saw_jfif;
-                    frame.image.adobe_transform = adobe_transform;
-                }
-                let scan = Scan::read(input, frame)?;
-                if let Some(lossless) = &mut lossless {
-                    lossless.read_scan(input, frame, &scan, &tables.dc, restart_interval)?;
-                    frame.scans += 1;
-                } else {
-                    frame.read_scan(input, &scan, &tables, restart_interval)?;
-                }
-            }
-            0xd9 => {
-                let frame = frame
-                    .filter(|frame| frame.scans > 0)
-                    .ok_or_else(|| input.error(ErrorKind::InvalidScan))?;
-                return Ok(if let Some(lossless) = lossless {
-                    let planes = lossless.finish(&frame);
-                    Decoded::Lossless(frame.image, planes)
-                } else {
-                    Decoded::Dct(frame.image)
-                });
-            }
-            0xe0 => {
-                let bytes = input.segment()?;
-                saw_jfif |= bytes.len() >= 14 && bytes.starts_with(b"JFIF\0");
-            }
-            0xee => {
-                let bytes = input.segment()?;
-                if bytes.len() >= 12 && bytes.starts_with(b"Adobe") {
-                    adobe_transform = Some(bytes[11]);
-                }
-            }
-            0xe1..=0xed | 0xef | 0xfe => {
-                input.segment()?;
-            }
-            0x01 => {}
-            _ => return Err(input.error(ErrorKind::InvalidMarker)),
+    let mut state = DecodeState::default();
+    while state.advance(input, max_blocks, max_samples)? {}
+    Ok(state.finish())
+}
+
+#[derive(Default)]
+pub(crate) struct DecodeState {
+    frame: Option<Frame>,
+    lossless: Option<lossless::Lossless>,
+    tables: CodingTables,
+    restart_interval: usize,
+    saw_jfif: bool,
+    adobe_transform: Option<u8>,
+    complete: bool,
+    track_smoothing: bool,
+}
+
+impl DecodeState {
+    pub(crate) fn buffered() -> Self {
+        Self {
+            track_smoothing: true,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn smoothing(&self) -> Option<&smoothing::Smoothing> {
+        self.frame.as_ref()?.smoothing.as_ref()
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        input: &mut Input<'_>,
+        max_blocks: usize,
+        max_samples: Option<usize>,
+    ) -> Result<bool> {
+        if self.complete {
+            return Ok(false);
+        }
+        loop {
+            let marker = input.marker()?;
+            match marker {
+                0xc0..=0xc2 | 0xc9 | 0xca if self.frame.is_none() => {
+                    let mut frame = Frame::read(input, marker, max_blocks)?;
+                    if self.track_smoothing && frame.image.progressive {
+                        frame.smoothing = Some(smoothing::Smoothing::new(&frame.image, input)?);
+                    }
+                    self.frame = Some(frame);
+                }
+                0xc3 if self.frame.is_none() => {
+                    let limit =
+                        max_samples.ok_or_else(|| input.error(ErrorKind::UnsupportedProcess))?;
+                    let header = Frame::read(input, marker, max_blocks)?;
+                    self.lossless = Some(lossless::Lossless::new(input, &header, limit)?);
+                    self.frame = Some(header);
+                }
+                0xc5..=0xc7 | 0xcb | 0xcd..=0xcf => {
+                    return Err(input.error(ErrorKind::UnsupportedProcess));
+                }
+                0xc4 => read_huffman(input, &mut self.tables.dc, &mut self.tables.ac)?,
+                0xdb => read_quantization(input, &mut self.tables.quantization)?,
+                0xcc => self.tables.conditioning.read(input)?,
+                0xdd => {
+                    let bytes = input.segment()?;
+                    let value = bytes
+                        .try_into()
+                        .map_err(|_| input.error(ErrorKind::InvalidMarker))?;
+                    self.restart_interval = usize::from(u16::from_be_bytes(value));
+                }
+                0xda => {
+                    let frame = self
+                        .frame
+                        .as_mut()
+                        .ok_or_else(|| input.error(ErrorKind::InvalidScan))?;
+                    if frame.scans == 0 {
+                        frame.image.saw_jfif = self.saw_jfif;
+                        frame.image.adobe_transform = self.adobe_transform;
+                        if let Some(transform) = self.adobe_transform {
+                            let unknown = match frame.image.components.len() {
+                                3 => !self.saw_jfif && transform > 1,
+                                4 => transform != 0 && transform != 2,
+                                _ => false,
+                            };
+                            if unknown {
+                                input.warn(WarningKind::UnknownAdobeTransform { transform });
+                            }
+                        }
+                    }
+                    let scan = Scan::read(input, frame)?;
+                    if let Some(lossless) = &mut self.lossless {
+                        lossless.read_scan(
+                            input,
+                            frame,
+                            &scan,
+                            &self.tables.dc,
+                            self.restart_interval,
+                        )?;
+                        frame.scans += 1;
+                    } else {
+                        frame.read_scan(input, &scan, &self.tables, self.restart_interval)?;
+                    }
+                    return Ok(true);
+                }
+                0xd9 => {
+                    if self.frame.as_ref().is_none_or(|frame| frame.scans == 0) {
+                        return Err(input.error(ErrorKind::InvalidScan));
+                    }
+                    self.complete = true;
+                    return Ok(false);
+                }
+                0xe0 => {
+                    let bytes = input.segment()?;
+                    if bytes.len() >= 14 && bytes.starts_with(b"JFIF\0") {
+                        self.saw_jfif = true;
+                        if bytes[5] != 1 {
+                            input.warn(WarningKind::UnknownJfifRevision {
+                                major: bytes[5],
+                                minor: bytes[6],
+                            });
+                        }
+                    }
+                }
+                0xee => {
+                    let bytes = input.segment()?;
+                    if bytes.len() >= 12 && bytes.starts_with(b"Adobe") {
+                        self.adobe_transform = Some(bytes[11]);
+                    }
+                }
+                0xe1..=0xed | 0xef | 0xfe => {
+                    input.segment()?;
+                }
+                0x01 | 0xd0..=0xd7 => {}
+                _ => return Err(input.error(ErrorKind::UnknownMarker { marker })),
+            }
+        }
+    }
+
+    fn finish(self) -> Decoded {
+        let frame = self.frame.expect("EOI requires a decoded scan");
+        if let Some(lossless) = self.lossless {
+            let planes = lossless.finish(&frame);
+            Decoded::Lossless(frame.image, planes)
+        } else {
+            Decoded::Dct(frame.image)
+        }
+    }
+
+    pub(crate) fn current_image(&self) -> Option<&CoefficientImage> {
+        self.frame
+            .as_ref()
+            .filter(|frame| frame.scans != 0)
+            .map(|frame| &frame.image)
+    }
+
+    pub(crate) fn lossless_planes(&self) -> Option<Vec<crate::upsample::Plane>> {
+        let frame = self.frame.as_ref()?;
+        self.lossless
+            .as_ref()
+            .map(|lossless| lossless.clone().finish(frame))
+    }
+
+    pub(crate) fn scans(&self) -> usize {
+        self.frame.as_ref().map_or(0, |frame| frame.scans)
     }
 }
 
@@ -182,26 +266,42 @@ fn read_huffman(
     dc: &mut Tables<Table>,
     ac: &mut Tables<Table>,
 ) -> Result<()> {
-    let mut bytes = input.segment()?;
-    while !bytes.is_empty() {
-        let header = bytes
-            .get(..17)
-            .ok_or_else(|| input.error(ErrorKind::InvalidTable))?;
-        let slot = match header[0] {
-            id @ 0..=3 => &mut dc[usize::from(id)],
-            id @ 16..=19 => &mut ac[usize::from(id - 16)],
-            _ => return Err(input.error(ErrorKind::InvalidTable)),
+    let length = u16::from_be_bytes([input.dht_byte()?, input.dht_byte()?]);
+    let mut remaining = usize::from(
+        length
+            .checked_sub(2)
+            .ok_or_else(|| input.error(ErrorKind::InvalidMarker))?,
+    );
+    while remaining > 16 {
+        let index = input.dht_byte()?;
+        let mut counts = [0; 16];
+        for count in &mut counts {
+            *count = input.dht_byte()?;
+        }
+        remaining -= 17;
+        let count: usize = counts.iter().map(|&count| usize::from(count)).sum();
+        if count > 256 || count > remaining {
+            return Err(input.error(ErrorKind::InvalidHuffmanTable));
+        }
+        let mut symbols = [0; 256];
+        for symbol in &mut symbols[..count] {
+            *symbol = input.dht_byte()?;
+        }
+        remaining -= count;
+        let slot = match index {
+            0..=3 => &mut dc[usize::from(index)],
+            16..=19 => &mut ac[usize::from(index - 16)],
+            _ => return Err(input.error(ErrorKind::InvalidHuffmanTableIndex { index })),
         };
-        let count: usize = header[1..].iter().map(|&count| usize::from(count)).sum();
-        let symbols = bytes
-            .get(17..17 + count)
-            .ok_or_else(|| input.error(ErrorKind::InvalidTable))?;
         *slot = Some(
-            Table::new(&header[1..], symbols)
-                .ok_or_else(|| input.error(ErrorKind::InvalidTable))?,
+            Table::new(&counts, &symbols[..count], index >= 16)
+                .ok_or_else(|| input.error(ErrorKind::InvalidHuffmanTable))?,
         );
-        bytes = &bytes[17 + count..];
     }
+    if remaining != 0 {
+        return Err(input.error(ErrorKind::InvalidMarker));
+    }
+
     Ok(())
 }
 
@@ -300,6 +400,12 @@ impl Frame {
             max_v,
             scans: 0,
             arithmetic: matches!(marker, 0xc9 | 0xca),
+            smoothing: None,
+            progression: if progressive {
+                vec![[-1; 64]; usize::from(count)]
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -311,6 +417,33 @@ impl Frame {
         restart_interval: usize,
     ) -> Result<()> {
         let progressive = self.image.progressive;
+        if progressive {
+            for component in &scan.components {
+                let known = &mut self.progression[component.index];
+                if scan.start != 0 && known[0] < 0 {
+                    input.warn(WarningKind::InvalidProgression {
+                        component: component.index,
+                        coefficient: 0,
+                    });
+                }
+                for (coefficient, previous) in known
+                    .iter_mut()
+                    .enumerate()
+                    .take(scan.end + 1)
+                    .skip(scan.start)
+                {
+                    if scan.high as i8 != (*previous).max(0) {
+                        input.warn(WarningKind::InvalidProgression {
+                            component: component.index,
+                            coefficient,
+                        });
+                    }
+                    *previous = scan.low as i8;
+                }
+            }
+        } else if scan.start != 0 || scan.end != 63 || scan.high != 0 || scan.low != 0 {
+            input.warn(WarningKind::NonSequentialScan);
+        }
         let mut scan_components = Vec::with_capacity(scan.components.len());
         let mut blocks_per_mcu = 0;
         for component in &scan.components {
@@ -370,7 +503,11 @@ impl Frame {
                 &tables.conditioning,
             )))
         } else {
-            Entropy::Huffman(Bits::new(input))
+            let mut bits = Bits::new(input);
+            if !progressive && restart_interval == 0 {
+                bits.enable_fast_ac();
+            }
+            Entropy::Huffman(bits)
         };
         let mut restarts = 0;
         let mut eob_run = 0;
@@ -389,60 +526,68 @@ impl Frame {
                         component.5 = 0;
                     }
                 }
+                if matches!(&entropy, Entropy::Huffman(bits) if bits.insufficient_data()) {
+                    continue;
+                }
                 for &mut (component, h, v, dc, ac, ref mut predictor) in &mut scan_components {
                     let plane = &mut self.image.components[component.index];
                     for by in my * v..(my + 1) * v {
                         for bx in mx * h..(mx + 1) * h {
-                            let block = if bx < plane.blocks_wide && by < plane.blocks_high {
+                            let visible = bx < plane.blocks_wide && by < plane.blocks_high;
+                            let padding = if visible {
+                                None
+                            } else {
+                                self.smoothing
+                                    .as_mut()
+                                    .map(|state| state.components[component.index].padding(bx, by))
+                            };
+                            let block = if visible {
                                 &mut plane.blocks[by * plane.blocks_wide + bx]
                             } else {
                                 dummy.fill(0);
+                                dummy[0] = padding.as_deref().copied().unwrap_or(0);
                                 &mut dummy
                             };
-                            let bits = match &mut entropy {
-                                Entropy::Huffman(bits) => bits,
+                            match &mut entropy {
                                 Entropy::Arithmetic(arithmetic) => {
                                     arithmetic.block(block, component, scan, progressive)?;
-                                    continue;
                                 }
-                            };
-                            if !progressive {
-                                block.fill(0);
-                                bits.dc_first(block, dc.unwrap(), predictor, 0)?;
-                                bits.ac_first(
-                                    block,
-                                    ac.unwrap(),
-                                    SEQUENTIAL_AC,
-                                    0,
-                                    false,
-                                    &mut eob_run,
-                                )?;
-                            } else if scan.start == 0 {
-                                if let Some(table) = dc {
-                                    bits.dc_first(block, table, predictor, scan.low)?;
-                                } else {
-                                    bits.dc_refine(block, scan.low)?;
+                                Entropy::Huffman(bits) => {
+                                    if !progressive {
+                                        block.fill(0);
+                                        bits.dc_first(block, dc.unwrap(), predictor, 0)?;
+                                        bits.ac_sequential(block, ac.unwrap())?;
+                                    } else if scan.start == 0 {
+                                        if let Some(table) = dc {
+                                            bits.dc_first(block, table, predictor, scan.low)?;
+                                        } else {
+                                            bits.dc_refine(block, scan.low)?;
+                                        }
+                                    } else {
+                                        let band = &ZIGZAG[scan.start..=scan.end];
+                                        if scan.high == 0 {
+                                            bits.ac_first(
+                                                block,
+                                                ac.unwrap(),
+                                                band,
+                                                scan.low,
+                                                true,
+                                                &mut eob_run,
+                                            )?;
+                                        } else {
+                                            bits.ac_refine(
+                                                block,
+                                                ac.unwrap(),
+                                                band,
+                                                scan.low,
+                                                &mut eob_run,
+                                            )?;
+                                        }
+                                    }
                                 }
-                            } else {
-                                let band = &ZIGZAG[scan.start..=scan.end];
-                                if scan.high == 0 {
-                                    bits.ac_first(
-                                        block,
-                                        ac.unwrap(),
-                                        band,
-                                        scan.low,
-                                        true,
-                                        &mut eob_run,
-                                    )?;
-                                } else {
-                                    bits.ac_refine(
-                                        block,
-                                        ac.unwrap(),
-                                        band,
-                                        scan.low,
-                                        &mut eob_run,
-                                    )?;
-                                }
+                            }
+                            if let Some(saved) = padding {
+                                *saved = block[0];
                             }
                         }
                     }
@@ -451,6 +596,9 @@ impl Frame {
         }
         if let Entropy::Arithmetic(arithmetic) = &mut entropy {
             arithmetic.finish()?;
+        }
+        if let Some(smoothing) = &mut self.smoothing {
+            smoothing.update(scan);
         }
         self.scans += 1;
         Ok(())
@@ -474,8 +622,9 @@ impl Scan {
                 .image
                 .components
                 .iter()
+                .take(4)
                 .position(|plane| plane.id == selector[0])
-                .ok_or_else(|| input.error(ErrorKind::InvalidScan))?;
+                .ok_or_else(|| input.error(ErrorKind::InvalidComponentId { id: selector[0] }))?;
             let (dc, ac) = (usize::from(selector[1] >> 4), usize::from(selector[1] & 15));
             if (!frame.arithmetic && (dc >= 4 || ac >= 4))
                 || components

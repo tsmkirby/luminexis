@@ -14,13 +14,37 @@
 - **67 RAW previews matched** for all three IDCT methods under the shipped default dispatch (201 pixel comparisons). The extractor selected the largest complete DCT JPEG it found per RAW. It found no complete DCT JPEG in 21 of the 88 source files. All 88 original hashes were checked against their manifests and rechecked after reading.
 - **384 scaled pixel comparisons matched**, exercising 1/8 through 16/8 output sizes, six sampling layouts, fancy on/off and 8/12-bit variants. **45 8-to-12-bit pixel comparisons matched**, covering all three DCT methods and five scales. **147 lossless pixel comparisons matched**, covering seven precisions, seven predictors, three input color layouts, point transforms and restart rows.
 - **24 synthetic lossy DNGs matched the RawSpeed archive's pixel plane** when their JPEG segments were decoded by standalone Rust and copied to the same strip or clipped tile region. The archive was rebuilt using the existing RawSpeed oracle driver. This comparison covers 4:4:4, 4:2:2 and 4:2:0 with sequential/progressive Huffman and arithmetic. The ten supplied DNGs in the RawSpeed manifest contained no Compression 0x884c in the primary TIFF IFD chain or SubIFDs.
-- **71 damaged stream probes** yielded 35 clean, pixel-matching outputs, 12 warning/warning outcomes, four fatal/fatal outcomes, 16 DLL warning/Rust fatal outcomes and four DLL clean/Rust fatal outcomes. The Rust marker reader now reports extraneous bytes and can recover from a missing final EOI after a complete scan. Fatal subtypes, concealment output, restart resynchronization and warning order/count remain outside parity.
-- **Speed gate remains open.** Single-threaded in-memory default decode of a DLL-generated 1537x1025 quality-85 4:2:0 JPEG averaged **20.787 ms Rust vs 8.532 ms DLL** over 50 iterations on this machine, with the same sampled checksum. The DLL driver consumes scanlines. Rust retains the coefficient planes and the complete interleaved output. File I/O and startup are outside both measurements.
+- Before the continuation, **71 damaged stream probes** yielded 35 clean, pixel-matching outputs, 12 warning/warning outcomes, four fatal/fatal outcomes, 16 DLL warning/Rust fatal outcomes and four DLL clean/Rust fatal outcomes.
+- **Baseline speed.** Single-threaded in-memory default decode of a DLL-generated 1537x1025 quality-85 4:2:0 JPEG averaged **20.787 ms Rust vs 8.532 ms DLL** over 50 iterations on this machine, with the same sampled checksum. The DLL driver consumes scanlines. Rust retains the coefficient planes and the complete interleaved output. File I/O and startup are outside both measurements.
+
+## Phase 1 continuation
+
+- Added packed RGB565 output with the DLL's ordered-dither behavior for both nonzero dither modes. **6,804 RGB565 comparisons matched**, split evenly across default CPU dispatch, forced SSE2 and forced scalar. The matrix covers gray, RGB and YCbCr, 8-bit, 12-bit and promoted 8-to-12-bit, all three IDCT methods, narrow and odd dimensions, three scales and fancy/box upsampling. Rust returns one contiguous `u16` word per pixel. The 12-bit DLL advances in sample units after each packed pair, leaving unwritten words. The oracle reads the written slots only.
+- Added one-pass palette quantization with no dithering, Bayer ordered dithering and serpentine Floyd-Steinberg. **756 tests matched** in both the component-major color map and the pixel indices, covering 8- and 12-bit output, grayscale, RGB and the extensions, YCbCr, CMYK and YCCK.
+- Added two-pass palette selection and caller-provided three-channel palettes. **756 two-pass requests and 108 external palette cases matched** in the color map and index plane. Two-pass requests for other supported component counts fall back to one pass, as in the DLL. The 12-bit non-RGB DLL path uses out-of-range table data in its distance calculation. The port reproduces the observed values and cache behavior for the tested cases.
+- Added a scanline reader with left-aligned horizontal crop and vertical skip. **1,440 region comparisons matched**, including adjusted offsets, narrow crops, 8- and 12-bit output, three scales, odd heights, bottom clamping, RGB565 and one-pass quantization. The reader entropy-decodes the full JPEG up front, reconstructs only the selected DCT columns, and writes complete rows into caller-provided storage. Scanline output with two-pass quantization remains open.
+- Added a buffered decoder that advances complete input scans, exposes the current DCT coefficients, and can render the same scan with different output options. **528 partial-scan outputs matched**, with and without progressive block smoothing, for Huffman and arithmetic streams at 8 and 12 bits and three scales. Suspended sources and output while a scan is still arriving remain open.
+- Added raw component output before upsampling and color conversion. **432 comparisons matched** visible component dimensions, sampling factors, IDCT sizes and samples, including 8-to-12-bit output and native 8- and 12-bit output.
+- Added marker and entropy warnings, restart resynchronization and truncated Huffman concealment. All **71 diagnostic probes** now match the DLL's warning sequence, parameters and fatal class: 39 clean outputs, 28 warning outputs and four fatal results. All **67 outputs** with pixels matched byte-for-byte. This matrix measures a sequential Huffman fixture and does not establish full malformed-stream parity.
+- Added explicit unknown output for unknown input color spaces. **36 passthrough comparisons matched** for 2-, 5- and 10-component frame headers. Distinguished `JCS_RGB` from `JCS_EXT_RGB`, which use different one-pass palette allocation priorities.
+
+## RawSpeed lossy DNG integration
+
+- Wired Compression `0x884c` to the Rust JPEG scanline decoder. The dispatch widens 8-bit output into the uncropped 16-bit image and clips partial edge tiles using RawSpeed's copy bounds. Changes in `lx-rawspeed` are limited to the JPEG dispatch and its local Cargo dependency.
+- **24 synthetic lossy DNGs** matched the archive's complete dumps through the production decoder, covering strips and clipped tiles, three subsampling ratios, and Huffman/arithmetic in both sequential and progressive modes. A separate **OpcodeList2 fixture** also matched the archive.
+- `compare_family.ps1` passed **20/20** comparisons across ten corpus DNGs and worker counts 1 and 8. The script rehashed each input after comparison. The inventory confirmed that all corpus DNGs use other compression values.
+
+## Decoder speed continuation
+
+- Added bulk entropy refill for plain JPEG bytes and a sequential AC lookup that can read two coefficients per hit while preserving required refill boundaries. Added SSSE3 8-bit YCbCr-to-RGB/BGR and SSE2 2x2 fancy upsampling for interior pixel pairs.
+- An optimization run measured **11.983 ms Rust vs 8.436 ms DLL** per in-memory decode of the 1537x1025 4:2:0 fixture over 50 iterations. On the final build, the median of three paired 100-iteration runs was **20.085 ms Rust vs 12.629 ms DLL**. Host timings varied between runs. Both benchmarks used one decode thread and produced the same sampled checksum. The final Rust-to-DLL ratio was **1.59x**, so the speed target remains open.
+- All **4,726,275** samples of the speed fixture matched the DLL. Eight concurrent Rust decodes also reproduced the entire serial output.
+
+- Re-ran the complete 113-file coefficient matrix, the 9,894 full-size pixel comparisons, the additional decoder feature matrices and all 201 RAW-preview comparisons with the optimizations. The first full rerun encountered Windows sharing violation 32 when a live oracle executable was rebuilt. The completed run kept its executables fixed.
 
 ## Remaining gates
 
-- Phase 1 needs RGB565, decoder color quantization and dithering, raw component output, partial scanline/crop/skip and buffered-image APIs, full error and warning parity, and speed parity across the DLL dispatch matrix. The Rust path shares color and upsampling arithmetic across merged and separate oracle cases. It still needs matching specialized kernels and performance coverage.
-- RawSpeed's production compression 0x884c path remains unwired pending the decoder gate. The synthetic archive check compares pixels only. End-to-end dispatch, metadata and List2 parity remain open.
+- Phase 1 needs scanline two-pass quantization, input suspension and row-level buffered-image APIs, full error and warning parity, and speed parity across the DLL dispatch matrix. The Rust path shares color and upsampling arithmetic across merged and separate oracle cases. It still needs matching specialized kernels and performance coverage.
 - Phases 2 and 3 remain open. The DLL fixture generator exercises compression features for testing; there is no Rust encoder, JPEG transform or TurboJPEG API yet.
 - A live pixel test held `ports/lx-jpeg/target/release/examples/pixels.exe` open during one Cargo rebuild. The build succeeded after that process exited. The GCC subprocess initially failed silently with UCRT64 missing from PATH; the oracle build script now scopes UCRT64 PATH and temporary-directory settings to the compiler invocation.
 
@@ -36,10 +60,12 @@ cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml
 cargo clippy --offline --all-targets --manifest-path ports/lx-jpeg/Cargo.toml -- -D warnings
 cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml
 $fixtureDir = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1/testimages'
-& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/compare.py --pixels --scaling --lossless "$fixtureDir/testimgari.jpg" "$fixtureDir/testimgint.jpg" "$fixtureDir/monkey12.jpg"
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/compare.py --pixels --scaling --lossless --rgb565 --one-pass --two-pass --external-palette --scanlines --buffered --raw --unknown "$fixtureDir/testimgari.jpg" "$fixtureDir/testimgint.jpg" "$fixtureDir/monkey12.jpg"
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/corpus.py C:/Dev/LUMINEXIS_data/corpus/rawspeed
 & C:/msys64/ucrt64/bin/python.exe ports/lx-jpeg/oracle/damaged.py
 & ports/lx-rawspeed/oracle/build-archive.ps1
+cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml
+& ports/lx-rawspeed/oracle/compare_family.ps1 -Folder C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng
 & C:/msys64/ucrt64/bin/python.exe ports/lx-jpeg/oracle/dng.py --manifest C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng/manifest.json
 $o = 'ports/lx-jpeg/target/oracle'
 & "$o/jpeg_oracle.exe" gen "$o/speed-1536.jpg" 1537 1025 2 -1 8 0 0 85 22 0 0 0 0 0

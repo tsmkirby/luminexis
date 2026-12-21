@@ -1,90 +1,276 @@
 use crate::color::Conversion;
+use crate::decoder::smoothing::{Component, Smoothing};
+use crate::quantize::{OnePass, Palette, TwoPass};
 use crate::upsample::Plane;
 use crate::{
     CoefficientImage, CoefficientPlane, DecodeOptions, Error, ErrorKind, PixelImage, Result,
 };
 
-pub(crate) fn render(image: &CoefficientImage, options: DecodeOptions) -> Result<PixelImage> {
-    let precision = options.output_precision.unwrap_or(image.precision);
-    if precision != image.precision && (image.lossless || image.precision != 8 || precision != 12) {
-        return Err(error(ErrorKind::UnsupportedPrecision));
+pub(crate) fn render(
+    image: &CoefficientImage,
+    options: DecodeOptions,
+    palette: Option<&[[u16; 3]]>,
+) -> Result<PixelImage> {
+    render_dct(image, options, palette, None)
+}
+
+pub(crate) fn render_dct(
+    image: &CoefficientImage,
+    options: DecodeOptions,
+    palette: Option<&[[u16; 3]]>,
+    smoothing: Option<&Smoothing>,
+) -> Result<PixelImage> {
+    let raster = DctRaster::new(image, options, None, smoothing)?;
+    interleave(
+        raster.precision,
+        raster.width,
+        raster.height,
+        &raster.planes,
+        &raster.conversion,
+        options,
+        palette,
+    )
+}
+
+pub(crate) struct DctRaster {
+    pub(crate) precision: u8,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) x_offset: usize,
+    pub(crate) planes: Vec<Plane>,
+    pub(crate) conversion: Conversion,
+}
+
+struct Sampling {
+    block_size: usize,
+    width: usize,
+    full_width: usize,
+    height: usize,
+    horizontal: usize,
+    vertical: usize,
+}
+
+struct Geometry {
+    size: usize,
+    max_h: usize,
+    max_v: usize,
+}
+
+impl Geometry {
+    fn new(image: &CoefficientImage, options: DecodeOptions) -> Result<Self> {
+        if options.scale_denom == 0 {
+            return Err(error(ErrorKind::InvalidScale));
+        }
+        let size = (u64::from(options.scale_num) * 8)
+            .div_ceil(u64::from(options.scale_denom))
+            .clamp(1, 16) as usize;
+        let max_h = image
+            .components
+            .iter()
+            .map(|c| usize::from(c.horizontal_sampling))
+            .max()
+            .unwrap();
+        let max_v = image
+            .components
+            .iter()
+            .map(|c| usize::from(c.vertical_sampling))
+            .max()
+            .unwrap();
+        Ok(Self { size, max_h, max_v })
     }
-    let conversion = Conversion::new(image, options.color_space, precision)?;
-    if options.scale_denom == 0 {
-        return Err(error(ErrorKind::InvalidScale));
-    }
-    let size = (u64::from(options.scale_num) * 8)
-        .div_ceil(u64::from(options.scale_denom))
-        .clamp(1, 16) as usize;
-    let width = usize::from(image.width);
-    let height = usize::from(image.height);
-    let max_h = image
-        .components
-        .iter()
-        .map(|c| usize::from(c.horizontal_sampling))
-        .max()
-        .unwrap();
-    let max_v = image
-        .components
-        .iter()
-        .map(|c| usize::from(c.vertical_sampling))
-        .max()
-        .unwrap();
-    let mut planes = Vec::with_capacity(conversion.planes);
-    for source in &image.components[..conversion.planes] {
+
+    fn component_scale(&self, source: &CoefficientPlane) -> (usize, usize, usize) {
         let component_h = usize::from(source.horizontal_sampling);
         let component_v = usize::from(source.vertical_sampling);
-        let mut block_size = size;
+        let mut block_size = self.size;
         while block_size < 8
-            && (max_h * size).is_multiple_of(component_h * block_size * 2)
-            && (max_v * size).is_multiple_of(component_v * block_size * 2)
+            && (self.max_h * self.size).is_multiple_of(component_h * block_size * 2)
+            && (self.max_v * self.size).is_multiple_of(component_v * block_size * 2)
         {
             block_size *= 2;
         }
-        let h = component_h * block_size;
-        let v = component_v * block_size;
-        if !(max_h * size).is_multiple_of(h) || !(max_v * size).is_multiple_of(v) {
-            return Err(error(ErrorKind::UnsupportedSampling));
-        }
-        let pw = (width * h).div_ceil(max_h * 8);
-        let ph = (height * v).div_ceil(max_v * 8);
-        let horizontal = max_h * size / h;
-        let vertical = max_v * size / v;
-        let fancy = options.fancy_upsampling
-            && size > 1
-            && match (horizontal, vertical) {
-                (1, 2) => true,
-                (2, 1 | 2) => pw > 2,
-                _ => false,
+        (
+            block_size,
+            component_h * block_size,
+            component_v * block_size,
+        )
+    }
+}
+
+fn dct_precision(
+    image: &CoefficientImage,
+    options: DecodeOptions,
+) -> Result<crate::idct::Precision> {
+    let bits = options.output_precision.unwrap_or(image.precision);
+    if bits != image.precision && (image.precision != 8 || bits != 12) {
+        return Err(error(ErrorKind::UnsupportedPrecision));
+    }
+    Ok(crate::idct::Precision {
+        bits,
+        scale: if bits == image.precision { 1 } else { 16 },
+    })
+}
+
+impl DctRaster {
+    pub(crate) fn new(
+        image: &CoefficientImage,
+        options: DecodeOptions,
+        crop: Option<crate::HorizontalCrop>,
+        smoothing: Option<&Smoothing>,
+    ) -> Result<Self> {
+        let precision = dct_precision(image, options)?;
+        let conversion = Conversion::new(image, options, precision.bits)?;
+        let geometry = Geometry::new(image, options)?;
+        let Geometry { size, max_h, max_v } = geometry;
+        let input_width = usize::from(image.width);
+        let height = usize::from(image.height);
+        let full_width = (input_width * size).div_ceil(8);
+        let (x_offset, width) = if let Some(crop) = crop {
+            let align = if image.components.len() == 1 {
+                size
+            } else {
+                max_h * size
             };
-        planes.push(Plane {
-            width: pw,
-            height: ph,
-            horizontal,
-            vertical,
-            fancy,
-            samples: reconstruct(
-                source,
-                pw,
-                ph,
-                block_size,
-                crate::idct::Precision {
-                    bits: precision,
-                    scale: if precision == image.precision { 1 } else { 16 },
-                },
-                options,
-            )?,
+            let end = u64::from(crop.x) + u64::from(crop.width);
+            if crop.width == 0 || end > full_width as u64 {
+                return Err(error(ErrorKind::InvalidCrop));
+            }
+            let start = crop.x as usize / align * align;
+            (start, end as usize - start)
+        } else {
+            (0, full_width)
+        };
+
+        let sources = &image.components[..conversion.planes];
+        let sampling = sources
+            .iter()
+            .map(|source| {
+                let (block_size, h, v) = geometry.component_scale(source);
+                if !(max_h * size).is_multiple_of(h) || !(max_v * size).is_multiple_of(v) {
+                    return Err(error(ErrorKind::UnsupportedSampling));
+                }
+                let horizontal = max_h * size / h;
+                Ok(Sampling {
+                    block_size,
+                    width: width.div_ceil(horizontal),
+                    full_width: (input_width * h).div_ceil(max_h * 8),
+                    height: (height * v).div_ceil(max_v * 8),
+                    horizontal,
+                    vertical: max_v * size / v,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reinit_upsampler = sampling.iter().any(|s| s.width < 2 && s.full_width >= 2);
+        let mut planes = Vec::with_capacity(conversion.planes);
+        let smoothing =
+            smoothing.filter(|state| options.block_smoothing && state.applicable(image));
+        for (i, (source, s)) in sources.iter().zip(sampling).enumerate() {
+            let fancy_width = if reinit_upsampler {
+                s.width
+            } else {
+                s.full_width
+            };
+            let fancy = options.fancy_upsampling
+                && size > 1
+                && match (s.horizontal, s.vertical) {
+                    (1, 2) => true,
+                    (2, 1 | 2) => fancy_width > 2,
+                    _ => false,
+                };
+            planes.push(Plane {
+                width: s.width,
+                height: s.height,
+                horizontal: s.horizontal,
+                vertical: s.vertical,
+                fancy,
+                samples: reconstruct(
+                    source,
+                    &s,
+                    x_offset / s.horizontal / s.block_size,
+                    precision,
+                    options,
+                    smoothing.map(|state| &state.components[i]),
+                )?,
+            });
+        }
+        Ok(Self {
+            precision: precision.bits,
+            width,
+            height: (height * size).div_ceil(8),
+            x_offset,
+            planes,
+            conversion,
+        })
+    }
+}
+
+/// Downsampled DCT samples before upsampling and color conversion.
+#[derive(Debug)]
+pub struct RawImage {
+    pub width: u32,
+    pub height: u32,
+    pub precision: u8,
+    pub components: Vec<RawComponent>,
+}
+
+/// One raw component, without the right and bottom padding of an iMCU row.
+#[derive(Debug)]
+pub struct RawComponent {
+    pub id: u8,
+    pub width: u32,
+    pub height: u32,
+    pub horizontal_sampling: u8,
+    pub vertical_sampling: u8,
+    pub samples_per_block: u8,
+    pub samples: Vec<u16>,
+}
+
+/// Decodes DCT components at their native sampling ratios. Scale, precision,
+/// DCT method and resource limits apply. Upsampling and color conversion are
+/// bypassed, and palette quantization is unavailable with raw output.
+pub fn decode_raw(data: &[u8], options: DecodeOptions) -> Result<RawImage> {
+    if options.desired_colors.is_some() {
+        return Err(error(ErrorKind::UnsupportedQuantization));
+    }
+    let image = crate::decode_coefficients_with_limit(data, options.max_blocks)?;
+    let precision = dct_precision(&image, options)?;
+    let geometry = Geometry::new(&image, options)?;
+    let input_width = usize::from(image.width);
+    let input_height = usize::from(image.height);
+    let mut remaining = options.max_samples;
+    let mut components = Vec::with_capacity(image.components.len());
+    for source in &image.components {
+        let (block_size, h, v) = geometry.component_scale(source);
+        let width = (input_width * h).div_ceil(geometry.max_h * 8);
+        let height = (input_height * v).div_ceil(geometry.max_v * 8);
+        remaining = width
+            .checked_mul(height)
+            .and_then(|count| remaining.checked_sub(count))
+            .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+        let sampling = Sampling {
+            block_size,
+            width,
+            height,
+            full_width: width,
+            horizontal: 1,
+            vertical: 1,
+        };
+        components.push(RawComponent {
+            id: source.id,
+            width: width as u32,
+            height: height as u32,
+            horizontal_sampling: source.horizontal_sampling,
+            vertical_sampling: source.vertical_sampling,
+            samples_per_block: block_size as u8,
+            samples: reconstruct(source, &sampling, 0, precision, options, None)?,
         });
     }
-
-    interleave(
-        precision,
-        (width * size).div_ceil(8),
-        (height * size).div_ceil(8),
-        &planes,
-        &conversion,
-        options.max_samples,
-    )
+    Ok(RawImage {
+        width: (input_width * geometry.size).div_ceil(8) as u32,
+        height: (input_height * geometry.size).div_ceil(8) as u32,
+        precision: precision.bits,
+        components,
+    })
 }
 
 pub(crate) fn render_lossless(
@@ -96,14 +282,18 @@ pub(crate) fn render_lossless(
     if precision != image.precision && (image.lossless || image.precision != 8 || precision != 12) {
         return Err(error(ErrorKind::UnsupportedPrecision));
     }
-    let conversion = Conversion::new(image, options.color_space, precision)?;
+    if options.desired_colors.is_some() {
+        return Err(error(ErrorKind::UnsupportedQuantization));
+    }
+    let conversion = Conversion::new(image, options, precision)?;
     interleave(
         precision,
         usize::from(image.width),
         usize::from(image.height),
         &planes,
         &conversion,
-        options.max_samples,
+        options,
+        None,
     )
 }
 
@@ -113,44 +303,99 @@ fn interleave(
     height: usize,
     planes: &[Plane],
     conversion: &Conversion,
-    max_samples: usize,
+    options: DecodeOptions,
+    palette: Option<&[[u16; 3]]>,
 ) -> Result<PixelImage> {
+    if palette.is_some() && conversion.components != 3 {
+        return Err(error(ErrorKind::UnsupportedQuantization));
+    }
+    let two_pass = palette
+        .map(Palette::External)
+        .or_else(|| {
+            options
+                .desired_colors
+                .filter(|_| options.two_pass_quantization && conversion.components == 3)
+                .map(Palette::Generate)
+        })
+        .map(|palette| TwoPass::new(conversion.output, precision, palette))
+        .transpose()?;
+    let mut quantizer = if two_pass.is_none() {
+        options
+            .desired_colors
+            .map(|desired| OnePass::new(conversion, precision, width, desired, options.dither_mode))
+            .transpose()?
+    } else {
+        None
+    };
+    let components = if quantizer.is_some() {
+        1
+    } else {
+        conversion.components
+    };
     let count = width
         .checked_mul(height)
-        .and_then(|n| n.checked_mul(conversion.components))
+        .and_then(|n| n.checked_mul(components))
         .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
-    if count > max_samples {
+    if count > options.max_samples {
         return Err(error(ErrorKind::ResourceLimit));
     }
     let mut samples = zeroed(count)?;
     let mut scratch = vec![vec![0; width]; conversion.planes];
-    for (y, row) in samples
-        .chunks_exact_mut(width * conversion.components)
-        .enumerate()
-    {
-        let mut input = [&[][..]; 10];
-        for ((input_row, plane), scratch_row) in input.iter_mut().zip(planes).zip(&mut scratch) {
-            *input_row = plane.output_row(y, scratch_row);
+    let mut color_row = if quantizer.is_some() {
+        zeroed(width * conversion.components)?
+    } else {
+        Vec::new()
+    };
+    for (y, row) in samples.chunks_exact_mut(width * components).enumerate() {
+        if let Some(quantizer) = &mut quantizer {
+            write_color_row(planes, &mut scratch, conversion, &mut color_row, y);
+            quantizer.row(&color_row, row, y);
+        } else {
+            write_color_row(planes, &mut scratch, conversion, row, y);
         }
-        conversion.row(&input[..conversion.planes], row);
     }
+    let colormap = match two_pass {
+        Some(quantizer) => Some(quantizer.quantize(&mut samples, width, options.dither_mode)),
+        None => quantizer.map(OnePass::into_colormap),
+    };
     Ok(PixelImage {
         width: width as u32,
         height: height as u32,
         precision,
-        components: conversion.components,
+        components: if colormap.is_some() { 1 } else { components },
         samples,
+        colormap,
     })
+}
+
+pub(crate) fn write_color_row(
+    planes: &[Plane],
+    scratch: &mut [Vec<u16>],
+    conversion: &Conversion,
+    row: &mut [u16],
+    y: usize,
+) {
+    let mut input = [&[][..]; 10];
+    for ((input_row, plane), scratch_row) in input.iter_mut().zip(planes).zip(scratch) {
+        *input_row = plane.output_row(y, scratch_row);
+    }
+    conversion.row(&input[..conversion.planes], row, y);
 }
 
 fn reconstruct(
     plane: &CoefficientPlane,
-    width: usize,
-    height: usize,
-    block_size: usize,
+    sampling: &Sampling,
+    first_block: usize,
     precision: crate::idct::Precision,
     options: DecodeOptions,
+    smoothing: Option<&Component>,
 ) -> Result<Vec<u16>> {
+    let Sampling {
+        width,
+        height,
+        block_size,
+        ..
+    } = *sampling;
     let mut samples = zeroed(
         width
             .checked_mul(height)
@@ -162,9 +407,17 @@ fn reconstruct(
     };
     let inverse = crate::idct::Inverse::new(table, precision, options);
     for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide).enumerate() {
-        for (bx, block) in row.iter().enumerate() {
+        let blocks = &row[first_block..first_block + width.div_ceil(block_size)];
+        let y = by * block_size;
+        for (bx, block) in blocks.iter().enumerate() {
+            let smoothed;
+            let block = if let Some(state) = smoothing {
+                smoothed = state.block(plane, first_block + bx, by, first_block);
+                &smoothed
+            } else {
+                block
+            };
             let x = bx * block_size;
-            let y = by * block_size;
             if block_size == 8 {
                 copy_block(
                     &inverse.transform(block),

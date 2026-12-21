@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import struct
 from pathlib import Path
 import subprocess
 
@@ -9,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "target" / "oracle"
 ORACLE = WORK / "jpeg_oracle.exe"
 PIXELS = ROOT / "target" / "release" / "examples" / "pixels.exe"
+RAW = ROOT / "target" / "release" / "examples" / "raw.exe"
 RUST = ROOT / "target" / "release" / "examples" / "coefficients.exe"
 DLL_SHA256 = "22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605"
 
@@ -72,6 +74,14 @@ def main():
     parser.add_argument("--pixels", action="store_true")
     parser.add_argument("--lossless", action="store_true")
     parser.add_argument("--scaling", action="store_true")
+    parser.add_argument("--rgb565", action="store_true")
+    parser.add_argument("--one-pass", action="store_true")
+    parser.add_argument("--two-pass", action="store_true")
+    parser.add_argument("--external-palette", action="store_true")
+    parser.add_argument("--scanlines", action="store_true")
+    parser.add_argument("--buffered", action="store_true")
+    parser.add_argument("--raw", action="store_true")
+    parser.add_argument("--unknown", action="store_true")
     parser.add_argument("--dct", nargs="+", choices=(0, 1, 2), type=int, default=(0, 1, 2))
     args = parser.parse_args()
     assert hashlib.sha256((WORK / "libjpeg-8.dll").read_bytes()).hexdigest() == DLL_SHA256
@@ -87,6 +97,22 @@ def main():
     print(f"Coefficient parity: {count} files")
     if args.pixels:
         pixel_checks(paths, args.dct)
+    if args.rgb565:
+        rgb565_checks(args.dct)
+    if args.one_pass:
+        quantization_checks(two_pass=False)
+    if args.two_pass:
+        quantization_checks(two_pass=True)
+    if args.external_palette:
+        external_palette_checks()
+    if args.scanlines:
+        scanline_checks()
+    if args.buffered:
+        buffered_checks()
+    if args.raw:
+        raw_checks(args.dct)
+    if args.unknown:
+        unknown_color_checks()
     if args.lossless:
         lossless_checks()
     if args.scaling:
@@ -125,6 +151,213 @@ def pixel_checks(paths, methods):
                             raise AssertionError(f"{mode} {dct=} {fancy=} {color=}: {e}") from e
                         checked += 1
         print(f"Pixel parity ({mode}): {checked} cases")
+
+
+def rgb565_checks(methods):
+    oracle_output = WORK / "oracle.rgb565"
+    rust_output = WORK / "rust.rgb565"
+    base_env = {key: value for key, value in os.environ.items()
+                if not key.upper().startswith("JSIMD_FORCE")}
+    fixtures = []
+    for precision in (8, 12):
+        for color, encoded, sampling in ((1, 1, 0), (2, 2, 0), (2, 3, 11),
+                                         (2, 3, 12), (2, 3, 21), (2, 3, 22),
+                                         (2, 3, 41)):
+            for width, height in ((3, 5), (39, 27)):
+                path = fixture(f"rgb565-{precision}-{encoded}-{sampling}-{width}",
+                               input_color=color, jpeg_color=encoded, sampling=sampling,
+                               width=width, height=height, precision=precision, quality=97)
+                fixtures.append((path, precision, precision))
+                if precision == 8:
+                    fixtures.append((path, 8, 12))
+    for mode, override in (("default", {}), ("sse2", {"JSIMD_FORCESSE2": "1"}),
+                           ("scalar", {"JSIMD_FORCENONE": "1"})):
+        checked = 0
+        for path, precision, output_precision in fixtures:
+            oracle_cmd = "pixels12" if precision != output_precision else "pixels"
+            for dct in methods:
+                for fancy in (0, 1):
+                    for scale in (3, 8, 11):
+                        for dither in (0, 1, 2):
+                            invoke(ORACLE, oracle_cmd, path, oracle_output, dct, fancy,
+                                   scale, 8, 16, dither, env=dict(base_env, **override))
+                            invoke(PIXELS, path, rust_output, fancy, 16, int(mode != "scalar"),
+                                   dct, scale, 8, output_precision, dither)
+                            try:
+                                compare(path, rust_output, oracle_output)
+                            except AssertionError as e:
+                                raise AssertionError(
+                                    f"{mode} {dct=} {fancy=} {scale=} {output_precision=} "
+                                    f"{dither=}: {e}") from e
+                            checked += 1
+        print(f"RGB565 parity ({mode}): {checked} cases")
+
+
+def quantization_checks(two_pass):
+    mode = "two-pass" if two_pass else "one-pass"
+    oracle_output = WORK / f"oracle.{mode}"
+    rust_output = WORK / f"rust.{mode}"
+    count = 0
+    for precision in (8, 12):
+        layouts = ((1, 1, 0, (1, 2, 6, 8)), (2, 2, 0, (1, 2, 6, 12)),
+                   (2, 3, 22, (1, 2, 3, 6, 7, 8, 10, 13, 14, 15)),
+                   (4, 4, 0, (4,)), (4, 5, 0, (4, 5)))
+        for input_color, encoded, sampling, outputs in layouts:
+            path = fixture(f"quantize-{precision}-{encoded}", width=37, height=29,
+                           precision=precision, input_color=input_color,
+                           jpeg_color=encoded, sampling=sampling, quality=95)
+            for color in outputs:
+                for fancy in (0, 1):
+                    for dither in (0, 1, 2):
+                        for desired in (16, 31, 256 if precision == 8 else 1021):
+                            if two_pass:
+                                desired = -desired
+                            invoke(ORACLE, "pixels", path, oracle_output, 0, fancy, 1, 1,
+                                   color, dither, desired)
+                            invoke(PIXELS, path, rust_output, fancy, color, 1, 0, 1, 1,
+                                   precision, dither, desired)
+                            try:
+                                compare(path, rust_output, oracle_output)
+                            except AssertionError as e:
+                                raise AssertionError(f"{color=} {fancy=} {dither=} {desired=}: {e}") from e
+                            count += 1
+    print(f"Palette and index parity ({mode}): {count} cases")
+
+
+def external_palette_checks():
+    oracle_output = WORK / "oracle.external"
+    rust_output = WORK / "rust.external"
+    count = 0
+    for precision in (8, 12):
+        path = fixture(f"palette-{precision}", precision=precision, sampling=22, quality=95)
+        for color in (2, 6, 8):
+            for fancy in (0, 1):
+                for dither in (0, 1, 2):
+                    for colors in (1, 17, 256 if precision == 8 else 1021):
+                        invoke(ORACLE, "pixels", path, oracle_output, 0, fancy, 1, 1,
+                               color, dither, colors, "external")
+                        invoke(PIXELS, path, rust_output, fancy, color, 1, 0, 1, 1,
+                               precision, dither, colors, "external")
+                        compare(path, rust_output, oracle_output)
+                        count += 1
+    print(f"External palette and index parity: {count} cases")
+
+
+def scanline_checks():
+    ref = WORK / "oracle.region"
+    got = WORK / "rust.region"
+    count = 0
+    for precision in (8, 12):
+        for sampling, progressive, arithmetic in ((0, 0, 0), (11, 1, 1), (12, 0, 0),
+                                                    (21, 0, 1), (22, 1, 0), (41, 0, 0)):
+            color = 2 if sampling else 1
+            path = fixture(f"region-{precision}-{sampling}", width=73, height=49,
+                           input_color=color, precision=precision, sampling=sampling,
+                           progressive=progressive, arithmetic=arithmetic)
+            for fancy in (0, 1):
+                for scale in (3, 8, 11):
+                    for region in ((0, 1, 0, 7), (0, 3, 3, 15), (5, 8, 1, 12),
+                                   (19, 8, 17, 9), (7, 9, 53, 7)):
+                        for out_color, dither, palette in ((2, 0, ()), (16, 2, ()),
+                                                          (2, 1, (31,)), (2, 2, (31,))):
+                            invoke(ORACLE, "region", path, ref, 0, fancy, scale, 8, out_color,
+                                   dither, *region, *palette)
+                            invoke(PIXELS, path, got, fancy, out_color, 1, 0, scale, 8,
+                                   precision, dither, *palette, "region", *region)
+                            try:
+                                compare(path, got, ref)
+                            except AssertionError as e:
+                                raise AssertionError(f"{fancy=} {scale=} {region=} "
+                                                     f"{out_color=} {dither=} {palette=}: {e}") from e
+                            count += 1
+    print(f"Cropped and skipped scanline parity: {count} cases")
+
+
+def buffered_checks():
+    ref = WORK / "oracle.buffered"
+    got = WORK / "rust.buffered"
+    count = 0
+    for precision in (8, 12):
+        for sampling, arithmetic in ((11, 0), (21, 1), (22, 0), (41, 1)):
+            path = fixture(f"buffered-{precision}-{sampling}-{arithmetic}",
+                           width=41, height=35, precision=precision, sampling=sampling,
+                           progressive=1, arithmetic=arithmetic, restart=3)
+            for scale in (3, 8, 11):
+                for scan in range(1, 12):
+                    for smooth in (False, True):
+                        invoke(ORACLE, "buffered", path, ref, 0, 1, scale, 8, 2, 0,
+                               -scan if smooth else scan)
+                        invoke(PIXELS, path, got, 1, 2, 1, 0, scale, 8, precision, 0,
+                               "smooth" if smooth else "scan", scan)
+                        try:
+                            compare(path, got, ref)
+                        except AssertionError as e:
+                            raise AssertionError(f"{scale=} {scan=} {smooth=}: {e}") from e
+                        count += 1
+    print(f"Buffered scan parity: {count} cases")
+
+
+def raw_checks(methods):
+    ref = WORK / "oracle.raw"
+    got = WORK / "rust.raw"
+    count = 0
+    for precision in (8, 12):
+        for sampling in (0, 11, 12, 21, 22, 23, 31, 41):
+            path = fixture(f"raw-{precision}-{sampling}", width=41, height=35, precision=precision,
+                           input_color=2 if sampling else 1, sampling=sampling, progressive=1)
+            outputs = (8, 12) if precision == 8 else (12,)
+            for output_precision in outputs:
+                mode = "raw12" if output_precision != precision else "raw"
+                for dct in methods:
+                    for scale in (1, 3, 7, 8, 11, 16):
+                        invoke(ORACLE, mode, path, ref, dct, scale, 8)
+                        invoke(RAW, path, got, dct, scale, 8, output_precision, 1)
+                        try:
+                            compare(path, got, ref)
+                        except AssertionError as e:
+                            raise AssertionError(f"{output_precision=} {dct=} {scale=}: {e}") from e
+                        count += 1
+    print(f"Raw component parity: {count} cases")
+
+
+def unknown_color_checks():
+    def segment(marker, payload):
+        return bytes((255, marker)) + struct.pack(">H", len(payload) + 2) + payload
+
+    ref = WORK / "oracle.unknown"
+    got = WORK / "rust.unknown"
+    count = 0
+    for precision in (8, 12):
+        for components in (2, 5, 10):
+            frame = bytes((precision, 0, 1, 0, 1, components))
+            frame += b"".join(bytes((i + 1, 0x11, 0)) for i in range(components))
+            data = b"\xff\xd8" + segment(0xDB, bytes((0,)) + bytes((8,)) * 64)
+            data += segment(0xC1, frame)
+            counts = bytes((1,)) + bytes(15)
+            data += segment(0xC4, bytes((0,)) + counts + bytes((4,)) +
+                            bytes((16,)) + counts + bytes((0,)))
+            # The ABI limits scan selectors to the first four frame components.
+            for i in range(min(4, components)):
+                data += segment(0xDA, bytes((1, i + 1, 0, 0, 63, 0)))
+                data += bytes(((i << 3) | 3,))
+            path = WORK / f"unknown-{precision}-{components}.jpg"
+            path.write_bytes(data + b"\xff\xd9")
+            for out_color in (-1, 0):
+                for scale in (3, 8, 16):
+                    invoke(ORACLE, "pixels", path, ref, 0, 1, scale, 8, out_color)
+                    invoke(PIXELS, path, got, 1, out_color, 1, 0, scale, 8, precision)
+                    compare(path, got, ref)
+                    count += 1
+            if components > 4:
+                bad = path.with_suffix(".selector.jpg")
+                bad.write_bytes(data + segment(0xDA, bytes((1, 5, 0, 0, 63, 0))) +
+                                b"\x23\xff\xd9")
+                actual = invoke(ORACLE, "pixels", bad, ref, 0, 1, 1, 1, 0, check=False)
+                expected = invoke(PIXELS, bad, got, 1, 0, 1, 0, check=False)
+                assert actual.returncode == expected.returncode == 1
+                assert b"Invalid component ID 5 in SOS" in actual.stderr
+                assert b"InvalidComponentId { id: 5 }" in expected.stderr
+    print(f"Unknown color space passthrough parity: {count} cases")
 
 
 def scaling_checks():
