@@ -128,6 +128,14 @@ impl Controller {
         view.on_close(move |workspace| {
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_export_mode(false);
+                if workspace == 2 {
+                    if !ui.get_color_mode() {
+                        ui.global::<crate::ColorState>().invoke_open();
+                    }
+                    ui.invoke_focus_keys();
+                    return;
+                }
+                ui.set_color_mode(false);
                 if ui.get_library_mode() != (workspace == 0) {
                     c.toggle_library();
                 }

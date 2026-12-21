@@ -3,6 +3,8 @@ import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
 import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
+import { ColorSpace, ColorState } from "color-workspace.slint";
+export { ColorState, ColorFrame, ColorSwatch, ColorFit, ColorDelta, ColorSeriesRow } from "color-workspace.slint";
 import "fonts/InstrumentSans.ttf";
 import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
@@ -118,11 +120,17 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.export-mode ? "LUMINEXIS - Export" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
-    changed export-mode => { Palette.color-scheme = root.export-mode ? ColorScheme.dark : ColorScheme.unknown; }
+    in-out property <bool> color-mode;
+    property <bool> dark-widgets: root.export-mode || root.color-mode;
+    changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
+    out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
+    out property <length> color-tab-y: color-tab.absolute-position.y + color-tab.height / 2;
+    out property <length> color-wheel-size: min(560px, max(240px, root.height - root.system-menu-height - 405px), max(1px, (root.width - 100px) * 0.55));
+    out property <length> color-reference-width: max(1px, (root.width - 132px) / 2);
     preferred-width: 1920px;
     preferred-height: 1080px;
     min-width: 1100px;
@@ -153,9 +161,9 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        let library = root.library-mode && !root.export-mode;
+        let library = root.library-mode && !root.export-mode && !root.color-mode;
         let culling = library && !LibraryState.importing;
-        let develop = !root.library-mode && !root.export-mode;
+        let develop = !root.library-mode && !root.export-mode && !root.color-mode;
         let image = develop && root.has-image && !root.compare-open && !root.strip-open && !root.gesture-live;
         if LibraryState.delete-open && library { return false; }
         if gate == MenuGate.library { return culling; }
@@ -217,7 +225,7 @@ export component MainWindow inherits Window {
     out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
-    out property <bool> zoom-input-active: !root.library-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
+    out property <bool> zoom-input-active: !root.library-mode && !root.color-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
     out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
     out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
     out property <bool> zoomed: root.zoom-level != 0 && !root.compare-open && !root.harmony-previewing && root.river-preview-index < 0 && (root.detail-width == 0 || root.actual-zoom > root.fit-scale + 0.0001);
@@ -745,7 +753,11 @@ export component MainWindow inherits Window {
             }
             if root.settings-open && e.text == Key.Escape { root.settings-open = false; return accept; }
             if (root.export-mode) {
-                if (e.text == Key.Escape) { ExportState.close(root.library-mode ? 0 : 1); return accept; }
+                if (e.text == Key.Escape) { ExportState.close(root.color-mode ? 2 : root.library-mode ? 0 : 1); return accept; }
+                return reject;
+            }
+            if (root.color-mode) {
+                if (e.text == Key.Escape || e.text == Key.F2) { root.color-mode = false; return accept; }
                 return reject;
             }
             if (e.modifiers.control && e.modifiers.shift && (e.text == "e" || e.text == "E" || e.text == "\u{5}")) {
@@ -897,11 +909,32 @@ export component MainWindow inherits Window {
                     }
                     Text { x: 21px; text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                 }
-                for label[n] in ["Library", "Develop", "Color", "Export"]: Rectangle {
+                for label[n] in ["Library", "Develop"]: Rectangle {
                     width: tab.preferred-width + 12px;
                     tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; accessible-role: button; accessible-label: label; }
                     if n == 0: TouchArea { clicked => { root.toggle-library(); } }
-                    if n == 3: TouchArea { clicked => { ExportState.open(0); } }
+                }
+                Rectangle {
+                    width: color-tab.preferred-width + 12px;
+                    color-tab := Tab { y: 9px; height: 30px; label: "Color"; accessible-role: button; accessible-label: "Color"; }
+                    color-key := FocusScope {
+                        width: parent.width; height: parent.height;
+                        key-pressed(e) => {
+                            if (e.text == Key.Return || e.text == " ") { ColorState.open(); return accept; }
+                            reject
+                        }
+                        Rectangle {
+                            y: 9px; width: color-tab.width; height: color-tab.height;
+                            border-radius: Tokens.radius; border-width: 1px;
+                            border-color: Tokens.focus; visible: color-key.has-focus;
+                        }
+                        TouchArea { width: color-tab.width; height: parent.height; clicked => { ColorState.open(); } }
+                    }
+                }
+                Rectangle {
+                    width: export-tab.preferred-width + 12px;
+                    export-tab := Tab { y: 9px; height: 30px; label: "Export"; accessible-role: button; accessible-label: "Export"; }
+                    TouchArea { clicked => { ExportState.open(0); } }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -1700,7 +1733,21 @@ export component MainWindow inherits Window {
             }
         }
         if root.library-mode: LibrarySpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 2; }
-        if root.export-mode: ExportSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 3; }
+        if root.color-mode: ColorSpace {
+            x: 0px; y: 0px; width: root.width; height: keys.height; z: 3;
+            wheel-size: root.color-wheel-size;
+            selected: root.harmony-selected;
+            advice: root.harmony-advice;
+            advice-summary: root.harmony-summary;
+            advice-detail: root.harmony-detail;
+            can-apply: root.harmony-can-apply && !root.harmony-stale;
+            select(index) => { root.harmony-select(index); }
+            apply => { root.harmony-apply(); root.color-mode = false; root.focus-keys(); }
+            develop => { root.color-mode = false; root.focus-keys(); }
+            library => { root.color-mode = false; root.toggle-library(); }
+            export-workspace => { ExportState.open(0); }
+        }
+        if root.export-mode: ExportSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 4; }
 
         if root.settings-open: Rectangle {
             x: root.width - self.width - 92px; y: Tokens.top-h;

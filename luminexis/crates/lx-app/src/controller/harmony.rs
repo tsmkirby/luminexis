@@ -35,6 +35,15 @@ fn relation_index(relationship: Harmony) -> usize {
 }
 
 impl HarmonyState {
+    pub(super) fn measurement_for(
+        &self,
+        frame: &Arc<crate::worker::PhotoFrame>,
+    ) -> Option<&HarmonyMeasurement> {
+        self.measurement_frame.ptr_eq(&Arc::downgrade(frame))
+            .then_some(self.measurement.as_ref())
+            .flatten()
+    }
+
     pub(super) fn initial_selection(&self) -> usize { self.selected }
     pub(super) fn dragging(&self) -> bool { self.dragging }
     pub(super) fn measuring_advice(&self) -> bool {
@@ -506,7 +515,7 @@ impl Controller {
     }
 }
 
-fn relationship_label(relationship: lx_chroma::harmony::Harmony) -> &'static str {
+pub(super) fn relationship_label(relationship: lx_chroma::harmony::Harmony) -> &'static str {
     use lx_chroma::harmony::Harmony::*;
     match relationship {
         Complementary => "Complementary",

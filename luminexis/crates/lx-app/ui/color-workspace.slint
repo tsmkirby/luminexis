@@ -1,0 +1,282 @@
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { Pill } from "shell.slint";
+
+export struct ColorSwatch { fill: color, name: string, share: string }
+export struct ColorFit { label: string, score: string, fraction: float, nearest: bool }
+export struct ColorDelta { label: string, current: string, reference: string, delta: string }
+export struct ColorFrame { name: string, palette: [ColorSwatch], fits: [ColorFit], photo: image }
+export struct ColorSeriesRow { name: string, fill: color, distance: string, current: bool, anchor: bool, indexed: bool }
+
+export global ColorState {
+    in-out property <int> page;
+    in-out property <bool> ready;
+    in-out property <string> message: "Open a photo in Develop or select one in the Library.";
+    in-out property <image> wheel;
+    in-out property <ColorFrame> current;
+    in-out property <ColorFrame> reference;
+    in-out property <bool> reference-ready;
+    in-out property <string> reference-message: "Choose a reference file or an earlier edit.";
+    in-out property <[string]> versions;
+    in-out property <[ColorDelta]> deltas;
+    in-out property <[ColorSeriesRow]> series;
+    in-out property <string> series-message;
+    in-out property <string> series-page;
+    in-out property <bool> series-prev;
+    in-out property <bool> series-next;
+    callback open();
+    callback constellation();
+    callback file(string);
+    callback version(int);
+    callback clear-reference();
+    callback page-series(int);
+    callback anchor-series(int);
+    callback reference-series(int);
+}
+
+component Caption inherits Text {
+    color: Tokens.text-dim;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component Heading inherits Text {
+    color: Tokens.text;
+    font-size: 18px;
+    font-weight: 600;
+}
+
+component Panel inherits Rectangle {
+    background: Tokens.bg-panel;
+    border-width: 1px;
+    border-color: Tokens.border;
+    border-radius: Tokens.overlay-radius;
+}
+
+component PaletteStrip inherits HorizontalLayout {
+    in property <[ColorSwatch]> entries;
+    spacing: 4px;
+    for swatch in root.entries: VerticalLayout {
+        spacing: 5px;
+        horizontal-stretch: 1;
+        Rectangle { height: 28px; border-radius: 4px; background: swatch.fill; }
+        Caption { text: swatch.name; overflow: elide; wrap: no-wrap; }
+        Caption { text: swatch.share; font-family: Tokens.number-font; font-size: 11px; }
+    }
+}
+
+component CompareSide inherits Panel {
+    in property <ColorFrame> frame;
+    in property <string> label;
+    VerticalLayout {
+        padding: 16px; spacing: 8px;
+        Heading { text: root.label; }
+        Caption { text: root.frame.name; overflow: elide; wrap: no-wrap; }
+        Rectangle {
+            height: 280px;
+            background: Tokens.bg-app;
+            Image { source: root.frame.photo; width: parent.width; height: parent.height; image-fit: contain; }
+        }
+        PaletteStrip { entries: root.frame.palette; }
+        for fit in root.frame.fits: HorizontalLayout {
+            Caption { text: fit.label; horizontal-stretch: 1; }
+            Caption { text: fit.score; font-family: Tokens.number-font; }
+        }
+    }
+}
+
+export component ColorSpace inherits Rectangle {
+    in property <length> wheel-size;
+    in property <int> selected;
+    in property <string> advice;
+    in property <string> advice-summary;
+    in property <string> advice-detail;
+    in property <bool> can-apply;
+    callback select(int);
+    callback apply();
+    callback develop();
+    callback library();
+    callback export-workspace();
+    background: Tokens.bg-app;
+
+    VerticalLayout {
+        Rectangle {
+            height: 48px; background: Tokens.bg-bar;
+            HorizontalLayout {
+                padding: 10px; padding-left: 16px; padding-right: 16px; spacing: 10px; alignment: start;
+                Pill { label: "Library"; activated => { root.library(); } }
+                Pill { label: "Develop"; activated => { root.develop(); } }
+                Pill { label: "Color"; selected: true; }
+                Pill { label: "Export"; activated => { root.export-workspace(); } }
+            }
+        }
+        Rectangle { height: 1px; background: Tokens.border; }
+        HorizontalLayout {
+            padding-left: 28px; padding-right: 28px; padding-top: 14px; padding-bottom: 12px; spacing: 8px;
+            for title[i] in ["Analysis", "Reference", "Series"]: Pill {
+                label: title; selected: ColorState.page == i; activated => { ColorState.page = i; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Caption { text: ColorState.current.name; vertical-alignment: center; overflow: elide; wrap: no-wrap; }
+        }
+        if !ColorState.ready: VerticalLayout {
+            vertical-stretch: 1; alignment: center; spacing: 10px;
+            Heading { text: "Color workspace"; horizontal-alignment: center; }
+            Caption { text: ColorState.message; horizontal-alignment: center; }
+        }
+        if ColorState.ready && ColorState.page == 0: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 28px; padding-right: 28px; padding-bottom: 20px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Panel {
+                        horizontal-stretch: 3; min-width: root.wheel-size + 32px;
+                        VerticalLayout {
+                            padding: 16px; spacing: 6px;
+                            Heading { text: "Analysis wheel"; }
+                            Caption { text: "Hue around the wheel · chroma from center to edge"; }
+                            Rectangle {
+                                height: root.wheel-size;
+                                Image {
+                                    x: (parent.width - self.width) / 2;
+                                    width: root.wheel-size; height: self.width;
+                                    source: ColorState.wheel; image-fit: contain;
+                                }
+                            }
+                        }
+                    }
+                    Panel {
+                        horizontal-stretch: 2;
+                        min-width: 260px;
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            Heading { text: "Current photo"; }
+                            Rectangle {
+                                horizontal-stretch: 1; vertical-stretch: 1;
+                                background: Tokens.bg-app;
+                                Image { source: ColorState.current.photo; width: parent.width; height: parent.height; image-fit: contain; }
+                            }
+                            Heading { text: "Palette"; }
+                            Caption { text: "Dominant hue groups · share of chromatic weight"; }
+                            PaletteStrip { entries: ColorState.current.palette; }
+                        }
+                    }
+                }
+                Panel {
+                    VerticalLayout {
+                        padding: 14px; spacing: 8px;
+                        Heading { text: "Relationship fit"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for fit[i] in ColorState.current.fits: VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                Pill { label: fit.label; compact: true; selected: root.selected == i + 1; activated => { root.select(i + 1); } }
+                                Caption { text: fit.score + (fit.nearest ? " · closest" : ""); font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * fit.fraction; height: 3px; background: root.selected == i + 1 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Panel {
+                    VerticalLayout {
+                        padding: 14px; spacing: 7px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Heading { text: "Solved advice"; horizontal-stretch: 1; }
+                            Pill { label: "Best fit"; selected: root.selected == 0; activated => { root.select(0); } }
+                            Pill { label: "Apply in Develop"; enabled: root.can-apply; activated => { root.apply(); } }
+                        }
+                        Caption { text: root.advice-summary; }
+                        if root.advice != "": Caption { text: root.advice; color: Tokens.advice; }
+                        if root.advice-detail != "": Caption { text: root.advice-detail; }
+                    }
+                }
+            }
+        }
+        if ColorState.ready && ColorState.page == 1: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 28px; padding-right: 28px; padding-bottom: 20px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    path := LineEdit {
+                        horizontal-stretch: 1; placeholder-text: "Reference image file path";
+                        accepted => { ColorState.file(self.text); }
+                    }
+                    Pill { label: "Use image"; enabled: path.text != ""; activated => { ColorState.file(path.text); } }
+                    ComboBox {
+                        width: 240px; model: ColorState.versions; current-index: 0;
+                        selected(text) => { ColorState.version(self.current-index - 1); }
+                    }
+                    Pill { label: "Clear"; activated => { ColorState.clear-reference(); } }
+                }
+                Caption { text: ColorState.reference-message; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    CompareSide { label: "Current photo"; frame: ColorState.current; horizontal-stretch: 1; }
+                    CompareSide { label: "Reference"; frame: ColorState.reference; horizontal-stretch: 1; }
+                }
+                if ColorState.reference-ready: Panel {
+                    VerticalLayout {
+                        padding: 16px; spacing: 8px;
+                        Heading { text: "Measured differences"; }
+                        Caption { text: "Reference minus current. Subject and lighting can change these measurements."; }
+                        HorizontalLayout {
+                            Caption { text: "Measure"; horizontal-stretch: 1; }
+                            Caption { width: 112px; text: "Current"; }
+                            Caption { width: 112px; text: "Reference"; }
+                            Caption { width: 112px; text: "Difference"; }
+                        }
+                        for d in ColorState.deltas: HorizontalLayout {
+                            Caption { text: d.label; horizontal-stretch: 1; }
+                            Caption { width: 112px; text: d.current; font-family: Tokens.number-font; }
+                            Caption { width: 112px; text: d.reference; font-family: Tokens.number-font; }
+                            Caption { width: 112px; text: d.delta; font-family: Tokens.number-font; }
+                        }
+                    }
+                }
+            }
+        }
+        if ColorState.ready && ColorState.page == 2: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 28px; padding-right: 28px; padding-bottom: 20px; spacing: 12px; alignment: start;
+                HorizontalLayout {
+                    Heading { text: "Shoot consistency"; horizontal-stretch: 1; }
+                    Pill { label: "Open Color Constellation"; activated => { ColorState.constellation(); } }
+                }
+                Caption { text: ColorState.series-message; }
+                if ColorState.series.length > 0: Panel {
+                    VerticalLayout {
+                        padding: 16px; spacing: 8px; alignment: start;
+                        HorizontalLayout {
+                            height: 24px; spacing: 12px;
+                            Caption { text: "Photo"; horizontal-stretch: 1; }
+                            Caption { text: "Difference from anchor"; width: 160px; }
+                            Caption { text: "Constellation color"; width: 126px; }
+                            Rectangle { width: 180px; }
+                        }
+                        for row[i] in ColorState.series: HorizontalLayout {
+                            spacing: 12px;
+                            Caption { text: row.name + (row.current ? " · current" : ""); horizontal-stretch: 1; overflow: elide; wrap: no-wrap; vertical-alignment: center; }
+                            Caption { text: row.distance; width: 160px; font-family: Tokens.number-font; vertical-alignment: center; }
+                            Rectangle { width: 126px; height: 24px; background: row.fill; border-radius: 4px; }
+                            Pill { width: 86px; label: row.anchor ? "Anchor" : "Set anchor"; selected: row.anchor; enabled: row.indexed; activated => { ColorState.anchor-series(i); } }
+                            Pill { width: 82px; label: "Compare"; enabled: !row.current; activated => { ColorState.reference-series(i); } }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px; alignment: start;
+                    Pill { label: "Previous"; enabled: ColorState.series-prev; activated => { ColorState.page-series(-1); } }
+                    Caption { text: ColorState.series-page; vertical-alignment: center; }
+                    Pill { label: "Next"; enabled: ColorState.series-next; activated => { ColorState.page-series(1); } }
+                }
+            }
+        }
+    }
+}

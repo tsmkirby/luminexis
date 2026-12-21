@@ -35,6 +35,8 @@ pub struct HarmonyMeasurement {
     pub report: Arc<HarmonyAnalysis>,
     pub raw: Wheel,
     pub cloud: Arc<[lx_chroma::analysis::CloudPoint]>,
+    pub chroma_p90: f64,
+    pub hue_channels: [lx_chroma::analysis::ChannelStats; 8],
 }
 
 pub(crate) fn sampled_pixels(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> impl Iterator<Item = Rgba8Pixel> + '_ {
@@ -68,7 +70,13 @@ pub(crate) fn measure_harmony(
     let skin = measure_skin(sampled_pixels(pixels).map(encoded_rgb));
     let report = analysis_from_arrays(&normalized_wheel(&raw), &raw, Some(&counts),
                                       analysis.chromatic_fraction, Some(&skin));
-    Some(HarmonyMeasurement { report: Arc::new(report), raw, cloud: analysis.cloud.into() })
+    Some(HarmonyMeasurement {
+        report: Arc::new(report),
+        raw,
+        cloud: analysis.cloud.into(),
+        chroma_p90: analysis.chroma_p90,
+        hue_channels: analysis.hue_channels,
+    })
 }
 
 pub(crate) fn wheel_image(
