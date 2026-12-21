@@ -10,6 +10,16 @@ use std::time::{Duration, Instant};
 
 type Step = EditStep<Arc<SemanticState>>;
 
+fn load_history(catalogue: &Catalogue, id: PhotoId) -> lx_library::Result<lx_library::SavedHistory<SemanticState>> {
+    catalogue.load_edit_history_batch(
+        id,
+        |bytes| SemanticState::decode_edit(bytes, None),
+        |root, rows| lx_par::par_map_index(rows.len(), 16, |index| {
+            SemanticState::decode_edit(&rows[index].state, Some(root)).ok()
+        }),
+    )
+}
+
 enum Request {
     Open {
         key: u64,
@@ -214,7 +224,7 @@ fn open(
     };
     let read_only = catalogue.read_only_message();
     let saved = match photo {
-        Some(id) => match catalogue.load_edit_history(id, SemanticState::decode_edit) {
+        Some(id) => match load_history(catalogue, id) {
             Ok(history) => history,
             Err(error) => {
                 return match read_only {
@@ -424,9 +434,7 @@ mod tests {
         let mut load = Vec::new();
         for _ in 0..12 {
             let t = Instant::now();
-            let saved = catalogue
-                .load_edit_history(id, SemanticState::decode_edit)
-                .unwrap();
+            let saved = load_history(&catalogue, id).unwrap();
             let restored = History::from_saved(saved, same_edit).unwrap();
             load.push(t.elapsed());
             assert_eq!(restored.len(), 501);

@@ -274,9 +274,12 @@ impl Baseline {
     }
 }
 
+pub mod masks;
+
 /// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
+    pub mask_layers: Vec<masks::Layer>,
     sharpening: sharpening::Values,
     sharpening_preview: Option<sharpening::Control>,
     values: [f64; 10],
@@ -301,6 +304,7 @@ pub struct SemanticState {
 impl Default for SemanticState {
     fn default() -> Self {
         Self {
+            mask_layers: Vec::new(),
             sharpening: sharpening::Values::default(), sharpening_preview: None,
             values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),

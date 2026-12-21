@@ -1,0 +1,429 @@
+//! Coverage and local blend for the current Develop render checkpoint.
+
+use lx_blend::{BlendMode, MaskCombine, MaskPlane, Roi, drawn, refinement, scene};
+use lx_core::ImageF32;
+use lx_mask::{Mode, Sample, Shape, WeightContext};
+use lx_semantic::masks::{AiKind, Component, DepthRange, Layer, Raster, Source};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub(crate) mod ai;
+
+pub(crate) fn has_brush(layers: &[Layer]) -> bool {
+    layers.iter().any(|layer| layer.components.iter().any(|component| {
+        matches!(component.source, Source::Geometry { shape: Shape::Brush { .. } })
+    }))
+}
+
+pub(crate) fn active(layers: &[Layer]) -> bool {
+    layers.iter().any(|layer| {
+        layer.enabled
+            && (layer.adjustments.exposure != 0.0 || layer.adjustments.sharpening != 0.0)
+            && !layer.components.is_empty()
+    })
+}
+
+pub(crate) fn apply(source: &ImageF32, layers: &[Layer]) -> Result<ImageF32, String> {
+    apply_cached(source, layers, 1.0, &mut CoverageCache::default())
+}
+
+#[derive(Default)]
+pub(crate) struct CoverageCache {
+    layers: Vec<Layer>,
+    combined: HashMap<u64, Arc<[f32]>>,
+}
+
+impl CoverageCache {
+    fn resize_to(&mut self, layers: &[Layer]) {
+        // A change invalidates this layer and every later raster consumer.
+        let unchanged = self
+            .layers
+            .iter()
+            .zip(layers)
+            .take_while(|(old, new)| same_mask(old, new))
+            .count();
+        if unchanged != self.layers.len() || unchanged != layers.len() {
+            for layer in &self.layers[unchanged..] {
+                self.combined.remove(&layer.id);
+            }
+            self.layers = layers.to_vec();
+        }
+    }
+}
+
+pub(crate) fn same_mask(a: &Layer, b: &Layer) -> bool {
+    a.id == b.id
+        && a.components == b.components
+        && a.opacity == b.opacity
+        && a.invert == b.invert
+        && a.refine == b.refine
+}
+
+pub(crate) fn apply_cached(
+    source: &ImageF32,
+    layers: &[Layer],
+    scale: f32,
+    cache: &mut CoverageCache,
+) -> Result<ImageF32, String> {
+    let mut result = source.clone();
+    if !active(layers) {
+        return Ok(result);
+    }
+    cache.resize_to(layers);
+    let mut coverage = Coverage::new(source);
+    std::mem::swap(&mut coverage.combined, &mut cache.combined);
+    let mut processed = vec![0.0; result.data.len()];
+    for layer in layers {
+        if !layer.enabled
+            || layer.components.is_empty()
+            || (layer.adjustments.exposure == 0.0 && layer.adjustments.sharpening == 0.0)
+        {
+            continue;
+        }
+        let weights = coverage.layer(layers, layer.id)?;
+        let roi = coverage.roi;
+        let plane = MaskPlane::new(roi, &weights).map_err(error)?;
+        if layer.adjustments.exposure != 0.0 {
+            let exposure = lx_op_exposure::Data::from_committed(
+                0.0,
+                layer.adjustments.exposure,
+                0.0,
+                0.0,
+                false,
+            );
+            lx_op_exposure::process(&exposure, &result.data, weights.len(), 4, &mut processed);
+            blend(&result.data, &mut processed, plane)?;
+            std::mem::swap(&mut result.data, &mut processed);
+        }
+        if layer.adjustments.sharpening != 0.0 {
+            let controls = lx_pipe::sharpening::Sharpening {
+                amount: layer.adjustments.sharpening,
+                ..Default::default()
+            };
+            let mut sharpened =
+                controls.render_rec2020(&result, scale, lx_pipe::sharpening::Output::Image);
+            blend(&result.data, &mut sharpened.data, plane)?;
+            result = sharpened;
+        }
+    }
+    cache.combined = coverage.combined;
+    Ok(result)
+}
+
+fn blend(input: &[f32], processed: &mut [f32], mask: MaskPlane<'_>) -> Result<(), String> {
+    scene::blend(
+        input,
+        mask.roi(),
+        processed,
+        mask.roi(),
+        mask,
+        scene::Settings {
+            mode: BlendMode::NORMAL,
+            exposure: 0.0,
+            inherit_mask_display: true,
+        },
+    )
+    .map_err(error)
+}
+
+pub(crate) struct Coverage<'a> {
+    image: &'a ImageF32,
+    roi: Roi,
+    combined: HashMap<u64, Arc<[f32]>>,
+}
+
+impl<'a> Coverage<'a> {
+    pub(crate) fn new(image: &'a ImageF32) -> Self {
+        Self {
+            image,
+            roi: Roi {
+                x: 0,
+                y: 0,
+                width: image.w as usize,
+                height: image.h as usize,
+                scale: 1.0,
+            },
+            combined: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn layer(&mut self, layers: &[Layer], id: u64) -> Result<Arc<[f32]>, String> {
+        if let Some(existing) = self.combined.get(&id) {
+            return Ok(existing.clone());
+        }
+        let index = layers
+            .iter()
+            .position(|layer| layer.id == id)
+            .ok_or("Missing mask layer")?;
+        let layer = &layers[index];
+        let mut combined = vec![0.0; self.image.data.len() / 4];
+        let mut planes = Vec::with_capacity(layer.components.len());
+        for component in &layer.components {
+            planes.push(self.component(&layers[..index], component)?);
+        }
+        let registered = planes
+            .iter()
+            .zip(&layer.components)
+            .map(|(plane, component)| {
+                let operation = match component.mode {
+                    Mode::Add => MaskCombine::Add,
+                    Mode::Subtract => MaskCombine::Subtract,
+                    Mode::Intersect => MaskCombine::Intersect,
+                };
+                Ok((MaskPlane::new(self.roi, plane).map_err(error)?, operation))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        lx_blend::compose_mask(self.roi, &registered, &mut combined).map_err(error)?;
+        if layer.refine > 0.0 && !planes.is_empty() {
+            let guide = self
+                .image
+                .data
+                .chunks_exact(4)
+                .map(crate::photo::luma)
+                .collect::<Vec<_>>();
+            let radius = ((self.roi.width.min(self.roi.height) as f32 * 0.02) * layer.refine)
+                .round()
+                .max(1.0) as usize;
+            combined = lx_ai::refine(
+                &lx_ai::Mask::new(self.roi.width, self.roi.height, combined),
+                &guide,
+                self.roi.width,
+                self.roi.height,
+                radius,
+                1e-3,
+            )
+            .data;
+        }
+        lx_blend::raw::prepare_mask(
+            &mut combined,
+            100.0 * layer.opacity,
+            layer.invert && !planes.is_empty(),
+        );
+        let weights: Arc<[f32]> = combined.into();
+        self.combined.insert(id, weights.clone());
+        Ok(weights)
+    }
+
+    pub(crate) fn component(
+        &mut self,
+        earlier: &[Layer],
+        component: &Component,
+    ) -> Result<Vec<f32>, String> {
+        let size = [self.image.w, self.image.h];
+        let roi = self.roi;
+        let mut plane = vec![0.0; self.image.data.len() / 4];
+        match &component.source {
+            Source::Geometry {
+                shape: shape @ Shape::Brush { strokes },
+            } if strokes.len() == 1 => {
+                let stroke = &strokes[0];
+                if let Some(first) = stroke.points.first() {
+                    let radius = stroke.radius.max(1e-4);
+                    let (min, max) =
+                        stroke
+                            .points
+                            .iter()
+                            .fold((*first, *first), |(min, max), p| {
+                                (
+                                    [min[0].min(p[0]), min[1].min(p[1])],
+                                    [max[0].max(p[0]), max[1].max(p[1])],
+                                )
+                            });
+                    let bounds = |axis: usize, pixels: usize| {
+                        let lower = ((min[axis] - radius) * pixels as f32).floor() as usize;
+                        let upper = ((max[axis] + radius) * pixels as f32).ceil() as usize;
+                        lower.min(pixels)..upper.min(pixels)
+                    };
+                    let x = bounds(0, roi.width);
+                    let y = bounds(1, roi.height);
+                    lx_par::par_bands_mut(
+                        &mut plane[y.start * roi.width..y.end * roi.width],
+                        roi.width,
+                        16,
+                        |start, rows| {
+                            let ctx = WeightContext {
+                                sample: None,
+                                depth: None,
+                                aspect: 1.0,
+                                maps: &|_| None,
+                            };
+                            for (row, weights) in rows.chunks_exact_mut(roi.width).enumerate() {
+                                let v = ((y.start + start + row) as f32 + 0.5) / roi.height as f32;
+                                for column in x.clone() {
+                                    let u = (column as f32 + 0.5) / roi.width as f32;
+                                    weights[column] = shape.weight(u, v, &ctx);
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            Source::Geometry { shape } => {
+                let is_range = matches!(shape, Shape::Luminance { .. } | Shape::Color { .. });
+                lx_par::par_bands_mut(&mut plane, roi.width, 16, |start, rows| {
+                    for (row, weights) in rows.chunks_exact_mut(roi.width).enumerate() {
+                        let y = start + row;
+                        for (x, weight) in weights.iter_mut().enumerate() {
+                            let offset = (y * roi.width + x) * 4;
+                            let sample = is_range.then(|| {
+                                let p = &self.image.data[offset..offset + 4];
+                                let [lightness, a, b] =
+                                    lx_chroma::colour::linear_rec2020_to_oklab([p[0], p[1], p[2]]);
+                                Sample { lightness, a, b }
+                            });
+                            *weight = shape.weight(
+                                (x as f32 + 0.5) / roi.width as f32,
+                                (y as f32 + 0.5) / roi.height as f32,
+                                &WeightContext {
+                                    sample,
+                                    depth: None,
+                                    aspect: roi.height as f32 / roi.width as f32,
+                                    maps: &|_| None,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            Source::Circle {
+                center,
+                radius,
+                feather,
+            } => {
+                drawn::circle::Circle {
+                    center: *center,
+                    radius: *radius,
+                    feather: *feather,
+                }
+                .rasterize_roi(size, roi, &drawn::Identity, &mut plane)
+                .map_err(geometry_error)?;
+            }
+            Source::Ellipse {
+                center,
+                radii,
+                feather,
+            } => {
+                drawn::ellipse::Ellipse {
+                    center: *center,
+                    radii: *radii,
+                    feather: *feather,
+                    proportional_feather: false,
+                    rotation_degrees: 0.0,
+                }
+                .rasterize_roi(size, roi, &drawn::Identity, &mut plane)
+                .map_err(geometry_error)?;
+            }
+            Source::Path { points, feather } if points.len() >= 3 => {
+                let knots: Vec<_> = points
+                    .iter()
+                    .map(|&point| drawn::path::Knot {
+                        corner: point,
+                        incoming: point,
+                        outgoing: point,
+                        border: [*feather; 2],
+                    })
+                    .collect();
+                drawn::path::sample_stored(&knots, size, &drawn::Identity)
+                    .map_err(geometry_error)?
+                    .outline()
+                    .rasterize_roi(roi, &mut plane)
+                    .map_err(geometry_error)?;
+            }
+            Source::Path { .. } => {}
+            Source::Parametric { channel, points } => {
+                use lx_blend::rgb_mask::{MaskSettings, RgbMaskSpace, make_parametric_mask};
+                if *channel > 3 {
+                    return Err("Invalid parametric RGB channel".into());
+                }
+                let mut ranges =
+                    lx_blend::ranges::Parameters::for_space(lx_blend::ColorSpace::DisplayRgb);
+                ranges.flags = 1 << channel;
+                ranges.points[*channel as usize] = *points;
+                plane.fill(1.0);
+                make_parametric_mask(
+                    &self.image.data,
+                    roi,
+                    &self.image.data,
+                    roi,
+                    &mut plane,
+                    &ranges,
+                    MaskSettings {
+                        opacity_percent: 100.0,
+                        conditional: true,
+                        inclusive: false,
+                        invert: false,
+                    },
+                    RgbMaskSpace::Display(None),
+                )
+                .map_err(error)?;
+            }
+            Source::Details { threshold } => {
+                let source = refinement::scharr(self.image.data.as_chunks::<4>().0, roi, None)
+                    .map_err(error)?;
+                if let Some(detail) = refinement::detail_mask(
+                    MaskPlane::new(roi, &source).map_err(error)?,
+                    *threshold,
+                ) {
+                    plane = detail;
+                }
+            }
+            Source::Reuse { layer } => plane.copy_from_slice(&self.layer(earlier, *layer)?),
+            Source::Ai { kind, map, depth } => sample_raster(
+                map,
+                (*kind == AiKind::Depth).then_some(*depth),
+                roi,
+                &mut plane,
+            )?,
+        }
+        if component.invert {
+            for weight in &mut plane {
+                *weight = 1.0 - *weight;
+            }
+        }
+        Ok(plane)
+    }
+}
+
+fn sample_raster(
+    map: &Raster,
+    depth: Option<DepthRange>,
+    roi: Roi,
+    plane: &mut [f32],
+) -> Result<(), String> {
+    let (width, height) = (map.width as usize, map.height as usize);
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(map.values.len()) {
+        return Err("Invalid full-resolution mask raster".into());
+    }
+    lx_par::par_bands_mut(plane, roi.width, 16, |start, rows| {
+        for (row, weights) in rows.chunks_exact_mut(roi.width).enumerate() {
+            let y = (start + row) * height / roi.height;
+            for (x, weight) in weights.iter_mut().enumerate() {
+                let value = f32::from(map.values[y * width + x * width / roi.width]) / 65535.0;
+                *weight = if let Some(depth) = depth {
+                    let low = if depth.near == 0.0 {
+                        1.0
+                    } else {
+                        lx_mask::smoothstep(depth.near - 0.12, depth.near, value)
+                    };
+                    let high = if depth.far == 1.0 {
+                        1.0
+                    } else {
+                        1.0 - lx_mask::smoothstep(depth.far, depth.far + 0.12, value)
+                    };
+                    low * high
+                } else {
+                    value
+                };
+            }
+        }
+    });
+    Ok(())
+}
+
+fn error(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn geometry_error(error: drawn::RasterError) -> String {
+    format!("Mask geometry: {error:?}")
+}

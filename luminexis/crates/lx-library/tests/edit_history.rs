@@ -200,6 +200,41 @@ fn corrupt_tail_recovers_parent_preserves_branch_and_accepts_new_steps() {
 }
 
 #[test]
+fn batch_decode_preserves_branches_when_a_payload_is_unreadable() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cat, id, file) = setup(temp.path());
+    let mut steps = vec![step(0, None, b"root"), step(1, Some(0), b"valid")];
+    // Keep the row checksums valid and fail only the application decoder.
+    steps.push(step(2, Some(1), b"invalid"));
+    for index in 3..=130 {
+        steps.push(step(index, Some(index - 1), b"descendant"));
+    }
+    steps.push(step(131, Some(1), b"another branch"));
+    cat.save_edit(Some((id, &file.path)), None, 0, 130, &steps)
+        .unwrap();
+    let saved = cat
+        .load_edit_history_batch(
+            id,
+            |root| Ok(root.to_vec()),
+            |root, rows| {
+                assert_eq!(root, b"root");
+                rows.iter()
+                    .map(|row| (row.state != b"invalid").then(|| row.state.clone()))
+                    .collect()
+            },
+        )
+        .unwrap();
+    assert!(saved.recovered);
+    assert_eq!(saved.next_id, 132);
+    assert_eq!(saved.cursor, 1);
+    assert_eq!(saved.preferred[&1], 131);
+    assert_eq!(
+        saved.steps.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [0, 1, 131]
+    );
+}
+
+#[test]
 fn edited_facet_removal_undo_and_cascade() {
     let temp = test_support::scratch("edit_history-");
     let (mut cat, id, file) = setup(temp.path());

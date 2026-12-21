@@ -14,6 +14,7 @@ path = "src/main.rs"
 # Enable Slint's native AccessKit bridge when its dependencies are available
 # in the offline Cargo cache.
 accessibility = ["slint/accessibility"]
+local-defringe = []
 
 [dependencies]
 lx-library = { path = "../lx-library" }
@@ -28,6 +29,9 @@ lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
 lx-semantic = { path = "../lx-semantic" }
 lx-pipe = { path = "../lx-pipe" }
 lx-history = { path = "../lx-history" }
+lx-mask = { path = "../lx-mask" }
+lx-ai = { path = "../lx-ai", default-features = false }
+lx-blend = { path = "../../../ports/lx-blend" }
 lx-par = { path = "../../../ports/lx-par" }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"

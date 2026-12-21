@@ -201,6 +201,60 @@ impl Catalogue {
         id: PhotoId,
         mut decode: impl FnMut(&[u8], Option<&T>) -> Result<T>,
     ) -> Result<SavedHistory<T>> {
+        let mut intact = std::collections::HashSet::new();
+        self.load_edit_history_inner(id, |root, rows| {
+            let mut states = Vec::with_capacity(rows.len());
+            for row in rows {
+                let state = if row.parent.is_none_or(|parent| intact.contains(&parent)) {
+                    decode(
+                        &row.state,
+                        root.or_else(|| states.first().and_then(Option::as_ref)),
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                if state.is_some() {
+                    intact.insert(row.id);
+                }
+                states.push(state);
+            }
+            states
+        })
+    }
+
+    /// Verify bounded batches inside one SQLite snapshot. The caller can
+    /// decode each batch of descendants against the root on its worker pool.
+    /// Results must be returned in the original row order.
+    pub fn load_edit_history_batch<T>(
+        &self,
+        id: PhotoId,
+        decode_root: impl Fn(&[u8]) -> Result<T>,
+        decode_descendants: impl Fn(&T, &[EditStep<Vec<u8>>]) -> Vec<Option<T>>,
+    ) -> Result<SavedHistory<T>> {
+        self.load_edit_history_inner(id, |saved_root, rows| {
+            if let Some(root) = saved_root {
+                return decode_descendants(root, rows);
+            }
+            let Some((root, descendants)) = rows.split_first() else {
+                return Vec::new();
+            };
+            if root.id != 0 {
+                return std::iter::repeat_with(|| None).take(rows.len()).collect();
+            }
+            let Ok(root) = decode_root(&root.state) else {
+                return std::iter::repeat_with(|| None).take(rows.len()).collect();
+            };
+            let states = decode_descendants(&root, descendants);
+            std::iter::once(Some(root)).chain(states).collect()
+        })
+    }
+
+    fn load_edit_history_inner<T>(
+        &self,
+        id: PhotoId,
+        mut decode: impl FnMut(Option<&T>, &[EditStep<Vec<u8>>]) -> Vec<Option<T>>,
+    ) -> Result<SavedHistory<T>> {
         let mut result = SavedHistory::default();
         // Keep the head and tree in the same WAL read snapshot.
         let tx = self.db.unchecked_transaction()?;
@@ -228,7 +282,10 @@ impl Catalogue {
         )?;
         let mut rows = stmt.query([id])?;
         let mut parents = HashMap::new();
+        let mut verified = std::collections::HashSet::new();
         let mut good = HashMap::new();
+        let mut checked = Vec::new();
+        let mut checked_bytes = 0;
         while let Some(row) = rows.next()? {
             let step: i64 = row.get(0)?;
             result.next_id = step.checked_add(1).ok_or("Edit step overflow")?;
@@ -249,34 +306,42 @@ impl Catalogue {
                 };
                 if record.parent != parent
                     || !(step == 0 && parent.is_none()
-                        || parent.is_some_and(|p| good.contains_key(&p)))
+                        || parent.is_some_and(|p| verified.contains(&p)))
                     || checksum(&record).as_bytes().as_slice() != row.get_ref(5)?.as_blob()?
                 {
                     return Err("Damaged edit step".into());
                 }
-                let state = decode(
-                    bytes,
-                    result.steps.first().map(|root: &EditStep<T>| &root.state),
-                )?;
                 Ok(EditStep {
                     id: step,
                     parent,
                     label: record.label,
                     timestamp_us: record.timestamp_us,
-                    state,
+                    state: bytes.to_vec(),
                 })
             })();
             match record {
                 Ok(record) => {
-                    good.insert(step, parent);
-                    result.steps.push(record);
+                    verified.insert(step);
+                    if !checked.is_empty() && checked_bytes + record.state.len() > 1024 * 1024 {
+                        decode_steps(&mut result, &mut good, &mut checked, &mut decode)?;
+                        checked_bytes = 0;
+                    }
+                    checked_bytes += record.state.len();
+                    checked.push(record);
                     if let Ok(Some(preferred)) = row.get::<_, Option<i64>>(6) {
                         result.preferred.insert(step, preferred);
                     }
                 }
                 Err(_) => result.recovered = true,
             }
+            // Bound the borrowed SQLite snapshot's copied payload while the
+            // caller decodes it. Large individual masks get their own batch.
+            if checked.len() == 128 || checked_bytes >= 1024 * 1024 {
+                decode_steps(&mut result, &mut good, &mut checked, &mut decode)?;
+                checked_bytes = 0;
+            }
         }
+        decode_steps(&mut result, &mut good, &mut checked, &mut decode)?;
         result
             .preferred
             .retain(|step, child| good.get(child) == Some(&Some(*step)));
@@ -318,6 +383,41 @@ impl Catalogue {
             )?
             .query_row([id], |r| r.get(0))?)
     }
+}
+
+fn decode_steps<T>(
+    history: &mut SavedHistory<T>,
+    good: &mut HashMap<i64, Option<i64>>,
+    checked: &mut Vec<EditStep<Vec<u8>>>,
+    decode: &mut impl FnMut(Option<&T>, &[EditStep<Vec<u8>>]) -> Vec<Option<T>>,
+) -> Result<()> {
+    if checked.is_empty() {
+        return Ok(());
+    }
+    let decoded = decode(history.steps.first().map(|root| &root.state), checked);
+    if checked.len() != decoded.len() {
+        return Err("Incorrect number of decoded edit steps".into());
+    }
+    for (record, state) in checked.drain(..).zip(decoded) {
+        if let Some(state) = state.filter(|_| {
+            record
+                .parent
+                .is_none_or(|parent| good.contains_key(&parent))
+        }) {
+            good.insert(record.id, record.parent);
+            history.steps.push(EditStep {
+                id: record.id,
+                parent: record.parent,
+                label: record.label,
+                timestamp_us: record.timestamp_us,
+                state,
+            });
+        } else {
+            history.preferred.remove(&record.id);
+            history.recovered = true;
+        }
+    }
+    Ok(())
 }
 
 fn step_exists(db: &Connection, photo: PhotoId, step: i64) -> Result<bool> {

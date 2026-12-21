@@ -1,0 +1,139 @@
+import { Button, ComboBox, Slider, ScrollView, CheckBox } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+export struct MaskParameter { name: string, key: string, value: float, minimum: float, maximum: float, step: float }
+
+export component MasksPanel inherits Rectangle {
+    in property <[string]> layers;
+    in property <[string]> components;
+    in property <[MaskParameter]> range-parameters;
+    in property <int> layer: -1;
+    in property <int> component: -1;
+    in property <int> operation;
+    in property <bool> inverted;
+    in property <bool> component-inverted;
+    in property <bool> layer-enabled;
+    in property <bool> overlay;
+    in property <bool> ready;
+    in property <float> coverage-opacity: 1;
+    in property <float> refine;
+    in property <float> exposure;
+    in property <float> sharpening;
+    in property <float> feather;
+    in property <bool> has-feather;
+    in property <float> defringe;
+    in property <bool> defringe-enabled;
+    in property <string> message;
+    in property <string> license;
+    callback action(string, int);
+    callback value(string, float, bool);
+
+    background: Tokens.bg-bar;
+    ScrollView {
+        width: parent.width; height: parent.height;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            padding: 12px; spacing: 8px; alignment: start;
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Global"; clicked => { root.action("scope", -1); } }
+                Button { text: "New mask"; enabled: root.ready && root.license == ""; clicked => { root.action("new", 0); } }
+            }
+            for name[i] in root.layers: Button {
+                text: name;
+                checkable: true; checked: i == root.layer;
+                clicked => { root.action("scope", i); }
+            }
+            if root.layer >= 0: VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Duplicate mask"; clicked => { root.action("duplicate", 0); } }
+                    Button { text: "Delete"; clicked => { root.action("delete-layer", 0); } }
+                }
+                HorizontalLayout {
+                    CheckBox { text: "Enabled"; checked: root.layer-enabled; toggled => { root.action("enable", 0); } }
+                    CheckBox { text: "Overlay"; checked: root.overlay; toggled => { root.action("overlay", 0); } }
+                }
+                Text { text: "Components"; color: Tokens.text; font-weight: 600; }
+                if root.overlay && root.component >= 0: Button {
+                    text: "Show combined mask";
+                    clicked => { root.action("component", -1); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    kind := ComboBox {
+                        model: ["Brush", "Linear gradient", "Radial gradient", "Path", "Circle", "Ellipse",
+                            "Luminance range", "Colour range", "Parametric range", "Details",
+                            "AI subject", "AI sky", "AI background", "AI people", "AI object", "AI depth range"];
+                    }
+                    Button { text: "Add"; clicked => { root.action("add", kind.current-index); } }
+                }
+                for name[i] in root.components: Rectangle {
+                    height: 26px; border-radius: 4px;
+                    background: i == root.component || hit.has-hover ? Tokens.bg-raised : Tokens.bg-bar;
+                    Text { x: 8px; width: parent.width - 16px; text: name; color: Tokens.text; vertical-alignment: center; }
+                    hit := TouchArea {
+                        clicked => { root.action("component", i); }
+                        changed has-hover => { root.action("hover", self.has-hover ? i : -1); }
+                    }
+                }
+                if root.component >= 0: VerticalLayout {
+                    spacing: 6px;
+                    ComboBox {
+                        model: ["Add", "Subtract", "Intersect"];
+                        current-index: root.operation;
+                        selected(_) => { root.action("combine", self.current-index); }
+                    }
+                    HorizontalLayout {
+                        CheckBox { text: "Invert component"; checked: root.component-inverted; toggled => { root.action("invert-component", 0); } }
+                        Button { text: "Remove"; clicked => { root.action("delete-component", 0); } }
+                    }
+                    if root.has-feather: VerticalLayout {
+                        Text { text: "Feather · " + round(root.feather * 100) + "%"; color: Tokens.text; }
+                        Slider { value: root.feather; minimum: 0; maximum: 1; step: 0.01; changed(v) => { root.value("feather", v, false); } released(v) => { root.value("feather", v, true); } }
+                    }
+                    for parameter in root.range-parameters: VerticalLayout {
+                        Text { text: parameter.name + " · " + round(parameter.value * 100) / 100; color: Tokens.text; }
+                        Slider {
+                            value: parameter.value; minimum: parameter.minimum; maximum: parameter.maximum; step: parameter.step;
+                            changed(v) => { root.value(parameter.key, v, false); }
+                            released(v) => { root.value(parameter.key, v, true); }
+                        }
+                    }
+                }
+                CheckBox { text: "Invert mask"; checked: root.inverted; toggled => { root.action("invert", 0); } }
+                Text { text: "Opacity · " + round(root.coverage-opacity * 100) + "%"; color: Tokens.text; }
+                Slider { value: root.coverage-opacity; minimum: 0; maximum: 1; step: 0.01; changed(v) => { root.value("opacity", v, false); } released(v) => { root.value("opacity", v, true); } }
+                Text { text: "Refine edge · " + round(root.refine * 100) + "%"; color: Tokens.text; }
+                Slider { value: root.refine; minimum: 0; maximum: 1; step: 0.01; changed(v) => { root.value("refine", v, false); } released(v) => { root.value("refine", v, true); } }
+                Text { text: "Exposure · " + round(root.exposure * 100) / 100 + " EV"; color: Tokens.text; }
+                Slider { value: root.exposure; minimum: -5; maximum: 5; step: 0.01; changed(v) => { root.value("exposure", v, false); } released(v) => { root.value("exposure", v, true); } }
+                Text { text: "Sharpening · " + round(root.sharpening); color: Tokens.text; }
+                Slider { value: root.sharpening; minimum: 0; maximum: 150; step: 1; changed(v) => { root.value("sharpening", v, false); } released(v) => { root.value("sharpening", v, true); } }
+                if root.defringe-enabled: VerticalLayout {
+                    Text { text: "Defringe"; color: Tokens.text; }
+                    Slider { value: root.defringe; minimum: -100; maximum: 100; step: 1; changed(v) => { root.value("defringe", v, false); } released(v) => { root.value("defringe", v, true); } }
+                }
+            }
+            if root.message != "": Text { text: root.message; color: Tokens.text-dim; wrap: word-wrap; }
+        }
+    }
+    if root.license != "": Rectangle {
+        width: parent.width; height: parent.height; background: Tokens.bg-bar;
+        VerticalLayout {
+            padding: 12px; spacing: 8px;
+            Text { text: "Model licence"; color: Tokens.text; font-weight: 600; }
+            Text { text: "Inference runs locally on your photo."; color: Tokens.text-dim; wrap: word-wrap; }
+            ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                Text { width: parent.width; text: root.license; color: Tokens.text; wrap: word-wrap; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Not now"; clicked => { root.action("license", 0); } }
+                Button { text: "Download"; clicked => { root.action("license", 1); } }
+            }
+        }
+    }
+}

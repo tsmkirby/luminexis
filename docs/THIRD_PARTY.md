@@ -71,7 +71,8 @@ beside the weight files. Inference runs locally.
   custom licence.
 - **Depth Anything 3 Metric Large** (Apache-2.0 in the GreyCard registry
   and accompanying licence text, upstream model revision `4010e39`).
-  Independent model-card verification remains open.
+  The [upstream model card](https://huggingface.co/depth-anything/DA3METRIC-LARGE)
+  also lists Apache-2.0.
 - **Big-LaMa** (Apache-2.0), GreyCard's dynamic ONNX export.
 - **RORem and RORem Fast** (CreativeML Open RAIL++-M). The same use-based
   restrictions apply to both, with the licence displayed at download.

@@ -1,6 +1,7 @@
 //! Fit preview routing. The bridge remains authoritative for the split and geometry.
 
 use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit, sharpen};
+use super::mask_fit::{BrushOverlay, MaskFit};
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
 use lx_core::ImageF32;
@@ -23,6 +24,9 @@ pub struct PhotoFrame {
     linear: OnceLock<Arc<ImageF32>>,
     source: Option<(Arc<ImageF32>, Option<(Exposure, Sigmoid)>, lx_grade::GradeV1)>,
     sharpening: Option<(sharpen::Edit, f32)>,
+    mask_guide: Option<Arc<ImageF32>>,
+    mask_layers: Vec<lx_semantic::masks::Layer>,
+    pub(crate) brush_overlays: Vec<BrushOverlay>,
 }
 
 impl PhotoFrame {
@@ -50,6 +54,9 @@ impl PhotoFrame {
             linear: OnceLock::from(image),
             source: None,
             sharpening: None,
+            mask_guide: None,
+            mask_layers: Vec::new(),
+            brush_overlays: Vec::new(),
         }
     }
 
@@ -60,11 +67,14 @@ impl PhotoFrame {
             linear: OnceLock::new(),
             source: Some((source, Some((exposure, sigmoid)), grade)),
             sharpening: None,
+            mask_guide: None,
+            mask_layers: Vec::new(),
+            brush_overlays: Vec::new(),
         }
     }
 
     fn mapped(source: Arc<ImageF32>, grade: lx_grade::GradeV1) -> Self {
-        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None }
+        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None, mask_guide: None, mask_layers: Vec::new(), brush_overlays: Vec::new() }
     }
 
     fn sharpened(source: Arc<ImageF32>, grade: lx_grade::GradeV1, edit: sharpen::Edit, scale: f32) -> Self {
@@ -72,7 +82,7 @@ impl PhotoFrame {
     }
 
     pub(crate) fn rgb(&self, at: (u32, u32)) -> [f32; 3] {
-        if self.sharpening.is_some() {
+        if self.sharpening.is_some() || !self.mask_layers.is_empty() {
             let image = self.linear();
             let p = crate::photo::pixel(&image, at);
             return [p[0], p[1], p[2]];
@@ -98,6 +108,15 @@ impl PhotoFrame {
     pub(crate) fn linear(&self) -> Arc<ImageF32> {
         self.linear
             .get_or_init(|| {
+                if let Some(guide) = &self.mask_guide {
+                    return match crate::masks::apply(guide, &self.mask_layers) {
+                        Ok(image) => Arc::new(image),
+                        Err(error) => {
+                            eprintln!("Fit mask linear analysis: {error}");
+                            guide.clone()
+                        }
+                    };
+                }
                 let (source, mapper, grade) = self.source.as_ref().expect("GPU photo source");
                 if let Some((edit, scale)) = self.sharpening {
                     return Arc::new(edit.develop(source, scale, *grade));
@@ -125,6 +144,10 @@ impl PhotoFrame {
                 })
             })
             .clone()
+    }
+
+    pub(crate) fn mask_guide(&self) -> Arc<ImageF32> {
+        self.mask_guide.clone().unwrap_or_else(|| self.linear())
     }
 }
 
@@ -168,6 +191,9 @@ pub(super) struct Hybrid {
     analysis: Option<std::rc::Rc<lx_pipe::gpu::AnalysisGpu>>,
     prefix: Option<Prefix>,
     fit_source: Option<(MappedKey, Arc<ImageF32>)>,
+    mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
+    mask_coverage: crate::masks::CoverageCache,
+    mask_gpu: Option<MaskFit>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full_pipe: Option<GpuPipe>,
@@ -208,6 +234,9 @@ impl Hybrid {
             analysis: None,
             prefix: None,
             fit_source: None,
+            mask_base: None,
+            mask_coverage: Default::default(),
+            mask_gpu: None,
             mapped: None,
             sharpen_full: None,
             sharpen_full_pipe: None,
@@ -224,6 +253,9 @@ impl Hybrid {
     pub(super) fn reset_image(&mut self) {
         self.prefix = None;
         self.fit_source = None;
+        self.mask_base = None;
+        self.mask_coverage = Default::default();
+        self.mask_gpu = None;
         self.mapped = None;
         self.sharpen_full = None;
         self.sharpen_full_pipe = None;
@@ -243,7 +275,7 @@ impl Hybrid {
         // The identity bridge frame is the exact input for a subsequent
         // mapped grade. Retain only the canvas, never a speculative trial.
         if let Ok(frame) = &result {
-            if self.enabled && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() {
+            if self.enabled && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
                 self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
             }
         }
@@ -264,6 +296,73 @@ impl Hybrid {
             return Err(error.clone());
         }
         let start = Instant::now();
+        let mask_core = (self.enabled && self.present_texture && !state.mask_layers.is_empty())
+            .then(crate::library_viewport::engine_core)
+            .flatten();
+        if crate::masks::active(&state.mask_layers) || (mask_core.is_some() && crate::masks::has_brush(&state.mask_layers)) {
+            let mut global = state.clone();
+            global.mask_layers.clear();
+            let guide = match self.mask_base.as_ref() {
+                Some((size, previous, frame)) if *size == fit
+                    && crate::controller::same_edit(previous, &global)
+                    && previous.sharpening_preview() == global.sharpening_preview() => frame.clone(),
+                _ => {
+                    let base = self.render(engine, id, &global, q, lut, fit)?.photo.linear();
+                    self.mask_base = Some((fit, global, base.clone()));
+                    self.mask_coverage = Default::default();
+                    base
+                }
+            };
+            if let Some(core) = mask_core.filter(|core| MaskFit::supports(core, &guide, &state.mask_layers)) {
+                let gpu = self.mask_gpu.get_or_insert_with(|| MaskFit::new(core, lut.codes()));
+                let rendered = gpu.render(guide.clone(), &state.mask_layers)?;
+                crate::library_viewport::check_shared_device()?;
+                let photo = PhotoFrame {
+                    w: guide.w, h: guide.h, linear: OnceLock::new(), source: None, sharpening: None,
+                    mask_guide: Some(guide), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
+                };
+                let render_ms = start.elapsed().as_secs_f64() * 1e3;
+                return Ok(Frame {
+                    rev: q.rev, full: q.full, px: (photo.w, photo.h),
+                    pixels: SharedPixelBuffer::new(0, 0), texture: Some(rendered.texture),
+                    render_ms, hash: 0, photo: Arc::new(photo),
+                    info: FrameInfo {
+                        render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
+                        mask_layers_rendered: rendered.rerendered, ..self.info(RenderPath::Gpu, 0)
+                    },
+                });
+            }
+            if self.present_texture {
+                self.mask_gpu = None;
+            }
+            let scale = if state.mask_layers.iter().any(|layer| layer.enabled && layer.adjustments.sharpening != 0.0) {
+                let (w, h) = match self.full_extent {
+                    Some(extent) => extent,
+                    None => {
+                        let full = self.full_source(engine, id, state)?;
+                        (full.w, full.h)
+                    }
+                };
+                (guide.w.max(guide.h) as f32 / w.max(h) as f32).min(1.0)
+            } else { 1.0 };
+            let composite_start = Instant::now();
+            let image = crate::masks::apply_cached(&guide, &state.mask_layers, scale, &mut self.mask_coverage)?;
+            let encode_start = Instant::now();
+            let encoded = encode_frame(&image, lut);
+            if std::env::var_os("LX_MASK_TIMING").is_some() {
+                eprintln!("Fit mask CPU composite {:.2} ms, encode/hash {:.2} ms",
+                    (encode_start - composite_start).as_secs_f64() * 1e3,
+                    encode_start.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut photo = PhotoFrame::bridge(image);
+            photo.mask_guide = Some(guide);
+            let render_ms = start.elapsed().as_secs_f64() * 1e3;
+            return Ok(Frame {
+                rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
+                texture: None, render_ms, hash: encoded.hash, photo: Arc::new(photo),
+                info: FrameInfo { render_ms, ..self.info(RenderPath::Bridge, 0) },
+            });
+        }
         let sharpening = sharpen::Edit::new(state);
         if sharpening.active() {
             return self.render_sharpened_fit(engine, id, state, q, lut, fit, start);

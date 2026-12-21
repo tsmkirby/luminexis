@@ -10,7 +10,8 @@ description = "Semantic control registry and composition into darktable native p
 lx-core = { path = "../lx-core" }
 lx-chroma = { path = "../lx-chroma" }
 lx-grade = { path = "../lx-grade" }
-serde = { version = "1", features = ["derive"] }
+lx-mask = { path = "../lx-mask" }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dev-dependencies]
