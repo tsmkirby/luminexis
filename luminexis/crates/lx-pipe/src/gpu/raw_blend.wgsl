@@ -22,7 +22,11 @@ fn prepare_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(gid.xy >= params.extent) { return; }
     let i = gid.y * params.extent.x + gid.x;
     let form = mask[i];
-    output[i] = params.opacity * select(form, 1.0 - form, params.invert != 0u);
+    output[i] = mask_weight(form);
+}
+
+fn mask_weight(form: f32) -> f32 {
+    return params.opacity * select(form, 1.0 - form, params.invert != 0u);
 }
 
 fn mix_sample(a: f32, b: f32, opacity: f32) -> f32 {
@@ -100,4 +104,40 @@ fn blend(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(32, 4)
 fn blend_raw4(@builtin(global_invocation_id) gid: vec3<u32>) {
     blend_lanes(gid.xy, 4u);
+}
+
+@compute @workgroup_size(128)
+fn normal_with_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y;
+    if x >= params.extent.x || y >= params.extent.y { return; }
+    let i = y * params.extent.x + x;
+    let src = (y + params.input_offset.y) * params.input_width + x + params.input_offset.x;
+    let original = input[src];
+    let modified = processed[i];
+    let weight = mask_weight(mask[i]);
+    let reverse = params.mode != 0u;
+    output[i] = mix_sample(select(original, modified, reverse), select(modified, original, reverse), weight);
+}
+
+@group(0) @binding(1) var<storage, read> input_vec4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> processed_vec4: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> mask_vec4: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> output_vec4: array<vec4<f32>>;
+
+@compute @workgroup_size(128)
+fn normal_with_mask_aligned(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.extent.x / 4u;
+    if gid.x >= width || gid.y >= params.extent.y { return; }
+    let i = gid.y * width + gid.x;
+    let src = (gid.y + params.input_offset.y) * (params.input_width / 4u)
+        + gid.x + params.input_offset.x / 4u;
+    let original = input_vec4[src];
+    let modified = processed_vec4[i];
+    let form = mask_vec4[i];
+    let weight = params.opacity * select(form, vec4<f32>(1.0) - form, params.invert != 0u);
+    let reverse = params.mode != 0u;
+    let a = select(original, modified, reverse);
+    let b = select(modified, original, reverse);
+    output_vec4[i] = a * (vec4<f32>(1.0) - weight) + b * weight;
 }

@@ -55,7 +55,12 @@ fn main() -> std::io::Result<()> {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("bench")) {
+    let option = std::env::args_os().nth(2);
+    let option = option.as_deref().and_then(std::ffi::OsStr::to_str);
+    if matches!(
+        option,
+        Some("bench" | "bench-fused" | "bench-fused-bind" | "bench-fused-batch")
+    ) {
         assert!(bytes.is_empty());
         let weights = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -63,30 +68,53 @@ fn main() -> std::io::Result<()> {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let fused = kernels.bind_normal_with_mask(
+            device, region, OPACITY, true, false, &input, &processed, &form, &output,
+        );
+        if option != Some("bench") {
+            assert!(matches!(layout, RawBlendLayout::Raw));
+        }
+        let dispatches = if option == Some("bench-fused-batch") {
+            8
+        } else {
+            1
+        };
         let mut samples = Vec::new();
         for i in 0..26 {
             let start = std::time::Instant::now();
             let mut encoder = device.create_command_encoder(&Default::default());
-            kernels.prepare_mask(
-                device,
-                &mut encoder,
-                region.extent,
-                OPACITY,
-                true,
-                &form,
-                &weights,
-            );
-            kernels.blend(
-                device,
-                &mut encoder,
-                region,
-                0x18,
-                layout,
-                &input,
-                &processed,
-                &weights,
-                &output,
-            );
+            match option {
+                Some("bench-fused" | "bench-fused-batch") => {
+                    for _ in 0..dispatches {
+                        fused(&mut encoder);
+                    }
+                }
+                Some("bench-fused-bind") => kernels.bind_normal_with_mask(
+                    device, region, OPACITY, true, false, &input, &processed, &form, &output,
+                )(&mut encoder),
+                _ => {
+                    kernels.prepare_mask(
+                        device,
+                        &mut encoder,
+                        region.extent,
+                        OPACITY,
+                        true,
+                        &form,
+                        &weights,
+                    );
+                    kernels.blend(
+                        device,
+                        &mut encoder,
+                        region,
+                        0x18,
+                        layout,
+                        &input,
+                        &processed,
+                        &weights,
+                        &output,
+                    );
+                }
+            }
             core.queue.submit([encoder.finish()]);
             core.wait();
             if i >= 5 {
@@ -95,14 +123,22 @@ fn main() -> std::io::Result<()> {
         }
         samples.sort_unstable();
         println!(
-            "{width}x{height} mask + normal, WGSL resident submit-to-finish median {:.3} ms",
-            samples[10].as_secs_f64() * 1000.0
+            "{width}x{height} mask + normal, WGSL {} resident submit-to-finish median {:.3} ms per blend ({dispatches} per submission)",
+            option.unwrap(),
+            samples[10].as_secs_f64() * 1000.0 / f64::from(dispatches)
         );
         return Ok(());
     }
+    let unfused_bytes = MASK_CASES * plane + BLEND_CASES * blend_plane;
+    let fused_cases = if lanes == 1 && bytes.len() == unfused_bytes + 4 * plane {
+        4
+    } else {
+        0
+    };
+    assert_eq!(bytes.len(), unfused_bytes + fused_cases * plane);
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (MASK_CASES * plane + BLEND_CASES * blend_plane) as u64,
+        size: bytes.len() as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -140,6 +176,27 @@ fn main() -> std::io::Result<()> {
             blend_plane as u64,
         );
     }
+    for case in 0..fused_cases {
+        let fused = kernels.bind_normal_with_mask(
+            device,
+            region,
+            OPACITY,
+            case / 2 != 0,
+            case % 2 != 0,
+            &input,
+            &processed,
+            &form,
+            &output,
+        );
+        fused(&mut encoder);
+        encoder.copy_buffer_to_buffer(
+            &output,
+            0,
+            &staging,
+            (unfused_bytes + case * plane) as u64,
+            plane as u64,
+        );
+    }
     core.queue.submit([encoder.finish()]);
     let (send, receive) = std::sync::mpsc::channel();
     staging
@@ -151,8 +208,8 @@ fn main() -> std::io::Result<()> {
     receive.recv().unwrap().unwrap();
     let packed = staging.slice(..).get_mapped_range().unwrap();
     assert_eq!(packed.len(), bytes.len());
-    let mut exact = [0; 2];
-    let mut max_error = [0.0f32; 2];
+    let mut exact = [0; 3];
+    let mut max_error = [0.0f32; 3];
     for (index, (actual, expected)) in packed
         .chunks_exact(4)
         .zip(bytes.chunks_exact(4))
@@ -162,6 +219,9 @@ fn main() -> std::io::Result<()> {
         let expected = f32::from_le_bytes(expected.try_into().unwrap());
         let (group, case, sample) = if index < MASK_CASES * count {
             (0, index / count, index % count)
+        } else if index * size_of::<f32>() >= unfused_bytes {
+            let offset = index - unfused_bytes / size_of::<f32>();
+            (2, offset / count, offset % count)
         } else {
             let offset = index - MASK_CASES * count;
             (1, offset / (count * lanes), offset % (count * lanes))
@@ -174,10 +234,17 @@ fn main() -> std::io::Result<()> {
         exact[group] += usize::from(actual.to_bits() == expected.to_bits());
         max_error[group] = max_error[group].max(error);
     }
-    for (i, (label, cases)) in [("mask", MASK_CASES), ("blend", BLEND_CASES)]
-        .into_iter()
-        .enumerate()
+    for (i, (label, cases)) in [
+        ("mask", MASK_CASES),
+        ("blend", BLEND_CASES),
+        ("fused blend", fused_cases),
+    ]
+    .into_iter()
+    .enumerate()
     {
+        if cases == 0 {
+            continue;
+        }
         println!(
             "{label}: {cases} cases, {} samples, {} bit-exact, maximum absolute error {}",
             cases * count * if i == 0 { 1 } else { lanes },
