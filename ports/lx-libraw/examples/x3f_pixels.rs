@@ -25,11 +25,50 @@ fn pixels(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 6 || args[1] != "x3f-pixels" || args[5] != "0" {
-        return Err("usage: x3f_pixels x3f-pixels input output workers 0".into());
+    if args.len() != 6 || (args[1] != "x3f-pixels" && args[1] != "x3f-process") || args[5] != "0" {
+        return Err("usage: x3f_pixels x3f-pixels|x3f-process input output workers 0".into());
     }
     let data = fs::read(&args[2])?;
     let mut out = BufWriter::new(File::create(&args[3])?);
+    if args[1] == "x3f-process" {
+        let workers = args[4].to_str().ok_or("invalid worker count")?.parse()?;
+        let start = Instant::now();
+        let opened = X3f::open(&data)?;
+        let identified = Instant::now();
+        let raw = opened.unpack()?;
+        let unpacked = Instant::now();
+        let (image, histogram) = raw.process_camera_space(opened.black, workers)?;
+        let processed = Instant::now();
+        println!(
+            "{:.9} {:.9} {:.9}",
+            (identified - start).as_secs_f64(),
+            (unpacked - identified).as_secs_f64(),
+            (processed - unpacked).as_secs_f64()
+        );
+        writeln!(out, "X3F process 1")?;
+        let shape = [image.width as u32, image.height as u32, 3, 0];
+        let bytes = shape
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        record(&mut out, "result.shape", &bytes)?;
+        pixels(
+            &mut out,
+            "result.pixels",
+            image.pixels.len() * 4,
+            image.pixels.into_iter().flatten(),
+        )?;
+        writeln!(
+            out,
+            "result.histogram {}",
+            histogram.iter().map(|bins| bins.len() * 4).sum::<usize>()
+        )?;
+        for count in histogram.into_iter().flatten() {
+            out.write_all(&count.to_le_bytes())?;
+        }
+        writeln!(out)?;
+        return Ok(out.flush()?);
+    }
     writeln!(out, "X3F pixels 1")?;
     let begin = Instant::now();
     let opened = X3f::open(&data)?;

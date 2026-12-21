@@ -34,26 +34,27 @@ pub fn copy_bayer(
     shrink: bool,
     workers: usize,
 ) -> Result<Image, Error> {
-    copy_bayer_inner::<false>(mosaic, geometry, shrink, [0; 4], workers)
+    copy_bayer_inner::<false, false>(mosaic, geometry, shrink, [0; 4], workers)
+        .map(|(image, _)| image)
 }
 
-pub(crate) fn copy_bayer_subtract_black(
+pub(crate) fn copy_bayer_subtract_black<const MEASURE_MAXIMUM: bool>(
     mosaic: &[u16],
     geometry: BayerGeometry,
     shrink: bool,
     black: [u16; 4],
     workers: usize,
-) -> Result<Image, Error> {
-    copy_bayer_inner::<true>(mosaic, geometry, shrink, black, workers)
+) -> Result<(Image, u16), Error> {
+    copy_bayer_inner::<true, MEASURE_MAXIMUM>(mosaic, geometry, shrink, black, workers)
 }
 
-fn copy_bayer_inner<const SUBTRACT_BLACK: bool>(
+fn copy_bayer_inner<const SUBTRACT_BLACK: bool, const MEASURE_MAXIMUM: bool>(
     mosaic: &[u16],
     geometry: BayerGeometry,
     shrink: bool,
     black: [u16; 4],
     workers: usize,
-) -> Result<Image, Error> {
+) -> Result<(Image, u16), Error> {
     let pitch = geometry.pitch_bytes as usize / 2;
     let raw_width = usize::from(geometry.raw_width);
     let raw_height = usize::from(geometry.raw_height);
@@ -83,7 +84,7 @@ fn copy_bayer_inner<const SUBTRACT_BLACK: bool>(
         pixels: Vec::new(),
     };
     if output_width == 0 || output_height == 0 {
-        return Ok(image);
+        return Ok((image, 0));
     }
     let pixels = output_width
         .checked_mul(output_height)
@@ -96,11 +97,12 @@ fn copy_bayer_inner<const SUBTRACT_BLACK: bool>(
     let copy_width = width.min(raw_width.saturating_sub(left));
     let copy_height = height.min(raw_height.saturating_sub(top));
     if copy_width == 0 || copy_height == 0 {
-        return Ok(image);
+        return Ok((image, 0));
     }
     let copy_rows = copy_height.div_ceil(1 << shift);
     let rows_per_worker = copy_rows.div_ceil(workers.clamp(1, copy_rows));
     let fill = |rows: &mut [[u16; 4]], output_start: usize| {
+        let mut maximum = 0;
         for (offset, output_row) in rows.chunks_exact_mut(output_width).enumerate() {
             let start = (output_start + offset) << shift;
             let end = (start + (1 << shift)).min(copy_height);
@@ -109,29 +111,37 @@ fn copy_bayer_inner<const SUBTRACT_BLACK: bool>(
                 for (column, value) in mosaic[input..input + copy_width].iter().enumerate() {
                     let bit = (((row & 7) << 1) | (column & 1)) << 1;
                     let channel = ((geometry.filters >> bit) & 3) as usize;
-                    output_row[column >> shift][channel] = if SUBTRACT_BLACK {
+                    let value = if SUBTRACT_BLACK {
                         value.saturating_sub(black[channel])
                     } else {
                         *value
                     };
+                    if MEASURE_MAXIMUM {
+                        maximum = maximum.max(value);
+                    }
+                    output_row[column >> shift][channel] = value;
                 }
             }
         }
+        maximum
     };
     let output = &mut image.pixels[..copy_rows * output_width];
-    if rows_per_worker == copy_rows {
-        fill(output, 0);
+    let maximum = if rows_per_worker == copy_rows {
+        fill(output, 0)
     } else {
         std::thread::scope(|scope| {
-            for (index, rows) in output
+            let jobs: Vec<_> = output
                 .chunks_mut(rows_per_worker * output_width)
                 .enumerate()
-            {
-                scope.spawn(move || fill(rows, index * rows_per_worker));
-            }
-        });
-    }
-    Ok(image)
+                .map(|(index, rows)| scope.spawn(move || fill(rows, index * rows_per_worker)))
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .max()
+                .unwrap_or(0)
+        })
+    };
+    Ok((image, maximum))
 }
 
 #[cfg(test)]

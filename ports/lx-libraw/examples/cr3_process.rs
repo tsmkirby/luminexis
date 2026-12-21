@@ -10,7 +10,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "expected CR3 processing mode input output workers shot_select")?;
     let half_size = mode == "cr3-process-half";
     let srgb = mode == "cr3-process-srgb";
-    if !half_size && !srgb && mode != "cr3-process-ahd" {
+    let enhanced = mode == "cr3-process-dcb-enhanced";
+    let dcb = enhanced || mode == "cr3-process-dcb";
+    if !half_size && !srgb && !dcb && mode != "cr3-process-ahd" {
         return Err("invalid CR3 processing mode".into());
     }
     let workers = workers.to_str().ok_or("invalid worker count")?.parse()?;
@@ -21,7 +23,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opened = Instant::now();
     let unpacked = cr3.unpack(workers)?;
     let decoded = Instant::now();
-    let (image, histogram) = if srgb {
+    let (image, histogram) = if dcb {
+        unpacked.process_srgb_dcb(2, enhanced, workers)?
+    } else if srgb {
         unpacked.process_srgb(workers)?
     } else if half_size {
         unpacked.process_half_size_camera_space(workers)?
@@ -37,7 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut out = BufWriter::new(std::fs::File::create(output)?);
-    let (kind, filters) = if srgb {
+    let (kind, filters) = if enhanced {
+        ("enhanced", unpacked.darktable_filters())
+    } else if dcb {
+        ("dcb", unpacked.darktable_filters())
+    } else if srgb {
         ("srgb", unpacked.darktable_filters())
     } else if half_size {
         ("half", 0)

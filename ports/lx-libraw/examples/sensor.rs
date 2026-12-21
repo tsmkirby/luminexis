@@ -1,7 +1,7 @@
 use lx_libraw::decoders::canon::Canon;
 use lx_libraw::decoders::dng::{Compression, Dng};
 use lx_libraw::decoders::fuji::Raf;
-use lx_libraw::decoders::legacy_raw::{Imacon, LegacyRaw, SinarFourShot};
+use lx_libraw::decoders::legacy_raw::{Imacon, KodakColor, LegacyRaw, SinarFourShot};
 use lx_libraw::decoders::minolta::Mrw;
 use lx_libraw::decoders::nikon::Nikon;
 use lx_libraw::decoders::olympus::Orf;
@@ -153,6 +153,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 sinar.decoder_name(),
                 sinar.width,
                 sinar.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(kodak) = KodakColor::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Color4(kodak.unpack()?);
+            (
+                kodak.decoder_name(),
+                kodak.width,
+                kodak.height,
                 open_seconds,
                 start.elapsed().as_secs_f64(),
                 pixels,

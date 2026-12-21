@@ -58,42 +58,80 @@ pub fn convert_to_rgb(
     output_color: i32,
     raw_color: &mut bool,
 ) -> Result<RgbHistogram, Error> {
+    convert_to_rgb_with_workers(image, colors, rgb_cam, output_color, raw_color, 1)
+}
+
+pub(crate) fn convert_to_rgb_with_workers(
+    image: &mut Image,
+    colors: &mut usize,
+    rgb_cam: [[f32; 4]; 3],
+    output_color: i32,
+    raw_color: &mut bool,
+    workers: usize,
+) -> Result<RgbHistogram, Error> {
     validate_image(image)?;
     if !(1..=4).contains(colors) {
         return Err(InvalidRawImage);
     }
-    let mut histogram = std::array::from_fn(|_| vec![0; 8192]);
+    let empty_histogram = || std::array::from_fn(|_| vec![0; 8192]);
     *raw_color |= *colors == 1 || !(1..=8).contains(&output_color);
-    if !*raw_color {
-        if *colors == 2 {
-            return Ok(histogram);
-        }
-        let matrix = OUTPUT[output_color as usize - 1].map(|row| {
+    let channels = *colors;
+    if !*raw_color && channels == 2 {
+        return Ok(empty_histogram());
+    }
+    let matrix = (!*raw_color).then(|| {
+        OUTPUT[output_color as usize - 1].map(|row| {
             std::array::from_fn::<_, 4, _>(|channel| {
                 (0..3)
                     .map(|k| (row[k] * f64::from(rgb_cam[k][channel])) as f32)
                     .sum::<f32>()
             })
-        });
-        for pixel in &mut image.pixels {
-            let input = pixel.map(f32::from);
-            for (value, row) in pixel.iter_mut().zip(matrix) {
-                let [r, g, b, g2] = std::array::from_fn(|c| row[c] * input[c]);
-                // The shipped four-channel loop folds the high SIMD lanes into the low lanes.
-                let sum = if *colors == 4 {
-                    (r + b) + (g + g2)
-                } else {
-                    (r + g) + b
-                };
-                *value = sum as u16;
+        })
+    });
+    let process = |pixels: &mut [[u16; 4]]| {
+        let mut histogram: RgbHistogram = empty_histogram();
+        for pixel in pixels {
+            if let Some(matrix) = matrix {
+                let input = pixel.map(f32::from);
+                for (value, row) in pixel.iter_mut().zip(matrix) {
+                    let [r, g, b, g2] = std::array::from_fn(|c| row[c] * input[c]);
+                    // The shipped four-channel loop folds the high lanes into the low lanes.
+                    let sum = if channels == 4 {
+                        (r + b) + (g + g2)
+                    } else {
+                        (r + g) + b
+                    };
+                    *value = sum as u16;
+                }
+            }
+            for channel in 0..channels {
+                histogram[channel][usize::from(pixel[channel] >> 3)] += 1;
             }
         }
-    }
-    for pixel in &image.pixels {
-        for channel in 0..*colors {
-            histogram[channel][usize::from(pixel[channel] >> 3)] += 1;
-        }
-    }
+        histogram
+    };
+    let workers = workers.clamp(1, image.pixels.len().div_ceil(65536).max(1));
+    let histogram = if workers == 1 {
+        process(&mut image.pixels)
+    } else {
+        std::thread::scope(|scope| {
+            let chunk_size = image.pixels.len().div_ceil(workers);
+            let jobs: Vec<_> = image
+                .pixels
+                .chunks_mut(chunk_size)
+                .map(|chunk| scope.spawn(move || process(chunk)))
+                .collect();
+            let mut histogram = empty_histogram();
+            for job in jobs {
+                for (total, local) in histogram.iter_mut().zip(job.join().unwrap()) {
+                    for (bin, count) in total.iter_mut().zip(local) {
+                        *bin += count;
+                    }
+                }
+            }
+            histogram
+        })
+    };
     if *colors == 4 && output_color != 0 {
         *colors = 3;
     }

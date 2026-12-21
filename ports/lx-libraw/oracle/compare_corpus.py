@@ -16,7 +16,9 @@ CRATE = Path(__file__).resolve().parents[1]
 WORK = CRATE / "target" / "p491"
 UCRT = Path("C:/msys64/ucrt64/bin")
 CORPUS = Path("C:/Dev/LUMINEXIS_data/corpus")
-CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb")
+CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-process-dcb",
+               "cr3-process-dcb-enhanced")
+METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata")
 
 
 def sha256(path):
@@ -28,7 +30,11 @@ def manifest_cases(root, families):
     for family in families:
         directory = root / family
         manifest = directory / "manifest.json"
-        for item in json.loads(manifest.read_text(encoding="utf-8-sig")):
+        before = sha256(manifest)
+        entries = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if sha256(manifest) != before:
+            raise ValueError(f"{manifest}: input manifest changed while reading")
+        for item in entries:
             path = directory / item["file"]
             if path.resolve().parent != directory.resolve():
                 raise ValueError(f"{manifest}: input outside its family directory: {path}")
@@ -144,10 +150,10 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *CR3_PROCESS) and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "x3f-process", "dng-sensor", "dng-float", "sensor", *CR3_PROCESS) and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
         names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "dng-float", "sensor") else ("open", "unpack", "raw2image")
-        if mode in CR3_PROCESS:
+        if mode in (*CR3_PROCESS, "x3f-process"):
             names = ("open", "unpack", "process")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
@@ -248,23 +254,24 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             status = {"dng-sensor": projection}
             if not projection.startswith(("DNG packed ", "DNG lossless-jpeg ")):
                 differences.append("unexpected DNG projection")
-        elif args.mode in ("tiff-metadata", "ciff-metadata"):
+        elif args.mode in METADATA:
             with reference_path.open("rb") as archive:
                 status = {"metadata": archive.readline().decode("ascii").strip()}
             expected = args.mode.split("-")[0].upper() + " metadata 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
-        elif args.mode in CR3_PROCESS:
+        elif args.mode in (*CR3_PROCESS, "x3f-process"):
             kind = args.mode.rsplit("-", 1)[-1]
+            expected = b"X3F process 1\n" if args.mode == "x3f-process" else f"CR3 process {kind} 1\n".encode("ascii")
             with reference_path.open("rb") as archive:
                 signature, shape_record = archive.readline(), archive.readline()
                 width, height, colors, cfa = struct.unpack("<4I", archive.read(16))
                 pixels = archive.readline(), archive.readline()
                 if (signature, shape_record, pixels) != (
-                    f"CR3 process {kind} 1\n".encode("ascii"), b"result.shape 16\n",
+                    expected, b"result.shape 16\n",
                     (b"\n", f"result.pixels {width * height * 8}\n".encode("ascii")),
-                ) or not width or not height or colors != 3 or ((cfa == 0) != (kind == "half")):
-                    differences.append(f"unexpected CR3 {kind} processing projection")
+                ) or not width or not height or colors != 3 or ((cfa == 0) != (kind in ("half", "process"))):
+                    differences.append(f"unexpected {args.mode} processing projection")
             status = {"process_width": width, "process_height": height}
         elif args.mode in ("sensor", "dng-float"):
             with reference_path.open("rb") as archive:
@@ -307,7 +314,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", "tiff-metadata", "ciff-metadata", *CR3_PROCESS))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "x3f-process", "dng-sensor", "dng-float", "sensor", *METADATA, *CR3_PROCESS))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
@@ -327,17 +334,17 @@ def main():
     args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
     if bool(args.native) == args.oracle_only:
         parser.error("pass exactly one of --native or --oracle-only")
-    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels"):
-        parser.error("--x3f-oracle requires full or x3f-pixels mode")
-    if args.mode == "x3f-pixels" and not args.x3f_oracle:
-        parser.error("x3f-pixels requires --x3f-oracle")
+    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", "x3f-process"):
+        parser.error("--x3f-oracle requires full, x3f-pixels, or x3f-process mode")
+    if args.mode in ("x3f-pixels", "x3f-process") and not args.x3f_oracle:
+        parser.error(f"{args.mode} requires --x3f-oracle")
     if args.raw2image_probe:
         args.raw2image_probe = args.raw2image_probe.resolve()
         if args.mode != "full" or not args.raw2image_probe.is_file():
             parser.error("--raw2image-probe requires full mode and a built probe")
     if not 0 <= args.shot_select <= 0xffffffff:
         parser.error("--shot-select must be an unsigned 32-bit value")
-    if args.mode in ("dng-sensor", "dng-float", "tiff-metadata", "ciff-metadata") and args.shot_select != 0:
+    if args.mode in ("dng-sensor", "dng-float", *METADATA) and args.shot_select != 0:
         parser.error(f"{args.mode} supports only the default shot")
     if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode not in ("crx-mosaic", "cr3-import")):
         parser.error("--expect-shot-rejections requires a CR3 pixel mode and a nonnegative count")

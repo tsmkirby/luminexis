@@ -5,6 +5,7 @@
 
 mod kodak;
 mod medium_format;
+pub use kodak::KodakColor;
 pub use medium_format::{Imacon, SinarFourShot};
 
 use super::dng::lossless_jpeg::Image;
@@ -133,7 +134,9 @@ impl<'a> LegacyRaw<'a> {
                     let controls = value(&[279]) == Some(width * height * 8 / 5);
                     (width, Loader::Packed(span(at)?, controls))
                 }
-                (Maker::Kodak, Some(65000), Some(12), Some(at)) => {
+                (Maker::Kodak, Some(65000), Some(12), Some(at))
+                    if !matches!(value(&[262]), Some(2 | 6)) =>
+                {
                     let curve = field(&tags, 50712).or_else(|| field(&root_tags, 50712));
                     (width, Loader::Kodak65000(span(at)?, order, curve))
                 }
