@@ -240,6 +240,7 @@ component GradeSlider inherits HorizontalLayout {
     in property <bool> percent;
     out property <length> track-start: track.absolute-position.x + 6px;
     out property <length> track-span: track.span;
+    out property <length> marker-y: best-marker.absolute-position.y + best-marker.height / 2;
     callback finish(bool);
     callback adjust(int);
     callback preview(bool);
@@ -257,7 +258,11 @@ component GradeSlider inherits HorizontalLayout {
             y: -2px; width: 1px; height: 9px; background: Tokens.text-dim;
         }
         Rectangle { x: track.pos - 5px; width: 10px; height: 10px; border-radius: 5px; background: Tokens.text; border-width: keys.has-focus ? 2px : 0px; border-color: Tokens.advice; }
-        if root.best >= 0: Rectangle { x: track.mark - 2px; y: 1px; width: 4px; height: 7px; border-radius: 2px; background: Tokens.advice; }
+        best-marker := Rectangle {
+            visible: root.best >= 0;
+            x: track.mark - 2px; y: 1px; width: 4px; height: 7px;
+            border-radius: 2px; background: Tokens.advice;
+        }
         keys := FocusScope {
             accessible-role: slider;
             accessible-label: root.best < 0 ? root.label : root.label + ", best measured fit at " + root.best + "%";
@@ -304,6 +309,7 @@ export component LiveWheel inherits Rectangle {
     in property <bool> harmony-stale;
     out property <length> amount-start: amount-slider.track-start;
     out property <length> amount-span: amount-slider.track-span;
+    out property <length> amount-marker-y: amount-slider.marker-y;
     out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
     out property <length> advice-y: harmony-card.absolute-position.y + harmony-card.height / 2;
     in property <int> amount: 100;
@@ -439,15 +445,17 @@ export component LiveWheel inherits Rectangle {
         harmony-card := Rectangle {
             property <bool> preview-requested: root.harmony-can-apply && (advice-focus.has-focus || advice-hit.has-hover);
             changed preview-requested => { root.harmony-hover(self.preview-requested); }
-            // Hold the column steady while the asynchronous fit or preview changes.
-            height: 120px;
+            // Leave room for a wrapped two-sentence move description and keep
+            // the slider steady while an asynchronous fit or preview changes.
+            property <length> copy-height: 144px;
+            height: self.copy-height + 30px;
             border-radius: Tokens.radius; border-width: 1px;
             border-color: advice-focus.has-focus || (advice-hit.has-hover && root.harmony-can-apply) ? Tokens.advice : #e9a13b60;
             background: advice-hit.has-hover && root.harmony-can-apply ? #e9a13b12 : transparent;
             accessible-role: button;
             accessible-label: "Harmony. " + root.harmony-summary + ". " + root.harmony-advice;
             advice-content := VerticalLayout {
-                height: 90px; y: 0px;
+                height: parent.copy-height; y: 0px;
                 padding: 8px; spacing: 4px;
                 HorizontalLayout {
                     spacing: 8px;
@@ -474,14 +482,14 @@ export component LiveWheel inherits Rectangle {
                 }
             }
             advice-hit := TouchArea {
-                y: 0px; height: 90px;
+                y: 0px; height: parent.copy-height;
                 enabled: root.harmony-can-apply;
                 mouse-cursor: pointer;
                 clicked => { if (root.amount-ready) { root.harmony-apply(); } }
             }
             amount-slider := GradeSlider {
                 visible: root.best-amount >= 0;
-                x: 8px; y: 89px; width: parent.width - 16px;
+                x: 8px; y: parent.copy-height - 1px; width: parent.width - 16px;
                 label: "Amount"; maximum: 200; value: root.amount; best: root.best-amount; threshold: 100; percent: true;
                 adjust(v) => { root.amount-change(v); }
                 preview(on) => { root.harmony-hover(on); }

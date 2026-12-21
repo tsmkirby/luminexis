@@ -243,6 +243,123 @@ impl VerifiedHarmony {
     pub(crate) fn amount_preview(&self, amount: i32) -> Option<&Self> {
         self.previews.get(&amount)
     }
+
+    pub(crate) fn describe_move(&self, base: &SemanticState) -> String {
+        describe_grade_move(grade_from(base), grade_from(&self.target))
+    }
+}
+
+fn describe_grade_move(base: lx_chroma::solve::Grade, target: lx_chroma::solve::Grade) -> String {
+    const HUES: [&str; 12] = [
+        "red", "orange", "yellow", "chartreuse", "green", "teal",
+        "cyan", "azure", "blue", "violet", "magenta", "rose",
+    ];
+    let mut tints = Vec::new();
+    let mut adjustments = Vec::new();
+    for (i, zone) in ["shadows", "midtones", "highlights"].into_iter().enumerate() {
+        let [x, y] = target.offsets[i];
+        let [u, v] = base.offsets[i];
+        let (dx, dy) = (x - u, y - v);
+        // Use the distance moved on the wheel, in units of its full radius.
+        // Omit moves below half a point on the 0–100 scale.
+        let distance = dx.hypot(dy) / lx_chroma::solve::MAX_OFFSET;
+        let strength = if distance < 0.005 {
+            continue;
+        } else if distance < 0.20 {
+            "gently"
+        } else if distance < 0.50 {
+            "moderately"
+        } else {
+            "strongly"
+        };
+        let sector = (dy.atan2(dx).to_degrees().rem_euclid(360.) / 30.).round() as usize;
+        let hue = HUES[sector % HUES.len()];
+        tints.push(format!("the {zone} {strength} toward {hue}"));
+    }
+    if target.balance > base.balance {
+        adjustments.push("shift the balance toward highlights");
+    } else if target.balance < base.balance {
+        adjustments.push("shift the balance toward shadows");
+    }
+    if target.blending > base.blending {
+        adjustments.push("blend the tones more smoothly");
+    } else if target.blending < base.blending {
+        adjustments.push("blend the tones less for clearer separation");
+    }
+
+    let tint = match tints.as_slice() {
+        [] => String::new(),
+        [one] => format!("Tint {one}."),
+        [one, two] => format!("Tint {one} and {two}."),
+        [one, two, three] => format!("Tint {one}, {two}, and {three}."),
+        _ => unreachable!("there are three grading zones"),
+    };
+    let mut crossover = adjustments.join(" and ");
+    if let Some(first) = crossover.get_mut(..1) {
+        first.make_ascii_uppercase();
+        crossover.push('.');
+    }
+    match (tint.is_empty(), crossover.is_empty()) {
+        (true, true) => "No grading change at this Amount.".into(),
+        (true, false) => crossover,
+        (false, true) => tint,
+        (false, false) => format!("{tint} {crossover}"),
+    }
+}
+
+#[cfg(test)]
+mod move_description_tests {
+    use super::{describe_grade_move, vector};
+    use lx_chroma::solve::{Grade, MAX_OFFSET};
+
+    #[test]
+    fn covers_the_wheel_and_names_the_displacement_from_the_current_grade() {
+        let mut base = Grade::default();
+        base.offsets[0] = [0.04 * MAX_OFFSET, 0.];
+        for (i, hue) in [
+            "red", "orange", "yellow", "chartreuse", "green", "teal",
+            "cyan", "azure", "blue", "violet", "magenta", "rose", "red",
+        ].into_iter().enumerate() {
+            let (x, y) = vector((i as f64 * 30.).min(359.), 0.08 * MAX_OFFSET);
+            let mut target = base;
+            target.offsets[0] = [base.offsets[0][0] + x, y];
+            assert_eq!(
+                describe_grade_move(base, target),
+                format!("Tint the shadows gently toward {hue}."),
+            );
+        }
+
+        let mut target = base;
+        target.offsets[0] = [0., 0.];
+        assert_eq!(describe_grade_move(base, target), "Tint the shadows gently toward cyan.");
+    }
+
+    #[test]
+    fn describes_each_zone_strength_and_crossover_direction_in_two_sentences() {
+        let base = Grade::default();
+        let (x, y) = vector(150., 0.30 * MAX_OFFSET);
+        let mut target = Grade {
+            offsets: [
+                [0.08 * MAX_OFFSET, 0.],
+                [x, y],
+                [-0.65 * MAX_OFFSET, 0.],
+            ],
+            blending: 60.,
+            balance: 12.,
+        };
+        assert_eq!(
+            describe_grade_move(base, target),
+            "Tint the shadows gently toward red, the midtones moderately toward teal, and the highlights strongly toward cyan. Shift the balance toward highlights and blend the tones more smoothly.",
+        );
+        target.offsets = base.offsets;
+        target.blending = 30.;
+        target.balance = -10.;
+        assert_eq!(
+            describe_grade_move(base, target),
+            "Shift the balance toward shadows and blend the tones less for clearer separation.",
+        );
+        assert_eq!(describe_grade_move(base, base), "No grading change at this Amount.");
+    }
 }
 
 fn grade_from(state: &SemanticState) -> lx_chroma::solve::Grade {
@@ -475,7 +592,6 @@ pub(super) fn solve(
     solution.best_amount = best_amount;
     solution.reachable_fit = best_fit;
     solution.current_fit = baseline_fit;
-    verified.action = "Apply solved grade".into();
     verified.solved = Some(Arc::new(solution));
     verified.previews = previews;
     verified.skin = Some(screen);

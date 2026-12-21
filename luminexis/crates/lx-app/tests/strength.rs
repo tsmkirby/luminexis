@@ -88,7 +88,7 @@ fn amount_sweep_preview_apply_and_zone_history() {
     h.repaint();
     eprintln!("Coalesced 63/134/160 to measured presentation {:?}", uncached.elapsed());
     let x = h.ui.get_amount_start() + h.ui.get_amount_span() * best as f32 / 200.;
-    let y = h.ui.get_harmony_y() + 33.;
+    let y = h.ui.get_amount_marker_y();
     h.pointer_move(x, y);
     h.pointer_down(x, y);
     h.pointer_up(x, y);
