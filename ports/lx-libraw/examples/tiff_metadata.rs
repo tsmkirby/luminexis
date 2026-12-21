@@ -1,6 +1,8 @@
 use lx_libraw::decoders::olympus::EquipmentLens;
 use lx_libraw::decoders::panasonic::PanasonicMakerNotes;
-use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw, pentax::PentaxMakerNotes};
+use lx_libraw::decoders::{
+    cr3::Cr3, fuji::Raf, minolta::Mrw, pentax::PentaxMakerNotes, phase_one::Iiq,
+};
 use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
 use std::io::{BufWriter, Write};
 
@@ -12,14 +14,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && args[1] != "pentax-metadata"
             && args[1] != "panasonic-metadata"
             && args[1] != "olympus-metadata"
+            && args[1] != "phase-one-metadata"
             && args[1] != "exif-lens")
         || args[5] != "0"
     {
-        return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata|olympus-metadata|exif-lens input output workers 0".into(),
-        );
+        return Err("usage: tiff_metadata MODE input output workers 0".into());
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "phase-one-metadata" {
+        let metadata = Iiq::open(&input)?.metadata();
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "Phase One metadata 1")?;
+        for (name, bytes) in [
+            ("phaseone.Software", metadata.software.as_slice()),
+            ("phaseone.SystemType", metadata.system_type.as_slice()),
+            ("phaseone.FirmwareString", metadata.firmware.as_slice()),
+            ("phaseone.SystemModel", metadata.system_model.as_slice()),
+            (
+                "common.SensorTemperature",
+                &metadata.sensor_temperature.to_le_bytes(),
+            ),
+            (
+                "common.SensorTemperature2",
+                &metadata.sensor_temperature_2.to_le_bytes(),
+            ),
+        ] {
+            writeln!(out, "{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)?;
+        }
+        return Ok(out.flush()?);
+    }
     if args[1] == "olympus-metadata" {
         let lens = EquipmentLens::read(&input)?;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
@@ -195,6 +220,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mrw::open(&input)?.standard_tiff_metadata()?
     } else if input.get(4..12) == Some(b"ftypcrx ") {
         Cr3::open(&input, 0)?.metadata.standard_tiff_metadata()?
+    } else if input.starts_with(b"FUJIFILM") {
+        Raf::standard_tiff_metadata(&input)?
     } else {
         TiffMetadata::read(&input)?
     };

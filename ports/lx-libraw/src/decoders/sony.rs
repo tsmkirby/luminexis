@@ -9,6 +9,7 @@ use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod process;
 mod sr2;
+mod srf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
@@ -18,6 +19,7 @@ pub enum Decoder {
     LosslessJpeg,
     Ycbcr,
     Arq,
+    Srf,
 }
 
 impl Decoder {
@@ -29,6 +31,7 @@ impl Decoder {
             Self::LosslessJpeg => "sony_ljpeg_load_raw()",
             Self::Ycbcr => "sony_ycbcr_load_raw()",
             Self::Arq => "sony_arq_load_raw()",
+            Self::Srf => "sony_load_raw()",
         }
     }
 }
@@ -173,6 +176,7 @@ impl<'a> Sony<'a> {
         let area = width * height;
         let bytes = number(&tags, 279).unwrap_or(0);
         let decoder = match (compression, samples, photometric) {
+            _ if sony && model == b"DSC-F828" && width == 3360 => Decoder::Srf,
             (32767, 1, _) if bytes == area => Decoder::Arw2,
             (0 | 1 | 32767, 1, _) if sony && bytes == area * 2 => Decoder::Unpacked,
             (32767, 1, _) if bytes as u64 * 8 != area as u64 * precision as u64 => {
@@ -187,9 +191,13 @@ impl<'a> Sony<'a> {
         if width == 3984 {
             order = Order::Big;
         }
-        let offset = number(&tags, 324)
-            .or_else(|| number(&tags, 273))
-            .ok_or(InvalidRawImage)?;
+        let offset = if decoder == Decoder::Srf {
+            862144
+        } else {
+            number(&tags, 324)
+                .or_else(|| number(&tags, 273))
+                .ok_or(InvalidRawImage)?
+        };
         let tiles = match tag(&tags, 324) {
             Some(offsets) if offsets.count > 1 => {
                 let tile_width = number(&tags, 322)
@@ -246,6 +254,7 @@ impl<'a> Sony<'a> {
         let area = self.width * self.height;
         let payload = self.data.get(self.offset..).ok_or(InvalidRawImage)?;
         let mosaic = match self.decoder {
+            Decoder::Srf => self.unpack_srf(payload)?,
             Decoder::Arw => unpack_arw(payload, self.width, self.height)?,
             Decoder::Arw2 => self.unpack_arw2(payload, workers)?,
             Decoder::Unpacked => payload

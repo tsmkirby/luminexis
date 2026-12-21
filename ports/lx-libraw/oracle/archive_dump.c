@@ -311,6 +311,7 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
                        && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
                        && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "panasonic-metadata") && strcmp(argv[1], "olympus-metadata") && strcmp(argv[1], "maker-notes")
+                       && strcmp(argv[1], "phase-one-metadata")
                        && !corpus_process && !process_state
                        && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
                        && strcmp(argv[1], "x3f-process-srgb"))) {
@@ -442,6 +443,17 @@ int main(int argc, char **argv)
             return 2;
         }
         return 0;
+    }
+    if (!strcmp(argv[1], "phase-one-metadata")) {
+        const int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            fputs("Phase One metadata 1\n", out);
+            write_libraw_p1_makernotes_t(out, "phaseone", &raw->makernotes.phaseone);
+            PROJECT("common", &raw->makernotes.common, SensorTemperature);
+            PROJECT("common", &raw->makernotes.common, SensorTemperature2);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
     }
     if (!strcmp(argv[1], "olympus-metadata")) {
         int rc = libraw_open_file(raw, argv[2]);

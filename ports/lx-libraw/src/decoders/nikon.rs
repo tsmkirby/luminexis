@@ -61,6 +61,7 @@ pub struct Nikon<'a> {
 #[derive(Clone, Copy)]
 enum Packing {
     Msb,
+    MsbInterlaced,
     MsbWithControl,
     LittleWords,
     LittleWordsWithControl,
@@ -221,6 +222,10 @@ impl<'a> Nikon<'a> {
         let decoder = match compression {
             0 | 1 | 34713 if packed14_channels != 0 => Decoder::Packed14,
             0 | 1 if normalized == b"COOLPIX A1000" && area * 2 == bytes => Decoder::Unpacked,
+            0 | 1 | 34713 if normalized == b"E5700" && precision == 12 && area * 3 == bytes * 2 => {
+                packing = Packing::MsbInterlaced;
+                Decoder::Packed
+            }
             0 | 1 if bytes * 5 == area * 8 => {
                 packing = Packing::LittleWordsWithControl;
                 Decoder::Packed
@@ -414,8 +419,18 @@ fn packed(data: &[u8], width: usize, height: usize, packing: Packing) -> Result<
     if !width.is_multiple_of(2) {
         return Err(UnsupportedFormat);
     }
-    if matches!(packing, Packing::Msb) {
-        return super::packed_msb12(data, width * height);
+    if matches!(packing, Packing::Msb | Packing::MsbInterlaced) {
+        let pixels = super::packed_msb12(data, width * height)?;
+        if matches!(packing, Packing::Msb) {
+            return Ok(pixels);
+        }
+        let mut raster = vec![0; pixels.len()];
+        let half = height.div_ceil(2);
+        for (index, line) in pixels.chunks_exact(width).enumerate() {
+            let row = index % half * 2 + index / half;
+            raster[row * width..(row + 1) * width].copy_from_slice(line);
+        }
+        return Ok(raster);
     }
     let controls = matches!(
         packing,

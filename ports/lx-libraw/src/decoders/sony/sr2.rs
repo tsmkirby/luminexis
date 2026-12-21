@@ -67,8 +67,8 @@ impl Sony<'_> {
     }
 }
 
-/// Decode the SR2 block with the key carried by its TIFF directory.
-fn decode_with_file_key(data: &mut [u8], mut key: u32) {
+/// Decode a Sony block with the key carried by the file.
+pub(super) fn decode_with_file_key(data: &mut [u8], mut key: u32) {
     let mut stream = [0u32; 128];
     for word in &mut stream[..4] {
         key = key.wrapping_mul(48_828_125).wrapping_add(1);

@@ -4,8 +4,8 @@
 
 use super::{
     ahd_bayer, convert_to_rgb_with_workers, default_scale_gains, fuji_rotate, mix_green, ppg_bayer,
-    pre_interpolate_bayer, scale_colors_samples, scale_without_black, BayerCfa, BayerPreparation,
-    RgbHistogram,
+    pre_interpolate_bayer, scale_colors_samples, scale_without_black, vng_bayer, BayerCfa,
+    BayerPreparation, RgbHistogram,
 };
 use crate::raw2image::{copy_bayer, copy_bayer_subtract_black, BayerGeometry, Image};
 use crate::Error;
@@ -36,6 +36,15 @@ impl BayerProcess<'_> {
         mode: ProcessMode,
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        self.run_with_colors::<3>(mosaic, mode, workers)
+    }
+
+    pub(crate) fn run_with_colors<const COLORS: usize>(
+        self,
+        mosaic: &[u16],
+        mode: ProcessMode,
+        workers: usize,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
         let Self {
             geometry,
             black,
@@ -45,7 +54,7 @@ impl BayerProcess<'_> {
         let half_size = mode == ProcessMode::CameraHalfSize;
         let cfa = BayerCfa {
             filters: geometry.filters,
-            colors: 3,
+            colors: COLORS,
         };
         let (image, measured) = if zero_is_bad {
             let mut image = copy_bayer(mosaic, geometry, half_size, workers)?;
@@ -61,10 +70,10 @@ impl BayerProcess<'_> {
         } else {
             copy_bayer_subtract_black::<true>(mosaic, geometry, half_size, black, workers)?
         };
-        self.finish(image, measured, None, mode, workers)
+        self.finish::<COLORS>(image, measured, None, mode, workers)
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish<const COLORS: usize>(
         self,
         mut image: Image,
         measured: u16,
@@ -98,7 +107,7 @@ impl BayerProcess<'_> {
             }
         }
         let mut cfa = BayerCfa {
-            colors: 3,
+            colors: COLORS,
             filters: geometry.filters,
         };
         let mixed = pre_interpolate_bayer(
@@ -115,6 +124,8 @@ impl BayerProcess<'_> {
         if !half_size {
             if srgb && fuji_width.is_some() {
                 ppg_bayer(&mut image, cfa)?;
+            } else if COLORS == 4 {
+                vng_bayer(&mut image, cfa)?;
             } else {
                 ahd_bayer(&mut image, cfa, rgb_cam, workers)?;
             }

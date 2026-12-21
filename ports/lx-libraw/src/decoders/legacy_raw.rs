@@ -59,6 +59,7 @@ impl<'a> LegacyRaw<'a> {
             return Err(UnsupportedFormat);
         };
 
+        let mut kodak_curve = None;
         if matches!(maker, Maker::Kodak) {
             let offset = match model.split(|&byte| byte == 0).next() {
                 Some(b"DC40") => Some(1152),
@@ -84,6 +85,7 @@ impl<'a> LegacyRaw<'a> {
                     private.long(0).ok_or(InvalidRawImage)? as usize,
                 )?;
                 let camera = tags(&camera)?;
+                kodak_curve = field(&camera, 0x090d);
                 if let (Some(width), Some(height)) = (
                     field(&camera, 0xfa13).and_then(|tag| tag.unsigned(0)),
                     field(&camera, 0xfa14).and_then(|tag| tag.unsigned(0)),
@@ -177,13 +179,17 @@ impl<'a> LegacyRaw<'a> {
                     (width, Loader::Packed(span(at)?, controls))
                 }
                 (Maker::Kodak, Some(262), _, Some(at)) => {
-                    let curve = field(&tags, 50712).or_else(|| field(&root_tags, 50712));
+                    let curve = kodak_curve
+                        .or_else(|| field(&tags, 50712))
+                        .or_else(|| field(&root_tags, 50712));
                     (width, Loader::Kodak262(data, at, curve))
                 }
                 (Maker::Kodak, Some(65000), Some(12), Some(at))
                     if !matches!(value(&[262]), Some(2 | 6)) =>
                 {
-                    let curve = field(&tags, 50712).or_else(|| field(&root_tags, 50712));
+                    let curve = kodak_curve
+                        .or_else(|| field(&tags, 50712))
+                        .or_else(|| field(&root_tags, 50712));
                     (width, Loader::Kodak65000(span(at)?, order, curve))
                 }
                 _ => continue,

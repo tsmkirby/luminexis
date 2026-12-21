@@ -4,10 +4,10 @@
 
 use super::{Decoder, Sensor, Sony};
 use crate::processing::{
-    adobe_camera_coefficients, compensate_applied_white_balance, BayerCfa, BayerProcess,
-    ColorProcess, ProcessMode, RgbHistogram,
+    adobe_camera_coefficients, adobe_camera_coefficients_four, compensate_applied_white_balance,
+    BayerCfa, BayerProcess, ColorProcess, ProcessMode, RgbHistogram,
 };
-use crate::raw2image::{BayerGeometry, Image};
+use crate::raw2image::{masked_black_levels, BayerGeometry, Image};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 impl Sony<'_> {
@@ -18,7 +18,18 @@ impl Sony<'_> {
         mode: ProcessMode,
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        if self.decoder == Decoder::Srf {
+            let Sensor::Mosaic(mosaic) = sensor else {
+                return Err(InvalidRawImage);
+            };
+            return self.process_srf(&mosaic, mode, workers);
+        }
         let (width, height, coefficients) = match self.model {
+            b"DSC-R1" if self.width == 3984 => (
+                3925,
+                self.height,
+                [8512, -2641, -694, -8042, 15670, 2526, -1821, 2117, 7414],
+            ),
             b"ILCE-7RM5" if self.width == 9600 => (
                 self.width - 36,
                 self.height,
@@ -136,5 +147,48 @@ impl Sony<'_> {
             }
             _ => Err(UnsupportedFormat),
         }
+    }
+
+    fn process_srf(
+        &self,
+        mosaic: &[u16],
+        mode: ProcessMode,
+        workers: usize,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        let geometry = BayerGeometry {
+            raw_width: self.width as u16,
+            raw_height: self.height as u16,
+            pitch_bytes: self.width as u32 * 2,
+            width: 3287,
+            height: self.height as u16,
+            top_margin: 0,
+            left_margin: 6,
+            filters: 0x6363_6363,
+        };
+        let left = usize::from(geometry.left_margin);
+        let right = left + usize::from(geometry.width);
+        let masks = [
+            [0, 0, self.height, left],
+            [0, right, self.height, self.width - 17],
+        ];
+        let black = masked_black_levels(mosaic, geometry, masks)?.ok_or(InvalidRawImage)?;
+        let (pre_mul, rgb_cam) = adobe_camera_coefficients_four([
+            [7924, -1910, -777],
+            [-8226, 15459, 2998],
+            [-1517, 2199, 6818],
+            [-7242, 11401, 3481],
+        ]);
+        BayerProcess {
+            geometry,
+            pre_mul,
+            rgb_cam,
+            black,
+            common: u32::from(black.into_iter().min().unwrap()),
+            white: 0x3ff0,
+            repeat: None,
+            raw_color: false,
+            zero_is_bad: false,
+        }
+        .run_with_colors::<4>(mosaic, mode, workers)
     }
 }
