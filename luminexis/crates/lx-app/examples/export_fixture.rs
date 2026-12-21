@@ -1,7 +1,7 @@
 //! Render one explicit darktable-compatible fixture and export its comparison images.
 use lx_app::export::{
-    Format, Intent, Metadata, MetadataMode, OutputProfile, Result, Settings, Size, TiffCompression,
-    TiffDepth, publish, render_export,
+    Format, Intent, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings, Size,
+    TiffCompression, TiffDepth, publish, render_export,
 };
 use lx_dtbridge::Engine;
 use std::{
@@ -14,8 +14,14 @@ use std::{
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [source, xmp, name] = args.as_slice() else {
-        return Err("Usage: export_fixture <source> <explicit XMP> <fixture name>".into());
+    let (source, xmp, name, jpeg_only) = match args.as_slice() {
+        [source, xmp, name] => (source, xmp, name, false),
+        [source, xmp, name, flag] if flag == "--jpeg-only" => (source, xmp, name, true),
+        _ => {
+            return Err(
+                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--jpeg-only]".into(),
+            );
+        }
     };
     let source = Path::new(source);
     let name = Path::new(name)
@@ -35,7 +41,7 @@ fn main() -> Result<()> {
         .exists()
         .then(|| lx_library::hash_file(&sidecar))
         .transpose()?;
-    let result = render(source, Path::new(xmp), name, &root);
+    let result = render(source, Path::new(xmp), name, &root, jpeg_only);
     assert_eq!(original, lx_library::hash_file(source)?);
     assert_eq!(
         original_sidecar,
@@ -47,7 +53,7 @@ fn main() -> Result<()> {
     result
 }
 
-fn render(source: &Path, xmp: &Path, name: &str, root: &Path) -> Result<()> {
+fn render(source: &Path, xmp: &Path, name: &str, root: &Path, jpeg_only: bool) -> Result<()> {
     let paths = lx_app::default_paths();
     let scratch = tempfile::tempdir_in(root)?;
     let engine = Engine::start(
@@ -78,7 +84,13 @@ fn render(source: &Path, xmp: &Path, name: &str, root: &Path) -> Result<()> {
         render_elapsed.as_secs_f64()
     );
     for (label, format) in [
-        ("jpeg", Format::Jpeg { quality: 95 }),
+        (
+            "jpeg",
+            Format::Jpeg {
+                quality: 95,
+                subsampling: JpegSubsampling::S444,
+            },
+        ),
         (
             "tiff8",
             Format::Tiff {
@@ -122,6 +134,9 @@ fn render(source: &Path, xmp: &Path, name: &str, root: &Path) -> Result<()> {
             (render_elapsed + encode).as_secs_f64(),
             output.display()
         );
+        if jpeg_only {
+            return Ok(());
+        }
     }
     settings.size = Size::LongEdge(2048);
     settings.format = Format::Tiff {

@@ -2992,6 +2992,7 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-grade",
+ "lx-jpeg",
  "lx-library",
  "lx-op-colorequal",
  "lx-op-colorout",
@@ -3060,6 +3061,10 @@ dependencies = [
  "lx-chroma",
  "lx-par",
 ]
+
+[[package]]
+name = "lx-jpeg"
+version = "0.1.0"
 
 [[package]]
 name = "lx-lensfun"

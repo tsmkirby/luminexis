@@ -105,9 +105,27 @@ fn encode_readback_and_preserve_source() {
         }
         assert_eq!(before, hash(&source));
     }
-    settings.format = Format::Jpeg { quality: 100 };
+    settings.format = Format::Jpeg {
+        quality: 100,
+        subsampling: JpegSubsampling::Auto,
+    };
     let out = publish(&image, &icc, &settings, &metadata, &source, 1, &cancel).unwrap();
     use image::ImageDecoder;
+    let encoded = fs::read(&out).unwrap();
+    assert_eq!(&encoded[..2], b"\xff\xd8");
+    let mut offset = 2;
+    for (marker, prefix) in [
+        (0xe0, &b"JFIF\0\x01\x01\x01\x01\x2c\x01\x2c\0\0"[..]),
+        (0xe1, &b"Exif\0\0"[..]),
+        (0xe1, &b"http://ns.adobe.com/xap/1.0/\0"[..]),
+        (0xe2, &b"ICC_PROFILE\0\x01\x01"[..]),
+    ] {
+        assert_eq!(&encoded[offset..offset + 2], &[0xff, marker]);
+        let length = u16::from_be_bytes([encoded[offset + 2], encoded[offset + 3]]);
+        let end = offset + 2 + usize::from(length);
+        assert!(encoded[offset + 4..end].starts_with(prefix));
+        offset = end;
+    }
     let mut jpeg =
         image::codecs::jpeg::JpegDecoder::new(BufReader::new(fs::File::open(out).unwrap()))
             .unwrap();
@@ -195,6 +213,21 @@ fn templates_preferences_and_sizes_round_trip() {
     let settings = built_in_presets()[2].1.clone();
     let path = folder.path().join("export.json");
     let mut preferences = Preferences::default();
+    assert_eq!(
+        serde_json::from_str::<Format>(r#"{"Jpeg":{"quality":87}}"#).unwrap(),
+        Format::Jpeg {
+            quality: 87,
+            subsampling: JpegSubsampling::Auto,
+        }
+    );
+    let jpeg = Settings {
+        format: Format::Jpeg {
+            quality: 87,
+            subsampling: JpegSubsampling::S440,
+        },
+        ..Settings::default()
+    };
+    preferences.presets.insert("JPEG 4:4:0".into(), jpeg.clone());
     preferences
         .presets
         .insert("My archive".into(), settings.clone());
@@ -204,6 +237,7 @@ fn templates_preferences_and_sizes_round_trip() {
     let loaded = Preferences::load(&path).unwrap();
     assert_eq!(loaded.previous, Some(settings.clone()));
     assert_eq!(loaded.presets["My archive"], settings);
+    assert_eq!(loaded.presets["JPEG 4:4:0"], jpeg);
     assert_eq!(before, hash(&source));
 }
 

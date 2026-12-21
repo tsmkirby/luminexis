@@ -150,7 +150,10 @@ fn self_test() -> Result<()> {
         ..a.clone()
     };
     for format in [
-        Format::Jpeg { quality: 95 },
+        Format::Jpeg {
+            quality: 95,
+            subsampling: Default::default(),
+        },
         Format::Png { sixteen_bit: false },
         Format::Png { sixteen_bit: true },
         Format::Tiff {

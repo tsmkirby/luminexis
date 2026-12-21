@@ -38,6 +38,7 @@ lx-cms = { path = "../lx-cms" }
 lx-op-colorout = { path = "../../../ports/lx-op-colorout" }
 lx-op-finalscale = { path = "../../../ports/lx-op-finalscale" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
+lx-jpeg = { path = "../../../ports/lx-jpeg" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 blake3 = "1.8.7"

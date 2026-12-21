@@ -1,13 +1,13 @@
-use super::{Format, Metadata, Result, Settings, TiffCompression, TiffDepth, check_cancelled};
-use image::{
-    ExtendedColorType, ImageEncoder,
-    codecs::jpeg::{JpegEncoder, PixelDensity},
+use super::{
+    Format, JpegSubsampling, Metadata, Result, Settings, TiffCompression, TiffDepth,
+    check_cancelled,
 };
 use lx_core::ImageF32;
+use lx_jpeg::{DctMethod, EncodeOptions, JfifHeader, Marker, encode_rgb};
 use std::{
     borrow::Cow,
     fs::File,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Write},
     sync::atomic::AtomicBool,
 };
 use tiff::{
@@ -26,44 +26,44 @@ pub(super) fn write(
     let mut writer = BufWriter::new(file);
     let xmp = metadata.xmp(settings);
     match settings.format {
-        Format::Jpeg { quality } => {
+        Format::Jpeg {
+            quality,
+            subsampling,
+        } => {
             if quality > 100 {
                 return Err("JPEG quality must be between 0 and 100".into());
             }
-            let exif = metadata.exif(settings.metadata);
-            if exif.as_ref().is_some_and(|data| data.len() > 65_527) {
-                return Err("EXIF packet is too large for JPEG".into());
+            const EXIF_ID: &[u8] = b"Exif\0\0";
+            const XMP_ID: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+            let exif = metadata
+                .exif(settings.metadata)
+                .map(|data| [EXIF_ID, &data].concat());
+            let xmp = xmp.map(|data| [XMP_ID, data.as_bytes()].concat());
+            let mut markers = Vec::with_capacity(2);
+            // darktable's metadata rewrite places EXIF and XMP after JFIF and before ICC.
+            for (kind, packet) in [("EXIF", &exif), ("XMP", &xmp)] {
+                if let Some(payload) = packet {
+                    if payload.len() > 65_533 {
+                        return Err(format!("{kind} packet is too large for JPEG").into());
+                    }
+                    markers.push(Marker {
+                        code: 0xe1,
+                        payload,
+                    });
+                }
             }
-            let mut packet = Vec::new();
-            if let Some(xmp) = &xmp {
-                const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-                let length = u16::try_from(NS.len() + xmp.len() + 2)
-                    .map_err(|_| "XMP packet is too large for JPEG")?;
-                packet.extend_from_slice(&[0xff, 0xe1]);
-                packet.extend_from_slice(&length.to_be_bytes());
-                packet.extend_from_slice(NS);
-                packet.extend_from_slice(xmp.as_bytes());
-            }
+            let options = EncodeOptions {
+                markers: &markers,
+                icc_profile: icc,
+                ..jpeg_options(quality, subsampling, settings.ppi as u16)
+            };
             let mut rgb = Vec::with_capacity(image.data.len() / 4 * 3);
             for row in image.data.chunks_exact(image.w as usize * 4) {
                 check_cancelled(cancelled)?;
                 rgb.extend(samples(row).map(u8_sample));
             }
-            let output = JpegXmp {
-                writer: &mut writer,
-                packet: &packet,
-                header: [0; 20],
-                count: 0,
-            };
-            encode_jpeg(
-                output,
-                &rgb,
-                (image.w, image.h),
-                quality,
-                settings.ppi as u16,
-                icc,
-                exif,
-            )?;
+            let jpeg = encode_rgb(&rgb, image.w as usize, image.h as usize, &options)?;
+            writer.write_all(&jpeg)?;
         }
         Format::Png { sixteen_bit } => {
             let mut info = png::Info::with_size(image.w, image.h);
@@ -155,25 +155,38 @@ pub(super) fn write(
     Ok(())
 }
 
-// Replace this backend with lx-jpeg when its encoder is available. The caller
-// supplies packed, quantized RGB and keeps publication and cancellation here.
-fn encode_jpeg(
-    output: impl Write,
-    rgb: &[u8],
-    dimensions: (u32, u32),
-    quality: u8,
-    ppi: u16,
-    icc: &[u8],
-    exif: Option<Vec<u8>>,
-) -> Result<()> {
-    let mut jpeg = JpegEncoder::new_with_quality(output, quality);
-    jpeg.set_pixel_density(PixelDensity::dpi(ppi));
-    jpeg.set_icc_profile(icc.to_vec())?;
-    if let Some(exif) = exif {
-        jpeg.set_exif_metadata(exif)?;
+// Match darktable 5.6.2 src/imageio/format/jpeg.c, including its quality cutoffs.
+fn jpeg_options(quality: u8, subsampling: JpegSubsampling, ppi: u16) -> EncodeOptions<'static> {
+    let luma = match subsampling {
+        JpegSubsampling::Auto if quality > 92 => [1, 1],
+        JpegSubsampling::Auto if quality > 90 => [2, 1],
+        JpegSubsampling::Auto | JpegSubsampling::S420 => [2, 2],
+        JpegSubsampling::S444 => [1, 1],
+        JpegSubsampling::S440 => [1, 2],
+        JpegSubsampling::S422 => [2, 1],
+    };
+    EncodeOptions {
+        quality: i32::from(quality),
+        sampling: Some([luma, [1, 1], [1, 1], [1, 1]]),
+        dct_method: match quality {
+            0..=49 => DctMethod::Ifast,
+            96..=100 => DctMethod::Float,
+            _ => DctMethod::Islow,
+        },
+        smoothing: match quality {
+            0..=39 => 60,
+            40..=59 => 40,
+            60..=79 => 20,
+            _ => 0,
+        },
+        optimize_huffman: true,
+        jfif: Some(Some(JfifHeader {
+            density_unit: 1,
+            density: [ppi; 2],
+            ..JfifHeader::default()
+        })),
+        ..EncodeOptions::default()
     }
-    jpeg.encode(rgb, dimensions.0, dimensions.1, ExtendedColorType::Rgb8)?;
-    Ok(())
 }
 
 fn samples(rgba: &[f32]) -> impl Iterator<Item = f32> + '_ {
@@ -188,39 +201,56 @@ fn u16_sample(sample: f32) -> u16 {
     (sample * 65535.0).clamp(0.0, 65535.0).round() as u16
 }
 
-// image emits SOI followed by an 18-byte JFIF APP0 segment. Keep JFIF first
-// and insert the XMP APP1 packet before the encoder writes its other markers.
-struct JpegXmp<'a, W> {
-    writer: W,
-    packet: &'a [u8],
-    header: [u8; 20],
-    count: usize,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl<W: Write> Write for JpegXmp<'_, W> {
-    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
-        let length = bytes.len();
-        if self.count < self.header.len() {
-            let copy = bytes.len().min(self.header.len() - self.count);
-            self.header[self.count..self.count + copy].copy_from_slice(&bytes[..copy]);
-            self.count += copy;
-            bytes = &bytes[copy..];
-            if self.count == self.header.len() {
-                if !self.header.starts_with(b"\xff\xd8\xff\xe0\x00\x10JFIF\0") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Unexpected JPEG encoder header",
-                    ));
-                }
-                self.writer.write_all(&self.header)?;
-                self.writer.write_all(self.packet)?;
+    #[test]
+    fn darktable_jpeg_quality_cutoffs_and_sampling_overrides() {
+        use DctMethod::{Float, Ifast, Islow};
+        use JpegSubsampling::{Auto, S420, S422, S440, S444};
+
+        for (quality, dct, smoothing, luma) in [
+            (0, Ifast, 60, [2, 2]),
+            (39, Ifast, 60, [2, 2]),
+            (40, Ifast, 40, [2, 2]),
+            (49, Ifast, 40, [2, 2]),
+            (50, Islow, 40, [2, 2]),
+            (59, Islow, 40, [2, 2]),
+            (60, Islow, 20, [2, 2]),
+            (79, Islow, 20, [2, 2]),
+            (80, Islow, 0, [2, 2]),
+            (90, Islow, 0, [2, 2]),
+            (91, Islow, 0, [2, 1]),
+            (92, Islow, 0, [2, 1]),
+            (93, Islow, 0, [1, 1]),
+            (95, Islow, 0, [1, 1]),
+            (96, Float, 0, [1, 1]),
+            (100, Float, 0, [1, 1]),
+        ] {
+            let options = jpeg_options(quality, Auto, 300);
+            assert_eq!(options.quality, i32::from(quality));
+            assert_eq!(options.dct_method, dct);
+            assert_eq!(options.smoothing, smoothing);
+            assert_eq!(options.sampling, Some([luma, [1, 1], [1, 1], [1, 1]]));
+            assert!(options.optimize_huffman && options.force_baseline);
+            assert!(matches!(
+                options.progression,
+                lx_jpeg::Progression::Sequential
+            ));
+        }
+        for (mode, luma) in [
+            (S444, [1, 1]),
+            (S440, [1, 2]),
+            (S422, [2, 1]),
+            (S420, [2, 2]),
+        ] {
+            for quality in [20, 100] {
+                assert_eq!(
+                    jpeg_options(quality, mode, 300).sampling,
+                    Some([luma, [1, 1], [1, 1], [1, 1]])
+                );
             }
         }
-        self.writer.write_all(bytes)?;
-        Ok(length)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
     }
 }

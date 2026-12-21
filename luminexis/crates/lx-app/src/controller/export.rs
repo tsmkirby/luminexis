@@ -2,8 +2,8 @@ use super::Controller;
 use crate::{
     ExportRow, ExportState, MainWindow,
     export::{
-        self, Format, Intent, Medium, Metadata, MetadataMode, OutputProfile, Preferences, Settings,
-        Size, Strength, TiffCompression, TiffDepth, built_in_presets,
+        self, Format, Intent, JpegSubsampling, Medium, Metadata, MetadataMode, OutputProfile,
+        Preferences, Settings, Size, Strength, TiffCompression, TiffDepth, built_in_presets,
         queue::{Batch, PhotoJob, Queue, Source, Status},
     },
 };
@@ -18,6 +18,14 @@ use std::{
         mpsc,
     },
 };
+
+const JPEG_SUBSAMPLING: [JpegSubsampling; 5] = [
+    JpegSubsampling::Auto,
+    JpegSubsampling::S444,
+    JpegSubsampling::S440,
+    JpegSubsampling::S422,
+    JpegSubsampling::S420,
+];
 
 pub(super) struct ExportController {
     pub develop: Option<PathBuf>,
@@ -331,7 +339,7 @@ impl Controller {
                         .dimensions(width, height, settings.dont_enlarge)
                 {
                     let bytes_per_pixel = match settings.format {
-                        Format::Jpeg { quality } => 0.1 + f64::from(quality).powi(2) * 0.00008,
+                        Format::Jpeg { quality, .. } => 0.1 + f64::from(quality).powi(2) * 0.00008,
                         Format::Tiff {
                             depth: TiffDepth::Float,
                             ..
@@ -510,7 +518,14 @@ fn read_settings(view: &ExportState<'_>) -> export::Result<Settings> {
                 .ok()
                 .filter(|q| *q <= 100)
                 .ok_or("JPEG quality must be 0 to 100")?;
-            Format::Jpeg { quality }
+            let subsampling = JPEG_SUBSAMPLING
+                .get(view.get_jpeg_subsampling() as usize)
+                .copied()
+                .ok_or("Choose a JPEG chroma subsampling mode")?;
+            Format::Jpeg {
+                quality,
+                subsampling,
+            }
         }
     };
     let value = view.get_size_value();
@@ -596,8 +611,17 @@ fn read_settings(view: &ExportState<'_>) -> export::Result<Settings> {
 
 fn display_settings(view: &ExportState<'_>, settings: &Settings) {
     view.set_format(match settings.format {
-        Format::Jpeg { quality } => {
+        Format::Jpeg {
+            quality,
+            subsampling,
+        } => {
             view.set_quality(quality.to_string().into());
+            view.set_jpeg_subsampling(
+                JPEG_SUBSAMPLING
+                    .iter()
+                    .position(|&mode| mode == subsampling)
+                    .unwrap() as i32,
+            );
             0
         }
         Format::Tiff { depth, compression } => {
