@@ -21,7 +21,8 @@ CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-p
 X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 CORPUS_PROCESS = ("process-srgb", "process-ahd", "process-half")
 PROCESS = (*CR3_PROCESS, *X3F_PROCESS, *CORPUS_PROCESS)
-METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata")
+METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata", "panasonic-metadata")
+FLOAT_DNG = ("dng-float", "dng-float-int")
 
 
 def sha256(path):
@@ -196,9 +197,9 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *PROCESS) and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", *FLOAT_DNG, "sensor", *PROCESS) and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
-        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "dng-float", "sensor") else ("open", "unpack", "raw2image")
+        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", *FLOAT_DNG, "sensor") else ("open", "unpack", "raw2image")
         if mode in PROCESS:
             names = ("open", "unpack", "process")
         timings = dict(zip(names, values, strict=True))
@@ -346,15 +347,16 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 ) or not width or not height or colors != 3 or ((cfa == 0) != (x3f or kind == "half")):
                     differences.append(f"unexpected {args.mode} processing projection")
             status = {"process_width": width, "process_height": height}
-        elif args.mode in ("sensor", "dng-float"):
+        elif args.mode in ("sensor", *FLOAT_DNG):
             with reference_path.open("rb") as archive:
                 projection = archive.readline().decode("ascii").strip()
                 pixel_record = archive.readline().decode("ascii").strip()
             status = {"sensor": projection, "pixels": pixel_record}
             if smal_holes:
                 status.update(defined_samples=4596, undefined_samples=12)
-            if args.mode == "dng-float":
-                if not projection.startswith("Sensor uncompressed_fp_dng_load_raw() ") or not pixel_record.startswith("pixels.f32x"):
+            if args.mode in FLOAT_DNG:
+                pixel_type = "pixels.f32x" if args.mode == "dng-float" else "pixels.u16x"
+                if not projection.startswith(("Sensor uncompressed_fp_dng_load_raw() ", "Sensor deflate_dng_load_raw() ")) or not pixel_record.startswith(pixel_type):
                     differences.append("unexpected DNG float projection")
             elif projection == "Sensor open status -2" and not pixel_record:
                 if photo.name not in args.expect_sensor_open_unsupported:
@@ -390,7 +392,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", "maker-notes", *METADATA, *PROCESS))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", *FLOAT_DNG, "sensor", "maker-notes", *METADATA, *PROCESS))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
@@ -428,7 +430,7 @@ def main():
             parser.error("--raw2image-probe requires full mode and a built probe")
     if not 0 <= args.shot_select <= 0xffffffff:
         parser.error("--shot-select must be an unsigned 32-bit value")
-    if args.mode in ("dng-sensor", "dng-float", *METADATA) and args.shot_select != 0:
+    if args.mode in ("dng-sensor", *FLOAT_DNG, *METADATA) and args.shot_select != 0:
         parser.error(f"{args.mode} supports only the default shot")
     if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode not in ("crx-mosaic", "cr3-import")):
         parser.error("--expect-shot-rejections requires a CR3 pixel mode and a nonnegative count")

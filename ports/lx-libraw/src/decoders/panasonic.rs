@@ -6,6 +6,8 @@ use crate::tiff::{Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 mod c8;
+mod makernotes;
+pub use makernotes::PanasonicMakerNotes;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decoder {

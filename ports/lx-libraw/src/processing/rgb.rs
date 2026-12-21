@@ -155,18 +155,22 @@ pub(crate) fn convert_to_rgb_with_workers(
         let mut histogram: RgbHistogram = empty_histogram();
         if let (3, Some(matrix)) = (channels, matrix) {
             let [red, green, blue, _] = &mut histogram;
-            for [r, g, b, _] in pixels {
-                let [in_r, in_g, in_b] = [*r, *g, *b].map(f32::from);
-                let output = |[mr, mg, mb, _]: [f32; 4]| {
-                    // The three-colour loop sums exactly three products left to right.
-                    ((mr * in_r + mg * in_g) + mb * in_b) as u16
-                };
-                *r = output(matrix[0]);
-                *g = output(matrix[1]);
-                *b = output(matrix[2]);
-                red[usize::from(*r >> 3)] += 1;
-                green[usize::from(*g >> 3)] += 1;
-                blue[usize::from(*b >> 3)] += 1;
+            for chunk in pixels.chunks_mut(1024) {
+                for [r, g, b, _] in &mut *chunk {
+                    let [in_r, in_g, in_b] = [*r, *g, *b].map(f32::from);
+                    let output = |[mr, mg, mb, _]: [f32; 4]| {
+                        // The three-colour loop sums exactly three products left to right.
+                        ((mr * in_r + mg * in_g) + mb * in_b) as u16
+                    };
+                    *r = output(matrix[0]);
+                    *g = output(matrix[1]);
+                    *b = output(matrix[2]);
+                }
+                for &[r, g, b, _] in chunk.iter() {
+                    red[usize::from(r >> 3)] += 1;
+                    green[usize::from(g >> 3)] += 1;
+                    blue[usize::from(b >> 3)] += 1;
+                }
             }
             return histogram;
         }

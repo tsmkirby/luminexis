@@ -1,3 +1,4 @@
+use lx_libraw::decoders::panasonic::PanasonicMakerNotes;
 use lx_libraw::decoders::{cr3::Cr3, minolta::Mrw, pentax::PentaxMakerNotes};
 use lx_libraw::metadata::{CiffMetadata, TiffMetadata};
 use std::io::{BufWriter, Write};
@@ -7,14 +8,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() != 6
         || (args[1] != "tiff-metadata"
             && args[1] != "ciff-metadata"
-            && args[1] != "pentax-metadata")
+            && args[1] != "pentax-metadata"
+            && args[1] != "panasonic-metadata")
         || args[5] != "0"
     {
         return Err(
-            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata input output workers 0".into(),
+            "usage: tiff_metadata tiff-metadata|ciff-metadata|pentax-metadata|panasonic-metadata input output workers 0".into(),
         );
     }
     let input = std::fs::read(&args[2])?;
+    if args[1] == "panasonic-metadata" {
+        let note = PanasonicMakerNotes::read(&input)?;
+        let mut out = BufWriter::new(std::fs::File::create(&args[3])?);
+        writeln!(out, "PANASONIC metadata 1")?;
+        let mut write = |name, bytes: &[u8]| -> std::io::Result<()> {
+            writeln!(out, "panasonic.{name} {}", bytes.len())?;
+            out.write_all(bytes)?;
+            writeln!(out)
+        };
+        write("Compression", &note.compression.to_le_bytes())?;
+        write("BlackLevelDim", &note.black_level_dim.to_le_bytes())?;
+        write(
+            "BlackLevel",
+            note.black_level.map(f32::to_le_bytes).as_flattened(),
+        )?;
+        write("Multishot", &note.multishot.to_le_bytes())?;
+        write("gamma", &note.gamma.to_le_bytes())?;
+        write(
+            "HighISOMultiplier",
+            note.high_iso_multiplier
+                .map(i32::to_le_bytes)
+                .as_flattened(),
+        )?;
+        write("FocusStepNear", &note.focus_step_near.to_le_bytes())?;
+        write("FocusStepCount", &note.focus_step_count.to_le_bytes())?;
+        write("ZoomPosition", &note.zoom_position.to_le_bytes())?;
+        write("LensManufacturer", &note.lens_manufacturer.to_le_bytes())?;
+        return Ok(out.flush()?);
+    }
     if args[1] == "pentax-metadata" {
         let note = PentaxMakerNotes::read(&input)?;
         let mut out = BufWriter::new(std::fs::File::create(&args[3])?);

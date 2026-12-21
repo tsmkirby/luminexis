@@ -6,6 +6,7 @@ license = "BSD-3-Clause AND (LGPL-2.1-only OR CDDL-1.0)"
 description = "Native Rust port of the LibRaw bundled with darktable"
 
 [dependencies]
+flate2 = "=1.1.11"
 lx-jpeg = { path = "../lx-jpeg" }
 
 [workspace]

@@ -303,12 +303,12 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
                        && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor")
-                       && strcmp(argv[1], "dng-float") && strcmp(argv[1], "tiff-metadata")
+                       && strcmp(argv[1], "dng-float") && strcmp(argv[1], "dng-float-int") && strcmp(argv[1], "tiff-metadata")
                        && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
                        && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
-                       && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "maker-notes")
+                       && strcmp(argv[1], "pentax-metadata") && strcmp(argv[1], "panasonic-metadata") && strcmp(argv[1], "maker-notes")
                        && !corpus_process
                        && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
                        && strcmp(argv[1], "x3f-process-srgb"))) {
@@ -407,6 +407,15 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(argv[1], "panasonic-metadata")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            fputs("PANASONIC metadata 1\n", out);
+            write_libraw_panasonic_makernotes_t(out, "panasonic", &raw->makernotes.panasonic);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
     if (!strcmp(argv[1], "pentax-metadata")) {
         const int rc = libraw_open_file(raw, argv[2]);
         if (!rc) {
@@ -482,7 +491,8 @@ int main(int argc, char **argv)
     }
 
     int float_dng = !strcmp(argv[1], "dng-float");
-    if (float_dng || !strcmp(argv[1], "sensor")) {
+    int float_int = !strcmp(argv[1], "dng-float-int");
+    if (float_dng || float_int || !strcmp(argv[1], "sensor")) {
         if (float_dng)
             raw->rawparams.options &= ~LIBRAW_RAWOPTIONS_CONVERTFLOAT_TO_INT;
         size_t size = 0;
@@ -497,12 +507,18 @@ int main(int argc, char **argv)
             begin = sensor_time();
             rc = libraw_unpack(raw);
             unpack_seconds = sensor_time() - begin;
-            if (!rc && (!float_dng || !strcmp(decoder, "uncompressed_fp_dng_load_raw()"))) {
+            if (!rc && (!(float_dng || float_int) || !strcmp(decoder, "uncompressed_fp_dng_load_raw()")
+                        || !strcmp(decoder, "deflate_dng_load_raw()"))) {
                 fprintf(out, "Sensor %s %u %u\n", decoder, raw->rawdata.sizes.raw_width,
                         raw->rawdata.sizes.raw_height);
                 complete = pixels(out, &raw->rawdata);
-                if (float_dng)
+                if (float_dng || float_int)
                     field(out, "color", "fmaximum", &raw->color.fmaximum, sizeof raw->color.fmaximum);
+                if (float_int) {
+                    field(out, "color", "maximum", &raw->rawdata.color.maximum, sizeof raw->rawdata.color.maximum);
+                    field(out, "color", "fnorm", &raw->rawdata.color.fnorm, sizeof raw->rawdata.color.fnorm);
+                    field(out, "sizes", "raw_pitch", &raw->rawdata.sizes.raw_pitch, sizeof raw->rawdata.sizes.raw_pitch);
+                }
             }
         } else if (bytes && rc == LIBRAW_FILE_UNSUPPORTED) {
             complete = fprintf(out, "Sensor open status %d\n", rc) >= 0;

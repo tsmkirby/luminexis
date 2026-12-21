@@ -6,6 +6,7 @@ use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 pub(super) mod lossless_jpeg;
+pub mod lossy_jpeg;
 pub mod uncompressed_float;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
