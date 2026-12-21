@@ -1,7 +1,7 @@
 use lx_app::MenuState;
 use lx_app::export::{OutputProfile, Settings, Size};
 use lx_app::headless::{GpuHeadless, Headless};
-use lx_app::worker::{RenderPath, Req, Worker};
+use lx_app::worker::{Req, Worker};
 use lx_semantic::sharpening::{Control, Values};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, SharedString};
@@ -126,7 +126,7 @@ fn sharpening_panel_offscreen() {
     } else {
         let state =
             lx_semantic::SemanticState::decode_edit(&std::fs::read(saved).unwrap(), None).unwrap();
-        let worker = Worker::spawn(lx_app::default_paths());
+        let worker = Worker::spawn_offscreen(lx_app::default_paths());
         let settings = Settings {
             profile: OutputProfile::Rec2020,
             size: Size::LongEdge(1200),
@@ -209,7 +209,7 @@ fn edit(path: &Path, saved: &Path) {
         settled(&h, false);
         h.repaint().unwrap();
         let info = h.ctrl.last_frame_info();
-        assert_eq!(info.path, RenderPath::Gpu);
+        assert!(info.gpu);
         assert_eq!(info.readback_bytes, 0);
         assert_eq!(h.ctrl.history_len(), 1);
         times.push(start.elapsed().as_secs_f64() * 1000.0);

@@ -27,7 +27,9 @@ mod test_support;
 
 #[test]
 fn pinned_runtime_preserves_bridge_previews_when_the_split_is_incompatible() {
-    if test_support::run_isolated() {
+    if test_support::run_isolated_with(|command| {
+        command.env_remove("LX_TEST_RENDER_ENGINE");
+    }) {
         return;
     }
     let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");

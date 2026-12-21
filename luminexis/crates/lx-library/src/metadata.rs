@@ -113,7 +113,11 @@ impl Exiv2 {
         let copy = scratch
             .path()
             .join(path.file_name().ok_or("Missing filename")?);
-        fs::copy(path, &copy)?;
+        {
+            let mut source = fs::File::open(path)?;
+            let mut staged = fs::File::create_new(&copy)?;
+            io::copy(&mut source, &mut staged)?;
+        }
         for (n, _) in numbers {
             let out = self.run(&[&format!("-ep{n}"), "-f"], &copy)?;
             if out.status.success() {

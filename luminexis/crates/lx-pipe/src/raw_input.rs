@@ -12,7 +12,8 @@ mod source;
 pub use source::{RawSource, open};
 pub use lx_camdata::lens::{Database as LensDatabase, DatabaseSources as LensDatabaseSources, load as load_lens_database};
 
-/// Tightly packed, uncropped samples. Linear RAW uses RGBA with alpha zero.
+/// Tightly packed, uncropped samples. Four-channel inputs carry the decoder's
+/// RGB samples, including the input transfer curve for LDR rasters.
 pub enum RawPixels {
     MosaicU16(Vec<u16>),
     MosaicF32(Vec<f32>),
@@ -84,19 +85,26 @@ pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
     decode_cr3(&io::read_file(path)?, workers, |_| ()).map(|(input, ())| input)
 }
 
-fn decode_cr3<M>(
+fn decode_cr3<M: Send>(
     bytes: &[u8],
     workers: usize,
-    metadata: impl FnOnce(&lx_libraw::decoders::cr3::Cr3<'_>) -> M,
+    metadata: impl FnOnce(&lx_libraw::decoders::cr3::Cr3<'_>) -> M + Send,
 ) -> Result<(RawInput, M)> {
     use lx_libraw::decoders::cr3::Cr3;
 
     let cr3 = Cr3::open(bytes, 0)
         .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
-    let metadata = metadata(&cr3);
-    let raw = cr3
-        .unpack(workers)
-        .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
+    let (raw, metadata) = if workers > 1 {
+        std::thread::scope(|scope| {
+            let read_metadata = scope.spawn(|| metadata(&cr3));
+            let raw = cr3.unpack(workers - 1);
+            (raw, read_metadata.join().expect("CR3 metadata thread panicked"))
+        })
+    } else {
+        let metadata = metadata(&cr3);
+        (cr3.unpack(workers), metadata)
+    };
+    let raw = raw.map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
     let color = raw.color;
     let bayer = raw.sizes.bayer;
     if color.cam_mul[0] == 0.0 || color.cam_mul[0].is_nan() || raw.idata.colors != 3 {

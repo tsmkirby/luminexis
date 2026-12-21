@@ -3163,6 +3163,7 @@ name = "lx-dtbridge"
 version = "0.1.0"
 dependencies = [
  "lx-core",
+ "tempfile",
  "tiff",
 ]
 
