@@ -29,8 +29,10 @@ fn blend_lab_hue(a: f32, b: f32) -> f32 {
     var angle = fma(t * (squared * numerator), 1.0 / denominator, t);
     angle = select(angle, tau * 0.25 - angle, y > x);
     angle = select(angle, tau * 0.5 - angle, (bitcast<u32>(a) >> 31u) != 0u);
-    let turn = angle * bitcast<f32>(0x3e22f983u);
-    return select(turn, 1.0 - turn, b < 0.0);
+    let inverse_tau = bitcast<f32>(0x3e22f983u);
+    // The OpenCL backend contracts the multiply from division by -tau
+    // with the add for the negative-angle branch.
+    return select(angle * inverse_tau, fma(-angle, inverse_tau, 1.0), b < 0.0);
 }
 
 // The Lab-to-LCh hue is in turns and its reconstruction needs only a
@@ -279,7 +281,14 @@ fn bounded_blend(mode: u32, a: vec3<f32>, b: vec3<f32>, w: f32, lab: bool) -> ve
                     op = select(la * (lb + half), span - (span - la) * (span - (lb - half)), lb > half);
                 }
                 case 0x0du: {
-                    let burn = select(span - (span - la) / (twice * lb), zero, lb <= zero);
+                    let burn_denominator = twice * lb;
+                    var burn_value = span - (span - la) / burn_denominator;
+                    if lab {
+                        // As with the hue normalization, the OpenCL backend
+                        // fuses the reciprocal product with the subtraction.
+                        burn_value = fma(la - span, one / burn_denominator, span);
+                    }
+                    let burn = select(burn_value, zero, lb <= zero);
                     let dodge = select(la / (twice * (span - lb)), span, lb >= span);
                     op = select(burn, dodge, lb > half);
                 }
@@ -295,8 +304,11 @@ fn bounded_blend(mode: u32, a: vec3<f32>, b: vec3<f32>, w: f32, lab: bool) -> ve
             return vec3<f32>(color.x, clamp(a.yz, lo.yz, one.yz));
         }
         let chroma = select(1.0, 0.5, mode == 9u) * (a.yz + b.yz);
-        let inverse = 1.0 / max(a.x, 0.01);
-        let contribution = (chroma * color.x) * inverse;
+        let numerator = chroma * color.x;
+        var contribution = numerator * 100.0;
+        if a.x > 0.01 {
+            contribution = numerator / vec2<f32>(a.x);
+        }
         color = vec3<f32>(color.x, clamp(a.yz * (1.0 - amount)
             + contribution * amount, lo.yz, one.yz));
     }

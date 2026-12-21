@@ -36,6 +36,87 @@ fn buffer(core: &Core, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     })
 }
 
+fn profile_blend(core: &Core, dispatch: impl Fn(&mut wgpu::CommandEncoder)) {
+    let queries = core.timestamps.then(|| {
+        (
+            core.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("blend timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            buffer(
+                core,
+                16,
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            buffer(
+                core,
+                16,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ),
+        )
+    });
+    let mut host = Vec::new();
+    let mut encode = Vec::new();
+    let mut gpu = Vec::new();
+    for run in 0..26 {
+        // Keep the wall-clock check comparable with the shipped benchmark.
+        // Measure timestamps in a second submission, outside the wall interval.
+        let start = std::time::Instant::now();
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        dispatch(&mut encoder);
+        let commands = encoder.finish();
+        let encoded = start.elapsed();
+        core.queue.submit([commands]);
+        core.wait();
+        if run >= 5 {
+            host.push(start.elapsed().as_secs_f64() * 1000.0);
+            encode.push(encoded.as_secs_f64() * 1000.0);
+        }
+    }
+    if let Some((set, resolved, staging)) = &queries {
+        for run in 0..26 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            let stamp = |encoder: &mut wgpu::CommandEncoder, index| {
+                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("blend timestamp"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(index),
+                    }),
+                });
+            };
+            stamp(&mut encoder, 0);
+            dispatch(&mut encoder);
+            stamp(&mut encoder, 1);
+            encoder.resolve_query_set(set, 0..2, resolved, 0);
+            encoder.copy_buffer_to_buffer(resolved, 0, staging, 0, 16);
+            core.queue.submit([encoder.finish()]);
+            let slice = staging.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |status| status.unwrap());
+            core.wait();
+            {
+                let mapped = slice.get_mapped_range().unwrap();
+                let first = u64::from_le_bytes(mapped[..8].try_into().unwrap());
+                let last = u64::from_le_bytes(mapped[8..16].try_into().unwrap());
+                if run >= 5 {
+                    gpu.push((last - first) as f64 * f64::from(core.timestamp_period) / 1e6);
+                }
+            }
+            staging.unmap();
+        }
+    }
+    host.sort_by(f64::total_cmp);
+    encode.sort_by(f64::total_cmp);
+    gpu.sort_by(f64::total_cmp);
+    print!("wall {:.3} ms, encode {:.3} ms", host[10], encode[10]);
+    if let Some(gpu) = gpu.get(10) {
+        print!(", GPU span {gpu:.3} ms");
+    }
+    println!();
+}
+
 #[derive(Default)]
 struct Score {
     cases: usize,
@@ -171,6 +252,7 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
     let boosts = std::array::from_fn(|_| f32::from_bits(word(&mut bytes)));
     let mut score = Score::default();
     let mut fused_score = Score::default();
+    let mut single_channels = [0u32; 2];
     let default_profile = ColorMaskKernels::prepare_rgb_profile(&core.device, None);
     let blend_space = match space {
         0 => lx_blend::ColorSpace::SceneRgb,
@@ -231,6 +313,11 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
                     inclusive: combine & 2 != 0,
                     invert: combine & 1 != 0,
                 };
+                let active = flags & 0xffff;
+                if settings.conditional && active.is_power_of_two() {
+                    let negative = usize::from((flags >> 16) & active != 0);
+                    single_channels[negative] |= active;
+                }
                 if let Some(profile) = &rgb_profile {
                     kernels
                         .rgb_mask(
@@ -317,6 +404,15 @@ fn color(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {
     });
     if masks {
         fused_score.report(&format!("{blend_space:?} fused parametric mask alpha"));
+        let required = if rgb { 0x77ff } else { 0x3377 };
+        assert_eq!(
+            single_channels, [required; 2],
+            "{blend_space:?} channel coverage by polarity"
+        );
+        println!(
+            "{blend_space:?}: {} single-channel gates in both polarities",
+            required.count_ones()
+        );
     }
 }
 
@@ -899,12 +995,21 @@ fn blend_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bo
         invert: false,
     };
     let mut score = Score::default();
+    let mut covered = std::collections::BTreeSet::new();
     for _ in 0..cases {
         let settings = lx_blend::scene::Settings {
             mode: lx_blend::BlendMode::from_bits(word(&mut bytes)),
             exposure: f32::from_bits(word(&mut bytes)),
             inherit_mask_display: word(&mut bytes) != 0,
         };
+        assert!(
+            covered.insert((
+                settings.mode.bits(),
+                settings.exposure.to_bits(),
+                settings.inherit_mask_display,
+            )),
+            "duplicate selector case: {settings:?}"
+        );
         let dispatch = |encoder: &mut wgpu::CommandEncoder| {
             if fused {
                 kernels
@@ -939,22 +1044,22 @@ fn blend_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bo
         };
         if bench {
             assert_eq!(cases, 1);
-            let mut times = Vec::new();
-            for run in 0..26 {
-                let start = std::time::Instant::now();
-                let mut encoder = core.device.create_command_encoder(&Default::default());
-                dispatch(&mut encoder);
-                core.queue.submit([encoder.finish()]);
-                core.wait();
-                if run >= 5 {
-                    times.push(start.elapsed());
-                }
+            print!("{space:?} Normal {width}x{height} fused={fused}: ");
+            profile_blend(core, dispatch);
+            if fused && matches!(space, ColorSpace::DisplayRgb) {
+                let bound = kernels.bind_display_normal(
+                    &core.device,
+                    region,
+                    mask,
+                    settings,
+                    &input,
+                    &processed,
+                    &weights,
+                    &output,
+                );
+                print!("{space:?} Normal {width}x{height} prepared bindings: ");
+                profile_blend(core, bound);
             }
-            times.sort_unstable();
-            println!(
-                "{space:?} Normal {width}x{height} fused={fused}: WGSL median {:.3} ms",
-                times[10].as_secs_f64() * 1000.0
-            );
         }
         let mut encoder = core.device.create_command_encoder(&Default::default());
         dispatch(&mut encoder);
@@ -971,7 +1076,27 @@ fn blend_cl(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8], bench: bo
         }
     }
     assert!(bytes.is_empty());
-    score.report(&format!("{space:?} selectors against shipped OpenCL"));
+    if !bench {
+        let exposures: &[f32] = if matches!(space, ColorSpace::SceneRgb) {
+            &[-1.0, 0.0, 1.0]
+        } else {
+            &[0.0]
+        };
+        for &exposure in exposures {
+            for selector in 0..=0xff {
+                for order in [0, 0x8000_0000] {
+                    for inherit in [false, true] {
+                        assert!(
+                            covered.contains(&(selector | order, exposure.to_bits(), inherit)),
+                            "missing {space:?} selector {selector:#04x} order {order:#010x}, exposure {exposure}, inherit alpha {inherit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let path = if fused { "fused" } else { "prepared" };
+    score.report(&format!("{space:?} {path} selectors against shipped OpenCL"));
 }
 
 fn gradient(core: &Core, kernels: &ColorMaskKernels, mut bytes: &[u8]) {

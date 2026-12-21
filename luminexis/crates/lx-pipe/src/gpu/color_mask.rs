@@ -342,20 +342,8 @@ impl ColorMaskKernels {
             && blend.mode.bits() & 0xff == 0x18
             && !mask.conditional
         {
-            let [width, height] = region.extent;
-            dispatch_groups(
-                device,
+            self.bind_display_normal(device, region, mask, blend, input, processed, form, output)(
                 encoder,
-                &self.display_normal_form,
-                Params {
-                    flags: u32::from(mask.invert) << 2,
-                    opacity: (mask.opacity_percent * 0.01).clamp(0.0, 1.0),
-                    blend_mode: blend.mode.bits(),
-                    blend_flags: u32::from(blend.inherit_mask_display),
-                    ..Params::from(region)
-                },
-                &[(1, input), (2, processed), (3, form), (6, output)],
-                [width.div_ceil(32), height.div_ceil(4)],
             );
             return Ok(());
         }
@@ -379,6 +367,46 @@ impl ColorMaskKernels {
             ],
         );
         Ok(())
+    }
+
+    /// Prepare bindings for repeated unconditional display RGB Normal blends.
+    /// The returned dispatch uses the same resident buffers and settings each time.
+    pub fn bind_display_normal(
+        &self,
+        device: &wgpu::Device,
+        region: ColorMaskRegion,
+        mask: MaskSettings,
+        blend: lx_blend::scene::Settings,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        form: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> impl Fn(&mut wgpu::CommandEncoder) + use<'_> {
+        assert!(!mask.conditional && blend.mode.bits() & 0xff == 0x18);
+        let [width, height] = region.extent;
+        let opacity = (mask.opacity_percent * 0.01).clamp(0.0, 1.0);
+        let pipeline = &self.display_normal_form;
+        let bindings = bind(
+            device,
+            pipeline,
+            Params {
+                flags: u32::from(mask.invert) << 2,
+                opacity,
+                blend_mode: blend.mode.bits(),
+                blend_flags: u32::from(blend.inherit_mask_display),
+                ..Params::from(region)
+            },
+            &[(1, input), (2, processed), (3, form), (6, output)],
+        );
+        move |encoder| {
+            if region.extent.contains(&0) {
+                return;
+            }
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(width.div_ceil(32), height.div_ceil(4), 1);
+        }
     }
 
     /// Unbounded scene RGB Normal, with the fourth lane set to mask or inherited input alpha.
@@ -1251,6 +1279,19 @@ fn dispatch_groups(
     buffers: &[(u32, &wgpu::Buffer)],
     [x, y]: [u32; 2],
 ) {
+    let bindings = bind(device, pipeline, params, buffers);
+    let mut pass = encoder.begin_compute_pass(&Default::default());
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bindings, &[]);
+    pass.dispatch_workgroups(x, y, 1);
+}
+
+fn bind(
+    device: &wgpu::Device,
+    pipeline: &wgpu::ComputePipeline,
+    params: Params,
+    buffers: &[(u32, &wgpu::Buffer)],
+) -> wgpu::BindGroup {
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("color and mask parameters"),
         contents: bytemuck::bytes_of(&params),
@@ -1269,13 +1310,9 @@ fn dispatch_groups(
                 resource: buffer.as_entire_binding(),
             }),
     );
-    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("color and mask buffers"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
-    });
-    let mut pass = encoder.begin_compute_pass(&Default::default());
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bindings, &[]);
-    pass.dispatch_workgroups(x, y, 1);
+    })
 }
