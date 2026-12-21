@@ -1,0 +1,68 @@
+# Autonomous development plan (from 2026-12-21)
+
+Work that runs while the owner is away. Everything here follows decisions the owner has already made. Anything that
+needs a new owner decision is listed under **Waiting for the owner** and is not started.
+
+## How each job is run
+
+- Each job runs in its own git worktree (`C:\Dev\LUMINEXIS-<name>`) with Sol (medium effort), using the standard rules:
+  exact port first, then threads, GPU and speed; never loosen tolerances or delete tests; originals read-only; no GUI
+  windows; no new app dependencies on the darktable bridge.
+- When a job finishes:
+  1. Read its result file.
+  2. Check the gates in the worktree.
+  3. Merge to `main` and rerun the affected suites on `main`.
+  4. Update README and STATUS.
+  5. Push, which is authorized at milestones.
+  6. Retire the worktree, then start the next queued job.
+- A job that ends partial continues in the same worktree. If Sol stalls twice on the same blocker, the blocker is
+  recorded here and the job waits for the owner.
+
+## Wave 1 (running)
+
+| Task | Worktree | Work |
+|---|---|---|
+| P4-88-speed | libjpeg | libjpeg-turbo speed parity (SIMD kernels); C-interface emulation not ported (owner decision) |
+| P4-90 | rsspeed | rawspeed speed pass (threads, SIMD), every family exact |
+| P4-91 | libraw | LibRaw full port, CR3 first |
+| P4-92 | rswire | rawspeed wired into the app, plus lossy DNG; bridge only as oracle |
+| P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
+| P4-94 | denoise | darktable profiled denoise: exact, GPU, speed |
+| P4-95 | sharpen | Lightroom-style sharpening engine (USM ↔ deconvolution blend), no UI |
+| P6-08 | exportmeta | Export ICC and EXIF/XMP byte-identical to darktable |
+
+## Wave 2 (starts as wave 1 slots free; already decided)
+
+1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
+   parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
+   components with add, subtract and intersect). Engine only.
+2. **AI masks and AI denoise:** port GreyCard's AI segmentation and AI denoise, and darktable's AI segmentation, as
+   mask components and denoise options. Engine only.
+3. **Local Defringe** per mask layer (docs/design/MASKS.md). Engine only.
+4. **Bridge-free work packages** (docs/BRIDGE-FREE.md), started once P4-91 and P4-92 close the RAW decoding gaps:
+   - WP3: camera data;
+   - WP4: module defaults;
+   - WP1: the settings and history model;
+   - WP5: the native pipeline;
+   - WP6: removing the bridge swaps.
+5. **Overlap comparison reports** for dehaze, defringe, CA correction, crop and perspective, heal and clone (darktable
+   vs GreyCard). These are written comparisons with renders only; the choice is the owner's.
+6. **Colour mixer and colour strip "Auto"**, driven by the Live wheel relationship (the solved-advice engine). Engine
+   only.
+7. **Loupe ring visibility** on dark photos (polish within the approved Loupe design).
+
+## Wave 3 (approved designs; interface work, after wave 2 engines land)
+
+- The system menu bar (docs/ui/V2-DESIGN.md, workspaces section).
+- The Color workspace (ChromaScope-based), then Print, Map (globe that morphs into a flat map) and Slideshow.
+- The Sharpening and Masks panels, built to the recorded designs. Screenshots are kept for the owner's review before
+  anything is called final.
+
+## Waiting for the owner
+
+- **Overlap decisions:** which implementation (darktable or GreyCard) wins for dehaze, defringe, CA, crop and
+  perspective, heal and clone (after the wave 2 reports).
+- **Final look and feel** of the new panels and workspaces.
+- **Release build timing.**
+- **Any jump in scope or new dependency.**
+- **Full lcms2 port:** only after the app is complete (owner decision).
