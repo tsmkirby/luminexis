@@ -6,6 +6,7 @@
 //! is per pixel, not across rows. `LX_THREADS=1` is one band, one `temp`.
 
 pub use lx_par::threads as kernel_threads;
+pub mod capture;
 
 pub const MAXR: usize = 12;
 

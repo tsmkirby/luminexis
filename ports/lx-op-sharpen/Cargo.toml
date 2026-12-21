@@ -1,7 +1,8 @@
 [package]
 name = "lx-op-sharpen"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "lx_op_sharpen"
@@ -9,3 +10,4 @@ path = "src/lib.rs"
 
 [dependencies]
 lx-par = { path = "../lx-par" }
+rayon = "1"
