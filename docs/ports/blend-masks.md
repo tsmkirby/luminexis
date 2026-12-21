@@ -9,9 +9,9 @@ Source and oracle are the 5.6.2 build at `spikes/s4_dt_build`. In worktrees wher
 ## Phases
 
 - [x] 1. RAW row operators and prepared weights. Translate the selector including the low byte, reverse flag, legacy aliases and fallback, signed zero and bounded versus unbounded normal. Validate contained ROI and single-channel layout at the Rust boundary. Capture the exported row and mask entry points from the shipped DLL, with snapped blend weights, finite HDR inputs, endpoints, branch boundaries, ROI offsets, row tails, reverse, and mask display. Verify one and eight workers. Keep OpenCL RAW4's four-lane behavior separate from RAW CPU's one-lane behavior. Delivered the CPU row/mask entry points and the OpenCL RAW, RAW4 and RAW-mask twins. See the [result](../tasks/P4-96-result.md) for the verified domains and outstanding project-wide gates.
-- [ ] 2. Lab, display RGB and scene RGB. Translate row function selectors, display requests, channel packing and normalization, display HSL/HSV and Lab/LCh conversions, and scene arithmetic with its exposure-derived blend parameter. Capture signed Lab and HDR scene values, all modes including aliases/fallback, input and output variants, zero denominators, powers and reverse. Trace referenced inline conversions in common/colorspaces_inline_conversions.h, math.h and iop_profile.h before implementing each group. CPU blend selectors and profile-free previews now match the fixtures at one and eight workers. Profile-backed previews and WGSL remain open.
-- [ ] 3. Parametric ranges. Implement blend defaults and six prepared coefficients per channel, then the Lab, display and scene per-pixel channel and conditional helpers. Include input/output selectors, channel boosts, signed Lab A/B offset, all open and closed endpoints, complemented channel flags, per-mask inclusive/exclusive neutral values, cancellation and invert. Capture one channel at a time, in both polarities, around each of the four points, then with active channels mixed. Work profiles must use the exact pipeline matrix, LUT and unbounded extrapolation. Adapt the scene JzCzhz matrix to D65 only for mask evaluation. Range preparation and Lab evaluation are verified. Profile-backed RGB channels and WGSL remain open.
-- [ ] 4. Drawn geometry and grouping. Trace each form's function table and geometry prep before full-area and ROI rasterization. Keep normalized form coordinates, image dimensions, minimum dimension scaling, sampled path/brush borders and falloff, and integer bounding boxes in their C operations. Render children in their declared order with the group state flags and child opacity. Capture both raster entry points at several scales, negative origins, tile edges, rotated/degenerate geometry, outside coverage, overlaps, order sensitivity and inversion. The object form is an integration boundary for a supplied segmentation plane, with its registration and resampling covered here and model execution in the later AI task.
+- [ ] 2. Lab, display RGB and scene RGB. Translate row function selectors, display requests, channel packing and normalization, display HSL/HSV and Lab/LCh conversions, and scene arithmetic with its exposure-derived blend parameter. Capture signed Lab and HDR scene values, all modes including aliases/fallback, input and output variants, zero denominators, powers and reverse. Trace referenced inline conversions in common/colorspaces_inline_conversions.h, math.h and iop_profile.h before implementing each group. CPU blend selectors and profile-free previews now match the fixtures at one and eight workers. Profile-backed RGB previews now match linear and nonlinear matrix fixtures. WGSL remains open.
+- [ ] 3. Parametric ranges. Implement blend defaults and six prepared coefficients per channel, then the Lab, display and scene per-pixel channel and conditional helpers. Include input/output selectors, channel boosts, signed Lab A/B offset, all open and closed endpoints, complemented channel flags, per-mask inclusive/exclusive neutral values, cancellation and invert. Capture one channel at a time, in both polarities, around each of the four points, then with active channels mixed. Work profiles must use the exact pipeline matrix, LUT and unbounded extrapolation. Adapt the scene JzCzhz matrix to D65 only for mask evaluation. Range preparation, Lab evaluation and CPU scene/display RGB channels are verified. Packed profile-backed previews, nonlinear curves and scene matrix-less masks have dedicated CPU captures. WGSL remains open.
+- [ ] 4. Drawn geometry and grouping. Trace each form's function table and geometry prep before full-area and ROI rasterization. Keep normalized form coordinates, image dimensions, minimum dimension scaling, sampled path/brush borders and falloff, and integer bounding boxes in their C operations. Render children in their declared order with the group state flags and child opacity. Capture both raster entry points at several scales, negative origins, tile edges, rotated/degenerate geometry, outside coverage, overlaps, order sensitivity and inversion. Circle, ellipse, gradient and full-area/ROI group operators have CPU fixture gates. Path and brush have initial one-worker reference captures only. The object form is an integration boundary for a supplied segmentation plane, with its registration and resampling covered here and model execution in the later AI task.
 - [ ] 5. Pipeline registration and raster reuse. Port CPU blend orchestration, including ROI compatibility, drawn/default/raster selection, missing raster fallback, display variants, and publication/readback. Trace develop.c forward/back transforms and pixelpipe_hb.c raster/detail transport through each enabled distortion from producer to consumer. Supply distortion hooks for native stages. Exercise disabled nodes, crop/flip and resampling, multi-instance ordering, hidden blend conditions, and store/invalidation across renders.
 - [ ] 6. Refinement. Preserve details source stage, WB normalization, Scharr and threshold/sigmoid, guide-specific placement and downsampling, eps and radius rounding, post-op order, Gaussian blur, and the rational mask tone curve. Capture intermediate planes independently before exercising the chain. Use the single-thread shipped result for any nondeterministic reference.
 - [ ] 7. Versioned parameters. Translate all blend versions from dt_develop_blend_legacy_params, its version-specific length rules, mode migrations, default initialization and raster flag fixes. Drawn forms have their own legacy data conversion in masks.c. Keep the native settings representation independent of C ABI layout. Compare converted fields against the DLL with byte-pattern input records, then compare rendered output.
@@ -24,10 +24,26 @@ Source and oracle are the 5.6.2 build at `spikes/s4_dt_build`. In worktrees wher
 - blend.c:161–217 prepares four f32 thresholds and two f32 reciprocal slopes. The minimum slope denominator is 0.001 and unbounded endpoints become ±FLT_MAX after computing slopes. Raw blend mask uses normalized percentage and complement before multiplication. The raw output offsets are signed ROI differences; each row uses input width and separate tight output/mask width. RAW display requests zero output.
 - blend.c:219–248 initializes a masking-only profile. blend.c:251–443 defines the details and post-op policy. CPU and OpenCL stage branches have to be exercised independently. The pipeline transforms mask data at the producer stage's actual scale and registration before a later module consumes it.
 - CPU C expressions are f32 unless explicit doubles or unsuffixed literals promote operations. Compiler regrouping is observable. The shipped RAW object uses -O3, -ffast-math and -mtune=generic plus the file pragma. Use disassembly and vector/scalar oracle cases to resolve any associativity differences. GPU contraction and approximate functions require direct comparison. Include signed zeros in bit checks and exercise both sides of clamp and compare boundaries. Non-finite values need a separate characterization because of the finite-math pragma.
-- Group operations dispatch in group.c:679?697. Union and sum are separate operations. Difference and exclusion have distinct overlap rules. Reproduce the first valid child, missing forms and state flag precedence before applying the later children.
+- ROI group operations dispatch in group.c:679–697. Union and Sum are separate operations there. Full-area Sum uses Union. Difference and Exclusion have distinct overlap rules. Child order, missing ROI forms and state flag precedence are observable.
 - Refinement activation in blend.c:305?356 is based on feather/blur radius greater than 0.1, at least three channels for feather, contrast/brightness magnitude at least 0.01, and opacity greater than 1e-4 for tone. Guide radius uses integer truncation after adding 0.5; RGB feather versions use (guide weight, square-root epsilon) of (100, 1) or (10, 0.5). Lab uses (1, 1).
 - Tiling must honor tiling_callback_blendop and the guide overlap. A cropped render can differ from a full render when omitted neighborhoods influence an edge. Capture identical upstream ROI/scale and make overlap explicit in tests.
 - Gate order follows PORTING.md. A complete phase requires independent source-dossier review and recorded CPU bit patterns, one/eight worker checks, and applicable GPU and speed evidence. This file tracks partial coverage while those gates are open.
+
+## RGB mask and profile source trace
+
+- The RGB mask entry points in `blends/blendif_rgb_hsl.c:55–367` and `blends/blendif_rgb_jzczhz.c:55–393` process cropped input rows before output rows. Gray, R, G and B are separate factors. The perceptual channels form a three-factor group. The RGB selector is `0x77ff` (blend.h:174), including input slots 8–10 and output slots 12–14 for the perceptual channels. Inclusive mode complements the polarity bits before testing cancellation. Unconditional and canceled paths bypass profile setup. Scene masks also return the form unchanged if the current profile is absent.
+- `blend.c:219–248` copies the selected profile and builds a mask-local Bradford D50-to-D65 matrix from its input matrix. Luminance still uses the original D50 Y row. Scene previews and masks select the current pipe profile by module order (`iop_profile.c:1025–1047`). Display selects the work profile by colorin settings (`iop_profile.c:828–869`). The Rust boundary takes the already selected profile.
+- `iop_profile.h:264–361` linearly interpolates the input LUT after clamping its scaled index, uses the final segment at the upper endpoint, and evaluates the power fit from 1.0 up. A negative first LUT entry bypasses the curve. Only gray and scene Jz/Cz/hz use the input curves. Display H/S/L uses raw RGB samples. Scene Jz/Cz/hz follows `colorspaces_inline_conversions.h:849–902` with f32 matrix arithmetic and PQ powers, then hypot and wrapped atan2. Matrix-less scene masks call LCMS for Lab, then convert Lab to XYZ D50 and adapt to D65. Profile-free scene previews feed RGB directly to the XYZ conversion.
+- The conditional path enables SSE FTZ (`imageop.h:660–676`). GIMPLE shows that inclusive/inverted multiplies opacity by the conditional factor before the complemented form. The capture plan covers cropped synthetic rows, signed zero, subnormals, HDR, individual and mixed channels and polarities, profile absence, linear matrix data, and nonlinear LUTs plus extrapolation. The gate compares shipped output bits at 1 and 8 workers.
+
+## Drawn rasterization and group source trace
+
+- `masks/circle.c:1037–1167` computes the full-area bounding box from a transformed circumference. It truncates the origin and the extent separately. The full-area fill backtransforms every pixel. `circle.c:1170–1385` instead samples an eightfold-symmetric outline, bounds the padded grid, and backtransforms only the grid samples. The grid step truncates `(10 * scale + 2) / 3` clamped to 1–4. Circle coordinates are normalized by axis, while radius and feather use the minimum input dimension. Both fills square a clamped linear ramp of squared distance. The ROI interpolation in the GCC dump combines each pair of horizontal terms before applying the vertical weights and reciprocal grid area.
+- `masks/ellipse.c:1410–1493,1495–1556,1601–1953` shares the circle grid shape and interpolation but projects a normalized direction onto the rotated inner and outer ellipses before applying the squared falloff. Full area swaps the axes and subtracts 90 degrees if the second normalized radius is larger. ROI preserves axis order. The full outline uses an f32 perimeter estimate and includes four control points. The ROI outline uses a double-precision pi with a 360-point cap. ROI leaves pixels outside its padded grid alone.
+- `masks/gradient.c:1064–1425` transforms the input corners for the full bounds and uses a fixed grid step of eight. The ROI path samples the whole registered region with the circle grid step. Both inverse-transform the grid, rotate around the normalized anchor and subtract curvature times squared tangent displacement. The linked build uses `hypotf` for the diagonal and erff for the sigmoidal LUT. The linear and sigmoid LUTs have symmetric endpoints and the lookup uses two signed C integer casts, including the truncation toward zero on a negative index. GIMPLE groups the signed interpolation complement as `(1 - index) + bin0`. In the shipped ROI object, the sigmoid LUT uses DIVSS for scale divided by compression at 0x109d. The linear LUT multiplies the two separate reciprocal factors.
+- Circle, ellipse and gradient use `BACK_INCL` through `develop.c:3015–3085,3712–3740`. Forward point traversal is in pipeline order, backward traversal is reversed. The selected modules are enabled, have data and a callback, and have order at or before the blend module. The rasterizer accepts this pair of point transforms, with ROI scale applied before the inverse callback. The capture uses an empty pipeline, synthetic translation and rotation callbacks, and the actual shipped flip module through that traversal.
+- `masks/group.c:484–731` renders registered child ROIs in order, clears the scratch buffer for each child, and ignores missing forms or failed child renders. It applies child inversion before opacity, then dispatches Union, Intersection, Difference, Sum, Exclusion or Copy in that precedence. It honors the declared operator even on the first rendered child. The full-area path at `group.c:259–477` constructs the union of the child bounds, expands an inverted child to the module input extent, uses Union for Sum, and clears the whole destination on Copy or non-overlapping Intersection. The C allocation is uninitialized and missing full-area children leave metadata unset, so full-area fixtures use only available child planes and start with Copy. The Rust API starts with zeros and the caller supplies successfully rendered children.
+- `masks/path.c:3194,3626` and `masks/brush.c:2908,3036` have full-area and ROI oracle captures for curved and pressure-varying fixtures. The one-worker outputs reproduce on rerun. On the shipped eight-worker run the ROI planes differ in scattered path and brush samples, so their one-worker outputs are the portable reference for subsequent rasterizer work.
 
 ## RAW numerical evidence
 
@@ -156,14 +172,14 @@ The checklist rows identify definitions by start line and span in the pinned sou
 
 - [ ] `_CLAMP_XYZ` at 48 (5 lines)
 - [ ] `_blendif_compute_factor` at 55 (32 lines)
-- [ ] `_blendif_gray` at 89 (15 lines)
-- [ ] `_blendif_gray_fb` at 106 (12 lines)
-- [ ] `_blendif_rgb_red` at 120 (11 lines)
-- [ ] `_blendif_rgb_green` at 133 (11 lines)
-- [ ] `_blendif_rgb_blue` at 146 (11 lines)
-- [ ] `_blendif_hsl` at 159 (16 lines)
+- [x] `_blendif_gray` at 89 (15 lines)
+- [x] `_blendif_gray_fb` at 106 (12 lines)
+- [x] `_blendif_rgb_red` at 120 (11 lines)
+- [x] `_blendif_rgb_green` at 133 (11 lines)
+- [x] `_blendif_rgb_blue` at 146 (11 lines)
+- [x] `_blendif_hsl` at 159 (16 lines)
 - [ ] `_blendif_combine_channels` at 177 (54 lines)
-- [ ] `dt_develop_blendif_rgb_hsl_make_mask` at 232 (135 lines)
+- [x] `dt_develop_blendif_rgb_hsl_make_mask` at 232 (135 lines)
 - [ ] `_blend_normal_bounded` at 370 (16 lines)
 - [ ] `_blend_normal_unbounded` at 388 (16 lines)
 - [ ] `_blend_lighten` at 406 (16 lines)
@@ -191,7 +207,7 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_blend_RGB_G` at 955 (15 lines)
 - [ ] `_blend_RGB_B` at 972 (15 lines)
 - [ ] `_choose_blend_func` at 989 (93 lines)
-- [ ] `_rgb_luminance` at 1085 (12 lines)
+- [x] `_rgb_luminance` at 1085 (12 lines)
 - [ ] `_display_channel` at 1099 (173 lines)
 - [ ] `_copy_mask` at 1275 (5 lines)
 - [ ] `dt_develop_blendif_rgb_hsl_blend` at 1281 (80 lines)
@@ -199,14 +215,14 @@ The checklist rows identify definitions by start line and span in the pinned sou
 ### `src/develop/blends/blendif_rgb_jzczhz.c`
 
 - [ ] `_blendif_compute_factor` at 48 (32 lines)
-- [ ] `_blendif_gray` at 82 (15 lines)
-- [ ] `_blendif_rgb_red` at 99 (11 lines)
-- [ ] `_blendif_rgb_green` at 112 (11 lines)
-- [ ] `_blendif_rgb_blue` at 125 (11 lines)
-- [ ] `_blendif_jzczhz` at 138 (28 lines)
-- [ ] `_blendif_jzczhz_lab` at 168 (28 lines)
+- [x] `_blendif_gray` at 82 (15 lines)
+- [x] `_blendif_rgb_red` at 99 (11 lines)
+- [x] `_blendif_rgb_green` at 112 (11 lines)
+- [x] `_blendif_rgb_blue` at 125 (11 lines)
+- [x] `_blendif_jzczhz` at 138 (28 lines)
+- [x] `_blendif_jzczhz_lab` at 168 (28 lines)
 - [ ] `_blendif_combine_channels` at 198 (57 lines)
-- [ ] `dt_develop_blendif_rgb_jzczhz_make_mask` at 256 (137 lines)
+- [x] `dt_develop_blendif_rgb_jzczhz_make_mask` at 256 (137 lines)
 - [ ] `_blend_normal` at 396 (17 lines)
 - [ ] `_blend_multiply` at 415 (17 lines)
 - [ ] `_blend_add` at 434 (17 lines)
@@ -224,8 +240,8 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_blend_RGB_G` at 667 (16 lines)
 - [ ] `_blend_RGB_B` at 685 (16 lines)
 - [ ] `_choose_blend_func` at 703 (62 lines)
-- [ ] `_rgb_luminance` at 768 (12 lines)
-- [ ] `_rgb_to_JzCzhz` at 782 (23 lines)
+- [x] `_rgb_luminance` at 768 (12 lines)
+- [x] `_rgb_to_JzCzhz` at 782 (23 lines)
 - [ ] `_display_channel` at 808 (181 lines)
 - [ ] `_copy_mask` at 992 (5 lines)
 - [ ] `dt_develop_blendif_rgb_jzczhz_blend` at 998 (81 lines)
@@ -288,9 +304,9 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_bounding_box` at 935 (22 lines)
 - [ ] `_circle_get_points_border` at 958 (42 lines)
 - [ ] `_circle_get_source_area` at 1001 (35 lines)
-- [ ] `_circle_get_area` at 1037 (33 lines)
-- [ ] `_circle_get_mask` at 1071 (97 lines)
-- [ ] `_circle_get_mask_roi` at 1170 (218 lines)
+- [x] `_circle_get_area` at 1037 (33 lines)
+- [x] `_circle_get_mask` at 1071 (97 lines)
+- [x] `_circle_get_mask_roi` at 1170 (218 lines)
 - [ ] `_circle_setup_mouse_actions` at 1389 (11 lines)
 - [ ] `_circle_sanitize_config` at 1401 (5 lines)
 - [ ] `_circle_set_form_name` at 1407 (5 lines)
@@ -324,12 +340,12 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_ellipse_events_mouse_moved` at 974 (242 lines)
 - [ ] `_ellipse_events_post_expose` at 1217 (188 lines)
 - [ ] `_bounding_box` at 1406 (22 lines)
-- [ ] `_fill_mask` at 1429 (65 lines)
-- [ ] `_ellipse_points_to_transform` at 1495 (62 lines)
+- [x] `_fill_mask` at 1429 (65 lines)
+- [x] `_ellipse_points_to_transform` at 1495 (62 lines)
 - [ ] `_ellipse_get_source_area` at 1558 (42 lines)
-- [ ] `_ellipse_get_area` at 1601 (41 lines)
-- [ ] `_ellipse_get_mask` at 1643 (103 lines)
-- [ ] `_ellipse_get_mask_roi` at 1747 (202 lines)
+- [x] `_ellipse_get_area` at 1601 (41 lines)
+- [x] `_ellipse_get_mask` at 1643 (103 lines)
+- [x] `_ellipse_get_mask_roi` at 1747 (202 lines)
 - [ ] `_ellipse_setup_mouse_actions` at 1950 (23 lines)
 - [ ] `_ellipse_set_form_name` at 1974 (5 lines)
 - [ ] `_ellipse_duplicate_points` at 1980 (13 lines)
@@ -354,10 +370,10 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_gradient_draw_arrow` at 935 (36 lines)
 - [ ] `_gradient_events_post_expose` at 972 (65 lines)
 - [ ] `_gradient_get_points_border` at 1038 (25 lines)
-- [ ] `_gradient_get_area` at 1064 (36 lines)
-- [ ] `dt_gradient_lookup` at 1102 (7 lines)
-- [ ] `_gradient_get_mask` at 1110 (156 lines)
-- [ ] `_gradient_get_mask_roi` at 1268 (145 lines)
+- [x] `_gradient_get_area` at 1064 (36 lines)
+- [x] `dt_gradient_lookup` at 1102 (7 lines)
+- [x] `_gradient_get_mask` at 1110 (156 lines)
+- [x] `_gradient_get_mask_roi` at 1268 (145 lines)
 - [ ] `_gradient_setup_mouse_actions` at 1414 (15 lines)
 - [ ] `_gradient_sanitize_config` at 1430 (5 lines)
 - [ ] `_gradient_set_form_name` at 1436 (5 lines)
@@ -373,15 +389,15 @@ The checklist rows identify definitions by start line and span in the pinned sou
 - [ ] `_is_handling_form` at 130 (12 lines)
 - [ ] `_group_events_mouse_moved` at 143 (99 lines)
 - [ ] `dt_group_events_post_expose` at 243 (16 lines)
-- [ ] `_inverse_mask` at 260 (44 lines)
-- [ ] `_group_get_mask` at 305 (178 lines)
-- [ ] `_combine_masks_union` at 484 (25 lines)
-- [ ] `_combine_masks_intersect` at 510 (25 lines)
-- [ ] `both_positive` at 537 (5 lines)
-- [ ] `_combine_masks_difference` at 543 (25 lines)
-- [ ] `_combine_masks_sum` at 569 (25 lines)
-- [ ] `_combine_masks_exclusion` at 595 (32 lines)
-- [ ] `_group_get_mask_roi` at 628 (106 lines)
+- [x] `_inverse_mask` at 260 (44 lines)
+- [x] `_group_get_mask` at 305 (178 lines)
+- [x] `_combine_masks_union` at 484 (25 lines)
+- [x] `_combine_masks_intersect` at 510 (25 lines)
+- [x] `both_positive` at 537 (5 lines)
+- [x] `_combine_masks_difference` at 543 (25 lines)
+- [x] `_combine_masks_sum` at 569 (25 lines)
+- [x] `_combine_masks_exclusion` at 595 (32 lines)
+- [x] `_group_get_mask_roi` at 628 (106 lines)
 - [ ] `dt_masks_group_render_roi` at 735 (16 lines)
 - [ ] `_group_setup_mouse_actions` at 752 (24 lines)
 - [ ] `_group_duplicate_points` at 777 (16 lines)

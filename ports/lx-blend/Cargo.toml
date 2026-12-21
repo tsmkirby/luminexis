@@ -6,4 +6,8 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+lx-cms = { path = "../../luminexis/crates/lx-cms" }
 lx-par = { path = "../lx-par" }
+
+[dev-dependencies]
+lx-op-flip = { path = "../lx-op-flip" }

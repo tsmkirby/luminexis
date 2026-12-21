@@ -1,6 +1,10 @@
 //! Compare RGB and Lab blending and channel display against oracle/color.c.
 
-use lx_blend::{BlendMode, ColorSpace, MaskPlane, Roi, channel_display, display, lab, scene};
+use lx_blend::{
+    BlendMode, ColorSpace, MaskPlane, Roi, channel_display, display, lab,
+    mask_profile::{InputCurve, MaskProfile},
+    rgb_mask, scene,
+};
 use std::{collections::BTreeMap, env, fs};
 
 fn floats(words: &mut impl Iterator<Item = u32>, count: usize) -> Vec<f32> {
@@ -11,9 +15,10 @@ fn floats(words: &mut impl Iterator<Item = u32>, count: usize) -> Vec<f32> {
 
 fn main() -> std::io::Result<()> {
     let bytes = fs::read(env::args_os().nth(1).expect("missing capture path"))?;
-    let lab_mask = match &bytes[..4] {
-        b"LXC2" => false,
-        b"LXM1" => true,
+    let format = match &bytes[..4] {
+        b"LXC2" => 0,
+        b"LXM1" => 1,
+        b"LXC3" => 2,
         _ => panic!("unknown color fixture format"),
     };
     let chunks = bytes[4..].chunks_exact(4);
@@ -23,11 +28,45 @@ fn main() -> std::io::Result<()> {
     assert!(space <= 2, "unexpected colourspace");
     let shapes = words.next().unwrap();
     println!("lx-par workers: {}", lx_par::threads());
+    let mask_capture = format == 1 || (format == 2 && words.next().unwrap() != 0);
+    let profile_kind = if format == 2 {
+        words.next().unwrap()
+    } else {
+        0
+    };
+    let lut;
+    let profile = if profile_kind == 0 {
+        None
+    } else {
+        let matrix =
+            std::array::from_fn(|_| std::array::from_fn(|_| f32::from_bits(words.next().unwrap())));
+        lut = std::array::from_fn::<_, 3, _>(|_| {
+            std::array::from_fn::<_, 8, _>(|_| f32::from_bits(words.next().unwrap()))
+        });
+        let coeff = std::array::from_fn::<_, 3, _>(|_| {
+            std::array::from_fn(|_| f32::from_bits(words.next().unwrap()))
+        });
+        let curves = std::array::from_fn(|c| {
+            if profile_kind == 2 {
+                InputCurve::new(&lut[c], coeff[c])
+            } else {
+                None
+            }
+        });
+        Some(MaskProfile::new(matrix, curves))
+    };
+    let icc = (profile_kind == 3).then(|| {
+        lx_blend::mask_profile::scene_icc_to_lab(
+            &lx_cms::Profile::srgb(),
+            lx_cms::Intent::Perceptual,
+        )
+        .unwrap()
+    });
     let boosts: [f32; 16] = floats(&mut words, 16).try_into().unwrap();
     let mut cases = 0;
     let mut mask_cases = 0;
     let mut mask_samples = 0;
-    let mut mask_mismatches = 0;
+    let mut mask_mismatches = BTreeMap::new();
     let mut samples = 0;
     let mut display_cases = 0;
     let mut display_samples = 0;
@@ -60,7 +99,7 @@ fn main() -> std::io::Result<()> {
 
         let mut refined = weights.clone();
         for _ in 0..shape_cases {
-            if lab_mask {
+            if mask_capture {
                 let [flags, mode, combine, opacity] =
                     std::array::from_fn(|_| words.next().unwrap());
                 let points = std::array::from_fn(|_| {
@@ -72,34 +111,64 @@ fn main() -> std::io::Result<()> {
                     boosts,
                 };
                 refined.copy_from_slice(&weights);
-                lab::make_parametric_mask(
-                    &input,
-                    input_roi,
-                    &processed,
-                    roi,
-                    &mut refined,
-                    &params,
-                    lab::MaskSettings {
-                        opacity_percent: f32::from_bits(opacity),
-                        conditional: mode & 4 != 0,
-                        inclusive: combine & 2 != 0,
-                        invert: combine & 1 != 0,
-                    },
-                )
+                let settings = lab::MaskSettings {
+                    opacity_percent: f32::from_bits(opacity),
+                    conditional: mode & 4 != 0,
+                    inclusive: combine & 2 != 0,
+                    invert: combine & 1 != 0,
+                };
+                if space == 2 {
+                    lab::make_parametric_mask(
+                        &input,
+                        input_roi,
+                        &processed,
+                        roi,
+                        &mut refined,
+                        &params,
+                        settings,
+                    )
+                } else {
+                    let mask_space = if let Some(rgb_to_lab) = &icc {
+                        rgb_mask::RgbMaskSpace::SceneIcc {
+                            profile: profile.as_ref().unwrap(),
+                            rgb_to_lab,
+                        }
+                    } else if space == 0 {
+                        rgb_mask::RgbMaskSpace::Scene(profile.as_ref())
+                    } else {
+                        rgb_mask::RgbMaskSpace::Display(profile.as_ref())
+                    };
+                    rgb_mask::make_parametric_mask(
+                        &input,
+                        input_roi,
+                        &processed,
+                        roi,
+                        &mut refined,
+                        &params,
+                        settings,
+                        mask_space,
+                    )
+                }
                 .unwrap();
                 mask_cases += 1;
                 mask_samples += count;
                 for (sample, &value) in refined.iter().enumerate() {
                     let expected = words.next().unwrap();
                     if value.to_bits() != expected {
-                        if mask_mismatches < 12 {
+                        let count = mask_mismatches.entry((flags, combine)).or_insert(0);
+                        if *count == 0 {
+                            let src = ((y + sample / width) * iw + x + sample % width) * 4;
+                            let dst = sample * 4;
                             eprintln!(
-                                "{width}x{height} sample {sample}, flags={flags:08x} combine={combine}:                                        {value:?} ({:08x}) vs {:?} ({expected:08x})",
+                                "{width}x{height} sample {sample}, flags={flags:08x} combine={combine}:                                        {value:?} ({:08x}) vs {:?} ({expected:08x}), input {:?}, output {:?}, form {:?}",
                                 value.to_bits(),
-                                f32::from_bits(expected)
+                                f32::from_bits(expected),
+                                &input[src..src + 3],
+                                &processed[dst..dst + 3],
+                                weights[sample]
                             );
                         }
-                        mask_mismatches += 1;
+                        *count += 1;
                     }
                 }
                 continue;
@@ -114,7 +183,7 @@ fn main() -> std::io::Result<()> {
                     1 => ColorSpace::DisplayRgb,
                     _ => ColorSpace::Lab,
                 };
-                channel_display::render_without_profile(
+                channel_display::render(
                     &input,
                     input_roi,
                     &mut output,
@@ -124,6 +193,7 @@ fn main() -> std::io::Result<()> {
                     request,
                     &boosts,
                     inherited != 0,
+                    profile.as_ref(),
                 )
                 .unwrap();
                 display_cases += 1;
@@ -192,9 +262,14 @@ fn main() -> std::io::Result<()> {
         }
     }
     assert_eq!(words.next(), None);
-    if lab_mask {
-        println!("Lab parametric mask: {mask_cases} cases, {mask_samples} samples");
-        assert_eq!(mask_mismatches, 0);
+    if mask_capture {
+        println!(
+            "Color space {space}, profile {profile_kind}: {mask_cases} mask cases, {mask_samples} samples"
+        );
+        assert!(
+            mask_mismatches.is_empty(),
+            "mask mismatches by flags and combine: {mask_mismatches:x?}"
+        );
         return Ok(());
     }
     println!(

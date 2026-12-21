@@ -22,5 +22,6 @@ for driver in sys.argv[3:] or ["raw"]:
     subprocess.run([
         *flags, "-fno-fast-math", str(Path(__file__).with_name(driver + ".c")),
         str(dt / "install/bin/libdarktable.dll"), "-lintl",
+        *(["-llcms2"] if driver == "color" else []),
         "-o", str(out / ("capture-" + driver + ".exe")),
     ], check=True, env=env, timeout=600)
