@@ -237,6 +237,7 @@ impl Controller {
         match entry.action {
             Import => {
                 if ui.get_export_mode() { export.invoke_close(0); }
+                ui.set_color_mode(false);
                 if !ui.get_library_mode() { ui.invoke_toggle_library(); }
                 library.invoke_browse_folder();
             }
@@ -267,7 +268,12 @@ impl Controller {
             Settings => ui.set_settings_open(!ui.get_settings_open()),
             Workspace(2) => export.invoke_open(if ui.get_library_mode() { 2 } else { 0 }),
             Workspace(workspace) if ui.get_export_mode() => export.invoke_close(workspace),
-            Workspace(_) => ui.invoke_toggle_library(),
+            Workspace(workspace) => {
+                ui.set_color_mode(false);
+                if ui.get_library_mode() != (workspace == 0) {
+                    ui.invoke_toggle_library();
+                }
+            }
             CommandBar => ui.set_cmd_open(true),
         }
         true

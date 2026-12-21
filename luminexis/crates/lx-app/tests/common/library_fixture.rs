@@ -31,7 +31,6 @@ pub fn record(root: &Path, i: usize) -> FileRecord {
     }
 }
 
-
 pub fn landscape(i: usize) -> image::DynamicImage {
     let angle = i as f64 * 0.27;
     let palette = |l: f64, chroma: f64, a: f64| {

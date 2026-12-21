@@ -287,6 +287,21 @@ impl LibraryModel {
     pub fn selected(&self) -> Option<&Photo> {
         self.culler.selected.and_then(|id| self.photos.get(&id))
     }
+
+    /// Read the same indexed signatures used by Color Constellation, in
+    /// capture order and independently of the Library's current filters.
+    pub(crate) fn color_session(&self, path: &std::path::Path) -> Vec<&Photo> {
+        let Some(session) = self.photos.values().find(|p| p.file.path == path)
+            .and_then(|p| p.session)
+        else {
+            return Vec::new();
+        };
+        let mut photos: Vec<_> = self.photos.values()
+            .filter(|p| p.present && p.session == Some(session))
+            .collect();
+        photos.sort_by_key(|p| (p.file.metadata.capture_us, p.id));
+        photos
+    }
     pub fn deck(&self) -> Vec<PhotoId> {
         self.selected()
             .and_then(|photo| photo.burst)

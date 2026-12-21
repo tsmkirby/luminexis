@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
+import { ColorState } from "color-workspace.slint";
 import { Pill, Card } from "shell.slint";
 import { ExportState } from "export.slint";
 
@@ -178,6 +179,7 @@ export component LibrarySpace inherits Rectangle {
             Text { text: "Library Space"; width: 111px; color: Tokens.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
             LibraryButton { label: "Library"; selected: true; key-label: "F2"; }
             LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
+            LibraryButton { label: "Color"; activated => { ColorState.open(); } }
             LibraryButton { label: "Export filter"; activated => { ExportState.open(2); } }
             Rectangle { width: 14px; }
             for label[i] in ["Time river", "Color constellation", "Decision lanes", "Grid"]: LibraryButton {

@@ -41,6 +41,10 @@ impl Shell {
         self.pending_photo.is_some()
     }
 
+    pub(super) fn active_path(&self) -> Option<&Path> {
+        self.active_photo.map(|index| self.roll[index].0.as_path())
+    }
+
 }
 
 pub(super) fn reduce_motion() -> bool {

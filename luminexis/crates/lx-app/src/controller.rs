@@ -1,6 +1,7 @@
 //! UI-thread controller: turns control gestures into edit state, revision-tagged
 //! render requests, and shows results. The inspector samples the displayed float frame.
 
+mod color;
 mod harmony;
 mod export;
 mod loupe;
@@ -81,6 +82,7 @@ pub struct Controller {
     edit_save_error: RefCell<Option<String>>,
     offscreen: bool,
     export: RefCell<export::ExportController>,
+    color: RefCell<color::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     inner: RefCell<Inner>,
@@ -276,6 +278,7 @@ impl Controller {
             export: RefCell::new(export::ExportController::new(touch_sample_path.with_file_name("export.json"), worker.tx.clone())),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
+            color: RefCell::default(),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
                 history: None,
@@ -386,6 +389,7 @@ impl Controller {
         self.wire_mixer(ui);
         self.wire_shell(ui);
         self.wire_harmony(ui);
+        self.wire_color(ui);
         self.wire_library(ui);
         self.wire_menu(ui);
         let c = self.clone();
@@ -1110,7 +1114,7 @@ impl Controller {
         }
         let instruments = self.poll_instruments();
         self.refresh_harmony_eligibility();
-        instruments || any
+        self.pump_color() || instruments || any
     }
 
     fn pump_edit_storage(&self) -> bool {
