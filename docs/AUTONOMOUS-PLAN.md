@@ -116,6 +116,22 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   LUMINEXIS UI on top. GreyCard has no tethering (only design notes naming it a goal). On Windows, gphoto2 needs a
   libusb driver for the camera (for example via Zadig), so camera support and setup need care.
 
+## Owner decisions (2026-12-21, night)
+
+- **Chromatic aberration:** choose ONE of darktable's `cacorrect`/`cacorrectrgb` or GreyCard's RawTherapee-derived raw CA,
+  not both. A comparison with real photos comes first (P5-36).
+- **Apply edits to other photos** (Lightroom-style copy/paste and sync of settings across library photos) and a
+  **Show/Hide Navigator toggle**: approved (P6-19).
+- **Color workspace:** bring back moodboards and automatic matching, the 3D colour space, and colour cards (P6-20).
+  **Looks** go into Develop in some form, possibly as part of the planned rendering profiles (later).
+- **Screenshots:** Color, Slideshow, menu bar, Sharpening panel and the others are good as scaffolding for further UI/UX
+  refinement. **Print does not meet the innovation bar:** redesign its UX (P6-21, after Import lands). Masks panel
+  screenshots are now in `C:\Dev\LUMINEXIS_dataeview\masks-panel-p615` (for review).
+- **AI:** push subject (BiRefNet), depth (DA3) and people (SAM 3) masks onto the GPU (P5-31 part 5).
+- **LibRaw:** stop here; the remaining maker-note long tail is not needed.
+- **Slideshow:** add video and GIF export (P6-22).
+- Still open: crop and perspective, heal and clone overlap choices.
+
 ## Waiting for the owner
 
 - **Visual Studio update for AI on the GPU:** GreyCard's WebGPU ONNX Runtime must be linked with MSVC toolset 14.51 or newer;
