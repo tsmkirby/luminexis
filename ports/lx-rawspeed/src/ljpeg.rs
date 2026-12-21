@@ -638,7 +638,7 @@ fn check_scan(
 }
 
 fn decompress_rows<'a>(
-    mut output: impl Iterator<Item = &'a mut [u16]>,
+    output: impl Iterator<Item = &'a mut [u16]>,
     height: usize,
     width: usize,
     frame: Point,
@@ -647,10 +647,70 @@ fn decompress_rows<'a>(
     restart_rows: usize,
     bytes: &[u8],
 ) -> Result<u32> {
+    match (mcu.x, mcu.y) {
+        (1, 1) => decompress_mcus::<1, 1>(
+            output,
+            height,
+            width,
+            frame,
+            recipes.try_into().unwrap(),
+            restart_rows,
+            bytes,
+        ),
+        (2, 1) => decompress_mcus::<2, 2>(
+            output,
+            height,
+            width,
+            frame,
+            recipes.try_into().unwrap(),
+            restart_rows,
+            bytes,
+        ),
+        (3, 1) => decompress_mcus::<3, 3>(
+            output,
+            height,
+            width,
+            frame,
+            recipes.try_into().unwrap(),
+            restart_rows,
+            bytes,
+        ),
+        (4, 1) => decompress_mcus::<4, 4>(
+            output,
+            height,
+            width,
+            frame,
+            recipes.try_into().unwrap(),
+            restart_rows,
+            bytes,
+        ),
+        (2, 2) => decompress_mcus::<2, 4>(
+            output,
+            height,
+            width,
+            frame,
+            recipes.try_into().unwrap(),
+            restart_rows,
+            bytes,
+        ),
+        _ => unreachable!("validated MCU size"),
+    }
+}
+
+fn decompress_mcus<'a, const WIDTH: usize, const COMPONENTS: usize>(
+    mut output: impl Iterator<Item = &'a mut [u16]>,
+    height: usize,
+    width: usize,
+    frame: Point,
+    recipes: &[(&PrefixDecoder, u16); COMPONENTS],
+    restart_rows: usize,
+    bytes: &[u8],
+) -> Result<u32> {
     let mut input = ByteStream::new(Buffer::new(bytes)?, Endianness::Little);
-    let tile_rows = height / mcu.y as usize;
-    let group = mcu.x as usize;
-    let produced_mcus = width.div_ceil(group);
+    let tile_rows = height / (COMPONENTS / WIDTH);
+    let produced_mcus = width.div_ceil(WIDTH);
+    let tables = recipes.map(|(table, _)| table);
+    let initial = recipes.map(|(_, predictor)| predictor);
     for (interval, first_row) in (0..tile_rows).step_by(restart_rows).enumerate() {
         if interval != 0 {
             let marker = JpegMarker::peek(input)?
@@ -664,32 +724,70 @@ fn decompress_rows<'a>(
             input.skip(2)?;
         }
         let mut pump = BitPump::new(input.remaining_bytes(), BitOrder::Jpeg)?;
-        let mut first = [0; 4];
-        for (i, (_, predictor)) in recipes.iter().enumerate() {
-            first[i] = *predictor;
-        }
+        let mut first = initial;
         for _ in first_row..tile_rows.min(first_row + restart_rows) {
             let mut predictors = first;
-            let top = output.next().expect("validated tile height");
-            if mcu.y == 1 {
-                for (x, samples) in top.chunks_mut(group).enumerate() {
-                    decode_group(samples, recipes, &mut predictors, &mut pump)?;
-                    if x == 0 {
-                        first = predictors;
-                    }
+            let (top, top_tail) = output
+                .next()
+                .expect("validated tile height")
+                .as_chunks_mut::<WIDTH>();
+            if WIDTH == COMPONENTS {
+                let (head, rest) = top.split_first_mut().expect("validated tile width");
+                decode_group(head, &tables, &mut predictors, &mut pump)?;
+                first = predictors;
+                for samples in rest {
+                    decode_group(samples, &tables, &mut predictors, &mut pump)?;
+                }
+                if !top_tail.is_empty() {
+                    decode_partial_group(top_tail, &tables, &mut predictors, &mut pump)?;
                 }
             } else {
-                let bottom = output.next().expect("validated tile height");
-                for (x, (top, bottom)) in top.chunks_mut(2).zip(bottom.chunks_mut(2)).enumerate() {
-                    decode_group(top, &recipes[..2], &mut predictors[..2], &mut pump)?;
-                    decode_group(bottom, &recipes[2..], &mut predictors[2..], &mut pump)?;
-                    if x == 0 {
-                        first = predictors;
-                    }
+                let (bottom, bottom_tail) = output
+                    .next()
+                    .expect("validated tile height")
+                    .as_chunks_mut::<WIDTH>();
+                let (top_head, top_rest) = top.split_first_mut().expect("validated tile width");
+                let (bottom_head, bottom_rest) =
+                    bottom.split_first_mut().expect("validated tile width");
+                decode_group(
+                    top_head,
+                    &tables[..WIDTH],
+                    &mut predictors[..WIDTH],
+                    &mut pump,
+                )?;
+                decode_group(
+                    bottom_head,
+                    &tables[WIDTH..],
+                    &mut predictors[WIDTH..],
+                    &mut pump,
+                )?;
+                first = predictors;
+                for (top, bottom) in top_rest.iter_mut().zip(bottom_rest) {
+                    decode_group(top, &tables[..WIDTH], &mut predictors[..WIDTH], &mut pump)?;
+                    decode_group(
+                        bottom,
+                        &tables[WIDTH..],
+                        &mut predictors[WIDTH..],
+                        &mut pump,
+                    )?;
+                }
+                if !top_tail.is_empty() {
+                    decode_partial_group(
+                        top_tail,
+                        &tables[..WIDTH],
+                        &mut predictors[..WIDTH],
+                        &mut pump,
+                    )?;
+                    decode_partial_group(
+                        bottom_tail,
+                        &tables[WIDTH..],
+                        &mut predictors[WIDTH..],
+                        &mut pump,
+                    )?;
                 }
             }
             for _ in produced_mcus..frame.x as usize {
-                for (table, _) in recipes {
+                for table in tables {
                     table.decode_msb(&mut pump)?;
                 }
             }
@@ -699,13 +797,27 @@ fn decompress_rows<'a>(
     Ok(input.position())
 }
 
-fn decode_group(
-    samples: &mut [u16],
-    recipes: &[(&PrefixDecoder, u16)],
+#[inline(always)]
+fn decode_group<const WIDTH: usize>(
+    samples: &mut [u16; WIDTH],
+    tables: &[&PrefixDecoder],
     predictors: &mut [u16],
     pump: &mut BitPump<'_>,
 ) -> Result<()> {
-    for (index, (predictor, (table, _))) in predictors.iter_mut().zip(recipes).enumerate() {
+    for ((sample, predictor), table) in samples.iter_mut().zip(predictors).zip(tables) {
+        *predictor = predictor.wrapping_add(table.decode_msb(pump)? as u16);
+        *sample = *predictor;
+    }
+    Ok(())
+}
+
+fn decode_partial_group(
+    samples: &mut [u16],
+    tables: &[&PrefixDecoder],
+    predictors: &mut [u16],
+    pump: &mut BitPump<'_>,
+) -> Result<()> {
+    for (index, (predictor, table)) in predictors.iter_mut().zip(tables).enumerate() {
         *predictor = predictor.wrapping_add(table.decode_msb(pump)? as u16);
         if let Some(sample) = samples.get_mut(index) {
             *sample = *predictor;

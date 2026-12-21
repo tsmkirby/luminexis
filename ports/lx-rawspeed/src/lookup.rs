@@ -8,8 +8,8 @@ use crate::Result;
 
 #[derive(Debug)]
 pub struct TableLookup {
-    values: Vec<u16>,
-    deltas: Option<Vec<u16>>,
+    values: Box<[u16; 65536]>,
+    deltas: Option<Box<[u16; 65536]>>,
 }
 
 impl TableLookup {
@@ -27,14 +27,24 @@ impl TableLookup {
                 values[i] = center.saturating_sub(((u32::from(delta) + 2) / 4) as u16);
                 deltas[i] = delta;
             }
-            Some(deltas)
+            Some(
+                deltas
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("full delta table"),
+            )
         } else {
             None
         };
         values.resize(65536, *table.last().unwrap());
+        let values = values
+            .into_boxed_slice()
+            .try_into()
+            .expect("full value table");
         Ok(Self { values, deltas })
     }
 
+    #[inline]
     pub fn lookup(&self, value: u16, random: &mut u32) -> u16 {
         if let Some(deltas) = &self.deltas {
             let result = self.dithered(value, deltas, *random);
@@ -52,7 +62,8 @@ impl TableLookup {
         self.values[usize::from(value)]
     }
 
-    fn dithered(&self, value: u16, deltas: &[u16], random: u32) -> u32 {
+    #[inline]
+    fn dithered(&self, value: u16, deltas: &[u16; 65536], random: u32) -> u32 {
         let index = usize::from(value);
         let base = u32::from(self.values[index]);
         let delta = u32::from(deltas[index]);

@@ -23,12 +23,13 @@ fn bad_dimensions(width: i32, height: i32) -> crate::Error {
     ))
 }
 
+#[inline]
 fn signed(pump: &mut BitPump<'_>, length: u8) -> Result<i32> {
     if length == 0 {
         return Ok(0);
     }
     let shift = 32 - length;
-    Ok(((pump.get(length)? << shift) as i32) >> shift)
+    Ok(((pump.get_msb(length)? << shift) as i32) >> shift)
 }
 
 pub(super) fn decode_v0(
@@ -222,11 +223,25 @@ pub(super) fn decode_v2(image: &mut RawImage, input: Buffer<'_>, bits: u32) -> R
         for x in (0..width).step_by(16) {
             let base = line.baseline(&mut pump, out, stride, width, y, x)?;
             let lengths = line.difference_lengths(&mut pump, y)?;
-            for i in 0..16 {
-                let diff = signed(&mut pump, lengths[i >> 2])?;
-                let p = ((i % 8) << 1) + ((i >> 3) ^ (y as usize & 1));
-                let value = i32::from(base[p]) + diff * (line.scale * 2 + 1) + line.scale;
-                out[row + x as usize + p] = value.clamp(0, (1 << depth) - 1) as u16;
+            let pixels = out[row + x as usize..].first_chunk_mut::<16>().unwrap();
+            let pairs = pixels.as_chunks_mut::<2>().0;
+            let base = base.as_chunks::<2>().0;
+            let parity = y as usize & 1;
+            let scale = line.scale * 2 + 1;
+            let max_value = (1 << depth) - 1;
+            let (first, second) = lengths.split_at(2);
+            for (lane, lengths) in [(parity, first), (parity ^ 1, second)] {
+                for ((dest, reference), &length) in pairs
+                    .chunks_exact_mut(4)
+                    .zip(base.chunks_exact(4))
+                    .zip(lengths)
+                {
+                    for (pixel, base) in dest.iter_mut().zip(reference) {
+                        let diff = signed(&mut pump, length)?;
+                        let value = i32::from(base[lane]) + diff * scale + line.scale;
+                        pixel[lane] = value.clamp(0, max_value) as u16;
+                    }
+                }
             }
         }
         data.skip(pump.stream_position() as u32)?;

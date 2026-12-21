@@ -132,27 +132,66 @@ fn decode_nikon_compressed(
         };
         let decoder = PrefixDecoder::huffman(code, mode)?;
         for row in rows {
-            let mut pred = p_up[row & 1];
-            for (col, sample) in image.u16_row_mut(row, false)?.iter_mut().enumerate() {
-                let mut diff = decoder.decode_msb(&mut pump)?;
-                if las {
-                    diff = decode_las_difference(diff as u8, &mut pump)?;
-                }
-                let lane = col & 1;
-                pred[lane] += diff;
-                if col < 2 {
-                    p_up[row & 1][lane] = pred[lane];
-                }
-                let value = pred[lane].clamp(0, 32767) as u16;
-                *sample = if uncorrected {
-                    value
-                } else {
-                    lookup.lookup(value, &mut random)
-                };
+            let pairs = image.u16_row_mut(row, false)?.as_chunks_mut::<2>().0;
+            let above = &mut p_up[row & 1];
+            let correction = (!uncorrected).then_some(&lookup);
+            if las {
+                decode_nikon_row::<true>(
+                    pairs,
+                    above,
+                    &decoder,
+                    &mut pump,
+                    correction,
+                    &mut random,
+                )?;
+            } else {
+                decode_nikon_row::<false>(
+                    pairs,
+                    above,
+                    &decoder,
+                    &mut pump,
+                    correction,
+                    &mut random,
+                )?;
             }
         }
     }
     image.lookup = uncorrected.then_some(lookup);
+    Ok(())
+}
+
+fn decode_nikon_row<const LAS: bool>(
+    pairs: &mut [[u16; 2]],
+    above: &mut [i32; 2],
+    decoder: &PrefixDecoder,
+    pump: &mut BitPump<'_>,
+    correction: Option<&TableLookup>,
+    random: &mut u32,
+) -> Result<()> {
+    let decode_pair = |pair: &mut [u16; 2],
+                       pred: &mut [i32; 2],
+                       pump: &mut BitPump<'_>,
+                       random: &mut u32|
+     -> Result<()> {
+        for (sample, predictor) in pair.iter_mut().zip(pred) {
+            let value = decoder.decode_msb(pump)?;
+            let diff = if LAS {
+                decode_las_difference(value as u8, pump)?
+            } else {
+                value
+            };
+            *predictor += diff;
+            let value = (*predictor).clamp(0, 32767) as u16;
+            *sample = correction.map_or(value, |lookup| lookup.lookup(value, random));
+        }
+        Ok(())
+    };
+    let (first, rest) = pairs.split_first_mut().expect("validated row width");
+    decode_pair(first, above, pump, random)?;
+    let mut predictors = *above;
+    for pair in rest {
+        decode_pair(pair, &mut predictors, pump, random)?;
+    }
     Ok(())
 }
 
@@ -168,7 +207,7 @@ fn decode_las_difference(symbol: u8, pump: &mut BitPump<'_>) -> Result<i32> {
     let bits = if width == 0 {
         0
     } else {
-        pump.get(width)? as i32
+        pump.get_msb(width)? as i32
     };
     let mut diff = (((bits << 1) + 1) << shift) >> 1;
     if diff & (1 << (len - 1)) == 0 {

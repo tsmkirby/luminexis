@@ -15,7 +15,7 @@ use crate::tiff::{tiff_error, TiffIfd, TiffRoot, TiffTag};
 use crate::uncompressed::Uncompressed;
 use crate::{Error, ErrorKind, Result};
 
-fn worker_count(jobs: usize) -> usize {
+pub(crate) fn worker_count(jobs: usize) -> usize {
     ["LX_THREADS", "OMP_NUM_THREADS"]
         .into_iter()
         .find_map(|name| std::env::var(name).ok()?.parse::<usize>().ok())
@@ -654,4 +654,3 @@ mod tests {
         assert_eq!(state.image.white_point, Some(4095));
     }
 }
-

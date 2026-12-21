@@ -177,28 +177,47 @@ fn decode_strips<const GROUP: usize, const LUMA: usize>(
     for (left, right) in strips {
         for y in 0..image.dimensions.y as usize {
             let row = image.u16_row_mut(y, false)?;
-            for output in row[left * GROUP..right * GROUP].as_chunks_mut::<GROUP>().0 {
+            let mut groups = row[left * GROUP..right * GROUP].as_chunks_mut::<GROUP>().0;
+            while !groups.is_empty() {
                 if frame_col == frame_width {
                     predictors = next_predictor;
                     frame_col = 0;
                 }
-                for (sample, value) in output.iter_mut().enumerate() {
-                    let component = (sample + 1).saturating_sub(LUMA);
-                    let diff = recipes[component].decode_msb(&mut pump)? as u16;
-                    predictors[component] = predictors[component].wrapping_add(diff);
-                    *value = predictors[component];
-                }
+                let count = groups.len().min(frame_width - frame_col);
+                let (span, rest) = groups.split_at_mut(count);
+                let (head, tail) = span.split_first_mut().expect("nonempty frame row span");
+                decode_group::<GROUP, LUMA>(head, &recipes, &mut predictors, &mut pump)?;
                 if frame_col == 0 {
                     // For sRAW, the luma table updates several samples per MCU.
                     // The next frame row starts from the first one.
                     next_predictor = predictors;
-                    next_predictor[0] = output[0];
+                    next_predictor[0] = head[0];
                 }
-                frame_col += 1;
+                for group in tail {
+                    decode_group::<GROUP, LUMA>(group, &recipes, &mut predictors, &mut pump)?;
+                }
+                frame_col += count;
+                groups = rest;
             }
         }
     }
     Ok(pump.stream_position() as u32)
+}
+
+#[inline(always)]
+fn decode_group<const GROUP: usize, const LUMA: usize>(
+    output: &mut [u16; GROUP],
+    recipes: &[&PrefixDecoder; 4],
+    predictors: &mut [u16; 4],
+    pump: &mut BitPump<'_>,
+) -> Result<()> {
+    for (sample, value) in output.iter_mut().enumerate() {
+        let component = (sample + 1).saturating_sub(LUMA);
+        let diff = recipes[component].decode_msb(pump)? as u16;
+        predictors[component] = predictors[component].wrapping_add(diff);
+        *value = predictors[component];
+    }
+    Ok(())
 }
 
 // Slices contain frame-height rows. Output columns contain image-height rows,

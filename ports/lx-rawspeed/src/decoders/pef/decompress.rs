@@ -39,22 +39,43 @@ impl PentaxDecompressor {
 
     pub(super) fn decompress(&self, image: &mut RawImage, data: &[u8]) -> Result<()> {
         let mut bits = BitPump::new(data, BitOrder::Msb)?;
+        let mut above = [[0; 2]; 2];
         for y in 0..image.dimensions.y as usize {
-            let mut predictor = [0; 2];
-            if y >= 2 {
-                let previous = image.u16_row(y - 2, false)?;
-                predictor = [i32::from(previous[0]), i32::from(previous[1])];
+            let mut predictor = above[y & 1];
+            let (pairs, tail) = image.u16_row_mut(y, false)?.as_chunks_mut::<2>();
+            debug_assert!(tail.is_empty());
+            let mut pairs = pairs.iter_mut().enumerate();
+            if let Some((_, first)) = pairs.next() {
+                self.decode_pair(&mut bits, &mut predictor, first, 0, y)?;
+                above[y & 1] = predictor;
             }
-            for (x, pixel) in image.u16_row_mut(y, false)?.iter_mut().enumerate() {
-                let value = &mut predictor[x & 1];
-                *value += self.0.decode_msb(&mut bits)?;
-                *pixel = u16::try_from(*value).map_err(|_| {
-                    decoder_error(format!("decoded value out of bounds at {x}:{y}"))
-                })?;
+            for (x, pair) in pairs {
+                self.decode_pair(&mut bits, &mut predictor, pair, x * 2, y)?;
             }
         }
         Ok(())
     }
+
+    #[inline(always)]
+    fn decode_pair(
+        &self,
+        bits: &mut BitPump<'_>,
+        predictors: &mut [i32; 2],
+        pair: &mut [u16; 2],
+        x: usize,
+        y: usize,
+    ) -> Result<()> {
+        for (lane, (value, pixel)) in predictors.iter_mut().zip(pair).enumerate() {
+            *value += self.0.decode_msb(bits)?;
+            *pixel = u16::try_from(*value).map_err(|_| out_of_bounds(x + lane, y))?;
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+fn out_of_bounds(x: usize, y: usize) -> crate::Error {
+    decoder_error(format!("decoded value out of bounds at {x}:{y}"))
 }
 
 fn modern_code(mut table: ByteStream<'_>) -> Result<PrefixCode> {

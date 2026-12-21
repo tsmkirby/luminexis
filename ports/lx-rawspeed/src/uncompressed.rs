@@ -134,52 +134,46 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
             if input.len() < 4 {
                 return Err(Error::io("Bit stream size is smaller than MaxProcessBytes"));
             }
+            // Packed byte rows have no shared bit or predictor state. Use
+            // disjoint output bands for large full-width allocations.
+            if width * rows >= 1_048_576
+                && offset_x == 0
+                && width == self.image.dimensions.x as usize * cpp
+                && self.image.is_allocated()
+                && self.image.dimensions == self.image.uncropped_dimensions()
+            {
+                let workers = crate::decoders::worker_count(rows);
+                if workers > 1 {
+                    let stride = self.image.pitch() / 2;
+                    let input_pitch = self.pitch as usize;
+                    let output =
+                        &mut self.image.u16_storage_mut()?[y * stride..(y + rows) * stride];
+                    let input = &input[..rows * input_pitch];
+                    let rows_per_worker = rows.div_ceil(workers);
+                    let bits = self.bits;
+                    let order = self.order;
+                    std::thread::scope(|scope| {
+                        for (source, destination) in input
+                            .chunks(rows_per_worker * input_pitch)
+                            .zip(output.chunks_mut(rows_per_worker * stride))
+                        {
+                            scope.spawn(move || {
+                                for (bytes, row) in source
+                                    .chunks_exact(input_pitch)
+                                    .zip(destination.chunks_exact_mut(stride))
+                                {
+                                    unpack_row(bits, order, bytes, &mut row[..width]);
+                                }
+                            });
+                        }
+                    });
+                    return Ok(());
+                }
+            }
             for (row, bytes) in (y..y + rows).zip(input.chunks_exact(self.pitch as usize)) {
                 // Match the packed-integer branch's upstream column-zero origin.
                 let output = &mut self.image.u16_row_mut(row, false)?[..width];
-                match (self.bits, self.order) {
-                    (8, _) => {
-                        for (sample, &byte) in output.iter_mut().zip(bytes) {
-                            *sample = u16::from(byte);
-                        }
-                    }
-                    (10, BitOrder::Msb) => unpack_four::<10, 5, true>(bytes, output),
-                    (10, BitOrder::Lsb) => unpack_four::<10, 5, false>(bytes, output),
-                    (12, BitOrder::Msb) => {
-                        for (samples, &[a, b, c]) in output
-                            .as_chunks_mut::<2>()
-                            .0
-                            .iter_mut()
-                            .zip(bytes.as_chunks::<3>().0)
-                        {
-                            *samples = [
-                                u16::from(a) << 4 | u16::from(b >> 4),
-                                u16::from(b & 15) << 8 | u16::from(c),
-                            ];
-                        }
-                    }
-                    (12, BitOrder::Lsb) => {
-                        for (samples, &[a, b, c]) in output
-                            .as_chunks_mut::<2>()
-                            .0
-                            .iter_mut()
-                            .zip(bytes.as_chunks::<3>().0)
-                        {
-                            *samples = [
-                                u16::from(b & 15) << 8 | u16::from(a),
-                                u16::from(c) << 4 | u16::from(b >> 4),
-                            ];
-                        }
-                    }
-                    (14, BitOrder::Msb) => unpack_four::<14, 7, true>(bytes, output),
-                    (14, BitOrder::Lsb) => unpack_four::<14, 7, false>(bytes, output),
-                    (16, BitOrder::Msb) => {
-                        for (sample, pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                            *sample = u16::from_be_bytes(*pair);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
+                unpack_row(self.bits, self.order, bytes, output);
             }
         } else {
             let mut pump = BitPump::new(self.input.remaining_bytes(), self.order)?;
@@ -286,6 +280,52 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
     }
 }
 
+fn unpack_row(bits: u8, order: BitOrder, bytes: &[u8], output: &mut [u16]) {
+    match (bits, order) {
+        (8, _) => {
+            for (sample, &byte) in output.iter_mut().zip(bytes) {
+                *sample = u16::from(byte);
+            }
+        }
+        (10, BitOrder::Msb) => unpack_four::<10, 5, true>(bytes, output),
+        (10, BitOrder::Lsb) => unpack_four::<10, 5, false>(bytes, output),
+        (12, BitOrder::Msb) => {
+            for (samples, &[a, b, c]) in output
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<3>().0)
+            {
+                *samples = [
+                    u16::from(a) << 4 | u16::from(b >> 4),
+                    u16::from(b & 15) << 8 | u16::from(c),
+                ];
+            }
+        }
+        (12, BitOrder::Lsb) => {
+            for (samples, &[a, b, c]) in output
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<3>().0)
+            {
+                *samples = [
+                    u16::from(b & 15) << 8 | u16::from(a),
+                    u16::from(c) << 4 | u16::from(b >> 4),
+                ];
+            }
+        }
+        (14, BitOrder::Msb) => unpack_four::<14, 7, true>(bytes, output),
+        (14, BitOrder::Lsb) => unpack_four::<14, 7, false>(bytes, output),
+        (16, BitOrder::Msb) => {
+            for (sample, pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *sample = u16::from_be_bytes(*pair);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 #[inline]
 fn unpack_four<const BITS: usize, const BYTES: usize, const MSB: bool>(
     bytes: &[u8],
@@ -386,7 +426,10 @@ mod tests {
     #[test]
     fn ten_and_fourteen_bit_rows_keep_samples_and_skip_padding() {
         for (bits, pitch) in [(10, 6), (14, 8)] {
-            let rows = [[1, 0x12, 0x2a, 1 << (bits - 1)], [0, 1, (1 << bits) - 1, 0x24]];
+            let rows = [
+                [1, 0x12, 0x2a, 1 << (bits - 1)],
+                [0, 1, (1 << bits) - 1, 0x24],
+            ];
             for order in [BitOrder::Lsb, BitOrder::Msb] {
                 let mut writer = BitWriter::new(order);
                 for row in rows {
