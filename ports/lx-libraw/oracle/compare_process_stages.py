@@ -15,6 +15,15 @@ CASES = (
     "scale-samples", "scale-channel-black", "scale-pattern-black", "green-match-phase-one",
     "green-match-phase-two", "green-match-shrink", "pre-interpolate-bayer",
     "ppg-phase-one", "ppg-phase-two",
+    "vng-phase-one", "vng-phase-two-four-color", "mix-green-half-size",
+    "highlight-blend-rgb", "highlight-blend-four-color", "highlight-recover",
+    "highlight-recover-shrunk", "highlight-recover-no-seed", "highlight-preserve",
+    "convert-srgb", "convert-adobe-rgb", "convert-wide-gamut", "convert-prophoto",
+    "convert-xyz", "convert-aces", "convert-p3-d65", "convert-rec2020",
+    "convert-camera-space", "convert-monochrome", "convert-bypass", "convert-unknown",
+    "wavelet-bayer", "wavelet-four-channel", "wavelet-shrunk", "wavelet-small-bypass",
+    "ahd-bayer", "ahd-overlapping-tiles", "ahd-border-only",
+    "convert-two-channel",
 )
 
 

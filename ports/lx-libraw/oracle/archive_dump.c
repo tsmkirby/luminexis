@@ -9,6 +9,7 @@
 #endif
 
 int dump_crx_track(FILE *out, libraw_data_t *raw);
+void dump_process_histogram(FILE *out, libraw_data_t *raw);
 
 static double sensor_time(void)
 {
@@ -300,8 +301,10 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
                        && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels")
                        && strcmp(argv[1], "dng-sensor") && strcmp(argv[1], "sensor")
-                       && strcmp(argv[1], "dng-float") && strcmp(argv[1], "tiff-metadata"))) {
-        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews|cr3-import|x3f-pixels|dng-sensor|sensor|dng-float|tiff-metadata input output workers shot_select\n");
+                       && strcmp(argv[1], "dng-float") && strcmp(argv[1], "tiff-metadata")
+                       && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
+                       && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb"))) {
+        fprintf(stderr, "usage: archive_dump MODE input output workers shot_select\n");
         return 2;
     }
     FILE *out = fopen(argv[3], "wb");
@@ -318,6 +321,59 @@ int main(int argc, char **argv)
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
 
+    const int half_size = !strcmp(argv[1], "cr3-process-half");
+    const int srgb = !strcmp(argv[1], "cr3-process-srgb");
+    if (half_size || srgb || !strcmp(argv[1], "cr3-process-ahd")) {
+        size_t size = 0;
+        void *bytes = read_input(argv[2], &size);
+        const double begin = sensor_time();
+        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
+        const double opened = sensor_time();
+        if (!rc && strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()"))
+            rc = -1;
+        if (!rc)
+            rc = libraw_unpack(raw);
+        const double unpacked = sensor_time();
+        raw->params.half_size = half_size;
+        if (!srgb) {
+            raw->params.user_qual = 3;
+            raw->params.no_auto_scale = 1;
+            raw->params.output_color = 0;
+        }
+        if (!rc)
+            rc = libraw_dcraw_process(raw);
+        const double processed = sensor_time();
+        if (!rc) {
+            const uint32_t shape[] = {raw->sizes.width, raw->sizes.height,
+                (uint32_t)raw->idata.colors, raw->idata.filters};
+            fprintf(out, "CR3 process %s 1\n", srgb ? "srgb" : half_size ? "half" : "ahd");
+            field(out, "result", "shape", shape, sizeof shape);
+            field(out, "result", "pixels", raw->image, (size_t)shape[0] * shape[1] * sizeof(*raw->image));
+            dump_process_histogram(out, raw);
+            printf("%.9f %.9f %.9f\n", opened - begin, unpacked - opened, processed - unpacked);
+        }
+        libraw_close(raw);
+        free(bytes);
+        return fclose(out) || rc ? 2 : 0;
+    }
+    if (!strcmp(argv[1], "ciff-metadata")) {
+        int rc = libraw_open_file(raw, argv[2]);
+        if (!rc) {
+            float fields[] = {raw->other.iso_speed, raw->other.shutter, raw->other.aperture,
+                raw->other.focal_len, raw->color.flash_used, raw->color.canon_ev};
+            uint32_t values[8];
+            memcpy(values, fields, sizeof fields);
+            values[6] = raw->other.shot_order;
+            values[7] = raw->makernotes.common.ColorSpace;
+            fprintf(out, "CIFF metadata 1\n");
+            field(out, "ciff", "artist", raw->other.artist, strlen(raw->other.artist));
+            field(out, "ciff", "firmware", raw->makernotes.common.firmware, strlen(raw->makernotes.common.firmware));
+            field(out, "ciff", "body_serial", raw->shootinginfo.BodySerial, strlen(raw->shootinginfo.BodySerial));
+            field(out, "ciff", "values", values, sizeof values);
+        }
+        libraw_close(raw);
+        return fclose(out) || rc ? 2 : 0;
+    }
     if (!strcmp(argv[1], "tiff-metadata")) {
         int rc = libraw_open_file(raw, argv[2]);
         if (!rc) {

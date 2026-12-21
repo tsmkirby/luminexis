@@ -7,6 +7,10 @@ use super::color::{CanonColor, Color};
 use super::tables::{CALIBRATIONS, MODEL_IDS, SENSOR_GEOMETRY};
 use super::{read_metadata, Metadata, TiffDirectory};
 use crate::decoders::cr3::{Media, Mosaic};
+use crate::processing::{
+    ahd_bayer, convert_to_rgb, mix_green, pre_interpolate_bayer, scale_colors_samples, stretch,
+    BayerCfa, BayerPreparation, RgbHistogram,
+};
 use crate::raw2image::{self, BayerGeometry, Image};
 use crate::{open_crx_media, Error};
 
@@ -568,5 +572,108 @@ impl UnpackedCr3<'_> {
         let (sizes, shrink) = options.prepare(self.sizes);
         let image = raw2image::copy_bayer(&self.mosaic.pixels, sizes.bayer, shrink, workers)?;
         Ok((sizes, image))
+    }
+
+    /// Process half-size, black-subtracted camera-space pixels with auto scale disabled.
+    /// The output stays in sensor orientation and includes LibRaw's RGB histogram.
+    pub fn process_half_size_camera_space(
+        &self,
+        workers: usize,
+    ) -> Result<(Image, RgbHistogram), Error> {
+        self.process_pixels(true, false, workers)
+    }
+
+    /// Process full-size camera-space pixels using AHD with auto scale disabled.
+    pub fn process_ahd_camera_space(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
+        self.process_pixels(false, false, workers)
+    }
+
+    /// Run the default CR3 pixel processing path through linear sRGB and its histogram.
+    pub fn process_srgb(&self, workers: usize) -> Result<(Image, RgbHistogram), Error> {
+        self.process_pixels(false, true, workers)
+    }
+
+    fn process_pixels(
+        &self,
+        half_size: bool,
+        srgb: bool,
+        workers: usize,
+    ) -> Result<(Image, RgbHistogram), Error> {
+        if self.idata.colors != 3 {
+            return Err(Error::UnsupportedFormat);
+        }
+        let black = self
+            .color
+            .cblack
+            .map(|value| value.wrapping_add(self.color.black) as u16);
+        let geometry = self.sizes.bayer;
+        let mut image = raw2image::copy_bayer_subtract_black(
+            &self.mosaic.pixels,
+            geometry,
+            half_size,
+            black,
+            workers,
+        )?;
+        if srgb {
+            let common_black = self
+                .color
+                .black
+                .wrapping_add(self.color.cblack.into_iter().min().unwrap());
+            let mut maximum = self.color.maximum.wrapping_sub(common_black);
+            let measured = u32::from(image.pixels.iter().flatten().copied().max().unwrap_or(0));
+            if measured < maximum && measured as f32 > maximum as f32 * 0.75 {
+                maximum = measured;
+            }
+            let mut gains = self.color.pre_mul;
+            if gains[1] == 0. {
+                gains[1] = 1.;
+            }
+            if gains[3] == 0. {
+                gains[3] = gains[1];
+            }
+            let min = gains.into_iter().fold(f32::INFINITY, f32::min);
+            gains = if f64::from(min) > 0.00001 && maximum > 0 {
+                // The archive forms two reciprocals, then scales the normalized gains.
+                let normalize = 1. / min;
+                let white = (1. / maximum as f32) * 65535.;
+                gains.map(|gain| (gain * normalize) * white)
+            } else {
+                [1.; 4]
+            };
+            scale_colors_samples(&mut image, gains, [0; 4], None)?;
+        }
+        let mut cfa = BayerCfa {
+            filters: geometry.filters,
+            colors: self.idata.colors as usize,
+        };
+        let mixed = pre_interpolate_bayer(
+            &mut image,
+            &mut cfa,
+            BayerPreparation {
+                active_width: usize::from(geometry.width),
+                active_height: usize::from(geometry.height),
+                shrink: half_size,
+                half_size,
+                four_color_rgb: false,
+            },
+        )?;
+        if !half_size {
+            ahd_bayer(&mut image, cfa, self.color.rgb_cam, workers)?;
+        }
+        if mixed {
+            mix_green(&mut image, &mut cfa.colors)?;
+        }
+        let mut raw_color = !srgb || self.color.cam_xyz.iter().flatten().all(|&x| x == 0.);
+        let histogram = convert_to_rgb(
+            &mut image,
+            &mut cfa.colors,
+            self.color.rgb_cam,
+            i32::from(srgb),
+            &mut raw_color,
+        )?;
+        if srgb {
+            stretch(&mut image, self.sizes.pixel_aspect, cfa.colors)?;
+        }
+        Ok((image, histogram))
     }
 }

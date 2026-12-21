@@ -7,11 +7,15 @@ use super::smal::Smal;
 use crate::tiff::{Order, TiffDirectory};
 use crate::Error::{self, InvalidRawImage};
 
+mod quicktake;
+
 #[derive(Clone, Copy)]
 enum Loader {
     Bytes,
     Words,
     Rollei,
+    QuickTake100,
+    MinoltaRd175,
     Nokia { reverse_words: bool },
     Broadcom { stride: usize },
     Smal(Smal),
@@ -29,6 +33,9 @@ impl<'a> Vintage<'a> {
     pub fn identify(data: &'a [u8], shot: u32) -> Result<Option<Self>, Error> {
         if data.starts_with(b"CI") {
             Self::cine(data, shot).map(Some)
+        } else if data.starts_with(b"qktk\0") {
+            let [width, height, offset] = quicktake::identify(data)?;
+            Self::new(data, offset, width, height, Loader::QuickTake100).map(Some)
         } else if data.starts_with(b"DSC-Image") {
             Self::rollei(data).map(Some)
         } else if data.starts_with(b"NOKIARAW") || data.starts_with(b"\0\x01\0\x01\0@") {
@@ -37,6 +44,8 @@ impl<'a> Vintage<'a> {
             Self::broadcom(data)
         } else if let Some((smal, width, height)) = Smal::identify(data) {
             Self::new(data, 0, width, height, Loader::Smal(smal)).map(Some)
+        } else if data.len() == 1_138_688 && TiffDirectory::header(data).is_err() {
+            Self::new(data, 513, 1534, 986, Loader::MinoltaRd175).map(Some)
         } else {
             Ok(None)
         }
@@ -237,6 +246,8 @@ impl<'a> Vintage<'a> {
             Loader::Bytes => "eight_bit_load_raw()",
             Loader::Words => "unpacked_load_raw()",
             Loader::Rollei => "rollei_load_raw()",
+            Loader::QuickTake100 => "quicktake_100_load_raw()",
+            Loader::MinoltaRd175 => "minolta_rd175_load_raw()",
             Loader::Nokia { .. } => "nokia_load_raw()",
             Loader::Broadcom { .. } => "broadcom_load_raw()",
             Loader::Smal(smal) => smal.decoder_name(),
@@ -265,12 +276,54 @@ impl<'a> Vintage<'a> {
                 .map(u16::from_le_bytes)
                 .collect()),
             Loader::Rollei => self.unpack_rollei(count),
+            Loader::QuickTake100 => quicktake::unpack(self.stream, self.width, self.height),
+            Loader::MinoltaRd175 => self.unpack_rd175(count),
             Loader::Nokia { reverse_words } => {
                 self.unpack_raw10((self.width * 5 + 1) / 4, reverse_words)
             }
             Loader::Broadcom { stride } => self.unpack_raw10(stride, false),
             Loader::Smal(smal) => smal.unpack(self.stream, self.width, self.height),
         }
+    }
+
+    fn unpack_rd175(&self, count: usize) -> Result<Vec<u16>, Error> {
+        let stream = self.stream.get(..1481 * 768).ok_or(InvalidRawImage)?;
+        let mut output = vec![0; count];
+        let width = self.width;
+        for (index, input) in stream.as_chunks::<768>().0.iter().enumerate() {
+            let mut bank = index / 82;
+            let mut row = (index % 82) * 12 + if bank < 12 { bank | 1 } else { (bank - 12) * 2 };
+            match index {
+                1476 => row = 984,
+                1477 | 1479 => continue,
+                1478 => {
+                    row = 985;
+                    bank = 1;
+                }
+                1480 => row = 985,
+                _ => {}
+            }
+            let at = |i| u16::from(input[i]);
+            if bank < 12 && bank & 1 != 0 {
+                for col in 0..1533 {
+                    if col != 1 {
+                        output[row * width + col] = if (col + 1) & 2 != 0 {
+                            at(col / 2 - 1) + at(col / 2 + 1)
+                        } else {
+                            at(col / 2) << 1
+                        };
+                    }
+                    row ^= 1;
+                }
+                output[row * width + 1] = at(1) << 1;
+                output[row * width + 1533] = at(765) << 1;
+            } else {
+                for col in ((row & 1)..1534).step_by(2) {
+                    output[row * width + col] = at(col / 2) << 1;
+                }
+            }
+        }
+        Ok(output)
     }
 
     fn unpack_rollei(&self, count: usize) -> Result<Vec<u16>, Error> {
