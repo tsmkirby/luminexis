@@ -24,6 +24,7 @@ const W:i32=112;
 const N:i32=12544;
 const EPS:f32=1e-5;
 const ESQ:f32=1e-10;
+const lmmse_border_step = 7u;
 const CFA:i32=0; const R:i32=1; const G:i32=2; const B:i32=3; const VH:i32=4; const LP:i32=5; const PH:i32=6; const QH:i32=7; const PQ:i32=8;
 fn fc(y:i32,x:i32)->i32 { return i32((p.filters >> u32((((y<<1)&14)+(x&1))<<1))&3u); }
 fn at(base:i32,plane:i32,i:i32)->f32 { return work[u32(base+plane*N+i)]; }
@@ -221,6 +222,7 @@ fn ppg_axis(x:i32,y:i32,dx:i32,dy:i32,pc:f32)->vec2<f32> {
     let m3=ppg_value(x-3*dx,y-3*dy); let p3=ppg_value(x+3*dx,y+3*dy);
     var middle=add(p1,add(m1,pc));
     if (dy!=0 && p.step==0u && y+13<i32(p.height)) { middle=add(pc,add(m1,p1)); }
+    if (dy!=0 && p.step==lmmse_border_step && y+7<i32(p.height)) { middle=add(pc,add(m1,p1)); }
     let guess=sub(mul(middle,2.0),add(p2,m2));
     let diff=add(mul(add(abs(sub(m3,m1)),abs(sub(p3,p1))),2.0),mul(add(abs(sub(m1,p1)),add(abs(sub(p2,pc)),abs(sub(m2,pc)))),3.0));
     return vec2<f32>(clamp(guess*0.25,min(m1,p1),max(m1,p1)),diff);
@@ -252,6 +254,7 @@ fn ppg_seed(x:i32,y:i32)->vec3<f32> {
                          ppg_border_channel(pc,sums.y,counts.y,c!=1),
                          ppg_border_channel(pc,sums.z,counts.z,c!=2));
     }
+    if (p.step==lmmse_border_step && inside(x,y,w,h,7)) { return vec3<f32>(0.0); }
     let pc=ppg_value(x,y);
     var result=vec3<f32>(0.0);
     if ((c&1)==1) { result.y=max(0.0,pc); }
@@ -274,7 +277,8 @@ fn ppg_neighbor(x:i32,y:i32,center:i32,shared_seeds:bool,dx:i32,dy:i32)->vec3<f3
 
 fn ppg_finish(x:i32,y:i32,w:i32,h:i32,center:i32,shared_seeds:bool) {
     var rgb=ppg_neighbor(x,y,center,shared_seeds,0,0); let c=fc(y,x); let g=rgb.y;
-    if (inside(x,y,w,h,1)) {
+    let skip_chroma = p.step==lmmse_border_step && inside(x,y,w,h,4);
+    if (inside(x,y,w,h,1) && !skip_chroma) {
         if ((c&1)==1) {
             let hc=fc(y,x+1); let vc=2-hc;
             let horizontal=ppg_guess(ppg_neighbor(x,y,center,shared_seeds,-1,0),ppg_neighbor(x,y,center,shared_seeds,1,0),g,hc)*0.5;

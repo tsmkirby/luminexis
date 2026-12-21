@@ -46,6 +46,12 @@ fn gamma_tables() -> &'static Gamma {
     })
 }
 
+/// Forward and inverse LMMSE gamma tables, shared with the device implementation.
+pub fn lmmse_gamma_tables() -> [&'static [f32]; 2] {
+    let tables = gamma_tables();
+    [&tables.forward, &tables.inverse]
+}
+
 #[inline]
 fn gamma(value: f32, table: &[f32]) -> f32 {
     let index = value * 65535.0;
@@ -107,7 +113,16 @@ fn median9(p: [f32; 9]) -> f32 {
             b
         }
     }
-    let sort3 = |a: f32, b: f32, c: f32| {
+    median_network(p, min, max)
+}
+
+#[inline]
+pub(crate) fn median_network<T: Copy>(
+    p: [T; 9],
+    min: impl Fn(T, T) -> T,
+    max: impl Fn(T, T) -> T,
+) -> T {
+    let sort3 = |a, b, c| {
         let lo = min(b, c);
         let hi = max(b, c);
         let mid = max(a, lo);
@@ -127,7 +142,7 @@ fn color(filters: u32, row: usize, col: usize) -> usize {
     fc(filters, row as i64, col as i64)
 }
 
-fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u32) {
+fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u32, packed_input: bool) {
     let [horizontal, vertical, low_h, low_v, interp, cfa] = planes;
     // GCC counts the distance to the final column before using its
     // four-site loop. Two remaining sites go through the scalar loop.
@@ -145,7 +160,16 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
     }
     for row in 2..rows - 2 {
         let green_sites = [color(filters, row, 0) == 1, color(filters, row, 1) == 1];
-        for (col, &(packed, pair, first_pair)) in lowering.iter().enumerate().take(cols - 2).skip(2)
+        let base = row * STRIDE;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let start = if packed_input {
+            crate::simd::lmmse_difference_row(
+                cfa, [horizontal, vertical], base + 2, base + cols - 2, STRIDE, green_sites[0],
+            ) - base
+        } else { 2 };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let start = { let _ = packed_input; 2 };
+        for (col, &(packed, pair, first_pair)) in lowering.iter().enumerate().take(cols - 2).skip(start)
         {
             let i = row * STRIDE + col;
             let center = cfa[i];
@@ -328,7 +352,11 @@ fn median_pass(
             difference_row(row + 1, lines[2]);
             let dest = &mut medians[row * STRIDE..row * STRIDE + cols];
             let [top, center, bottom] = &lines;
-            for col in 1..cols - 1 {
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            let start = 1;
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let start = crate::simd::lmmse_median_row([&top[..], &center[..], &bottom[..]], dest);
+            for col in start..cols - 1 {
                 dest[col] = median9([
                     top[col - 1],
                     top[col],
@@ -368,6 +396,13 @@ enum RefineLowering {
     TwoAdjacentSites,
     FirstGreenPair,
     ScalarSite,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RefinePass {
+    Green,
+    ChromaAtGreen,
+    Opposite,
 }
 
 #[inline]
@@ -447,14 +482,18 @@ fn refine(
     bounds: [usize; 4],
     filters: u32,
     reciprocal: impl Fn(f32) -> f32 + Copy,
+    kernel: Option<crate::simd::Kernel>,
 ) {
     let [top, bottom, left, right] = bounds;
     for row in top + 2..bottom - 2 {
         let start = left + 2 + (color(filters, row, 2) & 1);
         let count = right - 2 - start;
-        for (lane, col) in (start..right - 2).step_by(2).enumerate() {
+        let c = color(filters, row, start);
+        let done = kernel.map_or(0, |k| {
+            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::Green)
+        });
+        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
             let i = row * STRIDE + col;
-            let c = color(filters, row, col);
             let lowering = refine_lowering(lane, count, true);
             planes[1][i] = planes[c][i] + correction(planes, i, c, 1, c, lowering, reciprocal);
         }
@@ -462,9 +501,12 @@ fn refine(
     for row in top + 2..bottom - 2 {
         let start = left + 2 + (color(filters, row, 3) & 1);
         let count = right - 2 - start;
-        for (lane, col) in (start..right - 2).step_by(2).enumerate() {
+        let c = color(filters, row, start + 1);
+        let done = kernel.map_or(0, |k| {
+            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::ChromaAtGreen)
+        });
+        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
             let i = row * STRIDE + col;
-            let c = color(filters, row, col + 1);
             for c in [c, 2 - c] {
                 let lowering = refine_lowering(lane, count, false);
                 planes[c][i] = planes[1][i] - correction(planes, i, 1, c, c, lowering, reciprocal);
@@ -474,9 +516,12 @@ fn refine(
     for row in top + 2..bottom - 2 {
         let start = left + 2 + (color(filters, row, 2) & 1);
         let count = right - 2 - start;
-        for (lane, col) in (start..right - 2).step_by(2).enumerate() {
+        let c = color(filters, row, start);
+        let done = kernel.map_or(0, |k| {
+            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::Opposite)
+        });
+        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
             let i = row * STRIDE + col;
-            let c = color(filters, row, col);
             let lowering = refine_lowering(lane, count, false);
             planes[2 - c][i] =
                 planes[1][i] - correction(planes, i, c, 1, 2 - c, lowering, reciprocal);
@@ -500,6 +545,7 @@ pub(crate) fn demosaic(
 
     let tables = gamma_tables();
     let revscaler = 1.0 / scaler;
+    let packed_input = revscaler.is_normal() && !input[..width * height].iter().any(|value| value.is_nan());
     let tile_rows = 1 + height.saturating_sub(2 * OVERLAP + 1) / STEP;
     let tile_cols = 1 + width.saturating_sub(2 * OVERLAP + 1) / STEP;
     let medians = if mode < 2 { mode } else { 3 };
@@ -523,7 +569,7 @@ pub(crate) fn demosaic(
                     planes[5][dest + col] = gamma(revscaler * input[source + col], &tables.forward);
                 }
             }
-            directional(&mut planes, rows, cols, filters);
+            directional(&mut planes, rows, cols, filters, packed_input);
             reconstruct(
                 &mut planes,
                 rows,
@@ -554,11 +600,9 @@ pub(crate) fn demosaic(
             }
             for _ in 0..refinements {
                 if let Some(kernel) = kernel {
-                    refine(&mut planes, bounds, filters, |value| {
-                        kernel.reciprocal(value)
-                    });
+                    refine(&mut planes, bounds, filters, |value| kernel.reciprocal(value), Some(kernel));
                 } else {
-                    refine(&mut planes, bounds, filters, refine_reciprocal);
+                    refine(&mut planes, bounds, filters, refine_reciprocal, None);
                 }
             }
             let trim = |edge| if edge { BORDER } else { OVERLAP };

@@ -133,8 +133,8 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   writes RGB and leaves lane 3 to its caller. The top corner fill at
   `amaze.cc:345–376` reaches source coordinate 32 even though the module's
   small-image fallback in `demosaic.c:672–674` only switches below 16.
-  The Rust dispatcher serves dimensions above 32 and returns a geometry
-  error for 16 through 32. `cref/amaze_prefix.py`
+  The native dispatcher serves dimensions 16 and above with the flat-index
+  rule below. `cref/amaze_prefix.py`
   pins the shipped AMaZE object and captures CFA, green, squared gradients
   and both directional weights at worker offset `0xca9`, after the gradient
   pass and before the color-difference pass. It reads the original allocation
@@ -238,3 +238,46 @@ dual in preview and resamples before lens and geometry. The preview geometry
 uses the same scale for lens calibration and for transforming the
 full-resolution crop rectangle. The standalone sampling API keeps the CPU
 mode-selection contract for direct pixel comparisons.
+
+## Small AMaZE mosaics
+
+`amaze.cc:294–387` indexes the CFA as `row * width + column`. The corner
+fills reach coordinate 32 and the far reflection can use coordinate −1 at
+size 16. A reflected column can address a neighboring row of the same CFA.
+The worker has no check against the allocated mosaic extent, and the Bayer
+dispatcher supplies an ROI pointer without requiring initialized padding at
+either end (`demosaic.c:645–650,766–798,873–877`). Reads outside the CFA can
+therefore depend on allocator padding or adjacent data.
+
+`cref/amaze_small.py` gives the SHA-256-pinned shipped worker an aligned
+pointer into controlled backing and varies the padding on both sides. At
+one worker, 963 of 1,292 size and phase pairs change when only that backing
+changes. All zero-backed outputs match a repeat at one worker. The native
+CPU and GPU preserve a flat source index in `[0, width * height)` even when
+the mirrored column crosses a row. They return positive zero for all other
+indexes, including when the caller's allocation has usable storage beyond
+the ROI. The CPU test pins the zero-backed one-worker digests. Dimensions
+below 16 use the VNG4 fallback.
+
+## Native advanced GPU Bayer methods
+
+AMaZE (1), AMaZE dual (2049) and LMMSE (6) are available in the native Bayer
+stage. Full preview suppresses the AMaZE dual blend. The RAW stage supplies
+the processed RGB minimum to AMaZE and the maximum to LMMSE. LMMSE shares
+the CPU gamma LUTs and uses the Intel reciprocal seed table for iterative
+refinement. Its PPG edge step uses margin 4 and the shipped row-dependent
+association. The shader uses the same ordered arithmetic for each packed
+and scalar loop tail as the CPU port.
+
+Both methods initialize scratch once and reuse it in canonical tile order,
+including across queue submissions. The GPU allocates 443,904 bytes of LMMSE
+scratch or 2,406,420 bytes of AMaZE scratch independent of the frame size.
+AMaZE saturation processes horizontal
+recurrences by row and vertical recurrences by column. Its preferred-weight
+passes synchronize adjacent rows before using their updated weights. The
+byte views of the Nyquist planes retain the corner spill and squared-difference
+alias. The GPU applies the existing Bayer dual blend and mask to the AMaZE
+primary on device. The shared Scharr shader corrects the luma square root
+using a fused residual and the midpoint to the adjacent binary32 value.
+On the Leica mosaic at zero threshold, the uncorrected square root changed a
+mask lane by 5.38e-5. The corrected mask matches the CPU bits on that frame.

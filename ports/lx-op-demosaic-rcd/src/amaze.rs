@@ -56,8 +56,9 @@ impl TilePrefix {
     }
 
     fn populate(&mut self, input: &[f32], [width, height]: [isize; 2], [left, top]: [isize; 2]) {
-        // The corner loads in the shipped source reach coordinate 32.
-        assert!(width > 32 && height > 32);
+        // The shipped worker uses flat indexing even when a corner column
+        // crosses a row. Preserve in-ROI reads and zero anything outside it.
+        let input = &input[..(width * height) as usize];
         let rows = (height + HALO - top).min(TILE as isize) as usize;
         let cols = (width + HALO - left).min(TILE as isize) as usize;
         self.nyquist[3 * TILE / 2..(TILE - 3) * TILE / 2].fill(0);
@@ -98,7 +99,8 @@ impl TilePrefix {
                     } else {
                         x
                     };
-                    let value = input[(source_y * width + source_x) as usize];
+                    let index = (source_y * width + source_x) as usize;
+                    let value = input.get(index).copied().unwrap_or(0.0);
                     let i = row * TILE + col;
                     if i < SAMPLES {
                         self.cfa[i] = value;
@@ -790,6 +792,43 @@ fn full_and_dual_match_single_worker_darktable() {
     }
     assert!(digests.next().is_none());
     println!("{captures} shipped AMaZE primary, dual and mask outputs and {lanes} f32 lanes match");
+}
+
+#[test]
+fn small_amaze_matches_zero_padded_shipped_worker() {
+    use crate::lmmse::tests::PHASES;
+    use crate::{method, process, Ctx, Data, ImgFacts, Roi};
+
+    let dimensions = (16..=32)
+        .flat_map(|w| (16..=32).map(move |h| (w, h)))
+        .chain((16..=32).flat_map(|n| [(n, 151), (151, n)]));
+    let data = Data { demosaicing_method: method::AMAZE, ..Data::default() };
+    let fnv = |hash: u64, word: u64| (hash ^ word).wrapping_mul(0x100000001b3);
+    let basis = 0xcbf29ce484222325;
+    let mut combined = basis;
+    let (mut cases, mut lanes) = (0, 0);
+    for (w, h) in dimensions {
+        let mut input: Vec<_> = (0..h).flat_map(|y| {
+            (0..w).map(move |x| ((17 * x + 31 * y + 7 * x * y) % 173 - 42) as f32 / 128.0)
+        }).collect();
+        let count = input.len();
+        // The caller may provide a larger backing slice. It cannot change the halo.
+        input.resize(count.max((32 * w + 33) as usize), 0.75);
+        let roi = Roi::new(0, 0, w, h);
+        for filters in PHASES {
+            let mut output = vec![0.0; count * 4];
+            let result = process(&data, &Ctx::full(filters), &ImgFacts::default(),
+                                 &roi, &input, &roi, &mut output).unwrap();
+            assert_eq!(result.method, method::AMAZE);
+            let digest = output.iter().fold(basis, |hash, value| fnv(hash, value.to_bits().into()));
+            combined = fnv(combined, digest);
+            cases += 1;
+            lanes += output.len();
+        }
+    }
+    // Fold the per-case RGBX digests from cref/amaze_small.py with FNV.
+    assert_eq!(combined, 0x909b5e758ada4c2f);
+    println!("{cases} zero-padded shipped AMaZE outputs and {lanes} f32 lanes match");
 }
 
 #[test]

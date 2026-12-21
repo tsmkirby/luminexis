@@ -43,9 +43,11 @@ pub(super) struct NativeInput {
     pub(super) height: u32,
     pub(super) filters: u32,
     pub(super) scaler: f32,
+    pub(super) amaze_clip: f32,
     bayer_mode: BayerMode,
     bayer_dual: BayerDualOptions,
     ppg_threshold: f32,
+    lmmse_refine: u32,
     bayer_preview: Option<BayerPreview>,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
@@ -56,6 +58,16 @@ pub(super) struct NativeInput {
     denoiseprofile: Option<NativeDenoiseProfile>,
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
+}
+
+impl NativeInput {
+    fn bayer_scaler(&self, mode: BayerMode) -> f32 {
+        match mode {
+            BayerMode::Amaze | BayerMode::AmazeDual => self.amaze_clip,
+            BayerMode::Lmmse => self.scaler.max(1.0),
+            _ => self.scaler,
+        }
+    }
 }
 
 impl NativeInput {
@@ -175,7 +187,23 @@ impl GpuPipe {
             .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
         if input.bayer_dual != options {
             input.bayer_dual = options;
-            if input.bayer_mode == BayerMode::RcdDual {
+            if matches!(input.bayer_mode, BayerMode::RcdDual | BayerMode::AmazeDual) {
+                self.plan.touch(Stage::Demosaic);
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the version-6 LMMSE refinement used by the native Bayer stage.
+    pub fn set_native_lmmse_refine(&mut self, refine: u32) -> Result<(), GpuError> {
+        if refine > 4 {
+            return Err(GpuError::Message("invalid LMMSE refinement".into()));
+        }
+        let input = self.native.as_mut().filter(|input| input.xtrans.is_none())
+            .ok_or_else(|| GpuError::Message("upload a Bayer mosaic first".into()))?;
+        if input.lmmse_refine != refine {
+            input.lmmse_refine = refine;
+            if input.bayer_mode == BayerMode::Lmmse {
                 self.plan.touch(Stage::Demosaic);
             }
         }
@@ -226,9 +254,11 @@ impl GpuPipe {
             height,
             filters,
             scaler,
+            amaze_clip: scaler.max(1.0),
             bayer_mode: BayerMode::default(),
             bayer_dual: BayerDualOptions::DEFAULT,
             ppg_threshold: 0.0,
+            lmmse_refine: 1,
             bayer_preview: None,
             xtrans: None,
             options,
@@ -672,8 +702,8 @@ impl GpuPipe {
                 .map(|buf| (buf, iw, ih, 1.0)),
             (None, Some(preview)) => self.native_bayer_preview_buffer(input, native, preview),
             (None, None) => self.bayer_buffer(
-                input, iw, ih, native.filters, native.scaler, native.bayer_mode,
-                native.ppg_threshold, native.bayer_dual,
+                input, iw, ih, native.filters, native.bayer_scaler(native.bayer_mode), native.bayer_mode,
+                native.ppg_threshold, native.lmmse_refine, native.bayer_dual,
             ).map(|buf| (buf, iw, ih, 1.0)),
         };
         if let Some(buf) = prepared {
@@ -695,10 +725,10 @@ impl GpuPipe {
         let scale = preview.scale;
         let extent = |n| ((n as f32 * scale) as u32).max(1);
         let (ow, oh) = (extent(w), extent(h));
-        let mode = if native.bayer_mode == BayerMode::RcdDual {
-            BayerMode::Rcd
-        } else {
-            native.bayer_mode
+        let mode = match native.bayer_mode {
+            BayerMode::RcdDual => BayerMode::Rcd,
+            BayerMode::AmazeDual => BayerMode::Amaze,
+            other => other,
         };
         if scale <= 0.5 && !preview.want_detail_mask {
             // Darktable's OpenCL preview dispatch uses half-size for photosite color.
@@ -709,8 +739,8 @@ impl GpuPipe {
         }
 
         let full = self.bayer_buffer(
-            input, w, h, native.filters, native.scaler, mode,
-            native.ppg_threshold, BayerDualOptions::DEFAULT,
+            input, w, h, native.filters, native.bayer_scaler(mode), mode,
+            native.ppg_threshold, native.lmmse_refine, BayerDualOptions::DEFAULT,
         )?;
         if scale == 1.0 {
             return Ok((full, w, h, scale));

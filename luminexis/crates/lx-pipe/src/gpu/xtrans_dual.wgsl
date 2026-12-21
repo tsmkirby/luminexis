@@ -81,12 +81,27 @@ fn dual_smooth(@builtin(global_invocation_id) id: vec3<u32>) {
     scratch[p + 2] = rgb.b;
 }
 
+// At zero mask threshold the sigmoid amplifies one-ulp luma differences.
+// Correct the device square root by testing the midpoint to its neighbor.
+fn intensity_sqrt(value: f32) -> f32 {
+    let q = sqrt(value);
+    if !(q > 0.0 && q < 3.402823466e38) { return q; }
+    let residual = fma(-q, q, value);
+    let bits = bitcast<u32>(q);
+    let neighbor = bitcast<f32>(select(bits - 1u, bits + 1u, residual > 0.0));
+    let step = neighbor - q;
+    let distance = fma(-q, step, residual);
+    let midpoint = mul(mul(step, step), 0.25);
+    let beyond = select((distance < midpoint), (distance > midpoint), residual > 0.0);
+    return select(q, neighbor, residual != 0.0 && (beyond || (distance == midpoint && (bits & 1u) != 0u)));
+}
+
 fn intensity(p: i32) -> f32 {
     let rgb = output[p].rgb;
     let r = max(0.0, mul(rgb.r, dual_params[1]));
     let g = max(0.0, mul(rgb.g, dual_params[2]));
     let b = max(0.0, mul(rgb.b, dual_params[3]));
-    return sqrt(mul(add(add(r, g), b), 1.0 / 3.0));
+    return intensity_sqrt(mul(add(add(r, g), b), 1.0 / 3.0));
 }
 
 @compute @workgroup_size(16, 16)
