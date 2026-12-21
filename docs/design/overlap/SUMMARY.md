@@ -6,7 +6,7 @@ This report compares the implementations for decision preparation only. It does 
 |---|---|---:|---|---|
 | Dehaze | darktable algorithm canonical; use GreyCard's GPU work split as a twin design reference | Medium | Canonical darktable operator supports exact parity; GreyCard's GPU apply is a useful acceleration pattern | GreyCard as a separate optional look if matched renders establish a worthwhile visual difference |
 | Defringe | GreyCard for sampled fringe correction; keep distinct from CA | Medium-low | darktable's legacy defringe is deprecated; GreyCard has explicit purple/green windows and sampling | Exact darktable module for history compatibility until GreyCard crops prove better |
-| Chromatic aberration | darktable raw `cacorrect` + post-demosaic `cacorrectrgb` | High on stage/parity; medium on quality | Two distinct darktable stages; GreyCard is a RawTherapee-derived raw algorithm and not a replacement for RGB residual correction | GreyCard raw CA as opt-in only after quality/memory comparison |
+| [Chromatic aberration](chromatic-aberration.md) | Choose darktable raw `cacorrect` and post-demosaic `cacorrectrgb` | High on stage/history, medium on quality | Roof fringes improved in both engines. Darktable RGB better contained the D70s mast residual and ran on the X-Trans test. Separate controls limit stacking with profile TCA and changes to intentional colour edges. | GreyCard raw CA evaluated |
 | Crop and perspective | blended: darktable geometry engine; GreyCard normalized model and direct handles | Medium-high | Retains darktable parity while taking GreyCard's reusable fractional geometry and guide UX | GreyCard geometry as sole engine if export/preview stability and parity tradeoff are owner-approved |
 | Heal and clone | GreyCard stroke/patch model and UX; defer darktable wavelet decomposition to advanced/compatibility work | Medium | Reversible per-repair data fits local layers and touch editing | Exact darktable retouch first if imported history fidelity is the priority |
 | Post-crop vignette | GreyCard geometry with explicit style composites | Medium-high on geometry, medium on styles | Crop-normalized controls and hue-preserving darkening give a direct start; three priority/paint composites need calibration | Exact darktable vignette for history fidelity, with its ROI geometry reused for the product styles |
@@ -17,6 +17,8 @@ Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wa
 
 P5-35 adds three-strength native renders for vignette, grain, Bloom and Diffusion, plus a GreyCard Halation sweep. Grain also has cropped and 1500 px export comparisons. The [task result](../../tasks/P5-35-result.md) records the review sheets, matching assumptions and render limits. The [Effects panel proposal](../EFFECTS.md) maps the controls for each candidate.
 
+Dehaze and defringe have headless comparison renders from the D750 metallic-component fixture. Chromatic aberration now has matched real-photo render sets, two zoom levels, channel-edge measurements, a ColorChecker control and X-Trans coverage. Crop and perspective, and heal and clone, still await comparative renders.
+
 ## Owner decisions
 
 - **Defringe: GreyCard** (2026-12-21).
@@ -24,7 +26,7 @@ P5-35 adds three-strength native renders for vignette, grain, Bloom and Diffusio
   as in Lightroom's Basic panel.
 - **Crop and perspective: the blended design** (2026-12-21): darktable's geometry engine with GreyCard's normalised
   model and direct handles.
-- Chromatic aberration: comparison with renders running (P5-36). **Heal and clone: GreyCard** plus AI Remove and AI Heal; no AI clone (2026-12-21).
+- Chromatic aberration: comparison done (P5-36), recommends darktable `cacorrect` + optional `cacorrectrgb`; under owner review. **Heal and clone: GreyCard** plus AI Remove and AI Heal; no AI clone (2026-12-21).
 - **Post-crop vignette, grain and glow: GreyCard** (2026-12-21, as recommended).
 
 ## Decision boundary
