@@ -190,29 +190,34 @@ impl Mask {
 
     /// Bilinearly resampled to `width`×`height`.
     pub fn resampled(&self, width: usize, height: usize) -> Self {
+        if width == 0 || height == 0 {
+            return Self::new(width, height, Vec::new());
+        }
         let sx = self.width as f32 / width as f32;
         let sy = self.height as f32 / height as f32;
+        let columns: Vec<_> = (0..width)
+            .map(|x| {
+                let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
+                let x0 = (fx as usize).min(self.width - 1);
+                let x1 = (x0 + 1).min(self.width - 1);
+                (x0, x1, fx - x0 as f32)
+            })
+            .collect();
         let mut data = Vec::with_capacity(width * height);
         for y in 0..height {
             let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
             let y0 = (fy as usize).min(self.height - 1);
             let y1 = (y0 + 1).min(self.height - 1);
             let ty = fy - y0 as f32;
-            for x in 0..width {
-                let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
-                let x0 = (fx as usize).min(self.width - 1);
-                let x1 = (x0 + 1).min(self.width - 1);
-                let tx = fx - x0 as f32;
-                let top = self.at(x0, y0) + (self.at(x1, y0) - self.at(x0, y0)) * tx;
-                let bottom = self.at(x0, y1) + (self.at(x1, y1) - self.at(x0, y1)) * tx;
+            let upper = &self.data[y0 * self.width..(y0 + 1) * self.width];
+            let lower = &self.data[y1 * self.width..(y1 + 1) * self.width];
+            for &(x0, x1, tx) in &columns {
+                let top = upper[x0] + (upper[x1] - upper[x0]) * tx;
+                let bottom = lower[x0] + (lower[x1] - lower[x0]) * tx;
                 data.push(top + (bottom - top) * ty);
             }
         }
-        Self {
-            width,
-            height,
-            data,
-        }
+        Self::new(width, height, data)
     }
 
     /// As bytes, 0 to 255.

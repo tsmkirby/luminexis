@@ -35,6 +35,17 @@ pub(crate) fn notice(kind: AiKind) -> Result<Option<String>, String> {
     .then_some(note))
 }
 
+fn providers(kind: AiKind) -> &'static [Provider] {
+    if cfg!(all(windows, target_arch = "x86_64"))
+        && matches!(kind, AiKind::Object | AiKind::Sky)
+        && Provider::is_available(Provider::WebGpu)
+    {
+        &[Provider::WebGpu, Provider::Cpu]
+    } else {
+        &[Provider::Cpu]
+    }
+}
+
 pub(crate) fn run(
     source: &ImageF32,
     kind: AiKind,
@@ -58,7 +69,7 @@ pub(crate) fn run(
             .map_err(super::error)?;
         store
     };
-    let providers = [Provider::Cpu];
+    let providers = providers(kind);
     let size = (source.w as usize, source.h as usize);
     let mut display = vec![0u8; size.0 * size.1 * 4];
     crate::display::encode_rgba8(source, &crate::display::EncodeLut::new(), &mut display);
@@ -72,7 +83,7 @@ pub(crate) fn run(
     );
     let weights = match kind {
         AiKind::Subject | AiKind::Background => {
-            let mut subject = Subject::load(&store, &providers).map_err(super::error)?;
+            let mut subject = Subject::load(&store, providers).map_err(super::error)?;
             let matte = masks::subject(&mut subject, &picture, size).map_err(super::error)?;
             if kind == AiKind::Background {
                 masks::background(&matte)
@@ -81,7 +92,7 @@ pub(crate) fn run(
             }
         }
         AiKind::Sky => {
-            let prior = Sky::load(&store, &providers)
+            let prior = Sky::load(&store, providers)
                 .and_then(|mut sky| sky.prior(&picture))
                 .map_err(super::error)?;
             let linear = lx_ai::image::WorkingImage::from_data(
@@ -105,7 +116,7 @@ pub(crate) fn run(
         }
         AiKind::Object => {
             let [x, y] = point.ok_or("Click inside an object")?;
-            let mut sam = Sam::load(&store, &providers).map_err(super::error)?;
+            let mut sam = Sam::load(&store, providers).map_err(super::error)?;
             let embedding = sam.embed(&picture).map_err(super::error)?;
             masks::object(
                 &mut sam,
@@ -122,7 +133,7 @@ pub(crate) fn run(
         }
         AiKind::People => {
             let presets = sam3::Presets::of(&store).map_err(super::error)?;
-            let mut sam = Sam3::load(&store, &providers).map_err(super::error)?;
+            let mut sam = Sam3::load(&store, providers).map_err(super::error)?;
             let luma = picture.luma();
             let mut crop = |rect: sam3::Rect| {
                 let mut pixels = Vec::with_capacity((rect.x1 - rect.x0) * (rect.y1 - rect.y0) * 3);
@@ -155,7 +166,7 @@ pub(crate) fn run(
             masks::people_parts(&pieces, size, size)
         }
         AiKind::Depth => {
-            let mut depth = Depth::load(&store, &providers, size).map_err(super::error)?;
+            let mut depth = Depth::load(&store, providers, size).map_err(super::error)?;
             let values = masks::depth_map(&mut depth, &picture, size).map_err(super::error)?;
             return Ok(Raster {
                 width: source.w,

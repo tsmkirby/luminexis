@@ -1238,6 +1238,7 @@ fn bayer_tiles(
     let half = side / 2;
     let mut guard = Guard::new(off, measured);
     let mut packed = vec![0.0f32; 4 * half * half];
+    let mut reflected_x = vec![0; side];
     let mut ty = -2 * dy as isize;
     while ty < height as isize {
         let mut tx = -2 * dx as isize;
@@ -1248,10 +1249,12 @@ fn bayer_tiles(
             // The tile's input window, in sample coordinates.
             let y_in = ty + dy as isize - margin as isize;
             let x_in = tx + dx as isize - margin as isize;
+            for (xx, sx) in reflected_x.iter_mut().enumerate() {
+                *sx = mirror.x(x_in + xx as isize);
+            }
             for yy in 0..side {
                 let sy = mirror.y(y_in + yy as isize);
-                for xx in 0..side {
-                    let sx = mirror.x(x_in + xx as isize);
+                for (xx, &sx) in reflected_x.iter().enumerate() {
                     // The training data is what `normalize_levels`
                     // makes: nothing below black. A consumer that puts
                     // on noise of its own must not hand the network
@@ -1324,6 +1327,7 @@ fn xtrans_tiles(
     let mut out = vec![0.0f32; width * height * 3];
     let mut guard = Guard::new(off, measured);
     let mut mosaic = vec![0.0f32; side * side];
+    let mut reflected_x = vec![0; side];
     let mut oy = first(dy);
     while oy < height as isize {
         let mut ox = first(dx);
@@ -1335,11 +1339,13 @@ fn xtrans_tiles(
             // (0, 0) reads as the canonical pattern's.
             let y_in = oy - margin as isize;
             let x_in = ox - margin as isize;
+            for (xx, sx) in reflected_x.iter_mut().enumerate() {
+                *sx = mirror_x.at(x_in + xx as isize);
+            }
             for yy in 0..side {
                 let sy = mirror_y.at(y_in + yy as isize);
                 let row = &colors[yy % 6];
-                for xx in 0..side {
-                    let sx = mirror_x.at(x_in + xx as isize);
+                for (xx, &sx) in reflected_x.iter().enumerate() {
                     // Nothing below black, as the Bayer side.
                     let v = samples[sy * width + sx].max(0.0);
                     mosaic[yy * side + xx] = vst[row[xx % 6]].forward(v);
