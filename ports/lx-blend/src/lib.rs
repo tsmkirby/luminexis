@@ -1,0 +1,90 @@
+//! Native darktable blending primitives.
+//!
+//! The pipeline supplies module outputs and registered mask planes. Multiple
+//! module instances in a layer can borrow the same plane for their blend.
+
+pub mod raw;
+
+// The same Intel reciprocal table used to reproduce the shipped RCD object.
+#[allow(dead_code)]
+#[path = "../../lx-op-demosaic-rcd/src/rcp_table.rs"]
+mod reciprocal;
+
+/// Pixel region in a pipeline stage's coordinate system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roi {
+    pub x: i32,
+    pub y: i32,
+    pub width: usize,
+    pub height: usize,
+    pub scale: f32,
+}
+
+impl Roi {
+    fn area(self) -> Option<usize> {
+        self.width.checked_mul(self.height)
+    }
+
+    fn offset_of(self, other: Self) -> Option<(usize, usize)> {
+        let x = usize::try_from(i64::from(other.x) - i64::from(self.x)).ok()?;
+        let y = usize::try_from(i64::from(other.y) - i64::from(self.y)).ok()?;
+        (self.scale == other.scale
+            && x.checked_add(other.width)? <= self.width
+            && y.checked_add(other.height)? <= self.height)
+            .then_some((x, y))
+    }
+}
+
+/// A tightly packed weight plane registered to one module output ROI.
+#[derive(Clone, Copy, Debug)]
+pub struct MaskPlane<'a> {
+    roi: Roi,
+    weights: &'a [f32],
+}
+
+impl<'a> MaskPlane<'a> {
+    pub fn new(roi: Roi, weights: &'a [f32]) -> Result<Self, BlendError> {
+        if roi.area() != Some(weights.len()) {
+            return Err(BlendError::BufferSize);
+        }
+        Ok(Self { roi, weights })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlendError {
+    BufferSize,
+    IncompatibleRoi,
+}
+
+impl std::fmt::Display for BlendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::BufferSize => "buffer length differs from the ROI area",
+            Self::IncompatibleRoi => "input, output and mask regions are incompatible",
+        })
+    }
+}
+
+impl std::error::Error for BlendError {}
+
+/// darktable's serialized mode byte and reverse flag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlendMode(u32);
+
+impl BlendMode {
+    pub const NORMAL: Self = Self(0x18);
+    pub const REVERSE: u32 = 0x80000000;
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn reversed(self) -> bool {
+        self.0 & Self::REVERSE != 0
+    }
+}

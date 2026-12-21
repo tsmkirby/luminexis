@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Offscreen comparison against the shipped darktable OpenCL capture.
+
+use lx_pipe::gpu::{Core, RawBlendKernels, RawBlendLayout, RawBlendRegion};
+use wgpu::util::DeviceExt;
+
+const MASK_CASES: usize = 2;
+const BLEND_CASES: usize = 512;
+const OPACITY: f32 = 0.73759;
+
+fn upload(device: &wgpu::Device, bytes: &[u8]) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+fn main() -> std::io::Result<()> {
+    let path = std::env::args_os()
+        .nth(1)
+        .expect("missing OpenCL capture path");
+    let file = std::fs::read(path)?;
+    let (layout, lanes) = match &file[..4] {
+        b"LXC1" => (RawBlendLayout::Raw, 1),
+        b"LXC4" => (RawBlendLayout::Raw4, 4),
+        _ => panic!("unknown OpenCL capture layout"),
+    };
+    let mut bytes = &file[4..];
+    let [width, height, input_width, input_height, x, y] = std::array::from_fn(|_| {
+        u32::from_le_bytes(bytes.split_off(..4).unwrap().try_into().unwrap())
+    });
+    let region = RawBlendRegion {
+        extent: [width, height],
+        input_width,
+        input_offset: [x, y],
+    };
+    let count = (width * height) as usize;
+    let plane = count * size_of::<f32>();
+    let blend_plane = plane * lanes;
+    let core = Core::headless().expect("offscreen GPU");
+    let device = &core.device;
+    let kernels = RawBlendKernels::new(device);
+    let input = upload(
+        device,
+        bytes
+            .split_off(..(input_width * input_height * 4) as usize * lanes)
+            .unwrap(),
+    );
+    let processed = upload(device, bytes.split_off(..blend_plane).unwrap());
+    let form = upload(device, bytes.split_off(..plane).unwrap());
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: blend_plane as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("bench")) {
+        assert!(bytes.is_empty());
+        let weights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: plane as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let mut samples = Vec::new();
+        for i in 0..26 {
+            let start = std::time::Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            kernels.prepare_mask(
+                device,
+                &mut encoder,
+                region.extent,
+                OPACITY,
+                true,
+                &form,
+                &weights,
+            );
+            kernels.blend(
+                device,
+                &mut encoder,
+                region,
+                0x18,
+                layout,
+                &input,
+                &processed,
+                &weights,
+                &output,
+            );
+            core.queue.submit([encoder.finish()]);
+            core.wait();
+            if i >= 5 {
+                samples.push(start.elapsed());
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "{width}x{height} mask + normal, WGSL resident submit-to-finish median {:.3} ms",
+            samples[10].as_secs_f64() * 1000.0
+        );
+        return Ok(());
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (MASK_CASES * plane + BLEND_CASES * blend_plane) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    for (case, invert) in [false, true].into_iter().enumerate() {
+        kernels.prepare_mask(
+            device,
+            &mut encoder,
+            region.extent,
+            OPACITY,
+            invert,
+            &form,
+            &output,
+        );
+        encoder.copy_buffer_to_buffer(&output, 0, &staging, (case * plane) as u64, plane as u64);
+    }
+    for case in 0..BLEND_CASES {
+        let mode = (case / 2) as u32 | (((case % 2) as u32) << 31);
+        kernels.blend(
+            device,
+            &mut encoder,
+            region,
+            mode,
+            layout,
+            &input,
+            &processed,
+            &form,
+            &output,
+        );
+        encoder.copy_buffer_to_buffer(
+            &output,
+            0,
+            &staging,
+            (MASK_CASES * plane + case * blend_plane) as u64,
+            blend_plane as u64,
+        );
+    }
+    core.queue.submit([encoder.finish()]);
+    let (send, receive) = std::sync::mpsc::channel();
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |status| {
+            send.send(status).unwrap()
+        });
+    core.wait();
+    receive.recv().unwrap().unwrap();
+    let packed = staging.slice(..).get_mapped_range().unwrap();
+    assert_eq!(packed.len(), bytes.len());
+    let mut exact = [0; 2];
+    let mut max_error = [0.0f32; 2];
+    for (index, (actual, expected)) in packed
+        .chunks_exact(4)
+        .zip(bytes.chunks_exact(4))
+        .enumerate()
+    {
+        let actual = f32::from_le_bytes(actual.try_into().unwrap());
+        let expected = f32::from_le_bytes(expected.try_into().unwrap());
+        let (group, case, sample) = if index < MASK_CASES * count {
+            (0, index / count, index % count)
+        } else {
+            let offset = index - MASK_CASES * count;
+            (1, offset / (count * lanes), offset % (count * lanes))
+        };
+        let error = (actual - expected).abs();
+        assert!(
+            error <= 1.0e-5,
+            "group {group} case {case} sample {sample}: {actual} vs {expected} ({error})"
+        );
+        exact[group] += usize::from(actual.to_bits() == expected.to_bits());
+        max_error[group] = max_error[group].max(error);
+    }
+    for (i, (label, cases)) in [("mask", MASK_CASES), ("blend", BLEND_CASES)]
+        .into_iter()
+        .enumerate()
+    {
+        println!(
+            "{label}: {cases} cases, {} samples, {} bit-exact, maximum absolute error {}",
+            cases * count * if i == 0 { 1 } else { lanes },
+            exact[i],
+            max_error[i]
+        );
+    }
+    Ok(())
+}
