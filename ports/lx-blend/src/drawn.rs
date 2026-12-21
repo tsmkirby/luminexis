@@ -3,11 +3,14 @@
 
 use crate::{BlendError, MaskPlane, Roi};
 
+pub mod brush;
 pub mod circle;
 pub mod ellipse;
 pub mod gradient;
+pub mod path;
 
 mod grid;
+mod stroke;
 
 /// The composed point transforms from input to the blend stage and back.
 /// Coordinates on both sides of the transform are unscaled.

@@ -16,6 +16,7 @@
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
 
+mod color_mask;
 mod denoiseprofile;
 mod denoiseprofile_wavelet;
 mod native_lut;
@@ -31,13 +32,14 @@ mod pipe;
 mod plan;
 mod pool;
 
+pub use color_mask::{ColorMaskKernels, ColorMaskRegion};
 pub use denoiseprofile::DenoiseProfile;
 pub use denoiseprofile_wavelet::DenoiseWaveletKernels;
 pub use device::Core;
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
 pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
 pub use metrics::{compare_display, compare_linear, ErrorStats};
-pub use pipe::{BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
+pub use pipe::{BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, MaskedExposure, NativeExposureLayer, NativeExposureMask, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
 pub use plan::Stage;
 pub use raw_blend::{RawBlendKernels, RawBlendLayout, RawBlendRegion};
 

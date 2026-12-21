@@ -433,6 +433,7 @@ impl GpuPipe {
     }
 
     pub(super) fn clear_native(&mut self) {
+        self.native_exposure_layers = None;
         if let Some(input) = self.native.take() {
             let size = input.mosaic.size();
             self.pool.recycle(input.mosaic, size, IMAGE);
@@ -558,6 +559,9 @@ impl GpuPipe {
         let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
+        if let Some(layers) = &self.native_exposure_layers {
+            layers.check_registration(fw, fh, scale)?;
+        }
         let stride = super::super::layout::row_stride(fw);
         let flipped = self.geometry_buffer(&rgba, [w, h, fw, fh, 4, o as u32, 0, 0], w, stride);
         self.pool
