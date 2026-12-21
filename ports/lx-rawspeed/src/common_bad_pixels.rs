@@ -13,13 +13,20 @@ impl RawImage {
             return Ok(());
         }
         let dim = self.uncropped_dimensions();
-        let width = ((dim.x + 15) / 32) * 32;
+        let width = (((dim.x + 15) / 32) * 32).min(dim.x) as usize;
+        let pitch = self.bad_pixel_map().1;
         for y in 0..dim.y {
-            for x in 0..width.min(dim.x) {
-                if self.is_bad(x, y) {
-                    for component in 0..self.cpp() {
-                        self.interpolate_bad_pixel(x, y, component)?;
+            for byte in 0..width.div_ceil(8) {
+                let mut positions = self.bad_pixel_map().0[y as usize * pitch + byte];
+                while positions != 0 {
+                    let x = byte * 8 + positions.trailing_zeros() as usize;
+                    if x >= width {
+                        break;
                     }
+                    for component in 0..self.cpp() {
+                        self.interpolate_bad_pixel(x as i32, y, component)?;
+                    }
+                    positions &= positions - 1;
                 }
             }
         }

@@ -8,7 +8,7 @@ use crate::common::{RawImage, RawImageType};
 use crate::decoders::{
     decoder_error, DecoderInput, DecoderState, Family, RawDecoder, Registration,
 };
-use crate::io::{Buffer, ByteStream, Endianness};
+use crate::io::{Buffer, ByteStream, DataBuffer, Endianness};
 use crate::ljpeg;
 use crate::lookup::TableLookup;
 use crate::metadata::{CameraMetadata, CfaColor};
@@ -102,42 +102,14 @@ fn sony_decrypt(input: &[u8], key: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// Parse one maker-note directory. The shared TIFF root follows next-IFD
-// links, whereas RawSpeed constructs a root directly on this directory.
-// Move only the directory so data offsets still refer to their original
-// locations, including payloads that share the next-IFD word.
-fn maker_note_root(bytes: &mut Vec<u8>, offset: u32, order: Endianness) -> Result<TiffRoot<'_>> {
-    let mut stream = ByteStream::new(Buffer::new(bytes)?, order);
-    stream.set_position(offset)?;
-    let count = u32::from(stream.get::<u16>()?);
-    let directory_size = 2 + count * 12;
-    stream.peek_bytes(count * 12 + 4)?;
-    let start = offset as usize;
-    let relocated =
-        u32::try_from(bytes.len()).map_err(|_| decoder_error("Sony maker-note offset overflow"))?;
-    bytes.extend_from_within(start..start + directory_size as usize);
-    bytes.extend_from_slice(&[0; 4]);
-    // The shared parser requires a TIFF header even when starting at a
-    // standalone IFD. All tag offsets remain relative to this same buffer.
-    let (header, first_ifd) = match order {
-        Endianness::Big => (*b"MM\x00\x2a", relocated.to_be_bytes()),
-        Endianness::Little => (*b"II\x2a\x00", relocated.to_le_bytes()),
-        Endianness::Unknown => return Err(decoder_error("Unknown Sony maker-note byte order")),
-    };
-    bytes[..4].copy_from_slice(&header);
-    bytes[4..8].copy_from_slice(&first_ifd);
-    TiffRoot::parse(Buffer::new(bytes)?)
-}
-
 fn sony_metadata(root: &TiffRoot<'_>, image: &mut RawImage, exif_shift: u8) -> Result<()> {
     let Some(private) = root.ifd.entry_recursive(TiffTag::DNGPRIVATEDATA) else {
         return Ok(());
     };
     let source = private.root_data;
     let (offset, len, key) = {
-        let mut index = source.buffer.bytes().to_vec();
-        let maker = maker_note_root(&mut index, private.get_u32(0)?, source.order)?;
-        let find = |tag| maker.ifd.entry_recursive(tag);
+        let maker = TiffIfd::parse_at(source, private.get_u32(0)?)?;
+        let find = |tag| maker.entry_recursive(tag);
         let (Some(off), Some(len), Some(key)) = (
             find(TiffTag::SONYOFFSET),
             find(TiffTag::SONYLENGTH),
@@ -166,8 +138,13 @@ fn sony_metadata(root: &TiffRoot<'_>, image: &mut RawImage, exif_shift: u8) -> R
     let cipher = source.buffer.subview(offset, len)?;
     let mut plain = vec![0; offset as usize];
     plain.extend_from_slice(&sony_decrypt(cipher.bytes(), key)?);
-    let root = maker_note_root(&mut plain, offset, source.order)?;
-    let maker = &root.ifd.sub_ifds()[0];
+    let maker = TiffIfd::parse_at(
+        DataBuffer {
+            buffer: Buffer::new(&plain)?,
+            order: source.order,
+        },
+        offset,
+    )?;
     for (tag, channels) in [
         (TiffTag::SONYGRBGLEVELS, [1, 0, 2]),
         (TiffTag::SONYRGGBLEVELS, [0, 1, 3]),
@@ -230,23 +207,24 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
     for col in (0..w).rev() {
         let mut row = 0;
         while row <= h {
-            bits.fill(32)?;
+            bits.fill_32()?;
             if row == h {
                 row = 1;
             }
-            let mut len = 4 - bits.get_no_fill(2)?;
-            if len == 3 && bits.get_no_fill(1)? != 0 {
+            // The length prefix and residual together consume at most 32 bits.
+            let mut len = 4 - bits.get_filled_msb(2);
+            if len == 3 && bits.get_filled_msb(1) != 0 {
                 len = 0;
             }
             if len == 4 {
-                while len < 17 && bits.get_no_fill(1)? == 0 {
+                while len < 17 && bits.get_filled_msb(1) == 0 {
                     len += 1;
                 }
             }
             let diff = if len == 0 {
                 0
             } else {
-                let raw = bits.get_no_fill(len as u8)? as i32;
+                let raw = bits.get_filled_msb(len as u8) as i32;
                 if raw & (1 << (len - 1)) != 0 {
                     raw
                 } else {

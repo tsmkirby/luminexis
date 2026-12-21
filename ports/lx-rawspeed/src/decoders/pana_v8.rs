@@ -87,18 +87,20 @@ fn tiles(dim: Point, positions: &[u32], widths: &[u16], heights: &[u16]) -> Resu
     Ok(result)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Code {
-    length: u8,
-    category: u8,
+const INVALID: i32 = 0;
+const LENGTH_MASK: i32 = 63;
+const NEEDS_RESIDUAL: i32 = 64;
+const VALUE_SHIFT: u32 = 7;
+
+fn extend(bits: i32, category: u32) -> i32 {
+    if category == 0 || bits >= 1 << (category - 1) {
+        bits
+    } else {
+        bits + 1 - (1 << category)
+    }
 }
 
-const INVALID: Code = Code {
-    length: 7,
-    category: 0,
-};
-
-fn code_table(mut stream: ByteStream<'_>) -> Result<Vec<Code>> {
+fn code_table(mut stream: ByteStream<'_>) -> Result<Vec<i32>> {
     let count = stream.get::<u16>()?;
     if !(1..=17).contains(&count) {
         return Err(decoder_error(format!(
@@ -106,7 +108,7 @@ fn code_table(mut stream: ByteStream<'_>) -> Result<Vec<Code>> {
         )));
     }
     let mut lookup = vec![INVALID; 1 << 16];
-    for category in 0..count as u8 {
+    for category in 0..u32::from(count) {
         let length = stream.get::<u16>()?;
         if !(1..=16).contains(&length) {
             return Err(decoder_error("Unexpected symbol length"));
@@ -115,18 +117,21 @@ fn code_table(mut stream: ByteStream<'_>) -> Result<Vec<Code>> {
         if prefix >= (1 << length) {
             return Err(decoder_error("Bad symbol code"));
         }
-        let code = Code {
-            length: length as u8,
-            category,
-        };
-        if code == INVALID {
+        if length == 7 && category == 0 {
             return Err(decoder_error("Sentinel symbol encountered"));
         }
         // Overlapping prefixes are legal. The first matching entry wins.
-        let shift = 16 - length;
-        for entry in &mut lookup[(prefix << shift)..((prefix + 1) << shift)] {
+        let suffix = u32::from(16 - length);
+        let total = i32::from(length) + category as i32;
+        let first = prefix << suffix;
+        for (index, entry) in lookup[first..((prefix + 1) << suffix)].iter_mut().enumerate() {
             if *entry == INVALID {
-                *entry = code;
+                *entry = if category <= suffix {
+                    let bits = (index >> (suffix - category)) as i32;
+                    (extend(bits, category) << VALUE_SHIFT) | total
+                } else {
+                    ((category as i32) << VALUE_SHIFT) | NEEDS_RESIDUAL | total
+                };
             }
         }
     }
@@ -159,7 +164,7 @@ impl<'a> Entropy<'a> {
         })
     }
 
-    fn difference(&mut self, lookup: &[Code]) -> Result<i32> {
+    fn difference(&mut self, lookup: &[i32]) -> Result<i32> {
         if self.available < 32 {
             let offset = self.offset;
             let next = if let Some(bytes) = self.input.get(offset..offset + 4) {
@@ -183,21 +188,15 @@ impl<'a> Entropy<'a> {
         if code == INVALID {
             return Err(decoder_error(INVALID_CODE_WARNING));
         }
-        let length = u32::from(code.length);
-        let category = u32::from(code.category);
+        let length = (code & LENGTH_MASK) as u32;
+        let mut value = code >> VALUE_SHIFT;
+        if code & NEEDS_RESIDUAL != 0 {
+            let category = value as u32;
+            let bits = (self.cache >> (64 - length)) as i32 & ((1 << category) - 1);
+            value = extend(bits, category);
+        }
         self.cache <<= length;
-        let value = if category == 0 {
-            0
-        } else {
-            let bits = (self.cache >> (64 - category)) as i32;
-            if bits < 1 << (category - 1) {
-                bits + 1 - (1 << category)
-            } else {
-                bits
-            }
-        };
-        self.cache <<= category;
-        self.available -= length + category;
+        self.available -= length;
         Ok(value)
     }
 }
@@ -207,7 +206,7 @@ type RowPair<'a> = (&'a mut [u16], &'a mut [u16]);
 fn decompress<'a>(
     rows: impl IntoIterator<Item = RowPair<'a>>,
     data: &[u8],
-    lookup: &[Code],
+    lookup: &[i32],
     mut first: [u16; 4],
 ) -> Result<()> {
     let mut entropy = Entropy::new(data)?;
@@ -257,7 +256,7 @@ fn decompress_parallel(
     pitch: usize,
     tiles: &[Tile],
     strips: &[&[u8]],
-    lookup: &[Code],
+    lookup: &[i32],
     prediction: [u16; 4],
     workers: usize,
 ) -> Vec<Error> {
@@ -374,7 +373,7 @@ pub(super) fn decode(image: &mut RawImage, file: Buffer<'_>, raw: &TiffIfd<'_>) 
     let min_bits = lookup
         .iter()
         .filter(|&&code| code != INVALID)
-        .map(|code| usize::from(code.length + code.category))
+        .map(|code| (code & LENGTH_MASK) as usize)
         .min()
         .ok_or_else(|| decoder_error("No usable V8 symbols"))?;
     for (tile, data) in tiles.iter().zip(&strips) {

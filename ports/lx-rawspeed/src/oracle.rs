@@ -149,22 +149,27 @@ pub fn write_image(mut out: impl Write, image: &RawImage, no_samples: bool) -> i
         write!(out, ";")?;
     }
     write!(out, "\n\n")?;
-    let mut row = Vec::with_capacity(image.uncropped_dimensions().x as usize * image.bpp());
-    for y in 0..image.uncropped_dimensions().y as usize {
-        row.clear();
-        match image.data_type() {
-            RawImageType::U16 => {
-                for value in image.u16_row(y, false).map_err(io::Error::other)? {
-                    row.extend(value.to_le_bytes());
+    let dim = image.uncropped_dimensions();
+    let mut row = vec![0; dim.x as usize * image.bpp()];
+    match image.data_type() {
+        RawImageType::U16 => {
+            for y in 0..dim.y as usize {
+                let samples = image.u16_row(y, false).map_err(io::Error::other)?;
+                for (bytes, value) in row.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                    *bytes = value.to_le_bytes();
                 }
-            }
-            RawImageType::F32 => {
-                for value in image.f32_row(y, false).map_err(io::Error::other)? {
-                    row.extend(value.to_bits().to_le_bytes());
-                }
+                out.write_all(&row)?;
             }
         }
-        out.write_all(&row)?;
+        RawImageType::F32 => {
+            for y in 0..dim.y as usize {
+                let samples = image.f32_row(y, false).map_err(io::Error::other)?;
+                for (bytes, value) in row.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                    *bytes = value.to_le_bytes();
+                }
+                out.write_all(&row)?;
+            }
+        }
     }
     Ok(())
 }

@@ -127,7 +127,8 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                 }
             }
         } else if matches!(self.order, BitOrder::Msb | BitOrder::Lsb)
-            && (matches!(self.bits, 8 | 12) || self.bits == 16 && self.order == BitOrder::Msb)
+            && (matches!(self.bits, 8 | 10 | 12 | 14)
+                || self.bits == 16 && self.order == BitOrder::Msb)
         {
             let input = self.input.remaining_bytes();
             if input.len() < 4 {
@@ -142,6 +143,8 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                             *sample = u16::from(byte);
                         }
                     }
+                    (10, BitOrder::Msb) => unpack_four::<10, 5, true>(bytes, output),
+                    (10, BitOrder::Lsb) => unpack_four::<10, 5, false>(bytes, output),
                     (12, BitOrder::Msb) => {
                         for (samples, &[a, b, c]) in output
                             .as_chunks_mut::<2>()
@@ -168,6 +171,8 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                             ];
                         }
                     }
+                    (14, BitOrder::Msb) => unpack_four::<14, 7, true>(bytes, output),
+                    (14, BitOrder::Lsb) => unpack_four::<14, 7, false>(bytes, output),
                     (16, BitOrder::Msb) => {
                         for (sample, pair) in output.iter_mut().zip(bytes.as_chunks::<2>().0) {
                             *sample = u16::from_be_bytes(*pair);
@@ -281,6 +286,33 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
     }
 }
 
+#[inline]
+fn unpack_four<const BITS: usize, const BYTES: usize, const MSB: bool>(
+    bytes: &[u8],
+    output: &mut [u16],
+) {
+    let mask = (1 << BITS) - 1;
+    for (samples, group) in output
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(bytes.as_chunks::<BYTES>().0)
+    {
+        let mut word = [0; 8];
+        let bits = if MSB {
+            word[8 - BYTES..].copy_from_slice(group);
+            u64::from_be_bytes(word)
+        } else {
+            word[..BYTES].copy_from_slice(group);
+            u64::from_le_bytes(word)
+        };
+        *samples = std::array::from_fn(|i| {
+            let shift = BITS * if MSB { 3 - i } else { i };
+            ((bits >> shift) & mask) as u16
+        });
+    }
+}
+
 fn little_endian(order: Endianness) -> Result<bool> {
     match order {
         Endianness::Little => Ok(true),
@@ -348,6 +380,35 @@ mod tests {
                 .unwrap();
             assert_eq!(image.u16_row(0, false).unwrap(), [1, 0xabc]);
             assert_eq!(image.u16_row(1, false).unwrap(), [0x123, 0xfff]);
+        }
+    }
+
+    #[test]
+    fn ten_and_fourteen_bit_rows_keep_samples_and_skip_padding() {
+        for (bits, pitch) in [(10, 6), (14, 8)] {
+            let rows = [[1, 0x12, 0x2a, 1 << (bits - 1)], [0, 1, (1 << bits) - 1, 0x24]];
+            for order in [BitOrder::Lsb, BitOrder::Msb] {
+                let mut writer = BitWriter::new(order);
+                for row in rows {
+                    for value in row {
+                        writer.put(u32::from(value), bits).unwrap();
+                    }
+                    writer.put(0xff, 8).unwrap();
+                }
+                let bytes = writer.finish();
+                let stream = ByteStream::new(Buffer::new(&bytes).unwrap(), Endianness::Little);
+                let mut image = RawImage::new(RawImageType::U16);
+                image.dimensions = Point::new(4, 2);
+                image.create_data().unwrap();
+                let tile = Rectangle::new(Point::default(), image.dimensions);
+                Uncompressed::new(stream, &mut image, tile, pitch, bits, order)
+                    .unwrap()
+                    .read()
+                    .unwrap();
+                for (y, row) in rows.iter().enumerate() {
+                    assert_eq!(image.u16_row(y, false).unwrap(), row);
+                }
+            }
         }
     }
 

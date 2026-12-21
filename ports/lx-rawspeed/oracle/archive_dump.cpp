@@ -17,6 +17,7 @@
 #include "parsers/TiffParserException.h"
 
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -157,9 +158,99 @@ const char* classify(const std::exception& error) {
   if (dynamic_cast<const std::bad_alloc*>(&error)) return "Allocation";
   return "StdException";
 }
+
+auto decode(Buffer bytes, const CameraMetaData& metadata, auto mark) {
+  mark("dispatch");
+  auto decoder = RawParser(bytes).getDecoder(&metadata);
+  decoder->failOnUnknown = true;
+  mark("check_support");
+  decoder->checkSupport(&metadata);
+  mark("decode_raw");
+  decoder->decodeRaw();
+  mark("decode_metadata");
+  decoder->decodeMetaData(&metadata);
+  return decoder;
+}
+
+void dump_error(std::ostream& out, const char* stage,
+                const std::exception& error) {
+  out << "LXRAWSPEED 1\nstatus=error\nstage=" << stage
+      << "\nkind=" << classify(error) << '\n';
+  string_field(out, "message", error.what());
+  out << '\n';
+}
+
+int time_stages(char** argv) {
+  using Clock = std::chrono::steady_clock;
+  const auto ns = [](Clock::duration elapsed) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+  };
+  const auto iterations = std::stoul(argv[5]);
+  if (iterations == 0) return 2;
+
+  auto start = Clock::now();
+  CameraMetaData metadata(argv[2]);
+  const auto xml_ns = ns(Clock::now() - start);
+  start = Clock::now();
+  auto [storage, bytes] = FileReader(argv[3]).readFile();
+  const auto read_ns = ns(Clock::now() - start);
+  std::cout << xml_ns << ',' << read_ns << '\n';
+
+  for (unsigned long i = 0; i < iterations; ++i) {
+    const char* stage = "dispatch";
+    int64_t parse_ns = 0;
+    int64_t raw_ns = 0;
+    start = Clock::now();
+    auto previous = start;
+    const auto account = [&](Clock::time_point now) {
+      if (std::string_view(stage) == "decode_raw")
+        raw_ns += ns(now - previous);
+      else
+        parse_ns += ns(now - previous);
+      previous = now;
+    };
+    std::unique_ptr<RawDecoder> decoder;
+    std::exception_ptr rejection;
+    try {
+      decoder = decode(bytes, metadata, [&](const char* next) {
+        account(Clock::now());
+        stage = next;
+      });
+    } catch (const std::exception&) {
+      rejection = std::current_exception();
+    }
+    const auto finish = Clock::now();
+    account(finish);
+    std::ofstream out(argv[4], std::ios::binary);
+    if (!out) return 3;
+    if (rejection) {
+      try {
+        std::rethrow_exception(rejection);
+      } catch (const std::exception& error) {
+        dump_error(out, stage, error);
+      }
+    } else {
+      dump(out, decoder->mRaw, decoder->noSamples);
+    }
+    out.close();
+    if (!out) return 5;
+    const auto dump_ns = ns(Clock::now() - finish);
+    std::cout << (rejection ? "error" : "ok") << ',' << parse_ns << ','
+              << raw_ns << ',' << ns(finish - start) << ',' << dump_ns << '\n';
+  }
+  return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 6 && std::string_view(argv[1]) == "--stages") {
+    try {
+      return time_stages(argv);
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 4;
+    }
+  }
   if (argc == 5 && std::string_view(argv[1]) == "--shared") {
     try {
       unsigned iterations = std::stoul(argv[3]);
@@ -185,15 +276,7 @@ int main(int argc, char** argv) {
     CameraMetaData metadata(argv[1]);
     stage = "read";
     auto [storage, bytes] = FileReader(argv[2]).readFile();
-    stage = "dispatch";
-    auto decoder = RawParser(bytes).getDecoder(&metadata);
-    decoder->failOnUnknown = true;
-    stage = "check_support";
-    decoder->checkSupport(&metadata);
-    stage = "decode_raw";
-    decoder->decodeRaw();
-    stage = "decode_metadata";
-    decoder->decodeMetaData(&metadata);
+    auto decoder = decode(bytes, metadata, [&](const char* next) { stage = next; });
 
     // I/O failures in the oracle itself are process errors.
     out.open(argv[3], std::ios::binary);
@@ -206,10 +289,7 @@ int main(int argc, char** argv) {
     }
     out.open(argv[3], std::ios::binary);
     if (!out) return 3;
-    out << "LXRAWSPEED 1\nstatus=error\nstage=" << stage
-        << "\nkind=" << classify(error) << '\n';
-    string_field(out, "message", error.what());
-    out << '\n';
+    dump_error(out, stage, error);
   }
   out.close();
   return out ? 0 : 5;

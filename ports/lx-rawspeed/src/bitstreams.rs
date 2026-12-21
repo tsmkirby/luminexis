@@ -48,24 +48,26 @@ impl Cache {
     fn push(&mut self, order: BitOrder, bits: u32, count: u8) {
         if order == BitOrder::Lsb {
             self.bits |= u64::from(bits) << self.fill;
-        } else {
-            self.bits = (self.bits << count) | u64::from(bits);
+        } else if count != 0 {
+            // Match RawSpeed's MSB cache: the next bit is always at the top.
+            self.bits |= u64::from(bits) << (64 - self.fill - count);
         }
         self.fill += count;
     }
 
     fn peek(self, order: BitOrder, count: u8) -> u32 {
-        let shift = if order == BitOrder::Lsb {
-            0
+        if order == BitOrder::Lsb {
+            (self.bits & mask(count)) as u32
         } else {
-            self.fill - count
-        };
-        ((self.bits >> shift) & mask(count)) as u32
+            (self.bits >> (64 - count)) as u32
+        }
     }
 
     fn skip(&mut self, order: BitOrder, count: u8) {
         if order == BitOrder::Lsb {
             self.bits >>= count;
+        } else {
+            self.bits <<= count;
         }
         self.fill -= count;
     }
@@ -189,13 +191,13 @@ impl<'a> BitPump<'a> {
     pub(crate) fn peek_filled_msb(&self, count: u8) -> u32 {
         debug_assert!(self.order != BitOrder::Lsb && (1..=32).contains(&count));
         debug_assert!(count <= self.cache.fill);
-        let bits = self.cache.bits >> (self.cache.fill - count);
-        bits as u32 & (u32::MAX >> (32 - count))
+        (self.cache.bits >> (64 - count)) as u32
     }
 
     #[inline]
     pub(crate) fn skip_filled_msb(&mut self, count: u8) {
         debug_assert!(self.order != BitOrder::Lsb && count <= self.cache.fill);
+        self.cache.bits <<= count;
         self.cache.fill -= count;
     }
 
@@ -233,12 +235,7 @@ impl<'a> BitPump<'a> {
             let byte = bytes[consumed];
             if byte == 0xff && bytes[consumed + 1] != 0 {
                 self.jpeg_marker = Some(self.position + consumed);
-                let valid = self.cache.fill;
-                self.cache.bits = if valid == 0 {
-                    0
-                } else {
-                    self.cache.bits << (64 - valid)
-                };
+                // The unread low end of the cache is already zero-padded.
                 self.cache.fill = 64;
                 self.position = self.input.len() + 4 - i;
                 return;

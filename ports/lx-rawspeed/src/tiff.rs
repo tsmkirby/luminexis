@@ -349,6 +349,17 @@ pub struct TiffIfd<'a> {
 }
 
 impl<'a> TiffIfd<'a> {
+    /// Read an explicitly addressed directory with its original tag offsets.
+    /// The caller uses the directory itself, without following its next-IFD link.
+    pub(crate) fn parse_at(data: DataBuffer<'a>, offset: u32) -> Result<Self> {
+        ParseState::new(data.buffer).parse_ifd(
+            ByteStream::new(data.buffer, data.order),
+            data,
+            offset,
+            "",
+        )
+    }
+
     pub fn next_ifd(&self) -> u32 {
         self.next_ifd
     }

@@ -169,7 +169,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
     - `lx-cms`: colour management.
     - `lx-dtbridge`: the bridge to darktable used for testing.
   - `ports/`: the exact Rust ports of darktable modules, with their tests. The test images are not included.
-    - `lx-rawspeed`: native RAW decoding with parallel Fujifilm strips and lossless DNG tiles. The 88-file decoder corpus matches darktable 5.6.2 at 1, 8, and 16 workers. [Decoder benchmark](docs/tasks/P4-90-result.md)
+    - `lx-rawspeed`: native RAW decoding with a shared camera database, parallel Fujifilm strips, and parallel lossless DNG tiles. The 88-file decoder corpus matches darktable 5.6.2 at 1, 8, and 16 workers. [Decode timings by camera family](docs/tasks/P4-90-result.md)
   - `prototypes/`: interactive HTML prototypes of the Develop and Library designs.
 - **Design:**
   - [`docs/ui/V2-DESIGN.md`](docs/ui/V2-DESIGN.md): the Develop interface design.
