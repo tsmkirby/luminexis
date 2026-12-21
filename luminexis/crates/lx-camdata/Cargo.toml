@@ -1,0 +1,17 @@
+[package]
+name = "lx-camdata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
+lx-op-denoiseprofile = { path = "../../../ports/lx-op-denoiseprofile" }
+lx-lensfun = { path = "../../../ports/lx-lensfun" }
+lx-op-lens = { path = "../../../ports/lx-op-lens" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+lx-libraw = { path = "../../../ports/lx-libraw" }

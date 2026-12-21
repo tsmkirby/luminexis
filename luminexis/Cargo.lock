@@ -3024,6 +3024,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-camdata"
+version = "0.1.0"
+dependencies = [
+ "lx-lensfun",
+ "lx-libraw",
+ "lx-op-denoiseprofile",
+ "lx-op-lens",
+ "lx-rawspeed",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lx-chroma"
 version = "0.1.0"
 dependencies = [
@@ -3091,6 +3104,10 @@ dependencies = [
  "walkdir",
  "windows",
 ]
+
+[[package]]
+name = "lx-libraw"
+version = "0.1.0"
 
 [[package]]
 name = "lx-mask"
