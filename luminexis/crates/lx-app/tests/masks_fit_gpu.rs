@@ -1,16 +1,12 @@
 use lx_app::{headless::GpuHeadless, worker::RenderPath};
 use lx_library::hash_file;
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(60);
 
 #[test]
 fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
-    let review =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/masks-panel-review");
+    let review = lx_app::data_dir().join("masks-panel-review");
     std::fs::create_dir_all(&review).unwrap();
     let inputs = tempfile::tempdir_in(&review).unwrap();
     let photo = inputs.path().join("GPU mask fixture.png");

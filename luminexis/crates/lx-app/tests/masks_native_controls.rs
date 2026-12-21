@@ -25,7 +25,10 @@ fn settle(h: &mut Headless) {
 #[test]
 fn drawn_layer_adjustments_render_and_reopen() {
     let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work");
-    let review = bench.join("masks-panel-review");
+    let review = std::env::var_os("LX_DATA").map_or_else(
+        || bench.join("masks-panel-review"),
+        |data| std::path::PathBuf::from(data).join("masks-panel-review"),
+    );
     fs::create_dir_all(&review).unwrap();
     let scratch = tempfile::tempdir_in(&review).unwrap();
     let original = bench.join("fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");

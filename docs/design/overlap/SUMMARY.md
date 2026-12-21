@@ -17,7 +17,9 @@ Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wa
 - **Defringe: GreyCard** (2026-12-21).
 - **Dehaze: darktable `hazeremoval`** (2026-12-21), as one of three Presence controls (Texture, Clarity, Dehaze) after Tone,
   as in Lightroom's Basic panel.
-- Chromatic aberration, crop and perspective, heal and clone: under owner review.
+- **Crop and perspective: the blended design** (2026-12-21): darktable's geometry engine with GreyCard's normalised
+  model and direct handles.
+- Chromatic aberration: comparison with renders running (P5-36). Heal and clone: under owner review.
 
 ## Decision boundary
 

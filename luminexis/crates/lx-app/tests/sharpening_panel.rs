@@ -119,6 +119,9 @@ fn sharpening_panel_offscreen() {
         assert_eq!(h.ctrl.state().sharpening().masking, 55.0);
         h.ctrl.redo();
         assert_eq!(h.ctrl.state().sharpening(), expected.sharpening());
+        // Owner decision, 2026-12-21 (P6-16).
+        h.ui.invoke_sharpening_reset(Control::Amount as i32);
+        assert_eq!(h.ctrl.state().sharpening().amount, 40.0);
         h.ctrl.flush_history().unwrap();
     } else {
         let state =
@@ -163,6 +166,8 @@ fn edit(path: &Path, saved: &Path) {
     let ui = &h.ui;
     ui.set_reduce_motion(true);
     h.load_and_wait(path, WAIT).unwrap();
+    // Owner decision, 2026-12-21 (P6-16).
+    assert_eq!(h.ctrl.state().sharpening().amount, 40.0);
     assert_eq!(h.ctrl.state().sharpening(), Values::default());
     ui.set_light_open(false);
     ui.set_colour_open(false);

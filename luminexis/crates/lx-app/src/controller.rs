@@ -736,7 +736,7 @@ impl Controller {
                 }
                 Command::ResetAll => {
                     self.edit(|s| s.reset_all());
-                    CmdOutcome::Applied("All Basic controls reset".into())
+                    CmdOutcome::Applied("Basic and Detail controls reset".into())
                 }
                 Command::Search(t) => match best_match(&t) {
                     Some(i) => {
@@ -845,7 +845,7 @@ impl Controller {
             Command::Preset(p) => format!("Set White Balance to {}", p.label()),
             Command::Reset(c) => format!("Reset {}", spec(c).label),
             Command::ResetWb => "Reset White Balance".into(),
-            Command::ResetAll if !text.trim().is_empty() => "Reset all Basic controls".into(),
+            Command::ResetAll if !text.trim().is_empty() => "Reset Basic and Detail controls".into(),
             Command::Search(t) if !t.trim().is_empty() => match best_match(&t) {
                 Some(PRESET_ROW) => "Open White Balance".into(),
                 Some(i) => format!("Focus {}", spec(ALL[i]).label),

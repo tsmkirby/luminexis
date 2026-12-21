@@ -218,8 +218,14 @@ fn color_workspace_analysis_reference_and_shoot() {
     scene.wait(TIMEOUT, |_| color.get_ready()).unwrap();
 
     color.set_page(0);
-    scene.ui.invoke_harmony_select(6);
     scene.load_and_wait(source.path(), TIMEOUT).unwrap();
+    // The 2026-12-21 owner decision (P6-16) adds sharpening to new edits.
+    // Use the stock D750 render for the calibrated Square advice below.
+    scene.ui.invoke_sharpening_commit(lx_semantic::sharpening::Control::Amount as i32, 0.0);
+    scene
+        .wait(TIMEOUT, |scene| scene.ctrl.settled() && scene.ctrl.live_instruments_current())
+        .unwrap();
+    scene.ui.invoke_harmony_select(6);
     scene
         .wait(TIMEOUT, |_| {
             color.get_ready() && scene.ui.get_harmony_detail().contains("Reachable")

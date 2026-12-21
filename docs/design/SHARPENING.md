@@ -11,6 +11,14 @@ The stage takes a nonempty, row-major RGBA-layout Lab image with finite samples.
 
 Finite controls are clamped. Nonfinite controls use the corresponding defaults. Amount 45 with the other controls at their defaults is a starting point from the four-photo review. The maximum Amount and Radius settings allow stronger changes on selected subjects.
 
+Photos without saved Develop edits and control resets use the approved defaults. Catalogue edits written as `luminexis.semantic-edit.v2` omit the sharpening block only at `[40, 1, 25, 55]`. They store all four controls for any other setting, including zero Amount. A V1 edit with no `sharpening` field decodes to `[0, 1, 25, 55]`. These values are fixed by format version and apply independently to the root and each history step. Export applies the saved values at full resolution before resizing. Export without a saved edit uses the current Develop defaults.
+
+## Darktable stock history
+
+Darktable 5.6.2 ships `sharpen` disabled by default. Its built-in RAW preset sets Radius 2.0, Amount 0.5, and Threshold 0.5 Lab units and enables the module when selected. The preset is registered with `autoapply=0` in `src/gui/presets.c`; `src/iop/sharpen.c` restricts it to RAW without opting into auto-application. The default-history builder in `src/develop/develop.c` inserts default-enabled modules and matching auto-apply presets. Fresh Nikon D750 RAW and PNG imports into the shipped runtime had no `sharpen` history row. Manually adding the module returned the three shipped values on both imports.
+
+Stock comparisons replay the darktable history itself. For a fresh import, the standalone Develop sharpening pass is off for those comparisons (`Amount=0` or no semantic stage), irrespective of the Develop UI default. History that explicitly enables darktable `sharpen` retains its own USM parameters. The four-control Develop stage is independent of that history. Its defaults select USM Amount 0.4, Radius 1.0, and Threshold 0.5, plus the Detail contribution and edge mask described below. Develop does not write those values into darktable's `sharpen` history. The bridge-backed preview and export apply the semantic stage to the mapped linear Rec.2020 image through Lab, while the resident native RAW graph can run it at its display-referred Lab boundary.
+
 ## Luminance composition
 
 Let `L` be input `L*`. The base `U` is the darktable 5.6.2 USM with amount `a`, the user Radius, the processing scale and the shipped threshold of 0.5 Lab units. The native CPU port and GPU twin retain the support-width border and reduction order.

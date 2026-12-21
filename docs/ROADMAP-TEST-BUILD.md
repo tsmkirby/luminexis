@@ -1,0 +1,142 @@
+# Roadmap to the first public test build
+
+Defined 2026-12-21. This is the shortest dependable path to a Windows test build that outside photographers can install and
+use for real editing. "Test build" means a feature-limited preview, not a finished release. Each phase has exit criteria.
+Items marked **(owner)** need a decision before that phase can finish.
+
+## What the test build must do
+
+A photographer can:
+1. install it;
+2. import photos from a card or a folder;
+3. cull them in the Library;
+4. edit them in Develop, including crop and masks;
+5. export JPEG/TIFF/PNG.
+
+None of this may damage originals, crash, or leave them unable to report problems.
+
+## Phase 1: Safety and the engine (gate for everything else)
+
+- **Read-only originals:** fix the load path that needs write access to a photo (P7-05 part 11). Then add a gate that
+  fails if any code path opens an original for writing. This is a hard blocker.
+- **Native engine as the default:** finish the promotion checklist in `docs/ports/native-pipeline.md`:
+  - full GPU integration in Develop;
+  - integrated export and frame-parity replays;
+  - the full app suite under Native.
+
+  Then flip the default.
+- **Bridge-free (WP6):** remove `lx-dtbridge` from the app's production dependencies, so the build ships without
+  darktable's runtime. **Decided (owner): required for the first test build.**
+- **Exit:** every suite green under Native, with zero write-mode opens on originals, and the app builds without
+  `lx-dtbridge`.
+
+## Phase 2: The minimum editor
+
+**Running or done:**
+- Import window (P6-18, running);
+- copy, paste and sync of settings (P6-19, running);
+- Presence: Texture, Clarity, Dehaze (P5-34, running);
+- sharpening, profiled and AI denoise, lens correction, Defringe, masks with AI masks (done);
+- Library culling and filters, and Export (done).
+
+**Missing, and needed:**
+- **Crop, straighten, rotate 90°, flip and perspective.** These have no interface today. **Decided (owner): the blended
+  design** from `docs/design/overlap/crop-perspective.md`, meaning darktable's geometry engine (crop, flip, and ashift for
+  perspective; exact ports) with GreyCard's normalised geometry model and direct on-photo handles. Lightroom-style
+  controls: aspect presets, an angle slider, drawing a straighten line, an overlay grid, and Upright-style automatic
+  perspective.
+
+**Decide what is in or out of the first build (owner):**
+- **Chromatic aberration:** in if the comparison (P5-36) is decided in time. Lens correction already removes much of it.
+- **Effects** (vignette, grain, glow): in if the comparison (P5-35) is decided in time.
+- **Heal and clone:** **in** the first build (owner did not leave it out). The darktable or GreyCard choice is still
+  needed **(owner)**.
+- **Workspaces (owner):**
+  - Color, Slideshow and **Print**: in. Print stays visible, so its redesign is in scope.
+  - **Map: hidden.**
+- **Exit:** the core flow (import, cull, develop with crop, export) works end to end on the corpus, with Fit edits
+  under 150 ms.
+
+## Phase 3: Robustness
+
+- **GPU fallbacks:** Vulkan, then DirectX 12, then a software adapter or CPU, with a clear message. Test on NVIDIA, AMD
+  and Intel GPUs, on Windows 10 and 11.
+- **Crash handling:**
+  - a crash log written locally;
+  - on next start, an offer to open it for a bug report;
+  - no automatic upload.
+- **Catalogue safety:**
+  - an automatic catalogue backup before any schema migration;
+  - backup and restore commands.
+- **Errors:** human-readable messages for unsupported files, missing GPU features, and full disks.
+- **Soak and scale tests:**
+  - an 8-hour edit and export loop;
+  - a 50,000-photo library;
+  - low-memory and 4K/8K-display checks.
+- **Exit:** no known crash in the core flow; zero test failures across 5 runs under load.
+
+## Gate: the owner tests a local build (before any installer)
+
+- After phases 1-3, build a **portable release build**: a self-contained folder with everything the build will bundle,
+  plus a `README-TEST.txt` covering what to try, known issues and where logs go.
+- The owner runs and tests it locally. Packaging (phase 4) starts **only after the owner signs off** (owner, 2026-12-21).
+- Each round of owner feedback is fixed, and a new local build is handed over, until sign-off.
+
+## Phase 4: Packaging and distribution
+
+- **Installer (owner): a WiX MSI, unsigned**, with install notes explaining the SmartScreen warning. Code signing and MSIX
+  can come later.
+- **What the build bundles:**
+  - the camera data, lensfun database and noise profiles;
+  - the ONNX Runtime DLLs, including WebGPU;
+  - fonts;
+  - shader caches built on first run.
+
+  AI models are downloaded on first use, after the licence sheet.
+- **Install and uninstall:** a per-user install; uninstall keeps the catalogue and edits unless the user asks to remove
+  them.
+- **First run:** a short welcome, the GPU check, choosing a catalogue location, and importing the first photos.
+- **Versioning:** a version such as `0.1.0-test.1` shown in About. Update checks are off; testers download new builds
+  manually.
+- **Exit:** a clean install, use and uninstall on a fresh Windows 10 and Windows 11 virtual machine and on two physical
+  machines.
+
+## Phase 5: Legal, documentation and feedback
+
+- **Licences:**
+  - GPL-3.0 compliance: the source is public on GitHub, with the matching tag for each build;
+  - an About box with licences and THIRD_PARTY notices (the About command was approved by the owner);
+  - the AI model licence texts shown before download.
+- **Documentation:**
+  - a getting-started guide;
+  - keyboard shortcuts;
+  - a known-issues list;
+  - system requirements.
+- **Feedback:** GitHub Issues with bug-report and feature-request templates, and a "Report a problem" menu item that
+  opens a pre-filled issue. No telemetry.
+- **Exit:** documentation published, and the issue templates live.
+
+## Phase 6: The test build release
+
+- A release checklist: suites green, installer tested, notes written, known issues listed.
+- Release notes, a git tag, and a GitHub Release with the installer and checksums.
+- **Audience (owner): public straight away**, as a GitHub Release.
+
+## Decisions needed from the owner
+
+**Decided (2026-12-21):**
+- bridge-free required;
+- crop and perspective use the blended design;
+- Map hidden, while Print, Color and Slideshow are in (Print's redesign is in scope);
+- CA and Effects included only if decided in time;
+- a WiX MSI, unsigned with notes;
+- public straight away.
+
+**Still open:**
+1. Heal and clone: darktable or GreyCard (it is in the build).
+2. Platform: Windows 10 and 11 x64 only for the first build? (Recommended: yes.)
+
+## Not in the first test build
+
+The darktable map view port, tethering, slideshow video export, the Color workspace additions (moodboards, the 3D
+colour space, colour cards), Looks and rendering profiles, the full lcms2 port, macOS and Linux builds.

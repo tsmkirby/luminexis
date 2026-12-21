@@ -17,6 +17,44 @@ fn scene(w: usize, h: usize) -> Vec<f32> {
 }
 
 #[test]
+fn develop_default_sharpens_fit_and_matches_gpu() {
+    let (w, h) = (1600, 1067);
+    let source = scene(w, h);
+    let controls = Sharpening::default();
+    // Owner decision, 2026-12-21 (P6-16).
+    assert_eq!(
+        controls,
+        Sharpening { amount: 40.0, radius: 1.0, detail: 25.0, masking: 55.0 }
+    );
+    let start = std::time::Instant::now();
+    let cpu = controls.render(&source, w, h, 0.35, Output::Image, None);
+    let cpu_time = start.elapsed();
+    assert_ne!(cpu, source);
+
+    let mut pipe = GpuPipe::new().expect("offscreen GPU");
+    let eval = |pipe: &mut GpuPipe| {
+        pipe.eval_sharpening(&source, w as u32, h as u32, controls, 0.35, Output::Image, None)
+            .unwrap()
+    };
+    eval(&mut pipe);
+    let start = std::time::Instant::now();
+    let gpu = eval(&mut pipe);
+    let gpu_time = start.elapsed();
+    let max = cpu.iter().zip(&gpu).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(gpu.iter().all(|value| value.is_finite()));
+    assert!(max <= 1.0e-5, "Develop default GPU max error {max:e}");
+
+    // Compare the CPU digest across separate runs with LX_THREADS=1 and 8.
+    let digest = cpu.iter().flat_map(|value| value.to_le_bytes())
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    println!(
+        "Develop default {w}x{h}: CPU {cpu_time:?}, GPU with transfers {gpu_time:?}, max {max:e}, CPU digest {digest:016x}"
+    );
+}
+
+#[test]
 fn endpoints_and_mask() {
     let (w, h) = (103, 69);
     let mut source = scene(w, h);
