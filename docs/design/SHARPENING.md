@@ -1,35 +1,41 @@
 # Sharpening
 
-The stage takes a nonempty, row-major RGBA-layout Lab image with finite samples. `L*` uses the 0–100 scale, with headroom allowed on the colour output. The stage preserves `a*`, `b*` and the fourth lane. `scale` is the positive ratio of processing pixels to full-resolution pixels. A cropped view can render the full stage and crop its output to show the same pixels as a 100% Loupe.
+The stage takes a nonempty, row-major RGBA-layout Lab image with finite samples. `L*` uses the 0-100 scale. The colour output retains headroom, `a*`, `b*` and the fourth lane. Processing scale is the ratio of processing pixels to full-resolution pixels. A 100% Loupe can crop the full stage output to show the same pixels as the corresponding full render.
 
 ## Controls
 
-- **Amount** spans 0–150 and defaults to 0. Let `a = Amount / 100`. An Amount of 0 returns the input bits for the colour output, for every other control setting.
-- **Radius** spans 0.5–3.0 full-resolution pixels and defaults to 1.0. Darktable receives this radius directly. Its support follows `min(12, ceil(2.5 × Radius × scale))` and its Gaussian standard deviation is `Radius × scale`. GreyCard receives the fixed radius `Radius × scale`, clamped to its native 0.4–2.0 pixel range, and chooses its native kernel support.
-- **Detail** spans 0–100 and defaults to 0. Let `d = Detail / 100`. The stage linearly interpolates the two luminance endpoints, with direct selection at 0 and 100 to preserve endpoint bits. The mix is continuous in Detail for fixed inputs, Radius and Amount. Fine-detail contrast can decrease when the selected capture radius gives a weaker response than USM at that spatial frequency. Radius calibration and perceived detail across real photos need a 100% Loupe evaluation.
-- **Masking** spans 0–100 and defaults to 0. Let `m = Masking / 100`. At zero the application weight is one throughout the image. Positive values raise the Scharr response required to keep sharpening.
+- **Amount** spans 0-150 and defaults to 0 for an opt-in edit. Write `a = Amount / 100`. Amount 0 is bitwise identity on the Lab colour output.
+- **Radius** spans 0.5-3.0 full-resolution pixels and defaults to 1.0. Darktable USM receives it directly. Its support is `min(12, ceil(2.5 * Radius * scale))` and its Gaussian standard deviation is `Radius * scale`. The Detail contribution uses a separate narrow PSF.
+- **Detail** spans 0-100 and defaults to 25. Write `d = Detail / 100`. It increases the contribution of the shortest supported luminance detail. Detail 0 selects the USM base.
+- **Masking** spans 0-100 and defaults to 55. Write `m = Masking / 100`. It controls where both contributions apply. A zero setting applies sharpening everywhere.
 
-Finite controls are clamped to these ranges. Nonfinite control values use the corresponding defaults.
+Finite controls are clamped. Nonfinite controls use the corresponding defaults. Amount 45 with the other controls at their defaults is a starting point from the four-photo review. The maximum Amount and Radius settings allow stronger changes on selected subjects.
 
-## Luminance endpoints
+## Luminance composition
 
-Let `L` be input `L*`.
+Let `L` be input `L*`. The base `U` is the darktable 5.6.2 USM with amount `a`, the user Radius, the processing scale and the shipped threshold of 0.5 Lab units. The native CPU port and GPU twin retain the support-width border and reduction order.
 
-1. `U` is the existing darktable 5.6.2 CPU USM `L*` with amount `a`, the supplied Radius and scale, and the shipped default threshold `0.5` in Lab units. It leaves its support-width border alone and retains the shipped kernel and reduction order.
-2. For capture sharpening, set `f = (L + 16) / 116`. Convert to `Y = f³` for `L > 8`, otherwise `Y = (f − 16/116) / 7.787`. Run GreyCard capture sharpening on neutral, linear Rec.2020 `(Y,Y,Y)` with the fixed radius above, ten Richardson–Lucy iterations, native block early stop, no guide, fixed contrast zero and an infinite clipping level. Capture uses the native pedestal, tile edges and per-block stopping rule. The stage has no sensor clipping metadata. Convert the resulting Rec.2020 RGB to `L*` using GreyCard's luminance weights and `l_star`, yielding `R`. The high endpoint `C` is `L + a × (R − L)`, selecting `R` directly for Amount 100.
-3. Select `U` at Detail 0, `C` at Detail 100, and `V = U + d × (C − U)` in between. Apply the edge mask as `L + M × (V − L)`, selecting `L` or `V` directly when the mask is zero or one. With Masking 0 and nonzero Amount, Detail 0 reproduces the USM luminance exactly. Detail 100 and Amount 100 select the capture result after the prescribed colour-space adaptation.
+The previous mix was `U + d * (C - U)`, where `C` was a standalone capture-sharpened endpoint. Its derivative was set by the difference between the branches. At Radius 1 the capture endpoint had less adjacent contrast on the one-pixel checkerboard than USM, so any mix reaching that endpoint had to reduce its contrast.
 
-## Edge mask and preview outputs
+The current Detail contribution uses the input high-pass `F = L - mean(left, right, top, bottom)` with clamped neighbours. Calculate it as the mean of four centre-minus-neighbour differences to give flat frames exactly zero. The deconvolution determines a bounded gain:
 
-For Masking above zero, the caller may supply a precomputed Scharr magnitude plane (clamped to 0–1 and registered to the Lab frame). Otherwise the stage runs the darktable-derived Scharr stencil on `sqrt(max(Y,0))`, with the stencil centre clamped to the interior. Frames with fewer than three samples in either dimension use zero gradient. The response is `clamp(hypot(gx,gy)/16, 0, 1)`.
+1. Set `f = (L + 16)/116`. Convert to `Y = f^3` above `L = 8`, otherwise use `Y = (f - 16/116)/7.787`. Apply the GreyCard neutral Rec.2020 luminance sum to `(Y,Y,Y)`, floor at zero and add the GreyCard pedestal to get `S`.
+2. Use GreyCard's separable Richardson-Lucy update on `S` with a full-weight blend. This stage configures two iterations, `sigma = clamp(0.55 * scale, 0.4, 0.59)` (three taps), 32 x 32 stop blocks and a five-pixel halo. Two iterations have a four-pixel dependency radius. The original floor can stop a block after iteration one. The independent GreyCard oracle path retains its original settings, tile sizing and RGB rescaling.
+3. With settled estimate `E`, compute `G = 0.25 + min(2 * abs(E/S - 1), 0.75)`. Use `V = U + (a * d) * F * G` and `Lout = L + M * (V - L)`, where `M` is the edge weight. Select `V` or `L` directly at mask weights one and zero.
 
-Use darktable's positive threshold remap `t = 0.005 × m²` and its detail sigmoid `1 / (1 + fast_exp(16 − 16 × response / max(t,1e−7)))`, then apply the sigma-two single-channel darktable blur already used by the X-Trans port. For continuity from Masking zero, fade from white toward that plane with weight `min(4 × m,1)`. The resulting application weight is `M`. The Lab fallback sees the stage-local image. Darktable normally builds its Scharr plane in demosaic coordinates and distorts it before use.
+For fixed Amount, Radius and Masking, the Detail slope is `a * M * F * G`. Its projection onto the input fine-detail band `F` is nonnegative at every pixel since `a * M * G * F^2 >= 0`. Bright and dark checkerboard pixels move apart, and a flat neighbourhood receives no Detail adjustment. The guarantee concerns this signed fine-detail band before output clipping, with ties permitted by floating-point precision. Its scale is independent of the wide USM Radius. With Masking 0, Detail 0 reproduces USM exactly. Positive Masking applies the same edge weighting to USM and Detail.
 
-Each Alt output is a Lab image at processing resolution with neutral chroma and the fourth input lane preserved. Preview luminance is expressed in Lab units.
+## Edge mask and previews
 
-- **Amount** displays the final sharpened `L*`, clamped to 0–100.
-- **Radius** displays `min(100, 4 × M × abs(U − L))`. The USM branch visualizes the spatial support selected by Radius, even at Detail 100.
-- **Detail** displays `min(100, 4 × abs(Lout − L))`, using the blended, masked result.
-- **Masking** displays `100 × M`.
+A caller may supply a registered Scharr magnitude plane, clamped to 0-1. Otherwise the stage evaluates the darktable-derived Scharr stencil on `sqrt(max(Y,0))`, clamping the centre to the interior. Frames narrower or shorter than three pixels use zero gradient. The response is `clamp(sqrt(gx^2 + gy^2)/16, 0, 1)`. The Lab fallback uses single-precision arithmetic and rounded GPU square roots.
 
-`lx_pipe::sharpening::Sharpening::render` evaluates the CPU stage. `GpuPipe::eval_sharpening` evaluates the same stage offscreen, with GPU iterative deconvolution and USM and host-side Lab conversions, mask and composition. Both take the preview selection explicitly. The stage can be evaluated on layer inputs and composited by the caller. Interactive slider wiring, layer scheduling and the Loupe consumer belong to the editor integration.
+For positive Masking use the darktable threshold remap `t = 0.005 * m^2`, the sigmoid `1 / (1 + fast_exp(16 - 16 * response / max(t,1e-7)))` and the sigma-two darktable blur port. Fade from white toward this weight by `min(4 * m,1)` to obtain `M`. The fallback sees the stage-local Lab image. Darktable normally generates its Scharr plane in demosaic coordinates and registers it to the stage.
+
+The Alt outputs are neutral Lab at processing resolution, with the fourth input lane preserved:
+
+- **Amount** displays `Lout` clamped to 0-100.
+- **Radius** displays `min(100, 4 * M * abs(U - L))`, using the USM support at every Detail setting.
+- **Detail** displays `min(100, 4 * abs(Lout - L))`.
+- **Masking** displays `100 * M`.
+
+`Sharpening::render` evaluates the CPU stage. `GpuPipe::set_sharpening` schedules it on resident Lab frames and at the native RAW graph's display-referred Lab boundary before final scaling. The latter encloses sharpening in GPU Rec.2020/Lab conversions. Input, mask, USM, deconvolution and composition stay in device buffers. Vulkan keeps the capture tile planes in workgroup memory. DX12 uses bounded batches of device storage-backed tile planes and explicit rounding for FXC. The Alt selection also produces a device buffer. `GpuPipe::eval_sharpening` provides an offscreen host upload and final readback around the same kernels and accepts a registered plane. The RAW graph uses the stage-local mask until it can supply a registered plane through the geometry path.

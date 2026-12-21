@@ -69,4 +69,38 @@ fn main() {
     }
     resident.sort_by(f64::total_cmp);
     println!("resident native USM GPU timestamp = {:.2} ms", resident[1]);
+
+    for (detail, masking) in [(0.0, 0.0), (50.0, 65.0), (100.0, 0.0)] {
+        let controls = Sharpening {
+            amount: 50.0,
+            radius: 2.0,
+            detail,
+            masking,
+        };
+        pipe.set_sharpening(Some(controls), 1.0, Output::Image)
+            .unwrap();
+        pipe.run().unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            pipe.set_sharpening(None, 1.0, Output::Image).unwrap();
+            pipe.set_sharpening(Some(controls), 1.0, Output::Image)
+                .unwrap();
+            let report = pipe.run().unwrap();
+            samples.push(
+                report
+                    .stage_gpu
+                    .iter()
+                    .find(|(stage, _)| *stage == Stage::Sharpen)
+                    .unwrap()
+                    .1
+                    .as_secs_f64()
+                    * 1000.0,
+            );
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "resident detail={detail:.0} masking={masking:.0} = {:.2} ms ({samples:?})",
+            samples[1]
+        );
+    }
 }

@@ -14,7 +14,7 @@ use lx_op_basecurve::{commit_params as base_commit, Params as BaseParamsIn, NORM
 use lx_op_colorbalancergb::{commit_params as cbr_commit, Params as CbrParamsIn, WorkProfile as CbrProfile};
 use lx_op_colorequal::{commit_params as ce_commit, Params as CeParamsIn, Profile as CeProfile, WORK_REC2020 as CE_2020};
 use lx_op_rgbcurve::{commit_curves, Params as RgbParamsIn, WorkProfile as RgbProfile};
-use lx_op_sharpen::{commit as sharpen_commit, Params as SharpParamsIn, MAXR};
+use lx_op_sharpen::{Params as SharpParamsIn, MAXR};
 
 const SHARP_WGSL: &str = include_str!("../sharpen.wgsl");
 const CBR_WGSL: &str = include_str!("../colorbalance.wgsl");
@@ -30,7 +30,7 @@ const DIMS: usize = 40;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SharpGpu {
+pub(super) struct SharpGpu {
     amount: f32,
     threshold: f32,
     width: u32,
@@ -242,8 +242,8 @@ pub(super) struct Twins {
     /// miss the sigmoid gate on the f32 transcendentals. Those frames use `agx`.
     pub(super) agx_precise: bool,
     pub(super) agx_params: wgpu::Buffer,
-    sharp_v: StagePipe,
-    sharp_h: StagePipe,
+    pub(super) sharp_v: StagePipe,
+    pub(super) sharp_h: StagePipe,
     sharp_params: wgpu::Buffer,
     sharp_kernel: wgpu::Buffer,
     ce: CePipes,
@@ -400,14 +400,7 @@ impl Twins {
     }
 
     fn upload_sharpen(&self, queue: &wgpu::Queue, width: u32, height: u32, stride: u32) {
-        let mut sharp = self.sharp;
-        sharp.width = width;
-        sharp.height = height;
-        sharp.stride = stride;
-        sharp.end_bulk = width & !3;
-        if self.sharp.copy_all == 0 && (width < 2 * sharp.rad + 1 || height < 2 * sharp.rad + 1) {
-            sharp.copy_all = 1;
-        }
+        let sharp = self.sharp.for_extent([width, height, stride]);
         queue.write_buffer(&self.sharp_params, 0, bytemuck::bytes_of(&sharp));
         queue.write_buffer(&self.sharp_kernel, 0, bytemuck::cast_slice(&self.kernel));
     }
@@ -448,33 +441,7 @@ impl Twins {
     }
 
     fn store_sharpen(&mut self, params: &SharpParamsIn, roi: f32, iscale: f32) {
-        let _ = sharpen_commit;
-        let scaled = ((2.5 * params.radius) * roi) / iscale;
-        let rad = if scaled.is_nan() || scaled <= 0.0 { 0 } else { (scaled.ceil() as u32).min(MAXR as u32) };
-        let copy_all = u32::from(rad == 0);
-        let sigma_radius = scaled;
-        let r64 = sigma_radius as f64;
-        let sigma2 = ((r64 * r64) * (1.0 / 6.25)) as f32;
-        let mut kernel = [0.0f32; 25];
-        if rad > 0 && sigma2 > 0.0 {
-            let built = gaussian_kernel(rad as usize, sigma2);
-            kernel[..built.len()].copy_from_slice(&built);
-        }
-        self.kernel = kernel;
-        self.sharp = SharpGpu {
-            amount: params.amount,
-            threshold: params.threshold,
-            width: 0,
-            height: 0,
-            stride: 0,
-            rad,
-            wd: rad * 2 + 1,
-            end_bulk: 0,
-            copy_all,
-            pad0: 0,
-            pad1: 0,
-            pad2: 0,
-        };
+        (self.sharp, self.kernel) = sharpen_gpu_params(params, roi, iscale);
         self.keys[0] = mix(&[params.radius.to_bits(), params.amount.to_bits(), params.threshold.to_bits(), roi.to_bits(), iscale.to_bits()]);
     }
 
@@ -661,4 +628,47 @@ pub(super) fn default_ce() -> CeParamsIn {
         brightness: [1.0; 8],
         hue_shift: 0.0,
     }
+}
+
+impl SharpGpu {
+    pub(super) fn for_extent(self, [width, height, stride]: [u32; 3]) -> Self {
+        let mut sharp = self;
+        sharp.width = width;
+        sharp.height = height;
+        sharp.stride = stride;
+        sharp.end_bulk = width & !3;
+        if self.copy_all == 0 && (width < 2 * sharp.rad + 1 || height < 2 * sharp.rad + 1) {
+            sharp.copy_all = 1;
+        }
+        sharp
+    }
+}
+
+pub(super) fn sharpen_gpu_params(params: &SharpParamsIn, roi: f32, iscale: f32) -> (SharpGpu, [f32; 25]) {
+    let scaled = ((2.5 * params.radius) * roi) / iscale;
+    let rad = if scaled.is_nan() || scaled <= 0.0 { 0 } else { (scaled.ceil() as u32).min(MAXR as u32) };
+    let copy_all = u32::from(rad == 0);
+    let sigma_radius = scaled;
+    let r64 = sigma_radius as f64;
+    let sigma2 = ((r64 * r64) * (1.0 / 6.25)) as f32;
+    let mut kernel = [0.0f32; 25];
+    if rad > 0 && sigma2 > 0.0 {
+        let built = gaussian_kernel(rad as usize, sigma2);
+        kernel[..built.len()].copy_from_slice(&built);
+    }
+    let params = SharpGpu {
+        amount: params.amount,
+        threshold: params.threshold,
+        width: 0,
+        height: 0,
+        stride: 0,
+        rad,
+        wd: rad * 2 + 1,
+        end_bulk: 0,
+        copy_all,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    (params, kernel)
 }

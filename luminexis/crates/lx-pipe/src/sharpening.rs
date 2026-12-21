@@ -15,8 +15,8 @@ impl Default for Sharpening {
         Self {
             amount: 0.0,
             radius: 1.0,
-            detail: 0.0,
-            masking: 0.0,
+            detail: 25.0,
+            masking: 55.0,
         }
     }
 }
@@ -49,20 +49,24 @@ impl Sharpening {
                 default
             }
         }
-        let radius = bounded(self.radius, 0.5, 3.0, 1.0);
+        let defaults = Self::default();
+        let radius = bounded(self.radius, 0.5, 3.0, defaults.radius);
         Committed {
             usm: lx_op_sharpen::Params {
                 radius,
-                amount: bounded(self.amount, 0.0, 150.0, 0.0) / 100.0,
+                amount: bounded(self.amount, 0.0, 150.0, defaults.amount) / 100.0,
                 threshold: lx_op_sharpen::Params::default().threshold,
             },
             capture: capture::SharpenOptions {
-                radius: capture::Radius::Fixed(radius * scale),
+                // A narrow PSF isolates the finest available detail. With
+                // three taps, two RL iterations fit inside the five-pixel halo.
+                radius: capture::Radius::Fixed((0.55 * scale).clamp(0.4, 0.59)),
+                iterations: 2,
                 contrast: capture::Threshold::Fixed(0.0),
                 ..Default::default()
             },
-            detail: bounded(self.detail, 0.0, 100.0, 0.0) / 100.0,
-            masking: bounded(self.masking, 0.0, 100.0, 0.0) / 100.0,
+            detail: bounded(self.detail, 0.0, 100.0, defaults.detail) / 100.0,
+            masking: bounded(self.masking, 0.0, 100.0, defaults.masking) / 100.0,
         }
     }
 
@@ -104,23 +108,29 @@ impl Sharpening {
         if output == Output::Image && p.detail == 0.0 && p.masking == 0.0 {
             return usm.expect("nonzero Amount requests unsharp mask");
         }
-        let rl = p.needs_capture(output).then(|| {
-            let mut image = capture::WorkingImage {
+        let capture = p.needs_capture(output).then(|| {
+            let start: Vec<_> = lab
+                .chunks_exact(4)
+                .map(|px| capture_input(px[0], p.capture.pedestal()))
+                .collect();
+            let end = capture::deconvolve_full_blend(
+                &start,
                 width,
                 height,
-                data: lab
-                    .chunks_exact(4)
-                    .flat_map(|px| [linear_luminance(px[0]); 3])
-                    .collect(),
-            };
-            capture::sharpen(&mut image, &p.capture, None, f32::INFINITY);
-            image
-                .data
-                .chunks_exact(3)
-                .map(|px| capture::l_star(rec2020_luminance(px)))
-                .collect::<Vec<_>>()
+                &p.capture.kernel(None),
+                &p.capture,
+            );
+            (start, end)
         });
-        p.compose(lab, output, usm.as_deref(), rl.as_deref(), mask.as_deref())
+        p.compose(
+            lab,
+            width,
+            height,
+            output,
+            usm.as_deref(),
+            capture.as_ref(),
+            mask.as_deref(),
+        )
     }
 }
 
@@ -139,23 +149,24 @@ pub(crate) fn validate(lab: &[f32], w: usize, h: usize, scale: f32, scharr: Opti
     );
 }
 
-pub(crate) fn linear_luminance(lstar: f32) -> f32 {
-    let f = (lstar + 16.0) / 116.0;
+fn linear_luminance(lstar: f32) -> f32 {
+    let f = (lstar + 16.0) * (1.0 / 116.0);
     if lstar > 8.0 {
         (f * f) * f
     } else {
-        (f - 16.0 / 116.0) / 7.787
+        (f - 16.0 / 116.0) * (1.0 / 7.787)
     }
 }
 
-pub(crate) fn rec2020_luminance(p: &[f32]) -> f32 {
-    capture::LUMA[0] * p[0] + capture::LUMA[1] * p[1] + capture::LUMA[2] * p[2]
+fn capture_input(lstar: f32, pedestal: f32) -> f32 {
+    let y = linear_luminance(lstar);
+    let [r, g, b] = capture::LUMA;
+    (r * y + g * y + b * y).max(0.0) + pedestal
 }
 
 impl Committed {
     pub(crate) fn needs_usm(self, output: Output) -> bool {
-        self.usm.amount != 0.0
-            && (output == Output::Radius || (output != Output::Masking && self.detail != 1.0))
+        self.usm.amount != 0.0 && output != Output::Masking
     }
 
     pub(crate) fn needs_capture(self, output: Output) -> bool {
@@ -182,12 +193,11 @@ impl Committed {
                 &local
             }
         };
-        let threshold = 0.005 * (self.masking * self.masking);
-        let inverse = (16.0f64 / f64::from(threshold).max(1e-7)) as f32;
+        let inverse = self.mask_inverse();
         let response: Vec<_> = gradient
             .iter()
             .map(|&g| {
-                let exponent = 16.0 - inverse * g;
+                let exponent = 16.0 - inverse * g.clamp(0.0, 1.0);
                 let bits =
                     (0x3f800000 as f32 + exponent * ((0x402df854 - 0x3f800000) as f32)) as i32;
                 1.0 / (1.0 + f32::from_bits(bits.max(0) as u32))
@@ -201,12 +211,19 @@ impl Committed {
         Some(mask)
     }
 
-    pub(crate) fn compose(
+    pub(crate) fn mask_inverse(self) -> f32 {
+        let threshold = 0.005 * (self.masking * self.masking);
+        (16.0f64 / f64::from(threshold).max(1e-7)) as f32
+    }
+
+    fn compose(
         self,
         lab: &[f32],
+        width: usize,
+        height: usize,
         output: Output,
         usm: Option<&[f32]>,
-        rl: Option<&[f32]>,
+        capture: Option<&(Vec<f32>, Vec<f32>)>,
         mask: Option<&[f32]>,
     ) -> Vec<f32> {
         let mut result = lab.to_vec();
@@ -214,21 +231,16 @@ impl Committed {
             let original = pixel[0];
             let unsharp = usm.map_or(original, |u| u[4 * i]);
             let m = mask.map_or(1.0, |m| m[i]);
-            let sharpened = match rl {
-                None => unsharp,
-                Some(rl) => {
-                    let capture = if self.usm.amount == 1.0 {
-                        rl[i]
-                    } else {
-                        original + self.usm.amount * (rl[i] - original)
-                    };
-                    if self.detail == 1.0 {
-                        capture
-                    } else {
-                        unsharp + self.detail * (capture - unsharp)
-                    }
-                }
-            };
+            let sharpened = capture.map_or(unsharp, |(start, end)| {
+                let (x, y) = (i % width, i / width);
+                let at = |x, y| lab[4 * (y * width + x)];
+                let fine = ((original - at(x.saturating_sub(1), y))
+                    + (original - at((x + 1).min(width - 1), y)))
+                    + ((original - at(x, y.saturating_sub(1)))
+                        + (original - at(x, (y + 1).min(height - 1))));
+                let gain = 0.25 + (2.0 * (end[i] / start[i] - 1.0).abs()).min(0.75);
+                unsharp + (self.detail * self.usm.amount) * ((0.25 * fine) * gain)
+            });
             let masked = if m == 1.0 || sharpened.to_bits() == original.to_bits() {
                 sharpened
             } else if m == 0.0 {
@@ -273,8 +285,7 @@ fn scharr_luminance(lab: &[f32], w: usize, h: usize) -> Vec<f32> {
                 + (162.0 / 255.0) * (luma[i - 1] - luma[i + 1]);
             let gy = (47.0 / 255.0) * ((nw + ne) - (sw + se))
                 + (162.0 / 255.0) * (luma[i - w] - luma[i + w]);
-            *value =
-                (((f64::from(gx).powi(2) + f64::from(gy).powi(2)).sqrt() as f32) / 16.0).min(1.0);
+            *value = ((gx * gx + gy * gy).sqrt() * (1.0 / 16.0)).min(1.0);
         }
     }
     gradient

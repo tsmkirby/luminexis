@@ -18,7 +18,7 @@ A module is at parity when it meets all four of these:
 
 | Module | Exact on the CPU | GPU version | Speed vs darktable's best |
 |---|---|---|---|
-| Four-control sharpening | USM and GreyCard capture verified bit for bit on their respective fixtures | Both kernels and four previews through the offscreen evaluator. Lab conversion, mask and composition run on CPU. | See [P4-95](tasks/P4-95-result.md) for full-frame measurements and remaining integration. |
+| Four-control sharpening | Exact darktable USM base with a monotonic capture-driven fine-detail contribution | Mask, USM, deconvolution, composition and four Alt outputs run on the resident GPU. The native RAW graph converts at its Lab boundary. | See [P4-95](tasks/P4-95-result.md) for timings, corpus review and remaining integration. |
 | exposure, sharpen, sigmoid | bit-exact | âœ” | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
 | rawprepare, temperature | bit-exact | âœ” bit-exact | 0.58 / 0.34 vs 4 / 3 |
 | colorin (matrix and ICC paths) | bit-exact | âœ” matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |

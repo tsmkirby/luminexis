@@ -261,7 +261,8 @@ pub struct GpuPipe {
     exposure: ExposureData,
     sigmoid: SigmoidData,
     twins: stages::Twins,
-    capture_sharpen: std::sync::OnceLock<StagePipe>,
+    capture_sharpen: capture_sharpen::Pipelines,
+    sharpening: Option<capture_sharpen::Settings>,
     filmic: Option<filmic::FilmicStage>,
     filmic_pipelines: [Option<StagePipe>; 2],
     filmic_recon: Option<filmic_recon::ReconPipes>,
@@ -406,7 +407,8 @@ impl GpuPipe {
             exposure,
             sigmoid,
             twins,
-            capture_sharpen: std::sync::OnceLock::new(),
+            capture_sharpen: Default::default(),
+            sharpening: None,
             filmic: None,
             filmic_pipelines: [None,None],
             filmic_recon: None,
@@ -618,7 +620,7 @@ impl GpuPipe {
                 head.insert(0, Stage::Sharpen);
             }
             self.alloc_sharpen_dst()?;
-            if self.twins.live[stages::LIVE_SHARP] {
+            if self.twins.live[stages::LIVE_SHARP] && self.sharpening.is_none() {
                 self.alloc_sharpen_temp()?;
             }
             let (part, gpu) = self.submit(&head, &stages)?;
@@ -633,7 +635,7 @@ impl GpuPipe {
             // guided-filter scratch or run colorequal's defaults over a
             // working image that already includes that module.
             if self.twins.live[stages::LIVE_CE] {
-                if !self.native_running { self.park_source(); }
+                if !self.native_running && self.sharpening.is_none() { self.park_source(); }
                 self.alloc_ce()?;
                 let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
                 wall += part;
@@ -1176,7 +1178,14 @@ impl GpuPipe {
             return;
         }
         if stage == Stage::Sharpen {
-            if self.twins.live[stages::LIVE_SHARP] {
+            if let Some(settings) = self.sharpening.filter(|_| !self.native_running) {
+                let src = self.pre_sharpen_source();
+                let dst = self.images.as_ref().expect("frame").sharpen.as_ref().expect("sharpen output");
+                let frame = capture_sharpen::Frame {
+                    src: &src, dst, extent: [self.width, self.height, self.stride], scharr: None,
+                };
+                self.encode_sharpening(encoder, settings, frame, begin, end);
+            } else if self.twins.live[stages::LIVE_SHARP] && self.sharpening.is_none() {
                 self.encode_sharpen(encoder, begin, end);
             } else {
                 let src = self.pre_sharpen_source();
