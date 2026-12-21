@@ -81,6 +81,10 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   isolation pass (per-test data folders, timeouts scaled to load) is worth doing before a release build.
 - `lx-app` `gpu_suffix_at_fit_on_rotated_bridge_working_buffer` failed once (0.6 s, in its isolated child) while the WP5
   agent ran heavy GPU work; it passed alone twice and in a full rerun. Likely GPU contention.
+- **Read-only originals (2026-12-21):** `masks_native_controls::drawn_layer_adjustments_render_and_reopen` fails on main with
+  Access denied when the source RAW carries the read-only attribute (92 corpus files now do). Some load path needs write
+  access to the photo, which violates the read-only rule. Assigned to P7-05 part 11 (root cause + regression test for every
+  load path). It is not caused by the native-pipeline merge, which was held back for its own review.
 - A real race was found and fixed (P6-14): a thumbnail write could make rating Undo revert the wrong change.
 
 ## Owner decisions (2026-12-21, evening)
