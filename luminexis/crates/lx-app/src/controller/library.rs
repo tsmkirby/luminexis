@@ -635,6 +635,9 @@ impl LibraryController {
             View::Grid => 3,
         });
         state.set_filter(self.model.filter as i32);
+        state.set_can_undo(self.model.culler.can_undo());
+        state.set_can_redo(self.model.culler.can_redo());
+        state.set_can_undo_removal(!self.removal_undo.is_empty());
         state.set_selection_count(
             self.model
                 .selection

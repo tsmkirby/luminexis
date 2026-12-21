@@ -15,7 +15,8 @@ fn settle(h: &mut Headless) -> u64 {
     h.wait(TIMEOUT, |h| h.ctrl.settled()).unwrap();
     assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Bridge);
     assert_eq!(h.ctrl.last_frame_info().prefix_uploads, 0);
-    assert_eq!(h.ctrl.last_frame_px(), (1217, 814));
+    // The in-window menu bar uses 32 px of the vertical space available to Fit.
+    assert_eq!(h.ctrl.last_frame_px(), (1169, 782));
     assert_eq!(h.ctrl.last_frame_px(), (h.ui.get_photo_w().round() as u32, h.ui.get_photo_h().round() as u32));
     h.ctrl.last_hash()
 }

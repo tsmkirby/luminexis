@@ -10,7 +10,7 @@ use lx_semantic::mixer::{
     self, Band, MixerChannel, MixerId, band_weights, edit_weights, sample_ucs,
 };
 use sha2::{Digest, Sha256};
-use slint::platform::Key;
+use slint::{ComponentHandle, platform::Key};
 use std::path::Path;
 use std::time::Duration;
 
@@ -448,6 +448,8 @@ fn colour_touch_uses_the_full_fit_preview() {
         h.pointer_up(x + dx, y);
         if fine {
             h.key_special(Key::Alt, false);
+            h.repaint();
+            assert_eq!(h.ui.global::<lx_app::MenuState>().get_open_index(), -1);
         }
         if let Some(k) = key {
             h.key_special(k, false);
@@ -582,10 +584,14 @@ fn colour_touch_uses_the_full_fit_preview() {
     assert_eq!(h.ctrl.state(), still);
     assert_eq!(h.ctrl.history_len(), entries);
 
-    // A bare Alt press must not change mode or the edit.
+    // Alt during a photo click must preserve the mode and editing state.
     assert_eq!(h.ui.get_photo_mode(), 0);
     h.key_special(Key::Alt, true);
+    press(&h, x, y);
+    h.pointer_up(x, y);
     h.key_special(Key::Alt, false);
+    h.repaint();
+    assert_eq!(h.ui.global::<lx_app::MenuState>().get_open_index(), -1);
     assert_eq!(h.ui.get_photo_mode(), 0);
     assert_eq!(h.ctrl.state(), still);
 
@@ -680,6 +686,15 @@ fn colour_touch_uses_the_full_fit_preview() {
     h.render();
     assert!(h.ui.get_mixer_open());
     write_png(&shots.join("p4-08-mixer.png"), &h.render()).unwrap();
+
+    // A bare Alt tap still leaves the photo mode and the edit intact.
+    let mode = h.ui.get_photo_mode();
+    let edit = h.ctrl.state();
+    special(&h, Key::Alt);
+    h.repaint();
+    assert_eq!(h.ui.global::<lx_app::MenuState>().get_open_index(), 0);
+    assert_eq!(h.ui.get_photo_mode(), mode);
+    assert_eq!(h.ctrl.state(), edit);
 
     drop(h);
     assert_eq!(sha(&raw), original, "source RAW changed");

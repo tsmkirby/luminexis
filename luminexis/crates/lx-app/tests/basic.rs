@@ -298,7 +298,8 @@ fn basic_controls_bound_through_semantic_layer() {
     ] {
         set(&mut h, id, v);
     }
-    assert_eq!(h.ctrl.last_frame_px(), (1217, 814));
+    // The in-window menu bar uses 32 px of the vertical space available to Fit.
+    assert_eq!(h.ctrl.last_frame_px(), (1169, 782));
     h.ui.invoke_focus_keys();
     h.ui.set_preset_open(false); // the "balance" command above opened the list
     let basic = h.render();

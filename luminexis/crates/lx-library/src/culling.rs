@@ -130,6 +130,14 @@ pub struct Culler {
     last_changed: Vec<PhotoId>,
 }
 impl Culler {
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Photo whose persisted decision changed in the most recent command.
     pub fn last_changed(&self) -> Option<PhotoId> {
         self.last_changed.first().copied()

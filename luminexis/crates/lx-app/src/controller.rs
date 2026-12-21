@@ -4,6 +4,7 @@
 mod harmony;
 mod export;
 mod loupe;
+mod menu;
 pub(crate) mod library;
 mod photo_controls;
 mod rendering;
@@ -386,6 +387,7 @@ impl Controller {
         self.wire_shell(ui);
         self.wire_harmony(ui);
         self.wire_library(ui);
+        self.wire_menu(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
@@ -624,6 +626,15 @@ impl Controller {
 
     /// Command bar: parse with lx-semantic and apply; unknown text focuses the best-matching control.
     pub fn run_command(&self, text: &str) -> CmdOutcome {
+        if let Some(outcome) = self.run_menu_command(text) {
+            return outcome;
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            if ui.get_library_mode() || ui.get_export_mode() {
+                ui.set_cmd_status(format!("No menu command matches \"{}\"", text.trim()).into());
+                return CmdOutcome::NoMatch;
+            }
+        }
         let out = if !self.is_loaded() {
             CmdOutcome::NoMatch
         } else if let Some(target) = RenderingTarget::find(text) {
@@ -754,7 +765,11 @@ impl Controller {
     }
 
     fn preview_command(&self, text: &str) {
-        let status = if let Some(target) = RenderingTarget::find(text) {
+        let status = if let Some(status) = self.menu_command_preview(text) {
+            status
+        } else if self.ui.upgrade().is_some_and(|ui| ui.get_library_mode() || ui.get_export_mode()) {
+            "Type a menu command, such as Settings".into()
+        } else if let Some(target) = RenderingTarget::find(text) {
             target.description().into()
         } else { match parse_command(text) {
             Command::Set { control, value } => {
@@ -859,6 +874,11 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let inner = self.inner.borrow();
+            ui.set_edit_can_undo(inner.history.as_ref().is_some_and(History::can_undo));
+            ui.set_edit_can_redo(inner.history.as_ref().is_some_and(History::can_redo));
+        }
         let st = self.inner.borrow().state.clone();
         let mut changed = 0;
         for (i, id) in ALL.iter().enumerate() {

@@ -5,6 +5,7 @@
 //! can be set once per process.
 
 use lx_app::headless::Headless;
+use slint::ComponentHandle;
 use std::time::Duration;
 
 const T: Duration = Duration::from_secs(120);
@@ -43,6 +44,8 @@ fn slider_pointer_and_keyboard() {
     h.pointer_move(cx + 20.0, cy);
     h.pointer_up(cx + 20.0, cy);
     h.key_special(slint::platform::Key::Alt, false);
+    h.repaint();
+    assert_eq!(h.ui.global::<lx_app::MenuState>().get_open_index(), -1);
     settle(&mut h);
     let v2 = h.ctrl.current_exposure().unwrap();
     near(v2 - v1, 2.0 * per_px, 0.005, "Alt+drag fine step");
@@ -91,6 +94,18 @@ fn slider_pointer_and_keyboard() {
     }
     settle(&mut h);
     near(h.ctrl.current_exposure().unwrap(), d, 1e-6, "double-click reset");
+
+    // Starting Alt during an existing drag must also leave the menu closed.
+    let start_x = cx + 24.0;
+    h.pointer_down(start_x, cy);
+    h.key_special(slint::platform::Key::Alt, true);
+    h.pointer_move(start_x + 20.0, cy);
+    h.pointer_up(start_x + 20.0, cy);
+    h.key_special(slint::platform::Key::Alt, false);
+    h.repaint();
+    assert_eq!(h.ui.global::<lx_app::MenuState>().get_open_index(), -1);
+    settle(&mut h);
+    near(h.ctrl.current_exposure().unwrap(), d + 2.0 * per_px, 0.005, "Alt pressed during drag");
 }
 
 mod common;
