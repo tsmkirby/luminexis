@@ -2,7 +2,7 @@
 // jlossls.h. Lossless JPEG modifications copyright (C) 1999 Ken Murchison.
 // See LICENSE.md and README.ijg.
 
-use super::{Frame, Scan, Tables};
+use super::{huffman_table, Frame, Scan, Tables};
 use crate::huffman::{Bits, Table};
 use crate::marker::Input;
 use crate::upsample::Plane;
@@ -56,7 +56,12 @@ impl Lossless {
             || scan.high != 0
             || scan.low >= precision
         {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InvalidScanProgression {
+                start: scan.start as u8,
+                end: scan.end as u8,
+                high: scan.high,
+                low: scan.low,
+            }));
         }
         let interleaved = scan.components.len() > 1;
         let (columns, rows) = if interleaved {
@@ -69,7 +74,10 @@ impl Lossless {
             (plane.blocks_wide, plane.blocks_high)
         };
         if !restart_interval.is_multiple_of(columns) {
-            return Err(input.error(ErrorKind::BadRestart));
+            return Err(input.error(ErrorKind::InvalidRestartInterval {
+                interval: restart_interval as u16,
+                mcus_per_row: columns,
+            }));
         }
         let mut components = Vec::with_capacity(scan.components.len());
         let mut mcu_samples = 0;
@@ -78,9 +86,7 @@ impl Lossless {
             if self.point_transforms[index].replace(scan.low).is_some() {
                 return Err(input.error(ErrorKind::InvalidScan));
             }
-            let table = dc[component.dc]
-                .as_ref()
-                .ok_or_else(|| input.error(ErrorKind::MissingTable))?;
+            let table = huffman_table(input, dc, component.dc)?;
             let plane = &frame.image.components[index];
             let (h, v) = if interleaved {
                 (
@@ -94,7 +100,7 @@ impl Lossless {
             components.push((index, h, v, table));
         }
         if mcu_samples > 10 {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InterleavedMcuTooLarge));
         }
 
         let restart_rows = restart_interval / columns;

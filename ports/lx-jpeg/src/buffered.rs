@@ -1,7 +1,8 @@
 use crate::decoder::DecodeState;
 use crate::marker::Input;
 use crate::{
-    pixels, CoefficientImage, DecodeOptions, Error, ErrorKind, PixelImage, Result, Warning,
+    pixels, CoefficientImage, DecodeOptions, Error, ErrorKind, PixelImage, Result, ScanlineDecoder,
+    Warning,
 };
 
 /// A buffered decoder over a complete input slice. The caller advances by
@@ -62,18 +63,58 @@ impl<'a> BufferedDecoder<'a> {
         if let Some(error) = self.failed {
             return Err(error);
         }
-        let image = self.state.current_image().ok_or(Error {
-            kind: ErrorKind::NoOutputScan,
-            offset: self.input.offset,
-        })?;
-        if let Some(planes) = self.state.lossless_planes() {
-            pixels::render_lossless(image, planes, options)
-        } else {
-            pixels::render_dct(image, options, None, self.state.smoothing())
+        render(&self.state, options, self.input.cursor.offset)
+    }
+
+    /// Opens a scanline reader for the currently completed scan. The reader
+    /// owns its raster and can be read while decoding advances to later scans.
+    pub fn start_scanlines(&self, options: DecodeOptions) -> Result<ScanlineDecoder> {
+        if let Some(error) = self.failed {
+            return Err(error);
         }
+        scanlines(
+            &self.state,
+            options,
+            self.input.cursor.offset,
+            self.warnings(),
+        )
     }
 
     pub fn warnings(&self) -> &[Warning] {
-        &self.input.warnings
+        &self.input.cursor.warnings
     }
+}
+
+pub(crate) fn render(
+    state: &DecodeState,
+    options: DecodeOptions,
+    offset: usize,
+) -> Result<PixelImage> {
+    let image = current_image(state, offset)?;
+    if let Some(planes) = state.lossless_planes() {
+        pixels::render_lossless(image, planes, options)
+    } else {
+        pixels::render_dct(image, options, None, state.smoothing())
+    }
+}
+
+pub(crate) fn scanlines(
+    state: &DecodeState,
+    options: DecodeOptions,
+    offset: usize,
+    warnings: &[Warning],
+) -> Result<ScanlineDecoder> {
+    let image = current_image(state, offset)?;
+    if let Some(planes) = state.lossless_planes() {
+        ScanlineDecoder::from_lossless(image, planes, options, warnings.to_vec())
+    } else {
+        ScanlineDecoder::from_dct(image, options, None, state.smoothing(), warnings.to_vec())
+    }
+}
+
+fn current_image(state: &DecodeState, offset: usize) -> Result<&CoefficientImage> {
+    state.current_image().ok_or(Error {
+        kind: ErrorKind::NoOutputScan,
+        offset,
+    })
 }

@@ -14,6 +14,7 @@ mod marker;
 mod pixels;
 mod quantize;
 mod scanlines;
+mod streaming;
 mod upsample;
 
 use std::{error::Error as StdError, fmt};
@@ -21,6 +22,7 @@ use std::{error::Error as StdError, fmt};
 pub use buffered::BufferedDecoder;
 pub use pixels::{decode_raw, RawComponent, RawImage};
 pub use scanlines::{HorizontalCrop, ScanlineDecoder};
+pub use streaming::{ScanStatus, StreamingDecoder};
 
 pub type Block = [i16; 64];
 pub type QuantizationTable = [u16; 64];
@@ -29,21 +31,75 @@ pub type QuantizationTable = [u16; 64];
 #[non_exhaustive]
 pub enum ErrorKind {
     EmptyInput,
+    InputClosed,
     MissingSoi,
     Truncated,
     InvalidMarker,
-    UnknownMarker { marker: u8 },
+    DuplicateSoi,
+    DuplicateSof,
+    MissingSof,
+    MissingSos,
+    NoImage,
+    UnexpectedAdditionalScan,
+    UnsupportedSof {
+        marker: u8,
+    },
+    EmptyImage,
+    ImageTooBig {
+        maximum: u16,
+    },
+    TooManyComponents {
+        count: u8,
+        maximum: u8,
+    },
+    InvalidSamplingFactors,
+    InterleavedMcuTooLarge,
+    UnsupportedDataPrecision {
+        precision: u8,
+    },
+    InvalidQuantizationTableIndex {
+        index: u8,
+    },
+    InvalidArithmeticTableIndex {
+        index: u8,
+    },
+    InvalidArithmeticConditioning {
+        value: u8,
+    },
+    MissingQuantizationTable {
+        index: u8,
+    },
+    MissingHuffmanTable {
+        index: u8,
+    },
+    InvalidScanProgression {
+        start: u8,
+        end: u8,
+        high: u8,
+        low: u8,
+    },
+    UnknownMarker {
+        marker: u8,
+    },
     InvalidFrame,
     InvalidScan,
-    InvalidComponentId { id: u8 },
+    InvalidComponentId {
+        id: u8,
+    },
     NoOutputScan,
     InvalidTable,
     InvalidHuffmanTable,
-    InvalidHuffmanTableIndex { index: u8 },
+    InvalidHuffmanTableIndex {
+        index: u8,
+    },
     MissingTable,
     InvalidHuffmanCode,
     InvalidArithmeticCode,
     BadRestart,
+    InvalidRestartInterval {
+        interval: u16,
+        mcus_per_row: usize,
+    },
     UnsupportedProcess,
     UnsupportedColorConversion,
     UnsupportedSampling,
@@ -53,10 +109,58 @@ pub enum ErrorKind {
     UnsupportedQuantization,
     InvalidColormap,
     TooManyQuantizationComponents,
-    TooFewQuantizationColors { minimum: u16 },
-    TooManyQuantizationColors { maximum: u16 },
+    TooFewQuantizationColors {
+        minimum: u16,
+    },
+    TooManyQuantizationColors {
+        maximum: u16,
+    },
     UnsupportedPrecision,
     ResourceLimit,
+}
+
+impl ErrorKind {
+    /// Returns the libjpeg-turbo 3.2.1 JPEG 8 ABI message code for diagnostics
+    /// with a specific reference equivalent.
+    pub fn jpeg_code(self) -> Option<u16> {
+        Some(match self {
+            Self::InvalidComponentId { .. } => 4,
+            Self::InvalidHuffmanTable => 9,
+            Self::InvalidMarker => 12,
+            Self::InterleavedMcuTooLarge => 14,
+            Self::UnsupportedDataPrecision { .. } => 16,
+            Self::InvalidScanProgression { .. } => 17,
+            Self::InvalidSamplingFactors => 19,
+            Self::TooManyComponents { .. } => 27,
+            Self::UnsupportedColorConversion => 28,
+            Self::InvalidArithmeticTableIndex { .. } => 29,
+            Self::InvalidArithmeticConditioning { .. } => 30,
+            Self::InvalidHuffmanTableIndex { .. } => 31,
+            Self::InvalidQuantizationTableIndex { .. } => 32,
+            Self::EmptyImage => 33,
+            Self::UnexpectedAdditionalScan => 36,
+            Self::UnsupportedSampling => 39,
+            Self::ImageTooBig { .. } => 42,
+            Self::EmptyInput => 43,
+            Self::UnsupportedScanlineOperation => 48,
+            Self::MissingHuffmanTable { .. } => 52,
+            Self::NoImage => 53,
+            Self::MissingQuantizationTable { .. } => 54,
+            Self::MissingSoi => 55,
+            Self::TooManyQuantizationComponents => 57,
+            Self::TooFewQuantizationColors { .. } => 58,
+            Self::TooManyQuantizationColors { .. } => 59,
+            Self::DuplicateSof => 60,
+            Self::MissingSos => 61,
+            Self::UnsupportedSof { .. } => 62,
+            Self::DuplicateSoi => 63,
+            Self::MissingSof => 64,
+            Self::UnknownMarker { .. } => 70,
+            Self::InvalidCrop => 72,
+            Self::BadRestart | Self::InvalidRestartInterval { .. } => 128,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +190,7 @@ pub enum WarningKind {
         coefficient: usize,
     },
     NonSequentialScan,
+    TooManyScanlines,
     UnknownAdobeTransform {
         transform: u8,
     },
@@ -102,6 +207,25 @@ pub enum WarningKind {
         count: usize,
         next_marker: u8,
     },
+}
+
+impl WarningKind {
+    /// Returns the libjpeg-turbo 3.2.1 JPEG 8 ABI message code.
+    pub fn jpeg_code(self) -> u16 {
+        match self {
+            Self::UnknownAdobeTransform { .. } => 116,
+            Self::InvalidArithmeticCode => 117,
+            Self::InvalidProgression { .. } => 118,
+            Self::ExtraneousBytes { .. } => 119,
+            Self::PrematureEntropyMarker => 120,
+            Self::InvalidHuffmanCode => 121,
+            Self::UnknownJfifRevision { .. } => 122,
+            Self::PrematureEndOfFile => 123,
+            Self::RestartResync { .. } => 124,
+            Self::NonSequentialScan => 125,
+            Self::TooManyScanlines => 126,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,5 +418,5 @@ fn decode_pixels(
                 pixels::render_lossless(&image, planes, options)
             }
         });
-    (result, input.warnings)
+    (result, input.cursor.warnings)
 }

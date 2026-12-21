@@ -35,12 +35,17 @@ impl Conditioning {
                 0 => {
                     let (low, high) = (entry[1] & 15, entry[1] >> 4);
                     if high < low {
-                        return Err(input.error(ErrorKind::InvalidTable));
+                        return Err(input
+                            .error(ErrorKind::InvalidArithmeticConditioning { value: entry[1] }));
                     }
                     self.dc[table] = (low, high);
                 }
                 1 => self.ac[table] = entry[1],
-                _ => return Err(input.error(ErrorKind::InvalidTable)),
+                _ => {
+                    return Err(
+                        input.error(ErrorKind::InvalidArithmeticTableIndex { index: entry[0] })
+                    )
+                }
             }
         }
         Ok(())
