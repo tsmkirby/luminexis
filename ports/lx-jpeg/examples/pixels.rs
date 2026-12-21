@@ -1,6 +1,7 @@
 use lx_jpeg::{
     decode_with_diagnostics, decode_with_palette, BufferedDecoder, ColorSpace, DctMethod,
-    DecodeOptions, DitherMode, HorizontalCrop, PixelImage, ScanlineDecoder,
+    DecodeOptions, DitherMode, HorizontalCrop, PixelImage, ScanStatus, ScanlineDecoder,
+    StreamingDecoder,
 };
 use std::env;
 use std::error::Error;
@@ -47,8 +48,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => (scaling, None),
     };
     let (scaling, scan) = match scaling {
-        [leading @ .., flag, number] if matches!(flag.as_str(), "scan" | "smooth") => {
-            (leading, Some((number.parse::<usize>()?, flag == "smooth")))
+        [leading @ .., flag, number]
+            if matches!(
+                flag.as_str(),
+                "scan" | "smooth" | "stream" | "stream-smooth"
+            ) =>
+        {
+            (leading, Some((number.parse::<usize>()?, flag.as_str())))
         }
         _ => (scaling, None),
     };
@@ -116,38 +122,40 @@ fn main() -> Result<(), Box<dyn Error>> {
             width: width.parse()?,
         };
         let mut decoder = ScanlineDecoder::new(&data, options, Some(crop))?;
-        decoder.skip_scanlines(skip.parse()?)?;
-        let count = rows
-            .parse::<usize>()?
-            .min(decoder.height() - decoder.output_scanline());
-        let mut samples = vec![0; count * decoder.width() * decoder.components()];
-        let stride = decoder.width() * decoder.components();
-        for row in samples.chunks_exact_mut(stride) {
-            decoder.read_scanlines(row);
+        if skip != "-" {
+            decoder.skip_scanlines(skip.parse()?)?;
         }
         x_offset = Some(decoder.x_offset());
-        PixelImage {
-            width: decoder.width() as u32,
-            height: count as u32,
-            precision: decoder.precision(),
-            components: decoder.components(),
-            samples,
-            colormap: decoder.colormap().map(<[_]>::to_vec),
-        }
-    } else if let Some((scan, block_smoothing)) = scan {
-        let mut decoder = BufferedDecoder::new(
-            &data,
-            DecodeOptions {
-                block_smoothing,
-                ..options
-            },
-        )?;
-        for _ in 0..scan {
-            if decoder.advance_scan()?.is_none() {
-                break;
+        collect_rows(decoder, rows.parse()?)
+    } else if let Some((scan, mode)) = scan {
+        let options = DecodeOptions {
+            block_smoothing: mode.ends_with("smooth"),
+            ..options
+        };
+        if mode.starts_with("stream") {
+            let mut decoder = StreamingDecoder::new(options, data.len());
+            let mut input = data.iter();
+            loop {
+                match decoder.advance_scan()? {
+                    ScanStatus::ScanCompleted(number) if number >= scan => break,
+                    ScanStatus::Complete => break,
+                    ScanStatus::ScanCompleted(_) => {}
+                    ScanStatus::Suspended => match input.next() {
+                        Some(byte) => decoder.push(std::slice::from_ref(byte))?,
+                        None => decoder.finish_input(),
+                    },
+                }
             }
+            collect_rows(decoder.start_scanlines(options)?, usize::MAX)
+        } else {
+            let mut decoder = BufferedDecoder::new(&data, options)?;
+            for _ in 0..scan {
+                if decoder.advance_scan()?.is_none() {
+                    break;
+                }
+            }
+            decoder.render()?
         }
-        decoder.render()?
     } else if external {
         let colors = desired_colors.ok_or("expected an external palette size")?;
         let precision = output_precision.ok_or("expected a palette precision")?;
@@ -164,9 +172,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         let (image, warnings) = decode_with_diagnostics(&data, options);
         for warning in warnings {
-            eprintln!("warning {:?} at byte {}", warning.kind, warning.offset);
+            eprintln!(
+                "warning {} {:?} at byte {}",
+                warning.kind.jpeg_code(),
+                warning.kind,
+                warning.offset,
+            );
         }
-        image?
+        match image {
+            Ok(image) => image,
+            Err(error) => {
+                eprintln!("error {} {error:?}", error.kind.jpeg_code().unwrap_or(0));
+                std::process::exit(1);
+            }
+        }
     };
     let mut stream = BufWriter::new(File::create(output)?);
     for word in [
@@ -200,4 +219,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     stream.flush()?;
     Ok(())
+}
+
+fn collect_rows(mut decoder: ScanlineDecoder, count: usize) -> PixelImage {
+    let count = count.min(decoder.height() - decoder.output_scanline());
+    let stride = decoder.width() * decoder.components();
+    let mut samples = vec![0; count * stride];
+    for rows in samples.chunks_mut(3 * stride) {
+        let read = decoder.read_scanlines(rows);
+        assert_eq!(read, rows.len() / stride);
+    }
+    PixelImage {
+        width: decoder.width() as u32,
+        height: count as u32,
+        precision: decoder.precision(),
+        components: decoder.components(),
+        samples,
+        colormap: decoder.colormap().map(<[_]>::to_vec),
+    }
 }

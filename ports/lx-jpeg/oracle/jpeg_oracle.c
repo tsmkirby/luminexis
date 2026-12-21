@@ -35,6 +35,80 @@ static void emit_message(j_common_ptr cinfo, int level)
     }
 }
 
+/* Keep the source buffer at a stable address while exposing one byte on
+   every retry. libjpeg retains the input restart point on suspension. */
+struct suspending_source {
+    struct jpeg_source_mgr pub;
+    const JOCTET *end;
+    size_t skip;
+};
+
+static void source_noop(j_decompress_ptr cinfo)
+{
+    (void)cinfo;
+}
+
+static boolean source_suspend(j_decompress_ptr cinfo)
+{
+    (void)cinfo;
+    return FALSE;
+}
+
+static void source_skip(j_decompress_ptr cinfo, long count)
+{
+    struct suspending_source *source = (struct suspending_source *)cinfo->src;
+    if (count <= 0)
+        return;
+    size_t skip = (size_t)count;
+    if (skip > source->pub.bytes_in_buffer) {
+        source->skip = skip - source->pub.bytes_in_buffer;
+        skip = source->pub.bytes_in_buffer;
+    }
+    source->pub.next_input_byte += skip;
+    source->pub.bytes_in_buffer -= skip;
+}
+
+static void reveal_input_byte(j_decompress_ptr cinfo)
+{
+    if (cinfo->src->fill_input_buffer != source_suspend)
+        ERREXIT(cinfo, JERR_CANT_SUSPEND);
+    struct suspending_source *source = (struct suspending_source *)cinfo->src;
+    if (source->pub.next_input_byte + source->pub.bytes_in_buffer >= source->end)
+        ERREXIT(cinfo, JERR_INPUT_EOF);
+    if (source->skip) {
+        source->pub.next_input_byte++;
+        source->skip--;
+    } else {
+        source->pub.bytes_in_buffer++;
+    }
+}
+
+static void start_suspending_source(j_decompress_ptr cinfo, FILE *in)
+{
+    if (fseek(in, 0, SEEK_END))
+        ERREXIT(cinfo, JERR_FILE_READ);
+    long length = ftell(in);
+    if (length < 0 || fseek(in, 0, SEEK_SET))
+        ERREXIT(cinfo, JERR_FILE_READ);
+    if (!length)
+        ERREXIT(cinfo, JERR_INPUT_EMPTY);
+    j_common_ptr common = (j_common_ptr)cinfo;
+    JOCTET *bytes = (*cinfo->mem->alloc_large)(common, JPOOL_IMAGE, (size_t)length);
+    if (fread(bytes, 1, (size_t)length, in) != (size_t)length)
+        ERREXIT(cinfo, JERR_FILE_READ);
+    struct suspending_source *source = (*cinfo->mem->alloc_small)(
+        common, JPOOL_PERMANENT, sizeof(*source));
+    memset(source, 0, sizeof(*source));
+    source->pub.init_source = source_noop;
+    source->pub.fill_input_buffer = source_suspend;
+    source->pub.skip_input_data = source_skip;
+    source->pub.resync_to_restart = jpeg_resync_to_restart;
+    source->pub.term_source = source_noop;
+    source->pub.next_input_byte = bytes;
+    source->end = bytes + length;
+    cinfo->src = &source->pub;
+}
+
 /* All oracle dump words are unsigned little-endian. Signed coefficients
    retain their two's-complement representation. */
 static void word(FILE *out, uint16_t value)
@@ -175,14 +249,18 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
         cinfo->do_block_smoothing = scan < 0;
         scan = abs(scan);
     }
-    jpeg_start_decompress(cinfo);
+    while (!jpeg_start_decompress(cinfo))
+        reveal_input_byte(cinfo);
     if (scan > 0) {
         int status;
         do {
             status = jpeg_consume_input(cinfo);
+            if (status == JPEG_SUSPENDED)
+                reveal_input_byte(cinfo);
         } while (status != JPEG_REACHED_EOI &&
                  (status != JPEG_SCAN_COMPLETED || cinfo->input_scan_number < scan));
-        jpeg_start_output(cinfo, scan);
+        while (!jpeg_start_output(cinfo, scan))
+            reveal_input_byte(cinfo);
     }
     if (trace)
         trace_pipeline(cinfo);
@@ -195,10 +273,12 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
         JDIMENSION rows = strtoul(region[3], NULL, 10);
         if (cinfo->data_precision <= 8) {
             jpeg_crop_scanline(cinfo, &x, &width);
-            jpeg_skip_scanlines(cinfo, skip);
+            if (strcmp(region[2], "-"))
+                jpeg_skip_scanlines(cinfo, skip);
         } else {
             jpeg12_crop_scanline(cinfo, &x, &width);
-            jpeg12_skip_scanlines(cinfo, skip);
+            if (strcmp(region[2], "-"))
+                jpeg12_skip_scanlines(cinfo, skip);
         }
         if (rows < end_row - cinfo->output_scanline)
             end_row = cinfo->output_scanline + rows;
@@ -233,12 +313,14 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
     while (cinfo->output_scanline < end_row) {
         if (cinfo->data_precision <= 8) {
             JSAMPROW row8 = (JSAMPROW)row;
-            jpeg_read_scanlines(cinfo, &row8, 1);
+            while (!jpeg_read_scanlines(cinfo, &row8, 1))
+                reveal_input_byte(cinfo);
             fwrite(row8, 1, packed ? 2 * cinfo->output_width : stride, out);
         } else {
             if (cinfo->data_precision <= 12) {
                 J12SAMPROW row12 = (J12SAMPROW)row;
-                jpeg12_read_scanlines(cinfo, &row12, 1);
+                while (!jpeg12_read_scanlines(cinfo, &row12, 1))
+                    reveal_input_byte(cinfo);
             } else {
                 jpeg16_read_scanlines(cinfo, &row, 1);
             }
@@ -261,11 +343,15 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
             jpeg12_skip_scanlines(cinfo, remaining);
     }
     if (scan > 0) {
-        jpeg_finish_output(cinfo);
-        while (!jpeg_input_complete(cinfo))
-            jpeg_consume_input(cinfo);
+        while (!jpeg_finish_output(cinfo))
+            reveal_input_byte(cinfo);
+        while (!jpeg_input_complete(cinfo)) {
+            if (jpeg_consume_input(cinfo) == JPEG_SUSPENDED)
+                reveal_input_byte(cinfo);
+        }
     }
-    jpeg_finish_decompress(cinfo);
+    while (!jpeg_finish_decompress(cinfo))
+        reveal_input_byte(cinfo);
 }
 
 static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int force12)
@@ -338,7 +424,7 @@ static void raw_samples(j_decompress_ptr cinfo, FILE *out, char **args, int forc
     jpeg_finish_decompress(cinfo);
 }
 
-static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int raw)
+static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int trace, int force12, int dither, int colors, int two_pass, int external, char **region, int scan, int raw, int suspending)
 {
     /* Objects modified by libjpeg must survive longjmp. */
     static struct jpeg_decompress_struct cinfo;
@@ -351,8 +437,12 @@ static int decode(FILE *in, FILE *out, int dump_coefficients, char **args, int t
         return 1;
     }
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, in);
-    jpeg_read_header(&cinfo, TRUE);
+    if (suspending)
+        start_suspending_source(&cinfo, in);
+    else
+        jpeg_stdio_src(&cinfo, in);
+    while (jpeg_read_header(&cinfo, TRUE) == JPEG_SUSPENDED)
+        reveal_input_byte(&cinfo);
     if (dump_coefficients)
         coefficients(&cinfo, out);
     else if (raw)
@@ -502,14 +592,18 @@ int main(int argc, char **argv)
               trace || force12;
     char **region = (argc == 14 || argc == 15) && !strcmp(argv[1], "region")
                     ? argv + 10 : NULL;
-    int scan = argc == 11 && !strcmp(argv[1], "buffered") ? atoi(argv[10]) : 0;
+    int suspending = argc == 11 && !strcmp(argv[1], "buffered-stream");
+    int scan = argc == 11 && (!strcmp(argv[1], "buffered") || suspending) ? atoi(argv[10]) : 0;
     int dither = (pix || region || scan != 0) && argc >= 10 ? atoi(argv[9]) : -1;
     int colors = pix && argc >= 11 ? atoi(argv[10]) : 0;
     int external = pix && argc == 12 && !strcmp(argv[11], "external");
     int two_pass = colors < 0;
     colors = pix && argc >= 11 ? abs(colors) : -1;
-    if (region && argc == 15)
+    if (region && argc == 15) {
         colors = atoi(argv[14]);
+        two_pass = colors < 0;
+        colors = abs(colors);
+    }
     int raw = argc == 7 && !strcmp(argv[1], "raw") ? 8 :
               argc == 7 && !strcmp(argv[1], "raw12") ? 12 : 0;
     int gen = argc == 17 && !strcmp(argv[1], "gen");
@@ -519,8 +613,8 @@ int main(int argc, char **argv)
                 "coeff INPUT OUTPUT\n"
                 "pixels|pixels12|paths INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR [DITHER [SIGNED_COLORS [external]]]\n"
                 "region INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER "
-                "X WIDTH SKIP ROWS [ONE_PASS_COLORS]\n"
-                "buffered INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER SIGNED_SCAN\n"
+                "X WIDTH SKIP|- ROWS [SIGNED_COLORS]\n"
+                "buffered|buffered-stream INPUT OUTPUT DCT FANCY SCALE_NUM SCALE_DENOM OUT_COLOR DITHER SIGNED_SCAN\n"
                 "raw|raw12 INPUT OUTPUT DCT SCALE_NUM SCALE_DENOM\n"
                 "gen OUTPUT WIDTH HEIGHT IN_COLOR JPEG_COLOR PRECISION PREDICTOR "
                 "POINT_TRANSFORM QUALITY SAMPLING RESTART PROGRESSIVE ARITH OPTIMIZE DCT\n");
@@ -539,7 +633,7 @@ int main(int argc, char **argv)
             fclose(in);
         return 2;
     }
-    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12, dither, colors, two_pass, external, region, scan, raw);
+    int result = gen ? generate(out, argv + 3) : decode(in, out, coeff, argv + 4, trace, force12, dither, colors, two_pass, external, region, scan, raw, suspending);
     int failed = ferror(out);
     if (fclose(out) || failed)
         result = 2;

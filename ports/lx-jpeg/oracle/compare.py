@@ -107,6 +107,7 @@ def main():
         external_palette_checks()
     if args.scanlines:
         scanline_checks()
+        two_pass_scanline_checks()
     if args.buffered:
         buffered_checks()
     if args.raw:
@@ -273,10 +274,51 @@ def scanline_checks():
     print(f"Cropped and skipped scanline parity: {count} cases")
 
 
+def two_pass_scanline_checks():
+    ref = WORK / "oracle.two-pass-region"
+    got = WORK / "rust.two-pass-region"
+    count = 0
+    for precision in (8, 12):
+        for sampling, progressive, arithmetic in ((0, 0, 0), (11, 1, 1), (21, 0, 1), (22, 1, 0)):
+            path = fixture(f"region-{precision}-{sampling}", width=73, height=49,
+                           input_color=2 if sampling else 1, precision=precision,
+                           sampling=sampling, progressive=progressive, arithmetic=arithmetic)
+            for out_color in ((1, 2) if sampling == 0 else (1, 2, 3, 8, 13)):
+                for fancy in (0, 1):
+                    for scale in (3, 8, 11):
+                        full_width = (73 * scale + 7) // 8
+                        for x, width in ((0, full_width), (0, 3), (19, 8)):
+                            for dither in (0, 1, 2):
+                                region = (x, width, "-", 100)
+                                invoke(ORACLE, "region", path, ref, 0, fancy, scale, 8,
+                                       out_color, dither, *region, -31)
+                                invoke(PIXELS, path, got, fancy, out_color, 1, 0, scale, 8,
+                                       precision, dither, -31, "region", *region)
+                                try:
+                                    compare(path, got, ref)
+                                except AssertionError as e:
+                                    raise AssertionError(
+                                        f"{out_color=} {fancy=} {scale=} {region=} {dither=}: {e}"
+                                    ) from e
+                                count += 1
+
+            for out_color in (1, 2):
+                region = (0, 73, 1, 100)
+                oracle = invoke(ORACLE, "region", path, ref, 0, 1, 8, 8, out_color, 2,
+                                *region, -31, check=False)
+                rust = invoke(PIXELS, path, got, 1, out_color, 1, 0, 8, 8, precision, 2,
+                              -31, "region", *region, check=False)
+                assert oracle.returncode and b"error 48 Requested features are incompatible" in oracle.stderr, oracle
+                assert rust.returncode and b"UnsupportedScanlineOperation" in rust.stderr, rust
+    print(f"Two-pass scanline palette and index parity: {count} cases, plus 16 skip errors")
+
+
 def buffered_checks():
     ref = WORK / "oracle.buffered"
+    suspended = WORK / "oracle.buffered-stream"
     got = WORK / "rust.buffered"
     count = 0
+    suspended_count = 0
     for precision in (8, 12):
         for sampling, arithmetic in ((11, 0), (21, 1), (22, 0), (41, 1)):
             path = fixture(f"buffered-{precision}-{sampling}-{arithmetic}",
@@ -285,16 +327,24 @@ def buffered_checks():
             for scale in (3, 8, 11):
                 for scan in range(1, 12):
                     for smooth in (False, True):
-                        invoke(ORACLE, "buffered", path, ref, 0, 1, scale, 8, 2, 0,
-                               -scan if smooth else scan)
-                        invoke(PIXELS, path, got, 1, 2, 1, 0, scale, 8, precision, 0,
-                               "smooth" if smooth else "scan", scan)
-                        try:
-                            compare(path, got, ref)
-                        except AssertionError as e:
-                            raise AssertionError(f"{scale=} {scan=} {smooth=}: {e}") from e
+                        signed_scan = -scan if smooth else scan
+                        invoke(ORACLE, "buffered", path, ref, 0, 1, scale, 8, 2, 0, signed_scan)
+                        if not arithmetic:
+                            invoke(ORACLE, "buffered-stream", path, suspended, 0, 1, scale, 8,
+                                   2, 0, signed_scan)
+                            compare(path, suspended, ref)
+                            suspended_count += 1
+                        for mode in ("smooth" if smooth else "scan",
+                                     "stream-smooth" if smooth else "stream"):
+                            invoke(PIXELS, path, got, 1, 2, 1, 0, scale, 8, precision, 0,
+                                   mode, scan)
+                            try:
+                                compare(path, got, ref)
+                            except AssertionError as e:
+                                raise AssertionError(f"{mode=} {scale=} {scan=} {smooth=}: {e}") from e
                         count += 1
-    print(f"Buffered scan parity: {count} cases")
+    print(f"Buffered scan parity: {count} Rust slice and {count} Rust single-byte chunk cases")
+    print(f"Suspending DLL source parity: {suspended_count} cases")
 
 
 def raw_checks(methods):

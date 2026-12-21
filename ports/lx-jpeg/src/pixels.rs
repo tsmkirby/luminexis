@@ -21,15 +21,7 @@ pub(crate) fn render_dct(
     smoothing: Option<&Smoothing>,
 ) -> Result<PixelImage> {
     let raster = DctRaster::new(image, options, None, smoothing)?;
-    interleave(
-        raster.precision,
-        raster.width,
-        raster.height,
-        &raster.planes,
-        &raster.conversion,
-        options,
-        palette,
-    )
+    interleave(&raster, options, palette, raster.width)
 }
 
 pub(crate) struct DctRaster {
@@ -95,6 +87,27 @@ impl Geometry {
             component_v * block_size,
         )
     }
+    fn horizontal_window(
+        &self,
+        image: &CoefficientImage,
+        crop: Option<crate::HorizontalCrop>,
+    ) -> Result<(usize, usize)> {
+        let full_width = (usize::from(image.width) * self.size).div_ceil(8);
+        let Some(crop) = crop else {
+            return Ok((0, full_width));
+        };
+        let align = if image.components.len() == 1 {
+            self.size
+        } else {
+            self.max_h * self.size
+        };
+        let end = u64::from(crop.x) + u64::from(crop.width);
+        if crop.width == 0 || end > full_width as u64 {
+            return Err(error(ErrorKind::InvalidCrop));
+        }
+        let start = crop.x as usize / align * align;
+        Ok((start, end as usize - start))
+    }
 }
 
 fn dct_precision(
@@ -112,6 +125,27 @@ fn dct_precision(
 }
 
 impl DctRaster {
+    pub(crate) fn quantized_scanlines(
+        image: &CoefficientImage,
+        options: DecodeOptions,
+        crop: Option<crate::HorizontalCrop>,
+        smoothing: Option<&Smoothing>,
+    ) -> Result<Option<(usize, PixelImage)>> {
+        if options.desired_colors.is_none() || !options.two_pass_quantization {
+            return Ok(None);
+        }
+        let precision = dct_precision(image, options)?;
+        let conversion = Conversion::new(image, options, precision.bits)?;
+        if conversion.components != 3 {
+            return Ok(None);
+        }
+        let (offset, width) = Geometry::new(image, options)?.horizontal_window(image, crop)?;
+        // The DLL saves the full color image before crop changes the width
+        // consumed by the second pass.
+        let raster = Self::new(image, options, None, smoothing)?;
+        Ok(Some((offset, interleave(&raster, options, None, width)?)))
+    }
+
     pub(crate) fn new(
         image: &CoefficientImage,
         options: DecodeOptions,
@@ -124,22 +158,7 @@ impl DctRaster {
         let Geometry { size, max_h, max_v } = geometry;
         let input_width = usize::from(image.width);
         let height = usize::from(image.height);
-        let full_width = (input_width * size).div_ceil(8);
-        let (x_offset, width) = if let Some(crop) = crop {
-            let align = if image.components.len() == 1 {
-                size
-            } else {
-                max_h * size
-            };
-            let end = u64::from(crop.x) + u64::from(crop.width);
-            if crop.width == 0 || end > full_width as u64 {
-                return Err(error(ErrorKind::InvalidCrop));
-            }
-            let start = crop.x as usize / align * align;
-            (start, end as usize - start)
-        } else {
-            (0, full_width)
-        };
+        let (x_offset, width) = geometry.horizontal_window(image, crop)?;
 
         let sources = &image.components[..conversion.planes];
         let sampling = sources
@@ -286,26 +305,33 @@ pub(crate) fn render_lossless(
         return Err(error(ErrorKind::UnsupportedQuantization));
     }
     let conversion = Conversion::new(image, options, precision)?;
-    interleave(
+    let width = usize::from(image.width);
+    let raster = DctRaster {
         precision,
-        usize::from(image.width),
-        usize::from(image.height),
-        &planes,
-        &conversion,
-        options,
-        None,
-    )
+        width,
+        height: usize::from(image.height),
+        x_offset: 0,
+        planes,
+        conversion,
+    };
+    interleave(&raster, options, None, width)
 }
 
 fn interleave(
-    precision: u8,
-    width: usize,
-    height: usize,
-    planes: &[Plane],
-    conversion: &Conversion,
+    raster: &DctRaster,
     options: DecodeOptions,
     palette: Option<&[[u16; 3]]>,
+    output_width: usize,
 ) -> Result<PixelImage> {
+    let DctRaster {
+        precision,
+        width,
+        height,
+        planes,
+        conversion,
+        ..
+    } = raster;
+    let (precision, width, height) = (*precision, *width, *height);
     if palette.is_some() && conversion.components != 3 {
         return Err(error(ErrorKind::UnsupportedQuantization));
     }
@@ -355,11 +381,13 @@ fn interleave(
         }
     }
     let colormap = match two_pass {
-        Some(quantizer) => Some(quantizer.quantize(&mut samples, width, options.dither_mode)),
+        Some(quantizer) => {
+            Some(quantizer.quantize(&mut samples, width, output_width, options.dither_mode))
+        }
         None => quantizer.map(OnePass::into_colormap),
     };
     Ok(PixelImage {
-        width: width as u32,
+        width: output_width as u32,
         height: height as u32,
         precision,
         components: if colormap.is_some() { 1 } else { components },

@@ -2,9 +2,10 @@
 // jdhuff.c and jdphuff.c. See LICENSE.md and README.ijg.
 
 use crate::huffman::{Bits, Table};
-use crate::marker::{Input, ZIGZAG};
+use crate::marker::{Input, StreamProgress, ZIGZAG};
 use crate::{
-    Block, CoefficientImage, CoefficientPlane, ErrorKind, QuantizationTable, Result, WarningKind,
+    Block, CoefficientImage, CoefficientPlane, ErrorKind, QuantizationTable, Result, ScanStatus,
+    WarningKind,
 };
 
 mod arithmetic;
@@ -33,6 +34,7 @@ struct Frame {
     max_h: usize,
     max_v: usize,
     scans: usize,
+    single_scan_expected: bool,
     arithmetic: bool,
     smoothing: Option<smoothing::Smoothing>,
     progression: Vec<[i8; 64]>,
@@ -105,11 +107,42 @@ impl DecodeState {
         max_blocks: usize,
         max_samples: Option<usize>,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.advance_inner(input, max_blocks, max_samples, None, true)?,
+            ScanStatus::ScanCompleted(_)
+        ))
+    }
+
+    pub(crate) fn advance_inner(
+        &mut self,
+        input: &mut Input<'_>,
+        max_blocks: usize,
+        max_samples: Option<usize>,
+        mut progress: Option<&mut StreamProgress>,
+        finished: bool,
+    ) -> Result<ScanStatus> {
         if self.complete {
-            return Ok(false);
+            return Ok(ScanStatus::Complete);
         }
         loop {
-            let marker = input.marker()?;
+            let marker = if let Some(marker) = progress.as_mut().and_then(|p| p.marker.take()) {
+                marker
+            } else if let Some(marker) = input.read_marker(finished)? {
+                marker
+            } else {
+                return Ok(ScanStatus::Suspended);
+            };
+            if let Some(progress) = progress.as_mut() {
+                let has_payload = match marker {
+                    0xc0..=0xc3 | 0xc9 | 0xca => self.frame.is_none(),
+                    0xc4 | 0xcc | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => true,
+                    _ => false,
+                };
+                if !finished && has_payload && !progress.has_payload(input, marker) {
+                    progress.marker = Some(marker);
+                    return Ok(ScanStatus::Suspended);
+                }
+            }
             match marker {
                 0xc0..=0xc2 | 0xc9 | 0xca if self.frame.is_none() => {
                     let mut frame = Frame::read(input, marker, max_blocks)?;
@@ -125,8 +158,11 @@ impl DecodeState {
                     self.lossless = Some(lossless::Lossless::new(input, &header, limit)?);
                     self.frame = Some(header);
                 }
+                0xc0..=0xc3 | 0xc9 | 0xca => {
+                    return Err(input.error(ErrorKind::DuplicateSof));
+                }
                 0xc5..=0xc7 | 0xcb | 0xcd..=0xcf => {
-                    return Err(input.error(ErrorKind::UnsupportedProcess));
+                    return Err(input.error(ErrorKind::UnsupportedSof { marker }));
                 }
                 0xc4 => read_huffman(input, &mut self.tables.dc, &mut self.tables.ac)?,
                 0xdb => read_quantization(input, &mut self.tables.quantization)?,
@@ -142,8 +178,14 @@ impl DecodeState {
                     let frame = self
                         .frame
                         .as_mut()
-                        .ok_or_else(|| input.error(ErrorKind::InvalidScan))?;
+                        .ok_or_else(|| input.error(ErrorKind::MissingSof))?;
+                    let scan = Scan::read(input, frame)?;
+                    if frame.single_scan_expected {
+                        return Err(input.error(ErrorKind::UnexpectedAdditionalScan));
+                    }
                     if frame.scans == 0 {
+                        frame.single_scan_expected = !frame.image.progressive
+                            && scan.components.len() == frame.image.components.len();
                         frame.image.saw_jfif = self.saw_jfif;
                         frame.image.adobe_transform = self.adobe_transform;
                         if let Some(transform) = self.adobe_transform {
@@ -157,7 +199,6 @@ impl DecodeState {
                             }
                         }
                     }
-                    let scan = Scan::read(input, frame)?;
                     if let Some(lossless) = &mut self.lossless {
                         lossless.read_scan(
                             input,
@@ -170,14 +211,18 @@ impl DecodeState {
                     } else {
                         frame.read_scan(input, &scan, &self.tables, self.restart_interval)?;
                     }
-                    return Ok(true);
+                    return Ok(ScanStatus::ScanCompleted(frame.scans));
                 }
                 0xd9 => {
-                    if self.frame.as_ref().is_none_or(|frame| frame.scans == 0) {
-                        return Err(input.error(ErrorKind::InvalidScan));
+                    match &self.frame {
+                        None => return Err(input.error(ErrorKind::NoImage)),
+                        Some(frame) if frame.scans == 0 => {
+                            return Err(input.error(ErrorKind::MissingSos));
+                        }
+                        _ => {}
                     }
                     self.complete = true;
-                    return Ok(false);
+                    return Ok(ScanStatus::Complete);
                 }
                 0xe0 => {
                     let bytes = input.segment()?;
@@ -200,6 +245,7 @@ impl DecodeState {
                 0xe1..=0xed | 0xef | 0xfe => {
                     input.segment()?;
                 }
+                0xd8 => return Err(input.error(ErrorKind::DuplicateSoi)),
                 0x01 | 0xd0..=0xd7 => {}
                 _ => return Err(input.error(ErrorKind::UnknownMarker { marker })),
             }
@@ -238,21 +284,21 @@ impl DecodeState {
 fn read_quantization(input: &mut Input<'_>, tables: &mut Tables<QuantizationTable>) -> Result<()> {
     let mut bytes = input.segment()?.iter().copied();
     while let Some(info) = bytes.next() {
+        let index = info & 15;
         let slot = tables
-            .get_mut(usize::from(info & 15))
-            .filter(|_| info >> 4 <= 1)
-            .ok_or_else(|| input.error(ErrorKind::InvalidTable))?;
+            .get_mut(usize::from(index))
+            .ok_or_else(|| input.error(ErrorKind::InvalidQuantizationTableIndex { index }))?;
         let mut table = [0; 64];
         for index in ZIGZAG {
             let first = bytes
                 .next()
-                .ok_or_else(|| input.error(ErrorKind::InvalidTable))?;
+                .ok_or_else(|| input.error(ErrorKind::InvalidMarker))?;
             table[index] = if info >> 4 == 0 {
                 u16::from(first)
             } else {
                 let second = bytes
                     .next()
-                    .ok_or_else(|| input.error(ErrorKind::InvalidTable))?;
+                    .ok_or_else(|| input.error(ErrorKind::InvalidMarker))?;
                 u16::from_be_bytes([first, second])
             };
         }
@@ -305,6 +351,17 @@ fn read_huffman(
     Ok(())
 }
 
+fn huffman_table<'a>(
+    input: &Input<'_>,
+    tables: &'a Tables<Table>,
+    index: usize,
+) -> Result<&'a Table> {
+    tables
+        .get(index)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| input.error(ErrorKind::MissingHuffmanTable { index: index as u8 }))
+}
+
 impl Frame {
     fn read(input: &mut Input<'_>, marker: u8, max_blocks: usize) -> Result<Self> {
         let progressive = matches!(marker, 0xc2 | 0xca);
@@ -312,23 +369,35 @@ impl Frame {
         let unit = if lossless { 1 } else { 8 };
         let bytes = input.segment()?;
         let &[precision, h1, h2, w1, w2, count, ref rest @ ..] = bytes else {
-            return Err(input.error(ErrorKind::InvalidFrame));
+            return Err(input.error(ErrorKind::InvalidMarker));
         };
         let width = u16::from_be_bytes([w1, w2]);
         let height = u16::from_be_bytes([h1, h2]);
-        if width == 0
-            || height == 0
-            || !(1..=10).contains(&count)
-            || rest.len() != usize::from(count) * 3
-        {
-            return Err(input.error(ErrorKind::InvalidFrame));
+        if width == 0 || height == 0 || count == 0 {
+            return Err(input.error(ErrorKind::EmptyImage));
+        }
+        if rest.len() != usize::from(count) * 3 {
+            return Err(input.error(ErrorKind::InvalidMarker));
+        }
+        const MAX_DIMENSION: u16 = 65_500;
+        if width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(input.error(ErrorKind::ImageTooBig {
+                maximum: MAX_DIMENSION,
+            }));
         }
         if !(if lossless {
             (2..=16).contains(&precision)
         } else {
             matches!(precision, 8 | 12)
         }) {
-            return Err(input.error(ErrorKind::UnsupportedProcess));
+            return Err(input.error(ErrorKind::UnsupportedDataPrecision { precision }));
+        }
+        const MAX_COMPONENTS: u8 = 10;
+        if count > MAX_COMPONENTS {
+            return Err(input.error(ErrorKind::TooManyComponents {
+                count,
+                maximum: MAX_COMPONENTS,
+            }));
         }
         let mut max_h = 1;
         let mut max_v = 1;
@@ -336,14 +405,8 @@ impl Frame {
         let mut quantization_ids = Vec::with_capacity(usize::from(count));
         for bytes in rest.as_chunks::<3>().0 {
             let (id, h, v, quant) = (bytes[0], bytes[1] >> 4, bytes[1] & 15, bytes[2]);
-            if !(1..=4).contains(&h)
-                || !(1..=4).contains(&v)
-                || quant >= 4
-                || components
-                    .iter()
-                    .any(|plane: &CoefficientPlane| plane.id == id)
-            {
-                return Err(input.error(ErrorKind::InvalidFrame));
+            if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
+                return Err(input.error(ErrorKind::InvalidSamplingFactors));
             }
             max_h = max_h.max(usize::from(h));
             max_v = max_v.max(usize::from(v));
@@ -399,6 +462,7 @@ impl Frame {
             max_h,
             max_v,
             scans: 0,
+            single_scan_expected: false,
             arithmetic: matches!(marker, 0xc9 | 0xca),
             smoothing: None,
             progression: if progressive {
@@ -449,18 +513,21 @@ impl Frame {
         for component in &scan.components {
             let plane = &mut self.image.components[component.index];
             if plane.quantization.is_none() {
+                let index = self.quantization_ids[component.index];
                 plane.quantization = Some(
-                    tables.quantization[self.quantization_ids[component.index]]
-                        .ok_or_else(|| input.error(ErrorKind::MissingTable))?,
+                    tables
+                        .quantization
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            input.error(ErrorKind::MissingQuantizationTable { index: index as u8 })
+                        })?,
                 );
             }
             let dc_table =
                 if !self.arithmetic && (!progressive || scan.start == 0 && scan.high == 0) {
-                    Some(
-                        tables.dc[component.dc]
-                            .as_ref()
-                            .ok_or_else(|| input.error(ErrorKind::MissingTable))?,
-                    )
+                    Some(huffman_table(input, &tables.dc, component.dc)?)
                 } else {
                     None
                 };
@@ -485,7 +552,7 @@ impl Frame {
             scan_components.push((component, h, v, dc_table, ac_table, 0i16));
         }
         if blocks_per_mcu > 10 {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InterleavedMcuTooLarge));
         }
         let (columns, rows) = if scan_components.len() == 1 {
             let plane = &self.image.components[scan_components[0].0.index];
@@ -609,30 +676,28 @@ impl Scan {
     fn read(input: &mut Input<'_>, frame: &Frame) -> Result<Self> {
         let bytes = input.segment()?;
         let Some((&count, rest)) = bytes.split_first() else {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InvalidMarker));
         };
         let count = usize::from(count);
         if !(1..=4).contains(&count) || rest.len() != count * 2 + 3 {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InvalidMarker));
         }
         let (selectors, params) = rest.split_at(count * 2);
         let mut components = Vec::with_capacity(count);
         for selector in selectors.as_chunks::<2>().0 {
+            let id = selector[0];
             let index = frame
                 .image
                 .components
                 .iter()
                 .take(4)
-                .position(|plane| plane.id == selector[0])
-                .ok_or_else(|| input.error(ErrorKind::InvalidComponentId { id: selector[0] }))?;
+                .enumerate()
+                .find(|(index, plane)| {
+                    plane.id == id && !components.iter().any(|c: &ScanComponent| c.index == *index)
+                })
+                .map(|(index, _)| index)
+                .ok_or_else(|| input.error(ErrorKind::InvalidComponentId { id }))?;
             let (dc, ac) = (usize::from(selector[1] >> 4), usize::from(selector[1] & 15));
-            if (!frame.arithmetic && (dc >= 4 || ac >= 4))
-                || components
-                    .iter()
-                    .any(|component: &ScanComponent| component.index == index)
-            {
-                return Err(input.error(ErrorKind::InvalidScan));
-            }
             components.push(ScanComponent { index, dc, ac });
         }
         let (start, end) = (usize::from(params[0]), usize::from(params[1]));
@@ -645,7 +710,12 @@ impl Scan {
                 || start == 0 && end != 0
                 || start != 0 && count != 1)
         {
-            return Err(input.error(ErrorKind::InvalidScan));
+            return Err(input.error(ErrorKind::InvalidScanProgression {
+                start: start as u8,
+                end: end as u8,
+                high,
+                low,
+            }));
         }
         Ok(Self {
             components,

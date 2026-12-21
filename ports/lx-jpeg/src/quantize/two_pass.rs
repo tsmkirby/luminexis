@@ -77,6 +77,7 @@ impl<'a> TwoPass<'a> {
         &self,
         samples: &mut Vec<u16>,
         width: usize,
+        output_width: usize,
         dither: DitherMode,
     ) -> Vec<Vec<u16>> {
         let mut table = vec![0u16; CELL_COUNT];
@@ -93,6 +94,16 @@ impl<'a> TwoPass<'a> {
             }
             Palette::External(entries) => entries,
         };
+        if output_width != width {
+            let stride = width * 3;
+            let output_stride = output_width * 3;
+            let height = samples.len() / stride;
+            for y in 0..height {
+                let start = y * stride;
+                samples.copy_within(start..start + output_stride, y * output_stride);
+            }
+            samples.truncate(height * output_stride);
+        }
         let mut inverse = InverseMap {
             table,
             previous: [1; 4 * 8 * 4],
@@ -103,7 +114,7 @@ impl<'a> TwoPass<'a> {
                 samples[i] = self.lookup(pixel.map(i32::from), palette, &mut inverse) as u16;
             }
         } else {
-            self.diffuse(samples, width, palette, &mut inverse);
+            self.diffuse(samples, output_width, palette, &mut inverse);
         }
         samples.truncate(samples.len() / 3);
         (0..3)

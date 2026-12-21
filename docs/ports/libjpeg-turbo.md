@@ -12,8 +12,12 @@ Source is libjpeg-turbo 3.2.1 with the MSYS2 3.2.1-1 header and libmng compatibi
 ## Rust decoder entry points
 
 - `decode` returns a complete interleaved image. RGB565 returns one packed word per pixel. Quantization returns a palette index per pixel and a component-major colormap. `decode_with_palette` maps three-channel output to a supplied palette.
-- `ScanlineDecoder` writes complete rows into caller-owned storage, supports horizontal crop rounded to an iMCU boundary, and advances the output cursor for vertical skip. It entropy-decodes the slice up front and reconstructs the required DCT columns. A two-pass palette is available through whole-image decoding.
-- `BufferedDecoder` advances a complete input slice scan by scan and renders the loaded state with optional progressive block smoothing. `decode_raw` returns the visible downsampled DCT samples of each component, with the applied sampling factors and transform size.
+- `ScanlineDecoder` writes complete rows into caller-owned storage, supports horizontal crop rounded to an iMCU boundary, and advances the output cursor for vertical skip. It entropy-decodes the slice up front and reconstructs the required DCT columns. Two-pass output builds the palette at startup, then serves indexed scanlines. Cropping uses the DLL's saved-row behavior. Two-pass requests reject vertical skips.
+- `BufferedDecoder` advances a complete input slice scan by scan and renders the loaded state with optional progressive block smoothing, either as a full image or through `start_scanlines`. `decode_raw` returns the visible downsampled DCT samples of each component, with the applied sampling factors and transform size.
+
+- `StreamingDecoder` accepts compressed chunks and reports suspension, completed scans, or EOI. It retains the stream up to the caller-supplied byte limit. Call `finish_input` only at source EOF to enable truncation recovery. Completed scans can be rendered or opened as independent scanline readers during a later suspension. Input is currently buffered to scan boundaries.
+- `ErrorKind::jpeg_code` and `WarningKind::jpeg_code` expose known message codes for the pinned JPEG 8 ABI. The diagnostic oracle compares numeric codes alongside message classes and parameters.
+
 
 ## Oracle strategy
 

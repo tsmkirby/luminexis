@@ -1,7 +1,9 @@
 use lx_jpeg::{
     decode, decode_coefficients, decode_coefficients_with_limit, decode_with_diagnostics,
 };
-use lx_jpeg::{DecodeOptions, ErrorKind, WarningKind};
+use lx_jpeg::{
+    DecodeOptions, ErrorKind, ScanStatus, ScanlineDecoder, StreamingDecoder, WarningKind,
+};
 
 fn segment(data: &mut Vec<u8>, marker: u8, payload: &[u8]) {
     data.extend([0xff, marker]);
@@ -73,4 +75,66 @@ fn conceals_a_truncated_scan_and_reports_the_input_and_entropy_warnings() {
             WarningKind::PrematureEntropyMarker
         ]
     );
+}
+
+#[test]
+fn streaming_resumes_across_split_lengths_and_marker_prefixes() {
+    let mut data = gray_jpeg();
+    data.splice(2..2, [1, 2, 0xff, 0, 3, 0xff]);
+    let options = DecodeOptions::default();
+    let (expected, expected_warnings) = decode_with_diagnostics(&data, options);
+    let mut decoder = StreamingDecoder::new(options, data.len());
+    assert_eq!(decoder.render().unwrap_err().kind, ErrorKind::NoOutputScan);
+    for byte in &data[..data.len() - 1] {
+        decoder.push(&[*byte]).unwrap();
+        assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Suspended);
+        assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Suspended);
+    }
+    decoder.push(&data[data.len() - 1..]).unwrap();
+    assert_eq!(
+        decoder.advance_scan().unwrap(),
+        ScanStatus::ScanCompleted(1)
+    );
+    assert_eq!(decoder.render().unwrap().samples, expected.unwrap().samples);
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Complete);
+    assert_eq!(decoder.warnings(), expected_warnings);
+}
+
+#[test]
+fn streaming_conceals_truncation_only_after_actual_eof() {
+    let mut data = gray_jpeg();
+    data.truncate(data.len() - 3);
+    let options = DecodeOptions::default();
+    let (expected, expected_warnings) = decode_with_diagnostics(&data, options);
+    let mut decoder = StreamingDecoder::new(options, data.len());
+    decoder.push(&data).unwrap();
+    assert_eq!(
+        decoder.push(&[0]).unwrap_err().kind,
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Suspended);
+    assert!(decoder.warnings().is_empty());
+    decoder.finish_input();
+    assert_eq!(decoder.push(&[0]).unwrap_err().kind, ErrorKind::InputClosed);
+    assert_eq!(
+        decoder.advance_scan().unwrap(),
+        ScanStatus::ScanCompleted(1)
+    );
+    assert_eq!(decoder.render().unwrap().samples, expected.unwrap().samples);
+    assert_eq!(decoder.advance_scan().unwrap(), ScanStatus::Complete);
+    assert_eq!(decoder.warnings(), expected_warnings);
+}
+
+#[test]
+fn scanline_overread_records_jpeg_warning() {
+    let mut decoder = ScanlineDecoder::new(&gray_jpeg(), DecodeOptions::default(), None).unwrap();
+    let mut rows = [0; 2];
+    assert_eq!(decoder.read_scanlines(&mut []), 0);
+    assert_eq!(decoder.read_scanlines(&mut rows), 1);
+    assert_eq!(rows, [128, 0]);
+    assert!(decoder.warnings().is_empty());
+    assert_eq!(decoder.read_scanlines(&mut rows), 0);
+    let warning = decoder.warnings()[0];
+    assert_eq!(warning.kind, WarningKind::TooManyScanlines);
+    assert_eq!(warning.kind.jpeg_code(), 126);
 }
