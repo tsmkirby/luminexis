@@ -5,6 +5,9 @@
 
 use std::num::Wrapping as W;
 
+#[cfg(target_arch = "x86_64")]
+use std::mem::MaybeUninit;
+
 use crate::{Block, QuantizationTable};
 
 const CONST_BITS: usize = 13;
@@ -159,7 +162,7 @@ impl Inverse {
     pub(crate) fn write_full_block(
         &self,
         block: &Block,
-        output: &mut [u16],
+        output: &mut [MaybeUninit<u16>],
         stride: usize,
     ) -> bool {
         match (self.x86, &self.table) {
@@ -175,7 +178,7 @@ impl Inverse {
         &self,
         block: &Block,
         table: &QuantizationTable,
-        output: &mut [u16],
+        output: &mut [MaybeUninit<u16>],
         stride: usize,
     ) {
         if self.avx2 {
@@ -191,9 +194,10 @@ impl Inverse {
             (Table::Slow(table), true, _) => {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    let mut output = [[0; 8]; 8];
+                    let mut output = [[MaybeUninit::uninit(); 8]; 8];
                     self.islow_simd(block, table, output.as_flattened_mut(), 8);
-                    output
+                    // The SIMD kernel writes the entire 8-by-8 block.
+                    output.map(|row| row.map(|value| unsafe { value.assume_init() }))
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
@@ -204,9 +208,10 @@ impl Inverse {
             (Table::Fast(table), true, _) => {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    let mut output = [[0; 8]; 8];
+                    let mut output = [[MaybeUninit::uninit(); 8]; 8];
                     sse2::ifast(block, table, self.precision.scale, output.as_flattened_mut(), 8);
-                    output
+                    // The SIMD kernel writes the entire 8-by-8 block.
+                    output.map(|row| row.map(|value| unsafe { value.assume_init() }))
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {

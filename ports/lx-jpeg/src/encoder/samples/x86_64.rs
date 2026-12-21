@@ -269,6 +269,37 @@ unsafe fn convert_four_avx2(
     16 * groups.len()
 }
 
+/// Horizontal pairs and alternating 1/2 biases from jcsample-avx2.asm.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn downsample_row_2x2(top: &[u8], bottom: &[u8], output: &mut [u8]) {
+    let mask = _mm256_set1_epi16(0xff);
+    let bias = _mm256_set1_epi32(0x0002_0001);
+    let groups = top.len() / 64;
+    for index in 0..groups {
+        // Each source group contains 64 samples and produces 32 samples.
+        unsafe {
+            let pair_sum = |offset| {
+                let pairs = |row: &[u8]| {
+                    let v = _mm256_loadu_si256(row.as_ptr().add(offset).cast());
+                    _mm256_add_epi16(_mm256_and_si256(v, mask), _mm256_srli_epi16::<8>(v))
+                };
+                let sum = _mm256_add_epi16(pairs(top), pairs(bottom));
+                _mm256_srli_epi16::<2>(_mm256_add_epi16(sum, bias))
+            };
+            let offset = index * 64;
+            let packed = _mm256_packus_epi16(pair_sum(offset), pair_sum(offset + 32));
+            let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
+            _mm256_storeu_si256(output.as_mut_ptr().add(index * 32).cast(), ordered);
+        }
+    }
+    for (index, value) in output.iter_mut().enumerate().skip(groups * 32) {
+        let x = (index * 2).min(top.len() - 1);
+        let x2 = (x + 1).min(top.len() - 1);
+        let sum = u16::from(top[x]) + u16::from(top[x2]) + u16::from(bottom[x]) + u16::from(bottom[x2]);
+        *value = ((sum + 1 + (index & 1) as u16) >> 2) as u8;
+    }
+}
+
 // The pair sums and alternating rounding biases follow jcsample-avx2.asm.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn downsample_block<const VERTICAL: bool>(

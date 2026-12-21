@@ -1,26 +1,33 @@
 use std::{arch::x86_64::*, mem::MaybeUninit};
 
 // Three stores of eight words each consume the RGB triples of eight pixels.
-const fn channel_mask(store: usize, channel: usize) -> [i8; 16] {
-    let mut mask = [-1; 16];
-    let mut i = 0;
-    while i < 8 {
-        let word = store * 8 + i;
-        if word % 3 == channel {
-            let lane = (word / 3 * 2) as i8;
-            mask[2 * i] = lane;
-            mask[2 * i + 1] = lane + 1;
-        }
-        i += 1;
+// AVX2 saturation packs two channels into each 128-bit lane. Shuffle
+// their bytes into the low bytes of the interleaved u16 output samples.
+const fn channel_masks() -> [[[i8; 16]; 2]; 3] {
+    let mut masks = [[[-1; 16]; 2]; 3];
+    let mut word = 0;
+    while word < 24 {
+        let pixel = (word / 3) as i8;
+        let channel = word % 3;
+        let pair = (channel == 2) as usize;
+        masks[word / 8][pair][2 * (word % 8)] = pixel + if channel == 1 { 8 } else { 0 };
+        word += 1;
     }
-    mask
+    masks
 }
 
-const MASKS: [[[i8; 16]; 3]; 3] = [
-    [channel_mask(0, 0), channel_mask(0, 1), channel_mask(0, 2)],
-    [channel_mask(1, 0), channel_mask(1, 1), channel_mask(1, 2)],
-    [channel_mask(2, 0), channel_mask(2, 1), channel_mask(2, 2)],
-];
+const MASKS: [[[i8; 16]; 2]; 3] = channel_masks();
+
+// Rounded high-half multiply takes Q15 instead of Q16. Exhaustively verify
+// the two rewritten coefficients over the 8-bit centered input domain.
+const _: () = {
+    let mut sample = -128;
+    while sample < 128 {
+        assert!((sample * 26345 + 32768) >> 16 == (sample * 13173 + 16384) >> 15);
+        assert!((sample * -14942 + 32768) >> 16 == (sample * -7471 + 16384) >> 15);
+        sample += 1;
+    }
+};
 
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn rgb_row<const CHANNELS: usize>(
@@ -164,12 +171,6 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
                 _mm256_loadu_si256(input[2].as_ptr().add(chroma).cast()),
                 center,
             );
-            // Use the same rounded fixed-point products as the SSSE3 kernel.
-            let frac = |value, factor| {
-                let doubled = _mm256_slli_epi16::<1>(value);
-                let high = _mm256_mulhi_epi16(doubled, _mm256_set1_epi16(factor));
-                _mm256_srai_epi16::<1>(_mm256_add_epi16(high, _mm256_set1_epi16(1)))
-            };
             let green = |terms| {
                 _mm256_srai_epi32::<16>(_mm256_add_epi32(
                     _mm256_madd_epi16(terms, green_factors),
@@ -183,16 +184,19 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
                 ),
                 cr,
             );
-            let r_delta = _mm256_add_epi16(cr, frac(cr, 26345));
-            let b_delta = _mm256_add_epi16(_mm256_slli_epi16::<1>(cb), frac(cb, -14942));
+            let r_delta = _mm256_add_epi16(cr, _mm256_mulhrs_epi16(cr, _mm256_set1_epi16(13173)));
+            let b_delta = _mm256_add_epi16(
+                _mm256_slli_epi16::<1>(cb),
+                _mm256_mulhrs_epi16(cb, _mm256_set1_epi16(-7471)),
+            );
             let mut store = |x, [r_delta, g_delta, b_delta]: [__m256i; 3]| {
                 let y = _mm256_loadu_si256(input[0].as_ptr().add(x).cast());
-                let r = limit(_mm256_add_epi16(y, r_delta));
-                let g = limit(_mm256_add_epi16(y, g_delta));
-                let b = limit(_mm256_add_epi16(y, b_delta));
+                let r = _mm256_add_epi16(y, r_delta);
+                let g = _mm256_add_epi16(y, g_delta);
+                let b = _mm256_add_epi16(y, b_delta);
                 let dest = output.as_mut_ptr().add(CHANNELS * x);
                 if CHANNELS == 4 {
-                    let values = [r, g, b, max];
+                    let values = [limit(r), limit(g), limit(b), max];
                     let [a, b, c, d] = order.map(|channel| values[channel]);
                     for (pair, (ab, cd)) in [
                         (_mm256_unpacklo_epi16(a, b), _mm256_unpacklo_epi16(c, d)),
@@ -214,13 +218,12 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
                     }
                 } else {
                     let (first, last) = if order[0] == 2 { (b, r) } else { (r, b) };
-                    for (store, [a, b, c]) in masks.into_iter().enumerate() {
+                    let first_green = _mm256_packus_epi16(first, g);
+                    let last = _mm256_packus_epi16(last, last);
+                    for (store, [a, b]) in masks.into_iter().enumerate() {
                         let words = _mm256_or_si256(
-                            _mm256_or_si256(
-                                _mm256_shuffle_epi8(first, a),
-                                _mm256_shuffle_epi8(g, b),
-                            ),
-                            _mm256_shuffle_epi8(last, c),
+                            _mm256_shuffle_epi8(first_green, a),
+                            _mm256_shuffle_epi8(last, b),
                         );
                         let destination = dest.add(8 * store);
                         _mm_storeu_si128(destination.cast(), _mm256_castsi256_si128(words));

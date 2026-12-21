@@ -1,9 +1,8 @@
 // Canonical codes and optimal table construction from jchuff.c.
 #[cfg(target_arch = "x86_64")]
 mod sse2;
-mod standard;
+pub(crate) mod standard;
 
-#[cfg(not(target_arch = "x86_64"))]
 use crate::marker::ZIGZAG;
 use crate::{Block, Error, ErrorKind};
 
@@ -250,45 +249,120 @@ fn put_word(buffer: &mut u64, count: &mut u8, value: u32, size: u8) -> Option<u6
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+// jchuff.c's BUFSIZE covers 64 code/amplitude pairs, each of at most
+// 32 bits, doubled for stuffing. Allow extra space for carry and stores.
+const BLOCK_SPACE: usize = 64 * 8 + 16;
+
+type Codes = [(u32, u32); 256];
+
+#[derive(Clone, Copy)]
+struct BlockWriter {
+    cursor: *mut u8,
+    buffer: u64,
+    free: i32,
+}
+
+impl BlockWriter {
+    #[inline(always)]
+    fn put<const SIMD: bool>(&mut self, value: u32, size: u32) {
+        self.free -= size as i32;
+        if self.free < 0 {
+            let word = (self.buffer << (size as i32 + self.free)) | u64::from(value >> -self.free);
+            // The scan writer reserves BLOCK_SPACE before starting this block.
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if SIMD {
+                    self.cursor = sse2::emit_qword(self.cursor, word);
+                } else {
+                    self.cursor = emit_scalar_word(self.cursor, word);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    self.cursor = emit_scalar_word(self.cursor, word);
+                }
+            }
+            self.free += 64;
+            self.buffer = u64::from(value);
+        } else {
+            self.buffer = (self.buffer << size) | u64::from(value);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn emit_scalar_word(output: *mut u8, word: u64) -> *mut u8 {
+    // jchuff.c FLUSH: detect any byte equal to 0xff before stuffing.
+    if word & 0x8080808080808080 & !word.wrapping_add(0x0101010101010101) != 0 {
+        unsafe { stuff_word(output, word) }
+    } else {
+        unsafe {
+            output.cast::<u64>().write_unaligned(word.to_be());
+            output.add(8)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn stuff_word(mut output: *mut u8, word: u64) -> *mut u8 {
+    for byte in word.to_be_bytes() {
+        // A following byte overwrites a speculative zero when byte != 0xff.
+        unsafe {
+            output.cast::<[u8; 2]>().write([byte, 0]);
+            output = output.add(1 + usize::from(byte == 0xff));
+        }
+    }
+    output
+}
+
+#[inline]
 fn write_block<const MAX_AC_BITS: u8>(
     writer: &mut Bits<'_>,
     block: &Block,
     last_dc: &mut i16,
-    [dc, ac]: [usize; 2],
-    codes: &[[(u32, u8); 256]; 8],
+    [dc, ac]: [&Codes; 2],
+    #[cfg(target_arch = "x86_64")] simd: Option<sse2::EncodeBlock>,
 ) -> Result<(), Error> {
-    // jchuff.c's BUFSIZE covers up to 64 pairs of 16-bit codes/amplitudes
-    // including worst-case byte stuffing. Allow one extra word for carried bits.
-    const BLOCK_SPACE: usize = 64 * 8 + 16;
     writer.output.reserve(BLOCK_SPACE);
     let start = writer.output.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-    let mut cursor = start;
-    let mut buffer = writer.buffer;
-    let mut count = writer.count;
-    let tables = [&codes[dc * 2], &codes[ac * 2 + 1]];
-    block_events::<MAX_AC_BITS>(block, last_dc, [0, 0], &mut |event| {
-        let Event { table, code, value } = event;
-        let (word, size) = tables[table][usize::from(code)];
-        if size == 0 {
-            return Err(error(ErrorKind::InvalidHuffmanCode));
-        }
-        if let Some(word) = put_word(&mut buffer, &mut count, word | value, size) {
-            // BLOCK_SPACE covers every write, including the speculative stores.
-            unsafe { cursor = sse2::emit_qword(cursor, word) };
-        }
-        Ok(())
-    })?;
-    writer.buffer = buffer;
-    writer.count = count;
-    // All bytes before cursor have been initialized by emit_qword.
+    let mut bits = BlockWriter {
+        cursor: start,
+        buffer: writer.buffer,
+        free: 64 - i32::from(writer.count),
+    };
+    #[cfg(target_arch = "x86_64")]
+    let encoded = simd.is_some_and(|encode| {
+        let diff = i32::from(block[0]) - i32::from(*last_dc);
+        // The selected entry point's CPU features were checked during scan setup.
+        unsafe { encode(&mut bits, block, diff, dc, ac) }
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    let encoded = false;
+    if !encoded {
+        block_events::<MAX_AC_BITS>(block, last_dc, [0, 0], &mut |event| {
+            let (code, size) = [dc, ac][event.table][usize::from(event.code)];
+            bits.put::<false>(code | event.value, size);
+            Ok(())
+        })?;
+    }
+    *last_dc = block[0];
+
+    // Both writers can leave a word exactly full. Normalize it before using
+    // Bits::put/flush (which carry at most 63 bits after each insertion).
+    if bits.free == 0 {
+        unsafe { bits.cursor = emit_scalar_word(bits.cursor, bits.buffer) };
+        bits.free = 64;
+    }
+    writer.buffer = bits.buffer;
+    writer.count = (64 - bits.free) as u8;
+    // Exactly the bytes before cursor have been initialized.
     unsafe {
         writer
             .output
-            .set_len(writer.output.len() + cursor.offset_from(start) as usize)
+            .set_len(writer.output.len() + bits.cursor.offset_from(start) as usize)
     };
     Ok(())
 }
+
 struct Event {
     table: usize,
     code: u8,
@@ -306,6 +380,9 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
 ) -> Result<(), Error> {
     let mut codes = [[(0, 0); 256]; 8];
     let mut sent = [false; 8];
+    let mut complete = [false; 8];
+    #[cfg(target_arch = "x86_64")]
+    let simd = (MAX_AC_BITS == 10).then(sse2::dispatch);
     let mut last_restart = 0;
     for scan in script {
         let selected = scan.components;
@@ -341,13 +418,45 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                     codes[i][symbol] = if length == 0 {
                         (0, 0)
                     } else {
-                        (u32::from(word) << category, length + category as u8)
+                        (
+                            u32::from(word) << category,
+                            u32::from(length) + category as u32,
+                        )
                     };
                 }
+                // Count gathering already proved coverage for generated tables.
+                // Otherwise check for every category the writer could produce.
+                complete[i] = optimize
+                    || if i % 2 == 0 {
+                        codes[i][..=usize::from(MAX_AC_BITS + 1)]
+                            .iter()
+                            .all(|&(_, size)| size != 0)
+                    } else {
+                        codes[i][0].1 != 0
+                            && codes[i][0xf0].1 != 0
+                            && (0..16).all(|run| {
+                                codes[i][run * 16 + 1..=run * 16 + usize::from(MAX_AC_BITS)]
+                                    .iter()
+                                    .all(|&(_, size)| size != 0)
+                            })
+                    };
                 if optimize {
                     state.generated[i] = Some(table);
                 }
             }
+        }
+        // A structurally valid custom table can omit a symbol. Verify sparse
+        // tables against this scan once, before the unchecked writing pass.
+        if selected.iter().any(|&ci| {
+            let [dc, ac] = components[ci].huffman;
+            !complete[dc * 2] || !complete[ac * 2 + 1]
+        }) {
+            sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
+                if codes[event.table][usize::from(event.code)].1 == 0 {
+                    return Err(error(ErrorKind::InvalidHuffmanCode));
+                }
+                Ok(())
+            })?;
         }
         if interval != last_restart {
             output.segment(0xdd, &interval.to_be_bytes());
@@ -370,19 +479,17 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                 writer.restart(number);
                 Ok(())
             }
-            McuItem::Block(block, last_dc, tables) => {
-                #[cfg(target_arch = "x86_64")]
-                return write_block::<MAX_AC_BITS>(&mut writer, block, last_dc, tables, &codes);
-                #[cfg(not(target_arch = "x86_64"))]
-                block_events::<MAX_AC_BITS>(block, last_dc, tables, &mut |event| {
-                    let Event { table, code, value } = event;
-                    let (code, size) = codes[table][usize::from(code)];
-                    if size == 0 {
-                        return Err(error(ErrorKind::InvalidHuffmanCode));
-                    }
-                    writer.put(code | value, size);
-                    Ok(())
-                })
+            McuItem::Block(block, last_dc, [dc, ac]) => {
+                let dc = dc * 2;
+                let ac = ac * 2 + 1;
+                write_block::<MAX_AC_BITS>(
+                    &mut writer,
+                    block,
+                    last_dc,
+                    [&codes[dc], &codes[ac]],
+                    #[cfg(target_arch = "x86_64")]
+                    simd,
+                )
             }
         })?;
         writer.flush();
@@ -462,35 +569,33 @@ fn block_events<const MAX_AC_BITS: u8>(
     })?;
 
     let table = ac * 2 + 1;
-    let (coefficients, mut nonzero) = prepare_ac(block);
-    let mut next = 0;
-    while nonzero != 0 {
-        let index = nonzero.trailing_zeros() as usize;
-        nonzero &= nonzero - 1;
-        let mut run = index - next;
-        while run >= 16 {
+    let mut run = 0;
+    for &position in &ZIGZAG[1..] {
+        let coefficient = block[position];
+        if coefficient == 0 {
+            run += 16;
+            continue;
+        }
+        let (value, bits) = amplitude(i32::from(coefficient));
+        while run >= 16 * 16 {
             visit(Event {
                 table,
                 code: 0xf0,
                 value: 0,
             })?;
-            run -= 16;
+            run -= 16 * 16;
         }
-        let adjusted = i32::from(coefficients[index]);
-        let magnitude = (adjusted ^ (adjusted >> 31)) as u32;
-        let bits = (32 - magnitude.leading_zeros()) as u8;
-        let value = adjusted as u32 & ((1 << bits) - 1);
         if bits > MAX_AC_BITS {
             return Err(error(ErrorKind::InvalidHuffmanCode));
         }
         visit(Event {
             table,
-            code: ((run as u8) << 4) | bits,
+            code: (run as u8) | bits,
             value,
         })?;
-        next = index + 1;
+        run = 0;
     }
-    if next != 63 {
+    if run != 0 {
         visit(Event {
             table,
             code: 0,
@@ -500,17 +605,46 @@ fn block_events<const MAX_AC_BITS: u8>(
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
-use sse2::prepare_ac;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
 
-#[cfg(not(target_arch = "x86_64"))]
-fn prepare_ac(block: &Block) -> ([i16; 64], u64) {
-    let mut values = [0; 64];
-    let mut mask = 0;
-    for (index, &position) in ZIGZAG[1..].iter().enumerate() {
-        let coefficient = block[position];
-        values[index] = coefficient.wrapping_sub(i16::from(coefficient < 0));
-        mask |= u64::from(coefficient != 0) << index;
+    #[test]
+    fn block_writers_match_for_sparse_and_dense_coefficients() {
+        let [dc, ac] = [0, 1].map(|slot| {
+            let codes = Table::standard(slot).codes();
+            std::array::from_fn(|symbol| {
+                let (code, length) = codes[symbol];
+                if length == 0 {
+                    return (0, 0);
+                }
+                let size = if slot == 0 { symbol } else { symbol & 15 };
+                (u32::from(code) << size, u32::from(length) + size as u32)
+            })
+        });
+        let encode = |block_writer| {
+            let mut output = Stream(Vec::new());
+            let mut bits = Bits::new(&mut output);
+            let mut predictor = 0;
+            for index in 0usize..128 {
+                let mut block = [0; 64];
+                block[0] = if index.is_multiple_of(2) { -1024 } else { 1023 };
+                block[ZIGZAG[1 + index % 63]] = if index.is_multiple_of(2) { -1023 } else { 1023 };
+                if index.is_multiple_of(3) {
+                    for (i, coefficient) in block[1..].iter_mut().enumerate() {
+                        *coefficient = (index * 67 + i * 43) as i16 % 2047 - 1023;
+                    }
+                }
+                write_block::<10>(&mut bits, &block, &mut predictor, [&dc, &ac], block_writer)
+                    .unwrap();
+                if index.is_multiple_of(7) {
+                    bits.restart((index / 7) as u8 & 7);
+                    predictor = 0;
+                }
+            }
+            bits.flush();
+            output.0
+        };
+        assert_eq!(encode(None), encode(Some(sse2::dispatch())));
     }
-    (values, mask)
 }

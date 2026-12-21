@@ -1,7 +1,7 @@
 // Derived from libjpeg-turbo 3.2.1 simd/x86_64/jidctint-sse2.asm.
 // See LICENSE.md and README.ijg.
 
-use std::arch::x86_64::*;
+use std::{arch::x86_64::*, mem::MaybeUninit};
 
 use crate::{Block, QuantizationTable};
 
@@ -149,7 +149,7 @@ fn transpose([a, b, c, d, e, f, g, h]: [__m128i; 8]) -> [__m128i; 8] {
 pub(super) fn islow(
     block: &Block,
     quantization: &QuantizationTable,
-    output: &mut [u16],
+    output: &mut [MaybeUninit<u16>],
     stride: usize,
 ) {
     assert!(stride >= 8 && output.len() >= 7 * stride + 8);
@@ -249,7 +249,7 @@ pub(super) fn ifast(
     block: &Block,
     table: &[i32; 64],
     scale: i32,
-    output: &mut [u16],
+    output: &mut [MaybeUninit<u16>],
     stride: usize,
 ) {
     assert!(stride >= 8 && output.len() >= 7 * stride + 8);

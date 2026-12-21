@@ -2,7 +2,7 @@
 mod arithmetic;
 pub(super) mod coefficients;
 mod fdct;
-mod huffman;
+pub(crate) mod huffman;
 pub(super) mod lossless;
 pub(super) mod transcode;
 mod progressive;
@@ -624,6 +624,17 @@ fn prepare_packed(preparation: PackedPreparation<'_, '_>) -> Result<(), Error> {
         .checked_mul(height)
         .and_then(|n| n.checked_mul(converter.channels()))
         .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+    #[cfg(target_arch = "x86_64")]
+    if let (Source::Packed8(bytes), ColorSpace::Rgb, ColorSpace::YCbCr, [y, cb, cr]) =
+        (&packed, input, jpeg, &mut *components)
+    {
+        if bytes.len() == expected && options.smoothing == 0
+            && [y.h, y.v, cb.h, cb.v, cr.h, cr.v] == [2, 2, 1, 1, 1, 1]
+            && is_x86_feature_detected!("avx2")
+        {
+            return samples::rgb_420_strips(bytes, [width, height], [y, cb, cr], quant, options.dct_method);
+        }
+    }
     let context_rows = options.smoothing != 0
         && components
             .iter()

@@ -1,6 +1,9 @@
 // Derived from libjpeg-turbo 3.2.1 jdhuff.c and jdphuff.c.
 // See LICENSE.md and README.ijg for copyrights and distribution terms.
 
+use std::sync::{Arc, OnceLock};
+
+use crate::encoder::huffman::standard::TABLES;
 use crate::marker::{unstuff_six, Input, ZIGZAG};
 use crate::{Block, ErrorKind, Result, WarningKind};
 
@@ -10,13 +13,30 @@ pub(crate) struct Table {
     ranges: [(i32, i32); 16],
     symbols: Vec<u8>,
     lookahead: [u16; 256],
-    sequential_ac: Option<Box<[u64]>>,
+    sequential_ac: Option<Arc<[u64]>>,
 }
 
 const AC_LOOKAHEAD: u8 = 13;
 
 impl Table {
     pub(crate) fn new(counts: &[u8], symbols: &[u8], ac: bool) -> Option<Self> {
+        static CHROMA: OnceLock<Table> = OnceLock::new();
+        static LUMA: OnceLock<Table> = OnceLock::new();
+        if ac {
+            for (index, cache) in [(1, &LUMA), (3, &CHROMA)] {
+                let (standard_counts, standard_symbols) = TABLES[index];
+                if counts == standard_counts && symbols == standard_symbols {
+                    return Some(cache.get_or_init(|| {
+                        Self::derive(&standard_counts, standard_symbols, true)
+                            .expect("valid standard Huffman table")
+                    }).clone());
+                }
+            }
+        }
+        Self::derive(counts, symbols, ac)
+    }
+
+    fn derive(counts: &[u8], symbols: &[u8], ac: bool) -> Option<Self> {
         if symbols.len() > 256 {
             return None;
         }
@@ -24,7 +44,7 @@ impl Table {
             ranges: [(0, 0); 16],
             symbols: symbols.to_vec(),
             lookahead: [0; 256],
-            sequential_ac: ac.then(|| vec![0; 1 << AC_LOOKAHEAD].into_boxed_slice()),
+            sequential_ac: ac.then(|| Arc::from(vec![0; 1 << AC_LOOKAHEAD])),
         };
         let mut code = 0;
         let mut symbol = 0;
@@ -43,7 +63,7 @@ impl Table {
                     table.lookahead[start..start + (1 << (8 - width))].fill(replicated);
                 }
             }
-            if let Some(lookup) = &mut table.sequential_ac {
+            if let Some(lookup) = table.sequential_ac.as_mut().and_then(Arc::get_mut) {
                 for (delta, code) in (code..upper).enumerate() {
                     let value = symbols[symbol as usize + delta];
                     let magnitude_bits = value & 15;
@@ -65,7 +85,7 @@ impl Table {
             code = upper << 1;
             symbol += i32::from(count);
         }
-        if let Some(lookup) = &mut table.sequential_ac {
+        if let Some(lookup) = table.sequential_ac.as_mut().and_then(Arc::get_mut) {
             for prefix in 0..lookup.len() {
                 let first = lookup[prefix] as u32;
                 let bits = (first >> 24) as u8;

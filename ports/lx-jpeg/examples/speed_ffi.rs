@@ -191,7 +191,11 @@ mod windows {
             }
         };
         let jpeg = dll_encode();
-        assert_eq!(rust_encode(), jpeg.as_bytes());
+        let rust = rust_encode();
+        let reference = jpeg.as_bytes();
+        assert_eq!(rust.len(), reference.len(), "JPEG length");
+        assert_eq!(rust.iter().zip(reference).position(|(a, b)| a != b), None, "JPEG byte offset");
+        drop(rust);
         let decode_options = DecodeOptions {
             fancy_upsampling: fancy,
             ..DecodeOptions::default()

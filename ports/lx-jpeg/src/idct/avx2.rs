@@ -1,5 +1,5 @@
 // Accurate integer inverse DCT from libjpeg-turbo 3.2.1 jidctint-avx2.asm.
-use std::arch::x86_64::*;
+use std::{arch::x86_64::*, mem::MaybeUninit};
 
 use crate::{Block, QuantizationTable};
 
@@ -7,7 +7,7 @@ use crate::{Block, QuantizationTable};
 pub(super) unsafe fn islow(
     block: &Block,
     quantization: &QuantizationTable,
-    output: &mut [u16],
+    output: &mut [MaybeUninit<u16>],
     stride: usize,
 ) {
     assert!(stride >= 8 && output.len() >= 7 * stride + 8);
