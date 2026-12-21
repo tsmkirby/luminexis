@@ -6,6 +6,8 @@ use lx_semantic::ControlId;
 use std::{path::PathBuf, time::Duration};
 
 mod common;
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
 
 #[test]
 fn mixer_auto_refreshes_on_release_without_applying_an_edit() {
