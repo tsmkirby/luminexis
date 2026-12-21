@@ -19,8 +19,8 @@ use lx_op_temperature::Data as TpData;
 
 const RAWPREPARE_WGSL: &str = include_str!("../rawprepare.wgsl");
 const TEMPERATURE_WGSL: &str = include_str!("../temperature.wgsl");
-const HIGHLIGHTS_WGSL: &str = include_str!("../highlights.wgsl");
-const COLORIN_WGSL: &str = include_str!("../colorin.wgsl");
+const HIGHLIGHTS_WGSL: &str = concat!(include_str!("../ucrt_math.wgsl"), include_str!("../highlights.wgsl"));
+const COLORIN_WGSL: &str = concat!(include_str!("../ucrt_math.wgsl"), include_str!("../colorin.wgsl"));
 const NOOP_WGSL: &str = "@compute @workgroup_size(1) fn cs() {}";
 
 const HL_CLIP_RGBA: u32 = 0;
@@ -267,6 +267,7 @@ struct CinState {
 
 /// Chrominance geometry shared by the mosaic and linear opposed passes.
 struct HlGeom {
+    reference_order: bool,
     reconstruction: i32,
     linear: bool,
     filters: u32,
@@ -1204,6 +1205,7 @@ impl super::GpuPipe {
         self.core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&geom.xt));
         self.core.queue.write_buffer(&self.raw.chroma, 0, &[0u8; 16]);
         let base = HlBase {
+            reference_order: geom.reference_order,
             linear: u32::from(geom.linear),
             width,
             height,
@@ -1234,7 +1236,7 @@ impl super::GpuPipe {
             }
         } else {
             let (mw, mh, msize) = mask_dims(width, height);
-            let (bands, per) = if geom.linear {
+            let (bands, per) = if geom.linear || geom.reference_order {
                 (1u32, height)
             } else if height == 0 {
                 (0, 0)
@@ -1289,6 +1291,7 @@ impl super::GpuPipe {
         });
         core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&geom.xt));
         let base = HlBase {
+            reference_order: false,
             linear: 0, width, height, stride: width, out_w, out_h, out_stride: out_w,
             filters: geom.filters, in_x: 0, in_y: 0, out_x: 0, out_y: 0, passthru: 0,
             clips: geom.clips, corr: geom.corr, lo: geom.lo, gate: geom.gate,
@@ -1346,13 +1349,13 @@ impl super::GpuPipe {
             // chunks; only the independent bands/colours run in parallel.
             if matches!(step.0, HL_REDUCE | HL_GATHER) && base.linear == 0 {
                 let (mw, mh, msize) = mask_dims(base.width, base.height);
-                let bands = 32.min(base.height);
+                let bands = if base.reference_order { 1 } else { 32.min(base.height) };
                 let per = base.height.div_ceil(bands);
                 let tiles = (u64::from(per) * u64::from(base.width)).div_ceil(u64::from(HL_TILE));
                 let fits = 256 + u64::from(bands) * tiles * 12 <= PARTIALS_BYTES / 4
                     && (u64::from(msize) * 6 + u64::from(base.width) * u64::from(base.height)) * 4 <= mask.size();
                 if fits {
-                    let chunk = 512;
+                    let chunk = if base.reference_order { 4096 } else { 512 };
                     for offset in (0..tiles as u32).step_by(chunk as usize) {
                         let mut params = base.to_params(step.0, mw, mh, msize, bands, per, bands);
                         params.pad_u = offset;
@@ -2023,6 +2026,7 @@ fn write_const(queue: &wgpu::Queue, buf: &wgpu::Buffer, n_floats: usize, value: 
 }
 
 struct HlBase {
+    reference_order: bool,
     linear: u32,
     width: u32,
     height: u32,
@@ -2081,7 +2085,7 @@ impl HlBase {
             lo2: self.lo[2],
             lo3: self.lo[3],
             gate: self.gate,
-            pad0: 0.0,
+            pad0: if self.reference_order { 1.0 } else { 0.0 },
             pad1: 0.0,
             pad2: 0.0,
             pad3: 0.0,
@@ -2272,6 +2276,7 @@ fn classify_highlights(data: &HlData, ctx: &HlCtx) -> Result<HlGeom, GpuError> {
         }
         let (clips, lo, corr) = opposed_thresholds(ctx, clipper);
         return Ok(HlGeom {
+            reference_order: false,
             reconstruction: mode::OPPOSED,
             linear: true,
             filters: 0,
@@ -2319,6 +2324,7 @@ fn classify_highlights(data: &HlData, ctx: &HlCtx) -> Result<HlGeom, GpuError> {
         _ => {
             let (clips, lo, corr) = opposed_thresholds(ctx, clipper);
             Ok(HlGeom {
+                reference_order: false,
                 reconstruction: mode::OPPOSED,
                 linear: false,
                 filters: ctx.filters,
@@ -2346,6 +2352,7 @@ fn hl_geom(
     rgba_clip: bool,
 ) -> HlGeom {
     HlGeom {
+        reference_order: false,
         reconstruction: mode::CLIP,
         linear: ctx.filters == 0,
         filters: ctx.filters,
@@ -2549,8 +2556,16 @@ impl super::GpuPipe {
         self.uploads+=1;
         Ok(())
     }
-    pub(super) fn native_raw_prefix(&mut self,src:&wgpu::Buffer,state:&NativeRawState,filters:u32) -> Result<(wgpu::Buffer,Vec<(Stage,Duration)>),GpuError> {
+    pub(crate) fn set_native_highlights_reference_order(&mut self) {
+        let raw = self.native.as_mut().and_then(|input| input.raw.as_mut())
+            .expect("native RAW input installed");
+        raw.highlights.reference_order = true;
+        self.plan.touch(Stage::Highlights);
+    }
+
+    pub(super) fn native_raw_prefix(&mut self,src:&wgpu::Buffer,state:&NativeRawState,filters:u32, output: lx_op_finalscale::Roi) -> Result<(wgpu::Buffer,Vec<(Stage,Duration)>),GpuError> {
         let width=state.params.width; let height=state.params.height;
+        let [out_w, out_h] = [output.width as u32, output.height as u32];
         let bytes=align_up(u64::from(width)*u64::from(height)*4,16);
         let a=self.pooled("native rawprepare",bytes); let b=self.pooled("native temperature",bytes);
         self.ensure_gain(&state.gain);
@@ -2559,6 +2574,7 @@ impl super::GpuPipe {
         let group=bind_n(&self.core.device,&pipe.layout,&[src,&a,&self.raw.rp_params,&self.raw.gain]);
         let (nx,ny)=grid32(width,height);
         let t1=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        self.trace_native_stage("rawprepare", &a, [width, height, width, 1])?;
         let tp=tp_params(width,height,width,u32::from(filters == 9),[0,0],filters,state.temperature.coeffs);
         self.core.queue.write_buffer(&self.raw.tp_params,0,bytemuck::bytes_of(&tp));
         if filters == 9 {
@@ -2567,18 +2583,20 @@ impl super::GpuPipe {
         let pipe=self.raw.tp.clone();
         let group=bind_n(&self.core.device,&pipe.layout,&[&a,&b,&self.raw.tp_params,&self.raw.xt]);
         let t2=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        self.trace_native_stage("temperature", &b, [width, height, width, 1])?;
         let geom=&state.highlights;
         self.set_highlights_profiling(true);
         if matches!(geom.reconstruction,mode::LCH | mode::INPAINT) {
             self.dispatch_highlights_modes(&b,&a,geom,width,height,width,height);
         } else {
             let mask=if geom.opposed { self.pooled("native highlights mask",self.hl_eval_mask_bytes(width,height,geom.linear)) } else { self.raw.dummy.clone() };
-            self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,width,height,width,0,0,0,0,None,None);
+            self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,out_w,out_h,width,0,0,output.x,output.y,None,None);
             if geom.opposed { let size=mask.size(); self.pool.recycle(mask,size,IMAGE); }
         }
         let t3=self.highlights_gpu_time().unwrap_or(Duration::ZERO);
         self.set_highlights_profiling(false);
         self.pool.recycle(b,bytes,IMAGE);
+        self.trace_native_stage("highlights", &a, [out_w, out_h, width, 1])?;
         Ok((a,vec![(Stage::RawPrepare,t1),(Stage::Temperature,t2),(Stage::Highlights,t3)]))
     }
 }

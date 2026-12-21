@@ -43,6 +43,49 @@ fn builtin_profile_bytes(kind: ProfileType) -> Result<Vec<u8>> {
         .ok_or_else(|| "Unsupported built-in RGB profile".into())
 }
 
+/// Render the native high-quality graph and finish at the existing export
+/// profile boundary. Uses the saved history and keeps exposure bias local.
+pub fn render_native_export(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    grade: lx_grade::GradeV1,
+    settings: &Settings,
+) -> Result<(ImageF32, Vec<u8>)> {
+    let (kind, custom_profile, icc) = export_profile(settings)?;
+    let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
+    let lab = lx_pipe::raw_prefix::render_export_lab(source, history, |width, height| {
+        let (w, h, scale) = settings
+            .size
+            .dimensions(width, height, settings.dont_enlarge)
+            .map_err(|error| error.to_string())?;
+        Ok(Roi::new(0, 0, w as i32, h as i32, scale))
+    })?;
+    let mut data = vec![0.0; lab.data.len()];
+    process_export_colorout(
+        &piece,
+        &grade,
+        output_sharpen(settings).as_ref(),
+        &lab.data,
+        lab.w as usize,
+        lab.h as usize,
+        &mut data,
+    )?;
+    Ok((ImageF32 { data, ..lab }, icc))
+}
+
+fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, Vec<u8>)> {
+    let kind = profile_type(&settings.profile);
+    let custom = match &settings.profile {
+        OutputProfile::Custom(path) => Some(Profile::from_file(path)?),
+        _ => None,
+    };
+    let icc = match &custom {
+        Some(profile) => profile.serialize_rgb()?,
+        _ => builtin_profile_bytes(kind)?,
+    };
+    Ok((kind, custom, icc))
+}
+
 /// Run the saved edit at full resolution and let the export pipe negotiate
 /// finalscale's ROI before it converts to Lab for colorout.
 pub fn render_export(
@@ -51,15 +94,7 @@ pub fn render_export(
     grade: lx_grade::GradeV1,
     settings: &Settings,
 ) -> Result<(ImageF32, Vec<u8>)> {
-    let kind = profile_type(&settings.profile);
-    let custom_profile = match &settings.profile {
-        OutputProfile::Custom(path) => Some(Profile::from_file(path)?),
-        _ => None,
-    };
-    let icc = match &custom_profile {
-        Some(profile) => profile.serialize_rgb()?,
-        _ => builtin_profile_bytes(kind)?,
-    };
+    let (kind, custom_profile, icc) = export_profile(settings)?;
     let upscale = !settings.dont_enlarge;
     let size = match settings.size {
         Size::Original => ExportSize::Original,
@@ -81,32 +116,7 @@ pub fn render_export(
     if kind == ProfileType::LinRec2020 && grade.is_identity() && sharpen.is_none() {
         return Ok((engine.render_export(id, size, upscale)?, icc));
     }
-    let intent = match settings.intent {
-        Intent::Perceptual => lx_op_colorout::Intent::Perceptual,
-        Intent::Relative => lx_op_colorout::Intent::RelativeColorimetric,
-        Intent::Saturation => lx_op_colorout::Intent::Saturation,
-        Intent::Absolute => lx_op_colorout::Intent::AbsoluteColorimetric,
-    };
-    let piece = if let Some(output) = &custom_profile {
-        // Reject incompatible profiles before colorout's usual sRGB fallback.
-        Transform::new(
-            &Profile::lab(),
-            Format::LabA,
-            output,
-            Format::Rgba,
-            cms_intent(settings.intent),
-            Flags::NONE,
-        )?;
-        lx_op_colorout::commit_icc(
-            kind,
-            output,
-            intent,
-            lx_op_colorout::ProfileMode::Normal,
-            None,
-        )?
-    } else {
-        lx_op_colorout::commit(kind, intent)?
-    };
+    let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
     let saw_output = Arc::new(AtomicBool::new(false));
     let wrote = saw_output.clone();
     engine.swap_process(
@@ -115,29 +125,17 @@ pub fn render_export(
             if args.channels != 4 || args.roi_in != args.roi_out || args.input.is_empty() {
                 return ProcessOutcome::FallBackToStock;
             }
-            let mut lab = Vec::new();
-            let mut input = if grade.is_identity() {
-                args.input
-            } else {
-                lab.resize(args.input.len(), 0.0);
-                lx_grade::process_colorout_lab(args.input, &mut lab, &grade);
-                &lab
-            };
-            let mut sharpened = Vec::new();
-            if let Some(sharpen) = &sharpen {
-                sharpened.resize(input.len(), 0.0);
-                lx_op_sharpen::process(
-                    sharpen,
-                    input,
-                    args.roi_in.width as usize,
-                    args.roi_in.height as usize,
-                    1.0,
-                    1.0,
-                    &mut sharpened,
-                );
-                input = &sharpened;
-            }
-            if lx_op_colorout::process(&piece, input, args.output, 4, input.len() / 4).is_err() {
+            if process_export_colorout(
+                &piece,
+                &grade,
+                sharpen.as_ref(),
+                args.input,
+                args.roi_in.width as usize,
+                args.roi_in.height as usize,
+                args.output,
+            )
+            .is_err()
+            {
                 return ProcessOutcome::FallBackToStock;
             }
             wrote.store(true, Ordering::Relaxed);
@@ -151,6 +149,69 @@ pub fn render_export(
         return Err("Export colorout did not process the frame".into());
     }
     Ok((image, icc))
+}
+
+fn commit_colorout(
+    kind: ProfileType,
+    custom: Option<&Profile>,
+    intent: Intent,
+) -> Result<lx_op_colorout::Piece> {
+    let reference_intent = cms_intent(intent);
+    let intent = match intent {
+        Intent::Perceptual => lx_op_colorout::Intent::Perceptual,
+        Intent::Relative => lx_op_colorout::Intent::RelativeColorimetric,
+        Intent::Saturation => lx_op_colorout::Intent::Saturation,
+        Intent::Absolute => lx_op_colorout::Intent::AbsoluteColorimetric,
+    };
+    if let Some(output) = custom {
+        // Reject incompatible profiles before colorout's usual sRGB fallback.
+        Transform::new(
+            &Profile::lab(),
+            Format::LabA,
+            output,
+            Format::Rgba,
+            reference_intent,
+            Flags::NONE,
+        )?;
+        Ok(lx_op_colorout::commit_icc(
+            kind,
+            output,
+            intent,
+            lx_op_colorout::ProfileMode::Normal,
+            None,
+        )?)
+    } else {
+        Ok(lx_op_colorout::commit(kind, intent)?)
+    }
+}
+
+fn process_export_colorout(
+    piece: &lx_op_colorout::Piece,
+    grade: &lx_grade::GradeV1,
+    sharpen: Option<&lx_op_sharpen::Data>,
+    input: &[f32],
+    width: usize,
+    height: usize,
+    output: &mut [f32],
+) -> Result<()> {
+    let mut graded;
+    let input = if grade.is_identity() {
+        input
+    } else {
+        graded = vec![0.0; input.len()];
+        lx_grade::process_colorout_lab(input, &mut graded, grade);
+        &graded
+    };
+    let mut sharpened;
+    let input = if let Some(sharpen) = sharpen {
+        sharpened = vec![0.0; input.len()];
+        lx_op_sharpen::process(sharpen, input, width, height, 1.0, 1.0, &mut sharpened);
+        &sharpened
+    } else {
+        input
+    };
+    lx_op_colorout::process(piece, input, output, 4, input.len() / 4)?;
+    Ok(())
 }
 
 fn output_sharpen(settings: &Settings) -> Option<lx_op_sharpen::Data> {

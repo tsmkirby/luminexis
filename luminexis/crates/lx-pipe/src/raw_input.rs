@@ -10,6 +10,7 @@ use lx_rawspeed::{Error, ErrorKind, Result, decoders};
 
 mod source;
 pub use source::{RawSource, open};
+pub use lx_camdata::lens::{Database as LensDatabase, DatabaseSources as LensDatabaseSources, load as load_lens_database};
 
 /// Tightly packed, uncropped samples. Linear RAW uses RGBA with alpha zero.
 pub enum RawPixels {

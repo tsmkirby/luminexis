@@ -210,21 +210,9 @@ impl MixerAuto {
         long_edge: u32,
         loaded_mixer_enabled: bool,
     ) -> Result<(), String> {
-        self.recompute_on_release(|| {
-            if request.baseline.character() != RenderingCharacter::Sigmoid {
-                return Err("Sigmoid replay requires a Sigmoid baseline".into());
-            }
-            let (working, roi) = pipe.capture_native_pre_mixer().map_err(|e| e.to_string())?;
-            request.solve_sigmoid(
-                gpu,
-                &working,
-                params,
-                roi,
-                sigmoid,
-                long_edge,
-                loaded_mixer_enabled,
-            )
-        })
+        self.recompute_on_release(|| request.solve_native(
+            pipe, gpu, params, sigmoid, long_edge, loaded_mixer_enabled,
+        ))
     }
 
     pub fn publish(&mut self, revision: u64, result: Option<MixerAutoResult>) -> bool {
@@ -238,6 +226,28 @@ impl MixerAuto {
 
     pub fn card(&self) -> (Option<&MixerAutoResult>, bool) {
         (self.result.as_ref(), self.stale)
+    }
+
+    pub(crate) fn is_pending(&self, revision: u64) -> bool {
+        revision == self.revision && self.stale
+    }
+}
+
+impl MixerAutoRequest<'_> {
+    pub(crate) fn solve_native(
+        &self,
+        pipe: &mut GpuPipe,
+        gpu: &mut AnalysisGpu,
+        params: AnalysisMixerParams,
+        sigmoid: &lx_op_sigmoid::Data,
+        long_edge: u32,
+        loaded_mixer_enabled: bool,
+    ) -> Result<Option<MixerAutoResult>, String> {
+        if self.baseline.character() != RenderingCharacter::Sigmoid {
+            return Err("Sigmoid replay requires a Sigmoid baseline".into());
+        }
+        let (working, roi) = pipe.capture_native_pre_mixer().map_err(|e| e.to_string())?;
+        self.solve_sigmoid(gpu, &working, params, roi, sigmoid, long_edge, loaded_mixer_enabled)
     }
 }
 

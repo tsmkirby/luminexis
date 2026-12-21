@@ -20,15 +20,23 @@ pub(super) struct NativeLens {
 }
 
 impl NativeLens {
+    pub(super) fn input_roi(&self, dimensions: [i32; 2], output: Roi) -> Roi {
+        self.committed.modify_roi_in(self.pipe(dimensions), output)
+    }
+
+    fn pipe(&self, dimensions: [i32; 2]) -> Pipe {
+        Pipe {
+            dimensions,
+            interpolation: DEFAULT_WARP_INTERPOLATOR,
+            monochrome: self.monochrome,
+            mask_display: 0,
+        }
+    }
+
     pub(super) fn mask_geometry(&self, dimensions: [i32; 2]) -> crate::masks::MaskGeometry<'_> {
         crate::masks::MaskGeometry::Lens {
             data: &self.committed,
-            pipe: Pipe {
-                dimensions,
-                interpolation: DEFAULT_WARP_INTERPOLATOR,
-                monochrome: self.monochrome,
-                mask_display: 0,
-            },
+            pipe: self.pipe(dimensions),
         }
     }
 
@@ -132,32 +140,28 @@ impl GpuPipe {
         &mut self,
         rgba: wgpu::Buffer,
         native: &NativeInput,
-        [width, height]: [u32; 2],
-        scale: f32,
+        input: Roi,
+        output: Roi,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<wgpu::Buffer, GpuError> {
         let Some(lens) = native.lens.as_ref().filter(|lens| lens.enabled) else {
             return Ok(rgba);
         };
-        let pipe = Pipe {
-            dimensions: native.pre_lens_dimensions(),
-            interpolation: DEFAULT_WARP_INTERPOLATOR,
-            monochrome: lens.monochrome,
-            mask_display: 0,
-        };
-        let roi = Roi::new(0, 0, width as i32, height as i32, scale);
+        let pipe = lens.pipe(native.pre_lens_dimensions());
         let out = self.lens_buffer(
             &rgba,
             &lens.committed,
             pipe,
             VignetteDisplay::default(),
-            roi,
-            roi,
-            width,
+            input,
+            output,
+            input.width as u32,
         );
         let bytes = rgba.size();
         self.pool.recycle(rgba, bytes, IMAGE);
         times.push((Stage::Lens, self.last_twin_time));
-        out
+        let out = out?;
+        self.trace_native_stage("lens", &out, [output.width as u32, output.height as u32, output.width as u32, 4])?;
+        Ok(out)
     }
 }

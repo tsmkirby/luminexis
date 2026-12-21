@@ -20,6 +20,8 @@ use std::time::Instant;
 
 mod hybrid;
 mod harmony;
+mod mixer;
+pub use mixer::Request as MixerAutoReq;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
 pub mod pipeline_probe;
@@ -94,6 +96,7 @@ pub enum Req {
     Loupe { token: u64, state: Box<SemanticState> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
+    MixerAuto(Box<MixerAutoReq>),
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
@@ -160,6 +163,7 @@ pub enum Msg {
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
     Amount { rev: u64, amount: i32, result: Result<VerifiedHarmony, String> },
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
+    MixerAuto { rev: u64, result: Result<Option<crate::mixer_auto::MixerAutoResult>, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     Cancelled(Vec<u64>),
@@ -660,6 +664,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
     let mut main_photo: Option<Arc<PhotoFrame>> = None;
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
+    let mut mixer = mixer::Session::default();
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
     let mut pending: Vec<Req> = Vec::new();
@@ -841,6 +846,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     }
                 }
                 Req::Load { raw, initial_harmony, saved_history, requested } => {
+                    mixer.open(raw.clone());
                     let mut early_request = None;
                     hybrid.prepare_grade();
                     let t0 = Instant::now();
@@ -989,6 +995,15 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                         Ok((texture, Arc::new(PhotoFrame::bridge(image))))
                     })();
                     let _ = tx.send(Msg::Loupe { token, result });
+                }
+                Req::MixerAuto(request) => {
+                    if request.is_current() {
+                        let (w, h) = unpack_fit(fit.load(Ordering::Relaxed));
+                        let result = mixer.solve(&request, [w, h]);
+                        if request.is_current() {
+                            let _ = tx.send(Msg::MixerAuto { rev: request.rev, result });
+                        }
+                    }
                 }
                 Req::Render(q, state) => {
                     if Some(q) != newest {

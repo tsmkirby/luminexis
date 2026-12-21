@@ -11,6 +11,38 @@ use super::{
     edit_params, highlights, late_white_balance, rawprepare, require_unblended, stock, word,
 };
 
+/// Parameters of the Sigmoid analysis replay after the pre-mixer checkpoint.
+pub fn mixer_analysis_settings(
+    history: &History,
+) -> Result<(crate::gpu::AnalysisMixerParams, lx_op_sigmoid::Data), String> {
+    let effective = |name| {
+        history
+            .effective(&Instance::base(name))
+            .map_err(|e| e.to_string())
+    };
+    let sigmoid = effective("sigmoid")?;
+    if !sigmoid.enabled {
+        return Err("Mixer Auto requires Sigmoid".into());
+    }
+    for name in [
+        "agx",
+        "filmicrgb",
+        "basecurve",
+        "rgbcurve",
+        "colorbalancergb",
+        "shadhi",
+    ] {
+        if effective(name)?.enabled {
+            return Err(format!("Mixer Auto cannot replay active {name}"));
+        }
+    }
+    let mixer = effective("colorequal")?;
+    Ok((
+        edit_params::color_equalizer(&mixer.params)?,
+        lx_op_sigmoid::commit_params(&stock::sigmoid_params(&sigmoid.params)?),
+    ))
+}
+
 /// Offscreen GPU render of the supported Bayer histories. The CPU frames serve
 /// as the reference for qualifying this route.
 pub fn render_gpu(
@@ -19,6 +51,20 @@ pub fn render_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
+    prepare_gpu(pipe, source, history, fit)?;
+    pipe.run().map_err(|error| error.to_string())?;
+    pipe.read_native_linear_rec2020()
+        .map_err(|error| error.to_string())
+}
+
+/// Commit the native Bayer graph for an explicit history and Fit request.
+/// The same prepared graph can render a frame or capture the pre-mixer input.
+pub fn prepare_gpu(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+) -> Result<(), String> {
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
         history
@@ -81,17 +127,8 @@ pub fn render_gpu(
         return Err("native GPU Bayer history requires RCD".into());
     }
 
-    let scale = fit.map_or(1.0, |[w, h]| {
-        (f64::from(w) / call.width as f64)
-            .min(f64::from(h) / call.height as f64)
-            .min(1.0)
-    });
-    let width = (scale * call.width as f64).floor() as i32;
-    let height = (scale * call.height as f64).floor() as i32;
-    if width <= 0 || height <= 0 {
-        return Err("Fit bounds leave no pixels".into());
-    }
-    let scale = scale as f32;
+    let output = super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?;
+    let (width, height, scale) = (output.width as i32, output.height as i32, output.scale);
 
     let (colorin, correction) = color::commit_colorin(source, history)?;
     if word(&effective("colorin")?.params, 528) != lx_op_colorin::ProfileKind::LinRec2020 as u32 {
@@ -111,9 +148,10 @@ pub fn render_gpu(
         NativeOptions::default(),
     )
     .map_err(map_error)?;
+    pipe.set_native_highlights_reference_order();
     pipe.set_native_demosaicing_method(demo.demosaicing_method)
         .map_err(map_error)?;
-    if fit.is_some() {
+    if fit.is_some() || effective("lens")?.enabled {
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
     }
@@ -162,6 +200,23 @@ pub fn render_gpu(
         require_unblended(&state, instance)?;
         match op {
             "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin" | "finalscale" => {
+            }
+            "lens" => {
+                let (database, embedded) = source
+                    .lens_data
+                    .as_ref()
+                    .ok_or("enabled lens needs source calibration data")?;
+                pipe.set_native_lens_metadata(
+                    database.clone(),
+                    source.lens_image([0, 0]),
+                    embedded.clone(),
+                )
+                .map_err(map_error)?;
+                pipe.set_native_lens_module(
+                    Some((lx_op_lens::MODULE_VERSION, &state.params)),
+                    true,
+                )
+                .map_err(map_error)?;
             }
             "flip" => {
                 let params = lx_op_flip::Params::from_bytes(&state.params)
@@ -249,7 +304,6 @@ pub fn render_gpu(
         ))
         .map_err(map_error)?;
     }
-    pipe.set_native_linear_output();
-    pipe.run().map_err(map_error)?;
-    pipe.read_native_linear_rec2020().map_err(map_error)
+    pipe.set_native_linear_output(fit.is_some());
+    Ok(())
 }

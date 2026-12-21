@@ -1,211 +1,243 @@
-# P7-05 Native pipeline, part 4
+# P7-05 Native pipeline, part 5
 
-**Partial.** The offscreen CPU pipeline matches **40/40** unmasked and
-**8/8** drawn-mask Fit and full frames at each of one and eight workers
-against the shipped darktable 5.6.2 one-worker reference. The offscreen
-GPU route rendered the same 48 cases. Its packed output met the
-`1e-5` absolute ceiling in **16/40** unmasked cases and **4/8** drawn-mask
-cases. Production Develop, Export and Mixer Auto use the existing routes.
+**Partial. Render engine promotion remains gated.**
 
-## What is done
+## What changed
 
-- The CPU probe executes history-ordered exposure, toneequal,
-  channelmixerrgb, colorequal, colorbalancergb, shadhi, and the selected
-  Sigmoid or AgX with their serialized parameters. The suffix also accepts
-  sharpen, rgbcurve, Filmic RGB and basecurve history. The 40-frame gate
-  exercises Sigmoid and AgX. The four additional branches have no new frame
-  qualification in this slice.
-- Toneequal uses the original sensor extent and one virtual reference
-  chunk for the shipped packed/scalar tail selection. Colorequal commits
-  the gamut LUT in the shipped one-thread accumulation order. Existing
-  fixture entry points retain their original reference settings. At full
-  size, finalscale requests working RGB even when the preceding shadhi
-  produced Lab. Fit passes that Lab directly to colorout.
-- Native RCD explicitly starts with +0 in lane 4. In the supported
-  unmasked Bayer path, exposure and toneequal have no cross-lane
-  dependence on the fourth word. Camera-matrix colorin discards it.
-  Deliberately seeding the shipped fourth lane changed packed exposure
-  on **20/20** full frames and packed toneequal on **12/12** edited full
-  frames, while preserving packed colorin and colorout on **20/20** full
-  frames. The seed replay preserved **40/40** canonical unmasked frames
-  and **8/8** drawn-mask frames. The stage trace retains the upstream packed
-  difference. [Port dossier](../ports/native-pipeline.md#visibility-of-the-unwritten-demosaic-lane)
-- `tools/p705_circle_mask.xmp` adds a drawn exposure case for all four
-  photos at both sizes. The CPU route uses P4-96 history masks and
-  transports normalized form coordinates from the original sensor
-  through rawprepare's left and top offsets. The GPU graph uses the
-  same registration for stored exposure masks.
-- `LX_PIPELINE=native-gpu` enables the offscreen raw graph with
-  GPU rawprepare, temperature, opposed highlights, RCD, and the selected
-  working-color stages. Export-type Fit uses full RCD at the requested
-  input ROI before resampling. GPU colorin converts Lab to working
-  Rec.2020 before channelmixerrgb. The graph bypasses disabled Sigmoid
-  for AgX and returns float Rec.2020 without display gamma. History-driven
-  GPU exposure masks currently use P4-96's CPU mask and blend path with
-  readback and upload at the exposure boundary.
+- The Vulkan history graph uses the shipped one-worker opposed highlights
+  mask extent and serial sensor-order chroma recurrence. The device gathers
+  candidates in parallel and compacts them without changing their order.
+  The native reference uses the UCRT cube-root arithmetic for highlights
+  and working RGB to Lab. Fit colorout consumes the Lab result directly
+  when Shadows and Highlights was the last colour operation.
+- CPU and Vulkan Bayer histories can commit lens correction from the
+  Lensfun database and embedded correction metadata supplied through
+  `lx-camdata`. The lens input ROI propagates back through demosaic and
+  highlights. The history-mask graph registers the lens transform before
+  exposure. The lens matrix adds a D750 at Fit and full size with the
+  Nikon 24–70 mm profile, using explicit distortion, TCA and vignette settings.
+- Native export now negotiates the high-quality finalscale ROI, applies
+  the maker-note bias at exposure commit and hands final-size Lab to the
+  app's shared grade, output sharpening, profile conversion and encoders.
+  Export highlights uses an eight-way static partition of the collapsed
+  sensor loop with a deterministic merge. Develop retains the one-worker
+  reference.
+  The offscreen `export_fixture --native` path exercises this code.
+  The native history importer now resolves a simple built-in order when
+  first-develop preset initialization is pending. Serialized custom and
+  multi-instance orders retain their existing selection. This matches
+  `common/iop_order.c:1040–1085,1133–1153` and
+  `develop/develop.c:2050–2129`. In the D750 export investigation, the
+  supplied XMP style had no explicit order and requested first-develop
+  initialization. The previous native import ran Sharpen after Sigmoid.
+  The shipped reference ran it before Sigmoid.
+- Mixer Auto is connected to the editor's Precise Values panel. It queues
+  the committed state to a worker-owned native Fit graph, samples before
+  Color Equalizer and reuses the P5-30 solver. A live edit, new photo or
+  changed harmony selection invalidates pending results. A solution
+  changes the edit only on Apply, which uses the protected 100% result.
 
 ## Verification
 
-- The canonical 40-frame matrix is four Bayer photos × five histories
-  (stock, tone, mixer, AgX and reset) × two sizes. At eight workers the
-  native CPU capture matched **40/40** dimensions and packed BLAKE3
-  digests. At one worker it matched **40/40** when the last photo's
-  completed retry was combined with the first capture. Its overlapping
-  Z6 II records matched the retry.
-- A one-thread shipped oracle replay of the drawn exposure XMP returned
-  eight frames. Native CPU matched **8/8** at both worker counts. Coverage
-  includes sensors with and without a rawprepare offset.
-- The GPU frame comparator used the saved one-thread oracle float words
-  and checked every lane at its existing `1e-5` absolute ceiling. In the
-  unmasked matrix the D750 passed **10/10** and Canon passed **6/10**
-  (stock, reset and tone at both sizes). Leica and Z6 II exceeded the
-  ceiling on all ten frames each. The largest unmasked error was
-  **0.0110477805**, in full-size Leica blue. Canon's four remaining
-  mixer and AgX errors were between **1.26e-5** and **2.11e-5**. In the
-  drawn-mask matrix Canon and D750 passed both sizes. Leica and Z6 II
-  exceeded the ceiling at both sizes, with a maximum of **0.014030814**
-  on full-size Leica blue. GPU returned hashes were identical at one and
-  eight workers on the original **40/40** cases. The final rebuilt app
-  reproduced **10/10** Canon GPU frame digests.
-- Toneequal standalone tests passed **11/11** and colorequal standalone
-  tests passed **3/3** at both one and eight workers. The two native
-  mask-layer tests passed, and all three toneequal GPU tests passed,
-  including the existing full-frame timing test. The 22 toneequal
-  GPU fixtures retained zero maximum absolute and ULP error. The offscreen
-  pipe unit suite passed **29/29** and the Mixer Auto release tests passed
-  **2/2**, including its native graph checkpoint test.
-- Source photos and the sidecar were SHA-256 checked before and after
-  their capture runs. The GPU comparator also verified saved oracle
-  frame SHA-256 before and after comparison. The separate oracle shim
-  used S4 `libdarktable.dll` SHA-256
-  `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
-  The shared bridge remained at SHA-256
-  `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
-- Two one-worker matrix attempts hit the harness's 590-second cutoff
-  under concurrent diagnostics. The harness terminated both and verified
-  the source snapshots in its cleanup. A separate Z6 II retry completed
-  in 170 seconds and closed the 40-frame CPU gate. Cargo also encountered a
-  Windows executable lock at
-  `C:/Dev/LUMINEXIS-bf5/target/p705/build/debug/lx-app.exe`.
-  After the capture released that path the build succeeded. Subsequent
-  captures used copies under `target/p705` so Cargo could relink.
+- Part 4's references are the shipped darktable 5.6.2 one-worker packed
+  captures. The unchanged first-stage trace matched rawprepare and
+  temperature words on both Leica and Z6 II, and the old highlights
+  output had maxima of `5.1617622e-5` and `2.026558e-6` at full size.
+  Both exceed the existing highlights twin gate of `1e-6`.
+- Native CPU matched **40/40** unmasked and **8/8** drawn-mask scenes
+  at each of one and eight workers. Vulkan is within the unchanged
+  returned-frame ceiling of `1e-5` on **28/40** unmasked and **8/8**
+  drawn-mask frames. The Vulkan returned words match between one and
+  eight workers on **48/48** frames. D750 passes **10/10** and Canon,
+  Leica and Z6 II each pass **6/10**. The remaining cases are mixer and
+  AgX at both sizes on the latter three photos. The highest returned
+  channel error is `2.3305416e-5` on Leica mixer full.
+- The remaining **12/12** cases have bit-exact packed results at the six
+  observed source boundaries through toneequal. The first observed
+  mismatch is at the `channelmixerrgb` output in all 12, whose
+  standalone twin requires exact words on identical inputs. The
+  combined colorin-to-working checkpoint already differs on the
+  sampled Leica and Z6 II Fit cases by `1.49e-8` and `1.19e-7`.
+  This establishes upstream input drift before channel mixing on
+  those cases. The first independent kernel error for each case
+  still needs identical-input replay. Color Equalizer and Color
+  Balance RGB stay under their existing fixture peak absolute ceilings
+  in these traces. All six AgX outputs exceed the AgX twin's `1e-5`
+  absolute ceiling. All 12 Shadows and Highlights outputs exceed
+  its Lab ceiling, with nearly the same peak differences already
+  present in the input Lab buffers.
 
-### Reproduction
+  The table gives peak errors in the packed stage outputs. Mixer and AgX
+  share the same prefix through Color Balance RGB. The full traces
+  contain **144** stage comparisons across the 12 cases.
 
-Use the saved canonical `target/p705/oracle/smoke-1` reference or capture
-it at one darktable thread with `p705_oracle.py`. Use fresh output names.
-The fragment below runs the CPU gates and the GPU tolerance comparison.
+| Source and size | Channel mixer, both histories | Color Equalizer, both | Color Balance RGB, both | Sigmoid, mixer history | AgX, AgX history |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Canon Fit | 4.94e-8 | 1.03e-5 | 1.76e-5 | 1.44e-5 | 1.31e-5 |
+| Canon full | 7.26e-8 | 6.44e-6 | 7.56e-5 | 2.12e-5 | 1.85e-5 |
+| Leica Fit | 2.98e-8 | 2.91e-5 | 4.63e-5 | 1.85e-5 | 1.76e-5 |
+| Leica full | 1.67e-6 | 1.86e-5 | 2.01e-4 | 2.26e-5 | 1.84e-5 |
+| Z6 II Fit | 1.25e-7 | 2.67e-5 | 4.67e-5 | 1.63e-5 | 1.41e-5 |
+| Z6 II full | 2.33e-8 | 2.00e-5 | 6.47e-5 | 1.72e-5 | 1.62e-5 |
+- The same-input RCD diagnostic returned **zero differing words** on
+  Leica and Z6 II, at both Fit's sensor extent and full. The four
+  comparisons covered 386,286,816 packed words. With the revised UCRT
+  cube root the Leica packed highlights, demosaic and exposure buffers
+  were **bit-exact at both sizes**. The initial GPU result had looked
+  like an RCD problem because small changes to highlights moved samples
+  across RCD's directional branches. The UCRT lowering at RVA
+  `0x54ed0` in 10.0.26100.10248 was also checked against the runtime
+  on 100,000 seeded finite normals and 10,000 subnormals, with zero
+  differing words.
+- The lens oracle used the darktable build's installed Lensfun XML in
+  an isolated copy of the P7-05 shim runtime. With that data loaded,
+  native CPU matched **2/2** packed output buffers and dimensions.
+  Vulkan matched **2/2** within `1e-5`. The largest RGB differences
+  were `1.2516975e-6` at Fit and `1.6987324e-6` at full size.
+  Both native backends are invariant at one and eight workers.
+  The same D750 profile plus the drawn exposure circle added another
+  **2/2** bit-exact CPU frames and **2/2** Vulkan passes. The largest
+  error for that combined history was `1.847744e-6`. The generated
+  sidecar and captures are `target/p705/p5-lens-circle.xmp` and
+  `target/p705/p5-lens-mask-matrix`.
+  The uncorrected oracle digest changed at both sizes when the database
+  was supplied. Compare the three captures in
+  `target/p705/p5-lens-db-matrix`.
+- The history model suite passed **7/7**, including first-develop order
+  selection for a legacy built-in order with and without auto presets.
+  Highlights unit tests passed **24/24**, Bayer Vulkan tests **8/8**,
+  native mask-layer tests **2/2**, and Shadows and Highlights Vulkan
+  tests **3/3** with two existing full-Leica ignores. The full-Leica Lab
+  test fixture is absent in this worktree. The Mixer Auto unit gates
+  passed **2/2**. The new offscreen editor test passed **1/1** with
+  production darktable previews at 640 px, the native mixer checkpoint,
+  two rapid exposure releases and manual mixer values retained.
+- The D750 export reproduced the P6-07 sharpen edit at both full and
+  2048 px. The archived generated XMPs were absent. The P6-07 generator's
+  default-blend record fails its zlib checksum. The shipped XMP decoder
+  treats that record as missing, so the local diagnostic sidecar omitted
+  it and kept the original sharpen parameters and auto-preset flags.
+  With the eight-way highlights partition, all **5/5** available D750
+  references matched decoded RGB exactly (JPEG, PNG8, PNG16, TIFF16
+  and TIFF32). All four TIFF outputs, including 2048 px, matched
+  across one and eight physical native workers. Before the partition
+  change, full TIFF32 differed at
+  4,481 samples with a maximum error of `1.1324882507324219e-6`,
+  and PNG16 and TIFF16 each differed by one code at 74 samples.
+  The archive lacks D750 TIFF8 and 2048 px TIFF32 files. Both were exported
+  but remain unqualified. Final results are in
+  `target/p705/p5-export-eight/comparison-final.txt`.
+- The first two offscreen editor test attempts exited with
+  `STATUS_STACK_BUFFER_OVERRUN (0xc0000409)` in the isolated diagnostic
+  runtime setup. The successful test used the existing production
+  runtime and explicit OpenMP settings. On the first final GPU capture,
+  disk exhaustion interrupted three saved Leica frames and six saved
+  Z6 II frames. The isolated rerun scored all 20 frames and verified
+  their source hashes and worker invariance. A concurrent export build
+  also failed while allocating `full.rmeta` under `target/p705/build`.
+  Both retries succeeded after removing generated diagnostic buffers.
+- Source photos and explicit sidecars were SHA-256 checked before and
+  after captures. Export comparison reference files were also hashed
+  before and after each available comparison. The shared bridge
+  SHA-256 is `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
+  The isolated pinned module reference is
+  `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`
+  for `libdarktable.dll`.
 
-```powershell
-$py = 'C:/msys64/ucrt64/bin/python.exe'
-$env:CARGO_BUILD_JOBS = '4'
-$env:QT_QPA_PLATFORM = 'offscreen'
-$o = 'target/p705/oracle'
-$b = 'target/p705/build'
-$photos = 'bench/work/corpus'
-$opts = @('lx-op-demosaic-rcd','lx-op-finalscale','lx-op-colorin','lx-op-colorout',
-          'lx-op-exposure','lx-op-channelmixerrgb','lx-op-sigmoid','sha2',
-          'lx-op-toneequal','lx-op-colorequal','lx-op-colorbalancergb','lx-op-shadhi',
-          'lx-op-agx','lx-bilateral-grid','lx-op-rgbcurve','lx-op-basecurve',
-          'lx-op-filmicrgb','lx-op-sharpen') |
-  ForEach-Object { '--config'; "profile.dev.package.$_.opt-level=3" }
-cargo build --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b @opts -p lx-app
-$app = 'target/p705/part4-repro.exe'
-Copy-Item "$b/debug/lx-app.exe" $app
-$unused = "$o/unused-native-runtime"
+### Commands
 
-& $py -B tools/p705_oracle.py --runtime-name runtime-part4 build
-& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-seeded 1 $photos --jobs 2 --trace --detail --seed-demosaic
-& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-mask 1 $photos --jobs 2 --xmp tools/p705_circle_mask.xmp --save
-& $py -B tools/p705_oracle.py --runtime-name runtime-part4 capture repro-mask-seeded 1 $photos --jobs 2 --xmp tools/p705_circle_mask.xmp --trace --detail --seed-demosaic
-foreach ($w in 1,8) {
-  & $py -B tools/p705_probe.py $app $unused "$o/repro-cpu-$w" $photos --backend native --workers $w --edited-frames --per-photo
-  $captures = @(Get-ChildItem "$o/repro-cpu-$w" -Recurse -Filter capture.tsv | ForEach-Object FullName)
-  & $py -B tools/p705_oracle.py check-frames "$o/smoke-1" @captures
-  $env:LX_PIPELINE_PROBE_XMP = (Resolve-Path tools/p705_circle_mask.xmp).Path
-  & $py -B tools/p705_probe.py $app $unused "$o/repro-mask-$w" $photos --backend native --workers $w
-  & $py -B tools/p705_oracle.py check-frames "$o/repro-mask" "$o/repro-mask-$w/native-$w/capture.tsv"
-  Remove-Item Env:LX_PIPELINE_PROBE_XMP
-}
+Use `C:/msys64/ucrt64/bin/python.exe -B`, `CARGO_BUILD_JOBS=4` and
+`QT_QPA_PLATFORM=offscreen`. Build with `cargo build --offline --locked
+--manifest-path luminexis/Cargo.toml --target-dir target/p705/build
+-p lx-app --bin lx-app --example export_fixture --example export_compare`.
+The dev-profile timing build used `opt-level=3` for the ported stages,
+bilateral grid and SHA-256, as in part 4.
 
-rustc --edition 2024 -O tools/p705_compare_frames.rs -o target/p705/p705_compare_frames.exe
-$env:LX_PIPELINE_PROBE_SAVE_FRAMES = (New-Item -ItemType Directory "$o/repro-gpu-f32").FullName
-& $py -B tools/p705_probe.py $app $unused "$o/repro-gpu" $photos --backend native-gpu --workers 8 --edited-frames
-& $py -B tools/p705_oracle.py check-gpu "$o/smoke-1" "$o/repro-gpu/native-gpu-8/capture.tsv" "$o/repro-gpu-f32" target/p705/p705_compare_frames.exe
-Remove-Item Env:LX_PIPELINE_PROBE_SAVE_FRAMES
-& $py -B tools/p705_probe.py $app $unused "$o/repro-gpu-warm" $photos --backend native-gpu --workers 8 --warm-frames
-& $py -B tools/p705_probe.py $app $unused "$o/repro-cpu-warm" $photos --backend native --workers 8 --warm-frames
-
-foreach ($w in 1,8) {
-  $env:LX_THREADS = "$w"
-  cargo test --offline --locked --release --manifest-path ports/lx-op-toneequal/Cargo.toml --target-dir target/p705/port-tests -- --test-threads=1
-  cargo test --offline --locked --release --manifest-path ports/lx-op-colorequal/Cargo.toml --target-dir target/p705/port-tests -- --test-threads=1
-}
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-pipe --test native_mask_layers --test toneequal_twin -- --include-ignored --nocapture --test-threads=1
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-pipe --lib -- --include-ignored --test-threads=1
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml --target-dir $b -p lx-app --lib mixer_auto::tests -- --test-threads=1
-```
+- `tools/p705_probe.py APP RUNTIME OUT bench/work/corpus --backend native --workers N --edited-frames --per-photo`.
+  Check the four captures with `tools/p705_oracle.py check-frames
+  target/p705/oracle/smoke-1 CAPTURES`.
+- Repeat with `--backend native-gpu` and `LX_PIPELINE_PROBE_SAVE_FRAMES`,
+  then use `tools/p705_oracle.py check-gpu REFERENCE CAPTURE FRAME_DIR
+  target/p705/p705_compare_frames.exe`. For drawn masks set
+  `LX_PIPELINE_PROBE_XMP=tools/p705_circle_mask.xmp` and compare with
+  `target/p705/oracle/part4-mask-oracle-saved`.
+- For stage capture set `LX_PIPELINE_PROBE_SAVE_STAGES` on the CPU and
+  GPU runs. Set `LX_PIPELINE_PROBE_TRACE_CASES=mixer-fit,mixer-full,agx-fit,agx-full`
+  to save only the remaining edited cases while rendering the full matrix.
+  The same-input RCD command was
+  `tools/p705_oracle.py native-prefix part5-isolate-rcd 8
+  bench/work/corpus/leica.dng bench/work/corpus/z62.nef` with
+  `LX_P705_ISOLATE_RCD=1`.
+- For lens use `LX_PIPELINE_PROBE_XMP=tools/p705_lens.xmp` and point
+  `LX_PIPELINE_PROBE_LENS_DB` to the shipped Lensfun version_1
+  directory. Capture D750 through the one-worker oracle and both native
+  backends, then compare the `lens-fit` and `lens-full` buffers.
+- For export use `export_fixture SOURCE SHARPEN_XMP NAME --native`
+  and `export_compare NATIVE_FILE REFERENCE_FILE`. Source/XMP
+  snapshots and decoded comparisons are under `target/p705`.
+- Use `cargo test --offline --locked --manifest-path luminexis/Cargo.toml
+  --target-dir target/p705/build -p lx-history --test model` for the
+  import-order regression, and `-p lx-app --test mixer_auto_release`
+  for the editor release test.
 
 ## Speed
 
-Median milliseconds across four stock photos, Fit bounds 1600 × 1600.
-The app timer starts after source load and stops before hashing, file
-writes or comparison. GPU timings include upload and float readback
-on the RTX 4090 Vulkan device. The first photo also starts lazy GPU
-pipeline compilation. The darktable reference rows are the part 3
-captures of the same workload. Darktable retains the Fit cache on the
-repeat, while the native probes reprocess the frame.
+Median milliseconds across the four stock photos, Fit bounds 1600 × 1600.
+The timing begins after input load and ends before frame hashing. GPU
+timings include float upload/readback. These reference rows are from
+part 4. Darktable retains the Fit cache on the repeat.
 
 | Path | Workers | First Fit | First full | Repeated Fit | Repeated full |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Darktable CPU | 1 | 1,516.469 | 4,780.456 | 19.178 | 4,729.849 |
-| Darktable CPU | 8 | 502.985 | 1,319.721 | 17.683 | 1,270.298 |
-| Darktable OpenCL | 8 | 482.771 | 674.986 | 16.028 | 655.262 |
-| Native CPU | 8 | 1,535.757 | 5,450.956 | 1,490.572 | 5,574.089 |
-| Native GPU | 8 | 318.750 | 592.193 | 299.667 | 478.140 |
+| Shipped darktable CPU | 1 | 1,516.469 | 4,780.456 | 19.178 | 4,729.849 |
+| Shipped darktable CPU | 8 | 502.985 | 1,319.721 | 17.683 | 1,270.298 |
+| Shipped darktable OpenCL | 8 | 482.771 | 674.986 | 16.028 | 655.262 |
+| Part 4 native CPU | 8 | 1,535.757 | 5,450.956 | 1,490.572 | 5,574.089 |
+| Part 4 native Vulkan | 8 | 318.750 | 592.193 | 299.667 | 478.140 |
+| Part 5 native Vulkan | 8 | 506.149 | 697.460 | 406.254 | 612.892 |
 
-The Vulkan medians were approximately **34% lower at Fit** and **12%
-lower at full** for first stock renders. Cold first-photo Canon Fit
-took **1,863.771 ms**, including lazy pipeline compilation. The GPU
-performance qualification remains open because the frame parity gate
-fails and repeated Fit remains slower.
+Part 5 includes the ordered reference highlights work and the precise
+Lab handoffs. The isolated warm-frame probe recorded a first Canon
+Fit of 2,051.376 ms with lazy device compilation. Native Vulkan
+exceeded the OpenCL median for first Fit, first full and repeated
+Fit. It finished repeated full 42.370 ms sooner.
 
-## Remaining items and blockers
+## Remaining gates
 
-- **GPU parity and promotion.** Leica and Z6 II exceed the ceiling
-  even on stock frames, before semantic edits are necessary. Compare
-  their GPU rawprepare, opposed highlights, RCD and colorin planes against
-  the matched CPU stages to locate the upstream residual. Canon also
-  needs a color equalizer stage comparison for the mixer and AgX
-  histories. The drawn-mask result has the same camera split. Broader
-  masked edits need draws, parametric channels and raster reuse in the
-  RAW frame matrix, with device-side exposure blending to remove the
-  history path's readback and upload.
-- **Lens and broader CPU/GPU coverage.** Lens remains outside the
-  supported Develop probe histories. It needs per-image Lensfun database
-  and embedded calibration inputs, plus the reverse lens ROI propagated
-  to demosaic on Fit. Native sharpen needs an ordered Lab checkpoint
-  before colorequal on GPU. Edited rgbcurve, Filmic RGB, basecurve and
-  sharpen need their own packed frame comparisons. Crop, orientation,
-  non-Bayer input, embedded ICCs, GainMaps and the full 106-source stock
-  corpus still need qualification.
-- **Export.** The exporter still needs a native high-quality request with
-  export-local exposure bias, finalscale ROI and upscaling, profile
-  and encoder handoff, and the existing 630-pair export gate. No encoded
-  pairs were compared in part 4.
-- **Mixer Auto editor.** The native graph already exposes the pre-mixer
-  checkpoint. The editor still needs a worker-owned, qualified native
-  render session to provide that checkpoint for the current document
-  revision and preserve manual overrides and stale-result rejection.
+- **GPU parity and throughput.** GPU working Rec.2020 differs before
+  channelmixerrgb on the sampled Fit cases. Paired Lab and working RGB
+  captures with an identical camera input are needed to isolate that
+  conversion. The late Sigmoid, AgX and Shadows and Highlights outputs
+  also need same-input replay to separate their own error from
+  propagated differences. The native graph re-runs its RAW prefix on
+  a repeated Fit request, while the OpenCL reference reuses its cache.
+- **Lens coverage.** The new matrix covers an explicit calibrated Bayer
+  Lensfun profile with and without a drawn exposure mask. Embedded
+  correction, additional blend modes and broader ROI/profile inputs
+  still need reference captures.
+- **Export.** The native render and encoder are connected offscreen.
+  Production still uses `dtb_render_export`. The D750 case matches all
+  five available encodings with the eight-way partition. Additional
+  RAW layouts and output geometry still lack native coverage and the
+  full corpus gate remains open. The P6-07 archive is incomplete for
+  float and resized TIFF.
+- **Mixer Auto.** The editor hookup uses the available Rec.2020/Sigmoid
+  replay. Active post-mixer operators outside that replay return an
+  explicit unsupported-module error. Native registered replay of those
+  tails is required for all the histories the editor can produce.
+- **Promotion.** The runtime switch and the full app suite under Native
+  are conditional on the preceding gates. Darktable remains the app
+  render engine. Promotion is an integrator decision.
 
 ## Proposed STATUS row
 
-| P7-05 | Native pipeline, preview and full render | Partial | Native CPU matches 40 unmasked and eight drawn-mask Bayer frames at one and eight workers. The offscreen GPU graph meets the first-render median speed target, with GPU frame parity, lens, Export and Mixer Auto editor integration open. |
+| P7-05 | Native pipeline, preview and full render | Partial | Native CPU matches 48/48 original smoke frames and four calibrated D750 lens frames. Vulkan meets the returned-frame ceiling on 36/48 original frames and all four added lens frames. Mixer Auto uses the native pre-mixer checkpoint in the editor. Full GPU parity, export corpus parity and runtime promotion remain open. |
 
 ## Proposed README text
 
-The offscreen `lx-app --pipeline-probe` command offers native Bayer
-previews in linear Rec.2020. `LX_PIPELINE=native` selects the CPU
-reference for stock, tone, mixer, AgX, reset and drawn exposure-mask
-frames. `LX_PIPELINE=native-gpu` selects the experimental Vulkan route.
-Develop and Export use the existing darktable path.
+The offscreen Bayer pipeline probe supports native CPU and Vulkan
+rendering, including Lensfun correction with a supplied database. The
+native export fixture exercises high-quality size, profile and encoder
+handling. Mixer Auto uses a native pre-mixer checkpoint for supported
+Rec.2020/Sigmoid edits. Develop and Export use the darktable render
+engine by default.

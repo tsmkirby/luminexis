@@ -167,7 +167,17 @@ impl History {
         image.temperature_has_cat |= imported_rows
             .iter()
             .any(|row| row.instance.operation == "channelmixerrgb" && row.enabled);
-        let explicit_order = options.order.or(imported_order);
+        // The shipped importer records simple builtin orders with a NULL
+        // iop_list. On first develop, auto-preset initialization replaces
+        // that order with the workflow's current default or an order preset.
+        // Custom and multi-instance order lists have serialized entries.
+        let explicit_order = options.order.or_else(|| {
+            imported_order.filter(|order| {
+                !auto_apply
+                    || order.version() == OrderVersion::Custom
+                    || order.entries().iter().any(|entry| entry.priority != 0)
+            })
+        });
         let builtins = if auto_apply && options.include_shipped_presets {
             shipped_presets_for(options.workflow)
         } else {

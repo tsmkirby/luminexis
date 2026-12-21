@@ -1,5 +1,5 @@
 //! Print packed CPU stage hashes for comparison with the single-thread oracle.
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 
 use lx_pipe::{raw_input, raw_prefix};
 use sha2::{Digest, Sha256};
@@ -44,10 +44,17 @@ fn run(path: &str, workers: usize, bias_only: bool) -> Result<(), String> {
             &stage.pixels,
         );
     })?;
+    let mut isolation = std::env::var_os("LX_P705_ISOLATE_RCD")
+        .map(|_| lx_pipe::gpu::GpuPipe::new())
+        .transpose()
+        .map_err(|error| error.to_string())?;
     for (size, bounds, input) in [
         ("fit", Some([1600, 1600]), frame.clone()),
         ("full", None, frame),
     ] {
+        let mosaic = RefCell::new(None);
+        let mut isolation_result: Result<(), String> = Ok(());
+        let isolate = isolation.is_some();
         let mut result = raw_prefix::camera_rgb_stages(
             &source,
             &history,
@@ -55,6 +62,9 @@ fn run(path: &str, workers: usize, bias_only: bool) -> Result<(), String> {
             bounds,
             lx_op_finalscale::Interpolator::FRESH_CONFIG,
             |stage| {
+                if isolate {
+                    *mosaic.borrow_mut() = Some(stage.clone());
+                }
                 print_stage(
                     path,
                     &format!("{size}-highlights"),
@@ -68,8 +78,39 @@ fn run(path: &str, workers: usize, bias_only: bool) -> Result<(), String> {
                 if size == "fit" {
                     print_rgb(path, "fit-unscaled", roi.width as usize, pixels);
                 }
+                if let Some(pipe) = &mut isolation {
+                    isolation_result = (|| {
+                        let input = mosaic.borrow_mut().take().ok_or("missing RCD input")?;
+                        let scaler =
+                            lx_op_demosaic_rcd::processed_maximum(&input.processed_maximum);
+                        let gpu = pipe
+                            .eval_rcd(
+                                &input.pixels,
+                                input.width,
+                                input.height,
+                                input.filters,
+                                scaler,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        if gpu.len() != pixels.len() {
+                            return Err("RCD diagnostic returned a different extent".into());
+                        }
+                        let mut words = 0;
+                        let mut max = 0.0_f32;
+                        for (&cpu, &device) in pixels.iter().zip(&gpu) {
+                            words += usize::from(cpu.to_bits() != device.to_bits());
+                            max = max.max((cpu - device).abs());
+                        }
+                        println!(
+                            "isolate-rcd\t{path}\t{size}\t{}\t{words}\t{max:e}",
+                            gpu.len()
+                        );
+                        Ok(())
+                    })();
+                }
             },
         )?;
+        isolation_result?;
         print_stage(
             path,
             &format!("{size}-demosaic"),

@@ -12,7 +12,7 @@ mod settings;
 mod tests;
 
 pub use metadata::Metadata;
-pub use render::{finish_linear_rec2020, render_export};
+pub use render::{finish_linear_rec2020, render_export, render_native_export};
 pub use settings::*;
 
 use lx_core::ImageF32;

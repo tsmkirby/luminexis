@@ -152,6 +152,7 @@ impl Controller {
                 inner.shell.harmony.selected = index as usize;
                 drop(inner);
                 c.show_harmony();
+                c.recompute_mixer_auto();
             }
         });
         let c = self.clone();

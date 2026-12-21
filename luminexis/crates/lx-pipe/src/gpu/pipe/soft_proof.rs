@@ -281,7 +281,7 @@ impl GpuPipe {
         }
         let bytes = working.size();
         let lab = self.pooled("soft-proof native Lab", bytes);
-        let conversion = self.native_lab_convert(working, &lab, [w, h, w], false);
+        let conversion = self.native_lab_convert(working, &lab, [w, h, w], false, false);
         let (output, elapsed) = self.proof_buffer(&lab, w, h, &proof);
         self.pool.recycle(lab, bytes, IMAGE);
         self.last_twin_time = elapsed + conversion;

@@ -234,3 +234,19 @@ fn xmp_import_is_read_only_and_migrates_legacy_exposure() {
     );
     assert!(read_xmp(&xml.replace("000080b9", "not-hex!")).is_err());
 }
+
+#[test]
+fn first_develop_resolves_an_imported_builtin_order() {
+    let xml = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:d="http://darktable.sf.net/">
+        <rdf:Description d:xmp_version="5" d:history_end="1" d:auto_presets_applied="0">
+          <d:history><rdf:Seq>
+           <rdf:li d:num="0" d:operation="sharpen" d:modversion="1" d:enabled="1" d:params="0000803f3333b33e0000003f"/>
+          </rdf:Seq></d:history>
+        </rdf:Description></rdf:RDF>"#;
+    let image = ImageMetadata { raw: true, raw_prepare: true, ..Default::default() };
+    let history = History::load_import(image.clone(), LoadOptions::default(), read_xmp(xml).unwrap()).unwrap();
+    assert_eq!(history.order().version(), OrderVersion::V50Raw);
+    let applied = xml.replace("auto_presets_applied=\"0\"", "auto_presets_applied=\"1\"");
+    let history = History::load_import(image, LoadOptions::default(), read_xmp(&applied).unwrap()).unwrap();
+    assert_eq!(history.order().version(), OrderVersion::Legacy);
+}

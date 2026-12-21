@@ -293,7 +293,7 @@ pub fn process_opposed(
     clipval: f32,
 ) -> Result<Option<Vec<f32>>, Error> {
     process_mosaic::<false>(
-        ctx, cache, roi_in, input, roi_out, output, keep, quality, clipval, cbrtf,
+        ctx, cache, roi_in, input, roi_out, output, keep, quality, clipval, 1, cbrtf,
     )
 }
 
@@ -309,8 +309,24 @@ pub fn process_opposed_single_thread_reference(
     clipval: f32,
     cube_root: impl Fn(f32) -> f32 + Sync,
 ) -> Result<(), Error> {
+    process_opposed_reference(ctx, roi_in, input, roi_out, output, clipval, 1, cube_root)
+}
+
+/// Match the shipped static OpenMP partition for a virtual worker team.
+/// Worker sums fold in ascending worker order to give export a stable result.
+pub fn process_opposed_reference(
+    ctx: &Ctx,
+    roi_in: &Roi,
+    input: &[f32],
+    roi_out: &Roi,
+    output: &mut [f32],
+    clipval: f32,
+    workers: usize,
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Result<(), Error> {
     process_mosaic::<true>(
-        ctx, &mut OpposedCache::cold(), roi_in, input, roi_out, output, false, true, clipval, cube_root,
+        ctx, &mut OpposedCache::cold(), roi_in, input, roi_out, output, false, true, clipval,
+        workers.max(1), cube_root,
     ).map(|_| ())
 }
 
@@ -325,6 +341,7 @@ fn process_mosaic<const STRICT: bool>(
     keep: bool,
     quality: bool,
     clipval: f32,
+    reference_workers: usize,
     cube_root: impl Fn(f32) -> f32 + Sync,
 ) -> Result<Option<Vec<f32>>, Error> {
     let plan = Plan::new(ctx, roi_in, clipval)?;
@@ -353,7 +370,7 @@ fn process_mosaic<const STRICT: bool>(
         let anyclipped = build_clipped_mask::<STRICT>(&plan, input, &mut mask);
         if anyclipped {
             dilate_mask(&plan, &mut mask);
-            let acc = reduce_chrominance::<STRICT>(&plan, input, &mask, &cube_root);
+            let acc = reduce_chrominance::<STRICT>(&plan, input, &mask, reference_workers, &cube_root);
             for c in 0..3 {
                 chrominance[c] = if acc.cnts[c] > 100.0 { acc.sums[c] / acc.cnts[c] } else { 0.0 };
             }
@@ -521,6 +538,7 @@ fn reduce_chrominance<const STRICT: bool>(
     plan: &Plan<'_>,
     input: &[f32],
     mask: &[u8],
+    reference_workers: usize,
     cube_root: impl Fn(f32) -> f32 + Sync,
 ) -> Acc {
     let roi = plan.roi();
@@ -532,17 +550,29 @@ fn reduce_chrominance<const STRICT: bool>(
     if rows == 0 || plan.w == 0 {
         return Acc::default();
     }
-    let bands = if STRICT { 1 } else { REDUCTION_BANDS.min(rows) };
+    let samples = rows * plan.w;
+    let bands = if STRICT { reference_workers.min(samples) } else { REDUCTION_BANDS.min(rows) };
     let per = rows.div_ceil(bands);
     let mut parts = vec![Acc::default(); bands];
     par_bands_mut(&mut parts, 1, 1, |b0, band| {
         for (b, acc) in band.iter_mut().enumerate() {
-            let start = (b0 + b) * per;
-            let end = (start + per).min(rows);
+            let worker = b0 + b;
+            let (first, end) = if STRICT {
+                // opposed.c:318 collapses the row and column loops before
+                // static scheduling, so a worker can start within a row.
+                let chunk = samples / bands;
+                let spill = samples % bands;
+                let first = worker * chunk + worker.min(spill);
+                (first, first + chunk + usize::from(worker < spill))
+            } else {
+                let first = worker * per;
+                (first * plan.w, (first + per).min(rows) * plan.w)
+            };
             let mut local = Acc::default();
-            for row in start..end {
-                for col in 0..plan.w {
-                    let idx = row * plan.w + col;
+            for row in first / plan.w..end.div_ceil(plan.w) {
+                let base = row * plan.w;
+                for idx in first.max(base)..end.min(base + plan.w) {
+                    let col = idx - base;
                     let color = fcol(plan.ctx.filters, &plan.ctx.xtrans, row as i64, col as i64);
                     let inval = input[idx];
                     let cmap = raw_to_cmap(plan.mwidth, row, col);
@@ -895,7 +925,7 @@ mod tests {
             let mut m = vec![0u8; 6 * plan.msize];
             assert!(build_clipped_mask::<false>(&plan, &px, &mut m));
             dilate_mask(&plan, &mut m);
-            let acc = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
+            let acc = reduce_chrominance::<false>(&plan, &px, &m, 1, cbrtf);
             let mut cache = OpposedCache::cold();
             let mut out = vec![0.0f32; w * h];
             process_opposed(&ctx, &mut cache, &r, &px, &r, &mut out, false, true, 0.987).unwrap();
@@ -933,8 +963,8 @@ mod tests {
         let mut m = vec![0u8; 6 * plan.msize];
         build_clipped_mask::<false>(&plan, &px, &mut m);
         dilate_mask(&plan, &mut m);
-        let a = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
-        let b = reduce_chrominance::<false>(&plan, &px, &m, cbrtf);
+        let a = reduce_chrominance::<false>(&plan, &px, &m, 1, cbrtf);
+        let b = reduce_chrominance::<false>(&plan, &px, &m, 1, cbrtf);
         assert_eq!(a.sums, b.sums);
         assert_eq!(a.cnts, b.cnts);
         assert!(a.cnts[0] > 100.0, "60x60 with a clipped square qualifies");

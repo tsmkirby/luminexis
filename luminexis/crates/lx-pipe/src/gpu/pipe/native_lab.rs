@@ -10,6 +10,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(super) struct Pipelines {
     convert: Option<StagePipe>,
+    reference: Option<StagePipe>,
 }
 
 #[derive(PartialEq)]
@@ -102,12 +103,15 @@ impl GpuPipe {
         shadhi: Option<&Shadhi>,
         contrast: Option<&LocalContrast>,
         sharpening: Option<super::capture_sharpen::Settings>,
+        retain_lab: bool,
+        reference: bool,
         times: &mut Vec<(Stage, Duration)>,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Option<wgpu::Buffer>, GpuError> {
         let bytes = working.size();
         let mut lab = self.pooled("native Lab input", bytes);
-        let mut entry_time = self.native_lab_convert(working, &lab, extent, false);
+        let mut entry_time = self.native_lab_convert(working, &lab, extent, false, reference);
         if let Some(state) = shadhi {
+            self.trace_native_stage("shadhi-input", &lab, [extent[0], extent[1], extent[2], 4])?;
             let processed = self.shadhi_buffer(
                 &lab,
                 extent,
@@ -117,6 +121,7 @@ impl GpuPipe {
             );
             self.pool.recycle(lab, bytes, IMAGE);
             lab = processed?;
+            self.trace_native_stage("shadhi", &lab, [extent[0], extent[1], extent[2], 4])?;
             times.push((Stage::ShadowsHighlights, entry_time + self.last_twin_time));
             entry_time = Duration::ZERO;
         }
@@ -153,10 +158,13 @@ impl GpuPipe {
             lab = dst;
             times.push((Stage::Sharpen, entry_time + elapsed));
         }
-        let exit_time = self.native_lab_convert(&lab, working, extent, true);
+        if retain_lab {
+            return Ok(Some(lab));
+        }
+        let exit_time = self.native_lab_convert(&lab, working, extent, true, reference);
         self.pool.recycle(lab, bytes, IMAGE);
         times.last_mut().expect("one Lab stage is enabled").1 += exit_time;
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn native_lab_convert(
@@ -165,16 +173,28 @@ impl GpuPipe {
         to: &wgpu::Buffer,
         [width, height, stride]: [u32; 3],
         from_lab: bool,
+        reference: bool,
     ) -> Duration {
-        let stage = self
-            .native_lab
-            .convert
+        let (pipeline, source, entry) = if reference {
+            (
+                &mut self.native_lab.reference,
+                concat!(
+                    include_str!("../ucrt_math.wgsl"),
+                    include_str!("../native_lab.wgsl"),
+                    include_str!("../native_lab_reference.wgsl"),
+                ),
+                "convert_reference",
+            )
+        } else {
+            (&mut self.native_lab.convert, include_str!("../native_lab.wgsl"), "convert")
+        };
+        let stage = pipeline
             .get_or_insert_with(|| {
                 build_stage_with_rounding(
                     &self.core.device,
                     "native Lab conversion",
-                    include_str!("../native_lab.wgsl"),
-                    "convert",
+                    source,
+                    entry,
                     &[(0, true), (1, false), (2, true)],
                     true,
                 )

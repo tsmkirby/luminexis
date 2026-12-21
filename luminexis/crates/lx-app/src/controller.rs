@@ -9,6 +9,7 @@ mod slideshow;
 mod loupe;
 mod map;
 mod menu;
+mod mixer_auto;
 pub(crate) mod library;
 mod photo_controls;
 mod rendering;
@@ -74,6 +75,7 @@ pub struct Controller {
     rows: Rc<VecModel<RowData>>,
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
+    mixer_auto: mixer_auto::Panel,
     grade_handles: Rc<VecModel<GradeHandle>>,
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
@@ -269,6 +271,7 @@ impl Controller {
             rows: rows.clone(),
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
+            mixer_auto: Default::default(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
             touch_sample_path: touch_sample_path.clone(),
@@ -398,6 +401,7 @@ impl Controller {
         self.wire_photo(ui);
         self.wire_rendering(ui);
         self.wire_mixer(ui);
+        self.wire_mixer_auto(ui);
         self.wire_shell(ui);
         self.wire_harmony(ui);
         self.wire_color(ui);
@@ -414,6 +418,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.stale_mixer_auto("Loading photo…");
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
         self.invalidate_harmony();
@@ -859,6 +864,9 @@ impl Controller {
         } else if !unchanged {
             self.stale_harmony();
         }
+        if !full {
+            self.stale_mixer_auto("Waiting for release…");
+        }
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -873,9 +881,12 @@ impl Controller {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_render_state("Ready".into());
             }
+            if full { self.recompute_mixer_auto(); }
             return;
         }
         if i.last_sent.as_ref().is_some_and(|sent| same_edit(sent, &st)) {
+            drop(i);
+            if full { self.recompute_mixer_auto(); }
             return;
         }
         let rev = i.gate.next();
@@ -883,6 +894,7 @@ impl Controller {
         i.last_sent = Some(st.clone());
         drop(i);
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
+        if full { self.recompute_mixer_auto(); }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_render_state("Rendering".into());
         }
@@ -1068,6 +1080,7 @@ impl Controller {
                         self.worker.set_fit(fit);
                         self.update_fit();
                     }
+                    self.recompute_mixer_auto();
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
                         "loaded path={} prefix_taps={} prefix_uploads={} baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}",
@@ -1098,6 +1111,7 @@ impl Controller {
                 Msg::Variant { rev, tile, result } => self.on_variant(rev, tile, result),
                 Msg::Amount { rev, amount, result } => self.receive_amount(rev, amount, result),
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
+                Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(canvas_image(texture, pixels).0); }
