@@ -28,6 +28,61 @@ pub use rgb::{convert_to_rgb, RgbHistogram};
 pub use vng::vng_bayer;
 pub use wavelet::{wavelet_denoise, WaveletLevels};
 
+pub(crate) fn adobe_camera_coefficients(coefficients: [i16; 9]) -> ([f32; 4], [[f32; 4]; 3]) {
+    let mut xyz = [[0.; 3]; 4];
+    for (value, coefficient) in xyz.iter_mut().flatten().zip(coefficients) {
+        *value = f32::from(coefficient) * 0.0001;
+    }
+    let mut pre_mul = [1., 1., 1., 0.];
+    let mut rgb_cam = [[0.; 4]; 3];
+    camera_coefficients(xyz, &mut pre_mul, &mut rgb_cam);
+    (pre_mul, rgb_cam)
+}
+
+pub(crate) struct ColorProcess {
+    pub pre_mul: [f32; 4],
+    pub rgb_cam: [[f32; 4]; 3],
+    pub white: u32,
+}
+
+impl ColorProcess {
+    /// Default processing of a cropped, interleaved sensor image. LibRaw disables
+    /// raw2image shrink when the loader supplies full-colour pixels.
+    pub(crate) fn run(
+        self,
+        mut image: Image,
+        mode: ProcessMode,
+        workers: usize,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        let srgb = mode == ProcessMode::Srgb;
+        if srgb {
+            let mut maximum = self.white;
+            let measured = u32::from(image.pixels.iter().flatten().copied().max().unwrap_or(0));
+            if measured < maximum && measured as f32 > maximum as f32 * 0.75 {
+                maximum = measured;
+            }
+            scale_without_black(
+                &mut image.pixels,
+                default_scale_gains(self.pre_mul, maximum),
+                workers,
+            );
+        }
+        let mut cfa = BayerCfa {
+            colors: 3,
+            filters: 0,
+        };
+        let histogram = convert_to_rgb_with_workers(
+            &mut image,
+            &mut cfa.colors,
+            self.rgb_cam,
+            i32::from(srgb),
+            &mut !srgb,
+            workers,
+        )?;
+        Ok((image, cfa, histogram))
+    }
+}
+
 /// Average the two interpolated green channels after four-colour processing.
 pub fn mix_green(image: &mut Image, colors: &mut usize) -> Result<(), Error> {
     validate_image(image)?;
@@ -45,7 +100,18 @@ pub struct BayerCfa {
 }
 
 impl BayerCfa {
-    fn channel(self, row: usize, col: usize) -> usize {
+    pub(crate) fn from_pattern(pattern: &[u8]) -> Option<Self> {
+        let filters = match pattern {
+            [0, 1, 1, 2] => 0xb4b4_b4b4,
+            [1, 0, 2, 1] => 0xe1e1_e1e1,
+            [1, 2, 0, 1] => 0x4b4b_4b4b,
+            [2, 1, 1, 0] => 0x1e1e_1e1e,
+            _ => return None,
+        };
+        Some(Self { filters, colors: 3 })
+    }
+
+    pub(crate) fn channel(self, row: usize, col: usize) -> usize {
         ((self.filters >> (((row & 7) * 2 + (col & 1)) * 2)) & 3) as usize
     }
 

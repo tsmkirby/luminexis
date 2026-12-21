@@ -172,22 +172,60 @@ pub fn dcraw_make_mem_thumb(
             result.data.extend_from_slice(data);
         }
         ImageKind::Jpeg => {
-            result.data.extend_from_slice(b"\xff\xd8");
-            if data.get(6..11) != Some(b"Exif\0") {
-                result.data.extend_from_slice(b"\xff\xe1");
-                result
-                    .data
-                    .extend_from_slice(&((8 + tiff::HEADER_SIZE) as u16).to_be_bytes());
-                result.data.extend_from_slice(b"Exif\0\0");
-                result
-                    .data
-                    .extend_from_slice(&tiff::header(metadata, flip, None));
-            }
-            result.data.extend_from_slice(&data[2..]);
+            write_jpeg_thumbnail(&mut result.data, data, flip, metadata)
+                .map_err(|_| Error::InvalidRawImage)?;
         }
         ImageKind::H265 | ImageKind::JpegXl => result.data.extend_from_slice(data),
     }
     Ok(result)
+}
+
+/// Write an unpacked thumbnail as JPEG, JPEG XL, grayscale PGM, or RGB PPM.
+pub fn dcraw_thumb_writer(
+    mut output: impl Write,
+    kind: ImageKind,
+    data: &[u8],
+    dimensions: (u16, u16),
+    colors: u8,
+    flip: u8,
+    metadata: &ExportMetadata<'_>,
+) -> io::Result<()> {
+    match kind {
+        ImageKind::Jpeg if data.len() >= 2 && flip <= 7 => {
+            write_jpeg_thumbnail(&mut output, data, flip, metadata)
+        }
+        ImageKind::Jpeg => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid JPEG thumbnail",
+        )),
+        ImageKind::JpegXl => output.write_all(data),
+        ImageKind::Bitmap => {
+            let magic = if colors == 1 { "P5" } else { "P6" };
+            let (width, height) = dimensions;
+            write!(output, "{magic}\n{width} {height}\n255\n")?;
+            output.write_all(data)
+        }
+        ImageKind::H265 => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported thumbnail format",
+        )),
+    }
+}
+
+fn write_jpeg_thumbnail(
+    output: &mut impl Write,
+    data: &[u8],
+    flip: u8,
+    metadata: &ExportMetadata<'_>,
+) -> io::Result<()> {
+    output.write_all(b"\xff\xd8")?;
+    if data.get(6..11) != Some(b"Exif\0") {
+        output.write_all(b"\xff\xe1")?;
+        output.write_all(&((8 + tiff::HEADER_SIZE) as u16).to_be_bytes())?;
+        output.write_all(b"Exif\0\0")?;
+        output.write_all(&tiff::header(metadata, flip, None))?;
+    }
+    output.write_all(&data[2..])
 }
 
 /// Write the processed raster as PGM, PPM, PAM, or baseline little-endian TIFF.

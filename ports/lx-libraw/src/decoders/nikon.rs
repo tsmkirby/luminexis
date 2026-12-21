@@ -9,6 +9,7 @@ pub use super::Sensor;
 
 mod compressed;
 mod packed14;
+mod process;
 mod sraw;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,9 @@ pub struct Nikon<'a> {
     decoded_rows: usize,
     strips: Option<(usize, TiffTag<'a>)>,
     packed14_channels: usize,
+    model: &'a [u8],
+    precision: usize,
+    cfa: Option<TiffTag<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -78,38 +82,46 @@ fn nikon_curve<'a>(
     let Some(exif) = number(tags, 34665) else {
         return Ok(None);
     };
-    let exif = TiffDirectory::at(data, order, exif)?.0;
-    for note in exif.tags() {
-        let note = note?;
-        if note.id != 37500 {
-            continue;
-        }
-        let (base, notes) = if note.bytes.starts_with(b"Nikon\0") {
-            if note.bytes.get(6) != Some(&2) {
-                continue;
+    for entry in TiffDirectory::at(data, order, exif)?.0.tags() {
+        if let Some((base, notes)) = nikon_note_directory(data, order, entry?)? {
+            let mut curve = None;
+            for entry in notes.tags() {
+                let entry = entry?;
+                if matches!(entry.id, 0x8c | 0x96) {
+                    // LibRaw follows offsets into the stream, even beyond the declared maker note.
+                    curve = entry.offset.and_then(|offset| base.get(offset..));
+                }
             }
-            let base = note.offset.ok_or(InvalidRawImage)? + 10;
-            let payload = data.get(base..).ok_or(InvalidRawImage)?;
-            let (note_order, first) = TiffDirectory::header(payload)?;
-            (payload, TiffDirectory::at(payload, note_order, first)?.0)
-        } else {
-            let first = note.offset.ok_or(InvalidRawImage)?;
-            (data, TiffDirectory::at(data, order, first)?.0)
-        };
-        let mut curve = None;
-        for entry in notes.tags() {
-            let entry = entry?;
-            if matches!(entry.id, 0x8c | 0x96) {
-                // LibRaw follows the curve offset in the stream. Older NEFs
-                // can store the curve after the nominal maker-note payload.
-                curve = entry.offset.and_then(|offset| base.get(offset..));
+            if curve.is_some() {
+                return Ok(curve);
             }
-        }
-        if curve.is_some() {
-            return Ok(curve);
         }
     }
     Ok(None)
+}
+
+fn nikon_note_directory<'a>(
+    data: &'a [u8],
+    order: Order,
+    note: TiffTag<'a>,
+) -> Result<Option<(&'a [u8], TiffDirectory<'a>)>, Error> {
+    if note.id != 37500 {
+        return Ok(None);
+    }
+    let first = note.offset.ok_or(InvalidRawImage)?;
+    if note.bytes.starts_with(b"Nikon\0") {
+        if note.bytes.get(6) != Some(&2) {
+            return Ok(None);
+        }
+        let payload = data.get(first + 10..).ok_or(InvalidRawImage)?;
+        let (note_order, directory) = TiffDirectory::header(payload)?;
+        Ok(Some((
+            payload,
+            TiffDirectory::at(payload, note_order, directory)?.0,
+        )))
+    } else {
+        Ok(Some((data, TiffDirectory::at(data, order, first)?.0)))
+    }
 }
 
 impl<'a> Nikon<'a> {
@@ -293,6 +305,9 @@ impl<'a> Nikon<'a> {
             decoded_rows,
             strips,
             packed14_channels,
+            model: normalized,
+            precision,
+            cfa: tag(&tags, 33422),
         })
     }
 

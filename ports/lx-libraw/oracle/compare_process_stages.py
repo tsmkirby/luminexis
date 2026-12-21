@@ -38,6 +38,8 @@ CASES = (
     "aahd-phase-one", "aahd-phase-two", "aahd-hotspots-phase-one", "aahd-hotspots-phase-two",
     "ahd-short-final-tile",
     "mem-copy-bgr-8-padded", "mem-copy-bgr-16-negative-stride", "mem-copy-rgb-four-channel-padded",
+    "thumb-write-pgm", "thumb-write-ppm", "thumb-write-jpeg-with-exif",
+    "thumb-write-jpeg-add-exif", "thumb-write-jpegxl",
 )
 
 

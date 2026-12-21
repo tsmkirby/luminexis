@@ -2,12 +2,14 @@
 // Derived from LibRaw src/decoders/fuji_compressed.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
+use crate::processing::BayerCfa;
 use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 const BLOCK_WIDTH: usize = 768;
-const LINE_WIDTH: usize = BLOCK_WIDTH * 2 / 3;
-const STRIDE: usize = LINE_WIDTH + 2;
+const XTRANS_LINE_WIDTH: usize = BLOCK_WIDTH * 2 / 3;
+const BAYER_LINE_WIDTH: usize = BLOCK_WIDTH / 2;
+const STRIDE: usize = XTRANS_LINE_WIDTH + 2;
 const RED: usize = 2;
 const GREEN: usize = 7;
 const BLUE: usize = 15;
@@ -17,6 +19,7 @@ pub(super) struct Frame<'a> {
     pub(super) height: usize,
     precision: u8,
     cfa: [u8; 36],
+    bayer: bool,
     strips: Vec<Strip<'a>>,
 }
 
@@ -26,11 +29,16 @@ struct Strip<'a> {
 }
 
 impl<'a> Frame<'a> {
-    pub(super) fn open(data: &'a [u8], cfa: Option<[u8; 36]>) -> Result<Self, Error> {
+    pub(super) fn open(
+        data: &'a [u8],
+        cfa: Option<[u8; 36]>,
+        bayer_cfa: Option<BayerCfa>,
+    ) -> Result<Self, Error> {
         let (header, tail) = data.split_first_chunk::<16>().ok_or(InvalidRawImage)?;
-        if &header[..2] != b"IS" || header[3] != 16 {
+        if &header[..2] != b"IS" || !matches!(header[3], 0 | 16) {
             return Err(UnsupportedFormat);
         }
+        let bayer = header[3] == 0;
         let lossless = header[2] != 0;
         let precision = header[4];
         let height = usize::from(Order::Big.u16(&header[5..]));
@@ -52,7 +60,12 @@ impl<'a> Frame<'a> {
         {
             return Err(InvalidRawImage);
         }
-        let cfa = cfa.ok_or(InvalidRawImage)?;
+        let cfa = if bayer {
+            let cfa = bayer_cfa.ok_or(InvalidRawImage)?;
+            std::array::from_fn(|index| cfa.channel(index / 6, index % 6) as u8)
+        } else {
+            cfa.ok_or(InvalidRawImage)?
+        };
         let (sizes, mut tail) = tail
             .split_at_checked((4 * blocks).next_multiple_of(16))
             .ok_or(InvalidRawImage)?;
@@ -79,6 +92,7 @@ impl<'a> Frame<'a> {
             height,
             precision,
             cfa,
+            bayer,
             strips,
         })
     }
@@ -138,6 +152,11 @@ impl<'a> Frame<'a> {
         let mut state = Block::new(strip.codes, extra.as_ref());
         let mut output = Vec::with_capacity(width * self.height);
         let mut last_base = None;
+        let line_width = if self.bayer {
+            BAYER_LINE_WIDTH
+        } else {
+            XTRANS_LINE_WIDTH
+        };
         for line in 0..self.height / 6 {
             let base = strip.bases.map_or(0, |bases| bases[line]);
             let q = quantizers[usize::from(base)]
@@ -146,7 +165,7 @@ impl<'a> Frame<'a> {
                 state.reset_main(Statistic::initial(q));
                 last_base = Some(base);
             }
-            state.decode_six_rows(q, extra.as_ref(), self.precision)?;
+            state.decode_six_rows(q, extra.as_ref(), self.precision, self.bayer, line_width)?;
             for row in 0..6 {
                 for col in 0..width {
                     let line = match self.cfa[row * 6 + col % 6] {
@@ -154,12 +173,16 @@ impl<'a> Frame<'a> {
                         2 => BLUE + row / 2,
                         _ => GREEN + row,
                     };
-                    let mod3 = col % 3;
-                    let i = (((col * 2 / 3) & !1) | (mod3 & 1)) + (mod3 >> 1);
+                    let i = if self.bayer {
+                        col >> 1
+                    } else {
+                        let mod3 = col % 3;
+                        (((col * 2 / 3) & !1) | (mod3 & 1)) + (mod3 >> 1)
+                    };
                     output.push(state.lines[line][i + 1]);
                 }
             }
-            state.advance();
+            state.advance(line_width);
         }
         Ok(output)
     }
@@ -299,6 +322,8 @@ impl<'a> Block<'a> {
         main: &Quantizer,
         extra: Option<&[Quantizer; 3]>,
         precision: u8,
+        bayer: bool,
+        line_width: usize,
     ) -> Result<(), Error> {
         use Even::{Decode, DecodeAt, Interpolate};
         let passes = [
@@ -311,9 +336,9 @@ impl<'a> Block<'a> {
         ];
         let max_bits = 4 * u32::from(precision);
         for (pass, pair) in passes.into_iter().enumerate() {
-            for i in 0..LINE_WIDTH / 2 + 4 {
+            for i in 0..line_width / 2 + 4 {
                 let even = 2 * i;
-                if even < LINE_WIDTH {
+                if even < line_width {
                     for (line, mode) in pair {
                         let b = i32::from(self.lines[line - 1][even + 1]);
                         let c = i32::from(self.lines[line - 1][even]);
@@ -331,11 +356,12 @@ impl<'a> Block<'a> {
                                 d + c
                             })
                             >> 2;
-                        let decode = match mode {
-                            Decode => true,
-                            Interpolate => false,
-                            DecodeAt(phase) => even & 3 == phase,
-                        };
+                        let decode = bayer
+                            || match mode {
+                                Decode => true,
+                                Interpolate => false,
+                                DecodeAt(phase) => even & 3 == phase,
+                            };
                         let value = if decode {
                             residual(
                                 &mut self.bits,
@@ -387,20 +413,20 @@ impl<'a> Block<'a> {
                 };
                 for row in first..first + count {
                     self.lines[row][0] = self.lines[row - 1][1];
-                    self.lines[row][STRIDE - 1] = self.lines[row - 1][STRIDE - 2];
+                    self.lines[row][line_width + 1] = self.lines[row - 1][line_width];
                 }
             }
         }
         Ok(())
     }
 
-    fn advance(&mut self) {
+    fn advance(&mut self, line_width: usize) {
         for (first, count) in [(RED, 3), (GREEN, 6), (BLUE, 3)] {
             self.lines
                 .copy_within(first + count - 2..first + count, first - 2);
             self.lines[first..first + count].fill([0; STRIDE]);
             self.lines[first][0] = self.lines[first - 1][1];
-            self.lines[first][STRIDE - 1] = self.lines[first - 1][STRIDE - 2];
+            self.lines[first][line_width + 1] = self.lines[first - 1][line_width];
         }
     }
 }

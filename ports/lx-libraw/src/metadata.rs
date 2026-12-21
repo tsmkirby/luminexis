@@ -2,7 +2,7 @@
 // Derived from LibRaw src/metadata/tiff.cpp and src/metadata/exif_gps.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-//! LibRaw's standard EXIF colour-space and parsed GPS fields.
+//! LibRaw's standard EXIF colour-space, lens and parsed GPS fields.
 
 use crate::tiff::{Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidAtom};
@@ -35,6 +35,83 @@ pub struct ParsedGps {
 pub struct TiffMetadata {
     pub exif_color_space: ExifColorSpace,
     pub gps: ParsedGps,
+    pub lens: ExifLens,
+}
+
+#[derive(Debug, Default)]
+pub struct LensSpecification {
+    pub minimum_focal_length: f32,
+    pub maximum_focal_length: f32,
+    pub maximum_aperture_at_minimum_focal_length: f32,
+    pub maximum_aperture_at_maximum_focal_length: f32,
+}
+
+impl LensSpecification {
+    fn from_tag(tag: TiffTag<'_>) -> Option<Self> {
+        Some(Self {
+            minimum_focal_length: tag.real(0)? as f32,
+            maximum_focal_length: tag.real(1)? as f32,
+            maximum_aperture_at_minimum_focal_length: tag.real(2)? as f32,
+            maximum_aperture_at_maximum_focal_length: tag.real(3)? as f32,
+        })
+    }
+}
+
+/// Standard TIFF and EXIF lens fields, before camera-specific overrides.
+#[derive(Debug, Default)]
+pub struct ExifLens {
+    pub specification: LensSpecification,
+    pub dng_specification: LensSpecification,
+    pub make: Vec<u8>,
+    pub model: Vec<u8>,
+    pub serial: Vec<u8>,
+    pub focal_length_in_35mm_format: u16,
+    pub maximum_aperture: f32,
+}
+
+impl ExifLens {
+    fn read(&mut self, tag: TiffTag<'_>, exif: bool) {
+        fn text(bytes: &[u8], placeholder: bool) -> Vec<u8> {
+            // stread always terminates the last byte in the bounded C buffer.
+            let length = bytes.len().min(128).saturating_sub(1);
+            let text = bytes[..length]
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or_default();
+            if placeholder && text.starts_with(b"----") {
+                Vec::new()
+            } else {
+                text.to_vec()
+            }
+        }
+
+        match tag.id {
+            0xa432 | 0xc630 => {
+                if let Some(specification) = LensSpecification::from_tag(tag) {
+                    if exif && tag.id == 0xc630 {
+                        self.dng_specification = specification;
+                    } else {
+                        self.specification = specification;
+                    }
+                }
+            }
+            0xa433 => self.make = text(tag.bytes, false),
+            0xa434 => self.model = text(tag.bytes, true),
+            0xa435 => self.serial = text(tag.bytes, exif),
+            0xa405 => self.focal_length_in_35mm_format = tag.word(0).unwrap_or_default(),
+            0x9205 => {
+                if let Some(value) = tag.real(0) {
+                    let exponent = value as f32 * 0.5;
+                    self.maximum_aperture = if exponent.abs() > 64. {
+                        0.
+                    } else {
+                        2.0f32.powf(exponent)
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl TiffMetadata {
@@ -94,7 +171,7 @@ impl TiffMetadata {
                 }
                 0x8769 => self.read_exif(data, order, tag)?,
                 0x8825 => self.gps.read(subdirectory(data, order, tag)?)?,
-                _ => {}
+                _ => self.lens.read(tag, false),
             }
         }
         Ok(order.u32(rest.first_chunk::<4>().ok_or(InvalidAtom)?) as usize)
@@ -117,6 +194,7 @@ impl TiffMetadata {
     ) -> Result<(), Error> {
         for tag in directory.tags() {
             let tag = tag?;
+            self.lens.read(tag, true);
             match tag.id {
                 0xa001 => match tag.word(0) {
                     Some(1) if self.exif_color_space == ExifColorSpace::Unknown => {

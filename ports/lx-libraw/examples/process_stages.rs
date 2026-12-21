@@ -1,6 +1,6 @@
 use lx_libraw::output::{
     copy_mem_image, dcraw_make_mem_image, dcraw_make_mem_thumb, dcraw_ppm_tiff_writer,
-    ExportMetadata, ImageFile, ImageKind, OutputOptions,
+    dcraw_thumb_writer, ExportMetadata, ImageFile, ImageKind, OutputOptions,
 };
 use lx_libraw::processing::{
     aahd_bayer, ahd_bayer, bilinear_bayer, convert_to_rgb, dcb_bayer, dcb_bayer_enhanced,
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut wavelet_levels = None;
     let mut raw_color = false;
     let start = Instant::now();
-    if matches!(test, 53..=72 | 83..=85) {
+    if matches!(test, 53..=72 | 83..=90) {
         export_test(test, &output, image)?;
         println!("{:.9}", start.elapsed().as_secs_f64());
         return Ok(());
@@ -301,6 +301,31 @@ fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn st
         gps: (test == 71).then_some(&gps),
         ..ExportMetadata::default()
     };
+    if (86..=90).contains(&test) {
+        let kind = match test {
+            86 | 87 => ImageKind::Bitmap,
+            90 => ImageKind::JpegXl,
+            _ => ImageKind::Jpeg,
+        };
+        let colors = if test == 86 { 1 } else { 3 };
+        let length = 32 * usize::from(colors);
+        let mut data = [21; 96];
+        data[length - 1] = 0;
+        if test == 88 {
+            data[6..11].copy_from_slice(b"Exif\0");
+        }
+        let mut output = BufWriter::new(std::fs::File::create(path)?);
+        dcraw_thumb_writer(
+            &mut output,
+            kind,
+            &data[..length],
+            (8, 4),
+            colors,
+            options.flip,
+            &metadata,
+        )?;
+        return Ok(output.flush()?);
+    }
     let mut histogram = std::array::from_fn(|_| vec![0; 8192]);
     for (i, pixel) in image.pixels.iter_mut().enumerate() {
         for c in 0..usize::from(options.colors) {

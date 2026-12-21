@@ -11,13 +11,14 @@ use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage};
 
 #[derive(Default)]
-struct SensorInfo {
+struct SensorInfo<'a> {
     width: usize,
     height: usize,
     table: usize,
+    model: &'a [u8],
 }
 
-pub(super) fn identify(data: &[u8]) -> Result<(usize, usize, usize), Error> {
+pub(super) fn identify(data: &[u8]) -> Result<(usize, usize, usize, &[u8]), Error> {
     let (heap, order) = heap(data)?;
     let mut sensor = SensorInfo::default();
     directory(
@@ -25,6 +26,10 @@ pub(super) fn identify(data: &[u8]) -> Result<(usize, usize, usize), Error> {
         order,
         &mut |kind, _, bytes| {
             match kind {
+                0x080a => {
+                    let make = text(bytes, 63);
+                    sensor.model = text(bytes.get(make.len() + 1..).unwrap_or_default(), 63);
+                }
                 0x1031 => {
                     let bytes = bytes.get(..6).ok_or(InvalidRawImage)?;
                     sensor.width = usize::from(order.u16(&bytes[2..]));
@@ -43,7 +48,7 @@ pub(super) fn identify(data: &[u8]) -> Result<(usize, usize, usize), Error> {
     if sensor.width == 0 || sensor.height == 0 {
         return Err(InvalidRawImage);
     }
-    Ok((sensor.width, sensor.height, sensor.table))
+    Ok((sensor.width, sensor.height, sensor.table, sensor.model))
 }
 
 /// Selected CIFF metadata as stored in Canon CRW directory records.
@@ -189,10 +194,10 @@ fn heap(data: &[u8]) -> Result<(&[u8], Order), Error> {
     Ok((data.get(start..).ok_or(InvalidRawImage)?, order))
 }
 
-fn directory(
-    data: &[u8],
+fn directory<'a>(
+    data: &'a [u8],
     order: Order,
-    visit: &mut impl FnMut(u16, u32, &[u8]) -> Result<(), Error>,
+    visit: &mut impl FnMut(u16, u32, &'a [u8]) -> Result<(), Error>,
     directories: &mut usize,
 ) -> Result<(), Error> {
     *directories += 1;
