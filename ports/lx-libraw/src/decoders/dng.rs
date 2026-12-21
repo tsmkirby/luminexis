@@ -6,6 +6,7 @@ use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 pub(super) mod lossless_jpeg;
+pub mod uncompressed_float;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -29,40 +30,13 @@ pub struct Dng<'a> {
 
 impl<'a> Dng<'a> {
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
-        let (order, first) = TiffDirectory::header(data)?;
-        let directories = image_directories(data, order, first)?;
-        let mut version = 0;
-        let mut selected = None;
-        let mut root_curve = None;
-        let mut inherited_curve = None;
-        for (index, directory) in directories.iter().enumerate() {
-            let tags = directory.tags().collect::<Result<Vec<_>, _>>()?;
-            let tag = |id| tags.iter().rev().find(|tag| tag.id == id).copied();
-            let integer = |id| tag(id).and_then(|tag| unsigned(tag, 0));
-            let width = integer(256).unwrap_or(0);
-            let height = integer(257).unwrap_or(0);
-            if let Some(bytes) = tag(50706).and_then(|tag| tag.bytes.first_chunk::<4>()) {
-                version = u32::from_be_bytes(*bytes);
-            }
-            let curve = tags
-                .iter()
-                .rev()
-                .find(|tag| matches!(tag.id, 291 | 50712))
-                .copied();
-            if index == 0 {
-                root_curve = curve;
-            }
-            inherited_curve = curve.filter(|tag| tag.count != 0).or(inherited_curve);
-            if selected.is_none()
-                && (1..=65535).contains(&width)
-                && (1..=65535).contains(&height)
-                && integer(254).unwrap_or(0) == 0
-                && matches!(integer(262), Some(32803 | 34892))
-            {
-                selected = Some(tags);
-            }
-        }
-        let tags = selected.filter(|_| version != 0).ok_or(UnsupportedFormat)?;
+        let Directory {
+            order,
+            version,
+            tags,
+            root_curve,
+            inherited_curve,
+        } = select_directory(data)?;
         let tag = |id| tags.iter().rev().find(|tag| tag.id == id).copied();
         let integer = |id| tag(id).and_then(|tag| unsigned(tag, 0));
         let precision = integer(258).ok_or(UnsupportedFormat)?;
@@ -214,6 +188,58 @@ impl<'a> Dng<'a> {
             *pixel = ((value >> available) & mask) as u16;
         }
     }
+}
+
+struct Directory<'a> {
+    order: Order,
+    version: u32,
+    tags: Vec<TiffTag<'a>>,
+    root_curve: Option<TiffTag<'a>>,
+    inherited_curve: Option<TiffTag<'a>>,
+}
+
+fn select_directory(data: &[u8]) -> Result<Directory<'_>, Error> {
+    let (order, first) = TiffDirectory::header(data)?;
+    let directories = image_directories(data, order, first)?;
+    let mut version = 0;
+    let mut selected = None;
+    let mut root_curve = None;
+    let mut inherited_curve = None;
+    for (index, directory) in directories.iter().enumerate() {
+        let tags = directory.tags().collect::<Result<Vec<_>, _>>()?;
+        let tag = |id| tags.iter().rev().find(|tag| tag.id == id).copied();
+        let integer = |id| tag(id).and_then(|tag| unsigned(tag, 0));
+        let width = integer(256).unwrap_or(0);
+        let height = integer(257).unwrap_or(0);
+        if let Some(bytes) = tag(50706).and_then(|tag| tag.bytes.first_chunk::<4>()) {
+            version = u32::from_be_bytes(*bytes);
+        }
+        let curve = tags
+            .iter()
+            .rev()
+            .find(|tag| matches!(tag.id, 291 | 50712))
+            .copied();
+        if index == 0 {
+            root_curve = curve;
+        }
+        inherited_curve = curve.filter(|tag| tag.count != 0).or(inherited_curve);
+        if selected.is_none()
+            && (1..=65535).contains(&width)
+            && (1..=65535).contains(&height)
+            && integer(254).unwrap_or(0) == 0
+            && matches!(integer(262), Some(32803 | 34892))
+        {
+            selected = Some(tags);
+        }
+    }
+    let tags = selected.filter(|_| version != 0).ok_or(UnsupportedFormat)?;
+    Ok(Directory {
+        order,
+        version,
+        tags,
+        root_curve,
+        inherited_curve,
+    })
 }
 
 fn unsigned(tag: TiffTag<'_>, index: usize) -> Option<usize> {

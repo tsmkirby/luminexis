@@ -26,6 +26,7 @@ pub struct Mrw<'a> {
     pub height: usize,
     pub decoder: Decoder,
     payload: &'a [u8],
+    tiff_metadata: &'a [u8],
 }
 
 impl<'a> Mrw<'a> {
@@ -36,6 +37,7 @@ impl<'a> Mrw<'a> {
         let mut blocks = directory;
         let mut prd = None;
         let mut minolta = false;
+        let mut tiff_metadata = None;
         while !blocks.is_empty() {
             let (header, remaining) = blocks.split_first_chunk::<8>().ok_or(InvalidRawImage)?;
             let size = u32::from_be_bytes(header[4..].try_into().unwrap()) as usize;
@@ -43,6 +45,7 @@ impl<'a> Mrw<'a> {
             match &header[..4] {
                 b"\0PRD" => prd = Some(block.first_chunk::<24>().ok_or(InvalidRawImage)?),
                 b"\0TTW" => {
+                    tiff_metadata = Some(block);
                     let (order, first) = TiffDirectory::header(block)?;
                     let ifd = TiffDirectory::at(block, order, first)?.0;
                     for tag in ifd.tags() {
@@ -81,7 +84,12 @@ impl<'a> Mrw<'a> {
             height,
             decoder,
             payload,
+            tiff_metadata: tiff_metadata.ok_or(InvalidRawImage)?,
         })
+    }
+
+    pub fn standard_tiff_metadata(&self) -> Result<crate::metadata::TiffMetadata, Error> {
+        crate::metadata::TiffMetadata::read(self.tiff_metadata)
     }
 
     pub fn unpack(&self) -> Result<Vec<u16>, Error> {

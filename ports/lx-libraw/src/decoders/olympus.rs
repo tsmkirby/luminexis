@@ -43,13 +43,17 @@ fn tag<'a>(tags: &[TiffTag<'a>], id: u16) -> Option<TiffTag<'a>> {
     tags.iter().rev().find(|entry| entry.id == id).copied()
 }
 
+pub(crate) fn header(data: &[u8]) -> Result<(Order, usize), Error> {
+    match data.get(..4) {
+        Some(b"IIRO" | b"MMOR") => TiffDirectory::header_with_magic(data, 0x4f52),
+        Some(b"IIRS" | b"MMSR") => TiffDirectory::header_with_magic(data, 0x5352),
+        _ => Err(UnsupportedFormat),
+    }
+}
+
 impl<'a> Orf<'a> {
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
-        let (order, first) = match data.get(..4) {
-            Some(b"IIRO" | b"MMOR") => TiffDirectory::header_with_magic(data, 0x4f52)?,
-            Some(b"IIRS" | b"MMSR") => TiffDirectory::header_with_magic(data, 0x5352)?,
-            _ => return Err(UnsupportedFormat),
-        };
+        let (order, first) = header(data)?;
         let dirs = image_directories(data, order, first)?;
         let mut root = None;
         let mut raw = None;
