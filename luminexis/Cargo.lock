@@ -3052,6 +3052,7 @@ name = "lx-dtbridge"
 version = "0.1.0"
 dependencies = [
  "lx-core",
+ "tiff",
 ]
 
 [[package]]
@@ -3324,11 +3325,22 @@ dependencies = [
  "lx-op-sigmoid",
  "lx-op-temperature",
  "lx-op-toneequal",
+ "lx-rawspeed",
  "naga",
  "pollster",
  "rawler",
  "serde_json",
+ "sha2",
  "wgpu",
+]
+
+[[package]]
+name = "lx-rawspeed"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "lx-jpeg",
+ "roxmltree",
 ]
 
 [[package]]

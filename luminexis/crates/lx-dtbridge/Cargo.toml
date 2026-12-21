@@ -8,3 +8,6 @@ description = "Safe Rust wrapper around the pinned darktable pipeline (dtbridge.
 
 [dependencies]
 lx-core = { path = "../lx-core" }
+
+[dev-dependencies]
+tiff = "0.11.3"

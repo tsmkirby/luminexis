@@ -9,6 +9,7 @@ description = "Rust pixelpipe ops swapped into darktable's process_plain"
 [dependencies]
 lx-grade = { path = "../lx-grade" }
 lx-dtbridge = { path = "../lx-dtbridge" }
+lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
 lx-core = { path = "../lx-core" }
 lx-cms = { path = "../lx-cms" }
 lx-chroma = { path = "../lx-chroma" }
@@ -53,3 +54,4 @@ lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
 lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
 serde_json = "1"
 rawler = "0.8"
+sha2 = "0.10"

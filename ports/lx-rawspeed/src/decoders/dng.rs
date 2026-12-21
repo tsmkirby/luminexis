@@ -16,6 +16,7 @@ use crate::tiff::{tiff_error, TiffIfd, TiffRoot, TiffTag as Tag, TiffType};
 use crate::{ljpeg, uncompressed::Uncompressed, ErrorKind, Result};
 
 mod deflate;
+mod jpeg;
 mod vc5;
 mod vc5_table;
 
@@ -415,7 +416,7 @@ impl<'a> Tiles<'a> {
                 7 => ljpeg::decode(stream, image, tile, self.size, fix_ljpeg),
                 8 => deflate::decode(data.bytes(), image, tile, self.size, bps, predictor),
                 9 => vc5::decode(stream, image, tile),
-                0x884c => decode_lossy_jpeg(data.bytes(), image, pos),
+                0x884c => jpeg::decode(data.bytes(), image, pos),
                 _ => Err(decoder_error(format!(
                     "DNG compression {compression} is not implemented"
                 ))),
@@ -566,36 +567,6 @@ mod tile_tests {
             [8192, 8192, 8192, 8192, 16384, 16384, 16384]
         );
     }
-}
-
-// RawSpeed JpegDecompressor decodes to 8-bit interleaved samples, then
-// widens them to u16 while clipping the slice to the uncropped image.
-fn decode_lossy_jpeg(data: &[u8], image: &mut RawImage, origin: Point) -> Result<()> {
-    let mut jpeg = lx_jpeg::ScanlineDecoder::new(data, lx_jpeg::DecodeOptions::default(), None)
-        .map_err(|error| decoder_error(format!("JPEG decoder error: {error}")))?;
-    let cpp = image.cpp();
-    if jpeg.components() != cpp {
-        return Err(decoder_error("Component count doesn't match"));
-    }
-    if jpeg.precision() > 8 {
-        return Err(decoder_error(format!(
-            "JPEG decoder error: Unsupported JPEG data precision {}",
-            jpeg.precision()
-        )));
-    }
-    let remaining = image.uncropped_dimensions() - origin;
-    let width = jpeg.width().min(remaining.x as usize) * cpp;
-    let height = jpeg.height().min(remaining.y as usize);
-    let offset = origin.x as usize * cpp;
-    let mut row = vec![0; jpeg.width() * cpp];
-    for y in 0..height {
-        if jpeg.read_scanlines(&mut row) != 1 {
-            return Err(decoder_error("JPEG Error while decompressing image."));
-        }
-        let destination = image.u16_row_mut(origin.y as usize + y, false)?;
-        destination[offset..offset + width].copy_from_slice(&row[..width]);
-    }
-    Ok(())
 }
 
 fn read_uncompressed(

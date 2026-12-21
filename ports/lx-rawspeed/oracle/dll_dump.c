@@ -36,7 +36,9 @@ static int dump(const char *input, const char *output)
   dt_cache_entry_t entry = { 0 };
   dt_mipmap_buffer_t buffer = { .size = DT_MIPMAP_FULL, .cache_entry = &entry };
 
+  const gint64 start = g_get_monotonic_time();
   dt_imageio_retval_t result = dt_imageio_open_rawspeed(&image, input, &buffer);
+  const gint64 elapsed = g_get_monotonic_time() - start;
   FILE *out = fopen(output, "wb");
   int failed = out == NULL;
   if(out)
@@ -50,6 +52,16 @@ static int dump(const char *input, const char *output)
       fprintf(out, "bpp=%zu\nchannels=%d\nfilters=%" PRIu32 "\nraw_black_level=%u\n",
               dt_iop_buffer_dsc_to_bpp(&image.buf_dsc), image.buf_dsc.channels,
               image.buf_dsc.filters, (unsigned)image.raw_black_level);
+      fprintf(out, "decode_us=%" G_GINT64_FORMAT "\n", elapsed);
+      fputs("black_separate=", out);
+      for(int i = 0; i < 4; ++i)
+        fprintf(out, "%u,", (unsigned)image.raw_black_level_separate[i]);
+      fputs("\nxtrans=", out);
+      if(image.buf_dsc.filters == 9u)
+        for(int y = 0; y < 6; ++y)
+          for(int x = 0; x < 6; ++x)
+            fprintf(out, "%u,", (unsigned)image.buf_dsc.xtrans[y][x]);
+      fputc('\n', out);
       fprintf(out, "white_point=%u\nfuji_rotation_pos=%d\npixel_aspect_ratio_bits=%" PRIu32 "\n",
               (unsigned)image.raw_white_point, image.fuji_rotation_pos,
               bits(image.pixel_aspect_ratio));
