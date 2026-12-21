@@ -389,6 +389,12 @@ pub struct Migration {
 /// `commit_params` used to normalise grey unconditionally, so a stored `FALSE` never meant
 /// anything and forcing `TRUE` is what keeps old edits.
 pub fn legacy_params(old: &[u8], old_version: i32) -> Result<(Params, Migration), Error> {
+    let (bytes, migration) = legacy_param_bytes(old, old_version)?;
+    Ok((Params::from_bytes(&bytes)?, migration))
+}
+
+/// Migrate a history blob without normalizing pre-existing parameter words.
+pub fn legacy_param_bytes(old: &[u8], old_version: i32) -> Result<([u8; PARAMS_BYTES], Migration), Error> {
     if old_version != 1 && old_version != 2 {
         return Err(Error::UnsupportedHistoryVersion(old_version));
     }
@@ -397,13 +403,15 @@ pub fn legacy_params(old: &[u8], old_version: i32) -> Result<(Params, Migration)
     }
     let mut b = [0u8; PARAMS_BYTES];
     b[..PARAMS_LEGACY_BYTES].copy_from_slice(&old[..PARAMS_LEGACY_BYTES]);
-    let mut p = Params::from_bytes(&b)?;
     if old_version == 1 {
-        p.normalize_grey = true;
+        write_i32(&mut b, 116, 1);
     }
-    p.saturation.swap(0, 2);
-    p.version = Version::V1;
-    Ok((p, Migration { new_version: HISTORY_VERSION, new_size: PARAMS_BYTES }))
+    let red = read_i32(&b, 48);
+    let blue = read_i32(&b, 56);
+    write_i32(&mut b, 48, blue);
+    write_i32(&mut b, 56, red);
+    write_i32(&mut b, 156, Version::V1 as i32);
+    Ok((b, Migration { new_version: HISTORY_VERSION, new_size: PARAMS_BYTES }))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -573,8 +581,8 @@ pub fn cct_to_xy_blackbody(t: f32) -> (f32, f32) {
 
 /// `xy_to_uv` (illuminants.h:500-510), the CIE 1960 Yuv transform.
 pub fn xy_to_uv(xy: [f32; 2]) -> [f32; 2] {
-    let denom = 12.0 * xy[1] - 1.882 * xy[0] + 2.9088;
-    let u = 5.5932 * xy[0] + 1.9116 * xy[1];
+    let denom = (12.0 * xy[1] + 2.9088) - 1.882 * xy[0];
+    let u = (f64::from(5.5932 * xy[0]) + 1.9116 * f64::from(xy[1])) as f32;
     let v = 7.8972 * xy[1];
     [u / denom, v / denom]
 }
@@ -650,11 +658,13 @@ fn from_blackbody(img: Option<&CameraImage>, custom_wb: [f32; 4], t: f32) -> Opt
 /// switches to [`cct_reverse_lookup`].
 pub fn xy_to_cct(x: f32, y: f32) -> f32 {
     if x < f32::MAX {
-        let n = (x - 0.3366) / (y - 0.1735);
-        -949.86315
-            + 6253.80338 * crt::exp(-n / 0.92159)
-            + 28.70599 * crt::exp(-n / 0.20039)
-            + 0.00004 * crt::exp(-n / 0.07125)
+        // The shipped classifier multiplies precomputed reciprocals and pairs
+        // the third term with the constant before the final addition.
+        let n = (x - 0.3366) / (0.1735 - y);
+        let first = 6253.80338 * crt::exp(n * (1.0_f32 / 0.92159));
+        let second = 28.70599 * crt::exp(n * (1.0_f32 / 0.20039));
+        let third = 0.00004 * crt::exp(n * (1.0_f32 / 0.07125));
+        (third - 949.86315) + (first + second)
     } else {
         // Called with coordinates flagged as invalid.
         0.0
@@ -674,9 +684,27 @@ pub fn cct_reverse_lookup(x: f32, y: f32) -> f32 {
     let mut best_radius = f32::MAX;
     let mut best_temperature = 0.0f32;
     for i in 0..LUT_SAMPLES {
-        let step = crt::pow(i as f32 / (LUT_SAMPLES as f32 - 1.0), 4.0);
+        let position = i as f32 * (1.0 / (LUT_SAMPLES as f32 - 1.0));
+        let square = position * position;
+        let step = square * square;
         let t = T_MIN + step * T_RANGE;
-        let (bx, by) = if t >= 4000.0 { cct_to_xy_daylight(t) } else { cct_to_xy_blackbody(t) };
+        let inv = 1.0 / t;
+        let (bx, by) = if step >= (4000.0 - T_MIN) / T_RANGE {
+            let x = if step <= (7000.0 - T_MIN) / T_RANGE {
+                ((-4.607e9 * inv + 2.9678e6) * inv + 99.11) * inv + 0.244063
+            } else {
+                ((-2.0064e9 * inv + 1.9018e6) * inv + 247.48) * inv + 0.23704
+            };
+            (x, (-3.0 * x + 2.87) * x - 0.275)
+        } else {
+            let x = ((-2.661239e8 * inv - 2.343589e5) * inv + 877.6956) * inv + 0.17991;
+            let (a, b, c, d) = if step <= (2222.0 - T_MIN) / T_RANGE {
+                (-1.1063814, -1.3481102, 2.18555832, -0.20219683)
+            } else {
+                (-0.9549476, -1.37418593, 2.09137015, -0.16748867)
+            };
+            (x, ((a * x + b) * x + c) * x + d)
+        };
         let radius = fast_hypotf(bx - x, by - y);
         if radius < best_radius {
             best_radius = radius;
@@ -697,10 +725,12 @@ pub fn check_if_close_to_daylight(x: f32, y: f32) -> (f32, Illuminant, Adaptatio
         t = cct_reverse_lookup(x, y);
     }
     let uv_ref = xy_to_uv([x, y]);
-    let (dx, dy) = cct_to_xy_daylight(t);
+    let (dx, dy) = illuminant_to_xy(Illuminant::D, None, [1.0; 4], t, 0, 0)
+        .unwrap_or((0.0, 0.0));
     let uv_test = xy_to_uv([dx, dy]);
     let delta_daylight = fast_hypotf(uv_test[0] - uv_ref[0], uv_test[1] - uv_ref[1]);
-    let (bx, by) = cct_to_xy_blackbody(t);
+    let (bx, by) = illuminant_to_xy(Illuminant::Bb, None, [1.0; 4], t, 0, 0)
+        .unwrap_or((dx, dy));
     let uv_test = xy_to_uv([bx, by]);
     let delta_bb = fast_hypotf(uv_test[0] - uv_ref[0], uv_test[1] - uv_ref[1]);
     let illuminant = if delta_bb < 0.005 || delta_daylight < 0.005 {
@@ -730,8 +760,15 @@ pub fn matrice_pseudoinverse(inp: &[[f32; 3]], size: usize) -> Vec<[f32; 3]> {
     }
     for i in 0..3 {
         let num = work[i][i];
+        let recip = lx_op_demosaic_rcd::intel_sse_reciprocal_refined(num);
         for j in 0..6 {
-            work[i][j] /= num;
+            if size == 3 {
+                // Two rcpps instructions with the same estimate and Newton
+                // step at 0x286023ea7 in the shipped Windows plugin.
+                work[i][j] *= recip;
+            } else {
+                work[i][j] /= num;
+            }
         }
         for k in 0..3 {
             if k == i {
@@ -746,11 +783,16 @@ pub fn matrice_pseudoinverse(inp: &[[f32; 3]], size: usize) -> Vec<[f32; 3]> {
     let mut out = vec![[0.0f32; 3]; size];
     for i in 0..size {
         for j in 0..3 {
-            let mut acc = 0.0f32;
-            for k in 0..3 {
-                acc += work[j][k + 3] * inp[i][k];
-            }
-            out[i][j] = acc;
+            let a = work[j][3] * inp[i][0];
+            let b = work[j][4] * inp[i][1];
+            let c = work[j][5] * inp[i][2];
+            // The shipped three-row inversion vectorizes different pairs in
+            // different lanes before adding the remaining product.
+            out[i][j] = if size == 3 && !matches!((i, j), (0, 2) | (1, 0)) {
+                (a + c) + b
+            } else {
+                (a + b) + c
+            };
         }
     }
     out
@@ -761,11 +803,9 @@ pub fn matrice_pseudoinverse(inp: &[[f32; 3]], size: usize) -> Vec<[f32; 3]> {
 /// Simulates the white point — "(1, 1, 1) in camera space" — through the transposed
 /// `CAM_to_XYZ`, then adapts that D65-referenced white to the pipeline's D50.
 pub fn wb_coeffs_to_illuminant_xy(cam_to_xyz: &[[f32; 3]], wb: &[f32; 4]) -> (f32, f32) {
-    let xyz = [
-        cam_to_xyz[0][0] / wb[0] + cam_to_xyz[1][0] / wb[1] + cam_to_xyz[2][0] / wb[2],
-        cam_to_xyz[0][1] / wb[0] + cam_to_xyz[1][1] / wb[1] + cam_to_xyz[2][1] / wb[2],
-        cam_to_xyz[0][2] / wb[0] + cam_to_xyz[1][2] / wb[1] + cam_to_xyz[2][2] / wb[2],
-    ];
+    let scale = |row: usize| cam_to_xyz[row].map(|value| value * (1.0 / wb[row]));
+    let [r, g, b] = [scale(0), scale(1), scale(2)];
+    let xyz = [r[0] + (g[0] + b[0]), (r[1] + g[1]) + b[1], (r[2] + b[2]) + g[2]];
     // The matrix's white point is D65; the pipeline's is D50.
     const D65_LMS: [f32; 3] = [0.941238, 1.040633, 1.088932];
     const D50_LMS: [f32; 3] = [0.996078, 1.020646, 0.818155];
@@ -773,11 +813,11 @@ pub fn wb_coeffs_to_illuminant_xy(cam_to_xyz: &[[f32; 3]], wb: &[f32; 4]) -> (f3
     let mut adapted = [0.0f32; 3];
     for k in 0..3 {
         // bradford_adapt_D50(..., full = FALSE): linear, so `p` is not used here.
-        adapted[k] = D50_LMS[k] * (lms[k] / D65_LMS[k]);
+        adapted[k] = (D50_LMS[k] * (1.0 / D65_LMS[k])) * lms[k];
     }
     let xyz = bradford_lms_to_xyz(adapted);
-    let sum = xyz[0] + xyz[1] + xyz[2];
-    (xyz[0] / sum, xyz[1] / sum)
+    let sum_over_y = (xyz[0] + xyz[2]) / xyz[1] + 1.0;
+    (xyz[0] / (sum_over_y * xyz[1]), 1.0 / sum_over_y)
 }
 
 /// `find_temperature_from_raw_coeffs` (illuminants.h:389-452).

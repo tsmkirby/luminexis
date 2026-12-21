@@ -1,71 +1,77 @@
 # P7-01 Native settings and history model
 
-**Status: Partial.** `lx-history` implements native settings and history for WP5. Raster and XMP fixtures match the shipped darktable 5.6.2 state byte-for-byte. The full corpus gate remains open because the RAW comparison needs Color Calibration defaults from the oracle and the shipped decoder rejects 12 inputs.
+**Partial.** The native history and defaults gate passes on the full 124-input matrix at one and eight workers. Legacy operation migration coverage is incomplete. The corpus gate starts from the decoded image record. An end-to-end gate with the native importer supplying that record remains open.
 
 ## Delivered
 
-- The Windows x64 settings ABI includes 93 module identities and versions, numeric field definitions, default operation and blend bytes, enabled flags and five built-in order tables. Custom text orders and binary order presets preserve operation instance identities.
-- `History::load`, `History::load_import`, `History::defaults` and `History::effective` expose chronological rows and pipeline state to WP5. The model supports bridge-style add, enable and numeric writes, plus instance insertion, an active cursor and undo-tail truncation. `ImageMetadata`, `LensMatch` and version-checked `DefaultOverrides` provide the camera/profile boundary.
-- Default history and preset selection include the shipped sigmoid scene-referred, legacy display-referred and no-workflow registrations. Matching uses original or normalized camera names, lens, inclusive ISO/exposure/aperture/focal ranges, format and monochrome exclusions, user precedence and separate order presets. The pinned tree has no general `data/presets.json`. Bundled data comes from module registration, `wb_presets.json` and the existing noise profile port.
-- Read-only XMP import supports v4/v5 RDF sequences, cursor, custom order, multiple instances and hex or compressed blobs. Migrations cover Exposure v2–6, Flip v1, Raw Prepare v1, Sigmoid v1–2 and Profiled Denoise v1–11. Profiled Denoise reuses the existing native port. Unavailable operation migrations are reported through `import_issues()`.
-- The crate's production dependency tree is native Rust. The workspace manifest and lockfile register the crate. The isolated offscreen oracle in `lx-history/oracle` links the shipped S4 library. The verification DLL remained unmodified, as checked by fingerprint before and after the public bridge smoke test.
+- `lx-history` computes Color Calibration defaults from as-shot WB and the standard or embedded camera matrix. It uses the shipped Bradford, CCT and daylight/blackbody arithmetic, including the Intel packed reciprocal model used by darktable's camera-matrix inversion. The existing scene-referred preset expands the computed CAT16 parameters for matrix-capable inputs. The pipe illuminant and RGB adaptation cover monochrome images and instances where another module owns the CAT.
+- The history model uses `lx-camdata` for D65 white balance, the bundled WB fallback table and input profile selection. It derives raw normalization and GainMap applicability from the buffer and opcode geometry. The corpus comparator supplies decoded metadata and checks the resulting operation bytes. It supplies zero module parameter overrides.
+- The offscreen oracle generates legacy input blobs and calls the shipped migration dispatcher. `compare_legacy` checks the migrated bytes and rejection behavior through `History::load_import`. The fixture inventory covers 49 of the registry's 58 operations with a current version above 1, including two operations with no callback. It exercises three patterns per versioned layout.
+- All 12 decoder rejects import with a valid library ID and a nonempty offscreen history. The Rust history model reproduces their fallback defaults, order, cursor and edits. The probe captures the original develop error and confirms the absence of a full-resolution pixel buffer.
 
 ## Verification
 
-Run from the workspace root with the S4 source and build at `C:/Dev/LUMINEXIS/spikes/s4_dt_build`.
+Run from the workspace root. The probe is a separate executable in `target/p701`. The staged `libdarktable.dll` matches the S4 build at SHA-256 `CA14AA1FB650C9123F463485D9F0F7A482BAB2E81EFE39A68DCF13C2861EA456`. No bridge DLL was built or staged. The production dependency tree contains no `lx-dtbridge`.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
 $python = 'C:/msys64/ucrt64/bin/python.exe'
 $oracle = 'luminexis/crates/lx-history/oracle'
-$compare = 'luminexis/target/release/examples/compare_oracle.exe'
-cargo test --offline --locked --manifest-path luminexis/Cargo.toml -p lx-history
-cargo clippy --offline --locked --manifest-path luminexis/Cargo.toml -p lx-history --all-targets -- -D warnings
+$examples = 'luminexis/target/release/examples'
+cargo test --offline --locked --manifest-path luminexis/Cargo.toml -p lx-history -p lx-camdata
+cargo test --offline --locked --manifest-path ports/lx-op-channelmixerrgb/Cargo.toml --target-dir target/p701/channelmixerrgb-build
+cargo clippy --offline --locked --manifest-path luminexis/Cargo.toml -p lx-history --all-targets --no-deps -- -D warnings
 cargo tree --offline --locked --manifest-path luminexis/Cargo.toml -p lx-history -e normal
-cargo build --offline --locked --release --manifest-path luminexis/Cargo.toml -p lx-history --example compare_oracle
+cargo build --offline --locked --release --manifest-path luminexis/Cargo.toml -p lx-history --examples
 & C:/msys64/usr/bin/bash.exe "$oracle/build.sh" /c/Dev/LUMINEXIS/spikes/s4_dt_build target/p701
 foreach ($workers in 1, 8) {
   & $python -B "$oracle/run.py" --workers $workers
   & $python -B "$oracle/run.py" --workers $workers --raster-only
-  & $compare "target/p701/raster-$workers.tsv"
-  & $compare "target/p701/matrix-$workers.tsv"
-  & $compare "target/p701/matrix-$workers.tsv" --resolved-camera
+  & $python -B "$oracle/run.py" --workers $workers --legacy
+  & "$examples/compare_oracle.exe" "target/p701/matrix-$workers.tsv"
+  & "$examples/compare_oracle.exe" "target/p701/raster-$workers.tsv" --raster-only
+  & "$examples/compare_legacy.exe" "target/p701/legacy-$workers.tsv"
 }
 & $python -B "$oracle/invariance.py"
-& $python -B "$oracle/bridge_smoke.py"
 ```
 
-- Cargo passed six tests with zero ignored. Clippy passed with warnings denied. The tests cover registry/order round trips, exact writes, multiple instances and the cursor, preset matching, alternate workflow registration, monochrome metadata and XMP legacy import. The dependency tree contains no `lx-dtbridge`.
-- The matrix captured 124 files at each worker count. It covered four `bench/work/corpus` RAWs, 88 RawSpeed RAWs, 14 LibRaw RAWs, 12 other external corpus RAWs and six generated images. The generated inputs were one JPEG, an RGB TIFF, a single-channel grayscale TIFF and three JPEGs with sidecars. The sidecars exercised compressed blend parameters, Exposure v2 migration and a deliberately reordered pipeline with an inactive second instance. All 124 photo SHA-256 values agreed before and after both captures.
-- The raster/XMP gate passed at each worker count. All 24 snapshots and 559 per-instance defaults matched. Each image contributes one load and three snapshots after adding Sharpen, disabling Sharpen and writing `amount = 1.375`. The comparator checks chronological rows, cursor, pipeline order, identities, versions, enabled bits, operation and blend bytes, names and name-edit flags. The shipped preset labels and pre-load auto-apply flag provide the preset decision evidence for these fixtures.
-- The default full-matrix comparison matched 24/496 snapshots at each worker count. All 472 differing snapshots differed only in `channelmixerrgb` parameters, across 118 RAWs. Exactly 118 of 11,533 per-instance defaults differed. `--resolved-camera` supplies the oracle's five Color Calibration values to the typed camera boundary. That mode matched 496/496 snapshots and 11,533/11,533 defaults at each worker count. Both matrix modes exit 1 because the decoder rejected 12 inputs that still exposed develop history. The camera-boundary comparison verifies state assembly and serialization with supplied camera values.
-- The darktable state streams at one and eight workers shared SHA-256 `5232ca053b06571d1b541bf22967c4982a42d217f9853a197c2d1776624b910c`. The stream includes all 46,132 order entries and all 5,661 history rows. The separate strict metadata check found 13 differences in the fourth double of the D65 multiplier probe. The invariance command returns failure for those upstream differences.
-- The staged bridge matched four isolated-oracle history snapshots on the unprofiled JPEG and read back `sharpen.amount = 1.375`. The isolated oracle used the same `libdarktable.dll` as the staged runtime, SHA-256 `CA14AA1FB650C9123F463485D9F0F7A482BAB2E81EFE39A68DCF13C2861EA456`. The JPEG and shared bridge DLL fingerprints agreed before and after the smoke test.
+- **Full matrix.** At each worker count, 124/124 inputs, 496/496 snapshots, 11,533/11,533 per-instance defaults, and all 411 defined D65 multiplier lanes match bit-for-bit. The four snapshots per image cover load, add Sharpen, disable Sharpen, and write `amount = 1.375`. Each run hashed all 124 photos before and after the oracle read and verified all hashes. Each separate raster run verified six unchanged hashes and matched 24/24 snapshots and 559/559 defaults.
+- **Worker invariance.** The state stream contains 46,132 order entries, 5,661 history rows, and 12 full-mipmap rejection records. It is byte-identical at both worker counts with SHA-256 `c3970abc1bbbaf4d76d388a57009dcd85bcc406143f9ce014ce703c490662249`. The strict metadata diagnostic still exits 1 for 13 differences, all in the fourth double of the embedded-matrix D65 probe. The shipped C helper leaves that row uninitialized. The native helper uses a zero matrix row for this absent calibration. The corpus takes the as-shot fourth WB coefficient on valid camera WB paths.
+- **Legacy.** At each worker count the same 127 layouts yielded 381 records, including 351 successful oracle conversions and 30 rejections. Rust matched 349 successful conversions and all 30 rejections. The two mismatches are the nonzero patterns for the compact 296-byte Profiled Denoise v9 layout. The 416-byte v9 layout matches for all three patterns. The versioned fixture streams are identical at one and eight workers with SHA-256 `ece5899ee88b73921b25bcdff0b93f9fdb3f9537b47b817d505f8c894cf9cf7d` over the migration records joined by newlines. The strict legacy comparator exits 1 and reports both mismatches.
+- **Rust suites.** Six history tests, five camera-data tests, and 17 Color Calibration tests passed, with zero ignored. The Color Calibration suite includes CPU stage captures, existing OpenCL gap checks and the serial/banded invariance test. A dependency-inclusive Clippy run stops on seven existing `excessive_precision` diagnostics in the generated camera table. The history lint command above passed with warnings denied. The initial unguarded legacy probe intermittently raised a Windows access violation in the Profiled Denoise fixtures. The guarded runs completed at both worker counts. No command reached the ten-minute timeout.
+
+## Decoder rejects
+
+All 12 inputs have RAW fallback flags, zero CFA and sensor levels, a valid imported image ID and an 11-row active history. The ordered enabled rows are `rawprepare`, `demosaic`, `colorin`, `colorout`, `gamma`, `temperature`, `highlights`, `channelmixerrgb`, `exposure`, `flip` and `sigmoid`. The repeat blocking full-mipmap lookup returns a null buffer, with width, height and repeat-lookup status all zero. The develop image record retains the error below. Adding Sharpen advances the history cursor to 12 and subsequent edits retain that cursor. All 48 rejection-case snapshots and 1,116 default records are included in the exact matrix comparison at each worker count.
+
+| Develop load status | Corpus inputs |
+| --- | --- |
+| 3 `UNSUPPORTED_FORMAT` | Sigma DP0 Quattro X3F, Sigma DP1 X3F, Nikon Z 8 8-bit NEF, Canon PowerShot ELPH 180 CHDK CRW, Fujifilm X-S10 RAF, Fujifilm X-T30 III RAF, Hasselblad Lunar ARW |
+| 5 `UNSUPPORTED_FEATURE` | Leaf Aptus 22 MOS, Leaf Credo 40 IIQ, Phase One IQ180 IIQ, Sony ILCE-7M5 ARW, Sony ILME-FX2 ARW |
 
 ## Speed
 
-Median microseconds, with 124 samples per worker count in the camera-boundary comparison. Rust starts with parsed metadata and a parsed sidecar when present. Darktable load includes develop setup and decoder work. Its edit timings include writes to the in-memory SQLite library. Equal-workload performance qualification remains open. History uses no OpenCL kernel.
+Median microseconds over 124 samples per worker count. Rust load starts with a parsed image record and optional parsed sidecar. Darktable load includes full decode and develop setup. Darktable edits write to its in-memory SQLite library. These timings establish the measured boundaries. An equivalent-workload comparison requires a separate darktable timing boundary around settings assembly and edits with matched persistence. History has no OpenCL kernel.
 
 | Operation | Rust on 1-worker capture | Darktable 1 worker | Rust on 8-worker capture | Darktable 8 workers |
 | --- | ---: | ---: | ---: | ---: |
-| Load history | 25.5 | 45,720 | 30.8 | 47,297 |
-| Add Sharpen | 0.9 | 496 | 1.0 | 516 |
-| Disable Sharpen | 0.2 | 308 | 0.3 | 315 |
-| Write Sharpen amount | 1.0 | 298 | 1.2 | 308 |
+| Load history | 26.5 | 54,278 | 20.4 | 54,707 |
+| Add Sharpen | 0.8 | 524 | 0.7 | 508 |
+| Disable Sharpen | 0.2 | 327 | 0.2 | 310 |
+| Write Sharpen amount | 1.2 | 306 | 1.1 | 300 |
 
 ## Remaining work and blockers
 
-- **Native Color Calibration defaults.** Resolve the classifier from native camera matrices and white balance, then compare `illuminant`, `adaptation`, `x`, `y` and `temperature` byte-for-byte. Every RAW history in this matrix needs those fields. Profile detection, gain-map presence, sensor normalization and D65 multipliers enter the fixture comparison as oracle metadata classifications. WP2/WP3 must supply the same decisions natively for an end-to-end gate.
-- **RAW decoding and monochrome qualification.** The shipped oracle returned `UNSUPPORTED_FORMAT` (3) on both Sigma X3Fs, the 8-bit Z 8 NEF, ELPH 180 CHDK CRW, X-S10 and X-T30 III RAFs, and Hasselblad Lunar ARW. It returned `UNSUPPORTED_FEATURE` (5) on Leaf Aptus 22 MOS, Credo 40 and IQ180 IIQs, and Sony ILCE-7M5 and ILME-FX2 ARWs. The installed decoder cannot supply usable image state for these captures. The corpus contains no RAW classified as monochrome by the oracle. Its monochrome RAW branch has a synthetic Rust metadata test.
-- **Legacy and XMP coverage.** Remaining operation callbacks, blend migrations, pre-v4 layouts, legacy raw flip recovery and drawn masks need ports and oracle cases. The parser reports unsupported sidecar generations and drawn masks. Module field arrays beyond the captured scalar fields and indexed Channel Mixer fields need introspection coverage before qualifying arbitrary field edits.
-- **Preset and instance edge cases.** The shipped comparison covers the default workflow and captures alternate workflow registrations. A DB-seeding oracle is needed for user preset ordering ties and alternate scene-referred tone-mapper histories. Multiple instances are verified by Rust mutations and imported XMP. A darktable edit scenario for creating fresh duplicate instances remains absent.
-- **Lensfun and non-default preferences.** The staged oracle could not load its Lensfun DB. Embedded-correction defaults and EXIF-driven Lens settings matched that setup. Populated Lensfun DB selection and other non-default preferences require additional oracle captures.
-- **Performance and worker verification.** State bytes match across the two worker counts. The varying fourth-lane D65 probe needs tracing before qualifying metadata invariance. Equivalent speed measurement needs timing around assembly independent of decode and equivalent treatment of persistence on both sides.
+- **Native end-to-end ingestion.** The history gate still receives decoder metadata captured by the oracle, including EXIF fields, RAW flags, WB words, camera matrices and decoder-error records. A native importer with the full RAW and raster metadata contract must supply these from the source photos and classify the 12 rejects. The corpus contains no monochrome RAW classified as such by darktable. Populated Lensfun is also unqualified because the staged oracle has no Lensfun database.
+- **Profiled Denoise v9.** The shipped callback copies 416 bytes even when the stored legacy blob is 296 bytes, then reads offsets from the larger layout. The fixture uses zero guard bytes to keep the read within the allocation. Native history preserves the compact layout's four curves and control fields. Byte parity for nonzero 296-byte blobs requires a decision about this undefined upstream read and the historical compact interpretation.
+- **Remaining operation callbacks.** `colorbalancergb`, `colorzones`, `filmicrgb` and `watermark` still need verified historical layout fixtures and per-version conversion code. `invert` needs the four-channel camera-matrix path and a matching 4Bayer oracle case. `colorequal` leaves the final hue-shift word uninitialized and `colorchecker` leaves slots 24 through 48 uninitialized in each patch array, so deterministic native rules need agreement. `retouch` needs versioned shape-array fixtures and `spots` needs a mask-aware oracle and history importer.
+- **Broader XMP and workflow coverage.** Blend migrations, pre-v4 sidecars, drawn masks and older flip metadata remain open. Tone-mapper preferences, user preset ordering ties, and GUI CAT ownership across duplicate Color Calibration instances need seeded oracle cases. Current corpus captures use the shipped sigmoid scene-referred configuration, and the alternate workflows are covered by native tests and previously captured preset registrations.
+- **Equal-workload timing and metadata invariance.** The current load and edit timings include different work on the two implementations. Strict cross-worker metadata parity also needs an upstream definition of the fourth D65 multiplier for an embedded three-row matrix.
 
 ## Proposed STATUS row
 
-| P7-01 | Native settings and history model | Partial | Rust registry, built-in orders, default presets, history edits and read-only v4/v5 XMP. 24/24 raster and sidecar snapshots match at one and eight workers. The 124-file state comparison matches with supplied camera adaptation values. Native Color Calibration defaults, decoder rejects and remaining legacy imports keep the full gate open. |
+| P7-01 | Native settings and history model | Partial | All 496 history snapshots and 11,533 defaults match darktable 5.6.2 at one and eight workers from decoded metadata, including fallback histories for 12 decoder rejects. Native import integration and remaining legacy migrations are open. |
 
 ## Proposed README text
 
-The native settings model tracks module order, defaults, presets and edits. It can import recent darktable XMP histories in read-only mode. The raster and sidecar fixtures match darktable 5.6.2 byte-for-byte. RAW parity still depends on native Color Calibration defaults and decoder coverage.
+The native settings and history model computes module defaults, camera white balance and Color Calibration, applies presets, and tracks edit order. It imports recent darktable XMP histories in read-only mode. On 124 RAW and raster fixtures, native history and defaults match darktable 5.6.2 byte-for-byte from decoded metadata, including the fallback history for 12 inputs without full-resolution pixels.
