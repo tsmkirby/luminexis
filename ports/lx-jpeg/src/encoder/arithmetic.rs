@@ -40,8 +40,8 @@ pub(super) fn write(
         let mut header = vec![scan.components.len() as u8];
         for &ci in scan.components {
             let component = &components[ci];
-            let index = component.huffman as u8;
-            used[component.huffman] = true;
+            let index = component.huffman[0] as u8;
+            used[component.huffman[0]] = true;
             header.extend_from_slice(&[component.id, ((u8::from(dc) << 4) | u8::from(ac)) * index]);
         }
         let mut data = Vec::with_capacity(8);
@@ -83,7 +83,7 @@ pub(super) fn write(
                 }
                 remaining = remaining.saturating_sub(1);
                 visit_mcu(components, scan.components, x, y, |ci, block| {
-                    let index = components[ci].huffman;
+                    let index = components[ci].huffman[0];
                     if dc {
                         let last = &mut stats.predictors[ci];
                         let coefficient = block[0] >> scan.low;

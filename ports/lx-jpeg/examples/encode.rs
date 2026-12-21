@@ -4,17 +4,22 @@ use std::{error::Error, fs, time::Instant};
 use lx_jpeg::{
     encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_lossless, encode_raw,
     encode_raw_12, encode_tables, scale_quantization_table,
-    ArithmeticConditioning, ColorSpace, DctMethod, EncodeOptions, JfifHeader, LosslessSettings,
-    Marker, Progression, RawEncodePlane, RestartInterval, Scan,
+    ArithmeticConditioning, ColorSpace, DctMethod, EncodeOptions, HuffmanTable, HuffmanTables, JfifHeader, LosslessSettings,
+    Marker, Progression, RawEncodePlane, RestartInterval, Scan, ScanlineEncoder, ScanlineEncoding,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let (scanline_input, args) = if args.first().is_some_and(|arg| arg == "scanlines") {
+        (true, &args[1..])
+    } else {
+        (false, args.as_slice())
+    };
     let (action, args) = match args.split_first() {
         Some((action, rest)) if matches!(action.as_str(), "tables" | "abbreviated") => {
             (action.as_str(), rest)
         }
-        _ => ("encode", args.as_slice()),
+        _ => ("encode", args),
     };
     let [input, output, width, height, input_color, jpeg_color, quality, baseline, sampling, restart, optimize, dct, custom, icc, repeats, smoothing] =
         args
@@ -41,7 +46,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     let pixels = fs::read(input)?;
     let (width, height): (usize, usize) = (width.parse()?, height.parse()?);
-    let input_color = colors[input_color.parse::<usize>()?];
+    let input_index: usize = input_color.parse()?;
+    let input_color = colors[input_index];
     let jpeg_color = colors[jpeg_color.parse::<usize>()?];
     let icc: Vec<_> = (0..icc.parse::<usize>()?)
         .map(|i| (i * 37 + i / 7) as u8)
@@ -75,6 +81,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let mode = optimize.parse::<u16>()?;
+    let custom_huffman = (80..=115).contains(&mode);
+    let mode = if custom_huffman { mode - 80 } else { mode };
     let raw = (40..76).contains(&mode);
     let mode = if raw { mode - 40 } else { mode };
     let lossy12 = (20..36).contains(&mode);
@@ -162,6 +170,36 @@ fn main() -> Result<(), Box<dyn Error>> {
             }));
         }
     }
+    if custom_huffman {
+        let dc = std::array::from_fn::<_, 16, _>(|index| index as u8);
+        let ac = std::array::from_fn::<_, 256, _>(|index| index as u8);
+        let mut dc_reversed = dc;
+        let mut ac_reversed = ac;
+        dc_reversed.reverse();
+        ac_reversed.reverse();
+        let mut dc_counts = [0; 16];
+        dc_counts[4] = 16;
+        let mut ac_counts = [0; 16];
+        ac_counts[7..9].copy_from_slice(&[1, 255]);
+        let tables = HuffmanTables {
+            dc: [None, None, Some(HuffmanTable { counts: dc_counts, symbols: &dc_reversed }),
+                Some(HuffmanTable { counts: dc_counts, symbols: &dc })],
+            ac: [None, None, Some(HuffmanTable { counts: ac_counts, symbols: &ac_reversed }),
+                Some(HuffmanTable { counts: ac_counts, symbols: &ac })],
+            selectors: Some([[2, 3], [3, 2], [3, 2], [2, 3]]),
+        };
+        let bytes = if action == "tables" {
+            tables.encode_tables(&options)?
+        } else if lossy12 {
+            let words: Vec<_> = pixels.as_chunks::<2>().0.iter().copied()
+                .map(u16::from_le_bytes).collect();
+            tables.encode_12(&words, width, height, input_color, &options, action == "abbreviated")?
+        } else {
+            tables.encode(&pixels, width, height, input_color, &options, action == "abbreviated")?
+        };
+        fs::write(output, bytes)?;
+        return Ok(());
+    }
     if action == "tables" {
         fs::write(output, encode_tables(&options)?)?;
         return Ok(());
@@ -181,6 +219,37 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(u16::from_le_bytes)
             .collect::<Vec<_>>()
     });
+    if scanline_input {
+        let encoding = match (lossless, lossy12) {
+            (Some(settings), _) => ScanlineEncoding::Lossless(settings),
+            (None, true) => ScanlineEncoding::Dct12,
+            (None, false) => ScanlineEncoding::Dct8,
+        };
+        let metadata = std::mem::take(&mut options.markers);
+        let mut encoder = ScanlineEncoder::start(width, height, input_color, encoding, &options)?;
+        for marker in metadata {
+            let middle = marker.payload.len() / 2;
+            encoder.start_marker(marker.code, marker.payload.len())?;
+            encoder.write_marker_bytes(&marker.payload[..middle])?;
+            encoder.write_marker_bytes(&marker.payload[middle..])?;
+        }
+        let stride = width * [0, 1, 3, 3, 4, 4, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4][input_index];
+        if let Some(words) = &words {
+            for rows in words.chunks(stride * 3) {
+                let rows: Vec<_> = rows.chunks_exact(stride).collect();
+                assert_eq!(encoder.write_word_scanlines(&rows)?, rows.len());
+            }
+        } else {
+            for rows in pixels.chunks(stride * 3) {
+                let rows: Vec<_> = rows.chunks_exact(stride).collect();
+                assert_eq!(encoder.write_scanlines(&rows)?, rows.len());
+            }
+        }
+        let filename = fs::File::create(output)?;
+        let mut destination = encoder.finish_to(action == "abbreviated", filename)?;
+        destination.flush()?;
+        return Ok(());
+    }
     if raw {
         let sampling = options
             .sampling

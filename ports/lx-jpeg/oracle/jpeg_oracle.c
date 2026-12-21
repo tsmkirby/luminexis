@@ -501,7 +501,11 @@ static void pixels(j_decompress_ptr cinfo, FILE *out, char **args, int trace, in
                     reveal_input_byte(cinfo);
                 }
             } else {
-                jpeg16_read_scanlines(cinfo, &row, 1);
+                while (!jpeg16_read_scanlines(cinfo, &row, 1)) {
+                    if (prefix)
+                        goto prefix_done;
+                    reveal_input_byte(cinfo);
+                }
             }
             if (packed) {
                 /* The 12-bit kernels advance in 16-bit samples after each
@@ -786,6 +790,30 @@ static int benchmark(const char *path, unsigned repeats, int profile)
 }
 
 /* Same packed source bytes and options as examples/encode.rs. */
+static void configure_huffman(j_compress_ptr cinfo)
+{
+    for (int index = 2; index <= 3; index++) {
+        JHUFF_TBL *dc = jpeg_alloc_huff_table((j_common_ptr)cinfo);
+        JHUFF_TBL *ac = jpeg_alloc_huff_table((j_common_ptr)cinfo);
+        memset(dc, 0, sizeof(*dc));
+        memset(ac, 0, sizeof(*ac));
+        dc->bits[5] = 16;
+        ac->bits[8] = 1;
+        ac->bits[9] = 255;
+        for (int value = 0; value < 16; value++)
+            dc->huffval[value] = index == 2 ? 15 - value : value;
+        for (int value = 0; value < 256; value++)
+            ac->huffval[value] = index == 2 ? 255 - value : value;
+        cinfo->dc_huff_tbl_ptrs[index] = dc;
+        cinfo->ac_huff_tbl_ptrs[index] = ac;
+    }
+    for (int ci = 0; ci < cinfo->num_components; ci++) {
+        int chroma = ci == 1 || ci == 2;
+        cinfo->comp_info[ci].dc_tbl_no = 2 + chroma;
+        cinfo->comp_info[ci].ac_tbl_no = 3 - chroma;
+    }
+}
+
 static int encode_file(char **args, int profile, const char *action)
 {
     const int widths[] = {0, 1, 3, 3, 4, 4, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4};
@@ -793,9 +821,11 @@ static int encode_file(char **args, int profile, const char *action)
     const int input_color = atoi(args[4]), jpeg_color = atoi(args[5]);
     if (input_color < 1 || input_color > 15 || jpeg_color < 1 || jpeg_color > 5)
         return 2;
-    const int source_mode = atoi(args[10]);
+    const int requested = atoi(args[10]);
+    const int custom_huffman = requested >= 80 && requested <= 115;
+    const volatile int source_mode = custom_huffman ? requested - 80 : requested;
     const int raw = source_mode >= 40 && source_mode < 76;
-    const int requested_mode = raw ? source_mode - 40 : source_mode;
+    const volatile int requested_mode = raw ? source_mode - 40 : source_mode;
     const int lossy12 = requested_mode >= 20 && requested_mode <= 35;
     const int mode = lossy12 ? requested_mode - 20 : requested_mode;
     const int precision = lossy12 ? 12 : mode >= 1000 ? mode / 1000 : 8;
@@ -946,6 +976,8 @@ static int encode_file(char **args, int profile, const char *action)
                         jpeg_color != JCS_YCbCr || input_color != JCS_RGB))
             ERREXIT(&cinfo, JERR_NOTIMPL);
         cinfo.raw_data_in = raw;
+        if (custom_huffman)
+            configure_huffman(&cinfo);
         if (strcmp(action, "encode")) {
             jpeg_write_tables(&cinfo);
             if (!strcmp(action, "tables")) {

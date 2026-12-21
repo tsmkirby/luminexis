@@ -106,13 +106,39 @@
 - Aligned missing and out-of-range AC Huffman selector diagnostics with the reference. The expanded gate matched codes, message classes and parameters for **104 damaged inputs**, including all **70 pixel outputs**.
 - RawSpeed DNG verification passed **20/20 corpus comparisons** at one and eight workers, **24 synthetic lossy DNGs** and the **OpcodeList2 fixture**.
 
+## In-progress arithmetic and predictive lossless output
+
+- Extended `StreamingDecoder::with_mcu_suspension` to arithmetic DCT and predictive lossless scans. A suspended arithmetic MCU discards its trial coefficient changes and arithmetic probability, register, predictor and restart state. Predictive lossless commits decoded differences by MCU and reconstructs a row only after all of its differences are available. The original scan-boundary constructor remains available.
+- The arithmetic prefix matrix matched the corresponding rows from **4,752 complete-input DLL scan comparisons**, including **3,348 partial rasters** and **1,404 prefixes without output**. The pinned DLL raises `JERR_CANT_SUSPEND` when the arithmetic entropy source runs short. The matrix covers sequential and progressive input, both DCT precisions, three sampling layouts, restart intervals, scaling and smoothing.
+- Predictive lossless matched the DLL's suspending source in **2,016 prefix comparisons**, including **1,680 partial rasters** and **336 prefixes without output**. The matrix covers six precisions across the 8-, 12- and 16-bit scanline APIs, all seven predictors, point transforms, grayscale and RGB, and restart rows.
+- RawSpeed matched **20/20 DNG corpus outputs**, **24 synthetic lossy DNGs**, and **one OpcodeList2 fixture** after the scan-suspension changes.
+
+## Compressor and coefficient transform continuation
+
+- Added custom DC and AC Huffman codebooks and per-component table selectors for packed DCT compression through `HuffmanTables`. **864 complete JPEGs, tables-only streams and abbreviated images** matched the pinned JPEG 8 DLL. The matrix includes separate table slots 2 and 3, both DCT precisions, three FDCT methods, optimized and progressive scans, split sequential scans, and restart rows.
+- Added `ScanlineEncoder` for buffered packed scanline ingestion, ordered APP and COM marker writes, and `JpegDestination` for retryable destination writes after compression. **324 complete and abbreviated JPEGs** matched the pinned DLL, including both DCT precisions, lossless up to 16 bits, Huffman/arithmetic, restart rows and ICC split boundaries. The Rust retry test covers a temporary destination failure after a short write and checks that no bytes are duplicated. Export's `encode_rgb` interface is unchanged.
+- Added jpegtran roll and wipe, including neutral fill, flatten and edge reflection, plus coefficient-domain drop with matched sampling, common quantizers or `-trim` requantization. The upstream jpegtran driver matched **800 roll/wipe JPEGs and 50 rejections**, and **640 drop JPEGs and 21 rejections**. Drop covers signed placement, clipped edge iMCUs, grayscale insertion, quality differences, and 8- and 12-bit source data.
+
+## TurboJPEG 3 continuation
+
+- Started a typed Rust `turbojpeg` module. The oracle loads the installed `C:/msys64/ucrt64/bin/libturbojpeg.dll`, SHA-256 `ef0d307eded65e2057ddce4fd155227c1b38c73d3d0ab8348d1b488e7c03e00f`. The pinned source build fallback was unnecessary.
+- **4,900 buffer geometry comparisons and all 16 scale factors matched**. Packed compression matched **920 JPEGs** through the 8-, 12- and 16-bit APIs. Tests vary pixel layout, pitch, row order, coding mode, precision, sampling, restart rows, and metadata. Both planar YUV compression layouts matched **432 JPEGs**, including odd dimensions, independent and shared row strides, all subsampling modes, and Huffman/arithmetic.
+- Packed decompression matched **2,040 rasters**, with bottom-up output, row padding, crop, scaling, 8-to-12-bit promotion, and predictive input across all three sample storage types. **62 headers and multi-segment ICC profiles** also matched. The comparisons exposed that low-precision predictive output fills the extra RGB channel with the sample type's maximum. The shared converter now follows that rule.
+- Planar decompression matched **432 buffers**, covering contiguous and separate planes, odd dimensions, 1/1, 1/2 and 13/8 scaling, and all nine subsampling modes. Packed-to-planar and planar-to-packed color conversion matched **864 buffers**, including padded rows and bottom-up storage.
+- The [port completion checklist](../ports/libjpeg-turbo.md#port-completion-checklist) maps the pinned public API to Rust entry points and lists the open gates.
+
+## Combined regression gate
+
+- The existing decoder matrices matched **113 coefficient files**, **9,894 full-size rasters** and **6,804 RGB565 rasters**, with CPU-default, forced SSE2 and forced scalar pixel dispatch. Palette, crop and skip, buffered output, raw component, unknown color, predictive lossless, scaling and 8-to-12-bit matrices passed. The Huffman prefix oracle matched **8,448 cases**. The diagnostic oracle matched **104 outcomes**, including all **70 pixel outputs**.
+- The existing encoder matrix matched **3,457 cases** in each of default and forced SSE2 dispatch. The original jpegtran transform matrix matched **2,640 complete files** and **104 rejections**. An additional **645 12-bit encodes**, **324 raw inputs**, **192 sequential scripts** and **600 tables-only or abbreviated files** matched. RAW preview decode, encode and transform each matched **201 outputs from 67 previews**. The extraction gate rechecked all 88 source hashes.
+- RawSpeed passed **20/20 corpus DNG comparisons**, **24 synthetic lossy DNGs** and **one OpcodeList2 fixture** on the combined changes. All **12 Rust tests** passed in debug and release. Clippy passed with all targets and features.
+
 ## Remaining gates
 
-- Buffered output during a scan is implemented for Huffman DCT input. Arithmetic and predictive lossless input still use scan-boundary buffering. Full diagnostic parity, merged-path kernels and broader performance coverage remain open.
-- Other upstream transupp utilities, including wipe, drop, roll and resize, remain open.
-- The remaining compressor surface includes caller-defined Huffman tables and stateful scanline/destination APIs. The new abbreviated entry points cover packed lossy 8- and 12-bit input.
-- TurboJPEG remains open. The installed `C:/msys64/ucrt64/bin/libturbojpeg.dll` has SHA-256 `ef0d307eded65e2057ddce4fd155227c1b38c73d3d0ab8348d1b488e7c03e00f`. Speed work is deferred until the feature gates are complete.
-- A live pixel test held `ports/lx-jpeg/target/release/examples/pixels.exe` open during one Cargo rebuild. The build succeeded after that process exited. The GCC subprocess initially failed silently with UCRT64 missing from PATH; the oracle build script now scopes UCRT64 PATH and temporary-directory settings to the compiler invocation.
+- Finish the remaining compressor and low-level APIs, including custom tables for predictive and raw input, incremental destination suspension, stateful raw input and output, tables-only decoder input, arbitrary coefficient output, and general marker processing. The existing scanline compressor buffers the raster before writing.
+- Complete the standalone transupp workspace and parameter interfaces and investigate coefficient-domain resize for the pinned ABI.
+- Complete TurboJPEG transform and packed image file I/O, persistent parameter handling, and outstanding error behavior. Cover additional scaled planar edge dimensions and warning behavior.
+- Continue the remaining SIMD kernels and speed parity after the feature gates. The previous paired release medians were **9.052 vs 5.979 ms** for encoding and **10.826 vs 8.446 ms** for decoding.
 
 ## Reproduce
 
@@ -132,8 +158,15 @@ cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.t
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --sequential-scans
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --raw-input
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --abbreviated
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --custom-huffman
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --scanlines
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --regions
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/transform.py --drop
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/turbojpeg.py
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py --arithmetic
+& C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/partial.py --lossless
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/encode.py --bench 50
 $fixtureDir = 'C:/Dev/LUMINEXIS/spikes/libjpeg-turbo/libjpeg-turbo-3.2.1/testimages'
 & C:/msys64/ucrt64/bin/python.exe -u ports/lx-jpeg/oracle/compare.py --pixels --scaling --lossless --rgb565 --one-pass --two-pass --external-palette --scanlines --buffered --raw --unknown "$fixtureDir/testimgari.jpg" "$fixtureDir/testimgint.jpg" "$fixtureDir/monkey12.jpg"

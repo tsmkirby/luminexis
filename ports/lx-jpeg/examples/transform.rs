@@ -2,7 +2,7 @@
 use std::{env, fs, process::ExitCode};
 
 use lx_jpeg::{
-    transform, ArithmeticConditioning, MarkerCopy, Progression, RestartInterval, Transform,
+    drop_jpeg, transform, ArithmeticConditioning, MarkerCopy, Progression, RestartInterval, Transform,
     TransformOptions,
 };
 
@@ -12,6 +12,7 @@ fn main() -> ExitCode {
     let output = args.next().expect("output JPEG");
     let mut options = TransformOptions::default();
     let mut icc = Vec::new();
+    let mut insert = None;
     while let Some(switch) = args.next() {
         match switch.as_str() {
             "-flip" => {
@@ -31,8 +32,24 @@ fn main() -> ExitCode {
             }
             "-transpose" => options.operation = Transform::Transpose,
             "-transverse" => options.operation = Transform::Transverse,
-            "-crop" => match args.next().expect("crop geometry").parse() {
-                Ok(crop) => options.crop = Some(crop),
+            "-crop" | "-roll" | "-wipe" | "-drop" => match args.next().expect("crop geometry").parse() {
+                Ok(crop) => {
+                    if switch == "-drop" {
+                        let crop: lx_jpeg::CropSpec = crop;
+                        if crop.size.iter().any(Option::is_some) {
+                            eprintln!("InvalidCrop");
+                            return ExitCode::FAILURE;
+                        }
+                        insert = Some((crop.offset, fs::read(args.next().expect("insert JPEG")).unwrap()));
+                        continue;
+                    }
+                    options.crop = Some(crop);
+                    if switch == "-roll" {
+                        options.operation = Transform::Roll;
+                    } else if switch == "-wipe" {
+                        options.operation = Transform::Wipe;
+                    }
+                }
                 Err(error) => {
                     eprintln!("{:?}", error.kind);
                     return ExitCode::FAILURE;
@@ -69,7 +86,13 @@ fn main() -> ExitCode {
         }
     }
     options.icc_profile = &icc;
-    match transform(&fs::read(input).unwrap(), &options) {
+    let canvas = fs::read(input).unwrap();
+    let result = if let Some((offset, insert)) = insert {
+        drop_jpeg(&canvas, &insert, offset, &options)
+    } else {
+        transform(&canvas, &options)
+    };
+    match result {
         Ok(jpeg) => {
             fs::write(output, jpeg).unwrap();
             ExitCode::SUCCESS

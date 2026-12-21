@@ -1,9 +1,10 @@
-//! MCU-level suspension for Huffman scans, following jdhuff.c and jdphuff.c.
+//! MCU-level suspension for DCT scans.
 
 use crate::huffman::{BitState, Bits};
 use crate::marker::Input;
 use crate::{Block, ErrorKind, Result};
 
+use super::arithmetic::{Arithmetic, ArithmeticState};
 use super::{CodingTables, Frame, PreparedComponent, Scan};
 
 #[derive(Clone, Copy, Default)]
@@ -21,6 +22,12 @@ pub(super) struct ActiveScan {
     per_imcu_row: usize,
     next_mcu: usize,
     entropy: EntropyState,
+    arithmetic: Option<Box<ArithmeticState>>,
+}
+
+enum McuCoder<'a, 'input, 'data> {
+    Huffman(&'a mut Bits<'input, 'data>),
+    Arithmetic(&'a mut Arithmetic<'input, 'data>),
 }
 
 struct PendingBlock {
@@ -52,11 +59,16 @@ impl ActiveScan {
             per_imcu_row,
             next_mcu: 0,
             entropy: EntropyState::default(),
+            arithmetic: frame.arithmetic.then(Box::default),
         })
     }
 
     pub(super) fn imcu_rows(&self) -> usize {
         self.next_mcu / self.columns / self.per_imcu_row
+    }
+
+    pub(super) fn all_rows_ready(&self) -> bool {
+        self.next_mcu == self.columns * self.rows
     }
 
     pub(super) fn is_dc(&self) -> bool {
@@ -80,16 +92,36 @@ impl ActiveScan {
         });
         while self.next_mcu < self.columns * self.rows {
             let checkpoint = input.entropy_checkpoint();
-            let mut bits = Bits::resume(input, self.entropy.bits);
             let mut entropy = self.entropy;
-            match self.decode_mcu(
-                frame,
-                &mut bits,
-                &mut components,
-                restart_interval,
-                &mut entropy,
-                &mut pending,
-            ) {
+            let decoded = if let Some(state) = &self.arithmetic {
+                let mut arithmetic =
+                    Arithmetic::resume(input, &tables.conditioning, (**state).clone());
+                let result = self.decode_mcu(
+                    frame,
+                    McuCoder::Arithmetic(&mut arithmetic),
+                    &mut components,
+                    restart_interval,
+                    &mut entropy,
+                    &mut pending,
+                );
+                if result.is_ok() {
+                    **self.arithmetic.as_mut().expect("arithmetic scan") = arithmetic.into_state();
+                }
+                result
+            } else {
+                let mut bits = Bits::resume(input, entropy.bits);
+                let result = self.decode_mcu(
+                    frame,
+                    McuCoder::Huffman(&mut bits),
+                    &mut components,
+                    restart_interval,
+                    &mut entropy,
+                    &mut pending,
+                );
+                entropy.bits = bits.state();
+                result
+            };
+            match decoded {
                 Ok(used) => {
                     for block in &pending[..used] {
                         let [x, y] = block.xy;
@@ -100,7 +132,6 @@ impl ActiveScan {
                             *smoothing.components[block.component].padding(x, y) = block.data[0];
                         }
                     }
-                    entropy.bits = bits.state();
                     self.entropy = entropy;
                     self.next_mcu += 1;
                 }
@@ -115,14 +146,27 @@ impl ActiveScan {
                 }
             }
         }
+        let result = if let Some(state) = &self.arithmetic {
+            let checkpoint = input.entropy_checkpoint();
+            let mut arithmetic = Arithmetic::resume(input, &tables.conditioning, (**state).clone());
+            match arithmetic.finish() {
+                Err(error) if !finished && error.kind == ErrorKind::Truncated => {
+                    input.restore_entropy(checkpoint);
+                    Ok(false)
+                }
+                result => result.map(|()| true),
+            }
+        } else {
+            Ok(true)
+        };
         input.suspend_entropy = false;
-        Ok(true)
+        result
     }
 
     fn decode_mcu(
         &self,
         frame: &mut Frame,
-        bits: &mut Bits<'_, '_>,
+        mut coder: McuCoder<'_, '_, '_>,
         components: &mut [PreparedComponent<'_>],
         restart_interval: usize,
         entropy: &mut EntropyState,
@@ -132,12 +176,15 @@ impl ActiveScan {
             && self.next_mcu != 0
             && self.next_mcu.is_multiple_of(restart_interval)
         {
-            bits.restart(entropy.restart_number)?;
+            match &mut coder {
+                McuCoder::Huffman(bits) => bits.restart(entropy.restart_number)?,
+                McuCoder::Arithmetic(arithmetic) => arithmetic.restart(entropy.restart_number)?,
+            }
             entropy.restart_number = (entropy.restart_number + 1) & 7;
             entropy.predictors.fill(0);
             entropy.eob_run = 0;
         }
-        if bits.insufficient_data() {
+        if matches!(&coder, McuCoder::Huffman(bits) if bits.insufficient_data()) {
             return Ok(0);
         }
         let mx = self.next_mcu % self.columns;
@@ -159,14 +206,22 @@ impl ActiveScan {
                         }
                         block
                     };
-                    component.decode_block(
-                        bits,
-                        &mut data,
-                        &self.scan,
-                        frame.image.progressive,
-                        frame.scans != 0,
-                        &mut entropy.eob_run,
-                    )?;
+                    match &mut coder {
+                        McuCoder::Huffman(bits) => component.decode_block(
+                            bits,
+                            &mut data,
+                            &self.scan,
+                            frame.image.progressive,
+                            frame.scans != 0,
+                            &mut entropy.eob_run,
+                        )?,
+                        McuCoder::Arithmetic(arithmetic) => arithmetic.block(
+                            &mut data,
+                            &component.selector,
+                            &self.scan,
+                            frame.image.progressive,
+                        )?,
+                    }
                     pending[used] = PendingBlock {
                         component: ci,
                         xy: [x, y],

@@ -52,8 +52,8 @@ impl Conditioning {
     }
 }
 
-struct Decoder<'a, 'data> {
-    input: &'a mut Input<'data>,
+#[derive(Clone, Copy)]
+struct Registers {
     code: u32,
     interval: u32,
     count: i32,
@@ -61,52 +61,69 @@ struct Decoder<'a, 'data> {
     fixed: u8,
 }
 
+impl Default for Registers {
+    fn default() -> Self {
+        Self {
+            code: 0,
+            interval: 0,
+            count: -16,
+            pending_marker: false,
+            fixed: 113,
+        }
+    }
+}
+
+struct Decoder<'a, 'data> {
+    input: &'a mut Input<'data>,
+    registers: Registers,
+}
+
 impl Decoder<'_, '_> {
     fn decision(&mut self, state: &mut u8) -> Result<bool> {
-        while self.interval < 0x8000 {
-            self.count -= 1;
-            if self.count < 0 {
+        while self.registers.interval < 0x8000 {
+            self.registers.count -= 1;
+            if self.registers.count < 0 {
                 let mut data = 0;
-                if !self.pending_marker {
+                if !self.registers.pending_marker {
                     if let Some(byte) = self.input.entropy_byte()? {
                         data = byte;
                     } else {
-                        self.pending_marker = true;
+                        self.registers.pending_marker = true;
                     }
                 }
-                self.code = (self.code << 8) | u32::from(data);
-                self.count += 8;
-                if self.count < 0 {
-                    self.count += 1;
-                    if self.count == 0 {
-                        self.interval = 0x8000;
+                self.registers.code = (self.registers.code << 8) | u32::from(data);
+                self.registers.count += 8;
+                if self.registers.count < 0 {
+                    self.registers.count += 1;
+                    if self.registers.count == 0 {
+                        self.registers.interval = 0x8000;
                     }
                 }
             }
-            self.interval <<= 1;
+            self.registers.interval <<= 1;
         }
 
         let (qe, next_lps, next_mps) = STATES[usize::from(*state & 0x7f)];
         let mps = *state & 0x80;
-        self.interval -= qe;
-        let split = self.interval << self.count;
+        self.registers.interval -= qe;
+        let split = self.registers.interval << self.registers.count;
         let mut exchange = false;
-        if self.code >= split {
-            self.code -= split;
-            exchange = self.interval >= qe;
-            self.interval = qe;
+        if self.registers.code >= split {
+            self.registers.code -= split;
+            exchange = self.registers.interval >= qe;
+            self.registers.interval = qe;
             *state = mps ^ if exchange { next_lps } else { next_mps };
-        } else if self.interval < 0x8000 {
-            exchange = self.interval < qe;
+        } else if self.registers.interval < 0x8000 {
+            exchange = self.registers.interval < qe;
             *state = mps ^ if exchange { next_lps } else { next_mps };
         }
         Ok((mps != 0) ^ exchange)
     }
 
     fn fixed(&mut self) -> Result<bool> {
-        let mut state = self.fixed;
+        let mut state = self.registers.fixed;
         let result = self.decision(&mut state)?;
-        self.fixed = state;
+        self.registers.fixed = state;
         Ok(result)
     }
 
@@ -141,9 +158,9 @@ impl Decoder<'_, '_> {
     }
 }
 
-pub(super) struct Arithmetic<'a, 'data> {
-    coder: Decoder<'a, 'data>,
-    conditioning: &'a Conditioning,
+#[derive(Clone)]
+pub(super) struct ArithmeticState {
+    registers: Registers,
     dc: [[u8; 64]; 16],
     ac: [[u8; 256]; 16],
     contexts: [usize; 10],
@@ -151,18 +168,10 @@ pub(super) struct Arithmetic<'a, 'data> {
     insufficient_data: bool,
 }
 
-impl<'a, 'data> Arithmetic<'a, 'data> {
-    pub(super) fn new(input: &'a mut Input<'data>, conditioning: &'a Conditioning) -> Self {
+impl Default for ArithmeticState {
+    fn default() -> Self {
         Self {
-            coder: Decoder {
-                input,
-                code: 0,
-                interval: 0,
-                count: -16,
-                pending_marker: false,
-                fixed: 113,
-            },
-            conditioning,
+            registers: Registers::default(),
             dc: [[0; 64]; 16],
             ac: [[0; 256]; 16],
             contexts: [0; 10],
@@ -170,27 +179,51 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
             insufficient_data: false,
         }
     }
+}
+
+pub(super) struct Arithmetic<'a, 'data> {
+    coder: Decoder<'a, 'data>,
+    conditioning: &'a Conditioning,
+    state: ArithmeticState,
+}
+
+impl<'a, 'data> Arithmetic<'a, 'data> {
+    pub(super) fn new(input: &'a mut Input<'data>, conditioning: &'a Conditioning) -> Self {
+        Self::resume(input, conditioning, ArithmeticState::default())
+    }
+
+    pub(super) fn resume(
+        input: &'a mut Input<'data>,
+        conditioning: &'a Conditioning,
+        state: ArithmeticState,
+    ) -> Self {
+        Self {
+            coder: Decoder {
+                input,
+                registers: state.registers,
+            },
+            conditioning,
+            state,
+        }
+    }
+
+    pub(super) fn into_state(mut self) -> ArithmeticState {
+        self.state.registers = self.coder.registers;
+        self.state
+    }
 
     pub(super) fn restart(&mut self, expected: u8) -> Result<()> {
         self.finish()?;
         self.coder.input.restart(expected, 0)?;
-        self.insufficient_data = false;
-        self.coder.code = 0;
-        self.coder.interval = 0;
-        self.coder.count = -16;
-        self.coder.pending_marker = false;
-        self.coder.fixed = 113;
-        self.dc.fill([0; 64]);
-        self.ac.fill([0; 256]);
-        self.contexts.fill(0);
-        self.predictors.fill(0);
+        self.state = ArithmeticState::default();
+        self.coder.registers = self.state.registers;
         Ok(())
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {
-        while !self.coder.pending_marker && !self.insufficient_data {
+        while !self.coder.registers.pending_marker && !self.state.insufficient_data {
             if self.coder.input.entropy_byte()?.is_none() {
-                self.coder.pending_marker = true;
+                self.coder.registers.pending_marker = true;
             }
         }
         Ok(())
@@ -203,13 +236,13 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
         scan: &Scan,
         progressive: bool,
     ) -> Result<()> {
-        if self.insufficient_data {
+        if self.state.insufficient_data {
             return Ok(());
         }
         match self.decode_block(block, selector, scan, progressive) {
             Err(error) if error.kind == ErrorKind::InvalidArithmeticCode => {
                 self.coder.input.warn(WarningKind::InvalidArithmeticCode);
-                self.insufficient_data = true;
+                self.state.insufficient_data = true;
                 Ok(())
             }
             result => result,
@@ -243,8 +276,8 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
 
     fn dc_first(&mut self, block: &mut Block, selector: &ScanComponent, low: u8) -> Result<()> {
         let index = selector.index;
-        let stats = &mut self.dc[selector.dc];
-        let mut bin = self.contexts[index];
+        let stats = &mut self.state.dc[selector.dc];
+        let mut bin = self.state.contexts[index];
         if self.coder.decision(&mut stats[bin])? {
             let sign = self.coder.decision(&mut stats[bin + 1])?;
             bin += 2 + usize::from(sign);
@@ -254,7 +287,7 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
                 magnitude = self.coder.size(stats, &mut bin, magnitude)?;
             }
             let (lower, upper) = self.conditioning.dc[selector.dc];
-            self.contexts[index] = if magnitude < (1 << lower) >> 1 {
+            self.state.contexts[index] = if magnitude < (1 << lower) >> 1 {
                 0
             } else if magnitude > (1 << upper) >> 1 {
                 12 + 4 * usize::from(sign)
@@ -262,11 +295,11 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
                 4 + 4 * usize::from(sign)
             };
             let difference = self.coder.coefficient(stats, bin, magnitude, sign)?;
-            self.predictors[index] = self.predictors[index].wrapping_add(difference);
+            self.state.predictors[index] = self.state.predictors[index].wrapping_add(difference);
         } else {
-            self.contexts[index] = 0;
+            self.state.contexts[index] = 0;
         }
-        block[0] = self.predictors[index] << low;
+        block[0] = self.state.predictors[index] << low;
         Ok(())
     }
 
@@ -278,7 +311,7 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
         end: usize,
         low: u8,
     ) -> Result<()> {
-        let stats = &mut self.ac[table];
+        let stats = &mut self.state.ac[table];
         let mut k = start;
         while k <= end {
             let mut bin = 3 * (k - 1);
@@ -310,7 +343,7 @@ impl<'a, 'data> Arithmetic<'a, 'data> {
     }
 
     fn ac_refine(&mut self, block: &mut Block, table: usize, scan: &Scan) -> Result<()> {
-        let stats = &mut self.ac[table];
+        let stats = &mut self.state.ac[table];
         let mut k = scan.start;
         let last = (1..=scan.end)
             .rfind(|&k| block[ZIGZAG[k]] != 0)

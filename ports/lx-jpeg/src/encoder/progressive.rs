@@ -121,8 +121,8 @@ pub(super) fn write(
     let mut last_restart = 0;
     for &scan in script {
         let ([columns, rows], interval) = geometry.for_scan(components, scan.components);
-        let mut frequencies = [[0; 257]; 4];
-        let mut codes = [[(0, 0); 256]; 4];
+        let mut frequencies = [[0; 257]; 8];
+        let mut codes = [[(0, 0); 256]; 8];
         if scan.start != 0 || scan.high == 0 {
             events(
                 components,
@@ -137,9 +137,10 @@ pub(super) fn write(
                     Ok(())
                 },
             )?;
-            let mut sent = [false; 4];
+            let mut sent = [false; 8];
             for &ci in scan.components {
-                let index = components[ci].huffman * 2 + usize::from(scan.start > 0);
+                let class = usize::from(scan.start > 0);
+                let index = components[ci].huffman[class] * 2 + class;
                 if !sent[index] {
                     let table = Table::optimal(frequencies[index]);
                     table.write(output, index);
@@ -156,9 +157,9 @@ pub(super) fn write(
         for &ci in scan.components {
             let component = &components[ci];
             let selector = if scan.start != 0 {
-                component.huffman
+                component.huffman[1]
             } else if scan.high == 0 {
-                component.huffman << 4
+                component.huffman[0] << 4
             } else {
                 0
             };
@@ -210,7 +211,7 @@ fn events(
 ) -> Result<(), Error> {
     let first = &components[scan.components[0]];
     let mut state = AcState {
-        table: first.huffman * 2 + 1,
+        table: first.huffman[1] * 2 + 1,
         max_ac_bits,
         run: 0,
         correction: Vec::new(),
@@ -246,7 +247,7 @@ fn events(
                         return Err(error(ErrorKind::InvalidHuffmanCode));
                     }
                     predictors[ci] = dc;
-                    emit(Event::Symbol(components[ci].huffman * 2, bits, value, bits))
+                    emit(Event::Symbol(components[ci].huffman[0] * 2, bits, value, bits))
                 } else {
                     emit(Event::Bit((dc & 1) as u8))
                 }

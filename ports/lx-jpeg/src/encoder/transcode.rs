@@ -6,7 +6,7 @@
 use std::str::FromStr;
 
 use crate::decoder::{read_transcode_source, TranscodeSource};
-use crate::{Block, CoefficientImage, ColorSpace, Error, ErrorKind, Result};
+use crate::{Block, CoefficientImage, CoefficientPlane, ColorSpace, Error, ErrorKind, QuantizationTable, Result};
 
 use super::{
     error, progressive, validate_image, validate_mcu, validate_sequential, write_dct,
@@ -25,6 +25,10 @@ pub enum Transform {
     Rotate90,
     Rotate180,
     Rotate270,
+    /// Shift by whole iMCUs with wraparound. The crop specifies signed offsets.
+    Roll,
+    /// Replace a crop-sized region with neutral gray, flattened DC, or reflection.
+    Wipe,
 }
 
 impl Transform {
@@ -189,6 +193,7 @@ struct Geometry {
     extension_mode: CropMode,
     transpose: bool,
     trim: bool,
+    wipe: [usize; 2],
 }
 
 impl Geometry {
@@ -223,13 +228,36 @@ impl Geometry {
             extension_mode: CropMode::Cover,
             transpose,
             trim: options.trim,
+            wipe: [0; 2],
         };
         let crop = options.crop.unwrap_or_default();
+        let roll = options.operation == Transform::Roll;
+        let wipe = options.operation == Transform::Wipe;
+        if options.crop.is_none() && (roll || wipe) {
+            return Ok(geometry);
+        }
+        if roll && crop.size.iter().any(Option::is_some) {
+            return Err(error(ErrorKind::InvalidCrop));
+        }
         for axis in 0..2 {
             let (offset, trailing) = crop.offset[axis];
             let offset = offset as usize;
             let full = full[axis];
             let unit = mcu[axis];
+            if roll {
+                if options.perfect && offset != 0 && full % unit != 0 {
+                    return Err(error(ErrorKind::ImperfectTransform));
+                }
+                if offset >= full {
+                    return Err(error(ErrorKind::InvalidCrop));
+                }
+                let shift = if trailing { full - offset } else { offset };
+                geometry.offset[axis] = shift / unit;
+                if options.trim && offset != 0 && full >= unit {
+                    geometry.size[axis] = full / unit * unit;
+                }
+                continue;
+            }
             let size = match crop.size[axis] {
                 Some(size) => size as usize,
                 None => full
@@ -252,6 +280,11 @@ impl Geometry {
                 offset
             };
             let start = offset / unit;
+            geometry.offset[axis] = start;
+            if wipe {
+                geometry.wipe[axis] = (size + offset % unit).div_ceil(unit);
+                continue;
+            }
             let mut size = if extending || crop.mode[axis] == CropMode::Force {
                 size
             } else {
@@ -262,11 +295,62 @@ impl Geometry {
                 size = units * unit;
             }
             geometry.size[axis] = size;
-            geometry.offset[axis] = start;
             geometry.extend[axis] = extending;
         }
         geometry.extension_mode = crop.mode[0];
         Ok(geometry)
+    }
+}
+
+fn rolled_block(destination: usize, shift: usize, complete: usize) -> usize {
+    if destination < complete {
+        (destination + complete - shift) % complete
+    } else {
+        destination
+    }
+}
+
+fn wipe_component(blocks: &[Block], stride: usize, geometry: &Geometry, component: &mut Component) {
+    let left = geometry.offset[0] * component.h;
+    let right = left + geometry.wipe[0] * component.h;
+    let top = geometry.offset[1] * component.v;
+    let bottom = top + geometry.wipe[1] * component.v;
+    let reflect = geometry.extension_mode == CropMode::Reflect
+        && top == 0 && bottom >= component.height && (left == 0 || right >= component.width);
+    for (y, source_row) in blocks.chunks_exact(stride).take(component.height).enumerate() {
+        let row = &source_row[..component.width];
+        if !(top..bottom).contains(&y) {
+            component.blocks.extend_from_slice(row);
+            continue;
+        }
+        let mut fill = [0; 64];
+        if geometry.extension_mode == CropMode::Force {
+            let before = left.checked_sub(1).and_then(|index| row.get(index));
+            fill[0] = match (before, row.get(right)) {
+                (Some(a), Some(b)) => ((i32::from(a[0]) + i32::from(b[0])) >> 1) as i16,
+                (Some(block), None) | (None, Some(block)) => block[0],
+                _ => 0,
+            };
+        }
+        for (x, &block) in row.iter().enumerate() {
+            let block = if !(left..right).contains(&x) {
+                block
+            } else if reflect && left != 0 {
+                let distance = x - left;
+                let flip = (distance / left).is_multiple_of(2);
+                let index = distance % left;
+                transform_block(&row[if flip { left - 1 - index } else { index }], false, flip, false)
+            } else if reflect && right < row.len() {
+                let count = row.len() - right;
+                let distance = right - 1 - x;
+                let flip = (distance / count).is_multiple_of(2);
+                let index = distance % count;
+                transform_block(&row[if flip { right + index } else { row.len() - 1 - index }], false, flip, false)
+            } else {
+                fill
+            };
+            component.blocks.push(block);
+        }
     }
 }
 
@@ -293,10 +377,163 @@ fn source_color(image: &CoefficientImage) -> ColorSpace {
     }
 }
 
+struct Placement {
+    origin: [usize; 2],
+    size: [usize; 2],
+}
+
+impl Placement {
+    fn new(
+        geometry: &Geometry, canvas: &CoefficientImage, insert: &CoefficientImage,
+        count: usize, offset: [(u32, bool); 2],
+    ) -> Result<Self> {
+        let extents = [usize::from(insert.width), usize::from(insert.height)];
+        let mut placement = Self { origin: [0; 2], size: [0; 2] };
+        for axis in 0..2 {
+            let (distance, trailing) = offset[axis];
+            let free = geometry.full[axis].checked_sub(extents[axis])
+                .and_then(|space| space.checked_sub(distance as usize))
+                .ok_or_else(|| error(ErrorKind::InvalidCrop))?;
+            let start = if trailing { free } else { distance as usize };
+            let end = start + extents[axis];
+            let unit = geometry.mcu[axis];
+            placement.origin[axis] = start.div_ceil(unit);
+            let end = if end == geometry.full[axis] { end.div_ceil(unit) } else { end / unit };
+            placement.size[axis] = end.saturating_sub(placement.origin[axis]);
+        }
+        if !placement.size.contains(&0) {
+            let canvas_max = max_sampling(canvas);
+            let insert_max = max_sampling(insert);
+            for (index, (a, b)) in canvas.components.iter().zip(&insert.components).take(count).enumerate() {
+                let canvas = [a.horizontal_sampling, a.vertical_sampling];
+                let insert = [b.horizontal_sampling, b.vertical_sampling];
+                for axis in 0..2 {
+                    if u16::from(canvas[axis]) * u16::from(insert_max[axis])
+                        != u16::from(insert[axis]) * u16::from(canvas_max[axis])
+                    {
+                        return Err(error(ErrorKind::MismatchedDropSampling {
+                            component: index as u8, vertical: axis == 1,
+                            canvas: [canvas[axis], canvas_max[axis]],
+                            insert: [insert[axis], insert_max[axis]],
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(placement)
+    }
+}
+
+fn max_sampling(image: &CoefficientImage) -> [u8; 2] {
+    image.components.iter().fold([1, 1], |[h, v], plane| {
+        [h.max(plane.horizontal_sampling), v.max(plane.vertical_sampling)]
+    })
+}
+
+fn adjust_drop_coefficient(coefficient: i16, from: u16, to: u16, trim: bool) -> i16 {
+    if from == to || trim && to == 0 {
+        return coefficient;
+    }
+    let product = coefficient.wrapping_mul(from as i16);
+    if trim {
+        let negative = product < 0;
+        let divisor = to as i16;
+        let rounded = if negative { product.wrapping_neg() } else { product }
+            .wrapping_add(divisor >> 1);
+        let quotient = if rounded >= divisor { (i32::from(rounded) / i32::from(divisor)) as i16 } else { 0 };
+        if negative { quotient.wrapping_neg() } else { quotient }
+    } else if to == 0 {
+        product
+    } else {
+        (i32::from(product) / i32::from(to)) as i16
+    }
+}
+
+fn common_quantizer(a: u16, b: u16) -> u16 {
+    let (mut a, mut b) = (i32::from(a as i16), i32::from(b as i16));
+    if a != 0 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a as u16
+    } else {
+        b as u16
+    }
+}
+
+fn insert_component(
+    component: &mut Component,
+    placement: &Placement,
+    base_quant: &QuantizationTable,
+    quant: &mut QuantizationTable,
+    insert: Option<(&CoefficientPlane, &QuantizationTable)>,
+    trim: bool,
+) {
+    if let Some((_, insert_quant)) = insert {
+        if !trim && base_quant != insert_quant {
+            for (index, entry) in quant.iter_mut().enumerate() {
+                if base_quant[index] != insert_quant[index] {
+                    *entry = common_quantizer(base_quant[index], insert_quant[index]);
+                }
+            }
+            for block in &mut component.blocks {
+                for (index, value) in block.iter_mut().enumerate() {
+                    *value = adjust_drop_coefficient(*value, base_quant[index], quant[index], false);
+                }
+            }
+        }
+    }
+    let left = placement.origin[0] * component.h;
+    let top = placement.origin[1] * component.v;
+    let width = (placement.size[0] * component.h).min(component.width - left);
+    let height = (placement.size[1] * component.v).min(component.height - top);
+    for y in 0..height {
+        let start = (y + top) * component.width + left;
+        let row = &mut component.blocks[start..start + width];
+        if let Some((insert, insert_quant)) = insert {
+            if y >= insert.blocks_high {
+                break;
+            }
+            let start = y * insert.blocks_wide;
+            let end = start + width.min(insert.blocks_wide);
+            for (dest, input) in row.iter_mut().zip(&insert.blocks[start..end]) {
+                *dest = *input;
+                if base_quant != insert_quant {
+                    for (index, value) in dest.iter_mut().enumerate() {
+                        *value = adjust_drop_coefficient(*value, insert_quant[index], quant[index], trim);
+                    }
+                }
+            }
+        } else {
+            row.fill([0; 64]);
+        }
+    }
+}
+
 /// Transcode a DCT JPEG by rearranging its existing quantized coefficients.
 /// The crop is applied in destination coordinates. Output defaults to
 /// sequential Huffman with jpegtran's default comment copying policy.
 pub fn transform(data: &[u8], options: &TransformOptions<'_>) -> Result<Vec<u8>> {
+    transcode(data, options, None)
+}
+
+/// Insert an entire DCT JPEG at the requested signed offsets, rounded inward
+/// to the canvas iMCU grid. With `trim`, requantize to the canvas tables.
+/// Otherwise use common quantizers as in jpegtran's `-drop` operation.
+pub fn drop_jpeg(
+    canvas: &[u8], insert: &[u8], offset: [(u32, bool); 2], options: &TransformOptions<'_>,
+) -> Result<Vec<u8>> {
+    if options.operation != Transform::None || options.crop.is_some() {
+        return Err(error(ErrorKind::InvalidCrop));
+    }
+    let insert = read_transcode_source(insert, options.max_blocks, false)?;
+    transcode(canvas, options, Some((&insert, offset)))
+}
+
+fn transcode(
+    data: &[u8], options: &TransformOptions<'_>,
+    insert: Option<(&TranscodeSource<'_>, [(u32, bool); 2])>,
+) -> Result<Vec<u8>> {
     let mut source = read_transcode_source(data, options.max_blocks, options.crop.is_some())?;
     let image = &source.image;
     let color = source_color(image);
@@ -320,6 +557,12 @@ pub fn transform(data: &[u8], options: &TransformOptions<'_>) -> Result<Vec<u8>>
         image.components.len()
     };
     let geometry = Geometry::new(image, count, options)?;
+    let insert = if let Some((insert, offset)) = insert {
+        let placement = Placement::new(&geometry, image, &insert.image, count, offset)?;
+        (!placement.size.contains(&0)).then_some((insert, placement))
+    } else {
+        None
+    };
     let [width, height] = geometry.size;
     let encode = EncodeOptions {
         icc_profile: options.icc_profile,
@@ -408,14 +651,26 @@ pub fn transform(data: &[u8], options: &TransformOptions<'_>) -> Result<Vec<u8>>
             h,
             v,
             quant: source.quantization_ids[ci],
-            huffman: usize::from(
+            huffman: [usize::from(
                 matches!(output_color, ColorSpace::YCbCr | ColorSpace::Ycck) && matches!(ci, 1 | 2),
-            ),
+            ); 2],
             width,
             height,
             blocks: Vec::with_capacity(width * height),
         };
-        if geometry.extend.contains(&true) {
+        if options.operation == Transform::Wipe {
+            wipe_component(&plane.blocks, plane.blocks_wide, &geometry, &mut component);
+        } else if options.operation == Transform::Roll {
+            let shifts = [geometry.offset[0] * h, geometry.offset[1] * v];
+            let complete = [geometry.full[0] / geometry.mcu[0] * h, geometry.full[1] / geometry.mcu[1] * v];
+            for y in 0..height {
+                for x in 0..width {
+                    let sx = rolled_block(x, shifts[0], complete[0]);
+                    let sy = rolled_block(y, shifts[1], complete[1]);
+                    component.blocks.push(plane.blocks[sy * plane.blocks_wide + sx]);
+                }
+            }
+        } else if geometry.extend.contains(&true) {
             extend(&source, ci, &geometry, &mut component)?;
         } else {
             let mirror_end = [
@@ -438,6 +693,23 @@ pub fn transform(data: &[u8], options: &TransformOptions<'_>) -> Result<Vec<u8>>
                         flip_y,
                     ));
                 }
+            }
+        }
+        if let Some((insert, placement)) = &insert {
+            let dest_quant = source.quantization[component.quant].as_mut().expect("validated quantizer");
+            let overlay = insert.image.components.get(ci).map(|plane| {
+                let quant = plane.quantization.as_ref().ok_or_else(|| {
+                    error(ErrorKind::MissingQuantizationTable { index: insert.quantization_ids[ci] as u8 })
+                })?;
+                Ok((plane, quant))
+            }).transpose()?;
+            if let Some(base_quant) = &plane.quantization {
+                insert_component(&mut component, placement, base_quant, dest_quant, overlay, options.trim);
+            } else if overlay.is_some() {
+                return Err(error(ErrorKind::MissingQuantizationTable { index: component.quant as u8 }));
+            } else {
+                let base_quant = *dest_quant;
+                insert_component(&mut component, placement, &base_quant, dest_quant, None, options.trim);
             }
         }
         components.push(component);
@@ -490,6 +762,7 @@ pub fn transform(data: &[u8], options: &TransformOptions<'_>) -> Result<Vec<u8>>
         script,
         &encode,
         false,
+        &super::HuffmanTables::default(),
     )
 }
 

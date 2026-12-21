@@ -168,6 +168,35 @@ impl Converter {
     }
 }
 
+pub(crate) fn convert_yuv(
+    pixels: &[u8],
+    dimensions: [usize; 2],
+    input: ColorSpace,
+    output: ColorSpace,
+    sampling: [usize; 2],
+) -> Result<Vec<Vec<u8>>, Error> {
+    let [width, height] = dimensions;
+    let channels = if output == ColorSpace::Gray { 1 } else { 3 };
+    let planes = Converter::new(input, output)?.planes(pixels, width * height, channels)?;
+    let mut output = Vec::with_capacity(channels);
+    for (index, plane) in planes.iter().enumerate() {
+        let ratios = if index == 0 { [1, 1] } else { sampling };
+        let cols = width.div_ceil(sampling[0]) * sampling[0] / ratios[0];
+        let rows = height.div_ceil(sampling[1]) * sampling[1] / ratios[1];
+        let downsample = Downsample::new(plane, dimensions, ratios, cols.div_ceil(8), 0, rows);
+        let mut samples = Vec::new();
+        let size = cols.checked_mul(rows).ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+        samples.try_reserve_exact(size).map_err(|_| error(ErrorKind::ResourceLimit))?;
+        for y in 0..rows {
+            for x in 0..cols {
+                samples.push(downsample.at(x, y) as u8);
+            }
+        }
+        output.push(samples);
+    }
+    Ok(output)
+}
+
 fn allocate_planes<T>(count: usize, components: usize) -> Result<Vec<Vec<T>>, Error> {
     let mut planes = Vec::with_capacity(components);
     for _ in 0..components {

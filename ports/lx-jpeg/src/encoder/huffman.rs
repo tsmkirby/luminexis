@@ -7,7 +7,7 @@ mod standard;
 use crate::marker::ZIGZAG;
 use crate::{Block, Error, ErrorKind};
 
-use super::{error, visit_mcu, Component, Scan, ScanGeometry, Stream};
+use super::{error, visit_mcu, Component, HuffmanTables, Scan, ScanGeometry, Stream};
 
 pub(super) struct Table {
     counts: [u8; 16],
@@ -21,6 +21,66 @@ impl Table {
             counts,
             symbols: symbols.to_vec(),
         }
+    }
+
+    pub(super) fn configured(tables: &HuffmanTables<'_>, index: usize) -> Result<Self, Error> {
+        let ac = !index.is_multiple_of(2);
+        let custom = if ac {
+            tables.ac[index / 2]
+        } else {
+            tables.dc[index / 2]
+        };
+        let Some(custom) = custom else {
+            if index < standard::TABLES.len() {
+                return Ok(Self::standard(index));
+            }
+            return Err(error(ErrorKind::MissingHuffmanTable {
+                index: (index / 2) as u8,
+            }));
+        };
+        let invalid = || error(ErrorKind::InvalidHuffmanTable);
+        let mut used = [false; 256];
+        let mut total = 0;
+        let mut codes = 0;
+        for (length, &count) in custom.counts.iter().enumerate() {
+            total += usize::from(count);
+            codes += u32::from(count);
+            if codes >= 1 << (length + 1) {
+                return Err(invalid());
+            }
+            codes <<= 1;
+        }
+        if total != custom.symbols.len() || total > 256 {
+            return Err(invalid());
+        }
+        for &symbol in custom.symbols {
+            if (!ac && symbol > 15) || std::mem::replace(&mut used[usize::from(symbol)], true) {
+                return Err(invalid());
+            }
+        }
+        Ok(Self {
+            counts: custom.counts,
+            symbols: custom.symbols.to_vec(),
+        })
+    }
+
+    pub(super) fn uses_standard(tables: &HuffmanTables<'_>) -> bool {
+        tables
+            .dc
+            .iter()
+            .zip(tables.ac)
+            .enumerate()
+            .all(|(index, (dc, ac))| {
+                [*dc, ac].into_iter().enumerate().all(|(class, table)| {
+                    table.is_none_or(|table| {
+                        standard::TABLES
+                            .get(index * 2 + class)
+                            .is_some_and(|(counts, symbols)| {
+                                table.counts == *counts && table.symbols == *symbols
+                            })
+                    })
+                })
+            })
     }
 
     pub(super) fn optimal(mut frequencies: [u64; 257]) -> Self {
@@ -192,15 +252,16 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
     geometry: ScanGeometry,
     script: &[Scan<'_>],
     optimize: bool,
+    tables: &HuffmanTables<'_>,
     abbreviated: bool,
 ) -> Result<(), Error> {
-    let mut codes = [[(0, 0); 256]; 4];
-    let mut sent = [false; 4];
+    let mut codes = [[(0, 0); 256]; 8];
+    let mut sent = [false; 8];
     let mut last_restart = 0;
     for scan in script {
         let selected = scan.components;
         let (grid, interval) = geometry.for_scan(components, selected);
-        let mut frequencies = [[0; 257]; 4];
+        let mut frequencies = [[0; 257]; 8];
         if optimize {
             sent.fill(false);
             sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
@@ -211,8 +272,8 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
             })?;
         }
         for &ci in selected {
-            let dc = components[ci].huffman * 2;
-            for i in dc..=dc + 1 {
+            let [dc, ac] = components[ci].huffman;
+            for i in [dc * 2, ac * 2 + 1] {
                 if sent[i] {
                     continue;
                 }
@@ -220,7 +281,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
                 let table = if optimize {
                     Table::optimal(frequencies[i])
                 } else {
-                    Table::standard(i)
+                    Table::configured(tables, i)?
                 };
                 if optimize || !abbreviated {
                     table.write(output, i);
@@ -243,7 +304,10 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
         let mut data = vec![selected.len() as u8];
         for &ci in selected {
             let component = &components[ci];
-            data.extend_from_slice(&[component.id, (component.huffman * 0x11) as u8]);
+            data.extend_from_slice(&[
+                component.id,
+                ((component.huffman[0] << 4) | component.huffman[1]) as u8,
+            ]);
         }
         data.extend_from_slice(&[0, 63, 0]);
         output.segment(0xda, &data);
@@ -287,12 +351,7 @@ fn sequential_events<const MAX_AC_BITS: u8>(
             }
             remaining = remaining.saturating_sub(1);
             visit_mcu(components, selected, mx, my, |ci, block| {
-                block_events::<MAX_AC_BITS>(
-                    block,
-                    &mut dc[ci],
-                    components[ci].huffman * 2,
-                    &mut visit,
-                )
+                block_events::<MAX_AC_BITS>(block, &mut dc[ci], components[ci].huffman, &mut visit)
             })?;
         }
     }
@@ -308,7 +367,7 @@ pub(super) fn amplitude(value: i32) -> (u32, u8) {
 fn block_events<const MAX_AC_BITS: u8>(
     block: &Block,
     last_dc: &mut i16,
-    table: usize,
+    [dc, ac]: [usize; 2],
     visit: &mut impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let (value, bits) = amplitude(i32::from(block[0]) - i32::from(*last_dc));
@@ -317,12 +376,12 @@ fn block_events<const MAX_AC_BITS: u8>(
     }
     *last_dc = block[0];
     visit(Event::Symbol {
-        table,
+        table: dc * 2,
         code: bits,
         value,
     })?;
 
-    let table = table + 1;
+    let table = ac * 2 + 1;
     let (coefficients, mut nonzero) = prepare_ac(block);
     let mut next = 0;
     while nonzero != 0 {
