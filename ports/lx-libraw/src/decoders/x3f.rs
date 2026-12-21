@@ -6,6 +6,9 @@
 
 mod entropy;
 mod models;
+mod properties;
+
+pub use properties::{CameraFormat, LensMount, X3fMetadata};
 
 use crate::processing::{
     camera_coefficients, convert_to_rgb_with_workers, default_scale_gains, scale_without_black,
@@ -100,6 +103,10 @@ pub struct X3fRaw {
 }
 
 impl<'a> X3f<'a> {
+    pub fn metadata(&self) -> X3fMetadata {
+        X3fMetadata::read(&self.properties, &self.make, &self.model)
+    }
+
     pub fn open(data: &'a [u8]) -> Result<Self, Error> {
         if !data.starts_with(b"FOVb") {
             return Err(Error::UnsupportedFormat);

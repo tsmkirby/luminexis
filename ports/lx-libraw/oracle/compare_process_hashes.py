@@ -9,6 +9,7 @@ import statistics
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Thread, Timer
 
 from compare_corpus import CORPUS, CORPUS_PROCESS, UCRT, manifest_cases, sha256
@@ -50,8 +51,27 @@ def projection(stream):
     return records
 
 
-def run(executable, mode, photo, workers):
+def run(executable, mode, photo, workers, dump_directory=None):
     env = os.environ | {"PATH": str(UCRT) + os.pathsep + os.environ["PATH"]}
+    if dump_directory is not None:
+        with TemporaryDirectory(dir=dump_directory) as temp:
+            output = Path(temp) / "process.bin"
+            try:
+                child = subprocess.run(
+                    [str(executable.resolve()), mode, str(photo), str(output), str(workers), "0"],
+                    capture_output=True, env=env, timeout=600,
+                )
+                if child.returncode:
+                    return {"exit": child.returncode, "stderr": child.stderr.decode(errors="replace")}
+                with output.open("rb") as source:
+                    records = projection(source)
+            except subprocess.TimeoutExpired:
+                return {"error": "killed after 600 seconds"}
+            except (OSError, KeyError, ValueError, struct.error) as error:
+                return {"error": str(error)}
+            timings = (child.stderr or child.stdout).split()
+            return {"projection": records, "seconds": list(map(float, timings))}
+
     with subprocess.Popen(
         [str(executable.resolve()), mode, str(photo), "-", str(workers), "0"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
@@ -93,9 +113,12 @@ def main():
     parser.add_argument("--archive-threadsafe", type=Path, help="probe linked with the shipped libraw_r.a")
     parser.add_argument("--native", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--dump-directory", type=Path, help="write and hash one temporary raster at a time")
     parser.add_argument("--mode", action="append", choices=CORPUS_PROCESS)
     parser.add_argument("--file", action="append", help="exact manifest filename")
     args = parser.parse_args()
+    if args.dump_directory:
+        args.dump_directory.mkdir(parents=True, exist_ok=True)
     programs = {"archive": args.archive, "native": args.native}
     if args.archive_threadsafe:
         programs["archive-r"] = args.archive_threadsafe
@@ -114,7 +137,7 @@ def main():
         try:
             for mode in args.mode or CORPUS_PROCESS:
                 runs = {
-                    f"{label}-{workers}": run(executable, mode, photo, workers)
+                    f"{label}-{workers}": run(executable, mode, photo, workers, args.dump_directory)
                     for label, executable in programs.items()
                     for workers in (1, 8)
                 }

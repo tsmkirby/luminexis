@@ -1,78 +1,87 @@
-# P4-91 part 19 result
+﻿# P4-91 part 20 result
 
-**The full LibRaw dossier is incomplete.** All 47 added corpus files match the pinned LibRaw reference for sensor decode and all three processing modes at one and eight Rust workers. Full native metadata and lifecycle parity, real-camera ARQ coverage, and darktable/OpenCL performance qualification remain open. The prior 112/112 processing result is from parts 1–18.
+**Partial. The full LibRaw dossier remains open, with concrete blockers recorded below for the unchecked work.** Real-camera ARQ is recorded as a corpus gap. The darktable/OpenCL item is closed. Parts 1–19 established exact sensor and processing output on the 112-file baseline and 47-file CC0 extension. Part 20 adds metadata and Phase One lifecycle evidence.
 
-## Completed
+## Native metadata
 
-- Canon EOS R, R5, R5 II, R6, R6 II, RP, 1D X III and PowerShot V1. The CR3 import projection matches for all eight files, including the R5 II and PowerShot V1 C-RAWs. The projection covers the decoded mosaic, selected camera metadata and raw2image geometry.
-- Sigma SD14, SD15, SD1 Merrill, DP1/DP2/DP3 Merrill, dp2 Quattro and sd Quattro. The X3F-enabled archive matches the native sensor, raw2image and default preview projection for all eight. Default sRGB and both camera-space modes also match.
-- Fujifilm S3Pro, S5Pro, S100FS, S5200, S6500fd and S9500. Both SuperCCD scatter layouts match, including inset handling in the S3Pro, S5Pro and S100FS. F550EXR matches on its packed Bayer path.
-- Nikon D1H, both D2H layouts, D2Hs, D50, D70, D70s and E5700. The E5700 uses interleaved sensor rows and a four-colour CFA. The older DSLR crops and calibration produce the same rasters and histograms as the reference.
-- Sony DSC-F828 SRF and DSC-R1 SR2. The F828 uses the existing Sony file-block decoder, four-channel black measurement and RGBE calibration. Two synthetic ARQs match default sensor channel order in little and big endian.
-- Phase One H25, P20+, P25+, P45+, P65+ and IQ180. All eight IIQs match, including both P25+ and P65+ compression variants. The P45+ reaches correction 0x0419 with the reference's directory-order temperature assignment. Neither 0x0412 nor an ARQ was present in the supplied manifests. Two synthetic IIQs exercise 0x0412 nearest-record selection, first-record tie handling and adjacent table interpolation. Six Phase One maker-note fields match for all eight real IIQs.
-- Kodak DCS Pro 14n, 14nx, SLR/c, SLR/n, P880 and Z990. The DCR private linearization table supplies decoded samples and the white maximum. Both KDCs match in sensor and processing output.
+- The new open-stage EXIF projection compares nine fields by byte value. It covers ambient temperature, humidity, pressure, water depth, acceleration, camera elevation angle, ImageUniqueID, RawDataUniqueID and OriginalRawFileName. The TIFF and EXIF readers handle inline and offset values, the RW2/RWL header, CR3 CMT1 and CMT2, and the existing RAF and MRW embedded TIFF routes. RawDataUniqueID retains its interior NUL bytes.
+- Across the 23 manifests, all 160 archive-openable files matched this projection at one and eight Rust workers. The count comprises 111 regular baseline files, 39 regular extension files and 10 X3Fs. The regular files matched both shipped archives. The X3Fs matched the separately enabled archive. The remaining manifest entry, Sony ILCE-7M5 ARW, returns `-2` from both archives at open and matched the existing negative sensor gate.
+- X3F now exposes the property-list exposure and timestamp, body serial, white balance description, sensor temperature, lens ID, focal and aperture readings, and body and lens format and mount. All ten X3Fs matched the enabled archive at one and eight workers. The parser preserves mount value 22 from the legacy X3F property writer.
+- Three synthetic DNGs matched both archives on the new fields and the existing EXIF-lens projection at both worker counts. The fixtures exercise little- and big-endian directories, IFD0 and nested EXIF, positive and negative rationals, and a binary raw ID.
 
-## Verification
+## Native lifecycle
 
-Every corpus reader checked the input SHA-256 before and after use. The seven manifests list 47 CC0 files and passed the integrity checks. The Sony manifest lists only SRF and SR2. Both shipped archive hashes match [the dossier](../ports/libraw.md). The separately rebuilt X3F-enabled `libraw.a` had SHA-256 `95a1aacbd7ece858d6e92f0bcea585bb310826413330e0d72993efa0fb30ae24`. The shared darktable DLL was untouched.
+- The Phase One buffer handle implements borrowed and owned input, datastream recycle, full recycle and reopen, unpack, raw2image, and processing. It retains the caller's progress callback, configured quality and warning bits across recycle. The explicit cancel flag is checked by IIQ unpack. Callback cancellation at identify and pre-interpolate returns `-100010` and discards the current image state.
+- Both synthetic IIQs match both shipped archives at one and eight workers. Each of the four one-worker comparisons has 69 matching trace records. Each of the four eight-worker comparisons has 66. Records include signed statuses, full progress and warning flags, buffer presence, raw2image dimensions and 16 channel values, callback order, and external input lifetime. The one-worker archive reports three additional AHD events across the three processing calls. The trace observes `-4` for out-of-order calls, `2` for a null external stream, and `-7` for unpack or thumbnail access after owned-stream release. Unknown processing quality selects AHD and adds `0x8000`. That bit survives later processing, recycle, reopen and cancellation.
+- The pinned archive faults with Windows exception `0xc0000005` when asked to process the compressed test IIQ after releasing the owned input. Phase One correction seeks through the released stream. The Rust handle keeps an owned copy of the needed calibration data. Its post-release processing is a deliberate safe behavior outside the differential trace.
+- The two IIQs still match both archives in sRGB, camera-space AHD and half-size camera space. The gates compare statuses, geometry, complete four-channel rasters and histograms at both worker counts.
 
-- **Sensor and processing.** 47/47 sensor projections and 141/141 file-mode combinations matched. Processing compared signed stage statuses, shape, CFA, channel count, 1,394,192,630 complete four-channel pixels and 32,768 histogram bins per combination. Rust workers 1 and 8 matched the respective one-worker archive. The archive's eight-worker processing output also matched for all 141 combinations. The 39 non-X3F sensor projections matched both shipped archives at 1 and 8. The 8 X3F sensor projections used the enabled archive.
-- **Metadata.** The complete reference dump was captured and compared at 1 and 8 for all 47 files. Open, unpack, raw2image and the default thumbnail returned zero for all files. Both shipped archives agreed on the 39 non-X3F captures. The enabled archive agreed across worker counts on all eight X3Fs. The native standard TIFF/EXIF projection matched 39/39 non-X3F files after adding the RAF preview IFD and the P880 optional Interop IFD handling. The Phase One software, system type, firmware, system model and both sensor-temperature fields matched 8/8 separately. These native projections are narrower than the full reference dump.
-- **Synthetic and regression coverage.** Both ARQs matched both archives for unpack, and both synthetic IIQs matched both archives in all three modes. Three prior inputs rechecked at 1 and 8 matched in all nine file-mode combinations. The 97/97 processing-stage gate passed with the two previously recorded archive-only DHT worker divergences. Formatting, Clippy with warnings denied, all five Rust unit tests and the release example build passed. No command hung for ten minutes.
-- **Public API archive trace.** The synthetic IIQ trace returns `-4` for out-of-order and duplicate unpack, `2` for a null stream, and `-7` when requesting a thumbnail after releasing the owned stream. Callback cancellation and the explicit cancel flag return `-100010` and reset flags and buffers. Reopening succeeds afterward. The external stream survives datastream recycle and is destroyed by its caller. Status and flag records agree at 1 and 8 workers. The archive emits 24 callbacks at one worker and 23 at eight. The extra one-worker event is the interpolation callback `00000800 0 57`. All warning flags in this trace are zero.
+## ARQ and OpenCL disposition
 
-### Replay
+- **ARQ corpus gap.** None of the 161 entries across the 23 CC0 manifests is a camera-exported ARQ. The two synthetic Sony ARQs match both shipped archives for the entire four-channel sensor raster at one and eight workers. They exercise the default channel ordering in both byte orders. Real-camera evidence requires a camera-exported ARQ in a redistributable corpus.
+- **OpenCL closed.** The pinned darktable CR3 loader calls LibRaw's CPU open and unpack routines, then imports the CPU sensor buffer. Darktable registers X3F with the same loader, and the pinned build has `ENABLE_X3FTOOLS=OFF`. The generic fallback uses the same CPU loader. LibRaw has no OpenCL decode or processing path. Equivalent in-memory CPU decode and processing comparisons against `libraw.a` are the applicable speed evidence. GPU demosaic and other pixelpipe stages are covered separately. [Source references](../ports/libraw.md)
+
+## Verification and replay
+
+The differential runs validated each photo's SHA-256 against the manifest before decoding and checked it again afterward. Both shipped archive hashes matched the dossier. The X3F-enabled archive had SHA-256 `95a1aacbd7ece858d6e92f0bcea585bb310826413330e0d72993efa0fb30ae24`. The shared darktable DLL was untouched. Cargo formatting, Clippy with warnings denied, five unit tests and all release example builds passed. After one MSVC link attempt reported missing `ntdll.lib`, the retry explicitly supplied the installed MSVC and Windows SDK library paths. No command exceeded ten minutes.
+
+The shared processing-stage gate matched **97/97** fixtures with the two known archive-only DHT worker divergences reported separately. A current CPU replay matched **4/4** real default-sRGB cases across both archives and both worker counts, including the full processed-raster and histogram hashes. It used one temporary raster at a time.
+
+Run from the worktree root. The existing archive build script sets the GCC temporary paths inside the designated work directory. The X3F probe used the existing separately built archive whose hash is listed above.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
 $env:QT_QPA_PLATFORM = 'offscreen'
-$p = 'ports/lx-libraw'
-$m = "$p/Cargo.toml"
-$w = 'target/p491/part19'
-$t = "$w/cargo"
-$e = "$t/release/examples"
+$p = 'ports/lx-libraw/oracle'
+$m = 'ports/lx-libraw/Cargo.toml'
+$w = 'target/p491/part20'
+$e = "$w/cargo/release/examples"
 $a = "$w/archive"
 $x = "$w/x3f"
-$c = 'C:/Dev/LUMINEXIS_data/corpus/libraw-extra'
+$c = 'C:/Dev/LUMINEXIS_data/corpus'
 $py = 'C:/msys64/ucrt64/bin/python.exe'
-$gate = "$p/oracle/compare_corpus.py"
-$process = "$p/oracle/compare_process_hashes.py"
-$regular = 'cr3-more', 'fuji-superccd', 'kodak', 'nikon-legacy', 'phaseone', 'sony-legacy'
+$gate = "$p/compare_corpus.py"
 
 cargo fmt --manifest-path $m --check
-cargo clippy --offline --manifest-path $m --target-dir $t --all-targets -- -D warnings
-cargo test --offline --manifest-path $m --target-dir $t --all-targets
-cargo build --offline --release --manifest-path $m --target-dir $t --examples
-& "$p/oracle/build-archive.ps1" -WorkDirectory $a
-& "$p/oracle/build-archive.ps1" -X3f -WorkDirectory $x
+cargo clippy --offline --manifest-path $m --target-dir "$w/cargo" --all-targets -- -D warnings
+cargo test --offline --manifest-path $m --target-dir "$w/cargo" --all-targets
+cargo build --offline --release --manifest-path $m --target-dir "$w/cargo" --examples
+& "$p/build-archive.ps1" -WorkDirectory $a
+& "$p/build-archive.ps1" -X3f -WorkDirectory $x
+& $py -B "$p/make_exif_lens.py" "$w/exif"
+& $py -B "$p/make_iiq_calibration.py" "$w/iiq"
+& $py -B "$p/make_sony_arq.py" "$w/arq"
 
-foreach ($family in $regular) {
-    $mode = if ($family -eq 'cr3-more') { 'cr3-import' } else { 'sensor' }
-    $native = if ($family -eq 'cr3-more') { 'cr3_import' } else { 'sensor' }
-    & $py -B $gate $mode $family --corpus $c --archive-dir $a --native "$e/$native.exe" --work-directory "$w/$family" --discard-failed-dumps
-    & $py -B $process $family --corpus $c --archive "$a/raw-dump.exe" --native "$e/bayer_process.exe" --output "$w/$family-process.json"
+$baseline = 'libraw/cr3', 'fujifilm', 'hasselblad', 'nikon', 'sony', 'rawspeed/canon',
+    'rawspeed/dng', 'rawspeed/fujifilm', 'rawspeed/nikon', 'rawspeed/olympus',
+    'rawspeed/other', 'rawspeed/panasonic', 'rawspeed/pentax', 'rawspeed/samsung-phaseone', 'rawspeed/sony'
+$extra = 'cr3-more', 'fuji-superccd', 'kodak', 'nikon-legacy', 'phaseone', 'sony-legacy'
+# The baseline sweep records 111 matches and the pinned ILCE-7M5 rejection at open.
+& $py -B $gate exif-capture @baseline --archive-dir $a --native "$e/tiff_metadata.exe" --work-directory "$w/base" --discard-failed-dumps
+& $py -B $gate exif-capture @extra --corpus "$c/libraw-extra" --archive-dir $a --native "$e/tiff_metadata.exe" --work-directory "$w/extra" --discard-failed-dumps
+foreach ($mode in 'exif-capture', 'x3f-metadata') {
+    & $py -B $gate $mode libraw/x3f libraw-extra/sigma --archive-dir $x --x3f-oracle --native "$e/tiff_metadata.exe" --work-directory "$w/x3f-gate" --discard-failed-dumps
 }
-& $py -B $gate x3f-pixels sigma --corpus $c --archive-dir $x --x3f-oracle --native "$e/x3f_pixels.exe" --work-directory $w --discard-failed-dumps
-& $py -B $process sigma --corpus $c --archive "$x/raw-x3f-dump.exe" --native "$e/bayer_process.exe" --output "$w/sigma-process.json"
-& $py -B $gate full @regular --corpus $c --archive-dir $a --oracle-only --work-directory $w --discard-failed-dumps
-& $py -B $gate full sigma --corpus $c --archive-dir $x --x3f-oracle --oracle-only --work-directory $w --discard-failed-dumps
-& $py -B $gate tiff-metadata @regular --corpus $c --archive-dir $a --native "$e/tiff_metadata.exe" --work-directory $w --discard-failed-dumps
-& $py -B $gate phase-one-metadata phaseone --corpus $c --archive-dir $a --native "$e/tiff_metadata.exe" --work-directory $w --discard-failed-dumps
-
-& $py -B "$p/oracle/make_sony_arq.py" "$w/synthetic/sony-arq"
-& $py -B "$p/oracle/make_iiq_calibration.py" "$w/synthetic/iiq-calibration"
-& $py -B $gate sensor sony-arq --corpus "$w/synthetic" --archive-dir $a --native "$e/sensor.exe" --work-directory $w --discard-failed-dumps
-& $py -B $process iiq-calibration --corpus "$w/synthetic" --archive "$a/raw-dump.exe" --archive-threadsafe "$a/raw_r-dump.exe" --native "$e/bayer_process.exe" --output "$w/iiq-calibration.json"
-& $py -B "$p/oracle/compare_process_stages.py" --archive-dir $a --native "$e/process_stages.exe"
-& $py -B $process rawspeed/canon nikon rawspeed/fujifilm --archive "$a/raw-dump.exe" --archive-threadsafe "$a/raw_r-dump.exe" --native "$e/bayer_process.exe" --output "$w/regression.json" `
-    --file 'Canon_-_EOS_5D_Mark_III_-_sRAW1_(mRAW).CR2' `
-    --file 'Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF' `
-    --file 'Fujifilm_-_FinePix_X100_-_12bit_12bit_uncompressed_(3_2).RAF'
+foreach ($mode in 'exif-capture', 'exif-lens') {
+    & $py -B $gate $mode exif --corpus $w --archive-dir $a --native "$e/tiff_metadata.exe" --work-directory "$w/synthetic-gate" --discard-failed-dumps
+}
+$sony = 'Sony_-_ILCE-7M5_-_14bit_(3_2).ARW'
+& $py -B $gate sensor rawspeed/sony --file $sony --expect-sensor-open-unsupported $sony --archive-dir $a --native "$e/sensor.exe" --work-directory "$w/sony-rejection" --discard-failed-dumps
+& $py -B $gate sensor arq --corpus $w --archive-dir $a --native "$e/sensor.exe" --work-directory "$w/arq-gate" --discard-failed-dumps
+foreach ($mode in 'process-srgb', 'process-ahd', 'process-half') {
+    & $py -B $gate $mode iiq --corpus $w --archive-dir $a --native "$e/bayer_process.exe" --work-directory "$w/iiq-gate" --discard-failed-dumps
+}
+& $py -B "$p/compare_process_stages.py" --archive-dir $a --native "$e/process_stages.exe" --work-directory $w
+& $py -B "$p/compare_process_hashes.py" libraw/cr3 rawspeed/samsung-phaseone rawspeed/sony nikon --mode process-srgb `
+    --archive "$a/raw-dump.exe" --archive-threadsafe "$a/raw_r-dump.exe" --native "$e/bayer_process.exe" `
+    --output "$w/cpu-srgb.json" --dump-directory "$w/pixels" `
+    --file 'Canon_-_EOS_R6_Mark_III_-_CRAW_(3_2).CR3' --file 'Phase_One_-_P40+_-_IIQ_S_(4_3).IIQ' `
+    --file 'Sony_-_DSLR-A200_-_12bit_12bit_compressed_(3_2).ARW' --file 'Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF'
 
 $u = 'C:/msys64/ucrt64/bin'
 $s = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/LibRaw'
 $b = 'C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/bin/external/LibRaw-cmake'
-$gccTemp = (New-Item -ItemType Directory -Force "$w/lifecycle-tmp").FullName
+$gccTemp = (New-Item -ItemType Directory -Force "$w/tmp").FullName
 $previous = @{}
 try {
     foreach ($v in 'TMP','TEMP','TMPDIR','PATH') {
@@ -82,23 +91,30 @@ try {
         [Environment]::SetEnvironmentVariable($v, $gccTemp)
     }
     $env:PATH = "$u;$env:PATH"
-    & "$u/g++.exe" -std=c++17 -O2 -Wall -Wextra -Werror -fopenmp -DLIBRAW_NODLL -DLIBRAW_NOTHREADS "-I$s" "$p/oracle/lifecycle.cpp" "$b/libraw.a" -ljpeg -lz -lws2_32 -o "$w/lifecycle.exe"
+    foreach ($variant in 'raw','raw_r') {
+        $defines = @('-DLIBRAW_NODLL')
+        if ($variant -eq 'raw') { $defines += '-DLIBRAW_NOTHREADS' }
+        & "$u/g++.exe" -std=c++17 -O2 -Wall -Wextra -Werror -fopenmp @defines "-I$s" "$p/lifecycle.cpp" "$b/lib$variant.a" -ljpeg -lz -lws2_32 -o "$w/$variant-lifecycle.exe"
+        if ($LASTEXITCODE) { throw "Failed to build lifecycle probe for $variant" }
+    }
 } finally {
     foreach ($v in $previous.Keys) { [Environment]::SetEnvironmentVariable($v, $previous[$v]) }
 }
-$env:PATH = "$u;$env:PATH"
-$fixture = "$w/synthetic/iiq-calibration/closer-second.IIQ"
-$before = (Get-FileHash -LiteralPath $fixture).Hash
-try {
-    foreach ($n in 1,8) { & "$w/lifecycle.exe" $fixture $n > "$w/lifecycle-$n.log" }
-} finally {
-    if ((Get-FileHash -LiteralPath $fixture).Hash -ne $before) { throw 'Fixture changed' }
-}
+& $py -B "$p/compare_lifecycle.py" $w "$e/lifecycle.exe" "$w/iiq"
 ```
 
-## Speed
+## CPU speed
 
-Median in-memory processing milliseconds by family. Cells show **sRGB / camera-space AHD / camera-space half size**. Open, unpack, I/O and hashing are excluded. These are single-pass workstation measurements from the parity runs. Some batches shared the machine with other verification work.
+Part 20 replay on four real inputs. Each cell gives **unpack / sRGB processing** in milliseconds. Timers surround the in-memory stages and exclude output serialization and hashing.
+
+| Input | Archive 1 | Archive 8 | Rust 1 | Rust 8 |
+|---|---:|---:|---:|---:|
+| Canon R6 Mark III C-RAW | 155.06 / 909.34 | 42.61 / 269.23 | 344.00 / 697.25 | 81.34 / 174.89 |
+| Phase One P40+ IIQ S | 126.67 / 816.25 | 62.92 / 315.75 | 67.52 / 707.70 | 9.97 / 234.27 |
+| Sony DSLR-A200 ARW | 185.43 / 678.32 | 178.85 / 229.86 | 110.07 / 571.42 | 115.24 / 158.01 |
+| Nikon D750 lossless 14-bit NEF | 377.93 / 1673.41 | 401.87 / 476.47 | 309.13 / 1503.49 | 366.30 / 556.79 |
+
+The part 19 medians below are milliseconds per image in memory. Each cell gives **sRGB / camera-space AHD / camera-space half size**. Open, decode, output writes and hashing are excluded. The timings are single-pass measurements on a shared workstation.
 
 | Family | Files | Archive 1 | Archive 8 | Rust 1 | Rust 8 |
 |---|---:|---:|---:|---:|---:|
@@ -112,20 +128,19 @@ Median in-memory processing milliseconds by family. Cells show **sRGB / camera-s
 
 ## Remaining items and blockers
 
-- **Full vendor metadata.** The full reference is available for all 47 files. Rust still lacks a common owned model for identical open, unpack, raw2image, and indexed-thumbnail snapshots. Canon CameraInfo, AF payloads, dates, lens and correction fields, X3F CAMF and lens mapping, and remaining maker notes for Nikon, Sony, Fuji, Kodak, Olympus, Panasonic, Samsung, Phase One, Leaf, Hasselblad and Ricoh need field-specific native capture and comparison.
-- **Unqualified format branches.** Real ARQ default processing and metadata require a real-camera fixture. Camera-authored 0x0412 validation requires a file carrying that tag. CR3 malformed media, tile-boundary quantizer extensions, H.265 previews and damaged JPEG repair need branch-selecting captures. X3F CAMF types and alternate previews need captures and a native projection. The supplied files close only the paths they select.
-- **Other loaders and optional integrations.** Nikon HE still selects a stub in the shipped archive. The shipped internal decoder has no positive integer Deflate DNG path. DNG IFD opcode inheritance, older Canon/Pentax multi-shot, Mamiya aliases, multi-plane Leaf and Hasselblad, RIFF and caller-defined camera strings still need fixtures and a dispatch audit. DNG SDK, GPR, RawSpeed and ICC transforms need separately enabled reference builds and matching fixtures.
-- **Public lifecycle.** The Rust crate still exposes format-specific borrowed decoders and independent processing functions. A shared handle must preserve stream ownership, recycle/reopen ordering, progress and warning flags, and callback/cancellation state across entry points. The archive trace provides the first fixture for those comparisons. A warning-producing input and additional stream/error cases are still needed.
-- **Performance.** Sony full-size colour processing and the Fujifilm batch trail the eight-worker archive in the measured modes shown. The previous X-Trans full-size serial publication bottleneck remains. The fastest darktable CPU and OpenCL comparison needs an equivalent pipeline-stage timing harness. LUMINEXIS provides GPU demosaic and processing separately from LibRaw.
+- **Full metadata and maker notes, phases 1–5.** The oracle can emit named fields for all exposed `libraw_data_t` substructures. Native code still needs an owned full-field representation and stage snapshots at open, unpack, raw2image, default thumbnail and indexed thumbnail. Current parsers expose only family-specific subsets. Missing paths include Canon CameraInfo and AF data, vendor dates and correction fields, X3F CAMF contents and alternate thumbnails, and complete maker notes for Nikon, Sony, Fuji, Kodak, Olympus, Panasonic, Samsung, Phase One, Leaf, Hasselblad and Ricoh. The ILCE-7M5 has no positive metadata reference in the pinned build.
+- **Lifecycle, phase 5.** The native handle currently routes Phase One IIQ buffers. Other families need stateful dispatch. Seekable file and callback-backed streams, positive thumbnail loading and indexed selection through the shared handle, memory output ownership, additional callback types and warning producers, and processing option combinations still require implementations and traces. The pinned AHD callback is emitted by OpenMP worker zero according to its dynamic band assignments. The synthetic traces verify the captured one- and eight-worker outcomes, and there is no general native eight-worker AHD callback or cancellation parity yet.
+- **Other loaders and optional integrations, phases 1–5.** Nikon HE's pinned loader is an unsupported stub. The pinned internal decoder has no positive integer Deflate DNG path. Camera-authored IIQ correction `0x0412`, CR3 damaged JPEG repair, H.265 previews and tile-boundary quantizer branches, X3F CAMF types, DNG IFD opcode inheritance, older Canon/Pentax multi-shot, Mamiya aliases, multi-plane Leaf/Hasselblad, RIFF and caller-defined camera strings need branch-selecting captures and dispatch checks. DNG SDK, GPR, RawSpeed and ICC require separately enabled references and matching fixtures.
+- **CPU speed, phase 6.** The R6 Mark III C-RAW unpack and eight-worker D750 sRGB stages trail the archive in the current replay. The prior Sony full-size colour processing, Fujifilm extension batch and serial X-Trans publication gaps also remain. These stages need targeted optimization followed by the exact parity gates.
 
 ## Workspace output
 
-Removed the part 19 scratch tree, including Cargo and X3F reference build products, generated fixtures, probes and transient dumps. The existing workspace `target/` contains **737,481,862 bytes**, and the existing `ports/lx-libraw/target/` contains **367,938,265 bytes**. These totals include artifacts present before part 19.
+Removed the part 20 scratch tree, including Cargo products, archive probes, generated fixtures, transient dumps and logs. It occupied **669,826,943 bytes** before removal. The final workspace `target/` contains **737,481,862 bytes**. The pre-existing `ports/lx-libraw/target/` contains **367,938,265 bytes**.
 
 ## Proposed STATUS row
 
-| RAW decoding, LibRaw 0.22.0 | Sensor decode and all three processing modes match the reference on the 47-file extension at one and eight Rust workers. | Full metadata, lifecycle, additional format branches and performance qualification remain open. | [Verification and timings](tasks/P4-91-result.md) |
+| RAW decoding, LibRaw 0.22.0 | Sensor and processing output match on the 112-file baseline and 47-file extension. Nine EXIF fields and Sigma X3F properties have additional corpus verification. | Full metadata, cross-format lifecycle and remaining CPU speed work are open. Real-camera ARQ is a corpus gap. | [Verification and timings](tasks/P4-91-result.md) |
 
 ## Proposed README text
 
-The Rust LibRaw port matches reference sensor and processing output on a 47-file extension covering Canon CR3, Sigma X3F, Fujifilm SuperCCD, legacy Nikon NEF, Sony SRF/SR2, Phase One IIQ and Kodak DCR/KDC. The verified modes are default sRGB, camera-space AHD and camera-space half size. LUMINEXIS provides GPU demosaic and processing in its image pipeline.
+LUMINEXIS verifies the Rust LibRaw sensor and processing paths against the bundled CPU reference on 159 RAW files. Coverage includes Canon CR3, Sigma X3F, Fujifilm SuperCCD, legacy Nikon NEF, Sony SRF/SR2, Phase One IIQ and Kodak DCR/KDC. LibRaw supplies CPU RAW decoding. LUMINEXIS provides GPU demosaic and processing in its image pipeline.
