@@ -133,6 +133,7 @@ impl CanonProcessing {
                 pre_mul,
                 rgb_cam,
                 white: self.white,
+                black: 0,
             }
             .run(
                 Image {

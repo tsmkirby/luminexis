@@ -396,7 +396,7 @@ impl<'a> Vintage<'a> {
     }
 }
 
-fn unpack_raw10_group(&[a, b, c, d, low]: &[u8; 5]) -> [u16; 4] {
+pub(super) fn unpack_raw10_group(&[a, b, c, d, low]: &[u8; 5]) -> [u16; 4] {
     [
         u16::from(a) << 2 | u16::from(low & 3),
         u16::from(b) << 2 | u16::from((low >> 2) & 3),

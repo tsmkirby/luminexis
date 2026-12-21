@@ -7,6 +7,9 @@ use super::Sensor;
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
+mod process;
+mod sr2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decoder {
     Arw,
@@ -47,6 +50,13 @@ pub struct Sony<'a> {
     order: Order,
     curve: Option<[u16; 4096]>,
     tiles: Option<Tiles<'a>>,
+    model: &'a [u8],
+    precision: usize,
+    pattern: Option<TiffTag<'a>>,
+    black: Option<TiffTag<'a>>,
+    as_shot: Option<TiffTag<'a>>,
+    white: Option<usize>,
+    private_ifd: Option<usize>,
 }
 
 fn tag<'a>(tags: &[TiffTag<'a>], id: u16) -> Option<TiffTag<'a>> {
@@ -66,6 +76,11 @@ impl<'a> Sony<'a> {
         let mut best_rank = 0;
         let mut raw = None;
         let mut curve = None;
+        let mut model = &[][..];
+        let mut black = None;
+        let mut as_shot = None;
+        let mut white = None;
+        let mut private_ifd = None;
         for (index, directory) in directories.iter().enumerate() {
             let tags = directory.tags().collect::<Result<Vec<_>, _>>()?;
             if index == 0 {
@@ -87,6 +102,10 @@ impl<'a> Sony<'a> {
                 if !sony && !sony_hasselblad {
                     return Err(UnsupportedFormat);
                 }
+                model = tag(&tags, 272)
+                    .and_then(|entry| entry.bytes.split(|&byte| byte == 0).next())
+                    .unwrap_or_default()
+                    .trim_ascii_end();
             }
             if tag(&tags, 50706).is_some() {
                 return Err(UnsupportedFormat);
@@ -94,6 +113,13 @@ impl<'a> Sony<'a> {
             if let Some(entry) = tag(&tags, 0x7010) {
                 curve = Some(sony_curve(entry)?);
             }
+            black = tag(&tags, 0x7310).or(black);
+            as_shot = tag(&tags, 0x7313).or(as_shot);
+            white = number(&tags, 50717).or(white);
+            private_ifd = tag(&tags, 0xc634)
+                .and_then(|tag| tag.long(0))
+                .map(|offset| offset as usize)
+                .or(private_ifd);
             let width = number(&tags, 256).unwrap_or(0);
             let height = number(&tags, 257).unwrap_or(0);
             let mut precision = number(&tags, 258).unwrap_or(0);
@@ -206,6 +232,13 @@ impl<'a> Sony<'a> {
             order,
             curve,
             tiles,
+            model,
+            precision,
+            pattern: tag(&tags, 33422),
+            black,
+            as_shot,
+            white,
+            private_ifd,
         })
     }
 

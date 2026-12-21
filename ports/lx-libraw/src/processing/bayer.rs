@@ -3,8 +3,9 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::{
-    ahd_bayer, convert_to_rgb_with_workers, default_scale_gains, mix_green, pre_interpolate_bayer,
-    scale_colors_samples, scale_without_black, BayerCfa, BayerPreparation, RgbHistogram,
+    ahd_bayer, convert_to_rgb_with_workers, default_scale_gains, fuji_rotate, mix_green, ppg_bayer,
+    pre_interpolate_bayer, scale_colors_samples, scale_without_black, BayerCfa, BayerPreparation,
+    RgbHistogram,
 };
 use crate::raw2image::{copy_bayer, copy_bayer_subtract_black, BayerGeometry, Image};
 use crate::Error;
@@ -37,22 +38,16 @@ impl BayerProcess<'_> {
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
         let Self {
             geometry,
-            pre_mul,
-            rgb_cam,
             black,
-            common,
-            repeat,
-            white,
-            raw_color,
             zero_is_bad,
+            ..
         } = self;
         let half_size = mode == ProcessMode::CameraHalfSize;
-        let srgb = mode == ProcessMode::Srgb;
         let cfa = BayerCfa {
             filters: geometry.filters,
             colors: 3,
         };
-        let (mut image, measured) = if zero_is_bad {
+        let (image, measured) = if zero_is_bad {
             let mut image = copy_bayer(mosaic, geometry, half_size, workers)?;
             remove_zeroes(&mut image, geometry, cfa, usize::from(half_size));
             let mut measured = 0;
@@ -66,6 +61,29 @@ impl BayerProcess<'_> {
         } else {
             copy_bayer_subtract_black::<true>(mosaic, geometry, half_size, black, workers)?
         };
+        self.finish(image, measured, None, mode, workers)
+    }
+
+    pub(crate) fn finish(
+        self,
+        mut image: Image,
+        measured: u16,
+        fuji_width: Option<u16>,
+        mode: ProcessMode,
+        workers: usize,
+    ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
+        let Self {
+            geometry,
+            pre_mul,
+            rgb_cam,
+            common,
+            repeat,
+            white,
+            raw_color,
+            ..
+        } = self;
+        let srgb = mode == ProcessMode::Srgb;
+        let half_size = mode == ProcessMode::CameraHalfSize;
         if srgb {
             let mut maximum = white.wrapping_sub(common);
             let measured = u32::from(measured);
@@ -79,7 +97,10 @@ impl BayerProcess<'_> {
                 scale_without_black(&mut image.pixels, gains, workers);
             }
         }
-        let mut cfa = cfa;
+        let mut cfa = BayerCfa {
+            colors: 3,
+            filters: geometry.filters,
+        };
         let mixed = pre_interpolate_bayer(
             &mut image,
             &mut cfa,
@@ -92,10 +113,17 @@ impl BayerProcess<'_> {
             },
         )?;
         if !half_size {
-            ahd_bayer(&mut image, cfa, rgb_cam, workers)?;
+            if srgb && fuji_width.is_some() {
+                ppg_bayer(&mut image, cfa)?;
+            } else {
+                ahd_bayer(&mut image, cfa, rgb_cam, workers)?;
+            }
         }
         if mixed {
             mix_green(&mut image, &mut cfa.colors)?;
+        }
+        if let Some(fuji_width) = fuji_width {
+            fuji_rotate(&mut image, fuji_width, half_size, cfa.colors)?;
         }
         let histogram = convert_to_rgb_with_workers(
             &mut image,

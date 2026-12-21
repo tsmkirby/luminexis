@@ -7,6 +7,8 @@ use super::word_bits::WordBits;
 use crate::tiff::Order;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
+mod process;
+
 /// Phase One directory and default-shot sensor raster, including Leaf IIQ.
 pub struct Iiq<'a> {
     pub width: usize,
@@ -16,6 +18,8 @@ pub struct Iiq<'a> {
     data: &'a [u8],
     rows: Vec<(usize, usize)>,
     key: Option<(u16, u16)>,
+    file: &'a [u8],
+    entries: &'a [[u8; 16]],
 }
 
 impl<'a> Iiq<'a> {
@@ -45,10 +49,11 @@ impl<'a> Iiq<'a> {
             return Err(InvalidRawImage);
         }
         let entries = entries.get(..count * 16).ok_or(InvalidRawImage)?;
+        let entries = entries.as_chunks::<16>().0;
         let (mut width, mut height, mut format) = (0, 0, 0);
         let (mut offset, mut size, mut strip) = (0, 0, 0);
         let mut key = None;
-        for entry in entries.as_chunks::<16>().0 {
+        for entry in entries {
             let len = order.u32(&entry[8..]) as usize;
             let value = order.u32(&entry[12..]) as usize;
             match order.u32(entry) {
@@ -109,6 +114,8 @@ impl<'a> Iiq<'a> {
             data,
             rows,
             key,
+            file,
+            entries,
         })
     }
 

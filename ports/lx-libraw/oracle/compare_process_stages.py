@@ -40,6 +40,8 @@ CASES = (
     "mem-copy-bgr-8-padded", "mem-copy-bgr-16-negative-stride", "mem-copy-rgb-four-channel-padded",
     "thumb-write-pgm", "thumb-write-ppm", "thumb-write-jpeg-with-exif",
     "thumb-write-jpeg-add-exif", "thumb-write-jpegxl",
+    "open-bayer-8", "open-bayer-tight-10", "open-bayer-loose-10",
+    "open-bayer-packed-10", "open-bayer-packed-12", "open-bayer-shifted-be-16",
 )
 
 
