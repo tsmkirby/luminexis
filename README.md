@@ -164,8 +164,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
     - `lx-chroma`: colour analysis.
     - `lx-grade`: the Live wheel grade.
     - `lx-cms`: colour management.
-    - `lx-dtbridge`: the bridge to darktable used for testing.
+    - `lx-dtbridge`: the bridge to darktable for the app's current RAW decode and render paths, and the reference for parity tests.
   - `ports/`: the exact Rust ports of darktable modules, with their tests. The test images are not included.
+    - `lx-rawspeed`: the native RAW decoder library with a bundled camera database and lossy JPEG DNG support.
   - `prototypes/`: interactive HTML prototypes of the Develop and Library designs.
 - **Design:**
   - [`docs/ui/V2-DESIGN.md`](docs/ui/V2-DESIGN.md): the Develop interface design.

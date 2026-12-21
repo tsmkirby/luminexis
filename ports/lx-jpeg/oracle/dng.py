@@ -92,9 +92,48 @@ def inventory(manifest):
         print(name)
 
 
+def check_archive(wrapped, dumped, env):
+    baseline = None
+    for threads in (1, 8):
+        threaded = dict(env, OMP_NUM_THREADS=str(threads))
+        invoke(ARCHIVE, RAWSPEED / "data" / "cameras.xml", wrapped, dumped, env=threaded)
+        reference = dumped.read_bytes()
+        if baseline is not None and reference != baseline:
+            raise AssertionError(f"Archive differs at 1/8 workers: {wrapped.name}")
+        baseline = reference
+        invoke(COMPARE, wrapped, dumped, dumped.with_suffix(".rust"), env=threaded)
+    return baseline
+
+
+def check_corpus(roots, env):
+    files = sorted({path.resolve() for root in roots for path in root.rglob("*")
+                    if path.is_file() and path.suffix.lower() == ".dng"})
+    if not files:
+        raise RuntimeError("No corpus DNG files found")
+    lossy = 0
+    for path in files:
+        with path.open("rb") as stream:
+            before = hashlib.file_digest(stream, "sha256").hexdigest()
+        try:
+            if 0x884C in compression_tags(path.read_bytes()):
+                dumped = WORK / "corpus-dng.archive"
+                reference = check_archive(path, dumped, env)
+                header, _, _ = reference.partition(b"\n\n")
+                if b"\nstatus=ok\n" not in header:
+                    raise AssertionError(f"Lossy corpus DNG was rejected: {path}")
+                print(f"Exact archive parity at 1/8 workers: {path}", flush=True)
+                lossy += 1
+        finally:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != before:
+                    raise RuntimeError(f"RAW changed during inventory: {path}")
+    print(f"Corpus DNGs with compression 0x884c: {lossy}/{len(files)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, help="inventory local corpus DNGs")
+    parser.add_argument("--corpus", nargs="+", type=Path, help="check lossy DNGs under these directories")
     args = parser.parse_args()
     if args.manifest:
         inventory(args.manifest)
@@ -103,7 +142,8 @@ def main():
         r"C:\Dev\LUMINEXIS\luminexis\runtime\darktable\bin",
         r"C:\msys64\ucrt64\bin", env.get("PATH", ""),
     ))
-    env["OMP_NUM_THREADS"] = "1"
+    if args.corpus:
+        check_corpus(args.corpus, env)
     count = 0
     for sampling in (11, 21, 22):
         for progressive, arithmetic in ((0, 0), (1, 0), (0, 1), (1, 1)):
@@ -118,16 +158,14 @@ def main():
                 write_dng(wrapped, bps=8, format_=1, cpp=3, size=(width, height),
                           blocks=[tile.read_bytes()] * copies,
                           tile=(23, 17) if tiled else None, compression=0x884c)
-                invoke(ARCHIVE, RAWSPEED / "data" / "cameras.xml", wrapped, dumped, env=env)
-                header, _, actual = dumped.read_bytes().partition(b"\n\n")
+                header, _, actual = check_archive(wrapped, dumped, env).partition(b"\n\n")
                 if b"status=ok\n" not in header:
                     raise RuntimeError(f"archive could not decode {wrapped.name}: {header!r}")
                 expected = expected_pixels(width, height, 3, [pixels] * copies, (23, 17))
                 if expected != actual:
                     raise AssertionError(f"Does not match archive pixels: {wrapped.name}")
-                invoke(COMPARE, wrapped, dumped, WORK / f"{name}-{width}.rust", env=env)
                 count += 1
-    print(f"RawSpeed archive parity through the lossy DNG decoder: {count} cases")
+    print(f"RawSpeed archive parity through the lossy DNG decoder at 1/8 workers: {count} cases")
 
     width, height = 23, 17
     tile = fixture("dng-list2-tile", width=width, height=height, sampling=22)
@@ -139,9 +177,10 @@ def main():
     write_dng(wrapped, bps=8, format_=1, cpp=3, size=(width, height),
               blocks=[tile.read_bytes()], compression=0x884c,
               extra={51009: (7, list2)})
-    invoke(ARCHIVE, RAWSPEED / "data" / "cameras.xml", wrapped, dumped, env=env)
-    invoke(COMPARE, wrapped, dumped, WORK / "dng-list2.rust", env=env)
-    print("RawSpeed lossy DNG OpcodeList2 parity: 1 case")
+    header, _, _ = check_archive(wrapped, dumped, env).partition(b"\n\n")
+    if b"\nstatus=ok\n" not in header:
+        raise AssertionError("Archive rejected the OpcodeList2 fixture")
+    print("RawSpeed lossy DNG OpcodeList2 parity at 1/8 workers: 1 case")
 
 
 if __name__ == "__main__":

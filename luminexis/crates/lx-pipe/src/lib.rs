@@ -7,6 +7,7 @@
 //! this crate does not start the engine.
 
 pub mod gpu;
+pub mod raw_input;
 
 use lx_dtbridge::{Engine, Error, ProcessArgs, ProcessOutcome};
 use lx_op_exposure::{process as exposure_run, Data as ExposureData};

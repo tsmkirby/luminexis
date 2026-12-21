@@ -20,7 +20,6 @@ const LEICA: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\c
 const NIKON_ADS: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon\Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF"; // corpus repaired: files no longer live in an NTFS alternate stream
 const NIKON_DIR: &str = r"C:\Dev\LUMINEXIS_data\corpus\nikon";
 const NIKON_HASH: &str = "f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665";
-const PYTHON: &str = r"C:\Dev\ChromaScope\.venv\Scripts\python.exe";
 
 unsafe extern "system" {
     fn CreateFileW(
@@ -322,17 +321,10 @@ fn compare_with_oracle(raw: &Path, img: &ImageF32) {
     assert_eq!(img.channels, 4);
     let alpha = alpha_max(img);
     assert_eq!(alpha, 0.0, "{} alpha max {alpha}", raw.display());
-    let rgb_path = scratch().join(format!("{}.rgb", raw.file_name().unwrap().to_string_lossy()));
-    let (ow, oh, oracle_s) = oracle_rgb(raw, &rgb_path);
+    let ((ow, oh), rgb, oracle_s) = oracle_rgb(raw);
     assert_eq!(img.w, ow, "width");
     assert_eq!(img.h, oh, "height");
-    let bytes = fs::read(&rgb_path).unwrap();
-    let expect = (ow as usize) * (oh as usize) * 3 * 4;
-    assert_eq!(bytes.len(), expect, "oracle file size");
-    let mut rgb = vec![0.0f32; (ow as usize) * (oh as usize) * 3];
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        rgb[i] = f32::from_le_bytes(chunk.try_into().unwrap());
-    }
+    assert_eq!(rgb.len(), ow as usize * oh as usize * 3, "oracle sample count");
     let max = max_abs_rgb(img, &rgb);
     let mean = mean_rgb(img);
     eprintln!(
@@ -344,47 +336,63 @@ fn compare_with_oracle(raw: &Path, img: &ImageF32) {
     assert_eq!(max, 0.0, "{} vs darktable-cli max abs {max}", raw.display());
 }
 
-fn oracle_rgb(raw: &Path, out: &Path) -> (u32, u32, f64) {
+fn oracle_rgb(raw: &Path) -> ((u32, u32), Vec<f32>, f64) {
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+
     let _lock = ORACLE.lock().unwrap_or_else(|err| err.into_inner());
-    let script = r#"
-import sys, time
-sys.path.insert(0, r"C:\Dev\LUMINEXIS\spikes\s3_oracle")
-import numpy as np
-import oracle
-t = time.perf_counter()
-a = oracle.render(sys.argv[1], None, "rec2020_linear", False)
-elapsed = time.perf_counter() - t
-if a.ndim != 3 or a.shape[2] != 3:
-    raise SystemExit("bad shape %s" % (a.shape,))
-a = np.ascontiguousarray(a, dtype="<f4")
-a.tofile(sys.argv[2])
-print("%d %d %.6f" % (a.shape[1], a.shape[0], elapsed), flush=True)
-"#;
-    let output = Command::new(PYTHON)
-        .args(["-c", script, raw.to_str().unwrap(), out.to_str().unwrap()])
+    let cli = std::env::var_os("DT_CLI").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(r"C:\Dev\LUMINEXIS\spikes\s4_dt_build\install\bin\darktable-cli.exe")
+    });
+    let job = scratch()
+        .join(format!("cli-{}", std::process::id()))
+        .join(raw.file_name().unwrap());
+    fs::create_dir_all(&job).unwrap();
+    let source = job.join(raw.file_name().unwrap());
+    let out = job.join("out.tif");
+    fs::copy(raw, &source).unwrap();
+    let runtime = runtime_dir();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(runtime.join("bin")).chain(std::env::split_paths(&inherited)),
+    ).unwrap();
+    let started = Instant::now();
+    let output = Command::new(&cli)
+        .env("PATH", path)
+        .arg(source)
+        // The CLI expands variables in the export path and treats '\' as an escape.
+        .arg(out.to_str().unwrap().replace('\\', "/"))
+        .args(["--icc-type", "LIN_REC2020", "--icc-intent", "RELATIVE_COLORIMETRIC", "--hq",
+            "true", "--apply-custom-presets", "false", "--core", "--datadir"])
+        .arg(runtime.join("share/darktable"))
+        .arg("--moduledir").arg(runtime.join("lib/darktable"))
+        .arg("--configdir").arg(job.join("config"))
+        .arg("--cachedir").arg(job.join("cache"))
+        .arg("--tmpdir").arg(&job)
+        .args(["--library", ":memory:", "--conf", "write_sidecar_files=never", "--conf",
+            "plugins/imageio/format/tiff/bpp=32", "--conf", "plugins/imageio/format/tiff/compress=0",
+            "--conf", "opencl=FALSE", "--disable-opencl"])
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .unwrap_or_else(|err| panic!("python: {err}"));
-    if !output.status.success() {
+        .unwrap_or_else(|err| panic!("{}: {err}", cli.display()));
+    if !output.status.success() || !out.is_file() {
         panic!(
-            "oracle failed ({})\nstdout:\n{}\nstderr:\n{}",
+            "oracle failed ({}) writing {}\nstdout:\n{}\nstderr:\n{}",
             output.status,
+            out.display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_else(|| panic!("oracle produced no size line: {text}"));
-    let mut parts = line.split_whitespace();
-    let w: u32 = parts.next().unwrap().parse().unwrap();
-    let h: u32 = parts.next().unwrap().parse().unwrap();
-    let seconds: f64 = parts.next().unwrap().parse().unwrap();
-    (w, h, seconds)
+    let seconds = started.elapsed().as_secs_f64();
+    let mut decoder = Decoder::new(std::io::BufReader::new(fs::File::open(out).unwrap()))
+        .unwrap().with_limits(Limits::unlimited());
+    let dims = decoder.dimensions().unwrap();
+    assert_eq!(decoder.colortype().unwrap(), tiff::ColorType::RGB(32));
+    let DecodingResult::F32(rgb) = decoder.read_image().unwrap() else {
+        panic!("oracle did not produce float TIFF samples");
+    };
+    (dims, rgb, seconds)
 }
 
 static ORACLE: Mutex<()> = Mutex::new(());

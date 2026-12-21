@@ -7,7 +7,7 @@ P4-85 targets the entire RawSpeed decoder shipped in darktable 5.6.2. The Rust c
 - Vendored source `C:/Dev/LUMINEXIS/spikes/s4_dt_build/src/src/external/rawspeed`. The original LGPL license, contributor credits, and additional TIFF/JPEG notices are in the crate. The bundled `data/cameras.xml` is CC-BY-SA 3.0 and retains its original notice.
 - Static oracle `C:/Dev/LUMINEXIS/spikes/s4_dt_build/build/lib/darktable/rawspeed/librawspeed.a`. SHA-256 `f6d06063c0dc7a8716148b4aef00716a9f844e07da3e0272fb91b8362a369170`.
 - Shipped and build-copy `libdarktable.dll` both have SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
-- Shipped, vendored and bundled `cameras.xml` have SHA-256 `d67d32beb3acf073a4ecc521daae29545f90bf79270749e9041031dedb89d166`.
+- Shipped `cameras.xml` has SHA-256 `d67d32beb3acf073a4ecc521daae29545f90bf79270749e9041031dedb89d166`. The bundled XML matches after normalizing the checkout's CRLF line endings to LF.
 
 ## Rust core
 
@@ -82,6 +82,17 @@ References are relative to the vendored `src/librawspeed` directory.
 - `decoders/DngDecoder.cpp:62–366` selects the first eligible compression IFD, establishes CFA phase relative to ActiveArea, and computes nominal tile geometry. `decodeData` and `decodeRawInternal` (lines 369–537) validate sample format, precision and tile spans before handing off to `decompressors/AbstractDngDecompressor.cpp:51–244`. The uncompressed path uses nominal tile row pitch and visible output bounds. Lossless JPEG receives both dimensions and the pre-1.1 diff-16 flag.
 - `DngDecoder.cpp:536–642` applies ActiveArea, default crop and aspect ratio, followed by List1, linearization and black levels. Lossy DNG alone applies List2 after scaling and resets its levels. The vendored decoder never invokes List3. Lines 644 onward resolve WB, D65 matrix, identity and black-level tags.
 - Corpus comparison uses complete dumps at one and eight workers. Synthetic fixtures exercise the operation IDs, list validation, trimmed coordinates, tile boundaries, error stage and sample formats independently of the camera files.
+
+### Lossy DNG JPEG slices
+
+- `decompressors/AbstractDngDecompressor.cpp:183–203` passes each `0x884c` slice and its destination origin to `JpegDecompressor`. Existing DNG code owns slice bounds, crops, linearization, and OpcodeList2.
+- `decompressors/JpegDecompressor.cpp:123–174` reads the JPEG header, starts default libjpeg decompression, checks the *output* component count, and reads every scanline. It widens the 8-bit interleaved samples to unsigned 16-bit unchanged, clipping the copy at the right and bottom of the uncropped RAW buffer. JPEG color conversion, upsampling, IDCT rounding, and entropy decoding come from `lx-jpeg`. Output rows outside the DNG bounds still belong to the JPEG decode.
+
+### Pipeline RAW input layout
+
+- darktable's `src/imageio/imageio_rawspeed.cc:219–265` copies the separate black levels, calculates them from the sensor black areas when absent, rounds their mean if the scalar black level is `-1`, and copies WB as binary32. Lines 280–313 handle the float white-point sentinel and derive the four crop margins without cropping the samples.
+- Lines 327–415 retain the uncropped mosaic and remove row padding. The loader shifts the Bayer filter word to the uncropped origin and copies X-Trans directly. `src/iop/rawprepare.c:301–310` applies the X-Trans crop phase later.
+- Lines 495–615 convert non-CFA RAW to tight RGBA with alpha zero. The shipped integer path multiplies by the rounded binary32 reciprocal of 65535. Floating-point samples keep their original bits.
 
 ### Shared lookup curve source
 
