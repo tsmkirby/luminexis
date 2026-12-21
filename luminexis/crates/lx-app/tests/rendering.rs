@@ -1,5 +1,5 @@
 use lx_app::controller::{CmdOutcome, control_index, same_edit};
-use lx_app::headless::{Headless, write_png};
+use lx_app::headless::Headless;
 use lx_app::DEFAULT_RAW;
 use lx_core::ImageF32;
 use lx_semantic::rendering::SIGMOID;
@@ -10,7 +10,7 @@ use slint::platform::Key;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(60);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn hash(path: &Path) -> Vec<u8> {
     Sha256::digest(std::fs::read(path).unwrap()).to_vec()
@@ -45,13 +45,22 @@ fn luminance(img: &ImageF32) -> Vec<f64> {
     pixels
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn rendering_characters_at_full_fit() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(DEFAULT_RAW);
     let raw = fixture.path();
     let original = hash(raw);
     let mut h = Headless::new().unwrap();
-    h.load_and_wait(raw, Duration::from_secs(180)).unwrap();
+    h.load_and_wait(raw, test_support::COMPLETION).unwrap();
     let baseline = h.ctrl.last_float().unwrap();
     let loaded = h.ctrl.loaded_hash();
     assert_eq!((baseline.w, baseline.h), h.ctrl.last_frame_px());

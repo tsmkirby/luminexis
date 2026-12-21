@@ -456,6 +456,7 @@ fn precise_spirv_mapped(source: &str, entry: &str, bindings: &[(u32, bool)]) -> 
 #[cfg(test)]
 #[test]
 fn precise_filmic_spirv_validates() {
+    let scratch = crate::test_support::scratch("filmic-spv-");
     for (source, entry, target) in [
         (include_str!("../filmic.wgsl"), "legacy_cs", "spv1.0"),
         (include_str!("../filmic.wgsl"), "modern_cs", "spv1.0"),
@@ -482,12 +483,12 @@ fn precise_filmic_spirv_validates() {
         assert!(!results.is_empty());
         assert_eq!(results, decorations);
         if let Some(validator) = std::env::var_os("LX_SPIRV_VAL") {
-            let path = std::env::temp_dir().join(format!("lx-precise-{}-{entry}.spv", std::process::id()));
+            let path = scratch.path().join(format!("{entry}.spv"));
             let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            std::fs::write(&path, bytes).unwrap();
+            crate::test_support::io_retry(|| std::fs::write(&path, &bytes)).unwrap();
             let output = std::process::Command::new(validator)
                 .args(["--target-env", target]).arg(&path).output().unwrap();
-            std::fs::remove_file(path).unwrap();
+            crate::test_support::io_retry(|| std::fs::remove_file(&path)).unwrap();
             assert!(output.status.success(), "{entry}: {}", String::from_utf8_lossy(&output.stderr));
         }
     }
@@ -495,6 +496,7 @@ fn precise_filmic_spirv_validates() {
 #[cfg(test)]
 #[test]
 fn precise_sparse_vulkan_bindings_validate() {
+    let scratch = crate::test_support::scratch("sparse-spv-");
     let words = precise_spirv_mapped(include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)]);
     let mut bindings = std::collections::BTreeSet::new();
     let mut cursor = 5;
@@ -508,11 +510,11 @@ fn precise_sparse_vulkan_bindings_validate() {
     }
     assert_eq!(bindings, [0, 1].into_iter().collect());
     if let Some(validator) = std::env::var_os("LX_SPIRV_VAL") {
-        let path = std::env::temp_dir().join(format!("lx-precise-{}-sparse.spv", std::process::id()));
+        let path = scratch.path().join("sparse.spv");
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        std::fs::write(&path, bytes).unwrap();
+        crate::test_support::io_retry(|| std::fs::write(&path, &bytes)).unwrap();
         let output = std::process::Command::new(validator).args(["--target-env", "vulkan1.0"]).arg(&path).output().unwrap();
-        std::fs::remove_file(path).unwrap();
+        crate::test_support::io_retry(|| std::fs::remove_file(&path)).unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 }

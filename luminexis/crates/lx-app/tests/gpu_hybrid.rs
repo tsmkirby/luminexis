@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+const TIMEOUT: Duration = test_support::COMPLETION;
 
 fn settle(h: &mut Headless) -> u64 {
     h.wait(TIMEOUT, |h| h.ctrl.settled()).unwrap();
@@ -21,8 +21,14 @@ fn settle(h: &mut Headless) -> u64 {
     h.ctrl.last_hash()
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn pinned_runtime_preserves_bridge_previews_when_the_split_is_incompatible() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");
     let fixture = common::CopiedRaw::new(if raw.is_file() { raw } else { std::path::PathBuf::from(lx_app::DEFAULT_RAW) });
     let raw = fixture.path().to_owned();

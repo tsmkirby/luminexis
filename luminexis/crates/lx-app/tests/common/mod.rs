@@ -17,7 +17,7 @@ impl CopiedRaw {
         std::fs::create_dir_all(&parent).unwrap();
         let scratch = tempfile::tempdir_in(parent).unwrap();
         let path = scratch.path().join(original.file_name().unwrap());
-        std::fs::copy(&original, &path).unwrap();
+        crate::test_support::io_retry(|| std::fs::copy(&original, &path)).unwrap();
         Self {
             original,
             hash,

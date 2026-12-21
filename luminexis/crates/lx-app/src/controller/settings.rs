@@ -27,15 +27,13 @@ pub(super) fn save(path: &Path, sample: TouchSample) -> io::Result<()> {
 
 #[test]
 fn touch_sample_persists_and_missing_settings_default_to_three() {
-    let dir = crate::data_dir().join(format!("sample-settings-{}", std::process::id()));
-    let path = dir.join("touch-sample");
+    let dir = crate::test_support::scratch("touch-sample-");
+    let path = dir.path().join("touch-sample");
     assert_eq!(load(&path), TouchSample::Three);
     for sample in [TouchSample::Pixel, TouchSample::Five, TouchSample::Ten, TouchSample::Three] {
         save(&path, sample).unwrap();
         assert_eq!(load(&path), sample);
     }
-    fs::remove_file(path).unwrap();
-    fs::remove_dir(dir).unwrap();
 }
 
 pub(super) const PANELS: [&str; 5] = ["Light", "Colour", "Rendering", "Detail", "Optics"];

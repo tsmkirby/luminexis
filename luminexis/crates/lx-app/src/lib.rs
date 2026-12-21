@@ -53,3 +53,7 @@ pub mod library;
 pub mod library_viewport;
 
 pub mod loupe;
+
+#[cfg(test)]
+#[path = "../../../test-support/mod.rs"]
+mod test_support;

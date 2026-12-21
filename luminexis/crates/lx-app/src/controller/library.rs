@@ -16,7 +16,7 @@ enum Event {
     Imported(Result<String, String>),
     Folder(Result<Option<PathBuf>, String>),
     Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>, Vec<(PhotoId, u64)>),
-    EditedThumbnail { id: PhotoId, epoch: u64, key: PathBuf, size: [u32; 2],
+    EditedThumbnail { id: PhotoId, epoch: u64, hash: blake3::Hash, key: PathBuf, size: [u32; 2],
         rgba: Vec<u8>, pixels: Arc<Vec<u8>> },
     ThumbnailsDone { ids: Vec<PhotoId>, cancelled: bool },
 }
@@ -73,29 +73,24 @@ fn edited_thumbnail(
     let key = catalogue.store().join("edited-tiles").join(format!(
         "{id}-{}-{}-{}-{epoch}", request.file.hash, history.revision, history.cursor
     ));
-    Ok(Some(Event::EditedThumbnail { id, epoch, key, size, rgba: image.into_raw(), pixels }))
+    Ok(Some(Event::EditedThumbnail { id, epoch, hash: request.file.hash, key, size, rgba: image.into_raw(), pixels }))
 }
 
 #[cfg(test)]
 #[test]
 fn corrupt_raster_thumbnail_does_not_enter_bridge() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::test_support::scratch("broken-thumbnail-");
     let source = temp.path().join("broken.jpg");
-    std::fs::write(&source, b"not a JPEG").unwrap();
+    crate::test_support::io_retry(|| std::fs::write(&source, b"not a JPEG")).unwrap();
     let (worker, requests) = mpsc::channel();
-    let renderer = Renderer { worker };
-    // Keep the receiver disconnected from a real worker: a native fallback
-    // would enqueue a request and block awaiting its response.
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            assert!(
-                requests
-                    .recv_timeout(std::time::Duration::from_secs(1))
-                    .is_err()
-            );
+            let renderer = Renderer { worker };
+            assert!(renderer.render(&source, 256).is_err());
         });
-        assert!(renderer.render(&source, 256).is_err());
-        drop(renderer);
+        // Observe either a fallback request or the renderer exiting and
+        // disconnecting. A fixed sleep can miss a late fallback.
+        assert!(requests.recv().is_err(), "corrupt raster entered the bridge");
     });
 }
 
@@ -179,6 +174,11 @@ impl LibraryController {
             filter_edit_pending: None,
         })
     }
+    fn thumbnail_is_current(&self, id: PhotoId, epoch: u64, hash: blake3::Hash) -> bool {
+        self.edit_epochs.get(&id).copied().unwrap_or(0) == epoch
+            && self.model.photos.get(&id).is_some_and(|photo| photo.file.hash == hash)
+    }
+
     fn refresh_saved_edits(&mut self, ui: &MainWindow) -> bool {
         let reload = std::mem::take(&mut self.catalogue_changed);
         let refresh = std::mem::take(&mut self.edits_changed);
@@ -1481,24 +1481,18 @@ impl Controller {
                     lib.model.apply_signature(&thumb);
                     if let Ok(image) = Image::load_from_path(&thumb.path) {
                         for (id, epoch) in targets {
-                            if lib.edit_epochs.get(&id).copied().unwrap_or(0) != epoch {
-                                continue;
-                            }
-                            if let Some(photo) = lib.model.photos.get(&id) {
-                                if photo.file.hash == thumb.hash {
-                                    lib.images.insert(id, image.clone());
-                                    if let Some(pixels) = &pixels {
-                                        lib.thumbnail_paths
-                                            .insert(id, (thumb.path.clone(), pixels.clone()));
-                                    }
+                            if lib.thumbnail_is_current(id, epoch, thumb.hash) {
+                                lib.images.insert(id, image.clone());
+                                if let Some(pixels) = &pixels {
+                                    lib.thumbnail_paths.insert(id, (thumb.path.clone(), pixels.clone()));
                                 }
                             }
                         }
                     }
                     changed = true;
                 }
-                Event::EditedThumbnail { id, epoch, key, size: [w, h], rgba, pixels } => {
-                    if lib.edit_epochs.get(&id).copied().unwrap_or(0) == epoch && lib.model.photos.contains_key(&id) {
+                Event::EditedThumbnail { id, epoch, hash, key, size: [w, h], rgba, pixels } => {
+                    if lib.thumbnail_is_current(id, epoch, hash) {
                         lib.images.insert(id, Image::from_rgba8(
                             slint::SharedPixelBuffer::clone_from_slice(&rgba, w, h),
                         ));
@@ -1559,3 +1553,35 @@ impl Controller {
         lib.pump_viewport(&ui) || changed
     }
 }
+
+#[cfg(test)]
+#[test]
+fn old_edited_thumbnail_is_rejected_after_reimport() {
+    let temp = crate::test_support::scratch("edited-thumbnail-");
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let mut catalogue = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    let mut record = lx_library::FileRecord {
+        path: source.join("photo.jpg"),
+        hash: blake3::hash(b"first source"),
+        size: 12,
+        mtime_ns: 1,
+        metadata: lx_library::PhotoMetadata::default(),
+    };
+    let id = catalogue.import_records(&source, std::slice::from_ref(&record)).unwrap()[0];
+    let (worker, _requests) = mpsc::channel();
+    let mut library = LibraryController::new(catalogue, worker).unwrap();
+    let original_hash = record.hash;
+    assert!(library.thumbnail_is_current(id, 0, original_hash));
+
+    record.hash = blake3::hash(b"new source");
+    let mut importer = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    assert_eq!(importer.import_records(&source, std::slice::from_ref(&record)).unwrap(), [id]);
+    library.model.reload().unwrap();
+    assert!(!library.thumbnail_is_current(id, 0, original_hash));
+    assert!(library.thumbnail_is_current(id, 0, record.hash));
+    library.edit_epochs.insert(id, 1);
+    assert!(!library.thumbnail_is_current(id, 0, record.hash));
+    assert!(library.thumbnail_is_current(id, 1, record.hash));
+}
+

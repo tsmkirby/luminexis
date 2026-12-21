@@ -471,6 +471,10 @@ impl Controller {
         }
     }
 
+    pub(crate) fn loading_photo(&self) -> bool {
+        self.inner.borrow().shell.loading()
+    }
+
     pub fn is_loaded(&self) -> bool {
         let i = self.inner.borrow();
         i.history.is_some() && !i.shell.loading()
@@ -1116,7 +1120,7 @@ impl Controller {
                 }
                 Msg::Before { fit, frame } => {
                     self.inner.borrow_mut().before_pending = false;
-                    if self.worker.fit() == fit {
+                    if !self.loading_photo() && self.worker.fit() == fit {
                         let mut i = self.inner.borrow_mut();
                         let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                         i.before_img = Some(img);

@@ -1,6 +1,6 @@
 use lx_app::{
     LibraryState,
-    headless::{Headless, write_png},
+    headless::Headless,
     library::{LibraryModel, View},
 };
 use lx_library::{
@@ -38,9 +38,15 @@ fn record(root: &Path, i: usize) -> FileRecord {
     }
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn catalogue_navigation_and_scale() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("library-");
     let mut cat = Catalogue::open(temp.path()).unwrap();
     let source = Path::new("synthetic");
     let records: Vec<_> = (0..50_000).map(|i| record(source, i)).collect();
@@ -169,7 +175,7 @@ fn synthetic_catalogue(temp: &Path) -> Catalogue {
         r.hash = hash_file(&r.path).unwrap();
         r.size = std::fs::metadata(&r.path).unwrap().len() as i64;
         let cached = cache.join(format!("{}-1.jpg", r.hash));
-        std::fs::copy(&r.path, &cached).unwrap();
+        test_support::io_retry(|| std::fs::copy(&r.path, &cached)).unwrap();
         signatures.push(Thumbnail {
             path: cached,
             hash: r.hash,
@@ -207,7 +213,7 @@ fn press(h: &Headless, key: &str) {
     h.key(key, false);
 }
 fn capture(h: &mut Headless, name: &str) {
-    h.wait(Duration::from_secs(30), |h| {
+    h.wait(test_support::COMPLETION, |h| {
         let state = h.ui.global::<LibraryState>();
         state.get_stage_generation() == state.get_requested_generation()
             && state.get_stage_image().size().width > 0
@@ -244,6 +250,9 @@ fn compare_prototype() {
 
 #[test]
 fn offscreen_library_modes_and_import() {
+    if test_support::run_isolated() {
+        return;
+    }
     let parent = lx_app::data_dir();
     std::fs::create_dir_all(&parent).unwrap();
     let temp = tempfile::tempdir_in(parent).unwrap();
@@ -369,7 +378,7 @@ fn offscreen_library_modes_and_import() {
     h.ui.global::<LibraryState>().invoke_delete_cancel();
     h.ui.global::<LibraryState>().invoke_request_delete(0);
     h.ui.global::<LibraryState>().invoke_delete_confirm();
-    h.wait(Duration::from_secs(15), |h| {
+    h.wait(test_support::COMPLETION, |h| {
         !h.ui.global::<LibraryState>().get_delete_open()
     })
     .unwrap();
@@ -400,12 +409,12 @@ fn offscreen_library_modes_and_import() {
     let input = temp.path().join("import");
     std::fs::create_dir(&input).unwrap();
     let copy = input.join(original.file_name().unwrap());
-    std::fs::copy(&original, &copy).unwrap();
+    test_support::io_retry(|| std::fs::copy(&original, &copy)).unwrap();
     let neighbour = input.join("Burst-neighbour.NEF");
-    std::fs::copy(&original, &neighbour).unwrap();
+    test_support::io_retry(|| std::fs::copy(&original, &neighbour)).unwrap();
     h.ui.global::<LibraryState>()
         .invoke_import_folder(input.to_string_lossy().as_ref().into());
-    h.wait(Duration::from_secs(90), |h| {
+    h.wait(test_support::COMPLETION, |h| {
         !h.ui.global::<LibraryState>().get_importing()
     })
     .unwrap();
@@ -432,7 +441,7 @@ fn offscreen_library_modes_and_import() {
     h.ui.global::<LibraryState>()
         .invoke_import_folder(cancel_folder.to_string_lossy().as_ref().into());
     h.ui.global::<LibraryState>().invoke_cancel_import();
-    h.wait(Duration::from_secs(90), |h| {
+    h.wait(test_support::COMPLETION, |h| {
         !h.ui.global::<LibraryState>().get_importing()
     })
     .unwrap();
@@ -460,11 +469,11 @@ fn offscreen_library_modes_and_import() {
     h.ui.global::<LibraryState>().invoke_delete_cancel();
     h.ui.global::<LibraryState>().invoke_open_photo();
     assert!(!h.ui.get_library_mode());
-    h.wait(Duration::from_secs(180), |h| h.ctrl.is_loaded())
+    h.wait(test_support::COMPLETION, |h| h.ctrl.is_loaded())
         .unwrap();
     assert!(h.ui.get_roll_burst());
     assert_eq!(h.ui.get_roll_photos().row_count(), 2);
-    h.wait(Duration::from_secs(90), |h| {
+    h.wait(test_support::COMPLETION, |h| {
         h.ui.get_roll_photos()
             .iter()
             .all(|frame| frame.image.size().width > 0)
@@ -516,7 +525,7 @@ fn offscreen_library_modes_and_import() {
         let input = Instant::now();
         h.ui.global::<LibraryState>().invoke_scrub(i as f32 / 9.);
         input_time += input.elapsed();
-        h.wait(Duration::from_secs(15), |h| {
+        h.wait(test_support::COMPLETION, |h| {
             let state = h.ui.global::<LibraryState>();
             state.get_requested_generation() == state.get_stage_generation()
         })
@@ -534,7 +543,7 @@ fn offscreen_library_modes_and_import() {
     for key in ["c", "r", "+", "+", "+", "+", "+", "+", "+", "+", "+", " "] {
         let input = Instant::now();
         press(&h, key);
-        h.wait(Duration::from_secs(15), |h| {
+        h.wait(test_support::COMPLETION, |h| {
             let state = h.ui.global::<LibraryState>();
             state.get_requested_generation() == state.get_stage_generation()
         })
@@ -550,7 +559,10 @@ fn offscreen_library_modes_and_import() {
 #[test]
 #[ignore = "explicit headless shared-device 50k presentation timing"]
 fn library_gpu_presentation_50k() {
-    let temp = tempfile::tempdir().unwrap();
+    if test_support::run_isolated() {
+        return;
+    }
+    let temp = test_support::scratch("library-");
     let mut scale = Catalogue::open(temp.path()).unwrap();
     let records: Vec<_> = (0..50_000)
         .map(|i| record(Path::new("synthetic"), i))
@@ -574,7 +586,7 @@ fn library_gpu_presentation_50k() {
     for i in 0..10 {
         let start = Instant::now();
         state.invoke_scrub(i as f32 / 9.0);
-        h.wait(Duration::from_secs(15), |_| {
+        h.wait(test_support::COMPLETION, |_| {
             state.get_requested_generation() == state.get_stage_generation()
         })
         .unwrap();
@@ -589,7 +601,7 @@ fn library_gpu_presentation_50k() {
 
 #[test]
 fn selection_shared_between_library_views() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_support::scratch("library-");
     let mut c = Catalogue::open(temp.path()).unwrap();
     let records: Vec<_> = (0..6).map(|i| record(Path::new("synthetic"), i)).collect();
     let ids = c.import_records(Path::new("synthetic"), &records).unwrap();

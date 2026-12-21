@@ -67,7 +67,9 @@ pub fn group_frames(mut frames: Vec<Frame>) -> Vec<Group> {
 }
 impl Catalogue {
     pub fn regroup(&mut self) -> Result<Vec<Group>> {
-        let tx = self.db.transaction()?;
+        // The first operation in regroup_db is a read. Reserve the writer
+        // before it so a concurrent thumbnail write cannot stale the snapshot.
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let groups = regroup_db(&tx)?;
         tx.commit()?;
         Ok(groups)
@@ -100,3 +102,48 @@ pub(crate) fn regroup_db(tx: &Connection) -> Result<Vec<Group>> {
     }
     Ok(groups)
 }
+
+#[cfg(test)]
+#[test]
+fn regroup_waits_for_a_concurrent_catalogue_writer() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    // SQLite calls the busy handler for the reserved writer slot. A deferred
+    // read-to-write upgrade can return SQLITE_BUSY without invoking it.
+    static WAITING: Mutex<bool> = Mutex::new(false);
+    static READER_WAITING: Condvar = Condvar::new();
+    fn on_busy(_: i32) -> bool {
+        *WAITING.lock().unwrap() = true;
+        READER_WAITING.notify_one();
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::tempdir_in(root).unwrap();
+    let mut reader = Catalogue::open(scratch.path()).unwrap();
+    let mut writer = Catalogue::open(scratch.path()).unwrap();
+    reader.db.busy_handler(Some(on_busy)).unwrap();
+    let tx = writer.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    std::thread::scope(|scope| {
+        let regroup = scope.spawn(move || reader.regroup());
+        let deadline = std::time::Instant::now() + Duration::from_secs(480);
+        let mut waiting = WAITING.lock().unwrap();
+        while !*waiting && !regroup.is_finished() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            waiting = READER_WAITING.wait_timeout(waiting, left.min(Duration::from_millis(20))).unwrap().0;
+        }
+        let waited = *waiting;
+        drop(waiting);
+        tx.commit().unwrap();
+        let groups = regroup.join().unwrap().unwrap();
+        assert!(waited, "regroup must reserve the writer slot before reading");
+        assert!(groups.is_empty());
+    });
+}
+

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WAIT: Duration = Duration::from_secs(60);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn key(h: &GpuHeadless, text: &str) {
     h.ui.window()
@@ -66,8 +66,16 @@ fn make_slide(folder: &Path, i: usize) -> FileRecord {
     }
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
+    if test_support::run_isolated() {
+        return;
+    }
     let h = GpuHeadless::new().unwrap();
     let root = lx_app::data_dir();
     fs::create_dir_all(&root).unwrap();
@@ -154,7 +162,7 @@ fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
     let shots = std::env::var_os("LX_SLIDESHOW_REVIEW").map(std::path::PathBuf::from);
     if let Some(shots) = &shots {
         fs::create_dir_all(shots).unwrap();
-        h.screenshot(&shots.join("setup.png")).unwrap();
+        capture::gpu_screenshot(&h, &shots.join("setup.png")).unwrap();
     }
 
     at(&h, 0);
@@ -165,7 +173,7 @@ fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
     assert!(view.get_caption_text().contains("slide-0.jpg"));
     let capture = |name: &str| {
         let path = tmp.path().join(format!("{name}.png"));
-        h.screenshot(&path).unwrap();
+        capture::gpu_screenshot(&h, &path).unwrap();
         if let Some(shots) = &shots {
             fs::copy(&path, shots.join(format!("{name}.png"))).unwrap();
         }
@@ -229,6 +237,7 @@ fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
     let mut seen = BTreeSet::new();
     seen.insert(view.get_caption_text().to_string());
     let right = char::from(Key::RightArrow).to_string();
+    let measurement = test_support::Measurement::begin("slideshow-crossfade");
     let mut samples = Vec::new();
     for i in 1..6 {
         let start = 7000 + i * 600;
@@ -253,7 +262,7 @@ fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
     }
     samples.sort_by(f64::total_cmp);
     let percentile = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
-    println!(
+    eprintln!(
         "1920x1080 crossfade n={}: median {:.3} ms p95 {:.3} ms p99 {:.3} ms max {:.3} ms",
         samples.len(),
         percentile(50),
@@ -263,8 +272,9 @@ fn offscreen_slideshow_order_clock_keys_saved_edits_and_crossfade() {
     );
     assert!(
         percentile(95) <= 1_000. / 60.,
-        "cross-fade p95 exceeded the 60 fps budget"
+        "cross-fade p95 {:.3} ms exceeded the 60 fps budget; verify CPU and GPU load before interpreting the timing", percentile(95)
     );
+    drop(measurement);
     let left = char::from(Key::LeftArrow).to_string();
     key(&h, &left);
     key(&h, &left);

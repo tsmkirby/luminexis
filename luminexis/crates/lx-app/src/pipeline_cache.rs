@@ -84,10 +84,7 @@ mod tests {
 
     #[test]
     fn missing_corrupt_and_mismatched_cache_are_ignored() {
-        let dir = tempfile::tempdir_in(crate::data_dir()).unwrap_or_else(|_| {
-            fs::create_dir_all(crate::data_dir()).unwrap();
-            tempfile::tempdir_in(crate::data_dir()).unwrap()
-        });
+        let dir = crate::test_support::scratch("pipeline-cache-");
         let path = dir.path().join("cache");
         let key = [7; 32];
         assert!(read(&path, &key).is_none());

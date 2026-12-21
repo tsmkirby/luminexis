@@ -1,5 +1,5 @@
 use lx_app::controller::{CmdOutcome, PRESET_ROW, control_index};
-use lx_app::headless::{Headless, write_png};
+use lx_app::headless::Headless;
 use lx_core::ImageF32;
 use lx_semantic::{ControlId, WbPreset};
 use sha2::{Digest, Sha256};
@@ -7,7 +7,7 @@ use slint::{Model, platform::Key};
 use std::path::Path;
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(120);
+const T: Duration = test_support::COMPLETION;
 
 fn sha(path: &Path) -> [u8; 32] {
     Sha256::digest(std::fs::read(path).unwrap()).into()
@@ -55,8 +55,17 @@ fn find_pixel(frame: &ImageF32, luma_range: std::ops::Range<f32>) -> (u32, u32) 
     panic!("fixture has no pixel in {luma_range:?}");
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn photo_interactions_use_the_full_fit_preview() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path().to_owned();
     let original = sha(&raw);

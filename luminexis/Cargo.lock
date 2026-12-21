@@ -3490,6 +3490,7 @@ dependencies = [
  "rawler",
  "serde_json",
  "sha2",
+ "tempfile",
  "wgpu",
 ]
 
@@ -3512,6 +3513,7 @@ dependencies = [
  "lx-grade",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

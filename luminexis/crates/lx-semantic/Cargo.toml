@@ -14,4 +14,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dev-dependencies]
+tempfile = "3.27"
 lx-dtbridge = { path = "../lx-dtbridge" }

@@ -2,7 +2,7 @@
 //! One test function: Slint's platform can be set once per process.
 
 use lx_app::controller::CmdOutcome;
-use lx_app::headless::{Headless, write_png};
+use lx_app::headless::Headless;
 use lx_app::photo::luma;
 use lx_core::ImageF32;
 use lx_semantic::ControlId;
@@ -14,7 +14,7 @@ use slint::{ComponentHandle, platform::Key};
 use std::path::Path;
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(180);
+const T: Duration = test_support::COMPLETION;
 
 fn sha(path: &Path) -> [u8; 32] {
     Sha256::digest(std::fs::read(path).unwrap()).into()
@@ -75,8 +75,17 @@ fn pct(samples: &[f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn colour_touch_uses_the_full_fit_preview() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path().to_owned();
     let original = sha(&raw);

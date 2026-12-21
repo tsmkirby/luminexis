@@ -1,9 +1,9 @@
-﻿use lx_app::{
+use lx_app::{
     controller::{control_index, same_edit},
-    headless::{Headless, write_png},
+    headless::Headless,
 };
 use lx_semantic::ControlId;
-use std::{path::PathBuf, time::{Duration, Instant}};
+use std::{path::PathBuf, time::{Instant}};
 
 mod common;
 
@@ -22,15 +22,24 @@ fn assert_fit_card(h: &Headless, amount: i32) -> (String, String) {
     (before.into(), after.into())
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 #[ignore = "explicit offscreen GPU UI verification after tiny GPU gates"]
 fn solved_advice_preview_and_wb_release() {
+    if test_support::run_isolated() {
+        return;
+    }
     let path = std::env::var_os("LX_SOLVED_ADVICE_RAW")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(lx_app::DEFAULT_RAW));
     let raw = common::CopiedRaw::new(&path);
     let mut h = Headless::new().unwrap();
-    let timeout = Duration::from_secs(60);
+    let timeout = test_support::COMPLETION;
     h.ui.invoke_harmony_select(6);
     h.load_and_wait(raw.path(), timeout).unwrap();
     let fit = Instant::now();

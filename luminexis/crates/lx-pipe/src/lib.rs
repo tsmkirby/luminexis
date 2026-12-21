@@ -507,3 +507,7 @@ mod tests {
         assert_eq!(resized, ProcessOutcome::FallBackToStock);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../test-support/mod.rs"]
+mod test_support;

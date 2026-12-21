@@ -7,7 +7,7 @@ use slint::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Instant},
 };
 
 fn record(root: &Path, i: u32, gps: Option<Coordinate>) -> FileRecord {
@@ -56,11 +56,19 @@ fn measure(h: &GpuHeadless, name: &str, mut gesture: impl FnMut(usize)) {
     );
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn map_to_library_and_catalogue_then_50k_offscreen_frames() {
+    if test_support::run_isolated() {
+        return;
+    }
     let h = GpuHeadless::new().unwrap();
     h.ui.set_reduce_motion(true);
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_support::scratch("map_workspace-");
     let store = tmp.path().join("library");
     let photos = tmp.path().join("photos");
     fs::create_dir(&photos).unwrap();
@@ -90,11 +98,11 @@ fn map_to_library_and_catalogue_then_50k_offscreen_frames() {
     let centre = [map.get_stage_width() / 2., map.get_stage_height() / 2.];
     h.ui.set_reduce_motion(false);
     map.invoke_zoom(2.6, centre[0], centre[1]);
-    h.wait(Duration::from_secs(2), |_| {
+    h.wait(test_support::COMPLETION, |_| {
         map.get_scale_label() == "Globe → Map"
     })
     .unwrap();
-    h.wait(Duration::from_secs(2), |_| {
+    h.wait(test_support::COMPLETION, |_| {
         map.get_scale_label().starts_with("Map")
     })
     .unwrap();
@@ -208,14 +216,14 @@ fn map_to_library_and_catalogue_then_50k_offscreen_frames() {
     map.invoke_open();
     map.invoke_reset();
     present(&h);
-    h.wait(Duration::from_secs(10), |_| {
+    h.wait(test_support::COMPLETION, |_| {
         map.get_scale_label() == "Globe"
     })
     .unwrap();
     let review = std::env::var_os("LX_MAP_REVIEW").map(PathBuf::from);
     if let Some(path) = &review {
         fs::create_dir_all(path).unwrap();
-        h.screenshot(&path.join("globe.png")).unwrap();
+        capture::gpu_screenshot(&h, &path.join("globe.png")).unwrap();
     }
     measure(&h, "globe pan 50k", |i| {
         map.invoke_pan(if i % 2 == 0 { 4. } else { -4. }, 0.)
@@ -224,7 +232,7 @@ fn map_to_library_and_catalogue_then_50k_offscreen_frames() {
     present(&h);
     assert_eq!(map.get_scale_label(), "Globe → Map");
     if let Some(path) = &review {
-        h.screenshot(&path.join("morph.png")).unwrap();
+        capture::gpu_screenshot(&h, &path.join("morph.png")).unwrap();
     }
     map.invoke_reset();
     present(&h);
@@ -242,7 +250,7 @@ fn map_to_library_and_catalogue_then_50k_offscreen_frames() {
     present(&h);
     assert!(map.get_scale_label().starts_with("Map"));
     if let Some(path) = &review {
-        h.screenshot(&path.join("flat.png")).unwrap();
+        capture::gpu_screenshot(&h, &path.join("flat.png")).unwrap();
     }
     measure(&h, "flat pan/zoom 50k", |i| {
         let direction = if i % 2 == 0 { 1. } else { -1. };

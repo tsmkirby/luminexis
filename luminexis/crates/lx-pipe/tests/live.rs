@@ -1,21 +1,15 @@
 //! Live swap of sharpen and exposure inside darktable's pipe. Originals are
-//! only read. There is one engine per process, so every test here holds
-//! [`PIPE`]; the swap table and the develop are process-wide state.
+//! only read. Each case owns a process because the swap table and develop are global.
 
 use lx_dtbridge::{Engine, ImageF32, ImageId, ProcessArgs, ProcessOutcome, RenderSize};
 use lx_pipe::apply_swap_spec;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Serialises the tests in this file. darktable's develop, preview pipe and
-/// swap table are process-wide, so two tests must never render at once.
-static PIPE: Mutex<()> = Mutex::new(());
-
-fn pipe() -> MutexGuard<'static, ()> {
-    PIPE.lock().unwrap_or_else(|err| err.into_inner())
-}
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
 
 // The Leica M10 working copy in the shared bench corpus (same bytes as
 // spikes/s3_oracle/fixtures/leica_m10.dng); the test hashes it before and after.
@@ -49,9 +43,9 @@ fn engine() -> &'static Engine {
     static ENG: OnceLock<Engine> = OnceLock::new();
     ENG.get_or_init(|| {
         let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime/darktable");
-        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let config = scratch.join("p301").join("config");
-        let cache = scratch.join("p301").join("cache");
+        let scratch = PathBuf::from(std::env::var_os("LX_DATA").expect("isolated test folder"));
+        let config = scratch.join("config");
+        let cache = scratch.join("cache");
         fs::create_dir_all(&config).unwrap();
         fs::create_dir_all(&cache).unwrap();
         Engine::start(&runtime, &config, &cache).unwrap_or_else(|err| panic!("Engine::start: {err}"))
@@ -311,7 +305,9 @@ fn check_pair(raw: &Raw, id: ImageId, label: &str, size: RenderSize) -> (ImageF3
 
 #[test]
 fn live_exposure_matches_stock() {
-    let _guard = pipe();
+    if test_support::run_isolated() {
+        return;
+    }
     let originals = Originals::take();
     let engine = engine();
     apply_swap_spec(engine, "off").unwrap();
@@ -424,7 +420,9 @@ fn live_exposure_matches_stock() {
 
 #[test]
 fn live_sharpen_matches_stock() {
-    let _guard = pipe();
+    if test_support::run_isolated() {
+        return;
+    }
     assert_eq!(
         hex(&sha256(b"abc")),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

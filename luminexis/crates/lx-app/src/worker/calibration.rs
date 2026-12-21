@@ -77,6 +77,9 @@ fn export_oracle_samples(
 #[test]
 #[ignore = "headless bridge measurement over all 360 settings per input"]
 fn calibration_sweep() {
+    if crate::test_support::run_isolated() {
+        return;
+    }
     let corpus = std::env::var_os("LX_CALIBRATION_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Dev\LUMINEXIS_data\corpus\nikon"));

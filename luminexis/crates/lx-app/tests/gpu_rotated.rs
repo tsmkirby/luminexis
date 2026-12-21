@@ -19,8 +19,14 @@ fn passes_display_gate(diff: &ErrorStats) -> bool {
     diff.max_abs <= 1.0 && diff.p999 == 0.0 && diff.de_max_x100 <= 0.5 && diff.de_p999_x100 <= 0.1
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn gpu_suffix_at_fit_on_rotated_bridge_working_buffer() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = std::env::var_os("LX_P416_RAW").map_or_else(
         || {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

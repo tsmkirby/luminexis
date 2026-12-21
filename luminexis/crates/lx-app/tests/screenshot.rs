@@ -15,15 +15,25 @@ fn mean(rgb: &[u8]) -> f64 {
     rgb.iter().map(|&b| b as f64).sum::<f64>() / rgb.len() as f64
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn offscreen_screenshots_and_source_immutability() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing: {}", raw.display());
     let before = sha(&raw);
 
     let out = lx_app::data_dir().join("shots/p2-01.png");
-    let shots = lx_app::headless::run_screenshots(&out, &raw).expect("screenshots");
+    let shots = lx_app::headless::run_screenshots_with(
+        &out, &raw, test_support::COMPLETION, test_support::COMPLETION, capture::write_png,
+    ).expect("screenshots");
 
     for p in [&shots.loaded, &shots.plus_one, &shots.before] {
         assert!(p.is_file(), "{} not written", p.display());

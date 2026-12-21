@@ -13,6 +13,10 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static void string_field(FILE *out, const char *key, const char *value)
 {
@@ -29,7 +33,7 @@ static uint32_t bits(float sample)
   return value;
 }
 
-static int dump(const char *input, const char *output)
+static int dump(const char *input, const char *output, FILE *stream)
 {
   dt_image_t image;
   dt_image_init(&image);
@@ -46,11 +50,15 @@ static int dump(const char *input, const char *output)
   dt_imageio_retval_t result = dt_imageio_open_rawspeed(&image, input, &buffer);
 #endif
   const gint64 elapsed = g_get_monotonic_time() - start;
-  FILE *out = fopen(output, "wb");
+  const int streamed = strcmp(output, "-") == 0;
+  FILE *out = streamed ? stream : fopen(output, "wb");
+  const size_t size = (result == DT_IMAGEIO_OK && buffer.buf)
+                      ? (size_t)image.width * image.height * dt_iop_buffer_dsc_to_bpp(&image.buf_dsc) : 0;
   int failed = out == NULL;
   if(out)
   {
     fprintf(out, "LXRAWSPEED-DLL 1\nresult=%d\n", (int)result);
+    if(streamed) fprintf(out, "payload_bytes=%zu\n", size);
     if(result == DT_IMAGEIO_OK && buffer.buf)
     {
       fprintf(out, "uncropped_dimensions=%d,%d\ndimensions=%d,%d\ncrop_offset=%d,%d\n",
@@ -79,16 +87,34 @@ static int dump(const char *input, const char *output)
       for(int i = 0; i < 4; ++i)
         fprintf(out, "%" PRIu32 ",", bits(image.wb_coeffs[i]));
       fputs("\n\n", out);
-      const size_t size = (size_t)image.width * image.height * dt_iop_buffer_dsc_to_bpp(&image.buf_dsc);
-      failed = fwrite(buffer.buf, 1, size, out) != size;
+      if(fwrite(buffer.buf, 1, size, out) != size)
+      {
+        perror("write RAW pixels");
+        failed = 1;
+      }
     }
     else
     {
       fputc('\n', out);
-      if(result == DT_IMAGEIO_OK) failed = 1;
+      if(result == DT_IMAGEIO_OK)
+      {
+        fprintf(stderr, "%s: RAW loader returned success without a pixel buffer\n", input);
+        failed = 1;
+      }
     }
-    failed |= fclose(out) != 0;
+    const int flush_failed = fflush(out) != 0;
+    if(flush_failed || ferror(out))
+    {
+      perror("flush RAW record");
+      failed = 1;
+    }
+    if(!streamed && fclose(out))
+    {
+      perror("close RAW dump");
+      failed = 1;
+    }
   }
+  if(failed) fprintf(stderr, "%s: could not write complete RAW record to %s\n", input, output);
   if(entry.data && buffer.buf) dt_free_align(entry.data);
   return failed;
 }
@@ -99,6 +125,26 @@ int main(int argc, char **argv)
   {
     fprintf(stderr, "usage: dll_dump datadir moduledir configdir cachedir tmpdir input.raw output.lxd [input.raw output.lxd ...]\n");
     return 2;
+  }
+  FILE *stream = NULL;
+  for(int i = 7; i < argc; i += 2)
+  {
+    if(strcmp(argv[i], "-") != 0) continue;
+#ifdef _WIN32
+    // Keep the original stdout for the binary records. Route darktable's
+    // diagnostic stdout to stderr before loading or initializing anything.
+    const int output_fd = _dup(_fileno(stdout));
+    if(output_fd < 0 || _dup2(_fileno(stderr), _fileno(stdout)) != 0
+       || _setmode(output_fd, _O_BINARY) < 0 || !(stream = _fdopen(output_fd, "wb")))
+    {
+      perror("open RAW record stream");
+      return 2;
+    }
+    break;
+#else
+    fprintf(stderr, "RAW record streaming is available on Windows\n");
+    return 2;
+#endif
   }
   char *args[] = {
     "lx-rawspeed-dll-dump",
@@ -111,8 +157,13 @@ int main(int argc, char **argv)
     return 3;
   int failed = 0;
   for(int i = 6; i < argc; i += 2)
-    failed |= dump(argv[i], argv[i + 1]);
+    failed |= dump(argv[i], argv[i + 1], stream);
   dt_cleanup();
+  if(stream && fclose(stream))
+  {
+    perror("close RAW record stream");
+    failed = 1;
+  }
   return failed ? 4 : 0;
 }
 

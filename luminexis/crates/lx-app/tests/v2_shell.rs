@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use slint::Model;
 use std::{path::Path, time::Duration};
 
-const WAIT: Duration = Duration::from_secs(180);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn wheel(h: &Headless) -> lx_chroma::Analysis {
     let display = h.ui.get_canvas_image().to_rgba8().unwrap();
@@ -22,8 +22,16 @@ fn wheel_of_pixels(display: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) -> lx_
     lx_chroma::analysis::analyse_xyz(xyz).unwrap()
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+
 #[test]
 fn v2_layout_history_and_wheel_use_the_normal_render_path() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path();
     let original = Sha256::digest(std::fs::read(raw).unwrap());
@@ -142,7 +150,7 @@ fn v2_layout_history_and_wheel_use_the_normal_render_path() {
     assert_eq!(state.grade(GradeRange::Shadows), original_edit.grade(GradeRange::Shadows));
     h.wait(WAIT, |h| h.ctrl.live_instruments_current() && h.ui.get_wheel_image() != before_grade_wheel).unwrap();
     if let Some(path) = std::env::var_os("LX_GRADE_SCREENSHOT") {
-        lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
+        capture::write_png(Path::new(&path), &h.render()).unwrap();
     }
     // The dragged handle owns keyboard focus and accepts the corresponding arrow.
     h.key_special(slint::platform::Key::DownArrow, true);
@@ -266,7 +274,7 @@ fn verify_harmony_selections(
         assert!(same_edit(&h.ctrl.state(), &before_state));
         if name == "D750" {
             if let Some(path) = std::env::var_os("LX_GRADE_ADVICE_SCREENSHOT") {
-                lx_app::headless::write_png(Path::new(&path), &h.render()).unwrap();
+                capture::write_png(Path::new(&path), &h.render()).unwrap();
             }
         }
         h.pointer_move(0.0, 0.0);
@@ -323,6 +331,9 @@ fn verify_harmony_selections(
 #[test]
 #[ignore = "offscreen review of every corpus photo and relationship"]
 fn corpus_harmony() {
+    if test_support::run_isolated() {
+        return;
+    }
     let corpus = std::env::var_os("LX_CALIBRATION_CORPUS").map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Dev\LUMINEXIS_data\corpus\nikon"));
     let mut raws: Vec<_> = std::fs::read_dir(corpus).unwrap().map(|e| e.unwrap().path())
@@ -403,6 +414,9 @@ fn verify_synthetic_harmonies(h: &mut Headless) {
 #[test]
 #[ignore = "read-only portrait fixture in the adjacent ChromaScope checkout"]
 fn portrait_harmony_preserves_face_skin() {
+    if test_support::run_isolated() {
+        return;
+    }
     use lx_chroma::harmony::{is_skin_candidate, measure_skin_where, skin_check};
 
     let fixture = common::CopiedRaw::new(r"C:\Dev\ChromaScope\tests\data\astronaut.png");
@@ -451,6 +465,9 @@ mod common;
 #[test]
 #[ignore = "explicit headless Live-wheel presentation baseline on a staged RAW"]
 fn live_wheel_presentation_baseline() {
+    if test_support::run_isolated() {
+        return;
+    }
     use std::time::Instant;
     let raw = std::path::PathBuf::from(std::env::var_os("LX_GRADE_BENCH_RAW").expect("staged RAW path"));
     let hash = Sha256::digest(std::fs::read(&raw).unwrap());
@@ -481,6 +498,9 @@ fn live_wheel_presentation_baseline() {
 #[test]
 #[ignore = "explicit shared-device Live-wheel presentation on a staged RAW"]
 fn live_wheel_gpu_presentation() {
+    if test_support::run_isolated() {
+        return;
+    }
     use std::time::Instant;
     let raw = std::path::PathBuf::from(std::env::var_os("LX_GRADE_BENCH_RAW").expect("staged RAW path"));
     let hash = Sha256::digest(std::fs::read(&raw).unwrap());
@@ -511,6 +531,9 @@ fn live_wheel_gpu_presentation() {
 #[test]
 #[ignore = "offscreen P5-18 corpus advice audit"]
 fn live_wheel_advice_audit() {
+    if test_support::run_isolated() {
+        return;
+    }
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus");
     let raws: Vec<_> = std::env::var_os("LX_WHEEL_ADVICE_RAW_LIST")
         .map(|value| std::env::split_paths(&value).collect())
@@ -570,7 +593,7 @@ fn live_wheel_advice_audit() {
             assert_eq!(ghost.row_count(), 3);
             eprintln!("{name} ghost positions {:?}", ghost.iter().map(|g| (g.x, g.y)).collect::<Vec<_>>());
             if let Some(dir) = &output {
-                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-before.png")), &h.render()).unwrap();
+                capture::write_png(&dir.join(format!("wheel-advice-{name}-before.png")), &h.render()).unwrap();
             }
             let hover_start = std::time::Instant::now();
             h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
@@ -581,7 +604,7 @@ fn live_wheel_advice_audit() {
             assert!(same_edit(&before, &h.ctrl.state()));
             let preview = h.ui.get_canvas_image().to_rgba8().unwrap();
             if let Some(dir) = &output {
-                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-preview.png")), &h.render()).unwrap();
+                capture::write_png(&dir.join(format!("wheel-advice-{name}-preview.png")), &h.render()).unwrap();
             }
             h.ui.invoke_harmony_apply();
             h.pointer_move(0.0, 0.0);
@@ -596,7 +619,7 @@ fn live_wheel_advice_audit() {
                 || h.ui.get_harmony_summary() == "Too little colour to judge")).unwrap();
             eprintln!("{name} post-apply advice resolved: {}", h.ui.get_harmony_advice());
             if let Some(dir) = &output {
-                lx_app::headless::write_png(&dir.join(format!("wheel-advice-{name}-after.png")), &h.render()).unwrap();
+                capture::write_png(&dir.join(format!("wheel-advice-{name}-after.png")), &h.render()).unwrap();
             }
             winners += 1;
             break;
@@ -612,6 +635,9 @@ fn live_wheel_advice_audit() {
 #[test]
 #[ignore = "explicit P5-22 launch and corpus profile"]
 fn advice_launch_profile() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = std::path::PathBuf::from(std::env::var_os("LX_PROFILE_RAW").expect("staged RAW path"));
     let selection: i32 = std::env::var("LX_PROFILE_SELECTION").unwrap_or_else(|_| "6".into()).parse().unwrap();
     let delay: u64 = std::env::var("LX_PROFILE_WINDOW_DELAY_MS").unwrap_or_else(|_| "0".into()).parse().unwrap();
@@ -661,6 +687,9 @@ fn advice_launch_profile() {
 #[test]
 #[ignore = "explicit P5-22 shared-device launch profile"]
 fn advice_gpu_launch_profile() {
+    if test_support::run_isolated() {
+        return;
+    }
     use lx_app::headless::GpuHeadless;
     let raw = std::path::PathBuf::from(std::env::var_os("LX_PROFILE_RAW").expect("staged RAW path"));
     let selection: i32 = std::env::var("LX_PROFILE_SELECTION").unwrap_or_else(|_| "6".into()).parse().unwrap();
@@ -743,6 +772,9 @@ fn gpu_canvas_pixels(h: &lx_app::headless::GpuHeadless) -> slint::SharedPixelBuf
 #[test]
 #[ignore = "explicit shared-device GPU advice verification after tiny safety gate"]
 fn live_wheel_gpu_advice_verification() {
+    if test_support::run_isolated() {
+        return;
+    }
     let data = lx_app::data_dir();
     std::fs::create_dir_all(&data).unwrap();
     let path = data.join("gpu-advice-chart.png");

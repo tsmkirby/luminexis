@@ -1,14 +1,19 @@
 use lx_app::headless::{GpuHeadless, EXPO};
 use slint::{ComponentHandle, LogicalPosition};
 use slint::platform::WindowEvent;
-use std::time::Duration;
 mod common;
+
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
 
 #[test]
 fn full_resolution_loupe_updates_and_reuses_before() {
+    if test_support::run_isolated() {
+        return;
+    }
     let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let h = GpuHeadless::new().unwrap();
-    let timeout = Duration::from_secs(180);
+    let timeout = test_support::COMPLETION;
     h.load_and_wait(raw.path(), timeout).unwrap();
     h.ui.set_reduce_motion(true);
     h.repaint().unwrap();

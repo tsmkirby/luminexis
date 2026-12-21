@@ -55,6 +55,9 @@ fn capture_before_sigmoid(
 #[test]
 #[ignore = "explicit offscreen GPU and darktable corpus oracle"]
 fn mixer_auto_corpus() {
+    if crate::test_support::run_isolated() {
+        return;
+    }
     use crate::mixer_auto::MixerAutoRequest;
 
     let paths = crate::default_paths();
@@ -288,6 +291,9 @@ fn reference_small_frame(
 #[test]
 #[ignore = "explicit RTX corpus sizing audit; run the tiny GPU gates first"]
 fn advice_analysis_corpus_sizes() {
+    if crate::test_support::run_isolated() {
+        return;
+    }
     let paths = crate::default_paths();
     let data = crate::data_dir();
     std::fs::create_dir_all(&data).unwrap();
@@ -547,6 +553,9 @@ fn corpus_photos(root: &std::path::Path, photos: &mut Vec<PathBuf>) {
 #[test]
 #[ignore = "full RAW corpus and explicit GPU audit"]
 fn solved_advice_full_corpus() {
+    if crate::test_support::run_isolated() {
+        return;
+    }
     use lx_chroma::solve::Screen;
     use std::path::Path;
     let paths = crate::default_paths();

@@ -4,7 +4,7 @@
 //! One test fn (Slint's platform is process-global).
 
 use lx_app::controller::{control_index, CmdOutcome, PRESET_ROW};
-use lx_app::headless::{write_png, Headless};
+use lx_app::headless::Headless;
 use lx_core::ImageF32;
 use lx_semantic::{spec, ControlId, WbPreset};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const T: Duration = Duration::from_secs(120);
+const T: Duration = test_support::COMPLETION;
 
 fn sha(p: &Path) -> String {
     let mut h = Sha256::new();
@@ -87,8 +87,17 @@ fn settle(h: &mut Headless) {
     h.wait(T, |h| h.ctrl.settled()).expect("settle");
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+#[path = "common/capture.rs"]
+mod capture;
+use capture::write_png;
+
 #[test]
 fn basic_controls_bound_through_semantic_layer() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let raw = fixture.path().to_owned();
     assert!(raw.is_file(), "corpus file missing");

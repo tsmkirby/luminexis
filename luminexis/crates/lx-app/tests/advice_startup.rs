@@ -6,7 +6,7 @@ use lx_chroma::harmony::{ORDER, analyze_harmony};
 use std::time::Duration;
 
 mod common;
-const WAIT: Duration = Duration::from_secs(180);
+const WAIT: Duration = test_support::COMPLETION;
 
 fn wheel(h: &Headless) -> lx_chroma::Analysis {
     let display = h.ui.get_canvas_image().to_rgba8().unwrap();
@@ -17,8 +17,14 @@ fn wheel(h: &Headless) -> lx_chroma::Analysis {
     lx_chroma::analysis::analyse_xyz(xyz).unwrap()
 }
 
+#[path = "../../../test-support/mod.rs"]
+mod test_support;
+
 #[test]
 fn initial_advice_respects_selection_changes_during_load() {
+    if test_support::run_isolated() {
+        return;
+    }
     let fixture = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let mut h = Headless::new().unwrap();
     h.ui.invoke_harmony_select(6); // D750 Square has a verified tint.
