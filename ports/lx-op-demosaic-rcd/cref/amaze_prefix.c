@@ -25,6 +25,9 @@ static const struct probe stages[] = {
   { 0x23a3, 0x49, 1, TILE / 2, { 820224 } },
   { 0x3291, 0x8b, 3, TILE / 2, { 461440, 410112, 102528 } },
   { 0x3443, 0x8b, 2, TILE / 2, { 871552, 102528 } },
+  { 0x1dcd, 0xf3, 1, TILE / 2, { 922880 } },
+  { 0x2a04, 0x8b, 2, TILE, { 0, 615168 } },
+  { 0x519b, 0x83, 2, TILE, { 0, 615168 } },
 };
 static const struct probe *active;
 static unsigned char *address;

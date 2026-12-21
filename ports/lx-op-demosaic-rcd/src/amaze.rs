@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Derived from darktable amaze.cc, Copyright (C) 2011-2024 darktable developers.
 
-//! AMaZE tile initialization, directional gradients and color differences.
-//! The parity test feeds these planes in the shipped single-worker tile order.
+//! AMaZE scratch and reconstruction in the shipped single-worker tile order.
 
 const TILE: usize = 160;
 const HALO: isize = 16;
 const STEP: isize = TILE as isize - 2 * HALO;
 const SAMPLES: usize = TILE * TILE;
 const EPS: f32 = 1e-5;
+const EPS_SQUARED: f32 = 1e-10;
 const RATIO_THRESHOLD: f32 = 0.75;
+const HALF_TILE: usize = SAMPLES / 2;
+const PADDED_HALF_TILE: usize = HALF_TILE + 32;
 
 use crate::fc;
+
+mod reconstruct;
 
 fn square(value: f32) -> f32 {
     value * value
@@ -57,36 +61,73 @@ impl TilePrefix {
         let rows = (height + HALO - top).min(TILE as isize) as usize;
         let cols = (width + HALO - left).min(TILE as isize) as usize;
         self.nyquist[3 * TILE / 2..(TILE - 3) * TILE / 2].fill(0);
-        self.populate_nyquist_alias(input, [width, height], [left, top], [rows, cols]);
-        for row in 0..rows {
-            let y = top + row as isize;
-            for col in 0..cols {
-                let x = left + col as isize;
-                let y_outside = !(0..height).contains(&y);
-                let x_outside = !(0..width).contains(&x);
-                // Top and left corners add another halo to the reflection
-                // used along those sides. Bottom and right use the same
-                // reflection with or without a corner.
+        let image_top = if top < 0 { HALO as usize } else { 0 };
+        let image_left = if left < 0 { HALO as usize } else { 0 };
+        let image_bottom = (height - top).min(rows as isize) as usize;
+        let image_right = (width - left).min(cols as isize) as usize;
+        let reflected_bottom = if image_bottom < rows {
+            image_bottom + HALO as usize
+        } else {
+            image_bottom
+        };
+        let reflected_right = if image_right < cols {
+            image_right + HALO as usize
+        } else {
+            image_right
+        };
+
+        // amaze.cc:294?387. Full 16-site strips can continue into the
+        // next scratch row and, at the foot of the tile, into the following
+        // plane. Preserve the store order where those ranges overlap.
+        let mut fill = |ys: std::ops::Range<usize>, xs: std::ops::Range<usize>, corner: bool| {
+            for row in ys {
+                let y = top + row as isize;
                 let source_y = if y < 0 {
-                    -y + if x_outside { HALO } else { 0 }
+                    -y + if corner { HALO } else { 0 }
                 } else if y >= height {
-                    height - 2 - (y - height)
+                    2 * height - y - 2
                 } else {
                     y
                 };
-                let source_x = if x < 0 {
-                    -x + if y_outside { HALO } else { 0 }
-                } else if x >= width {
-                    width - 2 - (x - width)
-                } else {
-                    x
-                };
-                let i = row * TILE + col;
-                let value = input[(source_y * width + source_x) as usize];
-                self.cfa[i] = value;
-                self.green[i] = value;
+                for col in xs.clone() {
+                    let x = left + col as isize;
+                    let source_x = if x < 0 {
+                        -x + if corner { HALO } else { 0 }
+                    } else if x >= width {
+                        2 * width - x - 2
+                    } else {
+                        x
+                    };
+                    let value = input[(source_y * width + source_x) as usize];
+                    let i = row * TILE + col;
+                    if i < SAMPLES {
+                        self.cfa[i] = value;
+                        self.green[i] = value;
+                    } else if i >= SAMPLES + 32 {
+                        let j = i - SAMPLES - 32;
+                        self.nyquist[4 * j..4 * j + 4].copy_from_slice(&value.to_le_bytes());
+                        self.gradient_squared[j] = value;
+                    }
+                }
             }
-        }
+        };
+        fill(0..image_top, image_left..image_right, false);
+        fill(image_top..image_bottom, image_left..image_right, false);
+        fill(
+            image_bottom..reflected_bottom,
+            image_left..image_right,
+            false,
+        );
+        fill(image_top..image_bottom, 0..image_left, false);
+        fill(image_top..image_bottom, image_right..reflected_right, false);
+        fill(0..image_top, 0..image_left, true);
+        fill(
+            image_bottom..reflected_bottom,
+            image_right..reflected_right,
+            true,
+        );
+        fill(0..image_top, image_right..reflected_right, true);
+        fill(image_bottom..reflected_bottom, 0..image_left, true);
 
         for row in 2..rows - 2 {
             for col in 2..cols - 2 {
@@ -109,49 +150,7 @@ impl TilePrefix {
         }
     }
 
-    fn populate_nyquist_alias(
-        &mut self,
-        input: &[f32],
-        [width, height]: [isize; 2],
-        [left, top]: [isize; 2],
-        [rows, cols]: [usize; 2],
-    ) {
-        let image_rows = (height - top).min(rows as isize) as usize;
-        let image_cols = (width - left).min(cols as isize) as usize;
-        let right = if image_cols < cols {
-            image_cols + HALO as usize
-        } else {
-            image_cols
-        };
-        let first_col = if left < 0 { HALO as usize } else { 0 };
-        // The shipped border loops always write all 16 reflected sites.
-        // A bottom or right halo can extend past the 160-by-160 CFA plane.
-        // The next allocation region is 128 bytes of padding, then Nyquist.
-        if image_rows < rows {
-            // The lower interior, lower-right and lower-left are separate
-            // loops. Keep their order when their linear stores overlap.
-            for section in [first_col..image_cols, image_cols..right, 0..first_col] {
-                for row in image_rows.max(TILE)..image_rows + HALO as usize {
-                    let start = section.start.max((SAMPLES + 32).saturating_sub(row * TILE));
-                    for col in start..section.end {
-                        let byte = (row * TILE + col - SAMPLES - 32) * 4;
-                        let x = left + col as isize;
-                        let source_x = if x < 0 {
-                            HALO - x
-                        } else if x >= width {
-                            width - 2 - (x - width)
-                        } else {
-                            x
-                        };
-                        let source_y = height - 2 - (row - image_rows) as isize;
-                        let bits = input[(source_y * width + source_x) as usize].to_le_bytes();
-                        self.nyquist[byte..byte + 4].copy_from_slice(&bits);
-                    }
-                }
-            }
-        }
-    }
-
+    #[cfg(test)]
     fn planes(&self) -> [&[f32]; 5] {
         [
             &self.cfa,
@@ -169,7 +168,7 @@ impl TilePrefix {
         filters: u32,
         scores: &mut [f32],
         majority: &mut [u8],
-    ) -> bool {
+    ) -> Option<[usize; 4]> {
         let (mut first_row, mut last_row) = (0, 0);
         let (mut first_col, mut last_col) = (TILE + 1, 0);
         for row in 6..rows - 6 {
@@ -190,37 +189,132 @@ impl TilePrefix {
             }
         }
         if first_row == last_row || first_col == last_col {
-            return false;
+            return None;
         }
         majority[4 * TILE / 2..(TILE - 4) * TILE / 2].fill(0);
         // amaze.cc:749–777. The column bound is rounded down to a pair
         // boundary before applying the Bayer phase for each row.
-        for row in first_row.max(8)..(last_row + 1).min(rows - 8) {
-            let start = (first_col & !1).max(8) + (fc(filters, row as i64, 2) & 1);
-            for col in (start..(last_col + 1).min(cols - 8)).step_by(2) {
-                let i = row * TILE + col;
-                let neighbors = [
-                    i - 2 * TILE,
-                    i - TILE - 1,
-                    i - TILE + 1,
-                    i - 2,
-                    i + 2,
-                    i + TILE - 1,
-                    i + TILE + 1,
-                    i + 2 * TILE,
-                ];
-                let count: u32 = neighbors
-                    .into_iter()
-                    .map(|j| u32::from(self.nyquist[j / 2]))
-                    .sum();
-                majority[i / 2] = if count == 4 {
-                    self.nyquist[i / 2]
-                } else {
-                    u8::from(count > 4)
-                };
-            }
+        let bounds = [
+            first_row.max(8),
+            (last_row + 1).min(rows - 8),
+            (first_col & !1).max(8),
+            (last_col + 1).min(cols - 8),
+        ];
+        for i in rb_sites(bounds, filters) {
+            let neighbors = [
+                i - 2 * TILE,
+                i - TILE - 1,
+                i - TILE + 1,
+                i - 2,
+                i + 2,
+                i + TILE - 1,
+                i + TILE + 1,
+                i + 2 * TILE,
+            ];
+            let count: u32 = neighbors
+                .into_iter()
+                .map(|j| u32::from(self.nyquist[j / 2]))
+                .sum();
+            majority[i / 2] = if count == 4 {
+                self.nyquist[i / 2]
+            } else {
+                u8::from(count > 4)
+            };
         }
-        true
+        Some(bounds)
+    }
+}
+
+fn rb_sites([top, bottom, left, right]: [usize; 4], filters: u32) -> impl Iterator<Item = usize> {
+    (top..bottom).flat_map(move |row| {
+        let first_col = left + (fc(filters, row as i64, 2) & 1);
+        (first_col..right)
+            .step_by(2)
+            .map(move |col| row * TILE + col)
+    })
+}
+
+fn tile_sites(
+    [rows, cols]: [usize; 2],
+    margin: usize,
+    filters: u32,
+) -> impl Iterator<Item = usize> {
+    rb_sites(
+        [
+            margin,
+            rows.saturating_sub(margin),
+            margin,
+            cols.saturating_sub(margin),
+        ],
+        filters,
+    )
+}
+
+struct Scratch {
+    tile: TilePrefix,
+    cardinal: CardinalDifferences,
+    green: reconstruct::GreenReconstruction,
+    diagonal: DiagonalGradients,
+    interpolation: DiagonalInterpolation,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            tile: TilePrefix::new(),
+            cardinal: CardinalDifferences::new(),
+            green: reconstruct::GreenReconstruction::new(),
+            diagonal: DiagonalGradients::new(),
+            interpolation: DiagonalInterpolation::new(),
+        }
+    }
+}
+
+pub(crate) fn demosaic(
+    out: &mut [f32],
+    input: &[f32],
+    width: usize,
+    height: usize,
+    filters: u32,
+    clip: f32,
+) {
+    let [w, h] = [width as isize, height as isize];
+    let mut scratch = Scratch::new();
+    for top in (-HALO..h).step_by(STEP as usize) {
+        for left in (-HALO..w).step_by(STEP as usize) {
+            let size = [
+                (h + HALO - top).min(TILE as isize) as usize,
+                (w + HALO - left).min(TILE as isize) as usize,
+            ];
+            let Scratch {
+                tile,
+                cardinal,
+                green,
+                diagonal,
+                interpolation,
+            } = &mut scratch;
+            tile.populate(input, [w, h], [left, top]);
+            cardinal.interpolate(tile, size, filters, clip);
+            cardinal.bound(tile, size, filters, clip);
+            green.cardinal_weights(tile, cardinal, size, filters);
+            green.interpolate(tile, cardinal, size, filters);
+            diagonal.compute(tile, size, filters);
+            interpolation.interpolate(tile, diagonal, size, filters, clip);
+            interpolation.combine(tile, size, filters);
+            reconstruct::diagonal_aliases(tile, cardinal, diagonal, interpolation, size, filters);
+            green.correct(tile, cardinal, interpolation, size, filters, clip);
+            reconstruct::chroma(cardinal, size, filters);
+            reconstruct::output(
+                out,
+                width,
+                [left, top],
+                size,
+                filters,
+                tile,
+                cardinal,
+                green,
+            );
+        }
     }
 }
 
@@ -615,10 +709,95 @@ fn nyquist_score(tile: &TilePrefix, cardinal: &CardinalDifferences, i: usize) ->
 }
 
 #[test]
+fn full_and_dual_match_single_worker_darktable() {
+    use crate::lmmse::tests::{compare, CASES, PHASES};
+    use crate::{method, process, Ctx, Data, ImgFacts, Roi};
+
+    let mut digests = include_str!("../tests/amaze-shipped-digests.txt").split_ascii_whitespace();
+    let (mut captures, mut lanes) = (0, 0);
+    for (case, (width, height, clip, offset, divisor)) in CASES.into_iter().enumerate() {
+        // The shipped worker's top corner halo reaches coordinate 32.
+        if width <= 32 || height <= 32 {
+            continue;
+        }
+        let input: Vec<_> = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    let sample = ((17 * x + 31 * y + 7 * x * y) % 173) as i32;
+                    (sample + offset) as f32 / divisor as f32
+                })
+            })
+            .collect();
+        let roi = Roi::new(0, 0, width as i64, height as i64);
+        for (phase, filters) in PHASES.into_iter().enumerate() {
+            for (name, selected, threshold, mask) in [
+                ("amaze", method::AMAZE, 0.0, false),
+                ("amaze-dual", method::AMAZE_DUAL, 0.2, false),
+                ("amaze-mask", method::AMAZE_DUAL, 0.0, true),
+            ] {
+                let ctx = Ctx {
+                    processed_maximum: [clip; 4],
+                    white_balance: (selected == method::AMAZE_DUAL).then_some([2.2, 1.0, 1.6]),
+                    show_dual_mask: mask,
+                    ..Ctx::full(filters)
+                };
+                let data = Data {
+                    demosaicing_method: selected,
+                    dual_thrs: threshold,
+                    ..Data::default()
+                };
+                let mut output = vec![0.0; input.len() * 4];
+                if clip < 1.0 {
+                    // The shipped worker accepts the direct clip value while
+                    // the module clamps its processed minimum to one.
+                    demosaic(&mut output, &input, width, height, filters, clip);
+                    if selected == method::AMAZE_DUAL {
+                        lx_op_demosaic_xtrans::blend_bayer_dual(
+                            &mut output,
+                            &input,
+                            width,
+                            height,
+                            filters,
+                            lx_op_demosaic_xtrans::DualOptions {
+                                threshold,
+                                white_balance: ctx.white_balance,
+                                show_mask: mask,
+                            },
+                        );
+                    }
+                } else {
+                    let result = process(
+                        &data,
+                        &ctx,
+                        &ImgFacts::default(),
+                        &roi,
+                        &input,
+                        &roi,
+                        &mut output,
+                    )
+                    .unwrap();
+                    assert_eq!(result.method, method::AMAZE);
+                }
+                compare(
+                    &format!("{case}-{phase}-{name}"),
+                    &output,
+                    digests.next().unwrap(),
+                );
+                captures += 1;
+                lanes += output.len();
+            }
+        }
+    }
+    assert!(digests.next().is_none());
+    println!("{captures} shipped AMaZE primary, dual and mask outputs and {lanes} f32 lanes match");
+}
+
+#[test]
 fn tile_prefix_matches_single_worker_darktable() {
     let cases = [
         ([33, 35], 0xb27789814e08fb52),
         ([289, 257], 0xcf02110ba7b2f5f4),
+        ([131, 135], 0x75c723aed81dfa31),
     ];
     let mut total_lanes = 0;
     for (case, ([width, height], digest)) in cases.into_iter().enumerate() {
@@ -667,6 +846,18 @@ fn tile_prefix_matches_single_worker_darktable() {
             assert_eq!(plane_start * 4, bytes.len(), "case {case}");
         }
         assert_eq!(hash, digest, "case {case}");
+        if case == 2 {
+            let mut rgb = vec![0.0; input.len() * 4];
+            demosaic(
+                &mut rgb,
+                &input,
+                width as usize,
+                height as usize,
+                0x94949494,
+                1.0,
+            );
+            crate::lmmse::tests::compare("amaze-overlapping-halo", &rgb, "70f1cc6da6dbf20b");
+        }
     }
     println!("{total_lanes} AMaZE tile prefix lanes match");
 }
@@ -730,29 +921,11 @@ fn directional_scratch_matches_single_worker_darktable() {
         "diagonal-interpolation",
         "diagonal-combined",
     ];
-    let first_bounded = [
-        0x3b496fa64685b208,
-        0x606be80717901339,
-        0xcc9d37f23066ece2,
-        0xf8f6ef741b83f058,
-    ];
-    let first_nyquist = [
-        0x6ad63273e1520e16,
-        0x8e0ef7f4ba488999,
-        0x4e968a79258e729c,
-        0x2bde2ec5ce697cc1,
-    ];
     let full_nyquist = [
         0x6ad63273e1520e16,
         0x5a905196a9094939,
         0x10a09dfc2e7978b7,
         0x2bde2ec5ce697cc1,
-    ];
-    let first_majority = [
-        0x721c7368f0794e98,
-        0x0c6885edaae1552d,
-        0x6d62133f18dbe23c,
-        0x4ed47d01e89cde6b,
     ];
     let full_majority = [
         0x721c7368f0794e98,
@@ -780,23 +953,39 @@ fn directional_scratch_matches_single_worker_darktable() {
         let scores = read_oracle(&format!("amaze-nyquist-scores-{case}.f32"));
         let flags = read_oracle(&format!("amaze-nyquist-flags-{case}.u8"));
         let oracle_majority = read_oracle(&format!("amaze-nyquist-majority-{case}.u8"));
+        let weights = read_oracle(&format!("amaze-cardinal-weights-{case}.f32"));
+        let refined = read_oracle(&format!("amaze-refined-green-{case}.f32"));
+        let final_scratch = read_oracle(&format!("amaze-final-scratch-{case}.f32"));
+        let rgb = read_oracle(&format!("amaze-rgb-{case}.f32"));
         let mut halo_words = halo.as_deref().unwrap_or_default().chunks_exact(4);
         let mut nyquist_digest = 0xcbf29ce484222325u64;
         let mut nyquist_lanes = 0;
         let mut majority_lanes = 0;
         let mut majority_digest = 0xcbf29ce484222325u64;
-        let mut tile_scores = vec![0.0; SAMPLES / 2];
-        let mut majority = vec![0; SAMPLES / 2];
+        let mut green = reconstruct::GreenReconstruction::new();
         let mut hashes = [0xcbf29ce484222325u64; 5];
         let mut offsets = [0; 5];
         let mut tile = TilePrefix::new();
         let mut cardinal = CardinalDifferences::new();
         let mut diagonal = DiagonalGradients::new();
         let mut interpolation = DiagonalInterpolation::new();
-        for top in (-HALO..height).step_by(STEP as usize) {
-            for left in (-HALO..width).step_by(STEP as usize) {
+        let tile_columns = (-HALO..width).step_by(STEP as usize).count();
+        for (y, top) in (-HALO..height).step_by(STEP as usize).enumerate() {
+            for (x, left) in (-HALO..width).step_by(STEP as usize).enumerate() {
                 let rows = (height + HALO - top).min(TILE as isize) as usize;
                 let cols = (width + HALO - left).min(TILE as isize) as usize;
+                let check_sample = |name: &str,
+                                    bytes: &[u8],
+                                    tile_lanes,
+                                    plane,
+                                    i: usize,
+                                    actual: f32| {
+                    let offset = 4 * ((y * tile_columns + x) * tile_lanes + plane + i);
+                    let expected =
+                        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                    assert_eq!(actual.to_bits(), expected,
+                        "{name} case {case}, tile ({left}, {top}), plane word offset {plane}, sample {i}");
+                };
                 let mut check = |stage: usize, edge: usize, subsample: usize, planes: &[&[f32]]| {
                     let stride = TILE / subsample;
                     for (plane, values) in planes.iter().enumerate() {
@@ -839,6 +1028,101 @@ fn directional_scratch_matches_single_worker_darktable() {
                         &cardinal.horizontal_fluctuation,
                     ],
                 );
+                if halo.is_some() {
+                    // Check the inherited samples that the bounding pass reads.
+                    for (plane, values) in [
+                        &cardinal.vertical,
+                        &cardinal.horizontal,
+                        &cardinal.vertical_alternative,
+                        &cardinal.horizontal_alternative,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut compare = |row: usize, cols: std::ops::Range<usize>| {
+                            for col in cols {
+                                let expected = u32::from_le_bytes(
+                                    halo_words.next().unwrap().try_into().unwrap(),
+                                );
+                                assert_eq!(values[row * TILE + col].to_bits(), expected,
+                                    "Cardinal halo case {case}, tile ({left}, {top}), plane {plane}, ({col}, {row})");
+                            }
+                        };
+                        if plane % 2 == 0 {
+                            for row in [2, 3, rows - 4, rows - 3] {
+                                compare(row, 4..cols - 4);
+                            }
+                        } else {
+                            for row in 4..rows - 4 {
+                                compare(row, 2..4);
+                                compare(row, cols - 4..cols - 2);
+                            }
+                        }
+                    }
+                }
+                {
+                    cardinal.bound(&tile, [rows, cols], filters, clip);
+                    check(2, 4, 1, &[&cardinal.vertical, &cardinal.horizontal]);
+                    green.cardinal_weights(&tile, &cardinal, [rows, cols], filters);
+                    if let Some(bytes) = &weights {
+                        for i in tile_sites([rows, cols], 6, filters) {
+                            check_sample(
+                                "Cardinal weight",
+                                bytes,
+                                HALF_TILE,
+                                0,
+                                i / 2,
+                                green.weight[i / 2],
+                            );
+                        }
+                    }
+                    let detected =
+                        green.interpolate(&mut tile, &mut cardinal, [rows, cols], filters);
+                    if let Some(bytes) = &refined {
+                        for i in tile_sites([rows, cols], 8, filters) {
+                            check_sample("Refined green", bytes, 2 * SAMPLES, 0, i, tile.green[i]);
+                            check_sample(
+                                "Refined green difference",
+                                bytes,
+                                2 * SAMPLES,
+                                SAMPLES,
+                                i / 2,
+                                cardinal.vertical_alternative[i / 2],
+                            );
+                        }
+                    }
+                    for row in 6..rows - 6 {
+                        let start = 6 + (fc(filters, row as i64, 2) & 1);
+                        for col in (start..cols - 6).step_by(2) {
+                            let i = (row * TILE + col) / 2;
+                            let bits = green.scores[i].to_bits();
+                            if let (Some(scores), Some(flags)) = (&scores, &flags) {
+                                let offset = nyquist_lanes * 4;
+                                let expected = u32::from_le_bytes(
+                                    scores[offset..offset + 4].try_into().unwrap(),
+                                );
+                                assert_eq!(bits, expected, "Nyquist score case {case}, tile ({left}, {top}), ({col}, {row})");
+                                assert_eq!(tile.nyquist[i], flags[nyquist_lanes], "Nyquist flag case {case}, tile ({left}, {top}), ({col}, {row})");
+                            }
+                            nyquist_digest =
+                                (nyquist_digest ^ u64::from(bits)).wrapping_mul(0x100000001b3);
+                            nyquist_lanes += 1;
+                        }
+                    }
+                    if detected.is_some() {
+                        for group in
+                            green.majority[4 * TILE / 2..(TILE - 4) * TILE / 2].chunks_exact(4)
+                        {
+                            if let Some(expected) = &oracle_majority {
+                                assert_eq!(group, &expected[majority_lanes..majority_lanes + 4], "Nyquist majority case {case}, tile ({left}, {top}), bytes {majority_lanes}");
+                            }
+                            let bits = u32::from_le_bytes(group.try_into().unwrap());
+                            majority_digest =
+                                (majority_digest ^ u64::from(bits)).wrapping_mul(0x100000001b3);
+                            majority_lanes += 4;
+                        }
+                    }
+                }
                 diagonal.compute(&tile, [rows, cols], filters);
                 check(
                     1,
@@ -864,75 +1148,35 @@ fn directional_scratch_matches_single_worker_darktable() {
                 );
                 interpolation.combine(&tile, [rows, cols], filters);
                 check(4, 10, 2, &[&interpolation.red_blue, &interpolation.weight]);
-                if halo.is_some() {
-                    // The earlier fixture planes come from Rust. Supply only
-                    // inherited halo samples which the rest of the AMaZE port
-                    // will eventually write through the plane aliases.
-                    for (plane, values) in [
-                        &mut cardinal.vertical,
-                        &mut cardinal.horizontal,
-                        &mut cardinal.vertical_alternative,
-                        &mut cardinal.horizontal_alternative,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let mut load = |row, cols: std::ops::Range<usize>| {
-                            for col in cols {
-                                values[row * TILE + col] = f32::from_le_bytes(
-                                    halo_words.next().unwrap().try_into().unwrap(),
-                                );
-                            }
-                        };
-                        if plane % 2 == 0 {
-                            for row in [2, 3, rows - 4, rows - 3] {
-                                load(row, 4..cols - 4);
-                            }
-                        } else {
-                            for row in 4..rows - 4 {
-                                load(row, 2..4);
-                                load(row, cols - 4..cols - 2);
-                            }
-                        }
-                    }
-                }
-                if halo.is_some() || (top == -HALO && left == -HALO) {
-                    cardinal.bound(&tile, [rows, cols], filters, clip);
-                    check(2, 4, 1, &[&cardinal.vertical, &cardinal.horizontal]);
-                    let detected = tile.detect_nyquist(
-                        &cardinal,
-                        [rows, cols],
-                        filters,
-                        &mut tile_scores,
-                        &mut majority,
-                    );
-                    for row in 6..rows - 6 {
-                        let start = 6 + (fc(filters, row as i64, 2) & 1);
-                        for col in (start..cols - 6).step_by(2) {
-                            let i = (row * TILE + col) / 2;
-                            let bits = tile_scores[i].to_bits();
-                            if let (Some(scores), Some(flags)) = (&scores, &flags) {
-                                let offset = nyquist_lanes * 4;
-                                let expected = u32::from_le_bytes(
-                                    scores[offset..offset + 4].try_into().unwrap(),
-                                );
-                                assert_eq!(bits, expected, "Nyquist score case {case}, tile ({left}, {top}), ({col}, {row})");
-                                assert_eq!(tile.nyquist[i], flags[nyquist_lanes], "Nyquist flag case {case}, tile ({left}, {top}), ({col}, {row})");
-                            }
-                            nyquist_digest =
-                                (nyquist_digest ^ u64::from(bits)).wrapping_mul(0x100000001b3);
-                            nyquist_lanes += 1;
-                        }
-                    }
-                    if detected {
-                        for group in majority[4 * TILE / 2..(TILE - 4) * TILE / 2].chunks_exact(4) {
-                            if let Some(expected) = &oracle_majority {
-                                assert_eq!(group, &expected[majority_lanes..majority_lanes + 4], "Nyquist majority case {case}, tile ({left}, {top}), bytes {majority_lanes}");
-                            }
-                            let bits = u32::from_le_bytes(group.try_into().unwrap());
-                            majority_digest =
-                                (majority_digest ^ u64::from(bits)).wrapping_mul(0x100000001b3);
-                            majority_lanes += 4;
+                reconstruct::diagonal_aliases(
+                    &mut tile,
+                    &mut cardinal,
+                    &diagonal,
+                    &interpolation,
+                    [rows, cols],
+                    filters,
+                );
+                green.correct(
+                    &mut tile,
+                    &mut cardinal,
+                    &interpolation,
+                    [rows, cols],
+                    filters,
+                    clip,
+                );
+                reconstruct::chroma(&mut cardinal, [rows, cols], filters);
+                if let Some(bytes) = &final_scratch {
+                    for i in tile_sites([rows, cols], 14, filters) {
+                        check_sample("Final green", bytes, 2 * SAMPLES, 0, i, tile.green[i]);
+                        for plane in [0, HALF_TILE] {
+                            check_sample(
+                                "Final chroma",
+                                bytes,
+                                2 * SAMPLES,
+                                SAMPLES,
+                                plane + i / 2,
+                                cardinal.vertical_alternative[plane + i / 2],
+                            );
                         }
                     }
                 }
@@ -947,32 +1191,52 @@ fn directional_scratch_matches_single_worker_darktable() {
                     names[stage]
                 );
             }
-            let hash = if stage == 2 && halo.is_none() {
-                first_bounded[case]
-            } else {
-                digests[stage]
-            };
-            assert_eq!(hashes[stage], hash, "{} case {case}", names[stage]);
+            assert_eq!(
+                hashes[stage], digests[stage],
+                "{} case {case}",
+                names[stage]
+            );
             total_lanes[stage] += offsets[stage];
         }
         assert!(halo_words.next().is_none());
-        let expected = if let (Some(scores), Some(flags)) = (scores, flags) {
+        if let (Some(scores), Some(flags)) = (scores, flags) {
             assert_eq!(nyquist_lanes * 4, scores.len());
             assert_eq!(nyquist_lanes, flags.len());
-            full_nyquist[case]
-        } else {
-            first_nyquist[case]
-        };
-        assert_eq!(nyquist_digest, expected, "Nyquist scores case {case}");
-        let expected = if let Some(bytes) = oracle_majority {
+        }
+        assert_eq!(
+            nyquist_digest, full_nyquist[case],
+            "Nyquist scores case {case}"
+        );
+        if let Some(bytes) = oracle_majority {
             assert_eq!(majority_lanes, bytes.len());
-            full_majority[case]
-        } else {
-            first_majority[case]
-        };
-        assert_eq!(majority_digest, expected, "Nyquist majority case {case}");
+        }
+        assert_eq!(
+            majority_digest, full_majority[case],
+            "Nyquist majority case {case}"
+        );
         total_nyquist += nyquist_lanes;
         total_majority += majority_lanes;
+        if let Some(bytes) = rgb {
+            let mut actual = vec![0.0; input.len() * 4];
+            demosaic(
+                &mut actual,
+                &input,
+                width as usize,
+                height as usize,
+                filters,
+                clip,
+            );
+            for (i, (actual, expected)) in actual.iter().zip(bytes.chunks_exact(4)).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    u32::from_le_bytes(expected.try_into().unwrap()),
+                    "RGB case {case}, pixel ({}, {}), channel {}",
+                    i / 4 % width as usize,
+                    i / 4 / width as usize,
+                    i % 4
+                );
+            }
+        }
     }
     for (stage, lanes) in names.into_iter().zip(total_lanes) {
         println!("{lanes} AMaZE {stage} lanes match");

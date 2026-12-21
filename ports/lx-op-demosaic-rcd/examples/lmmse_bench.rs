@@ -1,4 +1,5 @@
 //! Same signed 2048 × 1536 mosaic and sampling as cref/bayer_preview.py --bench.
+//! Pass `--amaze` to time the three AMaZE outputs instead of the LMMSE modes.
 
 use lx_op_demosaic_rcd::{method, process, Ctx, Data, ImgFacts, Roi};
 use std::{hint::black_box, time::Instant};
@@ -15,12 +16,45 @@ fn main() {
     let image = ImgFacts::default();
     let mut output = vec![0.0; input.len() * 4];
 
-    for mode in 0..5 {
-        let data = Data {
-            demosaicing_method: method::LMMSE,
-            lmmse_refine: mode,
-            ..Data::default()
-        };
+    let cases: Vec<_> = if std::env::args().any(|arg| arg == "--amaze") {
+        [
+            ("AMaZE", method::AMAZE, 0.0, false),
+            ("AMaZE dual", method::AMAZE_DUAL, 0.2, false),
+            ("AMaZE mask", method::AMAZE_DUAL, 0.0, true),
+        ]
+        .into_iter()
+        .map(|(name, selected, dual_thrs, mask)| {
+            (
+                name.to_owned(),
+                Data {
+                    demosaicing_method: selected,
+                    dual_thrs,
+                    ..Data::default()
+                },
+                Ctx {
+                    show_dual_mask: mask,
+                    white_balance: (selected == method::AMAZE_DUAL).then_some([2.2, 1.0, 1.6]),
+                    ..ctx
+                },
+            )
+        })
+        .collect()
+    } else {
+        (0..5)
+            .map(|mode| {
+                (
+                    format!("LMMSE {mode}"),
+                    Data {
+                        demosaicing_method: method::LMMSE,
+                        lmmse_refine: mode,
+                        ..Data::default()
+                    },
+                    ctx,
+                )
+            })
+            .collect()
+    };
+    for (name, data, ctx) in cases {
         let mut times = Vec::with_capacity(11);
         for run in 0..14 {
             let start = Instant::now();
@@ -35,7 +69,7 @@ fn main() {
             (hash ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3)
         });
         println!(
-            "LMMSE {mode}: {:.3} ms, FNV {digest:016x}",
+            "{name}: {:.3} ms, FNV {digest:016x}",
             times[5].as_secs_f64() * 1000.0
         );
     }

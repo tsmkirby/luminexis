@@ -22,11 +22,11 @@
 //! - `green_equilibration_lavg` (basics.c:148-197);
 //! - `demosaic_box3` (rcd.c:86-117) for the detail-mask display.
 //!
-//! Regular Bayer VNG4 and RCD dual use the shared VNG and dual-blend implementations
+//! Regular Bayer VNG4, RCD dual and AMaZE dual use the shared VNG and dual-blend implementations
 //! in lx-op-demosaic-xtrans.
-//! LMMSE preserves the shipped one-worker tile order for all five refinement modes.
+//! LMMSE and AMaZE preserve the shipped one-worker tile order.
 //!
-//! Still outside this CPU dispatcher: X-Trans VNG, AMaZE (amaze.cc),
+//! Still outside this CPU dispatcher: X-Trans VNG,
 //! Markesteijn and FDC (xtrans.c), capture sharpening (capture.c), `green_equilibration_favg`
 //! (basics.c:199-234, whose `f64` sums are reduced in OpenMP thread order), the
 //! X-Trans approximate-zoom kernel, `clip_and_zoom_roi` following full demosaic, the
@@ -40,8 +40,7 @@
 
 #![deny(unsafe_code)]
 
-#[cfg(test)]
-mod amaze_prefix;
+mod amaze;
 pub mod basics;
 mod lmmse;
 pub mod ppg;
@@ -916,7 +915,13 @@ pub fn process(
         }
         lmmse::demosaic(out, src, width, height, filters, d.lmmse_refine, procmax);
     } else if meth == method::AMAZE {
-        return Err(Error::NotPorted("AMaZE (amaze.cc)"));
+        // The reference's fixed corner halo reads up to coordinate 32.
+        if width < 33 || height < 33 {
+            return Err(Error::NotPorted("AMaZE corner halo for dimensions 16 through 32"));
+        }
+        amaze::demosaic(
+            out, src, width, height, filters, processed_minimum(&ctx.processed_maximum),
+        );
     } else if meth == method::PPG {
         // `demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000)`: the
         // border shortcut never triggers, so only the 3-pixel ring is special.

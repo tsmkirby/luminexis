@@ -129,20 +129,27 @@ fn color(filters: u32, row: usize, col: usize) -> usize {
 
 fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u32) {
     let [horizontal, vertical, low_h, low_v, interp, cfa] = planes;
+    // GCC counts the distance to the final column before using its
+    // four-site loop. Two remaining sites go through the scalar loop.
+    // Tile width fixes this lowering for every row.
+    let mut lowering = [(false, false, false); STRIDE];
+    for (col, flags) in lowering.iter_mut().enumerate().take(cols - 2).skip(2) {
+        let start = 2 + (col & 1);
+        let span = cols - 2 - start;
+        let count = span.div_ceil(2);
+        let lane = (col - start) / 2;
+        let wide = (span - 1) / 8 * 4;
+        let packed = lane < wide;
+        let pair = !packed && count - wide >= 3 && lane < count / 2 * 2;
+        *flags = (packed, pair, lane < wide + 2);
+    }
     for row in 2..rows - 2 {
-        for col in 2..cols - 2 {
+        let green_sites = [color(filters, row, 0) == 1, color(filters, row, 1) == 1];
+        for (col, &(packed, pair, first_pair)) in lowering.iter().enumerate().take(cols - 2).skip(2)
+        {
             let i = row * STRIDE + col;
             let center = cfa[i];
-            let green = color(filters, row, col) == 1;
-            let start = 2 + (col & 1);
-            let span = cols - 2 - start;
-            let count = span.div_ceil(2);
-            let lane = (col - start) / 2;
-            // GCC counts the distance to the final column before using its
-            // four-site loop. Two remaining sites go through the scalar loop.
-            let wide = (span - 1) / 8 * 4;
-            let packed = lane < wide;
-            let pair = !packed && count - wide >= 3 && lane < count / 2 * 2;
+            let green = green_sites[col & 1];
             let [ul, ur, dl, dr] = [
                 cfa[i - STRIDE - 1],
                 cfa[i - STRIDE + 1],
@@ -161,7 +168,7 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
                 let outer = (cfa[i - 2 * step] + cfa[i + 2 * step]) * 0.25;
                 let inner = if step == STRIDE && (packed || (pair && !green)) {
                     ((near + far) + center) * 0.5
-                } else if step == 1 && (packed || (pair && (lane < wide + 2 || !green))) {
+                } else if step == 1 && (packed || (pair && (first_pair || !green))) {
                     ((center + far) + near) * 0.5
                 } else {
                     ((near + center) + far) * 0.5
@@ -184,16 +191,33 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
     }
 
     for row in 4..rows - 4 {
-        for col in 4..cols - 4 {
-            let i = row * STRIDE + col;
+        let start = row * STRIDE + 4;
+        let end = row * STRIDE + cols - 4;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let start = crate::simd::lmmse_low_pass_row(
+            [horizontal, vertical],
+            [low_h, low_v],
+            start,
+            end,
+            STRIDE,
+        );
+        for i in start..end {
             low_h[i] = low_pass(horizontal, i, 1);
             low_v[i] = low_pass(vertical, i, STRIDE);
         }
     }
     for row in 4..rows - 4 {
-        let start = 4 + (color(filters, row, 4) & 1);
-        for col in (start..cols - 4).step_by(2) {
-            let i = row * STRIDE + col;
+        let start = row * STRIDE + 4 + (color(filters, row, 4) & 1);
+        let end = row * STRIDE + cols - 4;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let start = crate::simd::lmmse_estimate_row(
+            [horizontal, vertical, low_h, low_v],
+            interp,
+            start,
+            end,
+            STRIDE,
+        );
+        for i in (start..end).step_by(2) {
             let (xh, vh) = estimate(horizontal, low_h, i, 1);
             let (xv, vv) = estimate(vertical, low_v, i, STRIDE);
             interp[i] = (xh * vv + vh * xv) / (vh + vv);
@@ -347,6 +371,11 @@ enum RefineLowering {
 }
 
 #[inline]
+pub(crate) fn refine_reciprocal(value: f32) -> f32 {
+    crate::rcp_table::newton(value, crate::rcp_table::rcpss_pos(value))
+}
+
+#[inline]
 fn correction(
     planes: &[Vec<f32>; 6],
     i: usize,
@@ -354,6 +383,7 @@ fn correction(
     across: usize,
     c: usize,
     lowering: RefineLowering,
+    reciprocal: impl Fn(f32) -> f32,
 ) -> f32 {
     use RefineLowering::*;
 
@@ -365,7 +395,6 @@ fn correction(
     // The weights use rcpps and a Newton step even for the scalar-site tail,
     // where GCC packs directions instead of adjacent sites. Only the scalar
     // site's final division uses divss.
-    let reciprocal = |d| crate::rcp_table::newton(d, crate::rcp_table::rcpss_pos(d));
     let weight = |j: usize, d: f32| {
         let near = (center[j] - center[i]).abs();
         reciprocal(if green_site_wide {
@@ -413,7 +442,12 @@ fn refine_lowering(lane: usize, span: usize, update_green: bool) -> RefineLoweri
     }
 }
 
-fn refine(planes: &mut [Vec<f32>; 6], bounds: [usize; 4], filters: u32) {
+fn refine(
+    planes: &mut [Vec<f32>; 6],
+    bounds: [usize; 4],
+    filters: u32,
+    reciprocal: impl Fn(f32) -> f32 + Copy,
+) {
     let [top, bottom, left, right] = bounds;
     for row in top + 2..bottom - 2 {
         let start = left + 2 + (color(filters, row, 2) & 1);
@@ -422,7 +456,7 @@ fn refine(planes: &mut [Vec<f32>; 6], bounds: [usize; 4], filters: u32) {
             let i = row * STRIDE + col;
             let c = color(filters, row, col);
             let lowering = refine_lowering(lane, count, true);
-            planes[1][i] = planes[c][i] + correction(planes, i, c, 1, c, lowering);
+            planes[1][i] = planes[c][i] + correction(planes, i, c, 1, c, lowering, reciprocal);
         }
     }
     for row in top + 2..bottom - 2 {
@@ -432,8 +466,8 @@ fn refine(planes: &mut [Vec<f32>; 6], bounds: [usize; 4], filters: u32) {
             let i = row * STRIDE + col;
             let c = color(filters, row, col + 1);
             for c in [c, 2 - c] {
-                planes[c][i] = planes[1][i]
-                    - correction(planes, i, 1, c, c, refine_lowering(lane, count, false));
+                let lowering = refine_lowering(lane, count, false);
+                planes[c][i] = planes[1][i] - correction(planes, i, 1, c, c, lowering, reciprocal);
             }
         }
     }
@@ -443,8 +477,9 @@ fn refine(planes: &mut [Vec<f32>; 6], bounds: [usize; 4], filters: u32) {
         for (lane, col) in (start..right - 2).step_by(2).enumerate() {
             let i = row * STRIDE + col;
             let c = color(filters, row, col);
-            planes[2 - c][i] = planes[1][i]
-                - correction(planes, i, c, 1, 2 - c, refine_lowering(lane, count, false));
+            let lowering = refine_lowering(lane, count, false);
+            planes[2 - c][i] =
+                planes[1][i] - correction(planes, i, c, 1, 2 - c, lowering, reciprocal);
         }
     }
 }
@@ -469,6 +504,9 @@ pub(crate) fn demosaic(
     let tile_cols = 1 + width.saturating_sub(2 * OVERLAP + 1) / STEP;
     let medians = if mode < 2 { mode } else { 3 };
     let refinements = (mode - 2).max(0);
+    let kernel = (refinements > 0)
+        .then(crate::simd::Kernel::detect)
+        .flatten();
     let mut planes = std::array::from_fn(|_| vec![0.0; PLANE]);
 
     for tile_row in 0..tile_rows {
@@ -515,7 +553,13 @@ pub(crate) fn demosaic(
                 }
             }
             for _ in 0..refinements {
-                refine(&mut planes, bounds, filters);
+                if let Some(kernel) = kernel {
+                    refine(&mut planes, bounds, filters, |value| {
+                        kernel.reciprocal(value)
+                    });
+                } else {
+                    refine(&mut planes, bounds, filters, refine_reciprocal);
+                }
             }
             let trim = |edge| if edge { BORDER } else { OVERLAP };
             for row in BORDER + trim(first_row)..rows - BORDER - trim(last_row) {
@@ -533,13 +577,13 @@ pub(crate) fn demosaic(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{method, process, Ctx, Data, ImgFacts, Roi};
 
     // Grouped by input case, then CFA phase, then refinement 0 through 4.
     const DIGESTS: &str = include_str!("../tests/lmmse-shipped-digests.txt");
-    const CASES: [(usize, usize, f32, i32, i32); 13] = [
+    pub(crate) const CASES: [(usize, usize, f32, i32, i32); 13] = [
         (33, 35, 1.0, -42, 128),
         (119, 95, 0.75, -42, 128),
         (289, 257, 1.25, -42, 128),
@@ -554,9 +598,9 @@ mod tests {
         (39, 42, 1.0, -42, 128),
         (40, 42, 1.0, -42, 128),
     ];
-    const PHASES: [u32; 4] = [0x94949494, 0x61616161, 0x49494949, 0x16161616];
+    pub(crate) const PHASES: [u32; 4] = [0x94949494, 0x61616161, 0x49494949, 0x16161616];
 
-    fn compare(name: &str, values: &[f32], digest: &str) {
+    pub(crate) fn compare(name: &str, values: &[f32], digest: &str) {
         if let Some(root) = std::env::var_os("LX_BAYER_ORACLE_BITS") {
             let path = std::path::Path::new(&root)
                 .join("advanced")
