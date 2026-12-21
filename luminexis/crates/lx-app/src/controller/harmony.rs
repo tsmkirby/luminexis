@@ -190,7 +190,7 @@ impl Controller {
         }
         let state = inner.state.clone();
         let pixels = inner.shell.live_pixels.clone();
-        let verify_baseline = inner.last_frame_info.path == crate::worker::RenderPath::Gpu
+        let verify_baseline = inner.last_frame_info.gpu
             && inner.last_frame_info.readback_bytes == 0;
         let harmony = &mut inner.shell.harmony;
         harmony.eligible = current;

@@ -137,7 +137,9 @@ fn main() {
         let (w, h, lab) = input(&root.join(format!("{name}.tif")));
         let out_dir = dir.join(name);
         std::fs::create_dir_all(&out_dir).unwrap();
-        let mut variants = vec![("baseline", Sharpening::default(), Output::Image)];
+        // Keep the comparison unsharpened after the 2026-12-21 owner decision (P6-16).
+        let baseline = Sharpening { amount: 0.0, ..Sharpening::default() };
+        let mut variants = vec![("baseline", baseline, Output::Image)];
         let balanced = Sharpening {
             amount: 45.0,
             radius: 1.0,

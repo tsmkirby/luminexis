@@ -2014,8 +2014,8 @@ mod tests {
     #[test]
     fn the_runtime_is_looked_for_in_the_folder_chosen_since() {
         let _ = status();
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp/runtime-chosen");
+        let dir = crate::testing::target_dir()
+            .join("tmp/runtime-chosen");
         let choice = crate::store::choose_user_folder_for_test(Some(dir));
         let now = crate::store::user_folder_generation();
         let _ = status();

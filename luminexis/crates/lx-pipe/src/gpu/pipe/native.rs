@@ -40,6 +40,7 @@ pub struct BayerPreview {
 
 pub(super) struct NativeInput {
     pub(super) mosaic: wgpu::Buffer,
+    pub(super) resident_mosaic: bool,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) filters: u32,
@@ -287,6 +288,7 @@ impl GpuPipe {
         self.clear_native();
         self.native = Some(NativeInput {
             mosaic,
+            resident_mosaic: false,
             width,
             height,
             filters,
@@ -562,8 +564,10 @@ impl GpuPipe {
         self.native_history_uses_sigmoid = true;
         self.native_exposure_layers = None;
         if let Some(input) = self.native.take() {
-            let size = input.mosaic.size();
-            self.pool.recycle(input.mosaic, size, IMAGE);
+            if !input.resident_mosaic {
+                let size = input.mosaic.size();
+                self.pool.recycle(input.mosaic, size, IMAGE);
+            }
             if let Some(ai) = input.ai_denoised {
                 let size = ai.size();
                 self.pool.recycle(ai, size, IMAGE);

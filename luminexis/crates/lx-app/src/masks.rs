@@ -2,6 +2,7 @@
 
 use lx_blend::{BlendMode, MaskCombine, MaskPlane, Roi, drawn, refinement, scene};
 use lx_core::ImageF32;
+use lx_pipe::{defringe, masks::{MaskGeometry, MaskRender, MaskStage}};
 use lx_mask::{Mode, Sample, Shape, WeightContext};
 use lx_semantic::masks::{AiKind, Component, DepthRange, Layer, Raster, Source};
 use std::collections::HashMap;
@@ -23,6 +24,60 @@ pub(crate) fn active(layers: &[Layer]) -> bool {
             && (layer.adjustments.exposure != 0.0 || layer.adjustments.sharpening != 0.0)
             && !layer.components.is_empty()
     })
+}
+
+fn fringe_layer(layer: &Layer) -> bool {
+    cfg!(feature = "local-defringe")
+        && layer.enabled
+        && layer.opacity > 0.0
+        && !layer.components.is_empty()
+        && layer.adjustments.defringe != 0.0
+}
+
+pub(crate) fn has_defringe(state: &lx_semantic::SemanticState) -> bool {
+    state.defringe().active() || state.mask_layers.iter().any(fringe_layer)
+}
+
+/// Register every combined layer raster at the packed working checkpoint.
+/// Each defringe instance consumes its own plane in catalogue layer order.
+pub(crate) fn apply_defringe(
+    source: &ImageF32,
+    state: &lx_semantic::SemanticState,
+    scale: f32,
+    cache: &mut CoverageCache,
+) -> Result<ImageF32, String> {
+    let window = |[amount, center, width]: [f32; 3]| {
+        defringe::HueWindow { amount: amount / 100.0, center, width }
+    };
+    let [purple, green] = state.defringe().windows().map(window);
+    let options = defringe::DefringeOptions { purple, green, ..Default::default() }
+        .at_pixels_per_site(scale.max(0.1));
+    let mut result = source.clone();
+    defringe::process(&mut result, &options);
+    let layers = &state.mask_layers;
+    let instances: Vec<_> = layers.iter().filter(|layer| fringe_layer(layer)).collect();
+    if instances.is_empty() {
+        return Ok(result);
+    }
+    cache.resize_to(layers);
+    let mut coverage = Coverage::new(source);
+    coverage.combined = std::mem::take(&mut cache.combined);
+    let roi = coverage.roi;
+    let stages: Vec<_> = (0..instances.len() as u64 * 2).map(|instance| MaskStage {
+        instance, active: true, writes_raster: instance % 2 == 0,
+        input: roi, output: roi, geometry: MaskGeometry::None,
+    }).collect();
+    let mut masks = MaskRender::new(&stages).map_err(error)?;
+    for (index, layer) in instances.into_iter().enumerate() {
+        let producer = index as u64 * 2;
+        masks.publish(producer, 0, roi, coverage.layer(layers, layer.id)?).map_err(error)?;
+        let mask = masks.raster(producer, 0, producer + 1).map_err(error)?
+            .ok_or("Missing combined defringe mask")?;
+        defringe::masked_instance(&mut result, source, &options, layer.adjustments.defringe, mask.plane())
+            .map_err(error)?;
+    }
+    cache.combined = coverage.combined;
+    Ok(result)
 }
 
 pub(crate) fn apply(source: &ImageF32, layers: &[Layer]) -> Result<ImageF32, String> {

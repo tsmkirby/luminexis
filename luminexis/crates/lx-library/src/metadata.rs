@@ -1,5 +1,6 @@
 use super::*;
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
     collections::HashMap,
@@ -67,11 +68,11 @@ impl Exiv2 {
     fn run(&self, args: &[&str], path: &Path) -> Result<Output> {
         let path = fs::canonicalize(path)?;
         // Exiv2 accepts URLs; canonical local paths prevent URL interpretation.
-        Ok(Command::new(&self.executable)
-            .args(args)
-            .arg(path)
-            .creation_flags(0x08000000)
-            .output()?)
+        let mut command = Command::new(&self.executable);
+        command.args(args).arg(path);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        Ok(command.output()?)
     }
     pub fn embedded_preview(&self, path: &Path) -> Result<Option<image::DynamicImage>> {
         self.preview_in(path, 1024, &std::env::temp_dir())
@@ -123,7 +124,11 @@ impl Exiv2 {
         let copy = scratch
             .path()
             .join(path.file_name().ok_or("Missing filename")?);
-        fs::copy(path, &copy)?;
+        {
+            let mut source = fs::File::open(path)?;
+            let mut staged = fs::File::create_new(&copy)?;
+            io::copy(&mut source, &mut staged)?;
+        }
         for (n, _, _) in numbers {
             let out = self.run(&[&format!("-ep{n}"), "-f"], &copy)?;
             if out.status.success() {

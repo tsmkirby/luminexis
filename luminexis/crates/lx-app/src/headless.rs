@@ -59,7 +59,7 @@ impl Headless {
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         worker.prepare_grade();
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         window.set_size(PhysicalSize::new(width, height));
@@ -188,7 +188,7 @@ impl GpuHeadless {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
         use slint::wgpu_30::wgpu;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         let (instance, core) = crate::library_viewport::offscreen_core()?;
         let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
             .map_err(|e| e.to_string())?;
@@ -816,6 +816,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut full_px = (0, 0);
     let mut gpu_drag = Vec::new();
     let mut bridge_drag = Vec::new();
+    let mut native_drag = Vec::new();
     let mut memory = first;
     for i in 0..20 {
         let ev = base + (i as f64 - 10.0) * 0.2 + 0.07;
@@ -827,9 +828,13 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         let visible_ms = t0.elapsed().as_secs_f64() * 1e3;
         a.push(visible_ms);
         let info = h.ctrl.last_frame_info();
-        let samples = match info.path {
-            RenderPath::Gpu => &mut gpu_drag,
-            RenderPath::Bridge | RenderPath::NativeCpu => &mut bridge_drag,
+        let samples = if info.gpu {
+            &mut gpu_drag
+        } else {
+            match info.path {
+                RenderPath::Bridge => &mut bridge_drag,
+                RenderPath::Native => &mut native_drag,
+            }
         };
         samples.push(visible_ms);
         if info.gpu_peak_bytes >= memory.gpu_peak_bytes {
@@ -875,12 +880,13 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
     }
-    let row = |path: RenderPath, times: &[f64]| {
+    let row = |label: &str, times: &[f64]| {
         let timings = if times.is_empty() { "unavailable".into() } else { stats(times) };
-        format!("{}\t{}x{}\t{}\t{timings}", path.label(), int_px.0, int_px.1, times.len())
+        format!("{}\t{}x{}\t{}\t{timings}", label, int_px.0, int_px.1, times.len())
     };
     Ok(format!(
         "path\tfit\tn\tslider input -> visible
+{}
 {}
 {}
 first_frame path={} fit={}x{} input_to_visible_ms={first_visible:.1} engine_init_ms={init_ms:.1} load_and_render_ms={load_ms:.1} render_ms={render_ms:.1} prefix_taps={} prefix_uploads={}
@@ -893,7 +899,7 @@ slider input -> first visible frame (live drag frame {}x{}, full-window software
          compare open -> first tile (n=5): {}
          compare open -> all four tiles (n=5): {}
          {}",
-        row(RenderPath::Gpu, &gpu_drag), row(RenderPath::Bridge, &bridge_drag),
+        row("gpu", &gpu_drag), row("bridge", &bridge_drag), row("native", &native_drag),
         first.path.label(), first_px.0, first_px.1, first.prefix_taps, first.prefix_uploads,
         memory.gpu_resident_bytes, memory.gpu_peak_bytes, memory.readback_bytes,
         int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),

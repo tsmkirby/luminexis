@@ -32,7 +32,7 @@ impl Control {
     }
 
     pub fn default_value(self) -> f32 {
-        lx_core::PENDING_REVIEW_SHARPENING_DEFAULTS[self as usize]
+        lx_core::SHARPENING_DEFAULTS[self as usize]
     }
 }
 
@@ -48,7 +48,7 @@ pub struct Values {
 
 impl Default for Values {
     fn default() -> Self {
-        let [amount, radius, detail, masking] = lx_core::PENDING_REVIEW_SHARPENING_DEFAULTS;
+        let [amount, radius, detail, masking] = lx_core::SHARPENING_DEFAULTS;
         Self {
             amount,
             radius,

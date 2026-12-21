@@ -1,6 +1,6 @@
 //! Fit preview routing. The bridge remains authoritative for the split and geometry.
 
-use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, render_at_fit, sharpen};
+use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, native, render_at_fit, sharpen};
 use super::mask_fit::{BrushOverlay, MaskFit};
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
@@ -30,8 +30,32 @@ pub struct PhotoFrame {
 }
 
 impl PhotoFrame {
+    pub(crate) fn defringe_sample(&self, x: f32, y: f32) -> Option<f32> {
+        let image = self.mask_guide.as_ref();
+        lx_pipe::defringe::sample_hue(
+            [self.w, self.h],
+            [(x * self.w as f32).round() as u32, (y * self.h as f32).round() as u32],
+            lx_pipe::defringe::DEFAULT_RADIUS,
+            |x, y| {
+                if let Some(image) = image {
+                    let pixel = crate::photo::pixel(image, (x, y));
+                    [pixel[0], pixel[1], pixel[2]]
+                } else {
+                    self.rgb((x, y))
+                }
+            },
+        )
+    }
+
     pub(super) fn grade_input(&self, grade: lx_grade::GradeV1) -> Option<Arc<ImageF32>> {
-        if let Some((source, mapper, _)) = &self.source {
+        if let Some((source, mapper, applied_grade)) = &self.source {
+            if let Some((edit, scale)) = self.sharpening {
+                return Some(if applied_grade.is_identity() {
+                    self.linear()
+                } else {
+                    Arc::new(edit.develop(source, scale, Default::default()))
+                });
+            }
             let Some((exposure, sigmoid)) = mapper else { return Some(source.clone()); };
             let mut exposed = vec![0.0; source.data.len()];
             let mut data = vec![0.0; source.data.len()];
@@ -45,6 +69,14 @@ impl PhotoFrame {
 
     pub(super) fn bridge(image: ImageF32) -> Self {
         Self::bridge_shared(Arc::new(image))
+    }
+
+    pub(super) fn native(image: ImageF32, mask_guide: Option<Arc<ImageF32>>) -> Self {
+        Self::native_shared(Arc::new(image), mask_guide)
+    }
+
+    pub(super) fn native_shared(image: Arc<ImageF32>, mask_guide: Option<Arc<ImageF32>>) -> Self {
+        Self { mask_guide, ..Self::bridge_shared(image) }
     }
 
     pub(super) fn bridge_shared(image: Arc<ImageF32>) -> Self {
@@ -193,9 +225,10 @@ pub(super) struct Hybrid {
     fit_source: Option<(MappedKey, Arc<ImageF32>)>,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     mask_coverage: crate::masks::CoverageCache,
+    defringe_coverage: crate::masks::CoverageCache,
     mask_gpu: Option<MaskFit>,
     native_mask_path: std::path::PathBuf,
-    native_mask_source: Option<Result<lx_pipe::raw_input::RawSource, String>>,
+    native_doc: Option<Result<native::Document, String>>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full_pipe: Option<GpuPipe>,
@@ -238,9 +271,10 @@ impl Hybrid {
             fit_source: None,
             mask_base: None,
             mask_coverage: Default::default(),
+            defringe_coverage: Default::default(),
             mask_gpu: None,
             native_mask_path: Default::default(),
-            native_mask_source: None,
+            native_doc: None,
             mapped: None,
             sharpen_full: None,
             sharpen_full_pipe: None,
@@ -264,9 +298,10 @@ impl Hybrid {
         self.fit_source = None;
         self.mask_base = None;
         self.mask_coverage = Default::default();
+        self.defringe_coverage = Default::default();
         self.mask_gpu = None;
         self.native_mask_path.clear();
-        self.native_mask_source = None;
+        self.native_doc = None;
         self.mapped = None;
         self.sharpen_full = None;
         self.sharpen_full_pipe = None;
@@ -277,16 +312,10 @@ impl Hybrid {
         self.uploads = 0;
     }
 
-    pub(super) fn render_native_masks(
-        &mut self,
-        state: &SemanticState,
-        fit: Option<[u32; 2]>,
-    ) -> Result<ImageF32, String> {
-        let source = self.native_mask_source
-            .get_or_insert_with(|| super::open_native_masks(&self.native_mask_path))
-            .as_ref().map_err(Clone::clone)?;
-        let history = super::native_mask_history(source, state)?;
-        super::render_native_masks_with(source, &history, state, fit)
+    pub(super) fn native_document(&mut self) -> Result<&mut native::Document, String> {
+        self.native_doc
+            .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
+            .as_mut().map_err(|error| error.clone())
     }
 
     pub(super) fn render_canvas(
@@ -298,7 +327,7 @@ impl Hybrid {
         // The identity bridge frame is the exact input for a subsequent
         // mapped grade. Retain only the canvas, never a speculative trial.
         if let Ok(frame) = &result {
-            if self.enabled && frame.info.path != RenderPath::NativeCpu && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
+            if self.enabled && frame.info.path == RenderPath::Bridge && !sharpen::Edit::new(state).active() && state.live_grade().is_identity() && frame.photo.source.is_none() && frame.photo.mask_guide.is_none() {
                 self.fit_source = Some((MappedKey::new(state, fit), frame.photo.linear()));
             }
         }
@@ -315,27 +344,23 @@ impl Hybrid {
         lut: &EncodeLut,
         fit: FitBounds,
     ) -> Result<Frame, String> {
+        if crate::masks::native::needed(&state.mask_layers) {
+            return self.native_document()?.frame(state, q, lut, fit);
+        }
         if let Some(error) = &self.gpu_fault {
             return Err(error.clone());
         }
         let start = Instant::now();
-        if crate::masks::native::needed(&state.mask_layers) {
-            let image = self.render_native_masks(state, Some([fit.0, fit.1]))?;
-            let encoded = encode_frame(&image, lut);
-            let px = (image.w, image.h);
-            let render_ms = start.elapsed().as_secs_f64() * 1e3;
-            return Ok(Frame {
-                rev: q.rev, full: q.full, px, pixels: encoded.pixels, texture: None,
-                render_ms, hash: encoded.hash, photo: Arc::new(PhotoFrame::bridge(image)),
-                info: FrameInfo { render_ms, ..self.info(RenderPath::NativeCpu, 0) },
-            });
-        }
         let mask_core = (self.enabled && self.present_texture && !state.mask_layers.is_empty())
             .then(crate::library_viewport::engine_core)
             .flatten();
-        if crate::masks::active(&state.mask_layers) || (mask_core.is_some() && crate::masks::has_brush(&state.mask_layers)) {
+        let defringe = crate::masks::has_defringe(state);
+        if defringe || crate::masks::active(&state.mask_layers) || (mask_core.is_some() && crate::masks::has_brush(&state.mask_layers)) {
             let mut global = state.clone();
             global.mask_layers.clear();
+            for id in lx_semantic::defringe::Control::ALL {
+                global.set_defringe(id, lx_semantic::defringe::Values::default().get(id));
+            }
             let guide = match self.mask_base.as_ref() {
                 Some((size, previous, frame)) if *size == fit
                     && crate::controller::same_edit(previous, &global)
@@ -344,32 +369,17 @@ impl Hybrid {
                     let base = self.render(engine, id, &global, q, lut, fit)?.photo.linear();
                     self.mask_base = Some((fit, global, base.clone()));
                     self.mask_coverage = Default::default();
+                    self.defringe_coverage = Default::default();
                     base
                 }
             };
-            if let Some(core) = mask_core.filter(|core| MaskFit::supports(core, &guide, &state.mask_layers)) {
-                let gpu = self.mask_gpu.get_or_insert_with(|| MaskFit::new(core, lut.codes()));
-                let rendered = gpu.render(guide.clone(), &state.mask_layers)?;
-                crate::library_viewport::check_shared_device()?;
-                let photo = PhotoFrame {
-                    w: guide.w, h: guide.h, linear: OnceLock::new(), source: None, sharpening: None,
-                    mask_guide: Some(guide), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
-                };
-                let render_ms = start.elapsed().as_secs_f64() * 1e3;
-                return Ok(Frame {
-                    rev: q.rev, full: q.full, px: (photo.w, photo.h),
-                    pixels: SharedPixelBuffer::new(0, 0), texture: Some(rendered.texture),
-                    render_ms, hash: 0, photo: Arc::new(photo),
-                    info: FrameInfo {
-                        render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
-                        mask_layers_rendered: rendered.rerendered, ..self.info(RenderPath::Gpu, 0)
-                    },
-                });
+            if let Some(core) = mask_core.filter(|core| !defringe && MaskFit::supports(core, &guide, &state.mask_layers)) {
+                return self.render_mask_texture(core, guide, state, q, lut, start);
             }
             if self.present_texture {
                 self.mask_gpu = None;
             }
-            let scale = if state.mask_layers.iter().any(|layer| layer.enabled && layer.adjustments.sharpening != 0.0) {
+            let scale = if defringe || state.mask_layers.iter().any(|layer| layer.enabled && layer.adjustments.sharpening != 0.0) {
                 let (w, h) = match self.full_extent {
                     Some(extent) => extent,
                     None => {
@@ -380,7 +390,17 @@ impl Hybrid {
                 (guide.w.max(guide.h) as f32 / w.max(h) as f32).min(1.0)
             } else { 1.0 };
             let composite_start = Instant::now();
-            let image = crate::masks::apply_cached(&guide, &state.mask_layers, scale, &mut self.mask_coverage)?;
+            let image = if defringe {
+                let corrected = crate::masks::apply_defringe(&guide, state, scale, &mut self.defringe_coverage)?;
+                if crate::masks::active(&state.mask_layers) {
+                    // Range and refine masks may depend on the corrected input.
+                    crate::masks::apply_cached(&corrected, &state.mask_layers, scale, &mut Default::default())?
+                } else {
+                    corrected
+                }
+            } else {
+                crate::masks::apply_cached(&guide, &state.mask_layers, scale, &mut self.mask_coverage)?
+            };
             let encode_start = Instant::now();
             let encoded = encode_frame(&image, lut);
             if std::env::var_os("LX_MASK_TIMING").is_some() {
@@ -526,6 +546,44 @@ impl Hybrid {
         })
     }
 
+    pub(super) fn native_mask_frame(
+        &mut self, guide: Arc<ImageF32>, state: &SemanticState, q: RenderReq,
+        lut: &EncodeLut, start: Instant,
+    ) -> Result<Option<Frame>, String> {
+        let core = (self.enabled && crate::library_viewport::has_shared_device())
+            .then(crate::library_viewport::engine_core).flatten();
+        if let Some(core) = core.filter(|core| MaskFit::supports(core, &guide, &state.mask_layers)) {
+            let mut frame = self.render_mask_texture(core, guide, state, q, lut, start)?;
+            frame.info.path = RenderPath::Native;
+            return Ok(Some(frame));
+        }
+        self.mask_gpu = None;
+        Ok(None)
+    }
+
+    fn render_mask_texture(
+        &mut self, core: lx_pipe::gpu::Core, guide: Arc<ImageF32>, state: &SemanticState, q: RenderReq,
+        lut: &EncodeLut, start: Instant,
+    ) -> Result<Frame, String> {
+        let gpu = self.mask_gpu.get_or_insert_with(|| MaskFit::new(core, lut.codes()));
+        let rendered = gpu.render(guide.clone(), &state.mask_layers)?;
+        crate::library_viewport::check_shared_device()?;
+        let photo = PhotoFrame {
+            w: guide.w, h: guide.h, linear: OnceLock::new(), source: None, sharpening: None,
+            mask_guide: Some(guide), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
+        };
+        let render_ms = start.elapsed().as_secs_f64() * 1e3;
+        Ok(Frame {
+            rev: q.rev, full: q.full, px: (photo.w, photo.h),
+            pixels: SharedPixelBuffer::new(0, 0), texture: Some(rendered.texture),
+            render_ms, hash: 0, photo: Arc::new(photo),
+            info: FrameInfo {
+                render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
+                mask_layers_rendered: rendered.rerendered, gpu: true, ..self.info(RenderPath::Bridge, 0)
+            },
+        })
+    }
+
     fn render_mapped(&mut self, q: RenderReq, source: Arc<ImageF32>, grade: lx_grade::GradeV1, start: Instant) -> Result<Frame, String> {
         self.pipe.as_mut().unwrap().set_grade(grade);
         let mut frame = match self.finish_gpu_frame(q, Arc::new(PhotoFrame::mapped(source, grade)), None) {
@@ -562,8 +620,6 @@ impl Hybrid {
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState,
         q: RenderReq, lut: &EncodeLut, fit: FitBounds, start: Instant,
     ) -> Result<Frame, String> {
-        let edit = sharpen::Edit::new(state);
-        let grade = edit.grade(state);
         let (w, h) = match self.full_extent {
             Some(extent) => extent,
             None => {
@@ -571,12 +627,34 @@ impl Hybrid {
                 (full.w, full.h)
             }
         };
+        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), || render_at_fit(engine, id, fit))
+    }
+
+    pub(super) fn native_sharpened_fit(
+        &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+        extent: (u32, u32), present_texture: bool, input: impl FnOnce() -> Result<ImageF32, String>,
+    ) -> Result<Frame, String> {
+        self.present_texture = present_texture && crate::library_viewport::has_shared_device();
+        let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, input);
+        self.present_texture = false;
+        if let Ok(frame) = &mut result {
+            frame.info.path = RenderPath::Native;
+        }
+        result
+    }
+
+    fn render_sharpened_fit_from(
+        &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+        start: Instant, (w, h): (u32, u32), input: impl FnOnce() -> Result<ImageF32, String>,
+    ) -> Result<Frame, String> {
+        let edit = sharpen::Edit::new(state);
+        let grade = edit.grade(state);
         let key = MappedKey::new(state, fit);
         let cached = self.mapped.as_ref().filter(|(k, _)| *k == key);
         let uploaded = cached.is_some();
         let source = match cached.or_else(|| self.fit_source.as_ref().filter(|(k, _)| *k == key)) {
             Some((_, source)) => source.clone(),
-            None => Arc::new(render_at_fit(engine, id, fit)?),
+            None => Arc::new(input()?),
         };
         let scale = (source.w.max(source.h) as f32 / w.max(h) as f32).min(1.0);
         let mut frame = if self.ensure_pipe()? {
@@ -594,10 +672,12 @@ impl Hybrid {
         } else {
             let image = edit.develop(&source, scale, grade);
             let encoded = encode_frame(&image, lut);
+            let photo = PhotoFrame::sharpened(source, grade, edit, scale);
+            let _ = photo.linear.set(Arc::new(image));
             Frame {
-                rev: q.rev, full: q.full, px: (image.w, image.h), pixels: encoded.pixels,
+                rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
                 texture: None, render_ms: 0.0, hash: encoded.hash,
-                photo: Arc::new(PhotoFrame::bridge(image)),
+                photo: Arc::new(photo),
                 info: self.info(RenderPath::Bridge, 0),
             }
         };
@@ -610,6 +690,27 @@ impl Hybrid {
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState, core: lx_pipe::gpu::Core,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let source = self.full_source(engine, id, state)?;
+        self.render_sharpened_full_from(source, state, core)
+    }
+
+    pub(super) fn native_sharpened_full(
+        &mut self, state: &SemanticState, core: lx_pipe::gpu::Core,
+        input: impl FnOnce() -> Result<ImageF32, String>,
+    ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
+        let key = MappedKey::new(state, (0, 0));
+        let source = if let Some((_, source)) = self.sharpen_full.as_ref().filter(|(previous, _)| *previous == key) {
+            source.clone()
+        } else {
+            let image = Arc::new(input()?);
+            self.retain_full_source(state, image.clone());
+            image
+        };
+        self.render_sharpened_full_from(source, state, core)
+    }
+
+    fn render_sharpened_full_from(
+        &mut self, source: Arc<ImageF32>, state: &SemanticState, core: lx_pipe::gpu::Core,
+    ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let edit = sharpen::Edit::new(state);
         let grade = edit.grade(state);
         if self.sharpen_full_pipe.is_none() {
@@ -788,7 +889,7 @@ impl Hybrid {
             texture_submit_ms,
             readback_ms,
             hash_ms,
-            ..self.info(RenderPath::Gpu, pixels.as_bytes().len() as u64)
+            gpu: true, ..self.info(RenderPath::Bridge, pixels.as_bytes().len() as u64)
         };
         Ok(Frame {
             rev: q.rev,

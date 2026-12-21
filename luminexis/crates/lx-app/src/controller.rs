@@ -17,6 +17,7 @@ mod photo_controls;
 mod rendering;
 mod settings;
 mod sharpening;
+mod defringe;
 mod v2;
 
 use crate::edit::History;
@@ -80,6 +81,7 @@ pub struct Controller {
     mixer_rows: Rc<VecModel<RowData>>,
     mixer_auto: mixer_auto::Panel,
     sharpening_rows: Rc<VecModel<RowData>>,
+    defringe_rows: Rc<VecModel<RowData>>,
     sharpening_preview: Cell<Option<lx_semantic::sharpening::Control>>,
     grade_handles: Rc<VecModel<GradeHandle>>,
     band_dots: Rc<VecModel<BandDot>>,
@@ -117,6 +119,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_mixer(b)
         && a.same_grading(b)
         && a.sharpening() == b.sharpening()
+        && a.defringe() == b.defringe()
         && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
@@ -288,6 +291,7 @@ impl Controller {
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
             sharpening_rows: Rc::new(VecModel::default()),
+            defringe_rows: Rc::new(VecModel::default()),
             sharpening_preview: Cell::new(None),
             touch_sample_path: touch_sample_path.clone(),
             library: RefCell::new(None),
@@ -395,6 +399,7 @@ impl Controller {
 
     fn wire(self: &Rc<Self>, ui: &MainWindow) {
         self.wire_sharpening(ui);
+        self.wire_defringe(ui);
         let c = self.clone();
         ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
         let c = self.clone();
@@ -447,6 +452,7 @@ impl Controller {
         self.update_fit();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
+            ui.set_defringe_picking(false);
             ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
             ui.set_has_image(false);
@@ -734,7 +740,7 @@ impl Controller {
                 }
                 Command::ResetAll => {
                     self.edit(|s| s.reset_all());
-                    CmdOutcome::Applied("All Basic controls reset".into())
+                    CmdOutcome::Applied("Basic and Detail controls reset".into())
                 }
                 Command::Search(t) => match best_match(&t) {
                     Some(i) => {
@@ -843,7 +849,7 @@ impl Controller {
             Command::Preset(p) => format!("Set White Balance to {}", p.label()),
             Command::Reset(c) => format!("Reset {}", spec(c).label),
             Command::ResetWb => "Reset White Balance".into(),
-            Command::ResetAll if !text.trim().is_empty() => "Reset all Basic controls".into(),
+            Command::ResetAll if !text.trim().is_empty() => "Reset Basic and Detail controls".into(),
             Command::Search(t) if !t.trim().is_empty() => match best_match(&t) {
                 Some(PRESET_ROW) => "Open White Balance".into(),
                 Some(i) => format!("Focus {}", spec(ALL[i]).label),
@@ -939,6 +945,7 @@ impl Controller {
     fn show_all(&self) {
         self.show_masks();
         let sharpening_changed = self.show_sharpening();
+        let defringe_changed = self.show_defringe();
         if let Some(ui) = self.ui.upgrade() {
             let inner = self.inner.borrow();
             ui.set_edit_can_undo(inner.history.as_ref().is_some_and(History::can_undo));
@@ -976,7 +983,7 @@ impl Controller {
             ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
-            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed);
+            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed);
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
