@@ -16,7 +16,18 @@ GreyCard's explicit purple/green windows and global mean-relative deviation can 
 
 darktable's local vs static threshold modes offer a useful speed/sensitivity choice and the mask can isolate an edge. Its legacy status makes it a weaker base for new work; it may leave broad fringing or damage real saturated edges when threshold/radius are too aggressive. Neither algorithm is a substitute for geometrical lateral CA correction, which realigns channels rather than replacing chroma.
 
-No matched crops were produced; edge damage and false positives remain to be judged on purple stage lighting, green foliage against sky, and fine red/blue lettering.
+The available 100% crop is not a representative fringe target; edge damage and false positives remain to be judged on purple stage lighting, green foliage against sky, and fine red/blue lettering.
+
+## Headless render evidence (P5-28 continuation)
+
+On 2026-12-21, the CC0 Nikon D750 corpus fixture `bench/work/corpus/d750.nef` was rendered with darktable 5.6.2 and GreyCard. SHA-256 before and after all renders: `f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665` (unchanged). A stock darktable export was inspected; its embedded XMP held camera metadata but no darktable history. The XMP in `bench/work/overlap/xmp/d750-defringe.xmp` uses the schema from an existing darktable sidecar fixture and contains one enabled `defringe` history record (radius 4, threshold 20, global-average mode). GreyCard used `develop --preview --defringe --defringe-radius 2 --defringe-threshold 13`. darktable used `--core --configdir ... --disable-opencl`; GreyCard used its headless CLI preview path.
+
+| Render | Elapsed wall time | Output dimensions |
+|---|---:|---:|
+| darktable CPU (`dt-defringe-valid.tif`) | 3.905 s | 6032×4032 |
+| GreyCard preview (`gc-defringe.png`) | 3.194 s | 6016×4016 |
+
+Side-by-side: [defringe full-frame comparison](../../../bench/work/overlap/defringe-side-by-side.jpg); [defringe 100% center crops](../../../bench/work/overlap/defringe-100pct-crops.jpg). The fixture depicts small metallic components, not a high-contrast purple/green fringe case, so the crop does not test the feature's defining failure modes. The controls and pipelines are not equivalent; timing is a single CLI wall-time sample, not a parity or throughput gate. Confidence remains **medium-low**.
 
 ## Speed and GPU-friendliness
 

@@ -10,7 +10,7 @@ This report compares the implementations for decision preparation only. It does 
 | Crop and perspective | blended: darktable geometry engine; GreyCard normalized model and direct handles | Medium-high | Retains darktable parity while taking GreyCard's reusable fractional geometry and guide UX | GreyCard geometry as sole engine if export/preview stability and parity tradeoff are owner-approved |
 | Heal and clone | GreyCard stroke/patch model and UX; defer darktable wavelet decomposition to advanced/compatibility work | Medium | Reversible per-repair data fits local layers and touch editing | Exact darktable retouch first if imported history fidelity is the priority |
 
-No head-to-head image crops or timed runs were produced. Each report identifies representative failure cases and the controlled comparisons needed to raise confidence.
+Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wall-time sample per engine are now recorded for dehaze and defringe. The available D750 fixture depicts small metallic components rather than the landscape or fringe cases needed for a quality verdict, and the controls/output pipelines are not equivalent. The other three features remain without comparative renders. Confidence levels are unchanged; see the feature reports for evidence and limits.
 
 ## Decision boundary
 
