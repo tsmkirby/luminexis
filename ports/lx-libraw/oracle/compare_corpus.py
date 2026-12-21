@@ -216,7 +216,12 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 projection = archive.readline().decode("ascii").strip()
                 pixel_record = archive.readline().decode("ascii").strip()
             status = {"sensor": projection, "pixels": pixel_record}
-            if not projection.startswith("Sensor ") or not pixel_record.startswith("pixels."):
+            if projection == "Sensor open status -2" and not pixel_record:
+                if photo.name not in args.expect_sensor_open_unsupported:
+                    differences.append("unexpected unsupported sensor input")
+            elif photo.name in args.expect_sensor_open_unsupported:
+                differences.append("expected unsupported sensor input")
+            elif not projection.startswith("Sensor ") or not pixel_record.startswith("pixels."):
                 differences.append("unexpected sensor projection")
         else:
             with (folder / "raw-1.lxlibraw").open("rb") as archive:
@@ -254,6 +259,8 @@ def main():
     parser.add_argument("--shot-select", type=int, default=0)
     parser.add_argument("--expect-shot-rejections", type=int, default=0,
                         help="require this exact number of -3 unpack results in crx-mosaic mode")
+    parser.add_argument("--expect-sensor-open-unsupported", action="append", default=[],
+                        help="sensor filename that must return -2 at open, repeatable")
     parser.add_argument("--keep-dumps", action="store_true")
     args = parser.parse_args()
     args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
@@ -281,6 +288,11 @@ def main():
         cases = [case for case in cases if case[1].suffix.lower() == args.extension]
     if not cases:
         parser.error("no manifest inputs")
+    if args.expect_sensor_open_unsupported and (
+        args.mode != "sensor"
+        or not set(args.expect_sensor_open_unsupported) <= {photo.name for _, photo, _ in cases}
+    ):
+        parser.error("--expect-sensor-open-unsupported requires a selected sensor filename")
     dumpers = [("raw", WORK / "raw-dump.exe"), ("raw_r", WORK / "raw_r-dump.exe")]
     if args.x3f_oracle:
         dumpers = [("raw-x3f", WORK / "raw-x3f-dump.exe")]

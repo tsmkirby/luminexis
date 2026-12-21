@@ -68,6 +68,43 @@ The TRUE entropy decoder uses a prefix table derived from the source Huffman tre
 - [x] The default-shot `sensor` projection matches both shipped archives at one and eight workers for all ten Nikon files, all three MRWs in the mixed Sony manifest, and eight synthetic Nikon layouts. The gate includes decoder name, raw dimensions, storage type and every sample. The positive gates and platform-specific speed measurements are in the [task record](../tasks/P4-91-result.md).
 - [ ] Qualify Nikon's legacy and remaining variant dispatch, and the remaining Sony formats. The sensor-only gate leaves crop, preview, public state and metadata parity to the later phases.
 
+### Sony ARW sensor decoding
+
+- `metadata/tiff.cpp:1952–2016` selects the default RAW directory using the pixel count weighted by precision. Sony JPEG previews are excluded. Lines 2066–2119 distinguish ARW2, ARW1 and unpacked RAW by the TIFF compression and byte count. Compression 32766 has no loader in the shipped archive.
+- `metadata/tiff.cpp:741–746` constructs the ARW2 curve from four breakpoints and five integer slopes. `decoders/decoders_dcraw.cpp:1358–1384` reads ARW1 differences down even and then odd rows, from the rightmost column, with a single running sum. Store only rows within the identified height. `metadata/identify.cpp:983–984` defaults that height to the expanded raw height, including the eight additional rows in the A200 raster. Lines 1386–1497 of the decoder reconstruct alternating 16-sample blocks per row and apply the curve to each doubled value.
+- `metadata/tiff.cpp:108–124,670–683,2170–2189` selects tiled lossless JPEG or YCbCr. `decoders/decoders_libraw_dcrdefs.cpp:82–125` maps each four-component SOF3 sample to a 2×2 sensor block without a curve lookup. `decoders/sonycc.cpp:67–141,203–339` reconstructs tiled 4:2:0 or 4:2:2 YCbCr, centers chroma at 16383, clamps the floating-point RGB conversion and keeps the fourth component zero. `decompressors/losslessjpeg.cpp:203–251` defines the 4:2:2 predictors.
+- The shipped `sonycc.cpp.obj` lowers green conversion to two `mulss`, then `addss` and `subss` at offsets `0x1d9b`–`0x1dc7` in the nonthreaded archive object. Keeping both chroma products in a single sum removes 152 one-unit differences on the FX2 fixture.
+- The sensor gate compares all six positive ARW rasters and the signed open rejection for compression 32766 at both worker settings. The manifest includes a Hasselblad Lunar using Sony ARW2. SR2 and SRF are absent from this manifest.
+
+### Fujifilm RAF sensor decoding
+
+- `metadata/identify.cpp:589–621` reads the big-endian RAF section offsets. `metadata/fuji.cpp:1202–1249` reads sensor dimensions, layout and the reversed absolute X-Trans pattern. Modern files use an embedded TIFF with the `0xf000` directory pointer and `0xf001`–`0xf008` RAW tags (`metadata/tiff.cpp:564–590,648`). The legacy corpus files read words directly at the RAW section offset, using the TIFF byte order from the preview EXIF directory.
+- `decoders/generic.cpp:39–86` reads the packed 12-bit values using little-endian 24- or 32-bit words. Flags 80 swap adjacent sample positions. `utils/open.cpp:814–836` checks the selected byte count for a word raster, packed 14-bit raster or compressed blocks. The packed 14-bit byte arrangement is defined in `decoders/decoders_libraw.cpp:160–200,271–296`.
+- `decoders/fuji_compressed.cpp:1183–1249` reads the 16-byte big-endian compressed header. Lines 1092–1149 read aligned block lengths, optional per-block quantizer bases and independent entropy streams. Lines 485–689 reconstruct parity samples with adaptive gradients and extend the line buffers. Lines 694–1013 give the X-Trans and Bayer decode order, and lines 321–418 scatter each six-row group using the raw CFA phase.
+
+### Panasonic RW2 and Leica RWL sensor decoding
+
+- `metadata/tiff.cpp:145–361,452–554` reads the Panasonic RAW header, including dimensions, precision, strip offsets and sizes and the RawFormat code. `utils/open.cpp:636–688` selects C6, C7 or C8 based on the RawFormat code and checks the expected byte count or stripe count.
+- `decoders/decoders_dcraw.cpp:1056–1185` rotates each 16 KiB input window and reads the earlier predictor stream backwards within 16-byte blocks. Each 14-pixel group has two parity predictors and four shift codes. The C5 branch reads the rotated window forward, unpacking nine 14-bit or ten 12-bit samples per 16-byte block.
+- `decoders/decoders_libraw.cpp:395–595` defines C6 reverse-byte block fields and parity reconstruction, and C7's unrotated packed blocks. C6 and C7 decode full 16-row groups. `decoders/pana8.cpp:105–178,199–356` validates stripes, reads each byte least significant bit first, decodes a header-defined Huffman prefix and residual, and updates four 2×2 parity predictors. The first block of each row pair seeds the next pair. Lines 361–478 define the prefix priority and optional gamma mapping. The RawSpeed manifest exercises the older predictor and C8, including both C8 precisions.
+
+### Olympus and OM System ORF sensor decoding
+
+- `metadata/tiff.cpp:2127–2168` distinguishes word, control-byte packed and predictive RAW by TIFF precision, photometric mode and byte count. `metadata/identify.cpp:2231–2304` rounds the active height up to an even number and shifts word rasters by four bits, or six when the maker note declares ten valid bits.
+- `metadata/makernotes.cpp:457–485,727–747` resolves Olympus and OM System maker-note bases and the embedded image-processing directory. `metadata/olympus.cpp:406–481,703–706` reads the valid precision and coding parameters.
+- `decoders/olympus14.cpp:120–203` reads the header, sign bit, supplemental bits, unary prefix or escape, and residual. Lines 204–305 select the residual width from the adaptive context, predict from same-parity neighbors and reconstruct each sensor word. `decoders/generic.cpp:39–86` supplies the interlaced packed and control-byte routes.
+
+### Pentax PEF sensor decoding
+
+- `metadata/tiff.cpp:2064–2168,2269–2272` routes packed 32773 TIFF and Pentax 65535 compression. `metadata/identify.cpp:1923–1951` changes the active height for the *ist DS and chooses unpacked words for the *ist D.
+- `metadata/makernotes.cpp:457–490` locates `AOC` and `PENTAX ` maker-note directories. `metadata/pentax.cpp:474` records the 0x0220 payload offset. `decoders/decoders_dcraw.cpp:806–836` expands the payload's ordered prefixes into a 12-bit lookup, reads signed differences and updates separate row and column parity predictors. The comparison includes the Samsung GX-1L PEF alias.
+
+### Canon CR2 and CRW reference coverage
+
+- `metadata/identify.cpp:543–554` recognizes CIFF and dispatches `canon_load_raw`. `decoders/decoders_dcraw.cpp:185–276` checks for the separate low-bit plane and reconstructs blocks with the Canon Huffman tables. The CHDK headerless dumps require the camera file-size table in `metadata/identify.cpp` before the packed loader can run.
+- `metadata/tiff.cpp:1669` reads the three CR2 slice values. `decoders/decoders_dcraw.cpp:543–606` reconstructs the lossless-JPEG raster and uses those values to scatter the slices. `metadata/identify.cpp:1953–1974` selects the sRAW branch and adjusts geometry. `decoders/decoders_dcraw.cpp:607–762` reconstructs the subsampled components, reassembles slices and converts to RGB using the camera coefficients.
+- Both shipped archives agree on the full projection for all ten Canon manifest files at 1 and 8 workers. All ten open and unpack successfully. The native gate still needs the Canon routes above and the CHDK DNG case.
+
 ### CR3 implementation milestones
 
 - [x] CMP1, RAW track and sample selection, tile/component/subband headers, and version 0x200 quantization tables. The compressed-media projection matches both archives.
@@ -78,6 +115,9 @@ The TRUE entropy decoder uses a prefix table derived from the source Huffman tre
 - [ ] Complete the full CR3 metadata projection and unified LibRaw API state. Remaining paths include Canon CameraInfo and lens normalization, common maker fields and AF payloads, dates, remaining colour and correction buffers, and public processing and lifecycle state.
 
 The checked-in manifests identify the CC0 inputs. Verify each source against its manifest SHA-256 immediately before a run and again after its last reader exits. Keep all dumps and generated fixtures in ignored directories. Compare signed stage status codes, typed metadata and owned payloads, native pixel data and thumbnail bytes. Encode numeric metadata as little-endian bits. Record defined strings and arrays according to their declared field boundaries. Serialize pointer-backed contents and omit addresses and ABI padding by construction. Cross-check the one-worker oracle before accepting any eight-worker differences. If observed oracle storage is uninitialised, record the affected field and input with evidence, then use the reproducible one-worker value or zero for that storage. There are no numeric tolerances in the CPU gate.
+
+- [x] Default-shot sensor comparisons cover the seven ARWs, ten RAFs, ten RW2/RWLs, five ORFs and seven PEFs in the corresponding RawSpeed manifests against both shipped archives at 1 and 8 workers. The ARW gate includes the signed unsupported result for compression 32766. The other 38 cases compare complete sensor buffers.
+- [ ] Complete these families' variant, metadata, raw2image and preview gates. Continue with native Canon CR2/CRW using the established archive reference.
 
 The full archive dump uses named field records generated from `libraw_types.h`. It captures active pixel rows, bitmap pixels, pointer-backed metadata, decoder flags, and stage return codes. A C++ probe reads the selected track and calls the stock archive's CRX setup helper for the compressed layout and QP step tables. The Rust Bayer probe accepts the archive mosaic and geometry and compares the complete raw2image bitmap. The `cr3-import` gate derives the geometry and bitmap from the input CR3 in Rust.
 

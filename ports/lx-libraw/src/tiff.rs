@@ -22,7 +22,7 @@ impl Order {
         }
     }
 
-    fn u32(self, bytes: &[u8]) -> u32 {
+    pub(crate) fn u32(self, bytes: &[u8]) -> u32 {
         let bytes = bytes[..4].try_into().unwrap();
         match self {
             Self::Little => u32::from_le_bytes(bytes),
@@ -129,13 +129,17 @@ impl<'a> TiffDirectory<'a> {
     }
 
     pub(crate) fn header(data: &[u8]) -> Result<(Order, usize), Error> {
+        Self::header_with_magic(data, 42)
+    }
+
+    pub(crate) fn header_with_magic(data: &[u8], magic: u16) -> Result<(Order, usize), Error> {
         let order = match data.get(..2) {
             Some(b"II") => Order::Little,
             Some(b"MM") => Order::Big,
             _ => return Err(InvalidAtom),
         };
         let header = data.get(..8).ok_or(InvalidAtom)?;
-        if order.u16(&header[2..]) != 42 {
+        if order.u16(&header[2..]) != magic {
             return Err(InvalidAtom);
         }
         Ok((order, order.u32(&header[4..]) as usize))

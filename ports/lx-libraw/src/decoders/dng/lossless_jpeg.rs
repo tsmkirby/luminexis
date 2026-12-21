@@ -113,7 +113,7 @@ impl Bits<'_> {
     }
 }
 
-pub(super) struct Image<'a> {
+pub(in crate::decoders) struct Image<'a> {
     width: usize,
     height: usize,
     components: usize,
@@ -124,6 +124,7 @@ pub(super) struct Image<'a> {
     scan: Bits<'a>,
     tables: [Option<Huffman<'a>>; 4],
     component_tables: [usize; 4],
+    sampling: u8,
     row: usize,
     vertical_predictor: [i32; 4],
     previous: Vec<u16>,
@@ -131,7 +132,11 @@ pub(super) struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    pub(super) fn open(data: &'a [u8], version: u32) -> Result<Self, Error> {
+    pub(in crate::decoders) fn open(data: &'a [u8], version: u32) -> Result<Self, Error> {
+        Self::parse(data, version, false)
+    }
+
+    fn parse(data: &'a [u8], version: u32, ycc: bool) -> Result<Self, Error> {
         let mut data = data.strip_prefix(&[0xff, 0xd8]).ok_or(InvalidRawImage)?;
         let mut frame = None;
         let mut tables = [None, None, None, None];
@@ -155,17 +160,17 @@ impl<'a> Image<'a> {
                     let components = usize::from(components);
                     let height = usize::from(u16::from_be_bytes([h0, h1]));
                     let width = usize::from(u16::from_be_bytes([w0, w1]));
-                    if !(1..=4).contains(&components)
-                        || segment.len() != 6 + components * 3
-                        || segment[6..]
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .any(|component| component[1] != 0x11)
+                    if !(1..=4).contains(&components) || segment.len() != 6 + components * 3 {
+                        return Err(UnsupportedFormat);
+                    }
+                    let sampling = segment[7];
+                    if (ycc && (components != 3 || !matches!(sampling, 0x21 | 0x22)))
+                        || (!ycc && sampling != 0x11)
+                        || segment[9..].as_chunks::<3>().0.iter().any(|c| c[1] != 0x11)
                     {
                         return Err(UnsupportedFormat);
                     }
-                    frame = Some((width, height, components, precision));
+                    frame = Some((width, height, components, precision, sampling));
                 }
                 0xc0 | 0xc1 => return Err(UnsupportedFormat),
                 0xc4 => {
@@ -187,7 +192,8 @@ impl<'a> Image<'a> {
                     restart = (interval != 0).then_some(interval);
                 }
                 0xda => {
-                    let (width, height, components, bits) = frame.ok_or(InvalidRawImage)?;
+                    let (width, height, components, bits, sampling) =
+                        frame.ok_or(InvalidRawImage)?;
                     if width == 0
                         || height == 0
                         || segment.len() != 4 + 2 * components
@@ -202,12 +208,27 @@ impl<'a> Image<'a> {
                         .filter(|bits| (1..=16).contains(bits))
                         .ok_or(InvalidRawImage)?;
                     let mut component_tables = [0; 4];
-                    for index in 1..components {
-                        component_tables[index] = if tables[index].is_some() {
-                            index
-                        } else {
-                            component_tables[index - 1]
-                        };
+                    if ycc {
+                        for (index, selectors) in segment[1..1 + 2 * components]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .enumerate()
+                        {
+                            let table = usize::from(selectors[1] >> 4);
+                            if tables.get(table).is_none_or(Option::is_none) {
+                                return Err(InvalidRawImage);
+                            }
+                            component_tables[index] = table;
+                        }
+                    } else {
+                        for index in 1..components {
+                            component_tables[index] = if tables[index].is_some() {
+                                index
+                            } else {
+                                component_tables[index - 1]
+                            };
+                        }
                     }
                     return Ok(Self {
                         width,
@@ -224,6 +245,7 @@ impl<'a> Image<'a> {
                         },
                         tables,
                         component_tables,
+                        sampling,
                         row: 0,
                         vertical_predictor: [0; 4],
                         previous: vec![0; width * components],
@@ -240,11 +262,75 @@ impl<'a> Image<'a> {
         self.width * self.components
     }
 
-    pub(super) fn components(&self) -> usize {
+    pub(in crate::decoders) fn components(&self) -> usize {
         self.components
     }
 
-    pub(super) fn next_row(&mut self) -> Result<Option<&[u16]>, Error> {
+    fn difference(&mut self, component: usize) -> Result<i32, Error> {
+        let table = self.tables[self.component_tables[component]]
+            .as_ref()
+            .ok_or(InvalidRawImage)?;
+        let category = table.symbol(&mut self.scan)?;
+        Ok(match category {
+            0 => 0,
+            16 if self.version == 0 || self.version >= 0x0101_0000 => -32768,
+            1..=16 => {
+                let value = self.scan.read(u32::from(category))? as i32;
+                value - (((value >> (category - 1)) - 1) & ((1 << category) - 1))
+            }
+            _ => return Err(InvalidRawImage),
+        })
+    }
+
+    pub(in crate::decoders) fn sony_ycc(
+        data: &'a [u8],
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<[u16; 3]>, Error> {
+        let mut scan = Self::parse(data, 0, true)?;
+        if (scan.width, scan.height) != (width, height)
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
+            return Err(InvalidRawImage);
+        }
+        let step = usize::from(scan.sampling & 15);
+        let base = 1 << (scan.precision - 1);
+        let mut pixels = vec![[0u16; 3]; width * height];
+        for y in (0..height).step_by(step) {
+            for x in (0..width).step_by(2) {
+                let pos = y * width + x;
+                let [py, pcb, pcr] = if pos == 0 {
+                    [base; 3]
+                } else {
+                    pixels[if x == 0 { pos - step * width } else { pos - 1 }].map(i32::from)
+                };
+                let y1 = py + scan.difference(0)?;
+                let y2 = y1 + scan.difference(0)?;
+                let mut below = [0; 2];
+                if step == 2 {
+                    let pred = if x == 0 {
+                        y1
+                    } else {
+                        i32::from(pixels[pos + width - 1][0])
+                    };
+                    below[0] = pred + scan.difference(0)?;
+                    below[1] = below[0] + scan.difference(0)?;
+                }
+                let cb = (pcb + scan.difference(1)?) as u16;
+                let cr = (pcr + scan.difference(2)?) as u16;
+                pixels[pos] = [y1 as u16, cb, cr];
+                pixels[pos + 1] = [y2 as u16, cb, cr];
+                if step == 2 {
+                    pixels[pos + width] = [below[0] as u16, cb, cr];
+                    pixels[pos + width + 1] = [below[1] as u16, cb, cr];
+                }
+            }
+        }
+        Ok(pixels)
+    }
+
+    pub(in crate::decoders) fn next_row(&mut self) -> Result<Option<&[u16]>, Error> {
         if self.row == self.height {
             return Ok(None);
         }
@@ -260,19 +346,7 @@ impl<'a> Image<'a> {
         }
         for x in 0..self.width {
             for c in 0..self.components {
-                let table = self.tables[self.component_tables[c]]
-                    .as_ref()
-                    .ok_or(InvalidRawImage)?;
-                let category = table.symbol(&mut self.scan)?;
-                let diff = match category {
-                    0 => 0,
-                    16 if self.version >= 0x0101_0000 => -32768,
-                    1..=16 => {
-                        let value = self.scan.read(u32::from(category))? as i32;
-                        value - (((value >> (category - 1)) - 1) & ((1 << category) - 1))
-                    }
-                    _ => return Err(InvalidRawImage),
-                };
+                let diff = self.difference(c)?;
                 let i = x * self.components + c;
                 let value = if x == 0 {
                     self.vertical_predictor[c] += diff;
