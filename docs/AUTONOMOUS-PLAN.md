@@ -22,7 +22,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 | Task | Worktree | Work |
 |---|---|---|
-| P4-88-speed | libjpeg | libjpeg-turbo speed parity (SIMD kernels); C-interface emulation not ported (owner decision) |
+| P4-88-speed | libjpeg | **Done.** libjpeg-turbo port complete; encode and decode faster than the shipped DLL |
 | P4-90 | rsspeed | rawspeed speed pass (threads, SIMD), every family exact |
 | P4-91 | libraw | LibRaw full port. **CR3 and Sigma X3F exact** (RAW decoding gaps closed); remaining formats, full metadata and app input path running |
 | P4-92 | rswire | **Done (decoder side).** Lossy DNG and the native RAW input path match darktable's loader exactly. Production wiring needs the native settings model and pipeline, so it continues in bridge-free WP1/WP3/WP5 |
