@@ -2,12 +2,21 @@
 // Derived from src/metadata/cr3_parser.cpp and src/decoders/crx.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
+mod entropy;
 mod media;
+mod metadata;
+mod reconstruct;
+mod wavelet;
 
 use super::Family;
 use crate::Error;
 
 pub use media::{Component, QuantizationStep, Subband, Tile};
+pub use metadata::{
+    read_metadata, CanonAreas, ExifExposure, FrameMakerNote, Gps, Metadata, Preview, PreviewFormat,
+    PreviewSource, Thumbnail, ThumbnailError, ThumbnailFormat, TiffDirectory, TiffTag,
+};
+pub use reconstruct::Mosaic;
 
 pub(super) const FAMILY: Family = Family {
     matches: |bytes| bytes.get(4..12) == Some(b"ftypcrx "),
@@ -106,6 +115,11 @@ impl<'a> Media<'a> {
     pub fn tiles(&self) -> Result<Vec<Tile<'a>>, Error> {
         media::parse_tiles(self)
     }
+
+    /// Reconstruct the selected sample into row-major sensor coordinates.
+    pub fn unpack(&self, workers: usize) -> Result<Mosaic, Error> {
+        reconstruct::unpack(self, workers)
+    }
 }
 
 struct Atom<'a> {
@@ -154,6 +168,9 @@ fn child<'a>(data: &'a [u8], tag: &[u8; 4]) -> Result<Option<&'a [u8]>, Error> {
 #[derive(Default)]
 struct Track<'a> {
     compression: Option<Compression>,
+    jpeg: bool,
+    ctmd: bool,
+    cdi1: Option<&'a [u8]>,
     sample_count: u32,
     fixed_sample_size: u32,
     sample_sizes: &'a [u8],
@@ -170,9 +187,7 @@ impl<'a> Track<'a> {
         let Some(handler) = child(mdia, b"hdlr")? else {
             return Ok(track);
         };
-        if handler.get(8..12) != Some(b"vide") {
-            return Ok(track);
-        }
+        let handler = handler.get(8..12);
         let Some(minf) = child(mdia, b"minf")? else {
             return Ok(track);
         };
@@ -185,7 +200,7 @@ impl<'a> Track<'a> {
         };
         while let Some(atom) = atoms.next()? {
             match &atom.tag {
-                b"stsd" if atom.data.get(12..16) == Some(b"CRAW") => {
+                b"stsd" if handler == Some(b"vide") && atom.data.get(12..16) == Some(b"CRAW") => {
                     let descriptions = atom.data.get(8..).ok_or(Error::InvalidAtom)?;
                     let Some(craw) = child(descriptions, b"CRAW")? else {
                         continue;
@@ -197,6 +212,11 @@ impl<'a> Track<'a> {
                         }
                         track.compression = Compression::parse(cmp1).ok();
                     }
+                    track.jpeg = child(children, b"JPEG")?.is_some();
+                    track.cdi1 = child(children, b"CDI1")?;
+                }
+                b"stsd" if handler == Some(b"meta") && atom.data.get(12..16) == Some(b"CTMD") => {
+                    track.ctmd = true;
                 }
                 b"stsz" if atom.data.len() >= 12 => {
                     track.fixed_sample_size = be32(&atom.data[4..]);
@@ -280,7 +300,7 @@ fn table(data: &[u8], header: usize, count: u32, entry_size: usize) -> Result<&[
         .ok_or(Error::InvalidSampleTable)
 }
 
-fn select_media(file: &[u8], shot_select: u32) -> Result<Media<'_>, Error> {
+fn tracks(file: &[u8]) -> Result<Vec<Track<'_>>, Error> {
     let mut tracks = Vec::new();
     let mut root = Atoms {
         rest: file,
@@ -300,6 +320,10 @@ fn select_media(file: &[u8], shot_select: u32) -> Result<Media<'_>, Error> {
             }
         }
     }
+    Ok(tracks)
+}
+
+fn select_track(tracks: &[Track<'_>], shot_select: u32) -> Result<(usize, u32, u32), Error> {
     let maximum = tracks
         .iter()
         .filter_map(|track| track.compression)
@@ -330,13 +354,15 @@ fn select_media(file: &[u8], shot_select: u32) -> Result<Media<'_>, Error> {
         let index = (shot_select as usize).min(candidates.len() - 1);
         (candidates[index], 0, candidates.len() as u32)
     };
-    let (track_index, track) = selected;
+    Ok((selected.0, frame, raw_count))
+}
+
+fn select_media(file: &[u8], shot_select: u32) -> Result<Media<'_>, Error> {
+    let tracks = tracks(file)?;
+    let (track_index, frame, raw_count) = select_track(&tracks, shot_select)?;
+    let track = &tracks[track_index];
     let (offset, size) = track.sample(frame)?;
-    let start = usize::try_from(offset).map_err(|_| Error::InvalidSampleTable)?;
-    let end = start
-        .checked_add(size as usize)
-        .ok_or(Error::InvalidSampleTable)?;
-    let sample = file.get(start..end).ok_or(Error::InvalidSampleTable)?;
+    let sample = sample_slice(file, offset, size)?;
     Ok(Media {
         track_index,
         raw_count,
@@ -344,6 +370,14 @@ fn select_media(file: &[u8], shot_select: u32) -> Result<Media<'_>, Error> {
         sample,
         compression: track.compression.unwrap(),
     })
+}
+
+fn sample_slice(file: &[u8], offset: u64, size: u32) -> Result<&[u8], Error> {
+    let start = usize::try_from(offset).map_err(|_| Error::InvalidSampleTable)?;
+    let end = start
+        .checked_add(size as usize)
+        .ok_or(Error::InvalidSampleTable)?;
+    file.get(start..end).ok_or(Error::InvalidSampleTable)
 }
 
 fn be16(bytes: &[u8]) -> u16 {

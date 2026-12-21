@@ -155,7 +155,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 **In progress:**
 - **Profiled denoise:** camera and ISO noise profiles, non-local means, and RGB and luma/chroma wavelets. CPU and GPU parity are still in progress.
 
-- **Native RAW decoding:** the LibRaw port starts with Canon CR3. The current Rust code reads the selected RAW track and its compression headers. CR3 pixel decoding in the app still uses darktable.
+- **Native RAW decoding:** the LibRaw port reconstructs Canon CR3 sensor mosaics and extracts embedded previews. All 12 CR3 reference files match LibRaw pixel for pixel. The app still uses darktable for CR3 decoding while the native metadata and processing APIs are completed.
 
 **Next:**
 - **Bayer demosaic:** AMaZE, AMaZE dual, LMMSE and preview pipeline integration.

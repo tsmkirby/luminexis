@@ -40,8 +40,9 @@ def first_difference(left, right):
             return "first line"
         while True:
             line = a.readline()
-            if line != b.readline():
-                return f"record {line.rstrip()!r}"
+            other = b.readline()
+            if line != other:
+                return f"record {line.rstrip()!r} vs {other.rstrip()!r}"
             if not line:
                 return "end of file"
             try:
@@ -118,9 +119,10 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode == "full" and result.stdout.strip():
+    if mode in ("full", "crx-mosaic") and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
-        timings = dict(zip(("open", "unpack", "raw2image"), values, strict=True))
+        names = ("open", "unpack", "raw2image") if mode == "full" else ("open", "unpack")
+        timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
 
 
@@ -147,7 +149,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
     raw2image = {}
     try:
         for label, program in dumpers:
-            for workers in (1, 8):
+            for workers in args.workers:
                 key = f"{label}-{workers}"
                 out = folder / f"{key}.lxlibraw"
                 runs[key] = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
@@ -155,7 +157,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
         for key, run in runs.items():
             if run["sha256"] != baseline:
                 lhs, rhs = folder / "raw-1.lxlibraw", folder / f"{key}.lxlibraw"
-                difference = (first_difference(lhs, rhs) if args.mode == "full"
+                difference = (first_difference(lhs, rhs) if args.mode != "crx-track"
                               else crx_track_difference(lhs, rhs))
                 differences.append(f"{key}: {difference}")
         if args.mode == "full":
@@ -165,7 +167,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                     raw2image[str(workers)] = verify_raw2image(
                         args.raw2image_probe, folder / "raw-1.lxlibraw", workers,
                     )
-        else:
+        elif args.mode == "crx-track":
             with (folder / "raw-1.lxlibraw").open("rb") as archive:
                 projection = archive.readline().decode("ascii").strip()
                 finished = False
@@ -175,6 +177,25 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             status = {"crx-track": projection}
             if not projection.startswith("track ") or not finished:
                 differences.append("oracle did not select a CRX track")
+        elif args.mode == "crx-mosaic":
+            with (folder / "raw-1.lxlibraw").open("rb") as archive:
+                projection = archive.readline().decode("ascii").strip()
+            status = {"crx-mosaic": projection}
+            if not projection.startswith("CRX mosaic ") and not (
+                args.expect_shot_rejections and projection == "CRX unpack status -3"
+            ):
+                differences.append("oracle did not produce a CRX mosaic")
+        else:
+            with (folder / "raw-1.lxlibraw").open("rb") as archive:
+                if archive.readline() != b"CR3 previews 1\n":
+                    differences.append("oracle did not produce a preview projection")
+                previews = {}
+                while header := archive.readline():
+                    name, size = header.rstrip(b"\n").rsplit(b" ", 1)
+                    if name.startswith(b"preview."):
+                        previews[name.decode("ascii")] = int(size)
+                    archive.seek(int(size) + 1, os.SEEK_CUR)
+            status = {"cr3-previews": previews}
         if not differences and not args.keep_dumps:
             for key in runs:
                 (folder / f"{key}.lxlibraw").unlink()
@@ -188,15 +209,18 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track"))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews"))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
     parser.add_argument("--oracle-only", action="store_true", help="compare the two shipped archives only")
     parser.add_argument("--raw2image-probe", type=Path, help="verify native Bayer copy from a CR3 oracle dump")
     parser.add_argument("--shot-select", type=int, default=0)
+    parser.add_argument("--expect-shot-rejections", type=int, default=0,
+                        help="require this exact number of -3 unpack results in crx-mosaic mode")
     parser.add_argument("--keep-dumps", action="store_true")
     args = parser.parse_args()
+    args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
     if bool(args.native) == args.oracle_only:
         parser.error("pass exactly one of --native or --oracle-only")
     if args.raw2image_probe:
@@ -205,6 +229,8 @@ def main():
             parser.error("--raw2image-probe requires full mode and a built probe")
     if not 0 <= args.shot_select <= 0xffffffff:
         parser.error("--shot-select must be an unsigned 32-bit value")
+    if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode != "crx-mosaic"):
+        parser.error("--expect-shot-rejections requires crx-mosaic mode and a nonnegative count")
     cases = list(manifest_cases(args.corpus, args.families))
     if not cases:
         parser.error("no manifest inputs")
@@ -218,7 +244,8 @@ def main():
     scope = "archives" if args.oracle_only else "native"
     if args.raw2image_probe:
         scope += "-raw2image"
-    work = WORK / f"{args.mode}-{scope}-shot{args.shot_select}"
+    corpus_suffix = "" if args.corpus.resolve() == CORPUS.resolve() else f"-{args.corpus.resolve().name}"
+    work = WORK / f"{args.mode}-{scope}-shot{args.shot_select}{corpus_suffix}"
     work.mkdir(parents=True, exist_ok=True)
     results = []
     failures = 0
@@ -234,13 +261,18 @@ def main():
         print(f"{index}/{len(cases)} {photo.name} {'; '.join(differences) or 'match'}", flush=True)
     report = work / "report.json"
     report.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    rejected = sum(entry.get("status", {}).get("crx-mosaic") == "CRX unpack status -3"
+                   for entry in results)
+    rejection_count_mismatch = rejected != args.expect_shot_rejections
+    if rejection_count_mismatch:
+        print(f"shot rejections: {rejected}, expected {args.expect_shot_rejections}")
     for label, _ in dumpers:
-        for workers in (1, 8):
+        for workers in args.workers:
             runs = [entry["runs"][f"{label}-{workers}"] for entry in results if "runs" in entry]
             if runs:
                 print(f"{label}-{workers} median process wall {statistics.median(r['wall'] for r in runs):.6f}s")
     print(f"{len(cases) - failures}/{len(cases)} matched ({scope}, {args.mode}); {report}")
-    return int(failures != 0)
+    return int(failures != 0 or rejection_count_mismatch)
 
 
 if __name__ == "__main__":

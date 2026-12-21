@@ -2,7 +2,7 @@
 // Derived from src/decoders/crx.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-mod quantization;
+pub(super) mod quantization;
 
 use super::{be16, be32, Media};
 use crate::Error;

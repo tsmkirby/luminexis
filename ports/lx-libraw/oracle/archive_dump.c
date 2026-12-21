@@ -69,10 +69,24 @@ static int pixels(FILE *out, const libraw_rawdata_t *data)
     return 1;
 }
 
+static void cr3_preview(FILE *out, int index, int rc, const libraw_thumbnail_t *thumbnail)
+{
+    char path[96];
+    if (rc) {
+        snprintf(path, sizeof path, "%d.%d", index, rc);
+        field(out, "preview", path, NULL, 0);
+    } else {
+        snprintf(path, sizeof path, "%d.0.%u.%u.%u.%u", index, thumbnail->tformat,
+                 thumbnail->twidth, thumbnail->theight, thumbnail->tcolors);
+        field(out, "preview", path, thumbnail->thumb, thumbnail->tlength);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track"))) {
-        fprintf(stderr, "usage: archive_dump full|crx-track input output workers shot_select\n");
+    if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track")
+                       && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews"))) {
+        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews input output workers shot_select\n");
         return 2;
     }
     FILE *out = fopen(argv[3], "wb");
@@ -89,9 +103,84 @@ int main(int argc, char **argv)
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
 
+    if (!strcmp(argv[1], "crx-mosaic")) {
+        FILE *input = fopen(argv[2], "rb");
+        long size = -1;
+        if (input && !fseek(input, 0, SEEK_END)) {
+            size = ftell(input);
+            rewind(input);
+        }
+        void *bytes = size > 0 ? malloc((size_t)size) : NULL;
+        int complete = bytes && fread(bytes, 1, (size_t)size, input) == (size_t)size;
+        if (input)
+            fclose(input);
+        double begin = omp_get_wtime();
+        int rc = complete ? libraw_open_buffer(raw, bytes, (size_t)size) : -1;
+        double open_seconds = omp_get_wtime() - begin;
+        begin = omp_get_wtime();
+        if (!rc && !strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()"))
+            rc = libraw_unpack(raw);
+        double unpack_seconds = omp_get_wtime() - begin;
+        complete = !rc && raw->rawdata.raw_image;
+        if (complete) {
+            fprintf(out, "CRX mosaic %u %u %u\n", raw->rawdata.sizes.raw_width,
+                    raw->rawdata.sizes.raw_height, raw->color.maximum);
+            complete = pixels(out, &raw->rawdata);
+        } else if (rc == LIBRAW_REQUEST_FOR_NONEXISTENT_IMAGE) {
+            fprintf(out, "CRX unpack status %d\n", rc);
+            complete = 1;
+        } else {
+            fprintf(stderr, "expected a CRX mosaic, status %d\n", rc);
+        }
+        libraw_close(raw);
+        free(bytes);
+        if (ferror(out))
+            complete = 0;
+        if (fclose(out))
+            complete = 0;
+        printf("%.9f %.9f\n", open_seconds, unpack_seconds);
+        return complete ? 0 : 2;
+    }
+
     double begin = omp_get_wtime();
     int rc = libraw_open_file(raw, argv[2]);
     double open_seconds = omp_get_wtime() - begin;
+    if (!strcmp(argv[1], "cr3-previews")) {
+        int complete = !rc && !strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()");
+        if (complete) {
+            fputs("CR3 previews 1\n", out);
+            field(out, "metadata", "xmp", raw->idata.xmpdata, raw->idata.xmplen);
+            write_libraw_gps_info_t(out, "gps", &raw->other.parsed_gps);
+            field(out, "canon", "model_id", &raw->lens.makernotes.CamID,
+                  sizeof raw->lens.makernotes.CamID);
+            field(out, "exposure", "iso", &raw->other.iso_speed, sizeof raw->other.iso_speed);
+            field(out, "exposure", "shutter", &raw->other.shutter, sizeof raw->other.shutter);
+            field(out, "exposure", "aperture", &raw->other.aperture, sizeof raw->other.aperture);
+            field(out, "exposure", "focal_length", &raw->other.focal_len, sizeof raw->other.focal_len);
+            const int count = raw->thumbs_list.thumbcount;
+            for (int i = 0; i < count && i < LIBRAW_THUMBNAIL_MAXCOUNT; ++i) {
+                char path[96];
+                const libraw_thumbnail_item_t *item = &raw->thumbs_list.thumblist[i];
+                snprintf(path, sizeof path, "%d.%lld.%u.%u.%u", i, (long long)item->toffset,
+                         item->tlength, item->twidth, item->theight);
+                field(out, "item", path, NULL, 0);
+            }
+            rc = libraw_unpack_thumb(raw);
+            cr3_preview(out, -1, rc, &raw->thumbnail);
+            for (int i = 0; i < count && i < LIBRAW_THUMBNAIL_MAXCOUNT; ++i) {
+                raw->progress_flags &= ~LIBRAW_PROGRESS_THUMB_LOAD;
+                raw->thumbnail.tcolors = 0;
+                rc = libraw_unpack_thumb_ex(raw, i);
+                cr3_preview(out, i, rc, &raw->thumbnail);
+            }
+        }
+        libraw_close(raw);
+        if (ferror(out))
+            complete = 0;
+        if (fclose(out))
+            complete = 0;
+        return complete ? 0 : 2;
+    }
     if (!strcmp(argv[1], "crx-track")) {
         if (rc)
             fprintf(out, "open %d\n", rc);
