@@ -52,7 +52,7 @@ A module is at parity when it meets all four of these:
 | local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
 | Profiled denoise | bit-exact against darktable's single-thread CPU result (27/27 modes and history versions) at full and half scale; one legacy v8 case differs in alpha only | native Vulkan denoise at full, half and Fit; RAW pixel gate 24/24 within 1e-5 | 19/24 speed rows beat darktable's fastest backend, including every full-resolution row; four Nikon Fit wavelet rows slower. [P4-94](tasks/P4-94-result.md) |
-| Masks and blending (darktable blend.c, masks) | Partial: RAW blend modes, mask opacity and inversion bit-exact at 1 and 8 workers. Lab/RGB blending, drawn and parametric masks, refinement and raster reuse in progress. | RAW and RAW4 WGSL within 2.4e-7 of OpenCL | 0.167 vs 0.062 ms (OpenCL); speed gate open |
+| Masks and blending (darktable blend.c, masks) | RAW, scene RGB, display RGB and Lab blending, colour channel previews and Lab parametric masks bit-exact at 1 and 8 workers (207 million samples). RGB parametric masks, drawn masks, refinement and raster reuse in progress. | RAW WGSL within 1.2e-7 of OpenCL; colour and parametric GPU twins in progress | batched RAW blend 0.033 vs 0.059 ms (OpenCL); single blend 0.106 vs 0.066 ms |
 
 CPU ports at parity preserve their output bits across worker counts.
 
