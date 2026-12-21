@@ -16,6 +16,7 @@ mod highlights;
 mod rgb;
 mod vng;
 mod wavelet;
+mod xtrans;
 pub use aahd::aahd_bayer;
 pub use ahd::ahd_bayer;
 pub(crate) use bayer::BayerProcess;
@@ -27,6 +28,7 @@ pub(crate) use rgb::{camera_coefficients, camera_coefficients_f64, convert_to_rg
 pub use rgb::{convert_to_rgb, RgbHistogram};
 pub use vng::vng_bayer;
 pub use wavelet::{wavelet_denoise, WaveletLevels};
+pub(crate) use xtrans::interpolate as xtrans_interpolate;
 
 pub(crate) fn adobe_camera_coefficients(coefficients: [i16; 9]) -> ([f32; 4], [[f32; 4]; 3]) {
     let mut xyz = [[0.; 3]; 4];
@@ -43,6 +45,15 @@ pub(crate) struct ColorProcess {
     pub pre_mul: [f32; 4],
     pub rgb_cam: [[f32; 4]; 3],
     pub white: u32,
+    pub black: u16,
+}
+
+pub(crate) fn compensate_applied_white_balance(pre_mul: &mut [f32; 4], cam_mul: [f32; 3]) {
+    if cam_mul.iter().all(|&value| value > 0.00001) {
+        for (gain, camera_gain) in pre_mul.iter_mut().zip(cam_mul) {
+            *gain /= camera_gain;
+        }
+    }
 }
 
 impl ColorProcess {
@@ -55,8 +66,13 @@ impl ColorProcess {
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
         let srgb = mode == ProcessMode::Srgb;
+        if self.black != 0 {
+            for sample in image.pixels.iter_mut().flatten() {
+                *sample = sample.saturating_sub(self.black);
+            }
+        }
         if srgb {
-            let mut maximum = self.white;
+            let mut maximum = self.white - u32::from(self.black);
             let measured = u32::from(image.pixels.iter().flatten().copied().max().unwrap_or(0));
             if measured < maximum && measured as f32 > maximum as f32 * 0.75 {
                 maximum = measured;
@@ -225,6 +241,15 @@ pub fn bilinear_bayer(image: &mut Image, cfa: BayerCfa) -> Result<(), Error> {
 }
 
 fn border_interpolate(image: &mut Image, cfa: BayerCfa, border: usize) {
+    interpolate_border(image, |row, col| cfa.channel(row, col), cfa.colors, border);
+}
+
+fn interpolate_border(
+    image: &mut Image,
+    channel_at: impl Fn(usize, usize) -> usize,
+    colors: usize,
+    border: usize,
+) {
     let (width, height) = (image.width, image.height);
     for row in 0..height {
         let mut col = 0;
@@ -236,14 +261,14 @@ fn border_interpolate(image: &mut Image, cfa: BayerCfa, border: usize) {
             let mut count = [0u32; 4];
             for y in row.saturating_sub(1)..=(row + 1).min(height - 1) {
                 for x in col.saturating_sub(1)..=(col + 1).min(width - 1) {
-                    let channel = cfa.channel(y, x);
+                    let channel = channel_at(y, x);
                     sum[channel] += u32::from(image.pixels[y * width + x][channel]);
                     count[channel] += 1;
                 }
             }
-            let center = cfa.channel(row, col);
+            let center = channel_at(row, col);
             let pixel = &mut image.pixels[row * width + col];
-            for channel in 0..cfa.colors {
+            for channel in 0..colors {
                 if channel != center && count[channel] != 0 {
                     pixel[channel] = (sum[channel] / count[channel]) as u16;
                 }

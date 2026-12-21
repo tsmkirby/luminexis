@@ -1,6 +1,6 @@
 use lx_libraw::decoders::{
     canon::Canon, dng::Dng, fuji::Raf, legacy_raw::LegacyRaw, minolta::Mrw, nikon::Nikon,
-    olympus::Orf, panasonic::Rw2, pentax::Pef, samsung::Srw,
+    olympus::Orf, panasonic::Rw2, pentax::Pef, phase_one::Iiq, samsung::Srw, sony::Sony,
 };
 use lx_libraw::processing::ProcessMode;
 use lx_libraw::Error;
@@ -89,18 +89,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let unpacked = Instant::now();
                                 (opened, unpacked, srw.process(&mosaic, mode, workers)?)
                             }
-                            Err(Error::UnsupportedFormat) => {
-                                let raw = LegacyRaw::open(&data)?;
-                                let processing = raw.processing()?;
-                                let opened = Instant::now();
-                                let mosaic = raw.unpack()?;
-                                let unpacked = Instant::now();
-                                (
-                                    opened,
-                                    unpacked,
-                                    processing.process(&mosaic, mode, workers)?,
-                                )
-                            }
+                            Err(Error::UnsupportedFormat) => match Sony::open(&data) {
+                                Ok(sony) => {
+                                    let opened = Instant::now();
+                                    let sensor = sony.unpack_with_workers(workers)?;
+                                    let unpacked = Instant::now();
+                                    (opened, unpacked, sony.process(sensor, mode, workers)?)
+                                }
+                                Err(Error::UnsupportedFormat) => match Iiq::open(&data) {
+                                    Ok(iiq) => {
+                                        let opened = Instant::now();
+                                        let mosaic = iiq.unpack_with_workers(workers)?;
+                                        let unpacked = Instant::now();
+                                        (opened, unpacked, iiq.process(mosaic, mode, workers)?)
+                                    }
+                                    Err(Error::UnsupportedFormat) => {
+                                        let raw = LegacyRaw::open(&data)?;
+                                        let processing = raw.processing()?;
+                                        let opened = Instant::now();
+                                        let mosaic = raw.unpack()?;
+                                        let unpacked = Instant::now();
+                                        (
+                                            opened,
+                                            unpacked,
+                                            processing.process(&mosaic, mode, workers)?,
+                                        )
+                                    }
+                                    Err(error) => return Err(error.into()),
+                                },
+                                Err(error) => return Err(error.into()),
+                            },
                             Err(error) => return Err(error.into()),
                         },
                         Err(error) => return Err(error.into()),

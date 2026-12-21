@@ -4,13 +4,18 @@
 
 use super::{nikon_note_directory, number, Decoder, Nikon, Sensor};
 use crate::processing::{
-    adobe_camera_coefficients, stretch, BayerCfa, BayerProcess, ProcessMode, RgbHistogram,
+    adobe_camera_coefficients, compensate_applied_white_balance, stretch, BayerCfa, BayerProcess,
+    ColorProcess, ProcessMode, RgbHistogram,
 };
 use crate::raw2image::{BayerGeometry, Image};
 use crate::tiff::TiffDirectory;
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
 const COEFFICIENTS: &[(&[u8], [i16; 9])] = &[
+    (
+        b"D4S",
+        [8598, -2848, -857, -5618, 13606, 2195, -1002, 1773, 7137],
+    ),
     (
         b"1 J2",
         [8994, -2667, -865, -4594, 12324, 2552, -699, 1786, 6260],
@@ -44,6 +49,14 @@ const COEFFICIENTS: &[(&[u8], [i16; 9])] = &[
         [9943, -3269, -839, -5323, 13269, 2259, -1198, 2083, 7557],
     ),
     (
+        b"D810",
+        [9369, -3195, -791, -4488, 12430, 2301, -893, 1796, 6872],
+    ),
+    (
+        b"D810A",
+        [11973, -5685, -888, -1965, 10326, 1901, -115, 1123, 7169],
+    ),
+    (
         b"D850",
         [10405, -3755, -1270, -5461, 13787, 1793, -1040, 2015, 6785],
     ),
@@ -74,21 +87,50 @@ const COEFFICIENTS: &[(&[u8], [i16; 9])] = &[
 ];
 
 impl Nikon<'_> {
-    /// Process the supported Nikon Bayer layouts with default LibRaw settings.
+    /// Process supported Nikon Bayer and small RAW layouts.
     pub fn process(
         &self,
         sensor: Sensor,
         mode: ProcessMode,
         workers: usize,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
-        let Sensor::Mosaic(mosaic) = sensor else {
-            return Err(UnsupportedFormat);
-        };
         let &(_, coefficients) = COEFFICIENTS
             .iter()
             .find(|(model, _)| self.model.eq_ignore_ascii_case(model))
             .ok_or(UnsupportedFormat)?;
         let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
+        let sensor = match (self.decoder, sensor) {
+            (Decoder::SmallRaw, Sensor::Color4(pixels)) => {
+                let mut pre_mul = pre_mul;
+                if mode == ProcessMode::Srgb {
+                    compensate_applied_white_balance(
+                        &mut pre_mul,
+                        self.process_as_shot_white_balance()?.unwrap_or_default(),
+                    );
+                }
+                return ColorProcess {
+                    pre_mul,
+                    rgb_cam: std::array::from_fn(|row| {
+                        std::array::from_fn(|col| u8::from(row == col) as f32)
+                    }),
+                    white: 16383,
+                    black: 0,
+                }
+                .run(
+                    Image {
+                        width: self.width,
+                        height: self.height,
+                        pixels,
+                    },
+                    mode,
+                    workers,
+                );
+            }
+            (_, sensor) => sensor,
+        };
+        let Sensor::Mosaic(mosaic) = sensor else {
+            return Err(UnsupportedFormat);
+        };
         let mut width = self.width;
         let height = self.decoded_rows;
         match self.model {
@@ -136,32 +178,56 @@ impl Nikon<'_> {
         Ok((image, cfa, histogram))
     }
 
-    fn process_black(&self) -> Result<[u16; 4], Error> {
+    fn process_as_shot_white_balance(&self) -> Result<Option<[f32; 3]>, Error> {
+        let mut coefficients = None;
+        self.visit_process_maker_notes(|entry| {
+            if entry.id == 0x000c && entry.kind == 5 && entry.count == 4 {
+                let [r, g, b] = [0, 2, 1].map(|index| entry.real(index).map(|value| value as f32));
+                if let (Some(r), Some(g), Some(b)) = (r, g, b) {
+                    coefficients = Some([r, g, b]);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(coefficients)
+    }
+
+    fn visit_process_maker_notes(
+        &self,
+        mut visit: impl FnMut(crate::tiff::TiffTag<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let (order, root) = TiffDirectory::header(self.data)?;
         let tags = TiffDirectory::at(self.data, order, root)?
             .0
             .tags()
             .collect::<Result<Vec<_>, _>>()?;
-        let mut common = 0u16;
-        let mut black = [0; 4];
         if let Some(exif) = number(&tags, 34665) {
             for note in TiffDirectory::at(self.data, order, exif)?.0.tags() {
                 let Some((_, notes)) = nikon_note_directory(self.data, order, note?)? else {
                     continue;
                 };
                 for entry in notes.tags() {
-                    let entry = entry?;
-                    if entry.id == 0x003d {
-                        for (slot, index) in black.iter_mut().zip([0, 1, 3, 2]) {
-                            *slot = entry.word(index).ok_or(InvalidRawImage)?;
-                        }
-                        let minimum = black.into_iter().min().unwrap();
-                        common = common.saturating_add(minimum);
-                        black = black.map(|level| level - minimum);
-                    }
+                    visit(entry?)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn process_black(&self) -> Result<[u16; 4], Error> {
+        let mut common = 0u16;
+        let mut black = [0; 4];
+        self.visit_process_maker_notes(|entry| {
+            if entry.id == 0x003d {
+                for (slot, index) in black.iter_mut().zip([0, 1, 3, 2]) {
+                    *slot = entry.word(index).ok_or(InvalidRawImage)?;
+                }
+                let minimum = black.into_iter().min().unwrap();
+                common = common.saturating_add(minimum);
+                black = black.map(|level| level - minimum);
+            }
+            Ok(())
+        })?;
         if common == 0 && black.iter().map(|&value| u32::from(value)).sum::<u32>() < 4 {
             common = match self.model {
                 b"D750" | b"D780" => 600,

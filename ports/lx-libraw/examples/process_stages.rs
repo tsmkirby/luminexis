@@ -20,6 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "expected CASE OUTPUT WORKERS")?;
     let test: u32 = test.parse()?;
     let workers: usize = workers.parse()?;
+    if (91..=96).contains(&test) {
+        return dump_bayer_buffer(test as usize - 91, &output);
+    }
     let (active_width, active_height) = if test == 44 {
         (163, 145)
     } else if test == 45 {
@@ -266,6 +269,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn dump_bayer_buffer(test: usize, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let begin = Instant::now();
+    let width = if test == 2 { 30 } else { 32 };
+    let height = 24;
+    let margin = if test == 0 { 0 } else { 2 };
+    let loader_flags = [0, 1, 0, 0, 0, 0x23][test];
+    let stride = [32, 40, 40, 40, 48, 64][test];
+    let modulus = if test == 5 { 32 } else { 256 };
+    let bytes: Vec<_> = (0..stride * usize::from(height))
+        .map(|i| ((i * 37 + 17) % modulus) as u8)
+        .collect();
+    let raw = BayerBuffer::open(
+        &bytes,
+        BayerBufferOptions {
+            width,
+            height,
+            left_margin: margin,
+            top_margin: margin,
+            right_margin: margin,
+            bottom_margin: margin,
+            processing_flags: 22,
+            bayer_pattern: 0x94,
+            unused_bits: 1,
+            loader_flags,
+            black_level: 14,
+        },
+    )?;
+    let g = raw.geometry;
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    for value in [
+        u32::from(g.raw_width),
+        u32::from(g.raw_height),
+        u32::from(g.width),
+        u32::from(g.height),
+        u32::from(raw.flip),
+        g.filters,
+        raw.white_level,
+        raw.black_level,
+        raw.unpacked_white_level(),
+    ] {
+        out.write_all(&value.to_le_bytes())?;
+    }
+    for value in raw.unpack()? {
+        out.write_all(&value.to_le_bytes())?;
+    }
+    out.flush()?;
+    println!("{:.9}", begin.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn std::error::Error>> {
     let options = OutputOptions {
         flip: ((test - 53) & 7) as u8,
@@ -402,3 +455,4 @@ fn export_test(test: u32, path: &str, mut image: Image) -> Result<(), Box<dyn st
     out.flush()?;
     Ok(())
 }
+use lx_libraw::decoders::bayer_buffer::{BayerBuffer, BayerBufferOptions};

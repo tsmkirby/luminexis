@@ -102,13 +102,13 @@ pub fn ahd_bayer(
     Ok(())
 }
 
-struct Lab {
+pub(super) struct Lab {
     transfer: &'static [(f32, i16)],
     columns: [[f32; 3]; 3],
 }
 
 impl Lab {
-    fn new(rgb_cam: [[f32; 4]; 3]) -> Self {
+    pub(super) fn new(rgb_cam: [[f32; 4]; 3]) -> Self {
         static TRANSFER: std::sync::OnceLock<Vec<(f32, i16)>> = std::sync::OnceLock::new();
         let transfer = TRANSFER.get_or_init(|| {
             (0..65536)
@@ -141,7 +141,7 @@ impl Lab {
         }
     }
 
-    fn convert(&self, rgb: [u16; 3]) -> [i16; 3] {
+    pub(super) fn convert(&self, rgb: [u16; 3]) -> [i16; 3] {
         let [(x, _), (y, l), (z, _)] = self.xyz_indices(rgb).map(|index| self.transfer[index]);
         [l, (32000. * (x - y)) as i16, (12800. * (y - z)) as i16]
     }
