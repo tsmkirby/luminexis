@@ -47,9 +47,20 @@ impl ScanlineDecoder {
     /// Starts scanline output. A crop rounds its left edge down to the
     /// nearest iMCU boundary and keeps the requested right edge.
     pub fn new(data: &[u8], options: DecodeOptions, crop: Option<HorizontalCrop>) -> Result<Self> {
+        Self::with_tables(data, options, crop, decoder::CodingTables::default(), 0)
+    }
+
+    pub(crate) fn with_tables(
+        data: &[u8],
+        options: DecodeOptions,
+        crop: Option<HorizontalCrop>,
+        tables: decoder::CodingTables,
+        scan_limit: usize,
+    ) -> Result<Self> {
         let mut input = marker::Input::new(data)?;
-        let decoded =
-            decoder::decode_stream(&mut input, options.max_blocks, Some(options.max_samples))?;
+        let decoded = decoder::decode_stream_with_tables(
+            &mut input, options.max_blocks, Some(options.max_samples), tables, scan_limit,
+        )?;
         let warnings = input.cursor.warnings;
         match decoded {
             Decoded::Dct(image) => Self::from_dct(&image, options, crop, None, warnings),

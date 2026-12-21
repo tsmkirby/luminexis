@@ -1,7 +1,10 @@
 //! Safe Rust counterparts to the TurboJPEG 3 buffer and packed compression APIs.
 
+mod handle;
 mod image_file;
 mod transform;
+
+pub use handle::{Handle, HandleError, Init};
 
 pub use image_file::{
     load_image, read_image, save_image, write_image, ImageFileFormat, ImageLoadOptions,
@@ -21,6 +24,15 @@ use crate::{
     ColorSpace, DctMethod, DecodeOptions, EncodeOptions, Error, ErrorKind, HorizontalCrop,
     JfifHeader, LosslessSettings, Progression, RestartInterval, Result, ScanlineDecoder, Warning,
 };
+
+/// Fallibly allocate a caller-owned TurboJPEG byte buffer. Dropping the
+/// buffer releases it. Its bytes are initialized to zero for safe Rust access.
+pub fn alloc(bytes: usize) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(bytes).ok()?;
+    buffer.resize(bytes, 0);
+    Some(buffer)
+}
 
 /// Chroma subsampling variants in TurboJPEG 3.2 order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -512,7 +524,10 @@ pub struct JpegHeader {
 
 /// Read image metadata and reassemble a complete ICC profile from APP2 markers.
 pub fn decompress_header(jpeg: &[u8]) -> Result<JpegHeader> {
-    let header = crate::decoder::read_header(jpeg)?;
+    header_metadata(crate::decoder::read_header(jpeg)?)
+}
+
+fn header_metadata(header: crate::decoder::Header<'_>) -> Result<JpegHeader> {
     let image = &header.image;
     let color = match image.components.as_slice() {
         [_] => ColorSpace::Gray,
@@ -714,13 +729,35 @@ fn decompress_packed<T>(
     bits: u8,
     convert: impl Fn(u16) -> T,
 ) -> Result<Decompressed> {
+    decompress_packed_with_header(jpeg, output, pitch, color, options, None, (bits, convert), None)
+}
+
+type DecodeTables = (crate::decoder::CodingTables, usize);
+
+#[allow(clippy::too_many_arguments)]
+fn decompress_packed_with_header<T>(
+    jpeg: &[u8],
+    output: &mut [T],
+    pitch: usize,
+    color: ColorSpace,
+    options: &DecompressOptions,
+    header: Option<&JpegHeader>,
+    (bits, convert): (u8, impl Fn(u16) -> T),
+    tables: Option<DecodeTables>,
+) -> Result<Decompressed> {
     if !matches!(color, ColorSpace::Gray | ColorSpace::Cmyk) && color.rgb_input_layout().is_none() {
         return Err(invalid(ErrorKind::UnsupportedColorConversion));
     }
     if !SCALING_FACTORS.contains(&options.scale) {
         return Err(invalid(ErrorKind::InvalidScale));
     }
-    let header = decompress_header(jpeg)?;
+    let parsed;
+    let header = if let Some(header) = header {
+        header
+    } else {
+        parsed = decompress_header(jpeg)?;
+        &parsed
+    };
     let original = header.precision;
     let lossless = header.lossless.is_some();
     let precision = match (bits, lossless, original) {
@@ -779,7 +816,10 @@ fn decompress_packed<T>(
         ..DecodeOptions::default()
     };
     let horizontal = (x != 0 || width != full_width).then_some(HorizontalCrop { x, width });
-    let mut decoder = ScanlineDecoder::new(jpeg, decode, horizontal)?;
+    let mut decoder = match tables {
+        Some((tables, limit)) => ScanlineDecoder::with_tables(jpeg, decode, horizontal, tables, limit)?,
+        None => ScanlineDecoder::new(jpeg, decode, horizontal)?,
+    };
     if decoder.x_offset() != x as usize || decoder.width() != width as usize {
         return Err(invalid(ErrorKind::InvalidCrop));
     }

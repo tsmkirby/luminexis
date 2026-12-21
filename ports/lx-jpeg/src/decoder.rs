@@ -17,8 +17,8 @@ pub(crate) mod lossless;
 pub(crate) mod probability;
 pub(crate) mod smoothing;
 
-#[derive(Default)]
-struct CodingTables {
+#[derive(Clone, Default)]
+pub(crate) struct CodingTables {
     quantization: Tables<QuantizationTable>,
     dc: Tables<Table>,
     ac: Tables<Table>,
@@ -85,7 +85,17 @@ pub(crate) fn decode_stream(
     max_blocks: usize,
     max_samples: Option<usize>,
 ) -> Result<Decoded> {
-    let mut state = DecodeState::default();
+    decode_stream_with_tables(input, max_blocks, max_samples, CodingTables::default(), 0)
+}
+
+pub(crate) fn decode_stream_with_tables(
+    input: &mut Input<'_>,
+    max_blocks: usize,
+    max_samples: Option<usize>,
+    tables: CodingTables,
+    scan_limit: usize,
+) -> Result<Decoded> {
+    let mut state = DecodeState { tables, scan_limit, ..DecodeState::default() };
     while state.advance(input, max_blocks, max_samples)? {}
     Ok(state.finish())
 }
@@ -131,6 +141,7 @@ pub(crate) fn read_transcode_source(
 }
 
 pub(crate) struct Header<'a> {
+    pub(crate) multiple_scans: bool,
     pub(crate) image: CoefficientImage,
     pub(crate) arithmetic: bool,
     pub(crate) scan_start: u8,
@@ -141,18 +152,29 @@ pub(crate) struct Header<'a> {
 }
 
 pub(crate) fn read_header(data: &[u8]) -> Result<Header<'_>> {
+    read_header_impl(data, false).map(|(header, _)| header.expect("image header required"))
+}
+
+pub(crate) fn read_header_or_tables(data: &[u8]) -> Result<(Option<Header<'_>>, CodingTables)> {
+    read_header_impl(data, true)
+}
+
+fn read_header_impl(data: &[u8], allow_tables: bool) -> Result<(Option<Header<'_>>, CodingTables)> {
     let mut input = Input::new(data)?;
     let mut state = DecodeState {
         header_only: true,
+        allow_tables,
         marker_ranges: Some(Vec::new()),
         ..DecodeState::default()
     };
     state.advance_inner(&mut input, usize::MAX, None, None, true)?;
-    let frame = state.frame.expect("header reached SOS");
+    state.tables.conditioning = arithmetic::Conditioning::default();
+    let Some(frame) = state.frame else { return Ok((None, state.tables)) };
     let (scan_start, scan_low) = state.header_scan.expect("header parsed SOS");
     let markers = state.marker_ranges.expect("header saves markers").into_iter()
         .map(|(code, range)| Marker { code, payload: &data[range] }).collect();
-    Ok(Header {
+    Ok((Some(Header {
+        multiple_scans: !frame.single_scan_expected,
         image: frame.image,
         arithmetic: frame.arithmetic,
         scan_start,
@@ -160,7 +182,21 @@ pub(crate) fn read_header(data: &[u8]) -> Result<Header<'_>> {
         jfif: state.jfif,
         markers,
         warnings: input.cursor.warnings,
-    })
+    }), state.tables))
+}
+
+impl CodingTables {
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (old, new) in self.quantization.iter_mut().zip(other.quantization) {
+            if new.is_some() { *old = new; }
+        }
+        for (old, new) in self.dc.iter_mut().zip(other.dc) {
+            if new.is_some() { *old = new; }
+        }
+        for (old, new) in self.ac.iter_mut().zip(other.ac) {
+            if new.is_some() { *old = new; }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -181,6 +217,8 @@ pub(crate) struct DecodeState {
     active_lossless: Option<lossless::ActiveScan>,
     header_only: bool,
     tables_only: bool,
+    allow_tables: bool,
+    scan_limit: usize,
     header_scan: Option<(u8, u8)>,
 }
 
@@ -349,6 +387,9 @@ impl DecodeState {
                         .as_mut()
                         .ok_or_else(|| input.error(ErrorKind::MissingSof))?;
                     let scan = Scan::read(input, frame)?;
+                    if self.scan_limit != 0 && frame.scans >= self.scan_limit {
+                        return Err(input.error(ErrorKind::ScanLimitExceeded { limit: self.scan_limit }));
+                    }
                     if frame.single_scan_expected {
                         return Err(input.error(ErrorKind::UnexpectedAdditionalScan));
                     }
@@ -399,7 +440,7 @@ impl DecodeState {
                 }
                 0xd9 => {
                     match &self.frame {
-                        None if self.tables_only && !input.cursor.warnings.iter().any(|w| {
+                        None if (self.tables_only || self.allow_tables) && !input.cursor.warnings.iter().any(|w| {
                             w.kind == WarningKind::PrematureEndOfFile
                         }) => {}
                         None if self.tables_only => return Err(input.error(ErrorKind::Truncated)),
@@ -476,6 +517,10 @@ impl DecodeState {
         } else {
             Decoded::Dct(frame.image)
         }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
     }
 
     pub(crate) fn current_image(&self) -> Option<&CoefficientImage> {
