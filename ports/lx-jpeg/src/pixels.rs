@@ -627,22 +627,25 @@ fn reconstruct(
         block_size,
         ..
     } = *sampling;
-    let mut samples = zeroed(
-        width
-            .checked_mul(height)
-            .ok_or_else(|| error(ErrorKind::ResourceLimit))?,
-    )?;
+    let count = width
+        .checked_mul(height)
+        .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+    let mut raster = Vec::new();
+    raster.try_reserve_exact(count).map_err(|_| error(ErrorKind::ResourceLimit))?;
+    let samples = &mut raster.spare_capacity_mut()[..count];
     let Some(table) = &plane.quantization else {
-        samples.fill(1 << (precision.bits - 1));
-        return Ok(samples);
+        raster.resize(count, 1 << (precision.bits - 1));
+        return Ok(raster);
     };
     #[cfg(feature = "stage-profile")]
     let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
     let inverse = crate::idct::Inverse::new(table, precision, options);
+    let mut initialized_rows = 0;
     for (by, row) in plane.blocks.chunks_exact(plane.blocks_wide)
         .skip(first_row).take(height.div_ceil(block_size)).enumerate() {
         let blocks = &row[first_block..first_block + width.div_ceil(block_size)];
         let y = by * block_size;
+        initialized_rows = (y + block_size).min(height);
         for (bx, block) in blocks.iter().enumerate() {
             let smoothed;
             let block = if let Some(state) = smoothing {
@@ -662,7 +665,7 @@ fn reconstruct(
                 }
                 copy_block(
                     &inverse.transform(block),
-                    &mut samples,
+                    samples,
                     width,
                     height,
                     x,
@@ -677,16 +680,20 @@ fn reconstruct(
                     precision,
                     options.match_x86_idct,
                 );
-                copy_block(&block, &mut samples, width, height, x, y, block_size);
+                copy_block(&block, samples, width, height, x, y, block_size);
             }
         }
     }
-    Ok(samples)
+    samples[initialized_rows * width..].fill(MaybeUninit::new(0));
+    // Each completed block row covers the entire raster width, including
+    // cropped edges. Any rows without coefficients were filled above.
+    unsafe { raster.set_len(count) };
+    Ok(raster)
 }
 
 fn copy_block<const N: usize>(
     block: &[[u16; N]; N],
-    samples: &mut [u16],
+    samples: &mut [MaybeUninit<u16>],
     width: usize,
     height: usize,
     x: usize,
@@ -697,7 +704,7 @@ fn copy_block<const N: usize>(
     let copy_height = (height - y).min(size);
     for (dy, row) in block[..copy_height].iter().enumerate() {
         let start = (y + dy) * width + x;
-        samples[start..start + copy_width].copy_from_slice(&row[..copy_width]);
+        samples[start..start + copy_width].write_copy_of_slice(&row[..copy_width]);
     }
 }
 
