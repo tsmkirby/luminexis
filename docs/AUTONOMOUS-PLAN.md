@@ -166,3 +166,6 @@ in this order:
 8. P5-34: Presence.
 9. P4-97 part 3: exiv2 makernotes.
 10. P5-31 part 5: AI masks on the GPU.
+
+Inserted after 7 (Effects): **P5-37 chromatic aberration**, exact ports of darktable `cacorrect` and `cacorrectrgb`,
+with GPU twins and a Lightroom-style "Remove chromatic aberration" checkbox in Optics (owner decision).

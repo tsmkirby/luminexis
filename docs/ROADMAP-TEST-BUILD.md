@@ -47,7 +47,8 @@ None of this may damage originals, crash, or leave them unable to report problem
   perspective.
 
 **Decide what is in or out of the first build (owner):**
-- **Chromatic aberration:** in if the comparison (P5-36) is decided in time. Lens correction already removes much of it.
+- **Chromatic aberration:** **decided (owner): darktable** `cacorrect` (raw, Bayer) plus optional `cacorrectrgb`, exact
+  ports. In the build if done in time.
 - **Effects** (vignette, grain, glow): **decided (owner): GreyCard for all three**, as P5-35 recommended. Building (P6-25).
 - **Heal and clone:** **in**. **Decided (owner): GreyCard's Heal, Clone and Fill, plus AI Remove (LaMa, RORem) and AI
   Heal (LaMa, optionally MI-GAN for live preview). No AI clone.** Building (P6-24).
@@ -132,6 +133,7 @@ None of this may damage originals, crash, or leave them unable to report problem
 - a WiX MSI, unsigned with notes;
 - public straight away;
 - Effects: GreyCard vignette, grain and glow;
+- chromatic aberration: darktable `cacorrect` + optional `cacorrectrgb`;
 - heal and clone: GreyCard plus AI Remove and AI Heal, with no AI clone.
 
 - platform: Windows 10 and 11 x64 first; macOS follows after the owner approves the Windows build.
