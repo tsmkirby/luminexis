@@ -6,6 +6,14 @@ Source and oracle are the 5.6.2 build at `spikes/s4_dt_build`. In worktrees wher
 
 `lx-blend` is independent of module instantiation, metadata, the UI and the darktable bridge. Module instances supply their input and processed output, sample layout, blend settings, and registered ROI. A combined mask is an immutable plane when borrowed by a blend operator. A layer can publish one plane and have multiple module instances reference it. External masks such as GreyCard and AI masks enter as registered planes. Cache keys must identify the publishing module or layer instance, mask ID, ROI/scale, and render generation. The pipeline will own cache storage, transform traversal, and invalidation. Keep precomputed weights separate from the per-consumer opacity so reusing a plane does not apply the producer's opacity a second time; when reproducing an explicit darktable raster reference, expose the producer's exact stored plane and apply the consumer rules.
 
+`lx_ai::Mask::plane` borrows an AI mask at the producer ROI. A layer can
+pass it and its drawn and parametric planes to `lx_blend::compose_mask`.
+Every component must share the output origin, dimensions and scale.
+Composition starts at zero coverage and applies Add, Subtract or Intersect
+in the layer's declared order, using the same formulas as `lx-mask`.
+The returned plane borrows caller-owned weights and can be used by the
+existing blend operators. The caller applies per-consumer opacity separately.
+
 ## Phases
 
 - [x] 1. RAW row operators and prepared weights. Translate the selector including the low byte, reverse flag, legacy aliases and fallback, signed zero and bounded versus unbounded normal. Validate contained ROI and single-channel layout at the Rust boundary. Capture the exported row and mask entry points from the shipped DLL, with snapped blend weights, finite HDR inputs, endpoints, branch boundaries, ROI offsets, row tails, reverse, and mask display. Verify one and eight workers. Keep OpenCL RAW4's four-lane behavior separate from RAW CPU's one-lane behavior. Delivered the CPU row/mask entry points and the OpenCL RAW, RAW4 and RAW-mask twins. See the [result](../tasks/P4-96-result.md) for the verified domains and outstanding project-wide gates.

@@ -172,6 +172,51 @@ mod tests {
     }
 
     #[test]
+    fn ai_plane_combines_with_drawn_and_parametric_weights() {
+        use lx_blend::{BlendMode, MaskCombine, compose_mask, raw};
+
+        let roi = Roi {
+            x: 5,
+            y: 8,
+            width: 2,
+            height: 1,
+            scale: 0.5,
+        };
+        let ai = Mask::new(2, 1, vec![0.25, 0.75]);
+        let drawn = MaskPlane::new(roi, &[0.5, 0.0]).unwrap();
+        let range = MaskPlane::new(roi, &[0.5, 1.0]).unwrap();
+        let components = [
+            (ai.plane(roi).unwrap(), MaskCombine::Add),
+            (drawn, MaskCombine::Subtract),
+            (range, MaskCombine::Intersect),
+        ];
+        let mut weights = [0.0; 2];
+        let layer = compose_mask(roi, &components, &mut weights).unwrap();
+        let mut output = [1.0; 2];
+        raw::blend(
+            &[0.0; 2],
+            roi,
+            &mut output,
+            roi,
+            layer,
+            BlendMode::NORMAL,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            output.map(f32::to_bits),
+            [0.0625f32, 0.75].map(f32::to_bits)
+        );
+
+        let wrong_roi = Roi { x: 6, ..roi };
+        assert_eq!(
+            compose_mask(wrong_roi, &components, &mut weights).unwrap_err(),
+            BlendError::IncompatibleRoi
+        );
+        assert_eq!(weights.map(f32::to_bits), output.map(f32::to_bits));
+    }
+
+    #[test]
     fn depth_range_keeps_open_endpoints_and_is_reversible() {
         let reference = WeightMapRef {
             id: "depth".into(),
