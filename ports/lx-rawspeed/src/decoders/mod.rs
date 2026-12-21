@@ -455,7 +455,6 @@ register_families! {
     orf,
     arw,
     mrw,
-register_families! {
     pef,
     mef,
     dcr,
@@ -465,7 +464,6 @@ register_families! {
     sti,
     threefr,
     naked,
-}
 }
 
 pub fn open<'a>(
