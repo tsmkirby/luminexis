@@ -29,6 +29,19 @@ pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmon
 
 pub const FIT: u32 = 1600;
 
+fn render_saved_frame(
+    engine: &Engine,
+    path: PathBuf,
+    state: Option<&SemanticState>,
+    settings: &crate::export::Settings,
+) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+    let id = engine.load(path)?;
+    let (mut applier, baseline) = Applier::prepare(engine, id)?;
+    let state = state.unwrap_or(&baseline);
+    applier.apply(engine, id, state)?;
+    crate::export::render_export(engine, id, state.live_grade(), settings)
+}
+
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
 pub fn fit_px() -> u32 {
     std::env::var("LX_FIT_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(FIT)
@@ -74,6 +87,7 @@ pub enum Req {
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
     ExportFrame { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(ImageF32, Vec<u8>)>> },
+    SlideshowFrame(Box<crate::slideshow::RenderRequest>),
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Before,
@@ -706,14 +720,16 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 Req::ExportFrame { path, state, settings, reply } => {
                     let result = (|| -> crate::export::Result<_> {
                         if engine.is_none() { engine = Some(start_engine()?); }
-                        let eng = engine.as_ref().unwrap();
-                        let id = eng.load(path)?;
-                        let (mut applier, baseline) = Applier::prepare(eng, id)?;
-                        let state = state.as_deref().unwrap_or(&baseline);
-                        applier.apply(eng, id, state)?;
-                        crate::export::render_export(eng, id, state.live_grade(), &settings)
+                        render_saved_frame(engine.as_ref().unwrap(), path, state.as_deref(), &settings)
                     })();
                     let _ = reply.send(result);
+                }
+                Req::SlideshowFrame(request) => {
+                    let result = request.render(|path, state, settings| {
+                        if engine.is_none() { engine = Some(start_engine()?); }
+                        render_saved_frame(engine.as_ref().unwrap(), path, state, settings)
+                    });
+                    let _ = request.reply.send(result);
                 }
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = tone_mask(&frame.linear(), control);

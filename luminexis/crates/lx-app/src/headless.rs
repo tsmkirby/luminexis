@@ -171,6 +171,11 @@ impl Drop for GpuHeadless {
 }
 
 impl GpuHeadless {
+    /// Drive slideshow playback with a deterministic offscreen clock.
+    pub fn set_slideshow_time(&self, time: Duration) {
+        self.ctrl.slideshow_mock_time(time);
+    }
+
     /// Explicit benchmark harness. Like Headless, this creates no OS window.
     pub fn new() -> Result<Self, String> {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;

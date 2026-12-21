@@ -1,0 +1,154 @@
+import { Tokens } from "tokens.slint";
+import { Pill } from "shell.slint";
+
+export global SlideshowState {
+    in-out property <bool> playing;
+    in-out property <bool> paused;
+    in-out property <int> selection-count;
+    in-out property <int> collection-count;
+    in-out property <bool> collection;
+    in-out property <bool> shuffled;
+    in-out property <int> seconds: 5;
+    in-out property <bool> captions;
+    in-out property <color> backdrop: #090a0c;
+    in-out property <image> frame;
+    in-out property <int> frame-id;
+    in-out property <int> slide-number;
+    in-out property <int> slide-count;
+    in-out property <string> caption-text;
+    in-out property <string> message;
+    callback open(bool);
+    callback play();
+    callback close();
+    callback pause();
+    callback step(int);
+}
+
+component SettingLabel inherits Text {
+    color: Tokens.text-dim;
+    font-size: Tokens.fs;
+    vertical-alignment: center;
+    min-width: 120px;
+}
+
+export component SlideshowSpace inherits Rectangle {
+    background: SlideshowState.playing ? SlideshowState.backdrop : Tokens.bg-app;
+    TouchArea { mouse-cursor: SlideshowState.playing ? none : default; }
+
+    if SlideshowState.playing: Image {
+        width: parent.width; height: parent.height;
+        source: SlideshowState.frame; image-fit: fill;
+    }
+    if SlideshowState.playing && SlideshowState.captions && SlideshowState.slide-number > 0: Rectangle {
+        x: 24px; y: parent.height - self.height - 24px;
+        width: min(parent.width - 48px, caption.preferred-width + 28px);
+        height: 34px;
+        background: #111318e8; border-radius: Tokens.radius;
+        caption := Text {
+            x: 14px; width: parent.width - 28px;
+            text: SlideshowState.caption-text; color: #ffffff;
+            vertical-alignment: center; overflow: elide;
+            font-size: 14px;
+        }
+    }
+    if SlideshowState.playing && SlideshowState.message != "": Rectangle {
+        x: (parent.width - self.width) / 2; y: 24px;
+        width: min(parent.width - 48px, status.preferred-width + 32px); height: 36px;
+        background: #111318e8; border-radius: Tokens.radius;
+        status := Text {
+            x: 16px; width: parent.width - 32px;
+            text: SlideshowState.message; color: #ffffff; font-size: 14px;
+            vertical-alignment: center; overflow: elide;
+        }
+    }
+
+    if !SlideshowState.playing: VerticalLayout {
+        x: (parent.width - self.width) / 2;
+        y: max(12px, (parent.height - self.preferred-height) / 2);
+        width: min(480px, parent.width - 32px);
+        height: self.preferred-height;
+        spacing: 16px;
+        Text { text: "Slideshow"; color: Tokens.text; font-size: 34px; font-weight: 600; }
+        Rectangle { height: 1px; background: Tokens.border; }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingLabel { text: "Photos"; }
+            Pill {
+                label: "Selection · " + SlideshowState.selection-count;
+                enabled: SlideshowState.selection-count > 0;
+                selected: !SlideshowState.collection;
+                activated => { SlideshowState.collection = false; }
+            }
+            Pill {
+                label: "Collection · " + SlideshowState.collection-count;
+                selected: SlideshowState.collection;
+                activated => { SlideshowState.collection = true; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingLabel { text: "Order"; }
+            Pill { label: "Library order"; selected: !SlideshowState.shuffled; activated => { SlideshowState.shuffled = false; } }
+            Pill { label: "Shuffle"; selected: SlideshowState.shuffled; activated => { SlideshowState.shuffled = true; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingLabel { text: "Time on each slide"; }
+            Pill {
+                label: "−"; accessible-role: button; accessible-label: "Decrease slide duration";
+                enabled: SlideshowState.seconds > 1;
+                activated => { SlideshowState.seconds -= 1; }
+            }
+            Text {
+                width: 40px;
+                text: SlideshowState.seconds + " s";
+                color: Tokens.text; font-family: Tokens.number-font;
+                vertical-alignment: center; horizontal-alignment: center;
+            }
+            Pill {
+                label: "+"; accessible-role: button; accessible-label: "Increase slide duration";
+                enabled: SlideshowState.seconds < 60;
+                activated => { SlideshowState.seconds += 1; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingLabel { text: "Backdrop"; }
+            for choice in [
+                {name: "Black", tone: #090a0c},
+                {name: "Slate", tone: #30333c},
+                {name: "Paper", tone: #e6e1d9}
+            ]: Pill {
+                label: choice.name; selected: SlideshowState.backdrop == choice.tone;
+                activated => { SlideshowState.backdrop = choice.tone; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingLabel { text: "Caption"; }
+            Pill {
+                label: "File name, title and rating";
+                selected: SlideshowState.captions;
+                activated => { SlideshowState.captions = !SlideshowState.captions; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if SlideshowState.message != "": Text { text: SlideshowState.message; color: Tokens.focus; wrap: word-wrap; }
+        Rectangle { height: 1px; background: Tokens.border; }
+        HorizontalLayout {
+            spacing: 8px;
+            Pill { label: "Back"; activated => { SlideshowState.close(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Pill {
+                label: "Play full screen"; selected: true;
+                enabled: (SlideshowState.collection ? SlideshowState.collection-count : SlideshowState.selection-count) > 0;
+                activated => { SlideshowState.play(); }
+            }
+        }
+        Text { text: "Space  Pause / Resume     ← / →  Change slide     Esc  Exit"; color: Tokens.text-dim; font-size: 12px; }
+    }
+}
