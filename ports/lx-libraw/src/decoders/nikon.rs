@@ -5,6 +5,8 @@
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
+pub use super::Sensor;
+
 mod compressed;
 mod packed14;
 mod sraw;
@@ -32,11 +34,6 @@ impl Decoder {
             Self::Packed14 => "nikon_14bit_load_raw()",
         }
     }
-}
-
-pub enum Sensor {
-    Mosaic(Vec<u16>),
-    Color4(Vec<[u16; 4]>),
 }
 
 /// Default-shot Nikon TIFF sensor decoding.

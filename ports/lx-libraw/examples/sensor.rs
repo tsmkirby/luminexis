@@ -1,5 +1,11 @@
+use lx_libraw::decoders::fuji::Raf;
 use lx_libraw::decoders::minolta::Mrw;
-use lx_libraw::decoders::nikon::{Nikon, Sensor};
+use lx_libraw::decoders::nikon::Nikon;
+use lx_libraw::decoders::olympus::Orf;
+use lx_libraw::decoders::panasonic::Rw2;
+use lx_libraw::decoders::pentax::Pef;
+use lx_libraw::decoders::sony::Sony;
+use lx_libraw::decoders::Sensor;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -27,8 +33,46 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start.elapsed().as_secs_f64(),
                 pixels,
             )
-        } else {
-            let nikon = Nikon::open(&data)?;
+        } else if data.starts_with(b"FUJIFILM") {
+            let raf = Raf::open(&data)?;
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(raf.unpack_with_workers(workers)?);
+            (
+                raf.decoder.libraw_name(),
+                raf.width,
+                raf.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if data.starts_with(b"IIU\0") || data.starts_with(b"MM\0U") {
+            let rw2 = Rw2::open(&data)?;
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(rw2.unpack_with_workers(workers)?);
+            (
+                rw2.decoder.libraw_name(),
+                rw2.width,
+                rw2.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if matches!(data.get(..4), Some(b"IIRO" | b"MMOR" | b"IIRS" | b"MMSR")) {
+            let orf = Orf::open(&data)?;
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(orf.unpack()?);
+            (
+                orf.decoder.libraw_name(),
+                orf.width,
+                orf.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(nikon) = Nikon::open(&data) {
             let open_seconds = start.elapsed().as_secs_f64();
             let start = Instant::now();
             let pixels = nikon.unpack_with_workers(workers)?;
@@ -36,6 +80,41 @@ fn main() -> Result<(), Box<dyn Error>> {
                 nikon.decoder.libraw_name(),
                 nikon.width,
                 nikon.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else if let Ok(pef) = Pef::open(&data) {
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = Sensor::Mosaic(pef.unpack()?);
+            (
+                pef.decoder.libraw_name(),
+                pef.width,
+                pef.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                pixels,
+            )
+        } else {
+            let sony = match Sony::open(&data) {
+                Ok(sony) => sony,
+                Err(lx_libraw::Error::UnsupportedFormat) => {
+                    let mut out = BufWriter::new(File::create(&args[3])?);
+                    writeln!(out, "Sensor open status -2")?;
+                    out.flush()?;
+                    println!("{:.9} 0", start.elapsed().as_secs_f64());
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let open_seconds = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let pixels = sony.unpack_with_workers(workers)?;
+            (
+                sony.decoder.libraw_name(),
+                sony.width,
+                sony.height,
                 open_seconds,
                 start.elapsed().as_secs_f64(),
                 pixels,

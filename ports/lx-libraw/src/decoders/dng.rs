@@ -5,7 +5,7 @@
 use crate::tiff::{image_directories, Order, TiffDirectory, TiffTag};
 use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 
-mod lossless_jpeg;
+pub(super) mod lossless_jpeg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {

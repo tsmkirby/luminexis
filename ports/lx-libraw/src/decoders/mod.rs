@@ -1,8 +1,18 @@
 pub mod cr3;
 pub mod dng;
+pub mod fuji;
 pub mod minolta;
 pub mod nikon;
+pub mod olympus;
+pub mod panasonic;
+pub mod pentax;
+pub mod sony;
 pub mod x3f;
+
+pub enum Sensor {
+    Mosaic(Vec<u16>),
+    Color4(Vec<[u16; 4]>),
+}
 
 pub(crate) struct Family {
     pub matches: fn(&[u8]) -> bool,

@@ -322,6 +322,8 @@ int main(int argc, char **argv)
                         raw->rawdata.sizes.raw_height);
                 complete = pixels(out, &raw->rawdata);
             }
+        } else if (bytes && rc == LIBRAW_FILE_UNSUPPORTED) {
+            complete = fprintf(out, "Sensor open status %d\n", rc) >= 0;
         }
         libraw_close(raw);
         free(bytes);
