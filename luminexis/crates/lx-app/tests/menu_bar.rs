@@ -74,6 +74,12 @@ fn system_menu_dispatch_context_keyboard_and_review_capture() {
     open(&mut h, 4);
     press(&h, "4");
     h.repaint();
+    assert!(
+        library.get_decision().contains("★★★★☆"),
+        "four-star rating was not applied: {} ({})",
+        library.get_decision(),
+        library.get_message()
+    );
     open(&mut h, 1);
     press(&h, "u");
     h.repaint();

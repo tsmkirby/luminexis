@@ -160,7 +160,12 @@ impl Culler {
         command: &CullCommand,
     ) -> Result<()> {
         self.last_changed.clear();
-        let tx = c.db.unchecked_transaction()?;
+        // Take the writer slot before reading the decisions. A thumbnail
+        // writer can otherwise invalidate the WAL snapshot before our update.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &c.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut changes = Vec::new();
         for id in ids {
             let before = c.decision(*id)?;

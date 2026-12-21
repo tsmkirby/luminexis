@@ -47,9 +47,42 @@ The warm Fit frames reused a single upstream upload. The app recorded zero displ
 - First-use Fit latency depends on a full-resolution frame establishing the processing scale and on warming the GPU pipelines. The Fit checkpoint exposes the fitted dimensions. Until the Develop prefix can supply the full output dimensions up front, an unprepared image needs a full-resolution render on first use. This exceeds the 150 ms target on the measured Leica image.
 - The active Develop graph consumes the sharpening engine’s stage-local Scharr response. A geometry-registered Scharr plane needs an upstream source and transport through crop and orientation.
 
+## Part 2 — Library rating undo
+
+The four-star rating could fail while the Library thumbnail worker saved a colour signature. The culling transaction read the previous rating before acquiring SQLite's writer lock. In WAL mode, a thumbnail commit in that interval invalidated the reader's snapshot, so SQLite rejected the rating write. Undo then reversed the last successful change, from zero to five stars. The catalogue and culling history are scoped to each fixture. The failing write occurred between two connections to that fixture's catalogue.
+
+`Culler::execute_batch` now starts an immediate transaction so SQLite can apply the catalogue's existing busy timeout while acquiring the writer lock, before reading the decision that Undo must restore. The app's menu test now asserts that four stars were applied before it checks that Undo restores five stars.
+
+- The pre-fix menu executable failed at the original Undo assertion in 4 of 15 isolated process runs. The failed catalogues had returned to zero stars. With the new four-star assertion and the original app code, the fourth isolated run reported `database is locked` before Undo. A two-connection SQLite reproduction returned `SQLITE_BUSY_SNAPSHOT` (517) when the thumbnail write committed between the decision read and rating write. An immediate transaction acquired the writer slot before the read and applied the rating.
+- The redirected pre-fix full serial suite passed 82 tests across 30 Cargo targets, with 17 existing ignored tests. All seven source hashes matched.
+- The default Cargo target returned `Access is denied` at `C:\Dev\LUMINEXIS-sharpenui\luminexis\target\release\.cargo-build-lock`. Cargo was redirected to `target/p614-part2/build`. The test binaries ran offscreen with `CARGO_BUILD_JOBS=4` and `LX_THREADS=8`.
+
+### Part 2 verification
+
+```powershell
+cargo test --offline --release --manifest-path luminexis/Cargo.toml --target-dir target/p614-part2/build --no-fail-fast -p lx-app -- --test-threads=1
+```
+
+Three consecutive post-fix runs exited successfully. Each used a fresh `LX_DATA` under `target/p614-part2` and reported 82 passed, 0 failed and 17 pre-existing ignored tests across 30 Cargo targets. The menu regression passed in all three runs. Seven source SHA-256 hashes matched before and after each run. Logs and hash manifests are in `target/p614-part2/fixed-1*`, `fixed-2*` and `fixed-3*`. No command hit the hang limit.
+
+### Part 2 speed
+
+The full-suite sharpening integration test repeated the offscreen Leica M10 measurements on the RTX 4090. Times are in milliseconds. Warm Fit statistics use 20 drags per run, with one timing per run for each other interaction. The resident engine and darktable comparison is in the Part 1 speed table above.
+
+| Offscreen interaction | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| First Fit Amount adjustment | 850.34 | 918.01 | 898.68 |
+| Warm Fit Amount drag, median / p95 | 3.32 / 5.04 | 4.44 / 5.41 | 4.62 / 6.34 |
+| Amount Alt, Fit and Loupe | 43.23 | 42.37 | 131.62 |
+| Radius Alt, Fit and Loupe | 43.54 | 44.71 | 53.25 |
+| Detail Alt, Fit and Loupe | 61.49 | 59.39 | 51.63 |
+| Masking Alt, Fit and Loupe | 13.03 | 20.93 | 30.29 |
+
+The three-run serial suite gate is complete. Local masks, first-use Fit latency and the geometry-registered Scharr plane remain blocked by the dependencies listed above.
+
 ## Proposed STATUS row
 
-| P6-14 | Develop capture sharpening | Amount, Radius, Detail and Masking in the Detail card, with GPU Fit and 100% Loupe previews, catalogue history and export. Local layers await the masks panel. |
+| P6-14 | Develop capture sharpening | Amount, Radius, Detail and Masking in the Detail card, with GPU Fit and 100% Loupe previews, catalogue history and export. Library rating changes remain undoable during thumbnail generation. Local layers await the masks panel. |
 
 ## Proposed README text
 
