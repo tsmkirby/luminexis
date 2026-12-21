@@ -64,6 +64,12 @@ try {
         & (Join-Path $UcrtBin 'g++.exe') @link @defines (Join-Path $PSScriptRoot 'cr3_track.cpp') $object (Join-Path $build "lib$variant.a") -ljpeg -lz -lws2_32 -o $exe
         if ($LASTEXITCODE -ne 0) { throw "g++ failed for $variant with exit code $LASTEXITCODE" }
         Write-Output $exe
+        if (!$X3f) {
+            $process = Join-Path $work "$variant-process-stages.exe"
+            & (Join-Path $UcrtBin 'g++.exe') @link @defines (Join-Path $PSScriptRoot 'process_stages.cpp') (Join-Path $build "lib$variant.a") -ljpeg -lz -lws2_32 -o $process
+            if ($LASTEXITCODE -ne 0) { throw "Processing stage probe build failed for $variant with exit code $LASTEXITCODE" }
+            Write-Output $process
+        }
     }
 } finally {
     foreach ($name in $originalEnvironment.Keys) {

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod decoders;
+pub mod metadata;
+pub mod processing;
 pub mod raw2image;
 mod tiff;
 

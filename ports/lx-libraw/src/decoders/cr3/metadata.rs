@@ -3,6 +3,7 @@
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
 use super::{be16, be64, sample_slice, select_track, tracks, Atoms, Track};
+use crate::metadata::TiffMetadata;
 use crate::Error;
 use std::borrow::Cow;
 
@@ -10,6 +11,7 @@ mod canon;
 mod color;
 mod import;
 mod tables;
+pub use crate::metadata::ParsedGps as Gps;
 pub use crate::tiff::{TiffDirectory, TiffTag};
 pub use canon::{CanonSettings, LensInfo, Other, ShootingInfo};
 pub use color::{CanonColor, Color};
@@ -205,19 +207,6 @@ pub struct FrameMakerNote<'a> {
 }
 
 #[derive(Debug, Default)]
-pub struct Gps {
-    pub latitude: [f32; 3],
-    pub longitude: [f32; 3],
-    pub timestamp: [f32; 3],
-    pub altitude: f32,
-    pub altitude_ref: u8,
-    pub latitude_ref: u8,
-    pub longitude_ref: u8,
-    pub status: u8,
-    pub parsed: bool,
-}
-
-#[derive(Debug, Default)]
 pub struct ExifExposure {
     pub iso: f32,
     pub shutter: f32,
@@ -280,34 +269,19 @@ impl<'a> Metadata<'a> {
 
     pub fn parsed_gps(&self) -> Result<Gps, Error> {
         let mut gps = Gps::default();
-        let Some(payload) = self.gps else {
-            return Ok(gps);
-        };
-        let directory = TiffDirectory::from_cr3(payload)?;
-        if directory.len() > 40 {
-            return Ok(gps);
-        }
-        gps.parsed = !directory.is_empty();
-        for tag in directory.tags() {
-            let tag = tag?;
-            if tag.count > 1024 {
-                continue;
-            }
-            let byte = || tag.bytes.first().copied().unwrap_or(0);
-            let real = |index| tag.real(index).unwrap_or(0.0) as f32;
-            match tag.id {
-                1 => gps.latitude_ref = byte(),
-                2 if tag.count == 3 => gps.latitude = std::array::from_fn(real),
-                3 => gps.longitude_ref = byte(),
-                4 if tag.count == 3 => gps.longitude = std::array::from_fn(real),
-                5 => gps.altitude_ref = byte(),
-                6 => gps.altitude = real(0),
-                7 if tag.count == 3 => gps.timestamp = std::array::from_fn(real),
-                9 => gps.status = byte(),
-                _ => {}
-            }
+        if let Some(payload) = self.gps {
+            gps.read(TiffDirectory::from_cr3(payload)?)?;
         }
         Ok(gps)
+    }
+
+    pub fn standard_tiff_metadata(&self) -> Result<TiffMetadata, Error> {
+        let mut metadata = TiffMetadata::default();
+        if let Some(payload) = self.exif {
+            metadata.read_cr3_exif(payload)?;
+        }
+        metadata.gps = self.parsed_gps()?;
+        Ok(metadata)
     }
 
     /// Camera ID from the Canon model ID tag, including frame-specific overrides.

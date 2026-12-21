@@ -63,6 +63,30 @@ def first_difference(left, right):
                 offset += count
 
 
+# This single fixture has a known write footprint in the shipped SMaL loader.
+# No other sensor comparison ignores allocation contents.
+SMAL_HOLE_FIXTURE = "3e37f92f7e5496c5f2b6db56e5b8840a4eb62b423759c03676031d9743b67648"
+
+
+def smal_hole_projection(path, native):
+    width, height = 96, 48
+    header = b"Sensor smal_v9_load_raw() 96 48\npixels.u16x1 9216\n"
+    dump = path.read_bytes()
+    if not dump.startswith(header) or len(dump) != len(header) + width * height * 2 + 1 or dump[-1:] != b"\n":
+        raise ValueError(f"invalid SMaL v9 hole fixture dump: {path}")
+    pixels = bytearray(dump[len(header):-1])
+    # smal_decode_segment skips columns 93 and 94 here. fill_holes
+    # restores 93 and stops before column width - 2.
+    for row in range(3, height, 8):
+        for hole_row in (row, row + 2):
+            sample = hole_row * width + 94
+            pair = slice(2 * sample, 2 * sample + 2)
+            if native and pixels[pair] != b"\0\0":
+                raise ValueError(f"{path}: expected zero at SMaL sample ({hole_row}, 94)")
+            pixels[pair] = b"\0\0"
+    return pixels
+
+
 def stages(path, signature=b"LXLIBRAW 1\n"):
     result = {}
     with path.open("rb") as source:
@@ -119,9 +143,9 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "sensor") and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor") and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
-        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "sensor") else ("open", "unpack", "raw2image")
+        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "dng-float", "sensor") else ("open", "unpack", "raw2image")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
 
@@ -147,16 +171,26 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
     runs = {}
     differences = []
     raw2image = {}
+    smal_holes = args.mode == "sensor" and before == SMAL_HOLE_FIXTURE
+    projections = {}
     try:
         for label, program in dumpers:
             for workers in args.workers:
                 key = f"{label}-{workers}"
                 out = folder / f"{key}.lxlibraw"
                 runs[key] = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
+                if smal_holes:
+                    projections[key] = smal_hole_projection(out, label == "native")
+                    runs[key]["defined_projection_sha256"] = hashlib.sha256(projections[key]).hexdigest()
         reference = f"{dumpers[0][0]}-1"
         reference_path = folder / f"{reference}.lxlibraw"
         baseline = runs[reference]["sha256"]
         for key, run in runs.items():
+            if smal_holes:
+                if projections[key] != projections[reference]:
+                    offset = next(i for i, (x, y) in enumerate(zip(projections[key], projections[reference])) if x != y)
+                    differences.append(f"{key}: pixels.u16x1 byte {offset}")
+                continue
             if run["sha256"] != baseline:
                 lhs, rhs = reference_path, folder / f"{key}.lxlibraw"
                 difference = (first_difference(lhs, rhs) if args.mode != "crx-track"
@@ -211,12 +245,22 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             status = {"dng-sensor": projection}
             if not projection.startswith(("DNG packed ", "DNG lossless-jpeg ")):
                 differences.append("unexpected DNG projection")
-        elif args.mode == "sensor":
+        elif args.mode == "tiff-metadata":
+            with reference_path.open("rb") as archive:
+                status = {"metadata": archive.readline().decode("ascii").strip()}
+            if status != {"metadata": "TIFF metadata 1"}:
+                differences.append("unexpected TIFF metadata projection")
+        elif args.mode in ("sensor", "dng-float"):
             with reference_path.open("rb") as archive:
                 projection = archive.readline().decode("ascii").strip()
                 pixel_record = archive.readline().decode("ascii").strip()
             status = {"sensor": projection, "pixels": pixel_record}
-            if projection == "Sensor open status -2" and not pixel_record:
+            if smal_holes:
+                status.update(defined_samples=4596, undefined_samples=12)
+            if args.mode == "dng-float":
+                if not projection.startswith("Sensor uncompressed_fp_dng_load_raw() ") or not pixel_record.startswith("pixels.f32x"):
+                    differences.append("unexpected DNG float projection")
+            elif projection == "Sensor open status -2" and not pixel_record:
                 if photo.name not in args.expect_sensor_open_unsupported:
                     differences.append("unexpected unsupported sensor input")
             elif photo.name in args.expect_sensor_open_unsupported:
@@ -247,7 +291,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "sensor"))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", "tiff-metadata"))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
@@ -276,8 +320,8 @@ def main():
             parser.error("--raw2image-probe requires full mode and a built probe")
     if not 0 <= args.shot_select <= 0xffffffff:
         parser.error("--shot-select must be an unsigned 32-bit value")
-    if args.mode == "dng-sensor" and args.shot_select != 0:
-        parser.error("dng-sensor supports only the default shot")
+    if args.mode in ("dng-sensor", "dng-float", "tiff-metadata") and args.shot_select != 0:
+        parser.error(f"{args.mode} supports only the default shot")
     if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode not in ("crx-mosaic", "cr3-import")):
         parser.error("--expect-shot-rejections requires a CR3 pixel mode and a nonnegative count")
     cases = list(manifest_cases(args.corpus, args.families))
