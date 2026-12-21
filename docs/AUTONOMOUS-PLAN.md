@@ -100,7 +100,9 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   the osm-gps-map 1.2.2 library it is built on), with a LUMINEXIS UI/UX update on top later. **Very low priority: to be
   added later.** osm-gps-map 1.2.2 source is checksum-verified in `spikes/osm-gps-map` (MSYS2 applies no source patches).
   The current Map workspace stays as it is until then. The tile-provider question returns with that port.
-- **Overlap decisions (dehaze, CA, crop/perspective, heal/clone):** the owner will review the reports.
+- **Dehaze: darktable's `hazeremoval`.** A Lightroom-style **Presence** group after Tone: Texture (contrast equalizer,
+  medium-detail bands), Clarity (local contrast) and Dehaze (P5-34, running).
+- **Overlap decisions still open (CA, crop/perspective, heal/clone):** the owner will review the reports.
 - **Loupe:** keep the original ring look (P5-29 rim reverted).
 - **Slider focus cue:** make it subtler (faint 1px line under the track).
 - **Import (P6-18, running):** a real Import window - files, folders with subfolders, drag and drop, a preview grid with
