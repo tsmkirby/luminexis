@@ -19,6 +19,7 @@ pub enum Stage {
     Temperature,
     Highlights,
     Demosaic,
+    DenoiseProfile,
     Lens,
     Flip,
     Exposure,
@@ -67,7 +68,8 @@ impl Stage {
         Stage::Display,
     ];
 
-    /// Native RAW graph order. ALL remains the compatible pre-exposure RGBA suffix.
+    /// Default native RAW graph order. Profiled denoise is inserted when enabled.
+    /// ALL remains the compatible pre-exposure RGBA suffix.
     pub const NATIVE_ALL: [Stage; 26] = [
         Stage::RawPrepare, Stage::Temperature, Stage::Highlights, Stage::Demosaic, Stage::Lens,
         Stage::Flip, Stage::Exposure, Stage::ToneEqual, Stage::Crop, Stage::ColorIn,
@@ -82,6 +84,7 @@ impl Stage {
             Stage::Temperature => "temperature",
             Stage::Highlights => "highlights",
             Stage::Demosaic => "demosaic",
+            Stage::DenoiseProfile => "denoiseprofile",
             Stage::Lens => "lens",
             Stage::Flip => "flip",
             Stage::Exposure => "exposure",
@@ -114,6 +117,7 @@ impl Stage {
             Stage::Temperature => 3.0,
             Stage::Highlights => 4.0,
             Stage::Demosaic => 8.0,
+            Stage::DenoiseProfile => 9.0,
             Stage::Lens => 13.0,
             Stage::Flip => 15.0,
             Stage::Exposure => 21.0,
@@ -157,7 +161,7 @@ impl Stage {
             Stage::Sigmoid => Some(5900),
             Stage::Agx => Some(6000),
             Stage::Filmic => Some(6100),
-            Stage::Lens | Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
+            Stage::DenoiseProfile | Stage::Lens | Stage::ToneEqual | Stage::Crop | Stage::ColorBalanceRgb | Stage::RgbCurve | Stage::ShadowsHighlights | Stage::LocalContrast | Stage::Grade | Stage::Finalscale | Stage::ColorOut | Stage::Gamma | Stage::Display => None,
         }
     }
 

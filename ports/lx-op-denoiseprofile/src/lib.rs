@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native, scene-linear profiled denoise based on darktable 5.6.2.
 
+pub mod gpu;
 mod history;
 mod profile;
 mod spatial;

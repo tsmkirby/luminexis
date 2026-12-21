@@ -12,6 +12,8 @@ parser.add_argument("darktable", type=Path)
 parser.add_argument("work", type=Path)
 parser.add_argument("rust", type=Path)
 parser.add_argument("--strict", action="store_true", help="fail on any shipped pixel mismatch")
+parser.add_argument("--case", help="run only the pixel cases whose label contains this text")
+parser.add_argument("--gpu", type=Path, help="compare the full GPU operator with the CPU port")
 parser.add_argument("--opencl", action="store_true", help="time the shipped OpenCL processing path")
 args = parser.parse_args()
 work = args.work.resolve()
@@ -23,7 +25,8 @@ rust = [args.rust.resolve()]
 def run(exe, params, source, output, width, height, workers=1, repeats=5, extra=()):
     return subprocess.check_output(
         [str(arg) for arg in [*exe, params, source, output, width, height, workers, repeats, *extra]],
-        env=env, text=True, timeout=600,
+        env=env | {"OMP_NUM_THREADS": str(workers), "OMP_DYNAMIC": "FALSE"},
+        text=True, timeout=600,
     ).strip()
 
 def compare(a, b, channel_step=1):
@@ -78,19 +81,31 @@ def history_blob(version):
 params = work / "params.bin"
 actual = work / "actual.f32"
 expected = work / "expected.f32"
-for version in range(1, 12):
+history_cases = []
+for version in range(1, 13):
     if version <= 8:
         history = history_blob(version)
     elif version == 9:
         # The shipped helper expects a padded intermediate for this version.
         history = params_blob(4, 1, 1)
-    else:
+    elif version <= 11:
         history = params_blob(4, 1, 1)[:412]
+    else:
+        history = params_blob(4, 1, 1)
     params.write_bytes(history.ljust(416, b"\0"))
-    run(oracle, params, "legacy", expected, version, len(history))
+    if version < 12:
+        run(oracle, params, "legacy", expected, version, len(history))
+    else:
+        expected.write_bytes(history)
     run(rust, params, "legacy", actual, version, len(history))
     assert actual.read_bytes() == expected.read_bytes(), f"history version {version}"
     print(f"history v{version}: {actual.stat().st_size} bytes exact", flush=True)
+    migrated = expected.read_bytes().ljust(416, b"\0")
+    history_cases.append((f"v{version}", version, history, migrated))
+    if version == 9:
+        narrow = history[:172] + history[228:340] + history[396:408]
+        assert len(narrow) == 296
+        history_cases.append(("v9 narrow", version, narrow, migrated))
 
 w, h = 129, 97
 rng = random.Random(494)
@@ -102,26 +117,48 @@ source.write_bytes(b"".join(struct.pack("<4f",
     float((x + y) % 19) / 18,
 ) for y in range(h) for x in range(w)))
 mismatches = 0
-cases = [(0, 0), (1, 0), (1, 1), (3, 0), (4, 1)]
-case_matrix = [(mode, color, vst) for mode, color in cases for vst in (0, 1)] + [(2, 1, 1)]
-for mode, color, vst in case_matrix:
-    params.write_bytes(params_blob(mode, color, vst))
+gpu_failures = 0
+cases = [(0, 0), (1, 0), (1, 1), (2, 1), (3, 0), (4, 0), (4, 1)]
+case_matrix = [(f"mode={mode} color={color} vst={vst}", 12, blob, blob, (mode, color, vst))
+               for mode, color in cases for vst in (0, 1)
+               for blob in [params_blob(mode, color, vst)]]
+case_matrix.extend((f"history {label} pixels", version, historical, migrated, None)
+                   for label, version, historical, migrated in history_cases)
+rust_params = work / "rust-params.bin"
+for name, version, historical, migrated, mode_config in case_matrix:
+    if args.case and args.case not in name:
+        continue
+    params.write_bytes(migrated)
+    rust_params.write_bytes(historical)
+    dt_ms = run(oracle, params, source, expected, w, h)
+    oracle_one = expected.read_bytes()
     one = None
-    oracle_one = None
     for workers in (1, 8):
-        dt_ms = run(oracle, params, source, expected, w, h, workers)
-        lx_ms = run(rust, params, source, actual, w, h, workers)
-        a, b = actual.read_bytes(), expected.read_bytes()
-        diff, max_error = compare(a, b, 4)
-        drift = [0] * 4 if oracle_one is None else compare(oracle_one, b, 4)[0]
-        print(f"mode={mode} color={color} vst={vst} workers={workers}: "
-              f"mismatch={diff} max_finite={max_error:.9g} dt_thread_diff={drift} "
-              f"dt={dt_ms} lx={lx_ms}", flush=True)
+        lx_ms = run(rust, rust_params, source, actual, w, h, workers, extra=(version,))
+        a = actual.read_bytes()
+        diff, max_error = compare(a, oracle_one, 4)
+        print(f"{name} workers={workers}: "
+              f"mismatch={diff} max_finite={max_error:.9g} "
+              f"dt_serial={dt_ms} lx={lx_ms}", flush=True)
         if workers == 1:
-            one, oracle_one = a, b
-        assert a == one, f"Rust changed bits between one and eight workers: {mode}, {color}, {vst}"
+            one = a
+        assert a == one, f"Rust changed bits between one and eight workers: {name}"
         mismatches += sum(diff)
-    if args.opencl and vst and mode != 2:
+    dt_ms = run(oracle, params, source, expected, w, h, 8)
+    drift, max_error = compare(oracle_one, expected.read_bytes(), 4)
+    print(f"{name}: darktable dt_thread_diff={drift} "
+          f"max_finite={max_error:.9g} dt_workers_8={dt_ms}", flush=True)
+    if args.gpu:
+        gpu_output = work / "gpu.f32"
+        gpu_ms = run([args.gpu.resolve()], rust_params, source, gpu_output, w, h, extra=(version,))
+        gpu = gpu_output.read_bytes()
+        assert len(gpu) == len(one)
+        check = subprocess.run([str(rust[0]), "compare", str(actual), str(gpu_output)],
+                               capture_output=True, text=True, check=False, timeout=600)
+        print(f"{name}: GPU {check.stdout.strip()} gpu={gpu_ms}", flush=True)
+        gpu_failures += check.returncode != 0
+    if args.opencl and mode_config and mode_config[2] and mode_config[0] != 2:
+        mode, color, vst = mode_config
         config = work / "cl-config"
         cache = work / "cl-cache"
         config.mkdir(exist_ok=True)
@@ -134,3 +171,6 @@ for mode, color, vst in case_matrix:
 if args.strict and mismatches:
     raise SystemExit(f"{mismatches} shipped pixel mismatches")
 
+
+if gpu_failures:
+    raise SystemExit(f"{gpu_failures} GPU cases outside the CPU gate")

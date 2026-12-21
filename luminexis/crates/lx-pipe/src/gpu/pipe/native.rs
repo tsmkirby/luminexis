@@ -53,7 +53,14 @@ pub(super) struct NativeInput {
     pub(super) shadhi: Option<super::native_lab::Shadhi>,
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
     pub(super) lens: Option<super::native_lens::NativeLens>,
+    denoiseprofile: Option<NativeDenoiseProfile>,
 }
+struct NativeDenoiseProfile {
+    kernel: super::super::DenoiseProfile,
+    settings: lx_op_denoiseprofile::Committed,
+    geometry: lx_op_denoiseprofile::Geometry,
+}
+
 #[derive(Clone)]
 pub(super) struct NativeDisplay {
     pub(super) buf: wgpu::Buffer,
@@ -217,6 +224,7 @@ impl GpuPipe {
             shadhi: None,
             local_contrast: None,
             lens: None,
+            denoiseprofile: None,
         });
         self.plan.touch(Stage::Demosaic);
     }
@@ -230,6 +238,96 @@ impl GpuPipe {
         self.plan.touch(Stage::Flip);
         Ok(())
     }
+    /// Enable profiled denoise on camera RGB after demosaic and before lens
+    /// correction. Pass None to disable the stage.
+    pub fn set_native_denoiseprofile(
+        &mut self,
+        setup: Option<(lx_op_denoiseprofile::Committed, lx_op_denoiseprofile::Geometry)>,
+    ) -> Result<(), GpuError> {
+        let native = self.native.as_mut()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        if let Some((settings, geometry)) = setup {
+            if (geometry.width, geometry.height) != (native.width as usize, native.height as usize) {
+                return Err(GpuError::Message("profiled denoise ROI does not match the native mosaic".into()));
+            }
+            if let Some(stage) = &mut native.denoiseprofile {
+                stage.settings = settings;
+                stage.geometry = geometry;
+            } else {
+                native.denoiseprofile = Some(NativeDenoiseProfile {
+                    kernel: super::super::DenoiseProfile::new(&self.core.device),
+                    settings,
+                    geometry,
+                });
+            }
+        } else {
+            native.denoiseprofile = None;
+        }
+        self.plan.touch(Stage::DenoiseProfile);
+        Ok(())
+    }
+
+    fn run_native_denoiseprofile(
+        &mut self,
+        rgba: wgpu::Buffer,
+        native: &NativeInput,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let Some(stage) = &native.denoiseprofile else {
+            return Ok(rgba);
+        };
+        let size = rgba.size();
+        let output = self.pooled("native profiled denoise", size);
+        let device = &self.core.device;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if let Some(ts) = &self.timestamps {
+            let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("profiled denoise timing start"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &ts.set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: None,
+                }),
+            });
+        }
+        let encoded = stage.kernel.encode(
+            device, &mut encoder, &stage.settings, stage.geometry, &rgba, &output,
+        );
+        if let Err(error) = encoded {
+            self.pool.recycle(rgba, size, IMAGE);
+            self.pool.recycle(output, size, IMAGE);
+            return Err(error);
+        }
+        let queries = if let Some(ts) = &self.timestamps {
+            {
+                let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("profiled denoise timing end"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &ts.set,
+                        beginning_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(1),
+                    }),
+                });
+            }
+            encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
+            encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
+            2
+        } else {
+            0
+        };
+        let submission = self.core.queue.submit([encoder.finish()]);
+        let timing = self.read_timestamps(&[Stage::DenoiseProfile], queries, submission);
+        self.pool.recycle(rgba, size, IMAGE);
+        match timing {
+            Ok(timing) => times.extend(timing),
+            Err(error) => {
+                self.pool.recycle(output, size, IMAGE);
+                return Err(error);
+            }
+        }
+        Ok(output)
+    }
+
     pub(super) fn clear_native(&mut self) {
         if let Some(input) = self.native.take() {
             let size = input.mosaic.size();
@@ -333,6 +431,7 @@ impl GpuPipe {
         }
         let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
+        let rgba = self.run_native_denoiseprofile(rgba, native, &mut times)?;
         let rgba = self.run_native_lens(rgba, native, [w, h], scale, &mut times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
@@ -437,6 +536,11 @@ impl GpuPipe {
         let stages = Stage::NATIVE_ALL
             .into_iter()
             .filter(|s| *s >= first && *s <= Stage::Gamma)
+            .flat_map(|stage| {
+                let denoise = (stage == Stage::Demosaic && native.denoiseprofile.is_some())
+                    .then_some(Stage::DenoiseProfile);
+                std::iter::once(stage).chain(denoise)
+            })
             .collect();
         Ok(self.native_report(stages, started, times))
     }

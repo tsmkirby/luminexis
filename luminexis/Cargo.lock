@@ -3182,6 +3182,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-denoiseprofile"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "lx-op-exposure"
 version = "0.1.0"
 dependencies = [
@@ -3313,6 +3321,7 @@ dependencies = [
  "lx-op-crop",
  "lx-op-demosaic-rcd",
  "lx-op-demosaic-xtrans",
+ "lx-op-denoiseprofile",
  "lx-op-exposure",
  "lx-op-filmicrgb",
  "lx-op-finalscale",

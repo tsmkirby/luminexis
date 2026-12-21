@@ -48,7 +48,7 @@ A module is at parity when it meets all four of these:
 | Export metadata | The five built-in ICC profiles match LittleCMS at the same creation time. Custom RGB profiles are reserialized through LittleCMS. Rust carries standard camera EXIF and supported IPTC IIM records, and emits PNG eXIf and cICP. Whole-file parity is 0/72 in the export matrix. | n/a (container metadata) | Built-in ICC serialization medians 3–92 µs in release. End-to-end speed parity is open. |
 | local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
 | shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
-| Profiled denoise | Partial. Rust NLM, RGB and Y0U0V0 wavelets, profile lookup and history migration. Synthetic output is stable at 1 and 8 workers. Denoised pixels still differ from the shipped CPU DLL. | WGSL wavelet band decomposition and synthesis only | Synthetic CPU timings in [P4-94 results](tasks/P4-94-result.md). Fit/full speed gate pending. |
+| Profiled denoise | Bit-exact against shipped single-thread darktable on the synthetic mode and v1–12 history matrix at 1 and 8 Rust workers. Leica RGB and Y0U0V0 wavelets match at Fit and full size. | Complete native GPU stage. Synthetic gate passes on RTX 4090. RAW-backed wavelet precision remains open. | Fit and full corpus comparisons in [P4-94 results](tasks/P4-94-result.md). |
 
 CPU ports at parity preserve their output bits across worker counts.
 
