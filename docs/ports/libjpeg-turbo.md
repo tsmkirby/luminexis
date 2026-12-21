@@ -135,7 +135,7 @@ Entry points are grouped by operation from the pinned JPEG 8 and TurboJPEG 3 hea
 libjpeg's C call sequences (object lifecycles, custom source and destination callbacks at internal suspension points,
 step-by-step finish and transform calls, TurboJPEG handle internals) or a DLL quirk (planar copies past the
 reconstructed block grid). The Rust API performs the same work with identical output, and nothing calls this port as a
-C library, so this C-interface emulation is deliberately not ported. Speed parity remains an open follow-up.
+C library, so this C-interface emulation is deliberately not ported. Speed parity was reached on 2026-12-21.
 
 ### libjpeg compression and common APIs
 
@@ -187,4 +187,4 @@ C library, so this C-interface emulation is deliberately not ported. Speed parit
 - [x] `tj3EncodeYUVPlanes8`, `tj3EncodeYUV8`, `tj3DecodeYUVPlanes8`, `tj3DecodeYUV8` map to `encode_yuv_planes8`, `encode_yuv8`, `decode_yuv_planes8`, `decode_yuv8`. Packed and planar buffers matched.
 - [x] `tj3TransformBufSize`, `tj3Transform` map to `turbojpeg::{transform_buffer_size,transform}`. The installed DLL matched sizing, multi-output transforms, filter callbacks, metadata, and representative rejections.
 - [x] `tj3LoadImage8`, `tj3LoadImage12`, `tj3LoadImage16`, `tj3SaveImage8`, `tj3SaveImage12`, `tj3SaveImage16` map to `turbojpeg::{load_image,save_image,read_image,write_image}` for BMP, PPM, and PGM. The installed DLL matched 1,696 loads, 96 saved files and 72 rejected loads. The load oracle compares defined samples, ignoring unspecified X channels and stride padding.
-- [ ] **Follow-up (P4-88 speed).** SSE2/AVX2 coverage expanded for packed RGB, downsampling and box upsampling. The release ISLOW path still trails the shipped DLLs. See the [speed results and remaining kernels](../tasks/P4-88-speed-result.md).
+- [x] **Follow-up (P4-88 speed), done 2026-12-21.** Whole encode and decode are faster than the shipped DLL at all three test sizes (4K: encode 31.6 vs 34.8 ms, decode 49.5 vs 53.6 ms, median), with every oracle exact. See the [speed results](../tasks/P4-88-speed-result.md).
