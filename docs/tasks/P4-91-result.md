@@ -1,66 +1,83 @@
-# P4-91 LibRaw port result
+﻿# P4-91 LibRaw port result
 
-CR3 unpack remains bit-exact on the 12-file corpus at 1, 8 and 16 workers. In the paired benchmark, native medians fell by 19%, 30% and 28% at those worker counts. The eight-worker median met the shipped `libraw.a` target in that benchmark. The one-worker and 16-worker medians were 25.5% and 2.5% above the archive, respectively, so the speed gate remains open.
+## Completed
 
-The Rust Rice decoder now consumes a common code's prefix and remainder together from a left-aligned buffer. The refill path retains escape and truncation handling. Inverse 5/3 lifting reuses three row buffers for the horizontal output of each level and writes vertical output directly to the reconstructed band. Mosaic conversion processes disjoint row ranges and writes adjacent Bayer samples together. These changes are confined to the LibRaw port. The application uses darktable for CR3.
+The native CR3 entry point now carries LibRaw's identified and unpacked image parameters, active and raw dimensions, margins, pitch, inset crops, orientation, Canon ColorData, black and white levels, as-shot and preset white balance, and both camera matrices. It also reads Canon camera settings, the basic EXIF lens and shooting fields, and the Canon shot-order and selected maker-note fields. The same native decode supplies the full sensor mosaic and the four-channel raw2image bitmap. The CR3 import gate uses Rust-derived geometry throughout.
+
+The darktable 5.6.2 consumer is `src/imageio/imageio_libraw.c`. Its three-colour CR3 path consumes the unpack snapshot's raw buffer and pitch, active-area margins and dimensions, corrected CFA, as-shot WB, XYZ-to-camera coefficients, channel black levels, and linear-white fallback. The native CR3 data covers that projection. Darktable also reads EXIF independently to populate the image record. The application still uses its existing CR3 import path.
+
+The bundled LibRaw source now has a reproducible X3F-enabled oracle build. The native port reads the X3F directory, properties and preview sections, decodes the TRUE and split Quattro images in the two corpus files, applies Quattro autofocus correction and channel expansion, and copies the active area to the raw2image bitmap. Legacy Huffman and packed-row code and the SD Quattro autofocus correction have source translations awaiting positive qualification. CAMF headers and payload ranges are available to callers.
 
 ## Verification
 
-- **Corpus mosaics.** All 12 default shots matched both shipped darktable 5.6.2 archives at 1, 8 and 16 workers, including 239,812,864 sensor samples per worker setting, dimensions and white maximum. Shot 1 matched the EOS R5's 18,420,480-sample alternate dual-pixel track and all 11 expected `-3` unpack rejections at the same settings.
-- **Synthetic mosaics.** All 11 cases matched both archives at 1, 8 and 16 workers. The new tiled type-3 fixture exercises 12-bit median precision and 14-bit coded precision. Existing cases cover one and four planes, all four CFA layouts, encodings 0, 1 and 3, all rounding masks, levels 0–3, legacy per-line quantizer updates, odd plane edges and multirow and multicolumn tiles.
-- **Track selection and previews.** The CRX track and compressed-media projection matched on all 12 files for shots 0 and 1 at 1 and 8 workers. The preview projection matched on all 12 files at 1 and 8 workers, including 12 default and 36 indexed JPEGs, preview geometry and status, XMP, structured GPS, Canon model IDs and four EXIF exposure fields.
-- **Bayer raw2image.** The two archives matched on their full dumps for all 12 CR3 files at 1 and 8 workers. Rust matched all 12 cropped four-channel bitmaps at both settings when supplied with the archive's mosaic and geometry.
-- **Build and integrity.** Formatting, Clippy with warnings denied and all five Rust tests passed. The new unit test covers a Rice escape spanning refills and checks the end-of-stream error. The comparator verified every corpus input's SHA-256 before and after its readers. Comparisons use exact bytes. No command reached the 600-second timeout and no build path was denied.
-- **Whole-corpus reference.** The previous run matched both archives on 102/102 inputs at 1 and 8 workers, with 99 successful unpacks and raw2image bitmaps and 96 default thumbnails. Open rejected two X3F files and one Sony ILCE-7M5 ARW. This update reran the CR3 subset.
+- **CR3 import.** The 12/12 default inputs matched both shipped archives at 1 and 8 workers. The gate compares all named `idata` and `sizes` records in the open and raw snapshots, including XMP, plus `cam_mul`, `pre_mul`, `rgb_cam`, `cam_xyz`, scalar and per-channel black, optical-black statistics, coded and linear white, both WB tables, Canon sensor and ColorData fields, shooting fields, selected lens and other fields, and 239,812,864 sensor samples per worker setting. It also compares 12 normal raw2image bitmaps, 12 half-size bitmaps with a 90-degree user flip, the selected inset crop, the separately transposed size report, and the default/indexed thumbnail call sequence. Shot 1 passed 12/12, comprising the EOS R5 alternate 18,420,480-sample frame and 11 expected `-3` unpack statuses per worker setting.
+- **CR3 regressions.** The existing preview projection passed 12/12 at 1 and 8 workers against both shipped archives, covering 12 default and 36 indexed JPEGs, XMP, parsed GPS, four exposure fields and Canon model IDs. The standalone mosaic gate passed 12/12 corpus cases and 11/11 synthetic cases against both archives at 1, 8 and 16 workers.
+- **X3F reference and pixels.** Both Sigma files passed the enabled archive's full open, unpack, raw2image and default-thumbnail stages at 1 and 8 workers. The enabled archive's complete dumps agreed across the two worker settings. The native X3F projection passed 2/2 at both settings, covering 26,437,632 three-channel sensor pixels, 24,420,621 four-channel raw2image pixels and 12,120,412 JPEG bytes per setting. The two inputs exercise TRUE and Quattro, with the native path running serially at both settings.
+- **Build and integrity.** Offline Rust build, formatting, Clippy with warnings denied, and all five unit tests passed. The corpus comparator verified every input SHA-256 before and after its readers. All CPU comparisons use exact bytes. No process reached the 600-second timeout and no build path returned Access denied.
+- **Previous reference coverage.** Both shipped archives had matching full dumps for 102 manifest files at 1 and 8 workers in the prior pass, with 99 successful unpacks and raw2image outputs and 96 default thumbnails. The two X3Fs and Sony ILCE-7M5 ARW were open rejections in the shipped configuration. This pass reran the scoped CR3 and enabled X3F gates.
 
 Replay from the worktree root.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
-$p491Manifest = 'ports/lx-libraw/Cargo.toml'
+$p491 = 'ports/lx-libraw'
+$p491Manifest = "$p491/Cargo.toml"
+$p491Python = 'C:/msys64/ucrt64/bin/python.exe'
+$p491Gate = "$p491/oracle/compare_corpus.py"
+$p491Examples = "$p491/target/release/examples"
+
 cargo fmt --manifest-path $p491Manifest --check
 cargo test --offline --manifest-path $p491Manifest --all-targets
 cargo clippy --offline --manifest-path $p491Manifest --all-targets -- -D warnings
 cargo build --offline --release --manifest-path $p491Manifest --examples
-& ports/lx-libraw/oracle/build-archive.ps1
+& "$p491/oracle/build-archive.ps1"
+& "$p491/oracle/build-archive.ps1" -X3f
 
-$p491Python = 'C:/msys64/ucrt64/bin/python.exe'
-$p491Gate = 'ports/lx-libraw/oracle/compare_corpus.py'
-$p491Examples = 'ports/lx-libraw/target/release/examples'
-& $p491Python ports/lx-libraw/oracle/make_modes.py
-& $p491Python $p491Gate crx-mosaic crx-modes --corpus ports/lx-libraw/target/p491/synthetic --native "$p491Examples/crx_mosaic.exe"
-& $p491Python $p491Gate crx-mosaic libraw/cr3 --native "$p491Examples/crx_mosaic.exe"
-& $p491Python $p491Gate crx-mosaic libraw/cr3 --native "$p491Examples/crx_mosaic.exe" --shot-select 1 --expect-shot-rejections 11
-foreach ($shot in 0, 1) {
-    & $p491Python $p491Gate crx-track libraw/cr3 --native "$p491Examples/crx_track.exe" --shot-select $shot
-}
-& $p491Python $p491Gate cr3-previews libraw/cr3 --native "$p491Examples/cr3_previews.exe"
-& $p491Python $p491Gate full libraw/cr3 --oracle-only --raw2image-probe "$p491Examples/crx_raw2image.exe"
+& $p491Python -B $p491Gate cr3-import libraw/cr3 --native "$p491Examples/cr3_import.exe"
+& $p491Python -B $p491Gate cr3-import libraw/cr3 --native "$p491Examples/cr3_import.exe" --shot-select 1 --expect-shot-rejections 11
+& $p491Python -B $p491Gate cr3-previews libraw/cr3 --native "$p491Examples/cr3_previews.exe"
+& $p491Python -B $p491Gate crx-mosaic libraw/cr3 --native "$p491Examples/crx_mosaic.exe"
+& $p491Python -B "$p491/oracle/make_modes.py"
+& $p491Python -B $p491Gate crx-mosaic crx-modes --corpus "$p491/target/p491/synthetic" --native "$p491Examples/crx_mosaic.exe"
+& $p491Python -B $p491Gate full libraw/x3f --x3f-oracle --oracle-only
+& $p491Python -B $p491Gate x3f-pixels libraw/x3f --x3f-oracle --native "$p491Examples/x3f_pixels.exe"
 ```
+
+The X3F build uses CMake 4.5.1 and UCRT64 GCC 16.2.0 with the pinned darktable checkout's `LibRaw-cmake` wrapper and sibling source, Release, Ninja, four build jobs, OpenMP, JPEG and zlib. It enables `ENABLE_X3FTOOLS` and writes to `ports/lx-libraw/target/p491/x3f-build`. The archive SHA-256 was `95a1aacbd7ece858d6e92f0bcea585bb310826413330e0d72993efa0fb30ae24`. The shipped archives remain the CR3 reference. Scope-specific JSON reports with input and output digests are under `ports/lx-libraw/target/p491`.
 
 ## Speed
 
-The fresh benchmark on an Intel Core i9-13900K rotates the executable order and runs each input three times per worker count. Each cell is the median of the 12 per-file medians, in milliseconds. The probes load input into memory before timing. The unpack timer includes CRX media setup through the final mosaic and excludes dump writes and hashing. All 540 paired benchmark dumps matched by SHA-256. The benchmark compared the two archives, the starting Rust implementation, the retained Rust implementation, and a direct-write experiment. The direct-write experiment did not improve the median over the retained build and was removed.
+CR3 speed work was deferred. The figures below are the previous pass's paired in-memory unpack medians in milliseconds across 12 files, with three runs per file and worker count.
 
-| CRX unpack | 1 worker | 8 workers | 16 workers |
+| CR3 unpack | 1 worker | 8 workers | 16 workers |
 |---|---:|---:|---:|
 | Shipped `libraw.a` | 216.50 | 59.50 | 63.00 |
 | Shipped `libraw_r.a` | 214.00 | 61.50 | 63.00 |
-| Rust at start of this pass | 336.44 | 82.81 | 90.02 |
-| Rust with buffered Rice decoding and row-based lifting | 271.68 | 57.94 | 64.60 |
+| Rust | 271.68 | 57.94 | 64.60 |
 
-Rust met the per-file `libraw.a` median on 0/12, 6/12 and 5/12 files at 1, 8 and 16 workers. The final single-pass gate measured 238.28 / 58.04 / 58.82 ms for Rust and 196.00 / 57.00 / 58.00 ms for `libraw.a`. The eight-worker median moved across the target between the two runs. The preceding task record measured 503.34 / 148.35 / 144.53 ms for Rust and 277.50 / 99.50 / 100.00 ms for `libraw.a`.
+The standalone CR3 regression gate ran alongside the metadata gate. Its single-pass unpack medians were 283.25 / 65.58 / 62.16 ms in Rust and 219.00 / 62.50 / 65.00 ms in the shipped `libraw.a` at 1, 8 and 16 workers.
 
-The separate, file-based Bayer raw2image gate starts with a decoded mosaic. Its 1- and 8-worker medians were 43.12 / 34.05 ms for Rust, 44.00 / 45.50 ms for `libraw.a` and 47.00 / 45.50 ms for `libraw_r.a`.
+The X3F figures are single-pass in-memory stage times from the pixel gate, in milliseconds. File reads, dump writes, thumbnail output and hashing are outside these timers.
 
-For the initial profile, per-stage timers in an ignored copy of the starting Rust source measured three one-worker runs per file. The median band decoding and dequantization stage was 237.96 ms across the 12 files. The separate lifting stage took 85.10–179.49 ms on the six C-RAW files. Mosaic scatter took a median 33.39 ms. Those measurements motivated changes to the Rice reader, lifting buffers and mosaic writes.
-
-The diagnostic benchmark driver and measurements are under `ports/lx-libraw/target/p491/profile/` as `paired.py` and `paired.json`. The single-pass replay above prints unpack medians and writes full reports under `ports/lx-libraw/target/p491/`.
+| X3F input and implementation | Unpack 1 | Unpack 8 | Raw2image 1 | Raw2image 8 |
+|---|---:|---:|---:|---:|
+| DP1 enabled archive | 189.00 | 179.00 | 8.00 | 8.00 |
+| DP1 Rust | 252.90 | 234.80 | 7.87 | 7.08 |
+| DP0 Quattro enabled archive | 584.00 | 553.00 | 33.00 | 38.00 |
+| DP0 Quattro Rust | 772.14 | 742.94 | 28.16 | 27.32 |
 
 ## Remaining work
 
-- **CR3 speed.** Close the single-worker and 16-worker deficits against `libraw.a`. The coefficient decoder still materializes whole bands before lifting, and Rice adaptation remains serial within each band. Qualify improvements against exact corpus mosaics and fresh paired timings. A native GPU twin and an equivalent darktable/OpenCL comparison remain pending.
-- **CR3 branch coverage.** The remaining positive fixture needs defined version 0x200 tile-boundary QP behavior. The first QP level can index before the archive's table at a bottom extension. Rust bounds that access. Add defined positive coverage and malformed-input cases tied to native stage statuses. H.265 and damaged JPEG header handling still need fixtures.
-- **CR3 metadata and API.** The full dumper comparison needs native field values and stage snapshots. Remaining source includes TIFF/EXIF tag dispatch, Canon camera-info and colour tables, white balance, black and saturation levels, correction data, orientation and crop normalization. The current raw2image gate gets its geometry from the archive. Thumbnail lifecycle, progress flags and ownership still need native API state.
-- **X3F.** The shipped archives reject both X3F files because X3F support is disabled. Build a second archive from the bundled source with `ENABLE_X3FTOOLS=ON` before porting and gating X3F against positive reference results.
-- **Other families and public processing.** The TIFF/DNG and remaining format gates need native identification, loaders and metadata in the [dossier's phase order](../ports/libraw.md). Full processing and app integration need the remaining buffer representations, callbacks, lifecycle, writers, and an end-to-end native dump across the reference corpus.
+- **Full CR3 metadata and API.** The caller projection passes. The native full `libraw_data_t` dump still needs the remaining Canon CameraInfo/body and lens normalization branches, AF payloads and common maker fields, TIFF/EXIF date conversion with LibRaw's local-time semantics, and the remaining public colour and correction buffers. Full lifecycle testing requires a stateful LibRaw wrapper for open/recycle, callbacks, return and progress flags, thumbnail error-state fields, and `raw2image_ex` processing options.
+- **CR3 branch fixtures.** The corpus exercises ColorData 9, 10 and 11. Version 12, nonzero file orientation, H.265 carry-through, malformed JPEGs and version 0x200 tile-boundary QP behavior still need independent oracle cases. The half-size gate covers an explicit 90-degree user flip and the resulting size transpose.
+- **X3F metadata and variant coverage.** The native projection covers the two positive pixel paths. Full metadata comparison needs CAMF contents, property-to-metadata assignments, camera matrices and lens data. The legacy Huffman, packed rows, Merrill, SD Quattro and unsupported-model paths need positive and rejection fixtures. The corpus has no plain bitmap preview to qualify that branch.
+- **Remaining families and app integration.** The next dossier phase needs a shared recursive TIFF/DNG parser with native loader dispatch for NEF/NRW, ARW/SR2/SRF and the other major families. The later families, output processors and writers still need native implementations and full dumps. The app needs a native import/image-record adapter and an end-to-end comparison against darktable, including its independent EXIF import path. No bridge dependencies were added.
+- **Performance.** X3F unpack is slower than the enabled archive on both files. The native Huffman/TRUE path follows the reference bit-by-bit and decodes planes serially. Closing the speed gate needs an equivalent paired benchmark and a faster bit reader or plane scheduling, followed by exact verification. The one-worker and 16-worker CR3 speed deficits remain deferred. GPU twins and equivalent OpenCL comparisons remain open for both families.
+
+## Proposed STATUS row
+
+| RAW decoding — LibRaw 0.22.0, full port in progress | Native CR3 identification, core colour and shooting metadata, sensor pixels, crops, raw2image and thumbnails match on 12 corpus files at 1 and 8 workers. Native Sigma DP1 and DP0 Quattro sensor pixels, raw2image and JPEG previews match the enabled archive. Full metadata, remaining RAW families and app import are pending. | Pending | CR3 unpack medians at 1, 8 and 16 workers were 272 / 58 / 65 ms in Rust and 217 / 60 / 63 ms in the shipped archive. X3F unpack is slower than the enabled archive on both files. [Benchmark and verification](tasks/P4-91-result.md) |
+
+## Proposed README text
+
+The native Rust LibRaw port reproduces CR3 sensor pixels, camera colour coefficients, black and white levels, active-area geometry, raw2image output and embedded previews on the 12-file validation corpus. It also reproduces sensor and raw2image pixels and JPEG previews for the Sigma DP1 and DP0 Quattro. The application continues to use darktable for these formats while native import integration and broader format support are in development.

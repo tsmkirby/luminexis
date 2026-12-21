@@ -63,10 +63,10 @@ def first_difference(left, right):
                 offset += count
 
 
-def stages(path):
+def stages(path, signature=b"LXLIBRAW 1\n"):
     result = {}
     with path.open("rb") as source:
-        if source.readline() != b"LXLIBRAW 1\n":
+        if source.readline() != signature:
             raise ValueError(f"invalid full dump: {path}")
         while header := source.readline():
             name, size_bytes = header.rstrip(b"\n").rsplit(b" ", 1)
@@ -119,9 +119,9 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic") and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels") and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
-        names = ("open", "unpack", "raw2image") if mode == "full" else ("open", "unpack")
+        names = ("open", "unpack") if mode == "crx-mosaic" else ("open", "unpack", "raw2image")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
 
@@ -153,20 +153,40 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 key = f"{label}-{workers}"
                 out = folder / f"{key}.lxlibraw"
                 runs[key] = run_dumper(program, args.mode, photo, out, workers, args.shot_select)
-        baseline = runs["raw-1"]["sha256"]
+        reference = f"{dumpers[0][0]}-1"
+        reference_path = folder / f"{reference}.lxlibraw"
+        baseline = runs[reference]["sha256"]
         for key, run in runs.items():
             if run["sha256"] != baseline:
-                lhs, rhs = folder / "raw-1.lxlibraw", folder / f"{key}.lxlibraw"
+                lhs, rhs = reference_path, folder / f"{key}.lxlibraw"
                 difference = (first_difference(lhs, rhs) if args.mode != "crx-track"
                               else crx_track_difference(lhs, rhs))
                 differences.append(f"{key}: {difference}")
         if args.mode == "full":
-            status = stages(folder / "raw-1.lxlibraw")
+            status = stages(reference_path)
+            if args.x3f_oracle:
+                required = ("status.open", "status.unpack", "status.raw2image", "status.thumbnail")
+                if any(status.get(stage) != 0 for stage in required):
+                    differences.append(f"expected X3F success at {required}: {status}")
             if args.raw2image_probe:
                 for workers in (1, 8):
                     raw2image[str(workers)] = verify_raw2image(
-                        args.raw2image_probe, folder / "raw-1.lxlibraw", workers,
+                        args.raw2image_probe, reference_path, workers,
                     )
+        elif args.mode == "x3f-pixels":
+            status = stages(reference_path, b"X3F pixels 1\n")
+            expected = {"status.open": 0, "status.unpack": 0,
+                        "status.raw2image": 0, "status.thumbnail": 0}
+            if status != expected:
+                differences.append(f"unexpected X3F statuses: {status}")
+        elif args.mode == "cr3-import":
+            status = stages(folder / "raw-1.lxlibraw", b"CR3 import 1\n")
+            expected = {"status.open": 0, "status.unpack": 0,
+                        "status.raw2image": 0, "status.raw2image_half": 0, "status.oriented_sizes": 0}
+            if status != expected and not (
+                args.expect_shot_rejections and status == {"status.open": 0, "status.unpack": -3}
+            ):
+                differences.append(f"unexpected CR3 import statuses: {status}")
         elif args.mode == "crx-track":
             with (folder / "raw-1.lxlibraw").open("rb") as archive:
                 projection = archive.readline().decode("ascii").strip()
@@ -209,11 +229,13 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews"))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels"))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
-    parser.add_argument("--oracle-only", action="store_true", help="compare the two shipped archives only")
+    parser.add_argument("--oracle-only", action="store_true", help="compare the selected oracle runs without a native dumper")
+    parser.add_argument("--x3f-oracle", action="store_true",
+                        help="use the X3F-enabled archive and require successful full stages")
     parser.add_argument("--raw2image-probe", type=Path, help="verify native Bayer copy from a CR3 oracle dump")
     parser.add_argument("--shot-select", type=int, default=0)
     parser.add_argument("--expect-shot-rejections", type=int, default=0,
@@ -223,18 +245,24 @@ def main():
     args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
     if bool(args.native) == args.oracle_only:
         parser.error("pass exactly one of --native or --oracle-only")
+    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels"):
+        parser.error("--x3f-oracle requires full or x3f-pixels mode")
+    if args.mode == "x3f-pixels" and not args.x3f_oracle:
+        parser.error("x3f-pixels requires --x3f-oracle")
     if args.raw2image_probe:
         args.raw2image_probe = args.raw2image_probe.resolve()
         if args.mode != "full" or not args.raw2image_probe.is_file():
             parser.error("--raw2image-probe requires full mode and a built probe")
     if not 0 <= args.shot_select <= 0xffffffff:
         parser.error("--shot-select must be an unsigned 32-bit value")
-    if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode != "crx-mosaic"):
-        parser.error("--expect-shot-rejections requires crx-mosaic mode and a nonnegative count")
+    if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode not in ("crx-mosaic", "cr3-import")):
+        parser.error("--expect-shot-rejections requires a CR3 pixel mode and a nonnegative count")
     cases = list(manifest_cases(args.corpus, args.families))
     if not cases:
         parser.error("no manifest inputs")
     dumpers = [("raw", WORK / "raw-dump.exe"), ("raw_r", WORK / "raw_r-dump.exe")]
+    if args.x3f_oracle:
+        dumpers = [("raw-x3f", WORK / "raw-x3f-dump.exe")]
     if args.native:
         dumpers.append(("native", args.native.resolve()))
     for _, program in dumpers:
@@ -242,6 +270,8 @@ def main():
             parser.error(f"missing dumper: {program}")
 
     scope = "archives" if args.oracle_only else "native"
+    if args.x3f_oracle:
+        scope += "-x3f-enabled"
     if args.raw2image_probe:
         scope += "-raw2image"
     corpus_suffix = "" if args.corpus.resolve() == CORPUS.resolve() else f"-{args.corpus.resolve().name}"
@@ -262,6 +292,7 @@ def main():
     report = work / "report.json"
     report.write_text(json.dumps(results, indent=2), encoding="utf-8")
     rejected = sum(entry.get("status", {}).get("crx-mosaic") == "CRX unpack status -3"
+                   or (args.mode == "cr3-import" and entry.get("status", {}).get("status.unpack") == -3)
                    for entry in results)
     rejection_count_mismatch = rejected != args.expect_shot_rejections
     if rejection_count_mismatch:

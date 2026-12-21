@@ -50,6 +50,22 @@ pub struct TiffTag<'a> {
 }
 
 impl<'a> TiffTag<'a> {
+    pub(super) fn word(self, index: usize) -> Option<u16> {
+        let start = index.checked_mul(2)?;
+        Some(
+            self.order
+                .u16(self.bytes.get(start..start.checked_add(2)?)?),
+        )
+    }
+
+    pub(super) fn long(self, index: usize) -> Option<u32> {
+        let start = index.checked_mul(4)?;
+        Some(
+            self.order
+                .u32(self.bytes.get(start..start.checked_add(4)?)?),
+        )
+    }
+
     pub fn unsigned_short(self, index: usize) -> Option<u16> {
         let bytes = self.value(index)?;
         (self.kind == 3).then(|| self.order.u16(bytes))

@@ -1,4 +1,5 @@
 pub mod cr3;
+pub mod x3f;
 
 pub(crate) struct Family {
     pub matches: fn(&[u8]) -> bool,

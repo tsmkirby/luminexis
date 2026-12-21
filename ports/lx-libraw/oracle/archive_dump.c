@@ -82,11 +82,211 @@ static void cr3_preview(FILE *out, int index, int rc, const libraw_thumbnail_t *
     }
 }
 
+#define PROJECT(path, value, member) field(out, path, #member, &(value)->member, sizeof (value)->member)
+#define PROJECT_TEXT(path, value, member) field(out, path, #member, (value)->member, strlen((value)->member))
+
+static void import_color(FILE *out, const char *path, const libraw_colordata_t *color)
+{
+    PROJECT(path, color, cam_mul);
+    PROJECT(path, color, pre_mul);
+    PROJECT(path, color, rgb_cam);
+    PROJECT(path, color, cam_xyz);
+    PROJECT(path, color, black);
+    field(out, path, "cblack", color->cblack, 4 * sizeof color->cblack[0]);
+    PROJECT(path, color, black_stat);
+    PROJECT(path, color, maximum);
+    PROJECT(path, color, linear_max);
+    PROJECT(path, color, raw_bps);
+    PROJECT(path, color, WB_Coeffs);
+    PROJECT(path, color, WBCT_Coeffs);
+}
+
+static void import_bitmap(FILE *out, libraw_data_t *raw, const char *path)
+{
+    int rc = libraw_raw2image(raw);
+    status(out, path, rc);
+    if (!rc) {
+        write_libraw_image_sizes_t(out, path, &raw->sizes);
+        const size_t size = (size_t)raw->sizes.iwidth * raw->sizes.iheight * sizeof *raw->image;
+        field(out, path, "u16x4", raw->image, size);
+    }
+}
+
+static void cr3_import(FILE *out, libraw_data_t *raw, int rc)
+{
+    fputs("CR3 import 1\n", out);
+    status(out, "open", rc);
+    if (rc)
+        return;
+    write_libraw_image_sizes_t(out, "open.sizes", &raw->sizes);
+    write_libraw_iparams_t(out, "open.idata", &raw->idata);
+    import_color(out, "open.color", &raw->color);
+    PROJECT("canon", &raw->makernotes.canon, ColorDataVer);
+    PROJECT("canon", &raw->makernotes.canon, ColorDataSubVer);
+    PROJECT("canon", &raw->makernotes.canon, AverageBlackLevel);
+    PROJECT("canon", &raw->makernotes.canon, ChannelBlackLevel);
+    PROJECT("canon", &raw->makernotes.canon, NormalWhiteLevel);
+    PROJECT("canon", &raw->makernotes.canon, SpecularWhiteLevel);
+    PROJECT("canon", &raw->makernotes.canon, SensorWidth);
+    PROJECT("canon", &raw->makernotes.canon, SensorHeight);
+    write_libraw_area_t(out, "canon.DefaultCropAbsolute", &raw->makernotes.canon.DefaultCropAbsolute);
+    const libraw_canon_makernotes_t *canon = &raw->makernotes.canon;
+    PROJECT("canon", canon, Quality);
+    PROJECT("canon", canon, RecordMode);
+    PROJECT("canon", canon, SRAWQuality);
+    PROJECT("canon", canon, wbi);
+    PROJECT("canon", canon, ISOgain);
+    PROJECT("canon", canon, RF_lensID);
+    PROJECT("canon", canon, AutoLightingOptimizer);
+    PROJECT("canon", canon, HighlightTonePriority);
+    PROJECT("canon", canon, CanonLog);
+    PROJECT("canon", canon, multishot);
+    PROJECT("canon", canon, AFMicroAdjMode);
+    PROJECT("canon", canon, AFMicroAdjValue);
+    const libraw_shootinginfo_t *shooting = &raw->shootinginfo;
+    PROJECT("shooting", shooting, DriveMode);
+    PROJECT("shooting", shooting, FocusMode);
+    PROJECT("shooting", shooting, MeteringMode);
+    PROJECT("shooting", shooting, AFPoint);
+    PROJECT("shooting", shooting, ExposureMode);
+    PROJECT("shooting", shooting, ExposureProgram);
+    PROJECT("shooting", shooting, ImageStabilization);
+    PROJECT_TEXT("shooting", shooting, BodySerial);
+    PROJECT_TEXT("shooting", shooting, InternalBodySerial);
+    const libraw_lensinfo_t *lens = &raw->lens;
+    PROJECT_TEXT("lens", lens, LensMake);
+    PROJECT_TEXT("lens", lens, Lens);
+    PROJECT_TEXT("lens", lens, LensSerial);
+    PROJECT("lens", lens, FocalLengthIn35mmFormat);
+    PROJECT("lens", lens, MinFocal);
+    PROJECT("lens", lens, MaxFocal);
+    PROJECT("lens", lens, MaxAp4MinFocal);
+    PROJECT("lens", lens, MaxAp4MaxFocal);
+    PROJECT("lens", lens, EXIF_MaxAp);
+    PROJECT_TEXT("lens.makernotes", &lens->makernotes, Lens);
+    PROJECT("lens.makernotes", &lens->makernotes, FocalType);
+    PROJECT("lens.makernotes", &lens->makernotes, FocalUnits);
+    PROJECT("lens.makernotes", &lens->makernotes, MinFocal);
+    PROJECT("lens.makernotes", &lens->makernotes, MaxFocal);
+    PROJECT("lens.makernotes", &lens->makernotes, CurFocal);
+    PROJECT("lens.makernotes", &lens->makernotes, MaxAp);
+    PROJECT("lens.makernotes", &lens->makernotes, MinAp);
+    PROJECT("lens.makernotes", &lens->makernotes, CurAp);
+    PROJECT("other", &raw->other, iso_speed);
+    PROJECT("other", &raw->other, shutter);
+    PROJECT("other", &raw->other, aperture);
+    PROJECT("other", &raw->other, focal_len);
+    PROJECT("other", &raw->other, shot_order);
+    PROJECT_TEXT("other", &raw->other, desc);
+    PROJECT_TEXT("other", &raw->other, artist);
+    rc = libraw_unpack(raw);
+    status(out, "unpack", rc);
+    if (rc)
+        return;
+    write_libraw_image_sizes_t(out, "rawdata.sizes", &raw->rawdata.sizes);
+    write_libraw_iparams_t(out, "rawdata.iparams", &raw->rawdata.iparams);
+    import_color(out, "rawdata.color", &raw->rawdata.color);
+    if (pixels(out, &raw->rawdata)) {
+        import_bitmap(out, raw, "raw2image");
+        raw->params.half_size = 1;
+        raw->params.user_flip = 90;
+        import_bitmap(out, raw, "raw2image_half");
+        rc = libraw_adjust_to_raw_inset_crop(raw, 3, 0.5f);
+        field(out, "crop", "selected", &rc, sizeof rc);
+        rc = libraw_adjust_sizes_info_only(raw);
+        status(out, "oriented_sizes", rc);
+        if (!rc)
+            write_libraw_image_sizes_t(out, "oriented_sizes", &raw->sizes);
+
+        rc = libraw_unpack_thumb(raw);
+        cr3_preview(out, -1, rc, &raw->thumbnail);
+        rc = libraw_unpack_thumb(raw);
+        cr3_preview(out, -2, rc, &raw->thumbnail);
+        rc = libraw_unpack_thumb_ex(raw, LIBRAW_THUMBNAIL_MAXCOUNT);
+        cr3_preview(out, -3, rc, &raw->thumbnail);
+        rc = libraw_unpack_thumb_ex(raw, 0);
+        cr3_preview(out, -4, rc, &raw->thumbnail);
+        for (int i = 0; i < raw->thumbs_list.thumbcount && i < LIBRAW_THUMBNAIL_MAXCOUNT; ++i) {
+            rc = libraw_unpack_thumb_ex(raw, i);
+            cr3_preview(out, i, rc, &raw->thumbnail);
+        }
+        rc = libraw_unpack_thumb(raw);
+        cr3_preview(out, -5, rc, &raw->thumbnail);
+    }
+}
+
+static void x3f_pixels(FILE *out, libraw_data_t *raw, int rc, double timings[3])
+{
+    fputs("X3F pixels 1\n", out);
+    status(out, "open", rc);
+    if (rc)
+        return;
+    PROJECT_TEXT("open", &raw->idata, make);
+    PROJECT_TEXT("open", &raw->idata, model);
+    const libraw_image_sizes_t *sizes = &raw->sizes;
+    PROJECT("open", sizes, raw_width);
+    PROJECT("open", sizes, raw_height);
+    PROJECT("open", sizes, width);
+    PROJECT("open", sizes, height);
+    PROJECT("open", sizes, left_margin);
+    PROJECT("open", sizes, top_margin);
+    PROJECT("open", sizes, raw_pitch);
+    PROJECT("open", sizes, flip);
+    PROJECT("open", &raw->color, black);
+    PROJECT("open", &raw->color, maximum);
+    double begin = omp_get_wtime();
+    rc = libraw_unpack(raw);
+    timings[1] = omp_get_wtime() - begin;
+    status(out, "unpack", rc);
+    if (rc)
+        return;
+    int complete = pixels(out, &raw->rawdata);
+    if (!complete)
+        return;
+    begin = omp_get_wtime();
+    rc = libraw_raw2image(raw);
+    timings[2] = omp_get_wtime() - begin;
+    status(out, "raw2image", rc);
+    if (!rc) {
+        const size_t count = (size_t)sizes->iwidth * sizes->iheight;
+        field(out, "image", "u16x4", raw->image, count * sizeof *raw->image);
+    }
+    rc = libraw_unpack_thumb(raw);
+    status(out, "thumbnail", rc);
+    if (!rc)
+        cr3_preview(out, -1, rc, &raw->thumbnail);
+}
+
+#undef PROJECT
+#undef PROJECT_TEXT
+
+static void *read_input(const char *path, size_t *length)
+{
+    FILE *input = fopen(path, "rb");
+    if (!input)
+        return NULL;
+    long size = -1;
+    if (!fseek(input, 0, SEEK_END)) {
+        size = ftell(input);
+        rewind(input);
+    }
+    void *bytes = size > 0 ? malloc((size_t)size) : NULL;
+    if (bytes && fread(bytes, 1, (size_t)size, input) != (size_t)size) {
+        free(bytes);
+        bytes = NULL;
+    }
+    fclose(input);
+    if (bytes)
+        *length = (size_t)size;
+    return bytes;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 6 || (strcmp(argv[1], "full") && strcmp(argv[1], "crx-track")
-                       && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews"))) {
-        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews input output workers shot_select\n");
+                       && strcmp(argv[1], "crx-mosaic") && strcmp(argv[1], "cr3-previews")
+                       && strcmp(argv[1], "cr3-import") && strcmp(argv[1], "x3f-pixels"))) {
+        fprintf(stderr, "usage: archive_dump full|crx-track|crx-mosaic|cr3-previews|cr3-import|x3f-pixels input output workers shot_select\n");
         return 2;
     }
     FILE *out = fopen(argv[3], "wb");
@@ -103,25 +303,32 @@ int main(int argc, char **argv)
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
 
-    if (!strcmp(argv[1], "crx-mosaic")) {
-        FILE *input = fopen(argv[2], "rb");
-        long size = -1;
-        if (input && !fseek(input, 0, SEEK_END)) {
-            size = ftell(input);
-            rewind(input);
-        }
-        void *bytes = size > 0 ? malloc((size_t)size) : NULL;
-        int complete = bytes && fread(bytes, 1, (size_t)size, input) == (size_t)size;
-        if (input)
-            fclose(input);
+    if (!strcmp(argv[1], "x3f-pixels")) {
+        double timings[3] = {0};
+        size_t size = 0;
+        void *bytes = read_input(argv[2], &size);
         double begin = omp_get_wtime();
-        int rc = complete ? libraw_open_buffer(raw, bytes, (size_t)size) : -1;
+        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
+        timings[0] = omp_get_wtime() - begin;
+        x3f_pixels(out, raw, rc, timings);
+        libraw_close(raw);
+        free(bytes);
+        printf("%.9f %.9f %.9f\n", timings[0], timings[1], timings[2]);
+        int complete = !ferror(out);
+        return fclose(out) || !complete ? 2 : 0;
+    }
+
+    if (!strcmp(argv[1], "crx-mosaic")) {
+        size_t size = 0;
+        void *bytes = read_input(argv[2], &size);
+        double begin = omp_get_wtime();
+        int rc = bytes ? libraw_open_buffer(raw, bytes, size) : -1;
         double open_seconds = omp_get_wtime() - begin;
         begin = omp_get_wtime();
         if (!rc && !strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()"))
             rc = libraw_unpack(raw);
         double unpack_seconds = omp_get_wtime() - begin;
-        complete = !rc && raw->rawdata.raw_image;
+        int complete = !rc && raw->rawdata.raw_image;
         if (complete) {
             fprintf(out, "CRX mosaic %u %u %u\n", raw->rawdata.sizes.raw_width,
                     raw->rawdata.sizes.raw_height, raw->color.maximum);
@@ -145,6 +352,12 @@ int main(int argc, char **argv)
     double begin = omp_get_wtime();
     int rc = libraw_open_file(raw, argv[2]);
     double open_seconds = omp_get_wtime() - begin;
+    if (!strcmp(argv[1], "cr3-import")) {
+        cr3_import(out, raw, rc);
+        libraw_close(raw);
+        int complete = !ferror(out);
+        return fclose(out) || !complete ? 2 : 0;
+    }
     if (!strcmp(argv[1], "cr3-previews")) {
         int complete = !rc && !strcmp(libraw_unpack_function_name(raw), "crxLoadRaw()");
         if (complete) {
