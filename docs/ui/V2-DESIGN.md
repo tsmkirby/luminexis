@@ -394,6 +394,10 @@ Sharpening gets Lightroom's four controls and previews, built on exact ports und
 
 ## Map workspace: a globe that flattens as you zoom in (owner decision, 2026-12-20)
 
+> **Revised (owner, 2026-12-21):** the Map will be a port of **darktable's map view core** (and the osm-gps-map
+> library), with a LUMINEXIS UI/UX update on top. Very low priority, to be added later. The design below is the
+> interim implementation.
+
 **The view:**
 - **World and country scale:** a 3D globe you spin and zoom, showing your photos as glowing clusters. It gives an
   at-a-glance view of everywhere you've photographed.
