@@ -4,7 +4,7 @@ use crate::{marker::ZIGZAG, Block, ColorSpace, Error, ErrorKind};
 use super::{
     error,
     huffman::{amplitude, Bits, Table},
-    visit_mcu, Component, RestartInterval, Scan, Stream, COMPONENT_INDICES,
+    visit_mcu, Component, Scan, ScanGeometry, Stream, COMPONENT_INDICES,
 };
 
 pub(super) fn script(color: ColorSpace, count: usize) -> Vec<Scan<'static>> {
@@ -47,7 +47,8 @@ pub(super) fn script(color: ColorSpace, count: usize) -> Vec<Scan<'static>> {
     }
 }
 
-pub(super) fn validate(script: &[Scan<'_>], components: usize) -> Result<(), Error> {
+pub(super) fn validate(script: &[Scan<'_>], components: usize, precision: u8) -> Result<(), Error> {
+    let max_approximation = if precision == 12 { 13 } else { 10 };
     let mut positions = [[None; 64]; 4];
     for &Scan {
         components: selected,
@@ -73,8 +74,8 @@ pub(super) fn validate(script: &[Scan<'_>], components: usize) -> Result<(), Err
         };
         if end < start
             || end > 63
-            || high > 10
-            || low > 10
+            || high > max_approximation
+            || low > max_approximation
             || (start == 0 && end != 0)
             || (start != 0 && selected.len() != 1)
         {
@@ -106,33 +107,29 @@ pub(super) fn validate(script: &[Scan<'_>], components: usize) -> Result<(), Err
 pub(super) fn write(
     output: &mut Stream,
     components: &[Component],
-    frame_columns: usize,
-    frame_rows: usize,
-    restart: RestartInterval,
+    geometry: ScanGeometry,
     script: &[Scan<'_>],
+    precision: u8,
 ) -> Result<(), Error> {
     let mut last_restart = 0;
     for &scan in script {
-        let first = &components[scan.components[0]];
-        let (columns, rows) = if scan.components.len() == 1 {
-            (first.width, first.height)
-        } else {
-            (frame_columns, frame_rows)
-        };
-        let interval = match restart {
-            RestartInterval::None => 0,
-            RestartInterval::Mcus(mcus) => mcus,
-            RestartInterval::Rows(rows) => (usize::from(rows) * columns).min(65535) as u16,
-        };
+        let ([columns, rows], interval) = geometry.for_scan(components, scan.components);
         let mut frequencies = [[0; 257]; 4];
         let mut codes = [[(0, 0); 256]; 4];
         if scan.start != 0 || scan.high == 0 {
-            events(components, scan, columns, rows, interval, |event| {
-                if let Event::Symbol(table, code, _, _) = event {
-                    frequencies[table][usize::from(code)] += 1;
-                }
-                Ok(())
-            })?;
+            events(
+                components,
+                scan,
+                [columns, rows],
+                interval,
+                precision + 2,
+                |event| {
+                    if let Event::Symbol(table, code, _, _) = event {
+                        frequencies[table][usize::from(code)] += 1;
+                    }
+                    Ok(())
+                },
+            )?;
             let mut sent = [false; 4];
             for &ci in scan.components {
                 let index = components[ci].huffman * 2 + usize::from(scan.start > 0);
@@ -164,20 +161,27 @@ pub(super) fn write(
         output.segment(0xda, &header);
 
         let mut writer = Bits::new(output);
-        events(components, scan, columns, rows, interval, |event| {
-            match event {
-                Event::Symbol(table, code, value, bits) => {
-                    let (word, length) = codes[table][usize::from(code)];
-                    if length == 0 {
-                        return Err(error(ErrorKind::InvalidHuffmanCode));
+        events(
+            components,
+            scan,
+            [columns, rows],
+            interval,
+            precision + 2,
+            |event| {
+                match event {
+                    Event::Symbol(table, code, value, bits) => {
+                        let (word, length) = codes[table][usize::from(code)];
+                        if length == 0 {
+                            return Err(error(ErrorKind::InvalidHuffmanCode));
+                        }
+                        writer.put((u32::from(word) << bits) | value, length + bits);
                     }
-                    writer.put((u32::from(word) << bits) | value, length + bits);
+                    Event::Bit(bit) => writer.put(u32::from(bit), 1),
+                    Event::Restart(index) => writer.restart(index),
                 }
-                Event::Bit(bit) => writer.put(u32::from(bit), 1),
-                Event::Restart(index) => writer.restart(index),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         writer.flush();
     }
     Ok(())
@@ -192,14 +196,15 @@ enum Event {
 fn events(
     components: &[Component],
     scan: Scan<'_>,
-    columns: usize,
-    rows: usize,
+    [columns, rows]: [usize; 2],
     interval: u16,
+    max_ac_bits: u8,
     mut emit: impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let first = &components[scan.components[0]];
     let mut state = AcState {
         table: first.huffman * 2 + 1,
+        max_ac_bits,
         run: 0,
         correction: Vec::new(),
     };
@@ -230,6 +235,9 @@ fn events(
                 let dc = block[0] >> scan.low;
                 if scan.high == 0 {
                     let (value, bits) = amplitude(i32::from(dc) - i32::from(predictors[ci]));
+                    if bits > max_ac_bits + 1 {
+                        return Err(error(ErrorKind::InvalidHuffmanCode));
+                    }
                     predictors[ci] = dc;
                     emit(Event::Symbol(components[ci].huffman * 2, bits, value, bits))
                 } else {
@@ -243,6 +251,7 @@ fn events(
 
 struct AcState {
     table: usize,
+    max_ac_bits: u8,
     run: u32,
     correction: Vec<u8>,
 }
@@ -282,7 +291,7 @@ impl AcState {
                 run -= 16;
             }
             let (value, bits) = amplitude(magnitude as i32 * coefficient.signum());
-            if bits > 10 {
+            if bits > self.max_ac_bits {
                 return Err(error(ErrorKind::InvalidHuffmanCode));
             }
             emit(Event::Symbol(self.table, (run << 4) | bits, value, bits))?;

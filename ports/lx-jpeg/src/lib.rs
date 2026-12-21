@@ -27,8 +27,9 @@ use std::{error::Error as StdError, fmt};
 pub use buffered::BufferedDecoder;
 pub use encoder::lossless::{encode_lossless, LosslessSettings};
 pub use encoder::{
-    encode, encode_rgb, quality_scale, scale_quantization_table, ArithmeticConditioning,
-    EncodeOptions, JfifHeader, Marker, Progression, RestartInterval, Scan,
+    encode, encode_12, encode_raw, encode_raw_12, encode_rgb, quality_scale,
+    scale_quantization_table, ArithmeticConditioning, EncodeOptions, JfifHeader, Marker,
+    Progression, RawEncodePlane, RestartInterval, Scan,
 };
 pub use pixels::{decode_raw, RawComponent, RawImage};
 pub use scanlines::{HorizontalCrop, ScanlineDecoder};

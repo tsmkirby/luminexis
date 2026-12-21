@@ -79,12 +79,7 @@ pub(super) struct Transform {
 impl Transform {
     pub(super) fn new(method: DctMethod, quant: &QuantizationTable) -> Self {
         let integer = std::array::from_fn(|i| {
-            let q = u32::from(quant[i]);
-            let divisor = if method == DctMethod::Ifast {
-                (q * AAN_INT[i] + 1024) >> 11
-            } else {
-                q * 8
-            };
+            let divisor = integer_divisor(method, quant[i], i);
             // The 8-bit manager takes an unsigned 16-bit divisor.
             Reciprocal::new(u32::from(divisor as u16))
         });
@@ -97,9 +92,7 @@ impl Transform {
                 .flatten(),
             #[cfg(target_arch = "x86_64")]
             avx2: is_x86_feature_detected!("avx2"),
-            float: std::array::from_fn(|i| {
-                (1.0 / (f64::from(quant[i]) * AAN_FLOAT[i / 8] * AAN_FLOAT[i % 8] * 8.0)) as f32
-            }),
+            float: float_divisors(quant),
         }
     }
 
@@ -131,12 +124,7 @@ impl Transform {
         #[cfg(feature = "stage-profile")]
         let _stage_timer = crate::profile::Timer::start(crate::profile::Stage::Transform);
         if self.method == DctMethod::Float {
-            let mut data = samples.map(|sample| f32::from(sample) - 128.0);
-            two_pass(
-                &mut data,
-                |row| aan(row, |value, i| value * AAN_CONSTANTS[i]),
-                |column| aan(column, |value, i| value * AAN_CONSTANTS[i]),
-            );
+            let data = float_transform(samples.map(|sample| f32::from(sample) - 128.0));
             return std::array::from_fn(|i| {
                 let value = data[i] * self.float[i];
                 if cfg!(target_arch = "x86_64") {
@@ -149,7 +137,7 @@ impl Transform {
 
         let mut data = samples.map(|sample| i32::from(sample) - 128);
         if self.method == DctMethod::Islow {
-            two_pass(&mut data, islow::<true>, islow::<false>);
+            two_pass(&mut data, islow::<true, 2>, islow::<false, 2>);
         } else {
             let ifast = |values| {
                 aan(values, |value: i32, i| {
@@ -168,6 +156,64 @@ impl Transform {
     }
 }
 
+pub(super) struct Transform12 {
+    method: DctMethod,
+    integer: [u32; 64],
+    float: [f32; 64],
+}
+
+impl Transform12 {
+    pub(super) fn new(method: DctMethod, quant: &QuantizationTable) -> Self {
+        Self {
+            method,
+            integer: std::array::from_fn(|i| integer_divisor(method, quant[i], i)),
+            float: float_divisors(quant),
+        }
+    }
+
+    pub(super) fn block(&self, samples: [u16; 64]) -> Block {
+        let mut data = samples.map(|sample| i32::from(sample) - 2048);
+        if self.method == DctMethod::Float {
+            let data = float_transform(data.map(|sample| sample as f32));
+            return std::array::from_fn(|i| {
+                ((data[i] * self.float[i] + 16384.5) as i32 - 16384) as i16
+            });
+        }
+        if self.method == DctMethod::Islow {
+            two_pass(&mut data, islow::<true, 1>, islow::<false, 1>);
+        } else {
+            let ifast = |values| aan(values, |value, i| (value * [181, 98, 139, 334][i]) >> 8);
+            two_pass(&mut data, ifast, ifast);
+        }
+        std::array::from_fn(|i| {
+            let divisor = self.integer[i];
+            let magnitude = (data[i].unsigned_abs() + divisor / 2) / divisor;
+            (magnitude as i32 * data[i].signum()) as i16
+        })
+    }
+}
+
+fn integer_divisor(method: DctMethod, quant: u16, index: usize) -> u32 {
+    let q = u32::from(quant);
+    if method == DctMethod::Ifast {
+        (q * AAN_INT[index] + 1024) >> 11
+    } else {
+        q * 8
+    }
+}
+
+fn float_divisors(quant: &QuantizationTable) -> [f32; 64] {
+    std::array::from_fn(|i| {
+        (1.0 / (f64::from(quant[i]) * AAN_FLOAT[i / 8] * AAN_FLOAT[i % 8] * 8.0)) as f32
+    })
+}
+
+fn float_transform(mut data: [f32; 64]) -> [f32; 64] {
+    let pass = |values| aan(values, |value, i| value * AAN_CONSTANTS[i]);
+    two_pass(&mut data, pass, pass);
+    data
+}
+
 fn two_pass<T: Copy>(
     data: &mut [T; 64],
     rows: impl Fn([T; 8]) -> [T; 8],
@@ -184,7 +230,7 @@ fn two_pass<T: Copy>(
     }
 }
 
-fn islow<const ROW: bool>(x: [i32; 8]) -> [i32; 8] {
+fn islow<const ROW: bool, const PASS1_BITS: i32>(x: [i32; 8]) -> [i32; 8] {
     let s0 = x[0] + x[7];
     let s1 = x[1] + x[6];
     let s2 = x[2] + x[5];
@@ -207,9 +253,19 @@ fn islow<const ROW: bool>(x: [i32; 8]) -> [i32; 8] {
     let z3 = z3 * -16069 + z5;
     let z4 = z4 * -3196 + z5;
 
-    let shift = if ROW { 11 } else { 15 };
+    let shift = if ROW {
+        13 - PASS1_BITS
+    } else {
+        13 + PASS1_BITS
+    };
     let descale = |value| (value + (1 << (shift - 1))) >> shift;
-    let scale = |value| if ROW { value << 2 } else { (value + 2) >> 2 };
+    let scale = |value| {
+        if ROW {
+            value << PASS1_BITS
+        } else {
+            (value + (1 << (PASS1_BITS - 1))) >> PASS1_BITS
+        }
+    };
     [
         scale(sum0 + sum1),
         descale(d0 * 12299 + z1 + z4),

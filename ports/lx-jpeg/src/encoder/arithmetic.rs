@@ -2,7 +2,7 @@
 // Developed 1997-2009 by Guido Vollbeding. See LICENSE.md and README.ijg.
 use crate::{decoder::probability::STATES, marker::ZIGZAG, Block, Error, ErrorKind};
 
-use super::{error, visit_mcu, ArithmeticConditioning, Component, RestartInterval, Scan, Stream};
+use super::{error, visit_mcu, ArithmeticConditioning, Component, Scan, ScanGeometry, Stream};
 
 impl ArithmeticConditioning {
     pub(super) fn validate(self) -> Result<(), Error> {
@@ -27,25 +27,13 @@ impl ArithmeticConditioning {
 pub(super) fn write(
     output: &mut Stream,
     components: &[Component],
-    frame_columns: usize,
-    frame_rows: usize,
-    restart: RestartInterval,
+    geometry: ScanGeometry,
     script: &[Scan<'_>],
     conditioning: ArithmeticConditioning,
 ) -> Result<(), Error> {
     let mut last_restart = 0;
     for &scan in script {
-        let first = &components[scan.components[0]];
-        let (columns, rows) = if scan.components.len() == 1 {
-            (first.width, first.height)
-        } else {
-            (frame_columns, frame_rows)
-        };
-        let interval = match restart {
-            RestartInterval::None => 0,
-            RestartInterval::Mcus(mcus) => mcus,
-            RestartInterval::Rows(rows) => (usize::from(rows) * columns).min(65535) as u16,
-        };
+        let ([columns, rows], interval) = geometry.for_scan(components, scan.components);
         let dc = scan.start == 0 && scan.high == 0;
         let ac = scan.end != 0;
         let mut used = [false; 2];

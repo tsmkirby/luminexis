@@ -1,9 +1,13 @@
 // Canonical codes and optimal table construction from jchuff.c.
+#[cfg(target_arch = "x86_64")]
+mod sse2;
 mod standard;
 
-use crate::{marker::ZIGZAG, Block, Error, ErrorKind};
+#[cfg(not(target_arch = "x86_64"))]
+use crate::marker::ZIGZAG;
+use crate::{Block, Error, ErrorKind};
 
-use super::{error, visit_mcu, Component, Stream, COMPONENT_INDICES};
+use super::{error, visit_mcu, Component, Scan, ScanGeometry, Stream};
 
 pub(super) struct Table {
     counts: [u8; 16],
@@ -182,74 +186,88 @@ enum Event {
     Restart(u8),
 }
 
-pub(super) fn sequential(
+pub(super) fn sequential<const MAX_AC_BITS: u8>(
     output: &mut Stream,
     components: &[Component],
-    columns: usize,
-    rows: usize,
-    restart: u16,
+    geometry: ScanGeometry,
+    script: &[Scan<'_>],
     optimize: bool,
 ) -> Result<(), Error> {
-    let mut frequencies = [[0; 257]; 4];
-    let chroma = components.iter().any(|c| c.huffman == 1);
-    let table_count = if chroma { 4 } else { 2 };
-    if optimize {
-        sequential_events(components, columns, rows, restart, |event| {
-            if let Event::Symbol { table, code, .. } = event {
-                frequencies[table][usize::from(code)] += 1;
+    let mut codes = [[(0, 0); 256]; 4];
+    let mut sent = [false; 4];
+    let mut last_restart = 0;
+    for scan in script {
+        let selected = scan.components;
+        let (grid, interval) = geometry.for_scan(components, selected);
+        let mut frequencies = [[0; 257]; 4];
+        if optimize {
+            sent.fill(false);
+            sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
+                if let Event::Symbol { table, code, .. } = event {
+                    frequencies[table][usize::from(code)] += 1;
+                }
+                Ok(())
+            })?;
+        }
+        for &ci in selected {
+            let dc = components[ci].huffman * 2;
+            for i in dc..=dc + 1 {
+                if sent[i] {
+                    continue;
+                }
+                sent[i] = true;
+                let table = if optimize {
+                    Table::optimal(frequencies[i])
+                } else {
+                    Table::standard(i)
+                };
+                table.write(output, i);
+                // Prepend the Huffman word to an empty amplitude field.
+                for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
+                    let category = if i % 2 == 0 { symbol } else { symbol & 15 };
+                    codes[i][symbol] = if length == 0 {
+                        (0, 0)
+                    } else {
+                        (u32::from(word) << category, length + category as u8)
+                    };
+                }
+            }
+        }
+        if interval != last_restart {
+            output.segment(0xdd, &interval.to_be_bytes());
+            last_restart = interval;
+        }
+        let mut data = vec![selected.len() as u8];
+        for &ci in selected {
+            let component = &components[ci];
+            data.extend_from_slice(&[component.id, (component.huffman * 0x11) as u8]);
+        }
+        data.extend_from_slice(&[0, 63, 0]);
+        output.segment(0xda, &data);
+
+        let mut writer = Bits::new(output);
+        sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
+            match event {
+                Event::Symbol { table, code, value } => {
+                    let (code, size) = codes[table][usize::from(code)];
+                    if size == 0 {
+                        return Err(error(ErrorKind::InvalidHuffmanCode));
+                    }
+                    writer.put(code | value, size);
+                }
+                Event::Restart(index) => writer.restart(index),
             }
             Ok(())
         })?;
+        writer.flush();
     }
-    let mut codes = [[(0, 0); 256]; 4];
-    for i in 0..table_count {
-        let table = if optimize {
-            Table::optimal(frequencies[i])
-        } else {
-            Table::standard(i)
-        };
-        table.write(output, i);
-        // Prepend the Huffman word to an empty amplitude field. The category
-        // is the DC symbol itself or the low nibble of the AC run/category symbol.
-        for (symbol, (word, length)) in table.codes().into_iter().enumerate() {
-            if length != 0 {
-                let category = if i % 2 == 0 { symbol } else { symbol & 15 };
-                codes[i][symbol] = (u32::from(word) << category, length + category as u8);
-            }
-        }
-    }
-    if restart > 0 {
-        output.segment(0xdd, &restart.to_be_bytes());
-    }
-    let mut data = vec![components.len() as u8];
-    for component in components {
-        data.extend_from_slice(&[component.id, (component.huffman * 0x11) as u8]);
-    }
-    data.extend_from_slice(&[0, 63, 0]);
-    output.segment(0xda, &data);
-
-    let mut writer = Bits::new(output);
-    sequential_events(components, columns, rows, restart, |event| {
-        match event {
-            Event::Symbol { table, code, value } => {
-                let (code, size) = codes[table][usize::from(code)];
-                if size == 0 {
-                    return Err(error(ErrorKind::InvalidHuffmanCode));
-                }
-                writer.put(code | value, size);
-            }
-            Event::Restart(index) => writer.restart(index),
-        }
-        Ok(())
-    })?;
-    writer.flush();
     Ok(())
 }
 
-fn sequential_events(
+fn sequential_events<const MAX_AC_BITS: u8>(
     components: &[Component],
-    columns: usize,
-    rows: usize,
+    selected: &[usize],
+    [columns, rows]: [usize; 2],
     interval: u16,
     mut visit: impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -265,15 +283,14 @@ fn sequential_events(
                 remaining = interval;
             }
             remaining = remaining.saturating_sub(1);
-            visit_mcu(
-                components,
-                &COMPONENT_INDICES[..components.len()],
-                mx,
-                my,
-                |ci, block| {
-                    block_events(block, &mut dc[ci], components[ci].huffman * 2, &mut visit)
-                },
-            )?;
+            visit_mcu(components, selected, mx, my, |ci, block| {
+                block_events::<MAX_AC_BITS>(
+                    block,
+                    &mut dc[ci],
+                    components[ci].huffman * 2,
+                    &mut visit,
+                )
+            })?;
         }
     }
     Ok(())
@@ -285,13 +302,16 @@ pub(super) fn amplitude(value: i32) -> (u32, u8) {
     (bits, size)
 }
 
-fn block_events(
+fn block_events<const MAX_AC_BITS: u8>(
     block: &Block,
     last_dc: &mut i16,
     table: usize,
     visit: &mut impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let (value, bits) = amplitude(i32::from(block[0]) - i32::from(*last_dc));
+    if bits > MAX_AC_BITS + 1 {
+        return Err(error(ErrorKind::InvalidHuffmanCode));
+    }
     *last_dc = block[0];
     visit(Event::Symbol {
         table,
@@ -300,8 +320,8 @@ fn block_events(
     })?;
 
     let table = table + 1;
-    let mut nonzero = nonzero_zigzag(block) & !1;
-    let mut next = 1;
+    let (coefficients, mut nonzero) = prepare_ac(block);
+    let mut next = 0;
     while nonzero != 0 {
         let index = nonzero.trailing_zeros() as usize;
         nonzero &= nonzero - 1;
@@ -314,8 +334,11 @@ fn block_events(
             })?;
             run -= 16;
         }
-        let (value, bits) = amplitude(i32::from(block[ZIGZAG[index]]));
-        if bits > 10 {
+        let adjusted = i32::from(coefficients[index]);
+        let magnitude = (adjusted ^ (adjusted >> 31)) as u32;
+        let bits = (32 - magnitude.leading_zeros()) as u8;
+        let value = adjusted as u32 & ((1 << bits) - 1);
+        if bits > MAX_AC_BITS {
             return Err(error(ErrorKind::InvalidHuffmanCode));
         }
         visit(Event::Symbol {
@@ -325,7 +348,7 @@ fn block_events(
         })?;
         next = index + 1;
     }
-    if next != 64 {
+    if next != 63 {
         visit(Event::Symbol {
             table,
             code: 0,
@@ -336,48 +359,16 @@ fn block_events(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn nonzero_zigzag(block: &Block) -> u64 {
-    use std::arch::x86_64::*;
-
-    static ROW_MASKS: [[u64; 256]; 8] = {
-        let mut masks = [[0; 256]; 8];
-        let mut index = 0;
-        while index < 64 {
-            let position = ZIGZAG[index];
-            let mut row = 0;
-            while row < 256 {
-                if row & (1 << (position % 8)) != 0 {
-                    masks[position / 8][row] |= 1 << index;
-                }
-                row += 1;
-            }
-            index += 1;
-        }
-        masks
-    };
-
-    let mut mask = 0;
-    // SSE2 is available on x86-64. Each load reads one complete block row.
-    unsafe {
-        for (i, rows) in block.as_chunks::<16>().0.iter().enumerate() {
-            let a = _mm_loadu_si128(rows.as_ptr().cast());
-            let b = _mm_loadu_si128(rows.as_ptr().add(8).cast());
-            // Saturation preserves the distinction between zero and nonzero.
-            let packed = _mm_packs_epi16(a, b);
-            let zero = _mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128())) as u16;
-            let [low, high] = (!zero).to_le_bytes();
-            mask |= ROW_MASKS[i * 2][usize::from(low)] | ROW_MASKS[i * 2 + 1][usize::from(high)];
-        }
-    }
-    mask
-}
+use sse2::prepare_ac;
 
 #[cfg(not(target_arch = "x86_64"))]
-fn nonzero_zigzag(block: &Block) -> u64 {
+fn prepare_ac(block: &Block) -> ([i16; 64], u64) {
+    let mut values = [0; 64];
     let mut mask = 0;
-    for (index, position) in ZIGZAG.into_iter().enumerate() {
-        mask |= u64::from(block[position] != 0) << index;
+    for (index, &position) in ZIGZAG[1..].iter().enumerate() {
+        let coefficient = block[position];
+        values[index] = coefficient.wrapping_sub(i16::from(coefficient < 0));
+        mask |= u64::from(coefficient != 0) << index;
     }
-    mask
+    (values, mask)
 }

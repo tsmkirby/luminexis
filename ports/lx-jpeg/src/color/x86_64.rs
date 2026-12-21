@@ -1,4 +1,4 @@
-use std::arch::x86_64::*;
+use std::{arch::x86_64::*, mem::MaybeUninit};
 
 // Three stores of eight words each consume the RGB triples of eight pixels.
 const fn channel_mask(store: usize, channel: usize) -> [i8; 16] {
@@ -23,7 +23,11 @@ const MASKS: [[[i8; 16]; 3]; 3] = [
 ];
 
 #[target_feature(enable = "ssse3")]
-pub(super) unsafe fn rgb_row(input: &[&[u16]], output: &mut [u16], bgr: bool) -> usize {
+pub(super) unsafe fn rgb_row(
+    input: &[&[u16]],
+    output: &mut [MaybeUninit<u16>],
+    bgr: bool,
+) -> usize {
     let count = pixel_count(input, output);
     let end = count / 8 * 8;
     // SAFETY: Every input load is within eight samples and every store is
@@ -75,7 +79,7 @@ pub(super) unsafe fn rgb_row(input: &[&[u16]], output: &mut [u16], bgr: bool) ->
     end
 }
 
-fn pixel_count(input: &[&[u16]], output: &[u16]) -> usize {
+fn pixel_count(input: &[&[u16]], output: &[MaybeUninit<u16>]) -> usize {
     (output.len() / 3)
         .min(input[0].len())
         .min(input[1].len())
@@ -83,7 +87,11 @@ fn pixel_count(input: &[&[u16]], output: &[u16]) -> usize {
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn rgb_row_avx2(input: &[&[u16]], output: &mut [u16], bgr: bool) -> usize {
+pub(super) unsafe fn rgb_row_avx2(
+    input: &[&[u16]],
+    output: &mut [MaybeUninit<u16>],
+    bgr: bool,
+) -> usize {
     let end = pixel_count(input, output) / 16 * 16;
     // Each load is within 16 samples. The stores cover the corresponding
     // 48 output words, with one eight-word group from each vector lane.
