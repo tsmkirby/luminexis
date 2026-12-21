@@ -5,6 +5,8 @@ import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
 import { PrintSpace, PrintState } from "print.slint";
 export { PrintState }
+import { SlideshowSpace, SlideshowState } from "slideshow.slint";
+export { SlideshowState }
 import { ColorSpace, ColorState } from "color-workspace.slint";
 import { MapSpace, MapState } from "map.slint";
 export { MapState }
@@ -124,10 +126,11 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
     in-out property <bool> print-mode;
+    in-out property <bool> slideshow-mode;
     in-out property <bool> color-mode;
     in-out property <bool> map-mode;
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
@@ -161,8 +164,8 @@ export component MainWindow inherits Window {
     }
     out property <length> system-menu-height: MenuState.fallback ? 32px : 0px;
     out property <bool> system-menu-alt-available: MenuState.fallback && MenuState.open-index < 0
-        && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
-    if MenuState.fallback: SystemMenu {
+        && !SlideshowState.playing && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
+    if MenuState.fallback && !SlideshowState.playing: SystemMenu {
         x: 0px; y: 0px; width: root.width; height: root.system-menu-height;
         item-enabled(gate) => { root.menu-enabled(gate) }
     }
@@ -170,6 +173,7 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
+        if SlideshowState.playing { return false; }
         let library = root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
         let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
@@ -234,7 +238,7 @@ export component MainWindow inherits Window {
     out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
-    out property <bool> zoom-input-active: !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
+    out property <bool> zoom-input-active: !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
     out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
     out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
     out property <bool> zoomed: root.zoom-level != 0 && !root.compare-open && !root.harmony-previewing && root.river-preview-index < 0 && (root.detail-width == 0 || root.actual-zoom > root.fit-scale + 0.0001);
@@ -719,7 +723,10 @@ export component MainWindow inherits Window {
     out property <length> exposure-slider-x: r2.slider-x;
     out property <length> exposure-slider-y: r2.slider-y;
     out property <length> exposure-slider-w: r2.slider-w;
-    public function focus-keys() { keys.focus(); }
+    public function focus-keys() {
+        if root.slideshow-mode { slideshow-keys.focus(); }
+        else { keys.focus(); }
+    }
     public function focus-rendering(i: int) {
         if (i >= 4 && i < 12) { root.primaries-open = true; }
         if (i >= 12) { root.luminance-open = true; }
@@ -754,6 +761,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         x: 0px; y: root.system-menu-height; width: root.width; height: root.height - self.y;
+        visible: !root.slideshow-mode;
         key-pressed(e) => {
             if e.modifiers.control && !e.modifiers.alt && !LibraryState.delete-open &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}") {
@@ -970,6 +978,11 @@ export component MainWindow inherits Window {
                     width: print-tab.preferred-width + 12px;
                     print-tab := Tab { y: 9px; height: 30px; label: "Print"; accessible-role: button; accessible-label: "Print"; }
                     TouchArea { clicked => { PrintState.open(false); } }
+                }
+                Rectangle {
+                    width: slideshow-tab.preferred-width + 12px;
+                    slideshow-tab := Tab { y: 9px; height: 30px; label: "Slideshow"; accessible-role: button; accessible-label: "Slideshow"; }
+                    TouchArea { clicked => { SlideshowState.open(false); } }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -1863,6 +1876,25 @@ export component MainWindow inherits Window {
                 Text { text: "Enter to apply · Esc to close"; color: Tokens.text-dim; font-size: Tokens.fs; }
             }
         }
+    }
+    slideshow-keys := FocusScope {
+        x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;
+        width: root.width; height: root.height - self.y; z: 20; visible: root.slideshow-mode;
+        enabled: root.slideshow-mode;
+        key-pressed(e) => {
+            if e.text == Key.Escape { SlideshowState.close(); return accept; }
+            if !SlideshowState.playing {
+                if e.text == Key.Return { SlideshowState.play(); return accept; }
+                return reject;
+            }
+            if e.text == " " && !e.repeat { SlideshowState.pause(); }
+            if e.text == Key.RightArrow { SlideshowState.step(1); }
+            if e.text == Key.LeftArrow { SlideshowState.step(-1); }
+            if e.text == Key.UpArrow { SlideshowState.seconds = min(60, SlideshowState.seconds + 1); }
+            if e.text == Key.DownArrow { SlideshowState.seconds = max(1, SlideshowState.seconds - 1); }
+            return accept;
+        }
+        if root.slideshow-mode: SlideshowSpace { width: parent.width; height: parent.height; }
     }
 }
 

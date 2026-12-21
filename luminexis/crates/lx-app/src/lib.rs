@@ -19,6 +19,7 @@ pub mod mixer_auto;
 pub mod photo;
 pub mod print;
 pub mod revision;
+mod slideshow;
 pub mod worker;
 
 slint::include_modules!();

@@ -1,5 +1,5 @@
 use super::{CmdOutcome, Controller, MainWindow, v2::model};
-use crate::{AppMenuGroup, AppMenuItem, ExportState, LibraryState, MenuGate, MenuLabelParts, MenuState};
+use crate::{AppMenuGroup, AppMenuItem, ExportState, LibraryState, MenuGate, MenuLabelParts, MenuState, SlideshowState};
 use slint::{ComponentHandle, SharedString};
 use std::rc::Rc;
 
@@ -23,6 +23,7 @@ enum Action {
     ResetPanels,
     Settings,
     Workspace(i32),
+    Slideshow(bool),
     CommandBar,
 }
 
@@ -122,7 +123,11 @@ const MENUS: &[(&str, &[Entry])] = &[
         LIBRARY,
         DEVELOP,
     ]),
-    ("&Window", &[LIBRARY, DEVELOP, EXPORT]),
+    ("&Window", &[
+        LIBRARY, DEVELOP, EXPORT,
+        item("&Slideshow Workspace", "", Always, Slideshow(false)),
+        item("&Play Slideshow", "", Always, Slideshow(true)),
+    ]),
     ("&Help", &[COMMAND_BAR]),
 ];
 
@@ -232,6 +237,9 @@ impl Controller {
         if !ui.invoke_menu_enabled(entry.gate) {
             return false;
         }
+        if ui.get_slideshow_mode() && !matches!(entry.action, Slideshow(_)) {
+            ui.global::<SlideshowState>().invoke_close();
+        }
         let library = ui.global::<LibraryState>();
         let export = ui.global::<ExportState>();
         match entry.action {
@@ -279,6 +287,7 @@ impl Controller {
                     ui.invoke_toggle_library();
                 }
             }
+            Slideshow(play) => ui.global::<SlideshowState>().invoke_open(play),
             CommandBar => ui.set_cmd_open(true),
         }
         true

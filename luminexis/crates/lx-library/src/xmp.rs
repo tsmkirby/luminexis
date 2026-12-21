@@ -10,6 +10,7 @@ const LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 pub struct ImportedXmp {
     pub rating: Option<i8>,
     pub label: Option<String>,
+    pub title: Option<String>,
     pub keywords: BTreeSet<String>,
 }
 impl ImportedXmp {
@@ -31,6 +32,23 @@ impl ImportedXmp {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_lowercase);
+        let title = doc.descendants().find_map(|node| {
+            if let Some(title) = node.attribute((DC, "title")).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(title.to_owned());
+            }
+            if !node.has_tag_name((DC, "title")) {
+                return None;
+            }
+            let alternatives = || node.descendants().filter(|n| n.has_tag_name((RDF, "li")));
+            alternatives()
+                .filter(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "lang")) == Some("x-default"))
+                .chain(alternatives())
+                .filter_map(|n| n.text())
+                .chain(node.text())
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
         let mut keywords = BTreeSet::new();
         for parent in doc.descendants().filter(|p| {
             p.has_tag_name((DC, "subject")) || p.has_tag_name((LR, "hierarchicalSubject"))
@@ -44,6 +62,7 @@ impl ImportedXmp {
         Ok(Self {
             rating,
             label,
+            title,
             keywords,
         })
     }
