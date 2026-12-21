@@ -14,7 +14,18 @@ darktable offers Strength and Distance, plus an adaptive/compatibility behavior 
 
 Both methods infer haze from a single image, so neither can know whether a pale distant subject is atmospheric or intentionally low contrast. Dark-channel estimation is effective on landscapes with textured foreground and colored airlight, but can darken/over-saturate bright sky, white buildings or snow when the local minimum is not a haze cue; strong transmission recovery can create halos around a dark tree against bright sky. Flat fog with little local texture can be under-corrected. GreyCard shares the dark-channel/guided-filter family but deliberately differs from darktable: it estimates on a reduced copy, uses Rec.2020 luminance as guide, derives a block-local dark channel, keeps airlight near neutral, and applies a constant transmission floor. Thus GreyCard is not darktable-bit-exact even though it credits darktable's module as its algorithm source. Its GPU apply can differ by rounding/fused operations, especially near transmission clamps.
 
-No matched RAW crops were rendered in this pass. A visual quality winner is therefore unproven; compare a pale sky/tree boundary, snow/building, and uniformly fogged scene at matched strength and distance.
+The rendered corpus fixture is not a representative haze target, so a visual quality winner remains unproven. Compare a pale sky/tree boundary, snow/building, and uniformly fogged scene at matched strength and distance.
+
+## Headless render evidence (P5-28 continuation)
+
+On 2026-12-21, the CC0 Nikon D750 corpus fixture `bench/work/corpus/d750.nef` was rendered with darktable 5.6.2 and GreyCard. SHA-256 before and after all renders: `f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665` (unchanged). A stock darktable export was inspected; its embedded XMP held camera metadata but no darktable history. The XMP in `bench/work/overlap/xmp/d750-dehaze.xmp` uses the schema from an existing darktable sidecar fixture with one `hazeremoval` history record (strength 0.5, distance 0.2, compatibility off, adaptive on). GreyCard used `develop --preview --dehaze 50`. darktable used `--core --configdir ... --disable-opencl`; GreyCard used its headless CLI preview path.
+
+| Render | Elapsed wall time | Output dimensions |
+|---|---:|---:|
+| darktable CPU (`dt-dehaze-valid_01.tif`) | 4.092 s | 6032×4032 |
+| GreyCard preview (`gc-dehaze.png`) | 2.944 s | 6016×4016 |
+
+Side-by-side: [dehaze full-frame comparison](../../../bench/work/overlap/dehaze-side-by-side.jpg); [dehaze 100% center crops](../../../bench/work/overlap/dehaze-100pct-crops.jpg). This corpus fixture shows small metallic components, not a hazy landscape. The render confirms both headless paths produce images and that the edit records are accepted, but it does not establish a quality winner. The GreyCard amount and darktable's strength/distance are not equivalent parameters, and output dimensions/color pipelines differ slightly. Confidence remains **medium**.
 
 ## Speed and GPU
 

@@ -18,6 +18,10 @@ GreyCard's fitted raw CA is parallelized and has explicit per-tile voting/varian
 
 No matched RAW crops were made. Compare a high-contrast edge near the frame corner, fine colored fabric, and low-texture regions, separately at raw stage and post-demosaic.
 
+## Headless render status (P5-28 continuation)
+
+No CA comparison is claimed. The available D750 fixture is a small-component scene, not a documented corner-edge CA target. GreyCard's `develop` CLI exposes manual radial red/blue lens offsets, while darktable separates raw `cacorrect` from post-demosaic `cacorrectrgb`; those controls do not define a matched pair. A useful next run needs a representative corner-edge source and separate raw-stage and RGB-residual comparisons. No CA timing is recorded.
+
 ## Speed and GPU-friendliness
 
 The inspected darktable 5.6.2 `cacorrect.c` and `cacorrectrgb.c` expose CPU processing paths; neither source defines `process_cl`, so do not assume these two modules accelerate through OpenCL. GreyCard's raw path is GPU-heavy and data-parallel, with CPU tile voting between GPU measure and resample; its source estimates 812 MiB working set at 45 MP. That is a large memory footprint, despite good throughput potential. Exact per-module head-to-head timings are unavailable. The algorithm must be placed at the correct pipeline stage; benchmarking a post-demosaic-only port against raw CA would be misleading.

@@ -18,6 +18,10 @@ GreyCard's compact edit model and explicit fractional geometry make it easy to p
 
 No comparison renders were produced. The deciding set should include an architectural façade, handheld horizon, portrait crop and strong wide-angle convergence.
 
+## Headless render status (P5-28 continuation)
+
+No crop/perspective comparison is claimed. The available D750 fixture is not an architectural perspective target. GreyCard's direct `develop` CLI has no geometry arguments; its `export` path reads saved edit state, which was not constructed for this fixture. A useful next run needs a façade image and matching normalized crop/guides in both edit stacks. No geometry timing is recorded.
+
 ## Speed and GPU-friendliness
 
 Both are dominated by resampling and should map naturally to parallel GPU inverse sampling. darktable has OpenCL for crop/rotation/ashift paths where supported; Ashift's line detection and nonlinear fitting are largely setup/CPU work. GreyCard uses a compact transform model suitable for a GPU sampler and does detection/guide interpretation in model/CPU code. GPU crop is straightforward; bit-exact parity is harder due interpolation, coordinate rounding, edge fill and transform order. Geometry is usually one interactive GPU pass, so performance is less risky than fidelity and preview/export consistency.

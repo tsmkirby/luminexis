@@ -18,6 +18,10 @@ GreyCard's separate stroke patches and explicit source offset make revisions ins
 
 No matched retouch renders were produced. Compare skin blemish near hair, sensor dust over sky, wire over foliage, and object crossing a straight architectural edge. Preserve equivalent source coordinates and strokes.
 
+## Headless render status (P5-28 continuation)
+
+No heal/clone comparison is claimed. The available D750 fixture is not a documented dust/blemish target, and GreyCard's direct `develop` CLI has no repair-stroke arguments. Its `export` path requires a prepared saved patch state; equivalent darktable source/target strokes were not available. A useful next run needs the same source/target coordinates, brush extent, feather and method in both edit states. No retouch timing is recorded.
+
 ## Speed and GPU-friendliness
 
 darktable's clone/fill/copy/blend path has OpenCL kernels, while iterative heal and wavelet decomposition involve multi-pass work and host coordination. GreyCard's patch render is local and parallel by patch/region; learned removal may invoke a separate inference runtime and allocate large model buffers. Small repairs are likely interactive; large overlapping fills, repeated full-resolution patches and wavelet stacks can be costly. No measured per-operation speed data is present.
