@@ -64,6 +64,7 @@ pub struct AnalysisGpu {
     measure_params: Buffer,
     knots: [f32; 1440],
     mixer: Option<GpuPipe>,
+    mixer_settings: Option<[u32; 9]>,
     faulted: AtomicBool,
 }
 
@@ -97,6 +98,25 @@ impl AnalysisGpu {
             height: source.h,
             stride: source.w,
         })
+    }
+
+    /// Upload an exact Fit working image for spatial colorequal replay.
+    pub fn fit_mixer_checkpoint(&self, source: &ImageF32) -> Result<AnalysisImage, GpuError> {
+        self.check_device()?;
+        let (w, h) = (source.w, source.h);
+        let stride = crate::gpu::layout::row_stride(w);
+        let padded_bytes = u64::from(stride) * u64::from(h) * 16;
+        rgba_bytes(&source.data, w, h)?;
+        if source.channels != 4 || padded_bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+            return Err(GpuError::Message("Fit mixer checkpoint exceeds the analysis binding limit".into()));
+        }
+        let padded = crate::gpu::layout::pad_rows(&source.data, w, h, stride);
+        let buffer = self.core.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mixer Fit checkpoint"),
+            contents: bytemuck::cast_slice(&padded),
+            usage: Usage::STORAGE | Usage::COPY_SRC,
+        });
+        Ok(AnalysisImage { buffer, width: w, height: h, stride })
     }
 
     pub fn new(core: Core) -> Result<Self, GpuError> {
@@ -204,6 +224,7 @@ impl AnalysisGpu {
             measure_params,
             knots,
             mixer: None,
+            mixer_settings: None,
             faulted: AtomicBool::new(false),
         })
     }
@@ -229,6 +250,23 @@ impl AnalysisGpu {
         }
         let buffer = data_buffer(&self.core, "analysis Fit checkpoint", &source.data);
         self.downsample_buffer(&buffer, source.w, source.h, source.w, long_edge)
+    }
+
+    /// Read the same spatially registered working samples used by mixer replay.
+    pub fn read_checkpoint(&self, source: &AnalysisImage) -> Result<ImageF32, GpuError> {
+        self.check_device()?;
+        if !source.buffer.usage().contains(Usage::COPY_SRC) {
+            return Err(GpuError::Message("analysis checkpoint cannot be read back".into()));
+        }
+        let (w, h) = source.dimensions();
+        let bytes = super::read_bytes(&self.core, &source.buffer, u64::from(source.stride) * u64::from(h) * 16)?;
+        Ok(ImageF32 {
+            w, h, channels: 4,
+            data: bytes.chunks_exact(source.stride as usize * 16)
+                .flat_map(|row| row[..w as usize * 16].chunks_exact(4))
+                .map(|channel| f32::from_ne_bytes(channel.try_into().unwrap()))
+                .collect(),
+        })
     }
 
     pub(super) fn downsample_buffer(
@@ -331,6 +369,17 @@ impl AnalysisGpu {
         grades: &[GradeV1],
     ) -> Result<Vec<Vec<[u8; 4]>>, GpuError> {
         self.check_device()?;
+        self.encoded_outputs(source, grades, |encoder, grade| {
+            self.encode_grade(encoder, source, &source.buffer, grade)
+        })
+    }
+
+    fn encoded_outputs<T>(
+        &self,
+        source: &AnalysisImage,
+        candidates: &[T],
+        mut render: impl FnMut(&mut CommandEncoder, &T) -> Buffer,
+    ) -> Result<Vec<Vec<[u8; 4]>>, GpuError> {
         let (w, h) = source.dimensions();
         let bytes = u64::from(w) * u64::from(h) * 4;
         // Bound staging and temporary grade buffers for large viewports.
@@ -338,13 +387,13 @@ impl AnalysisGpu {
         let params = data_buffer(
             &self.core, "analysis display dimensions", &[pack_display(w, h, source.stride)],
         );
-        let mut result = Vec::with_capacity(grades.len());
-        for batch in grades.chunks(batch_len) {
+        let mut result = Vec::with_capacity(candidates.len());
+        for batch in candidates.chunks(batch_len) {
             let staging = readback_buffer(&self.core, bytes * batch.len() as u64);
             let encoded = empty_buffer(&self.core, "verified analysis display", bytes, Usage::STORAGE | Usage::COPY_SRC);
             let mut encoder = self.encoder();
-            for (index, grade) in batch.iter().enumerate() {
-                let graded = self.encode_grade(&mut encoder, source, &source.buffer, grade);
+            for (index, candidate) in batch.iter().enumerate() {
+                let graded = render(&mut encoder, candidate);
                 let group = bind_n(&self.core.device, &self.display.layout, &[&graded, &encoded, &self.lut, &params]);
                 dispatch(&mut encoder, &self.display, &group, w.div_ceil(16), h.div_ceil(16));
                 encoder.copy_buffer_to_buffer(&encoded, 0, &staging, index as u64 * bytes, bytes);
@@ -361,6 +410,100 @@ impl AnalysisGpu {
             result.extend(view.chunks_exact(bytes as usize).map(|slice| slice.as_chunks::<4>().0.to_vec()));
         }
         Ok(result)
+    }
+
+    /// Encode registered candidate renders through colorequal, Sigmoid, the
+    /// native live grade and display. Use a padded checkpoint from
+    /// `fit_mixer_checkpoint` or `downsample`.
+    /// Each edit sets all three node curves. Spatial settings come from params.
+    pub fn encoded_mixer(
+        &mut self,
+        source: &AnalysisImage,
+        params: AnalysisMixerParams,
+        roi: f32,
+        sigmoid: &SigmoidData,
+        edits: &[(Option<[[f32; 8]; 3]>, GradeV1)],
+    ) -> Result<Vec<Vec<[u8; 4]>>, GpuError> {
+        self.check_device()?;
+        if edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (w, h) = source.dimensions();
+        if w < 3 || h < 3 || !roi.is_finite() || !(0.0..=1.0).contains(&roi)
+            || source.stride != crate::gpu::layout::row_stride(w)
+            || !source.buffer.usage().contains(Usage::COPY_SRC)
+        {
+            return Err(GpuError::Message("unsupported mixer analysis checkpoint".into()));
+        }
+        let mut pipe = match self.mixer.take() {
+            Some(pipe) => pipe,
+            None => GpuPipe::with_core(self.core.clone())?,
+        };
+        let cached_settings = self.mixer_settings.take();
+        pipe.ensure_images(w, h)?;
+        // Candidate uploads replace the node LUTs, so only shared settings
+        // and ROI need to participate in this commit cache.
+        let settings = [
+            params.threshold.to_bits(), params.smoothing_hue.to_bits(), params.contrast.to_bits(),
+            params.white_level.to_bits(), params.chroma_size.to_bits(), params.param_size.to_bits(),
+            params.use_filter as u32, params.hue_shift.to_bits(), roi.to_bits(),
+        ];
+        if cached_settings != Some(settings) {
+            pipe.set_colorequal(&params, &WORK_REC2020, roi);
+        }
+        if cached_settings != Some(settings) || pipe.images.as_ref().is_some_and(|images| images.ce.is_none()) {
+            pipe.alloc_ce()?;
+        }
+        pipe.twins.upload_ce(&self.core.queue, w, h, source.stride);
+        let images = pipe.images.as_ref().expect("colorequal plane");
+        let mixer_plane = &images.exposure;
+        let size = mixer_plane.size();
+        let sig_params = data_buffer(&self.core, "analysis sigmoid parameters",
+            &[pack_sigmoid(sigmoid, w, h, source.stride, luma_cut())]);
+        let batch = edits.iter().any(|(edit, _)| edit.is_some()).then(|| {
+            let ce = images.ce.as_ref().expect("colorequal scratch");
+            let prefix = [&ce.uv, &ce.pack].map(|plane| {
+                (plane, empty_buffer(&self.core, "mixer analysis prefilter", size, Usage::COPY_SRC | Usage::COPY_DST))
+            });
+            (pipe.plan_colorequal_batch(), prefix)
+        });
+        let mut prefilt = false;
+        let result = self.encoded_outputs(source, edits, |encoder, (edit, grade)| {
+            let working = if let Some([hue, saturation, brightness]) = edit {
+                let adjusted = AnalysisMixerParams {
+                    hue: *hue, saturation: *saturation, brightness: *brightness, ..params
+                };
+                let (apply, prefix) = batch.as_ref().expect("planned mixer batch");
+                if prefilt {
+                    for (dst, cached) in prefix {
+                        encoder.copy_buffer_to_buffer(cached, 0, *dst, 0, size);
+                    }
+                } else {
+                    // The front, saturation blur and UV prefilter share all
+                    // inputs across candidates. HSB and its guide mutate both
+                    // working planes, so restore them before each replay.
+                    encoder.copy_buffer_to_buffer(&source.buffer, 0, mixer_plane, 0, size);
+                    apply(encoder, true);
+                    for (src, cached) in prefix {
+                        encoder.copy_buffer_to_buffer(*src, 0, cached, 0, size);
+                    }
+                    prefilt = true;
+                }
+                pipe.upload_colorequal_candidate(encoder, &adjusted, &WORK_REC2020, roi);
+                apply(encoder, false);
+                mixer_plane
+            } else {
+                &source.buffer
+            };
+            let mapped = empty_buffer(&self.core, "analysis sigmoid output", size, Usage::STORAGE);
+            let group = bind_n(&self.core.device, &self.sigmoid.layout, &[working, &mapped, &sig_params]);
+            dispatch(encoder, &self.sigmoid, &group, w.div_ceil(16), h.div_ceil(16));
+            self.encode_grade(encoder, source, &mapped, grade)
+        });
+        drop(batch);
+        self.mixer = Some(pipe);
+        self.mixer_settings = Some(settings);
+        result
     }
 
     /// Replay the existing colorequal and sigmoid twins from a checkpoint in
@@ -384,6 +527,7 @@ impl AnalysisGpu {
                 "unsupported colorequal analysis ROI".into(),
             ));
         }
+        self.mixer_settings = None;
         let mut pipe = match self.mixer.take() {
             Some(pipe) => pipe,
             None => GpuPipe::with_core(self.core.clone())?,
@@ -677,6 +821,33 @@ mod tests {
             )
             .validate(&module)
             .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit offscreen GPU replay gate"]
+    fn mixer_brightness_batch_matches_individual_replays() {
+        let mut gpu = AnalysisGpu::new(Core::headless().unwrap()).unwrap();
+        let source = ImageF32::new(19, 12, 4, (0..19 * 12).flat_map(|i| [
+            0.04 + (i % 23) as f32 / 192.,
+            0.13 + (i % 13) as f32 / 96.,
+            0.33 + (i % 18) as f32 / 64.,
+            1.,
+        ]).collect()).unwrap();
+        let checkpoint = gpu.fit_mixer_checkpoint(&source).unwrap();
+        assert_eq!(gpu.read_checkpoint(&checkpoint).unwrap().data, source.data);
+        let params = AnalysisGpu::default_mixer_params();
+        let sigmoid = lx_op_sigmoid::commit_params(&lx_op_sigmoid::Params::default());
+        let trials = [0.5, 1., 1.8, 0.5].map(|value| {
+            (Some([[0.; 8], [1.; 8], [value; 8]]), GradeV1::default())
+        });
+        let batch = gpu.encoded_mixer(&checkpoint, params, 1., &sigmoid, &trials).unwrap();
+        assert_eq!(batch[0], batch[3]);
+        let sum = |frame: &[[u8; 4]]| frame.iter().flat_map(|p| &p[..3]).map(|&code| u64::from(code)).sum::<u64>();
+        assert!(sum(&batch[0]) < sum(&batch[1]) && sum(&batch[1]) < sum(&batch[2]));
+        for (trial, expected) in trials.iter().zip(batch) {
+            let individual = gpu.encoded_mixer(&checkpoint, params, 1., &sigmoid, std::slice::from_ref(trial)).unwrap();
+            assert_eq!(individual[0], expected);
         }
     }
 

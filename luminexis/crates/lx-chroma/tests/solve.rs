@@ -59,6 +59,55 @@ fn fit(pixels: &[[u8; 3]], stride: usize, relationship: Harmony) -> f64 {
     fit_relationship(&weights, relationship).score
 }
 
+#[test]
+fn mixer_reuses_wheel_target_and_scores_registered_steps() {
+    use lx_chroma::solve::mixer::{Bands, solve};
+    let hues = [15., 36., 55., 175., 196., 218., 245., 270.];
+    let current: Bands = [[0.; 8]; 3];
+    let frames = |bands: Bands, wheel: f64| {
+        let pixels: Vec<_> = (0..1024).map(|i| {
+            let b = i % 8;
+            let l = 0.55 + bands[2][b] * 0.09;
+            let c = 0.10 + bands[1][b] * 0.06;
+            colour(l, c, hues[b] + bands[0][b] * 40. + wheel)
+        }).collect();
+        render(&pixels, Grade::default())
+    };
+    let reference = frames(current, 0.);
+    let solve_at = |relationship, wheel| solve(
+        [32, 32],
+        &reference,
+        relationship,
+        current,
+        [[[-1.; 8]; 3], [[1.; 8]; 3]],
+        |i| {
+            let mut row = [0.; 8];
+            row[i % 8] = 1.;
+            [row; 3]
+        },
+        |candidates| Ok(candidates.iter().map(|&bands| frames(bands, wheel)).collect()),
+    ).unwrap().unwrap();
+    let mixer = solve_at(None, 0.);
+    let combined = solve_at(Some(mixer.relationship), 7.);
+    assert_eq!(combined, solve_at(Some(mixer.relationship), 7.));
+    assert_eq!(mixer.rotation, combined.rotation);
+    assert_eq!(mixer.ideal_fit, combined.ideal_fit);
+    assert_eq!(mixer.reference_fit, combined.reference_fit);
+    for (result, wheel) in [(&mixer, 0.), (&combined, 7.)] {
+        assert_eq!(result.bands(0), current);
+        assert!(result.reachable_fit > result.current_fit);
+        let mut previous = result.protected_fit;
+        for step in result.upper_steps() {
+            assert!(step.fit > previous);
+            assert_eq!(result.bands(step.amount), step.bands);
+            assert_eq!(fit(&frames(step.bands, wheel), 1, result.relationship), step.fit);
+            previous = step.fit;
+        }
+        let selected = result.bands(result.best_amount);
+        assert_eq!(fit(&frames(selected, wheel), 1, result.relationship), result.reachable_fit);
+    }
+}
+
 fn colour(l: f64, c: f64, hue: f64) -> Pixel {
     let (sin, cos) = wheel_to_oklab(hue).to_radians().sin_cos();
     let [r, g, b] = oklab_to_linear_rec2020([l, c * cos, c * sin]);
