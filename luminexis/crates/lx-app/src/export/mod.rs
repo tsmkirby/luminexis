@@ -1,6 +1,8 @@
 //! Export settings and publication of already rendered, output-profile RGB pixels.
 
 mod encode;
+mod exif;
+mod icc;
 mod metadata;
 pub(crate) mod queue;
 mod render;
@@ -22,7 +24,7 @@ use std::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Encode into a private temporary file and publish atomically without replacing any path.
-/// The encoder never receives a source path or a writable handle to a source file.
+/// Source metadata is read through a read-only handle before encoding.
 pub fn publish(
     image: &ImageF32,
     icc: &[u8],
@@ -56,6 +58,11 @@ pub fn publish(
         )?);
     }
     let name = settings::expand_name(&settings.filename, source, metadata, sequence)?;
+    let camera_exif = if settings.metadata == MetadataMode::All {
+        exif::Exif::from_source(source, settings, metadata, image.w, image.h)
+    } else {
+        None
+    };
     fs::create_dir_all(&folder)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".luminexis-export-")
@@ -66,6 +73,7 @@ pub fn publish(
         icc,
         settings,
         metadata,
+        camera_exif,
         cancelled,
     )?;
     temporary.as_file().sync_all()?;

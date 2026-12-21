@@ -361,6 +361,11 @@ fn xyy_to_xyz(x: f64, y: f64, cap_y: f64) -> [f64; 3] {
     [(x / y) * cap_y, cap_y, ((1.0 - x - y) / y) * cap_y]
 }
 
+/// Bradford adaptation from the profile white point to ICC PCS D50.
+pub fn adaptation_to_d50((x, y): (f64, f64)) -> Option<Mat3> {
+    adaptation(&xyy_to_xyz(x, y, 1.0), &D50_XYZ)
+}
+
 /// lcms `_cmsBuildRGB2XYZtransferMatrix` (`LCMS:cmswtpnt.c:281-323`) plus
 /// `_cmsAdaptMatrixToD50` (`LCMS:cmswtpnt.c:252-266`).
 ///
@@ -384,8 +389,7 @@ pub fn rgb_to_xyz_d50(white: (f64, f64), primaries: [(f64, f64); 3]) -> Option<M
             coef[2] * (1.0 - xb - yb),
         ],
     ];
-    let dn = xyy_to_xyz(xn, yn, 1.0);
-    let bradford = adaptation(&dn, &D50_XYZ)?;
+    let bradford = adaptation_to_d50(white)?;
     Some(mat3_per(&bradford, &r))
 }
 
@@ -943,7 +947,7 @@ pub fn source_text_table16(kind: SampledTransfer) -> Vec<u16> {
 }
 
 /// The 16-bit table lcms builds for a curve, or `None` for a table-only "linear" spec.
-fn curve_table16(curve: CurveSpec) -> Option<Vec<u16>> {
+pub fn curve_table16(curve: CurveSpec) -> Option<Vec<u16>> {
     match curve {
         CurveSpec::Linear => None,
         CurveSpec::Gamma(g) => {

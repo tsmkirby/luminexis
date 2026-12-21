@@ -38,6 +38,11 @@ fn profile(output: &OutputProfile) -> Result<Profile> {
     Ok(Profile::rgb_output(spec.white, spec.primaries, curve)?)
 }
 
+fn builtin_profile_bytes(kind: ProfileType) -> Result<Vec<u8>> {
+    super::icc::builtin(kind, std::time::SystemTime::now().into())
+        .ok_or_else(|| "Unsupported built-in RGB profile".into())
+}
+
 /// Run the saved edit at full resolution and let the export pipe negotiate
 /// finalscale's ROI before it converts to Lab for colorout.
 pub fn render_export(
@@ -46,9 +51,11 @@ pub fn render_export(
     grade: lx_grade::GradeV1,
     settings: &Settings,
 ) -> Result<(ImageF32, Vec<u8>)> {
-    let output = profile(&settings.profile)?;
-    let icc = output.rgb_bytes()?;
     let kind = profile_type(&settings.profile);
+    let icc = match &settings.profile {
+        OutputProfile::Custom(path) => Profile::from_file(path)?.rgb_bytes()?,
+        _ => builtin_profile_bytes(kind)?,
+    };
     let upscale = !settings.dont_enlarge;
     let size = match settings.size {
         Size::Original => ExportSize::Original,
@@ -70,7 +77,14 @@ pub fn render_export(
     if kind == ProfileType::LinRec2020 && grade.is_identity() && sharpen.is_none() {
         return Ok((engine.render_export(id, size, upscale)?, icc));
     }
-    if kind == ProfileType::File {
+    let intent = match settings.intent {
+        Intent::Perceptual => lx_op_colorout::Intent::Perceptual,
+        Intent::Relative => lx_op_colorout::Intent::RelativeColorimetric,
+        Intent::Saturation => lx_op_colorout::Intent::Saturation,
+        Intent::Absolute => lx_op_colorout::Intent::AbsoluteColorimetric,
+    };
+    let piece = if kind == ProfileType::File {
+        let output = Profile::from_bytes(&icc)?;
         // Reject incompatible profiles before colorout's usual sRGB fallback.
         Transform::new(
             &Profile::lab(),
@@ -80,14 +94,6 @@ pub fn render_export(
             cms_intent(settings.intent),
             Flags::NONE,
         )?;
-    }
-    let intent = match settings.intent {
-        Intent::Perceptual => lx_op_colorout::Intent::Perceptual,
-        Intent::Relative => lx_op_colorout::Intent::RelativeColorimetric,
-        Intent::Saturation => lx_op_colorout::Intent::Saturation,
-        Intent::Absolute => lx_op_colorout::Intent::AbsoluteColorimetric,
-    };
-    let piece = if kind == ProfileType::File {
         lx_op_colorout::commit_icc(
             kind,
             &output,
@@ -235,7 +241,11 @@ pub fn finish_linear_rec2020(
     };
     check_cancelled(cancelled)?;
     let output = profile(&settings.profile)?;
-    let icc = output.rgb_bytes()?;
+    let icc = if matches!(settings.profile, OutputProfile::Custom(_)) {
+        output.rgb_bytes()?
+    } else {
+        builtin_profile_bytes(profile_type(&settings.profile))?
+    };
     if settings.profile == OutputProfile::Rec2020 && settings.sharpening.is_none() {
         return Ok((image, icc));
     }

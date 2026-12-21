@@ -1,18 +1,23 @@
 use super::{
     Format, JpegSubsampling, Metadata, Result, Settings, TiffCompression, TiffDepth,
     check_cancelled,
+    exif::{Exif, Ifd},
 };
 use lx_core::ImageF32;
 use lx_jpeg::{DctMethod, EncodeOptions, JfifHeader, Marker, encode_rgb};
 use std::{
     borrow::Cow,
+    fmt::Write as _,
     fs::File,
     io::{BufWriter, Write},
     sync::atomic::AtomicBool,
 };
 use tiff::{
-    encoder::{Compression, DeflateLevel, Rational, TiffEncoder, colortype},
-    tags::{ResolutionUnit, Tag},
+    Directory,
+    encoder::{
+        Compression, DeflateLevel, DirectoryEncoder, Rational, TiffEncoder, TiffKind, colortype,
+    },
+    tags::{ResolutionUnit, Tag, Type},
 };
 
 pub(super) fn write(
@@ -21,6 +26,7 @@ pub(super) fn write(
     icc: &[u8],
     settings: &Settings,
     metadata: &Metadata,
+    camera_exif: Option<Exif>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let mut writer = BufWriter::new(file);
@@ -35,8 +41,9 @@ pub(super) fn write(
             }
             const EXIF_ID: &[u8] = b"Exif\0\0";
             const XMP_ID: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-            let exif = metadata
-                .exif(settings.metadata)
+            let exif = camera_exif
+                .map(|exif| exif.packet(false))
+                .or_else(|| metadata.exif(settings.metadata))
                 .map(|data| [EXIF_ID, &data].concat());
             let xmp = xmp.map(|data| [XMP_ID, data.as_bytes()].concat());
             let mut markers = Vec::with_capacity(2);
@@ -74,7 +81,10 @@ pub(super) fn write(
                 png::BitDepth::Eight
             };
             info.icc_profile = Some(Cow::Borrowed(icc));
-            info.exif_metadata = metadata.exif(settings.metadata).map(Cow::Owned);
+            let camera_exif = camera_exif.map(|exif| exif.packet(true));
+            if camera_exif.is_none() {
+                info.exif_metadata = metadata.exif(settings.metadata).map(Cow::Owned);
+            }
             let ppm = (f64::from(settings.ppi) / 0.0254).round() as u32;
             info.pixel_dims = Some(png::PixelDimensions {
                 xppu: ppm,
@@ -82,6 +92,10 @@ pub(super) fn write(
                 unit: png::Unit::Meter,
             });
             let mut encoder = png::Encoder::with_info(&mut writer, info)?;
+            if let Some(camera_exif) = camera_exif {
+                encoder
+                    .add_ztxt_chunk("Raw profile type exif".into(), png_exif_text(&camera_exif))?;
+            }
             if let Some(xmp) = xmp {
                 encoder.add_itxt_chunk("XML:com.adobe.xmp".into(), xmp)?;
             }
@@ -108,6 +122,25 @@ pub(super) fn write(
                 TiffCompression::Lzw => Compression::Lzw,
             };
             let mut encoder = TiffEncoder::new(&mut writer)?.with_compression(compression);
+            let (photo, gps) = if let Some(exif) = &camera_exif {
+                let mut directory = encoder.extra_directory()?;
+                write_exif_ifd(
+                    &mut directory,
+                    &exif.photo,
+                    compression == Compression::Uncompressed,
+                )?;
+                let photo = directory.finish_with_offsets()?.offset;
+                let gps = if exif.gps.is_empty() {
+                    None
+                } else {
+                    let mut directory = encoder.extra_directory()?;
+                    write_exif_ifd(&mut directory, &exif.gps, false)?;
+                    Some(directory.finish_with_offsets()?.offset)
+                };
+                (Some(photo), gps)
+            } else {
+                (None, None)
+            };
             macro_rules! write_tiff {
                 ($color:ty, $convert:expr) => {{
                     let mut tiff = encoder.new_image::<$color>(image.w, image.h)?;
@@ -132,8 +165,18 @@ pub(super) fn write(
                     if let Some(xmp) = &xmp {
                         dir.write_tag(Tag::Unknown(700), xmp.as_bytes())?;
                     }
-                    for (tag, text) in metadata.ascii_tags(settings.metadata) {
-                        dir.write_tag(Tag::from_u16_exhaustive(tag), text)?;
+                    if let Some(exif) = &camera_exif {
+                        write_exif_ifd(dir, &exif.image, false)?;
+                        if let Some(photo) = photo {
+                            dir.write_tag(Tag::ExifDirectory, photo)?;
+                        }
+                        if let Some(gps) = gps {
+                            dir.write_tag(Tag::GpsDirectory, gps)?;
+                        }
+                    } else {
+                        for (tag, text) in metadata.ascii_tags(settings.metadata) {
+                            dir.write_tag(Tag::from_u16_exhaustive(tag), text)?;
+                        }
                     }
                     // The TIFF encoder activates compression in write_data.
                     let mut rgb = Vec::with_capacity(image.data.len() / 4 * 3);
@@ -152,6 +195,39 @@ pub(super) fn write(
         }
     }
     writer.flush()?;
+    Ok(())
+}
+
+// The Windows oracle uses Exiv2 0.27.7 and stores EXIF in a legacy zTXt chunk.
+fn png_exif_text(exif: &[u8]) -> String {
+    let mut text = format!("\nexif\n{:8}", exif.len() + 6);
+    let bytes = b"Exif\0\0".iter().chain(exif);
+    for (index, byte) in bytes.enumerate() {
+        if index % 36 == 0 {
+            text.push('\n');
+        }
+        let _ = write!(text, "{byte:02x}");
+    }
+    text.push('\n');
+    text
+}
+
+fn write_exif_ifd<W: Write + std::io::Seek, K: TiffKind>(
+    encoder: &mut DirectoryEncoder<'_, W, K>,
+    ifd: &Ifd,
+    remove_dimensions: bool,
+) -> Result<()> {
+    let mut directory = Directory::empty();
+    for (&tag, value) in ifd {
+        if remove_dimensions && matches!(tag, 0xa002 | 0xa003) {
+            continue;
+        }
+        if let Some(kind) = Type::from_u16(value.kind) {
+            let entry = encoder.write_entry_bytes(kind, &value.bytes)?;
+            directory.extend([(Tag::from_u16_exhaustive(tag), entry)]);
+        }
+    }
+    encoder.extend_from(&directory);
     Ok(())
 }
 
