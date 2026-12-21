@@ -128,5 +128,8 @@ awspeed\<family>\manifest.json`.
 
 - libjpeg-turbo 3.2.1 (IJG and Modified BSD terms for the ported modules), with MSYS2 3.2.1-1 compatibility patches. Rust translations in ports/lx-jpeg retain attribution and upstream license files. The IJG-derived code is based in part on the work of the Independent JPEG Group.
 
+- Exiv2 0.28.9 (GPL-2.0-or-later), from the unpatched MSYS2 UCRT64 source baseline. The Rust translations in `ports/lx-exiv2` retain the Exiv2 attribution and GPL terms. The shipped `libexiv2-28.dll` serves as the verification oracle for this port.
+- The Exiv2 source distribution embeds the Adobe XMP Toolkit (`xmpsdk`, BSD-3-Clause). Its pinned parser and serializer define the XMP packet compatibility target. The native XMP translation is pending.
+
 - P7-01 `lx-history` derives settings, ordering, XMP import and parameter migrations from darktable 5.6.2 (GPL-3.0-or-later). Its text data includes operation order tables from `common/iop_order.c`, settings ABI and presets captured from the shipped Windows build, Base Curve patterns from `iop/basecurve.c`, and fallback white balance values from `data/wb_presets.json`. Profiled denoise reuses the native port's pinned `noiseprofiles.json`. The isolated oracle executable and photo captures are local verification artifacts.
 - **Made with Natural Earth.** The offline Map uses public-domain Natural Earth 1:110m, 1:50m and 1:10m land, coastlines, administrative boundaries and populated places. [Natural Earth](https://www.naturalearthdata.com/)
