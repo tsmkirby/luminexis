@@ -43,13 +43,13 @@ struct RpParams {
     mw2: u32,
     mw3: u32,
     gain_len: u32,
-    pad_g0: u32,
+    packed_u16: u32,
     pad_g1: u32,
     pad_g2: u32,
     pad_g3: u32,
 }
 
-@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(0) var<storage, read> src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(2) var<storage, read> params: RpParams;
 @group(0) @binding(3) var<storage, read> gain: array<f32>;
@@ -58,6 +58,14 @@ fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }
 // This GPU's f32 division is not divss (it sits 1 ulp high). The f64 quotient
 // rounded back matches the CPU on the values rawprepare actually divides.
 fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }
+
+fn read_sample(index: u32) -> f32 {
+    if (params.packed_u16 != 0u) {
+        let word = src[index >> 1u];
+        return f32((word >> ((index & 1u) * 16u)) & 0xffffu);
+    }
+    return bitcast<f32>(src[index]);
+}
 
 fn sub_at(id: u32) -> f32 {
     if (id == 0u) { return params.sub0; }
@@ -137,7 +145,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var c = 0u; c < ch; c = c + 1u) {
         var id = c;
         if (params.mosaic == 1u) { id = site_of(row, col); }
-        let sample = src[pin_px * ch + c];
+        let sample = read_sample(pin_px * ch + c);
         let diff = hsub(sample, sub_at(id));
         var v = hdiv(diff, div_at(id));
         if (params.apply_gain == 1u) {

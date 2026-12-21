@@ -132,7 +132,6 @@ pub(super) fn commit_channel_context(
     if !state.enabled {
         return Err("camera adaptation checkpoint requires channelmixerrgb".into());
     }
-    super::require_unblended(&state, instance)?;
     let params = cat::Params::from_bytes(&state.params).map_err(|error| error.to_string())?;
     let metadata = &source.metadata;
     let (d65, as_shot) = late_white_balance(source)?;

@@ -2,6 +2,7 @@
 mod bayer;
 mod color;
 mod edit_params;
+mod geometry;
 mod gpu;
 mod lens;
 mod stock;
@@ -10,12 +11,9 @@ pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, mixer_analysis_settings, prepare_gpu, render_gpu};
 pub use stock::{render_export_lab, render_stages, render_stock, stock_output};
 
-use crate::masks::{
-    MaskGeometry, MaskStage,
-    history::{BlendStage, HistoryMasks},
-};
-use lx_blend::{Roi as MaskRoi, rgb_mask::RgbMaskSpace};
-use lx_history::{BlendParams, History, Instance, ModuleDefaults};
+use crate::masks::history::{BlendStage, HistoryMasks};
+use lx_blend::rgb_mask::RgbMaskSpace;
+use lx_history::{History, Instance, ModuleDefaults};
 use lx_op_exposure as exposure;
 use lx_op_highlights as highlights;
 use lx_op_rawprepare as rawprepare;
@@ -342,12 +340,16 @@ fn late_white_balance(source: &RawSource) -> Result<([f64; 4], [f64; 4]), String
             )
         })
         .ok_or("missing camera daylight multipliers")?;
+    // temperature.c:_find_coeffs uses the same matrix-derived daylight
+    // coefficients for the as-shot fallback when the loader's WB is absent.
+    let count = if image.four_bayer { 4 } else { 3 };
     let as_shot = image
         .camera_white_balance
-        .filter(|wb| wb[..3].iter().all(|value| value.is_normal()))
-        .ok_or("missing as-shot white balance multipliers")?;
+        .filter(|wb| wb[..count].iter().all(|value| value.is_normal()))
+        .map(|wb| wb.map(f64::from))
+        .unwrap_or(d65);
     let normalize = |[r, g, b, fourth]: [f64; 4]| [r / g, 1.0, b / g, fourth / g];
-    Ok((normalize(d65), normalize(as_shot.map(f64::from))))
+    Ok((normalize(d65), normalize(as_shot)))
 }
 
 /// Run enabled exposure instances between the Bayer checkpoint and colorin.
@@ -358,13 +360,21 @@ pub fn expose(
     frame: &mut CameraRgb,
     observe: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
 ) -> Result<(), String> {
-    pre_colorin(source, history, frame, None, None, false, observe, |_, _| {})
+    for instance in history.order().entries().iter().filter(|id| id.operation == "exposure") {
+        let state = history.effective(instance).map_err(|error| error.to_string())?;
+        if state.enabled {
+            require_unblended(&state, instance)?;
+        }
+    }
+    pre_colorin(source, history, frame, None, None, None, false, None, None, observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
 struct FrameDimensions {
     sensor: (i64, i64),
     prepared: [u32; 2],
+    temperature: [f32; 4],
+    processed_maximum: [f32; 4],
 }
 
 fn pre_colorin(
@@ -372,8 +382,11 @@ fn pre_colorin(
     history: &History,
     frame: &mut CameraRgb,
     dimensions: Option<FrameDimensions>,
-    lens: Option<&lens::LensStage>,
+    mut lens: Option<&mut lens::LensStage>,
+    geometry: Option<&geometry::Geometry>,
     export: bool,
+    mut masks: Option<&mut HistoryMasks>,
+    camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
@@ -385,107 +398,6 @@ fn pre_colorin(
         .skip_while(|instance| instance.operation != "demosaic")
         .skip(1)
         .take_while(|instance| instance.operation != "colorin");
-    let mut exposure_instances = Vec::new();
-    let mut needs_masks = false;
-    for instance in instances
-        .clone()
-        .filter(|instance| instance.operation == "exposure")
-    {
-        let state = history
-            .effective(instance)
-            .map_err(|error| error.to_string())?;
-        if state.enabled {
-            let blend = history
-                .blend_params(instance)
-                .map_err(|error| error.to_string())?;
-            if blend.mask_mode & BlendParams::UNIFORM != 0 {
-                if !matches!(blend.space, 3 | 4)
-                    || blend
-                        .raster_source
-                        .as_ref()
-                        .is_some_and(|source| source.operation != "exposure")
-                {
-                    return Err(
-                        "CPU exposure mask needs RGB blending and an exposure raster producer"
-                            .into(),
-                    );
-                }
-                needs_masks = true;
-            }
-            exposure_instances.push(instance.clone());
-        }
-    }
-    let roi = MaskRoi {
-        x: frame.roi.x as i32,
-        y: frame.roi.y as i32,
-        width: frame.roi.width as usize,
-        height: frame.roi.height as usize,
-        scale: frame.roi.scale,
-    };
-    let mut stages = Vec::new();
-    let mut masks = None;
-    let mut camera_profile = None;
-    if needs_masks {
-        let dimensions = dimensions.ok_or("exposure masks require original frame dimensions")?;
-        let id = Instance::base("rawprepare");
-        let raw = history.effective(&id).map_err(|error| error.to_string())?;
-        let [left, top, ..] = rawprepare_params(&raw)?.crop;
-        exposure_instances.insert(0, id);
-        stages.push(MaskStage {
-            instance: 0,
-            active: raw.enabled,
-            writes_raster: false,
-            input: roi,
-            output: roi,
-            geometry: MaskGeometry::RawPrepare { left, top },
-        });
-        if let Some(lens) = lens {
-            exposure_instances.insert(stages.len(), Instance::base("lens"));
-            stages.push(MaskStage {
-                instance: stages.len() as u64,
-                active: true,
-                writes_raster: false,
-                input: MaskRoi {
-                    x: lens.input.x,
-                    y: lens.input.y,
-                    width: lens.input.width as usize,
-                    height: lens.input.height as usize,
-                    scale: lens.input.scale,
-                },
-                output: roi,
-                geometry: MaskGeometry::Lens { data: &lens.data, pipe: lens.pipe },
-            });
-        }
-        let geometry_count = stages.len();
-        stages.extend(
-            exposure_instances
-                .iter()
-                .enumerate()
-                .skip(geometry_count)
-                .map(|(i, _)| MaskStage {
-                    instance: i as u64,
-                    active: true,
-                    writes_raster: true,
-                    input: roi,
-                    output: roi,
-                    geometry: MaskGeometry::None,
-                }),
-        );
-        masks = Some(
-            HistoryMasks::new(
-                history,
-                [dimensions.sensor.0 as u32, dimensions.sensor.1 as u32],
-                &stages,
-                &exposure_instances,
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        let (piece, _) = color::commit_colorin(source, history)?;
-        camera_profile = Some(lx_blend::mask_profile::MaskProfile::new(
-            piece.camera_to_lab(),
-            [None; 3],
-        ));
-    }
     for instance in instances {
         let state = history
             .effective(instance)
@@ -493,19 +405,23 @@ fn pre_colorin(
         if !state.enabled {
             continue;
         }
-        if instance.operation == "lens" && instance.priority == 0 && lens.is_some() {
+        if instance.operation == "lens" && instance.priority == 0
+            && let Some(lens) = lens.as_deref_mut()
+        {
+            lens.process(frame)?;
+            observe("lens", frame);
             continue;
         }
-        if instance.operation == "flip" {
-            let params = lx_op_flip::Params::from_bytes(&state.params)
-                .ok_or("invalid flip parameter size")?;
-            let (_, enabled) = lx_op_flip::commit_params(&params, source.metadata.orientation);
-            if !enabled {
-                continue;
-            }
+        if let Some(geometry) = geometry
+            && geometry.process(instance, frame)?
+        {
+            observe(&instance.operation, frame);
+            continue;
+        }
+        if instance.operation == "flip" && geometry::flip_orientation(source, &state)?.is_none() {
+            continue;
         }
         if instance.operation == "toneequal" {
-            require_unblended(&state, instance)?;
             let dimensions = dimensions.ok_or("toneequal requires unscaled dimensions")?;
             let params = lx_op_toneequal::Params::from_bytes(&state.params)
                 .ok_or("invalid toneequal v2 parameter size")?;
@@ -521,8 +437,21 @@ fn pre_colorin(
                 &roi,
             )
             .map_err(|error| error.to_string())?;
+            blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
             std::mem::swap(&mut output, &mut frame.pixels);
             observe("toneequal", frame);
+            continue;
+        }
+        if instance.operation == "denoiseprofile" {
+            let dimensions = dimensions.ok_or("profiled denoise requires unscaled dimensions")?;
+            output.resize(frame.pixels.len(), 0.0);
+            denoise(source, &state, dimensions, frame, &mut output)?;
+            std::mem::swap(&mut output, &mut frame.pixels);
+            observe("denoiseprofile-unblended", frame);
+            std::mem::swap(&mut output, &mut frame.pixels);
+            blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
+            std::mem::swap(&mut output, &mut frame.pixels);
+            observe("denoiseprofile", frame);
             continue;
         }
         if instance.operation != "exposure" {
@@ -543,24 +472,76 @@ fn pre_colorin(
         )?;
         output.resize(frame.pixels.len(), 0.0);
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
-        if let Some(masks) = &mut masks {
-            masks
-                .apply(
-                    instance,
-                    BlendStage {
-                        input: &frame.pixels,
-                        output: &mut output,
-                        input_scale: 1.0,
-                        scene: RgbMaskSpace::Scene(camera_profile.as_ref()),
-                        display: RgbMaskSpace::Display(None),
-                        details: None,
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-        }
+        blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
         std::mem::swap(&mut output, &mut frame.pixels);
         observe_exposure(instance, &data, frame);
         observe("exposure", frame);
+    }
+    Ok(())
+}
+
+fn denoise(
+    source: &RawSource,
+    state: &ModuleDefaults,
+    dimensions: FrameDimensions,
+    frame: &CameraRgb,
+    output: &mut [f32],
+) -> Result<(), String> {
+    use lx_op_denoiseprofile as denoise;
+    static PROFILES: std::sync::LazyLock<denoise::ProfileDatabase> =
+        std::sync::LazyLock::new(denoise::ProfileDatabase::shipped);
+    let params = denoise::Params::from_history(denoise::HISTORY_VERSION, &state.params, None)
+        .map_err(|error| format!("invalid profiled denoise parameters: {error:?}"))?;
+    let image = &source.metadata;
+    let camera = denoise::Camera {
+        maker: &image.camera_make,
+        model: &image.camera_model,
+        iso: image.iso,
+        highlight_preservation_ev: image.highlight_preservation_ev,
+    };
+    let geometry = denoise::Geometry {
+        width: frame.roi.width as usize,
+        height: frame.roi.height as usize,
+        full_width: dimensions.sensor.0 as usize,
+        full_height: dimensions.sensor.1 as usize,
+        roi_scale: frame.roi.scale,
+        input_scale: 1.0,
+        pipe: denoise::PipeKind::Export,
+        temperature: dimensions.temperature[..3].try_into().unwrap(),
+        processed_maximum: dimensions.processed_maximum,
+    };
+    denoise::process(
+        &denoise::commit(&params, Some(&PROFILES), camera),
+        geometry,
+        frame.pixels.as_chunks::<4>().0,
+        output.as_chunks_mut::<4>().0,
+    );
+    Ok(())
+}
+
+fn blend_camera_stage(
+    masks: &mut Option<&mut HistoryMasks>,
+    instance: &Instance,
+    input: &[f32],
+    output: &mut [f32],
+    profile: Option<&lx_blend::mask_profile::MaskProfile>,
+) -> Result<(), String> {
+    if let Some(masks) = masks {
+        match masks.blend_space(instance).map_err(|error| error.to_string())? {
+            None => return Ok(()),
+            Some(crate::masks::history::HistoryBlendSpace::Color(
+                lx_blend::ColorSpace::SceneRgb | lx_blend::ColorSpace::DisplayRgb,
+            )) => {}
+            _ => return Err("camera RGB stage requires RGB blending".into()),
+        }
+        masks.apply(instance, BlendStage {
+            input,
+            output,
+            input_scale: 1.0,
+            scene: RgbMaskSpace::Scene(profile),
+            display: RgbMaskSpace::Display(None),
+            details: None,
+        }).map_err(|error| error.to_string())?;
     }
     Ok(())
 }

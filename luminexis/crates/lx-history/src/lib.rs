@@ -36,6 +36,7 @@ pub enum HistoryError {
     IntegerOutOfRange,
     InvalidOrder,
     NoAdditionalInstance(String),
+    InvalidMaskReference,
     InvalidBlob,
     InvalidCursor,
     UnsupportedVersion { operation: String, version: i32 },
@@ -460,6 +461,9 @@ impl History {
             state.enabled = row.enabled;
             state.params.clone_from(&row.params);
             state.blend.clone_from(&row.blend);
+        } else if id.priority != 0 {
+            // Instances only exist at cursors that contain their creation row.
+            state.enabled = false;
         }
         if let Some(params) = self.live_writes.get(id) {
             state.params.clone_from(params);
@@ -500,6 +504,14 @@ impl History {
         if !module.allows_multiple_instances() {
             return Err(HistoryError::NoAdditionalInstance(operation.into()));
         }
+        let id = self.next_instance(operation)?;
+        let defaults = self.defaults(&id)?;
+        self.order.insert_instance(id.clone())?;
+        self.append_instance(id.clone(), defaults, name)?;
+        Ok(id)
+    }
+
+    fn next_instance(&self, operation: &str) -> Result<Instance> {
         let priority = self
             .order
             .entries()
@@ -510,18 +522,85 @@ impl History {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(HistoryError::InvalidOrder)?;
-        let id = Instance::new(operation, priority);
-        let defaults = self.defaults(&id)?;
-        self.order.insert_instance(id.clone())?;
+        Ok(Instance::new(operation, priority))
+    }
+
+    fn append_instance(&mut self, id: Instance, defaults: ModuleDefaults, name: String) -> Result<()> {
         for row in &mut self.rows {
             if let Some(position) = self.order.position(&row.instance) {
                 row.iop_order = position;
             }
         }
-        let mut row = self.default_row(id.clone(), defaults, true)?;
+        let mut row = self.default_row(id, defaults, true)?;
         row.hand_edited = !name.is_empty();
         row.instance_name = name;
         self.append(row);
+        Ok(())
+    }
+
+    /// Add an enabled instance immediately after the base, as in darktable's interactive
+    /// duplicate command. Forms replace matching IDs in the current snapshot. Parameter
+    /// bytes, when supplied, use the current version for the named operation.
+    pub fn add_masked_instance(
+        &mut self,
+        operation: &str,
+        name: String,
+        params: Option<&[u8]>,
+        blend: &BlendParams,
+        forms: &[StoredForm],
+    ) -> Result<Instance> {
+        let module = modules().get(operation)
+            .ok_or_else(|| HistoryError::UnknownModule(operation.into()))?;
+        if !module.allows_multiple_instances() || module.flags & (1 << 1) == 0 {
+            return Err(HistoryError::NoAdditionalInstance(operation.into()));
+        }
+        let id = self.next_instance(operation)?;
+        let mut defaults = self.defaults(&id)?;
+        if let Some(params) = params {
+            if params.len() != module.params_size() {
+                return Err(HistoryError::InvalidBlob);
+            }
+            defaults.params = params.to_vec();
+        }
+        let drawn = blend.mask_mode & BlendParams::DRAWN != 0;
+        let raster = blend.mask_mode & BlendParams::RASTER != 0;
+        let mut snapshot = self.active_forms().to_vec();
+        for form in forms {
+            if form.id <= 0 {
+                return Err(HistoryError::InvalidMaskReference);
+            }
+            if let Some(existing) = snapshot.iter_mut().find(|existing| existing.id == form.id) {
+                existing.clone_from(form);
+            } else {
+                snapshot.push(form.clone());
+            }
+        }
+        if blend.mask_mode & BlendParams::UNIFORM == 0
+            || (drawn && (module.flags & (1 << 10) != 0 || blend.form_id <= 0
+                || !snapshot.iter().any(|form| form.id == blend.form_id)))
+            || raster != blend.raster_source.is_some()
+        {
+            return Err(HistoryError::InvalidMaskReference);
+        }
+        if let Some(source) = &blend.raster_source {
+            let base = self.order.position(&Instance::base(operation));
+            let position = self.order.position(source).ok_or(HistoryError::InvalidMaskReference)?;
+            if !base.is_some_and(|base| position <= base)
+                || !self.effective(source)?.enabled
+                || self.blend_params(source)?.mask_mode & BlendParams::UNIFORM == 0
+            {
+                return Err(HistoryError::InvalidMaskReference);
+            }
+        }
+        defaults.blend = blend.to_bytes()?;
+        self.order.insert_after_base(id.clone())?;
+        self.append_instance(id.clone(), defaults, name)?;
+        if !forms.is_empty() {
+            self.mask_snapshots.push(MaskSnapshot {
+                row: self.cursor - 1,
+                forms: snapshot,
+            });
+        }
         Ok(id)
     }
 
@@ -609,6 +688,16 @@ impl History {
         field.write(&mut live, value)?;
         field.write(&mut self.rows[index].params, value)?;
         self.live_writes.insert(id, live);
+        Ok(())
+    }
+
+    /// Append a parameter edit to the selected instance, preserving its blend and name.
+    pub fn set_instance_param(&mut self, instance: &Instance, field: &str, value: f64) -> Result<()> {
+        let mut row = self.active_rows().iter().rev().find(|row| row.instance == *instance)
+            .cloned().ok_or_else(|| HistoryError::MissingHistory(instance.operation.clone()))?;
+        row.params = self.effective(instance)?.params;
+        Self::field(&instance.operation, field)?.write(&mut row.params, value)?;
+        self.append(row);
         Ok(())
     }
 }

@@ -54,6 +54,41 @@ impl BlendParams {
     pub const INCLUSIVE: u32 = 2;
     pub const DRAWN_INVERT: u32 = 4;
 
+    /// Encode this record using the current darktable sidecar ABI.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; BLEND_SIZE];
+        let mut write = |offset, value: u32| {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        for (offset, value) in [
+            (0, self.mask_mode), (4, self.space as u32), (8, self.mode),
+            (12, self.parameter.to_bits()), (16, self.opacity.to_bits()),
+            (20, self.combine), (24, self.form_id as u32), (28, self.channel_flags),
+            (32, self.feather_radius.to_bits()), (36, self.feather_guide),
+            (40, self.blur_radius.to_bits()), (44, self.contrast.to_bits()),
+            (48, self.brightness.to_bits()), (52, self.details.to_bits()),
+            (56, self.feather_version), (412, self.raster_id as u32),
+            (416, u32::from(self.raster_invert)),
+        ] {
+            write(offset, value);
+        }
+        for (channel, (range, boost)) in self.ranges.iter().zip(self.boosts).enumerate() {
+            for (index, value) in range.iter().enumerate() {
+                write(68 + 16 * channel + 4 * index, value.to_bits());
+            }
+            write(324 + 4 * channel, boost.to_bits());
+        }
+        if let Some(source) = &self.raster_source {
+            let name = source.operation.as_bytes();
+            if name.is_empty() || name.len() > 19 || name.contains(&0) {
+                return Err(HistoryError::InvalidBlob);
+            }
+            write(408, source.priority as u32);
+            bytes[388..388 + name.len()].copy_from_slice(name);
+        }
+        Ok(bytes)
+    }
+
     /// Decode a version-14 record from a resolved history instance.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != BLEND_SIZE {

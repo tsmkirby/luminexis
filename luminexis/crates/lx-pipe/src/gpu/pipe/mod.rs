@@ -143,6 +143,10 @@ impl LazyPipeline {
     fn new(build: impl Fn() -> wgpu::ComputePipeline + Send + Sync + 'static) -> Self {
         Self { pipeline: Default::default(), build: std::sync::Arc::new(build) }
     }
+
+    fn prewarm(&self) {
+        self.pipeline.get_or_init(|| (self.build)());
+    }
 }
 
 impl std::ops::Deref for LazyPipeline {
@@ -330,14 +334,14 @@ impl GpuPipe {
     async fn open(core: Core) -> Result<Self, GpuError> {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let exposure_pipe = build_stage(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
-        let sigmoid_pipe = build_stage(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)]);
+        let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let sigmoid_pipe = build_stage_cached(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let display_pipe = build_stage_cached(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)], false, core.pipeline_cache.clone());
         let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
         let grade_buf = grade_param_buffer(device, &core.queue);
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let twins = stages::Twins::new(device, core.info.backend);
-        let raw = rawside::RawTwins::new(device);
+        let raw = rawside::RawTwins::new(device, core.pipeline_cache.as_ref());
         let cmte = cmte::CmTe::new(device, &core.queue);
         if let Some(err) = scope.pop().await {
             return Err(GpuError::Message(err.to_string()));
@@ -580,12 +584,13 @@ impl GpuPipe {
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
         if self.native.is_some() { return self.run_native(); }
-        self.run_graph(false, None)
+        self.run_graph(false, false, None)
     }
 
     fn run_graph(
         &mut self,
         defer_grade: bool,
+        linear_output: bool,
         pre_mixer: Option<&mut Option<ImageF32>>,
     ) -> Result<RunReport, GpuError> {
         if self.images.is_none() {
@@ -619,6 +624,9 @@ impl GpuPipe {
         work.extend_from_slice(&stages);
         if defer_grade {
             work.retain(|stage| *stage != Stage::Grade);
+        }
+        if linear_output {
+            work.retain(|stage| *stage != Stage::Display);
         }
         if work.contains(&Stage::Agx) && self.filmic.is_none() && self.twins.live[stages::LIVE_AGX] && self.twins.agx_precise {
             if let Err(err) = self.require_f64("agx") {

@@ -231,3 +231,15 @@ pub(super) fn basecurve(bytes: &[u8]) -> Result<lx_op_basecurve::Params, String>
         preserve_colors: word(bytes, 516) as i32,
     })
 }
+pub(super) fn local_contrast(bytes: &[u8]) -> Result<lx_op_bilat::Params, String> {
+    use lx_op_bilat::{Mode, Params};
+    let bytes: &[u8; 20] = bytes.try_into().map_err(|_| "invalid local contrast parameters")?;
+    let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let value = |offset| f32::from_bits(word(offset));
+    let mode = match word(0) {
+        0 => Mode::Bilateral,
+        1 => Mode::LocalLaplacian,
+        _ => return Err("invalid local contrast mode".into()),
+    };
+    Ok(Params { mode, sigma_r: value(4), sigma_s: value(8), detail: value(12), midtone: value(16) })
+}

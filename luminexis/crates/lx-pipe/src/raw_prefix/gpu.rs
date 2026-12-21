@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::path::PathBuf;
 
 use lx_core::ImageF32;
@@ -112,9 +111,13 @@ pub fn render_gpu(
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
     prepare_gpu(pipe, source, history, fit)?;
-    pipe.run().map_err(|error| error.to_string())?;
-    pipe.read_native_linear_rec2020()
-        .map_err(|error| error.to_string())
+    let report = pipe.run().map_err(|error| error.to_string())?;
+    let readback = std::time::Instant::now();
+    let result = pipe.read_native_linear_rec2020().map_err(|error| error.to_string());
+    if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+        eprintln!("native run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
+    }
+    result
 }
 
 /// Commit the native Bayer graph for an explicit history and Fit request.
@@ -133,10 +136,8 @@ pub fn prepare_gpu(
     };
     let input = &source.input;
     let pixels = match &input.pixels {
-        RawPixels::MosaicU16(samples) => {
-            Cow::Owned(samples.iter().map(|&v| f32::from(v)).collect())
-        }
-        RawPixels::MosaicF32(samples) => Cow::Borrowed(samples.as_slice()),
+        RawPixels::MosaicU16(samples) => rawprepare::Src::U16(samples),
+        RawPixels::MosaicF32(samples) => rawprepare::Src::F32(samples),
         _ => return Err("native GPU render requires a Bayer mosaic".into()),
     };
     if matches!(input.filters, 0 | 9) || source.metadata.four_bayer {
@@ -196,8 +197,8 @@ pub fn prepare_gpu(
     }
 
     pipe.reset_native_history_controls();
-    pipe.upload_native_raw(
-        &pixels,
+    pipe.upload_native_raw_samples(
+        pixels,
         &raw,
         &call,
         &rawprepare::Ctx::plain(),

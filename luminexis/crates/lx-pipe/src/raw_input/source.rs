@@ -173,8 +173,10 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
         {
             metadata.iso = number(TiffTag::RECOMMENDEDEXPOSUREINDEX).unwrap_or(metadata.iso);
         }
-        metadata.orientation =
-            lx_op_flip::exif_to_flip_bits(number(TiffTag::ORIENTATION).unwrap_or(0.0) as i32);
+        metadata.orientation = lx_op_flip::exif_to_flip_bits(
+            raw_tiff_orientation(root).or_else(|| number(TiffTag::ORIENTATION).map(|n| n as i32))
+                .unwrap_or(0),
+        );
         metadata.exposure = number(TiffTag::EXPOSURETIME)
             .or_else(|| number(TiffTag::SHUTTERSPEEDVALUE).map(|ev| (-ev).exp2()))
             .unwrap_or(0.0);
@@ -219,6 +221,17 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
         .as_ref()
         .and_then(|tiff| export_highlight_override(&tiff.ifd, &metadata.camera_make));
     (metadata, export_highlight_override)
+}
+
+fn raw_tiff_orientation(root: &TiffIfd<'_>) -> Option<i32> {
+    // Exiv2's IFD1 tags are in the Thumbnail namespace. On files such as
+    // Sinar STI it holds the CFA itself, and its orientation overrides IFD0.
+    let raw_ifd = root.sub_ifds().get(1)?;
+    let photometric = raw_ifd.entry(TiffTag::PHOTOMETRICINTERPRETATION).ok()?.get_u32(0).ok()?;
+    if photometric != 32803 {
+        return None;
+    }
+    raw_ifd.entry(TiffTag::ORIENTATION).ok()?.get_u32(0).ok().map(|value| value as i32)
 }
 
 fn maker_entry<'a, 'raw>(

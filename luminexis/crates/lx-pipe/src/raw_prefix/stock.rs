@@ -1,18 +1,21 @@
 use lx_core::ImageF32;
-use lx_history::{History, Instance};
+use lx_blend::{ColorSpace, Roi as MaskRoi, mask_profile::MaskProfile, rgb_mask::RgbMaskSpace};
+use lx_history::{BlendParams, History, Instance, modules};
 use lx_op_colorout as colorout;
 use lx_op_filmicrgb::color::LIN_REC2020;
 use lx_op_finalscale::{self as finalscale, Interpolator, Roi, Sampling};
 use lx_op_sigmoid as sigmoid;
+use crate::masks::{MaskGeometry, MaskStage, history::{BlendStage, HistoryBlendSpace, HistoryMasks}};
 
 use super::{
-    FrameDimensions, RawSource,
+    CameraRgb, FrameDimensions, RawSource,
     bayer::{camera_rgb_roi, fit_roi},
     color::lab_to_working,
     color::mix_channels,
     colorin_lab, edit_params,
+    geometry::Geometry,
     lens::{LensStage, demosaic_roi},
-    pre_colorin, process, require_unblended, word,
+    pre_colorin, process, word,
 };
 
 // The shipped bridge scopes Export's highlights reduction to an eight-worker team.
@@ -63,10 +66,13 @@ fn render(
             i64::from(source.input.height),
         ),
         prepared: [input.width, input.height],
+        temperature: input.temperature.map_or([0.0; 4], |data| data.coeffs),
+        processed_maximum: input.processed_maximum,
     };
-    let [prepared_width, prepared_height] = dimensions.prepared;
+    let geometry = Geometry::commit(source, history, dimensions.prepared)?;
+    let extent = [geometry.after_flip.width as u32, geometry.after_flip.height as u32];
     let export_destination = export_roi
-        .map(|size| size(prepared_width, prepared_height))
+        .map(|size| size(extent[0], extent[1]))
         .transpose()?;
     let output = if let Some(destination) = export_destination {
         if destination.x != 0
@@ -79,52 +85,80 @@ fn render(
             return Err("invalid native export ROI".into());
         }
         let context = finalscale::RoiContext {
-            buf_in_w: prepared_width as i32,
-            buf_in_h: prepared_height as i32,
+            buf_in_w: extent[0] as i32,
+            buf_in_h: extent[1] as i32,
             process_cl_ready: false,
         };
         let mut requested = finalscale::modify_roi_in(&destination, &context).roi;
         requested.width = requested.width.min(context.buf_in_w);
         requested.height = requested.height.min(context.buf_in_h);
-        demosaic_roi(requested)
+        requested
     } else {
-        fit_roi(dimensions.prepared, fit)?
+        let fit = fit_roi(extent, fit)?;
+        Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
     };
+    let (geometry, camera_roi) = geometry.plan(output);
     let mut lens = LensStage::commit(
         source,
         history,
         dimensions.prepared.map(|n| n as i32),
-        Roi::new(
-            output.x as i32,
-            output.y as i32,
-            output.width as i32,
-            output.height as i32,
-            output.scale,
-        ),
+        camera_roi,
     )?;
     let mut camera = camera_rgb_roi(
         source,
         history,
         input,
         lens.as_ref()
-            .map_or(output, |lens| demosaic_roi(lens.input)),
+            .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
         if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
         lx_op_finalscale::Interpolator::FRESH_CONFIG,
         |frame| observe("highlights", &frame.pixels),
         |_, _| {},
     )?;
     observe("demosaic", &camera.pixels);
-    if let Some(lens) = &mut lens {
-        lens.process(&mut camera)?;
-        observe("lens", &camera.pixels);
-    }
+    let needs_masks = history.active_rows().iter().any(|row| {
+        row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
+    });
+    // Lens processing mutates its vignette scratch. The transport needs only the
+    // committed geometry, which stays available across that processing call.
+    let mask_lens = if needs_masks && lens.is_some() {
+        LensStage::commit(source, history, dimensions.prepared.map(|n| n as i32), camera_roi)?
+    } else {
+        None
+    };
+    let (mask_stages, mask_instances) = if needs_masks {
+        mask_stages(history, &camera, mask_lens.as_ref(), &geometry)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut masks = if mask_instances.is_empty() {
+        None
+    } else {
+        Some(HistoryMasks::new(
+            history,
+            [source.input.width, source.input.height],
+            &mask_stages,
+            &mask_instances,
+        ).map_err(|error| error.to_string())?)
+    };
+    let camera_profile = if mask_instances.iter().any(|id| matches!(
+        id.operation.as_str(), "exposure" | "toneequal" | "denoiseprofile"
+    )) {
+        let (piece, _) = super::color::commit_colorin(source, history)?;
+        Some(MaskProfile::new(piece.camera_to_lab(), [None; 3]))
+    } else {
+        None
+    };
     pre_colorin(
         source,
         history,
         &mut camera,
         Some(dimensions),
-        lens.as_ref(),
+        lens.as_mut(),
+        Some(&geometry),
         export_roi.is_some(),
+        masks.as_mut(),
+        camera_profile.as_ref(),
         |_, _, _| {},
         |name, frame| {
             observe(name, &frame.pixels);
@@ -147,6 +181,10 @@ fn render(
     let mut samples = width * height;
     let mut in_lab = true;
     let mut output = Vec::new();
+    let working_profile = MaskProfile::new(
+        std::array::from_fn(|row| std::array::from_fn(|col| LIN_REC2020.matrix_in[row][col])),
+        [None; 3],
+    );
     for instance in history
         .order()
         .entries()
@@ -159,11 +197,10 @@ fn render(
             continue;
         }
         let operation = instance.operation.as_str();
-        require_unblended(&state, instance)?;
         let needs_lab = match operation {
             "finalscale" if fit.is_some() => continue,
             "finalscale" => false,
-            "sharpen" | "shadhi" | "colorout" => true,
+            "sharpen" | "shadhi" | "bilat" | "colorout" => true,
             "channelmixerrgb" | "colorbalancergb" | "colorequal" | "sigmoid" | "agx"
             | "rgbcurve" | "basecurve" | "filmicrgb" => false,
             _ => {
@@ -313,6 +350,13 @@ fn render(
                 output =
                     lx_op_rgbcurve::process(&pixels, width, height, &params, &Default::default());
             }
+            "bilat" => {
+                let params = edit_params::local_contrast(&state.params)?;
+                output.fill(0.0);
+                lx_op_bilat::process_single_thread_reference(
+                    &pixels, &mut output, width, height, &params, 1.0, roi.scale,
+                );
+            }
             "basecurve" => {
                 let params = edit_params::basecurve(&state.params)?;
                 let profile = lx_op_basecurve::rec2020_profile();
@@ -366,10 +410,109 @@ fn render(
             }
             _ => unreachable!(),
         }
+        if let Some(masks) = &mut masks {
+            let space = masks.blend_space(instance).map_err(|error| error.to_string())?;
+            if let Some(space) = space {
+                let blend_lab = match space {
+                    HistoryBlendSpace::Color(space) => matches!(space, ColorSpace::Lab),
+                    HistoryBlendSpace::Raw => return Err("color stage cannot blend RAW".into()),
+                };
+                if blend_lab != in_lab {
+                    pixels = convert_blend_space(blend_lab, &pixels);
+                    output = convert_blend_space(blend_lab, &output);
+                    in_lab = blend_lab;
+                }
+                masks.apply(instance, BlendStage {
+                    input: &pixels,
+                    output: &mut output,
+                    input_scale: 1.0,
+                    scene: RgbMaskSpace::Scene(Some(&working_profile)),
+                    display: RgbMaskSpace::Display(None),
+                    details: None,
+                }).map_err(|error| error.to_string())?;
+            }
+        }
         std::mem::swap(&mut pixels, &mut output);
         observe(operation, &pixels);
     }
     Err("missing native colorout".into())
+}
+
+fn convert_blend_space(to_lab: bool, pixels: &[f32]) -> Vec<f32> {
+    if to_lab {
+        let mut lab = vec![0.0; pixels.len()];
+        lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, pixels, &mut lab);
+        lab
+    } else {
+        lab_to_working(pixels)
+    }
+}
+
+fn mask_stages<'a>(
+    history: &History,
+    camera: &CameraRgb,
+    lens: Option<&'a LensStage>,
+    geometry_plan: &Geometry,
+) -> Result<(Vec<MaskStage<'a>>, Vec<Instance>), String> {
+    let instances = history.order().entries();
+    let camera_roi = MaskRoi {
+        x: camera.roi.x as i32,
+        y: camera.roi.y as i32,
+        width: camera.roi.width as usize,
+        height: camera.roi.height as usize,
+        scale: camera.roi.scale,
+    };
+    let mut stages = Vec::new();
+    let mut ids = Vec::new();
+    let mut roi = camera_roi;
+    for instance in instances {
+        let state = history.effective(instance).map_err(|error| error.to_string())?;
+        if !state.enabled {
+            continue;
+        }
+        let input = roi;
+        let geometry = match instance.operation.as_str() {
+            "rawprepare" => {
+                let [left, top, ..] = super::rawprepare_params(&state)?.crop;
+                MaskGeometry::RawPrepare { left, top }
+            }
+            "lens" if lens.is_some() => {
+                let lens = lens.unwrap();
+                roi = as_mask_roi(lens.output);
+                MaskGeometry::Lens { data: &lens.data, pipe: lens.pipe }
+            }
+            "rotatepixels" if geometry_plan.rotate.is_some() => {
+                roi = as_mask_roi(geometry_plan.before_flip);
+                MaskGeometry::RotatePixels {
+                    data: geometry_plan.rotate.unwrap(), buffer_scale: 1.0, input_scale: 1.0,
+                }
+            }
+            "flip" if geometry_plan.flip.is_some() => {
+                roi = as_mask_roi(geometry_plan.after_flip);
+                MaskGeometry::Flip {
+                    orientation: geometry_plan.flip.unwrap(),
+                    buffer_dimensions: geometry_plan.flip_dimensions,
+                }
+            }
+            _ => MaskGeometry::None,
+        };
+        stages.push(MaskStage {
+            instance: stages.len() as u64,
+            active: true,
+            writes_raster: modules()[instance.operation.as_str()].flags & (1 << 1) != 0,
+            input,
+            output: roi,
+            geometry,
+        });
+        ids.push(instance.clone());
+    }
+    Ok((stages, ids))
+}
+
+fn as_mask_roi(roi: Roi) -> MaskRoi {
+    MaskRoi {
+        x: roi.x, y: roi.y, width: roi.width as usize, height: roi.height as usize, scale: roi.scale,
+    }
 }
 
 /// Run the stock Sigmoid and linear Rec.2020 output suffix for the offscreen

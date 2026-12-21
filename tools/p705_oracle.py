@@ -124,11 +124,12 @@ def build(runtime_output):
 
 def capture(photo, folder, args):
     folder.mkdir(parents=True)
+    frame_mode = "full-first" if getattr(args, "full_first", False) else "warm" if args.warm else "stock" if args.stock else "all"
     environment = dict(os.environ, LX_PIPELINE="bridge", LX_RUNTIME=str(args.runtime),
                        LX_DATA=str(folder), LX_THREADS=str(args.workers),
                        OMP_NUM_THREADS=str(args.workers), OMP_THREAD_LIMIT=str(args.workers),
                        OMP_DYNAMIC="FALSE",
-                       LX_PIPELINE_PROBE_FRAMES="warm" if args.warm else "stock" if args.stock else "all")
+                       LX_PIPELINE_PROBE_FRAMES=frame_mode)
     for name in ("P705_FRAME_DIR", "P705_TRACE", "P705_SERIAL_MODULE", "P705_DETAIL", "P705_OPENCL",
                  "P705_SEED_DEMOSAIC", "P705_SPLIT_DEMOSAIC"):
         environment.pop(name, None)
@@ -388,6 +389,8 @@ def main():
     frame_modes.add_argument("--stock", action="store_true")
     frame_modes.add_argument("--warm", action="store_true",
                              help="time the first and repeated stock Fit and full frames")
+    frame_modes.add_argument("--full-first", action="store_true",
+                             help="time a full render without rendering Fit first")
     native = subcommands.add_parser("native-prefix")
     native.add_argument("name")
     native.add_argument("workers", choices=(1, 8), type=int)

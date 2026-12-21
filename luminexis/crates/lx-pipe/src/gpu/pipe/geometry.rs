@@ -1,10 +1,17 @@
 //! Bit-preserving geometric operations over tightly packed pixel buffers.
 use super::{
-    GpuError, GpuPipe, IMAGE, bind_n, build_stage, build_stage_with_rounding, f32_from_bytes,
+    GpuError, GpuPipe, IMAGE, StagePipe, bind_n, build_stage_cached, build_stage_with_rounding, f32_from_bytes,
     param_buffer, read_bytes,
 };
 
 impl GpuPipe {
+    pub(super) fn geometry_pipeline(&mut self) -> &StagePipe {
+        self.geometry.get_or_insert_with(|| build_stage_cached(
+            &self.core.device, "geometry", include_str!("../geometry.wgsl"), "cs",
+            &[(0, true), (1, false), (2, true)], false, self.core.pipeline_cache.clone(),
+        ))
+    }
+
     /// Timestamp span of the most recent standalone geometry, gamma, finalscale or RCD evaluation.
     pub fn last_twin_time(&self) -> std::time::Duration {
         self.last_twin_time
@@ -118,18 +125,7 @@ impl GpuPipe {
                 "geometry buffer extent exceeds binding limits".into(),
             ));
         }
-        let pipe = self
-            .geometry
-            .get_or_insert_with(|| {
-                build_stage(
-                    &self.core.device,
-                    "geometry",
-                    include_str!("../geometry.wgsl"),
-                    "cs",
-                    &[(0, true), (1, false), (2, true)],
-                )
-            })
-            .clone();
+        let pipe = self.geometry_pipeline().clone();
         let uniform = param_buffer(&self.core.device, "geometry-params", 40);
         let dst = self.pooled("geometry-dst", dst_bytes);
         let mut words = [0u32; 10];

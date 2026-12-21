@@ -23,10 +23,19 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         "native" | "native-gpu" => None,
         backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
     };
-    let mut gpu = (backend == Some("native-gpu"))
+    let native_gpu = backend == Some("native-gpu");
+    let prewarm = native_gpu && std::env::var_os("LX_PIPELINE_PROBE_PREWARM").is_some();
+    let mut gpu = (native_gpu && !prewarm)
         .then(lx_pipe::gpu::GpuPipe::new)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let mut gpu_start = prewarm.then(|| std::thread::spawn(|| {
+        let started = Instant::now();
+        let mut pipe = lx_pipe::gpu::GpuPipe::new().map_err(|error| error.to_string())?;
+        pipe.prewarm_native_bayer();
+        eprintln!("native Bayer GPU startup and prewarm {:.3} ms", started.elapsed().as_secs_f64() * 1000.0);
+        Ok::<_, String>(pipe)
+    }));
     let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
     let trace = std::env::var_os("LX_PIPELINE_PROBE_STAGES").is_some();
     let stage_output = std::env::var_os("LX_PIPELINE_PROBE_SAVE_STAGES");
@@ -60,6 +69,10 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                         engine.preview_render(id, RenderSize::Fit(1600, 1600))
                     });
                     frame(path, &format!("{case}-full"), || engine.render(id, RenderSize::Full));
+                    return Ok(());
+                }
+                if frame_mode.as_deref() == Some("full-first") {
+                    frame(path, "full", || engine.render(id, RenderSize::Full));
                     return Ok(());
                 }
                 let mut history = BridgeHistory(engine, id);
@@ -116,6 +129,9 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             .history(Default::default())
                             .map_err(|e| e.to_string())?
                     };
+                    if let Some(start) = gpu_start.take() {
+                        gpu = Some(start.join().map_err(|_| "native Bayer prewarm panicked")??);
+                    }
                     let mut native = gpu.as_mut()
                         .map(|pipe| lx_pipe::raw_prefix::NativeGpuSession::new(pipe, &source));
                     let mut render = |history: &lx_history::History, case: &str, bounds| {
@@ -166,6 +182,10 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                         snapshot(path, case, &history, &[])?;
                         render(&history, &format!("{case}-fit"), Some([1600, 1600]));
                         render(&history, &format!("{case}-full"), None);
+                        return Ok(());
+                    }
+                    if frame_mode.as_deref() == Some("full-first") {
+                        render(&history, "full", None);
                         return Ok(());
                     }
                     if frame_mode.is_some() {

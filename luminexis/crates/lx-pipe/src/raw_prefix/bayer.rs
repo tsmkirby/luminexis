@@ -86,6 +86,9 @@ pub(super) fn camera_rgb_roi(
     mut observe_highlights: impl FnMut(&RawPrefix),
     observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
 ) -> Result<CameraRgb, String> {
+    if input.channels == 4 && input.filters == 0 {
+        return linear_camera_rgb(source, history, input, roi_out, observe_highlights);
+    }
     if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
     }
@@ -204,4 +207,73 @@ pub(super) fn camera_rgb_roi(
         roi: roi_out,
         pixels,
     })
+}
+
+fn linear_camera_rgb(
+    source: &RawSource,
+    history: &History,
+    mut input: RawPrefix,
+    output: demosaic::Roi,
+    mut observe: impl FnMut(&RawPrefix),
+) -> Result<CameraRgb, String> {
+    use lx_op_highlights as highlights;
+    if output.scale != 1.0 || output.x != 0 || output.y != 0
+        || output.width > i64::from(input.width) || output.height > i64::from(input.height)
+    {
+        return Err("linear RAW requires an unscaled, origin-aligned camera RGB ROI".into());
+    }
+    for instance in history.order().entries().iter()
+        .skip_while(|id| id.operation != "highlights")
+        .skip(1)
+        .take_while(|id| id.operation != "demosaic")
+    {
+        if history.effective(instance).map_err(|error| error.to_string())?.enabled {
+            return Err(format!("unsupported linear RAW prefix stage {}", instance.operation));
+        }
+    }
+    if history.effective(&Instance::base("demosaic")).map_err(|error| error.to_string())?.enabled {
+        return Err("linear RAW camera RGB requires disabled demosaic".into());
+    }
+    if output.width != i64::from(input.width) || output.height != i64::from(input.height) {
+        let stride = input.width as usize * 4;
+        let width = output.width as usize * 4;
+        // Finalscale can request a slightly smaller input when the target's
+        // shorter edge rounded down. Opposed uses that exact rectangle.
+        input.pixels = input.pixels.chunks_exact(stride).take(output.height as usize)
+            .flat_map(|row| row[..width].iter().copied()).collect();
+        input.width = output.width as u32;
+        input.height = output.height as u32;
+    }
+    let state = history.effective(&Instance::base("highlights")).map_err(|error| error.to_string())?;
+    if state.enabled {
+        let params = highlights::Params::from_bytes(&state.params)
+            .ok_or("invalid highlights v4 parameter size")?;
+        let (data, _) = highlights::commit_params(&params, &highlights::CommitCtx {
+            rawprepare_supported: source.metadata.raw_prepare,
+            is_4bayer: false,
+            linear: true,
+            full_pipe: false,
+            clipped_mask_display: false,
+        });
+        let mut ctx = highlights::Ctx::mosaic(0);
+        ctx.full_pipe = false;
+        ctx.processed_maximum = input.processed_maximum;
+        ctx.temperature_enabled = input.temperature.is_some();
+        if let Some(temperature) = input.temperature {
+            ctx.temperature_coeffs = temperature.coeffs;
+            ctx.late_correction = temperature.preset == lx_op_temperature::TEMP_PRESET_D65_LATE;
+            if ctx.late_correction {
+                (ctx.d65, ctx.as_shot) = super::late_white_balance(source)?;
+            }
+        }
+        let roi = highlights::Roi::new(0, 0, output.width, output.height);
+        let mut pixels = vec![0.0; input.pixels.len()];
+        highlights::process(
+            &data, &ctx, &mut highlights::opposed::OpposedCache::cold(),
+            &roi, &input.pixels, &roi, &mut pixels,
+        ).map_err(|error| error.to_string())?;
+        input.pixels = pixels;
+        observe(&input);
+    }
+    Ok(CameraRgb { roi: output, pixels: input.pixels })
 }

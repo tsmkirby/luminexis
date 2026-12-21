@@ -49,7 +49,26 @@ pub fn process(
         Mode::LocalLaplacian => laplacian::process(input, output, width, height, params),
         Mode::Bilateral => {
             let scale = (iscale / roi_scale).max(1.0);
-            bilateral::process(input, output, width, height, params, scale);
+            bilateral::process(input, output, width, height, params, scale, lx_bilateral_grid::Oracle::LocalContrast);
         }
+    }
+}
+
+/// Process a frame with the shipped one-worker bilateral grid partition.
+pub fn process_single_thread_reference(
+    input: &[f32],
+    output: &mut [f32],
+    width: usize,
+    height: usize,
+    params: &Params,
+    iscale: f32,
+    roi_scale: f32,
+) {
+    match params.mode {
+        Mode::LocalLaplacian => process(input, output, width, height, params, iscale, roi_scale),
+        Mode::Bilateral => bilateral::process(
+            input, output, width, height, params, (iscale / roi_scale).max(1.0),
+            lx_bilateral_grid::Oracle::LocalContrastSingleThread,
+        ),
     }
 }
