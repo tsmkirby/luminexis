@@ -118,11 +118,15 @@ export component ParamSlider inherits Rectangle {
         drop-shadow-color: #00000080; drop-shadow-blur: 3px; drop-shadow-offset-y: 1px;
         animate width, height, x, y { duration: 100ms; easing: cubic-bezier(0.2, 0.7, 0.2, 1); }
     }
-    // keyboard focus ring (shape, not colour only: a 2px underline)
+    // keyboard focus cue (shape, not colour only): a faint 1px line just under the
+    // track, spanning only the track. Kept subtle per owner (2026-12-21).
     if root.focused: Rectangle {
-        y: parent.height - 2px;
-        height: 2px;
+        x: 7px;
+        width: root.width - 14px;
+        y: (parent.height - 2px) / 2 + 6px;
+        height: 1px;
         background: Tokens.focus;
+        opacity: 0.4;
     }
     fs := FocusScope {
         enabled: root.enabled;
