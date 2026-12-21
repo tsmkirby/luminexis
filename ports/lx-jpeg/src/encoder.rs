@@ -485,6 +485,30 @@ fn encode_dct(
         component.width = (width * component.h).div_ceil(max_h * 8);
         component.height = (height * component.v).div_ceil(max_v * 8);
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Source::Packed8(bytes) = &pixels {
+        if packed_rgb_420([input, jpeg], [width, height], bytes, &components, options)
+            && options.arithmetic.is_none()
+            && matches!(options.progression, Progression::Sequential)
+            && !options.optimize_huffman
+            && matches!(options.restart, RestartInterval::None)
+            && huffman.selectors.is_none()
+            && huffman::Table::uses_standard(huffman)
+            && state.generated.iter().all(Option::is_none)
+        {
+            let mut output = dct_header(
+                &components, &quant,
+                FrameParameters { dimensions: [width as u16, height as u16], precision, color: jpeg },
+                options, state, 0xc0,
+            );
+            let mut strip = samples::Rgb420Strip::new(width, &components, &quant, options.dct_method);
+            huffman::sequential_rgb420(
+                &mut output, &mut components, state, bytes.chunks(width * 16 * 3), &mut strip,
+            )?;
+            output.0.extend_from_slice(&[0xff, 0xd9]);
+            return Ok(output.0);
+        }
+    }
     match pixels {
         Source::Raw8(planes) => {
             prepare_raw(
@@ -554,16 +578,14 @@ fn write_dct(
         ],
         restart: options.restart,
     };
-    let mut output = Stream(Vec::new());
-    output.0.extend_from_slice(&[0xff, 0xd8]);
-    output.metadata(color, options);
     let sof = match (options.arithmetic.is_some(), progressive) {
         (true, true) => 0xca,
         (true, false) => 0xc9,
         (false, true) => 0xc2,
         (false, false) => 0xc0,
     };
-    output.frame(components, quant, dimensions, precision, sof, state);
+    let frame = FrameParameters { dimensions, precision, color };
+    let mut output = dct_header(components, quant, frame, options, state, sof);
     if let Some(conditioning) = options.arithmetic {
         arithmetic::write(&mut output, components, geometry, script, conditioning)?;
     } else if progressive {
@@ -591,6 +613,39 @@ fn write_dct(
     }
     output.0.extend_from_slice(&[0xff, 0xd9]);
     Ok(output.0)
+}
+
+fn dct_header(
+    components: &[Component],
+    quant: &[Option<QuantizationTable>; 4],
+    FrameParameters { dimensions, precision, color }: FrameParameters,
+    options: &EncodeOptions<'_>,
+    state: &mut SentTables,
+    sof: u8,
+) -> Stream {
+    let mut output = Stream(Vec::new());
+    output.0.extend_from_slice(&[0xff, 0xd8]);
+    output.metadata(color, options);
+    output.frame(components, quant, dimensions, precision, sof, state);
+    output
+}
+
+#[cfg(target_arch = "x86_64")]
+fn packed_rgb_420(
+    colors: [ColorSpace; 2],
+    [width, height]: [usize; 2],
+    bytes: &[u8],
+    components: &[Component],
+    options: &EncodeOptions<'_>,
+) -> bool {
+    let [y, cb, cr] = components else {
+        return false;
+    };
+    colors == [ColorSpace::Rgb, ColorSpace::YCbCr]
+        && width.checked_mul(height).and_then(|n| n.checked_mul(3)) == Some(bytes.len())
+        && options.smoothing == 0
+        && [y.h, y.v, cb.h, cb.v, cr.h, cr.v] == [2, 2, 1, 1, 1, 1]
+        && is_x86_feature_detected!("avx2")
 }
 
 struct PackedPreparation<'a, 'b> {
@@ -625,14 +680,17 @@ fn prepare_packed(preparation: PackedPreparation<'_, '_>) -> Result<(), Error> {
         .and_then(|n| n.checked_mul(converter.channels()))
         .ok_or_else(|| error(ErrorKind::ResourceLimit))?;
     #[cfg(target_arch = "x86_64")]
-    if let (Source::Packed8(bytes), ColorSpace::Rgb, ColorSpace::YCbCr, [y, cb, cr]) =
-        (&packed, input, jpeg, &mut *components)
-    {
-        if bytes.len() == expected && options.smoothing == 0
-            && [y.h, y.v, cb.h, cb.v, cr.h, cr.v] == [2, 2, 1, 1, 1, 1]
-            && is_x86_feature_detected!("avx2")
-        {
-            return samples::rgb_420_strips(bytes, [width, height], [y, cb, cr], quant, options.dct_method);
+    if let Source::Packed8(bytes) = &packed {
+        if packed_rgb_420([input, jpeg], [width, height], bytes, components, options) {
+            let mut strip = samples::Rgb420Strip::new(width, components, quant, options.dct_method);
+            for component in &mut *components {
+                component.blocks.try_reserve_exact(component.width * component.height)
+                    .map_err(|_| error(ErrorKind::ResourceLimit))?;
+            }
+            for pixels in bytes.chunks(width * 16 * 3) {
+                strip.append_blocks(pixels, components);
+            }
+            return Ok(());
         }
     }
     let context_rows = options.smoothing != 0

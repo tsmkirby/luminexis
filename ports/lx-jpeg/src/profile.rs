@@ -4,6 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_arch = "x86_64")]
+const STAGE_COUNT: usize = 9;
+#[cfg(not(target_arch = "x86_64"))]
 const STAGE_COUNT: usize = 8;
 
 #[derive(Clone, Copy, Default)]
@@ -34,6 +37,8 @@ pub(crate) enum Stage {
     PixelAllocation,
     PixelCopy,
     Downsample,
+    #[cfg(target_arch = "x86_64")]
+    DecodeOutput,
 }
 
 pub(crate) struct Timer {
@@ -70,6 +75,14 @@ pub fn take_stages() -> [Duration; STAGE_COUNT] {
         stages[Stage::Transform as usize].elapsed + stages[Stage::Downsample as usize].elapsed;
     let preparation = &mut stages[Stage::SamplePreparation as usize];
     preparation.elapsed = preparation.elapsed.saturating_sub(nested);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // In single-pass decode, output rows are produced inside the scan.
+        // Move that time out of the outer entropy interval before reporting.
+        let output = std::mem::take(&mut stages[Stage::DecodeOutput as usize]);
+        let entropy = &mut stages[Stage::Entropy as usize];
+        entropy.elapsed = entropy.elapsed.saturating_sub(output.elapsed);
+    }
     CLOCK_OVERHEAD.with(|overhead| {
         stages.map(|counter| counter.elapsed.saturating_sub(*overhead * counter.calls))
     })

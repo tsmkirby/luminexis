@@ -12,11 +12,23 @@ pub(crate) struct Table {
     // The JPEG canonical code space reserves the all-ones code.
     ranges: [(i32, i32); 16],
     symbols: Vec<u8>,
-    lookahead: [u16; 256],
+    lookahead: [u16; 1 << HUFF_LOOKAHEAD],
     sequential_ac: Option<Arc<[u64]>>,
 }
 
 const AC_LOOKAHEAD: u8 = 13;
+const HUFF_LOOKAHEAD: u8 = 8;
+
+// jpeg_natural_order pads the last zigzag position for overrunning AC runs.
+const NATURAL_ORDER: [usize; 80] = {
+    let mut order = [63; 80];
+    let mut i = 0;
+    while i < 64 {
+        order[i] = ZIGZAG[i];
+        i += 1;
+    }
+    order
+};
 
 impl Table {
     pub(crate) fn new(counts: &[u8], symbols: &[u8], ac: bool) -> Option<Self> {
@@ -43,7 +55,7 @@ impl Table {
         let mut table = Self {
             ranges: [(0, 0); 16],
             symbols: symbols.to_vec(),
-            lookahead: [0; 256],
+            lookahead: [0; 1 << HUFF_LOOKAHEAD],
             sequential_ac: ac.then(|| Arc::from(vec![0; 1 << AC_LOOKAHEAD])),
         };
         let mut code = 0;
@@ -55,12 +67,12 @@ impl Table {
             }
             table.ranges[index] = (upper - 1, symbol - code);
             let width = index + 1;
-            if width <= 8 {
+            if width <= usize::from(HUFF_LOOKAHEAD) {
                 for (delta, code) in (code..upper).enumerate() {
                     let value = u16::from(symbols[symbol as usize + delta]);
                     let replicated = ((width as u16) << 8) | value;
-                    let start = (code as usize) << (8 - width);
-                    table.lookahead[start..start + (1 << (8 - width))].fill(replicated);
+                    let start = (code as usize) << (usize::from(HUFF_LOOKAHEAD) - width);
+                    table.lookahead[start..start + (1 << (usize::from(HUFF_LOOKAHEAD) - width))].fill(replicated);
                 }
             }
             if let Some(lookup) = table.sequential_ac.as_mut().and_then(Arc::get_mut) {
@@ -477,8 +489,9 @@ impl FastMcu<'_> {
             let input = self.input.get(self.offset..)?.first_chunk::<12>()?;
             let head = u64::from_be_bytes(*input.first_chunk::<8>().unwrap());
             let inverted = !head;
-            let (word, bytes) = if inverted.wrapping_sub(0x0101_0101_0101_0101)
-                & !inverted & 0x8080_8080_8080_8080 == 0
+            // Inspect only the six bytes that the 64-bit refill will consume.
+            let (word, bytes) = if inverted.wrapping_sub(0x0101_0101_0101_0000)
+                & head & 0x8080_8080_8080_0000 == 0
             {
                 (head >> 16, 6)
             } else {
@@ -499,7 +512,7 @@ impl FastMcu<'_> {
 
     #[inline]
     fn huffman(&mut self, table: &Table) -> Option<u8> {
-        let entry = table.lookahead[(self.reservoir >> 56) as usize];
+        let entry = table.lookahead[(self.reservoir >> (64 - HUFF_LOOKAHEAD)) as usize];
         if entry != 0 {
             self.consume((entry >> 8) as u8);
             return Some(entry as u8);
@@ -594,9 +607,9 @@ impl FastMcu<'_> {
 }
 #[inline]
 fn write_ac(block: &mut Block, position: usize, coefficient: i16) {
-    let natural = ZIGZAG[position.min(63)];
-    // SAFETY: Every entry in the fixed zigzag table is below 64.
-    unsafe { *block.get_unchecked_mut(natural) = coefficient };
+    // The callers only add an AC run (at most 15) to a position below 64.
+    // Every entry in the padded table indexes one of the block's 64 samples.
+    unsafe { *block.get_unchecked_mut(*NATURAL_ORDER.get_unchecked(position)) = coefficient };
 }
 
 #[inline]

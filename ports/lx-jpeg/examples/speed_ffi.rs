@@ -96,17 +96,27 @@ mod windows {
         }
     }
 
-    fn rust_stages(encode: bool) -> [f64; 4] {
+    const TIMINGS: usize = 8;
+
+    fn rust_timings(whole: f64, encode: bool) -> [f64; TIMINGS] {
+        let mut timings = [0.0; TIMINGS];
+        timings[0] = whole;
         #[cfg(feature = "stage-profile")]
         {
-            let stages = lx_jpeg::profile::take_stages();
-            [0, 1, 2, if encode { 7 } else { 3 }].map(|i| stages[i].as_secs_f64() * 1000.0)
+            let stages = lx_jpeg::profile::take_stages().map(|time| time.as_secs_f64() * 1000.0);
+            for (slot, index) in [0, 1, 2, if encode { 7 } else { 3 }, 5, 6].into_iter().enumerate() {
+                timings[slot + 1] = stages[index];
+            }
+            timings[7] = (whole - stages.into_iter().sum::<f64>()).max(0.0);
         }
         #[cfg(not(feature = "stage-profile"))]
-        {
-            let _ = encode;
-            [0.0; 4]
-        }
+        let _ = encode;
+        timings
+    }
+
+    fn dll_timings(whole: f64, stages: [f64; 4]) -> [f64; TIMINGS] {
+        let [a, b, c, d] = stages;
+        [whole, a, b, c, d, 0.0, 0.0, 0.0]
     }
 
     fn measure<T>(mut run: impl FnMut() -> T) -> f64 {
@@ -125,11 +135,11 @@ mod windows {
     }
 
     fn paired(
-        names: [&str; 5],
+        names: &[&str],
         reps: usize,
         profile: bool,
-        mut rust: impl FnMut() -> [f64; 5],
-        mut dll: impl FnMut() -> [f64; 5],
+        mut rust: impl FnMut() -> [f64; TIMINGS],
+        mut dll: impl FnMut() -> [f64; TIMINGS],
     ) {
         let mut timings = Vec::with_capacity(reps);
         for trial in 0..reps {
@@ -143,13 +153,17 @@ mod windows {
             };
             timings.push(pair);
         }
-        for (i, name) in names.into_iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             if profile == (i == 0) {
                 continue;
             }
             let (rm, rn) = summary(timings.iter().map(|t| t[0][i]).collect());
-            let (dm, dn) = summary(timings.iter().map(|t| t[1][i]).collect());
-            println!("{name:24} {rm:9.3} {rn:9.3} {dm:9.3} {dn:9.3}");
+            if i < 5 {
+                let (dm, dn) = summary(timings.iter().map(|t| t[1][i]).collect());
+                println!("{name:24} {rm:9.3} {rn:9.3} {dm:9.3} {dn:9.3}");
+            } else {
+                println!("{name:24} {rm:9.3} {rn:9.3}         -         -");
+            }
         }
     }
 
@@ -254,15 +268,14 @@ mod windows {
                 }
             });
         }
-        rust_stages(false);
+        rust_timings(0.0, false);
         dll.take_stages();
         println!(
             "{width}x{height}, {reps} pairs, {} JPEG bytes, {count} RGB samples",
             jpeg.len
         );
-        let row = |whole, [a, b, c, d]: [f64; 4]| [whole, a, b, c, d];
         paired(
-            [
+            &[
                 "encode whole",
                 "entropy encode",
                 "FDCT/quantize",
@@ -271,11 +284,11 @@ mod windows {
             ],
             reps,
             profile,
-            || row(measure(rust_encode), rust_stages(true)),
-            || row(measure(&dll_encode), dll.take_stages()),
+            || rust_timings(measure(rust_encode), true),
+            || dll_timings(measure(&dll_encode), dll.take_stages()),
         );
         paired(
-            [
+            &[
                 "decode whole",
                 "entropy decode",
                 "IDCT",
@@ -285,11 +298,14 @@ mod windows {
                     "merged upsample and RGB"
                 },
                 "upsample",
+                "pixel allocation",
+                "explicit row copy",
+                "other decode work",
             ],
             reps,
             profile,
-            || row(measure(rust_decode), rust_stages(false)),
-            || row(measure(&dll_decode), dll.take_stages()),
+            || rust_timings(measure(rust_decode), false),
+            || dll_timings(measure(&dll_decode), dll.take_stages()),
         );
     }
 

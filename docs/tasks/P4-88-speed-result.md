@@ -1,77 +1,79 @@
-# P4-88-speed pass 3
+# P4-88-speed pass 4
 
 ## Implementation
 
-- Sequential 8-bit Huffman blocks use the SSE2 zigzag permutation, signed amplitude adjustment and packed zero comparisons from libjpeg-turbo 3.2.1's `simd/x86_64/jchuff-sse2.asm` (lines 247–535). The bitmap enumerates nonzero AC positions through trailing-zero count and emits ZRL and EOB at the same positions as the DLL. The assembly obtains the category from a signed scalar lookup after SIMD preparation. Rust combines that category and the masked amplitude into one lookup and clears the low set bit instead of shifting the remaining bitmap by the run length.
-- Huffman setup derives the code and combined code/amplitude length once. A complete table needs no coefficient walk for validation. An optimized table gets symbol coverage from its frequency pass. A sparse custom table gets a scan preflight, including the same restart and edge predictors used for writing. Missing required codes still return `InvalidHuffmanCode`.
-- The sequential writer holds the 64-bit buffer in local state, reserves worst-case space for a block and commits the initialized bytes. It speculatively stores one big-endian word and only writes stuffed bytes if the SSE2 comparison finds 0xFF. Rust defers a word that fills exactly until the next insertion or block boundary. The scalar writer follows `src/jchuff.c` (lines 356–426 and 546–641) for the DC difference, natural-order AC traversal, ZRL, EOB and the word-level 0xFF test. It handles 12-bit precision, non-x86-64 targets and coefficients outside the SSE2 input range. On x86-64, BMI1/BMI2 dispatch compiles the same block loop with those instructions when the CPU supports both.
-- Unsmooth packed 8-bit RGB-to-YCbCr 4:2:0 input uses reusable AVX2 conversion and downsampling storage for one iMCU row. Box downsampling retains the alternating 1/2 bias through the right edge, and the last reduced row repeats at the bottom. FDCT and quantization use the existing transforms.
-- Decode reuses immutable Annex K AC lookup tables, initializes sample planes through the IDCT and edge-copy stores and packs AVX2 RGB output as 16-bit samples. The AVX2 rounded-multiply constants are checked at compile time for all 256 centred input values. The JPEG API, stream format and pixel sample types stay stable.
+- The complete single-scan AVX2 decode path for 8-bit ISLOW 4:2:0 and 4:2:2 YCbCr keeps one iMCU row of coefficients and two iMCU rows of byte samples. IDCT writes directly into block-padded rows. Fancy 4:2:0 postpones the final two output rows of a nonfinal iMCU until the next group's first chroma row is available. Top and bottom edges reuse the nearest valid context row. The buffer swaps retain context without copying rows. RGB and BGR conversion initialize the final packed u16 raster directly. At 4K 4:2:0, the coefficient, IDCT and expanded chroma working buffers total 376,320 bytes, excluding the returned raster and tables.
+- The ISLOW butterfly and saturation use the existing port of jidctint-avx2.asm, with an 8-byte store per row in the byte buffer. The fancy kernels use jdsample-avx2.asm's 3:1 triangle filter and asymmetric rounding, with 16 chroma samples per vector and bounded edge handling. The colour converter uses jdcolext-avx2's fixed-point split and saturation. It interleaves RGB directly as words to preserve the public raster type. The jdmrgext-avx2 box path shares the chroma contribution across each horizontal luma pair and runs the same converter for each row of a vertical pair.
+- The sequential Huffman decoder keeps the eight-bit HUFF_LOOKAHEAD lookup, the six-byte refill at 16 or fewer buffered bits, and whole-MCU rollback on a marker. It tests the six bytes consumed by the wide refill and uses the padded natural-order table for an AC run that overflows the block. It retains the existing 13-bit combined AC table as an additional optimization. Row reuse avoids writing a full coefficient image in the single-scan RGB/BGR path.
+- Packed 8-bit RGB-to-4:2:0 sequential encode with standard tables, zero smoothing and no restart interval feeds each transformed iMCU row directly to entropy coding. The interior six-block MCU uses one output reservation, and edge MCUs use the existing dummy-block rules. The same strip conversion and transform code also supplies the full coefficient planes for other encode configurations. The encode_rgb signature, default settings, and JPEG stream format are stable.
+
+Source references for the schedules and hot loops in libjpeg-turbo 3.2.1 are src/jdcoefct.c:89, src/jdmainct.c:335, src/jccoefct.c:146, src/jdhuff.c:391–427 and :663–745, src/jutils.c:59, and simd/x86_64/{jidctint,jdsample,jdcolext,jdmrgext}-avx2.asm. [Upstream source tag](https://github.com/libjpeg-turbo/libjpeg-turbo/tree/3.2.1)
 
 ## Benchmark
 
-The in-process A/B harness pins a thread to logical CPU 2 on the Intel Core i9-13900K and alternates the starting engine. Both engines use 8-bit sequential ISLOW 4:2:0 at quality 85 with the same deterministic RGB input. Both return complete decoded rasters, using 16-bit samples in Rust and 8-bit samples in the DLL. Warm-up compares the actual JPEG bytes and samples. The timer excludes fixture generation, comparisons and output destruction. The adapter links to the JPEG 8 DLL in the staged darktable 5.6.2 install. Its SHA-256 is `22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605`.
+The in-process harness pins the benchmark thread to logical CPU 2 on an Intel Core i9-13900K. It alternates which engine runs first and checks complete JPEG streams and rasters during warm-up. Both engines use quality 85, sequential 8-bit ISLOW 4:2:0 and the same deterministic RGB input. Timers exclude fixture generation, comparison and output destruction. The adapter loads the staged darktable 5.6.2 JPEG 8 DLL. Its SHA-256 matches the installed copy, `22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605`.
 
-Whole-operation measurements use an uninstrumented release build. Stage measurements come from a separate `stage-profile` build with clock-cost correction. On decode, Rust entropy includes scan setup and coefficient-plane writes, and its IDCT interval includes full-plane stores and edges. The DLL times entropy MCU callbacks and the SIMD IDCT callback. Both FDCT intervals include quantization. Medians and minima are independent for each measurement. This CPU codec has no OpenCL dispatch.
+Whole timings come from an uninstrumented release build. Stage timings use a separate clock-corrected build. Rust decode entropy includes scan setup and coefficient-row writes. The streaming encode entropy interval covers the MCU writes for each strip. The DLL entropy and IDCT figures time their MCU and transform callbacks. Rust subtracts the nested output interval from entropy. The colour interval includes the final raster stores and their page first touches. The allocation counter measures reservation and scratch initialization. The remaining interval includes row scheduling and instrumentation outside the named stages. The adapter exposes no separate DLL allocation or copy counters. All medians and minima are independent.
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
-$crate = 'ports/lx-jpeg/Cargo.toml'
 $t = 'ports/lx-jpeg/target'
-& ports/lx-jpeg/oracle/build_speed_ffi.ps1 -Dll C:/Dev/LUMINEXIS/spikes/s4_dt_build/install/bin/libjpeg-8.dll
+$m = 'ports/lx-jpeg/Cargo.toml'
 $dll = "$t/speed-ffi/speed_ffi.dll"
-cargo build --offline --release --example speed_ffi --manifest-path $crate --target-dir "$t/pass3-whole"
-cargo build --offline --release --features stage-profile --example speed_ffi --manifest-path $crate --target-dir "$t/pass3-profile"
-& "$t/pass3-whole/release/examples/speed_ffi.exe" $dll 2 61
-& "$t/pass3-profile/release/examples/speed_ffi.exe" $dll 2 61
-& "$t/pass3-profile/release/examples/speed_ffi.exe" $dll 2 41 box
+cargo build --offline --release --example speed_ffi --manifest-path $m --target-dir "$t/pass4/whole"
+cargo build --offline --release --features stage-profile --example speed_ffi --manifest-path $m --target-dir "$t/pass4/profile"
+& "$t/pass4/whole/release/examples/speed_ffi.exe" $dll 2 61
+& "$t/pass4/whole/release/examples/speed_ffi.exe" $dll 2 61 box
+& "$t/pass4/profile/release/examples/speed_ffi.exe" $dll 2 61
+& "$t/pass4/profile/release/examples/speed_ffi.exe" $dll 2 41 box
 ```
 
-Milliseconds per image, **median / minimum**. The default uses fancy upsampling with 61 pairs per size and operation.
+Milliseconds per image, **median / minimum**. The default uses fancy upsampling. On the primary 61-pair runs, both whole-operation statistics met the DLL target at all three sizes, with either fancy or box upsampling.
 
 | Operation | 257 × 193 Rust | 257 × 193 DLL | 1537 × 1025 Rust | 1537 × 1025 DLL | 3840 × 2160 Rust | 3840 × 2160 DLL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Whole encode | 0.218 / 0.197 | 0.215 / 0.203 | 6.647 / 5.725 | 6.763 / 6.047 | 34.238 / 31.914 | 32.244 / 29.762 |
-| RGB to YCbCr | 0.015 / 0.013 | 0.020 / 0.018 | 0.613 / 0.516 | 0.604 / 0.517 | 3.320 / 2.873 | 3.297 / 2.820 |
-| Downsample | 0.003 / 0.003 | 0.005 / 0.004 | 0.060 / 0.052 | 0.070 / 0.062 | 0.301 / 0.243 | 0.359 / 0.280 |
-| FDCT and quantization | 0.029 / 0.025 | 0.034 / 0.031 | 0.982 / 0.804 | 1.073 / 0.971 | 5.752 / 4.670 | 6.520 / 5.519 |
-| Entropy encode | 0.132 / 0.122 | 0.155 / 0.147 | 4.413 / 3.948 | 5.195 / 4.604 | 26.303 / 23.653 | 28.156 / 25.159 |
-| Whole decode | 0.343 / 0.293 | 0.322 / 0.306 | 10.559 / 9.531 | 9.338 / 8.777 | 70.033 / 55.221 | 55.083 / 47.998 |
-| Entropy decode | 0.256 / 0.227 | 0.242 / 0.229 | 7.783 / 7.044 | 8.517 / 7.602 | 41.273 / 37.039 | 43.829 / 39.552 |
-| IDCT | 0.058 / 0.049 | 0.031 / 0.027 | 1.363 / 1.039 | 1.080 / 0.853 | 8.312 / 7.361 | 5.482 / 4.626 |
-| Fancy upsample | 0.016 / 0.011 | 0.009 / 0.007 | 0.318 / 0.254 | 0.221 / 0.188 | 1.382 / 1.179 | 1.026 / 0.923 |
-| YCbCr to RGB | 0.033 / 0.008 | 0.036 / 0.029 | 1.693 / 1.358 | 0.867 / 0.723 | 8.914 / 7.358 | 4.272 / 3.863 |
-| Box upsample and RGB (41 pairs) | 0.050 / 0.011 | 0.055 / 0.029 | 1.524 / 1.368 | 1.029 / 0.944 | 8.954 / 7.831 | 6.026 / 5.369 |
+| Whole encode | 0.191 / 0.172 | 0.227 / 0.205 | 6.884 / 5.934 | 7.376 / 6.316 | 31.606 / 29.144 | 34.826 / 32.479 |
+| Whole decode | 0.332 / 0.294 | 0.359 / 0.318 | 9.756 / 8.758 | 10.526 / 9.419 | 49.515 / 45.540 | 53.593 / 48.211 |
+| Whole decode, box | 0.313 / 0.276 | 0.345 / 0.311 | 9.150 / 8.102 | 9.815 / 8.897 | 49.904 / 42.935 | 53.981 / 49.608 |
+| Entropy decode | 0.270 / 0.220 | 0.302 / 0.243 | 6.775 / 6.264 | 7.748 / 7.330 | 36.073 / 32.243 | 41.988 / 37.993 |
+| IDCT | 0.027 / 0.023 | 0.037 / 0.028 | 0.702 / 0.664 | 0.935 / 0.863 | 3.740 / 3.461 | 4.938 / 4.405 |
+| Fancy upsample | 0.017 / 0.010 | 0.011 / 0.008 | 0.243 / 0.227 | 0.203 / 0.191 | 1.114 / 1.030 | 1.006 / 0.929 |
+| YCbCr to RGB | 0.069 / 0.052 | 0.056 / 0.042 | 1.379 / 1.222 | 0.797 / 0.734 | 7.853 / 6.774 | 4.290 / 3.869 |
+| Merged box upsample and RGB | 0.071 / 0.052 | 0.069 / 0.053 | 1.511 / 1.341 | 1.218 / 1.049 | 7.962 / 6.518 | 5.729 / 5.178 |
+| Decode pixel allocation | 0.005 / 0.003 | — | 0.028 / 0.016 | — | 0.057 / 0.023 | — |
+| Explicit output row copies | 0.000 / 0.000 | — | 0.000 / 0.000 | — | 0.000 / 0.000 | — |
+| Other decode work | 0.023 / 0.019 | — | 0.120 / 0.110 | — | 0.271 / 0.253 | — |
+| RGB to YCbCr | 0.016 / 0.015 | 0.022 / 0.020 | 0.559 / 0.535 | 0.569 / 0.533 | 2.973 / 2.741 | 2.939 / 2.661 |
+| Downsample | 0.003 / 0.003 | 0.005 / 0.004 | 0.061 / 0.054 | 0.074 / 0.063 | 0.266 / 0.211 | 0.317 / 0.267 |
+| FDCT and quantization | 0.027 / 0.025 | 0.035 / 0.032 | 0.849 / 0.750 | 1.068 / 1.011 | 4.399 / 3.806 | 5.603 / 5.177 |
+| Entropy encode | 0.130 / 0.122 | 0.152 / 0.144 | 4.376 / 4.127 | 5.029 / 4.714 | 23.869 / 21.187 | 25.706 / 23.754 |
 
-Entropy encode is faster than JPEG 8 at all three sizes for both statistics. The 4K Rust median fell from 63.277 ms in pass 2 to 26.303 ms, with a 28.156 ms DLL median in the pass 3 pairs. Downsampling and FDCT/quantization are also faster by both measures at all three sizes. Packed RGB conversion is within 0.023 ms of the DLL median at the two larger sizes.
-
-Whole encode meets both targets at 1537 × 1025. Its minimum meets the target at 257 × 193, and both 4K encode timings remain above the DLL. Whole decode medians remain above the DLL at all sizes. Its minimum is below the DLL only at 257 × 193. Entropy decode meets both targets at the two larger sizes.
-
-All timings are from the final build with direct IDCT initialization. A 21-pair whole-operation probe with pre-zeroed sample planes put Rust decode minima at 0.306, 10.365 and 55.905 ms, with DLL minima of 0.296, 9.160 and 48.675 ms. Direct initialization shifts first-touch costs into the Rust IDCT interval, which helps explain the increase in its isolated timing.
+The pass 4 profile baseline put 4K Rust entropy, IDCT, fancy upsample and colour at 36.194, 7.587, 1.167 and 7.410 ms median. The final profile puts them at 36.073, 3.740, 1.114 and 7.853 ms. IDCT and coefficient/sample buffer traffic accounted for the largest recoverable decode cost. The isolated 4K colour interval remains slower than the DLL by 3.563 ms median. A 61-pair probe before reserving output once per MCU put the 4K encode median at 39.264 vs 39.226 ms, with a Rust minimum of 32.623 vs 33.466 ms. The final code met both 4K statistics in the primary run and both repeats. A 61-pair rerun after the oracle processes exited met all three sizes again. Its 4K encode was 36.725 / 30.127 vs 39.365 / 33.613 ms, and 4K decode was 60.676 / 48.430 vs 61.306 / 51.545 ms (median / minimum, Rust vs DLL).
 
 ## Verification
 
-All Cargo commands used `--offline` and `CARGO_BUILD_JOBS=4`. Python commands used `C:/msys64/ucrt64/bin/python.exe -u` and `PYTHONDONTWRITEBYTECODE=1`. The ICC and JPEG fixtures used by the oracles were generated in ignored directories. The RawSpeed scripts verified source hashes before and after the gates.
+- Benchmarks matched 39,350, 1,197,584 and 6,268,348 JPEG bytes and 148,803, 4,726,275 and 24,883,200 RGB samples per case. The 1537 × 1025 case also matched complete outputs from eight concurrent Rust workers against the single-worker DLL.
+- `cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml` passed 17 tests in debug, release and release with `--features stage-profile`, using `ports/lx-jpeg/target/pass4/tests`, `tests-release` and `tests-profile`. The new regression test compares 20 BGR rasters from the direct path and full-plane rendering at odd dimensions, vector boundaries and iMCU transitions.
+- `cargo clippy --offline --all-targets --all-features --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/pass4/clippy -- -D warnings` passed. `cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/pass4/oracle-examples` built the Rust oracle examples. Cargo used four build jobs. Python oracles used C:/msys64/ucrt64/bin/python.exe -u and PYTHONDONTWRITEBYTECODE=1.
+- `cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml --target-dir ports/lx-rawspeed/target` and `ports/lx-rawspeed/oracle/compare_family.ps1 -Folder C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng` passed 20 comparisons across one and eight workers. `dng.py --manifest C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng/manifest.json` matched 24 lossy JPEG DNG fixtures and one OpcodeList2 fixture at both worker counts. The scripts checked all 10 source SHA-256 hashes before and after reading. No source used compression 0x884c.
+- `compare.py --pixels --rgb565` matched 110 coefficient files, 9,624 packed rasters and 6,804 RGB565 rasters across the default, forced SSE2 and forced scalar DLL modes. `damaged.py` matched diagnostic classes and codes for 104 outcomes and matched 70 rasters. `partial.py` matched 8,448 prefixes, including 6,096 partial rasters and 2,352 suspensions. `decoder_hooks.py` matched 192 marker and restart hook cases.
+- `encode.py` and `encode.py --dll-sse2` each matched 3,457 JPEGs. `encode.py --custom-huffman` matched 864 JPEGs and table streams, `encode.py --lossy12` matched 645 JPEGs and `encode.py --sequential-scans` matched 192 JPEGs. `raw_imcu.py` matched 240 raw iMCU outputs, `write_coefficients.py` matched 560 coefficient writes and `table_state.py` matched six sequences with 12 table streams, 12 JPEGs and 12 rasters.
+- `turbojpeg.py` matched 920 packed JPEGs, 2,040 packed rasters, 62 headers and ICC profiles, 432 planar encodes, 432 planar decodes, 864 planar colour conversions, 4,900 geometry comparisons and 16 scaling factors. `turbo_handle.py` matched 7,396 observations and 17 outputs. `turbo_image_file.py` matched 1,696 loads, 96 saves and 72 rejections. `turbo_transform.py` matched 1,100 results and 40 rejections.
+- `diagnostics.py` matched 129 catalogue entries and 413 callback and formatting observations. `dimensions.py` matched 1,812 geometry comparisons and `replace_palette.py` matched 144 buffered passes. `transform.py` matched 2,640 JPEGs and 104 rejections. `transupp_steps.py` matched 1,380 phase sequences and complete JPEGs, plus 240 imperfect requests.
+- `corpus.py C:/Dev/LUMINEXIS_data/corpus/rawspeed` matched 201 rasters from 67 RAW previews across all three IDCT methods. It checked and rechecked all 88 source hashes. Twenty-one files had no complete DCT preview. `encode.py --previews` matched all 201 encodes from those previews.
 
-- `cargo test --offline --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/pass3-tests` passed **16 tests**. The release and release `--features stage-profile` runs also passed **16 tests** each, using `pass3-tests-release` and `pass3-tests-profile`. The new test compares the scalar and SIMD byte streams across dense and sparse blocks, category limits and restart markers.
-- `cargo clippy --offline --all-targets --all-features --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target/pass3-clippy -- -D warnings` passed.
-- `cargo build --offline --release --examples --manifest-path ports/lx-jpeg/Cargo.toml --target-dir ports/lx-jpeg/target` built the Rust examples for `ports/lx-jpeg/oracle`. `encode.py` and `encode.py --dll-sse2` each matched **3,457 JPEGs**. `encode.py --custom-huffman` matched **864 JPEGs, abbreviated JPEGs and tables-only streams**. `encode.py --lossy12` matched **645 JPEGs**. The default, forced SSE2 and 12-bit scripts ran serially for the recorded results because they use the same output filenames.
-- `encode.py --sequential-scans` matched **192 JPEGs**, `raw_imcu.py` matched **240 raw iMCU outputs**, `write_coefficients.py` matched **560 coefficient writes**, and `table_state.py` matched **six sequences** with **12 table streams, 12 JPEGs and 12 rasters**.
-- `compare.py --pixels --rgb565` matched **110 coefficient files**, **9,624 packed rasters** and **6,804 RGB565 rasters** across default, forced SSE2 and forced scalar DLL settings. The `damaged.py` oracle matched diagnostic classes and numeric codes for **104 outcomes** and matched **70 rasters**. `partial.py` matched **8,448 prefixes**, including **6,096 partial rasters** and **2,352 suspensions**.
-- `turbojpeg.py` matched **920 packed JPEGs**, **2,040 packed rasters**, **62 headers and ICC profiles**, **432 planar encodes**, **432 planar decodes**, **864 planar colour conversions**, **4,900 geometry comparisons** and **16 scaling factors**.
-- `cargo build --offline --release --example compare_image --manifest-path ports/lx-rawspeed/Cargo.toml --target-dir ports/lx-rawspeed/target` and `ports/lx-rawspeed/oracle/compare_family.ps1 -Folder C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng` passed **20 comparisons** across one and eight workers. `ports/lx-jpeg/oracle/dng.py --manifest C:/Dev/LUMINEXIS_data/corpus/rawspeed/dng/manifest.json` matched **24 lossy JPEG DNG fixtures** and **one OpcodeList2 fixture** at both worker counts. All **10 corpus SHA-256 hashes** matched and were rechecked. No corpus file used compression 0x884c.
-- The benchmark matched **39,350**, **1,197,584** and **6,268,348 JPEG bytes** and **148,803**, **4,726,275** and **24,883,200 RGB samples**. The 1537 × 1025 case also compared complete outputs from eight concurrent Rust workers with the single-worker DLL result.
+Cargo initially hit Windows error 5 replacing the in-use `C:\Dev\LUMINEXIS-libjpeg\ports\lx-jpeg\target\release\examples\turbojpeg.exe`. It built successfully in `target/pass4/oracle-examples`, and the final binaries were staged after the previous process exited.
 
 ## Remaining work
 
-- **Whole encode at 4K and the small-image median.** The strip conversion produces full coefficient planes before the sequential scan walks them again. Raster-to-entropy scheduling and the growing output allocation still contribute to whole-operation cost. Matching the DLL calls for handing each iMCU row to entropy directly while retaining the existing ordering, edge and restart rules. The median gap at 257 × 193 is 0.003 ms.
-- **Whole decode and IDCT/output costs.** Rust reconstructs complete 16-bit sample planes and then writes a second, packed 16-bit raster. The DLL consumes iMCU rows, and its output is 8-bit. Fusing reconstruction and rendering needs two neighbour chroma rows for fancy upsampling while preserving cropping and partial-raster behavior. The wider packed output still has to be written.
-- **Upsampling and decode colour.** The fancy path still materializes two expanded chroma rows and the box path reuses its terms only across horizontal pairs. Sharing conversion across the two vertical box rows or fusing fancy interpolation into conversion requires a row-pair kernel with the exact edge rounding and scanline delivery rules.
+- **Small-image decode median consistency.** A 61-pair repeat during oracle execution measured 0.489 vs 0.471 ms median and 0.336 vs 0.361 ms minimum at 257 × 193. The same repeat met both statistics for whole encode at all sizes and whole decode at the two larger sizes. The post-oracle repeat measured 0.342 vs 0.357 ms median and 0.306 vs 0.332 ms minimum at the same size. A single pinned thread still shares CPU and memory resources with other processes.
+- **Isolated colour and upsampling parity.** At 4K, fancy upsampling is 1.114 vs 1.006 ms median, and the merged box kernel is 7.962 vs 5.729 ms median. The public u16 raster requires twice the DLL's output bytes. The unmerged colour timer includes page first touches, so the harness cannot isolate how much of the residual lies in the packing instructions.
+- **Other input and output paths.** Progressive and multiple-scan JPEGs require coefficient state across scans. Incremental output also needs rollback and partial-raster state. These paths still use their existing coefficient controllers. The byte row-group path covers the measured 8-bit ISLOW RGB/BGR case. Precision, scaling, palettes, raw output and other layouts retain the general paths. The speed target applies to the specified three 4:2:0 workloads. The JPEG codec has no OpenCL dispatch.
 
 ## Proposed STATUS row
 
-| JPEG: libjpeg-turbo 3.2.1, full port | **Complete in functionality and output.** Pass 3 matched the shipped JPEG 8 and TurboJPEG references in the encoder, raster, coefficient and DNG gates. | n/a | Sequential SSE2 entropy encode is faster than JPEG 8 at all three sizes. At 4K, whole encode took 34.24 vs 32.24 ms and whole decode took 70.03 vs 55.08 ms (median, Rust vs DLL). [Release speed results](tasks/P4-88-speed-result.md) |
+| JPEG: libjpeg-turbo 3.2.1, full port | **Complete in functionality and output.** Pass 4 meets the whole encode and decode targets in the primary and post-oracle runs. The small-image decode median varies under load. | n/a | At 4K, whole encode took 31.61 vs 34.83 ms and whole decode took 49.52 vs 53.59 ms (median, Rust vs shipped JPEG 8 DLL). [Release speed results](tasks/P4-88-speed-result.md) |
 
 ## Proposed README text
 
-JPEG export uses the native Rust libjpeg-turbo port. Its sequential encoder uses SSE2 Huffman coding and AVX2 colour conversion and downsampling for packed 4:2:0 RGB input. The JPEG byte stream matches the shipped JPEG 8 library on the release test matrix. [Release timings and verification](docs/tasks/P4-88-speed-result.md)
+JPEG export and decode use the native Rust libjpeg-turbo port. On AVX2, 8-bit ISLOW 4:2:0 and 4:2:2 RGB/BGR decoding reuses iMCU row buffers and writes directly to the packed raster. Standard sequential 4:2:0 RGB encoding passes each transformed iMCU row straight to Huffman coding. The benchmark JPEG bytes and decoded samples match the shipped JPEG 8 library. [Release timings and verification](docs/tasks/P4-88-speed-result.md)

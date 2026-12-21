@@ -155,12 +155,7 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
         let zero = _mm256_setzero_si256();
         let center = _mm256_set1_epi16(128);
         let max = _mm256_set1_epi16(255);
-        let round = _mm256_set1_epi32(32768);
-        let green_factors = _mm256_set1_epi32(i32::from(-22554i16 as u16) | (18734 << 16));
         let limit = |x| _mm256_min_epi16(_mm256_max_epi16(x, zero), max);
-        let masks = MASKS.map(|store| {
-            store.map(|mask| _mm256_broadcastsi128_si256(_mm_loadu_si128(mask.as_ptr().cast())))
-        });
         for x in (0..end).step_by(group) {
             let chroma = if MERGED { x / 2 } else { x };
             let cb = _mm256_sub_epi16(
@@ -170,24 +165,6 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
             let cr = _mm256_sub_epi16(
                 _mm256_loadu_si256(input[2].as_ptr().add(chroma).cast()),
                 center,
-            );
-            let green = |terms| {
-                _mm256_srai_epi32::<16>(_mm256_add_epi32(
-                    _mm256_madd_epi16(terms, green_factors),
-                    round,
-                ))
-            };
-            let g_delta = _mm256_sub_epi16(
-                _mm256_packs_epi32(
-                    green(_mm256_unpacklo_epi16(cb, cr)),
-                    green(_mm256_unpackhi_epi16(cb, cr)),
-                ),
-                cr,
-            );
-            let r_delta = _mm256_add_epi16(cr, _mm256_mulhrs_epi16(cr, _mm256_set1_epi16(13173)));
-            let b_delta = _mm256_add_epi16(
-                _mm256_slli_epi16::<1>(cb),
-                _mm256_mulhrs_epi16(cb, _mm256_set1_epi16(-7471)),
             );
             let mut store = |x, [r_delta, g_delta, b_delta]: [__m256i; 3]| {
                 let y = _mm256_loadu_si256(input[0].as_ptr().add(x).cast());
@@ -217,24 +194,10 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
                         );
                     }
                 } else {
-                    let (first, last) = if order[0] == 2 { (b, r) } else { (r, b) };
-                    let first_green = _mm256_packus_epi16(first, g);
-                    let last = _mm256_packus_epi16(last, last);
-                    for (store, [a, b]) in masks.into_iter().enumerate() {
-                        let words = _mm256_or_si256(
-                            _mm256_shuffle_epi8(first_green, a),
-                            _mm256_shuffle_epi8(last, b),
-                        );
-                        let destination = dest.add(8 * store);
-                        _mm_storeu_si128(destination.cast(), _mm256_castsi256_si128(words));
-                        _mm_storeu_si128(
-                            destination.add(24).cast(),
-                            _mm256_extracti128_si256::<1>(words),
-                        );
-                    }
+                    store_rgb_words([r, g, b], dest, order[0] == 2);
                 }
             };
-            let deltas = [r_delta, g_delta, b_delta];
+            let deltas = chroma_deltas(cb, cr);
             if MERGED {
                 // jdmerge: compute the chroma terms once per pair, then add each
                 // luma sample and apply clipping independently.
@@ -252,6 +215,96 @@ pub(super) unsafe fn rgb_row_avx2<const CHANNELS: usize, const MERGED: bool>(
                         }),
                     );
                 }
+            } else {
+                store(x, deltas);
+            }
+        }
+    }
+    end
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn chroma_deltas(cb: __m256i, cr: __m256i) -> [__m256i; 3] {
+    let round = _mm256_set1_epi32(32768);
+    let factors = _mm256_set1_epi32(i32::from(-22554i16 as u16) | (18734 << 16));
+    let green = |terms| {
+        _mm256_srai_epi32::<16>(_mm256_add_epi32(_mm256_madd_epi16(terms, factors), round))
+    };
+    let g = _mm256_sub_epi16(
+        _mm256_packs_epi32(
+            green(_mm256_unpacklo_epi16(cb, cr)),
+            green(_mm256_unpackhi_epi16(cb, cr)),
+        ),
+        cr,
+    );
+    let r = _mm256_add_epi16(cr, _mm256_mulhrs_epi16(cr, _mm256_set1_epi16(13173)));
+    let b = _mm256_add_epi16(
+        _mm256_slli_epi16::<1>(cb),
+        _mm256_mulhrs_epi16(cb, _mm256_set1_epi16(-7471)),
+    );
+    [r, g, b]
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_rgb_words([r, g, b]: [__m256i; 3], dest: *mut MaybeUninit<u16>, bgr: bool) {
+    let (first, last) = if bgr { (b, r) } else { (r, b) };
+    let first_green = _mm256_packus_epi16(first, g);
+    let last = _mm256_packus_epi16(last, last);
+    // Each lane contains eight RGB triples split across three registers.
+    // Join consecutive lanes to write all 48 samples in three stores.
+    unsafe {
+        let [a, b, c] = MASKS.map(|[fg, blue]| {
+            let mask = |bytes: [i8; 16]| {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(bytes.as_ptr().cast()))
+            };
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(first_green, mask(fg)),
+                _mm256_shuffle_epi8(last, mask(blue)),
+            )
+        });
+        _mm256_storeu_si256(dest.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+        _mm256_storeu_si256(dest.add(16).cast(), _mm256_permute2x128_si256::<0x30>(c, a));
+        _mm256_storeu_si256(dest.add(32).cast(), _mm256_permute2x128_si256::<0x31>(b, c));
+    }
+}
+
+// jdcolext-avx2 expands byte samples into the fixed-point butterflies.
+// jdmrgext-avx2 applies each chroma term to two horizontal luma samples.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn rgb_byte_row<const MERGED: bool>(
+    [y, cb, cr]: [&[u8]; 3],
+    output: &mut [MaybeUninit<u16>],
+    bgr: bool,
+) -> usize {
+    let group = if MERGED { 32 } else { 16 };
+    let ratio = if MERGED { 2 } else { 1 };
+    let end = y.len().min(cb.len() * ratio).min(cr.len() * ratio).min(output.len() / 3)
+        / group * group;
+    let center = _mm256_set1_epi16(128);
+    // Each group bounds all 16-byte loads and every 48-word store.
+    unsafe {
+        let destination = output.as_mut_ptr();
+        let load = |row: &[u8], x| _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(x).cast()));
+        for x in (0..end).step_by(group) {
+            let deltas = chroma_deltas(
+                _mm256_sub_epi16(load(cb, x / ratio), center),
+                _mm256_sub_epi16(load(cr, x / ratio), center),
+            );
+            let store = |x, deltas: [__m256i; 3]| {
+                let luma = load(y, x);
+                store_rgb_words(
+                    deltas.map(|value| _mm256_add_epi16(luma, value)),
+                    destination.add(3 * x),
+                    bgr,
+                );
+            };
+            if MERGED {
+                let lo = deltas.map(|v| _mm256_unpacklo_epi16(v, v));
+                let hi = deltas.map(|v| _mm256_unpackhi_epi16(v, v));
+                store(x, std::array::from_fn(|i| _mm256_permute2x128_si256::<0x20>(lo[i], hi[i])));
+                store(x + 16, std::array::from_fn(|i| _mm256_permute2x128_si256::<0x31>(lo[i], hi[i])));
             } else {
                 store(x, deltas);
             }

@@ -100,6 +100,25 @@ pub(crate) fn decode_stream_with_tables(
     Ok(state.finish())
 }
 
+pub(crate) enum PixelSource {
+    Planes(Decoded),
+    #[cfg(target_arch = "x86_64")]
+    Rendered(crate::PixelImage),
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn decode_pixel_stream(
+    input: &mut Input<'_>,
+    options: crate::DecodeOptions,
+) -> Result<PixelSource> {
+    let mut state = DecodeState { pixel_options: Some(options), ..DecodeState::default() };
+    while state.advance(input, options.max_blocks, Some(options.max_samples))? {}
+    Ok(match state.pixels.take() {
+        Some(pixels) => PixelSource::Rendered(pixels),
+        None => PixelSource::Planes(state.finish()),
+    })
+}
+
 pub(crate) type PaddingBlocks = BTreeMap<(usize, usize, usize), Block>;
 
 pub(crate) struct TranscodeSource<'a> {
@@ -201,6 +220,10 @@ impl CodingTables {
 
 #[derive(Default)]
 pub(crate) struct DecodeState {
+    #[cfg(target_arch = "x86_64")]
+    pixel_options: Option<crate::DecodeOptions>,
+    #[cfg(target_arch = "x86_64")]
+    pixels: Option<crate::PixelImage>,
     frame: Option<Frame>,
     lossless: Option<lossless::Lossless>,
     tables: CodingTables,
@@ -344,7 +367,10 @@ impl DecodeState {
             }
             match marker {
                 0xc0..=0xc2 | 0xc9 | 0xca if self.frame.is_none() => {
-                    let mut frame = Frame::read(input, marker, max_blocks, !self.header_only)?;
+                    let allocate_blocks = !self.header_only;
+                    #[cfg(target_arch = "x86_64")]
+                    let allocate_blocks = allocate_blocks && self.pixel_options.is_none();
+                    let mut frame = Frame::read(input, marker, max_blocks, allocate_blocks)?;
                     if self.track_smoothing && frame.image.progressive {
                         frame.smoothing = Some(smoothing::Smoothing::new(&frame.image, input)?);
                     }
@@ -434,6 +460,34 @@ impl DecodeState {
                         )?);
                         return self.advance_mcus(input, finished);
                     } else {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            // A complete interleaved sequential scan is the only
+                            // scan for this frame. Consume coefficient rows as
+                            // they are decoded, since later scans cannot use them.
+                            let mut rows = None;
+                            if frame.image.components[0].blocks.is_empty() {
+                                if frame.single_scan_expected && !frame.arithmetic {
+                                    if let Some(options) = self.pixel_options.filter(|options| {
+                                        let width = usize::from(frame.image.width);
+                                        let height = usize::from(frame.image.height);
+                                        options.scale_denom != 0
+                                            && width.checked_mul(height).and_then(|n| n.checked_mul(3))
+                                                .is_some_and(|n| n <= options.max_samples)
+                                    }) {
+                                        #[cfg(feature = "stage-profile")]
+                                        let _timer = crate::profile::Timer::start(crate::profile::Stage::DecodeOutput);
+                                        rows = crate::pixels::row_groups::Controller::new(&frame.image, options)?;
+                                    }
+                                }
+                                allocate_coefficients(input, &mut frame.image.components, rows.is_some())?;
+                            }
+                            frame.read_scan(input, &scan, &self.tables, self.restart_interval, rows.as_mut())?;
+                            if let Some(rows) = rows {
+                                self.pixels = Some(rows.finish(&frame.image));
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
                         frame.read_scan(input, &scan, &self.tables, self.restart_interval)?;
                     }
                     return Ok(ScanStatus::ScanCompleted(frame.scans));
@@ -623,6 +677,16 @@ fn huffman_table<'a>(
         .ok_or_else(|| input.error(ErrorKind::MissingHuffmanTable { index: index as u8 }))
 }
 
+fn allocate_coefficients(input: &Input<'_>, planes: &mut [CoefficientPlane], row_group: bool) -> Result<()> {
+    for plane in planes {
+        let height = if row_group { usize::from(plane.vertical_sampling) } else { plane.blocks_high };
+        let size = plane.blocks_wide * height;
+        plane.blocks.try_reserve_exact(size).map_err(|_| input.error(ErrorKind::ResourceLimit))?;
+        plane.blocks.resize(size, [0; 64]);
+    }
+    Ok(())
+}
+
 impl Frame {
     fn read(input: &mut Input<'_>, marker: u8, max_blocks: usize, allocate_blocks: bool) -> Result<Self> {
         let progressive = matches!(marker, 0xc2 | 0xca);
@@ -699,14 +763,7 @@ impl Frame {
             }
         }
         if !lossless && allocate_blocks {
-            for plane in &mut components {
-                let size = plane.blocks_wide * plane.blocks_high;
-                plane
-                    .blocks
-                    .try_reserve_exact(size)
-                    .map_err(|_| input.error(ErrorKind::ResourceLimit))?;
-                plane.blocks.resize(size, [0; 64]);
-            }
+            allocate_coefficients(input, &mut components, false)?;
         }
         Ok(Self {
             image: CoefficientImage {
@@ -852,7 +909,7 @@ impl Frame {
         bits: &mut Bits<'_, '_>,
         scan: &mut [PreparedComponent<'_>],
         mx: usize,
-        my: usize,
+        [my, storage_y]: [usize; 2],
         blocks: usize,
     ) -> bool {
         let Some(mut mcu) = bits.fast_mcu(blocks) else {
@@ -872,7 +929,7 @@ impl Frame {
             let [dc, ac] = component.tables;
             let plane = &mut self.image.components[component.selector.index];
             *predictor = component.predictor;
-            for by in my * v..(my + 1) * v {
+            for by in storage_y * v..(storage_y + 1) * v {
                 let start = by * plane.blocks_wide + mx * h;
                 for block in &mut plane.blocks[start..start + h] {
                     if mcu.block(block, dc.unwrap(), ac.unwrap(), predictor).is_none() {
@@ -881,7 +938,7 @@ impl Frame {
                         for component in scan.iter() {
                             let [h, v] = component.sampling;
                             let plane = &mut self.image.components[component.selector.index];
-                            for by in my * v..(my + 1) * v {
+                            for by in storage_y * v..(storage_y + 1) * v {
                                 let start = by * plane.blocks_wide + mx * h;
                                 plane.blocks[start..start + h].fill([0; 64]);
                             }
@@ -904,6 +961,7 @@ impl Frame {
         scan: &Scan,
         tables: &CodingTables,
         restart_interval: usize,
+        #[cfg(target_arch = "x86_64")] mut output_rows: Option<&mut crate::pixels::row_groups::Controller>,
     ) -> Result<()> {
         let (mut scan_components, [columns, rows]) = self.prepare_scan(input, scan, tables)?;
         let progressive = self.image.progressive;
@@ -925,6 +983,16 @@ impl Frame {
         let mut eob_run = 0;
         let mut dummy: Block = [0; 64];
         for my in 0..rows {
+            let storage_y = my;
+            #[cfg(target_arch = "x86_64")]
+            let storage_y = if output_rows.is_some() {
+                for plane in &mut self.image.components {
+                    plane.blocks.fill([0; 64]);
+                }
+                0
+            } else {
+                storage_y
+            };
             for mx in 0..columns {
                 let mcu = my * columns + mx;
                 if restart_interval != 0 && mcu != 0 && mcu % restart_interval == 0 {
@@ -943,7 +1011,7 @@ impl Frame {
                 }
                 if fast {
                     if let Entropy::Huffman(bits) = &mut entropy {
-                        if self.decode_mcu_fast(bits, &mut scan_components, mx, my, blocks) {
+                        if self.decode_mcu_fast(bits, &mut scan_components, mx, [my, storage_y], blocks) {
                             continue;
                         }
                     }
@@ -963,7 +1031,8 @@ impl Frame {
                                     .map(|state| state.components[ci].padding(bx, by))
                             };
                             let block = if visible {
-                                &mut plane.blocks[by * plane.blocks_wide + bx]
+                                let row = by - (my - storage_y) * v;
+                                &mut plane.blocks[row * plane.blocks_wide + bx]
                             } else if let Some(padding) = &mut self.transcode_padding {
                                 padding.entry((ci, bx, by)).or_insert([0; 64])
                             } else {
@@ -987,6 +1056,12 @@ impl Frame {
                         }
                     }
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(output) = &mut output_rows {
+                #[cfg(feature = "stage-profile")]
+                let _timer = crate::profile::Timer::start(crate::profile::Stage::DecodeOutput);
+                output.push(&self.image, my, storage_y);
             }
         }
         if let Entropy::Arithmetic(arithmetic) = &mut entropy {
