@@ -9,6 +9,7 @@ pub mod drawn;
 pub mod lab;
 pub mod mask_profile;
 pub mod ranges;
+pub mod refinement;
 pub mod raw;
 pub mod rgb_mask;
 pub mod scene;
@@ -68,6 +69,14 @@ impl<'a> MaskPlane<'a> {
             return Err(BlendError::BufferSize);
         }
         Ok(Self { roi, weights })
+    }
+
+    pub fn roi(self) -> Roi {
+        self.roi
+    }
+
+    pub fn weights(self) -> &'a [f32] {
+        self.weights
     }
 }
 

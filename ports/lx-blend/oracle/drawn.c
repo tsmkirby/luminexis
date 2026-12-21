@@ -37,7 +37,7 @@ static gboolean backward(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, f
   return TRUE;
 }
 
-static void capture_shapes(FILE *file, int shape, const char *flip_path)
+static void capture_shapes(FILE *file, int shape, const char *flip_path, gboolean outlines)
 {
   const uint32_t image[] = { 323, 277 };
   dt_develop_t dev = { 0 };
@@ -47,6 +47,7 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path)
     .distort_backtransform = backward, .op = "drawn_fixture"
   };
   dt_dev_pixelpipe_t pipe = { .iwidth = image[0], .iheight = image[1] };
+  dev.preview_pipe = &pipe;
   int data = 1;
   dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .enabled = 1, .data = &data };
   GList module_node = { .data = &module }, piece_node = { .data = &piece };
@@ -139,8 +140,8 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path)
     G_N_ELEMENTS(paths), G_N_ELEMENTS(brushes)
   };
   const char *const magic[] = { "LXD1", "LXE1", "LXT1", "LXP1", "LXB1" };
-  const uint32_t meta[] = { shape_counts[shape], G_N_ELEMENTS(rois), 4 };
-  write_bytes(file, magic[shape], 4);
+  const uint32_t meta[] = { shape_counts[shape], outlines ? 0 : G_N_ELEMENTS(rois), 4 };
+  write_bytes(file, outlines ? (shape == 3 ? "LXPO" : "LXBO") : magic[shape], 4);
   write_bytes(file, image, sizeof(image));
   write_bytes(file, meta, sizeof(meta));
   size_t full_samples = 0, roi_samples = 0;
@@ -200,6 +201,29 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path)
         write_bytes(file, &circles[c].radius, sizeof(float));
         write_bytes(file, &circles[c].border, sizeof(float));
       }
+      if(outlines)
+      {
+        float *points = NULL, *border = NULL;
+        int points_count = 0, border_count = 0;
+        if(!form.functions->get_points_border(&dev, &form, &points, &points_count,
+                                              &border, &border_count, FALSE, &module)) exit(3);
+        if(shape == 3)
+          for(unsigned i = 0; i < G_N_ELEMENTS(nodes); ++i)
+          {
+            // path.c copies these two unwritten companion words from
+            // border_init. They are not coordinates or skip indices.
+            border[6 * i + 3] = border[6 * i + 5] = 0.0f;
+          }
+        const int counts[] = { points_count, border_count };
+        write_bytes(file, counts, sizeof(counts));
+        if(points_count) write_bytes(file, points, (size_t)points_count * 2 * sizeof(float));
+        if(border_count) write_bytes(file, border, (size_t)border_count * 2 * sizeof(float));
+        full_samples += points_count;
+        roi_samples += border_count;
+        dt_free_align(points);
+        dt_free_align(border);
+        continue;
+      }
       int bounds[4];
       float *full = NULL;
       if(!dt_masks_get_mask(&module, &piece, &form, &full, bounds + 2, bounds + 3, bounds, bounds + 1)) exit(3);
@@ -225,6 +249,10 @@ static void capture_shapes(FILE *file, int shape, const char *flip_path)
       }
     }
   }
+  if(outlines)
+    printf("Drawn shape %d: %u outline cases, %zu center/control pairs, %zu border pairs\n",
+           shape, shape_counts[shape] * meta[2], full_samples, roi_samples);
+  else
   printf("Drawn shape %d: %u full cases, %zu samples; %u ROI cases, %zu samples\n",
          shape, meta[0] * meta[2], full_samples, meta[0] * meta[1] * meta[2], roi_samples);
   dt_pthread_mutex_destroy(&dev.history_mutex);
@@ -446,11 +474,13 @@ int main(int argc, char **argv)
   }
   FILE *file = fopen(argv[2], "wb");
   if(!file) return 2;
-  if(argc == 5 && !strcmp(argv[3], "circle")) capture_shapes(file, 0, argv[4]);
-  else if(argc == 5 && !strcmp(argv[3], "ellipse")) capture_shapes(file, 1, argv[4]);
-  else if(argc == 5 && !strcmp(argv[3], "gradient")) capture_shapes(file, 2, argv[4]);
-  else if(argc == 5 && !strcmp(argv[3], "path")) capture_shapes(file, 3, argv[4]);
-  else if(argc == 5 && !strcmp(argv[3], "brush")) capture_shapes(file, 4, argv[4]);
+  if(argc == 5 && !strcmp(argv[3], "circle")) capture_shapes(file, 0, argv[4], FALSE);
+  else if(argc == 5 && !strcmp(argv[3], "ellipse")) capture_shapes(file, 1, argv[4], FALSE);
+  else if(argc == 5 && !strcmp(argv[3], "gradient")) capture_shapes(file, 2, argv[4], FALSE);
+  else if(argc == 5 && !strcmp(argv[3], "path")) capture_shapes(file, 3, argv[4], FALSE);
+  else if(argc == 5 && !strcmp(argv[3], "brush")) capture_shapes(file, 4, argv[4], FALSE);
+  else if(argc == 5 && !strcmp(argv[3], "path-outline")) capture_shapes(file, 3, argv[4], TRUE);
+  else if(argc == 5 && !strcmp(argv[3], "brush-outline")) capture_shapes(file, 4, argv[4], TRUE);
   else if(!strcmp(argv[3], "group")) capture_groups(file);
   else if(!strcmp(argv[3], "group-full")) capture_full_groups(file);
   else return 2;

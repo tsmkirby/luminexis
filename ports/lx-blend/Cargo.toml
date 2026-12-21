@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 lx-cms = { path = "../../luminexis/crates/lx-cms" }
 lx-par = { path = "../lx-par" }
+lx-op-demosaic-xtrans = { path = "../lx-op-demosaic-xtrans" }
 
 [dev-dependencies]
 lx-op-flip = { path = "../lx-op-flip" }

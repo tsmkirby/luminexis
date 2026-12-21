@@ -7,6 +7,7 @@
 //! this crate does not start the engine.
 
 pub mod gpu;
+pub mod masks;
 pub mod sharpening;
 pub mod raw_input;
 
