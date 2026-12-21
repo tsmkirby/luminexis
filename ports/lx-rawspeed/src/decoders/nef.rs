@@ -2,9 +2,11 @@
 // Derived from RawSpeed decoders/NefDecoder.cpp and decompressors/NikonDecompressor.cpp.
 // Copyright (C) 2009-2014 Klaus Post
 
+use std::mem::MaybeUninit;
+
 use crate::adt::{Point, Rectangle};
 use crate::bitstreams::{BitOrder, BitPump};
-use crate::codes::{CodeKind, DecodeMode, PrefixCode, PrefixDecoder};
+use crate::codes::{CodeKind, DecodeMode, HuffmanLut, PrefixCode, PrefixDecoder};
 use crate::common::{RawImage, RawImageType};
 use crate::decoders::{
     decoder_error, AbstractTiffDecoder, DecoderInput, DecoderState, Family, RawDecoder,
@@ -109,90 +111,149 @@ fn decode_nikon_compressed(
         split = 0;
     }
     let huff_select = (if v0 == 70 { 2 } else { 0 }) + (if bps == 14 { 3 } else { 0 });
-    image.create_data()?;
     let lookup = TableLookup::new(&curve, !uncorrected)?;
     let mut pump = BitPump::new(input, BitOrder::Msb)?;
     let mut random = pump.peek(24)?;
     let end = dim.y as usize;
     let first_end = if split == 0 { end } else { split };
-    for (rows, table, las) in [
-        (0..first_end, huff_select, false),
-        (first_end..end, huff_select + 1, true),
-    ] {
-        if rows.is_empty() {
-            continue;
-        }
-        let (counts, values) = NIKON_TREES[table];
-        let symbols: Vec<u32> = values.iter().copied().map(u32::from).collect();
-        let code = PrefixCode::huffman(CodeKind::Baseline, &counts, &symbols)?;
-        let mode = if las {
-            DecodeMode::Value
-        } else {
-            DecodeMode::Difference { dng_bug_16: false }
-        };
-        let decoder = PrefixDecoder::huffman(code, mode)?;
-        for row in rows {
-            let pairs = image.u16_row_mut(row, false)?.as_chunks_mut::<2>().0;
-            let above = &mut p_up[row & 1];
-            let correction = (!uncorrected).then_some(&lookup);
-            if las {
-                decode_nikon_row::<true>(
-                    pairs,
-                    above,
-                    &decoder,
-                    &mut pump,
-                    correction,
-                    &mut random,
-                )?;
-            } else {
-                decode_nikon_row::<false>(
-                    pairs,
-                    above,
-                    &decoder,
-                    &mut pump,
-                    correction,
-                    &mut random,
-                )?;
+    let correction = lookup.dither_entries();
+    let width = dim.x as usize;
+    // The validated width is even. The two row ranges partition the image, and
+    // each successful row decode writes both lanes of every pair.
+    #[allow(unsafe_code)]
+    unsafe {
+        image.create_u16_data_with(|pixels, stride| {
+            debug_assert_eq!(pixels.len(), stride * end);
+            let mut output = pixels.chunks_exact_mut(stride);
+            for (rows, table, las) in [
+                (0..first_end, huff_select, false),
+                (first_end..end, huff_select + 1, true),
+            ] {
+                if rows.is_empty() {
+                    continue;
+                }
+                let (counts, values) = NIKON_TREES[table];
+                let symbols: Vec<u32> = values.iter().copied().map(u32::from).collect();
+                let code = PrefixCode::huffman(CodeKind::Baseline, &counts, &symbols)?;
+                let mode = if las {
+                    DecodeMode::Value
+                } else {
+                    DecodeMode::Difference { dng_bug_16: false }
+                };
+                let decoder = PrefixDecoder::huffman(code, mode)?;
+                let lut = decoder.huffman_lut();
+                for row in rows {
+                    let pairs = output.next().expect("validated row count")[..width]
+                        .as_chunks_mut::<2>()
+                        .0;
+                    let above = &mut p_up[row & 1];
+                    match (las, correction) {
+                        (false, Some(entries)) => decode_nikon_row::<false, true>(
+                            pairs,
+                            above,
+                            lut,
+                            &mut pump,
+                            entries,
+                            &mut random,
+                        )?,
+                        (true, Some(entries)) => decode_nikon_row::<true, true>(
+                            pairs,
+                            above,
+                            lut,
+                            &mut pump,
+                            entries,
+                            &mut random,
+                        )?,
+                        (false, None) => decode_nikon_row::<false, false>(
+                            pairs,
+                            above,
+                            lut,
+                            &mut pump,
+                            &[],
+                            &mut random,
+                        )?,
+                        (true, None) => decode_nikon_row::<true, false>(
+                            pairs,
+                            above,
+                            lut,
+                            &mut pump,
+                            &[],
+                            &mut random,
+                        )?,
+                    }
+                }
             }
-        }
-    }
+            debug_assert_eq!(output.len(), 0);
+            Ok(())
+        })?
+    };
     image.lookup = uncorrected.then_some(lookup);
     Ok(())
 }
 
-fn decode_nikon_row<const LAS: bool>(
-    pairs: &mut [[u16; 2]],
+fn decode_nikon_row<const LAS: bool, const DITHER: bool>(
+    pairs: &mut [[MaybeUninit<u16>; 2]],
     above: &mut [i32; 2],
-    decoder: &PrefixDecoder,
+    lut: HuffmanLut<'_>,
     pump: &mut BitPump<'_>,
-    correction: Option<&TableLookup>,
+    entries: &[u32],
     random: &mut u32,
 ) -> Result<()> {
-    let decode_pair = |pair: &mut [u16; 2],
-                       pred: &mut [i32; 2],
-                       pump: &mut BitPump<'_>,
-                       random: &mut u32|
-     -> Result<()> {
-        for (sample, predictor) in pair.iter_mut().zip(pred) {
-            let value = decoder.decode_msb(pump)?;
-            let diff = if LAS {
-                decode_las_difference(value as u8, pump)?
-            } else {
-                value
-            };
-            *predictor += diff;
-            let value = (*predictor).clamp(0, 32767) as u16;
-            *sample = correction.map_or(value, |lookup| lookup.lookup(value, random));
-        }
-        Ok(())
-    };
+    let entries = DITHER.then(|| <&[u32; 65536]>::try_from(entries).expect("dither table"));
     let (first, rest) = pairs.split_first_mut().expect("validated row width");
-    decode_pair(first, above, pump, random)?;
+    first[0].write(decode_nikon_sample::<LAS>(
+        &mut above[0],
+        lut,
+        pump,
+        entries,
+        random,
+    )?);
+    first[1].write(decode_nikon_sample::<LAS>(
+        &mut above[1],
+        lut,
+        pump,
+        entries,
+        random,
+    )?);
     let mut predictors = *above;
     for pair in rest {
-        decode_pair(pair, &mut predictors, pump, random)?;
+        pair[0].write(decode_nikon_sample::<LAS>(
+            &mut predictors[0],
+            lut,
+            pump,
+            entries,
+            random,
+        )?);
+        pair[1].write(decode_nikon_sample::<LAS>(
+            &mut predictors[1],
+            lut,
+            pump,
+            entries,
+            random,
+        )?);
     }
     Ok(())
+}
+
+#[inline(always)]
+fn decode_nikon_sample<const LAS: bool>(
+    predictor: &mut i32,
+    lut: HuffmanLut<'_>,
+    pump: &mut BitPump<'_>,
+    entries: Option<&[u32; 65536]>,
+    random: &mut u32,
+) -> Result<u16> {
+    let value = lut.decode::<false>(pump)?;
+    let diff = if LAS {
+        decode_las_difference(value as u8, pump)?
+    } else {
+        value
+    };
+    *predictor += diff;
+    let value = (*predictor).clamp(0, 32767) as u16;
+    Ok(entries.map_or(value, |table| {
+        TableLookup::dither_sample(table, value, random)
+    }))
 }
 
 fn decode_las_difference(symbol: u8, pump: &mut BitPump<'_>) -> Result<i32> {

@@ -10,7 +10,7 @@ use crate::common::{RawImage, RawImageType};
 use crate::decoders::{
     decoder_error, DecoderInput, DecoderState, Family, RawDecoder, Registration,
 };
-use crate::interpolators::{interpolate_cr2_sraw, Cr2Conversion};
+use crate::interpolators::{create_cr2_sraw, Cr2Conversion};
 use crate::io::{Buffer, ByteStream, Endianness};
 use crate::lookup::TableLookup;
 use crate::metadata::{CameraMetadata, CfaColor, ColorFilterArray};
@@ -246,8 +246,6 @@ impl Cr2Decoder<'_> {
         image.set_cpp(3)?;
         image.is_cfa = false;
         image.metadata.subsampling = sampling;
-        image.create_data()?;
-
         let (width, height, pitch) = (
             packed.dimensions.x as usize,
             packed.dimensions.y as usize,
@@ -256,7 +254,7 @@ impl Cr2Decoder<'_> {
         let input = Array2D::new(&*self.state.image.u16_storage_mut()?, width, height, pitch)
             .ok_or_else(|| decoder_error("Invalid packed sRAW view"))?;
         let threads = super::worker_count(height);
-        interpolate_cr2_sraw(&mut image, input, coeff, hue, conversion, threads)?;
+        create_cr2_sraw(&mut image, input, coeff, hue, conversion, threads)?;
         self.state.image = image;
         self.exif_shift = 2;
         Ok(())

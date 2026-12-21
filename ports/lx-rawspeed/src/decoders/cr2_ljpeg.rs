@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Derived from RawSpeed's Cr2LJpegDecoder and Cr2DecompressorImpl.
 
+use std::mem::MaybeUninit;
+
 use crate::adt::Point;
 use crate::bitstreams::{BitOrder, BitPump};
-use crate::codes::{DecodeMode, PrefixDecoder};
+use crate::codes::{DecodeMode, HuffmanLut};
 use crate::common::{RawImage, RawImageType};
 use crate::decoders::decoder_error;
 use crate::io::ByteStream;
@@ -42,7 +44,6 @@ pub(super) fn decode(
     if image.data_type() != RawImageType::U16 || image.cpp() != 1 {
         return Err(decoder_error("Unexpected CR2 image layout"));
     }
-    image.create_data()?;
     let mut precision = 0;
     ljpeg::decode_markers(
         input,
@@ -146,9 +147,9 @@ fn decode_scan(
         }
     }
     let strips = output_strips(slices, slice_step, frame_height, width, height)?;
-    let mut recipes = [scan.table(0)?; 4];
+    let mut recipes = [scan.table(0)?.huffman_lut(); 4];
     for (component, table) in recipes.iter_mut().enumerate().take(count) {
-        *table = scan.table(component)?;
+        *table = scan.table(component)?.huffman_lut();
     }
 
     let initial = scan.initial_predictor();
@@ -165,7 +166,68 @@ fn decode_strips<const GROUP: usize, const LUMA: usize>(
     image: &mut RawImage,
     strips: Vec<(usize, usize)>,
     frame_width: usize,
-    recipes: [&PrefixDecoder; 4],
+    recipes: [HuffmanLut<'_>; 4],
+    initial: u16,
+    bytes: &[u8],
+) -> Result<u32> {
+    let height = image.dimensions.y as usize;
+    let width = image.dimensions.x as usize;
+    // `output_strips` validates a disjoint partition of the image width.
+    // Each strip spans every row, and each group writes all GROUP samples.
+    #[allow(unsafe_code)]
+    unsafe {
+        image.create_u16_data_with(|pixels, stride| {
+            debug_assert_eq!(pixels.len(), height * stride);
+            debug_assert_eq!(strips.first().map(|strip| strip.0), Some(0));
+            debug_assert_eq!(strips.last().map(|strip| strip.1 * GROUP), Some(width));
+            debug_assert!(strips.windows(2).all(|pair| pair[0].1 == pair[1].0));
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("bmi2") {
+                return decode_strip_bmi2::<GROUP, LUMA>(
+                    pixels,
+                    stride,
+                    &strips,
+                    frame_width,
+                    recipes,
+                    initial,
+                    bytes,
+                );
+            }
+            decode_strip_pixels::<GROUP, LUMA>(
+                pixels,
+                stride,
+                &strips,
+                frame_width,
+                recipes,
+                initial,
+                bytes,
+            )
+        })
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "bmi2")]
+unsafe fn decode_strip_bmi2<const GROUP: usize, const LUMA: usize>(
+    pixels: &mut [MaybeUninit<u16>],
+    stride: usize,
+    strips: &[(usize, usize)],
+    frame_width: usize,
+    recipes: [HuffmanLut<'_>; 4],
+    initial: u16,
+    bytes: &[u8],
+) -> Result<u32> {
+    decode_strip_pixels::<GROUP, LUMA>(pixels, stride, strips, frame_width, recipes, initial, bytes)
+}
+
+#[inline(always)]
+fn decode_strip_pixels<const GROUP: usize, const LUMA: usize>(
+    pixels: &mut [MaybeUninit<u16>],
+    stride: usize,
+    strips: &[(usize, usize)],
+    frame_width: usize,
+    recipes: [HuffmanLut<'_>; 4],
     initial: u16,
     bytes: &[u8],
 ) -> Result<u32> {
@@ -174,9 +236,8 @@ fn decode_strips<const GROUP: usize, const LUMA: usize>(
     let mut next_predictor = predictors;
 
     let mut frame_col = 0;
-    for (left, right) in strips {
-        for y in 0..image.dimensions.y as usize {
-            let row = image.u16_row_mut(y, false)?;
+    for &(left, right) in strips {
+        for row in pixels.chunks_exact_mut(stride) {
             let mut groups = row[left * GROUP..right * GROUP].as_chunks_mut::<GROUP>().0;
             while !groups.is_empty() {
                 if frame_col == frame_width {
@@ -186,12 +247,13 @@ fn decode_strips<const GROUP: usize, const LUMA: usize>(
                 let count = groups.len().min(frame_width - frame_col);
                 let (span, rest) = groups.split_at_mut(count);
                 let (head, tail) = span.split_first_mut().expect("nonempty frame row span");
-                decode_group::<GROUP, LUMA>(head, &recipes, &mut predictors, &mut pump)?;
+                let first_luma =
+                    decode_group::<GROUP, LUMA>(head, &recipes, &mut predictors, &mut pump)?;
                 if frame_col == 0 {
                     // For sRAW, the luma table updates several samples per MCU.
                     // The next frame row starts from the first one.
                     next_predictor = predictors;
-                    next_predictor[0] = head[0];
+                    next_predictor[0] = first_luma;
                 }
                 for group in tail {
                     decode_group::<GROUP, LUMA>(group, &recipes, &mut predictors, &mut pump)?;
@@ -206,18 +268,40 @@ fn decode_strips<const GROUP: usize, const LUMA: usize>(
 
 #[inline(always)]
 fn decode_group<const GROUP: usize, const LUMA: usize>(
-    output: &mut [u16; GROUP],
-    recipes: &[&PrefixDecoder; 4],
+    output: &mut [MaybeUninit<u16>; GROUP],
+    recipes: &[HuffmanLut<'_>; 4],
     predictors: &mut [u16; 4],
     pump: &mut BitPump<'_>,
-) -> Result<()> {
-    for (sample, value) in output.iter_mut().enumerate() {
-        let component = (sample + 1).saturating_sub(LUMA);
-        let diff = recipes[component].decode_msb(pump)? as u16;
-        predictors[component] = predictors[component].wrapping_add(diff);
-        *value = predictors[component];
+) -> Result<u16> {
+    let first_luma = decode_sample(&mut output[0], recipes[0], &mut predictors[0], pump)?;
+    if LUMA >= 2 {
+        decode_sample(&mut output[1], recipes[0], &mut predictors[0], pump)?;
     }
-    Ok(())
+    if LUMA == 4 {
+        decode_sample(&mut output[2], recipes[0], &mut predictors[0], pump)?;
+        decode_sample(&mut output[3], recipes[0], &mut predictors[0], pump)?;
+    }
+    decode_sample(&mut output[LUMA], recipes[1], &mut predictors[1], pump)?;
+    if GROUP > LUMA + 1 {
+        decode_sample(&mut output[LUMA + 1], recipes[2], &mut predictors[2], pump)?;
+    }
+    if GROUP > LUMA + 2 {
+        decode_sample(&mut output[LUMA + 2], recipes[3], &mut predictors[3], pump)?;
+    }
+    Ok(first_luma)
+}
+
+#[inline(always)]
+fn decode_sample(
+    output: &mut MaybeUninit<u16>,
+    recipe: HuffmanLut<'_>,
+    predictor: &mut u16,
+    pump: &mut BitPump<'_>,
+) -> Result<u16> {
+    let diff = recipe.decode::<true>(pump)? as u16;
+    *predictor = predictor.wrapping_add(diff);
+    output.write(*predictor);
+    Ok(*predictor)
 }
 
 // Slices contain frame-height rows. Output columns contain image-height rows,

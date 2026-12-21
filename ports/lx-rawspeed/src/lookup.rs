@@ -59,6 +59,20 @@ impl TableLookup {
         }
     }
 
+    pub(crate) fn dither_entries(&self) -> Option<&[u32; 65536]> {
+        match &self.0 {
+            Curve::Dithered(values) => Some(values),
+            Curve::Plain(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn dither_sample(entries: &[u32; 65536], value: u16, random: &mut u32) -> u16 {
+        let result = dithered(entries[usize::from(value)], *random);
+        *random = next_random(*random);
+        result as u16
+    }
+
     pub(crate) fn lookup_image_sample(&self, value: u16, random: &mut u32) -> u16 {
         match &self.0 {
             Curve::Dithered(values) => {
@@ -77,6 +91,7 @@ fn dithered(entry: u32, random: u32) -> u32 {
     base + ((delta * (random & 2047) + 1024) >> 12)
 }
 
+#[inline(always)]
 fn next_random(value: u32) -> u32 {
     15700 * (value & 65535) + (value >> 16)
 }
