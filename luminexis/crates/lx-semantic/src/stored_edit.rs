@@ -19,6 +19,8 @@ struct EditV1<'a> {
     controls: BTreeMap<ControlId, f64>,
     #[serde(default, skip_serializing_if = "sharpening::Values::is_default")]
     sharpening: sharpening::Values,
+    #[serde(default, skip_serializing_if = "defringe::Values::is_default")]
+    defringe: defringe::Values,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mask_layers: Vec<masks::Layer>,
     #[serde(borrow)]
@@ -86,6 +88,7 @@ impl SemanticState {
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
             sharpening: self.sharpening,
+            defringe: self.defringe,
             mask_layers: self.mask_layers.clone(),
             controls: ALL
                 .into_iter()
@@ -154,6 +157,7 @@ impl SemanticState {
             baseline,
             mask_layers: edit.mask_layers,
             sharpening: sharpening::Values::default(),
+            defringe: defringe::Values::default(),
             sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,
             wheel: edit.legacy_wheel,
@@ -173,6 +177,9 @@ impl SemanticState {
         }
         for id in sharpening::Control::ALL {
             state.sharpening.set(id, edit.sharpening.get(id));
+        }
+        for id in defringe::Control::ALL {
+            state.defringe.set(id, edit.defringe.get(id));
         }
         for (key, value) in edit.mixer {
             let id = mixer::IDS

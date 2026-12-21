@@ -11,6 +11,7 @@ name = "lx-app"
 path = "src/main.rs"
 
 [features]
+default = ["local-defringe"]
 # Enable Slint's native AccessKit bridge when its dependencies are available
 # in the offline Cargo cache.
 accessibility = ["slint/accessibility"]
