@@ -114,6 +114,9 @@ P4-62 Step 6 generates temporary copies of darktable's colorbalancergb.c and int
   verified against the site's published checksums. Manifests are in
   `C:\Dev\LUMINEXIS_data\corpus
 awspeed\<family>\manifest.json`.
+- **LibRaw extra corpus (2026-12-21), CC0-1.0 from raw.pixls.us:** 47 files (about 855 MB) for LibRaw's remaining
+  branches: Sony SRF/SR2/ARQ, Phase One IIQ, Sigma X3F, more Canon CR3, Fujifilm SuperCCD, older Nikon and Kodak. Stored
+  outside the repo, read-only, SHA-256 verified; manifests in `C:\Dev\LUMINEXIS_data\corpus\libraw-extra\<group>\manifest.json`.
 - **High-resolution corpus (2026-12-20), CC0-1.0 from raw.pixls.us** (stored outside the repo, read-only, SHA-256
   verified against the site's published checksums). Manifests are in `C:\Dev\LUMINEXIS_data\corpus\<maker>\manifest.json`:
   - Sony ILCE-7RM5 (61.2 MP, 14-bit compressed ARW);
