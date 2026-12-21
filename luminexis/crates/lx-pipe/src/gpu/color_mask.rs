@@ -43,16 +43,30 @@ pub struct ColorMaskKernels {
     rgb_mask: wgpu::ComputePipeline,
     normal: wgpu::ComputePipeline,
     scene_blend: wgpu::ComputePipeline,
+    lab_display_blend: wgpu::ComputePipeline,
     tone: wgpu::ComputePipeline,
     exposure: wgpu::ComputePipeline,
     circle: wgpu::ComputePipeline,
+    gradient: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
+    detail_luminance: wgpu::ComputePipeline,
+    detail_scharr: wgpu::ComputePipeline,
+    detail_response: wgpu::ComputePipeline,
+    detail_blur: wgpu::ComputePipeline,
+    apply_detail: wgpu::ComputePipeline,
+    detail_coefficients: wgpu::Buffer,
 }
 
 impl ColorMaskKernels {
     pub fn new(device: &wgpu::Device) -> Self {
         let has_f64 = device.features().contains(wgpu::Features::SHADER_F64);
-        let source = include_str!("color_mask.wgsl");
+        let source = concat!(
+            include_str!("color_mask.wgsl"),
+            "\n",
+            include_str!("color_blend.wgsl"),
+            "\n",
+            include_str!("detail_mask.wgsl"),
+        );
         let shader_source = if has_f64 {
             format!("{source}\n{}", include_str!("mask_math64.wgsl"))
         } else {
@@ -85,10 +99,22 @@ impl ColorMaskKernels {
             rgb_mask: pipeline("rgb_mask"),
             normal: pipeline("scene_normal"),
             scene_blend: pipeline("scene_blend"),
+            lab_display_blend: pipeline("lab_display_blend"),
             tone: pipeline("mask_tone"),
             exposure: pipeline("masked_exposure"),
             circle: pipeline("circle_roi"),
+            gradient: pipeline("gradient_roi"),
             blur: pipeline("mask_blur"),
+            detail_luminance: pipeline("detail_luminance"),
+            detail_scharr: pipeline("detail_scharr"),
+            detail_response: pipeline("detail_response"),
+            detail_blur: pipeline("detail_blur"),
+            apply_detail: pipeline("apply_detail"),
+            detail_coefficients: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sigma-two details blur coefficients"),
+                contents: bytemuck::bytes_of(&detail_coefficients()),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
         }
     }
 
@@ -285,6 +311,209 @@ impl ColorMaskKernels {
         );
     }
 
+    /// Blend resident RGBA buffers with the OpenCL Lab, display RGB or Scene RGB selectors.
+    /// Lab is available for oracle comparison while its absolute-error gate is open.
+    pub fn color_blend(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        space: ColorSpace,
+        settings: lx_blend::scene::Settings,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        weights: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) {
+        if matches!(space, ColorSpace::SceneRgb) {
+            self.scene_blend(
+                device, encoder, region, settings, input, processed, weights, output,
+            );
+            return;
+        }
+        dispatch(
+            device,
+            encoder,
+            &self.lab_display_blend,
+            Params {
+                flags: settings.mode.bits(),
+                active: u32::from(settings.inherit_mask_display),
+                polarities: u32::from(matches!(space, ColorSpace::Lab)),
+                ..Params::from(region)
+            },
+            &[(1, input), (2, processed), (3, weights), (6, output)],
+        );
+    }
+
+    /// Rasterize a registered gradient from a natively transformed coordinate grid.
+    /// The exact linear or erf ramp is uploaded with the points, and per-pixel
+    /// interpolation writes directly to the resident coverage plane.
+    pub fn gradient(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        gradient: lx_blend::drawn::gradient::Gradient,
+        image_size: [u32; 2],
+        roi: lx_blend::Roi,
+        transform: &impl lx_blend::drawn::PointTransform,
+        output: &wgpu::Buffer,
+    ) -> Result<(), super::GpuError> {
+        let grid = gradient
+            .prepare_roi(image_size, roi, transform)
+            .map_err(|error| {
+                super::GpuError::Message(format!("gradient mask geometry: {error:?}"))
+            })?;
+        let ramp = grid.ramp;
+        let [offset_x, offset_y] = ramp.offset;
+        let mut coefficients = Vec::with_capacity(8 + ramp.lut.len());
+        coefficients.extend_from_slice(&[
+            ramp.sin,
+            ramp.cos,
+            offset_x,
+            offset_y,
+            ramp.inverse_diagonal,
+            ramp.diagonal,
+            ramp.curvature,
+            ramp.cutoff,
+        ]);
+        coefficients.extend_from_slice(&ramp.lut);
+        let points_bytes = bytemuck::cast_slice(&grid.points);
+        let ramp_bytes = bytemuck::cast_slice(&coefficients);
+        let limit = device.limits().max_storage_buffer_binding_size as usize;
+        if points_bytes.len() > limit
+            || ramp_bytes.len() > limit
+            || output.size() < (roi.width as u64 * roi.height as u64 * 4)
+        {
+            return Err(super::GpuError::Message(
+                "invalid gradient mask buffer size".into(),
+            ));
+        }
+        let upload = |label, contents| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let points = upload("gradient mask points", points_bytes);
+        let coefficients = upload("gradient mask ramp", ramp_bytes);
+        dispatch(
+            device,
+            encoder,
+            &self.gradient,
+            Params {
+                extent: [roi.width as u32, roi.height as u32],
+                input_stride: grid.columns as u32,
+                active: ramp.lut_zero as u32,
+                circle_step: grid.step as u32,
+                ..Params::default()
+            },
+            &[(4, output), (5, &coefficients), (7, &points)],
+        );
+        Ok(())
+    }
+
+    /// Produce a tight Scharr plane from the registered RGBA input. Reuse the
+    /// luminance scratch for later detail responses once this pass has finished.
+    pub fn detail_source(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        region: ColorMaskRegion,
+        temperature: Option<[f32; 3]>,
+        input: &wgpu::Buffer,
+        luminance: &wgpu::Buffer,
+        scharr: &wgpu::Buffer,
+    ) -> Result<(), super::GpuError> {
+        if region.extent.iter().any(|&side| side < 3) {
+            return Err(super::GpuError::Message(
+                "detail source requires an image at least 3 × 3".into(),
+            ));
+        }
+        let [r, g, b] = temperature.map_or([1.0; 3], |gains| gains.map(f32::recip));
+        dispatch(
+            device,
+            encoder,
+            &self.detail_luminance,
+            Params {
+                opacity: r,
+                contrast_gain: g,
+                brightness: b,
+                ..Params::from(region)
+            },
+            &[(1, input), (4, luminance)],
+        );
+        dispatch(
+            device,
+            encoder,
+            &self.detail_scharr,
+            Params::from(region),
+            &[(3, luminance), (4, scharr)],
+        );
+        Ok(())
+    }
+
+    /// Compute one consumer's detail response and sigma-two blur at the source
+    /// registration. Returns false when the details control bypasses both passes.
+    pub fn detail_mask(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        extent: [u32; 2],
+        level: f32,
+        scharr: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> bool {
+        let Some((threshold, positive)) = lx_blend::refinement::detail_threshold(level) else {
+            return false;
+        };
+        dispatch(
+            device,
+            encoder,
+            &self.detail_response,
+            Params {
+                extent,
+                contrast_gain: threshold,
+                flags: u32::from(positive),
+                ..Params::default()
+            },
+            &[(3, scharr), (4, scratch)],
+        );
+        dispatch(
+            device,
+            encoder,
+            &self.detail_blur,
+            Params {
+                extent,
+                ..Params::default()
+            },
+            &[(3, scratch), (4, output), (5, &self.detail_coefficients)],
+        );
+        true
+    }
+
+    /// Multiply form coverage by a tight detail plane at the same registration.
+    pub fn apply_detail(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        extent: [u32; 2],
+        detail: &wgpu::Buffer,
+        weights: &wgpu::Buffer,
+    ) {
+        dispatch(
+            device,
+            encoder,
+            &self.apply_detail,
+            Params {
+                extent,
+                ..Params::default()
+            },
+            &[(3, detail), (4, weights)],
+        );
+    }
+
     /// Process and blend one exposure instance in place using shared layer coverage.
     pub(super) fn masked_exposure(
         &self,
@@ -451,6 +680,24 @@ impl From<ColorMaskRegion> for Params {
             ..Default::default()
         }
     }
+}
+
+fn detail_coefficients() -> [f32; 25] {
+    let coefficient = |x: i32, y: i32| {
+        let squared = x * x + y * y;
+        if squared <= 20 {
+            (squared as f32 / -8.0).exp()
+        } else {
+            0.0
+        }
+    };
+    let mut sum = 0.0;
+    for y in -4..=4 {
+        for x in -4..=4 {
+            sum += coefficient(x, y);
+        }
+    }
+    std::array::from_fn(|i| coefficient((i % 5) as i32, (i / 5) as i32) / sum)
 }
 
 fn dispatch(

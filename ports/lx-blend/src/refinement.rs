@@ -191,9 +191,8 @@ pub fn scharr(
     Ok(output)
 }
 
-/// Convert the producer's Scharr plane to coverage, before the fixed sigma-two
-/// blur and distortion. A zero details setting bypasses the whole operation.
-pub fn detail_response(scharr: MaskPlane<'_>, level: f32) -> Option<Vec<f32>> {
+/// Convert the details control to darktable's threshold and selection polarity.
+pub fn detail_threshold(level: f32) -> Option<(f32, bool)> {
     if level.abs() <= 1e-6 {
         return None;
     }
@@ -204,6 +203,13 @@ pub fn detail_response(scharr: MaskPlane<'_>, level: f32) -> Option<Vec<f32>> {
         } else {
             1.0 - level.abs().sqrt()
         };
+    Some((threshold, detail))
+}
+
+/// Convert the producer's Scharr plane to coverage, before the fixed sigma-two
+/// blur and distortion. A zero details setting bypasses the whole operation.
+pub fn detail_response(scharr: MaskPlane<'_>, level: f32) -> Option<Vec<f32>> {
+    let (threshold, detail) = detail_threshold(level)?;
     let gain = if f64::from(threshold) > 1e-7 {
         (16.0f64 / f64::from(threshold)) as f32
     } else {

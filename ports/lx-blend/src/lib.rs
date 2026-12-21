@@ -42,6 +42,11 @@ pub struct Roi {
 }
 
 impl Roi {
+    /// Whether a blend can sample every output pixel directly from this input.
+    pub fn contains(self, output: Self) -> bool {
+        self.offset_of(output).is_some()
+    }
+
     fn area(self) -> Option<usize> {
         self.width.checked_mul(self.height)
     }
