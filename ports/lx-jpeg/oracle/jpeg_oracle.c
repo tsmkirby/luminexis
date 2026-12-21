@@ -581,8 +581,162 @@ static int benchmark(const char *path, unsigned repeats)
     return 0;
 }
 
+/* Same packed source bytes and options as examples/encode.rs. */
+static int encode_file(char **args)
+{
+    const int widths[] = {0, 1, 3, 3, 4, 4, 3, 4, 3, 4, 4, 4, 4, 4, 4, 4};
+    const unsigned width = atoi(args[2]), height = atoi(args[3]);
+    const int input_color = atoi(args[4]), jpeg_color = atoi(args[5]);
+    if (input_color < 1 || input_color > 15 || jpeg_color < 1 || jpeg_color > 5)
+        return 2;
+    const int mode = atoi(args[10]);
+    const int precision = mode >= 1000 ? mode / 1000 : 8;
+    const size_t stride = (size_t)width * widths[input_color] * (precision > 8 ? 2 : 1);
+    const size_t size = stride * height;
+    const int repeats = atoi(args[14]);
+    const unsigned icc_size = atoi(args[13]);
+    unsigned char *pixels = malloc(size);
+    unsigned char *icc = icc_size ? malloc(icc_size) : NULL;
+    FILE *in = fopen(args[0], "rb");
+    if (!in || !pixels || fread(pixels, 1, size, in) != size || (icc_size && !icc)) {
+        if (in) fclose(in);
+        free(pixels);
+        free(icc);
+        return 2;
+    }
+    fclose(in);
+    for (unsigned i = 0; i < icc_size; i++)
+        icc[i] = (unsigned char)(i * 37 + i / 7);
+
+    static struct jpeg_compress_struct cinfo;
+    static struct diagnostics errors;
+    static unsigned char *encoded;
+    static unsigned long length;
+    cinfo.err = jpeg_std_error(&errors.base);
+    errors.base.error_exit = error_exit;
+    errors.base.emit_message = emit_message;
+    if (setjmp(errors.fatal)) {
+        jpeg_destroy_compress(&cinfo);
+        free(encoded);
+        free(pixels);
+        free(icc);
+        return 1;
+    }
+
+    LARGE_INTEGER start, finish, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    for (int repeat = 0; repeat < repeats; repeat++) {
+        free(encoded);
+        encoded = NULL;
+        length = 0;
+        jpeg_create_compress(&cinfo);
+        jpeg_mem_dest(&cinfo, &encoded, &length);
+        cinfo.image_width = width;
+        cinfo.image_height = height;
+        cinfo.in_color_space = (J_COLOR_SPACE)input_color;
+        cinfo.input_components = widths[input_color];
+        jpeg_set_defaults(&cinfo);
+        jpeg_set_colorspace(&cinfo, (J_COLOR_SPACE)jpeg_color);
+        const int baseline = atoi(args[7]);
+        jpeg_set_quality(&cinfo, atoi(args[6]), baseline);
+        const int custom_scale = atoi(args[12]);
+        if (custom_scale >= 0) {
+            unsigned int base[64];
+            for (unsigned i = 0; i < 64; i++)
+                base[i] = (i * 37 + 7) % 231 + 1;
+            jpeg_add_quant_table(&cinfo, 2, base, custom_scale, baseline);
+            cinfo.comp_info[0].quant_tbl_no = 2;
+        }
+        const char *sampling = args[8];
+        if (strcmp(sampling, "-")) {
+            for (int ci = 0; ci < cinfo.num_components; ci++) {
+                cinfo.comp_info[ci].h_samp_factor = sampling[ci * 2] - '0';
+                cinfo.comp_info[ci].v_samp_factor = sampling[ci * 2 + 1] - '0';
+            }
+        }
+        const int restart = atoi(args[9]);
+        if (restart < 0)
+            cinfo.restart_in_rows = -restart;
+        else
+            cinfo.restart_interval = (unsigned)restart;
+        cinfo.data_precision = precision;
+        if (mode >= 1000)
+            jpeg_enable_lossless(&cinfo, mode / 100 % 10, mode % 100);
+        cinfo.optimize_coding = mode % 2;
+        if (mode == 2 || mode == 5 || mode == 8)
+            jpeg_simple_progression(&cinfo);
+        jpeg_scan_info script[16];
+        if (mode == 3 || mode == 6 || mode == 9) {
+            int index = 0;
+            for (int ci = 0; ci < cinfo.num_components; ci++) {
+                script[index++] = (jpeg_scan_info){1, {ci}, 0, 0, 0, 1};
+                script[index++] = (jpeg_scan_info){1, {ci}, 1, 17, 0, 0};
+                script[index++] = (jpeg_scan_info){1, {ci}, 18, 63, 0, 0};
+                script[index++] = (jpeg_scan_info){1, {ci}, 0, 0, 1, 0};
+            }
+            cinfo.scan_info = script;
+            cinfo.num_scans = index;
+        }
+        cinfo.dct_method = (J_DCT_METHOD)atoi(args[11]);
+        cinfo.smoothing_factor = atoi(args[15]);
+        cinfo.arith_code = mode >= 4 && mode <= 9;
+        if (mode >= 7 && mode <= 9) {
+            for (int i = 0; i < 2; i++) {
+                cinfo.arith_dc_L[i] = i + 1;
+                cinfo.arith_dc_U[i] = i + 3;
+                cinfo.arith_ac_K[i] = i * 9 + 3;
+            }
+        }
+        if (icc_size) {
+            cinfo.density_unit = 1;
+            cinfo.X_density = 300;
+            cinfo.Y_density = 240;
+        }
+        jpeg_start_compress(&cinfo, TRUE);
+        if (icc_size) {
+            static const JOCTET exif[] = "Exif\0\0test";
+            static const JOCTET comment[] = "test comment";
+            jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif, sizeof(exif) - 1);
+            jpeg_write_marker(&cinfo, JPEG_COM, comment, sizeof(comment) - 1);
+            jpeg_write_icc_profile(&cinfo, icc, icc_size);
+        }
+        while (cinfo.next_scanline < cinfo.image_height) {
+            JSAMPROW row = pixels + cinfo.next_scanline * stride;
+            if (precision <= 8) {
+                jpeg_write_scanlines(&cinfo, &row, 1);
+            } else if (precision <= 12) {
+                J12SAMPROW row12 = (J12SAMPROW)row;
+                jpeg12_write_scanlines(&cinfo, &row12, 1);
+            } else {
+                J16SAMPROW row16 = (J16SAMPROW)row;
+                jpeg16_write_scanlines(&cinfo, &row16, 1);
+            }
+        }
+        jpeg_finish_compress(&cinfo);
+        jpeg_destroy_compress(&cinfo);
+    }
+    QueryPerformanceCounter(&finish);
+    if (repeats > 1)
+        printf("%.3f ms/encode (%lu bytes)\n",
+               1000.0 * (finish.QuadPart - start.QuadPart) / freq.QuadPart / repeats, length);
+    FILE *out = fopen(args[1], "wb");
+    int status = 2;
+    if (out) {
+        size_t written = fwrite(encoded, 1, length, out);
+        if (fclose(out) == 0 && written == length)
+            status = 0;
+    }
+    free(encoded);
+    free(pixels);
+    free(icc);
+    return status;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 18 && !strcmp(argv[1], "encode"))
+        return encode_file(argv + 2);
     if (argc == 4 && !strcmp(argv[1], "bench"))
         return benchmark(argv[2], strtoul(argv[3], NULL, 10));
     int coeff = argc == 4 && !strcmp(argv[1], "coeff");

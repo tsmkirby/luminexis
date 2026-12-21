@@ -1,6 +1,7 @@
 //! Rust port of libjpeg-turbo 3.2.1.
 //!
-//! The decoder exposes whole-image pixels and intermediate DCT coefficient
+//! The encoder takes packed sample buffers and emits a JPEG byte stream. The
+//! decoder exposes whole-image pixels and intermediate DCT coefficient
 //! planes. DCT coefficients are signed and in natural (row-major frequency)
 //! order. See the P4-88 task log for implemented and verified coverage.
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -8,6 +9,7 @@
 mod buffered;
 mod color;
 mod decoder;
+mod encoder;
 mod huffman;
 mod idct;
 mod marker;
@@ -20,6 +22,11 @@ mod upsample;
 use std::{error::Error as StdError, fmt};
 
 pub use buffered::BufferedDecoder;
+pub use encoder::lossless::{encode_lossless, LosslessSettings};
+pub use encoder::{
+    encode, encode_rgb, quality_scale, scale_quantization_table, ArithmeticConditioning,
+    EncodeOptions, JfifHeader, Marker, Progression, RestartInterval, Scan,
+};
 pub use pixels::{decode_raw, RawComponent, RawImage};
 pub use scanlines::{HorizontalCrop, ScanlineDecoder};
 pub use streaming::{ScanStatus, StreamingDecoder};

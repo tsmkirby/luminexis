@@ -812,3 +812,206 @@ See the accompanying LICENSE.md and README.ijg.
 ;    misrepresented as being the original software.
 ; 3. This notice may not be removed or altered from any source distribution.
 ```
+
+## jcarith.c
+
+```text
+/*
+ * jcarith.c
+ */
+```
+
+## jclossls.c
+
+```text
+/*
+ * jclossls.c
+ */
+```
+
+## jclhuff.c
+
+```text
+/*
+ * jclhuff.c
+ */
+```
+
+## jcparam.c
+
+```text
+/*
+ * jcparam.c
+ */
+```
+
+## jcphuff.c
+
+```text
+/*
+ * jcphuff.c
+ */
+```
+
+## jccolor.c
+
+```text
+/*
+ * jccolor.c
+ */
+```
+
+## jcsample.c
+
+```text
+/*
+ * jcsample.c
+ */
+```
+
+## jcdctmgr.c
+
+```text
+/*
+ * jcdctmgr.c
+ */
+```
+
+## jfdctint.c
+
+```text
+/*
+ * jfdctint.c
+ */
+```
+
+## jfdctfst.c
+
+```text
+/*
+ * jfdctfst.c
+ */
+```
+
+## jfdctflt.c
+
+```text
+/*
+ * jfdctflt.c
+ */
+```
+
+## jchuff.c
+
+```text
+/*
+ * jchuff.c
+ */
+```
+
+## jstdhuff.c
+
+```text
+/*
+ * jstdhuff.c
+ */
+```
+
+## jcmarker.c
+
+```text
+/*
+ * jcmarker.c
+ */
+```
+
+## jccoefct.c
+
+```text
+/*
+ * jccoefct.c
+ */
+```
+
+## jcprepct.c
+
+```text
+/*
+ * jcprepct.c
+ */
+```
+
+## jfdctint-sse2.asm
+
+```text
+;
+; Accurate Integer Forward DCT (64-bit SSE2)
+;
+; Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+; Copyright (C) 2009, 2016, 2020, 2024-2025, D. R. Commander.
+; Copyright (C) 2023, Aliaksiej Kandracienka.
+;
+; Based on the x86 SIMD extension for IJG JPEG library
+; Copyright (C) 1999-2006, MIYASAKA Masaru.
+; For conditions of distribution and use, see copyright notice in jsimdext.inc
+```
+
+## jfdctfst-sse2.asm
+
+```text
+;
+; Fast Integer Forward DCT (64-bit SSE2)
+;
+; Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+; Copyright (C) 2009, 2016, 2024-2025, D. R. Commander.
+; Copyright (C) 2023, Aliaksiej Kandracienka.
+;
+; Based on the x86 SIMD extension for IJG JPEG library
+; Copyright (C) 1999-2006, MIYASAKA Masaru.
+; For conditions of distribution and use, see copyright notice in jsimdext.inc
+```
+
+## jfdctflt-sse.asm
+
+```text
+;
+; Floating Point Forward DCT (64-bit SSE)
+;
+; Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+; Copyright (C) 2009, 2016, 2024-2025, D. R. Commander.
+; Copyright (C) 2023, Aliaksiej Kandracienka.
+;
+; Based on the x86 SIMD extension for IJG JPEG library
+; Copyright (C) 1999-2006, MIYASAKA Masaru.
+; For conditions of distribution and use, see copyright notice in jsimdext.inc
+```
+
+## jquantf-sse2.asm
+
+```text
+;
+; Floating Point Sample Conversion and Quantization (64-bit SSE & SSE2)
+;
+; Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+; Copyright (C) 2009, 2016, 2024-2025, D. R. Commander.
+; Copyright (C) 2018, Matthias Räncker.
+;
+; Based on the x86 SIMD extension for IJG JPEG library
+; Copyright (C) 1999-2006, MIYASAKA Masaru.
+; For conditions of distribution and use, see copyright notice in jsimdext.inc
+```
+
+## jquanti-sse2.asm
+
+```text
+;
+; Integer Sample Conversion and Quantization (64-bit SSE2)
+;
+; Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+; Copyright (C) 2009, 2016, 2024-2025, D. R. Commander.
+; Copyright (C) 2018, Matthias Räncker.
+;
+; Based on the x86 SIMD extension for IJG JPEG library
+; Copyright (C) 1999-2006, MIYASAKA Masaru.
+; For conditions of distribution and use, see copyright notice in jsimdext.inc
+```

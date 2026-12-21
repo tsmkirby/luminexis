@@ -260,6 +260,15 @@ fn unsupported() -> Error {
 }
 
 impl ColorSpace {
+    pub(crate) fn rgb_input_layout(self) -> Option<([usize; 4], usize)> {
+        let (layout, channels) = self.rgb_layout()?;
+        let mut order = [0; 4];
+        for (position, channel) in layout.into_iter().enumerate() {
+            order[channel] = position;
+        }
+        Some((order, channels))
+    }
+
     fn rgb_layout(self) -> Option<([usize; 4], usize)> {
         Some(match self {
             Self::Rgb | Self::ExtRgb => ([0, 1, 2, 3], 3),
