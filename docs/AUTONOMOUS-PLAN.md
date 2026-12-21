@@ -25,7 +25,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 | P4-88-speed | libjpeg | libjpeg-turbo speed parity (SIMD kernels); C-interface emulation not ported (owner decision) |
 | P4-90 | rsspeed | rawspeed speed pass (threads, SIMD), every family exact |
 | P4-91 | libraw | LibRaw full port, CR3 first |
-| P4-92 | rswire | rawspeed wired into the app, plus lossy DNG; bridge only as oracle |
+| P4-92 | rswire | **Done (decoder side).** Lossy DNG and the native RAW input path match darktable's loader exactly. Production wiring needs the native settings model and pipeline, so it continues in bridge-free WP1/WP3/WP5 |
 | P4-93 | demosaic | PPG, VNG4, AMaZE, LMMSE, passthrough and dual demosaic: exact, GPU, speed |
 | P4-94 | denoise | darktable profiled denoise: exact, GPU, speed |
 | P4-95 | sharpen | **Done (engine).** Lightroom-style sharpening: 24 MP blend 5.6 ms on GPU vs 57 ms darktable OpenCL |
@@ -33,7 +33,7 @@ needs a new owner decision is listed under **Waiting for the owner** and is not 
 
 ## Wave 2 (starts as wave 1 slots free; already decided)
 
-Running: **P4-96** masks engine part 1 (darktable blend.c and masks, exact) in worktree `masks`.
+Running: **P4-96** masks engine part 1 (worktree `masks`); **P5-28** overlap comparison reports (Luna, worktree `overlap`); **P7-01** bridge-free WP1 settings/history model (`bf1`); **P7-03** bridge-free WP3 camera data (`bf3`).
 
 1. **Masks engine:** port darktable's per-module blending (`develop/blend.c`), drawn masks (`develop/masks/*`) and
    parametric masks, exactly. Then build the layer model from docs/design/MASKS.md (option 3: area, AI and range
