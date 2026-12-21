@@ -18,15 +18,22 @@ struct Params {
     center_norm: f32,
     sharpness: f32,
     add_residual: u32,
-    padding: vec2<u32>,
+    chunks: u32,
+    pixel_count: u32,
 }
 
 struct Band {
-    adjustment: vec4<f32>,
+    adjustment: vec3<f32>,
+    inv_count: f32,
     variance: f32,
     inv_variance: f32,
     band: u32,
-    partials: u32,
+    slot: u32,
+}
+
+struct BandBatch {
+    entries: array<Band, 7>,
+    count: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -35,8 +42,8 @@ struct Band {
 @group(0) @binding(3) var<storage, read_write> detail: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> residual: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> offsets: array<vec2<i32>>;
-@group(0) @binding(6) var<uniform> band: Band;
-@group(0) @binding(7) var<storage, read_write> statistics: array<vec4<f32>>;
+@group(0) @binding(6) var<uniform> bands: BandBatch;
+@group(0) @binding(7) var<storage, read_write> statistics: array<vec4<u32>>;
 
 fn index(p: vec2<u32>) -> u32 {
     return p.y * params.extent.x + p.x;
@@ -46,12 +53,25 @@ fn inside(p: vec2<i32>) -> bool {
     return all(p >= vec2<i32>(0)) && all(p < vec2<i32>(params.extent));
 }
 
+// Refine the device reciprocal without contracting the CPU's other arithmetic.
+fn divide4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    let reciprocal = vec4<f32>(1.0) / b;
+    let estimate = a * reciprocal;
+    let refined = fma(fma(-estimate, b, a), reciprocal, estimate);
+    let normal = (abs(estimate) >= vec4<f32>(1.17549435e-38)) & (abs(estimate) <= vec4<f32>(3.402823466e38));
+    return select(a / b, refined, normal);
+}
+
 fn forward_vst(p: vec4<f32>) -> vec4<f32> {
     if params.kind == 0u {
         return 2.0 * sqrt(max(vec4<f32>(0.0), p / params.white_balance + params.forward_scale));
     }
     if params.kind == 1u {
         let base = max(vec4<f32>(0.0), p / params.white_balance + params.b);
+        if params.add_residual != 0u {
+            let corrected = max(vec4<f32>(0.0), divide4(p, params.white_balance) + params.b);
+            return divide4(2.0 * denoise_pow(corrected, params.exponent), params.forward_scale);
+        }
         return 2.0 * pow(base, params.exponent) / params.forward_scale;
     }
     let rgb = denoise_pow(max(vec4<f32>(0.0), p + params.b), params.exponent) * params.forward_scale;
@@ -83,7 +103,10 @@ fn inverse_vst(p: vec4<f32>) -> vec4<f32> {
     if params.kind == 2u {
         return denoise_pow(base, params.inverse_exponent) - params.b;
     }
-    let value = pow(base, params.inverse_exponent) - params.b;
+    var value = pow(base, params.inverse_exponent) - params.b;
+    if params.add_residual != 0u {
+        value = denoise_pow(base, params.inverse_exponent) - params.b;
+    }
     var result = params.white_balance * value;
     if params.white_balance.a == 0.0 && (bitcast<u32>(result.a) & 0x7fffffffu) > 0x7f800000u {
         result.a = bitcast<f32>(0xffc00000u);
@@ -187,89 +210,65 @@ fn nlm(@builtin(global_invocation_id) id: vec3<u32>,
     }
 }
 
+struct Tap {
+    value: vec4<f32>,
+    weight: f32,
+}
+
+fn wavelet_tap(center: vec3<f32>, offset: u32, coefficient: f32) -> Tap {
+    let neighbor = input[offset];
+    let distance = square_difference(center, neighbor.rgb) * bands.entries[0].inv_variance;
+    let exponent = max(0.0, distance * 0.02 - 9.0);
+    let bits = 1065353216.0 - exponent * 8388608.0;
+    let weight = coefficient * select(0.0, bitcast<f32>(u32(bits)), bits >= 8388608.0);
+    return Tap(weight * neighbor, weight);
+}
+
 @compute @workgroup_size(8, 8)
 fn decompose(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.extent) { return; }
     let i = index(id.xy);
     let center = input[i];
-    let stride = i32(1u << band.band);
+    let stride = i32(1u << bands.entries[0].band);
     let hi = vec2<i32>(params.extent) - vec2<i32>(1);
     let kernel = array<f32, 5>(1.0, 4.0, 6.0, 4.0, 1.0);
+    let x = i32(id.x);
+    let columns = vec4<u32>(clamp(x + stride * vec4<i32>(-2, -1, 1, 2),
+                                  vec4<i32>(0), vec4<i32>(hi.x)));
     var sum = vec4<f32>(0.0);
     var weights = 0.0;
     for (var y = 0; y < 5; y++) {
-        var row_weights = array<f32, 5>();
-        var row_values = array<vec4<f32>, 5>();
-        for (var x = 0; x < 5; x++) {
-            let coord = clamp(vec2<i32>(id.xy) + stride * vec2<i32>(x - 2, y - 2), vec2<i32>(0), hi);
-            let neighbor = input[index(vec2<u32>(coord))];
-            let distance = square_difference(center.rgb, neighbor.rgb) * band.inv_variance;
-            let exponent = max(0.0, distance * 0.02 - 9.0);
-            let bits = 1065353216.0 - exponent * 8388608.0;
-            let weight = select(0.0, bitcast<f32>(u32(bits)), bits >= 8388608.0);
-            let w = (kernel[x] * kernel[y] / 256.0) * weight;
-            row_weights[x] = w;
-            row_values[x] = w * neighbor;
-        }
-        weights += ((row_weights[0] + row_weights[1]) + row_weights[4]) + (row_weights[2] + row_weights[3]);
-        sum += (row_values[4] + (row_values[0] + row_values[1])) + (row_values[2] + row_values[3]);
+        let row = u32(clamp(i32(id.y) + stride * (y - 2), 0, hi.y)) * params.extent.x;
+        let k = kernel[y] * (1.0 / 256.0);
+        let a = wavelet_tap(center.rgb, row + columns.x, k);
+        let b = wavelet_tap(center.rgb, row + columns.y, 4.0 * k);
+        let c = wavelet_tap(center.rgb, row + id.x, 6.0 * k);
+        let d = wavelet_tap(center.rgb, row + columns.z, 4.0 * k);
+        let e = wavelet_tap(center.rgb, row + columns.w, k);
+        weights += ((a.weight + b.weight) + e.weight) + (c.weight + d.weight);
+        sum += (e.value + (a.value + b.value)) + (c.value + d.value);
     }
-    let coarse = sum / weights;
+    let coarse = divide4(sum, vec4<f32>(weights));
     output[i] = coarse;
-    detail[i] = center - coarse;
-}
-
-var<workgroup> sums: array<vec4<f32>, 128>;
-
-fn reduce_group(lane: u32, value: vec4<f32>) {
-    sums[lane] = value;
-    workgroupBarrier();
-    for (var stride = 64u; stride != 0u; stride /= 2u) {
-        if lane < stride {
-            sums[lane] += sums[lane + stride];
-        }
-        workgroupBarrier();
-    }
-}
-
-@compute @workgroup_size(128)
-fn partial_sums(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let count = params.extent.x * params.extent.y;
-    var sum = vec3<f32>(0.0);
-    for (var i = group.x * 128u + lane; i < count; i += band.partials * 128u) {
-        let value = detail[i].rgb;
-        sum += value * value;
-    }
-    reduce_group(lane, vec4<f32>(sum, 0.0));
-    if lane == 0u {
-        statistics[group.x] = sums[0];
-    }
-}
-
-@compute @workgroup_size(128)
-fn threshold(@builtin(local_invocation_index) lane: u32) {
-    var sum = vec4<f32>(0.0);
-    for (var i = lane; i < band.partials; i += 128u) {
-        sum += statistics[i];
-    }
-    reduce_group(lane, sum);
-    if lane == 0u {
-        let inv_count = 1.0 / (f32(params.extent.x * params.extent.y) - 1.0);
-        let deviation = sqrt(max(vec3<f32>(1e-6), sums[0].rgb * inv_count - band.variance));
-        statistics[band.partials] = vec4<f32>(band.adjustment.rgb * band.variance / deviation, 0.0);
-    }
+    detail[bands.entries[0].slot * params.pixel_count + i] = center - coarse;
 }
 
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.extent) { return; }
     let i = index(id.xy);
-    let d = detail[i];
-    let t = statistics[band.partials];
-    let amount = min(d + t, vec4<f32>(0.0)) + max(d - t, vec4<f32>(0.0));
-    if band.band == 0u {
-        output[i] = amount;
-    } else {
-        output[i] += amount;
+    var sum = vec4<f32>(0.0);
+    if bands.entries[0].band != 0u {
+        sum = output[i];
     }
+    let stat_stride = 7u * params.chunks + 3u;
+    for (var slot = 0u; slot < bands.count; slot++) {
+        let d = detail[slot * params.pixel_count + i];
+        let offset = slot * stat_stride + 7u * params.chunks;
+        let t = bitcast<vec4<f32>>(vec4<u32>(
+            statistics[offset].x, statistics[offset + 1u].x, statistics[offset + 2u].x, 0u));
+        let amount = min(d + t, vec4<f32>(0.0)) + max(d - t, vec4<f32>(0.0));
+        sum += amount;
+    }
+    output[i] = sum;
 }
