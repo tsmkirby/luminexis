@@ -1,3 +1,4 @@
+import { ImportState } from "import.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { ColorState } from "color-workspace.slint";
@@ -57,7 +58,6 @@ export global LibraryState {
     in-out property <int> colour-pending;
     in-out property <image> preview;
     in-out property <string> message;
-    in-out property <string> import-path;
     in-out property <bool> importing;
     in-out property <bool> expanded;
     in-out property <int> deck-count;
@@ -88,7 +88,6 @@ export global LibraryState {
     callback scrub(float);
     callback pan(float);
     callback import-folder(string);
-    callback browse-folder();
     callback cancel-import();
     callback open-photo();
     callback develop();
@@ -232,17 +231,7 @@ export component LibrarySpace inherits Rectangle {
             LibraryButton { label: "Save / Recent"; compact: true; selected: LibraryState.saved-open; activated => { LibraryState.saved-open = !LibraryState.saved-open; } }
             Text { text: LibraryState.shown-count; color: Tokens.text-dim; font-size: 11px; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
-            Rectangle {
-                width: root.width < 1600px ? 100px : 150px; height: 28px; background: Tokens.bg-input; border-radius: 4px;
-                TextInput {
-                    x: 8px; width: parent.width - 16px; text <=> LibraryState.import-path;
-                    accessible-label: "Folder path to import"; color: Tokens.text; single-line: true; vertical-alignment: center;
-                    accepted => { LibraryState.import-folder(self.text); }
-                }
-                if LibraryState.import-path == "": Text { x: 8px; text: "Folder path…"; color: Tokens.text-dim; vertical-alignment: center; }
-            }
-            LibraryButton { label: "Browse…"; enabled: !LibraryState.importing; activated => { LibraryState.browse-folder(); } }
-            LibraryButton { label: LibraryState.importing ? "Cancel" : "Import folder"; activated => { if LibraryState.importing { LibraryState.cancel-import(); } else { LibraryState.import-folder(LibraryState.import-path); } } }
+            LibraryButton { label: "Import…"; enabled: !LibraryState.importing; activated => { ImportState.open(); } }
         }
     }
     stage := Rectangle {

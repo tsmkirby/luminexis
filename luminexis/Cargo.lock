@@ -3101,6 +3101,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tiff",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -3163,6 +3164,7 @@ name = "lx-dtbridge"
 version = "0.1.0"
 dependencies = [
  "lx-core",
+ "tempfile",
  "tiff",
 ]
 

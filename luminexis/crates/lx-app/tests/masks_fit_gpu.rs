@@ -1,4 +1,4 @@
-use lx_app::{headless::GpuHeadless, worker::RenderPath};
+use lx_app::headless::GpuHeadless;
 use lx_library::hash_file;
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
     exposure(0.7, true);
     settle();
     assert_eq!(h.ctrl.state().mask_layers.len(), 2);
-    assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Gpu);
+    assert!(h.ctrl.last_frame_info().gpu);
     assert_eq!(h.ctrl.last_frame_info().mask_layers_rendered, 1);
 
     let mut sliders = Vec::new();
@@ -53,7 +53,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
         settle();
         sliders.push(start.elapsed());
         let frame = h.ctrl.last_frame_info();
-        assert_eq!(frame.path, RenderPath::Gpu);
+        assert!(frame.gpu);
         assert_eq!(frame.readback_bytes, 0);
         assert_eq!(frame.mask_upload_bytes, 0);
         assert_eq!(frame.mask_layers_rendered, 1);
@@ -69,7 +69,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
         settle();
         brushes.push(start.elapsed());
         let frame = h.ctrl.last_frame_info();
-        assert_eq!(frame.path, RenderPath::Gpu);
+        assert!(frame.gpu);
         assert_eq!(frame.readback_bytes, 0);
         assert_eq!(frame.mask_upload_bytes, 0);
         assert_eq!(frame.mask_layers_rendered, 1);

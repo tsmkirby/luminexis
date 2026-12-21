@@ -26,7 +26,8 @@ Dehaze and defringe have headless comparison renders from the D750 metallic-comp
   as in Lightroom's Basic panel.
 - **Crop and perspective: the blended design** (2026-12-21): darktable's geometry engine with GreyCard's normalised
   model and direct handles.
-- Chromatic aberration: comparison done (P5-36), recommends darktable `cacorrect` + optional `cacorrectrgb`; under owner review. **Heal and clone: GreyCard** plus AI Remove and AI Heal; no AI clone (2026-12-21).
+- **Chromatic aberration: darktable** (2026-12-21, as recommended): raw `cacorrect` for Bayer, plus `cacorrectrgb` as a
+  separately enabled post-demosaic option; GreyCard defringe stays a separate downstream control. **Heal and clone: GreyCard** plus AI Remove and AI Heal; no AI clone (2026-12-21).
 - **Post-crop vignette, grain and glow: GreyCard** (2026-12-21, as recommended).
 
 ## Decision boundary

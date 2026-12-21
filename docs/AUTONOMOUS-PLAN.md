@@ -151,3 +151,21 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
 - **Full lcms2 port:** only after the app is complete (owner decision).
+
+## Job queue (2026-12-21, at most 2 agent jobs at once, owner rule)
+
+Stopped mid-run to cut machine load. Each worktree keeps its work so far, and each job resumes with a "continue" prompt,
+in this order:
+1. P7-05 part 11: read-only safety (running).
+2. P6-23: crop and geometry (test-build blocker).
+3. P6-18: Import window.
+4. P6-26: mask groups, thumbnails, Shift+W/Esc.
+5. P6-19: edit copy/paste/sync, plus the Navigator toggle.
+6. P6-24: heal, clone and AI Remove/Heal.
+7. P6-25: the Effects panel.
+8. P5-34: Presence.
+9. P4-97 part 3: exiv2 makernotes.
+10. P5-31 part 5: AI masks on the GPU.
+
+Inserted after 7 (Effects): **P5-37 chromatic aberration**, exact ports of darktable `cacorrect` and `cacorrectrgb`,
+with GPU twins and a Lightroom-style "Remove chromatic aberration" checkbox in Optics (owner decision).

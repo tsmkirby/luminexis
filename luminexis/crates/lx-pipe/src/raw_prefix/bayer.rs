@@ -87,6 +87,21 @@ pub(super) fn camera_rgb_roi(
     observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
 ) -> Result<CameraRgb, String> {
     if input.channels == 4 && input.filters == 0 {
+        if source.metadata.ldr && !source.metadata.raw_prepare {
+            if roi_out.scale == 1.0 && roi_out.x == 0 && roi_out.y == 0
+                && roi_out.width == i64::from(input.width) && roi_out.height == i64::from(input.height)
+            {
+                return Ok(CameraRgb { roi: roi_out, pixels: input.pixels });
+            }
+            let ri = lx_op_finalscale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
+            let ro = lx_op_finalscale::Roi::new(
+                roi_out.x as i32, roi_out.y as i32, roi_out.width as i32, roi_out.height as i32, roi_out.scale,
+            );
+            let mut pixels = vec![0.0; roi_out.samples() * 4];
+            lx_op_finalscale::process(Interpolator::Lanczos3, lx_op_finalscale::Sampling::Plain,
+                &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
+            return Ok(CameraRgb { roi: roi_out, pixels });
+        }
         return linear_camera_rgb(source, history, input, roi_out, observe_highlights);
     }
     if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
