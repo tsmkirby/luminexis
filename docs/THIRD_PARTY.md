@@ -30,10 +30,28 @@ and RAW noise routines under GPL-3.0-or-later. Source paths are listed in
 (MIT OR Apache-2.0) use `load-dynamic` and API 27. The dependency does
 not link or download an ONNX Runtime library at build time.
 
-GreyCard's Windows x64 runtime is ONNX Runtime 1.28.0 (MIT), built from the
-pyke archive with the Dawn WebGPU provider. Optional CUDA is tried first
-when enabled. The Windows default tries WebGPU and then CPU. The Microsoft
-1.28.0 CPU-only packages (MIT plus accompanying third-party notices) provide
+GreyCard's Windows x64 WebGPU runtime uses the Pyke ONNX Runtime 1.28.0
+archive pinned by `ort-sys` 2.0.0-rc.13. Its Windows runtime files carry
+the following licences.
+
+- `onnxruntime.dll` is built from the archive's static library. ONNX
+  Runtime is MIT and includes Microsoft's third-party notices.
+  [ONNX Runtime licence](https://github.com/microsoft/onnxruntime/blob/v1.28.0/LICENSE)
+  and [third-party notices](https://github.com/microsoft/onnxruntime/blob/v1.28.0/ThirdPartyNotices.txt).
+- `webgpu_dawn.dll` is Dawn and Tint, copyright The Dawn & Tint Authors,
+  under BSD-3-Clause, with separate notices for bundled dependencies.
+  [Dawn licence](https://dawn.googlesource.com/dawn/+/refs/heads/main/LICENSE).
+- `dxcompiler.dll` is Microsoft's DirectX Shader Compiler, under the
+  University of Illinois/NCSA Open Source License with LLVM and other
+  third-party notices. `dxil.dll` is Microsoft's DXIL validator and
+  carries the Microsoft Software License Terms supplied with the DXC
+  binary release. Dawn loads these DLLs for Direct3D 12 shader compilation
+  and validation. [DXC licence](https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT)
+  and [DXC binary releases](https://github.com/microsoft/DirectXShaderCompiler/releases).
+
+Optional CUDA is tried first when enabled. The Windows default tries
+WebGPU and then CPU. The Microsoft 1.28.0 CPU-only packages (MIT plus
+accompanying third-party notices) provide
 the fallback for Windows x64 processors missing the required instructions
 and Windows ARM64. A runtime supplied explicitly via `LUMINEXIS_ORT_DYLIB`
 uses its own licences and provider availability. ONNX Runtime telemetry
