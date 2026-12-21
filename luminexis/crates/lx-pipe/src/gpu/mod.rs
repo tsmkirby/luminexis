@@ -16,6 +16,7 @@
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
 
+mod denoiseprofile_wavelet;
 mod native_lut;
 mod device;
 
@@ -28,6 +29,7 @@ mod pipe;
 mod plan;
 mod pool;
 
+pub use denoiseprofile_wavelet::DenoiseWaveletKernels;
 pub use device::Core;
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
 pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};

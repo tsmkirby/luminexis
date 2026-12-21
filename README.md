@@ -147,9 +147,10 @@ LUMINEXIS is in **early development**. There are no packaged builds yet.
 - **The Library:** the catalogue engine and its first interface.
 
 **In progress:**
+- **Profiled denoise:** camera and ISO noise profiles, non-local means, and RGB and luma/chroma wavelets. CPU and GPU parity are still in progress.
 
 **Next:**
-- **More modules:** denoise and detail.
+- **More detail controls.**
 - **Masks:** local adjustments with masks.
 - **AI denoise.**
 
