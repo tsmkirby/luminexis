@@ -45,11 +45,18 @@ pub struct TiffTag<'a> {
     pub kind: u16,
     pub count: usize,
     pub bytes: &'a [u8],
+    pub(crate) offset: Option<usize>,
     order: Order,
     unit: usize,
 }
 
 impl<'a> TiffTag<'a> {
+    pub(crate) fn unsigned(self, index: usize) -> Option<usize> {
+        self.unsigned_short(index)
+            .map(usize::from)
+            .or_else(|| self.unsigned_long(index).map(|value| value as usize))
+    }
+
     pub(crate) fn word(self, index: usize) -> Option<u16> {
         let start = index.checked_mul(2)?;
         Some(
@@ -134,7 +141,11 @@ impl<'a> TiffDirectory<'a> {
         Ok((order, order.u32(&header[4..]) as usize))
     }
 
-    fn at(data: &'a [u8], order: Order, offset: usize) -> Result<(Self, &'a [u8]), Error> {
+    pub(crate) fn at(
+        data: &'a [u8],
+        order: Order,
+        offset: usize,
+    ) -> Result<(Self, &'a [u8]), Error> {
         let (count, tail) = data
             .get(offset..)
             .and_then(|bytes| bytes.split_first_chunk::<2>())
@@ -166,20 +177,21 @@ impl<'a> TiffDirectory<'a> {
             let count = self.order.u32(&entry[4..]) as usize;
             let unit = UNIT_BYTES.get(usize::from(kind)).copied().unwrap_or(1);
             let size = count.checked_mul(unit).ok_or(InvalidAtom)?;
-            let bytes = if size <= 4 {
-                &entry[8..8 + size]
-            } else {
-                let offset = self.order.u32(&entry[8..]) as usize;
-                self.data
+            let offset = (size > 4).then(|| self.order.u32(&entry[8..]) as usize);
+            let bytes = match offset {
+                None => &entry[8..8 + size],
+                Some(offset) => self
+                    .data
                     .get(offset..)
                     .and_then(|tail| tail.get(..size))
-                    .ok_or(InvalidAtom)?
+                    .ok_or(InvalidAtom)?,
             };
             Ok(TiffTag {
                 id,
                 kind,
                 count,
                 bytes,
+                offset,
                 unit,
                 order: self.order,
             })

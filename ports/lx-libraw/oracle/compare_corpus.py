@@ -119,9 +119,9 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor") and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "sensor") and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
-        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor") else ("open", "unpack", "raw2image")
+        names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "sensor") else ("open", "unpack", "raw2image")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
 
@@ -211,6 +211,13 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             status = {"dng-sensor": projection}
             if not projection.startswith(("DNG packed ", "DNG lossless-jpeg ")):
                 differences.append("unexpected DNG projection")
+        elif args.mode == "sensor":
+            with reference_path.open("rb") as archive:
+                projection = archive.readline().decode("ascii").strip()
+                pixel_record = archive.readline().decode("ascii").strip()
+            status = {"sensor": projection, "pixels": pixel_record}
+            if not projection.startswith("Sensor ") or not pixel_record.startswith("pixels."):
+                differences.append("unexpected sensor projection")
         else:
             with (folder / "raw-1.lxlibraw").open("rb") as archive:
                 if archive.readline() != b"CR3 previews 1\n":
@@ -235,9 +242,10 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor"))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "sensor"))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
+    parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
     parser.add_argument("--native", type=Path, help="native dumper with the same command-line protocol")
     parser.add_argument("--oracle-only", action="store_true", help="compare the selected oracle runs without a native dumper")
     parser.add_argument("--x3f-oracle", action="store_true",
@@ -266,6 +274,11 @@ def main():
     if args.expect_shot_rejections < 0 or (args.expect_shot_rejections and args.mode not in ("crx-mosaic", "cr3-import")):
         parser.error("--expect-shot-rejections requires a CR3 pixel mode and a nonnegative count")
     cases = list(manifest_cases(args.corpus, args.families))
+    if args.extension:
+        if not args.extension.startswith(".") or not args.extension[1:].isascii() or not args.extension[1:].isalnum():
+            parser.error("--extension must be a dot followed by ASCII letters or digits")
+        args.extension = args.extension.lower()
+        cases = [case for case in cases if case[1].suffix.lower() == args.extension]
     if not cases:
         parser.error("no manifest inputs")
     dumpers = [("raw", WORK / "raw-dump.exe"), ("raw_r", WORK / "raw_r-dump.exe")]
@@ -283,6 +296,8 @@ def main():
     if args.raw2image_probe:
         scope += "-raw2image"
     corpus_suffix = "" if args.corpus.resolve() == CORPUS.resolve() else f"-{args.corpus.resolve().name}"
+    if args.extension:
+        corpus_suffix += f"-{args.extension[1:]}"
     work = WORK / f"{args.mode}-{scope}-shot{args.shot_select}{corpus_suffix}"
     work.mkdir(parents=True, exist_ok=True)
     results = []
