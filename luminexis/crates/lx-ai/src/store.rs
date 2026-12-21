@@ -1831,7 +1831,7 @@ mod tests {
         let none = Store::user_in(None).unwrap();
         assert_eq!(none.root(), default.root());
         assert!(!none.chosen());
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/chosen-store");
+        let dir = crate::testing::target_dir().join("tmp/chosen-store");
         let chosen = Store::user_in(Some(dir.clone())).unwrap();
         assert_eq!(chosen.root(), dir);
         assert!(chosen.chosen());
@@ -1852,7 +1852,7 @@ mod tests {
     #[test]
     fn a_tests_choice_is_not_seen_by_another() {
         let default = Store::default_user().unwrap();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/chosen-alone");
+        let dir = crate::testing::target_dir().join("tmp/chosen-alone");
         let held = HeldRoot::new(default.root());
         let choice = choose_user_folder_for_test(Some(dir.clone()));
         assert_eq!(Store::user().unwrap().root(), dir);
@@ -1881,8 +1881,8 @@ mod tests {
     /// in its place.
     #[test]
     fn a_chosen_folder_not_there_is_never_made_nor_the_cache_used() {
-        let scratch = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../target/tmp/unplugged-{}", std::process::id()));
+        let scratch = crate::testing::target_dir()
+            .join(format!("tmp/unplugged-{}", std::process::id()));
         crate::testing::remove_dir_retry(&scratch);
         let gone = scratch.join("drive/models");
         let store = Store::user_in(Some(gone.clone())).unwrap();
@@ -1917,8 +1917,8 @@ mod tests {
     /// that is not found.
     #[test]
     fn an_empty_unmarked_folder_is_not_taken_for_the_one_chosen() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/tmp/mount-point-{}",
+        let dir = crate::testing::target_dir().join(format!(
+            "tmp/mount-point-{}",
             std::process::id()
         ));
         crate::testing::remove_dir_retry(&dir);

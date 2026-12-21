@@ -4,7 +4,7 @@ use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::time::Duration;
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match run(&args) {
         Ok(()) => 0,
@@ -13,7 +13,7 @@ fn main() {
             1
         }
     };
-    std::process::exit(code);
+    lx_ai::runtime::leave(code)
 }
 
 fn run(args: &[String]) -> Result<(), String> {

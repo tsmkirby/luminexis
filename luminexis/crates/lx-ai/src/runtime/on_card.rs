@@ -1082,8 +1082,8 @@ mod tests {
     /// one it was opened on. A test's own store stays its own.
     #[test]
     fn an_entry_follows_the_folder_chosen_since() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/tmp/on-card-follows-{}",
+        let dir = crate::testing::target_dir().join(format!(
+            "tmp/on-card-follows-{}",
             std::process::id()
         ));
         crate::testing::remove_dir_retry(&dir);
