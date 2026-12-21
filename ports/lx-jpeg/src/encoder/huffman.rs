@@ -207,10 +207,12 @@ impl<'a> Bits<'a> {
     #[inline]
     fn emit_word(&mut self, word: u64, length: usize) {
         let bytes = word.to_be_bytes();
+        #[cfg(target_arch = "x86_64")]
+        let has_ff = sse2::has_ff(word);
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_ff = bytes.contains(&0xff);
         let bytes = &bytes[..length];
-        // Find 0xff in any lane, including when a full reservoir is emitted.
-        let inverted = !word;
-        if (inverted.wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080) != 0 {
+        if has_ff {
             for &byte in bytes {
                 self.output.push(byte);
                 if byte == 0xff {

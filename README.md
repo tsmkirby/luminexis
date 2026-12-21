@@ -78,7 +78,8 @@ It maps them onto darktable's modules underneath. You never need to know that "S
 Export JPEG, TIFF (8-bit, 16-bit, 32-bit float) or PNG with any colour profile, size, output sharpening, metadata and
 privacy options, file-name templates and presets, from a background queue that renders your saved edits. Exports
 match darktable's own exports pixel for pixel on nearly every test photo; JPEG image data is byte-identical to
-darktable's, written by our own port of the same JPEG library.
+darktable's, written by our Rust port of libjpeg-turbo. On x86-64, the codec selects SSE2 or AVX2 routines
+for supported operations based on the CPU.
 
 ### Colour intelligence
 LUMINEXIS includes **ChromaScope**, a colour-analysis engine ported to Rust. It measures the photo's colour make-up and

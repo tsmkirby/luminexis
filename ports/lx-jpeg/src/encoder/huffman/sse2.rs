@@ -4,6 +4,15 @@ use std::arch::x86_64::*;
 use crate::Block;
 
 #[inline]
+pub(super) fn has_ff(word: u64) -> bool {
+    // SSE2 is baseline on x86-64. The upper eight lanes are zero.
+    unsafe {
+        let bytes = _mm_cvtsi64_si128(word as i64);
+        _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(-1))) != 0
+    }
+}
+
+#[inline]
 pub(super) fn prepare_ac(block: &Block) -> ([i16; 64], u64) {
     // SSE2 is baseline on x86-64. Every load stays within the 8-by-8 block.
     unsafe {

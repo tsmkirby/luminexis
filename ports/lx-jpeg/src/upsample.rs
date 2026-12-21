@@ -25,6 +25,11 @@ impl Plane {
             if self.horizontal == 1 {
                 return &near[..scratch.len()];
             }
+            #[cfg(target_arch = "x86_64")]
+            if self.horizontal == 2 {
+                x86_64::box_2x(near, scratch);
+                return scratch;
+            }
             for (out, &sample) in scratch.chunks_mut(self.horizontal).zip(near) {
                 out.fill(sample);
             }
