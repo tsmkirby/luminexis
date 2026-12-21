@@ -1,4 +1,4 @@
-"""Build the RAW capture driver against the shipped darktable DLL."""
+"""Build the blend and mask capture drivers against the shipped darktable DLL."""
 import json
 import os
 from pathlib import Path
@@ -17,8 +17,10 @@ entry = next(row for row in commands if row["file"].replace("\\", "/").endswith(
 flags = entry["command"].split(" -o ", 1)[0].split()
 compiler_bin = Path(flags[0]).parent
 env["PATH"] = str(compiler_bin) + os.pathsep + env["PATH"]
-subprocess.run([
-    *flags, "-fno-fast-math", str(Path(__file__).with_name("raw.c")),
-    str(dt / "install/bin/libdarktable.dll"), "-lintl",
-    "-o", str(out / "capture-raw.exe"),
-], check=True, env=env, timeout=600)
+# The optional names select drivers. Preserve the RAW-only default.
+for driver in sys.argv[3:] or ["raw"]:
+    subprocess.run([
+        *flags, "-fno-fast-math", str(Path(__file__).with_name(driver + ".c")),
+        str(dt / "install/bin/libdarktable.dll"), "-lintl",
+        "-o", str(out / ("capture-" + driver + ".exe")),
+    ], check=True, env=env, timeout=600)

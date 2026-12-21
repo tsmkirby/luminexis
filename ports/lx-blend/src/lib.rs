@@ -3,12 +3,28 @@
 //! The pipeline supplies module outputs and registered mask planes. Multiple
 //! module instances in a layer can borrow the same plane for their blend.
 
+pub mod channel_display;
+pub mod display;
+pub mod lab;
+pub mod ranges;
 pub mod raw;
+pub mod scene;
+
+mod color;
+mod rsqrt_table;
 
 // The same Intel reciprocal table used to reproduce the shipped RCD object.
 #[allow(dead_code)]
 #[path = "../../lx-op-demosaic-rcd/src/rcp_table.rs"]
 mod reciprocal;
+
+/// Color spaces supported by the four-channel blend operators.
+#[derive(Clone, Copy, Debug)]
+pub enum ColorSpace {
+    SceneRgb,
+    DisplayRgb,
+    Lab,
+}
 
 /// Pixel region in a pipeline stage's coordinate system.
 #[derive(Clone, Copy, Debug, PartialEq)]

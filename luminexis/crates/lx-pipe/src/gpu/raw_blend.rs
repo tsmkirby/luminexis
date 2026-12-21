@@ -33,6 +33,8 @@ pub struct RawBlendKernels {
     prepare_mask: wgpu::ComputePipeline,
     blend: wgpu::ComputePipeline,
     blend_raw4: wgpu::ComputePipeline,
+    normal_with_mask: wgpu::ComputePipeline,
+    normal_with_mask_aligned: wgpu::ComputePipeline,
 }
 
 impl RawBlendKernels {
@@ -55,6 +57,8 @@ impl RawBlendKernels {
             prepare_mask: pipeline("prepare_mask"),
             blend: pipeline("blend"),
             blend_raw4: pipeline("blend_raw4"),
+            normal_with_mask: pipeline("normal_with_mask"),
+            normal_with_mask_aligned: pipeline("normal_with_mask_aligned"),
         }
     }
 
@@ -82,6 +86,56 @@ impl RawBlendKernels {
             1,
             [(3, form), (4, weights)],
         );
+    }
+
+    /// Prepare a reusable binding for a fused single-channel RAW normal blend.
+    /// Opacity is normalized. The prepared weight stays in the shader and the
+    /// form buffer can be used by other consumers.
+    pub fn bind_normal_with_mask(
+        &self,
+        device: &wgpu::Device,
+        region: RawBlendRegion,
+        opacity: f32,
+        invert: bool,
+        reverse: bool,
+        input: &wgpu::Buffer,
+        processed: &wgpu::Buffer,
+        form: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+    ) -> impl Fn(&mut wgpu::CommandEncoder) + use<'_> {
+        let params = Params {
+            extent: region.extent,
+            input_offset: region.input_offset,
+            input_width: region.input_width,
+            opacity,
+            invert: u32::from(invert),
+            mode: u32::from(reverse),
+        };
+        let aligned = (params.extent[0] | params.input_width | params.input_offset[0]) % 4 == 0;
+        let (pipeline, pixels_per_group) = if aligned {
+            (&self.normal_with_mask_aligned, 512)
+        } else {
+            (&self.normal_with_mask, 128)
+        };
+        let bindings = bind(
+            device,
+            pipeline,
+            params,
+            [(1, input), (2, processed), (3, form), (4, output)],
+        );
+        move |encoder| {
+            if params.extent.contains(&0) {
+                return;
+            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(
+                params.extent[0].div_ceil(pixels_per_group),
+                params.extent[1],
+                1,
+            );
+        }
     }
 
     /// Blend registered input, processed samples and weights into a distinct output.
@@ -131,6 +185,26 @@ fn dispatch<const N: usize>(
     if params.extent.contains(&0) {
         return;
     }
+    let bindings = bind(device, pipeline, params, buffers);
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bindings, &[]);
+    let samples_per_row = params.extent[0]
+        .checked_mul(lanes)
+        .expect("RAW row size overflow");
+    pass.dispatch_workgroups(
+        samples_per_row.div_ceil(32),
+        params.extent[1].div_ceil(4),
+        1,
+    );
+}
+
+fn bind<const N: usize>(
+    device: &wgpu::Device,
+    pipeline: &wgpu::ComputePipeline,
+    params: Params,
+    buffers: [(u32, &wgpu::Buffer); N],
+) -> wgpu::BindGroup {
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("RAW blend parameters"),
         contents: bytemuck::bytes_of(&params),
@@ -145,20 +219,9 @@ fn dispatch<const N: usize>(
         binding,
         resource: buffer.as_entire_binding(),
     }));
-    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("RAW blend buffers"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
-    });
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bindings, &[]);
-    let samples_per_row = params.extent[0]
-        .checked_mul(lanes)
-        .expect("RAW row size overflow");
-    pass.dispatch_workgroups(
-        samples_per_row.div_ceil(32),
-        params.extent[1].div_ceil(4),
-        1,
-    );
+    })
 }

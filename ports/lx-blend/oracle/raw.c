@@ -70,7 +70,8 @@ static void write_opencl_input(FILE *file, const float *a, const float *b, const
 
 static int capture_opencl(int argc, char **argv)
 {
-  const int bench = argc == 7 && !strcmp(argv[6], "bench");
+  const int batch = argc == 7 && !strcmp(argv[6], "bench-batch");
+  const int bench = batch || (argc == 7 && !strcmp(argv[6], "bench"));
   const int lanes = argc == 7 && !strcmp(argv[6], "raw4") ? 4 : 1;
   const int bpp = sizeof(float) * lanes;
   char *dt_args[] = { argv[0], "--datadir", argv[3], "--configdir", argv[4],
@@ -80,7 +81,8 @@ static int capture_opencl(int argc, char **argv)
   if(dev < 0) return 5;
   dt_opencl_check_tuning(dev);
   const dt_blendop_cl_global_t *kernels = darktable.opencl->blendop;
-  const int width = bench ? 2048 : 67, height = bench ? 1536 : 39;
+  const int aligned = argc == 7 && !strcmp(argv[6], "raw1-aligned");
+  const int width = bench ? 2048 : aligned ? 68 : 67, height = bench ? 1536 : 39;
   const int iw = width + 8, ih = height + 4, offsets[] = {4, 2};
   const size_t count = (size_t)width * height, input_count = (size_t)iw * ih;
   float *a = dt_alloc_align_float(input_count * lanes);
@@ -110,17 +112,20 @@ static int capture_opencl(int argc, char **argv)
     for(int i = -5; i < 21; ++i)
     {
       const double start = dt_get_wtime();
-      check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_mask_RAW, width, height,
-        CLARG(src), CLARG(processed), CLARG(drawn), CLARG(weights), CLARG(width), CLARG(height),
-        CLARG(opacity), CLARG(zero), CLARG(unused), CLARG(mode_mask), CLARG(invert), CLARG(offsets),
-        CLARG(unused), CLARG(drawn), CLARG(zero)));
-      check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_RAW, width, height,
-        CLARG(src), CLARG(processed), CLARG(weights), CLARG(output), CLARG(width), CLARG(height),
-        CLARG(mode_normal), CLARG(blend_param), CLARG(offsets), CLARG(zero)));
+      for(int dispatch = 0; dispatch < (batch ? 8 : 1); ++dispatch)
+      {
+        check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_mask_RAW, width, height,
+          CLARG(src), CLARG(processed), CLARG(drawn), CLARG(weights), CLARG(width), CLARG(height),
+          CLARG(opacity), CLARG(zero), CLARG(unused), CLARG(mode_mask), CLARG(invert), CLARG(offsets),
+          CLARG(unused), CLARG(drawn), CLARG(zero)));
+        check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_RAW, width, height,
+          CLARG(src), CLARG(processed), CLARG(weights), CLARG(output), CLARG(width), CLARG(height),
+          CLARG(mode_normal), CLARG(blend_param), CLARG(offsets), CLARG(zero)));
+      }
       if(!dt_opencl_finish(dev)) return 5;
-      if(i >= 0) samples[i] = (dt_get_wtime() - start) * 1000.0;
+      if(i >= 0) samples[i] = (dt_get_wtime() - start) * 1000.0 / (batch ? 8 : 1);
     }
-    report_speed(samples, width, height, "OpenCL resident submit-to-finish");
+    report_speed(samples, width, height, batch ? "OpenCL resident batch per blend" : "OpenCL resident submit-to-finish");
     FILE *file = fopen(argv[2], "wb");
     if(!file) return 2;
     write_opencl_input(file, a, b, form, width, height, iw, ih, offsets, lanes);
@@ -176,6 +181,23 @@ static int capture_opencl(int argc, char **argv)
           CLARG(flags), CLARG(blend_param), CLARG(offsets), CLARG(zero)));
         check_cl(dt_opencl_copy_image_to_host(dev, result, output, width, height, bpp));
         write_bytes(file, result, count * bpp);
+      }
+    if(lanes == 1)
+      for(int invert = 0; invert < 2; ++invert)
+      {
+        check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_mask_RAW, width, height,
+          CLARG(src), CLARG(processed), CLARG(drawn), CLARG(weights), CLARG(width), CLARG(height),
+          CLARG(opacity), CLARG(zero), CLARG(unused), CLARG(mode_mask), CLARG(invert), CLARG(offsets),
+          CLARG(unused), CLARG(drawn), CLARG(zero)));
+        for(unsigned reverse = 0; reverse < 2; ++reverse)
+        {
+          const unsigned flags = mode_normal | (reverse ? DEVELOP_BLEND_REVERSE : 0);
+          check_cl(dt_opencl_enqueue_kernel_2d_args(dev, kernels->kernel_blendop_RAW, width, height,
+            CLARG(src), CLARG(processed), CLARG(weights), CLARG(output), CLARG(width), CLARG(height),
+            CLARG(flags), CLARG(blend_param), CLARG(offsets), CLARG(zero)));
+          check_cl(dt_opencl_copy_image_to_host(dev, result, output, width, height, 4));
+          write_bytes(file, result, count * sizeof(float));
+        }
       }
     if(fclose(file)) return 2;
   }
