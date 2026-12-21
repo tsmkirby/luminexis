@@ -386,7 +386,7 @@ impl GpuPipe {
         }
     }
 
-    fn kind_pipeline(&self, kind: u8) -> &wgpu::ComputePipeline {
+    fn kind_pipeline(&self, kind: u8) -> &super::super::LazyPipeline {
         let ce = &self.twins.ce;
         match kind {
             K_FRONT => &ce.front.pipeline,
@@ -469,6 +469,31 @@ impl GpuPipe {
         ]);
         jobs.push(Job { kind: K_FINISH, group: finish, nx, ny });
         let _ = (gi, di);
+        if self.core.info.backend == wgpu::Backend::Vulkan {
+            self.prepare_colorequal_pipelines(jobs);
+        }
+    }
+
+    fn prepare_colorequal_pipelines(&self, jobs: &[Job]) {
+        let kinds = jobs.iter().fold(0u32, |mask, job| mask | (1 << job.kind));
+        let pending: Vec<_> = (K_FRONT..=K_GHOLD)
+            .filter(|kind| kinds & (1 << kind) != 0)
+            .map(|kind| self.kind_pipeline(kind))
+            .filter(|pipeline| pipeline.pipeline.get().is_none())
+            .collect();
+        if pending.len() > 1 {
+            // The first edit uses several independent Vulkan pipelines. Build
+            // them in parallel without adding work to the adapter's cold startup.
+            std::thread::scope(|scope| {
+                for chunk in pending.chunks(pending.len().div_ceil(4)) {
+                    scope.spawn(move || {
+                        for &pipeline in chunk {
+                            let _ = std::ops::Deref::deref(pipeline);
+                        }
+                    });
+                }
+            });
+        }
     }
 
     fn blur(&self, jobs: &mut Vec<Job>, buf: &wgpu::Buffer, mask: u32, coef: u32, w: u32, h: u32, stride: u32, gi: &mut usize) {
