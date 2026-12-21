@@ -187,6 +187,33 @@ pub struct PrefixDecoder {
     lut: Option<Box<[i32; LUT_SIZE]>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HuffmanLut<'a> {
+    decoder: &'a PrefixDecoder,
+    entries: &'a [i32; LUT_SIZE],
+}
+
+impl HuffmanLut<'_> {
+    #[inline(always)]
+    pub(crate) fn decode<const JPEG: bool>(self, pump: &mut BitPump<'_>) -> Result<i32> {
+        pump.fill_huffman::<JPEG>()?;
+        let index = pump.peek_filled_msb(LUT_BITS) as usize;
+        debug_assert!(index < self.entries.len());
+        // The top eleven bits are always in the fixed 2048-entry table.
+        #[allow(unsafe_code)]
+        let entry = unsafe { *self.entries.get_unchecked(index) };
+        pump.skip_filled_msb(entry as u8);
+        let value = entry >> LUT_VALUE_SHIFT;
+        if entry & LUT_RESOLVED != 0 {
+            Ok(value)
+        } else if entry != 0 {
+            Ok(pump.get_filled_difference(value as u8))
+        } else {
+            self.decoder.decode_fallback(pump, LUT_BITS)
+        }
+    }
+}
+
 impl PrefixDecoder {
     pub fn new(
         code: PrefixCode,
@@ -257,6 +284,16 @@ impl PrefixDecoder {
         Self::new(code, mode, Backend::Lookup, true)
     }
 
+    pub(crate) fn huffman_lut(&self) -> HuffmanLut<'_> {
+        HuffmanLut {
+            decoder: self,
+            entries: self
+                .lut
+                .as_deref()
+                .expect("Huffman decoder with lookup table"),
+        }
+    }
+
     fn build_lut<const WIDTH: u8, const SIZE: usize>(
         code: &PrefixCode,
         mode: DecodeMode,
@@ -304,11 +341,6 @@ impl PrefixDecoder {
         }
         pump.fill_32()?;
         self.decode_fallback(pump, 0)
-    }
-
-    pub(crate) fn difference_lut<const WIDTH: u8, const SIZE: usize>(&self) -> Box<[i32; SIZE]> {
-        debug_assert!(matches!(self.mode, DecodeMode::Difference { .. }));
-        Self::build_lut::<WIDTH, SIZE>(&self.code, self.mode)
     }
 
     #[inline(always)]

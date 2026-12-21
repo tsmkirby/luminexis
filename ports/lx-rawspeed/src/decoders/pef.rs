@@ -89,7 +89,6 @@ impl RawDecoder for PefDecoder<'_> {
             return Err(decoder_error("Unknown Huffman table type."));
         }
         let codec = PentaxDecompressor::new(image, table.map(|entry| entry.data()))?;
-        image.create_data()?;
         codec.decompress(image, data.bytes())
     }
 

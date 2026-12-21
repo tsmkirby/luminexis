@@ -163,6 +163,34 @@ impl<'a> BitPump<'a> {
         self.refill()
     }
 
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn fill_huffman<const JPEG: bool>(&mut self) -> Result<()> {
+        debug_assert_eq!(
+            self.order,
+            if JPEG { BitOrder::Jpeg } else { BitOrder::Msb }
+        );
+        if self.cache.fill < 32 {
+            let lookahead = if JPEG { 8 } else { 4 };
+            // A pump can advance only a few bytes beyond its input, and a
+            // slice's length is at most isize::MAX.
+            if self.position + lookahead > self.input.len() {
+                return self.refill_tail();
+            }
+            // The end check covers the four-byte word and the eight-byte JPEG
+            // escape window before either load.
+            let start = unsafe { self.input.as_ptr().add(self.position) };
+            let word = unsafe { start.cast::<u32>().read_unaligned() }.to_be();
+            if JPEG && jpeg_has_escape(word) {
+                self.fill_jpeg_escaped(unsafe { start.cast::<[u8; 8]>().read() });
+            } else {
+                self.push_msb_word(word);
+                self.position += 4;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn refill(&mut self) -> Result<()> {
         if let Some(tail) = self.input.get(self.position..) {
@@ -240,6 +268,15 @@ impl<'a> BitPump<'a> {
         bits
     }
 
+    /// JPEG extend for an already-filled, nonzero residual width.
+    #[inline(always)]
+    pub(crate) fn get_filled_difference(&mut self, count: u8) -> i32 {
+        debug_assert!((1..=16).contains(&count));
+        let sign = (self.cache.bits as i64 >> 63) as i32;
+        let value = self.get_filled_msb(count) as i32;
+        value + ((1 - (1 << count)) & !sign)
+    }
+
     #[inline]
     pub(crate) fn get_filled_msb_pair(&mut self, first: u8, second: u8) -> (u32, u32) {
         let total = first + second;
@@ -287,10 +324,7 @@ impl<'a> BitPump<'a> {
     #[inline]
     fn fill_jpeg(&mut self, bytes: [u8; 8]) {
         let word = u32::from_be_bytes(*bytes.first_chunk::<4>().unwrap());
-        // Check the 32-bit chunk for FF bytes before handling stuffing and
-        // markers. Inverting maps FF to zero for the byte-wide zero test.
-        let inverted = !word;
-        if (inverted.wrapping_sub(0x0101_0101) & word & 0x8080_8080) == 0 {
+        if !jpeg_has_escape(word) {
             self.push_msb_word(word);
             self.position += 4;
             return;
@@ -358,6 +392,12 @@ impl<'a> BitPump<'a> {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn jpeg_has_escape(word: u32) -> bool {
+    // Inverting maps FF to zero for the byte-wide zero test.
+    (!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080 != 0
 }
 
 #[cold]

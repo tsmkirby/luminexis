@@ -183,6 +183,18 @@ impl RawImage {
     }
 
     pub fn create_data(&mut self) -> Result<()> {
+        let (pitch, samples) = self.allocation_layout()?;
+        let pixels = match self.data_type {
+            RawImageType::U16 => Pixels::U16(allocate(samples)?),
+            RawImageType::F32 => Pixels::F32(allocate(samples)?),
+        };
+        self.pixels = Some(pixels);
+        self.pitch = pitch;
+        self.uncropped_dimensions = self.dimensions;
+        Ok(())
+    }
+
+    fn allocation_layout(&self) -> Result<(usize, usize)> {
         let dim = self.dimensions;
         if dim.x > 65535 || dim.y > 65535 {
             return Err(image_error("Dimensions too large for allocation."));
@@ -204,14 +216,42 @@ impl RawImage {
         let samples = (pitch / self.data_type.bytes_per_component())
             .checked_mul(dim.y as usize)
             .ok_or_else(|| image_error("Image size overflow"))?;
-        let pixels = match self.data_type {
-            RawImageType::U16 => Pixels::U16(allocate(samples)?),
-            RawImageType::F32 => Pixels::F32(allocate(samples)?),
-        };
-        self.pixels = Some(pixels);
+        Ok((pitch, samples))
+    }
+
+    /// Decode directly into fresh storage without writing each pixel twice.
+    ///
+    /// # Safety
+    /// On success `write` must initialize the first `dimensions.x * cpp`
+    /// samples of every row. The stride includes padding, which is cleared here.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn create_u16_data_with<T>(
+        &mut self,
+        write: impl FnOnce(&mut [std::mem::MaybeUninit<u16>], usize) -> Result<T>,
+    ) -> Result<T> {
+        if self.data_type != RawImageType::U16 {
+            return Err(image_error("Expected UINT16 image"));
+        }
+        let (pitch, samples) = self.allocation_layout()?;
+        let stride = pitch / size_of::<u16>();
+        let width = self.dimensions.x as usize * self.cpp;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(samples)
+            .map_err(|_| image_error("memory allocation failed"))?;
+        let storage = &mut pixels.spare_capacity_mut()[..samples];
+        let value = write(storage, stride)?;
+        if width != stride {
+            for row in storage.chunks_exact_mut(stride) {
+                row[width..].fill(std::mem::MaybeUninit::new(0));
+            }
+        }
+        // The writer initialized the image area and we initialized its padding.
+        unsafe { pixels.set_len(samples) };
+        self.pixels = Some(Pixels::U16(pixels));
         self.pitch = pitch;
-        self.uncropped_dimensions = dim;
-        Ok(())
+        self.uncropped_dimensions = self.dimensions;
+        Ok(value)
     }
 
     pub fn sub_frame(&mut self, crop: Rectangle) -> Result<bool> {
