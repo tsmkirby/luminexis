@@ -17,7 +17,8 @@ WORK = CRATE / "target" / "p491"
 UCRT = Path("C:/msys64/ucrt64/bin")
 CORPUS = Path("C:/Dev/LUMINEXIS_data/corpus")
 CR3_PROCESS = ("cr3-process-half", "cr3-process-ahd", "cr3-process-srgb", "cr3-process-dcb",
-               "cr3-process-dcb-enhanced")
+               "cr3-process-dcb-enhanced", "cr3-process-dht", "cr3-process-aahd")
+X3F_PROCESS = ("x3f-process", "x3f-process-half", "x3f-process-srgb")
 METADATA = ("tiff-metadata", "ciff-metadata", "pentax-metadata")
 
 
@@ -150,10 +151,10 @@ def run_dumper(executable, mode, photo, out, workers, shot_select):
     if not out.is_file() or out.stat().st_size == 0:
         raise RuntimeError(f"{executable.name} produced no dump")
     timings = {}
-    if mode in ("full", "crx-mosaic", "x3f-pixels", "x3f-process", "dng-sensor", "dng-float", "sensor", *CR3_PROCESS) and result.stdout.strip():
+    if mode in ("full", "crx-mosaic", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *CR3_PROCESS, *X3F_PROCESS) and result.stdout.strip():
         values = list(map(float, result.stdout.split()))
         names = ("open", "unpack") if mode in ("crx-mosaic", "dng-sensor", "dng-float", "sensor") else ("open", "unpack", "raw2image")
-        if mode in (*CR3_PROCESS, "x3f-process"):
+        if mode in (*CR3_PROCESS, *X3F_PROCESS):
             names = ("open", "unpack", "process")
         timings = dict(zip(names, values, strict=True))
     return {"sha256": sha256(out), "wall": elapsed, "stages_seconds": timings}
@@ -182,6 +183,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
     raw2image = {}
     smal_holes = args.mode == "sensor" and before == SMAL_HOLE_FIXTURE
     projections = {}
+    matched = False
     try:
         for label, program in dumpers:
             for workers in args.workers:
@@ -260,9 +262,10 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
             expected = args.mode.split("-")[0].upper() + " metadata 1"
             if status != {"metadata": expected}:
                 differences.append(f"unexpected {args.mode} projection")
-        elif args.mode in (*CR3_PROCESS, "x3f-process"):
+        elif args.mode in (*CR3_PROCESS, *X3F_PROCESS):
             kind = args.mode.rsplit("-", 1)[-1]
-            expected = b"X3F process 1\n" if args.mode == "x3f-process" else f"CR3 process {kind} 1\n".encode("ascii")
+            x3f = args.mode in X3F_PROCESS
+            expected = b"X3F process 1\n" if x3f else f"CR3 process {kind} 1\n".encode("ascii")
             with reference_path.open("rb") as archive:
                 signature, shape_record = archive.readline(), archive.readline()
                 width, height, colors, cfa = struct.unpack("<4I", archive.read(16))
@@ -270,7 +273,7 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                 if (signature, shape_record, pixels) != (
                     expected, b"result.shape 16\n",
                     (b"\n", f"result.pixels {width * height * 8}\n".encode("ascii")),
-                ) or not width or not height or colors != 3 or ((cfa == 0) != (kind in ("half", "process"))):
+                ) or not width or not height or colors != 3 or ((cfa == 0) != (x3f or kind == "half")):
                     differences.append(f"unexpected {args.mode} processing projection")
             status = {"process_width": width, "process_height": height}
         elif args.mode in ("sensor", "dng-float"):
@@ -301,20 +304,22 @@ def compare_case(args, photo, expected_hash, folder, dumpers):
                         previews[name.decode("ascii")] = int(size)
                     archive.seek(int(size) + 1, os.SEEK_CUR)
             status = {"cr3-previews": previews}
-        if not differences and not args.keep_dumps:
-            for key in runs:
-                (folder / f"{key}.lxlibraw").unlink()
+        matched = not differences
         return {"status": status, "runs": runs, "differences": differences,
                 "native_raw2image_seconds": raw2image}
     finally:
         after = sha256(photo)
         if before != after:
             raise ValueError(f"SHA-256 after decode {after}, expected {before}")
+        if not args.keep_dumps and (matched or args.discard_failed_dumps):
+            for label, _ in dumpers:
+                for workers in args.workers:
+                    (folder / f"{label}-{workers}.lxlibraw").unlink(missing_ok=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "x3f-process", "dng-sensor", "dng-float", "sensor", *METADATA, *CR3_PROCESS))
+    parser.add_argument("mode", choices=("full", "crx-track", "crx-mosaic", "cr3-previews", "cr3-import", "x3f-pixels", "dng-sensor", "dng-float", "sensor", *METADATA, *CR3_PROCESS, *X3F_PROCESS))
     parser.add_argument("families", nargs="+", help="manifest directories relative to --corpus")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--extension", help="file extension for a format in a mixed manifest, e.g. .mrw")
@@ -329,14 +334,17 @@ def main():
                         help="require this exact number of -3 unpack results in crx-mosaic mode")
     parser.add_argument("--expect-sensor-open-unsupported", action="append", default=[],
                         help="sensor filename that must return -2 at open, repeatable")
-    parser.add_argument("--keep-dumps", action="store_true")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--keep-dumps", action="store_true")
+    storage.add_argument("--discard-failed-dumps", action="store_true",
+                         help="remove dumps after comparison even on failures, retaining the JSON report")
     args = parser.parse_args()
     args.workers = (1, 8, 16) if args.mode == "crx-mosaic" else (1, 8)
     if bool(args.native) == args.oracle_only:
         parser.error("pass exactly one of --native or --oracle-only")
-    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", "x3f-process"):
-        parser.error("--x3f-oracle requires full, x3f-pixels, or x3f-process mode")
-    if args.mode in ("x3f-pixels", "x3f-process") and not args.x3f_oracle:
+    if args.x3f_oracle and args.mode not in ("full", "x3f-pixels", *X3F_PROCESS):
+        parser.error("--x3f-oracle requires full or an X3F mode")
+    if args.mode in ("x3f-pixels", *X3F_PROCESS) and not args.x3f_oracle:
         parser.error(f"{args.mode} requires --x3f-oracle")
     if args.raw2image_probe:
         args.raw2image_probe = args.raw2image_probe.resolve()

@@ -7,16 +7,20 @@
 use crate::raw2image::Image;
 use crate::Error::{self, InvalidRawImage};
 
+mod aahd;
 mod ahd;
 mod dcb;
+mod dht;
 mod highlights;
 mod rgb;
 mod vng;
 mod wavelet;
+pub use aahd::aahd_bayer;
 pub use ahd::ahd_bayer;
 pub use dcb::{dcb_bayer, dcb_bayer_enhanced};
+pub use dht::dht_bayer;
 pub use highlights::process_highlights;
-pub(crate) use rgb::convert_to_rgb_with_workers;
+pub(crate) use rgb::{camera_coefficients, convert_to_rgb_with_workers};
 pub use rgb::{convert_to_rgb, RgbHistogram};
 pub use vng::vng_bayer;
 pub use wavelet::{wavelet_denoise, WaveletLevels};
@@ -329,6 +333,24 @@ pub fn scale_colors_samples(
         }
     }
     Ok(())
+}
+
+pub(crate) fn default_scale_gains(mut gains: [f32; 4], maximum: u32) -> [f32; 4] {
+    if gains[1] == 0. {
+        gains[1] = 1.;
+    }
+    if gains[3] == 0. {
+        gains[3] = gains[1];
+    }
+    let min = gains.into_iter().fold(f32::INFINITY, f32::min);
+    if f64::from(min) > 0.00001 && maximum > 0 {
+        // The archive forms two reciprocals, then scales the normalized gains.
+        let normalize = 1. / min;
+        let white = (1. / maximum as f32) * 65535.;
+        gains.map(|gain| (gain * normalize) * white)
+    } else {
+        [1.; 4]
+    }
 }
 
 pub(crate) fn scale_without_black(pixels: &mut [[u16; 4]], gains: [f32; 4], workers: usize) {

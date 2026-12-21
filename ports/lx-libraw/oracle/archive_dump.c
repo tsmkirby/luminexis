@@ -305,8 +305,10 @@ int main(int argc, char **argv)
                        && strcmp(argv[1], "ciff-metadata") && strcmp(argv[1], "cr3-process-half")
                        && strcmp(argv[1], "cr3-process-ahd") && strcmp(argv[1], "cr3-process-srgb")
                        && strcmp(argv[1], "cr3-process-dcb") && strcmp(argv[1], "cr3-process-dcb-enhanced")
+                       && strcmp(argv[1], "cr3-process-dht") && strcmp(argv[1], "cr3-process-aahd")
                        && strcmp(argv[1], "pentax-metadata")
-                       && strcmp(argv[1], "x3f-process"))) {
+                       && strcmp(argv[1], "x3f-process") && strcmp(argv[1], "x3f-process-half")
+                       && strcmp(argv[1], "x3f-process-srgb"))) {
         fprintf(stderr, "usage: archive_dump MODE input output workers shot_select\n");
         return 2;
     }
@@ -324,12 +326,14 @@ int main(int argc, char **argv)
     raw->rawparams.use_rawspeed = 0;
     raw->rawparams.use_dngsdk = 0;
 
-    const int half_size = !strcmp(argv[1], "cr3-process-half");
-    const int srgb = !strcmp(argv[1], "cr3-process-srgb");
+    const int half_size = !strcmp(argv[1], "cr3-process-half") || !strcmp(argv[1], "x3f-process-half");
+    const int srgb = !strcmp(argv[1], "cr3-process-srgb") || !strcmp(argv[1], "x3f-process-srgb");
     const int enhanced = !strcmp(argv[1], "cr3-process-dcb-enhanced");
     const int dcb = enhanced || !strcmp(argv[1], "cr3-process-dcb");
-    const int x3f = !strcmp(argv[1], "x3f-process");
-    if (half_size || srgb || dcb || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
+    const int dht = !strcmp(argv[1], "cr3-process-dht");
+    const int aahd = !strcmp(argv[1], "cr3-process-aahd");
+    const int x3f = !strncmp(argv[1], "x3f-process", 11);
+    if (half_size || srgb || dcb || dht || aahd || x3f || !strcmp(argv[1], "cr3-process-ahd")) {
         size_t size = 0;
         void *bytes = read_input(argv[2], &size);
         const double begin = sensor_time();
@@ -345,6 +349,8 @@ int main(int argc, char **argv)
             raw->params.user_qual = 4;
             raw->params.dcb_iterations = 2;
             raw->params.dcb_enhance_fl = enhanced;
+        } else if (dht || aahd) {
+            raw->params.user_qual = dht ? 11 : 12;
         } else if (!srgb) {
             raw->params.user_qual = 3;
             raw->params.no_auto_scale = 1;
@@ -360,7 +366,8 @@ int main(int argc, char **argv)
                 fprintf(out, "X3F process 1\n");
             else
                 fprintf(out, "CR3 process %s 1\n",
-                    enhanced ? "enhanced" : dcb ? "dcb" : srgb ? "srgb" : half_size ? "half" : "ahd");
+                    enhanced ? "enhanced" : dcb ? "dcb" : dht ? "dht" : aahd ? "aahd" :
+                    srgb ? "srgb" : half_size ? "half" : "ahd");
             field(out, "result", "shape", shape, sizeof shape);
             field(out, "result", "pixels", raw->image, (size_t)shape[0] * shape[1] * sizeof(*raw->image));
             dump_process_histogram(out, raw);
@@ -388,6 +395,17 @@ int main(int argc, char **argv)
             field(out, "pentax", "readings", readings, sizeof readings);
             field(out, "pentax", "drive", note->DriveMode, 4);
             field(out, "pentax", "range", note->DynamicRangeExpansion, 4);
+            const uint32_t af[] = {note->FocusMode[1], note->AFPointSelected[1],
+                note->AFPointMode, note->MultiExposure, raw->makernotes.common.afcount};
+            field(out, "pentax", "af", af, sizeof af);
+            for (int i = 0; i < raw->makernotes.common.afcount; ++i) {
+                const libraw_afinfo_item_t *item = &raw->makernotes.common.afdata[i];
+                const uint32_t layout[] = {item->AFInfoData_tag, (uint16_t)item->AFInfoData_order};
+                field(out, "af_info", "layout", layout, sizeof layout);
+                field(out, "af_info", "bytes", item->AFInfoData, item->AFInfoData_length);
+            }
+            field(out, "pentax", "wb", raw->color.WB_Coeffs, sizeof raw->color.WB_Coeffs);
+            field(out, "pentax", "cct", raw->color.WBCT_Coeffs, sizeof raw->color.WBCT_Coeffs);
         }
         libraw_close(raw);
         return fclose(out) || rc ? 2 : 0;

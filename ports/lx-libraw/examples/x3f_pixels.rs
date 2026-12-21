@@ -25,19 +25,31 @@ fn pixels(
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 6 || (args[1] != "x3f-pixels" && args[1] != "x3f-process") || args[5] != "0" {
-        return Err("usage: x3f_pixels x3f-pixels|x3f-process input output workers 0".into());
+    if args.len() != 6 || args[5] != "0" {
+        return Err("usage: x3f_pixels MODE input output workers 0".into());
+    }
+    let mode = args[1].to_str().ok_or("invalid mode")?;
+    let process = matches!(
+        mode,
+        "x3f-process" | "x3f-process-half" | "x3f-process-srgb"
+    );
+    if mode != "x3f-pixels" && !process {
+        return Err("invalid X3F mode".into());
     }
     let data = fs::read(&args[2])?;
     let mut out = BufWriter::new(File::create(&args[3])?);
-    if args[1] == "x3f-process" {
+    if process {
         let workers = args[4].to_str().ok_or("invalid worker count")?.parse()?;
         let start = Instant::now();
         let opened = X3f::open(&data)?;
         let identified = Instant::now();
         let raw = opened.unpack()?;
         let unpacked = Instant::now();
-        let (image, histogram) = raw.process_camera_space(opened.black, workers)?;
+        let (image, histogram) = if mode == "x3f-process-srgb" {
+            opened.process_srgb(&raw, workers)?
+        } else {
+            raw.process_camera_space(opened.black, workers)?
+        };
         let processed = Instant::now();
         println!(
             "{:.9} {:.9} {:.9}",

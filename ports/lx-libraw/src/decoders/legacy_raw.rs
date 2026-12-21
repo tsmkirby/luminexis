@@ -15,6 +15,8 @@ use crate::Error::{self, InvalidRawImage, UnsupportedFormat};
 enum Loader<'a> {
     Words(&'a [u8], Order),
     Packed(&'a [u8], bool),
+    KodakDc120(&'a [u8]),
+    Kodak262(&'a [u8], usize, Option<TiffTag<'a>>),
     Kodak65000(&'a [u8], Order, Option<TiffTag<'a>>),
     LeafJpeg(Image<'a>, bool),
     LeafTiles(&'a [u8], Order, TiffTag<'a>, usize),
@@ -96,6 +98,19 @@ impl<'a> LegacyRaw<'a> {
             let precision = value(&[258]);
             let compression = value(&[259]);
             let offset = value(&[273, 324]);
+            if matches!(maker, Maker::Kodak)
+                && model.split(|&byte| byte == 0).next() == Some(b"DC120")
+            {
+                let stream = offset.ok_or(InvalidRawImage)?;
+                if compression == Some(7) {
+                    return Err(UnsupportedFormat);
+                }
+                return Ok(Self {
+                    width: 848,
+                    height: 976,
+                    loader: Loader::KodakDc120(span(stream)?),
+                });
+            }
             let (width, loader) = match (maker, compression, precision, offset) {
                 (Maker::Hasselblad, Some(6 | 7 | 99), Some(16), Some(at)) => {
                     (width, Loader::Hasselblad(Image::open(span(at)?, 0)?))
@@ -133,6 +148,10 @@ impl<'a> LegacyRaw<'a> {
                 (Maker::Epson, Some(1 | 32769), Some(12), Some(at)) => {
                     let controls = value(&[279]) == Some(width * height * 8 / 5);
                     (width, Loader::Packed(span(at)?, controls))
+                }
+                (Maker::Kodak, Some(262), _, Some(at)) => {
+                    let curve = field(&tags, 50712).or_else(|| field(&root_tags, 50712));
+                    (width, Loader::Kodak262(data, at, curve))
                 }
                 (Maker::Kodak, Some(65000), Some(12), Some(at))
                     if !matches!(value(&[262]), Some(2 | 6)) =>
@@ -193,6 +212,8 @@ impl<'a> LegacyRaw<'a> {
         match self.loader {
             Loader::Words(..) => "unpacked_load_raw()",
             Loader::Packed(..) => "packed_load_raw()",
+            Loader::KodakDc120(..) => "kodak_dc120_load_raw()",
+            Loader::Kodak262(..) => "kodak_262_load_raw()",
             Loader::Kodak65000(..) => "kodak_65000_load_raw()",
             Loader::LeafJpeg(..) => "lossless_jpeg_load_raw()",
             Loader::LeafTiles(..) => "leaf_hdr_load_raw()",
@@ -210,6 +231,10 @@ impl<'a> LegacyRaw<'a> {
             Loader::Words(data, order) => words(data, order, width * height),
             Loader::Packed(data, true) => packed_control(data, width, height),
             Loader::Packed(data, false) => super::packed_msb12(data, width * height),
+            Loader::KodakDc120(data) => kodak::decode_dc120(data, width, height),
+            Loader::Kodak262(data, offset, curve) => {
+                kodak::decode_262(data, offset, width, height, curve)
+            }
             Loader::Kodak65000(data, order, curve) => {
                 kodak::decode(data, order, width, height, curve)
             }

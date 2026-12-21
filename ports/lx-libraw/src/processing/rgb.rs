@@ -11,6 +11,69 @@ pub(super) const XYZ_RGB: [[f64; 3]; 3] = [
     [0.0193339, 0.1191920, 0.9503041],
 ];
 
+// Three-channel calibration from src/utils/utils_dcraw.cpp.
+pub(crate) fn camera_coefficients(
+    cam_xyz: [[f32; 3]; 4],
+    pre_mul: &mut [f32; 4],
+    rgb_cam: &mut [[f32; 4]; 3],
+) {
+    let mut cam_rgb = [[0.0; 3]; 3];
+    for (i, row) in cam_rgb.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            for (k, xyz) in XYZ_RGB.iter().enumerate() {
+                *value += f64::from(cam_xyz[i][k]) * xyz[j];
+            }
+        }
+        let sum = row.iter().sum::<f64>();
+        if sum > 0.00001 {
+            pre_mul[i] = (1.0 / sum) as f32;
+            for value in row {
+                *value /= sum;
+            }
+        } else {
+            *row = [0.0; 3];
+        }
+    }
+    let inverse = pseudoinverse(cam_rgb);
+    for (i, row) in rgb_cam.iter_mut().enumerate() {
+        for (value, column) in row.iter_mut().zip(inverse) {
+            *value = column[i] as f32;
+        }
+    }
+}
+
+fn pseudoinverse(input: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut work = [[0.0; 6]; 3];
+    for (i, row) in work.iter_mut().enumerate() {
+        row[i + 3] = 1.0;
+        for (j, value) in row[..3].iter_mut().enumerate() {
+            for sample in input {
+                *value += sample[i] * sample[j];
+            }
+        }
+    }
+    for i in 0..3 {
+        let pivot = work[i][i];
+        if pivot.abs() > f64::from(0.00001_f32) {
+            for value in &mut work[i] {
+                *value /= pivot;
+            }
+        }
+        let normalized = work[i];
+        for (k, row) in work.iter_mut().enumerate() {
+            if k != i {
+                let scale = row[i];
+                for (value, coefficient) in row.iter_mut().zip(normalized) {
+                    *value -= coefficient * scale;
+                }
+            }
+        }
+    }
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| work[j][3..].iter().zip(input[i]).map(|(a, b)| a * b).sum())
+    })
+}
+
 const OUTPUT: [[[f64; 3]; 3]; 8] = [
     [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
     [

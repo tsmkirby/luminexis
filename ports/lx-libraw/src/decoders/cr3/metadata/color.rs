@@ -128,65 +128,6 @@ impl Color {
                 *value = coefficient as f32 * 0.0001_f32;
             }
         }
-        let xyz_rgb = [
-            [0.4124564, 0.3575761, 0.1804375],
-            [0.2126729, 0.7151522, 0.0721750],
-            [0.0193339, 0.1191920, 0.9503041],
-        ];
-        let mut cam_rgb = [[0.0; 3]; 3];
-        for (i, row) in cam_rgb.iter_mut().enumerate() {
-            for (j, value) in row.iter_mut().enumerate() {
-                for (k, xyz) in xyz_rgb.iter().enumerate() {
-                    *value += f64::from(self.cam_xyz[i][k]) * xyz[j];
-                }
-            }
-            let sum = row.iter().sum::<f64>();
-            if sum > 0.00001 {
-                self.pre_mul[i] = (1.0 / sum) as f32;
-                for value in row {
-                    *value /= sum;
-                }
-            } else {
-                *row = [0.0; 3];
-            }
-        }
-        let inverse = pseudoinverse(cam_rgb);
-        for (i, row) in self.rgb_cam.iter_mut().enumerate() {
-            for (value, column) in row.iter_mut().zip(inverse) {
-                *value = column[i] as f32;
-            }
-        }
+        crate::processing::camera_coefficients(self.cam_xyz, &mut self.pre_mul, &mut self.rgb_cam);
     }
-}
-
-fn pseudoinverse(input: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut work = [[0.0; 6]; 3];
-    for (i, row) in work.iter_mut().enumerate() {
-        row[i + 3] = 1.0;
-        for (j, value) in row[..3].iter_mut().enumerate() {
-            for sample in input {
-                *value += sample[i] * sample[j];
-            }
-        }
-    }
-    for i in 0..3 {
-        let pivot = work[i][i];
-        if pivot.abs() > f64::from(0.00001_f32) {
-            for value in &mut work[i] {
-                *value /= pivot;
-            }
-        }
-        let normalized = work[i];
-        for (k, row) in work.iter_mut().enumerate() {
-            if k != i {
-                let scale = row[i];
-                for (value, coefficient) in row.iter_mut().zip(normalized) {
-                    *value -= coefficient * scale;
-                }
-            }
-        }
-    }
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| work[j][3..].iter().zip(input[i]).map(|(a, b)| a * b).sum())
-    })
 }
