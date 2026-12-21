@@ -452,6 +452,7 @@ register_families! {
     cr2,
     crw,
     nef,
+    orf,
     arw,
     mrw,
 }
