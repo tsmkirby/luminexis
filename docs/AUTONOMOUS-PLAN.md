@@ -97,6 +97,11 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   added later.** osm-gps-map 1.2.2 source is checksum-verified in `spikes/osm-gps-map` (MSYS2 applies no source patches).
   The current Map workspace stays as it is until then. The tile-provider question returns with that port.
 - **Overlap decisions (dehaze, CA, crop/perspective, heal/clone):** the owner will review the reports.
+- **Loupe:** keep the original ring look (P5-29 rim reverted).
+- **Slider focus cue:** make it subtler (faint 1px line under the track).
+- **Import (P6-18, running):** a real Import window - files, folders with subfolders, drag and drop, a preview grid with
+  tick/untick, already-imported marked, RAW+JPEG grouped; plus copy from card or camera with date folders, renaming
+  templates, verified copy and an optional backup copy. Apply-on-import and tethering not chosen for now.
 
 ## Waiting for the owner
 
