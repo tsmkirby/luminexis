@@ -277,11 +277,13 @@ impl Document {
     fn render_history<'a>(
         source: &RawSource, base: &'a History, state: &SemanticState, masked: bool,
     ) -> Result<Cow<'a, History>, String> {
-        if !masked && !lx_semantic::presence::active(state) {
+        let geometry = state.geometry();
+        if !masked && !lx_semantic::presence::active(state) && !geometry.changes_pixels() {
             return Ok(Cow::Borrowed(base));
         }
         // Render-only instances must disappear when an adjustment returns to zero.
         let mut history = base.clone();
+        super::geometry::apply(source, &mut history, geometry)?;
         if masked {
             crate::masks::native::append(source, &mut history, &state.mask_layers)?;
         }

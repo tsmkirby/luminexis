@@ -16,6 +16,8 @@ enum Action {
     Remove(i32),
     UndoRemoval,
     Stage(i32),
+    CropGeometry,
+    Orient(i32),
     Loupe,
     Zoom(f32),
     ZoomStep(f32),
@@ -25,6 +27,7 @@ enum Action {
     Focus,
     ResetPanels,
     Settings,
+    About,
     Workspace(i32),
     Slideshow(bool),
     CommandBar,
@@ -89,13 +92,18 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Sync Settings", "Ctrl+Shift+S", MenuGate::PhotoSettings, Transfer(SettingsCommand::Sync)),
         item("&Auto Sync", "", MenuGate::PhotoSettings, Transfer(SettingsCommand::Auto)),
         item("&Before / After Split", "Y", Image, Stage(0)),
-        item("&Rendering Comparison", "R", Image, Stage(3)),
+        item("Crop and &Geometry", "R", Image, CropGeometry),
+        item("&Rendering Comparison", "Shift+R", Image, Stage(3)),
         item("&Clipping Indicators", "J", Image, Stage(1)),
         item("&Range Overlay", "Q", Image, Stage(4)),
     ]),
     ("Ph&oto", &[
         item("Paste Pre&vious", "Ctrl+Alt+V", MenuGate::PhotoSettings, Transfer(SettingsCommand::Previous)),
         item("Reset Settings", "", MenuGate::PhotoSettings, Transfer(SettingsCommand::Reset)),
+        item("Rotate Le&ft", "", Image, Orient(0)),
+        item("Rotate Ri&ght", "", Image, Orient(1)),
+        item("Flip &Horizontal", "", Image, Orient(2)),
+        item("Flip &Vertical", "", Image, Orient(3)),
         item("Open in &Develop", "Enter", Selection, OpenPhoto),
         item("Clear Rating (&0 Stars)", "0", Selection, LibraryKey("0")),
         item("Rate &1 Star", "1", Selection, LibraryKey("1")),
@@ -143,7 +151,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Slideshow Workspace", "", Always, Slideshow(false)),
         item("&Play Slideshow", "", Always, Slideshow(true)),
     ]),
-    ("&Help", &[COMMAND_BAR]),
+    ("&Help", &[COMMAND_BAR, item("&About LUMINEXIS", "", Always, About)]),
 ];
 
 fn entries() -> impl Iterator<Item = &'static Entry> {
@@ -277,6 +285,8 @@ impl Controller {
             Remove(mode) => library.invoke_request_delete(mode),
             UndoRemoval => library.invoke_undo_removal(),
             Stage(action) => ui.invoke_menu_stage(action),
+            CropGeometry => self.toggle_geometry(),
+            Orient(action) => self.geometry_orientation(action),
             Loupe => ui.invoke_menu_loupe(),
             Zoom(level) => ui.invoke_menu_zoom(level),
             ZoomStep(scale) => ui.invoke_menu_zoom_step(scale),
@@ -286,10 +296,13 @@ impl Controller {
             Focus => ui.set_focus_mode(!ui.get_focus_mode()),
             ResetPanels => ui.invoke_reset_panel_order(),
             Settings => ui.set_settings_open(!ui.get_settings_open()),
+            About => ui.invoke_open_about(),
             Workspace(2) => {
+                #[cfg(feature = "map-workspace")]
                 if ui.get_map_mode() { self.close_map(ui.get_library_mode()); }
                 export.invoke_open(if ui.get_library_mode() { 2 } else { 0 });
             }
+            #[cfg(feature = "map-workspace")]
             Workspace(workspace) if ui.get_map_mode() => self.close_map(workspace == 0),
             Workspace(workspace) if ui.get_export_mode() => export.invoke_close(workspace),
             Workspace(workspace) => {

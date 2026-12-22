@@ -182,7 +182,7 @@ export component LibrarySpace inherits Rectangle {
             LibraryButton { label: "Library"; selected: true; key-label: "F2"; }
             LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
             LibraryButton { label: "Color"; activated => { ColorState.open(); } }
-            LibraryButton { label: "Map"; activated => { MapState.open(); } }
+            if MapState.available: LibraryButton { label: "Map"; activated => { MapState.open(); } }
             LibraryButton { label: "Export filter"; activated => { ExportState.open(2); } }
             LibraryButton { label: "Print selection"; activated => { PrintState.open(true); } }
             LibraryButton { label: "Slideshow"; activated => { SlideshowState.open(false); } }

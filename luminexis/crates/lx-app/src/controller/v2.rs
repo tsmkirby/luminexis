@@ -193,6 +193,9 @@ pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) 
 }
 
 pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
+    if before.geometry() != after.geometry() {
+        return "Crop and geometry".into();
+    }
     if before.mask_layers != after.mask_layers {
         if after.mask_layers.len() > before.mask_layers.len() {
             if let Some(layer) = after.mask_layers.last() {

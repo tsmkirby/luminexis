@@ -13,7 +13,7 @@ use super::{
     color::lab_to_working,
     color::mix_channels,
     colorin_lab, edit_params,
-    geometry::Geometry,
+    geometry::{Geometry, as_crop_roi},
     lens::{LensStage, demosaic_roi},
     pre_color_suffix, process, word,
 };
@@ -138,8 +138,9 @@ fn render(
         temperature: input.temperature.map_or([0.0; 4], |data| data.coeffs),
         processed_maximum: input.processed_maximum,
     };
-    let geometry = Geometry::commit(source, history, dimensions.prepared)?;
-    let extent = [geometry.after_flip.width as u32, geometry.after_flip.height as u32];
+    let geometry = Geometry::commit(source, history, dimensions.prepared, export.is_some())?;
+    let crop_buffer = as_crop_roi(geometry.after_flip);
+    let extent = [geometry.after_crop.width as u32, geometry.after_crop.height as u32];
     let export_destination = export.as_ref()
         .map(|plan| (plan.output_roi)(extent[0], extent[1]))
         .transpose()?;
@@ -215,7 +216,7 @@ fn render(
         None
     };
     let (mask_stages, mask_instances) = if needs_masks {
-        mask_stages(history, &camera, mask_lens.as_ref(), &geometry)?
+        mask_stages(history, &camera, mask_lens.as_ref(), &geometry, crop_buffer)?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -592,6 +593,7 @@ fn mask_stages<'a>(
     camera: &CameraRgb,
     lens: Option<&'a LensStage>,
     geometry_plan: &Geometry,
+    crop_buffer: lx_op_crop::Roi,
 ) -> Result<(Vec<MaskStage<'a>>, Vec<Instance>), String> {
     let instances = history.order().entries();
     let camera_roi = MaskRoi {
@@ -632,6 +634,11 @@ fn mask_stages<'a>(
                     orientation: geometry_plan.flip.unwrap(),
                     buffer_dimensions: geometry_plan.flip_dimensions,
                 }
+            }
+            "crop" if instance.priority == 0 && geometry_plan.crop.is_some() => {
+                let (data, pipe) = geometry_plan.crop.unwrap();
+                roi = as_mask_roi(geometry_plan.after_crop);
+                MaskGeometry::Crop { data, pipe, buffer: crop_buffer }
             }
             _ => MaskGeometry::None,
         };

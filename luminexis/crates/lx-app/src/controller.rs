@@ -8,6 +8,7 @@ mod export;
 mod print;
 mod slideshow;
 mod loupe;
+#[cfg(feature = "map-workspace")]
 mod map;
 mod menu;
 mod import;
@@ -18,6 +19,7 @@ mod rendering;
 mod settings;
 mod sharpening;
 mod defringe;
+mod geometry;
 mod v2;
 mod edit_sync;
 
@@ -100,10 +102,12 @@ pub struct Controller {
     print: RefCell<print::PrintController>,
     slideshow: RefCell<slideshow::Workspace>,
     color: RefCell<color::Workspace>,
+    #[cfg(feature = "map-workspace")]
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     masks: RefCell<masks::Panel>,
+    geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
 }
 
@@ -123,6 +127,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
+        && a.geometry() == b.geometry()
         && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
@@ -314,7 +319,9 @@ impl Controller {
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             masks: RefCell::default(),
+            geometry_drag: Cell::new(None),
             color: RefCell::default(),
+            #[cfg(feature = "map-workspace")]
             map: RefCell::default(),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -404,6 +411,7 @@ impl Controller {
     fn wire(self: &Rc<Self>, ui: &MainWindow) {
         self.wire_sharpening(ui);
         self.wire_defringe(ui);
+        self.wire_geometry(ui);
         let c = self.clone();
         ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
         let c = self.clone();
@@ -435,8 +443,29 @@ impl Controller {
         self.wire_color(ui);
         self.wire_library(ui);
         self.wire_import(ui);
+        #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
+        #[cfg(not(feature = "map-workspace"))]
+        {
+            let c = self.clone();
+            ui.global::<crate::MapState>().on_open(move || {
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<crate::MapState>().set_active(false);
+                    if ui.get_slideshow_mode() {
+                        ui.global::<crate::SlideshowState>().invoke_close();
+                    }
+                    ui.set_print_mode(false);
+                    ui.set_color_mode(false);
+                    ui.global::<crate::ExportState>().invoke_close(0);
+                    if !ui.get_library_mode() {
+                        c.toggle_library();
+                    }
+                }
+            });
+        }
         self.wire_menu(ui);
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_third_party_notices(include_str!("../../../../docs/THIRD_PARTY.md").into());
         self.wire_edit_sync(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
@@ -451,6 +480,7 @@ impl Controller {
         if !self.begin_photo_load(raw) { return; }
         self.stale_mixer_auto("Loading photo…");
         self.reset_masks();
+        self.geometry_drag.set(None);
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
@@ -459,6 +489,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
             ui.set_defringe_picking(false);
+            ui.set_geometry_open(false);
             ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
             ui.set_has_image(false);
@@ -895,7 +926,8 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
-        let st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        let mut st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        self.geometry_preview(&mut st);
         let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
             (
@@ -955,6 +987,7 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        self.show_geometry();
         self.show_masks();
         let sharpening_changed = self.show_sharpening();
         let defringe_changed = self.show_defringe();
@@ -1068,7 +1101,8 @@ impl Controller {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_import();
-        any |= self.pump_map();
+        #[cfg(feature = "map-workspace")]
+        { any |= self.pump_map(); }
         any |= self.pump_export();
         any |= self.pump_print();
         any |= self.pump_slideshow();

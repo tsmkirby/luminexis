@@ -1,0 +1,7 @@
+[package]
+name = "lx-op-ashift"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "CPU port of darktable 5.6.2 iop/ashift.c"

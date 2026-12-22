@@ -154,6 +154,7 @@ pub(super) struct LibraryController {
 }
 
 impl LibraryController {
+    #[cfg(feature = "map-workspace")]
     pub(super) fn map_thumbnail(&self, id: PhotoId) -> Option<Image> {
         self.images.get(&id).cloned()
     }
@@ -989,7 +990,8 @@ impl Controller {
     }
 
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
-        self.map.borrow_mut().index_revision = None;
+        #[cfg(feature = "map-workspace")]
+        { self.map.borrow_mut().index_revision = None; }
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
             Some(LibraryController::new(catalogue, self.worker.tx.clone())?);

@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 mod hybrid;
+mod geometry;
 mod mask_fit;
 mod mask_thumbnails;
 mod sharpen;
@@ -45,7 +46,9 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
 }
 
 fn native_adjustments(state: &SemanticState) -> bool {
-    lx_semantic::presence::active(state) || crate::masks::native::needed(&state.mask_layers)
+    state.geometry().changes_pixels()
+        || lx_semantic::presence::active(state)
+        || crate::masks::native::needed(&state.mask_layers)
 }
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
