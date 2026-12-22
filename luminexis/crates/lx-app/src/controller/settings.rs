@@ -3,6 +3,9 @@ use std::{fs, io, path::{Path, PathBuf}};
 
 pub(super) fn user_path(config: &Path) -> PathBuf {
     if std::env::var_os("LX_DATA").is_none() {
+        if let Some(root) = crate::portable_root() {
+            return root.join("data").join("touch-sample");
+        }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(local).join("LUMINEXIS").join("touch-sample");
         }
