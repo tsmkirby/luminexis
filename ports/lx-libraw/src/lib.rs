@@ -1,6 +1,6 @@
 //! Native LibRaw decoders and RAW image data.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod decoders;
 pub mod lifecycle;
