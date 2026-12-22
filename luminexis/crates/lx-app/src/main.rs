@@ -63,6 +63,10 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", headless::run_fit_drag_bench(&raw_of(1))?);
             Ok(())
         }
+        Some("--bench-fit-drag-gpu") => {
+            println!("{}", headless::run_fit_drag_gpu_bench(&raw_of(1))?);
+            Ok(())
+        }
         Some("--help") | Some("-h") => {
             println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
@@ -74,8 +78,8 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let paths = default_paths();
-    let worker = lx_app::worker::Worker::spawn(paths.clone());
     lx_app::library_viewport::select_gui_backend()?;
+    let worker = lx_app::worker::Worker::spawn(paths.clone());
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     worker.prepare_grade();
     let ctrl = Controller::new_started(&ui, paths, worker, Some(data_dir().join("latency.log")));

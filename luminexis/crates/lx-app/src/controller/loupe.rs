@@ -11,6 +11,7 @@ struct FullFrame {
     state: SemanticState,
     texture: Texture,
     photo: Arc<PhotoFrame>,
+    view: Option<crate::worker::DetailView>,
 }
 
 #[derive(Default)]
@@ -18,7 +19,7 @@ pub(super) struct Loupe {
     serial: u64,
     idle_since: Option<std::time::Instant>,
     skip_prefetch: bool,
-    pending: Option<(u64, SemanticState)>,
+    pending: Option<(u64, SemanticState, Option<crate::worker::DetailView>)>,
     source: Option<FullFrame>,
     baseline: Option<FullFrame>,
     failed: Option<SemanticState>,
@@ -30,6 +31,38 @@ pub(super) struct Loupe {
     views: std::collections::HashMap<std::path::PathBuf, (f32, f32, f32, i32, i32)>,
     path: Option<std::path::PathBuf>,
     draw: Option<(u64, [f32; 2], u32, bool, i32)>,
+}
+
+fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
+    if !ui.get_zoomed() && !ui.get_loupe_active() {
+        return None;
+    }
+    let photo_w = ui.get_photo_w().max(1.0);
+    let photo_h = ui.get_photo_h().max(1.0);
+    let stage_w = ui.get_loupe_stage_w().max(1.0);
+    let stage_h = ui.get_loupe_stage_h().max(1.0);
+    let left = ((ui.get_stage_left() - ui.get_photo_x()) / photo_w).clamp(0.0, 1.0);
+    let top = ((ui.get_stage_top() - ui.get_photo_y()) / photo_h).clamp(0.0, 1.0);
+    let right = ((ui.get_stage_left() + stage_w - ui.get_photo_x()) / photo_w).clamp(0.0, 1.0);
+    let bottom = ((ui.get_stage_top() + stage_h - ui.get_photo_y()) / photo_h).clamp(0.0, 1.0);
+    if ui.get_loupe_active() && !ui.get_zoomed() {
+        let cx = ui.get_loupe_photo_x().clamp(0.0, 1.0);
+        let cy = ui.get_loupe_photo_y().clamp(0.0, 1.0);
+        let radius = 0.08;
+        return Some(crate::worker::DetailView {
+            norm: [
+                (cx - radius).clamp(0.0, 1.0),
+                (cy - radius).clamp(0.0, 1.0),
+                (radius * 2.0).min(1.0),
+                (radius * 2.0).min(1.0),
+            ],
+            output: [256, 256],
+        });
+    }
+    Some(crate::worker::DetailView {
+        norm: [left, top, (right - left).max(0.01), (bottom - top).max(0.01)],
+        output: [stage_w.round().max(1.0) as u32, stage_h.round().max(1.0) as u32],
+    })
 }
 
 impl Controller {
@@ -132,10 +165,10 @@ impl Controller {
         result: Result<(Texture, Arc<PhotoFrame>), String>,
     ) {
         let mut l = self.loupe.borrow_mut();
-        if !l.pending.as_ref().is_some_and(|(id, _)| *id == token) {
+        if !l.pending.as_ref().is_some_and(|(id, _, _)| *id == token) {
             return;
         }
-        let (_, state) = l.pending.take().unwrap();
+        let (_, state, view) = l.pending.take().unwrap();
         let is_baseline = self
             .inner
             .borrow()
@@ -154,14 +187,21 @@ impl Controller {
                 }
                 let frame = FullFrame {
                     token,
-                    state,
+                    state: state.clone(),
                     texture: source,
                     photo,
+                    view,
                 };
-                if is_baseline {
-                    l.baseline = Some(frame);
-                } else {
-                    l.source = Some(frame);
+                let slot = if is_baseline { &mut l.baseline } else { &mut l.source };
+                // A later visible-region render must not drop a full-resolution
+                // frame of the same edit. Zoom, pan and before/after crop that
+                // full frame without another graph run.
+                let keep_full = frame.view.is_some()
+                    && slot.as_ref().is_some_and(|old| {
+                        old.view.is_none() && same_frame(&old.state, &frame.state)
+                    });
+                if !keep_full {
+                    *slot = Some(frame);
                 }
                 l.draw = None;
             }
@@ -196,8 +236,11 @@ impl Controller {
         // A restored zoom view may already have dimensions but no texture.
         // Give the Fit analysis and foreground edits first use of the bridge.
         let prefetch = ui.get_has_image() && crate::library_viewport::has_shared_device()
-            && self.loupe.try_borrow().is_ok_and(|l| !l.skip_prefetch
-                && (ui.get_detail_width() == 0 || (l.baseline.is_none() && l.source.is_none())));
+            && self.loupe.try_borrow().is_ok_and(|l| {
+                let have_full = l.source.as_ref().is_some_and(|f| f.view.is_none())
+                    || l.baseline.as_ref().is_some_and(|f| f.view.is_none());
+                !l.skip_prefetch && (!have_full || ui.get_detail_width() == 0)
+            });
         if !ui.get_loupe_active() && !ui.get_zoomed() && !prefetch {
             return;
         }
@@ -255,13 +298,22 @@ impl Controller {
         } else {
             None
         };
+        let wanted_view = detail_view(&ui);
+        let serves = |frame: &FullFrame| {
+            same_frame(&frame.state, &state)
+                && (frame.view.is_none() || frame.view == wanted_view)
+        };
+        let full_ready = l.source.as_ref().is_some_and(|f| f.view.is_none() && same_frame(&f.state, &state))
+            || l.baseline.as_ref().is_some_and(|f| f.view.is_none() && same_frame(&f.state, &state));
+        // A prefetched full-resolution frame already contains every visible
+        // Zoom/Loupe pixel. Crop it in the existing lens renderer.
         let cached = l
             .source
             .as_ref()
-            .filter(|f| same_frame(&f.state, &state))
-            .or_else(|| l.baseline.as_ref().filter(|f| same_frame(&f.state, &state)))
-            .map(|f| (f.token, f.texture.clone()));
-        let Some((token, source)) = cached else {
+            .filter(|f| serves(f))
+            .or_else(|| l.baseline.as_ref().filter(|f| serves(f)))
+            .map(|f| (f.token, f.texture.clone(), f.view.is_none()));
+        let Some((token, source, source_full)) = cached else {
             ui.set_loupe_ready(false);
             ui.set_zoom_ready(false);
             if l.failed.as_ref().is_some_and(|s| same_frame(s, &state)) {
@@ -271,31 +323,48 @@ impl Controller {
                 if l.pending.is_none() && crate::library_viewport::has_shared_device() {
                     l.serial += 1;
                     let token = l.serial;
-                    l.pending = Some((token, state.clone()));
+                    // Loupe tests and capture sharpening still consume the
+                    // full-resolution source. Zoom can show the visible region
+                    // immediately when that source is not ready yet.
+                    let request_view = if full_ready || ui.get_loupe_active() {
+                        None
+                    } else {
+                        wanted_view
+                    };
+                    l.pending = Some((token, state.clone(), request_view));
                     let _ = self.worker.tx.send(Req::Loupe {
                         token,
                         state: Box::new(state),
+                        view: request_view,
                     });
                 }
             }
             return;
         };
-        if ui.get_detail_width() != source.width() as i32
-            || ui.get_detail_height() != source.height() as i32
+        // A visible-region render is already the stage image. Navigator and
+        // sampling stay on the full-resolution photo size from the last full frame.
+        let view_frame = ui.get_zoomed() && !source_full;
+        if source_full
+            && (ui.get_detail_width() != source.width() as i32
+                || ui.get_detail_height() != source.height() as i32)
         {
             ui.invoke_detail_arrived(source.width() as i32, source.height() as i32);
         }
         if ui.get_zoomed() {
-            let rect = [
-                (ui.get_photo_x() - ui.get_stage_left()) * scale,
-                (ui.get_photo_y() - ui.get_stage_top()) * scale,
-                ui.get_photo_w() * scale,
-                ui.get_photo_h() * scale,
-            ];
             let size = [
                 (ui.get_loupe_stage_w() * scale).round().max(1.) as u32,
                 (ui.get_loupe_stage_h() * scale).round().max(1.) as u32,
             ];
+            let rect = if view_frame {
+                [0.0, 0.0, size[0] as f32, size[1] as f32]
+            } else {
+                [
+                    (ui.get_photo_x() - ui.get_stage_left()) * scale,
+                    (ui.get_photo_y() - ui.get_stage_top()) * scale,
+                    ui.get_photo_w() * scale,
+                    ui.get_photo_h() * scale,
+                ]
+            };
             if l.zoom_renderer.is_none() {
                 let Some(renderer) = lens::prepared_zoom() else { return; };
                 l.zoom_renderer = Some(renderer);
@@ -312,7 +381,10 @@ impl Controller {
                 {
                     Ok(image) => {
                         ui.set_zoom_image(image);
-                        ui.set_zoom_ready(true);
+                        // Pan and split crop a full-resolution frame. A visible
+                        // region preview can show immediately, but zoom stays
+                        // pending until that full frame is cached.
+                        ui.set_zoom_ready(source_full);
                         l.zoom_draw = Some(key);
                     }
                     Err(e) => {
@@ -321,10 +393,22 @@ impl Controller {
                     }
                 }
             } else {
-                ui.set_zoom_ready(true);
+                ui.set_zoom_ready(source_full);
+            }
+            if !source_full && !full_ready && l.pending.is_none()
+                && crate::library_viewport::has_shared_device()
+            {
+                l.serial += 1;
+                let token = l.serial;
+                l.pending = Some((token, state.clone(), None));
+                let _ = self.worker.tx.send(Req::Loupe {
+                    token,
+                    state: Box::new(state.clone()),
+                    view: None,
+                });
             }
             if ui.get_split_active() && !ui.get_before_view() {
-                if let Some(frame) = l.baseline.as_ref() {
+                if let Some(frame) = l.baseline.as_ref().filter(|f| f.view.is_none() || f.view == wanted_view) {
                     let key = (frame.token, rect, size);
                     if l.before_draw != Some(key) {
                         if let Ok(image) = l
@@ -345,10 +429,16 @@ impl Controller {
                     {
                         l.serial += 1;
                         let token = l.serial;
-                        l.pending = Some((token, state.clone()));
+                        let request_view = if source_full || ui.get_loupe_active() {
+                            None
+                        } else {
+                            wanted_view
+                        };
+                        l.pending = Some((token, state.clone(), request_view));
                         let _ = self.worker.tx.send(Req::Loupe {
                             token,
                             state: Box::new(state),
+                            view: request_view,
                         });
                     }
                 }

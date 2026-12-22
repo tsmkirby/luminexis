@@ -228,7 +228,18 @@ impl Document {
             return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
         }
         let start = Instant::now();
-        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+        if let Some(gpu) = gpu.as_mut() {
+            if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
+                if crate::library_viewport::has_shared_device() {
+                    match Self::present_native_resident(gpu, photo.clone(), q, start) {
+                        Ok(frame) => return Ok(self.stamp_cache(frame)),
+                        Err(error) => log_cpu_fallback("Fit resident presentation", &error),
+                    }
+                }
+                let frame = self.present_vulkan(hybrid, photo, q, lut, start);
+                return Ok(self.stamp_cache(frame));
+            }
+        } else if let Some(photo) = self.vulkan(None, state, Some(fit))? {
             let frame = self.present_vulkan(hybrid, photo, q, lut, start);
             return Ok(self.stamp_cache(frame));
         }
@@ -244,6 +255,25 @@ impl Document {
             }
         }
         self.frame(state, q, lut, fit)
+    }
+
+    fn present_native_resident(
+        gpu: &mut native_gpu::PreparedGpu, photo: Arc<PhotoFrame>, q: RenderReq, start: Instant,
+    ) -> Result<Frame, String> {
+        crate::library_viewport::check_shared_device()?;
+        gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
+        let texture = gpu.pipe.display_texture().map_err(|error| error.to_string())?;
+        crate::library_viewport::check_shared_device()?;
+        let render_ms = start.elapsed().as_secs_f64() * 1e3;
+        Ok(Frame {
+            rev: q.rev, full: q.full, px: (photo.w, photo.h),
+            pixels: slint::SharedPixelBuffer::new(0, 0), texture: Some(texture),
+            render_ms, hash: super::fnv(&photo.linear().data), photo,
+            info: FrameInfo {
+                path: RenderPath::Native, render_ms, gpu: true, readback_bytes: 0,
+                ..FrameInfo::default()
+            },
+        })
     }
 
     fn present_vulkan(
@@ -289,6 +319,57 @@ impl Document {
             Some(photo) => Ok(photo),
             None => self.full(state),
         }
+    }
+
+    /// Render the visible Zoom/Loupe region from full-resolution pixels.
+    pub fn develop_view(
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        view: crate::worker::DetailView,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        let (full_w, full_h) = self.extent();
+        let x = (view.norm[0].clamp(0.0, 1.0) * full_w as f32).floor();
+        let y = (view.norm[1].clamp(0.0, 1.0) * full_h as f32).floor();
+        let w = (view.norm[2].clamp(0.01, 1.0) * full_w as f32).ceil().max(4.0);
+        let h = (view.norm[3].clamp(0.01, 1.0) * full_h as f32).ceil().max(4.0);
+        let cx = (x / full_w as f32).clamp(0.0, 0.99);
+        let cy = (y / full_h as f32).clamp(0.0, 0.99);
+        let cw = ((x + w) / full_w as f32).clamp(cx + 0.01, 1.0);
+        let ch = ((y + h) / full_h as f32).clamp(cy + 0.01, 1.0);
+        self.applier.apply_history(&mut self.history, state)?;
+        let masked = self.uses_mask_history(state)?;
+        let mut history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
+        // Default RAW history has no crop module. Add one so the visible
+        // Zoom/Loupe region is taken from full-resolution pixels.
+        history.add_module("crop").map_err(|error| error.to_string())?;
+        let (cx, cy, cw, ch) = if history.get_param("crop", "cw").ok().is_some_and(|w| w < 0.999)
+            || history.get_param("crop", "ch").ok().is_some_and(|h| h < 0.999)
+        {
+            let ux = history.get_param("crop", "cx").unwrap_or(0.0) as f32;
+            let uy = history.get_param("crop", "cy").unwrap_or(0.0) as f32;
+            let uw = history.get_param("crop", "cw").unwrap_or(1.0) as f32;
+            let uh = history.get_param("crop", "ch").unwrap_or(1.0) as f32;
+            (ux + cx * uw, uy + cy * uh, (cw * uw).max(0.01), (ch * uh).max(0.01))
+        } else {
+            (cx, cy, cw, ch)
+        };
+        history.set_enabled("crop", true).map_err(|error| error.to_string())?;
+        history.set_param("crop", "cx", f64::from(cx)).map_err(|error| error.to_string())?;
+        history.set_param("crop", "cy", f64::from(cy)).map_err(|error| error.to_string())?;
+        history.set_param("crop", "cw", f64::from(cw)).map_err(|error| error.to_string())?;
+        history.set_param("crop", "ch", f64::from(ch)).map_err(|error| error.to_string())?;
+        let fit = Some((view.output[0], view.output[1]));
+        if let Some(gpu) = gpu {
+            let display = self.display_controls(state, fit);
+            if let Ok(image) = self.gpu_cache.render_shared_display(
+                &mut gpu.pipe, &self.source, &history, fit.map(|(w, h)| [w, h]), display,
+            ) {
+                return Ok(Arc::new(PhotoFrame::native_shared(image, None)));
+            }
+        }
+        let image = raw_prefix::render_stock_cached(
+            &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
+        )?;
+        Ok(Arc::new(PhotoFrame::native(image, None)))
     }
 
     fn try_gpu_export_linear(

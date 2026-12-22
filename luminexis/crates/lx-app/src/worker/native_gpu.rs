@@ -22,7 +22,9 @@ impl PreparedGpu {
         let started = Instant::now();
         let (mut core, cache, device) = thread::scope(|scope| {
             let build_key = use_cache.then(|| scope.spawn(Cache::build_key));
-            let core = open_core().map_err(|error| error.to_string())?;
+            let core = crate::library_viewport::engine_core()
+                .map(Ok)
+                .unwrap_or_else(|| open_core().map_err(|error| error.to_string()))?;
             let device = started.elapsed();
             let cache = build_key.and_then(|task| task.join().ok().flatten())
                 .and_then(|key| Cache::open_for_build(&core, cache_dir.join("native-vulkan-pipelines"), key));

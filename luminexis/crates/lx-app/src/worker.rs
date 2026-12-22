@@ -101,6 +101,13 @@ type PreparedGrade = JoinHandle<Result<(
     Result<lx_pipe::gpu::AnalysisGpu, lx_pipe::gpu::GpuError>,
 ), lx_pipe::gpu::GpuError>>;
 
+/// Visible photo region for Zoom or Loupe, in normalized oriented coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailView {
+    pub norm: [f32; 4],
+    pub output: [u32; 2],
+}
+
 pub enum Req {
     PrepareGrade(PreparedGrade),
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
@@ -111,7 +118,7 @@ pub enum Req {
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Before,
-    Loupe { token: u64, state: Box<SemanticState> },
+    Loupe { token: u64, state: Box<SemanticState>, view: Option<DetailView> },
     MaskAi { token: u64, kind: AiKind, point: Option<[f32; 2]>, consent: Option<String> },
     MaskThumbnails { revision: u64, frame: Arc<PhotoFrame>, layers: Vec<lx_semantic::masks::Layer> },
     Variants { rev: u64, states: Vec<SemanticState> },
@@ -953,12 +960,13 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         let _ = reply.send(Msg::MaskAi { token, result });
                     }));
                 }
-                Req::Loupe { token, state } => {
+                Req::Loupe { token, state, view } => {
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
                         let doc = document.as_mut().ok_or("Open a photo first")?;
-                        if gpu.is_none()
+                        if view.is_none()
+                            && gpu.is_none()
                             && std::env::var("LX_GPU").as_deref() != Ok("off")
                             && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                             && !crate::masks::has_defringe(&state)
@@ -971,7 +979,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
-                        let photo = doc.develop_full(gpu.as_mut(), &state)?;
+                        let photo = if let Some(view) = view {
+                            doc.develop_view(gpu.as_mut(), &state, view)?
+                        } else {
+                            doc.develop_full(gpu.as_mut(), &state)?
+                        };
                         let rendered = started.elapsed();
                         let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                         if profile {

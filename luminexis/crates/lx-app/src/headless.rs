@@ -8,7 +8,7 @@ use crate::{default_paths, data_dir, MainWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,33 @@ use std::time::{Duration, Instant};
 pub const EXPO: usize = 2;
 pub const W: u32 = 1920;
 pub const H: u32 = 1080;
+
+fn bench_scale() -> f32 {
+    std::env::var("LX_BENCH_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).max(0.5)
+}
+
+fn bench_logical() -> (u32, u32) {
+    let width = std::env::var("LX_BENCH_W").ok().and_then(|v| v.parse().ok()).unwrap_or(W);
+    let height = std::env::var("LX_BENCH_H").ok().and_then(|v| v.parse().ok()).unwrap_or(H);
+    (width.max(32), height.max(32))
+}
+
+fn bench_window() -> (u32, u32) {
+    let (width, height) = bench_logical();
+    let scale = bench_scale();
+    (
+        ((width as f32) * scale).round().max(32.0) as u32,
+        ((height as f32) * scale).round().max(32.0) as u32,
+    )
+}
+
+fn apply_bench_scale(ui: &MainWindow) {
+    let scale = bench_scale();
+    if (scale - 1.0).abs() > f32::EPSILON {
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        ui.set_device_scale(scale);
+    }
+}
 
 struct HeadlessPlatform {
     window: Rc<MinimalSoftwareWindow>,
@@ -52,7 +79,16 @@ impl Drop for Headless {
 
 impl Headless {
     /// Must be called once per process, on the thread that will drive the UI.
-    pub fn new() -> Result<Self, String> { Self::new_at(W, H) }
+    pub fn new() -> Result<Self, String> {
+        let (logical_w, logical_h) = bench_logical();
+        let mut headless = Self::new_at(logical_w, logical_h)?;
+        apply_bench_scale(&headless.ui);
+        let (width, height) = bench_window();
+        if (width, height) != (logical_w, logical_h) {
+            headless.resize(width, height);
+        }
+        Ok(headless)
+    }
 
     fn new_at(width: u32, height: u32) -> Result<Self, String> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -159,10 +195,14 @@ pub struct GpuPaintTiming {
 struct GpuWindow {
     window: slint::Window,
     renderer: slint::platform::femtovg_renderer::FemtoVGWGPURenderer,
+    size: Cell<(u32, u32)>,
 }
 impl WindowAdapter for GpuWindow {
     fn window(&self) -> &slint::Window { &self.window }
-    fn size(&self) -> PhysicalSize { PhysicalSize::new(W, H) }
+    fn size(&self) -> PhysicalSize {
+        let (width, height) = self.size.get();
+        PhysicalSize::new(width, height)
+    }
     fn renderer(&self) -> &dyn slint::platform::Renderer { &self.renderer }
 }
 struct GpuPlatform(Rc<GpuWindow>);
@@ -188,22 +228,29 @@ impl GpuHeadless {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
         use slint::wgpu_30::wgpu;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         let (instance, core) = crate::library_viewport::offscreen_core()?;
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
             .map_err(|e| e.to_string())?;
+        let (logical_w, logical_h) = bench_logical();
+        let (bench_w, bench_h) = bench_window();
         let window = Rc::new_cyclic(|weak| GpuWindow {
             window: slint::Window::new(weak.clone() as _), renderer,
+            size: Cell::new((logical_w, logical_h)),
         });
         slint::platform::set_platform(Box::new(GpuPlatform(window.clone()))).map_err(|e| e.to_string())?;
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         ui.show().map_err(|e| e.to_string())?;
+        ui.window().set_size(slint::PhysicalSize::new(logical_w, logical_h));
+        apply_bench_scale(&ui);
         worker.prepare_grade();
         let ctrl = Controller::new_offscreen(&ui, paths, worker, Some(data_dir().join("gpu-latency.log")));
         ui.invoke_focus_keys();
+        ui.window().set_size(slint::PhysicalSize::new(bench_w, bench_h));
+        window.size.set((bench_w, bench_h));
         let output = core.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen Slint presentation"),
-            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: bench_w, height: bench_h, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -316,6 +363,7 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
             let old_zoom = h.ui.get_actual_zoom();
             let start = Instant::now();
             h.ui.window().dispatch_event(WindowEvent::PointerScrolled { position: pos, delta_x: 0., delta_y: if i % 2 == 0 { 60. } else { -60. } });
+            h.wait(timeout, |h| h.ui.get_zoom_ready())?;
             h.repaint()?;
             wheel.push(start.elapsed().as_secs_f64() * 1000.);
             if h.ui.get_actual_zoom() == old_zoom || !h.ui.get_zoom_ready() { return Err(format!("wheel step {i} at {label} did not present a changed zoom")); }
@@ -330,13 +378,21 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
         let old_x = h.ui.get_photo_x();
         let start = Instant::now();
         h.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(pos.x + if i % 2 == 0 { 8. } else { 0. }, pos.y) });
+        h.wait(timeout, |h| h.ui.get_zoom_ready())?;
         h.repaint()?;
         pan.push(start.elapsed().as_secs_f64() * 1000.);
         if h.ui.get_photo_x() == old_x || !h.ui.get_zoom_ready() { return Err(format!("pan step {i} did not present a changed position")); }
     }
     h.ui.window().dispatch_event(WindowEvent::PointerReleased { position: pos, button: PointerEventButton::Left });
     h.ui.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
-    Ok(format!("{} {}x{} first 100% {:.2} ms; wheel to presented (n=60): {}; pan to presented (n=60): {}\n", raw.display(), h.ui.get_detail_width(), h.ui.get_detail_height(), first, wheel_reports.join("; "), stats(&pan)))
+    h.ui.invoke_zoom_to(1., stage[0], stage[1]);
+    h.wait(timeout, |h| h.ui.get_zoom_ready())?;
+    let edit = Instant::now();
+    h.ctrl.control_live(EXPO, 0.35);
+    h.wait(timeout, |h| h.ui.get_zoom_ready() && h.ctrl.settled())?;
+    h.repaint()?;
+    let zoomed_edit = edit.elapsed().as_secs_f64() * 1000.;
+    Ok(format!("{} {}x{} first 100% {:.2} ms; zoomed exposure {:.2} ms; wheel to presented (n=60): {}; pan to presented (n=60): {}\n", raw.display(), h.ui.get_detail_width(), h.ui.get_detail_height(), first, zoomed_edit, wheel_reports.join("; "), stats(&pan)))
 }
 
 pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
@@ -354,9 +410,6 @@ pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, Strin
     let key = |down| h.ui.window().dispatch_event(if down {
         WindowEvent::KeyPressed { text: "z".into() }
     } else { WindowEvent::KeyReleased { text: "z".into() } });
-    let warming = Instant::now();
-    h.wait(Duration::from_secs(180), |h| h.ui.get_detail_width() > 0)?;
-    eprintln!("Background full frame ready after {:?}", warming.elapsed());
     pointer(0.48, 0.45);
     let start = Instant::now();
     key(true);
@@ -367,6 +420,7 @@ pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, Strin
     for i in 0..60 {
         let t = Instant::now();
         pointer(0.32 + (i % 30) as f32 * 0.01, 0.4 + (i % 5) as f32 * 0.025);
+        h.wait(Duration::from_secs(180), |h| h.ui.get_loupe_ready())?;
         h.repaint()?;
         samples.push(t.elapsed().as_secs_f64() * 1000.);
     }
@@ -869,6 +923,80 @@ pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
         row("sharpen-amount", &sharpen_s, sharpen_info),
         first.prefix_uploads,
         first.prefix_renders,
+    ))
+}
+
+/// Same Fit-drag script as [`run_fit_drag_bench`], on the shared-device
+/// offscreen path that presents resident GPU textures.
+pub fn run_fit_drag_gpu_bench(raw: &Path) -> Result<String, String> {
+    use crate::controller::control_index;
+    use lx_semantic::ControlId;
+    let h = GpuHeadless::new()?;
+    let timeout = Duration::from_secs(180);
+    h.load_and_wait(raw, timeout)?;
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.repaint()?;
+    let first = h.ctrl.last_frame_info();
+    let px = h.ctrl.last_frame_px();
+    let sample = |h: &GpuHeadless, n: usize, mut apply: Box<dyn FnMut(&GpuHeadless, usize)>| -> Result<(Vec<f64>, crate::worker::FrameInfo), String> {
+        apply(h, 0);
+        h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+        h.repaint()?;
+        let mut samples = Vec::with_capacity(n);
+        let mut last = h.ctrl.last_frame_info();
+        for i in 1..=n {
+            let t0 = Instant::now();
+            let n0 = h.ctrl.latencies_split().0.len();
+            apply(h, i);
+            h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
+            h.repaint()?;
+            samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            last = h.ctrl.last_frame_info();
+        }
+        Ok((samples, last))
+    };
+    let expo = control_index(ControlId::Exposure);
+    let contrast = control_index(ControlId::Contrast);
+    let colour = control_index(ControlId::Saturation);
+    let tone = control_index(ControlId::Highlights);
+    let (exposure, exposure_info) = sample(&h, 20, Box::new(move |h, i| {
+        h.ctrl.control_live(expo, (i as f64 - 10.0) * 0.1);
+    }))?;
+    h.ctrl.control_commit(expo, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (contrast_s, contrast_info) = sample(&h, 20, Box::new(move |h, i| {
+        h.ctrl.control_live(contrast, (i as f64 - 10.0) * 2.0);
+    }))?;
+    h.ctrl.control_commit(contrast, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (colour_s, colour_info) = sample(&h, 20, Box::new(move |h, i| {
+        h.ctrl.control_live(colour, (i as f64 - 10.0) * 2.0);
+    }))?;
+    h.ctrl.control_commit(colour, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (tone_s, tone_info) = sample(&h, 20, Box::new(move |h, i| {
+        h.ctrl.control_live(tone, (i as f64 - 10.0) * 2.0);
+    }))?;
+    h.ctrl.control_commit(tone, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (sharpen_s, sharpen_info) = sample(&h, 20, Box::new(|h, i| {
+        h.ui.invoke_sharpening_live(0, 20.0 + i as f32);
+    }))?;
+    let row = |label: &str, times: &[f64], info: crate::worker::FrameInfo| {
+        format!(
+            "{label}\t{}x{}\t{}\t{}\treadback={}\tgpu={}",
+            px.0, px.1, times.len(), stats(times), info.readback_bytes, info.gpu
+        )
+    };
+    Ok(format!(
+        "control\tfit\tn\tslider input -> visible\n{}\n{}\n{}\n{}\n{}\nfirst_readback={} first_gpu={}",
+        row("exposure", &exposure, exposure_info),
+        row("contrast", &contrast_s, contrast_info),
+        row("saturation", &colour_s, colour_info),
+        row("highlights", &tone_s, tone_info),
+        row("sharpen-amount", &sharpen_s, sharpen_info),
+        first.readback_bytes,
+        first.gpu,
     ))
 }
 
