@@ -3101,6 +3101,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tiff",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -3163,7 +3164,15 @@ name = "lx-dtbridge"
 version = "0.1.0"
 dependencies = [
  "lx-core",
+ "tempfile",
  "tiff",
+]
+
+[[package]]
+name = "lx-gc-defringe"
+version = "0.1.0"
+dependencies = [
+ "rayon",
 ]
 
 [[package]]
@@ -3470,6 +3479,7 @@ dependencies = [
  "lx-cms",
  "lx-core",
  "lx-dtbridge",
+ "lx-gc-defringe",
  "lx-grade",
  "lx-history",
  "lx-lensfun",

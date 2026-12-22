@@ -35,4 +35,8 @@ delta. The nine-channel horizontal loop and packed vertical loops update the
 sum in two separate operations. The last scalar vertical columns use the
 grouped delta in the interior and direct division where the count changes.
 Standalone shipped-helper probes confirmed these recurrence choices. The
-strict CPU fixture gate tracks the remaining guided filter rounding residuals.
+optimized guided-filter output combines green and blue first in the four- and
+two-lane packed loops. The scalar last column on odd-width tiles combines red
+and green first. A diagnostic that used the shipped box helpers and reproduced
+these sums matched intermediate transmission bit for bit on the 67 × 53
+adaptive and 529 × 41 tiled fixtures.

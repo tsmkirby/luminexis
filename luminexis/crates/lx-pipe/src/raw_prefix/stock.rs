@@ -15,7 +15,7 @@ use super::{
     colorin_lab, edit_params,
     geometry::Geometry,
     lens::{LensStage, demosaic_roi},
-    pre_colorin, process, word,
+    pre_color_suffix, process, word,
 };
 
 // The shipped bridge scopes Export's highlights reduction to an eight-worker team.
@@ -37,7 +37,17 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, observe)
+    render(source, history, fit, None, observe, |_| {})
+}
+
+/// Develop replay with an adjustment at the Lab input of Color Output.
+pub fn render_with_colorout_input(
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    adjust: impl FnOnce(&mut Vec<f32>),
+) -> Result<ImageF32, String> {
+    render(source, history, fit, None, |_, _| {}, adjust)
 }
 
 /// Evaluate the high-quality export graph through the Lab input to colorout.
@@ -47,7 +57,7 @@ pub fn render_export_lab(
     history: &History,
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
 ) -> Result<ImageF32, String> {
-    render(source, history, None, Some(&output_roi), |_, _| {})
+    render(source, history, None, Some(&output_roi), |_, _| {}, |_| {})
 }
 
 fn render(
@@ -56,6 +66,7 @@ fn render(
     fit: Option<[u32; 2]>,
     export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
     mut observe: impl FnMut(&str, &[f32]),
+    adjust_colorout: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
     let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
     // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
@@ -141,7 +152,12 @@ fn render(
             &mask_instances,
         ).map_err(|error| error.to_string())?)
     };
-    let camera_profile = if mask_instances.iter().any(|id| matches!(
+    let raster = source.metadata.ldr && !source.metadata.raw_prepare;
+    let working_profile = MaskProfile::new(
+        std::array::from_fn(|row| std::array::from_fn(|col| LIN_REC2020.matrix_in[row][col])),
+        [None; 3],
+    );
+    let camera_profile = if !raster && mask_instances.iter().any(|id| matches!(
         id.operation.as_str(), "exposure" | "toneequal" | "denoiseprofile" | "hazeremoval"
     )) {
         let (piece, _) = super::color::commit_colorin(source, history)?;
@@ -149,25 +165,39 @@ fn render(
     } else {
         None
     };
-    pre_colorin(
+    if raster {
+        // V50Jpeg moves Color Input before Flip, Exposure and Tone Equalizer.
+        // The source-side operations following it expect linear working RGB.
+        let lab = colorin_lab(source, history, &camera)?;
+        observe("colorin", &lab);
+        camera.pixels = lab_to_working(&lab);
+    }
+    let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
+    pre_color_suffix(
         source,
         history,
         &mut camera,
+        prelude,
         Some(dimensions),
         lens.as_mut(),
         Some(&geometry),
         export_roi.is_some(),
         masks.as_mut(),
-        camera_profile.as_ref(),
+        if raster { Some(&working_profile) } else { camera_profile.as_ref() },
         |_, _, _| {},
         |name, frame| {
             observe(name, &frame.pixels);
         },
     )?;
-    let mut pixels = colorin_lab(source, history, &camera)?;
-    observe("colorin", &pixels);
     let roi = camera.roi;
-    drop(camera);
+    let mut pixels = if raster {
+        camera.pixels
+    } else {
+        let lab = colorin_lab(source, history, &camera)?;
+        observe("colorin", &lab);
+        drop(camera);
+        lab
+    };
 
     let colorin = history
         .effective(&Instance::base("colorin"))
@@ -179,18 +209,15 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
-    let mut in_lab = true;
+    let mut in_lab = !raster;
     let mut output = Vec::new();
-    let working_profile = MaskProfile::new(
-        std::array::from_fn(|row| std::array::from_fn(|col| LIN_REC2020.matrix_in[row][col])),
-        [None; 3],
-    );
+    let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
         .order()
         .entries()
         .iter()
-        .skip_while(|instance| instance.operation != "colorin")
-        .skip(1)
+        .skip_while(|instance| instance.operation != first)
+        .skip(usize::from(!raster))
     {
         let state = history.effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
@@ -419,6 +446,7 @@ fn render(
                     return ImageF32::new(width as u32, height as u32, 4, pixels)
                         .map_err(|error| error.to_string());
                 }
+                adjust_colorout(&mut pixels);
                 linear_rec2020_output(&pixels, &mut output)?;
                 observe(operation, &output);
                 return ImageF32::new(width as u32, height as u32, 4, output)

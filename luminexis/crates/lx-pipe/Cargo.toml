@@ -23,6 +23,7 @@ lx-chroma = { path = "../lx-chroma" }
 lx-blend = { path = "../../../ports/lx-blend" }
 lx-op-denoiseprofile = { path = "../../../ports/lx-op-denoiseprofile" }
 lx-op-sharpen = { path = "../../../ports/lx-op-sharpen" }
+lx-gc-defringe = { path = "../../../ports/lx-gc-defringe" }
 lx-par = { path = "../../../ports/lx-par" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }

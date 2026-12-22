@@ -1,6 +1,8 @@
 import { NavigatorMap } from "navigator.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
+import { ImportWindow, ImportState, ImportTile, ImportSourceRow } from "import.slint";
+export { ImportState, ImportTile, ImportSourceRow }
 import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
 import { PrintSpace, PrintState } from "print.slint";
@@ -128,7 +130,7 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: ImportState.opened ? "LUMINEXIS - Import" : root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
     in-out property <bool> print-mode;
@@ -138,7 +140,7 @@ export component MainWindow inherits Window {
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
-    property <bool> dark-widgets: root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
+    property <bool> dark-widgets: ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -175,7 +177,7 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        if SlideshowState.playing { return false; }
+        if SlideshowState.playing || ImportState.opened { return false; }
         let library = root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
         let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
@@ -428,6 +430,14 @@ export component MainWindow inherits Window {
     in property <string> panel-announcement;
     in-out property <bool> detail-open;
     in-out property <bool> optics-open;
+    in property <[RowData]> defringe-rows;
+    in property <int> defringe-changed;
+    out property <bool> defringe-dragging;
+    in-out property <bool> defringe-picking;
+    callback defringe-live(int, float);
+    callback defringe-commit(int, float);
+    callback defringe-reset(int);
+    callback defringe-typed(int, string);
     changed light-open => { root.panel-save-open(); }
     changed colour-open => { root.panel-save-open(); }
     changed rendering-open => { root.panel-save-open(); }
@@ -1847,7 +1857,22 @@ export component MainWindow inherits Window {
                             move-panel(delta) => { root.panel-key-move(4, delta); }
                             drag-panel(phase, y) => { root.panel-drag(4, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
-                            label: "Optics"; summary: "Lens corrections and geometry"; enabled: false; open: root.optics-open; reduce-motion: root.reduce-motion;
+                            label: "Optics"; summary: "Defringe"; count: root.defringe-changed;
+                            open: root.optics-open; reduce-motion: root.reduce-motion;
+                            activated => { root.optics-open = !root.optics-open; }
+                            for row[index] in root.defringe-rows: CtlRow {
+                                idx: index; d: row; enabled: root.has-image; label-width: 119px;
+                                c-live(i, v) => { root.defringe-live(i, v); }
+                                c-committed(i, v) => { root.defringe-commit(i, v); }
+                                c-reset(i) => { root.defringe-reset(i); }
+                                c-typed(i, t) => { root.defringe-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.defringe-dragging = active; }
+                            }
+                            Pill {
+                                label: root.defringe-picking ? "Cancel hue sampling" : "Sample fringe hue";
+                                selected: root.defringe-picking; enabled: root.has-image;
+                                activated => { root.defringe-picking = !root.defringe-picking; }
+                            }
                         }
                         if root.panel-dragging: Rectangle {
                             x: 0px; y: root.panel-insertion() + 4px; width: parent.width;
@@ -2009,6 +2034,13 @@ export component MainWindow inherits Window {
                     }
                 }
                 Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }
+                Text { text: "Advanced"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Text { text: "Render engine"; color: Tokens.text; vertical-alignment: center; }
+                    Pill { label: "Bridge"; selected: true; enabled: false; }
+                    Pill { label: "Native"; enabled: false; }
+                }
                 if root.settings-message != "": Text {
                     text: root.settings-message; color: Tokens.text; wrap: word-wrap;
                 }
@@ -2050,6 +2082,11 @@ export component MainWindow inherits Window {
             }
         }
     }
+    import-window := ImportWindow {
+        y: root.system-menu-height; width: root.width; height: root.height - self.y;
+        z: 19; visible: ImportState.opened;
+    }
+    public function focus-import() { import-window.focus-panel(); }
     slideshow-keys := FocusScope {
         x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;
         width: root.width; height: root.height - self.y; z: 20; visible: root.slideshow-mode;

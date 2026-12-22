@@ -12,7 +12,7 @@ pub struct Sharpening {
 
 impl Default for Sharpening {
     fn default() -> Self {
-        let [amount, radius, detail, masking] = lx_core::PENDING_REVIEW_SHARPENING_DEFAULTS;
+        let [amount, radius, detail, masking] = lx_core::SHARPENING_DEFAULTS;
         Self { amount, radius, detail, masking }
     }
 }

@@ -10,6 +10,7 @@ pub mod mixer;
 pub use grading::{Grade, GradeRange};
 pub mod rendering;
 pub mod sharpening;
+pub mod defringe;
 pub mod presence;
 pub mod wb;
 
@@ -291,6 +292,7 @@ pub mod masks;
 pub struct SemanticState {
     pub mask_layers: Vec<masks::Layer>,
     sharpening: sharpening::Values,
+    defringe: defringe::Values,
     sharpening_preview: Option<sharpening::Control>,
     values: [f64; ALL.len()],
     mixer: [f64; mixer::COUNT],
@@ -316,6 +318,7 @@ impl Default for SemanticState {
         Self {
             mask_layers: Vec::new(),
             sharpening: sharpening::Values::default(), sharpening_preview: None,
+            defringe: defringe::Values::default(),
             values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
@@ -454,16 +457,23 @@ impl SemanticState {
         for id in ALL {
             self.reset(id);
         }
+        for id in sharpening::Control::ALL {
+            self.set_sharpening(id, id.default_value());
+        }
         for id in mixer::IDS {
             self.set_mixer(id, 0.0);
         }
         self.set_preset(WbPreset::AsShot);
         for range in GradeRange::ALL { self.reset_grade(range); }
         self.set_live_grade(Default::default());
+        for id in defringe::Control::ALL {
+            self.set_defringe(id, defringe::Values::default().get(id));
+        }
     }
     pub fn is_neutral(&self) -> bool {
         ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
             && self.sharpening.is_default()
+            && self.defringe.is_default()
             && self.mixer.iter().all(|v| *v == 0.0)
             && self.wb_preset == WbPreset::AsShot
             && self.character == self.loaded_character

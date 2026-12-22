@@ -3,6 +3,7 @@
 use lx_app::headless::Headless;
 use lx_chroma::colour::{linear_srgb_to_xyz, srgb_decode};
 use lx_chroma::harmony::{ORDER, analyze_harmony};
+use lx_semantic::sharpening::Control;
 use std::time::Duration;
 
 mod common;
@@ -34,8 +35,25 @@ fn initial_advice_respects_selection_changes_during_load() {
         h.ui.get_harmony_advice() == "No further grading recommended").unwrap();
     assert_eq!(h.ui.get_harmony_selected(), 0);
     assert!(!h.ui.get_harmony_can_apply());
+    // The 2026-12-21 owner decision (P6-16) changes the rendered input.
+    // The measured D750 Square gain below was calibrated on stock pixels.
+    h.ui.invoke_sharpening_commit(Control::Amount as i32, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled() && h.ctrl.live_instruments_current())
+        .unwrap();
     h.ui.invoke_harmony_select(6);
-    h.wait(WAIT, |h| h.ui.get_harmony_can_apply()).unwrap();
+    h.wait(WAIT, |h| {
+        h.ui.get_harmony_can_apply()
+            || matches!(
+                h.ui.get_harmony_advice().as_str(),
+                "No further grading recommended" | "Advice verification unavailable"
+            )
+    }).unwrap();
+    assert!(
+        h.ui.get_harmony_can_apply(),
+        "{}: {}",
+        h.ui.get_harmony_advice(),
+        h.ui.get_harmony_summary()
+    );
     let baseline = analyze_harmony(&wheel(&h), None).fit(ORDER[5]).unwrap().score;
     h.ui.invoke_harmony_hover(true);
     let verified = analyze_harmony(&wheel(&h), None).fit(ORDER[5]).unwrap().score;

@@ -65,7 +65,8 @@ fn presence_global_local_and_export() {
             if value == 0.0 {
                 assert_eq!(h.ctrl.last_hash(), neutral);
             } else {
-                assert_eq!(h.ctrl.last_frame_info().path, RenderPath::NativeCpu);
+                assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Native);
+                assert!(!h.ctrl.last_frame_info().gpu);
             }
             if let Some(review) = &review {
                 let requested = std::env::var("P534_REVIEW_CONTROL").ok();
@@ -123,7 +124,8 @@ fn presence_global_local_and_export() {
         );
         h.ui.invoke_mask_value(key.into(), 60.0, true);
         settle(&mut h);
-        assert_eq!(h.ctrl.last_frame_info().path, RenderPath::NativeCpu);
+        assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Native);
+        assert!(!h.ctrl.last_frame_info().gpu);
         assert_ne!(h.ctrl.last_hash(), last, "{key}");
         last = h.ctrl.last_hash();
     }
@@ -171,4 +173,53 @@ fn presence_global_local_and_export() {
     assert!(destination.join("Presence.png").is_file());
     assert_eq!(hash_file(&photo).unwrap(), photo_hash);
     assert_eq!(hash_file(&original).unwrap(), original_hash);
+}
+
+#[test]
+fn presence_on_native_raster() {
+    if test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE", "native");
+    }) {
+        return;
+    }
+    let scratch = test_support::scratch("presence-raster-");
+    let photo = scratch.path().join("Presence.png");
+    image::RgbImage::from_fn(240, 160, |x, y| {
+        let detail = ((x / 4 + y / 4) % 2 * 18) as u8;
+        image::Rgb([
+            95 + (x / 3) as u8 + detail,
+            110 + (y / 3) as u8,
+            142 + detail,
+        ])
+    })
+    .save(&photo)
+    .unwrap();
+    let original = hash_file(&photo).unwrap();
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(&photo, test_support::COMPLETION).unwrap();
+    settle(&mut h);
+    let neutral = h.ctrl.last_hash();
+    for id in presence::IDS {
+        let row = control_index(id) as i32;
+        h.ui.invoke_control_committed(row, 70.0);
+        settle(&mut h);
+        assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Native);
+        assert_ne!(h.ctrl.last_hash(), neutral, "{}", spec(id).label);
+        h.ui.invoke_control_reset(row);
+        settle(&mut h);
+        assert_eq!(h.ctrl.last_hash(), neutral);
+    }
+
+    h.ui.set_masks_open(true);
+    h.ui.invoke_mask_action("new".into(), 0);
+    h.ui.invoke_mask_action("add".into(), 4);
+    h.ui.invoke_mask_pointer(0, 0.5, 0.5);
+    h.ui.invoke_mask_pointer(2, 0.73, 0.6);
+    h.ui.invoke_mask_action("overlay".into(), 0);
+    h.ui.invoke_mask_action("adjustments".into(), 8);
+    h.ui.invoke_mask_value(spec(presence::IDS[2]).key.into(), 70.0, true);
+    settle(&mut h);
+    assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Native);
+    assert_ne!(h.ctrl.last_hash(), neutral);
+    assert_eq!(hash_file(&photo).unwrap(), original);
 }

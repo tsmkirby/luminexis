@@ -4,6 +4,7 @@
 
 - Develop shows Texture, Clarity and Dehaze in a Presence group after Blacks. The controls use the existing Light slider widget and persist as sparse semantic values. The mask panel has the same controls in its Presence group.
 - Presence generates native history instances. Texture uses Atrous with a Lab L-channel blend, Clarity uses the existing Local Laplacian port, and Dehaze uses Haze Removal. A neutral state generates no Presence instance. Fit, edited thumbnails, detail loupe and export consume the native history. Native drawn adjustments use the same parameter mapping and mask instance API.
+- The Native document renderer builds Presence instances on a per-render history copy. The Bridge worker uses that renderer for Presence changes, and cached pre-sharpening inputs include all three Presence values. GreyCard defringe remains available on the same edited frame.
 - The two Rust modules have history decoding and independent shipped CPU gates. The Vulkan operators follow the shipped OpenCL paths. Dehaze computes the full-input ambient model on CPU and applies the transition, guided filter and recovery on GPU. Ambient estimation uses every pixel at the current pipeline resolution.
 - The exact slider parameters are in [Controls](../ui/CONTROLS.md), with oracles and source details in the [Atrous dossier](../ports/atrous.md) and [Haze Removal dossier](../ports/hazeremoval.md).
 
@@ -23,37 +24,43 @@ $py = 'C:/msys64/ucrt64/bin/python.exe'
 & $py tools/module_oracle/p534_capture.py C:/Dev/LUMINEXIS $oracle --bridge "$oracle/p534_oracle.dll"
 & $py tools/module_oracle/p534_capture.py C:/Dev/LUMINEXIS $oracle --bridge "$oracle/p534_oracle.dll" --opencl
 $env:P534_ORACLE_DIR = $oracle
-$env:CARGO_BUILD_JOBS = '4'
-foreach ($workers in 1, 8) {
+$env:CARGO_BUILD_JOBS = '3'
+foreach ($workers in 1, 6) {
     $env:LX_THREADS = "$workers"
-    cargo test --offline --release --manifest-path ports/lx-op-atrous/Cargo.toml
-    cargo test --offline --release --manifest-path ports/lx-op-hazeremoval/Cargo.toml
+    cargo test --offline --release --manifest-path ports/lx-op-atrous/Cargo.toml -- --test-threads=1
+    cargo test --offline --release --manifest-path ports/lx-op-hazeremoval/Cargo.toml -- --test-threads=1
 }
-cargo test --offline --release -p lx-pipe --manifest-path luminexis/Cargo.toml --test presence_twin -- --nocapture
-cargo test --offline -p lx-semantic --manifest-path luminexis/Cargo.toml --test presence
+cargo test --offline --release -p lx-pipe --manifest-path luminexis/Cargo.toml --test presence_twin -- --nocapture --test-threads=1
+cargo test --offline --release -p lx-semantic --manifest-path luminexis/Cargo.toml --test presence -- --test-threads=1
 ```
 
-- **Atrous CPU.** Three captured cases, 20,732 lanes per case set, matched shipped darktable at both 1 and 8 OpenMP workers. The Rust gate passed with `LX_THREADS=1` and `LX_THREADS=8`.
-- **Dehaze CPU.** Parameter version tests passed. Compared against darktable at one worker because the legacy and tiled references differ at eight workers in 8,898/14,204 and 60,708/86,756 lanes respectively. The Rust strict gate fails at both worker counts with the same residual counts. Adaptive differs in 83/14,204 lanes, max abs `1.1920929e-7`. Legacy differs in 31/14,204 lanes, max abs `5.9604645e-8`. A frame crossing the 512-pixel tile boundary differs in 524/86,756 lanes, max abs `2.3841858e-7`. Feeding the Rust transition map directly into the shipped guided filter isolates a residual of `5.9604645e-8` in its transmission output.
+- **Atrous CPU.** Three captured cases, 20,732 lanes per case set, matched shipped darktable at both 1 and 8 OpenMP workers. The Rust gate passed with `LX_THREADS=1` and `6` in the resumed run, and previously passed at eight workers.
+- **Dehaze CPU.** The strict shipped gate and history-version test each passed with `LX_THREADS=1` and `6`. All 115,164 lanes across the adaptive, legacy and tiled fixtures matched the shipped single-worker reference. The fix reproduced the guided-filter coefficient grouping and the packed green-plus-blue versus scalar red-plus-green sums from the shipped build. The legacy and tiled darktable captures at eight workers differ from the single-worker captures in 8,898/14,204 and 60,708/86,756 lanes. The resumed run used the six-worker machine limit.
 - **Semantic.** All three mapping, neutral and round-trip tests passed.
-
 - **Offscreen app.** The release integration test passed global endpoints, neutral frame hashes, undo and redo, all three drawn-mask controls, decoding of the persisted catalogue edit, and PNG export. It uses the default Nikon D750 corpus original with matching before and after SHA-256 `F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665`.
+- **Integrated release suite.** The final build passed 96 tests across 38 targets, with 17 pre-existing ignored tests. Both `masks_native_controls` tests passed, including `drawn_layer_adjustments_render_and_reopen`. The read-only-original, import, and AI-mask tests also passed. The wrapper compared SHA-256 manifests for 103 input files before and after. See `D:/Dev-temp/luminexis/P5-34/target/resume-suite-final.log`.
+- **Native PNG.** With the Native renderer selected, each global Presence control changed the generated PNG, and each reset restored its neutral Fit hash. A drawn Dehaze layer changed the image as well. The PNG hash was unchanged after the run.
 - **Vulkan Atrous.** Three OpenCL fixture comparisons matched bit for bit across 20,732 lanes. The NVIDIA OpenCL build uses a range-reduced exponential with separate multiply and add instructions for the tap sums. Recovering those choices from the installed OpenCL cache removed the initial 1.91e-5 residual.
 - **Vulkan Dehaze.** Three OpenCL fixture comparisons passed with a max abs of `5.9604645e-8` across 115,164 lanes.
-- **Review set.** Nine 1920 ? 1080 offscreen screenshots under `D:/Dev-temp/luminexis/P5-34/review/` show the complete Presence group. Texture and Clarity use the D750 interior detail, and Dehaze uses the Z6 II woodland image from the corpus. The Z6 II original SHA-256 is `1B67D15817DBD4143A1F1089E2F09E319A2A2327C124E2643284509DD7621030`.
+- **Review set.** Nine 1920 × 1080 offscreen screenshots under `D:/Dev-temp/luminexis/P5-34/review/` show the complete Presence group. Texture and Clarity use the D750 interior detail, and Dehaze uses the Z6 II woodland image from the corpus. The Z6 II original SHA-256 is `1B67D15817DBD4143A1F1089E2F09E319A2A2327C124E2643284509DD7621030`.
 
 ```powershell
 $env:LX_RUNTIME = 'C:/Dev/LUMINEXIS/luminexis/runtime/darktable'
-$env:LX_DATA = 'D:/Dev-temp/luminexis/P5-34/target/app-data'
+$env:LX_DATA = 'D:/Dev-temp/luminexis/P5-34/target/resume-app-suite-final-data'
+$env:LX_LIBRARY_STORE = 'D:/Dev-temp/luminexis/P5-34/target/resume-app-suite-final-library'
+$env:LX_TEST_SCRATCH = 'D:/Dev-temp/luminexis/P5-34/target/resume-scratch'
+$env:CARGO_PROFILE_RELEASE_DEBUG = '0'
+$env:LX_THREADS = '6'
+$env:OMP_THREAD_LIMIT = '6'
+$env:OMP_NUM_THREADS = '6'
+$env:RAYON_NUM_THREADS = '6'
 $env:LX_TEST_ARTIFACTS = 'D:/Dev-temp/luminexis/P5-34/target/artifacts'
-$env:P534_REVIEW = 'D:/Dev-temp/luminexis/P5-34/review'
-cargo test --offline --release -p lx-app --manifest-path luminexis/Cargo.toml --test presence -- --nocapture --test-threads=1
 cargo test --offline --release -p lx-app --manifest-path luminexis/Cargo.toml --no-fail-fast -- --nocapture --test-threads=1
 ```
 
 ## Speed
 
-The table reports five-sample medians after warmup. The `--repeats 5` oracle times include the adapter and exclude fixture writes. Vulkan times cover upload, compute and readback on an NVIDIA GeForce RTX 4090. The shared machine was under load. For example, warm Atrous Vulkan samples for the 67 ? 53 case ranged from 0.61 to 20.08 ms. Treat these as small-input command-overhead observations. Photo-resolution throughput remains open.
+The table reports five-sample medians after warmup. The `--repeats 5` oracle times include the adapter and exclude fixture writes. Vulkan times cover upload, compute and readback on an NVIDIA GeForce RTX 4090. The shared machine was under load. For example, warm Atrous Vulkan samples for the 67 × 53 case ranged from 0.61 to 20.08 ms. Treat these as small-input command-overhead observations. Photo-resolution throughput remains open.
 
 | Case | Shipped CPU, 1 worker | Shipped CPU, 8 workers | Shipped OpenCL | Vulkan |
 | --- | ---: | ---: | ---: | ---: |
@@ -63,19 +70,29 @@ The table reports five-sample medians after warmup. The `--repeats 5` oracle tim
 | Dehaze legacy, 67 × 53 | 129.545 ms | 20.083 ms | 5.659 ms | 2.599 ms |
 | Dehaze tiled, 529 × 41 | 23.409 ms | 120.062 ms | 11.595 ms | 5.791 ms |
 
-Five release live changes per slider were timed from callback to completed offscreen paint on the D750 at 1169 ? 782. Texture took 1.44?2.40 s, median 1.65 s. Clarity took 0.80?1.48 s, median 1.42 s. Dehaze took 0.96?1.26 s, median 1.17 s. These samples still include the repeated RAW prefix and rendering under shared machine load.
+Five release live changes per slider were timed from callback to completed offscreen paint on the D750 at 1169 × 782 after integration. Texture took 868–1,002 ms, median 952 ms. Clarity took 696–847 ms, median 795 ms. Dehaze took 758–870 ms, median 794 ms. These samples include the repeated RAW prefix and rendering under shared machine load. The final single-sample Vulkan rerun reported 0.399 and 0.292 ms for the two nontrivial Atrous fixtures and 1.263, 1.070 and 1.742 ms for Dehaze adaptive, legacy and tiled. Keep the repeated benchmark above as the comparison with OpenCL.
 
 ## Remaining
 
-- Haze Removal needs the remaining guided filter rounding differences resolved. The emitted packed and scalar box recurrences are implemented, and the strict gate still sees up to `2.3841858e-7` after recovery.
-- Full-resolution CPU and OpenCL comparisons still need a performance run with larger captures and a warmup protocol. The small timings above include different fixed overheads.
-- The native Develop schedule still runs Presence on the CPU. The GPU methods currently evaluate the operator in isolation. Fit reprocesses the RAW prefix and spatial work on each request.
-- The corpus endpoints are a first-pass mapping. Calibration needs matched textured, midtone edge and hazy scenes across multiple RAW files.
-- Additional oracle fixtures remain for malformed input, exceptional floats, tiling and Octaves boundary cases. Develop history routing also needs qualification for non-RAW sources.
+- Validate the corrected Dehaze CPU gate at eight workers when the shared-machine limit permits it.
+- Full-photo CPU and OpenCL speed comparisons remain open. The Vulkan Dehaze shader binds four moment planes in one storage buffer, and the current extent guard rejects frames whose planes exceed the device binding limit. The small-input timings above include different fixed overheads.
+- Develop still runs Presence on the CPU. The stock Native Vulkan graph cannot schedule the Presence history instances and their per-instance blends. Fit reruns the RAW prefix and the spatial operators for each changed value.
+- Corpus endpoints are first-pass mappings. Calibration still needs Lightroom reference edits for matched textured, midtone-edge and hazy RAW scenes.
+- Additional oracle fixtures remain for malformed input, exceptional floats, tiling and Octaves boundary cases. Non-RAW format coverage beyond the synthetic PNG remains open.
+
+## Workspace
+
+All nine conflict files were resolved in the working tree. The merge remains for the integrator to record. The shared darktable runtime was used as installed. Build and test output stayed on D:.
+
+`cargo clean --offline --manifest-path luminexis/Cargo.toml --target-dir D:/Dev-temp/luminexis/P5-34/target --profile dev` removed 7,289 stale build files. The final target contains 10,825,107,004 bytes (10.08 GiB). The command policy rejected recursive removal of the older non-Cargo scratch directories. The release cache, oracle captures, test logs and nine review PNGs are available for integration.
+
+## Portability
+
+The integration adds no platform-specific dependencies or APIs. The Windows test run used an offscreen host and the installed darktable oracle. Metal still needs the macOS test host.
 
 ## Proposed STATUS row
 
-| P5-34 | Presence | Partial | Develop and drawn-mask controls, native CPU rendering, shipped Atrous CPU bit parity and both Vulkan twins passing the captured OpenCL cases. Haze Removal CPU parity and interactive performance remain open. |
+| P5-34 | Presence | Partial | Develop and drawn-mask controls, native CPU rendering, shipped Atrous CPU bit parity and Haze Removal CPU parity on the captured cases, plus both Vulkan twins passing the captured OpenCL cases. Interactive GPU scheduling and full-photo throughput remain open. |
 
 ## Proposed README text
 

@@ -191,6 +191,12 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
         else if after.mask_layers.len() < before.mask_layers.len() { "Delete mask" }
         else { "Edit mask" }.into();
     }
+    let defringe = after.defringe();
+    if let Some(id) = lx_semantic::defringe::Control::ALL.into_iter()
+        .find(|&id| before.defringe().get(id) != defringe.get(id))
+    {
+        return format!("Defringe {} {:.0}", id.label(), defringe.get(id));
+    }
     let sharpening = after.sharpening();
     if let Some(id) = lx_semantic::sharpening::Control::ALL.into_iter()
         .find(|&id| before.sharpening().get(id) != sharpening.get(id))
@@ -507,7 +513,7 @@ impl Controller {
             return;
         };
         let mut i = self.inner.borrow_mut();
-        if self.mask_interacting() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
+        if self.mask_interacting() || ui.get_defringe_dragging() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
             return;
         }
         let (frame, pixels) = if i.before_held {

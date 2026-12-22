@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/png/logo-horizontal-colour-on-dark.png" alt="LUMINEXIS" width="420"></p>
+
 # LUMINEXIS
 
 **A RAW photo editor with darktable's proven image processing and a fast, intuitive interface that lets you edit by

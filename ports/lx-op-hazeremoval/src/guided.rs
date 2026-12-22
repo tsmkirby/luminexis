@@ -96,16 +96,19 @@ fn coefficients([p, r, g, b]: [f32; 4], products: [f32; 9]) -> [f32; 4] {
     let gg = (products[6] + eps) - g * g;
     let gb = products[7] - g * b;
     let bb = (products[8] + eps) - b * b;
-    let det = rr * (gg * bb - gb * gb) - rg * (rg * bb - rb * gb) + rb * (rg * gb - rb * gg);
+    let minor_r = gg * bb - gb * gb;
+    let minor_g = rb * gb - rg * bb;
+    let minor_b = rg * gb - rb * gg;
+    let det = rr * minor_r + rg * minor_g + rb * minor_b;
     if det.abs() <= 4.0 * f32::EPSILON || det.is_nan() {
         return [0.0, 0.0, 0.0, p];
     }
     let cr = products[0] - r * p;
     let cg = products[1] - g * p;
     let cb = products[2] - b * p;
-    let dr = cr * (gg * bb - gb * gb) + (rg * (cb * gb - cg * bb) + rb * (cg * gb - cb * gg));
-    let dg = rr * (cg * bb - cb * gb) - cr * (rg * bb - rb * gb) + rb * (rg * cb - rb * cg);
-    let db = rr * (gg * cb - gb * cg) - rg * (rg * cb - rb * cg) + cr * (rg * gb - rb * gg);
+    let dr = cr * minor_r + (rg * (cb * gb - cg * bb) + rb * (cg * gb - cb * gg));
+    let dg = rb * (rg * cb - rb * cg) + (rr * (cg * bb - cb * gb) + cr * minor_g);
+    let db = (rr * (gg * cb - gb * cg) + rg * (rb * cg - rg * cb)) + cr * minor_b;
     let inverse = 1.0 / det;
     let ar = dr * inverse;
     let ag = dg * inverse;
@@ -161,16 +164,23 @@ pub(super) fn filter(
                 }
             });
             let fit = mean(means, w, h, radius);
+            let target_right = (x + TILE).min(width);
+            let vector_end = target_right - (target_right - x) % 2;
             for ty in y..(y + TILE).min(height) {
-                for tx in x..(x + TILE).min(width) {
+                for tx in x..target_right {
                     let i = ty * width + tx;
                     let [ar, ag, ab, intercept] = fit[(ty - top) * w + tx - left];
-                    output[i] = (ar * guide[4 * i]
-                        + ag * guide[4 * i + 1]
-                        + ab * guide[4 * i + 2]
-                        + intercept)
-                        .max(-f32::MAX)
-                        .min(f32::MAX);
+                    let r = ar * guide[4 * i];
+                    let g = ag * guide[4 * i + 1];
+                    let b = ab * guide[4 * i + 2];
+                    // The shipped packed loop adds green and blue first.
+                    // An odd last column uses the scalar red-green sum.
+                    let rgb = if tx < vector_end {
+                        r + (g + b)
+                    } else {
+                        (r + g) + b
+                    };
+                    output[i] = (rgb + intercept).clamp(-f32::MAX, f32::MAX);
                 }
             }
         }
