@@ -2,7 +2,10 @@
 //! only read. Each case owns a process because the swap table and develop are global.
 
 use lx_dtbridge::{Engine, ImageF32, ImageId, ProcessArgs, ProcessOutcome, RenderSize};
-use lx_pipe::apply_swap_spec;
+
+#[path = "../src/bridge_swap.rs"]
+mod bridge_swap;
+use bridge_swap::{apply_swap_spec, install};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -451,7 +454,7 @@ fn live_sharpen_matches_stock() {
             set_sharpen(id, case);
             engine.unswap_process("sharpen").unwrap();
             let (stock_p, stock_e) = render_pair(id, RenderSize::Fit(1600, 1600));
-            lx_pipe::install(engine, "sharpen").unwrap();
+            install(engine, "sharpen").unwrap();
             let (swap_p, swap_e) = render_pair(id, RenderSize::Fit(1600, 1600));
             for (path, stock, swapped) in [("preview", &stock_p, &swap_p), ("export", &stock_e, &swap_e)] {
                 let diff = rgb_diff(stock, swapped);
@@ -476,7 +479,7 @@ fn live_sharpen_matches_stock() {
         set_sharpen(id, &CASES[0]);
         engine.unswap_process("sharpen").unwrap();
         let stock = render_export(id, RenderSize::Full);
-        lx_pipe::install(engine, "sharpen").unwrap();
+        install(engine, "sharpen").unwrap();
         let swapped = render_export(id, RenderSize::Full);
         let diff = rgb_diff(&stock, &swapped);
         eprintln!(
@@ -518,7 +521,7 @@ fn live_sharpen_matches_stock() {
     for (raw, id) in RAWS.iter().zip(ids.iter().copied()) {
         set_sharpen(id, &CASES[0]);
         let off = render_export(id, RenderSize::Fit(800, 800));
-        lx_pipe::install(engine, "sharpen").unwrap();
+        install(engine, "sharpen").unwrap();
         let on = render_export(id, RenderSize::Fit(800, 800));
         assert_eq!(rgb_diff(&off, &on).bits, 0, "{} LX_SWAP reinstall diverged", raw.name);
         engine.unswap_process("sharpen").unwrap();
@@ -534,7 +537,7 @@ fn live_sharpen_matches_stock() {
             let _ = render_export(id, RenderSize::Fit(1600, 1600));
             stock_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         }
-        lx_pipe::install(engine, "sharpen").unwrap();
+        install(engine, "sharpen").unwrap();
         let mut swap_ms = Vec::new();
         let _ = render_export(id, RenderSize::Fit(1600, 1600));
         for _ in 0..5 {
