@@ -104,6 +104,8 @@ fn compare(fields: &BTreeMap<&str, &str>, expected: &[u8], raw: &RawInput) -> Re
         RawPixels::MosaicU16(pixels) => (1, 2, bytemuck::cast_slice(pixels)),
         RawPixels::MosaicF32(pixels) => (1, 4, bytemuck::cast_slice(pixels)),
         RawPixels::LinearRgba(pixels) => (4, 16, bytemuck::cast_slice(pixels)),
+        RawPixels::FoveonRgbU16(pixels) => (3, 6, bytemuck::cast_slice(pixels)),
+        RawPixels::Unavailable(error) => return Err(error.to_string()),
     };
     for (name, native) in [
         (

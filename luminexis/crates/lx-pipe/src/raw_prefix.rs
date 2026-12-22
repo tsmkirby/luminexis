@@ -12,7 +12,8 @@ pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
 pub use stock::{
-    render_export_lab, render_stages, render_stock, render_stock_cached, render_with_colorout_input,
+    render_export_lab, render_export_lab_stages, render_stages, render_stock, render_stock_cached,
+    render_with_colorout_input,
     stock_output,
 };
 
@@ -31,6 +32,16 @@ use crate::raw_input::{RawPixels, RawSource};
 unsafe extern "C" {
     #[link_name = "cbrtf"]
     fn ucrt_cbrtf(x: f32) -> f32;
+}
+
+fn highlight_cube_root(x: f32) -> f32 {
+    // The shipped Windows libhighlights imports cbrtf from the UCRT.
+    #[cfg(windows)]
+    unsafe {
+        ucrt_cbrtf(x)
+    }
+    #[cfg(not(windows))]
+    highlights::cbrtf(x)
 }
 
 #[derive(Clone)]
@@ -55,9 +66,6 @@ impl RawPrefix {
         roi: &lx_op_demosaic_rcd::Roi,
         reference_workers: usize,
     ) -> Result<bool, String> {
-        if !cfg!(windows) {
-            return Err("inpaint-opposed reference requires Windows UCRT cbrtf".into());
-        }
         let state = history
             .effective(&Instance::base("highlights"))
             .map_err(|error| error.to_string())?;
@@ -105,15 +113,7 @@ impl RawPrefix {
             &mut output,
             params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
             reference_workers,
-            |x| {
-                // libhighlights.dll imports cbrtf from the UCRT math API.
-                #[cfg(windows)]
-                unsafe {
-                    ucrt_cbrtf(x)
-                }
-                #[cfg(not(windows))]
-                highlights::cbrtf(x)
-            },
+            highlight_cube_root,
         )
         .map_err(|error| error.to_string())?;
         self.width = width;
@@ -181,6 +181,8 @@ fn materialize(source: &RawSource, frame: &mut RawPrefix) -> Result<(), String> 
         frame.pixels = match &source.input.pixels {
             RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => samples.clone(),
             RawPixels::MosaicU16(_) => return Err("uint16 input requires rawprepare".into()),
+            RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
+            RawPixels::Unavailable(error) => return Err(error.to_string()),
         };
         if frame.pixels.len() != frame.width as usize * frame.height as usize * frame.channels {
             return Err("incomplete packed RAW input".into());
@@ -194,16 +196,18 @@ fn prepare(
     state: &ModuleDefaults,
     frame: &mut RawPrefix,
 ) -> Result<(), String> {
-    let (data, call) = commit_rawprepare(source, state)?;
-    let width = call.width as u32;
-    let height = call.height as u32;
-    let origin = call.crop_origin;
     let pixels = match &source.input.pixels {
         RawPixels::MosaicU16(samples) => rawprepare::Src::U16(samples),
         RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => {
             rawprepare::Src::F32(samples)
         }
+        RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
+        RawPixels::Unavailable(error) => return Err(error.to_string()),
     };
+    let (data, call) = commit_rawprepare(source, state)?;
+    let width = call.width as u32;
+    let height = call.height as u32;
+    let origin = call.crop_origin;
     let mut output = vec![0.0; width as usize * height as usize * frame.channels];
     let rows = rawprepare::process(
         &data,

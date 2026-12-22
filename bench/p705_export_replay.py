@@ -22,6 +22,8 @@ FORMATS = {
     "tiff32": ("tif", 2.0862e-6),
     "tiff32-2048": ("tif", 7.7486e-7),
 }
+# The shipped Highlights reduction varies with worker count on these resized exports.
+SERIAL_RESIZED = {"050", "053"}
 HISTORICAL_REJECTS = {
     "009": "Out of bounds access in ByteStream",
     "013": "No decoder found. Sorry.",
@@ -34,6 +36,7 @@ HISTORICAL_REJECTS = {
     "095": "Unsupported compression 32766",
     "098": "Unsupported photometric interpretation: 6",
 }
+S4_LIBDARKTABLE_SHA256 = "ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456"
 
 
 def digest(path):
@@ -76,6 +79,24 @@ def darktable(args, source, xmp, reference, scratch, fmt, env):
         pending.unlink(missing_ok=True)
 
 
+def app_export_oracle(args, source, xmp, destination, name, env, workers):
+    """Render stock S4 modules with the application's Export compatibility settings."""
+    oracle_env = dict(env, LX_RUNTIME=str(args.bridge_runtime),
+                      LX_EXPORT_ORACLE_DIR=str(destination),
+                      OMP_NUM_THREADS=str(workers), OMP_THREAD_LIMIT=str(workers))
+    for key in ("LX_TEST_FORBID_DTBRIDGE", "P705_OPENCL", "P705_SERIAL_MODULE",
+                "P705_SEED_DEMOSAIC", "P705_SPLIT_DEMOSAIC", "P705_FRAME_DIR"):
+        oracle_env.pop(key, None)
+    suffix = "" if workers == 8 else "-serial"
+    log = destination.parent / f"app-export-oracle{suffix}.log"
+    code = run([args.examples / "export_fixture.exe", source, xmp, name,
+                "--stock-oracle", "--tiff-only"], oracle_env, log)
+    if code:
+        raise RuntimeError(f"stock Export oracle exited {code}")
+    if f"P705_THREADS\t{workers}\t{workers}\t{workers}".encode() not in log.read_bytes():
+        raise RuntimeError(f"stock Export oracle did not confirm its {workers}-worker team in {log}")
+
+
 def replay(args, entry, env):
     name = entry["name"]
     parts = PureWindowsPath(entry["source"]).parts
@@ -106,20 +127,40 @@ def replay(args, entry, env):
         loader_rejected = rejection is not None and (
             f'kind: RawDecoder, message: "{rejection}"'.encode() in native_log.read_bytes()
         )
+        stock_errors = {}
+        oracle_dirs = {8: scratch / "oracle", 1: scratch / "oracle-serial"}
+        serial_resized = (name[:3] in SERIAL_RESIZED
+                          and not (args.archive / "dt" / "tiff32-2048" / f"{name}.tif").is_file())
+        if args.bridge_runtime and expected:
+            for workers in (8, 1) if serial_resized else (8,):
+                try:
+                    app_export_oracle(args, source, xmp, oracle_dirs[workers], name, env, workers)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    stock_errors[workers] = str(error)
         for fmt, (extension, ceiling) in FORMATS.items():
             filename = f"{name}.{extension}"
             reference = args.archive / "dt" / fmt / filename
             output = scratch / "lx" / fmt / filename
             regenerated = expected and not reference.is_file()
+            workers = 1 if serial_resized and fmt == "tiff32-2048" else 8
             if regenerated:
-                reference = (args.output / "dt" if fmt == "tiff32-2048" else scratch / "dt") / fmt / filename
+                if args.bridge_runtime:
+                    reference = oracle_dirs[workers] / "lx" / fmt / filename
+                else:
+                    reference = (args.output / "dt" if fmt == "tiff32-2048" else scratch / "dt") / fmt / filename
             try:
+                if regenerated and workers in stock_errors:
+                    raise RuntimeError(stock_errors[workers])
                 if regenerated and not reference.is_file():
+                    if args.bridge_runtime:
+                        raise RuntimeError(f"missing stock Export reference {reference}")
                     if fmt not in {"tiff8", "tiff32", "tiff32-2048"}:
                         raise RuntimeError(f"missing original P6-07 archive format {fmt}")
                     darktable(args, source, xmp, reference, scratch, fmt, env)
                 row = dict(case=name, format=fmt, source_sha256=before[0], reference_sha256=digest(reference),
                            native_sha256=digest(output), regenerated=regenerated, native_exit=code)
+                if regenerated:
+                    row["reference_workers"] = workers if args.bridge_runtime else 1
                 if expected and code == 0 and row["native_sha256"] and row["reference_sha256"]:
                     log = scratch / f"{fmt}-compare.log"
                     run([args.examples / "export_compare.exe", output, reference], env, log)
@@ -138,7 +179,10 @@ def replay(args, entry, env):
                                  regenerated=regenerated, passed=False, error=str(error)))
             finally:
                 output.unlink(missing_ok=True)
-                if regenerated and fmt != "tiff32-2048":
+                if args.bridge_runtime:
+                    for directory in oracle_dirs.values():
+                        (directory / "lx" / fmt / filename).unlink(missing_ok=True)
+                elif regenerated and fmt != "tiff32-2048":
                     reference.unlink(missing_ok=True)
     finally:
         assert before == [digest(path) for path in inputs], f"Input changed: {source}"
@@ -147,11 +191,21 @@ def replay(args, entry, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for argument in ["darktable-cli", "examples", "archive", "corpus", "output"]:
+    for argument in ["examples", "archive", "corpus", "output"]:
         parser.add_argument(f"--{argument}", type=Path, required=True)
+    oracle = parser.add_mutually_exclusive_group(required=True)
+    oracle.add_argument("--darktable-cli", type=Path)
+    oracle.add_argument("--bridge-runtime", type=Path,
+                        help="Private stock S4 shim with P6-07 Export compatibility and a default eight-worker team")
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--jobs", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--native-workers", type=int, choices=range(1, 9))
     args = parser.parse_args()
+    if args.bridge_runtime and args.jobs != 1:
+        parser.error("--bridge-runtime can use eight oracle workers and requires --jobs 1")
+    workers = args.native_workers or 8 // args.jobs
+    if workers * args.jobs > 8:
+        parser.error("Native workers across concurrent cases must fit within eight threads")
     args.output.mkdir(parents=True, exist_ok=True)
     xmp = args.output / "oracle.xmp"
     make_xmp(xmp, [("sharpen", 1, sharpen_params(radius=1.0, amount=0.35, threshold=0.5))])
@@ -167,8 +221,16 @@ def main():
         entries = [entry for entry in entries if entry["name"][:3] in args.case]
         assert len(entries) == len(set(args.case)), "unknown Export case"
     env = dict(os.environ, OMP_NUM_THREADS="1", OMP_THREAD_LIMIT="1", OMP_DYNAMIC="FALSE",
-               LX_THREADS=str(8 // args.jobs), LX_QUIET_CRASH="1", QT_QPA_PLATFORM="offscreen")
+               LX_THREADS=str(workers), LX_QUIET_CRASH="1", QT_QPA_PLATFORM="offscreen")
     failures = 0
+    libraries = [] if args.bridge_runtime is None else [
+        args.bridge_runtime / "bin" / name for name in ("dtbridge.dll", "libdarktable.dll")
+    ]
+    library_hashes = {str(path): digest(path) for path in libraries}
+    assert all(library_hashes.values()), "missing private Export oracle library"
+    if libraries and library_hashes[str(libraries[1])] != S4_LIBDARKTABLE_SHA256:
+        raise RuntimeError("private Export oracle does not carry the shipped S4 libdarktable.dll")
+    (args.output / "oracle-libraries.json").write_text(json.dumps(library_hashes, indent=2), encoding="utf-8")
     with (args.output / "comparison.jsonl").open("w", encoding="utf-8") as report:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             for index, (name, rows, seconds) in enumerate(pool.map(lambda entry: replay(args, entry, env), entries), 1):
@@ -178,6 +240,7 @@ def main():
                 report.flush()
                 print(f"{index}/{len(entries)} {name} {seconds:.2f}s {sum(row['passed'] for row in rows)}/7", flush=True)
     assert before == digest(manifest), "Export manifest changed"
+    assert library_hashes == {str(path): digest(path) for path in libraries}, "Export oracle library changed"
     if failures:
         raise SystemExit(f"{failures} Export checks failed")
 

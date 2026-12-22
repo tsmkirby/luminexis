@@ -786,7 +786,10 @@ impl Hybrid {
                         eprintln!("GPU advice initialization: {error}");
                     }).ok();
                 }
-                Err(lx_pipe::gpu::GpuError::NoAdapter) => self.enabled = false,
+                Err(lx_pipe::gpu::GpuError::NoAdapter) => {
+                    self.enabled = false;
+                    eprintln!("GPU initialization: backend=cpu fallback=no compatible GPU adapter");
+                }
                 Err(err) => return self.stop_gpu(err.to_string()),
             }
         }

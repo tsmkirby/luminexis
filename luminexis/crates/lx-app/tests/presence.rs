@@ -30,8 +30,10 @@ fn gpu_forced_off() -> bool {
 
 fn native_engine() -> bool {
     matches!(
-        std::env::var("LX_TEST_RENDER_ENGINE").as_deref(),
-        Ok("native" | "native-vulkan")
+        std::env::var("LX_TEST_RENDER_ENGINE")
+            .as_deref()
+            .unwrap_or(lx_app::worker::Worker::DEFAULT_ENGINE),
+        "native" | "native-vulkan"
     )
 }
 
@@ -246,6 +248,8 @@ fn presence_global_local_and_export() {
     }
     h.ctrl.control_commit(control_index(presence::IDS[0]), 35.0);
     settle(&mut h);
+    assert_presence_frame(&h, "global-and-local", true, None);
+    assert_ne!(h.ctrl.last_hash(), last);
     h.ctrl.flush_history().unwrap();
     let store = std::env::var_os("LX_LIBRARY_STORE")
         .map(PathBuf::from)

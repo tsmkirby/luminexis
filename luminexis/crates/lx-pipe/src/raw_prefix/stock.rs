@@ -68,7 +68,17 @@ pub fn render_export_lab(
     history: &History,
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
 ) -> Result<ImageF32, String> {
-    render(source, history, None, Some(&output_roi), |_, _| {}, |_| {}, None)
+    render_export_lab_stages(source, history, output_roi, |_, _| {})
+}
+
+/// Observe packed stages for the high-quality export graph.
+pub fn render_export_lab_stages(
+    source: &RawSource,
+    history: &History,
+    output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
+    observe: impl FnMut(&str, &[f32]),
+) -> Result<ImageF32, String> {
+    render(source, history, None, Some(&output_roi), observe, |_| {}, None)
 }
 
 fn render(

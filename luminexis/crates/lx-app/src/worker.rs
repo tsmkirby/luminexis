@@ -251,15 +251,17 @@ pub struct Worker {
 }
 
 impl Worker {
+    pub const DEFAULT_ENGINE: &str = "native";
+
     pub fn spawn(paths: Paths) -> Self {
         let engine = std::env::var("LX_PIPELINE");
-        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or("bridge"))
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or(Self::DEFAULT_ENGINE))
     }
 
-    /// Select the experimental renderer only for the offscreen app harness.
+    /// Allow tests to select a specific renderer independently of the GUI.
     pub fn spawn_offscreen(paths: Paths) -> Self {
         let engine = std::env::var("LX_TEST_RENDER_ENGINE");
-        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or("bridge"))
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or(Self::DEFAULT_ENGINE))
     }
 
     fn spawn_with_engine(paths: Paths, engine: &str) -> Self {
@@ -756,7 +758,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
         if !vulkan {
             mixer.prewarm(&paths.cache);
         }
-        eprintln!("[lx-app] test render engine Native");
+        eprintln!("[lx-app] render engine Native");
     }
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
@@ -1050,8 +1052,8 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         if let Some(start) = gpu_start.take() {
                             match start.join() {
                                 Ok(Ok(prepared)) => gpu = Some(prepared),
-                                Ok(Err(error)) => eprintln!("Native Vulkan startup: {error}"),
-                                Err(_) => eprintln!("Native Vulkan startup panicked"),
+                                Ok(Err(error)) => native::log_cpu_fallback("Vulkan startup", &error),
+                                Err(_) => native::log_cpu_fallback("Vulkan startup", "GPU preparation panicked"),
                             }
                         }
                         let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
@@ -1232,10 +1234,12 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             if std::env::var("LX_GPU").as_deref() != Ok("off")
                                 && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                                 && !crate::masks::has_defringe(&state)
-                                && !crate::masks::native::needed(&state.mask_layers)
-                                && let Ok(frame) = hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None))
+                                && !native_adjustments(&state)
                             {
-                                return Ok(frame);
+                                match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None)) {
+                                    Ok(frame) => return Ok(frame),
+                                    Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
+                                }
                             }
                             let photo = doc.develop_full(gpu.as_mut(), &state)?;
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;

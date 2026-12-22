@@ -15,7 +15,7 @@ from p705_probe import PHOTO_SUFFIXES, read_capture, snapshot
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT / "target/p705/oracle"
+WORK = Path(os.environ.get("P705_ORACLE_WORK", ROOT / "target/p705/oracle"))
 S4 = Path("C:/Dev/LUMINEXIS/spikes/s4_dt_build")
 UCRT = Path("C:/msys64/ucrt64/bin")
 APP = ROOT / "target/p705/build/debug/lx-app.exe"
@@ -88,6 +88,20 @@ def build(runtime_output):
     generated = replace_once(
         generated, "  if(finalscale) finalscale->enabled = TRUE;",
         "  p705_phase = NULL;\n  if(finalscale) finalscale->enabled = TRUE;",
+    )
+    generated = replace_once(
+        generated,
+        "  g_exact_export = TRUE;\n"
+        "  const int result = render_filter(id, max_w, max_h, NULL, TRUE, upscale != 0,\n"
+        "                                   scale, out_ptr, out_len, out_w, out_h);\n"
+        "  g_exact_export = FALSE;",
+        '  p705_phase = max_w > 0 ? "export-resized" : "export-original";\n'
+        "  p705_attempt = p705_full++;\n"
+        "  g_exact_export = TRUE;\n"
+        "  const int result = render_filter(id, max_w, max_h, NULL, TRUE, upscale != 0,\n"
+        "                                   scale, out_ptr, out_len, out_w, out_h);\n"
+        "  g_exact_export = FALSE;\n"
+        "  p705_phase = NULL;",
     )
     source = WORK / "oracle_shim.c"
     source.write_text(generated, encoding="utf-8")

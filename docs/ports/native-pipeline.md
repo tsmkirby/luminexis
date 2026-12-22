@@ -453,6 +453,11 @@ Flip swaps extents when the transpose bit is set and permutes the packed lanes
 before Color Input. The export size callback uses the processed extent.
 When TIFF IFD1 carries CFA data, its orientation overrides IFD0
 (`common/exif.cc:1737–1750`), as on the Sinar STI sample.
+For a resized Sinar Export, Finalscale asks Flip for 4992 × 6665 pixels.
+Flip reads that rectangle starting at sensor row 3. Before demosaic,
+`develop/pixelpipe_hb.c:1318–1334` shifts both the packed filter word and
+the X-Trans table by the raw piece's input origin. Highlights has already
+recovered from the full mosaic and retains its original CFA phase.
 
 ### CPU Develop admission
 
@@ -462,14 +467,21 @@ its scale before processing (`:508–521`). `process` dispatches the committed
 demosaic method in that sensor rectangle, then resizes the result with the
 ordinary interpolation preference (`:839–900`, `develop/imageop_math.c:186–193`).
 This applies to Bayer and X-Trans. The X-Trans port requires at least 24 pixels
-per axis for its interpolation modes, and Native still rejects nonzero X-Trans
-ROI origins and demosaic capture sharpening or color smoothing.
+per axis for its interpolation modes. Native still rejects demosaic capture
+sharpening and color smoothing on X-Trans.
 
 Filterless linear RAW has a separate early resampling point. Opposed
 Highlights divides the Fit ROI by its scale (`iop/highlights.c:356–381`),
 performs recovery over the resulting sensor rectangle, and resamples the
 four-lane result (`:884–902`). The reference comparison must include both
 the full extent and a Fit request where flooring changes the shorter edge.
+The linear chrominance accumulation uses static row partitions
+(`iop/hlreconstruct/opposed.c:165–179`). The shipped Windows
+`libhighlights.dll` calls UCRT `cbrtf` and adds the input to the running
+sum before subtracting the reconstructed reference
+(`_process_linear_opposed._omp_fn.2`, addresses `0x342662e80` and
+`0x342662ec5`). Native Develop uses one reference partition and Native
+Export uses eight, independently of the Native execution worker count.
 
 ### Vulkan first-render probes
 
