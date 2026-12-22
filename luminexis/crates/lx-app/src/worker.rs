@@ -73,6 +73,10 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
     native::Document::open(path).map(|document| document.baseline)
 }
 
+fn native_adjustments(state: &SemanticState) -> bool {
+    lx_semantic::presence::active(state) || crate::masks::native::needed(&state.mask_layers)
+}
+
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
     let render = || engine.render(id, RenderSize::Full).map_err(|error| error.to_string());
     let sharpen = sharpen::Edit::new(state);
@@ -805,7 +809,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
                     let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        if native || crate::masks::native::needed(&state.mask_layers) {
+                        if native || native_adjustments(&state) {
                             let mut doc = native::Document::open(&path)?;
                             let frame = doc.frame(&state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
                             return image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
@@ -838,7 +842,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
                     let result = (|| -> crate::export::Result<_> {
-                        if native || state.as_ref().is_some_and(|state| crate::masks::native::needed(&state.mask_layers)) {
+                        if native || state.as_deref().is_some_and(native_adjustments) {
                             return native::Document::export(&path, state.as_deref(), &settings);
                         }
                         if engine.is_none() { engine = Some(start_engine()?); }
@@ -848,7 +852,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::SlideshowFrame(request) => {
                     let result = request.render(|path, state, settings| {
-                        if native || state.is_some_and(|state| crate::masks::native::needed(&state.mask_layers)) {
+                        if native || state.is_some_and(native_adjustments) {
                             return native::Document::export(&path, state, settings);
                         }
                         if engine.is_none() { engine = Some(start_engine()?); }
@@ -1229,9 +1233,13 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if !crate::masks::active(&state.mask_layers) && !crate::masks::native::needed(&state.mask_layers)
+                    if !native_adjustments(&state)
+                        && !crate::masks::active(&state.mask_layers)
                         && !crate::masks::has_defringe(&state)
-                        && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                        && !sharpen::Edit::new(&state).active()
+                        && state.live_grade().is_identity()
+                        && crate::controller::same_edit(&main_state, &state)
+                    {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -1260,7 +1268,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
-                        if crate::masks::native::needed(&state.mask_layers) {
+                        if native_adjustments(&state) {
                             let photo = hybrid.native_document()?.full(&state)?;
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                             return Ok((texture, photo));

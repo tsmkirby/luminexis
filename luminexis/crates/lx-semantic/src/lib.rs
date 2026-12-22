@@ -12,6 +12,7 @@ pub use grading::{Grade, GradeRange};
 pub mod rendering;
 pub mod sharpening;
 pub mod defringe;
+pub mod presence;
 pub mod wb;
 
 pub use command::{Command, Value, parse_command};
@@ -35,9 +36,12 @@ pub enum ControlId {
     Blacks,
     Vibrance,
     Saturation,
+    Texture,
+    Clarity,
+    Dehaze,
 }
 
-pub const ALL: [ControlId; 10] = [
+pub const ALL: [ControlId; 13] = [
     ControlId::Temp,
     ControlId::Tint,
     ControlId::Exposure,
@@ -48,6 +52,9 @@ pub const ALL: [ControlId; 10] = [
     ControlId::Blacks,
     ControlId::Vibrance,
     ControlId::Saturation,
+    ControlId::Texture,
+    ControlId::Clarity,
+    ControlId::Dehaze,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +151,7 @@ const CONTRAST_B: [Binding; 1] = [b("colorbalancergb", "contrast", Lin(0.005))];
 const VIBRANCE_B: [Binding; 1] = [b("colorbalancergb", "vibrance", Lin(0.01))];
 const SATURATION_B: [Binding; 1] = [b("colorbalancergb", "saturation_global", Lin(0.01))];
 
-pub static SPECS: [ControlSpec; 10] = [
+pub static SPECS: [ControlSpec; ALL.len()] = [
     ControlSpec { id: Temp, key: "basic.temp", label: "Temp", min: -100.0, max: 100.0, neutral: 0.0,
         units: "mired (+ = warmer image)", step: 1.0, fine_step: 0.1, strip_step: 10.0,
         scope: Scope::Global, bindings: &[], interacts: &[Tint] },
@@ -175,6 +182,9 @@ pub static SPECS: [ControlSpec; 10] = [
     ControlSpec { id: Saturation, key: "basic.saturation", label: "Saturation", min: -100.0, max: 100.0, neutral: 0.0,
         units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
         scope: Scope::GlobalAndLocal, bindings: &SATURATION_B, interacts: &[Vibrance] },
+    presence::spec(Texture, "basic.texture", "Texture"),
+    presence::spec(Clarity, "basic.clarity", "Clarity"),
+    presence::spec(Dehaze, "basic.dehaze", "Dehaze"),
 ];
 
 const fn nf(module: &'static str, field: &'static str, default: f64, min: f64, max: f64, rule: Rule) -> NativeField {
@@ -285,7 +295,7 @@ pub struct SemanticState {
     sharpening: sharpening::Values,
     defringe: defringe::Values,
     sharpening_preview: Option<sharpening::Control>,
-    values: [f64; 10],
+    values: [f64; ALL.len()],
     mixer: [f64; mixer::COUNT],
     grades: [Option<Grade>; 3],
     wheel: Option<wheel_map::WheelEdit>,
@@ -312,7 +322,7 @@ impl Default for SemanticState {
             mask_layers: Vec::new(),
             sharpening: sharpening::Values::default(), sharpening_preview: None,
             defringe: defringe::Values::default(),
-            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
+            values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
             baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, version: 0,

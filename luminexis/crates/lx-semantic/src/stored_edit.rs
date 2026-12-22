@@ -201,7 +201,7 @@ impl SemanticState {
             auto_xy: edit.auto_xy,
             copied_exposure_base: edit.copied_exposure_base,
             copied_wb_base: edit.copied_wb_base,
-            values: [0.0; 10],
+            values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
             rendering: BTreeMap::new(),

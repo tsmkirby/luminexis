@@ -42,6 +42,8 @@ lx-op-channelmixerrgb = { path = "../../../ports/lx-op-channelmixerrgb" }
 lx-op-toneequal = { path = "../../../ports/lx-op-toneequal" }
 lx-op-shadhi = { path = "../../../ports/lx-op-shadhi" }
 lx-op-bilat = { path = "../../../ports/lx-op-bilat" }
+lx-op-atrous = { path = "../../../ports/lx-op-atrous" }
+lx-op-hazeremoval = { path = "../../../ports/lx-op-hazeremoval" }
 lx-op-crop = { path = "../../../ports/lx-op-crop" }
 lx-op-flip = { path = "../../../ports/lx-op-flip" }
 lx-op-rotatepixels = { path = "../../../ports/lx-op-rotatepixels" }

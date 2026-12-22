@@ -443,6 +443,19 @@ fn pre_color_suffix(
             observe("toneequal", frame);
             continue;
         }
+        if instance.operation == "hazeremoval" {
+            let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
+                .ok_or("invalid hazeremoval parameters")?;
+            output.resize(frame.pixels.len(), 0.0);
+            lx_op_hazeremoval::process(
+                &frame.pixels, &mut output, frame.roi.width as usize, frame.roi.height as usize,
+                params, frame.roi.scale, 1.0,
+            );
+            blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
+            std::mem::swap(&mut output, &mut frame.pixels);
+            observe("hazeremoval", frame);
+            continue;
+        }
         if instance.operation == "denoiseprofile" {
             let dimensions = dimensions.ok_or("profiled denoise requires unscaled dimensions")?;
             output.resize(frame.pixels.len(), 0.0);

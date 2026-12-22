@@ -1,6 +1,7 @@
 use super::*;
 use lx_history::History;
 use lx_pipe::{raw_input::{self, RawSource}, raw_prefix};
+use std::borrow::Cow;
 use std::path::Path;
 
 pub(super) struct Document {
@@ -28,7 +29,8 @@ impl Document {
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
         self.applier.apply_history(&mut self.history, state)?;
-        raw_prefix::render_stock(&self.source, &self.history, fit.map(|(w, h)| [w, h]))
+        let history = self.render_history(state, false)?;
+        raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))
     }
 
     fn extent(&self) -> FitBounds {
@@ -51,7 +53,8 @@ impl Document {
         let grade = sharpen.grade(state);
         let defringe = crate::masks::has_defringe(state);
         if crate::masks::native::needed(&state.mask_layers) {
-            let history = self.masked_history(state)?;
+            self.applier.apply_history(&mut self.history, state)?;
+            let history = self.render_history(state, true)?;
             let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
             if sharpen.active() {
                 image = sharpen.develop(&image, self.scale(&image), grade);
@@ -73,8 +76,9 @@ impl Document {
             sharpen.develop(&image, self.scale(&image), grade)
         } else {
             self.applier.apply_history(&mut self.history, state)?;
+            let history = self.render_history(state, false)?;
             raw_prefix::render_with_colorout_input(
-                &self.source, &self.history, fit.map(|(w, h)| [w, h]), |lab| {
+                &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| {
                     if !grade.is_identity() {
                         let mut graded = vec![0.0; lab.len()];
                         lx_grade::process_colorout_lab(lab, &mut graded, &grade);
@@ -206,6 +210,7 @@ impl Document {
         if !state.mask_layers.is_empty() || !state.live_grade().is_identity()
             || sharpen::Edit::new(state).active()
             || crate::masks::has_defringe(state)
+            || lx_semantic::presence::active(state)
         {
             return Ok(None);
         }
@@ -223,13 +228,17 @@ impl Document {
         }
     }
 
-    fn masked_history(&mut self, state: &SemanticState) -> Result<History, String> {
-        self.applier.apply_history(&mut self.history, state)?;
-        // Keep per-render instances out of the editable base history. Mask
-        // edits and failed commits can then reuse the same decoded document.
+    fn render_history(&self, state: &SemanticState, masked: bool) -> Result<Cow<'_, History>, String> {
+        if !masked && !lx_semantic::presence::active(state) {
+            return Ok(Cow::Borrowed(&self.history));
+        }
+        // Render-only instances must disappear when an adjustment returns to zero.
         let mut history = self.history.clone();
-        crate::masks::native::append(&self.source, &mut history, &state.mask_layers)?;
-        Ok(history)
+        if masked {
+            crate::masks::native::append(&self.source, &mut history, &state.mask_layers)?;
+        }
+        crate::masks::native::append_global_presence(&mut history, state)?;
+        Ok(Cow::Owned(history))
     }
 
     pub fn export(
@@ -246,12 +255,9 @@ impl Document {
                 Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
             );
         }
-        if masked {
-            let history = doc.masked_history(state)?;
-            return crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings);
-        }
         doc.applier.apply_history(&mut doc.history, state)?;
-        crate::export::render_native_export(&doc.source, &doc.history, state.live_grade(), settings)
+        let history = doc.render_history(state, masked)?;
+        crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings)
     }
 }
 

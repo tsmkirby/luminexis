@@ -3253,6 +3253,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-atrous"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-basecurve"
 version = "0.1.0"
 dependencies = [
@@ -3371,6 +3378,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-hazeremoval"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-highlights"
 version = "0.1.0"
 dependencies = [
@@ -3471,6 +3485,7 @@ dependencies = [
  "lx-lensfun",
  "lx-libraw",
  "lx-op-agx",
+ "lx-op-atrous",
  "lx-op-basecurve",
  "lx-op-bilat",
  "lx-op-channelmixerrgb",
@@ -3487,6 +3502,7 @@ dependencies = [
  "lx-op-finalscale",
  "lx-op-flip",
  "lx-op-gamma",
+ "lx-op-hazeremoval",
  "lx-op-highlights",
  "lx-op-lens",
  "lx-op-rawprepare",

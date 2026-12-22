@@ -5,7 +5,7 @@ use lx_history::{BlendParams, History, Instance, StoredForm};
 use lx_mask::{Mode, Pos};
 use lx_pipe::raw_input::RawSource;
 use lx_semantic::masks::{Adjustments, Layer, Source};
-use lx_semantic::{ControlId, Grade, GradeRange, NativeWrite, SemanticState, mixer};
+use lx_semantic::{ControlId, Grade, GradeRange, NativeWrite, SemanticState, mixer, presence};
 use std::collections::BTreeMap;
 
 pub(crate) fn needed(layers: &[Layer]) -> bool {
@@ -35,6 +35,13 @@ pub(crate) fn append(
                 || layer.adjustments.sharpening != 0.0)
     }) {
         let group = forms.group(layer, layers, &registration)?;
+        for id in presence::IDS {
+            let key = lx_semantic::spec(id).key;
+            if let Some(edit) = presence::edit(id, f64::from(layer.adjustments.local_value(key))) {
+                append_presence(history, edit, Some(layer), group, &forms.pending)?;
+                forms.pending.clear();
+            }
+        }
         for (module, writes) in module_writes(&layer.adjustments) {
             let base = Instance::base(module);
             let defaults = history.defaults(&base).map_err(error)?;
@@ -72,6 +79,42 @@ pub(crate) fn append(
     Ok(())
 }
 
+pub(crate) fn append_global_presence(history: &mut History, state: &SemanticState) -> Result<(), String> {
+    for edit in presence::edits(state) {
+        append_presence(history, edit, None, 0, &[])?;
+    }
+    Ok(())
+}
+
+fn append_presence(
+    history: &mut History,
+    edit: presence::Edit,
+    layer: Option<&Layer>,
+    group: i32,
+    forms: &[StoredForm],
+) -> Result<(), String> {
+    let defaults = history.defaults(&Instance::base(edit.operation)).map_err(error)?;
+    let mut blend = BlendParams::from_bytes(&defaults.blend).map_err(error)?;
+    blend.mask_mode = BlendParams::UNIFORM;
+    blend.opacity = 100.0;
+    if edit.luma_only {
+        // Darktable's unbounded Lab L-channel blend.
+        blend.mode = 0x1a;
+    }
+    let name = if let Some(layer) = layer {
+        blend.mask_mode |= BlendParams::DRAWN;
+        blend.form_id = group;
+        blend.opacity = layer.opacity * 100.0;
+        blend.combine = if layer.invert { BlendParams::DRAWN_INVERT } else { 0 };
+        layer.name.clone()
+    } else {
+        String::new()
+    };
+    history.add_masked_instance(edit.operation, name, Some(&edit.params), &blend, forms)
+        .map_err(error)?;
+    Ok(())
+}
+
 fn module_writes(adjustments: &Adjustments) -> BTreeMap<&'static str, Vec<NativeWrite>> {
     let value = |key| f64::from(adjustments.local_value(key));
     let mut state = SemanticState::default();
@@ -86,7 +129,7 @@ fn module_writes(adjustments: &Adjustments) -> BTreeMap<&'static str, Vec<Native
         !matches!(
             spec.id,
             ControlId::Exposure | ControlId::Shadows | ControlId::Highlights
-        )
+        ) && !presence::IDS.contains(&spec.id)
     }) {
         state.set(spec.id, value(spec.key));
     }
