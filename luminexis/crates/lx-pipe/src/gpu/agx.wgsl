@@ -1,3 +1,32 @@
+// IEEE f32 rounding for adapters without SHADER_F64.
+// AgX keeps its own Dekker banks; this header only supplies pinned div/sqrt.
+
+var<workgroup> ieee_round: array<atomic<u32>, 256>;
+var<private> ieee_lane: u32;
+
+fn ieee_pin(v: f32) -> f32 {
+    let i = ieee_lane & 255u;
+    atomicStore(&ieee_round[i], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&ieee_round[i]));
+}
+
+fn ieee_div(a: f32, b: f32) -> f32 {
+    let q = ieee_pin(a / b);
+    let inv = ieee_pin(1.0 / b);
+    if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38
+        && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {
+        return ieee_pin(fma(ieee_pin(fma(-q, b, a)), inv, q));
+    }
+    return q;
+}
+
+fn ieee_sqrt(x: f32) -> f32 {
+    if (x <= 0.0) { return x; }
+    var y = ieee_pin(sqrt(x));
+    let q = ieee_div(x, y);
+    return ieee_pin(0.5 * ieee_pin(y + q));
+}
+
 // AgX twin. Tone-mapping scalars and the four matrices are the CPU commit.
 // `pow` and `log2` are Dekker double-floats. A uniform LUT and the f32 builtins
 // both miss the toe/shoulder cancellation: the residual is exactly zero in f32
@@ -131,12 +160,73 @@ fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return two_sum(p.x, pin(pin(p.y + pin(a.x * b.y)) + pin(a.y * b.x)));
 }
 
+fn df_from(x: f32) -> vec2<f32> { return vec2<f32>(x, 0.0); }
+fn df_neg(a: vec2<f32>) -> vec2<f32> { return vec2<f32>(-a.x, -a.y); }
+fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { return df_add(a, df_neg(b)); }
+fn df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = ieee_div(a.x, b.x);
+    let r = df_sub(a, df_mul_f(b, q1));
+    let q2 = ieee_div(pin(r.x + r.y), b.x);
+    return two_sum(q1, q2);
+}
+
+fn ln_series(x: f32) -> vec2<f32> {
+    var f = df_from(x);
+    var e: i32 = 0;
+    for (var i = 0; i < 20; i = i + 1) {
+        if (f.x >= 1024.0) { f = df_mul_f(f, 1.0 / 1024.0); e = e + 10; }
+    }
+    for (var i = 0; i < 20; i = i + 1) {
+        if (f.x < (1.0 / 1024.0)) { f = df_mul_f(f, 1024.0); e = e - 10; }
+    }
+    for (var i = 0; i < 16; i = i + 1) {
+        if (f.x >= 2.0) { f = df_mul_f(f, 0.5); e = e + 1; }
+    }
+    for (var i = 0; i < 16; i = i + 1) {
+        if (f.x < 1.0) { f = df_mul_f(f, 2.0); e = e - 1; }
+    }
+    if (f.x > 1.4142135623730951) { f = df_mul_f(f, 0.5); e = e + 1; }
+    let s = df_sub(f, df_from(1.0));
+    var term = s;
+    var sum = s;
+    var sign = -1.0;
+    for (var n = 2; n < 40; n = n + 1) {
+        term = df_mul(term, s);
+        sum = df_add(sum, df_mul(term, df_div(df_from(sign), df_from(f32(n)))));
+        sign = -sign;
+    }
+    return df_add(sum, df_mul_f(df_from(0.6931471805599453), f32(e)));
+}
+
+fn exp_series(a: vec2<f32>) -> f32 {
+    let ln2 = df_from(0.6931471805599453);
+    let q = df_div(a, ln2);
+    let nf = pin(select(ceil(pin(q.x - 0.5)), floor(pin(q.x + 0.5)), q.x >= 0.0));
+    let r = df_sub(a, df_mul_f(ln2, nf));
+    var term = df_from(1.0);
+    var sum = df_from(1.0);
+    for (var k = 1; k < 24; k = k + 1) {
+        term = df_div(df_mul(term, r), df_from(f32(k)));
+        sum = df_add(sum, term);
+    }
+    let n = i32(nf);
+    if (n >= 128) { return bitcast<f32>(0x7f800000u); }
+    if (n <= -127) { return 0.0; }
+    var scale = 1.0;
+    if (n >= 0) {
+        for (var i = 0; i < n; i = i + 1) { scale = pin(scale * 2.0); }
+    } else {
+        for (var i = 0; i < -n; i = i + 1) { scale = pin(scale * 0.5); }
+    }
+    return pin(pin(sum.x * scale) + pin(sum.y * scale));
+}
+
 fn ln_df(x: f32) -> vec2<f32> {
     let bits = bitcast<u32>(x);
     var e = i32((bits >> 23u) & 0xffu) - 127;
     var f = bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u);
-    if (f > bitcast<f32>(0x3fb504f3u)) { f = f * 0.5; e = e + 1; }
-    let s = f - 1.0;
+    if (f > bitcast<f32>(0x3fb504f3u)) { f = pin(f * 0.5); e = e + 1; }
+    let s = pin(f - 1.0);
     var term = vec2<f32>(s, 0.0);
     var sum = term;
     var sign = -1.0;
@@ -153,9 +243,8 @@ fn log2_df(x: f32) -> vec2<f32> {
 }
 
 fn log2_matched(x: f32) -> f32 {
-    // The Dekker high word misses log2f on a few magnitudes and the toe/shoulder
-    // test then takes the other side. The series matches log2f closely enough.
-    return f32(ln_f64(f64(x)) / f64(0.6931471805599453));
+    let v = df_div(ln_series(x), df_from(0.6931471805599453));
+    return pin(v.x + v.y);
 }
 
 fn exp_df(a: vec2<f32>) -> f32 {
@@ -207,18 +296,15 @@ fn mat_at(base: u32, k: u32, r: u32) -> f32 {
 }
 
 fn add2(a: f32, b: f32) -> f32 {
-    // f64 add of two f32 values, then round back. An f32 add in this shader is
-    // fused into a multiply-add; this is the IEEE add the CPU's addps does.
-    return f32(f64(a) + f64(b));
+    return pin(a + b);
 }
 
 fn mul2(a: f32, b: f32) -> f32 {
-    // Exact f32 product in f64, then the IEEE round the CPU mulss does.
-    return f32(f64(a) * f64(b));
+    return pin(a * b);
 }
 
 fn div2(a: f32, b: f32) -> f32 {
-    return f32(f64(a) / f64(b));
+    return ieee_div(a, b);
 }
 
 fn apply_m(base: u32, x: f32, y: f32, z: f32) -> vec3<f32> {
@@ -237,60 +323,9 @@ fn apply_m(base: u32, x: f32, y: f32, z: f32) -> vec3<f32> {
     return vec3<f32>(o0, o1, o2);
 }
 
-fn ln_f64(x: f64) -> f64 {
-    var f = x;
-    var e: i32 = 0;
-    for (var i = 0; i < 20; i = i + 1) {
-        if (f >= 1024.0) { f = f * (1.0 / 1024.0); e = e + 10; }
-    }
-    for (var i = 0; i < 20; i = i + 1) {
-        if (f < (1.0 / 1024.0)) { f = f * 1024.0; e = e - 10; }
-    }
-    for (var i = 0; i < 16; i = i + 1) {
-        if (f >= 2.0) { f = f * 0.5; e = e + 1; }
-    }
-    for (var i = 0; i < 16; i = i + 1) {
-        if (f < 1.0) { f = f * 2.0; e = e - 1; }
-    }
-    if (f > 1.4142135623730951) { f = f * 0.5; e = e + 1; }
-    let s = f - 1.0;
-    var term = s;
-    var sum = s;
-    var sign = f64(-1.0);
-    for (var n = 2; n < 40; n = n + 1) {
-        term = term * s;
-        sum = sum + term * (sign / f64(n));
-        sign = -sign;
-    }
-    return sum + f64(e) * 0.6931471805599453;
-}
-
-fn exp_f64(a: f64) -> f64 {
-    let ln2 = f64(0.6931471805599453);
-    let q = a / ln2;
-    let nf = select(ceil(q - 0.5), floor(q + 0.5), q >= 0.0);
-    let r = a - nf * ln2;
-    var term = f64(1.0);
-    var sum = f64(1.0);
-    for (var k = 1; k < 24; k = k + 1) {
-        term = term * r / f64(k);
-        sum = sum + term;
-    }
-    let n = i32(nf);
-    if (n >= 1023) { return f64(1e300) * f64(1e300); }
-    if (n <= -1022) { return f64(0.0); }
-    var scale = f64(1.0);
-    if (n >= 0) {
-        for (var i = 0; i < n; i = i + 1) { scale = scale * 2.0; }
-    } else {
-        for (var i = 0; i < -n; i = i + 1) { scale = scale * 0.5; }
-    }
-    return sum * scale;
-}
-
 fn pow_gamma(x: f32, y: f32) -> f32 {
     if (!(x > 0.0)) { return 0.0; }
-    return f32(exp_f64(f64(y) * ln_f64(f64(x))));
+    return exp_series(df_mul_f(ln_series(x), y));
 }
 
 fn gamma_pow(x: f32) -> f32 {
@@ -313,12 +348,12 @@ fn pow_real(base: f32, exp: f32) -> f32 {
         // The curve clamp then takes target_black, matching the CPU.
         let whole = floor(exp);
         if (exp != whole) { return bitcast<f32>(0x7fc00000u); }
-        let mag = pow_df(-base, exp);
+        let mag = pow_gamma(-base, exp);
         let odd = (i32(whole) & 1) != 0;
         if (odd) { return -mag; }
         return mag;
     }
-    return pow_df(base, exp);
+    return pow_gamma(base, exp);
 }
 
 fn scaled_sigmoid(x: f32, scale: f32, power: f32, tx: f32, ty: f32) -> f32 {
@@ -372,9 +407,9 @@ fn agx_look(r: ptr<function, f32>, g: ptr<function, f32>, b: ptr<function, f32>)
     var z = slope_lift(*b);
     // powf(v, 1) is v. The Dekker pow of exponent 1 is not, and slope or
     // saturation of 10 turns that residual into the 1e-5 miss.
-    if (x > 0.0 && params.look_power != 1.0) { x = pow_df(x, params.look_power); }
-    if (y > 0.0 && params.look_power != 1.0) { y = pow_df(y, params.look_power); }
-    if (z > 0.0 && params.look_power != 1.0) { z = pow_df(z, params.look_power); }
+    if (x > 0.0 && params.look_power != 1.0) { x = pow_gamma(x, params.look_power); }
+    if (y > 0.0 && params.look_power != 1.0) { y = pow_gamma(y, params.look_power); }
+    if (z > 0.0 && params.look_power != 1.0) { z = pow_gamma(z, params.look_power); }
     let luma = apply_m(0u, x, y, z).y;
     let sat = params.look_saturation;
     *r = add2(luma, pin(sat * add2(x, -luma)));
@@ -494,6 +529,7 @@ fn lerp_hue(original: f32, processed: f32, mix: f32) -> f32 {
 
 @compute @workgroup_size(16, 16, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    ieee_lane = lid;
     pin_i = lid;
     if (gid.x >= params.width || gid.y >= params.height) {
         return;

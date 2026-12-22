@@ -152,7 +152,7 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             let precise;
             let module = if device
                 .features()
-                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+                .contains(wgpu::Features::SHADER_F64 | wgpu::Features::PASSTHROUGH_SHADERS)
             {
                 precise =
                     super::pipe::filmic::precise_shader(device, entry, source, entry, &bindings);

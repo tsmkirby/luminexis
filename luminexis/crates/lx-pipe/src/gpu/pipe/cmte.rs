@@ -32,6 +32,72 @@ mod rsqrt_table;
 
 const CM_WGSL: &str = include_str!("../channelmixerrgb.wgsl");
 const TE_WGSL: &str = include_str!("../toneequal.wgsl");
+const CW_F64_WGSL: &str = include_str!("../cw_f64.wgsl");
+
+fn precise_f64(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SHADER_F64)
+        && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+}
+
+fn cm_wgsl(device: &wgpu::Device) -> String {
+    if !precise_f64(device) {
+        return CM_WGSL.to_string();
+    }
+    let mut source = CM_WGSL
+        .replace(
+            "fn hdiv(a: f32, b: f32) -> f32 { return ieee_div(a, b); }",
+            "fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }",
+        )
+        .replace(
+            "fn hsqrt(x: f32) -> f32 { return ieee_sqrt(x); }",
+            "fn hsqrt(x: f32) -> f32 { return f32(sqrt(f64(x))); }",
+        )
+        .replace(
+            "fn hmul(a: f32, b: f32) -> f32 { return ieee_mul(a, b); }",
+            "fn hmul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }",
+        )
+        .replace(
+            "fn hadd(a: f32, b: f32) -> f32 { return ieee_add(a, b); }",
+            "fn hadd(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }",
+        )
+        .replace(
+            "fn hsub(a: f32, b: f32) -> f32 { return ieee_sub(a, b); }",
+            "fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }",
+        )
+        .replace(
+            "if (base > 0.0) { return df_pow_cw(base, expn); }",
+            "if (base > 0.0) { return f32(exp_cw(f64c(expn) * ln_cw(f64c(base)))); }",
+        );
+    source.push('\n');
+    source.push_str(CW_F64_WGSL);
+    source
+}
+
+fn te_wgsl(device: &wgpu::Device) -> String {
+    if !precise_f64(device) {
+        return TE_WGSL.to_string();
+    }
+    let mut source = TE_WGSL
+        .replace(
+            "fn hdiv(a: f32, b: f32) -> f32 { return df_to_f32(df_div(df_from(a), df_from(b))); }",
+            "fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }",
+        )
+        .replace(
+            "if (!packed) { return ieee_sqrt(x); }",
+            "if (!packed) { return f32(sqrt(f64(x))); }",
+        )
+        .replace(
+            "fn log2_f(x: f32) -> f32 {\n    return df_log2_cw(x);\n}",
+            "fn log2_f(x: f32) -> f32 {\n    if (!(x > 0.0)) { return bitcast<f32>(0xff800000u); }\n    let bits = bitcast<u32>(x);\n    let exp = i32((bits >> 23u) & 0xffu) - 127;\n    let mant = bitcast<f32>((bits & 0x7fffffu) | 0x3f800000u);\n    let ln2 = f64(0.69314718055994530941723212145818);\n    return f32(ln_cw(f64(mant)) / ln2 + f64(exp));\n}",
+        )
+        .replace(
+            "raw = ieee_mul(ieee_sqrt(sum), params.exposure_boost);",
+            "raw = f32(sqrt(f64(sum))) * params.exposure_boost;",
+        );
+    source.push('\n');
+    source.push_str(CW_F64_WGSL);
+    source
+}
 const QUANT_TABLE_CAPACITY: usize = 4096;
 const QUANT_TABLE_OFFSET: usize = 2 * LUT_LEN + 6144;
 const TE_MAX_ITERATIONS: i32 = 20;
@@ -240,10 +306,12 @@ impl CmTe {
     }
 
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::PipelineCache>) -> Self {
+        let cm_source = cm_wgsl(device);
+        let te_source = te_wgsl(device);
         let (cm_layout, cm_pipes) = build_multi(
             device,
             "channelmixerrgb",
-            CM_WGSL,
+            &cm_source,
             &["cs", "cs_precise"],
             &[(0, true), (1, false), (2, true)],
             cache,
@@ -251,7 +319,7 @@ impl CmTe {
         let (tone_layout, tone_pipes) = build_multi(
             device,
             "toneequal",
-            TE_WGSL,
+            &te_source,
             &[
                 "lum",
                 "apply",
@@ -401,6 +469,9 @@ fn build_multi(
             let precise;
             let module = if label == "toneequal"
                 && !matches!(entry, "pack" | "mm_init")
+                && device
+                    .features()
+                    .contains(wgpu::Features::SHADER_F64)
                 && device
                     .features()
                     .contains(wgpu::Features::PASSTHROUGH_SHADERS)

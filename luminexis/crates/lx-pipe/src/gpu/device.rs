@@ -74,7 +74,9 @@ impl Core {
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        if info.backend == wgpu::Backend::Vulkan && adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+        if adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+        {
             features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
         if shader_f64 {
@@ -150,89 +152,27 @@ impl Core {
 mod pow_gpu {
     use super::Core;
 
-    const SRC: &str = r#"
-fn split_f(a: f32) -> vec2<f32> {
-    let c = 4097.0 * a;
-    let hi = c - (c - a);
-    return vec2<f32>(hi, a - hi);
-}
-fn two_prod(a: f32, b: f32) -> vec2<f32> {
-    let p = a * b;
-    let as_ = split_f(a);
-    let bs = split_f(b);
-    var t = -p + as_.x * bs.x;
-    t = t + as_.x * bs.y;
-    t = t + as_.y * bs.x;
-    return vec2<f32>(p, t + as_.y * bs.y);
-}
-fn two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let bb = s - a;
-    return vec2<f32>(s, (a - (s - bb)) + (b - bb));
-}
-fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let s = two_sum(a.x, b.x);
-    return two_sum(s.x, (s.y + a.y) + b.y);
-}
-fn df_mul_f(a: vec2<f32>, b: f32) -> vec2<f32> {
-    let p = two_prod(a.x, b);
-    return two_sum(p.x, p.y + a.y * b);
-}
-fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let p = two_prod(a.x, b.x);
-    return two_sum(p.x, (p.y + a.x * b.y) + a.y * b.x);
-}
-fn ln_df(x: f32) -> vec2<f32> {
-    let bits = bitcast<u32>(x);
-    var e = i32((bits >> 23u) & 0xffu) - 127;
-    var f = bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u);
-    if (f > bitcast<f32>(0x3fb504f3u)) { f = f * 0.5; e = e + 1; }
-    let s = f - 1.0;
-    var term = vec2<f32>(s, 0.0);
-    var sum = term;
-    var sign = -1.0;
-    for (var n = 2; n < 16; n = n + 1) {
-        term = df_mul(term, vec2<f32>(s, 0.0));
-        sum = df_add(sum, df_mul_f(term, sign / f32(n)));
-        sign = -sign;
-    }
-    return df_add(df_mul_f(vec2<f32>(bitcast<f32>(0x3f317218u), bitcast<f32>(0xb102e308u)), f32(e)), sum);
-}
-fn pow_df(x: f32, y: f32) -> f32 {
-    let lg = df_mul(ln_df(x), vec2<f32>(bitcast<f32>(0x3fb8aa3bu), bitcast<f32>(0x32a57060u)));
-    let prod = df_mul_f(lg, y);
-    let ln2 = bitcast<f32>(0x3f317218u);
-    let a = df_mul(prod, vec2<f32>(ln2, bitcast<f32>(0xb102e308u)));
-    let q = a.x * (1.0 / ln2);
-    let nf = select(ceil(q - 0.5), floor(q + 0.5), q >= 0.0);
-    let nh = two_prod(nf, ln2);
-    var r = df_add(a, vec2<f32>(-nh.x, -nh.y));
-    r = df_add(r, vec2<f32>(-nf * bitcast<f32>(0xb102e308u), 0.0));
-    var term = r;
-    var sum = df_add(vec2<f32>(1.0, 0.0), r);
-    for (var k = 2; k < 12; k = k + 1) {
-        term = df_mul_f(df_mul(term, r), 1.0 / f32(k));
-        sum = df_add(sum, term);
-    }
-    let n = i32(nf);
-    let scale = bitcast<f32>(u32(n + 127) << 23u);
-    return fma(sum.x, scale, sum.y * scale);
-}
+    const SRC: &str = concat!(
+        include_str!("ieee32.wgsl"),
+        r#"
 @group(0) @binding(0) var<storage, read_write> data: array<f32>;
 @compute @workgroup_size(64)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>,
+      @builtin(local_invocation_index) lid: u32) {
+    ieee_lane = lid;
     let i = gid.x;
     let x = data[i];
     let y = data[64u + i];
     if (i == 0u) {
-        let lg = df_mul(ln_df(x), vec2<f32>(bitcast<f32>(0x3fb8aa3bu), bitcast<f32>(0x32a57060u)));
+        let lg = df_mul(df_ln(x), vec2<f32>(bitcast<f32>(0x3fb8aa3bu), bitcast<f32>(0x32a57060u)));
         data[128] = lg.x;
         data[129] = lg.y;
-        data[130] = pow_df(x, y);
+        data[130] = df_pow(x, y);
     }
-    data[i] = pow_df(x, y);
+    data[i] = df_pow(x, y);
 }
-"#;
+"#
+    );
 
     #[test]
     fn gpu_pow_matches_ucrt() {

@@ -77,14 +77,14 @@ fn cbrt_hl(x: f32) -> f32 {
     if (neg) { a = -x; }
     let bits = bitcast<u32>(a);
     let seed = bitcast<f32>(0x2a51067fu + bits / 3u);
-    var y = f64(seed);
-    let xd = f64(a);
+    var y = df_from(seed);
+    let xd = df_from(a);
     for (var k = 0u; k < 3u; k = k + 1u) {
-        let y2 = y * y;
-        let y3 = y2 * y;
-        y = y * (y3 + 2.0 * xd) / (2.0 * y3 + xd);
+        let y2 = df_mul(y, y);
+        let y3 = df_mul(y2, y);
+        y = df_div(df_mul(y, df_add(y3, df_mul_f(xd, 2.0))), df_add(df_mul_f(y3, 2.0), xd));
     }
-    var r = f32(y);
+    var r = df_to_f32(y);
     if (neg) { r = -r; }
     return r;
 }
@@ -393,7 +393,8 @@ fn compact_fits() -> bool {
         compact_base(blocks) <= arrayLength(&mask);
 }
 @compute @workgroup_size(32, 1, 1)
-fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     if !compact_fits() { return; }
     let band = wgid.y / 3u;
     let color = wgid.y % 3u;
@@ -778,43 +779,51 @@ fn recon_at(x: u32, y: u32) {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn mask_pixels(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn mask_pixels(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     if (params.linear == 1u) { mask_linear_px(gid.x, gid.y); }
     else { mask_cell(gid.x, gid.y); }
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn dilate(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn dilate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     dilate_cell(gid.x, gid.y);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn reduce(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn reduce(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     reduce_band(wgid.x, wgid.y, lid.x);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn reduce_native_compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn reduce_native_compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     reduce_compacted(wgid.x, wgid.y, lid.x);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn gather(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn gather(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     gather_tiles(wgid.x, wgid.y, lid.x, nwg.x);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn fold(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn fold(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     if (gid.x == 0u && gid.y == 0u) { fold_bands(); }
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn reconstruct(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn reconstruct(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     recon_at(gid.x, gid.y);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn clear_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn clear_mask(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
+    ieee_lane = ieee_lid;
     let i = gid.x + gid.y * params.clear_span;
     if (i < params.clear_n) { mask_store(i, 0u); }
 }

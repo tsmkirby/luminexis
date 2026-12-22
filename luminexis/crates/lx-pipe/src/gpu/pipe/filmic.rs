@@ -239,10 +239,11 @@ impl GpuPipe {
         self.filmic_pipelines[index]
             .get_or_insert_with(|| {
                 let entry = if index == 0 { "legacy_cs" } else { "modern_cs" };
+                let source = filmic_wgsl(&self.core.device);
                 build_stage_with_rounding(
                     &self.core.device,
                     "filmic",
-                    include_str!("../filmic.wgsl"),
+                    &source,
                     entry,
                     &[(0, true), (1, false), (2, true), (3, true)],
                     true,
@@ -360,6 +361,25 @@ impl GpuPipe {
             super::dispatch(&self.core, &stage.pipe.pipeline, &group, width, height);
         }
         self.take_scratch(src, dst, bytes, width, height, stride)
+    }
+}
+
+fn filmic_wgsl(device: &wgpu::Device) -> String {
+    let source = include_str!("../filmic.wgsl");
+    if device.features().contains(wgpu::Features::SHADER_F64)
+        && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    {
+        source
+            .replace(
+                "if native_rounding { return sqrt(x); }",
+                "if native_rounding { return f32(sqrt(f64(x))); }",
+            )
+            .replace(
+                "return pin(a/b);",
+                "return f32(f64(a)/f64(b));",
+            )
+    } else {
+        source.to_owned()
     }
 }
 

@@ -67,6 +67,26 @@ fn reconstruction_table() -> &'static [f32] {
     })
 }
 
+fn precise_f64(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SHADER_F64)
+        && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+}
+
+fn recon_wgsl(device: &wgpu::Device) -> String {
+    if precise_f64(device) {
+        // Vulkan keeps the original f64 division and square root. Those
+        // helpers are what made highlight reconstruction match the CPU port.
+        return include_str!("../filmic_recon_f64.wgsl").to_owned();
+    }
+    format!(
+        "{}\n{}\n{}\n{}",
+        include_str!("../ieee32.wgsl"),
+        include_str!("../ucrt_pow_tables_df64.wgsl"),
+        include_str!("../ucrt_pow_df64.wgsl"),
+        include_str!("../filmic_recon.wgsl"),
+    )
+}
+
 pub(super) struct ReconPipes {
     table: wgpu::Buffer,
     mask: StagePipe,
@@ -85,9 +105,9 @@ impl ReconPipes {
         self.table.size()
     }
     pub fn new(device: &wgpu::Device) -> Self {
-        let code = include_str!("../filmic_recon.wgsl");
+        let code = recon_wgsl(device);
         let make = |name, bindings: &[(u32, bool)]| {
-            build_stage_with_rounding(device, name, code, name, bindings, true)
+            build_stage_with_rounding(device, name, &code, name, bindings, true)
         };
         let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("filmic reconstruction math"),
@@ -207,9 +227,11 @@ impl ReconPipes {
             })
         };
         let base = param_buffer(&params);
-        let mut dispatch = |pipe: &StagePipe,
-                            bindings: &[(u32, &wgpu::Buffer)],
-                            timestamp: Option<(&wgpu::QuerySet, u32)>| {
+        macro_rules! dispatch {
+            ($pipe:expr, $bindings:expr, $timestamp:expr) => {{
+                let pipe: &StagePipe = $pipe;
+                let bindings: &[(u32, &wgpu::Buffer)] = $bindings;
+                let timestamp: Option<(&wgpu::QuerySet, u32)> = $timestamp;
             let entries: Vec<_> = bindings
                 .iter()
                 .map(|(binding, buffer)| wgpu::BindGroupEntry {
@@ -235,9 +257,9 @@ impl ReconPipes {
             pass.set_pipeline(&pipe.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-        };
-        dispatch(
-            &self.mask,
+            }};
+        }
+        dispatch!(&self.mask,
             &[
                 (0, input),
                 (4, &mask),
@@ -245,10 +267,9 @@ impl ReconPipes {
                 (7, &base),
                 (8, &self.table),
             ],
-            first_timestamp,
+            first_timestamp
         );
-        dispatch(
-            &self.inpaint,
+        dispatch!(&self.inpaint,
             &[
                 (0, input),
                 (3, &inpainted),
@@ -257,15 +278,14 @@ impl ReconPipes {
                 (7, &base),
                 (8, &self.table),
             ],
-            None,
+            None
         );
         for pass_index in 0..=d.high_quality_reconstruction.max(0) {
             let variant = u32::from(pass_index != 0);
             let pass_params = Params { variant, ..params };
             let pass_buffer = param_buffer(&pass_params);
             if variant != 0 {
-                dispatch(
-                    &self.ratios,
+                dispatch!(&self.ratios,
                     &[
                         (0, &acc),
                         (3, &inpainted),
@@ -273,11 +293,10 @@ impl ReconPipes {
                         (6, &count),
                         (7, &pass_buffer),
                     ],
-                    None,
+                    None
                 );
             }
-            dispatch(
-                &self.init,
+            dispatch!(&self.init,
                 &[
                     (0, &inpainted),
                     (3, &acc),
@@ -285,7 +304,7 @@ impl ReconPipes {
                     (6, &count),
                     (7, &pass_buffer),
                 ],
-                None,
+                None
             );
             for level in 0..params.scales {
                 // The previous low-pass plane becomes the raw detail plane.
@@ -306,19 +325,16 @@ impl ReconPipes {
                     step: 1,
                     ..pass_params
                 });
-                dispatch(
-                    &self.vertical,
+                dispatch!(&self.vertical,
                     &[(0, detail), (3, &temp), (6, &count), (7, &level_buffer)],
-                    None,
+                    None
                 );
-                dispatch(
-                    &self.horizontal,
+                dispatch!(&self.horizontal,
                     &[(0, &temp), (3, low), (6, &count), (7, &level_buffer)],
-                    None,
+                    None
                 );
                 if level == 0 {
-                    dispatch(
-                        &self.subtract,
+                    dispatch!(&self.subtract,
                         &[
                             (0, detail),
                             (1, low),
@@ -326,27 +342,23 @@ impl ReconPipes {
                             (6, &count),
                             (7, &level_buffer),
                         ],
-                        None,
+                        None
                     );
                 } else {
-                    dispatch(
-                        &self.subtract_in_place,
+                    dispatch!(&self.subtract_in_place,
                         &[(1, low), (3, raw), (6, &count), (7, &level_buffer)],
-                        None,
+                        None
                     );
                 }
-                dispatch(
-                    &self.vertical,
+                dispatch!(&self.vertical,
                     &[(0, raw), (3, &temp), (6, &count), (7, &hf_buffer)],
-                    None,
+                    None
                 );
-                dispatch(
-                    &self.horizontal,
+                dispatch!(&self.horizontal,
                     &[(0, &temp), (3, &smoothed), (6, &count), (7, &hf_buffer)],
-                    None,
+                    None
                 );
-                dispatch(
-                    &self.accumulate,
+                dispatch!(&self.accumulate,
                     &[
                         (0, &smoothed),
                         (1, low),
@@ -356,14 +368,13 @@ impl ReconPipes {
                         (6, &count),
                         (7, &level_buffer),
                     ],
-                    None,
+                    None
                 );
             }
             if variant != 0 {
-                dispatch(
-                    &self.restore,
+                dispatch!(&self.restore,
                     &[(3, &acc), (5, &norms), (6, &count), (7, &pass_buffer)],
-                    None,
+                    None
                 );
             }
         }

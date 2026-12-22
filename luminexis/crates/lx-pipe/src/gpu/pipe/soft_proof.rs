@@ -35,7 +35,7 @@ struct Params {
     alarm: [f32; 4],
 }
 
-fn pack(tables: PreviewTables) -> (Vec<u32>, Vec<f64>) {
+fn pack(tables: PreviewTables) -> (Vec<u32>, Vec<f32>) {
     let count = tables.color.len() + tables.gamut.as_ref().map_or(0, Vec::len);
     let mut words = vec![0u32; STAGE_WORDS * count];
     let mut matrices = Vec::new();
@@ -54,8 +54,8 @@ fn pack(tables: PreviewTables) -> (Vec<u32>, Vec<f64>) {
                 offsets,
             } => {
                 record[..4].copy_from_slice(&[1, inputs, outputs, matrices.len() as u32]);
-                matrices.extend(coefficients);
-                matrices.extend(offsets);
+                matrices.extend(coefficients.into_iter().map(|v| v as f32));
+                matrices.extend(offsets.into_iter().map(|v| v as f32));
             }
             PreviewStage::LabToXyz => record[0] = 2,
             PreviewStage::XyzToLab => record[0] = 3,
@@ -100,7 +100,7 @@ fn pack(tables: PreviewTables) -> (Vec<u32>, Vec<f64>) {
         words.push(0);
     }
     if matrices.is_empty() {
-        matrices.push(0.0);
+        matrices.push(0.0f32);
     }
     (words, matrices)
 }
@@ -169,7 +169,7 @@ impl GpuPipe {
         let matrices = param_buffer(
             &self.core.device,
             "ICC preview matrices",
-            coefficients.len() as u64 * 8,
+            coefficients.len() as u64 * 4,
         );
         self.core
             .queue

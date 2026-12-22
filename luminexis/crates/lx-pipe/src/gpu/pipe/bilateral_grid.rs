@@ -2,7 +2,10 @@
 //! contrast. Gather splats in the CPU reference's within-slice raster order.
 
 use super::stages::run::bind_at;
-use super::{GpuError, GpuPipe, IMAGE, StagePipe, build_stage_with_rounding, param_buffer};
+use super::{
+    GpuError, GpuPipe, IMAGE, StagePipe, build_stage_dx12_unpinned, build_stage_with_rounding,
+    dx12_precise, param_buffer,
+};
 use lx_op_shadhi::{BILATERAL, Data, UNBOUND_BILATERAL};
 use std::time::Duration;
 
@@ -196,28 +199,48 @@ impl GpuPipe {
                 .bilateral_grid
                 .splat
                 .get_or_insert_with(|| {
-                    build_stage_with_rounding(
-                        device,
-                        "bilateral splat",
-                        SOURCE,
-                        "splat",
-                        &[(0, true), (1, true), (2, false), (5, true)],
-                        true,
-                    )
+                    if dx12_precise::hlsl_available(device) {
+                        build_stage_dx12_unpinned(
+                            device,
+                            "bilateral splat",
+                            SOURCE,
+                            "splat",
+                            &[(0, true), (1, true), (2, false), (5, true)],
+                        )
+                    } else {
+                        build_stage_with_rounding(
+                            device,
+                            "bilateral splat",
+                            SOURCE,
+                            "splat",
+                            &[(0, true), (1, true), (2, false), (5, true)],
+                            true,
+                        )
+                    }
                 })
                 .clone();
             let slice = self
                 .bilateral_grid
                 .slice
                 .get_or_insert_with(|| {
-                    build_stage_with_rounding(
-                        device,
-                        "bilateral Shadows and highlights slice",
-                        SOURCE,
-                        "slice",
-                        &[(0, true), (3, true), (4, false), (5, true)],
-                        true,
-                    )
+                    if dx12_precise::hlsl_available(device) {
+                        build_stage_dx12_unpinned(
+                            device,
+                            "bilateral Shadows and highlights slice",
+                            SOURCE,
+                            "slice",
+                            &[(0, true), (3, true), (4, false), (5, true)],
+                        )
+                    } else {
+                        build_stage_with_rounding(
+                            device,
+                            "bilateral Shadows and highlights slice",
+                            SOURCE,
+                            "slice",
+                            &[(0, true), (3, true), (4, false), (5, true)],
+                            true,
+                        )
+                    }
                 })
                 .clone();
             (splat, None, slice, 4)
@@ -240,14 +263,24 @@ impl GpuPipe {
             self.bilateral_grid
                 .blur
                 .get_or_insert_with(|| {
-                    build_stage_with_rounding(
-                        device,
-                        "bilateral blur",
-                        SOURCE,
-                        "blur",
-                        &[(2, false), (3, true), (5, true)],
-                        true,
-                    )
+                    if dx12_precise::hlsl_available(device) {
+                        build_stage_dx12_unpinned(
+                            device,
+                            "bilateral blur",
+                            SOURCE,
+                            "blur",
+                            &[(2, false), (3, true), (5, true)],
+                        )
+                    } else {
+                        build_stage_with_rounding(
+                            device,
+                            "bilateral blur",
+                            SOURCE,
+                            "blur",
+                            &[(2, false), (3, true), (5, true)],
+                            true,
+                        )
+                    }
                 })
                 .clone()
         };
@@ -276,11 +309,8 @@ impl GpuPipe {
             band: [0; 4],
         };
         self.last_twin_time = Duration::ZERO;
-        let group = bind_at(
-            &self.core.device,
-            &splat.layout,
-            &[(0, src), (1, &bounds_buf), (2, &a), (5, &params_buf)],
-        );
+        let device = self.core.device.clone();
+        let mut jobs: Vec<(StagePipe, wgpu::BindGroup, u32, u32)> = Vec::new();
         let rows = (SPLAT_WINDOW / x_window).max(1).min(y_window.max(1));
         let spatial_cells = gx * storage_rows * groups_z;
         let cells_per_dispatch = (SAMPLES_PER_DISPATCH / (rows * x_window) / 32).max(1) * 32;
@@ -288,73 +318,72 @@ impl GpuPipe {
             let count = cells_per_dispatch.min(spatial_cells - start);
             for row in (0..y_window).step_by(rows as usize) {
                 params.band = [start, count, row, rows];
-                self.bilateral_dispatch(
-                    &splat,
-                    &group,
-                    &params_buf,
-                    &params,
-                    count.div_ceil(32),
-                    1,
+                let buf = param_buffer(device.as_ref(), "bilateral splat params", 64);
+                self.core.queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
+                let group = bind_at(
+                    device.as_ref(),
+                    &splat.layout,
+                    &[(0, src), (1, &bounds_buf), (2, &a), (5, &buf)],
                 );
+                jobs.push((splat.clone(), group, count.div_ceil(32), 1));
             }
         }
         if let Some(merge) = merge {
-            let group = bind_at(
-                &self.core.device,
-                &merge.layout,
-                &[(2, &a), (5, &params_buf)],
-            );
             let line = gx * gz;
             let columns = (SAMPLES_PER_DISPATCH / (rows_per_slice * 5) / 64).max(1) * 64;
             for start in (0..line).step_by(columns as usize) {
                 let count = columns.min(line - start);
                 params.band = [start, count, 0, 0];
-                self.bilateral_dispatch(
-                    &merge,
-                    &group,
-                    &params_buf,
-                    &params,
-                    count.div_ceil(64),
-                    1,
-                );
+                let buf = param_buffer(device.as_ref(), "bilateral merge params", 64);
+                self.core.queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
+                let group = bind_at(device.as_ref(), &merge.layout, &[(2, &a), (5, &buf)]);
+                jobs.push((merge.clone(), group, count.div_ceil(64), 1));
             }
         }
         for (axis, from, to) in [(0, &a, &b), (1, &b, &a), (2, &a, &b)] {
-            let group = bind_at(
-                &self.core.device,
-                &blur.layout,
-                &[(2, to), (3, from), (5, &params_buf)],
-            );
             const CELLS_PER_BLUR: u32 = 1_048_576;
             for start in (0..cells).step_by(CELLS_PER_BLUR as usize) {
                 let count = CELLS_PER_BLUR.min(cells - start);
                 params.band = [start, count, axis, 0];
-                self.bilateral_dispatch(&blur, &group, &params_buf, &params, count.div_ceil(64), 1);
+                let buf = param_buffer(device.as_ref(), "bilateral blur params", 64);
+                self.core.queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
+                let group = bind_at(device.as_ref(), &blur.layout, &[(2, to), (3, from), (5, &buf)]);
+                jobs.push((blur.clone(), group, count.div_ceil(64), 1));
             }
         }
-        let group = bind_at(
-            &self.core.device,
-            &slice.layout,
-            &[
-                (0, src),
-                (3, &b),
-                (dst_binding, &filtered),
-                (5, &params_buf),
-            ],
-        );
         let rows_per_slice = (SAMPLES_PER_DISPATCH / width / 16).max(1) * 16;
         for start in (0..height).step_by(rows_per_slice as usize) {
             let count = rows_per_slice.min(height - start);
             params.band = [start, count, 0, 0];
-            self.bilateral_dispatch(
-                &slice,
-                &group,
-                &params_buf,
-                &params,
+            let buf = param_buffer(device.as_ref(), "bilateral slice params", 64);
+            self.core.queue.write_buffer(&buf, 0, bytemuck::bytes_of(&params));
+            let group = bind_at(
+                device.as_ref(),
+                &slice.layout,
+                &[
+                    (0, src),
+                    (3, &b),
+                    (dst_binding, &filtered),
+                    (5, &buf),
+                ],
+            );
+            jobs.push((
+                slice.clone(),
+                group,
                 width.div_ceil(16),
                 count.div_ceil(16),
-            );
+            ));
         }
+        let elapsed = self.time_encoder(|this, encoder| {
+            let last = jobs.len().saturating_sub(1);
+            for (i, (stage, group, x, y)) in jobs.iter().enumerate() {
+                let begin = if i == 0 { Some(0) } else { None };
+                let end = if i == last { Some(1) } else { None };
+                this.record(encoder, &stage.pipeline, group, *x, *y, begin, end);
+            }
+        });
+        self.last_twin_time = elapsed;
+        let _ = params_buf;
         self.pool.recycle(a, splat_bytes, IMAGE);
         self.pool.recycle(b, grid_bytes, IMAGE);
         Ok(filtered)

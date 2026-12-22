@@ -44,8 +44,8 @@ fn pin(value: f32) -> f32 {
 }
 
 fn luminance(lstar: f32) -> f32 {
-    let f = pin((lstar + 16.0) * (1.0 / 116.0));
-    return select((f - 16.0 / 116.0) * (1.0 / 7.787), pin(f * f) * f, lstar > 8.0);
+    let f = pin(pin(lstar + 16.0) * (1.0 / 116.0));
+    return select(pin(pin(f - 16.0 / 116.0) * (1.0 / 7.787)), pin(pin(f * f) * f), lstar > 8.0);
 }
 
 fn index(xy: vec2<u32>) -> u32 {
@@ -90,7 +90,7 @@ fn prepare_capture(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     if id.x >= p.width || id.y >= p.height { return; }
     let i = index(id.xy);
     let y = luminance(lab[i].x);
-    capture_src[i] = max(0.0, pin(pin(0.2627 * y) + pin(0.6780 * y)) + pin(0.0593 * y)) + p.pedestal;
+    capture_src[i] = pin(max(0.0, pin(pin(pin(0.2627 * y) + pin(0.6780 * y)) + pin(0.0593 * y))) + p.pedestal);
 }
 
 const TILE = 32u;
@@ -251,11 +251,11 @@ fn scharr_at(xy: vec2<u32>) -> f32 {
     let ne = sample_luma(x + 1u, y - 1u);
     let sw = sample_luma(x - 1u, y + 1u);
     let se = sample_luma(x + 1u, y + 1u);
-    let gx = pin((47.0 / 255.0) * ((nw + sw) - (ne + se))) +
-        pin((162.0 / 255.0) * (sample_luma(x - 1u, y) - sample_luma(x + 1u, y)));
-    let gy = pin((47.0 / 255.0) * ((nw + ne) - (sw + se))) +
-        pin((162.0 / 255.0) * (sample_luma(x, y - 1u) - sample_luma(x, y + 1u)));
-    return min(rounded_sqrt(pin(gx * gx) + pin(gy * gy)) * (1.0 / 16.0), 1.0);
+    let gx = pin(pin((47.0 / 255.0) * pin(pin(nw + sw) - pin(ne + se))) +
+        pin((162.0 / 255.0) * pin(sample_luma(x - 1u, y) - sample_luma(x + 1u, y))));
+    let gy = pin(pin((47.0 / 255.0) * pin(pin(nw + ne) - pin(sw + se))) +
+        pin((162.0 / 255.0) * pin(sample_luma(x, y - 1u) - sample_luma(x, y + 1u))));
+    return min(pin(rounded_sqrt(pin(pin(gx * gx) + pin(gy * gy))) * (1.0 / 16.0)), 1.0);
 }
 
 fn store_response(i: u32, g: f32) {
@@ -284,16 +284,16 @@ fn at(i: u32, x: i32, y: i32) -> f32 {
 }
 
 fn axis(i: u32, a: i32) -> f32 {
-    return (at(i, 0, -a) + at(i, -a, 0)) + (at(i, a, 0) + at(i, 0, a));
+    return pin(pin(at(i, 0, -a) + at(i, -a, 0)) + pin(at(i, a, 0) + at(i, 0, a)));
 }
 
 fn diag(i: u32, a: i32) -> f32 {
-    return (at(i, -a, -a) + at(i, a, -a)) + (at(i, -a, a) + at(i, a, a));
+    return pin(pin(at(i, -a, -a) + at(i, a, -a)) + pin(at(i, -a, a) + at(i, a, a)));
 }
 
 fn mixed(i: u32, a: i32, b: i32) -> f32 {
-    return ((at(i, -b, -a) + at(i, b, -a)) + (at(i, -a, -b) + at(i, a, -b)))
-        + ((at(i, -a, b) + at(i, a, b)) + (at(i, -b, a) + at(i, b, a)));
+    return pin(pin(pin(at(i, -b, -a) + at(i, b, -a)) + pin(at(i, -a, -b) + at(i, a, -b)))
+        + pin(pin(at(i, -a, b) + at(i, a, b)) + pin(at(i, -b, a) + at(i, b, a))));
 }
 
 fn blurred_mask(xy: vec2<u32>, i: u32) -> f32 {
@@ -303,8 +303,8 @@ fn blurred_mask(xy: vec2<u32>, i: u32) -> f32 {
         let hi = min(vec2<i32>(i32(p.width) - 1, i32(p.height) - 1), vec2<i32>(xy) + vec2<i32>(4));
         for (var y = lo.y; y <= hi.y; y++) {
             for (var x = lo.x; x <= hi.x; x++) {
-                v += pin(at(i, x - i32(xy.x), y - i32(xy.y)) *
-                    p.mask_kernel[5 * abs(i32(xy.y) - y) + abs(i32(xy.x) - x)]);
+                v = pin(v + pin(at(i, x - i32(xy.x), y - i32(xy.y)) *
+                    p.mask_kernel[5 * abs(i32(xy.y) - y) + abs(i32(xy.x) - x)]));
             }
         }
         return clamp(v, 0.0, 1.0);
@@ -322,8 +322,8 @@ fn blurred_mask(xy: vec2<u32>, i: u32) -> f32 {
     let t10 = pin(p.mask_kernel[6] * diag(i, 1));
     let t11 = pin(p.mask_kernel[1] * axis(i, 1));
     let t12 = pin(p.mask_kernel[0] * at(i, 0, 0));
-    return clamp((t10 + (t4 + (t12 + (t2 + t6))))
-        + (((t1 + (t9 + t11)) + t5) + (t8 + (t0 + (t3 + t7)))), 0.0, 1.0);
+    return clamp(pin(pin(t10 + pin(t4 + pin(t12 + pin(t2 + t6))))
+        + pin(pin(pin(t1 + pin(t9 + t11)) + t5) + pin(t8 + pin(t0 + pin(t3 + t7))))), 0.0, 1.0);
 }
 
 fn fine_detail(xy: vec2<u32>, original: f32) -> f32 {
@@ -331,10 +331,10 @@ fn fine_detail(xy: vec2<u32>, original: f32) -> f32 {
     let right = min(xy.x + 1u, p.width - 1u);
     let top = xy.y - u32(xy.y > 0u);
     let bottom = min(xy.y + 1u, p.height - 1u);
-    return ((original - lab[index(vec2<u32>(left, xy.y))].x)
-        + (original - lab[index(vec2<u32>(right, xy.y))].x))
-        + ((original - lab[index(vec2<u32>(xy.x, top))].x)
-        + (original - lab[index(vec2<u32>(xy.x, bottom))].x));
+    return pin(pin(pin(original - lab[index(vec2<u32>(left, xy.y))].x)
+        + pin(original - lab[index(vec2<u32>(right, xy.y))].x))
+        + pin(pin(original - lab[index(vec2<u32>(xy.x, top))].x)
+        + pin(original - lab[index(vec2<u32>(xy.x, bottom))].x)));
 }
 
 @compute @workgroup_size(16, 16)
@@ -348,22 +348,22 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocati
     var m = 1.0;
     if p.has_mask != 0u {
         m = blurred_mask(id.xy, i);
-        if p.mask_weight < 1.0 { m = 1.0 + pin(p.mask_weight * (m - 1.0)); }
+        if p.mask_weight < 1.0 { m = pin(1.0 + pin(p.mask_weight * pin(m - 1.0))); }
     }
     var sharpened = unsharp;
     if p.has_capture != 0u {
-        sharpened += pin(p.amount_detail * pin((0.25 * fine_detail(id.xy, pixel.x)) * capture_gain[i]));
+        sharpened = pin(sharpened + pin(p.amount_detail * pin(pin(0.25 * fine_detail(id.xy, pixel.x)) * capture_gain[i])));
     }
     var masked = sharpened;
     if m == 0.0 { masked = pixel.x; }
     else if m != 1.0 && bitcast<u32>(sharpened) != bitcast<u32>(pixel.x) {
-        masked = pixel.x + pin(m * (sharpened - pixel.x));
+        masked = pin(pixel.x + pin(m * pin(sharpened - pixel.x)));
     }
     switch p.output_kind {
         case 1u: { dst[i] = vec4<f32>(clamp(masked, 0.0, 100.0), 0.0, 0.0, pixel.w); }
-        case 2u: { dst[i] = vec4<f32>(min(100.0, 4.0 * m * abs(unsharp - pixel.x)), 0.0, 0.0, pixel.w); }
-        case 3u: { dst[i] = vec4<f32>(min(100.0, 4.0 * abs(masked - pixel.x)), 0.0, 0.0, pixel.w); }
-        case 4u: { dst[i] = vec4<f32>(100.0 * m, 0.0, 0.0, pixel.w); }
+        case 2u: { dst[i] = vec4<f32>(min(100.0, pin(pin(4.0 * m) * abs(pin(unsharp - pixel.x)))), 0.0, 0.0, pixel.w); }
+        case 3u: { dst[i] = vec4<f32>(min(100.0, pin(4.0 * abs(pin(masked - pixel.x)))), 0.0, 0.0, pixel.w); }
+        case 4u: { dst[i] = vec4<f32>(pin(100.0 * m), 0.0, 0.0, pixel.w); }
         default: { dst[i] = vec4<f32>(masked, pixel.yzw); }
     }
 }

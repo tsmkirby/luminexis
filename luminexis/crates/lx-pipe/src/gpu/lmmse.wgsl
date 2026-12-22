@@ -36,6 +36,18 @@ fn pin(value: f32) -> f32 {
 }
 
 fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
+fn add(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn sub(a: f32, b: f32) -> f32 { return pin(a - b); }
+fn div(a: f32, b: f32) -> f32 {
+    let q = pin(a / b);
+    if native_rounding { return q; }
+    let inv = pin(1.0 / b);
+    if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38
+        && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {
+        return pin(fma(pin(fma(-q, b, a)), inv, q));
+    }
+    return q;
+}
 
 fn scratch_index(plane: i32, i: i32) -> i32 {
     return p.worker * 6 * plane_size + plane * plane_size + i;
@@ -60,71 +72,71 @@ fn gamma(value: f32, offset: u32) -> f32 {
     let i = u32(index);
     let a = bitcast<f32>(tables[offset + i]);
     let b = bitcast<f32>(tables[offset + i + 1u]);
-    return a + mul(b - a, index - f32(i));
+    return add(a, mul(sub(b, a), sub(index, f32(i))));
 }
 
 fn difference(i: i32, step: i32, diagonal: f32, green: bool, packed: bool, pair: bool, first_pair: bool) -> f32 {
     let center = at(5, i);
     let near = at(5, i - step);
     let far = at(5, i + step);
-    let outer = mul(at(5, i - 2 * step) + at(5, i + 2 * step), 0.25);
-    var inner = ((near + center) + far) * 0.5;
+    let outer = mul(add(at(5, i - 2 * step), at(5, i + 2 * step)), 0.25);
+    var inner = mul(add(add(near, center), far), 0.5);
     if step == stride && (packed || (pair && !green)) {
-        inner = ((near + far) + center) * 0.5;
+        inner = mul(add(add(near, far), center), 0.5);
     } else if step == 1 && (packed || (pair && (first_pair || !green))) {
-        inner = ((center + far) + near) * 0.5;
+        inner = mul(add(add(center, far), near), 0.5);
     }
     inner = pin(inner);
-    if green { return clamp(outer - inner, -1.0, 0.0) + center; }
-    let value = inner - outer;
-    if center > 1.75 * (mul(value, 0.5) + diagonal) {
-        return max(min(value, near), min(max(value, near), far)) - center;
+    if green { return add(clamp(sub(outer, inner), -1.0, 0.0), center); }
+    let value = sub(inner, outer);
+    if center > mul(1.75, add(mul(value, 0.5), diagonal)) {
+        return sub(max(min(value, near), min(max(value, near), far)), center);
     }
-    return clamp(value, 0.0, 1.0) - center;
+    return sub(clamp(value, 0.0, 1.0), center);
 }
 
 fn low_pass(plane: i32, i: i32, step: i32) -> f32 {
     let center = mul(at(plane, i), 0.2041637);
-    let near = mul(at(plane, i - step) + at(plane, i + step), 0.18017383);
-    let second = mul(at(plane, i - 2 * step) + at(plane, i + 2 * step), 0.12383155);
-    let third = mul(at(plane, i - 3 * step) + at(plane, i + 3 * step), 0.06628225);
-    let far = mul(at(plane, i - 4 * step) + at(plane, i + 4 * step), 0.027630553);
-    return (third + far) + ((near + second) + center);
+    let near = mul(add(at(plane, i - step), at(plane, i + step)), 0.18017383);
+    let second = mul(add(at(plane, i - 2 * step), at(plane, i + 2 * step)), 0.12383155);
+    let third = mul(add(at(plane, i - 3 * step), at(plane, i + 3 * step)), 0.06628225);
+    let far = mul(add(at(plane, i - 4 * step), at(plane, i + 4 * step)), 0.027630553);
+    return add(add(third, far), add(add(near, second), center));
 }
 
 fn square(value: f32) -> f32 { return mul(value, value); }
 
 fn variance(s: array<f32, 9>) -> f32 {
-    return ((s[7] + (s[0] + s[1])) + 1e-7) + ((s[6] + (s[2] + s[3])) + (s[8] + (s[4] + s[5])));
+    return add(add(add(s[7], add(s[0], s[1])), 1e-7), add(add(s[6], add(s[2], s[3])), add(s[8], add(s[4], s[5]))));
 }
 
 fn estimate(plane: i32, i: i32, step: i32) -> vec2<f32> {
     let first = i - 4 * step;
     var low: array<f32, 9>;
     for (var j = 0; j < 9; j++) { low[j] = at(plane + 2, first + j * step); }
-    let mean = mul((low[8] + (low[4] + low[5])) + ((low[6] + (low[0] + low[1])) + (low[7] + (low[2] + low[3]))), 1.0 / 9.0);
+    let mean = mul(add(add(low[8], add(low[4], low[5])), add(add(low[6], add(low[0], low[1])), add(low[7], add(low[2], low[3])))), 1.0 / 9.0);
     var signal_squared: array<f32, 9>;
     var noise_squared: array<f32, 9>;
     for (var j = 0; j < 9; j++) {
-        signal_squared[j] = square(low[j] - mean);
-        noise_squared[j] = square(low[j] - at(plane, first + j * step));
+        signal_squared[j] = square(sub(low[j], mean));
+        noise_squared[j] = square(sub(low[j], at(plane, first + j * step)));
     }
     let signal = variance(signal_squared);
     let noise = variance(noise_squared);
-    let sum = signal + noise;
-    return vec2<f32>((mul(signal, at(plane, i)) + mul(noise, low[4])) / sum, signal * noise / sum);
+    let sum = add(signal, noise);
+    return vec2<f32>(div(add(mul(signal, at(plane, i)), mul(noise, low[4])), sum), div(mul(signal, noise), sum));
 }
 
 fn bilinear_green(i: i32, c: i32, horizontal_pair: bool) {
     let g = at(1, i);
     let vc = 2 - c;
-    var delta = (at(c, i - 1) + at(c, i + 1)) - (at(1, i - 1) + at(1, i + 1));
+    var delta = sub(add(at(c, i - 1), at(c, i + 1)), add(at(1, i - 1), at(1, i + 1)));
     if horizontal_pair {
-        delta = (at(c, i - 1) - at(1, i - 1)) + (at(c, i + 1) - at(1, i + 1));
+        delta = add(sub(at(c, i - 1), at(1, i - 1)), sub(at(c, i + 1), at(1, i + 1)));
     }
-    let vertical = (at(vc, i - stride) + at(vc, i + stride)) - (at(1, i - stride) + at(1, i + stride));
-    put(c, i, g + mul(0.5, delta));
-    put(vc, i, g + mul(0.5, vertical));
+    let vertical = sub(add(at(vc, i - stride), at(vc, i + stride)), add(at(1, i - stride), at(1, i + stride)));
+    put(c, i, add(g, mul(0.5, delta)));
+    put(vc, i, add(g, mul(0.5, vertical)));
 }
 
 fn bilinear_opposite(i: i32, c: i32, k: i32, span: i32) {
@@ -140,15 +152,15 @@ fn bilinear_opposite(i: i32, c: i32, k: i32, span: i32) {
     let count = (span + 1) / 2;
     var delta: f32;
     if k < wide {
-        delta = (((pu + pl) - gu) - gr) + (((pr + pd) - gl) - gd);
+        delta = add(sub(sub(add(pu, pl), gu), gr), sub(sub(add(pr, pd), gl), gd));
     } else if count % 2 == 1 && k == count - 1 {
-        delta = (((pu + pr) + pd) - ((gr + gd) + (gu + gl))) + pl;
+        delta = add(sub(add(add(pu, pr), pd), add(add(gr, gd), add(gu, gl))), pl);
     } else if k >= wide + 2 {
-        delta = (((pu + pr) - gr) - gd) + (pl + ((pd - gl) - gu));
+        delta = add(sub(sub(add(pu, pr), gr), gd), add(pl, sub(sub(pd, gl), gu)));
     } else {
-        delta = (((pu + pr) - gu) + pd) + (((pl - gl) - gr) - gd);
+        delta = add(add(sub(add(pu, pr), gu), pd), sub(sub(sub(pl, gl), gr), gd));
     }
-    put(c, i, at(1, i) + mul(0.25, delta));
+    put(c, i, add(at(1, i), mul(0.25, delta)));
 }
 
 fn ordered_min(a: f32, b: f32) -> f32 { return select(b, a, a < b); }
@@ -161,7 +173,7 @@ fn sort3(a: f32, b: f32, c: f32) -> vec3<f32> {
     return vec3<f32>(ordered_min(a, lo), ordered_min(mid, hi), ordered_max(mid, hi));
 }
 
-fn delta(c: i32, i: i32) -> f32 { return at(c, i) - at(1, i); }
+fn delta(c: i32, i: i32) -> f32 { return sub(at(c, i), at(1, i)); }
 
 fn median_row(c: i32, i: i32) -> vec3<f32> {
     return sort3(delta(c, i - 1), delta(c, i), delta(c, i + 1));
@@ -182,7 +194,7 @@ fn reciprocal(d: f32) -> f32 {
     let exponent = bits >> 23u;
     if exponent >= 253u { return 0.0; }
     let r = bitcast<f32>(tables[131072u + ((bits >> 12u) & 2047u)] | ((253u - exponent) << 23u));
-    return (r + r) - mul(mul(d, r), r);
+    return sub(add(r, r), mul(mul(d, r), r));
 }
 
 const four = 0;
@@ -199,30 +211,30 @@ fn refine_lowering(k: i32, span: i32, update_green: bool) -> i32 {
 }
 
 fn weight(center: i32, i: i32, j: i32, d: f32, green_site_wide: bool) -> f32 {
-    let near = abs(at(center, j) - at(center, i));
-    if green_site_wide { return reciprocal(near + (d + 1.0)); }
-    return reciprocal((near + d) + 1.0);
+    let near = abs(sub(at(center, j), at(center, i)));
+    if green_site_wide { return reciprocal(add(near, add(d, 1.0))); }
+    return reciprocal(add(add(near, d), 1.0));
 }
 
 fn correction(i: i32, center: i32, across: i32, c: i32, lowering: i32) -> f32 {
     let green_site_wide = center == 1 && lowering == four;
-    let dh = abs(at(across, i + 1) - at(across, i - 1));
-    let dv = abs(at(across, i + stride) - at(across, i - stride));
+    let dh = abs(sub(at(across, i + 1), at(across, i - 1)));
+    let dv = abs(sub(at(across, i + stride), at(across, i - stride)));
     var left = weight(center, i, i - 2, dh, green_site_wide);
     if lowering == first_green_pair {
-        left = reciprocal((abs(at(center, i - 2) - at(center, i)) + 1.0) + dh);
+        left = reciprocal(add(add(abs(sub(at(center, i - 2), at(center, i))), 1.0), dh));
     }
     let right = weight(center, i, i + 2, dh, green_site_wide);
     let up = weight(center, i, i - 2 * stride, dv, green_site_wide);
     let down = weight(center, i, i + 2 * stride, dv, green_site_wide);
-    let l = mul(at(1, i - 1) - at(c, i - 1), left);
-    let r = mul(at(1, i + 1) - at(c, i + 1), right);
-    let u = mul(at(1, i - stride) - at(c, i - stride), up);
-    let d = mul(at(1, i + stride) - at(c, i + stride), down);
-    if green_site_wide { return ((l + u) + (r + d)) * reciprocal((left + up) + (right + down)); }
-    if lowering == first_green_pair { return ((l + d) + (r + u)) * reciprocal((left + down) + (right + up)); }
-    if lowering != scalar { return ((l + r) + (u + d)) * reciprocal((left + right) + (up + down)); }
-    return ((l + d) + (r + u)) / ((left + down) + (right + up));
+    let l = mul(sub(at(1, i - 1), at(c, i - 1)), left);
+    let r = mul(sub(at(1, i + 1), at(c, i + 1)), right);
+    let u = mul(sub(at(1, i - stride), at(c, i - stride)), up);
+    let d = mul(sub(at(1, i + stride), at(c, i + stride)), down);
+    if green_site_wide { return mul(add(add(l, u), add(r, d)), reciprocal(add(add(left, up), add(right, down)))); }
+    if lowering == first_green_pair { return mul(add(add(l, d), add(r, u)), reciprocal(add(add(left, down), add(right, up)))); }
+    if lowering != scalar { return mul(add(add(l, r), add(u, d)), reciprocal(add(add(left, right), add(up, down)))); }
+    return div(add(add(l, d), add(r, u)), add(add(left, down), add(right, up)));
 }
 
 // One compute dispatch per phase, with all workgroups writing disjoint sites.
@@ -249,7 +261,7 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         case 0: { // Load CFA
             if row >= 4 && row < rows - 4 && col >= 4 && col < cols - 4 {
                 let source = (p.row_start + row - 4) * p.width + p.col_start + col - 4;
-                put(5, row * stride + col, gamma(p.inv_scaler * raw[source], 0u));
+                put(5, row * stride + col, gamma(mul(p.inv_scaler, raw[source]), 0u));
             }
         }
         case 1: { // Directional differences
@@ -265,8 +277,8 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 let green = color(row, col) == 1;
                 let ul = at(5, i - stride - 1); let ur = at(5, i - stride + 1);
                 let dl = at(5, i + stride - 1); let dr = at(5, i + stride + 1);
-                let corners = select((ul + ur) + (dl + dr), (ul + dl) + (ur + dr), pair);
-                let diagonal = mul(corners, 0.0625) + mul(at(5, i), 0.25);
+                let corners = select(add(add(ul, ur), add(dl, dr)), add(add(ul, dl), add(ur, dr)), pair);
+                let diagonal = add(mul(corners, 0.0625), mul(at(5, i), 0.25));
                 put(0, i, difference(i, 1, diagonal, green, packed, pair, k < wide + 2));
                 put(1, i, difference(i, stride, diagonal, green, packed, pair, k < wide + 2));
             }
@@ -283,7 +295,7 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 let i = row * stride + col;
                 let h = estimate(0, i, 1);
                 let v = estimate(1, i, stride);
-                put(4, i, (mul(h.x, v.y) + mul(h.y, v.x)) / (h.y + v.y));
+                put(4, i, div(add(mul(h.x, v.y), mul(h.y, v.x)), add(h.y, v.y)));
             }
         }
         case 4: { // Initialize RGB
@@ -293,7 +305,7 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                          p.col_start + col >= 4 && p.col_start + col < p.width + 4;
             let sample = select(0.0, at(5, i), inside);
             put(c, i, sample);
-            if c != 1 { put(1, i, select(0.0, sample + at(4, i), inside)); }
+            if c != 1 { put(1, i, select(0.0, add(sample, at(4, i)), inside)); }
         }
         case 5: { // Bilinear red and blue at green sites
             if row >= 1 && row < rows - 1 && col >= 1 && col < cols - 1 && color(row, col) == 1 {
@@ -325,12 +337,12 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 let c = color(row, col);
                 let g = at(1, i);
                 if c == 1 {
-                    put(0, i, g + at(3, i));
-                    put(2, i, g + at(4, i));
+                    put(0, i, add(g, at(3, i)));
+                    put(2, i, add(g, at(4, i)));
                 } else {
                     let opposite = 2 - c;
-                    put(opposite, i, g + at(3 + opposite / 2, i));
-                    put(1, i, 0.5 * ((at(0, i) + at(2, i)) - (at(3, i) + at(4, i))));
+                    put(opposite, i, add(g, at(3 + opposite / 2, i)));
+                    put(1, i, mul(0.5, sub(add(at(0, i), at(2, i)), add(at(3, i), at(4, i)))));
                 }
             }
         }
@@ -348,12 +360,12 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 let lowering = refine_lowering((col - start) / 2, right - 2 - start, phase == 0);
                 let i = row * stride + col;
                 if phase == 0 {
-                    put(1, i, at(c, i) + correction(i, c, 1, c, lowering));
+                    put(1, i, add(at(c, i), correction(i, c, 1, c, lowering)));
                 } else if phase == 1 {
-                    put(0, i, at(1, i) - correction(i, 1, 0, 0, lowering));
-                    put(2, i, at(1, i) - correction(i, 1, 2, 2, lowering));
+                    put(0, i, sub(at(1, i), correction(i, 1, 0, 0, lowering)));
+                    put(2, i, sub(at(1, i), correction(i, 1, 2, 2, lowering)));
                 } else {
-                    put(2 - c, i, at(1, i) - correction(i, c, 1, 2 - c, lowering));
+                    put(2 - c, i, sub(at(1, i), correction(i, c, 1, 2 - c, lowering)));
                 }
             }
         }
@@ -363,7 +375,7 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 let i = row * stride + col;
                 let dest = (p.row_start + row - 4) * p.width + p.col_start + col - 4;
                 let rgb = vec3<f32>(gamma(at(0, i), 65536u), gamma(at(1, i), 65536u), gamma(at(2, i), 65536u));
-                output[dest] = vec4<f32>(max(vec3<f32>(0.0), p.scaler * rgb), 0.0);
+                output[dest] = vec4<f32>(max(vec3<f32>(0.0), vec3<f32>(mul(p.scaler, rgb.x), mul(p.scaler, rgb.y), mul(p.scaler, rgb.z))), 0.0);
             }
         }
     }

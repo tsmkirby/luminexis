@@ -41,22 +41,73 @@ fn rcp(x:f32)->f32 {
 const native_rounding = false;
 const norm_floor = 0.0000152587890625;
 const largest = 3.402823466e38;
-fn mul(a:f32,b:f32)->f32 {if native_rounding {return a*b;} return f32(f64(a)*f64(b));}
-fn add(a:f32,b:f32)->f32 {if native_rounding {return a+b;} return f32(f64(a)+f64(b));}
-fn sub(a:f32,b:f32)->f32 {if native_rounding {return a-b;} return f32(f64(a)-f64(b));}
+fn mul(a:f32,b:f32)->f32 {if native_rounding {return a*b;} return pin(a*b);}
+fn add(a:f32,b:f32)->f32 {if native_rounding {return a+b;} return pin(a+b);}
+fn sub(a:f32,b:f32)->f32 {if native_rounding {return a-b;} return pin(a-b);}
 fn div(a:f32,b:f32)->f32 {
     if native_rounding {return div_corrected(a,b);}
-    return f32(f64(a)/f64(b));
+    return pin(div_corrected(a,b));
 }
 fn div_corrected(a:f32,b:f32)->f32 {
     let r=1.0/b;
     let q=a*r;
-    // The fused residual corrects the reciprocal's rounding error. Keep
-    // double precision for exceptional and underflow/overflow inputs.
+    // The fused residual corrects the reciprocal's rounding error.
     if abs(q)<1.17549435e-38 || abs(q)>3.402823466e38 || !(abs(r)>=1.17549435e-38 && abs(r)<=3.402823466e38) {
-        return f32(f64(a)/f64(b));
+        return pin(a/b);
     }
     return fma(fma(-q,b,a),r,q);
+}
+fn filmic_split(a: f32) -> vec2<f32> {
+    let c = pin(4097.0 * a);
+    let hi = pin(c - pin(c - a));
+    return vec2<f32>(hi, pin(a - hi));
+}
+fn filmic_two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = pin(a * b);
+    let as_ = filmic_split(a);
+    let bs = filmic_split(b);
+    var t = pin(-p + pin(as_.x * bs.x));
+    t = pin(t + pin(as_.x * bs.y));
+    t = pin(t + pin(as_.y * bs.x));
+    return vec2<f32>(p, pin(t + pin(as_.y * bs.y)));
+}
+fn filmic_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = pin(a + b);
+    let bb = pin(s - a);
+    return vec2<f32>(s, pin(pin(a - pin(s - bb)) + pin(b - bb)));
+}
+fn filmic_df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = filmic_two_sum(a.x, b.x);
+    return filmic_two_sum(s.x, pin(pin(s.y + a.y) + b.y));
+}
+fn filmic_df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = filmic_two_prod(a.x, b.x);
+    return filmic_two_sum(p.x, pin(pin(p.y + pin(a.x * b.y)) + pin(a.y * b.x)));
+}
+fn filmic_df_from(x: f32) -> vec2<f32> { return vec2<f32>(x, 0.0); }
+fn filmic_df_pair(hi: f32, lo: f32) -> vec2<f32> { return vec2<f32>(hi, lo); }
+fn filmic_df_to(a: vec2<f32>) -> f32 { return pin(a.x + a.y); }
+fn filmic_df_mul_f(a: vec2<f32>, b: f32) -> vec2<f32> {
+    return filmic_df_mul(a, filmic_df_from(b));
+}
+fn filmic_df_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = div_corrected(a.x, b.x);
+    let r = filmic_df_add(a, filmic_df_mul_f(b, -q1));
+    let q2 = div_corrected(r.x, b.x);
+    return filmic_two_sum(q1, q2);
+}
+fn filmic_df_sqrt64(a: vec2<f32>) -> vec2<f32> {
+    if a.x <= 0.0 { return filmic_df_from(a.x); }
+    var y = filmic_df_from(sqrt(a.x));
+    y = filmic_df_mul_f(filmic_df_add(y, filmic_df_div(a, y)), 0.5);
+    y = filmic_df_mul_f(filmic_df_add(y, filmic_df_div(a, y)), 0.5);
+    return y;
+}
+fn filmic_sqrt(x: f32) -> f32 {
+    if native_rounding { return sqrt(x); }
+    if x <= 0.0 { return x; }
+    // df64 Newton rounded to f32 matches CPU sqrtss on DX12.
+    return filmic_df_to(filmic_df_sqrt64(filmic_df_from(x)));
 }
 fn mx(a: f32,b: f32)->f32 { return select(b,a,a>b); }
 fn mn(a: f32,b: f32)->f32 { return select(b,a,a<b); }
@@ -126,38 +177,39 @@ fn spline_channel(x:f32, channel:u32)->f32 {
 // Scalar UCRT log2f approximation using f64 range reduction and a small
 // log1p series. Sensitive shoulder inputs use exact CRT samples.
 fn spline(x:f32)->f32 {return spline_channel(x,3u);}
-fn log64(x:f32)->f64 {
+fn log64(x:f32)->vec2<f32> {
     let b=bitcast<u32>(x);
-    if (b&0x7fffffffu)==0u {return f64(bitcast<f32>(0xff800000u));}
-    if (b&0x80000000u)!=0u || (b&0x7fffffffu)>0x7f800000u {return f64(bitcast<f32>(0x7fc00000u));}
-    if b==0x7f800000u {return f64(x); }
+    if (b&0x7fffffffu)==0u {return filmic_df_from(bitcast<f32>(0xff800000u));}
+    if (b&0x80000000u)!=0u || (b&0x7fffffffu)>0x7f800000u {return filmic_df_from(bitcast<f32>(0x7fc00000u));}
+    if b==0x7f800000u {return filmic_df_from(x); }
     let e=i32((b>>23u)&255u)-127;
-    let f=f64(bitcast<f32>((b&0x7fffffu)|0x3f800000u));
+    let f=bitcast<f32>((b&0x7fffffu)|0x3f800000u);
     // Reduce the mantissa using 128 exact binary anchors. The table holds
     // double-precision log2(anchor) and 1/anchor as pairs of f32 values.
     let j=(b&0x7fffffu)>>16u;
     let offset=2048u+3u*p.lutsize+p.log_count+p.pow_count+4u*j;
-    let anchor=1.0+f64(j)*0.0078125;
-    let base=f64(trc[offset])+f64(trc[offset+1u]);
-    let inv=f64(trc[offset+2u])+f64(trc[offset+3u]);
-    let r=(f-anchor)*inv;
+    let anchor=1.0+f32(j)*0.0078125;
+    let base=vec2<f32>(trc[offset], trc[offset+1u]);
+    let inv=vec2<f32>(trc[offset+2u], trc[offset+3u]);
+    let r=filmic_df_mul(filmic_df_add(filmic_df_from(f), filmic_df_from(-anchor)), inv);
     // log1p Taylor series, 0 <= r < 1/128. Degree seven bounds
     // the omitted term by (1/128)^8 / 8.
-    var q=f64(0.142857142857142857);
-    q=-0.166666666666666667+r*q;
-    q=0.2+r*q;
-    q=-0.25+r*q;
-    q=0.333333333333333333+r*q;
-    q=-0.5+r*q;
-    q=1.0+r*q;
-    return f64(e)+base+(r*q)*1.4426950408889634;
+    var q=filmic_df_pair(0.1428571492433548, -6.38621200366174e-09);
+    q=filmic_df_add(filmic_df_pair(-0.1666666716337204, 4.967053879312289e-09), filmic_df_mul(r,q));
+    q=filmic_df_add(filmic_df_pair(0.20000000298023224, -2.9802322831784522e-09), filmic_df_mul(r,q));
+    q=filmic_df_add(filmic_df_pair(-0.25, 0.0), filmic_df_mul(r,q));
+    q=filmic_df_add(filmic_df_pair(0.3333333432674408, -9.934107758624577e-09), filmic_df_mul(r,q));
+    q=filmic_df_add(filmic_df_pair(-0.5, 0.0), filmic_df_mul(r,q));
+    q=filmic_df_add(filmic_df_pair(1.0, 0.0), filmic_df_mul(r,q));
+    let rq=filmic_df_mul(r,q);
+    return filmic_df_add(filmic_df_add(filmic_df_from(f32(e)), base), filmic_df_mul(rq, filmic_df_pair(1.4426950216293335, 1.925963033500011e-08)));
 }
 fn log_matched(x:f32)->f32 {
     let b=bitcast<u32>(x);
     if b>=p.log_base && b-p.log_base<p.log_count {
         return trc[2048u+3u*p.lutsize+b-p.log_base];
     }
-    return f32(log64(x));
+    return filmic_df_to(log64(x));
 }
 fn scalar_pow(x:f32,y:f32)->f32 {
     let bits=bitcast<u32>(x);
@@ -166,31 +218,31 @@ fn scalar_pow(x:f32,y:f32)->f32 {
     }
     if x==0.0 {return select(0.0,1.0,y==0.0);}
     if y==1.0 {return x;}
-        let v=log64(x)*f64(y);
-    let n=i32(floor(v));
+        let v=filmic_df_mul(log64(x), filmic_df_from(y));
+    let n=i32(floor(filmic_df_to(v)));
     if n< -126 {return 0.0;}
     if n>127 {return bitcast<f32>(0x7f800000u);}
-    let r=(v-f64(n))*0.6931471805599453094;
+    let r=filmic_df_mul(filmic_df_add(v, filmic_df_from(-f32(n))), filmic_df_pair(0.6931471824645996, -1.9046542121259336e-09));
     // Horner evaluation of the same degree-16 exponential series,
     // with reciprocal factorials folded to avoid per-pixel f64 division.
-    var total=f64(4.7794773323873853e-14);
-    total=7.6471637318198164e-13+r*total;
-    total=1.1470745597729725e-11+r*total;
-    total=1.6059043836821613e-10+r*total;
-    total=2.0876756987868099e-9+r*total;
-    total=2.505210838544172e-8+r*total;
-    total=2.7557319223985893e-7+r*total;
-    total=2.7557319223985893e-6+r*total;
-    total=2.4801587301587302e-5+r*total;
-    total=0.00019841269841269841+r*total;
-    total=0.0013888888888888889+r*total;
-    total=0.0083333333333333333+r*total;
-    total=0.041666666666666667+r*total;
-    total=0.16666666666666667+r*total;
-    total=0.5+r*total;
-    total=1.0+r*total;
-    total=1.0+r*total;
-    return f32(total*f64(bitcast<f32>(u32(n+127)<<23u)));
+    var total=filmic_df_pair(4.7794772561329454e-14, 7.62544404448643e-22);
+    total=filmic_df_add(filmic_df_pair(7.647163609812713e-13, 1.2200710471178288e-20), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(1.147074536050896e-11, 2.372207689231238e-19), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(1.6059044372074283e-10, -5.352526511562726e-18), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(2.0876755879584152e-09, 1.1082839809204342e-16), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(2.5052107943679403e-08, 4.4176230446483665e-16), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(2.755731998149713e-07, -7.575112209051195e-15), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(2.7557318844628753e-06, 3.793571224297229e-14), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(2.4801587642286904e-05, -3.40699609366682e-13), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.00019841270113829523, -2.725596874933456e-12), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.0013888889225199819, -3.3631094437103215e-11), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.008333333767950535, -4.34617203337595e-10), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.0416666679084301, -1.2417634698280722e-09), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.1666666716337204, -4.967053879312289e-09), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(0.5, 0.0), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(1.0, 0.0), filmic_df_mul(r,total));
+    total=filmic_df_add(filmic_df_pair(1.0, 0.0), filmic_df_mul(r,total));
+    return filmic_df_to(filmic_df_mul(total, filmic_df_from(bitcast<f32>(u32(n+127)<<23u))));
 }
 fn logmap(x:f32)->f32 {
     if !(x>0.0) {return 0.0;}
@@ -252,7 +304,7 @@ fn to_ych_impl(x:vec3<f32>,m:mat4x4<f32>,scalar:bool)->vec4<f32> {
     if a!=0.0 && a==a {n=l*(div(1.0,a));}
     let r=sub(add(sub(mul(1.08771930,n.x),mul(0.66666667,n.y)),mul(0.02061856,n.z)),0.21902143);
     let g=sub(sub(add(mul(-0.0877193,n.x),mul(1.66666667,n.y)),mul(0.05154639,n.z)),0.54371398);
-    let c=f32(sqrt(f64(add(mul(g,g),mul(r,r)))));
+    let c=filmic_sqrt(add(mul(g,g),mul(r,r)));
     var h=vec2<f32>(1.0,0.0);
     if c>0.0 {h=select(vec2<f32>(r,g)*rcp(c),vec2<f32>(div(r,c),div(g,c)),scalar);}
     return vec4<f32>(y_of(l),c,h);

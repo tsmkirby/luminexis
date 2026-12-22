@@ -27,7 +27,7 @@ fn sqrt_cpu_wgsl(precise: bool) -> &'static str {
     if precise {
         "fn sqrt_cpu(x: f32) -> f32 { if (x <= 0.0) { return x; } return f32(sqrt(f64(x))); }\n"
     } else {
-        "fn sqrt_cpu(x: f32) -> f32 { if (x <= 0.0) { return x; } return sf64_to_f32(sf64_sqrt(sf64_from_f32(x))); }\n"
+        "fn sqrt_cpu(x: f32) -> f32 { if (x <= 0.0) { return x; } return ieee_sqrt(x); }\n"
     }
 }
 pub(super) fn fusion_wgsl(device: &wgpu::Device) -> String {
@@ -37,10 +37,11 @@ pub(super) fn fusion_wgsl(device: &wgpu::Device) -> String {
     } else {
         format!(
             "{}\n{}{}",
-            include_str!("../sf64.wgsl"),
+            include_str!("../ieee32.wgsl"),
             sqrt_cpu_wgsl(false),
             include_str!("../basecurve_fusion.wgsl")
         )
+        .replace("rounding_lane = lane;", "rounding_lane = lane;\n    ieee_lane = lane;")
     }
 }
 fn base_wgsl(device: &wgpu::Device) -> String {
@@ -55,16 +56,26 @@ fn base_wgsl(device: &wgpu::Device) -> String {
     } else {
         format!(
             "{}\n{}\n{}\n{}",
-            include_str!("../sf64.wgsl"),
+            include_str!("../ieee32.wgsl"),
             sqrt_cpu_wgsl(false),
-            include_str!("../ucrt_pow_tables_sf64.wgsl"),
-            include_str!("../ucrt_pow_sf64.wgsl"),
+            include_str!("../ucrt_pow_tables_df64.wgsl"),
+            include_str!("../ucrt_pow_df64.wgsl"),
         )
     };
-    format!("{}\n{}", pow, include_str!("../basecurve.wgsl"))
+    let source = format!("{}\n{}", pow, include_str!("../basecurve.wgsl"));
+    if precise {
+        source
+    } else {
+        source.replace("rounding_lane = lane;", "rounding_lane = lane;\n    ieee_lane = lane;")
+    }
 }
 const AGX_WGSL: &str = include_str!("../agx.wgsl");
+const AGX_F64_WGSL: &str = include_str!("../agx_f64.wgsl");
+const AGX_SF64_WGSL: &str = include_str!("../agx_sf64.wgsl");
 const AGX_FAST_WGSL: &str = include_str!("../agx_fast.wgsl");
+fn agx_wgsl(device: &wgpu::Device) -> &'static str {
+    if precise_base(device) { AGX_F64_WGSL } else { AGX_SF64_WGSL }
+}
 const GAUSS_WGSL: &str = include_str!("../gauss.wgsl");
 const CE_WGSL: &str = include_str!("../colorequal.wgsl");
 
@@ -343,7 +354,7 @@ impl Twins {
         let rgb = build_stage(device, "rgbcurve", RGB_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
         let base_source = base_wgsl(device);
         let base = build_stage_with_rounding(device, "basecurve", &base_source, "cs", &rw(&[0, 1, 2, 3], &[1]), true);
-        let agx = build_stage(device, "agx", AGX_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
+        let agx = build_stage(device, "agx", agx_wgsl(device), "cs", &rw(&[0, 1, 2], &[1]));
         let agx_fast = build_stage(device, "agx-fast", AGX_FAST_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
         let (gauss_v, gauss_h) = if backend == wgpu::Backend::Dx12 {
             ("gauss_v_line", "gauss_h_line")
@@ -355,19 +366,46 @@ impl Twins {
         let ucs_math = if precise_ucs {
             include_str!("../ucs_math.wgsl").to_string()
         } else {
-            format!("{}\n{}", include_str!("../sf64.wgsl"), include_str!("../ucs_math_sf64.wgsl"))
+            format!("{}\n{}", include_str!("../ieee32.wgsl"), include_str!("../ucs_math_df64.wgsl"))
         };
         let ucrt_pow = if precise_ucs {
             format!("{}\n{}", include_str!("../ucrt_pow_tables_f64.wgsl"), include_str!("../ucrt_pow_f64.wgsl"))
         } else {
             format!(
                 "{}\n{}",
-                include_str!("../ucrt_pow_tables_sf64.wgsl"),
-                include_str!("../ucrt_pow_sf64.wgsl"),
+                include_str!("../ucrt_pow_tables_df64.wgsl"),
+                include_str!("../ucrt_pow_df64.wgsl"),
             )
         };
         let division = include_str!("../ucs_div.wgsl");
-        let cbr_source = format!("{CBR_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
+        let mut cbr_source = format!("{CBR_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
+        if !precise_ucs {
+            cbr_source = cbr_source.replace("\r\n", "\n");
+            cbr_source = cbr_source.replace("rounding_lane = lane;", "rounding_lane = lane;\n    ieee_lane = lane;");
+            // DX12 has FMA, so the product error is exact without a Dekker split.
+            cbr_source = cbr_source.replace(
+                "fn ieee_two_prod(a: f32, b: f32) -> vec2<f32> {\n    let p = ieee_pin(a * b);\n    let as_ = ieee_split(a);\n    let bs = ieee_split(b);\n    var t = ieee_pin(-p + ieee_pin(as_.x * bs.x));\n    t = ieee_pin(t + ieee_pin(as_.x * bs.y));\n    t = ieee_pin(t + ieee_pin(as_.y * bs.x));\n    return vec2<f32>(p, ieee_pin(t + ieee_pin(as_.y * bs.y)));\n}",
+                "fn ieee_two_prod(a: f32, b: f32) -> vec2<f32> {\n    let p = ieee_pin(a * b);\n    return vec2<f32>(p, ieee_pin(fma(a, b, -p)));\n}",
+            );
+            cbr_source = cbr_source.replace(
+                "fn ieee_add(a: f32, b: f32) -> f32 { return ieee_pin(a + b); }\nfn ieee_sub(a: f32, b: f32) -> f32 { return ieee_pin(a - b); }\nfn ieee_mul(a: f32, b: f32) -> f32 { return ieee_pin(a * b); }",
+                "fn ieee_add(a: f32, b: f32) -> f32 { return a + b; }\nfn ieee_sub(a: f32, b: f32) -> f32 { return a - b; }\nfn ieee_mul(a: f32, b: f32) -> f32 { return a * b; }",
+            );
+            cbr_source = cbr_source.replace(
+                "fn ieee_div(a: f32, b: f32) -> f32 {\n    let q = ieee_pin(a / b);\n    let inv = ieee_pin(1.0 / b);\n    if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38\n        && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {\n        return ieee_pin(fma(ieee_pin(fma(-q, b, a)), inv, q));\n    }\n    return q;\n}",
+                "fn ieee_div(a: f32, b: f32) -> f32 {\n    let q = a / b;\n    let inv = 1.0 / b;\n    if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38\n        && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {\n        return fma(fma(-q, b, a), inv, q);\n    }\n    return q;\n}",
+            );
+            if super::dx12_precise::hlsl_available(device) {
+                cbr_source = cbr_source.replace(
+                    "const native_rounding = false;",
+                    "const native_rounding = true;",
+                );
+                cbr_source = cbr_source.replace(
+                    "fn ieee_pin(v: f32) -> f32 {\n    let i = ieee_lane & 255u;\n    atomicStore(&ieee_round[i], bitcast<u32>(v));\n    return bitcast<f32>(atomicLoad(&ieee_round[i]));\n}",
+                    "fn ieee_pin(v: f32) -> f32 { return v; }",
+                );
+            }
+        }
         let cbr_stage = |label, entry| {
             super::build_stage_cached_keep_pin(
                 device, label, &cbr_source, entry, &rw(&[0, 1, 2, 3], &[1]),
@@ -376,7 +414,10 @@ impl Twins {
         };
         let cbr = cbr_stage("colorbalance-ucs", "cs_ucs");
         let cbr_jz = cbr_stage("colorbalance-jzazbz", "cs_jz");
-        let ce_source = format!("{CE_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
+        let mut ce_source = format!("{CE_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
+        if !precise_ucs {
+            ce_source = ce_source.replace("rounding_lane = lane;", "rounding_lane = lane;\n    ieee_lane = lane;");
+        }
         let ce_stage = |label, entry, bindings: &[(u32, bool)]| {
             super::build_stage_cached_keep_pin(device, label, &ce_source, entry, bindings, core.pipeline_cache.clone())
         };
