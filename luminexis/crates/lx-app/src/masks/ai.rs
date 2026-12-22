@@ -1,16 +1,19 @@
 //! First-use model consent and full-resolution local inference.
 
 use lx_ai::{
-    Depth, Model, Prompt, Provider, Rgb8, SAM, SAM3, SKY, SUBJECT, Sam, Sam3, Sky, Store, Subject,
-    masks, sam3,
+    Depth, Model, Prompt, Provider, Rgb8, SAM, SAM3, SKY, SUBJECT_WEBGPU, Sam, Sam3, Sky, Store,
+    Subject, depth, masks, sam3, subject,
 };
 use lx_core::ImageF32;
 use lx_semantic::masks::{AiKind, Raster};
 use std::path::PathBuf;
 
-pub(crate) fn model(kind: AiKind) -> &'static Model {
+fn model(kind: AiKind, store: &Store, providers: &[Provider], offline: bool) -> &'static Model {
     match kind {
-        AiKind::Subject | AiKind::Background => &SUBJECT,
+        AiKind::Subject | AiKind::Background => {
+            let unavailable: &[&str] = if offline { &[SUBJECT_WEBGPU.id] } else { &[] };
+            subject::model_for(Some(store), providers, unavailable)
+        }
         AiKind::Sky => &SKY,
         AiKind::Object => &SAM,
         AiKind::People => &SAM3,
@@ -26,8 +29,8 @@ pub(crate) fn notice(kind: AiKind) -> Result<Option<String>, String> {
     if offline_models().is_some() {
         return Ok(None);
     }
-    let model = model(kind);
     let store = Store::user().map_err(super::error)?;
+    let model = model(kind, &store, providers(), false);
     let note = model.license_note();
     Ok((!store.have(model)
         || !std::fs::read_to_string(store.dir(model).join(model.license_file()))
@@ -35,11 +38,8 @@ pub(crate) fn notice(kind: AiKind) -> Result<Option<String>, String> {
     .then_some(note))
 }
 
-fn providers(kind: AiKind) -> &'static [Provider] {
-    if cfg!(all(windows, target_arch = "x86_64"))
-        && matches!(kind, AiKind::Object | AiKind::Sky)
-        && Provider::is_available(Provider::WebGpu)
-    {
+fn providers() -> &'static [Provider] {
+    if cfg!(all(windows, target_arch = "x86_64")) && Provider::is_available(Provider::WebGpu) {
         &[Provider::WebGpu, Provider::Cpu]
     } else {
         &[Provider::Cpu]
@@ -52,14 +52,17 @@ pub(crate) fn run(
     point: Option<[f32; 2]>,
     consent: Option<String>,
 ) -> Result<Raster, String> {
-    let model = model(kind);
-    let store = if let Some(folder) = offline_models() {
-        let store = Store::read_only(folder, crate::data_dir().join("mask-ai-records"))
-            .map_err(super::error)?;
+    let providers = providers();
+    let offline = offline_models();
+    let store = match &offline {
+        Some(folder) => Store::read_only(folder, crate::data_dir().join("mask-ai-records")),
+        None => Store::user(),
+    }
+    .map_err(super::error)?;
+    let model = model(kind, &store, providers, offline.is_some());
+    if offline.is_some() {
         store.verify(model).map_err(super::error)?;
-        store
     } else {
-        let store = Store::user().map_err(super::error)?;
         store
             .install_model(
                 model.id,
@@ -67,9 +70,7 @@ pub(crate) fn run(
                 |_| {},
             )
             .map_err(super::error)?;
-        store
-    };
-    let providers = providers(kind);
+    }
     let size = (source.w as usize, source.h as usize);
     let mut display = vec![0u8; size.0 * size.1 * 4];
     crate::display::encode_rgba8(source, &crate::display::EncodeLut::new(), &mut display);
@@ -83,7 +84,8 @@ pub(crate) fn run(
     );
     let weights = match kind {
         AiKind::Subject | AiKind::Background => {
-            let mut subject = Subject::load(&store, providers).map_err(super::error)?;
+            let mut subject =
+                Subject::load_model(&store, model, providers).map_err(super::error)?;
             let matte = masks::subject(&mut subject, &picture, size).map_err(super::error)?;
             if kind == AiKind::Background {
                 masks::background(&matte)
@@ -166,7 +168,8 @@ pub(crate) fn run(
             masks::people_parts(&pieces, size, size)
         }
         AiKind::Depth => {
-            let mut depth = Depth::load(&store, providers, size).map_err(super::error)?;
+            let input_size = depth::input_size(size.0, size.1);
+            let mut depth = Depth::load(&store, providers, input_size).map_err(super::error)?;
             let values = masks::depth_map(&mut depth, &picture, size).map_err(super::error)?;
             return Ok(Raster {
                 width: source.w,

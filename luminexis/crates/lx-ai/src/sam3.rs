@@ -291,10 +291,18 @@ impl Sam3 {
     /// Both graphs from the store, each on the first provider that
     /// runs it, at `Level3` as the trial's bench ran them.
     pub fn load(store: &Store, providers: &[Provider]) -> Result<Self> {
+        Self::load_with_providers(store, providers, providers)
+    }
+
+    /// Load with separate provider priorities for the image encoder and decoder.
+    pub fn load_with_providers(
+        store: &Store,
+        encoder_providers: &[Provider],
+        decoder_providers: &[Provider],
+    ) -> Result<Self> {
         if !store.have(&SAM3) {
             return Err(runtime::Error::Missing(SAM3.name).into());
         }
-        let providers = &offered(providers);
         let level = GraphOptimizationLevel::Level3;
         let remembered = |file: usize| runtime::Remembered {
             store_root: store.records_root(),
@@ -304,7 +312,7 @@ impl Sam3 {
         let encoder = runtime::open(
             &store.path(&SAM3, &SAM3.files[0]),
             level,
-            providers,
+            &offered(encoder_providers),
             Some(remembered(0)),
             |s| {
                 let input = Tensor::from_array(([3usize, SIDE, SIDE], vec![0u8; 3 * SIDE * SIDE]))?;
@@ -315,7 +323,7 @@ impl Sam3 {
         let decoder = runtime::open(
             &store.path(&SAM3, &SAM3.files[1]),
             level,
-            providers,
+            &offered(decoder_providers),
             Some(remembered(1)),
             |s| {
                 let maps = MAPS
