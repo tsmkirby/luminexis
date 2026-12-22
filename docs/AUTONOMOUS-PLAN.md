@@ -184,3 +184,17 @@ Priority (owner, 2026-12-21): partly built or small items come first. Up to 4 wo
 - Next small items:
   - hide Map, plus brand integration (P6-27), as one small job;
   - then heal and clone, Effects, chromatic aberration, and the Print redesign.
+
+## Core-first gate (owner, 2026-12-21)
+
+There are no new module ports until all of the core (RAW decoding and the whole Develop pipeline, including masks,
+thumbnails and Export) is native, in the Develop GPU graph, and at speed parity with darktable's fastest backend or
+better. The tracking is in `docs/CORE-AUDIT.md` (P7-08, measuring now).
+- **Paused:** ashift/perspective (WIP saved on p623-crop-geometry), heal/clone, Effects, chromatic aberration, and
+  exiv2 makernotes.
+- **Running:**
+  - P7-05 part 13 (bridge-free coverage, then the Native default);
+  - P5-34 part 2 (Presence on the GPU);
+  - P7-08 (core audit);
+  - P6-27 (Map hidden, brand).
+- **Next:** mask groups part 2 (masks are core), then one job per audit gap, in order of user impact.
