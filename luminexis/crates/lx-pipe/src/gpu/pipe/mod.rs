@@ -1824,6 +1824,21 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
     build_stage_cached(device, label, source, entry, bindings, precise, None)
 }
 
+fn build_stage_cached_keep_pin(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], cache: Option<wgpu::PipelineCache>) -> StagePipe {
+    let source = source.to_owned();
+    let shader_entry = entry.to_owned();
+    build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
+        if device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            filmic::precise_shader_keep_pin(device, label, &source, &shader_entry, bindings)
+        } else {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            })
+        }
+    })
+}
+
 fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool, cache: Option<wgpu::PipelineCache>) -> StagePipe {
     let source = source.to_owned();
     let shader_entry = entry.to_owned();

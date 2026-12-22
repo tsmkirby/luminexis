@@ -1,11 +1,14 @@
 use lx_op_colorbalancergb::{process, Params, SaturationFormula, WorkProfile};
 use std::{fs, path::Path};
 
-const FIXTURES: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\colorbalancergb";
+fn fixtures_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/colorbalancergb")
+}
 
 #[test]
 fn oracle_cases_max_abs_error_le_1e_5() {
-    let root = Path::new(FIXTURES);
+    let root = fixtures_dir();
+    let root = root.as_path();
     assert!(
         root.is_dir(),
         "colorbalancergb oracle fixtures are not present yet; export *.in.f32/*.out.f32/*.json"
@@ -245,13 +248,15 @@ fn profile_from_json(s: &str) -> WorkProfile {
     WorkProfile::linear_rec2020()
 }
 
-const P462: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\colorbalancergb\p462";
+fn p462_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/colorbalancergb/p462")
+}
 
 #[test]
 fn p462_gate1_committed_piece_tolerance_zero() {
-    let root = Path::new(P462);
+    let root = p462_dir();
     let mut cases = Vec::new();
-    for entry in fs::read_dir(root).expect("p462 fixtures") {
+    for entry in fs::read_dir(&root).expect("p462 fixtures") {
         let path = entry.unwrap().path();
         if path.is_dir() {
             cases.push(path);
@@ -332,9 +337,9 @@ fn p462_gate1_committed_piece_tolerance_zero() {
 
 #[test]
 fn p462_gate2_pixels_tolerance_zero() {
-    let root = Path::new(P462);
+    let root = p462_dir();
     let mut cases = Vec::new();
-    for entry in fs::read_dir(root).expect("p462 fixtures") {
+    for entry in fs::read_dir(&root).expect("p462 fixtures") {
         let path = entry.unwrap().path();
         if path.is_dir() {
             cases.push(path);

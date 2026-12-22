@@ -43,7 +43,7 @@ impl Core {
             flags: (if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() })
                 - wgpu::InstanceFlags::AUTOMATIC_TIMESTAMP_NORMALIZATION,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        }.with_env());
         let adapter = pick_adapter(&instance, backends, warp).await.ok_or(GpuError::NoAdapter)?;
         let info = adapter.get_info();
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);

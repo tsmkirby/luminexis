@@ -1,5 +1,7 @@
 // colorbalancergb twin. Matrices, grading vectors and the gamut LUT are the CPU commit.
 // The midtone power uses the shipped polynomial log2/exp2.
+// DX12 has no SPIR-V NoContraction, so every f32 mul/add/sub that must match the
+// CPU is forced through pin() to stop DXC from contracting or reassociating.
 
 struct CbrParams {
     width: u32,
@@ -43,6 +45,18 @@ struct CbrParams {
 @group(0) @binding(2) var<storage, read> lut: array<f32>;
 @group(0) @binding(3) var<storage, read> params: CbrParams;
 
+const native_rounding = false;
+var<workgroup> rounded: array<atomic<u32>, 256>;
+var<private> rounding_lane: u32;
+fn pin(v: f32) -> f32 {
+    if (native_rounding) { return v; }
+    atomicStore(&rounded[rounding_lane], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&rounded[rounding_lane]));
+}
+fn padd(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn psub(a: f32, b: f32) -> f32 { return pin(a - b); }
+fn pmul(a: f32, b: f32) -> f32 { return pin(a * b); }
+
 const FLT_MIN: f32 = 1.1754943508222875e-38;
 const MASK_GAMMA: f32 = 0.4101205819200422;
 const D65_R: f32 = 0.21902143;
@@ -80,17 +94,27 @@ fn clampf(a: f32, mn: f32, mx: f32) -> f32 {
     if (a >= mn) { if (a <= mx) { return a; } return mx; }
     return mn;
 }
-fn sq(x: f32) -> f32 { return x * x; }
+fn sq(x: f32) -> f32 { return pmul(x, x); }
 
 fn apply_t_params(m: array<vec4<f32>, 4>, inp: vec4<f32>) -> vec4<f32> {
-    return (m[0] * inp.x + m[1] * inp.y) + m[2] * inp.z;
+    // CPU `apply_transposed`: (M[1]*v[1] + M[0]*v[0]) + M[2]*v[2].
+    return vec4<f32>(
+        padd(padd(pmul(m[1].x, inp.y), pmul(m[0].x, inp.x)), pmul(m[2].x, inp.z)),
+        padd(padd(pmul(m[1].y, inp.y), pmul(m[0].y, inp.x)), pmul(m[2].y, inp.z)),
+        padd(padd(pmul(m[1].z, inp.y), pmul(m[0].z, inp.x)), pmul(m[2].z, inp.z)),
+        0.0,
+    );
 }
 
 fn apply_const(m00: f32, m01: f32, m02: f32, m10: f32, m11: f32, m12: f32, m20: f32, m21: f32, m22: f32, inp: vec4<f32>) -> vec4<f32> {
-    // Rows of the transposed-application: out[r] uses column r of each row, i.e. m[k][r].
-    let x0 = m00 * inp.x; let x1 = m10 * inp.y + x0; let ox = m20 * inp.z + x1;
-    let y0 = m01 * inp.x; let y1 = m11 * inp.y + y0; let oy = m21 * inp.z + y1;
-    let z0 = m02 * inp.x; let z1 = m12 * inp.y + z0; let oz = m22 * inp.z + z1;
+    return apply_transposed(m00, m01, m02, m10, m11, m12, m20, m21, m22, inp);
+}
+
+// CPU `apply_transposed`: (M[1]*v[1] + M[0]*v[0]) + M[2]*v[2].
+fn apply_transposed(m00: f32, m01: f32, m02: f32, m10: f32, m11: f32, m12: f32, m20: f32, m21: f32, m22: f32, inp: vec4<f32>) -> vec4<f32> {
+    let ox = padd(padd(pmul(m10, inp.y), pmul(m00, inp.x)), pmul(m20, inp.z));
+    let oy = padd(padd(pmul(m11, inp.y), pmul(m01, inp.x)), pmul(m21, inp.z));
+    let oz = padd(padd(pmul(m12, inp.y), pmul(m02, inp.x)), pmul(m22, inp.z));
     return vec4<f32>(ox, oy, oz, 0.0);
 }
 
@@ -105,25 +129,28 @@ fn lms_to_xyz(v: vec4<f32>) -> vec4<f32> {
 }
 
 fn lms_to_yrg(lms: vec4<f32>) -> vec4<f32> {
-    let y = 0.68990272 * lms.x + 0.34832189 * lms.y;
-    let a = lms.x + lms.y + lms.z;
+    let y = padd(pmul(0.68990272, lms.x), pmul(0.34832189, lms.y));
+    let a = padd(padd(lms.x, lms.y), lms.z);
     var n = vec4<f32>(0.0);
-    if (a != 0.0) { n = lms * ucs_div(1.0, a); }
+    if (a != 0.0) {
+        let rec = ucs_div(1.0, a);
+        n = vec4<f32>(pmul(lms.x, rec), pmul(lms.y, rec), pmul(lms.z, rec), 0.0);
+    }
     let rgb = lms_to_film(n);
     return vec4<f32>(y, rgb.x, rgb.y, 0.0);
 }
 fn yrg_to_lms(yrg: vec4<f32>) -> vec4<f32> {
-    let b = 1.0 - (yrg.y + yrg.z);
+    let b = psub(1.0, padd(yrg.y, yrg.z));
     let rgb = vec4<f32>(yrg.y, yrg.z, b, 0.0);
     let lms = film_to_lms(rgb);
-    let denom = 0.68990272 * lms.x + 0.34832189 * lms.y;
+    let denom = padd(pmul(0.68990272, lms.x), pmul(0.34832189, lms.y));
     var a = 0.0;
     if (denom != 0.0) { a = ucs_div(yrg.x, denom); }
-    return lms * a;
+    return vec4<f32>(pmul(lms.x, a), pmul(lms.y, a), pmul(lms.z, a), 0.0);
 }
 fn yrg_to_ych(yrg: vec4<f32>) -> vec4<f32> {
-    let r = yrg.y - D65_R;
-    let g = yrg.z - D65_G;
+    let r = psub(yrg.y, D65_R);
+    let g = psub(yrg.z, D65_G);
     let c = ucs_hypot(g, r);
     var cos_h = 1.0;
     var sin_h = 0.0;
@@ -131,19 +158,19 @@ fn yrg_to_ych(yrg: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(yrg.x, c, cos_h, sin_h);
 }
 fn ych_to_yrg(ych: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(ych.x, ych.y * ych.z + D65_R, ych.y * ych.w + D65_G, 0.0);
+    return vec4<f32>(ych.x, padd(pmul(ych.y, ych.z), D65_R), padd(pmul(ych.y, ych.w), D65_G), 0.0);
 }
 
 fn gamut_check(ych: ptr<function, vec4<f32>>) {
     var max_c = (*ych).y;
     let cos_h = (*ych).z;
     let sin_h = (*ych).w;
-    let r = cos_h * max_c;
-    let g = sin_h * max_c;
+    let r = pmul(cos_h, max_c);
+    let g = pmul(sin_h, max_c);
     let b_limit = 0.23726457357406616;
     if (r < -D65_R) { max_c = fminf(ucs_div(-D65_R, cos_h), max_c); }
     if (g < -D65_G) { max_c = fminf(ucs_div(-D65_G, sin_h), max_c); }
-    if (r + g > b_limit) { max_c = fminf(ucs_div(b_limit, cos_h + sin_h), max_c); }
+    if (padd(r, g) > b_limit) { max_c = fminf(ucs_div(b_limit, padd(cos_h, sin_h)), max_c); }
     (*ych).y = max_c;
 }
 
@@ -156,260 +183,278 @@ fn clipneg(v: ptr<function, vec4<f32>>) {
 
 fn round_ties_even(x: f32) -> f32 {
     let f = floor(x);
-    let frac = x - f;
-    if (frac > 0.5) { return f + 1.0; }
+    let frac = psub(x, f);
+    if (frac > 0.5) { return padd(f, 1.0); }
     if (frac < 0.5) { return f; }
     let bits = i32(f);
     if ((bits & 1) == 0) { return f; }
-    return f + 1.0;
+    return padd(f, 1.0);
 }
 
 fn vlog2(x: f32) -> f32 {
     let bits = bitcast<u32>(x);
     let mant = bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u);
     let e = i32((bits & 0x7f800000u) >> 23u) - 127;
-    var logmant = 0.0596515482674574969533 * mant + -0.465725644288844778798;
-    logmant = logmant * mant + 1.48116647521213171641;
-    logmant = logmant * mant + -2.52074962577807006663;
-    logmant = logmant * mant + 2.8882704548164776201;
-    return logmant * (mant - 1.0) + f32(e);
+    var logmant = padd(pmul(0.0596515482674574969533, mant), -0.465725644288844778798);
+    logmant = padd(pmul(logmant, mant), 1.48116647521213171641);
+    logmant = padd(pmul(logmant, mant), -2.52074962577807006663);
+    logmant = padd(pmul(logmant, mant), 2.8882704548164776201);
+    return padd(pmul(logmant, psub(mant, 1.0)), f32(e));
 }
 
 fn vexp2(x_in: f32) -> f32 {
     var x = min(x_in, 129.0);
     x = max(x, -126.99999);
-    let ipart = round_ties_even(x - 0.5);
-    let fpart = x - ipart;
+    let ipart = round_ties_even(psub(x, 0.5));
+    let fpart = psub(x, ipart);
     let ip = i32(ipart);
     let bits = (u32(127 + ip)) << 23u;
     let expipart = bitcast<f32>(bits);
-    var expf = 1.3534167e-2 * fpart + 5.2011464e-2;
-    expf = expf * fpart + 2.4144275e-1;
-    expf = expf * fpart + 6.9300383e-1;
-    expf = expf * fpart + 1.0000026;
-    return expipart * expf;
+    var expf = padd(pmul(1.3534167e-2, fpart), 5.2011464e-2);
+    expf = padd(pmul(expf, fpart), 2.4144275e-1);
+    expf = padd(pmul(expf, fpart), 6.9300383e-1);
+    expf = padd(pmul(expf, fpart), 1.0000026);
+    return pmul(expipart, expf);
 }
 
-fn vpow(x: f32, p: f32) -> f32 { return vexp2(vlog2(x) * p); }
+fn vpow(x: f32, p: f32) -> f32 { return vexp2(pmul(vlog2(x), p)); }
 
 fn dot3(a: vec4<f32>, b0: f32, b1: f32, b2: f32) -> f32 {
-    return (a.x * b0 + a.z * b2) + a.y * b1;
+    return padd(padd(pmul(a.x, b0), pmul(a.z, b2)), pmul(a.y, b1));
 }
 
 fn opacity(x: f32) -> vec4<f32> {
-    let x_off = x - params.mask_grey_fulcrum;
+    let x_off = psub(x, params.mask_grey_fulcrum);
     let x_norm = ucs_div(x_off, params.mask_grey_fulcrum);
-    let alpha = ucs_div(1.0, 1.0 + exp(x_norm * params.shadows_weight));
-    let beta = ucs_div(1.0, 1.0 + exp(-x_norm * params.highlights_weight));
-    let alpha_c = 1.0 - alpha;
-    let beta_c = 1.0 - beta;
-    let gamma_exp = exp(x_off * (params.mask_grey_fulcrum - x) * (params.midtones_weight * 0.25)) * 8.0;
-    let gamma = sq(alpha_c * beta_c) * gamma_exp;
+    let alpha = ucs_div(1.0, padd(1.0, ucrt_exp(pmul(x_norm, params.shadows_weight))));
+    let beta = ucs_div(1.0, padd(1.0, ucrt_exp(pmul(-x_norm, params.highlights_weight))));
+    let alpha_c = psub(1.0, alpha);
+    let beta_c = psub(1.0, beta);
+    let gamma_exp = pmul(ucrt_exp(pmul(pmul(x_off, psub(params.mask_grey_fulcrum, x)), pmul(params.midtones_weight, 0.25))), 8.0);
+    let gamma = pmul(sq(pmul(alpha_c, beta_c)), gamma_exp);
     return vec4<f32>(alpha, gamma, beta, 0.0);
 }
 
 fn lookup_gamut(hue: f32) -> f32 {
-    let x_test = (hue + M_PI) * 81.4873275756836;
+    let x_test = pmul(padd(hue, M_PI), 81.4873275756836);
     let x_prev = floor(x_test);
     let x_next = ceil(x_test);
     let xi = i32(x_prev) & 511;
     let xii = i32(x_next) & 511;
     let y_prev = lut[u32(xi)];
     if (xi != xii) {
-        return y_prev + (x_test - x_prev) * (lut[u32(xii)] - y_prev);
+        return padd(y_prev, pmul(psub(x_test, x_prev), psub(lut[u32(xii)], y_prev)));
     }
     return y_prev;
 }
 
 fn soft_clip(x: f32, soft: f32, hard: f32) -> f32 {
-    let norm = hard - soft;
+    let norm = psub(hard, soft);
     if (x > soft) {
-        return soft + (1.0 - ucs_exp(ucs_div(-(x - soft), norm))) * norm;
+        return padd(soft, pmul(psub(1.0, ucrt_exp(ucs_div(-psub(x, soft), norm))), norm));
     }
     return x;
 }
 
 fn y_to_l(y: f32) -> f32 {
-    let y_hat = ucs_pow(y, Y_EXP);
-    return ucs_div(L_RANGE * y_hat, y_hat + Y_OFF);
+    let y_hat = ucrt_pow(y, Y_EXP);
+    return ucs_div(pmul(L_RANGE, y_hat), padd(y_hat, Y_OFF));
 }
 fn l_to_y(l: f32) -> f32 {
-    return ucs_pow(ucs_div(Y_OFF * l, L_RANGE - l), Y_INV);
+    return ucrt_pow(ucs_div(pmul(Y_OFF, l), psub(L_RANGE, l)), Y_INV);
 }
 
 fn xyz_to_xyy(xyz_in: vec4<f32>) -> vec4<f32> {
     var xyz = xyz_in;
     clipneg(&xyz);
-    let sum = xyz.x + xyz.y + xyz.z;
+    let sum = padd(padd(xyz.x, xyz.y), xyz.z);
     var x = D65_X;
     var y = D65_Y;
     if (sum > 0.0) { x = ucs_div(xyz.x, sum); y = ucs_div(xyz.y, sum); }
     return vec4<f32>(x, y, xyz.y, 0.0);
 }
 fn xyy_to_uv(xyy: vec4<f32>) -> vec2<f32> {
-    let u0 = (-0.783941002840055 * xyy.x + 0.277512987809202 * xyy.y) + 0.153836578598858;
-    let u1 = (0.745273540913283 * xyy.x + -0.205375866083878 * xyy.y) + -0.165478376301988;
-    let u2 = (0.318707282433486 * xyy.x + 2.16743692732158 * xyy.y) + 0.291320554395942;
+    let u0 = padd(padd(pmul(-0.783941002840055, xyy.x), pmul(0.277512987809202, xyy.y)), 0.153836578598858);
+    let u1 = padd(padd(pmul(0.745273540913283, xyy.x), pmul(-0.205375866083878, xyy.y)), -0.165478376301988);
+    let u2 = padd(padd(pmul(0.318707282433486, xyy.x), pmul(2.16743692732158, xyy.y)), 0.291320554395942);
     var div = u2;
     if (div >= 0.0) { div = maxf(FLT_MIN, div); } else { div = minf(-FLT_MIN, div); }
     let a = ucs_div(u0, div);
     let b = ucs_div(u1, div);
-    let s0 = ucs_div(1.39656225667 * a, abs(a) + 1.49217352929);
-    let s1 = ucs_div(1.4513954287 * b, abs(b) + 1.52488637914);
+    let s0 = ucs_div(pmul(1.39656225667, a), padd(abs(a), 1.49217352929));
+    let s1 = ucs_div(pmul(1.4513954287, b), padd(abs(b), 1.52488637914));
     return vec2<f32>(
-        -1.124983854323892 * s0 - 0.980483721769325 * s1,
-        1.86323315098672 * s0 + 1.971853092390862 * s1,
+        psub(pmul(-1.124983854323892, s0), pmul(0.980483721769325, s1)),
+        padd(pmul(1.86323315098672, s0), pmul(1.971853092390862, s1)),
     );
 }
 
 fn jch_to_xyz(j: f32, c: f32, h: f32) -> vec4<f32> {
-    let l_star = clampf(j * params.l_white, 0.0, L_LIMIT);
+    let l_star = clampf(pmul(j, params.l_white), 0.0, L_LIMIT);
     var m = 0.0;
     if (l_star != 0.0) {
-        m = ucs_pow((c * (params.l_white * 0.06276284158229828)) * ucs_pow(l_star, -L_EXP), M_INV);
+        m = ucrt_pow(pmul(pmul(c, pmul(params.l_white, 0.06276284158229828)), ucrt_pow(l_star, -L_EXP)), M_INV);
     }
     let direction = ucs_direction(h);
-    let u = m * direction.x;
-    let v = m * direction.y;
-    let s0 = -5.037522385190711 * u - 2.504856328185843 * v;
-    let s1 = 4.760029407436461 * u + 2.874012963239247 * v;
-    let uv0 = ucs_div(-1.49217352929 * s0, abs(s0) - 1.39656225667);
-    let uv1 = ucs_div(-1.52488637914 * s1, abs(s1) - 1.4513954287);
-    let x0 = (0.167171472114775 * uv0 + 0.141299802443708 * uv1) + -0.00801531300850582;
-    let x1 = (-0.150959086409163 * uv0 + -0.155185060382272 * uv1) + -0.00843312433578007;
-    let x2 = (0.940254742367256 * uv0 + 1.0 * uv1) + -0.0256325967652889;
+    let u = pmul(m, direction.x);
+    let v = pmul(m, direction.y);
+    let s0 = psub(pmul(-5.037522385190711, u), pmul(2.504856328185843, v));
+    let s1 = padd(pmul(4.760029407436461, u), pmul(2.874012963239247, v));
+    let uv0 = ucs_div(pmul(-1.49217352929, s0), psub(abs(s0), 1.39656225667));
+    let uv1 = ucs_div(pmul(-1.52488637914, s1), psub(abs(s1), 1.4513954287));
+    let x0 = padd(padd(pmul(0.167171472114775, uv0), pmul(0.141299802443708, uv1)), -0.00801531300850582);
+    let x1 = padd(padd(pmul(-0.150959086409163, uv0), pmul(-0.155185060382272, uv1)), -0.00843312433578007);
+    let x2 = padd(padd(pmul(0.940254742367256, uv0), pmul(1.0, uv1)), -0.0256325967652889);
     var div = x2;
     if (div >= 0.0) { div = maxf(FLT_MIN, div); } else { div = minf(-FLT_MIN, div); }
     let x = ucs_div(x0, div);
     let y = ucs_div(x1, div);
     if (y == 0.0) { return vec4<f32>(0.0); }
     let luminance = l_to_y(l_star);
-    let z = 1.0 - ucs_div(x0 + x1, div);
-    return vec4<f32>(ucs_div(luminance * x, y), luminance, ucs_div(luminance * z, y), 0.0);
+    let z = psub(1.0, ucs_div(padd(x0, x1), div));
+    return vec4<f32>(ucs_div(pmul(luminance, x), y), luminance, ucs_div(pmul(luminance, z), y), 0.0);
 }
 
 fn perceptual_ucs(xyz: vec4<f32>, op: vec4<f32>) -> vec4<f32> {
     let xyy = xyz_to_xyy(xyz);
     let uv = xyy_to_uv(xyy);
     let l_star = y_to_l(xyy.z);
-    let m2 = uv.x * uv.x + uv.y * uv.y;
+    let m2 = padd(pmul(uv.x, uv.x), pmul(uv.y, uv.y));
     let white_recip = ucs_div(1.0, params.l_white);
-    let chroma_scale = white_recip * CHROMA_SCALE;
-    let chroma = chroma_scale * (ucs_pow(l_star, L_EXP) * ucs_pow(m2, M_EXP));
+    let chroma_scale = pmul(white_recip, CHROMA_SCALE);
+    let chroma = pmul(chroma_scale, pmul(ucrt_pow(l_star, L_EXP), ucrt_pow(m2, M_EXP)));
     let h = ucs_atan2(uv.y, uv.x);
-    let hcb_b = l_star * ((ucs_pow(chroma, HK) + 1.0) * white_recip);
+    let hcb_b = pmul(l_star, pmul(padd(ucrt_pow(chroma, HK), 1.0), white_recip));
     let radius = ucs_hypot(chroma, hcb_b);
     var sin_t = 0.0;
     var cos_t = 0.0;
     if (radius > 0.0) { sin_t = ucs_div(chroma, radius); cos_t = ucs_div(hcb_b, radius); }
     let p = maxf(FLT_MIN, chroma);
-    let w = sin_t * chroma + cos_t * hcb_b;
+    let w = padd(pmul(sin_t, chroma), pmul(cos_t, hcb_b));
     let saturation = dot3(op, params.sat0, params.sat1, params.sat2);
-    var a = select(0.0, (1.0 + params.saturation_global) + saturation, params.saturation_global + saturation > -1.0);
-    let b = maxf(1.0 + params.brilliance_global + dot3(op, params.b0, params.b1, params.b2), 0.0);
+    var a = select(0.0, padd(padd(1.0, params.saturation_global), saturation), padd(params.saturation_global, saturation) > -1.0);
+    let b = maxf(padd(padd(1.0, params.brilliance_global), dot3(op, params.b0, params.b1, params.b2)), 0.0);
     let max_a = ucs_div(ucs_hypot(p, w), p);
-    a = soft_clip(a, 0.5 * max_a, max_a);
-    let p_p = (a - 1.0) * p;
+    a = soft_clip(a, pmul(0.5, max_a), max_a);
+    let p_p = pmul(psub(a, 1.0), p);
     var magnitude = abs(w);
     // sqrt(round(w*w)) rounds back to |w| when the square is normal.
     if (a != 1.0 || magnitude < 1.0842021724855044e-19 || magnitude >= 1.8446744073709552e19) {
-        magnitude = ucs_sqrt(sq(p) * (1.0 - sq(a)) + sq(w));
+        magnitude = ucs_sqrt(padd(pmul(sq(p), psub(1.0, sq(a))), sq(w)));
     }
-    let w_p = magnitude * b;
-    let c1 = maxf(cos_t * p_p + sin_t * w_p, 0.0);
-    let b1 = maxf((-sin_t) * p_p + cos_t * w_p, 0.0);
-    let j1 = ucs_div(b1, ucs_pow(c1, HK) + 1.0);
+    let w_p = pmul(magnitude, b);
+    let c1 = maxf(padd(pmul(cos_t, p_p), pmul(sin_t, w_p)), 0.0);
+    let b1 = maxf(padd(pmul(-sin_t, p_p), pmul(cos_t, w_p)), 0.0);
+    let j1 = ucs_div(b1, padd(ucrt_pow(c1, HK), 1.0));
     var sat = 0.0;
     if (b1 > 0.0) { sat = ucs_div(c1, b1); }
     if (sat > ucs_soft_floor(j1, params.gamut_soft_floor)) {
         let max_color = lookup_gamut(h);
-        let max_chroma = chroma_scale * (ucs_pow(j1 * params.l_white, L_EXP) * ucs_pow(max_color, M_EXP));
-        let boundary_b = j1 * (ucs_pow(max_chroma, HK) + 1.0);
+        let max_chroma = pmul(chroma_scale, pmul(ucrt_pow(pmul(j1, params.l_white), L_EXP), ucrt_pow(max_color, M_EXP)));
+        let boundary_b = pmul(j1, padd(ucrt_pow(max_chroma, HK), 1.0));
         var boundary_s = 0.0;
         if (boundary_b > 0.0) { boundary_s = ucs_div(max_chroma, boundary_b); }
-        sat = soft_clip(sat, 0.8 * boundary_s, boundary_s);
+        sat = soft_clip(sat, pmul(0.8, boundary_s), boundary_s);
     }
-    let c_out = sat * b1;
+    let c_out = pmul(sat, b1);
     var j_out = j1;
-    if (c_out != c1) { j_out = ucs_div(b1, ucs_pow(c_out, HK) + 1.0); }
+    if (c_out != c1) { j_out = ucs_div(b1, padd(ucrt_pow(c_out, HK), 1.0)); }
     return jch_to_xyz(j_out, c_out, h);
 }
 
+fn jz_pq(p: f32) -> f32 {
+    let num = padd(pmul(18.8515625, p), 0.8359375);
+    let den = padd(pmul(18.6875, p), 1.0);
+    return ucs_div(num, den);
+}
+
 fn jz_pow_lms(v: f32) -> f32 {
-    let n = maxf(v * 9.9999997473787516e-5, 0.0);
-    let p = ucs_pow(n, 0.159301758);
-    return ucs_pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 134.034375);
+    let n = maxf(pmul(v, 9.9999997473787516e-5), 0.0);
+    let p = ucrt_pow(n, 0.159301758);
+    return ucrt_pow(jz_pq(p), 134.034375);
 }
 
 fn perceptual_jz(xyz_in: vec4<f32>, op: vec4<f32>) -> vec4<f32> {
-    let x = 1.15 * xyz_in.x - 0.1499999761581421 * xyz_in.z;
-    let y = 0.66 * xyz_in.y - (-0.3399999737739563) * xyz_in.x;
+    let x = psub(pmul(1.15, xyz_in.x), pmul(0.1499999761581421, xyz_in.z));
+    let y = psub(pmul(0.66, xyz_in.y), pmul(-0.3399999737739563, xyz_in.x));
     let z = xyz_in.z;
     let lms_in = vec4<f32>(x, y, z, 0.0);
-    let lms = apply_const(0.41478972, -0.2015100, -0.0166008, 0.57999900, 1.1206490, 0.2648000, 0.01464800, 0.0531008, 0.6684799, lms_in);
+    let lms = apply_transposed(0.41478972, -0.2015100, -0.0166008, 0.57999900, 1.1206490, 0.2648000, 0.01464800, 0.0531008, 0.6684799, lms_in);
     let lp = jz_pow_lms(lms.x);
     let mp = jz_pow_lms(lms.y);
     let sp = jz_pow_lms(lms.z);
-    let jab = apply_const(0.5, 3.524000, 0.199076, 0.5, -4.066708, 1.096799, 0.0, 0.542708, -1.295875, vec4<f32>(lp, mp, sp, 0.0));
-    var jz = maxf(((1.0 + -0.56) * jab.x) / (1.0 + -0.56 * jab.x) - 1.6295499532821566e-11, 0.0);
+    let jab = apply_transposed(0.5, 3.524000, 0.199076, 0.5, -4.066708, 1.096799, 0.0, 0.542708, -1.295875, vec4<f32>(lp, mp, sp, 0.0));
+    var jz = maxf(psub(ucs_div(pmul(padd(1.0, -0.56), jab.x), padd(1.0, pmul(-0.56, jab.x))), 1.6295499532821566e-11), 0.0);
     let az = jab.y;
     let bz = jab.z;
     var jc0 = jz;
-    var jc1 = sqrt(az * az + bz * bz);
-    let h = atan2(bz, az);
-    let t = atan2(jc1, jc0);
-    let sin_t = sin(t);
-    let cos_t = cos(t);
-    let boost0 = 1.0 + params.brilliance_global + dot3(op, params.b0, params.b1, params.b2);
-    let boost1 = params.saturation_global + dot3(op, params.sat0, params.sat1, params.sat2);
-    var so0 = jc0 * cos_t + jc1 * sin_t;
-    let so1 = so0 * minf(maxf(t * boost1, -t), M_PI_2 - t);
-    so0 = maxf(so0 * boost0, 0.0);
-    jc0 = maxf(so0 * cos_t + so1 * (-sin_t), 0.0);
-    jc1 = maxf(so0 * sin_t + so1 * cos_t, 0.0);
+    var jc1 = ucs_hypot(az, bz);
+    let h = ucs_atan2(bz, az);
+    let t = ucs_atan2(jc1, jc0);
+    let dir_t = ucs_direction(t);
+    let sin_t = dir_t.y;
+    let cos_t = dir_t.x;
+    let boost0 = padd(padd(1.0, params.brilliance_global), dot3(op, params.b0, params.b1, params.b2));
+    let boost1 = padd(params.saturation_global, dot3(op, params.sat0, params.sat1, params.sat2));
+    var so0 = padd(pmul(jc0, cos_t), pmul(jc1, sin_t));
+    let so1 = pmul(so0, minf(maxf(pmul(t, boost1), -t), psub(M_PI_2, t)));
+    so0 = maxf(pmul(so0, boost0), 0.0);
+    jc0 = maxf(padd(pmul(so0, cos_t), pmul(so1, -sin_t)), 0.0);
+    jc1 = maxf(padd(pmul(so0, sin_t), pmul(so1, cos_t)), 0.0);
     let out_max = lookup_gamut(h);
     var sat = out_max;
-    if (jc0 > 0.0) { sat = soft_clip(jc1 / jc0, 0.8 * out_max, out_max); }
-    let max_c_at = jc0 * sat;
+    if (jc0 > 0.0) { sat = soft_clip(ucs_div(jc1, jc0), pmul(0.8, out_max), out_max); }
+    let max_c_at = pmul(jc0, sat);
     var max_j_at = jc0;
-    if (sat > 0.0) { max_j_at = jc1 / sat; }
-    jc0 = (jc0 + max_j_at) / 2.0;
-    jc1 = (jc1 + max_c_at) / 2.0;
-    let cos_h = cos(h);
-    let sin_h = sin(h);
-    var iz = jc0 + 1.6295499532821566e-11;
-    iz = iz / (1.0 + -0.56 - -0.56 * iz);
+    if (sat > 0.0) { max_j_at = ucs_div(jc1, sat); }
+    jc0 = pmul(padd(jc0, max_j_at), 0.5);
+    jc1 = pmul(padd(jc1, max_c_at), 0.5);
+    let dir_h = ucs_direction(h);
+    let cos_h = dir_h.x;
+    let sin_h = dir_h.y;
+    var iz = padd(jc0, 1.6295499532821566e-11);
+    iz = ucs_div(iz, psub(padd(1.0, -0.56), pmul(-0.56, iz)));
     iz = maxf(iz, 0.0);
-    let izaz = vec4<f32>(iz, jc1 * cos_h, jc1 * sin_h, 0.0);
-    let lms_test = apply_const(1.0, 1.0, 1.0, 0.1386050432715393, -0.1386050432715393, -0.0960192420263190, 0.0580473161561189, -0.0580473161561189, -0.8118918960560390, izaz);
+    let izaz = vec4<f32>(iz, pmul(jc1, cos_h), pmul(jc1, sin_h), 0.0);
+    let lms_test = vec4<f32>(
+        padd(iz, padd(pmul(izaz.y, 0.1386050432715393), pmul(izaz.z, 0.0580473161561189))),
+        padd(iz, padd(pmul(izaz.y, -0.1386050432715393), pmul(izaz.z, -0.0580473161561189))),
+        padd(iz, padd(pmul(izaz.y, -0.0960192420263190), pmul(izaz.z, -0.8118918960560390))),
+        0.0,
+    );
     var max_c = jc1;
-    if (lms_test.x < 0.0) { max_c = minf(-iz / (0.1386050432715393 * cos_h + 0.0580473161561189 * sin_h), max_c); }
-    if (lms_test.y < 0.0) { max_c = minf(-iz / (-0.1386050432715393 * cos_h + -0.0580473161561189 * sin_h), max_c); }
-    if (lms_test.z < 0.0) { max_c = minf(-iz / (-0.0960192420263190 * cos_h + -0.8118918960560390 * sin_h), max_c); }
-    let jab_out = vec4<f32>(jc0, max_c * cos_h, max_c * sin_h, 0.0);
+    if (lms_test.x < 0.0) { max_c = minf(ucs_div(-iz, padd(pmul(0.1386050432715393, cos_h), pmul(0.0580473161561189, sin_h))), max_c); }
+    if (lms_test.y < 0.0) { max_c = minf(ucs_div(-iz, padd(pmul(-0.1386050432715393, cos_h), pmul(-0.0580473161561189, sin_h))), max_c); }
+    if (lms_test.z < 0.0) { max_c = minf(ucs_div(-iz, padd(pmul(-0.0960192420263190, cos_h), pmul(-0.8118918960560390, sin_h))), max_c); }
+    let jab_out = vec4<f32>(jc0, pmul(max_c, cos_h), pmul(max_c, sin_h), 0.0);
     // Inverse JzAzBz. Channel 3 of the port's pow loop is 0.
-    var izv = jab_out.x + 1.6295499532821566e-11;
-    izv = maxf(izv / (1.0 + -0.56 - -0.56 * izv), 0.0);
-    var lms_o = apply_const(1.0, 1.0, 1.0, 0.1386050432715393, -0.1386050432715393, -0.0960192420263190, 0.0580473161561189, -0.0580473161561189, -0.8118918960560390, vec4<f32>(izv, jab_out.y, jab_out.z, 0.0));
+    var izv = padd(jab_out.x, 1.6295499532821566e-11);
+    izv = maxf(ucs_div(izv, psub(padd(1.0, -0.56), pmul(-0.56, izv))), 0.0);
+    var lms_o = vec4<f32>(
+        padd(izv, padd(pmul(jab_out.y, 0.1386050432715393), pmul(jab_out.z, 0.0580473161561189))),
+        padd(izv, padd(pmul(jab_out.y, -0.1386050432715393), pmul(jab_out.z, -0.0580473161561189))),
+        padd(izv, padd(pmul(jab_out.y, -0.0960192420263190), pmul(jab_out.z, -0.8118918960560390))),
+        0.0,
+    );
     clipneg(&lms_o);
     // The port uses p_inv = 1/JZ_P and n_inv = 1/JZ_N. JZ_P is 134.034375, JZ_N is 0.159301758.
     let p_inv_p = 1.0 / 134.034375;
     let n_inv_n = 1.0 / 0.159301758;
-    lms_o.x = ucs_pow(lms_o.x, p_inv_p);
-    lms_o.y = ucs_pow(lms_o.y, p_inv_p);
-    lms_o.z = ucs_pow(lms_o.z, p_inv_p);
-    lms_o.w = ucs_pow(lms_o.w, p_inv_p);
-    lms_o.x = (0.8359375 - lms_o.x) / (18.6875 * lms_o.x - 18.8515625);
-    lms_o.y = (0.8359375 - lms_o.y) / (18.6875 * lms_o.y - 18.8515625);
-    lms_o.z = (0.8359375 - lms_o.z) / (18.6875 * lms_o.z - 18.8515625);
+    lms_o.x = ucrt_pow(lms_o.x, p_inv_p);
+    lms_o.y = ucrt_pow(lms_o.y, p_inv_p);
+    lms_o.z = ucrt_pow(lms_o.z, p_inv_p);
+    lms_o.w = ucrt_pow(lms_o.w, p_inv_p);
+    lms_o.x = ucs_div(psub(0.8359375, lms_o.x), psub(pmul(18.6875, lms_o.x), 18.8515625));
+    lms_o.y = ucs_div(psub(0.8359375, lms_o.y), psub(pmul(18.6875, lms_o.y), 18.8515625));
+    lms_o.z = ucs_div(psub(0.8359375, lms_o.z), psub(pmul(18.6875, lms_o.z), 18.8515625));
     clipneg(&lms_o);
-    lms_o.x = 10000.0 * ucs_pow(lms_o.x, n_inv_n);
-    lms_o.y = 10000.0 * ucs_pow(lms_o.y, n_inv_n);
-    lms_o.z = 10000.0 * ucs_pow(lms_o.z, n_inv_n);
-    lms_o.w = 10000.0 * ucs_pow(lms_o.w, n_inv_n);
-    let xyz_p = apply_const(1.9242264357876067, 0.3503167620949991, -0.0909828109828475, -1.0047923125953657, 0.7264811939316552, -0.3127282905230739, 0.0376514040306180, -0.0653844229480850, 1.5227665613052603, lms_o);
-    let xo = (xyz_p.x + 0.1499999761581421 * xyz_p.z) * 0.8695652484893799;
-    let yo = (xyz_p.y + (-0.3399999737739563) * xo) * 1.5151515007019043;
+    lms_o.x = pmul(10000.0, ucrt_pow(lms_o.x, n_inv_n));
+    lms_o.y = pmul(10000.0, ucrt_pow(lms_o.y, n_inv_n));
+    lms_o.z = pmul(10000.0, ucrt_pow(lms_o.z, n_inv_n));
+    lms_o.w = pmul(10000.0, ucrt_pow(lms_o.w, n_inv_n));
+    let xyz_p = apply_transposed(1.9242264357876067, 0.3503167620949991, -0.0909828109828475, -1.0047923125953657, 0.7264811939316552, -0.3127282905230739, 0.0376514040306180, -0.0653844229480850, 1.5227665613052603, lms_o);
+    let xo = pmul(padd(xyz_p.x, pmul(0.1499999761581421, xyz_p.z)), 0.8695652484893799);
+    let yo = pmul(padd(xyz_p.y, pmul(-0.3399999737739563, xo)), 1.5151515007019043);
     return vec4<f32>(xo, yo, xyz_p.z, 0.0);
 }
 
@@ -425,29 +470,29 @@ fn grade_pixel(gid: vec3<u32>, jzazbz: bool) {
     ych.x = maxf(ych.x, 0.0);
     var op = vec4<f32>(0.0);
     if (params.use_opacity_masks != 0u) {
-        op = opacity(ucs_pow(ych.x, MASK_GAMMA));
+        op = opacity(ucrt_pow(ych.x, MASK_GAMMA));
     }
-    let op_c = vec4<f32>(1.0 - op.x, 1.0 - op.y, 1.0 - op.z, 0.0);
+    let op_c = vec4<f32>(psub(1.0, op.x), psub(1.0, op.y), psub(1.0, op.z), 0.0);
     let cos_h = ych.z;
     let sin_h = ych.w;
-    ych.z = params.hue_r00 * cos_h + params.hue_r01 * sin_h;
-    ych.w = params.hue_r10 * cos_h + params.hue_r11 * sin_h;
-    let chroma_boost = params.chroma_global + dot3(op, params.c0, params.c1, params.c2);
+    ych.z = padd(pmul(params.hue_r00, cos_h), pmul(params.hue_r01, sin_h));
+    ych.w = padd(pmul(params.hue_r10, cos_h), pmul(params.hue_r11, sin_h));
+    let chroma_boost = padd(params.chroma_global, dot3(op, params.c0, params.c1, params.c2));
     var vib = 0.0;
-    if (params.vibrance != 0.0) { vib = params.vibrance * (1.0 - ucs_pow(ych.y, abs(params.vibrance))); }
-    let chroma_factor = maxf(1.0 + (vib + chroma_boost), 0.0);
-    ych.y = ych.y * chroma_factor;
+    if (params.vibrance != 0.0) { vib = pmul(params.vibrance, psub(1.0, ucrt_pow(ych.y, abs(params.vibrance)))); }
+    let chroma_factor = maxf(padd(1.0, padd(vib, chroma_boost)), 0.0);
+    ych.y = pmul(ych.y, chroma_factor);
     gamut_check(&ych);
     yrg = ych_to_yrg(ych);
     lms = yrg_to_lms(yrg);
     rgb = lms_to_film(lms);
-    rgb = rgb + vec4<f32>(params.g0, params.g1, params.g2, params.g3);
+    rgb = vec4<f32>(padd(rgb.x, params.g0), padd(rgb.y, params.g1), padd(rgb.z, params.g2), padd(rgb.w, params.g3));
     let sh = vec4<f32>(params.s0, params.s1, params.s2, params.s3);
     let hi = vec4<f32>(params.h0, params.h1, params.h2, params.h3);
-    rgb.x = rgb.x * (op_c.z * (op_c.x + op.x * sh.x) + op.z * hi.x);
-    rgb.y = rgb.y * (op_c.z * (op_c.x + op.x * sh.y) + op.z * hi.y);
-    rgb.z = rgb.z * (op_c.z * (op_c.x + op.x * sh.z) + op.z * hi.z);
-    rgb.w = rgb.w * (op_c.z * (op_c.x + op.x * sh.w) + op.z * hi.w);
+    rgb.x = pmul(rgb.x, padd(pmul(op_c.z, padd(op_c.x, pmul(op.x, sh.x))), pmul(op.z, hi.x)));
+    rgb.y = pmul(rgb.y, padd(pmul(op_c.z, padd(op_c.x, pmul(op.x, sh.y))), pmul(op.z, hi.y)));
+    rgb.z = pmul(rgb.z, padd(pmul(op_c.z, padd(op_c.x, pmul(op.x, sh.z))), pmul(op.z, hi.z)));
+    rgb.w = pmul(rgb.w, padd(pmul(op_c.z, padd(op_c.x, pmul(op.x, sh.w))), pmul(op.z, hi.w)));
     let sign = vec4<f32>(
         select(-1.0, 1.0, rgb.x >= 0.0),
         select(-1.0, 1.0, rgb.y >= 0.0),
@@ -455,14 +500,14 @@ fn grade_pixel(gid: vec3<u32>, jzazbz: bool) {
         select(-1.0, 1.0, rgb.w >= 0.0),
     );
     let mid = vec4<f32>(params.m0, params.m1, params.m2, params.m3);
-    rgb.x = vpow(ucs_div(abs(rgb.x), params.white_fulcrum), mid.x) * sign.x * params.white_fulcrum;
-    rgb.y = vpow(ucs_div(abs(rgb.y), params.white_fulcrum), mid.y) * sign.y * params.white_fulcrum;
-    rgb.z = vpow(ucs_div(abs(rgb.z), params.white_fulcrum), mid.z) * sign.z * params.white_fulcrum;
-    rgb.w = vpow(ucs_div(abs(rgb.w), params.white_fulcrum), mid.w) * sign.w * params.white_fulcrum;
+    rgb.x = pmul(pmul(vpow(ucs_div(abs(rgb.x), params.white_fulcrum), mid.x), sign.x), params.white_fulcrum);
+    rgb.y = pmul(pmul(vpow(ucs_div(abs(rgb.y), params.white_fulcrum), mid.y), sign.y), params.white_fulcrum);
+    rgb.z = pmul(pmul(vpow(ucs_div(abs(rgb.z), params.white_fulcrum), mid.z), sign.z), params.white_fulcrum);
+    rgb.w = pmul(pmul(vpow(ucs_div(abs(rgb.w), params.white_fulcrum), mid.w), sign.w), params.white_fulcrum);
     lms = film_to_lms(rgb);
     yrg = lms_to_yrg(lms);
-    yrg.x = ucs_pow(maxf(ucs_div(yrg.x, params.white_fulcrum), 0.0), params.midtones_y) * params.white_fulcrum;
-    yrg.x = params.grey_fulcrum * ucs_pow(ucs_div(yrg.x, params.grey_fulcrum), params.contrast);
+    yrg.x = pmul(ucrt_pow(maxf(ucs_div(yrg.x, params.white_fulcrum), 0.0), params.midtones_y), params.white_fulcrum);
+    yrg.x = pmul(params.grey_fulcrum, ucrt_pow(ucs_div(yrg.x, params.grey_fulcrum), params.contrast));
     lms = yrg_to_lms(yrg);
     var xyz = lms_to_xyz(lms);
     if (jzazbz) {
@@ -476,11 +521,15 @@ fn grade_pixel(gid: vec3<u32>, jzazbz: bool) {
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn cs_ucs(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_ucs(@builtin(global_invocation_id) gid: vec3<u32>,
+          @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     grade_pixel(gid, false);
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn cs_jz(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_jz(@builtin(global_invocation_id) gid: vec3<u32>,
+         @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     grade_pixel(gid, true);
 }
