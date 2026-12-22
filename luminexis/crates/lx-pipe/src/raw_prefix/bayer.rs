@@ -6,6 +6,7 @@ use crate::raw_input::RawSource;
 
 use super::RawPrefix;
 
+#[derive(Clone)]
 pub struct CameraRgb {
     pub roi: demosaic::Roi,
     pub pixels: Vec<f32>,

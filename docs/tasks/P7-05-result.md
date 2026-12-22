@@ -449,3 +449,146 @@ The redirected `target/` finished at **3,582,449,647 bytes (3.34 GiB)**, includi
 ### Proposed README text
 
 Native rendering matches the Canon EOS 50D mRAW reference at Fit and full resolution. Bridge remains the default renderer while Export and full-corpus route validation are completed.
+
+## Part 15 — Bridge-free promotion
+
+The worker now selects Native when no backend override is supplied. It records the selected render path and GPU use in frame information and logs Native CPU fallback with its reason when GPU initialization or execution fails. The explicit Vulkan path remains available. The conflict resolution retains the per-stage Fit cache, GPU capture sharpening for global Presence, and the mask-group Vulkan and CPU routes. Presence with Native mask history uses the appropriate mask compositor. Presence in Loupe stays on the CPU path pending a full-resolution GPU twin.
+
+### Loader and history comparisons
+
+The isolated oracle used the shipped darktable 5.6.2 library with SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. In `imageio/imageio.c`, the FOVb signature selects LibRaw and the IIQ signature selects RawSpeed. The shipped CMake cache has `ENABLE_X3FTOOLS=OFF`. The LibRaw image loader also requires a Bayer `raw_image`, while an X3F-enabled LibRaw supplies three-channel `color3_image`. Native opens the ten X3Fs with its LibRaw port and retains the interleaved sensor samples. The stock pixelpipe reports that it cannot provide pixels, consistent with the shipped reference.
+
+RawSpeed returned unsupported feature for the four IIQ RawFormat 5 files and unsupported camera for the Phase One H 25. Those statuses do not enter the LibRaw fallback in the combined loader. Native retains the same RAW failures and makes the initial history available independently. The other ten historical rejects retain their original Native import errors.
+
+The probe compared stock, tone, mixer, AgX and reset histories at one and eight workers. All 150 history snapshots for the ten X3Fs and five Phase One inputs matched, including row sequence, enable flags, and the recorded parameter bit patterns. Both backends rejected every stock and edited Fit and full pixel request for those 15 inputs. The ten historical files also produced no pixels in the oracle, which created a history before rejecting those render requests. Native retained the earlier rejection at import for those files. Each input and sidecar hash matched before and after each probe.
+
+### Highlights diagnosis
+
+The private Export shim logs the shipped stage hashes with the actual pixelpipe ROIs. The Z fc resized Export sends Highlights a `5600 × 3728` input and requests `5600 × 3727` from that stage. Raw Prepare and Temperature match between Native and all four oracle runs. The packed Temperature output begins with SHA-256 `6d415db913ddb588`. Highlights is the first mismatch. The oracle's two eight-worker runs produced `c8fe48c6a7250bda` and `aa8f2680615aa6ab` in that same ROI. Both one-worker runs produced `b65f4de8f0f0fbea`. Native produced `aa8f2680615aa6ab` with either physical worker count, and its packed Color Output matched the second eight-worker oracle.
+
+The two eight-worker Z fc resized TIFFs differed at 542 RGB samples with a maximum error of `7.748603820800781e-7`. This is the same count and peak as the Part 14 residual. The two one-worker TIFFs matched bit for bit at both sizes. The regenerated resized reference is `serial-references/050-resized-f32.tif`, with the source, worker count and hashes next to it. Native output is bit-exact across its own worker counts. Against the regenerated one-worker reference, the Native resized output still has 953 differing RGB samples and a peak of `9.5367431640625e-7` at the unchanged `7.7486e-7` ceiling. The app still uses the fixed eight-band Export reduction retained for the other P6-07 references.
+
+The E-10 also first diverges at Highlights after matching Raw Prepare and Temperature on the same `2256 × 1684` ROI. Its resized packed Highlights hash starts with `f1fd6ae340e1fa65` in both eight-worker oracle runs, `d55674909aeaccbf` in both one-worker oracle runs, and `f806f614b22c9c14` in both Native runs. The single-worker TIFFs matched each other bit for bit at both sizes. The Native resized peak reproduced the Part 14 pilot at `1.5497207641601563e-6` against the eight-worker oracle. It reached `0.0017837285995483398` against the regenerated one-worker reference at `serial-references/053-resized-f32.tif`. The E-10 Native original and resized TIFFs matched their Native twins bit for bit across worker counts. Both regenerated reference TIFFs remain in the verification directory. The archived P6-07 references and their ceilings are unchanged.
+
+The Export replay regenerates missing resized float TIFF references for cases 050 and 053 with the one-worker oracle. Its generated reference rows record the worker count. It continues to use archived references where available and the eight-worker compatibility oracle for the other regenerated app-policy comparisons.
+
+The standard replay passed 12 of 14 comparisons for these two cases. Both failures were the resized float TIFF comparisons. Each row records one reference worker and reproduces the peak measured in the paired stage run.
+
+### Fit speed
+
+The timings below came from the offscreen integration tests on the shared host. Exposure and sharpening drag report render time at 1169 × 782. Presence reports elapsed time from the live change through paint at the same Fit extent. The two timing boundaries differ. These are observed ranges, with no separate best-OpenCL benchmark in this run.
+
+| Workload | Workers | Backend | Time |
+| --- | ---: | --- | ---: |
+| Nikon D750 exposure drag, sampled final steps | 8 | Native with Vulkan sharpening suffix | 87.7–91.5 ms |
+| Nikon D750 sharpening-only drag, resident mapped input | 8 | Native with Vulkan sharpening suffix | 15.4–19.0 ms |
+| Texture live change | 8 | Native CPU reference | 270.3–302.3 ms |
+| Texture live change | 8 | Native with Vulkan sharpening suffix | 260.1–281.6 ms |
+| Clarity live change | 8 | Native CPU reference | 108.1–120.3 ms |
+| Clarity live change | 8 | Native with Vulkan sharpening suffix | 105.2–118.0 ms |
+| Dehaze live change | 8 | Native CPU reference | 157.2–173.5 ms |
+| Dehaze live change | 8 | Native with Vulkan sharpening suffix | 170.7–182.3 ms |
+| Nikon D750 stock Fit / full probe | 8 | Native Vulkan | 940.7 / 320.8 ms |
+| Canon 50D mRAW stock Fit / full probe | 8 | Native CPU fallback | 275.8 / 314.9 ms |
+
+### Verification commands
+
+The verification directory is `D:/Dev-temp/luminexis/P7-05/target/part15`. Each renderer and test executable ran offscreen. Cargo used four build jobs and the redirected target directory. The release runner used a single test thread, eight render workers, and the shipped OpenCL captures for the Presence twin.
+
+```powershell
+$out = 'D:/Dev-temp/luminexis/P7-05/target/part15'
+$py = 'C:/msys64/ucrt64/bin/python.exe'
+$env:CARGO_TARGET_DIR = 'D:/Dev-temp/luminexis/P7-05/target'
+$env:CARGO_BUILD_BUILD_DIR = $env:CARGO_TARGET_DIR
+$env:CARGO_BUILD_JOBS = '4'
+$env:CARGO_INCREMENTAL = '0'
+$env:QT_QPA_PLATFORM = 'offscreen'
+# From luminexis/, with TMP, TEMP and TMPDIR scoped to $out/gcc-tmp for the builds.
+cargo test --offline --locked --release -p lx-app -p lx-library -p lx-pipe -p lx-semantic --no-run --message-format=json > "$out/final-build.jsonl"
+cargo build --offline --locked --release -p lx-app --bin lx-app --example export_fixture --example export_compare
+# From the checkout root.
+$env:P705_ORACLE_WORK = "$out/oracle"
+& $py -B tools/p705_oracle.py build
+& $py -B tools/p705_source_audit.py
+& $py -B "$out/audit.py" imports
+$env:P534_ORACLE_DIR = 'D:/Dev-temp/luminexis/P5-34/target/oracle'
+& $py -B "$out/suite.py" default
+& $py -B "$out/audit.py" export
+& $py -B "$out/audit.py" gpu
+& $py -B bench/p705_export_replay.py --examples "$env:CARGO_TARGET_DIR/release/examples" `
+    --archive C:/Dev/LUMINEXIS_data/export-oracle-p607 --corpus C:/Dev/LUMINEXIS_data/corpus `
+    --output "$out/replay" --bridge-runtime "$out/oracle/runtime" --case '050' --case '053'
+```
+
+### Release suites under the Native default
+
+All 74 release test executables and the four release doctest commands passed. The runner left the renderer override unset. Tests specific to an explicit backend selected that backend themselves. Existing ignored tests retained their annotations. The before and after snapshots matched for all 7,989 protected inputs.
+
+| Package | Passed | Failed | Existing ignores |
+| --- | ---: | ---: | ---: |
+| lx-app | 108 | 0 | 17 |
+| lx-library | 31 | 0 | 0 |
+| lx-pipe | 117 | 0 | 22 |
+| lx-semantic | 37 | 0 | 0 |
+
+The Fit cache test retained one RAW stage and one demosaic stage across the exposure drag. Its sharpening-only drag also retained the prefix and the existing GPU upload. The three mask group tests passed, including the shared GPU thumbnail path. The Presence integration test checked bit-exact global Fit against CPU and checked the CPU compositor for local and combined global-plus-local edits. The Presence pipeline twin passed all six comparisons against the P5-34 captures at the existing `1e-5` ceiling, with maximum error `5.9604645e-8`. The source audit passed across 12 files.
+
+The GPU-capable app probe selected Vulkan for the D750 Fit and full requests. The same probe selected Native CPU for both Canon 50D mRAW requests and reported `native GPU render requires a Bayer mosaic`. Its two fallback frames matched the hashes from a separate run with GPU disabled. This exercised a GPU graph admission failure.
+
+### Corpus route gate
+
+The 159-file list is partitioned into 52 shards. The GFX100S and Hasselblad X2D ran as separate shards. Their eight-worker runs completed in 185.4 and 147.0 seconds. The X-T5 and three Canon CR3 files completed together in 125.0 seconds. The eight-worker priority run exercised 30 files across 12 shards, with 29 passing and one failing. The passes include the expected rejection routes for every Sigma X3F and the five Phase One files.
+
+The rejection-only run exercised all 25 files at both worker counts. Each file returned the expected failure from Load, Library Thumbnail, Edited Thumbnail and Export. The gate checks and records these failures separately because Before, edited Fit, character comparisons and Loupe require a loaded document. The rejection runs passed all 200 request checks. An unavailable Bridge runtime and the bridge tripwire were active in the worker subprocesses. Every completed shard checked the source, sidecar and shared bridge hashes before and after execution.
+
+The high-resolution gate also supports separate Fit, Loupe and Export phases. Each phase loads the document and renders the common edited Fit state. The ordinary release test still exercises all routes in one run. The one-worker GFX100S phases passed in 36.4 seconds for Fit and related routes, 163.1 seconds for Loupe, and 176.8 seconds for Export. The X2D passed in 33.8, 146.4 and 153.7 seconds respectively. Every shard subprocess had a 570-second cap.
+
+The additional Canon, Nikon and Olympus shards passed at both worker counts. These include the Z fc, E-10, 50D mRAW and D810 small-RAW route controls. The final worker route matrix has 38 passing files at one worker and 50 at eight workers, with 38 passing at both. The counts include the 25 expected render rejections. Of the 159 files, 121 lack complete passing results at both counts. The per-file route outcomes and phase timings are in `route-results.json`.
+
+The Nikon Coolpix E5700 failed at Load with `camera RGB checkpoint requires a Bayer or X-Trans mosaic`. A separate guarded probe established that the shipped reference renders both its 1599 × 1195 Fit and 2576 × 1924 full frame. Native rejected both with the same checkpoint error. The missing path is four-channel Bayer highlight clipping followed by VNG4 with four independent CFA planes and the demosaic module's CYGM-to-RGB matrix. In the shipped source, `demosaicing/vng.c:181–199,313–327` keeps the original four-channel filter word and leaves both middle and fourth color planes intact. `demosaic.c:859–865,1449–1451` converts the VNG4 output and processed maxima with the camera matrix from `common/colorspaces.c:2385–2461,2498–2513`. The existing Native VNG4 entry point combines two green phases for RGB Bayer, and the Native stock checkpoint rejects the four-color route before that stage.
+
+```powershell
+& $py -B "$out/routes.py" --workers 8 --batch 1 --batch 2 --batch 3 --batch 7 --batch 14 --batch 15 --batch 16 --batch 17 --batch 18 --batch 19 --batch 20 --batch 21
+& $py -B "$out/audit.py" four-bayer
+# From luminexis/, using the same scoped GCC scratch and redirected Cargo target.
+cargo test --offline --locked --release -p lx-app -p lx-library -p lx-pipe -p lx-semantic --lib --no-run --message-format=json > "$out/phase-build.jsonl"
+# From the checkout root.
+& $py -B "$out/routes.py" --build-file "$out/phase-build.jsonl" --workers 1 --rejects-only
+& $py -B "$out/routes.py" --build-file "$out/phase-build.jsonl" --workers 8 --rejects-only
+foreach ($phase in @('export', 'loupe', 'fit')) {
+    & $py -B "$out/routes.py" --build-file "$out/phase-build.jsonl" --workers 1 --phase $phase --batch 1 --batch 2
+}
+foreach ($workers in @(8, 1)) {
+    & $py -B "$out/routes.py" --build-file "$out/phase-build.jsonl" --workers $workers --batch 25 --batch 35 --batch 37
+}
+& $py -B "$out/route_summary.py"
+```
+
+### WP6 dependencies
+
+- `lx-app` still links `lx-dtbridge`. The explicit Bridge worker retains runtime preparation, source and history operations, thumbnails, Fit, Loupe, slideshow and export dispatch. The hybrid path still uses Bridge prefix taps, qualification and process swaps.
+- The Bridge export implementation in `lx-app/src/export/render.rs` uses Engine Export and the Color Output swap. The Bridge modes of `export_fixture`, `xtrans_develop` and `worker/pipeline_probe.rs` belong with reference tools.
+- `lx-library` links the Bridge thumbnail renderer. `lx-pipe` links the Bridge process-swap adapters and uses the crate in its Bridge and GPU benchmark examples. `lx-dtbridge` remains a workspace member. `lx-semantic` and `lx-chroma` link it as a development dependency.
+- Part 15 adds no platform-specific application dependency. The private diagnostic shim targets the shipped Windows oracle. The existing Bridge crate still blocks a macOS build before Metal validation.
+
+### Evidence and cleanup
+
+The route, release, GPU fallback and packed-stage logs are under `D:/Dev-temp/luminexis/P7-05/target/part15`. The two regenerated one-worker TIFFs and their provenance records are in `serial-references`. The targeted Export replay records are in `replay/comparison.jsonl`.
+
+Temporary test data and compiler scratch were removed. `cargo clean --offline --locked --release` removed 7,893 files totaling 7.9 GiB. The redirected `target/` finished at **4,003,995,597 bytes (3.729 GiB)**. The shared Bridge DLL retained SHA-256 `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
+
+### Remaining promotion items
+
+- The Z fc and E-10 resized Native float TIFFs exceed the existing ceiling against their regenerated single-worker references. Both trace pairs place the divergence in Highlights. Native Export's fixed eight-band reduction gives a thread-invariant result with a different accumulation order. A serial-reference policy needs validation against the historical P6-07 encoded matrix.
+- The Nikon E5700 requires the exact four-color Bayer Highlights, VNG4 and CYGM conversion path before its stock Native Load can succeed. The shipped reference renders this file at both sizes. The route gate reports the Native failure.
+- The remaining shards in `route-plan.log` need the worker route requests at both thread counts. The bridge-forbidden smoke and priority runs test Load, Fit, Before, thumbnails, four character tiles, Loupe and Export. The release suite separately exercises slideshow and Mixer Auto on its regular fixtures. Its results do not qualify those features across the entire RAW corpus.
+- The GPU probe verifies CPU fallback after GPU graph admission fails. A device execution failure in the real worker and a fresh timed comparison to the best shipped OpenCL configuration remain unverified.
+- The Windows Bridge build restriction blocks the macOS/Metal test build until the WP6 dependency split.
+
+### Proposed STATUS row
+
+| P7-05 | Native pipeline, preview and full render | Partial | Native is the default. Four release suites and their doctests passed. The shipped-oracle history matched for the Sigma X3F and Phase One files. Full-corpus route coverage and resized float TIFF parity remain open. |
+
+### Proposed README text
+
+Native is the default renderer for Develop and Export. Fit uses GPU acceleration where supported and falls back to the Native CPU renderer after GPU errors. The remaining parity work covers part of the RAW corpus and resized float TIFF exports.

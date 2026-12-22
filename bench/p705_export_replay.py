@@ -22,6 +22,8 @@ FORMATS = {
     "tiff32": ("tif", 2.0862e-6),
     "tiff32-2048": ("tif", 7.7486e-7),
 }
+# The shipped Highlights reduction varies with worker count on these resized exports.
+SERIAL_RESIZED = {"050", "053"}
 HISTORICAL_REJECTS = {
     "009": "Out of bounds access in ByteStream",
     "013": "No decoder found. Sorry.",
@@ -77,21 +79,22 @@ def darktable(args, source, xmp, reference, scratch, fmt, env):
         pending.unlink(missing_ok=True)
 
 
-def app_export_oracle(args, source, xmp, scratch, name, env):
+def app_export_oracle(args, source, xmp, destination, name, env, workers):
     """Render stock S4 modules with the application's Export compatibility settings."""
     oracle_env = dict(env, LX_RUNTIME=str(args.bridge_runtime),
-                      LX_EXPORT_ORACLE_DIR=str(scratch / "oracle"),
-                      OMP_NUM_THREADS="8", OMP_THREAD_LIMIT="8")
+                      LX_EXPORT_ORACLE_DIR=str(destination),
+                      OMP_NUM_THREADS=str(workers), OMP_THREAD_LIMIT=str(workers))
     for key in ("LX_TEST_FORBID_DTBRIDGE", "P705_OPENCL", "P705_SERIAL_MODULE",
                 "P705_SEED_DEMOSAIC", "P705_SPLIT_DEMOSAIC", "P705_FRAME_DIR"):
         oracle_env.pop(key, None)
-    log = scratch / "app-export-oracle.log"
+    suffix = "" if workers == 8 else "-serial"
+    log = destination.parent / f"app-export-oracle{suffix}.log"
     code = run([args.examples / "export_fixture.exe", source, xmp, name,
                 "--stock-oracle", "--tiff-only"], oracle_env, log)
     if code:
         raise RuntimeError(f"stock Export oracle exited {code}")
-    if b"P705_THREADS\t8\t8\t8" not in log.read_bytes():
-        raise RuntimeError(f"stock Export oracle did not confirm its eight-worker team in {log}")
+    if f"P705_THREADS\t{workers}\t{workers}\t{workers}".encode() not in log.read_bytes():
+        raise RuntimeError(f"stock Export oracle did not confirm its {workers}-worker team in {log}")
 
 
 def replay(args, entry, env):
@@ -124,25 +127,30 @@ def replay(args, entry, env):
         loader_rejected = rejection is not None and (
             f'kind: RawDecoder, message: "{rejection}"'.encode() in native_log.read_bytes()
         )
-        stock_error = None
+        stock_errors = {}
+        oracle_dirs = {8: scratch / "oracle", 1: scratch / "oracle-serial"}
+        serial_resized = (name[:3] in SERIAL_RESIZED
+                          and not (args.archive / "dt" / "tiff32-2048" / f"{name}.tif").is_file())
         if args.bridge_runtime and expected:
-            try:
-                app_export_oracle(args, source, xmp, scratch, name, env)
-            except (RuntimeError, subprocess.TimeoutExpired) as error:
-                stock_error = str(error)
+            for workers in (8, 1) if serial_resized else (8,):
+                try:
+                    app_export_oracle(args, source, xmp, oracle_dirs[workers], name, env, workers)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    stock_errors[workers] = str(error)
         for fmt, (extension, ceiling) in FORMATS.items():
             filename = f"{name}.{extension}"
             reference = args.archive / "dt" / fmt / filename
             output = scratch / "lx" / fmt / filename
             regenerated = expected and not reference.is_file()
+            workers = 1 if serial_resized and fmt == "tiff32-2048" else 8
             if regenerated:
                 if args.bridge_runtime:
-                    reference = scratch / "oracle" / "lx" / fmt / filename
+                    reference = oracle_dirs[workers] / "lx" / fmt / filename
                 else:
                     reference = (args.output / "dt" if fmt == "tiff32-2048" else scratch / "dt") / fmt / filename
             try:
-                if regenerated and stock_error:
-                    raise RuntimeError(stock_error)
+                if regenerated and workers in stock_errors:
+                    raise RuntimeError(stock_errors[workers])
                 if regenerated and not reference.is_file():
                     if args.bridge_runtime:
                         raise RuntimeError(f"missing stock Export reference {reference}")
@@ -151,6 +159,8 @@ def replay(args, entry, env):
                     darktable(args, source, xmp, reference, scratch, fmt, env)
                 row = dict(case=name, format=fmt, source_sha256=before[0], reference_sha256=digest(reference),
                            native_sha256=digest(output), regenerated=regenerated, native_exit=code)
+                if regenerated:
+                    row["reference_workers"] = workers if args.bridge_runtime else 1
                 if expected and code == 0 and row["native_sha256"] and row["reference_sha256"]:
                     log = scratch / f"{fmt}-compare.log"
                     run([args.examples / "export_compare.exe", output, reference], env, log)
@@ -170,7 +180,8 @@ def replay(args, entry, env):
             finally:
                 output.unlink(missing_ok=True)
                 if args.bridge_runtime:
-                    (scratch / "oracle" / "lx" / fmt / filename).unlink(missing_ok=True)
+                    for directory in oracle_dirs.values():
+                        (directory / "lx" / fmt / filename).unlink(missing_ok=True)
                 elif regenerated and fmt != "tiff32-2048":
                     reference.unlink(missing_ok=True)
     finally:
@@ -185,13 +196,13 @@ def main():
     oracle = parser.add_mutually_exclusive_group(required=True)
     oracle.add_argument("--darktable-cli", type=Path)
     oracle.add_argument("--bridge-runtime", type=Path,
-                        help="Private stock S4 shim with P6-07 Export compatibility and eight workers")
+                        help="Private stock S4 shim with P6-07 Export compatibility and a default eight-worker team")
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--jobs", type=int, choices=[1, 2], default=1)
     parser.add_argument("--native-workers", type=int, choices=range(1, 9))
     args = parser.parse_args()
     if args.bridge_runtime and args.jobs != 1:
-        parser.error("--bridge-runtime uses an eight-worker oracle and requires --jobs 1")
+        parser.error("--bridge-runtime can use eight oracle workers and requires --jobs 1")
     workers = args.native_workers or 8 // args.jobs
     if workers * args.jobs > 8:
         parser.error("Native workers across concurrent cases must fit within eight threads")

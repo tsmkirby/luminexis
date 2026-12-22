@@ -20,7 +20,7 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView, Palette } from "std-widgets.slint";
-import { MaskParameter, MasksPanel } from "masks.slint";
+import { MaskParameter, MasksPanel, MaskTreeRow } from "masks.slint";
 export { MaskParameter }
 import { MenuState, MenuGate } from "menu-state.slint";
 import { SystemMenu } from "system-menu.slint";
@@ -362,6 +362,11 @@ export component MainWindow inherits Window {
     in property <image> loupe-image;
     in property <string> mask-scope: "Global";
     in property <[string]> mask-layers;
+    in property <[MaskTreeRow]> mask-tree;
+    in property <[image]> mask-thumbnails;
+    in property <[string]> mask-targets;
+    in-out property <int> mask-move-target;
+    in property <bool> mask-group-selected;
     in property <[string]> mask-components;
     in property <[MaskParameter]> mask-range-parameters;
     in property <[MaskParameter]> mask-adjustment-parameters;
@@ -971,6 +976,19 @@ export component MainWindow inherits Window {
                     return accept;
                 }
             }
+            if (root.masks-open && !root.cmd-open && !root.settings-open && !root.mini-open && e.text == Key.Escape) {
+                if (root.gesture-live && !root.mask-drawing) { root.canvas-release(false); }
+                else { root.mask-action("escape", 0); }
+                return accept;
+            }
+            if (!root.cmd-open && !root.settings-open && e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
+                if (e.text == "W" || e.text == "w") { root.mask-action("toggle", 0); return accept; }
+                if (root.masks-open && !root.gesture-live && root.mask-license == "") {
+                    if (e.text == "M" || e.text == "m") { root.mask-action("new", 0); return accept; }
+                    if (e.text == "G" || e.text == "g") { root.mask-action("new-group", 0); return accept; }
+                    if (root.mask-group-selected && (e.text == "A" || e.text == "a")) { root.mask-action("add-mask", 0); return accept; }
+                }
+            }
             if (root.gesture-live) {
                 if (e.text == Key.Escape) { root.canvas-release(false); }
                 return accept;
@@ -1557,11 +1575,6 @@ export component MainWindow inherits Window {
             Rectangle {
                 y: 0px; height: 59px;
                 Text { x: 16px; y: 25px; text: root.mask-scope; color: Tokens.text; font-size: 15px; font-weight: 600; }
-                Pill {
-                    y: 24px; width: self.preferred-width; x: parent.width - self.width - 12px;
-                    label: root.masks-open ? "Adjustments" : "Masks";
-                    activated => { root.masks-open = !root.masks-open; if (!root.masks-open) { root.mask-action("scope", -1); } }
-                }
                 Text {
                     visible: !root.masks-open;
                     y: 8px;
@@ -1576,10 +1589,18 @@ export component MainWindow inherits Window {
                     accessible-live-region: polite;
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
+                Pill {
+                    y: 24px; width: self.preferred-width; x: parent.width - self.width - 12px;
+                    label: root.masks-open ? "Adjustments" : "Masks";
+                    enabled: root.has-image;
+                    tooltip: root.masks-open ? "Return to adjustments · Shift+W" : "Open Masks · Shift+W";
+                    activated => { root.mask-action("toggle", 0); }
+                }
             }
             if root.masks-open: MasksPanel {
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
-                layers: root.mask-layers; components: root.mask-components;
+                tree: root.mask-tree; components: root.mask-components; thumbnails: root.mask-thumbnails;
+                group-selected: root.mask-group-selected; targets: root.mask-targets; move-target <=> root.mask-move-target;
                 range-parameters: root.mask-range-parameters;
                 adjustment-parameters: root.mask-adjustment-parameters;
                 adjustment-group: root.mask-adjustment-group;

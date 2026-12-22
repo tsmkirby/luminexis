@@ -1,5 +1,6 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
+mod cache;
 mod color;
 mod edit_params;
 mod geometry;
@@ -7,9 +8,14 @@ mod gpu;
 mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
+pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
-pub use stock::{render_export_lab, render_stages, render_stock, render_with_colorout_input, stock_output};
+pub use stock::{
+    render_export_lab, render_export_lab_stages, render_stages, render_stock, render_stock_cached,
+    render_with_colorout_input,
+    stock_output,
+};
 
 use crate::masks::history::{BlendStage, HistoryMasks};
 use lx_blend::rgb_mask::RgbMaskSpace;
@@ -175,6 +181,8 @@ fn materialize(source: &RawSource, frame: &mut RawPrefix) -> Result<(), String> 
         frame.pixels = match &source.input.pixels {
             RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => samples.clone(),
             RawPixels::MosaicU16(_) => return Err("uint16 input requires rawprepare".into()),
+            RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
+            RawPixels::Unavailable(error) => return Err(error.to_string()),
         };
         if frame.pixels.len() != frame.width as usize * frame.height as usize * frame.channels {
             return Err("incomplete packed RAW input".into());
@@ -188,16 +196,18 @@ fn prepare(
     state: &ModuleDefaults,
     frame: &mut RawPrefix,
 ) -> Result<(), String> {
-    let (data, call) = commit_rawprepare(source, state)?;
-    let width = call.width as u32;
-    let height = call.height as u32;
-    let origin = call.crop_origin;
     let pixels = match &source.input.pixels {
         RawPixels::MosaicU16(samples) => rawprepare::Src::U16(samples),
         RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => {
             rawprepare::Src::F32(samples)
         }
+        RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
+        RawPixels::Unavailable(error) => return Err(error.to_string()),
     };
+    let (data, call) = commit_rawprepare(source, state)?;
+    let width = call.width as u32;
+    let height = call.height as u32;
+    let origin = call.crop_origin;
     let mut output = vec![0.0; width as usize * height as usize * frame.channels];
     let rows = rawprepare::process(
         &data,

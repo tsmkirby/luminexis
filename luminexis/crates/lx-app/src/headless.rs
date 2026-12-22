@@ -792,6 +792,83 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
     ))
 }
 
+fn drag_visible_samples(
+    h: &mut Headless,
+    n: usize,
+    mut apply: impl FnMut(&mut Headless, usize),
+) -> Result<(Vec<f64>, crate::worker::FrameInfo), String> {
+    apply(h, 0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    h.render();
+    let mut samples = Vec::with_capacity(n);
+    let mut last = h.ctrl.last_frame_info();
+    for i in 1..=n {
+        let t0 = Instant::now();
+        let n0 = h.ctrl.latencies_split().0.len();
+        apply(h, i);
+        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
+        h.render();
+        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+        last = h.ctrl.last_frame_info();
+    }
+    Ok((samples, last))
+}
+
+/// Fit drag timings for the P7-09 controls, using the same input-to-visible
+/// boundary as `--bench-latency`.
+pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
+    use crate::controller::control_index;
+    use lx_semantic::ControlId;
+    let mut h = Headless::new()?;
+    h.load_and_wait(raw, Duration::from_secs(180))?;
+    h.render();
+    let first = h.ctrl.last_frame_info();
+    let px = h.ctrl.last_frame_px();
+    let expo = control_index(ControlId::Exposure);
+    let contrast = control_index(ControlId::Contrast);
+    let colour = control_index(ControlId::Saturation);
+    let tone = control_index(ControlId::Highlights);
+    let (exposure, exposure_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(expo, (i as f64 - 10.0) * 0.1);
+    })?;
+    h.ctrl.control_commit(expo, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (contrast_s, contrast_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(contrast, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(contrast, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (colour_s, colour_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(colour, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(colour, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (tone_s, tone_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(tone, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(tone, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (sharpen_s, sharpen_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ui.invoke_sharpening_live(0, 20.0 + i as f32);
+    })?;
+    let row = |label: &str, times: &[f64], info: crate::worker::FrameInfo| {
+        format!(
+            "{label}\t{}x{}\t{}\t{}\tuploads={}\trenders={}",
+            px.0, px.1, times.len(), stats(times), info.prefix_uploads, info.prefix_renders
+        )
+    };
+    Ok(format!(
+        "control\tfit\tn\tslider input -> visible\n{}\n{}\n{}\n{}\n{}\nfirst_uploads={} first_renders={}",
+        row("exposure", &exposure, exposure_info),
+        row("contrast", &contrast_s, contrast_info),
+        row("saturation", &colour_s, colour_info),
+        row("highlights", &tone_s, tone_info),
+        row("sharpen-amount", &sharpen_s, sharpen_info),
+        first.prefix_uploads,
+        first.prefix_renders,
+    ))
+}
+
 /// Measure full-window drag presentation, reuse at release, and the
 /// first and fifth full-fit variation crops reaching the offscreen UI.
 pub fn run_bench(raw: &Path) -> Result<String, String> {

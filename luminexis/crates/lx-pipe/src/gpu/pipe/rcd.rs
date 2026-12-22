@@ -41,6 +41,15 @@ impl GpuPipe {
     /// Prepare lazy pipelines on background threads. A render can concurrently
     /// stage the source and waits only for each pipeline when it is used.
     pub fn start_native_bayer_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.start_native_prewarm(false)
+    }
+
+    /// Warm the Bayer graph and the drawn exposure kernels used by Develop.
+    pub fn start_native_develop_prewarm(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.start_native_prewarm(true)
+    }
+
+    fn start_native_prewarm(&mut self, drawn_masks: bool) -> Option<std::thread::JoinHandle<()>> {
         if !self.core.device.features().contains(wgpu::Features::SHADER_F64) {
             return None;
         }
@@ -53,6 +62,7 @@ impl GpuPipe {
             .chain([lab, resize, geometry, self.copy_pipe.pipeline.clone(),
                 self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone()])
             .chain(self.cmte.bayer_pipelines().into_iter().cloned()).collect();
+        let masks = drawn_masks.then(|| (self.grouped_mask_kernels.clone(), self.core.device.clone()));
         Some(std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -65,6 +75,9 @@ impl GpuPipe {
                     });
                 }
             });
+            if let Some((kernels, device)) = masks {
+                kernels.get_or_init(|| std::sync::Arc::new(super::super::ColorMaskKernels::new(&device)));
+            }
             if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
                 eprintln!("native Bayer background compile {:?}", start.elapsed());
             }

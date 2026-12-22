@@ -30,6 +30,17 @@ pub fn render_stock(
     render_stages(source, history, fit, |_, _| {})
 }
 
+/// Same pixels as [`render_stock`], reusing RAW, demosaic and stock checkpoints
+/// whose upstream module parameters are unchanged.
+pub fn render_stock_cached(
+    cache: &mut super::StockCache,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+) -> Result<ImageF32, String> {
+    render(source, history, fit, None, |_, _| {}, |_| {}, Some(cache))
+}
+
 /// Render with an observer for the packed color stages in history order.
 pub fn render_stages(
     source: &RawSource,
@@ -37,7 +48,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, observe, |_| {})
+    render(source, history, fit, None, observe, |_| {}, None)
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -47,7 +58,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, |_, _| {}, adjust)
+    render(source, history, fit, None, |_, _| {}, adjust, None)
 }
 
 /// Evaluate the high-quality export graph through the Lab input to colorout.
@@ -57,7 +68,17 @@ pub fn render_export_lab(
     history: &History,
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
 ) -> Result<ImageF32, String> {
-    render(source, history, None, Some(&output_roi), |_, _| {}, |_| {})
+    render_export_lab_stages(source, history, output_roi, |_, _| {})
+}
+
+/// Observe packed stages for the high-quality export graph.
+pub fn render_export_lab_stages(
+    source: &RawSource,
+    history: &History,
+    output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
+    observe: impl FnMut(&str, &[f32]),
+) -> Result<ImageF32, String> {
+    render(source, history, None, Some(&output_roi), observe, |_| {}, None)
 }
 
 fn render(
@@ -67,8 +88,27 @@ fn render(
     export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
     mut observe: impl FnMut(&str, &[f32]),
     adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    mut cache: Option<&mut super::StockCache>,
 ) -> Result<ImageF32, String> {
-    let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
+    let fit_key = fit;
+    if let Some(cache) = cache.as_deref() {
+        if let Some(image) = cache.cached_stock(history, fit_key)? {
+            return Ok(image);
+        }
+    }
+    let cached_raw = match cache.as_deref() {
+        Some(cache) => cache.cached_raw(history)?,
+        None => None,
+    };
+    let input = if let Some(cached) = cached_raw {
+        cached
+    } else {
+        let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
+        if let Some(cache) = cache.as_mut() {
+            cache.store_raw(history, input.clone())?;
+        }
+        input
+    };
     // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
     // piece->iwidth/iheight, before rawprepare removes the sensor margins.
     let dimensions = FrameDimensions {
@@ -115,17 +155,29 @@ fn render(
         dimensions.prepared.map(|n| n as i32),
         camera_roi,
     )?;
-    let mut camera = camera_rgb_roi(
-        source,
-        history,
-        input,
-        lens.as_ref()
-            .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
-        if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
-        lx_op_finalscale::Interpolator::FRESH_CONFIG,
-        |frame| observe("highlights", &frame.pixels),
-        |_, _| {},
-    )?;
+    let cached_camera = match cache.as_deref() {
+        Some(cache) => cache.cached_camera(history, fit_key)?,
+        None => None,
+    };
+    let mut camera = if let Some(cached) = cached_camera {
+        cached
+    } else {
+        let camera = camera_rgb_roi(
+            source,
+            history,
+            input,
+            lens.as_ref()
+                .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
+            if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
+            lx_op_finalscale::Interpolator::FRESH_CONFIG,
+            |frame| observe("highlights", &frame.pixels),
+            |_, _| {},
+        )?;
+        if let Some(cache) = cache.as_mut() {
+            cache.store_camera(history, fit_key, camera.clone())?;
+        }
+        camera
+    };
     observe("demosaic", &camera.pixels);
     let needs_masks = history.active_rows().iter().any(|row| {
         row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
@@ -463,8 +515,12 @@ fn render(
                 adjust_colorout(&mut pixels);
                 linear_rec2020_output(&pixels, &mut output)?;
                 observe(operation, &output);
-                return ImageF32::new(width as u32, height as u32, 4, output)
-                    .map_err(|error| error.to_string());
+                let image = ImageF32::new(width as u32, height as u32, 4, output)
+                    .map_err(|error| error.to_string())?;
+                if let Some(cache) = cache.as_mut() {
+                    cache.store_stock(history, fit_key, image.clone())?;
+                }
+                return Ok(image);
             }
             _ => unreachable!(),
         }

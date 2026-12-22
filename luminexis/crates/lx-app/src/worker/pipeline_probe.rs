@@ -17,7 +17,7 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
     }
     let started = Instant::now();
     let timing = std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some();
-    let engine = match backend.unwrap_or("bridge") {
+    let engine = match backend.unwrap_or(super::Worker::DEFAULT_ENGINE) {
         "bridge" => {
             let paths = crate::default_paths();
             Some(

@@ -4,17 +4,45 @@ use super::adjustments::{CURVE, DENOISE, LOCAL_CONTRAST, WB_PRESET, WHEELS};
 use lx_history::{BlendParams, History, Instance, StoredForm};
 use lx_mask::{Mode, Pos};
 use lx_pipe::raw_input::RawSource;
-use lx_semantic::masks::{Adjustments, Layer, Source};
+use lx_semantic::masks::{Adjustments, Layer, Source, tree_order};
 use lx_semantic::{ControlId, Grade, GradeRange, NativeWrite, SemanticState, mixer, presence};
 use std::collections::BTreeMap;
 
 pub(crate) fn needed(layers: &[Layer]) -> bool {
-    layers.iter().any(|layer| {
-        layer.enabled
+    needs_extended(layers) || grouped_drawn(layers)
+}
+
+pub(crate) fn needs_extended(layers: &[Layer]) -> bool {
+    tree_order(layers).into_iter().any(|(i, _, enabled)| {
+        let layer = &layers[i];
+        enabled
             && layer.opacity > 0.0
-            && !layer.components.is_empty()
+            && layer.has_coverage()
             && !layer.adjustments.local.is_empty()
     })
+}
+
+/// Keep the established raster route for groups with coverage darktable cannot
+/// currently represent from a catalogue snapshot.
+fn grouped_drawn(layers: &[Layer]) -> bool {
+    // Keep the same checkpoint when a mask moves between a group and the top level.
+    layers.iter().any(|layer| layer.group) && tree_order(layers).into_iter().any(|(index, _, enabled)| {
+        let layer = &layers[index];
+        enabled
+            && layer.has_coverage()
+            && layer.opacity > 0.0
+            && (layer.adjustments.exposure != 0.0 || layer.adjustments.sharpening > 0.0)
+    }) && layers.iter().all(|layer| {
+        layer.refine == 0.0 && layer.components.iter().enumerate().all(|(index, component)| {
+            (component.mode == Mode::Subtract || (index == 0 && component.mode == Mode::Add))
+                && matches!(component.source, Source::Circle { .. } | Source::Ellipse { .. }
+                    | Source::Path { .. })
+        })
+    })
+}
+
+pub(crate) fn can_register(source: &RawSource, history: &History) -> bool {
+    Registration::new(source, history).is_ok()
 }
 
 pub(crate) fn append(
@@ -23,26 +51,31 @@ pub(crate) fn append(
     layers: &[Layer],
 ) -> Result<(), String> {
     let registration = Registration::new(source, history)?;
-    let mut forms = Forms::default();
+    let mut forms = Forms {
+        next: history.active_forms().iter().map(|form| form.id).max().unwrap_or(0),
+        ..Default::default()
+    };
     // A duplicate is inserted immediately after the base. Reverse insertion
     // keeps same-operation instances in the catalogue's layer order.
-    for layer in layers.iter().rev().filter(|layer| {
-        layer.enabled
-            && layer.opacity > 0.0
-            && !layer.components.is_empty()
-            && (!layer.adjustments.local.is_empty()
-                || layer.adjustments.exposure != 0.0
-                || layer.adjustments.sharpening != 0.0)
-    }) {
-        let group = forms.group(layer, layers, &registration)?;
-        for id in presence::IDS {
-            let key = lx_semantic::spec(id).key;
-            if let Some(edit) = presence::edit(id, f64::from(layer.adjustments.local_value(key))) {
-                append_presence(history, edit, Some(layer), group, &forms.pending)?;
-                forms.pending.clear();
-            }
+    for (index, _, enabled) in tree_order(layers).into_iter().rev() {
+        let layer = &layers[index];
+        if !enabled || layer.opacity <= 0.0 || !layer.has_coverage() {
+            continue;
         }
-        for (module, writes) in module_writes(&layer.adjustments) {
+        let writes_by_module = module_writes(&layer.adjustments);
+        let mut presence_edits = presence::IDS.into_iter().filter_map(|id| {
+            let key = lx_semantic::spec(id).key;
+            presence::edit(id, f64::from(layer.adjustments.local_value(key)))
+        }).peekable();
+        if writes_by_module.is_empty() && presence_edits.peek().is_none() {
+            continue;
+        }
+        let Some(group) = forms.group(layer, layers, &registration)? else { continue };
+        for edit in presence_edits {
+            append_presence(history, edit, Some(layer), group, &forms.pending)?;
+            forms.pending.clear();
+        }
+        for (module, writes) in writes_by_module {
             let base = Instance::base(module);
             let defaults = history.defaults(&base).map_err(error)?;
             let mut blend = BlendParams::from_bytes(&defaults.blend).map_err(error)?;
@@ -279,7 +312,7 @@ impl Registration {
 struct Forms {
     next: i32,
     pending: Vec<StoredForm>,
-    groups: BTreeMap<u64, i32>,
+    groups: BTreeMap<u64, Option<i32>>,
 }
 
 impl Forms {
@@ -288,11 +321,11 @@ impl Forms {
         self.next
     }
 
-    fn push(&mut self, id: i32, kind: u32, count: usize, points: Vec<u8>) {
+    fn push(&mut self, id: i32, kind: u32, name: &str, count: usize, points: Vec<u8>) {
         self.pending.push(StoredForm {
             id,
             kind,
-            name: String::new(),
+            name: name.into(),
             version: 6,
             point_count: count,
             points,
@@ -305,9 +338,32 @@ impl Forms {
         layer: &Layer,
         layers: &[Layer],
         reg: &Registration,
-    ) -> Result<i32, String> {
+    ) -> Result<Option<i32>, String> {
         if let Some(&id) = self.groups.get(&layer.id) {
             return Ok(id);
+        }
+        if layer.group {
+            let id = self.id();
+            let mut children = Vec::new();
+            for child in layers.iter().filter(|child| child.parent == Some(layer.id) && child.enabled && child.opacity > 0.0) {
+                if let Some(form) = self.group(child, layers, reg)? {
+                    // Darktable seeds the destination with the first child.
+                    // Later UNION operations read the destination in place.
+                    let union = u32::from(!children.is_empty()) << 3;
+                    let state = 3 | union | (u32::from(child.invert) << 2);
+                    append_child(&mut children, form, id, state, (child.opacity * 100.0 * 0.01).min(1.0));
+                }
+            }
+            let count = children.len() / 16;
+            let group = (count > 0).then_some(id);
+            if count > 0 {
+                self.push(id, 4, &layer.name, count, children);
+            }
+            self.groups.insert(layer.id, group);
+            return Ok(group);
+        }
+        if layer.components.is_empty() {
+            return Ok(None);
         }
         if layer.refine > 0.0 {
             return Err("Native adjustments require a drawn mask without Refine edge".into());
@@ -326,10 +382,10 @@ impl Forms {
                         .ok_or("Missing mask layer")?;
                     let earlier = layers[..index]
                         .iter()
-                        .find(|candidate| candidate.id == *previous)
+                        .find(|candidate| candidate.id == *previous && !candidate.group)
                         .ok_or("Missing reused mask layer")?;
                     (
-                        self.group(earlier, &layers[..index], reg)?,
+                        self.group(earlier, &layers[..index], reg)?.ok_or("Empty reused mask")?,
                         earlier.invert,
                         earlier.opacity,
                     )
@@ -351,18 +407,15 @@ impl Forms {
                 } else {
                     0
                 };
-            children.extend(child.to_le_bytes());
-            children.extend(id.to_le_bytes());
-            children.extend((state as u32).to_le_bytes());
-            children.extend(opacity.to_le_bytes());
+            append_child(&mut children, child, id, state, opacity);
         }
-        self.push(id, 4, layer.components.len(), children);
-        self.groups.insert(layer.id, id);
-        Ok(id)
+        self.push(id, 4, &layer.name, layer.components.len(), children);
+        self.groups.insert(layer.id, Some(id));
+        Ok(Some(id))
     }
 
     fn shape(&mut self, source: &Source, reg: &Registration) -> Result<i32, String> {
-        let (kind, count, bytes) = match source {
+        let (kind, name, count, bytes) = match source {
             Source::Circle {
                 center,
                 radius,
@@ -371,6 +424,7 @@ impl Forms {
                 let [x, y] = reg.point(*center);
                 (
                     1,
+                    "Circle",
                     1,
                     floats([x, y, reg.length(*radius), reg.length(*feather)]),
                 )
@@ -397,7 +451,7 @@ impl Forms {
                     reg.length(*feather),
                 ]);
                 bytes.extend(0_u32.to_le_bytes());
-                (32, 1, bytes)
+                (32, "Ellipse", 1, bytes)
             }
             Source::Path { points, feather } if points.len() >= 3 => {
                 let mut bytes = Vec::new();
@@ -407,14 +461,21 @@ impl Forms {
                     bytes.extend(floats([x, y, x, y, x, y, border, border]));
                     bytes.extend(1_u32.to_le_bytes());
                 }
-                (2, points.len(), bytes)
+                (2, "Path", points.len(), bytes)
             }
             _ => return Err("Native adjustments require a circle, ellipse or path mask".into()),
         };
         let id = self.id();
-        self.push(id, kind, count, bytes);
+        self.push(id, kind, name, count, bytes);
         Ok(id)
     }
+}
+
+fn append_child(bytes: &mut Vec<u8>, child: i32, parent: i32, state: u32, opacity: f32) {
+    bytes.extend(child.to_le_bytes());
+    bytes.extend(parent.to_le_bytes());
+    bytes.extend(state.to_le_bytes());
+    bytes.extend(opacity.to_le_bytes());
 }
 
 fn floats<const N: usize>(values: [f32; N]) -> Vec<u8> {
@@ -423,4 +484,317 @@ fn floats<const N: usize>(values: [f32; N]) -> Vec<u8> {
 
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lx_dtbridge::{Engine, RenderSize};
+    use lx_semantic::masks::Component;
+    use std::{fmt::Write, path::Path, time::Instant};
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut encoded = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(encoded, "{byte:02x}").unwrap();
+        }
+        encoded
+    }
+
+    /// Export the real app-generated instances and forms for the S4 test replay.
+    /// This fixture uses ASCII names and starts from the source defaults.
+    fn grouped_xmp(history: &History) -> String {
+        let order = history.order().entries().iter().map(|id| format!("{},{}", id.operation, id.priority))
+            .collect::<Vec<_>>().join(",");
+        let rows: Vec<_> = history.order().entries().iter().filter(|id| id.priority != 0)
+            .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap()).collect();
+        let mut xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:darktable="http://darktable.sf.net/"
+            darktable:xmp_version="5" darktable:iop_order_version="4" darktable:history_end="{}"
+            darktable:iop_order_list="{order}" darktable:auto_presets_applied="0">
+            <darktable:history><rdf:Seq>"#, rows.len(),
+        );
+        for (num, row) in rows.iter().enumerate() {
+            write!(xml, r#"<rdf:li darktable:num="{num}" darktable:operation="{}"
+                darktable:multi_priority="{}" darktable:modversion="{}" darktable:enabled="1"
+                darktable:params="{}" darktable:blendop_version="14" darktable:blendop_params="{}"
+                darktable:multi_name="{}" darktable:multi_name_hand_edited="1"/>"#,
+                row.instance.operation, row.instance.priority, row.version, hex(&row.params),
+                hex(&row.blend), row.instance_name,
+            ).unwrap();
+        }
+        xml.push_str("</rdf:Seq></darktable:history><darktable:masks_history><rdf:Seq>");
+        for form in history.active_forms() {
+            write!(xml, r#"<rdf:li darktable:mask_num="0" darktable:mask_id="{}"
+                darktable:mask_type="{}" darktable:mask_version="{}" darktable:mask_nb="{}"
+                darktable:mask_name="{}" darktable:mask_src="{}" darktable:mask_points="{}"/>"#,
+                form.id, form.kind, form.version, form.point_count, form.name, hex(&form.source), hex(&form.points),
+            ).unwrap();
+        }
+        xml.push_str("</rdf:Seq></darktable:masks_history></rdf:Description></rdf:RDF></x:xmpmeta>");
+        xml
+    }
+
+    #[test]
+    fn three_group_levels_replay_in_darktable() {
+        if crate::test_support::run_isolated() { return; }
+        let directory = crate::test_support::scratch("grouped-oracle-");
+        let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+        let before = lx_library::hash_file(&original).unwrap();
+        let photo = directory.path().join("Grouped replay.rw2");
+        std::fs::copy(&original, &photo).unwrap();
+        let source = lx_pipe::raw_input::open(&photo, lx_par::threads()).unwrap();
+        let mut history = source.history(Default::default()).unwrap();
+        let baseline = history.clone();
+        let layers = grouped_exposure_fixture();
+        assert!(needed(&layers));
+        append(&source, &mut history, &layers).unwrap();
+        assert_eq!(history.active_forms().iter().filter(|form| form.kind == 4).count(), 5);
+        let names: Vec<_> = history.order().entries().iter()
+            .filter(|id| id.operation == "exposure" && id.priority > 0)
+            .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap().instance_name.as_str())
+            .collect();
+        assert_eq!(names, ["Group 1", "Group 3", "Mask 4"]);
+        let xmp = directory.path().join("grouped.xmp");
+        std::fs::write(&xmp, grouped_xmp(&history)).unwrap();
+        if let Some(output) = std::env::var_os("LX_MASK_GROUPS_ORACLE_XMP") {
+            std::fs::copy(&xmp, output).unwrap();
+        }
+        let engine = Engine::start(crate::default_paths().runtime,
+            directory.path().join("config"), directory.path().join("cache")).unwrap();
+        let id = engine.load(&photo).unwrap();
+        let stock = engine.preview_render(id, RenderSize::Fit(640, 640)).unwrap();
+        let native_stock = lx_pipe::raw_prefix::render_stock(&source, &baseline, Some([640, 640])).unwrap();
+        let hash = |frame: &lx_core::ImageF32| blake3::hash(bytemuck::cast_slice(&frame.data));
+        eprintln!("Stock Fit darktable {}, native {}", hash(&stock), hash(&native_stock));
+        engine.preview_close(id).unwrap();
+        engine.apply_xmp(id, &xmp).unwrap();
+        let mut exact = true;
+        for bounds in [Some([640, 640]), None] {
+            let start = Instant::now();
+            let reference = match bounds {
+                Some([w, h]) => engine.preview_render(id, RenderSize::Fit(w, h)),
+                None => engine.render(id, RenderSize::Full),
+            }.unwrap();
+            let oracle_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            let native = lx_pipe::raw_prefix::render_stock(&source, &history, bounds).unwrap();
+            let native_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((reference.w, reference.h), (native.w, native.h));
+            eprintln!("Grouped replay {:?}, {} lanes: darktable {:.2} ms {}, native {:.2} ms {}",
+                bounds, native.data.len(), oracle_ms, hash(&reference), native_ms, hash(&native));
+            if hash(&native) != hash(&reference) {
+                let (mismatches, max) = native.data.iter().zip(&reference.data).fold(
+                    (0, 0.0_f32), |(count, max), (a, b)| {
+                        (count + usize::from(a.to_bits() != b.to_bits()), max.max((a - b).abs()))
+                    },
+                );
+                eprintln!("Grouped replay mismatch: {mismatches} lanes, max difference {max}");
+                exact = false;
+            }
+        }
+        assert_eq!(lx_library::hash_file(&original).unwrap(), before);
+        assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+        assert!(exact, "darktable and native histories must replay bit-for-bit");
+    }
+
+    fn grouped_exposure_fixture() -> [Layer; 5] {
+        let mut layers = [Layer::group(1), Layer::group(2), Layer::group(3), Layer::new(4), Layer::new(5)];
+        layers[1].parent = Some(1);
+        layers[2].parent = Some(2);
+        layers[3].parent = Some(3);
+        layers[4].parent = Some(1);
+        for (index, center) in [(3, [0.36, 0.5]), (4, [0.66, 0.58])] {
+            layers[index].components.push(Component::new(Source::Circle { center, radius: 0.16, feather: 0.08 }));
+        }
+        layers[4].opacity = 0.7;
+        for (index, exposure) in [(0, 0.6), (2, 0.4), (3, -0.2)] {
+            layers[index].adjustments.exposure = exposure;
+        }
+        layers
+    }
+
+    #[test]
+    fn grouped_drawn_exposure_integrated_gpu_twin() {
+        use lx_pipe::gpu::{Core, GpuPipe};
+        use lx_pipe::raw_prefix::{NativeGpuSourceCache, render_stock};
+        let photo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+        let before = lx_library::hash_file(&photo).unwrap();
+        let source = lx_pipe::raw_input::open(&photo, lx_par::threads()).unwrap();
+        let baseline = source.history(Default::default()).unwrap();
+        let mut pipe = GpuPipe::with_core(Core::headless_vulkan().unwrap()).unwrap();
+        pipe.start_native_develop_prewarm().unwrap().join().unwrap();
+        let mut cache = NativeGpuSourceCache::default();
+        let bounds = Some([1600, 1600]);
+        cache.render_shared_drawn(&mut pipe, &source, &baseline, bounds).unwrap();
+        let mut layers = grouped_exposure_fixture();
+        let mut compare = |name: &str, layers: &[Layer]| {
+            let mut history = baseline.clone();
+            append(&source, &mut history, layers).unwrap();
+            let start = Instant::now();
+            let gpu = cache.render_shared_drawn(&mut pipe, &source, &history, bounds).unwrap();
+            let gpu_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let cpu = render_stock(&source, &history, bounds).unwrap();
+            assert_eq!((gpu.w, gpu.h), (cpu.w, cpu.h));
+            let max = gpu.data.iter().zip(&cpu.data).map(|(a, b)| {
+                assert!(a.is_finite() && b.is_finite());
+                (a - b).abs()
+            }).fold(0.0_f32, f32::max);
+            eprintln!("Integrated GPU exposure {name}: {}x{}, {} lanes, {gpu_ms:.2} ms, max abs {max}",
+                gpu.w, gpu.h, gpu.data.len());
+            assert!(max <= 1e-5, "grouped GPU twin exceeded 1e-5");
+        };
+        for exposure in [0.6, 0.61, 0.62, 0.63, 0.64, 0.65] {
+            layers[0].adjustments.exposure = exposure;
+            compare(&exposure.to_string(), &layers);
+        }
+        layers[0].invert = true;
+        layers[3].components.push(Component {
+            source: Source::Path {
+                points: vec![[0.33, 0.42], [0.43, 0.52], [0.34, 0.59]],
+                feather: 0.015,
+            },
+            mode: Mode::Subtract,
+            invert: false,
+        });
+        layers[4].components[0].source = Source::Ellipse {
+            center: [0.66, 0.58], radii: [0.14, 0.18], feather: 0.05,
+        };
+        compare("inverted group with subtract path and ellipse", &layers);
+        assert_eq!(pipe.uploads(), 1);
+        assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+    }
+
+    #[test]
+    fn grouped_presence_inherited_and_own_replays_in_darktable() {
+        if crate::test_support::run_isolated_with(|command| {
+            // Haze Removal sums ambient light with an OpenMP float reduction.
+            // Use its one-worker result as the oracle for every LX_THREADS value.
+            command.env("OMP_NUM_THREADS", "1")
+                .env("OMP_THREAD_LIMIT", "1")
+                .env("OMP_DYNAMIC", "FALSE");
+        }) {
+            return;
+        }
+        let directory = crate::test_support::scratch("grouped-presence-");
+        let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+        let before = lx_library::hash_file(&original).unwrap();
+        let photo = directory.path().join("Grouped presence.rw2");
+        std::fs::copy(&original, &photo).unwrap();
+        let source = lx_pipe::raw_input::open(&photo, lx_par::threads()).unwrap();
+        let baseline = source.history(Default::default()).unwrap();
+        let mut layers = [Layer::group(1), Layer::group(2), Layer::new(3), Layer::new(4)];
+        layers[1].parent = Some(1);
+        layers[2].parent = Some(2);
+        layers[3].parent = Some(1);
+        for (index, center) in [(2, [0.29, 0.5]), (3, [0.71, 0.5])] {
+            layers[index].components.push(Component::new(Source::Circle {
+                center, radius: 0.12, feather: 0.05,
+            }));
+        }
+        for id in presence::IDS {
+            let key = lx_semantic::spec(id).key;
+            layers[0].adjustments.set_local_value(key, 35.0);
+            layers[2].adjustments.set_local_value(key, 60.0);
+        }
+        layers[2].opacity = 0.8;
+        let engine = Engine::start(
+            crate::default_paths().runtime, directory.path().join("config"), directory.path().join("cache"),
+        ).unwrap();
+        let id = engine.load(&photo).unwrap();
+        let bounds = [480, 480];
+        let stock = lx_pipe::raw_prefix::render_stock(&source, &baseline, Some(bounds)).unwrap();
+        let mut inherited = None;
+        let mut exact = true;
+        for own in [false, true] {
+            let mut history = baseline.clone();
+            let mut layers = layers.clone();
+            if !own {
+                layers[2].adjustments = Adjustments::default();
+            }
+            assert!(needed(&layers));
+            append(&source, &mut history, &layers).unwrap();
+            for control in presence::IDS {
+                let inherited = presence::edit(control, 35.0).unwrap();
+                let own_edit = presence::edit(control, 60.0).unwrap();
+                let operation = inherited.operation;
+                let rows: Vec<_> = history.order().entries().iter()
+                    .filter(|id| id.operation == operation && id.priority > 0)
+                    .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap())
+                    .collect();
+                let names: Vec<_> = rows.iter().map(|row| row.instance_name.as_str()).collect();
+                assert_eq!(names, if own { &["Group 1", "Mask 3"][..] } else { &["Group 1"][..] });
+                // Group and leaf instances use the same parameter bytes as global Presence.
+                assert_eq!(rows[0].params, inherited.params);
+                if own {
+                    assert_eq!(rows[1].params, own_edit.params);
+                }
+                assert!(rows.iter().all(|row| {
+                    history.blend_params(&row.instance).unwrap().mask_mode
+                        == BlendParams::UNIFORM | BlendParams::DRAWN
+                }));
+            }
+            let xmp = directory.path().join(if own { "own.xmp" } else { "inherited.xmp" });
+            std::fs::write(&xmp, grouped_xmp(&history)).unwrap();
+            engine.apply_xmp(id, &xmp).unwrap();
+            let reference = engine.preview_render(id, RenderSize::Fit(bounds[0], bounds[1])).unwrap();
+            engine.preview_close(id).unwrap();
+            let native = lx_pipe::raw_prefix::render_stock(&source, &history, Some(bounds)).unwrap();
+            assert_eq!((native.w, native.h), (reference.w, reference.h));
+            let sample = |image: &lx_core::ImageF32, x: f32| {
+                let i = ((image.h / 2 * image.w + (x * image.w as f32) as u32) * 4) as usize;
+                [image.data[i].to_bits(), image.data[i + 1].to_bits(), image.data[i + 2].to_bits()]
+            };
+            for x in [0.29, 0.71] {
+                assert_ne!(sample(&native, x), sample(&stock, x), "inherited Presence at {x}");
+            }
+            if own {
+                let inherited = inherited.as_ref().unwrap();
+                assert_ne!(sample(&native, 0.29), sample(inherited, 0.29));
+                // Presence uses spatial filters. The child's additional adjustment can
+                // change the input to a later group operation, even at the sibling.
+            }
+            let hash = |frame: &lx_core::ImageF32| blake3::hash(bytemuck::cast_slice(&frame.data));
+            eprintln!("Grouped Presence own={own}, {} lanes: darktable {}, native {}",
+                native.data.len(), hash(&reference), hash(&native));
+            let (mismatches, max) = native.data.iter().zip(&reference.data).fold(
+                (0, 0.0_f32), |(count, max), (a, b)| {
+                    (count + usize::from(a.to_bits() != b.to_bits()), max.max((a - b).abs()))
+                },
+            );
+            eprintln!("Grouped Presence own={own}: {mismatches} mismatches, max abs {max}");
+            exact &= mismatches == 0;
+            inherited = Some(native);
+        }
+        for control in presence::IDS {
+            let mut history = baseline.clone();
+            let mut layers = layers.clone();
+            for layer in &mut layers {
+                for id in presence::IDS.into_iter().filter(|&id| id != control) {
+                    layer.adjustments.set_local_value(lx_semantic::spec(id).key, 0.0);
+                }
+            }
+            append(&source, &mut history, &layers).unwrap();
+            let operation = presence::edit(control, 35.0).unwrap().operation;
+            let xmp = directory.path().join(format!("{operation}.xmp"));
+            std::fs::write(&xmp, grouped_xmp(&history)).unwrap();
+            engine.apply_xmp(id, &xmp).unwrap();
+            let reference = engine.preview_render(id, RenderSize::Fit(bounds[0], bounds[1])).unwrap();
+            engine.preview_close(id).unwrap();
+            let native = lx_pipe::raw_prefix::render_stock(&source, &history, Some(bounds)).unwrap();
+            assert_eq!((native.w, native.h), (reference.w, reference.h));
+            let mismatches = native.data.iter().zip(&reference.data)
+                .filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            eprintln!("Grouped Presence {operation}: {mismatches} mismatches");
+            exact &= mismatches == 0;
+        }
+        assert_eq!(lx_library::hash_file(&original).unwrap(), before);
+        assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+        assert!(exact, "grouped Presence must replay bit-for-bit");
+    }
 }

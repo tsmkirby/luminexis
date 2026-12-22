@@ -11,6 +11,7 @@ pub(super) struct Document {
     pub baseline: SemanticState,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
+    stock_cache: raw_prefix::StockCache,
 }
 
 impl Document {
@@ -18,13 +19,34 @@ impl Document {
         let source = Arc::new(open_source(path)?);
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
-        Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default() })
+        Ok(Self {
+            source, history, applier, baseline, mask_base: None,
+            gpu_cache: Default::default(), stock_cache: Default::default(),
+        })
+    }
+
+    pub fn cache_counts(&self) -> (u64, u64, u64) {
+        (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
+    }
+
+    fn stamp_cache(&self, mut frame: Frame) -> Frame {
+        let (raw, demosaic, prefix) = self.cache_counts();
+        frame.info.raw_renders = raw;
+        frame.info.demosaic_renders = demosaic;
+        frame.info.prefix_renders = prefix;
+        frame
+    }
+
+    fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        raw_prefix::render_stock_cached(
+            &mut self.stock_cache, &self.source, history, fit.map(|(w, h)| [w, h]),
+        )
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
         self.applier.apply_history(&mut self.history, state)?;
-        let history = self.render_history(state, false)?;
-        raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))
+        let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
+        self.render_cached_stock(&history, fit)
     }
 
     fn extent(&self) -> FitBounds {
@@ -46,10 +68,10 @@ impl Document {
         }
         let grade = sharpen.grade(state);
         let defringe = crate::masks::has_defringe(state);
-        if crate::masks::native::needed(&state.mask_layers) {
+        if self.uses_mask_history(state)? {
             self.applier.apply_history(&mut self.history, state)?;
-            let history = self.render_history(state, true)?;
-            let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
+            let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
+            let mut image = self.render_cached_stock(&history, fit)?;
             if sharpen.active() {
                 image = sharpen.develop(&image, self.scale(&image), grade);
             } else if !grade.is_identity() {
@@ -68,16 +90,16 @@ impl Document {
         let mut image = if sharpen.active() {
             let image = self.ungraded(state, fit)?;
             sharpen.develop(&image, self.scale(&image), grade)
+        } else if grade.is_identity() {
+            self.ungraded(state, fit)?
         } else {
             self.applier.apply_history(&mut self.history, state)?;
-            let history = self.render_history(state, false)?;
+            let history = Self::render_history(&self.source, &self.history, state, false)?;
             raw_prefix::render_with_colorout_input(
                 &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| {
-                    if !grade.is_identity() {
-                        let mut graded = vec![0.0; lab.len()];
-                        lx_grade::process_colorout_lab(lab, &mut graded, &grade);
-                        *lab = graded;
-                    }
+                    let mut graded = vec![0.0; lab.len()];
+                    lx_grade::process_colorout_lab(lab, &mut graded, &grade);
+                    *lab = graded;
                 },
             )?
         };
@@ -88,18 +110,21 @@ impl Document {
         } else {
             None
         };
+        let mut coverage = crate::masks::CoverageCache::default();
         if crate::masks::active(&state.mask_layers) {
             let composed = if defringe {
                 crate::masks::apply_cached(&image, &state.mask_layers, scale, &mut Default::default())?
             } else {
-                crate::masks::apply(&image, &state.mask_layers)?
+                crate::masks::apply_cached(&image, &state.mask_layers, 1.0, &mut coverage)?
             };
             let base = std::mem::replace(&mut image, composed);
             if guide.is_none() {
                 guide = Some(Arc::new(base));
             }
         }
-        Ok(PhotoFrame::native(image, guide))
+        let mut frame = PhotoFrame::native(image, guide);
+        frame.mask_coverage = (!defringe && crate::masks::active(&state.mask_layers)).then_some(coverage);
+        Ok(frame)
     }
 
     pub fn frame(
@@ -107,7 +132,7 @@ impl Document {
     ) -> Result<Frame, String> {
         let start = Instant::now();
         let photo = Arc::new(self.render(state, Some(fit), false)?);
-        Ok(Self::encode(photo, q, lut, start))
+        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
     }
 
     pub fn fit_readback(
@@ -117,14 +142,16 @@ impl Document {
         // Preview and committed pixels must agree when capture sharpening is active.
         if sharpen::Edit::new(state).active()
             && !crate::masks::has_defringe(state)
-            && !native_adjustments(state)
+            && !crate::masks::native::needed(&state.mask_layers)
             && !crate::masks::active(&state.mask_layers)
             && !crate::masks::has_brush(&state.mask_layers)
-            && let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
-                self.ungraded(state, Some(fit))
-            })
         {
-            return Ok(frame);
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
+                self.ungraded(state, Some(fit))
+            }) {
+                Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) => log_cpu_fallback("Fit readback", &error),
+            }
         }
         self.frame(state, q, lut, fit)
     }
@@ -133,24 +160,29 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
-        if native_adjustments(state) || crate::masks::has_defringe(state) {
+        if crate::masks::has_defringe(state) {
+            return self.frame(state, q, lut, fit);
+        }
+        if crate::masks::native::needed(&state.mask_layers) {
+            let start = Instant::now();
+            if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+                return Ok(self.stamp_cache(Self::encode_vulkan(photo, q, lut, start)));
+            }
             return self.frame(state, q, lut, fit);
         }
         if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
             if sharpen::Edit::new(state).active() {
-                if let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
+                match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
                     self.ungraded(state, Some(fit))
                 }) {
-                    return Ok(frame);
+                    Ok(frame) => return Ok(self.stamp_cache(frame)),
+                    Err(error) => log_cpu_fallback("Fit sharpening", &error),
                 }
                 return self.frame(state, q, lut, fit);
             }
             let start = Instant::now();
             if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
-                let mut frame = Self::encode(photo, q, lut, start);
-                frame.info.gpu = true;
-                frame.info.readback_bytes = u64::from(frame.px.0) * u64::from(frame.px.1) * 16;
-                return Ok(frame);
+                return Ok(self.stamp_cache(Self::encode_vulkan(photo, q, lut, start)));
             }
             return self.frame(state, q, lut, fit);
         }
@@ -167,12 +199,17 @@ impl Document {
                 source
             }
         };
-        if let Ok(Some(frame)) = hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
-            return Ok(frame);
+        match hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
+            Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
+            Ok(None) => {}
+            Err(error) => log_cpu_fallback("Fit masks", &error),
         }
-        let image = crate::masks::apply(&source, &state.mask_layers)?;
-        let photo = Arc::new(PhotoFrame::native(image, Some(source)));
-        Ok(Self::encode(photo, q, lut, start))
+        let mut coverage = crate::masks::CoverageCache::default();
+        let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+        let mut photo = PhotoFrame::native(image, Some(source));
+        photo.mask_coverage = Some(coverage);
+        let photo = Arc::new(photo);
+        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
     }
 
     fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
@@ -183,6 +220,13 @@ impl Document {
             texture: None, render_ms, hash: encoded.hash, photo,
             info: FrameInfo { path: RenderPath::Native, render_ms, ..FrameInfo::default() },
         }
+    }
+
+    fn encode_vulkan(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
+        let mut frame = Self::encode(photo, q, lut, start);
+        frame.info.gpu = true;
+        frame.info.readback_bytes = u64::from(frame.px.0) * u64::from(frame.px.1) * 16;
+        frame
     }
 
     pub fn full(&mut self, state: &SemanticState) -> Result<Arc<PhotoFrame>, String> {
@@ -203,40 +247,57 @@ impl Document {
         fit: Option<FitBounds>,
     ) -> Result<Option<Arc<PhotoFrame>>, String> {
         let Some(gpu) = gpu else { return Ok(None) };
-        // The graph returns display-ready Rec.2020. Grade requires the earlier
-        // Lab boundary, and per-instance masks and sharpening have CPU paths.
-        if !state.mask_layers.is_empty() || !state.live_grade().is_identity()
+        // Grade requires the earlier Lab boundary. Capture sharpening and
+        // defringe use their own render paths.
+        if !state.live_grade().is_identity()
             || sharpen::Edit::new(state).active()
             || crate::masks::has_defringe(state)
             || lx_semantic::presence::active(state)
+            || crate::masks::native::needs_extended(&state.mask_layers)
         {
             return Ok(None);
         }
+        let masked = self.uses_mask_history(state)?;
+        if !masked && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers)) {
+            return Ok(None);
+        }
         self.applier.apply_history(&mut self.history, state)?;
-        match self.gpu_cache.render_shared(
-            &mut gpu.pipe, &self.source, &self.history, fit.map(|(w, h)| [w, h]), None,
-        ) {
+        let bounds = fit.map(|(w, h)| [w, h]);
+        let history = Self::render_history(&self.source, &self.history, state, masked)?;
+        let rendered = self.gpu_cache.render_shared_drawn(&mut gpu.pipe, &self.source, &history, bounds);
+        match rendered {
             Ok(image) => Ok(Some(Arc::new(PhotoFrame::native_shared(image, None)))),
             Err(error) => {
-                if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
-                    eprintln!("Native Vulkan Develop: {error}");
-                }
+                log_cpu_fallback("Vulkan Develop", &error);
                 Ok(None)
             }
         }
     }
 
-    fn render_history(&self, state: &SemanticState, masked: bool) -> Result<Cow<'_, History>, String> {
+    fn render_history<'a>(
+        source: &RawSource, base: &'a History, state: &SemanticState, masked: bool,
+    ) -> Result<Cow<'a, History>, String> {
         if !masked && !lx_semantic::presence::active(state) {
-            return Ok(Cow::Borrowed(&self.history));
+            return Ok(Cow::Borrowed(base));
         }
         // Render-only instances must disappear when an adjustment returns to zero.
-        let mut history = self.history.clone();
+        let mut history = base.clone();
         if masked {
-            crate::masks::native::append(&self.source, &mut history, &state.mask_layers)?;
+            crate::masks::native::append(source, &mut history, &state.mask_layers)?;
         }
         crate::masks::native::append_global_presence(&mut history, state)?;
         Ok(Cow::Owned(history))
+    }
+
+    fn uses_mask_history(&mut self, state: &SemanticState) -> Result<bool, String> {
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            return Ok(true);
+        }
+        if !crate::masks::native::needed(&state.mask_layers) {
+            return Ok(false);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        Ok(crate::masks::native::can_register(&self.source, &self.history))
     }
 
     pub fn export(
@@ -245,7 +306,7 @@ impl Document {
         let mut doc = Self::open(path)?;
         let baseline = doc.baseline.clone();
         let state = state.unwrap_or(&baseline);
-        let masked = crate::masks::native::needed(&state.mask_layers);
+        let masked = doc.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
         if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
             let photo = doc.render(state, None, true)?;
@@ -254,9 +315,13 @@ impl Document {
             );
         }
         doc.applier.apply_history(&mut doc.history, state)?;
-        let history = doc.render_history(state, masked)?;
+        let history = Self::render_history(&doc.source, &doc.history, state, masked)?;
         crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings)
     }
+}
+
+pub(super) fn log_cpu_fallback(route: &str, reason: &str) {
+    eprintln!("Native {route}: backend=cpu fallback={reason}");
 }
 
 pub(super) fn open_source(path: &Path) -> Result<RawSource, String> {

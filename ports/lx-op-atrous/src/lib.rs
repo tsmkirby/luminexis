@@ -134,7 +134,9 @@ pub fn bands(params: &Params, frame: Frame) -> Vec<Band> {
     let inverse_i0 = if support == 513.0 {
         1.0 / 8.0
     } else {
-        std::f32::consts::LN_2 / support_log.ln()
+        // The shipped get_scales rounds the reciprocal of logf before
+        // multiplying by ln(2). A single division changes the wavelet gains.
+        (1.0 / support_log.ln()) * std::f32::consts::LN_2
     };
     let inverse_scale = (1.0 / frame.scale) * frame.input_scale;
     let roi_limit = (log2(frame.width.min(frame.height) as f32).floor() as i32).saturating_sub(2);

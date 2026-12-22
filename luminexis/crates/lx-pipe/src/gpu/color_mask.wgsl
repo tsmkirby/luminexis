@@ -417,10 +417,29 @@ fn masked_exposure(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let index = id.y * params.output_stride + id.x;
-    let weight = input_mask[id.y * params.extent.x + id.x] * params.opacity;
+    let sample = input_mask[id.y * params.extent.x + id.x];
+    let weight = select(sample, 1.0 - sample, params.flags != 0u) * params.opacity;
     let orig = output_image[index].xyz;
     let edited = (orig - params.exposure_black) * params.exposure_scale;
     output_image[index] = vec4<f32>(orig * (1.0 - weight) + edited * weight, weight);
+}
+
+@compute @workgroup_size(16, 8)
+fn combine_drawn_group(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) {
+        return;
+    }
+    let index = id.y * params.extent.x + id.x;
+    let sample = input_mask[index];
+    let value = params.opacity * select(sample, 1.0 - sample, (params.flags & 4u) != 0u);
+    if (params.flags & 8u) != 0u {
+        weights[index] = max(weights[index], value);
+    } else if (params.flags & 32u) != 0u {
+        let old = weights[index];
+        weights[index] = old * (1.0 - select(0.0, value, old > 0.0 && value > 0.0));
+    } else {
+        weights[index] = value;
+    }
 }
 
 fn circle_weight(local: vec2<u32>) -> f32 {

@@ -211,3 +211,5 @@ CPU-by-nature work (RAW bitstream decoding, metadata, file I/O, the catalogue) s
   - P5-34 part 2 (Presence on the GPU);
   - P7-08 (completion audit of everything completed);
   - P6-26 part 2 (mask groups merge, speed and copy/paste).
+
+- Verification note: lx-pipe tests/presence_twin.rs needs P534_ORACLE_DIR=D:\Dev-temp\luminexis\P5-34\target\oracle (darktable OpenCL captures); without it the test panics by design.

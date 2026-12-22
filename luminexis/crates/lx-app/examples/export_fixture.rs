@@ -1,9 +1,10 @@
 //! Render one explicit darktable-compatible fixture and export its comparison images.
 use lx_app::export::{
     Format, Intent, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings, Size,
-    TiffCompression, TiffDepth, publish, render_export, render_native_export,
+    TiffCompression, TiffDepth, publish, render_export, render_native_export, render_native_export_stages,
 };
 use lx_dtbridge::Engine;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs,
@@ -125,8 +126,17 @@ fn render(
         if !history.import_issues().is_empty() {
             return Err(format!("invalid export history {:?}", history.import_issues()).into());
         }
+        let trace = std::env::var_os("LX_EXPORT_TRACE_STAGES").is_some();
         render = Box::new(move |settings| {
-            render_native_export(&raw, &history, lx_grade::GradeV1::default(), settings)
+            let grade = lx_grade::GradeV1::default();
+            if trace {
+                render_native_export_stages(&raw, &history, grade, settings, |name, pixels| {
+                    let hash = Sha256::digest(bytemuck::cast_slice(pixels));
+                    eprintln!("native-export-stage\t{:?}\t{name}\t{}\t{hash:x}", settings.size, pixels.len());
+                })
+            } else {
+                render_native_export(&raw, &history, grade, settings)
+            }
         });
     } else {
         let paths = lx_app::default_paths();
