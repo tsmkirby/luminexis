@@ -1,4 +1,4 @@
-# LUMINEXIS priorities
+﻿# LUMINEXIS priorities
 
 The official order by which every decision is made, by the owner and by every agent. It was set on 2026-12-22. When
 two pieces of work compete, the higher priority wins. When a rule below conflicts with an older document, this file
@@ -29,7 +29,7 @@ wins.
 
 1. **Visible over invisible.**
    - Perceptual parity counts as a pass: max abs difference at or below 1e-5 in linear float, or within 1 code value
-     at 16-bit, or ΔE2000 below 0.5 on real photos.
+     at 16-bit, or Î”E2000 below 0.5 on real photos.
    - Record the number and move on. Never spend time or budget investigating, re-running or blocking a merge on
      floating-point rounding.
 2. **Close concrete gaps first, in this order:**
@@ -42,7 +42,7 @@ wins.
 3. **Merge when green, then iterate.**
    - Work that is correct (perceptually) and passes the suites lands on main the same hour.
    - Leftovers become the next task. They don't hold the merge back.
-4. **Keep every slot busy.** Up to 4 workers, always loaded with the highest open priority. Never leave a slot idle,
+4. **Keep every slot busy.** Up to 4 workers, always loaded with the highest open priority. Never leave a slot idle, never pause or stop a running job (restarting costs more; owner, 2026-12-22),
    and never stop real work to save budget unless the owner says so.
 5. **Use the cheapest capable model:**
    - **DeepSeek** runs suites, corpus checks, benchmarks and verification, and digests logs.
