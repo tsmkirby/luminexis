@@ -23,7 +23,7 @@ pub(super) struct BandDecoder<'a> {
     rounding: i32,
 }
 
-#[inline]
+#[inline(always)]
 fn signed(code: u32) -> i32 {
     -((code & 1) as i32) ^ (code >> 1) as i32
 }
@@ -44,7 +44,10 @@ impl<'a> BandDecoder<'a> {
     }
 
     pub(super) fn update_quantizer(&mut self, q: &mut i32, k: &mut u32) -> Result<(), Error> {
-        let code = self.bits.rice(*k, 23, 8)?;
+        let code = self.bits.rice(*k, 23, 8);
+        if self.bits.failed() {
+            return Err(InvalidCrxMedia);
+        }
         *q += signed(code);
         *k = predict_k(*k, code);
         if *k > 7 {
@@ -59,21 +62,47 @@ impl<'a> BandDecoder<'a> {
             self.independent_line(width)?;
         } else if self.row == 0 {
             self.predicted_top(width)?;
+        } else if self.rounding == 0 {
+            self.predicted_line_plain(width)?;
         } else {
             self.predicted_line(width)?;
         }
+        if self.bits.failed() {
+            return Err(InvalidCrxMedia);
+        }
         self.row += 1;
         std::mem::swap(&mut self.previous, &mut self.line);
-        Ok(&self.previous[1..=width])
+        self.previous
+            .get(1..=width)
+            .ok_or(InvalidCrxMedia)
     }
 
-    #[inline]
+    pub(super) fn decoded_line(&self) -> &[i32] {
+        let width = self.previous.len() - 2;
+        &self.previous[1..=width]
+    }
+
+    pub(super) fn scale_uniform(&mut self, scale: i32) {
+        let width = self.previous.len() - 2;
+        for slot in &mut self.previous[1..=width] {
+            *slot = slot.wrapping_mul(scale);
+        }
+    }
+
+    pub(super) fn scale_row(&mut self, scales: &[i32]) {
+        let width = self.previous.len() - 2;
+        for (slot, &scale) in self.previous[1..=width].iter_mut().zip(scales) {
+            *slot = slot.wrapping_mul(scale);
+        }
+    }
+
+    #[inline(always)]
     fn run(&mut self, length: usize) -> Result<usize, Error> {
-        if self.bits.read(1)? == 0 {
+        if self.bits.read(1) == 0 {
             return Ok(0);
         }
-        let mut count = 1;
-        while self.bits.read(1)? != 0 {
+        let mut count = 1usize;
+        while self.bits.read(1) != 0 {
             count += 1 << RUN_BITS[self.run_index];
             if count > length {
                 return Ok(length);
@@ -85,18 +114,18 @@ impl<'a> BandDecoder<'a> {
         }
         let bits = RUN_BITS[self.run_index];
         if bits != 0 {
-            count += self.bits.read(bits)? as usize;
+            count += self.bits.read(bits) as usize;
         }
         self.run_index = self.run_index.saturating_sub(1);
         (count <= length).then_some(count).ok_or(InvalidCrxMedia)
     }
 
-    #[inline]
-    fn code(&mut self) -> Result<u32, Error> {
+    #[inline(always)]
+    fn code(&mut self) -> u32 {
         self.bits.rice(self.k, 41, 21)
     }
 
-    #[inline]
+    #[inline(always)]
     fn residual(&self, code: u32) -> i32 {
         let value = signed(code);
         if self.rounding == 0 {
@@ -123,9 +152,52 @@ impl<'a> BandDecoder<'a> {
                 // The rounded top line's final symbol uses the zero-initialized slot.
                 predicted = 0;
             }
-            let code = self.code()?;
+            let code = self.code();
             self.line[x] = predicted.wrapping_add(self.residual(code));
             self.k = predict_k(self.k, code).min(15);
+            x += 1;
+        }
+        self.line[width + 1] = self.line[width].wrapping_add(1);
+        Ok(())
+    }
+
+    fn predicted_line_plain(&mut self, width: usize) -> Result<(), Error> {
+        self.line[0] = self.previous[1];
+        let mut x = 1;
+        while x <= width {
+            let left = self.line[x - 1];
+            let mut median = true;
+            if x < width {
+                let top = self.previous[x];
+                median = left != top || left != self.previous[x + 1];
+                if !median {
+                    let count = self.run(width + 1 - x)?;
+                    self.line[x..x + count].fill(left);
+                    x += count;
+                    if x > width {
+                        break;
+                    }
+                }
+            }
+            let top = self.previous[x];
+            let corner = self.previous[x - 1];
+            let predicted = if median {
+                prediction(
+                    left,
+                    top,
+                    top.wrapping_sub(corner),
+                    corner.wrapping_sub(left),
+                )
+            } else {
+                top
+            };
+            let code = self.code();
+            self.line[x] = predicted.wrapping_add(signed(code));
+            let mut adaptation = code;
+            if x < width {
+                adaptation = code.wrapping_add(self.previous[x + 1].abs_diff(top).wrapping_mul(2)) >> 1;
+            }
+            self.k = predict_k(self.k, adaptation).min(15);
             x += 1;
         }
         self.line[width + 1] = self.line[width].wrapping_add(1);
@@ -180,7 +252,7 @@ impl<'a> BandDecoder<'a> {
             } else {
                 top
             };
-            let code = self.code()?;
+            let code = self.code();
             self.line[x] = predicted.wrapping_add(self.residual(code));
             let mut adaptation = code;
             if x < width {
@@ -219,7 +291,7 @@ impl<'a> BandDecoder<'a> {
                 }
                 skip_zero = true;
             }
-            let code = self.code()?;
+            let code = self.code();
             self.line[x] = signed(code + u32::from(skip_zero));
             let k = predict_k(self.k, code);
             self.k = if !top && x < width && self.previous_k[x] > k + 1 {

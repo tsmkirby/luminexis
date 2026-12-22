@@ -49,16 +49,23 @@ pub(super) fn unpack(media: &Media<'_>, workers: usize) -> Result<Mosaic, Error>
             .map(decode)
             .collect::<Result<Vec<_>, Error>>()?]
     } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .chunks(jobs.len().div_ceil(count))
-                .map(|chunk| {
-                    scope.spawn(|| {
-                        chunk
-                            .iter()
-                            .copied()
-                            .map(decode)
-                            .collect::<Result<Vec<_>, Error>>()
+            let handles: Vec<_> = (0..count)
+                .map(|_| {
+                    let jobs = &jobs;
+                    let next = &next;
+                    let decode = &decode;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(index).copied() else {
+                                break;
+                            };
+                            local.push(decode(job)?);
+                        }
+                        Ok(local)
                     })
                 })
                 .collect();
@@ -68,7 +75,6 @@ pub(super) fn unpack(media: &Media<'_>, workers: usize) -> Result<Mosaic, Error>
                 .collect::<Result<_, Error>>()
         })?
     };
-
     let width = header.width as usize;
     let height = header.height as usize;
     let maximum = (1 << header.bits) - 1;

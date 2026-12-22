@@ -14,103 +14,115 @@ pub struct QuantizationStep {
 
 pub(in crate::decoders::cr3) struct Bits<'a> {
     bytes: &'a [u8],
-    // The next bit is the high bit. Unused low bits are zero.
-    pending: u64,
-    count: u32,
+    pos: usize,
+    // Next bits live in the high end of this word, matching LibRaw.
+    bit_data: u32,
+    bits_left: i32,
+    failed: bool,
 }
 
 impl Bits<'_> {
-    #[inline]
-    fn fill(&mut self) {
-        if self.count <= 16 {
-            if let Some(word) = self.bytes.first_chunk::<8>() {
-                // Append six bytes. The other two will be read at the next refill.
-                let word = u64::from_be_bytes(*word) & !0xffff;
-                self.pending |= word >> self.count;
-                self.bytes = &self.bytes[6..];
-                self.count += 48;
-                return;
-            }
-        }
-        if let Some((word, rest)) = self.bytes.split_first_chunk::<4>() {
-            self.pending |= u64::from(u32::from_be_bytes(*word)) << (32 - self.count);
-            self.bytes = rest;
-            self.count += 32;
-        } else {
-            for &byte in self.bytes {
-                self.count += 8;
-                self.pending |= u64::from(byte) << (64 - self.count);
-            }
-            self.bytes = &[];
-        }
+    #[inline(always)]
+    fn next_word(&mut self) -> Option<u32> {
+        let chunk = self.bytes.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
     }
 
-    #[inline]
-    pub(in crate::decoders::cr3) fn read(&mut self, bits: u32) -> Result<u32, Error> {
-        if bits == 0 {
-            return Ok(0);
-        }
-        if self.count < bits {
-            self.fill();
-        }
-        if self.count < bits {
-            return Err(InvalidCrxMedia);
-        }
-        let value = (self.pending >> (64 - bits)) as u32;
-        self.pending <<= bits;
-        self.count -= bits;
-        Ok(value)
+    #[inline(always)]
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
     }
 
-    #[cold]
-    fn rice_across_refill(&mut self, k: u32, escape: u32, literal: u32) -> Result<u32, Error> {
-        let mut zeros = 0;
+    #[inline(always)]
+    fn get_zeros(&mut self) -> u32 {
+        if self.bit_data != 0 {
+            let leading = self.bit_data.leading_zeros();
+            self.bit_data = self.bit_data.checked_shl(leading + 1).unwrap_or(0);
+            self.bits_left -= (leading + 1) as i32;
+            return leading;
+        }
+        let mut zeros = self.bits_left.max(0) as u32;
         loop {
-            if self.count == 0 {
-                self.fill();
-                if self.count == 0 {
-                    return Err(InvalidCrxMedia);
+            if let Some(word) = self.next_word() {
+                if word != 0 {
+                    let leading = word.leading_zeros();
+                    self.bit_data = word.checked_shl(leading + 1).unwrap_or(0);
+                    self.bits_left = 31 - leading as i32;
+                    return zeros + leading;
+                }
+                zeros += 32;
+                continue;
+            }
+            break;
+        }
+        loop {
+            let Some(byte) = self.next_byte() else {
+                self.failed = true;
+                return zeros;
+            };
+            if byte != 0 {
+                let value = u32::from(byte);
+                let non_zero = 31 - value.leading_zeros();
+                // The byte sits in the low 8 bits. Shifting by 32-BSR consumes
+                // the terminator and leaves the remaining bits at the top.
+                self.bit_data = value.checked_shl(32 - non_zero).unwrap_or(0);
+                self.bits_left = non_zero as i32;
+                return zeros + 7 - non_zero;
+            }
+            zeros += 8;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::decoders::cr3) fn read(&mut self, bits: u32) -> u32 {
+        if bits == 0 {
+            return 0;
+        }
+        let mut bits_left = self.bits_left;
+        let mut bit_data = self.bit_data;
+        if bits_left < bits as i32 {
+            if let Some(word) = self.next_word() {
+                let take = bits as i32 - bits_left;
+                self.bits_left = 32 - take;
+                let result = ((word >> bits_left.max(0)) | bit_data) >> (32 - bits);
+                self.bit_data = word.checked_shl(take as u32).unwrap_or(0);
+                return result;
+            }
+            loop {
+                let Some(byte) = self.next_byte() else {
+                    self.failed = true;
+                    return 0;
+                };
+                bits_left += 8;
+                bit_data |= u32::from(byte) << (32 - bits_left);
+                if bits_left >= bits as i32 {
+                    break;
                 }
             }
-            let leading = self.pending.leading_zeros();
-            if leading < self.count {
-                self.count -= leading + 1;
-                self.pending = self.pending.checked_shl(leading + 1).unwrap_or(0);
-                let unary = zeros + leading;
-                return if unary >= escape {
-                    self.read(literal)
-                } else {
-                    Ok((unary << k) | self.read(k)?)
-                };
-            }
-            zeros = (zeros + self.count).min(escape);
-            self.count = 0;
+        }
+        self.bit_data = bit_data.checked_shl(bits).unwrap_or(0);
+        self.bits_left = bits_left - bits as i32;
+        bit_data >> (32 - bits)
+    }
+
+    #[inline(always)]
+    pub(in crate::decoders::cr3) fn rice(&mut self, k: u32, escape: u32, literal: u32) -> u32 {
+        let unary = self.get_zeros();
+        if unary >= escape {
+            self.read(literal)
+        } else if k == 0 {
+            unary
+        } else {
+            (unary << k) | self.read(k)
         }
     }
 
-    #[inline]
-    pub(in crate::decoders::cr3) fn rice(
-        &mut self,
-        k: u32,
-        escape: u32,
-        literal: u32,
-    ) -> Result<u32, Error> {
-        if self.count <= 16 {
-            self.fill();
-        }
-        // A sentinel at bit zero avoids the zero-input case of bit scans.
-        // Prefixes that long already use the escape/refill path.
-        let unary = (self.pending | 1).leading_zeros();
-        let consumed = unary + 1 + k;
-        if consumed > self.count || unary >= escape {
-            return self.rice_across_refill(k, escape, literal);
-        }
-        // The unary terminator is directly before the k remainder bits.
-        // Shifting it out with the prefix lets both parts advance together.
-        let remainder = (self.pending >> (64 - consumed)) as u32 & ((1 << k) - 1);
-        self.pending <<= consumed;
-        self.count -= consumed;
-        Ok((unary << k) | remainder)
+    #[inline(always)]
+    pub(in crate::decoders::cr3) fn failed(&self) -> bool {
+        self.failed
     }
 }
 
@@ -118,8 +130,10 @@ impl<'a> Bits<'a> {
     pub(in crate::decoders::cr3) fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
-            pending: 0,
-            count: 0,
+            pos: 0,
+            bit_data: 0,
+            bits_left: 0,
+            failed: false,
         }
     }
 }
@@ -168,7 +182,10 @@ fn decode_qp(bytes: &[u8], width: usize, height: usize) -> Result<Vec<i32>, Erro
                     previous[x - 1] - line[x - 1],
                 )
             };
-            let qp = stream.rice(k, 23, 8)?;
+            let qp = stream.rice(k, 23, 8);
+            if stream.failed() {
+                return Err(InvalidCrxMedia);
+            }
             line[x] = predicted + (-((qp & 1) as i32) ^ (qp >> 1) as i32);
             let k_code = if y > 0 && x < width {
                 horizontal = previous[x + 1] - previous[x];
@@ -238,12 +255,12 @@ mod tests {
         bytes[8] = 0b1010_1000;
         bytes[9] = 0b1011_0101;
         let mut stream = Bits::new(&bytes);
-        assert!(matches!(
-            Bits::new(&bytes[..8]).rice(0, 23, 8),
-            Err(InvalidCrxMedia)
-        ));
-        assert_eq!(stream.rice(0, 23, 8).unwrap(), 81);
-        assert_eq!(stream.read(7).unwrap(), 0b011_0101);
+        let mut truncated = Bits::new(&bytes[..8]);
+        let _ = truncated.rice(0, 23, 8);
+        assert!(truncated.failed());
+        assert_eq!(stream.rice(0, 23, 8), 81);
+        assert_eq!(stream.read(7), 0b011_0101);
+        assert!(!stream.failed());
     }
 
     #[test]

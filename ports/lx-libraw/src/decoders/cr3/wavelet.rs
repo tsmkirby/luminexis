@@ -83,19 +83,6 @@ impl Axis {
     }
 }
 
-struct Band {
-    width: usize,
-    values: Vec<i32>,
-}
-
-impl Band {
-    fn row(&self, y: usize) -> Result<&[i32], Error> {
-        self.values
-            .get(y * self.width..(y + 1) * self.width)
-            .ok_or(InvalidCrxMedia)
-    }
-}
-
 struct Quantizer<'a> {
     steps: &'a [QuantizationStep],
     level: usize,
@@ -142,66 +129,87 @@ impl Quantizer<'_> {
     }
 }
 
-fn decode_band(
-    component: &Component<'_>,
-    index: usize,
-    x: BandAxis,
-    y: BandAxis,
+struct BandStream<'a> {
+    width: usize,
+    height: usize,
+    row: usize,
+    empty: bool,
     wavelet: bool,
-    quantizer: Option<Quantizer<'_>>,
-) -> Result<Band, Error> {
-    let band = &component.subbands[index];
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(x.size * y.size)
-        .map_err(|_| InvalidCrxMedia)?;
-    if band.data.is_empty() {
-        values.resize(x.size * y.size, 0);
-    } else {
+    decoder: Option<BandDecoder<'a>>,
+    q: i32,
+    k: u32,
+    supports_partial: bool,
+    quantizer: Option<Quantizer<'a>>,
+    line: Vec<i32>,
+    scale_row: Vec<i32>,
+}
+
+impl<'a> BandStream<'a> {
+    fn new(
+        component: &Component<'a>,
+        index: usize,
+        x: BandAxis,
+        y: BandAxis,
+        wavelet: bool,
+        quantizer: Option<Quantizer<'a>>,
+    ) -> Self {
+        let band = &component.subbands[index];
         let predicted = index == 0 && component.supports_partial;
         let rounding = if predicted {
             component.rounded_bits_mask
         } else {
             0
         };
-        let mut decoder = BandDecoder::new(band.data, x.size, predicted, rounding);
-        let mut q = i32::from(band.q_param);
-        let mut k = 0;
-        let mut scale_row = vec![0i32; x.size];
-        for row in 0..y.size {
-            if wavelet && quantizer.is_none() && band.supports_partial {
-                decoder.update_quantizer(&mut q, &mut k)?;
-            }
-            let line = decoder.next_line()?;
-            let start = values.len();
-            if let Some(table) = &quantizer {
-                table.fill_scales(band, row, &mut scale_row)?;
-                values.resize(start + line.len(), 0);
-                for ((slot, &value), &scale) in values[start..].iter_mut().zip(line).zip(&scale_row)
-                {
-                    *slot = value.wrapping_mul(scale);
-                }
-            } else if wavelet {
-                let base = *Q_BASES.get((q % 6) as usize).ok_or(InvalidCrxMedia)?;
-                let exponent = q / 6 - 6;
-                let scale = if exponent >= 0 {
-                    base.wrapping_shl(exponent as u32)
-                } else {
-                    base.wrapping_shr((-exponent) as u32)
-                };
-                values.resize(start + line.len(), 0);
-                for (slot, &value) in values[start..].iter_mut().zip(line) {
-                    *slot = value.wrapping_mul(scale);
-                }
-            } else {
-                values.extend_from_slice(line);
-            }
+        Self {
+            width: x.size,
+            height: y.size,
+            row: 0,
+            empty: band.data.is_empty(),
+            wavelet,
+            decoder: (!band.data.is_empty())
+                .then(|| BandDecoder::new(band.data, x.size, predicted, rounding)),
+            q: i32::from(band.q_param),
+            k: 0,
+            supports_partial: band.supports_partial,
+            quantizer,
+            line: vec![0; x.size],
+            scale_row: vec![0; x.size],
         }
     }
-    Ok(Band {
-        width: x.size,
-        values,
-    })
+
+    fn next_line(&mut self, band: &Subband<'_>) -> Result<&[i32], Error> {
+        if self.row >= self.height {
+            return Err(InvalidCrxMedia);
+        }
+        if self.empty {
+            self.line.fill(0);
+            self.row += 1;
+            return Ok(&self.line);
+        }
+        let decoder = self.decoder.as_mut().ok_or(InvalidCrxMedia)?;
+        if self.wavelet && self.quantizer.is_none() && self.supports_partial {
+            decoder.update_quantizer(&mut self.q, &mut self.k)?;
+        }
+        let decoded_len = decoder.next_line()?.len();
+        if decoded_len != self.width {
+            return Err(InvalidCrxMedia);
+        }
+        if let Some(table) = &self.quantizer {
+            table.fill_scales(band, self.row, &mut self.scale_row)?;
+            decoder.scale_row(&self.scale_row);
+        } else if self.wavelet {
+            let base = *Q_BASES.get((self.q % 6) as usize).ok_or(InvalidCrxMedia)?;
+            let exponent = self.q / 6 - 6;
+            let scale = if exponent >= 0 {
+                base.wrapping_shl(exponent as u32)
+            } else {
+                base.wrapping_shr((-exponent) as u32)
+            };
+            decoder.scale_uniform(scale);
+        }
+        self.row += 1;
+        Ok(decoder.decoded_line())
+    }
 }
 
 #[inline]
@@ -214,19 +222,17 @@ fn undo_prediction(high: i32, left: i32, right: i32) -> i32 {
     high.wrapping_add(left.wrapping_add(right) >> 1)
 }
 
-struct Horizontal<'a> {
-    low: &'a Band,
-    high: &'a Band,
+struct Horizontal {
     low_count: usize,
     high_count: usize,
     high_start: usize,
     pairs: usize,
 }
 
-impl<'a> Horizontal<'a> {
-    fn new(axis: Axis, low: &'a Band, high: &'a Band) -> Result<Self, Error> {
+impl Horizontal {
+    fn new(axis: Axis, low_width: usize, high_width: usize) -> Result<Self, Error> {
         let (low_count, high_count, high_start) = lifting_counts(axis);
-        if low.width < low_count || (axis.size > 1 && high.width < high_count) {
+        if low_width < low_count || (axis.size > 1 && high_width < high_count) {
             return Err(InvalidCrxMedia);
         }
         let pairs = if axis.size == 1 {
@@ -237,8 +243,6 @@ impl<'a> Horizontal<'a> {
                 .min((axis.size - 1) / 2)
         };
         Ok(Self {
-            low,
-            high,
             low_count,
             high_count,
             high_start,
@@ -246,14 +250,15 @@ impl<'a> Horizontal<'a> {
         })
     }
 
-    fn row(&self, y: usize, output: &mut [i32]) -> Result<(), Error> {
-        let lo = self.low.row(y)?;
+    fn row(&self, lo: &[i32], hi: &[i32], output: &mut [i32]) -> Result<(), Error> {
         let size = output.len();
         if size == 1 {
-            output[0] = lo[0];
+            output[0] = *lo.first().ok_or(InvalidCrxMedia)?;
             return Ok(());
         }
-        let hi = self.high.row(y)?;
+        if lo.len() < self.low_count || hi.len() < self.high_count {
+            return Err(InvalidCrxMedia);
+        }
         let start = self.high_start;
         let pairs = self.pairs;
         let mut even = undo_update(lo[0], hi[0], hi[start]);
@@ -292,102 +297,391 @@ fn lifting_counts(axis: Axis) -> (usize, usize, usize) {
     (low, high, start)
 }
 
-fn inverse_level(
+enum LowSource<'a> {
+    Band {
+        stream: BandStream<'a>,
+        index: usize,
+    },
+    Level(Box<Level<'a>>),
+}
+
+impl<'a> LowSource<'a> {
+    fn width(&self) -> usize {
+        match self {
+            Self::Band { stream, .. } => stream.width,
+            Self::Level(level) => level.width,
+        }
+    }
+
+    fn next_low_row(
+        &mut self,
+        component: &Component<'a>,
+        hl: &mut BandStream<'a>,
+        hl_index: usize,
+        horizontal: &Horizontal,
+        output: &mut [i32],
+    ) -> Result<(), Error> {
+        match self {
+            Self::Band { stream, index } => {
+                let hi = hl.next_line(&component.subbands[hl_index])?;
+                let lo = stream.next_line(&component.subbands[*index])?;
+                horizontal.row(lo, hi, output)
+            }
+            Self::Level(level) => {
+                let hi = hl.next_line(&component.subbands[hl_index])?;
+                let lo = level.next_line(component)?;
+                horizontal.row(lo, hi, output)
+            }
+        }
+    }
+}
+
+struct HighPair<'a> {
+    lh: BandStream<'a>,
+    hh: BandStream<'a>,
+    lh_index: usize,
+    hh_index: usize,
+}
+
+impl<'a> HighPair<'a> {
+    fn decode_row(
+        &mut self,
+        component: &Component<'a>,
+        horizontal: &Horizontal,
+        output: &mut [i32],
+    ) -> Result<(), Error> {
+        let lh = self.lh.next_line(&component.subbands[self.lh_index])?;
+        let hh = self.hh.next_line(&component.subbands[self.hh_index])?;
+        horizontal.row(lh, hh, output)
+    }
+}
+
+struct Level<'a> {
+    width: usize,
+    height: usize,
+    y: Axis,
+    low: LowSource<'a>,
+    hl: BandStream<'a>,
+    hl_index: usize,
+    high: HighPair<'a>,
+    horizontal_low: Horizontal,
+    horizontal_high: Horizontal,
+    lo: Vec<i32>,
+    left: Vec<i32>,
+    right: Vec<i32>,
+    even: Vec<i32>,
+    odd: Vec<i32>,
+    pending_even: bool,
+    history: [Vec<i32>; 6],
+    produced: usize,
+    low_i: usize,
+    low_count: usize,
+    high_count: usize,
+    start: usize,
+    initialised: bool,
+    tail_done: bool,
+}
+
+impl<'a> Level<'a> {
+    fn next_line(&mut self, component: &Component<'a>) -> Result<&[i32], Error> {
+        if self.produced >= self.height {
+            return Err(InvalidCrxMedia);
+        }
+        if self.y.after {
+            let last = self.height.saturating_sub(3).next_multiple_of(2);
+            if self.produced > last {
+                let earlier = self.produced.checked_sub(5).ok_or(InvalidCrxMedia)?;
+                let slot = self.produced % 6;
+                let earlier_slot = earlier % 6;
+                if slot != earlier_slot {
+                    let (left, right) = self.history.split_at_mut(slot.max(earlier_slot));
+                    if slot > earlier_slot {
+                        right[0].copy_from_slice(&left[earlier_slot]);
+                    } else {
+                        left[slot].copy_from_slice(&right[0]);
+                    }
+                }
+                return self.finish_emit();
+            }
+        }
+        if self.pending_even {
+            self.pending_even = false;
+            return self.emit_even();
+        }
+        if !self.initialised {
+            self.initialise(component)?;
+            return self.emit_even();
+        }
+        if self.low_i < self.low_count {
+            self.step(component)?;
+            return self.emit_odd();
+        }
+        if self.height.is_multiple_of(2) && !self.y.after && !self.tail_done {
+            let slot = self.produced % 6;
+            for ((slot_value, &even), &high) in self.history[slot]
+                .iter_mut()
+                .zip(&self.even)
+                .zip(&self.right)
+            {
+                *slot_value = even.wrapping_add(high);
+            }
+            self.tail_done = true;
+            return self.finish_emit();
+        }
+        Err(InvalidCrxMedia)
+    }
+
+    fn finish_emit(&mut self) -> Result<&[i32], Error> {
+        let row = self.produced;
+        self.produced += 1;
+        Ok(&self.history[row % 6])
+    }
+
+    fn emit_even(&mut self) -> Result<&[i32], Error> {
+        if self.y.after {
+            let slot = self.produced % 6;
+            self.history[slot].copy_from_slice(&self.even);
+            return self.finish_emit();
+        }
+        self.produced += 1;
+        Ok(&self.even)
+    }
+
+    fn emit_odd(&mut self) -> Result<&[i32], Error> {
+        if self.y.after {
+            let slot = self.produced % 6;
+            self.history[slot].copy_from_slice(&self.odd);
+            return self.finish_emit();
+        }
+        self.produced += 1;
+        Ok(&self.odd)
+    }
+
+    fn initialise(&mut self, component: &Component<'a>) -> Result<(), Error> {
+        if self.height == 1 {
+            self.low.next_low_row(
+                component,
+                &mut self.hl,
+                self.hl_index,
+                &self.horizontal_low,
+                &mut self.even,
+            )?;
+            self.initialised = true;
+            self.tail_done = true;
+            return Ok(());
+        }
+        self.low.next_low_row(
+            component,
+            &mut self.hl,
+            self.hl_index,
+            &self.horizontal_low,
+            &mut self.lo,
+        )?;
+        if self.y.before {
+            // Original code lifts high row `start` first, then high row 0.
+            // Decode in stream order and keep row 0 until the top update.
+            self.high.decode_row(component, &self.horizontal_high, &mut self.left)?;
+            self.high.decode_row(component, &self.horizontal_high, &mut self.right)?;
+            let offset = self.width.saturating_sub(2) & !1;
+            for x in 0..self.width {
+                let index = x + offset;
+                let coefficient = if index < self.width {
+                    self.right[index]
+                } else {
+                    self.even[index - self.width]
+                };
+                self.even[x] = undo_update(self.lo[x], self.left[x], coefficient);
+            }
+        } else {
+            self.high.decode_row(component, &self.horizontal_high, &mut self.right)?;
+            for ((even, &lo), &right) in self.even.iter_mut().zip(&self.lo).zip(&self.right) {
+                *even = undo_update(lo, right, right);
+            }
+        }
+        self.low_i = 1;
+        self.initialised = true;
+        Ok(())
+    }
+
+    fn step(&mut self, component: &Component<'a>) -> Result<(), Error> {
+        let current = self.start + self.low_i - 1;
+        std::mem::swap(&mut self.left, &mut self.right);
+        let next_is_right = current + 1 < self.high_count;
+        if next_is_right {
+            self.high.decode_row(component, &self.horizontal_high, &mut self.right)?;
+        }
+        self.low.next_low_row(
+            component,
+            &mut self.hl,
+            self.hl_index,
+            &self.horizontal_low,
+            &mut self.lo,
+        )?;
+        let next_high = if next_is_right {
+            self.right.as_slice()
+        } else {
+            self.left.as_slice()
+        };
+        let even_row = 2 * self.low_i;
+        if even_row < self.height {
+            for x in 0..self.width {
+                let next_even = undo_update(self.lo[x], self.left[x], next_high[x]);
+                self.odd[x] = undo_prediction(self.left[x], self.even[x], next_even);
+                self.even[x] = next_even;
+            }
+            self.pending_even = true;
+        } else {
+            for x in 0..self.width {
+                self.odd[x] = undo_prediction(
+                    self.left[x],
+                    self.even[x],
+                    undo_update(self.lo[x], self.left[x], next_high[x]),
+                );
+            }
+            self.tail_done = true;
+        }
+        self.low_i += 1;
+        Ok(())
+    }
+}
+
+fn quantizer<'a>(
+    steps: &'a [QuantizationStep],
+    levels: usize,
+    level: usize,
+    x: BandAxis,
+    y: BandAxis,
+) -> Option<Quantizer<'a>> {
+    (!steps.is_empty()).then(|| Quantizer {
+        steps,
+        level: levels - level - 1,
+        shift: 2 - level,
+        x,
+        y,
+    })
+}
+
+fn build_level<'a>(
+    tile: &'a Tile<'a>,
+    component: &'a Component<'a>,
     x: Axis,
     y: Axis,
-    ll: &Band,
-    hl: &Band,
-    lh: &Band,
-    hh: &Band,
-) -> Result<Band, Error> {
-    let width = x.size;
-    let size = y.size;
-    let low = Horizontal::new(x, ll, hl)?;
-    let mut values = vec![0; size * width];
-    if size == 1 {
-        low.row(0, &mut values)?;
-        return Ok(Band { width, values });
-    }
-    let high = Horizontal::new(x, lh, hh)?;
-    let mut output = values.chunks_exact_mut(width);
-    let mut even = output.next().ok_or(InvalidCrxMedia)?;
-    let (low_count, high_count, start) = lifting_counts(y);
-
-    // Only the current low row and two adjacent high rows contribute to each
-    // pair of output rows. Keep horizontal reconstruction in these buffers.
-    let mut lo = vec![0; width];
-    let mut left = vec![0; width];
-    let mut right = vec![0; width];
-    low.row(0, &mut lo)?;
-    high.row(start, &mut right)?;
-    if y.before {
-        high.row(0, &mut left)?;
-        // Top-neighbor initialization advances the second horizontal high-pass
-        // pointer through its interior pairs before doing the vertical update.
-        // The tail runs directly into the first reconstructed even row.
-        let offset = width.saturating_sub(2) & !1;
-        for x in 0..width {
-            let index = x + offset;
-            let coefficient = if index < width {
-                right[index]
-            } else {
-                even[index - width]
-            };
-            even[x] = undo_update(lo[x], left[x], coefficient);
+    xs: &[(BandAxis, BandAxis)],
+    ys: &[(BandAxis, BandAxis)],
+    levels: usize,
+    level: usize,
+) -> Result<Level<'a>, Error> {
+    let (low_x, high_x) = xs[level];
+    let (low_y, high_y) = ys[level];
+    let width = if level == 0 { x.size } else { xs[level - 1].0.size };
+    let height = if level == 0 { y.size } else { ys[level - 1].0.size };
+    let axis_x = Axis { size: width, ..x };
+    let axis_y = Axis { size: height, ..y };
+    let index = 3 * (levels - level - 1) + 1;
+    let steps = tile.quantization.as_slice();
+    let low = if level + 1 == levels {
+        LowSource::Band {
+            stream: BandStream::new(
+                component,
+                0,
+                xs[levels - 1].0,
+                ys[levels - 1].0,
+                true,
+                (!steps.is_empty()).then(|| Quantizer {
+                    steps,
+                    level: 0,
+                    shift: 2 - (levels - 1),
+                    x: xs[levels - 1].0,
+                    y: ys[levels - 1].0,
+                }),
+            ),
+            index: 0,
         }
     } else {
-        for ((even, &lo), &right) in even.iter_mut().zip(&lo).zip(&right) {
-            *even = undo_update(lo, right, right);
-        }
-    }
+        LowSource::Level(Box::new(build_level(
+            tile,
+            component,
+            x,
+            y,
+            xs,
+            ys,
+            levels,
+            level + 1,
+        )?))
+    };
+    let low_width = low.width();
+    let (low_count, high_count, start) = lifting_counts(axis_y);
+    Ok(Level {
+        width,
+        height,
+        y: axis_y,
+        low,
+        hl: BandStream::new(
+            component,
+            index,
+            high_x,
+            low_y,
+            true,
+            quantizer(steps, levels, level, high_x, low_y),
+        ),
+        hl_index: index,
+        high: HighPair {
+            lh: BandStream::new(
+                component,
+                index + 1,
+                low_x,
+                high_y,
+                true,
+                quantizer(steps, levels, level, low_x, high_y),
+            ),
+            hh: BandStream::new(
+                component,
+                index + 2,
+                high_x,
+                high_y,
+                true,
+                quantizer(steps, levels, level, high_x, high_y),
+            ),
+            lh_index: index + 1,
+            hh_index: index + 2,
+        },
+        horizontal_low: Horizontal::new(axis_x, low_width, high_x.size)?,
+        horizontal_high: Horizontal::new(axis_x, low_x.size, high_x.size)?,
+        lo: vec![0; width],
+        left: vec![0; width],
+        right: vec![0; width],
+        even: vec![0; width],
+        odd: vec![0; width],
+        pending_even: false,
+        history: std::array::from_fn(|_| vec![0; width]),
+        produced: 0,
+        low_i: 0,
+        low_count,
+        high_count,
+        start,
+        initialised: false,
+        tail_done: false,
+    })
+}
 
-    for i in 1..low_count {
-        let current = start + i - 1;
-        std::mem::swap(&mut left, &mut right);
-        let next = if current + 1 < high_count {
-            high.row(current + 1, &mut right)?;
-            &right
-        } else {
-            &left
-        };
-        low.row(i, &mut lo)?;
-        let odd = output.next().ok_or(InvalidCrxMedia)?;
-        let sources = even.iter().zip(&lo).zip(&left).zip(next);
-        if let Some(next_even) = output.next() {
-            for ((odd, next_even), (((&even, &lo), &left), &right)) in
-                odd.iter_mut().zip(next_even.iter_mut()).zip(sources)
-            {
-                *next_even = undo_update(lo, left, right);
-                *odd = undo_prediction(left, even, *next_even);
-            }
-            even = next_even;
-        } else {
-            for (odd, (((&even, &lo), &left), &right)) in odd.iter_mut().zip(sources) {
-                *odd = undo_prediction(left, even, undo_update(lo, left, right));
-            }
-        }
+fn decode_plain(component: &Component<'_>, width: usize, height: usize) -> Result<Vec<i32>, Error> {
+    let x = BandAxis {
+        size: width,
+        before: 0,
+        after: 0,
+    };
+    let y = BandAxis {
+        size: height,
+        before: 0,
+        after: 0,
+    };
+    let mut stream = BandStream::new(component, 0, x, y, false, None);
+    let mut values = vec![0; width * height];
+    for row in 0..height {
+        let line = stream.next_line(&component.subbands[0])?;
+        values[row * width..(row + 1) * width].copy_from_slice(line);
     }
-    if size.is_multiple_of(2) && !y.after {
-        for (value, (&even, &high)) in output
-            .next()
-            .ok_or(InvalidCrxMedia)?
-            .iter_mut()
-            .zip(even.iter().zip(&right))
-        {
-            *value = even.wrapping_add(high);
-        }
-    }
-    if y.after {
-        // With a bottom neighbor, LibRaw stops writing its five output taps
-        // at the first even row at or beyond height - 3. GetLine still
-        // traverses the ring, so the final rows reuse earlier taps.
-        let last = size.saturating_sub(3).next_multiple_of(2);
-        for row in last + 1..size {
-            let earlier = row.checked_sub(5).ok_or(InvalidCrxMedia)?;
-            values.copy_within(earlier * width..(earlier + 1) * width, row * width);
-        }
-    }
-    Ok(Band { width, values })
+    Ok(values)
 }
 
 pub(super) fn decode_component(
@@ -408,57 +702,19 @@ pub(super) fn decode_component(
         after: (tile.row + 1) * (compression.tile_height / scale) < compression.height / scale,
     };
     if levels == 0 {
-        let width = BandAxis {
-            size: x.size,
-            before: 0,
-            after: 0,
-        };
-        let height = BandAxis {
-            size: y.size,
-            before: 0,
-            after: 0,
-        };
-        return Ok(decode_band(component, 0, width, height, false, None)?.values);
+        return decode_plain(component, x.size, y.size);
     }
 
     let xs = x.bands(levels);
     let ys = y.bands(levels);
-    let band = |level, index, x, y| {
-        let quantizer = (!tile.quantization.is_empty()).then(|| Quantizer {
-            steps: &tile.quantization,
-            level: levels - level - 1,
-            shift: 2 - level,
-            x,
-            y,
-        });
-        decode_band(component, index, x, y, true, quantizer)
-    };
-    let mut ll = band(levels - 1, 0, xs[levels - 1].0, ys[levels - 1].0)?;
-    for level in (0..levels).rev() {
-        let index = 3 * (levels - level - 1) + 1;
-        let (low_x, high_x) = xs[level];
-        let (low_y, high_y) = ys[level];
-        let hl = band(level, index, high_x, low_y)?;
-        let lh = band(level, index + 1, low_x, high_y)?;
-        let hh = band(level, index + 2, high_x, high_y)?;
-        let width = if level == 0 {
-            x.size
-        } else {
-            xs[level - 1].0.size
-        };
-        let height = if level == 0 {
-            y.size
-        } else {
-            ys[level - 1].0.size
-        };
-        ll = inverse_level(
-            Axis { size: width, ..x },
-            Axis { size: height, ..y },
-            &ll,
-            &hl,
-            &lh,
-            &hh,
-        )?;
+    let mut level = build_level(tile, component, x, y, &xs, &ys, levels, 0)?;
+    let mut values = vec![0; x.size * y.size];
+    for row in 0..y.size {
+        let line = level.next_line(component)?;
+        if line.len() != x.size {
+            return Err(InvalidCrxMedia);
+        }
+        values[row * x.size..(row + 1) * x.size].copy_from_slice(line);
     }
-    Ok(ll.values)
+    Ok(values)
 }
