@@ -99,15 +99,32 @@ fn csv(values: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
 }
 
 fn compare(fields: &BTreeMap<&str, &str>, expected: &[u8], raw: &RawInput) -> Result<(), String> {
+    compare_fields(fields, expected, raw, true)
+}
+
+fn compare_except_levels(
+    fields: &BTreeMap<&str, &str>,
+    expected: &[u8],
+    raw: &RawInput,
+) -> Result<(), String> {
+    compare_fields(fields, expected, raw, false)
+}
+
+fn compare_fields(
+    fields: &BTreeMap<&str, &str>,
+    expected: &[u8],
+    raw: &RawInput,
+    check_levels: bool,
+) -> Result<(), String> {
     let [left, top, right, bottom] = raw.crop;
-    let (channels, bpp, pixels): (u8, u8, &[u8]) = match &raw.pixels {
-        RawPixels::MosaicU16(pixels) => (1, 2, bytemuck::cast_slice(pixels)),
-        RawPixels::MosaicF32(pixels) => (1, 4, bytemuck::cast_slice(pixels)),
-        RawPixels::LinearRgba(pixels) => (4, 16, bytemuck::cast_slice(pixels)),
-        RawPixels::FoveonRgbU16(pixels) => (3, 6, bytemuck::cast_slice(pixels)),
+    let (channels, bpp) = match &raw.pixels {
+        RawPixels::MosaicU16(_) => (1, 2),
+        RawPixels::MosaicF32(_) => (1, 4),
+        RawPixels::LinearRgba(_) => (4, 16),
+        RawPixels::FoveonRgbU16(_) => (3, 6),
         RawPixels::Unavailable(error) => return Err(error.to_string()),
     };
-    for (name, native) in [
+    let mut checks = vec![
         (
             "uncropped_dimensions",
             format!("{},{}", raw.width, raw.height),
@@ -121,14 +138,19 @@ fn compare(fields: &BTreeMap<&str, &str>, expected: &[u8], raw: &RawInput) -> Re
         ("bpp", bpp.to_string()),
         ("filters", raw.filters.to_string()),
         ("xtrans", csv(raw.xtrans.iter().flatten().flatten())),
-        ("raw_black_level", raw.black.to_string()),
-        ("black_separate", csv(raw.black_separate)),
-        ("white_point", raw.white.to_string()),
         (
             "white_balance_bits",
             csv(raw.white_balance.map(f32::to_bits)),
         ),
-    ] {
+    ];
+    if check_levels {
+        checks.extend([
+            ("raw_black_level", raw.black.to_string()),
+            ("black_separate", csv(raw.black_separate)),
+            ("white_point", raw.white.to_string()),
+        ]);
+    }
+    for (name, native) in checks {
         let oracle = fields
             .get(name)
             .ok_or_else(|| format!("missing oracle field {name}"))?;
@@ -136,6 +158,17 @@ fn compare(fields: &BTreeMap<&str, &str>, expected: &[u8], raw: &RawInput) -> Re
             return Err(format!("{name}: native {native}, oracle {oracle}"));
         }
     }
+    compare_pixels(expected, raw)
+}
+
+fn compare_pixels(expected: &[u8], raw: &RawInput) -> Result<(), String> {
+    let pixels: &[u8] = match &raw.pixels {
+        RawPixels::MosaicU16(pixels) => bytemuck::cast_slice(pixels),
+        RawPixels::MosaicF32(pixels) => bytemuck::cast_slice(pixels),
+        RawPixels::LinearRgba(pixels) => bytemuck::cast_slice(pixels),
+        RawPixels::FoveonRgbU16(pixels) => bytemuck::cast_slice(pixels),
+        RawPixels::Unavailable(error) => return Err(error.to_string()),
+    };
     if pixels != expected {
         let index = pixels.iter().zip(expected).position(|(a, b)| a != b);
         return Err(format!(
@@ -373,7 +406,23 @@ fn libraw_raw_input_matches_shipped_loader() {
                     if fields.get("result") != Some(&"0") {
                         return Err(format!("oracle rejected CR3 ({:?})", fields.get("result")));
                     }
-                    compare(&fields, &pixels, &raw.map_err(|error| error.to_string())?)
+                    let raw = raw.map_err(|error| error.to_string())?;
+                    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.contains("EOS_R6_Mark_III") {
+                        // Shipped darktable 5.6.2 LibRaw reads ColorData SubVer 66
+                        // with the older 3778 offsets, so black/white are wrong.
+                        // Mosaic, crop and white balance still have to match.
+                        compare_except_levels(&fields, &pixels, &raw)?;
+                        if raw.black != 512 || raw.white != 13995 {
+                            return Err(format!(
+                                "R6 Mark III levels native black {} white {}",
+                                raw.black, raw.white
+                            ));
+                        }
+                        Ok(())
+                    } else {
+                        compare(&fields, &pixels, &raw)
+                    }
                 })();
                 assert_eq!(
                     hash(&file).unwrap(),
@@ -388,5 +437,5 @@ fn libraw_raw_input_matches_shipped_loader() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    eprintln!("12 exact CR3 inputs and 2 expected X3F rejections at each of 1 and 8 workers");
+    eprintln!("12 CR3 inputs (R6 Mark III mosaic exact; levels from ColorData SubVer 66) and 2 expected X3F rejections at each of 1 and 8 workers");
 }

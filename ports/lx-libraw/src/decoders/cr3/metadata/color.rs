@@ -58,11 +58,17 @@ impl CanonColor {
         }
         let word = |offset| tag.word(offset).ok_or(Error::InvalidAtom);
         self.subversion = i32::from(word(0)?);
-        let (version, as_shot, presets, temperatures, fallback, black) = match tag.count {
-            1816 | 1820 | 1824 => (9, 0x47, 0x88, 0x10a, 0x149, 0x318),
-            1770 | 2024 | 3656 => (10, 0x55, 0x96, 0x118, 0x157, 0x326),
-            3778 | 3973 => (11, 0x69, 0xcd, 0x12c, 0x16b, 0x27c),
-            4528 => (12, 0x69, 0x6e, 0x140, 0x17f, 0x290),
+        // LibRaw master src/metadata/canon.cpp: ColorData length 3778/3973 with
+        // SubVer 65 (PowerShot V1, R50 V) or 66 (EOS R6 Mark III, C50) uses the
+        // ColorData 12 black/white offsets. Flash WB skip is 2 bytes, not 12.
+        let (version, as_shot, presets, temperatures, fallback, black, flash) = match tag.count {
+            1816 | 1820 | 1824 => (9, 0x47, 0x88, 0x10a, 0x149, 0x318, 30),
+            1770 | 2024 | 3656 => (10, 0x55, 0x96, 0x118, 0x157, 0x326, 30),
+            3778 | 3973 if matches!(self.subversion, 65 | 66) => {
+                (11, 0x69, 0x6e, 0x140, 0x17f, 0x290, 25)
+            }
+            3778 | 3973 => (11, 0x69, 0xcd, 0x12c, 0x16b, 0x27c, 30),
+            4528 => (12, 0x69, 0x6e, 0x140, 0x17f, 0x290, 30),
             _ => return Ok(()),
         };
         let rggb = |offset| -> Result<[u16; 4], Error> {
@@ -78,7 +84,7 @@ impl CanonColor {
         color.wb_coeffs[82] = rggb(as_shot + 5)?.map(i32::from);
         color.wb_coeffs[110] = rggb(as_shot + 10)?.map(i32::from);
 
-        for (index, offset) in [(1, 0), (11, 5), (10, 10), (3, 15), (14, 20), (4, 30)] {
+        for (index, offset) in [(1, 0), (11, 5), (10, 10), (3, 15), (14, 20), (4, flash)] {
             color.wb_coeffs[index] = rggb(presets + offset)?.map(i32::from);
         }
         for (i, coeffs) in color.wbct_coeffs[..15].iter_mut().enumerate() {
