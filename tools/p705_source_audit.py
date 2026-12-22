@@ -25,6 +25,7 @@ SITES = {
     CRATES / "lx-library/src/metadata.rs": (
         "Command::new(&self.executable)",  # Exiv2 read commands and extraction on a copy
         'self.run(&["-pp"], path)',
+        'self.run(&[&format!("-ep{number}"), "-l", destination], path)',  # extract into scratch
         'self.run(&[&format!("-ep{n}"), "-f"], &copy)',
         'self.run(&["-pX"], path)',
         'self.run(&["-PEkv"], path)',

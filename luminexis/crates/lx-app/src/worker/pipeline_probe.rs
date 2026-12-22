@@ -105,13 +105,11 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
             }),
             None => {
                 let decode_started = Instant::now();
-                let decoded = lx_pipe::raw_input::open(Path::new(path), lx_par::threads());
+                let decoded = super::native::open_source(Path::new(path));
                 if timing {
                     eprintln!("native first decode {path} {:?}", decode_started.elapsed());
                 }
-                decoded
-                .map_err(|e| e.to_string())
-                .and_then(|mut source| {
+                decoded.and_then(|mut source| {
                     if let Some(database) = &lens_database {
                         source.load_lens(Path::new(path), database.clone())?;
                     }

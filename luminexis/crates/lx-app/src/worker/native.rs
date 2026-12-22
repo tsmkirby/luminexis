@@ -14,13 +14,7 @@ pub(super) struct Document {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        let source = if matches!(extension.as_deref(), Some("jpg" | "jpeg" | "png" | "tif" | "tiff")) {
-            open_ldr(path)?
-        } else {
-            raw_input::open(path, lx_par::threads()).map_err(|error| error.to_string())?
-        };
-        let source = Arc::new(source);
+        let source = Arc::new(open_source(path)?);
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
         Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default() })
@@ -122,10 +116,11 @@ impl Document {
             && !crate::masks::native::needed(&state.mask_layers)
             && !crate::masks::active(&state.mask_layers)
             && !crate::masks::has_brush(&state.mask_layers)
-        {
-            return hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
+            && let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
                 self.ungraded(state, Some(fit))
-            });
+            })
+        {
+            return Ok(frame);
         }
         self.frame(state, q, lut, fit)
     }
@@ -139,9 +134,12 @@ impl Document {
         }
         if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
             if sharpen::Edit::new(state).active() {
-                return hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
+                if let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
                     self.ungraded(state, Some(fit))
-                });
+                }) {
+                    return Ok(frame);
+                }
+                return self.frame(state, q, lut, fit);
             }
             let start = Instant::now();
             if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
@@ -165,7 +163,7 @@ impl Document {
                 source
             }
         };
-        if let Some(frame) = hybrid.native_mask_frame(source.clone(), state, q, lut, start)? {
+        if let Ok(Some(frame)) = hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
             return Ok(frame);
         }
         let image = crate::masks::apply(&source, &state.mask_layers)?;
@@ -255,16 +253,49 @@ impl Document {
     }
 }
 
-fn open_ldr(path: &Path) -> Result<RawSource, String> {
+pub(super) fn open_source(path: &Path) -> Result<RawSource, String> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    if matches!(extension.as_deref(), Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp")) {
+        return open_ldr(path).map_err(|error| error.to_string());
+    }
+    raw_input::open(path, lx_par::threads()).map_err(|error| error.to_string())
+}
+
+fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
     use image::ImageDecoder;
-    let decode = || -> Result<RawSource, Box<dyn std::error::Error>> {
-        let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
-        let profile = decoder.icc_profile()?;
-        let orientation = decoder.orientation()?.to_exif();
-        let pixels = image::DynamicImage::from_decoder(decoder)?.into_rgba32f();
-        let (w, h) = pixels.dimensions();
-        let image = ImageF32::new(w, h, 4, pixels.into_raw())?;
-        Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let format = reader.format();
+    let mut decoder = reader.into_decoder()?;
+    let profile = decoder.icc_profile()?;
+    let orientation = decoder.orientation()?.to_exif();
+    let image = if format == Some(image::ImageFormat::Jpeg) {
+        let decoded = lx_jpeg::decode(&std::fs::read(path)?, lx_jpeg::DecodeOptions {
+            color_space: lx_jpeg::ColorSpace::Rgb,
+            ..Default::default()
+        })?;
+        let normalizer = 1.0 / ((1u32 << decoded.precision) - 1) as f32;
+        let pixels = decoded.samples.chunks_exact(3).flat_map(|pixel| {
+            [pixel[0], pixel[1], pixel[2], 0].map(|sample| f32::from(sample) * normalizer)
+        }).collect();
+        ImageF32::new(decoded.width, decoded.height, 4, pixels)?
+    } else {
+        let decoded = image::DynamicImage::from_decoder(decoder)?;
+        let (width, height) = (decoded.width(), decoded.height());
+        let rgba = |[r, g, b]: [f32; 3]| [r, g, b, 0.0];
+        let pixels = match decoded.color() {
+            image::ColorType::Rgb32F | image::ColorType::Rgba32F => {
+                decoded.into_rgb32f().pixels().flat_map(|p| rgba(p.0)).collect()
+            }
+            image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16 => {
+                decoded.into_rgb16().pixels().flat_map(|p| {
+                    rgba(p.0.map(|sample| f32::from(sample) * (1.0 / 65535.0)))
+                }).collect()
+            }
+            _ => decoded.into_rgb8().pixels().flat_map(|p| {
+                rgba(p.0.map(|sample| f32::from(sample) * (1.0 / 255.0)))
+            }).collect(),
+        };
+        ImageF32::new(width, height, 4, pixels)?
     };
-    decode().map_err(|error| error.to_string())
+    Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
 }
