@@ -12,7 +12,7 @@ pub use fdc::{fdc_hybrid, fdc_pure, prepare_fdc_tiles, PreparedFdcTile};
 pub use fdc_tables::{KERNELS as FDC_KERNELS, MODULATION as FDC_MODULATION};
 pub use markesteijn::{markesteijn_1pass, markesteijn_3pass};
 pub use passthrough::{mask_preview_box3, monochrome, photosite_color};
-pub use vng::{vng, vng_bayer};
+pub use vng::{vng, vng_bayer, vng_four_color_bayer};
 
 pub type XTrans = [[u8; 6]; 6];
 pub const TILESIZE: i32 = 122;

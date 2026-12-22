@@ -78,14 +78,32 @@ pub fn render_export_lab_stages(
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, None, Some(&output_roi), observe, |_| {}, None)
+    render_export_lab_stages_with_resize_policy(source, history, output_roi, false, observe)
+}
+
+/// Float TIFF resizes use the serial Highlights reduction when the requested
+/// dimensions change the sampling scale. The physical worker pool is unchanged.
+pub fn render_export_lab_stages_with_resize_policy(
+    source: &RawSource,
+    history: &History,
+    output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
+    serial_resized_highlights: bool,
+    observe: impl FnMut(&str, &[f32]),
+) -> Result<ImageF32, String> {
+    let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights };
+    render(source, history, None, Some(export), observe, |_| {}, None)
+}
+
+struct ExportPlan<'a> {
+    output_roi: &'a dyn Fn(u32, u32) -> Result<Roi, String>,
+    serial_resized_highlights: bool,
 }
 
 fn render(
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
-    export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
+    export: Option<ExportPlan<'_>>,
     mut observe: impl FnMut(&str, &[f32]),
     adjust_colorout: impl FnOnce(&mut Vec<f32>),
     mut cache: Option<&mut super::StockCache>,
@@ -111,7 +129,7 @@ fn render(
     };
     // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
     // piece->iwidth/iheight, before rawprepare removes the sensor margins.
-    let dimensions = FrameDimensions {
+    let mut dimensions = FrameDimensions {
         sensor: (
             i64::from(source.input.width),
             i64::from(source.input.height),
@@ -122,9 +140,15 @@ fn render(
     };
     let geometry = Geometry::commit(source, history, dimensions.prepared)?;
     let extent = [geometry.after_flip.width as u32, geometry.after_flip.height as u32];
-    let export_destination = export_roi
-        .map(|size| size(extent[0], extent[1]))
+    let export_destination = export.as_ref()
+        .map(|plan| (plan.output_roi)(extent[0], extent[1]))
         .transpose()?;
+    let reference_workers = match (&export, &export_destination) {
+        (Some(plan), Some(destination)) if !plan.serial_resized_highlights || destination.scale == 1.0 => {
+            EXPORT_REFERENCE_WORKERS
+        }
+        _ => 1,
+    };
     let output = if let Some(destination) = export_destination {
         if destination.x != 0
             || destination.y != 0
@@ -168,7 +192,7 @@ fn render(
             input,
             lens.as_ref()
                 .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
-            if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
+            reference_workers,
             lx_op_finalscale::Interpolator::FRESH_CONFIG,
             |frame| observe("highlights", &frame.pixels),
             |_, _| {},
@@ -178,6 +202,7 @@ fn render(
         }
         camera
     };
+    dimensions.processed_maximum = camera.processed_maximum;
     observe("demosaic", &camera.pixels);
     let needs_masks = history.active_rows().iter().any(|row| {
         row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
@@ -248,7 +273,7 @@ fn render(
         Some(dimensions),
         lens.as_mut(),
         Some(&geometry),
-        export_roi.is_some(),
+        export.is_some(),
         masks.as_mut(),
         if raster { Some(&working_profile) } else { camera_profile.as_ref() },
         |_, _, _| {},
@@ -503,7 +528,7 @@ fn render(
                 );
             }
             "colorout" => {
-                if export_roi.is_some() {
+                if export.is_some() {
                     if export_destination.is_some_and(|roi| {
                         [width, height] != [roi.width as usize, roi.height as usize]
                     }) {

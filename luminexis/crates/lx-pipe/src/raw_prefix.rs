@@ -12,7 +12,8 @@ pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
 pub use stock::{
-    render_export_lab, render_export_lab_stages, render_stages, render_stock, render_stock_cached,
+    render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
+    render_stages, render_stock, render_stock_cached,
     render_with_colorout_input,
     stock_output,
 };
@@ -57,9 +58,9 @@ pub struct RawPrefix {
 }
 
 impl RawPrefix {
-    /// Run the base inpaint-opposed instance at the mosaic boundary. The
+    /// Run the base Highlights instance at the mosaic boundary. The
     /// caller supplies the size requested by demosaic in sensor coordinates.
-    fn recover_opposed(
+    fn recover_mosaic_highlights(
         &mut self,
         source: &RawSource,
         history: &History,
@@ -74,13 +75,6 @@ impl RawPrefix {
         }
         let params = highlights::Params::from_bytes(&state.params)
             .ok_or("invalid highlights v4 parameter size")?;
-        if params.mode != highlights::mode::OPPOSED
-            || self.filters == 0
-            || source.metadata.four_bayer
-            || !source.metadata.raw_prepare
-        {
-            return Err("single-thread reference recovery requires mosaic inpaint opposed".into());
-        }
         let [width, height] = [roi.width as u32, roi.height as u32];
         if width == 0 || height == 0 || roi.x < 0 || roi.y < 0
             || roi.x + roi.width > i64::from(self.width)
@@ -105,17 +99,33 @@ impl RawPrefix {
         let input_roi = highlights::Roi::new(0, 0, self.width.into(), self.height.into());
         let output_roi = highlights::Roi::new(roi.x, roi.y, width.into(), height.into());
         let mut output = vec![0.0; output_roi.samples()];
-        highlights::opposed::process_opposed_reference(
-            &context,
-            &input_roi,
-            &self.pixels,
-            &output_roi,
-            &mut output,
-            params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
-            reference_workers,
-            highlight_cube_root,
-        )
-        .map_err(|error| error.to_string())?;
+        if source.metadata.four_bayer {
+            let (data, _) = highlights::commit_params(&params, &highlights::CommitCtx {
+                rawprepare_supported: source.metadata.raw_prepare,
+                is_4bayer: true,
+                linear: false,
+                full_pipe: false,
+                clipped_mask_display: false,
+            });
+            let outcome = highlights::process(
+                &data, &context, &mut highlights::opposed::OpposedCache::cold(),
+                &input_roi, &self.pixels, &output_roi, &mut output,
+            ).map_err(|error| error.to_string())?;
+            if let highlights::ProcessedMaximum::BroadcastMaximum(maximum) = outcome.processed_maximum {
+                self.processed_maximum[..3].fill(maximum);
+            }
+        } else {
+            if params.mode != highlights::mode::OPPOSED
+                || self.filters == 0 || !source.metadata.raw_prepare
+            {
+                return Err("reference recovery requires mosaic inpaint opposed".into());
+            }
+            highlights::opposed::process_opposed_reference(
+                &context, &input_roi, &self.pixels, &output_roi, &mut output,
+                params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
+                reference_workers, highlight_cube_root,
+            ).map_err(|error| error.to_string())?;
+        }
         self.width = width;
         self.height = height;
         self.pixels = output;

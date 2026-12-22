@@ -10,6 +10,7 @@ use super::RawPrefix;
 pub struct CameraRgb {
     pub roi: demosaic::Roi,
     pub pixels: Vec<f32>,
+    pub(super) processed_maximum: [f32; 4],
 }
 
 /// Camera-RGB checkpoint for origin-aligned mosaics in the export-type
@@ -92,7 +93,9 @@ pub(super) fn camera_rgb_roi(
             if roi_out.scale == 1.0 && roi_out.x == 0 && roi_out.y == 0
                 && roi_out.width == i64::from(input.width) && roi_out.height == i64::from(input.height)
             {
-                return Ok(CameraRgb { roi: roi_out, pixels: input.pixels });
+                return Ok(CameraRgb {
+                    roi: roi_out, pixels: input.pixels, processed_maximum: input.processed_maximum,
+                });
             }
             let ri = lx_op_finalscale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
             let ro = lx_op_finalscale::Roi::new(
@@ -101,11 +104,11 @@ pub(super) fn camera_rgb_roi(
             let mut pixels = vec![0.0; roi_out.samples() * 4];
             lx_op_finalscale::process(Interpolator::Lanczos3, lx_op_finalscale::Sampling::Plain,
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
-            return Ok(CameraRgb { roi: roi_out, pixels });
+            return Ok(CameraRgb { roi: roi_out, pixels, processed_maximum: input.processed_maximum });
         }
         return linear_camera_rgb(source, history, input, roi_out, reference_workers, interpolation, observe_highlights);
     }
-    if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
+    if input.channels != 1 || input.filters == 0 {
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
     }
     for instance in history
@@ -129,7 +132,7 @@ pub(super) fn camera_rgb_roi(
     }
     let roi_in = demosaic::modify_roi_in(&roi_out);
     let size_in = [roi_in.width as u32, roi_in.height as u32];
-    if input.recover_opposed(source, history, &roi_in, reference_workers)? {
+    if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
@@ -143,7 +146,10 @@ pub(super) fn camera_rgb_roi(
     // Highlights uses the full mosaic's phase before supplying this ROI.
     let (left, top) = (roi_in.x as usize, roi_in.y as usize);
     let filters = lx_op_rawprepare::shifted_filters(input.filters, left, top);
-    let (data, enabled) = demosaic::commit_params(&params, &demosaic::CommitCtx::bayer(filters));
+    let four_color = source.metadata.four_bayer;
+    let mut commit = demosaic::CommitCtx::bayer(filters);
+    commit.is_4bayer = four_color;
+    let (mut data, enabled) = demosaic::commit_params(&params, &commit);
     if !enabled || !state.enabled {
         return Err("camera RGB checkpoint requires an enabled demosaic stage".into());
     }
@@ -151,6 +157,12 @@ pub(super) fn camera_rgb_roi(
     context.full_pipe = false;
     context.processed_maximum = input.processed_maximum;
     context.exif_iso = source.metadata.iso as i32;
+    if four_color && data.demosaicing_method == demosaic::method::VNG4 {
+        data.cam_to_rgb = source.metadata.standard_camera_matrix
+            .and_then(lx_camdata::four_color_camera_to_rgb)
+            .ok_or("missing four-color Bayer camera calibration")?;
+        demosaic::cygm_to_rgb(&mut input.processed_maximum, &data.cam_to_rgb);
+    }
     // RCD leaves lane 4 unwritten on the outer three-pixel ring. Initialize it
     // before direct processing and Fit resampling. In this camera-matrix path,
     // exposure and toneequal keep that lane separate and colorin discards it.
@@ -180,7 +192,7 @@ pub(super) fn camera_rgb_roi(
         demosaic::process(
             &data,
             &context,
-            &demosaic::ImgFacts::default(),
+            &demosaic::ImgFacts { is_4bayer: four_color, ..Default::default() },
             &roi_in,
             &input.pixels,
             &roi_in,
@@ -189,7 +201,7 @@ pub(super) fn camera_rgb_roi(
         .map_err(|error| error.to_string())?;
     }
     observe_unscaled(&roi_in, &pixels);
-    resize_camera_rgb(pixels, roi_in, roi_out, interpolation)
+    resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum)
 }
 
 fn resize_camera_rgb(
@@ -197,6 +209,7 @@ fn resize_camera_rgb(
     roi_in: demosaic::Roi,
     roi_out: demosaic::Roi,
     interpolation: Interpolator,
+    processed_maximum: [f32; 4],
 ) -> Result<CameraRgb, String> {
     if roi_in != roi_out {
         let mut resized = vec![0.0; roi_out.samples() * 4];
@@ -228,6 +241,7 @@ fn resize_camera_rgb(
     Ok(CameraRgb {
         roi: roi_out,
         pixels,
+        processed_maximum,
     })
 }
 
@@ -317,5 +331,5 @@ fn linear_camera_rgb(
     } else if output.scale != 1.0 {
         return Err("scaled linear RAW requires opposed highlights".into());
     }
-    resize_camera_rgb(input.pixels, sensor, output, interpolation)
+    resize_camera_rgb(input.pixels, sensor, output, interpolation, input.processed_maximum)
 }

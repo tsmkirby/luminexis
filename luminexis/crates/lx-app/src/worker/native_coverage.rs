@@ -113,6 +113,7 @@ fn check_rejected_routes(worker: &Worker, source: &Path, reason: &str) {
 }
 
 fn check_routes(worker: &Worker, source: &Path, phase: Option<&str>) {
+    let started = Instant::now();
     let (sender, saved_history) = channel();
     sender.send(Default::default()).unwrap();
     let send = |request| worker.tx.send(request).unwrap();
@@ -135,12 +136,7 @@ fn check_routes(worker: &Worker, source: &Path, phase: Option<&str>) {
         assert!(result.recv_timeout(WAIT).unwrap().unwrap().width() > 0);
     }
 
-    let mut edited = baseline.clone();
-    edited.set(ControlId::Exposure, 0.75);
-    edited.set(ControlId::Shadows, 25.0);
-    edited.set(ControlId::Vibrance, 12.0);
-    edited.set_mixer(lx_semantic::mixer::IDS[0], 20.0);
-    edited.set_character(RenderingCharacter::AgX);
+    let edited = Box::new(super::pipeline_probe::loupe_probe_state(&baseline));
     send(Req::Render(RenderReq { rev: 1, full: true }, edited.clone()));
     match worker.rx.recv_timeout(WAIT).unwrap() {
         Msg::Frame(frame) => {
@@ -182,11 +178,17 @@ fn check_routes(worker: &Worker, source: &Path, phase: Option<&str>) {
     }
 
     if matches!(phase, None | Some("loupe")) {
+        let setup = started.elapsed();
+        let requested = Instant::now();
         send(Req::Loupe { token: 1, state: edited.clone() });
         match worker.rx.recv_timeout(WAIT).unwrap() {
             Msg::Loupe { result, .. } => assert!(result.unwrap().1.w > 0),
             _ => panic!("missing Loupe reply"),
         }
+        println!(
+            "Native Loupe {} setup {:?}, request {:?}",
+            source.display(), setup, requested.elapsed(),
+        );
     }
 
     if matches!(phase, None | Some("export")) {
