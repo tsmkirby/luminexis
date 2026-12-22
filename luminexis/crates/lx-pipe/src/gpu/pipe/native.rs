@@ -650,6 +650,21 @@ impl GpuPipe {
         self.core.queue.submit([encoder.finish()]);
         self.core.wait();
     }
+
+    /// Queue the exposure restore without a device-wide poll. The next submit
+    /// on this queue is ordered after the copy.
+    pub(super) fn restore_native_exposure_queued(&self) {
+        let images = self.images.as_ref().unwrap();
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            images.source.as_ref().unwrap(),
+            0,
+            &images.exposure,
+            0,
+            images.f32_bytes,
+        );
+        self.core.queue.submit([encoder.finish()]);
+    }
     pub(super) fn run_native(&mut self) -> Result<RunReport, GpuError> {
         self.run_native_capture(None)
     }
@@ -825,7 +840,7 @@ impl GpuPipe {
                 let size = tone.size();
                 self.pool.recycle(tone, size, IMAGE);
             }
-            self.restore_native_exposure();
+            self.restore_native_exposure_queued();
         }
         self.plan.take();
         self.plan.touch(Stage::ColorIn);

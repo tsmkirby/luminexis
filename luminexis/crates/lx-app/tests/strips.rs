@@ -52,12 +52,28 @@ fn drag_tone(h: &mut Headless) {
     let history = h.ctrl.history_len();
     let (x, y) = band_point(h, true, 2, 5);
     // Leave the strip: a real up/down drag cannot stay inside the 50 px band.
-    drag(h, x, y, 0.0, -40.0);
+    // Keep moving after the pointer has left, which is the owner-reported case.
+    h.pointer_move(x, y);
+    h.pointer_down(x, y);
+    h.pointer_move(x, y - 12.0);
+    settle(h);
+    let mid = h.ctrl.value(ControlId::Exposure);
+    h.pointer_move(x, y - 40.0);
     settle(h);
     let after = h.ctrl.value(ControlId::Exposure);
+    h.pointer_up(x, y - 40.0);
+    settle(h);
     assert!(
-        (after - before).abs() > 0.05,
-        "tone strip drag must change Exposure: before {before}, after {after}"
+        (mid - before).abs() > 0.05,
+        "tone strip first vertical movement must change Exposure: before {before}, mid {mid}"
+    );
+    assert!(
+        after > mid + 0.4,
+        "tone strip vertical drag must keep changing Exposure after leaving the band: before {before}, mid {mid}, after {after}"
+    );
+    assert!(
+        (after - before) > 0.8,
+        "tone strip 40 px vertical drag must apply the full travel: before {before}, after {after}"
     );
     assert_ne!(h.ctrl.last_hash(), before_hash, "tone strip drag must change the rendered frame");
     assert_eq!(h.ctrl.history_len(), history + 1, "tone strip drag must commit one edit");
@@ -76,12 +92,27 @@ fn drag_colour(h: &mut Headless) {
     let before_hash = h.ctrl.last_hash();
     let history = h.ctrl.history_len();
     let (x, y) = band_point(h, false, Band::Blue as usize, 8);
-    drag(h, x, y, 0.0, -40.0);
+    h.pointer_move(x, y);
+    h.pointer_down(x, y);
+    h.pointer_move(x, y - 12.0);
+    settle(h);
+    let mid = h.ctrl.state().mixer(id);
+    h.pointer_move(x, y - 40.0);
     settle(h);
     let after = h.ctrl.state().mixer(id);
+    h.pointer_up(x, y - 40.0);
+    settle(h);
     assert!(
-        (after - before).abs() >= 1.0,
-        "colour strip drag must change Blue luminance: before {before}, after {after}"
+        (mid - before).abs() >= 1.0,
+        "colour strip first vertical movement must change Blue luminance: before {before}, mid {mid}"
+    );
+    assert!(
+        after > mid + 20.0,
+        "colour strip vertical drag must keep changing luminance after leaving the band: before {before}, mid {mid}, after {after}"
+    );
+    assert!(
+        (after - before) >= 40.0,
+        "colour strip 40 px vertical drag must apply the full travel: before {before}, after {after}"
     );
     assert_ne!(h.ctrl.last_hash(), before_hash, "colour strip drag must change the rendered frame");
     assert_eq!(h.ctrl.history_len(), history + 1, "colour strip drag must commit one edit");
@@ -92,6 +123,21 @@ fn drag_colour(h: &mut Headless) {
         "undo must restore Blue luminance"
     );
     assert_eq!(h.ctrl.last_hash(), before_hash, "undo must restore the frame");
+}
+
+fn drag_colour_hue(h: &mut Headless) {
+    let id = MixerId::new(Band::Blue, MixerChannel::Hue);
+    let before = h.ctrl.state().mixer(id);
+    let (x, y) = band_point(h, false, Band::Blue as usize, 8);
+    drag(h, x, y, 36.0, 0.0);
+    settle(h);
+    let after = h.ctrl.state().mixer(id);
+    assert!(
+        (after - before).abs() >= 1.0,
+        "colour strip horizontal drag must change Blue hue: before {before}, after {after}"
+    );
+    h.ctrl.undo();
+    settle(h);
 }
 
 #[test]
@@ -115,6 +161,7 @@ fn tone_and_colour_strips_drag_with_the_real_pointer() {
 
     drag_tone(&mut h);
     drag_colour(&mut h);
+    drag_colour_hue(&mut h);
 
     // Same logical layout at 2x DPI: hit geometry is in logical pixels.
     h.ui.window()
@@ -125,4 +172,5 @@ fn tone_and_colour_strips_drag_with_the_real_pointer() {
     h.render();
     drag_tone(&mut h);
     drag_colour(&mut h);
+    drag_colour_hue(&mut h);
 }
