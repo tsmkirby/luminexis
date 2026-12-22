@@ -1,6 +1,7 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export global MapState {
     in property <bool> available;
@@ -41,16 +42,30 @@ export global MapState {
 
 export component MapSpace inherits Rectangle {
     background: Tokens.bg-app;
+    in property <bool> report-layout: true;
     in property <length> panel-width;
+    callback color-workspace();
+    callback export-workspace();
+    callback print-workspace();
+    callback slideshow-workspace();
     header := Rectangle {
-        x: 0px; y: 0px; height: 52px; width: parent.width;
+        x: 0px; y: 0px; height: 48px; width: parent.width;
         background: Tokens.bg-bar;
         HorizontalLayout {
             x: 0px; y: 0px; width: parent.width; height: parent.height;
-            padding-left: 16px; padding-right: 16px; spacing: 8px; alignment: start;
-            Pill { label: "Library"; activated => { MapState.close(0); } }
-            Pill { label: "Develop"; activated => { MapState.close(1); } }
-            Pill { label: "Map"; selected: true; enabled: false; }
+            padding-right: 16px; spacing: 8px; alignment: start;
+            WorkspaceTabs {
+                active: "Map";
+                map-available: MapState.available;
+                report-layout: root.report-layout;
+                library => { MapState.close(0); }
+                develop => { MapState.close(1); }
+                open-color => { root.color-workspace(); }
+                export-tab => { root.export-workspace(); }
+                open-map => { }
+                open-print => { root.print-workspace(); }
+                open-slideshow => { root.slideshow-workspace(); }
+            }
             if MapState.location-filter: Pill {
                 label: "Location · " + MapState.match-count + " photos ×";
                 activated => { MapState.clear(); }
