@@ -548,6 +548,166 @@ pub fn run_strip_bench(raw: &Path) -> Result<String, String> {
     Ok(report)
 }
 
+fn band_point(h: &Headless, tone: bool, index: usize, count: usize) -> (f32, f32) {
+    let (x, y, w, height) = if tone {
+        (h.ui.get_tone_plot_x(), h.ui.get_tone_plot_y(), h.ui.get_tone_plot_w(), h.ui.get_tone_plot_h())
+    } else {
+        (h.ui.get_hue_plot_x(), h.ui.get_hue_plot_y(), h.ui.get_hue_plot_w(), h.ui.get_hue_plot_h())
+    };
+    (x + (index as f32 + 0.5) / count as f32 * w, y + height * 0.5)
+}
+
+fn colour_touch_point(h: &Headless) -> Result<(f32, f32), String> {
+    use crate::photo::pixel;
+    use lx_semantic::mixer::has_colour;
+    let frame = h.ctrl.last_float().ok_or("no frame for colour-touch bench")?;
+    let mut pick: Option<(f32, u32, u32)> = None;
+    for y in (16..frame.h.saturating_sub(16)).step_by(8) {
+        for x in (16..frame.w.saturating_sub(16)).step_by(8) {
+            let rgb = pixel(&frame, (x, y));
+            if !has_colour(rgb) {
+                continue;
+            }
+            let chroma = lx_semantic::mixer::oklab_chroma(rgb);
+            if pick.as_ref().map(|(best, _, _)| chroma > *best).unwrap_or(true) {
+                pick = Some((chroma, x, y));
+            }
+        }
+    }
+    let (_, px, py) = pick.ok_or("no coloured pixel for the colour-touch bench")?;
+    Ok((
+        h.ui.get_photo_x() + (px as f32 + 0.5) * h.ui.get_photo_w() / frame.w as f32,
+        h.ui.get_photo_y() + (py as f32 + 0.5) * h.ui.get_photo_h() / frame.h as f32,
+    ))
+}
+
+fn pointer_drag_samples(
+    h: &mut Headless,
+    n: usize,
+    press: (f32, f32),
+    mut at: impl FnMut(usize) -> (f32, f32),
+) -> Result<(Vec<f64>, Vec<f64>, crate::worker::FrameInfo), String> {
+    let timeout = Duration::from_secs(60);
+    h.pointer_move(press.0, press.1);
+    h.pointer_down(press.0, press.1);
+    let mut visible = Vec::with_capacity(n);
+    let mut redraw = Vec::with_capacity(n);
+    let mut last = h.ctrl.last_frame_info();
+    for i in 1..=n {
+        let (x, y) = at(i);
+        let t0 = Instant::now();
+        let n0 = h.ctrl.latencies_split().0.len();
+        h.pointer_move(x, y);
+        h.wait(timeout, |h| h.ctrl.latencies_split().0.len() > n0)?;
+        h.repaint();
+        visible.push(t0.elapsed().as_secs_f64() * 1e3);
+        last = h.ctrl.last_frame_info();
+    }
+    let (x, y) = at(n);
+    h.pointer_up(x, y);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    // Strip/plot refresh is measured after release so histogram analysis does
+    // not sit between pointer-move samples or delay the commit.
+    let t1 = Instant::now();
+    let _ = h.wait(Duration::from_secs(5), |h| h.ctrl.live_instruments_current());
+    h.repaint();
+    redraw.push(t1.elapsed().as_secs_f64() * 1e3);
+    h.ctrl.undo();
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    Ok((visible, redraw, last))
+}
+
+fn row(label: &str, visible: &[f64], redraw: &[f64], info: crate::worker::FrameInfo) -> String {
+    format!(
+        "{label}\tgpu={}\tpath={}\treadback={}\trender_ms={:.1}\tvisible {}\tstrip_redraw {}",
+        info.gpu,
+        info.path.label(),
+        info.readback_bytes,
+        info.render_ms,
+        stats(visible),
+        stats(redraw),
+    )
+}
+
+/// Pointer-move to frame-visible latency for sliders, strips and touch edits.
+pub fn run_interaction_bench(raw: &Path) -> Result<String, String> {
+    use crate::controller::control_index;
+    use lx_semantic::ControlId;
+    let timeout = Duration::from_secs(180);
+    let mut h = Headless::new()?;
+    h.load_and_wait(raw, timeout)?;
+    h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_instruments_ready())?;
+    h.render();
+    let px = h.ctrl.last_frame_px();
+    let mut report = format!(
+        "interaction bench Fit {}x{} window {}x{} engine_gpu_default_offscreen\n",
+        px.0, px.1, W, H
+    );
+
+    let expo = control_index(ControlId::Exposure);
+    let (slider, slider_info) = drag_visible_samples(&mut h, 12, |h, i| {
+        h.ctrl.control_live(expo, (i as f64 - 6.0) * 0.05);
+    })?;
+    h.ctrl.control_commit(expo, 0.0);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    report.push_str(&format!(
+        "exposure-slider\tgpu={}\tpath={}\treadback={}\trender_ms={:.1}\tvisible {}\n",
+        slider_info.gpu, slider_info.path.label(), slider_info.readback_bytes, slider_info.render_ms, stats(&slider)
+    ));
+    let mixer = lx_semantic::mixer::index(lx_semantic::mixer::MixerId::new(
+        lx_semantic::mixer::Band::Blue,
+        lx_semantic::mixer::MixerChannel::Lum,
+    ));
+    let (mixer_s, mixer_info) = drag_visible_samples(&mut h, 12, |h, i| {
+        h.ctrl.mixer_live(mixer, (i as f64 - 6.0) * 4.0);
+    })?;
+    h.ctrl.mixer_commit(mixer, 0.0);
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    h.ctrl.undo();
+    h.wait(timeout, |h| h.ctrl.settled())?;
+    report.push_str(&format!(
+        "mixer-blue-lum-slider\tgpu={}\tpath={}\treadback={}\trender_ms={:.1}\tvisible {}\n",
+        mixer_info.gpu, mixer_info.path.label(), mixer_info.readback_bytes, mixer_info.render_ms, stats(&mixer_s)
+    ));
+
+    let (tx, ty) = band_point(&h, true, 2, 5);
+    let (tone_v, tone_r, tone_info) = pointer_drag_samples(&mut h, 12, (tx, ty), |i| (tx, ty - 8.0 * i as f32))?;
+    report.push_str(&row("tone-strip", &tone_v, &tone_r, tone_info));
+    report.push('\n');
+
+    for band in 0..8 {
+        let (x, y) = band_point(&h, false, band, 8);
+        let (vis, red, info) = pointer_drag_samples(&mut h, 8, (x, y), |i| (x, y - 8.0 * i as f32))?;
+        report.push_str(&row(&format!("colour-strip-lum-{band}"), &vis, &red, info));
+        report.push('\n');
+        let (x, y) = band_point(&h, false, band, 8);
+        let (vis, red, info) = pointer_drag_samples(&mut h, 8, (x, y), |i| (x + 8.0 * i as f32, y))?;
+        report.push_str(&row(&format!("colour-strip-hue-{band}"), &vis, &red, info));
+        report.push('\n');
+    }
+
+    h.ui.set_photo_mode(2);
+    let photo = h.ctrl.last_float().ok_or("no frame")?;
+    let (cx, cy) = (
+        h.ui.get_photo_x() + 0.45 * h.ui.get_photo_w(),
+        h.ui.get_photo_y() + 0.45 * h.ui.get_photo_h(),
+    );
+    let _ = photo;
+    let (tone_touch_v, tone_touch_r, tone_touch_info) =
+        pointer_drag_samples(&mut h, 12, (cx, cy), |i| (cx, cy - 8.0 * i as f32))?;
+    report.push_str(&row("tone-touch", &tone_touch_v, &tone_touch_r, tone_touch_info));
+    report.push('\n');
+
+    h.ui.set_photo_mode(3);
+    let (sx, sy) = colour_touch_point(&h)?;
+    let (col_touch_v, col_touch_r, col_touch_info) =
+        pointer_drag_samples(&mut h, 12, (sx, sy), |i| (sx + 8.0 * i as f32, sy))?;
+    report.push_str(&row("colour-touch", &col_touch_v, &col_touch_r, col_touch_info));
+    report.push('\n');
+    h.ui.set_photo_mode(0);
+    Ok(report)
+}
+
 /// Capture the accepted shell at three sizes plus the two requested interactions.
 pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     use crate::photo::{TouchSample, pixel};

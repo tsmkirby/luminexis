@@ -570,6 +570,12 @@ export component Ribbon inherits Rectangle {
     out property <length> plot-w: plot.width;
     out property <length> plot-h: plot.height;
     property <bool> drag-live;
+    out property <bool> dragging: root.drag-live;
+    public function end-drag(commit: bool) {
+        root.drag-live = false;
+        root.active-band = -1;
+        root.release(commit);
+    }
     in property <[string]> short-labels;
     in property <[string]> readouts;
     in property <int> probe-region: -1;
@@ -667,6 +673,9 @@ export component Ribbon inherits Rectangle {
             }
             hit := TouchArea {
                 enabled: root.enabled; mouse-cursor: root.strip == 0 ? ns-resize : move;
+                // Window coordinates stay valid after the pointer leaves the 50 px band.
+                property <float> win-x: (self.absolute-position.x + self.mouse-x) / 1px;
+                property <float> win-y: (self.absolute-position.y + self.mouse-y) / 1px;
                 changed has-hover => {
                     if (root.strip == 1) {
                         if (self.has-hover) { root.hot-band = i; } else if (root.hot-band == i) { root.hot-band = -1; }
@@ -685,23 +694,23 @@ export component Ribbon inherits Rectangle {
                         region-focus.focus();
                         root.drag-live = true;
                         if (root.strip == 0) {
-                            root.press(0, i, 0, self.mouse-y / 1px);
+                            root.press(0, i, 0, self.win-y);
                         } else {
                             root.active-band = i;
-                            root.band-press(i, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, e.modifiers.shift);
+                            root.band-press(i, self.win-x, self.win-y, self.width / 1px, e.modifiers.shift);
                         }
                     }
                     if (e.kind == PointerEventKind.move && (self.pressed || root.drag-live)) {
-                        if (root.strip == 0) { root.slide(self.mouse-y / 1px, e.modifiers.alt); }
-                        else { root.band-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.shift, e.modifiers.alt); }
+                        if (root.strip == 0) { root.slide(self.win-y, e.modifiers.alt); }
+                        else { root.band-move(self.win-x, self.win-y, e.modifiers.shift, e.modifiers.alt); }
                     }
                     if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                        root.drag-live = false; root.active-band = -1; root.release(true);
+                        root.end-drag(true);
                     }
                     if (e.kind == PointerEventKind.cancel && root.drag-live) {
-                        // TouchArea reports Cancel when the pointer leaves the band. Keep the
-                        // live edit; Escape still reverts through the FocusScope handler.
-                        root.drag-live = false; root.active-band = -1; root.release(true);
+                        // Slint sends Cancel when the pointer leaves this band. A real
+                        // up/down drag leaves the 50 px strip immediately; the window
+                        // catcher keeps the gesture until the button is released.
                     }
                 }
                 double-clicked => { root.reset(root.strip, i, -1); }

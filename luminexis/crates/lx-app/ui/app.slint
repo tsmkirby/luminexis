@@ -2248,6 +2248,31 @@ export component MainWindow inherits Window {
         notices-open <=> root.about-notices-open;
         close => { self.visible = false; root.focus-keys(); }
     }
+    strip-catch := TouchArea {
+        z: 25;
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        enabled: tone.dragging || colour.dragging;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.move && (tone.dragging || colour.dragging)) {
+                if (tone.dragging) {
+                    root.ribbon-move((self.absolute-position.y + self.mouse-y) / 1px, e.modifiers.alt);
+                } else {
+                    root.band-move(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                        e.modifiers.shift, e.modifiers.alt);
+                }
+            }
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                if (tone.dragging) { tone.end-drag(true); }
+                if (colour.dragging) { colour.end-drag(true); }
+            }
+            if (e.kind == PointerEventKind.cancel) {
+                if (tone.dragging) { tone.end-drag(true); }
+                if (colour.dragging) { colour.end-drag(true); }
+            }
+        }
+    }
     slideshow-keys := FocusScope {
         x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;
         width: root.width; height: root.height - self.y; z: 20; visible: root.slideshow-mode;
