@@ -454,6 +454,23 @@ before Color Input. The export size callback uses the processed extent.
 When TIFF IFD1 carries CFA data, its orientation overrides IFD0
 (`common/exif.cc:1737–1750`), as on the Sinar STI sample.
 
+### CPU Develop admission
+
+Darktable's export-type Develop pipe uses full demosaic at Fit scale
+(`iop/demosaic.c:273–290`). `modify_roi_in` divides the requested ROI by
+its scale before processing (`:508–521`). `process` dispatches the committed
+demosaic method in that sensor rectangle, then resizes the result with the
+ordinary interpolation preference (`:839–900`, `develop/imageop_math.c:186–193`).
+This applies to Bayer and X-Trans. The X-Trans port requires at least 24 pixels
+per axis for its interpolation modes, and Native still rejects nonzero X-Trans
+ROI origins and demosaic capture sharpening or color smoothing.
+
+Filterless linear RAW has a separate early resampling point. Opposed
+Highlights divides the Fit ROI by its scale (`iop/highlights.c:356–381`),
+performs recovery over the resulting sensor rectangle, and resamples the
+four-lane result (`:884–902`). The reference comparison must include both
+the full extent and a Fit request where flooring changes the shorter edge.
+
 ### Vulkan first-render probes
 
 Set `LX_PIPELINE_PROBE_PREWARM=1` with `LX_PIPELINE=native-gpu` to compile
@@ -490,10 +507,22 @@ selector while the promotion checks are pending.
 
 The shipped JPEG loader fills four normalized float lanes
 (`imageio/imageio_jpeg.c:758–801`). The raster import carries those source
-samples, orientation and ICC to history. The V50 JPEG order
+samples, orientation and ICC to history. `imageio/imageio.c:910–938`
+normalizes JPEG with a float reciprocal and multiply. The PNG and TIFF
+loaders also multiply by a precomputed reciprocal for 8- and 16-bit
+integer samples (`imageio/imageio_png.c:224–251`,
+`imageio/imageio_tiff.c:98–148`). The shipped WebP loader's OpenMP body at
+`0x1fd8671c0` likewise uses `mulss` at `0x1fd86724c`, despite the division
+spelling in `imageio/imageio_webp.c:153`. The Native source normalizes
+integer RGB in the same operation order and starts the spare lane at zero.
+The V50 JPEG order
 (`common/iop_order.c:539–573`) puts Color Input before Flip, Exposure and
 Tone Equalizer. The CPU base-buffer resize in `develop/pixelpipe_hb.c:1979–1981`
 uses the ordinary interpolation preference through
-`develop/imageop_math.c:153–178`. Raster coverage currently includes JPEG,
-PNG and TIFF. Archive and exact packed raster comparisons remain promotion
-work.
+`develop/imageop_math.c:153–178`. Keep the Color Input Lab result through an
+idle prelude, including Flip when its committed orientation is the identity.
+Active RGB stages request the working-profile conversion. Full rendering
+also requests RGB at Finalscale, while Fit disables that stage. Avoiding the
+extra Fit conversion made five synthetic JPEG, PNG, TIFF and WebP cases
+bit-exact at both sizes. Orientation, embedded profiles and higher bit
+depths still need a wider raster oracle matrix.

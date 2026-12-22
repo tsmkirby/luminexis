@@ -102,7 +102,7 @@ pub(super) fn camera_rgb_roi(
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
             return Ok(CameraRgb { roi: roi_out, pixels });
         }
-        return linear_camera_rgb(source, history, input, roi_out, observe_highlights);
+        return linear_camera_rgb(source, history, input, roi_out, interpolation, observe_highlights);
     }
     if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
@@ -128,9 +128,6 @@ pub(super) fn camera_rgb_roi(
     }
     let roi_in = demosaic::modify_roi_in(&roi_out);
     let size_in = [roi_in.width as u32, roi_in.height as u32];
-    if input.filters == 9 && (roi_in != roi_out || roi_in.x != 0 || roi_in.y != 0) {
-        return Err("X-Trans camera RGB requires an unscaled, origin-aligned ROI".into());
-    }
     if input.recover_opposed(source, history, &roi_in, reference_workers)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
@@ -146,30 +143,6 @@ pub(super) fn camera_rgb_roi(
     if !enabled || !state.enabled {
         return Err("camera RGB checkpoint requires an enabled demosaic stage".into());
     }
-    if input.filters == 9 {
-        if data.demosaicing_method != demosaic::method::MARKESTEIJN
-            || data.color_smoothing != demosaic::smooth::OFF
-            || data.cs_enabled
-            || input.width < 24
-            || input.height < 24
-        {
-            return Err("X-Trans camera RGB requires full-size single-pass Markesteijn without postprocessing".into());
-        }
-        let cfa = input.xtrans.ok_or("missing X-Trans CFA for demosaic")?;
-        let mut pixels = vec![0.0; roi_in.samples() * 4];
-        lx_op_demosaic_xtrans::markesteijn_1pass(
-            &mut pixels,
-            &input.pixels,
-            input.width as usize,
-            input.height as usize,
-            &cfa,
-        );
-        observe_unscaled(&roi_in, &pixels);
-        return Ok(CameraRgb { roi: roi_out, pixels });
-    }
-    if data.demosaicing_method != demosaic::method::RCD {
-        return Err("camera RGB checkpoint requires the Bayer RCD method".into());
-    }
     let mut context = demosaic::Ctx::full(input.filters);
     context.full_pipe = false;
     context.processed_maximum = input.processed_maximum;
@@ -178,26 +151,54 @@ pub(super) fn camera_rgb_roi(
     // before direct processing and Fit resampling. In this camera-matrix path,
     // exposure and toneequal keep that lane separate and colorin discards it.
     let mut pixels = vec![0.0; roi_in.samples() * 4];
-    // _demosaic_full selects full RCD for an export-type pipe even at Fit
-    // scales. It resamples the finished camera RGB with the export preference.
-    demosaic::process(
-        &data,
-        &context,
-        &demosaic::ImgFacts::default(),
-        &roi_in,
-        &input.pixels,
-        &roi_in,
-        &mut pixels,
-    )
-    .map_err(|error| error.to_string())?;
+    // The export-type Develop pipe demosaics at sensor scale and resamples
+    // the resulting camera RGB, including for X-Trans Fit frames.
+    if input.filters == 9 {
+        use lx_op_demosaic_xtrans::{self as xtrans, DemosaicMode};
+        if roi_in.x != 0 || roi_in.y != 0 || input.width < 24 || input.height < 24
+            || data.color_smoothing != demosaic::smooth::OFF || data.cs_enabled
+        {
+            return Err("unsupported X-Trans ROI or demosaic postprocessing".into());
+        }
+        let mode = match data.demosaicing_method {
+            demosaic::method::VNG => DemosaicMode::Vng,
+            demosaic::method::MARKESTEIJN => DemosaicMode::Markesteijn1Pass,
+            demosaic::method::MARKESTEIJN_3 => DemosaicMode::Markesteijn3Pass,
+            demosaic::method::PASSTHROUGH_MONOCHROME => DemosaicMode::Monochrome,
+            demosaic::method::PASSTHROUGH_COLOR => DemosaicMode::PhotositeColor,
+            method => return Err(format!("unsupported X-Trans demosaic method {method}")),
+        };
+        let cfa = input.xtrans.ok_or("missing X-Trans CFA for demosaic")?;
+        xtrans::demosaic(&mut pixels, &input.pixels, input.width as usize, input.height as usize, &cfa, mode);
+    } else {
+        demosaic::process(
+            &data,
+            &context,
+            &demosaic::ImgFacts::default(),
+            &roi_in,
+            &input.pixels,
+            &roi_in,
+            &mut pixels,
+        )
+        .map_err(|error| error.to_string())?;
+    }
     observe_unscaled(&roi_in, &pixels);
+    resize_camera_rgb(pixels, roi_in, roi_out, interpolation)
+}
+
+fn resize_camera_rgb(
+    mut pixels: Vec<f32>,
+    roi_in: demosaic::Roi,
+    roi_out: demosaic::Roi,
+    interpolation: Interpolator,
+) -> Result<CameraRgb, String> {
     if roi_in != roi_out {
         let mut resized = vec![0.0; roi_out.samples() * 4];
         let input_roi = scale::Roi::new(
             roi_in.x as i32,
             roi_in.y as i32,
-            input.width as i32,
-            input.height as i32,
+            roi_in.width as i32,
+            roi_in.height as i32,
             1.0,
         );
         let output_roi = scale::Roi::new(
@@ -229,13 +230,19 @@ fn linear_camera_rgb(
     history: &History,
     mut input: RawPrefix,
     output: demosaic::Roi,
+    interpolation: Interpolator,
     mut observe: impl FnMut(&RawPrefix),
 ) -> Result<CameraRgb, String> {
     use lx_op_highlights as highlights;
-    if output.scale != 1.0 || output.x != 0 || output.y != 0
-        || output.width > i64::from(input.width) || output.height > i64::from(input.height)
+    let sensor = demosaic::Roi::new(
+        0, 0,
+        (output.width as f32 / output.scale) as i64,
+        (output.height as f32 / output.scale) as i64,
+    );
+    if output.x != 0 || output.y != 0 || sensor.width <= 0 || sensor.height <= 0
+        || sensor.width > i64::from(input.width) || sensor.height > i64::from(input.height)
     {
-        return Err("linear RAW requires an unscaled, origin-aligned camera RGB ROI".into());
+        return Err("linear RAW requires an origin-aligned camera RGB ROI inside the sensor".into());
     }
     for instance in history.order().entries().iter()
         .skip_while(|id| id.operation != "highlights")
@@ -249,15 +256,15 @@ fn linear_camera_rgb(
     if history.effective(&Instance::base("demosaic")).map_err(|error| error.to_string())?.enabled {
         return Err("linear RAW camera RGB requires disabled demosaic".into());
     }
-    if output.width != i64::from(input.width) || output.height != i64::from(input.height) {
+    if sensor.width != i64::from(input.width) || sensor.height != i64::from(input.height) {
         let stride = input.width as usize * 4;
-        let width = output.width as usize * 4;
-        // Finalscale can request a slightly smaller input when the target's
-        // shorter edge rounded down. Opposed uses that exact rectangle.
-        input.pixels = input.pixels.chunks_exact(stride).take(output.height as usize)
+        let width = sensor.width as usize * 4;
+        // Fit and Finalscale can request smaller input when the target's
+        // shorter edge rounds down. Opposed uses that exact rectangle.
+        input.pixels = input.pixels.chunks_exact(stride).take(sensor.height as usize)
             .flat_map(|row| row[..width].iter().copied()).collect();
-        input.width = output.width as u32;
-        input.height = output.height as u32;
+        input.width = sensor.width as u32;
+        input.height = sensor.height as u32;
     }
     let state = history.effective(&Instance::base("highlights")).map_err(|error| error.to_string())?;
     if state.enabled {
@@ -270,6 +277,9 @@ fn linear_camera_rgb(
             full_pipe: false,
             clipped_mask_display: false,
         });
+        if output.scale != 1.0 && data.mode() != highlights::mode::OPPOSED {
+            return Err("scaled linear RAW requires opposed highlights".into());
+        }
         let mut ctx = highlights::Ctx::mosaic(0);
         ctx.full_pipe = false;
         ctx.processed_maximum = input.processed_maximum;
@@ -281,7 +291,7 @@ fn linear_camera_rgb(
                 (ctx.d65, ctx.as_shot) = super::late_white_balance(source)?;
             }
         }
-        let roi = highlights::Roi::new(0, 0, output.width, output.height);
+        let roi = highlights::Roi::new(0, 0, sensor.width, sensor.height);
         let mut pixels = vec![0.0; input.pixels.len()];
         highlights::process(
             &data, &ctx, &mut highlights::opposed::OpposedCache::cold(),
@@ -289,6 +299,8 @@ fn linear_camera_rgb(
         ).map_err(|error| error.to_string())?;
         input.pixels = pixels;
         observe(&input);
+    } else if output.scale != 1.0 {
+        return Err("scaled linear RAW requires opposed highlights".into());
     }
-    Ok(CameraRgb { roi: output, pixels: input.pixels })
+    resize_camera_rgb(input.pixels, sensor, output, interpolation)
 }

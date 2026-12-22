@@ -19,7 +19,7 @@ local-defringe = []
 
 [dependencies]
 lx-library = { path = "../lx-library" }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 lx-chroma = { path = "../lx-chroma" }
 lx-grade = { path = "../lx-grade" }

@@ -22,19 +22,14 @@ enum Event {
 
 struct Renderer {
     worker: mpsc::Sender<Req>,
+    native: bool,
 }
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
-        if matches!(
-            source
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "jpg" | "jpeg" | "tif" | "tiff"
+        if !self.native && matches!(
+            source.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(),
+            Some("jpg" | "jpeg" | "tif" | "tiff"),
         ) {
-            // A malformed raster must not fall through to native Magick decoders.
             return Ok(image::open(source)?.thumbnail(edge, edge));
         }
         let (reply, result) = mpsc::channel();
@@ -84,13 +79,37 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
     let (worker, requests) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            let renderer = Renderer { worker };
+            let renderer = Renderer { worker, native: false };
             assert!(renderer.render(&source, 256).is_err());
         });
         // Observe either a fallback request or the renderer exiting and
         // disconnecting. A fixed sleep can miss a late fallback.
         assert!(requests.recv().is_err(), "corrupt raster entered the bridge");
     });
+}
+
+#[cfg(test)]
+#[test]
+fn native_raster_thumbnails_use_the_worker() {
+    let scratch = crate::test_support::scratch("native-thumbnail-");
+    for extension in ["jpg", "tiff"] {
+        let source = scratch.path().join("source").with_extension(extension);
+        image::RgbImage::new(4, 4).save(&source).unwrap();
+        let (worker, requests) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let path = &source;
+            scope.spawn(move || {
+                let renderer = Renderer { worker, native: true };
+                assert_eq!(renderer.render(path, 256).unwrap().width(), 7);
+            });
+            let Req::LibraryThumbnail { path, edge, reply } = requests.recv().unwrap() else {
+                panic!("expected a Library thumbnail request");
+            };
+            assert_eq!(path, source);
+            assert_eq!(edge, 256);
+            reply.send(Ok(image::DynamicImage::ImageRgb8(image::RgbImage::new(7, 7)))).unwrap();
+        });
+    }
 }
 
 pub(crate) fn exiv2() -> Exiv2 {
@@ -137,8 +156,8 @@ impl LibraryController {
         self.images.get(&id).cloned()
     }
 
-    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
-        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone() }));
+    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>, native: bool) -> lx_library::Result<Self> {
+        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone(), native }));
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             model: LibraryModel::new(catalogue)?,
@@ -971,7 +990,7 @@ impl Controller {
         self.map.borrow_mut().index_revision = None;
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
-            Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
+            Some(LibraryController::new(catalogue, self.worker.tx.clone(), self.worker.is_native())?);
         *self.library_store.borrow_mut() = Some(store);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(lib) = self.library.borrow().as_ref() {
@@ -1559,7 +1578,7 @@ fn old_edited_thumbnail_is_rejected_after_reimport() {
     };
     let id = catalogue.import_records(&source, std::slice::from_ref(&record)).unwrap()[0];
     let (worker, _requests) = mpsc::channel();
-    let mut library = LibraryController::new(catalogue, worker).unwrap();
+    let mut library = LibraryController::new(catalogue, worker, false).unwrap();
     let original_hash = record.hash;
     assert!(library.thumbnail_is_current(id, 0, original_hash));
 

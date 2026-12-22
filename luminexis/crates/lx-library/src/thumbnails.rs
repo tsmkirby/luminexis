@@ -34,18 +34,18 @@ impl ThumbnailRenderer for lx_dtbridge::Engine {
     fn render(&self, path: &Path, edge: u32) -> Result<DynamicImage> {
         let id = self.load(path)?;
         let frame = self.render(id, lx_dtbridge::RenderSize::Fit(edge, edge))?;
-        let rgb: Vec<u8> = frame
-            .data
-            .chunks_exact(4)
-            .flat_map(|p| {
-                xyz_to_linear_srgb(linear_rec2020_to_xyz([p[0], p[1], p[2]]))
-                    .map(|v| (srgb_encode(v.clamp(0., 1.)) * 255. + 0.5) as u8)
-            })
-            .collect();
-        Ok(DynamicImage::ImageRgb8(
-            image::RgbImage::from_raw(frame.w, frame.h, rgb).ok_or("Invalid rendered frame")?,
-        ))
+        preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
     }
+}
+
+/// Encode a linear Rec.2020 RGBA render for the library thumbnail cache.
+pub fn preview_from_linear_rec2020(width: u32, height: u32, pixels: &[f32]) -> Result<DynamicImage> {
+    let rgb = pixels.chunks_exact(4).flat_map(|p| {
+        xyz_to_linear_srgb(linear_rec2020_to_xyz([p[0], p[1], p[2]]))
+            .map(|v| (srgb_encode(v.clamp(0., 1.)) * 255. + 0.5) as u8)
+    }).collect();
+    let image = image::RgbImage::from_raw(width, height, rgb).ok_or("Invalid rendered frame")?;
+    Ok(DynamicImage::ImageRgb8(image))
 }
 pub fn orient(img: DynamicImage, orientation: u8) -> DynamicImage {
     match orientation {

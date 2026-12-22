@@ -165,12 +165,27 @@ fn render(
     } else {
         None
     };
+    let mut in_lab = true;
     if raster {
-        // V50Jpeg moves Color Input before Flip, Exposure and Tone Equalizer.
-        // The source-side operations following it expect linear working RGB.
+        // V50Jpeg puts Color Input before the RGB prelude. Keep the Lab
+        // result until an active stage needs working RGB, as the export pipe does.
         let lab = colorin_lab(source, history, &camera)?;
         observe("colorin", &lab);
-        camera.pixels = lab_to_working(&lab);
+        let mut needs_rgb = geometry.flip.is_some();
+        for instance in history.order().entries().iter()
+            .skip_while(|instance| instance.operation != "colorin")
+            .skip(1)
+            .take_while(|instance| instance.operation != "channelmixerrgb")
+            .filter(|instance| instance.operation != "flip")
+        {
+            needs_rgb |= history.effective(instance).map_err(|error| error.to_string())?.enabled;
+        }
+        if needs_rgb {
+            camera.pixels = lab_to_working(&lab);
+            in_lab = false;
+        } else {
+            camera.pixels = lab;
+        }
     }
     let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
     pre_color_suffix(
@@ -209,7 +224,6 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
-    let mut in_lab = !raster;
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
