@@ -306,6 +306,7 @@ impl Controller {
             import: RefCell::default(),
             library_store: RefCell::new(std::env::var_os("LX_LIBRARY_STORE").map(PathBuf::from)
                 .or_else(|| (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")))
+                .or_else(|| crate::portable_root().map(|root| root.join("data").join("library")))
                 .or_else(|| lx_library::Catalogue::default_store().ok())),
             edit_storage: RefCell::new(EditStorage::new()),
             edit_sync: RefCell::new(edit_sync::EditSync::default()),

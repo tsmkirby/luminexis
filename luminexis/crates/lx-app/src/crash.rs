@@ -59,6 +59,9 @@ pub fn crashes_dir() -> PathBuf {
     if let Some(data) = std::env::var_os("LX_DATA") {
         return PathBuf::from(data).join("crashes");
     }
+    if let Some(root) = crate::portable_root() {
+        return root.join("data").join("crashes");
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(|root| PathBuf::from(root).join("LUMINEXIS").join("crashes"))
         .unwrap_or_else(|| crate::data_dir().join("crashes"))

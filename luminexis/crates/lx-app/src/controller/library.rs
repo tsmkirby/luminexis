@@ -115,12 +115,27 @@ fn native_raster_thumbnails_use_the_worker() {
 }
 
 pub(crate) fn exiv2() -> Exiv2 {
+    // A packaged build carries exiv2 beside the executable (or in `bin/`), so
+    // the folder runs without the MSYS2 tree; a development build falls back to
+    // it as before.
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_owned))
+        .and_then(|dir| {
+            [dir.join(EXIV2), dir.join("bin").join(EXIV2)]
+                .into_iter()
+                .find(|path| path.is_file())
+        });
     Exiv2::new(
         std::env::var_os("LX_EXIV2")
             .map(PathBuf::from)
+            .or(beside)
             .unwrap_or_else(|| PathBuf::from(r"C:\msys64\ucrt64\bin\exiv2.exe")),
     )
 }
+
+/// Exiv2's executable name on this platform.
+pub(crate) const EXIV2: &str = if cfg!(windows) { "exiv2.exe" } else { "exiv2" };
 
 pub(super) struct LibraryController {
     pub model: LibraryModel,

@@ -24,6 +24,12 @@ fn run(args: &[String]) -> Result<(), String> {
             &args[1..],
             std::env::var("LX_PIPELINE").ok().as_deref(),
         ),
+        Some("--self-test") => {
+            let source = PathBuf::from(args.get(1).ok_or("usage: lx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER")?);
+            let output = PathBuf::from(args.get(2).ok_or("usage: lx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER")?);
+            print!("{}", lx_app::smoke::run(&source, &output)?);
+            Ok(())
+        }
         Some("--screenshot") => {
             let out = PathBuf::from(args.get(1).ok_or("usage: lx-app --screenshot out.png [raw]")?);
             let shots = headless::run_screenshots(&out, &raw_of(2))?;
@@ -58,7 +64,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
         Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),
