@@ -169,3 +169,8 @@ in this order:
 
 Inserted after 7 (Effects): **P5-37 chromatic aberration**, exact ports of darktable `cacorrect` and `cacorrectrgb`,
 with GPU twins and a Lightroom-style "Remove chromatic aberration" checkbox in Optics (owner decision).
+
+Brand (owner approved C3-final, 2026-12-21; assets in docs/brand): queued small job **P6-27**. It wires the window
+icon and the Windows exe icon resource (luminexis.ico; check the offline cargo cache for a resource crate first), uses
+the splash card in the About box and the first-run welcome, and adds the GitHub social preview image to the release
+checklist. macOS .icns comes later, from icon-macos-1024.
