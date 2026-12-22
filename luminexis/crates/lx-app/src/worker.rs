@@ -226,7 +226,9 @@ impl Worker {
     pub const DEFAULT_ENGINE: &str = "native";
 
     pub fn spawn(paths: Paths) -> Self {
-        let vulkan = std::env::var("LX_PIPELINE").as_deref() == Ok("native-vulkan");
+        // The app renders on the Native GPU graph by default; LX_PIPELINE=native-cpu or LX_GPU=off
+        // forces the Native CPU path, and a missing or failing GPU falls back to it.
+        let vulkan = std::env::var("LX_PIPELINE").as_deref() != Ok("native-cpu");
         Self::spawn_with_vulkan(paths, vulkan)
     }
 
