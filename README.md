@@ -124,8 +124,8 @@ darktable at its best, and usually much faster:
 | Colour equalizer | 88 ms | 297 ms |
 | From grading-wheel drag to the frame on screen | 3.9 ms | — |
 
-The whole edit can stay on the GPU from the RAW file to the screen, and every preview is a real full-resolution render,
-never a reduced proxy. Detailed numbers for every module are in [`docs/STATUS.md`](docs/STATUS.md).
+The whole edit can stay on the GPU from the RAW file to the screen. Every view is a real render at the resolution it is
+shown at (the Fit view at screen size, zoom from the full-resolution image), never a stretched or lower-quality proxy. Detailed numbers for every module are in [`docs/STATUS.md`](docs/STATUS.md).
 
 ### Your photos are safe
 LUMINEXIS never modifies your original files and never writes sidecar files next to them. Edits, versions and the
