@@ -11,7 +11,10 @@ mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
-pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
+pub use gpu::{
+    GpuHistoryEligibility, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache,
+    gpu_history_eligibility, mixer_analysis_settings, prepare_gpu, render_gpu, render_gpu_display,
+};
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
     render_stages, render_stock, render_stock_cached,

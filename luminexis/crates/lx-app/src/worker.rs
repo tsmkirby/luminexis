@@ -787,10 +787,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             return Err("Stale advice".into());
                         }
                         let q = RenderReq { rev, full: true };
-                        let mut frame = doc.fit_readback(&mut hybrid, &request.target, q, &lut, bounds)?;
+                        let mut frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
                         if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
                             request.target = request.baseline.clone();
-                            frame = doc.fit_readback(&mut hybrid, &request.target, q, &lut, bounds)?;
+                            frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
                         }
                         request.measure(frame)
                     })();
@@ -812,14 +812,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         }
                         let q = RenderReq { rev, full: true };
                         if request.verify_baseline {
-                            let actual = doc.fit_readback(&mut hybrid, &request.baseline, q, &lut, bounds)?;
+                            let actual = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.baseline, q, &lut, bounds)?;
                             request.measurement = crate::instruments::measure_harmony(&actual.pixels)
                                 .ok_or("could not measure the baseline render")?;
                             request.pixels = actual.pixels;
                         }
                         let source = doc.ungraded(&request.baseline, Some(bounds))?;
                         harmony::solve(&request, &source, None, &lut, current, |state| {
-                            doc.fit_readback(&mut hybrid, state, q, &lut, bounds)
+                            doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
                         })
                     })();
                     if current() { let _ = tx.send(Msg::Harmony { rev, result }); }
@@ -828,7 +828,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     let Some(doc) = document.as_mut() else { continue };
                     for (tile, state) in states.iter().enumerate() {
                         if strip_rev.load(Ordering::Relaxed) != rev { break; }
-                        let result = doc.fit_readback(&mut hybrid, state, RenderReq { rev, full: true }, &lut, bounds)
+                        let result = doc.fit_readback(&mut hybrid, gpu.as_mut(), state, RenderReq { rev, full: true }, &lut, bounds)
                             .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) });
                         if strip_rev.load(Ordering::Relaxed) != rev { break; }
                         let _ = tx.send(Msg::Variant { rev, tile, result });
@@ -922,7 +922,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
                         let doc = document.as_mut().ok_or("Open a photo first")?;
-                        if std::env::var("LX_GPU").as_deref() != Ok("off")
+                        if gpu.is_none()
+                            && std::env::var("LX_GPU").as_deref() != Ok("off")
                             && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                             && !crate::masks::has_defringe(&state)
                             && !native_adjustments(&state)

@@ -32,10 +32,18 @@ impl Document {
     }
 
     fn stamp_cache(&self, mut frame: Frame) -> Frame {
-        let (raw, demosaic, prefix) = self.cache_counts();
-        frame.info.raw_renders = raw;
-        frame.info.demosaic_renders = demosaic;
-        frame.info.prefix_renders = prefix;
+        if frame.info.gpu {
+            let uploads = self.gpu_cache.mosaic_uploads();
+            frame.info.raw_renders = uploads;
+            frame.info.demosaic_renders = uploads;
+            frame.info.prefix_renders = 0;
+            frame.info.prefix_uploads = 0;
+        } else {
+            let (raw, demosaic, prefix) = self.cache_counts();
+            frame.info.raw_renders = raw;
+            frame.info.demosaic_renders = demosaic;
+            frame.info.prefix_renders = prefix;
+        }
         frame
     }
 
@@ -147,9 +155,20 @@ impl Document {
     }
 
     pub fn fit_readback(
-        &mut self, hybrid: &mut Hybrid, state: &SemanticState,
-        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+        &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        let start = Instant::now();
+        if lx_semantic::presence::active(state) {
+            if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
+                return Ok(self.stamp_cache(frame));
+            }
+            log_cpu_fallback("Fit readback Presence", "Presence GPU path unavailable");
+        }
+        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+            let frame = Self::encode_vulkan(photo, q, lut, start);
+            return Ok(self.stamp_cache(frame));
+        }
         // Preview and committed pixels must agree when capture sharpening is active.
         if sharpen::Edit::new(state).active()
             && !crate::masks::has_defringe(state)
@@ -175,57 +194,68 @@ impl Document {
             if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
                 return Ok(self.stamp_cache(frame));
             }
+            log_cpu_fallback("Fit Presence", "Presence GPU path unavailable");
         }
-        if crate::masks::has_defringe(state) {
-            return self.frame(state, q, lut, fit);
-        }
-        if crate::masks::native::needed(&state.mask_layers) {
+        let overlay = !crate::masks::native::needed(&state.mask_layers)
+            && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
+        if overlay {
             let start = Instant::now();
-            if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
-                return Ok(self.stamp_cache(Self::encode_vulkan(photo, q, lut, start)));
-            }
-            return self.frame(state, q, lut, fit);
-        }
-        if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {
-            if sharpen::Edit::new(state).active() {
-                match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
-                    self.ungraded(state, Some(fit))
-                }) {
-                    Ok(frame) => return Ok(self.stamp_cache(frame)),
-                    Err(error) => log_cpu_fallback("Fit sharpening", &error),
+            let mut global = state.clone();
+            global.mask_layers.clear();
+            let source = match &self.mask_base {
+                Some((bounds, previous, source)) if *bounds == fit
+                    && crate::controller::same_edit(previous, &global)
+                    && previous.sharpening_preview() == global.sharpening_preview() => source.clone(),
+                _ => {
+                    let source = match self.vulkan(gpu, &global, Some(fit))? {
+                        Some(photo) => photo.linear(),
+                        None => self.render(&global, Some(fit), false)?.linear(),
+                    };
+                    self.mask_base = Some((fit, global, source.clone()));
+                    source
                 }
-                return self.frame(state, q, lut, fit);
+            };
+            match hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
+                Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
+                Ok(None) => {}
+                Err(error) => log_cpu_fallback("Fit masks", &error),
             }
-            let start = Instant::now();
-            if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
-                return Ok(self.stamp_cache(Self::encode_vulkan(photo, q, lut, start)));
-            }
-            return self.frame(state, q, lut, fit);
+            let mut coverage = crate::masks::CoverageCache::default();
+            let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+            let mut photo = PhotoFrame::native(image, Some(source));
+            photo.mask_coverage = Some(coverage);
+            let photo = Arc::new(photo);
+            return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
         }
         let start = Instant::now();
-        let mut global = state.clone();
-        global.mask_layers.clear();
-        let source = match &self.mask_base {
-            Some((bounds, previous, source)) if *bounds == fit
-                && crate::controller::same_edit(previous, &global)
-                && previous.sharpening_preview() == global.sharpening_preview() => source.clone(),
-            _ => {
-                let source = self.render(&global, Some(fit), false)?.linear();
-                self.mask_base = Some((fit, global, source.clone()));
-                source
-            }
-        };
-        match hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
-            Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
-            Ok(None) => {}
-            Err(error) => log_cpu_fallback("Fit masks", &error),
+        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+            let frame = self.present_vulkan(hybrid, photo, q, lut, start);
+            return Ok(self.stamp_cache(frame));
         }
-        let mut coverage = crate::masks::CoverageCache::default();
-        let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
-        let mut photo = PhotoFrame::native(image, Some(source));
-        photo.mask_coverage = Some(coverage);
-        let photo = Arc::new(photo);
-        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
+        if sharpen::Edit::new(state).active()
+            && !crate::masks::has_defringe(state)
+            && !crate::masks::native::needed(&state.mask_layers)
+        {
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
+                self.ungraded(state, Some(fit))
+            }) {
+                Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) => log_cpu_fallback("Fit sharpening", &error),
+            }
+        }
+        self.frame(state, q, lut, fit)
+    }
+
+    fn present_vulkan(
+        &self, hybrid: &mut Hybrid, photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant,
+    ) -> Frame {
+        if crate::library_viewport::has_shared_device() {
+            match hybrid.present_native_photo(photo.clone(), q, lut, start) {
+                Ok(frame) => return frame,
+                Err(error) => log_cpu_fallback("Fit presentation", &error),
+            }
+        }
+        Self::encode_vulkan(photo, q, lut, start)
     }
 
     fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
@@ -308,6 +338,8 @@ impl Document {
         if crate::masks::native::needed(&state.mask_layers) {
             return Ok(None);
         }
+        // Native Vulkan Fit leaves sharpening, Grade and live twins on the pipe.
+        pipe.reset_native_history_controls();
         self.applier.apply_history(&mut self.history, state)?;
         let mut history = self.history.clone();
         crate::masks::native::append_global_presence(&mut history, state)?;
@@ -326,31 +358,59 @@ impl Document {
         Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
     }
 
+    fn display_controls(&self, state: &SemanticState, fit: Option<FitBounds>) -> raw_prefix::NativeGpuDisplay {
+        let sharpen = sharpen::Edit::new(state);
+        let (width, height) = self.extent();
+        let scale = fit.map_or(1.0, |(w, h)| {
+            (w.max(h) as f32 / width.max(height) as f32).min(1.0)
+        });
+        raw_prefix::NativeGpuDisplay {
+            sharpening: sharpen.active().then_some((sharpen.controls, sharpen.output)),
+            grade: sharpen.grade(state),
+            scale,
+        }
+    }
+
     fn vulkan(
         &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
         fit: Option<FitBounds>,
     ) -> Result<Option<Arc<PhotoFrame>>, String> {
         let Some(gpu) = gpu else { return Ok(None) };
-        // Grade requires the earlier Lab boundary. Capture sharpening and
-        // defringe use their own render paths.
-        if !state.live_grade().is_identity()
-            || sharpen::Edit::new(state).active()
-            || crate::masks::has_defringe(state)
-            || lx_semantic::presence::active(state)
-            || crate::masks::native::needs_extended(&state.mask_layers)
-        {
+        if lx_semantic::presence::active(state) {
             return Ok(None);
         }
         let masked = self.uses_mask_history(state)?;
-        if !masked && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers)) {
-            return Ok(None);
-        }
         self.applier.apply_history(&mut self.history, state)?;
         let bounds = fit.map(|(w, h)| [w, h]);
         let history = Self::render_history(&self.source, &self.history, state, masked)?;
-        let rendered = self.gpu_cache.render_shared_drawn(&mut gpu.pipe, &self.source, &history, bounds);
+        let eligibility = raw_prefix::gpu_history_eligibility(&history);
+        if !eligibility.eligible {
+            log_cpu_fallback(
+                "Vulkan Develop",
+                eligibility.reason.as_deref().unwrap_or("history is not GPU-plan eligible"),
+            );
+            return Ok(None);
+        }
+        let display = self.display_controls(state, fit);
+        let rendered = if masked {
+            self.gpu_cache.render_shared_drawn_display(
+                &mut gpu.pipe, &self.source, &history, bounds, display,
+            )
+        } else {
+            self.gpu_cache.render_shared_display(
+                &mut gpu.pipe, &self.source, &history, bounds, display,
+            )
+        };
         match rendered {
-            Ok(image) => Ok(Some(Arc::new(PhotoFrame::native_shared(image, None)))),
+            Ok(image) => {
+                let photo = PhotoFrame::native_shared(image, None);
+                if crate::masks::has_defringe(state) {
+                    let linear = photo.linear();
+                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(linear), state)?)))
+                } else {
+                    Ok(Some(Arc::new(photo)))
+                }
+            }
             Err(error) => {
                 log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
                 Ok(None)
