@@ -695,6 +695,28 @@ impl Hybrid {
         self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), || render_at_fit(engine, id, fit))
     }
 
+    /// Present an already finished Native GPU Fit frame on the shared device.
+    pub(super) fn present_native_photo(
+        &mut self, photo: Arc<PhotoFrame>, q: RenderReq, _lut: &EncodeLut, start: Instant,
+    ) -> Result<Frame, String> {
+        if !crate::library_viewport::has_shared_device() || !self.ensure_pipe()? {
+            return Err("shared GPU presentation is unavailable".into());
+        }
+        let image = photo.linear();
+        self.pipe.as_mut().unwrap().upload_mapped_image(&image).map_err(|e| e.to_string())?;
+        self.pipe.as_mut().unwrap().set_sharpening(None, 1.0, lx_pipe::sharpening::Output::Image)
+            .map_err(|e| e.to_string())?;
+        self.pipe.as_mut().unwrap().set_grade(Default::default());
+        self.present_texture = true;
+        let frame = self.finish_gpu_frame(q, photo, None);
+        self.present_texture = false;
+        let mut frame = frame?;
+        frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
+        frame.info.render_ms = frame.render_ms;
+        frame.info.path = RenderPath::Native;
+        Ok(frame)
+    }
+
     pub(super) fn native_sharpened_fit(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
         extent: (u32, u32), present_texture: bool, input: impl FnOnce() -> Result<ImageF32, String>,
@@ -1054,29 +1076,52 @@ fn enabled_modules(history: &str) -> Vec<&str> {
 
 #[cfg(test)]
 fn gpu_eligible(state: &SemanticState, enabled: &[&str]) -> bool {
-    state.character() == RenderingCharacter::Sigmoid
-        && enabled.contains(&"sigmoid")
+    let character_ok = matches!(
+        state.character(),
+        RenderingCharacter::Sigmoid
+            | RenderingCharacter::AgX
+            | RenderingCharacter::Filmic
+            | RenderingCharacter::BaseCurve
+    );
+    character_ok
         && state
             .required_modules()
             .iter()
             .chain(enabled)
-            .all(|module| {
-                matches!(
-                    *module,
-                    "rawprepare"
-                        | "temperature"
-                        | "highlights"
-                        | "demosaic"
-                        | "colorin"
-                        | "channelmixerrgb"
-                        | "exposure"
-                        | "flip"
-                        | "sigmoid"
-                        | "colorout"
-                        | "gamma"
-                        | "finalscale"
-                )
-            })
+            .all(|module| gpu_plan_module(module))
+}
+
+#[cfg(test)]
+fn gpu_plan_module(module: &str) -> bool {
+    matches!(
+        module,
+        "rawprepare"
+            | "temperature"
+            | "highlights"
+            | "demosaic"
+            | "denoiseprofile"
+            | "rotatepixels"
+            | "lens"
+            | "flip"
+            | "exposure"
+            | "toneequal"
+            | "crop"
+            | "colorin"
+            | "channelmixerrgb"
+            | "sharpen"
+            | "colorequal"
+            | "colorbalancergb"
+            | "rgbcurve"
+            | "basecurve"
+            | "sigmoid"
+            | "agx"
+            | "filmicrgb"
+            | "shadhi"
+            | "bilat"
+            | "colorout"
+            | "gamma"
+            | "finalscale"
+    )
 }
 
 /// An error in the inner result rejects the GPU path. Failure to restore a
@@ -1391,19 +1436,19 @@ mod tests {
             ControlId::Blacks,
         ] {
             state.set(control, 10.0);
-            assert!(!gpu_eligible(&state, &native), "{control:?}");
+            assert!(gpu_eligible(&state, &native), "{control:?}");
             state.set(control, 0.0);
             assert!(gpu_eligible(&state, &native), "{control:?} reset");
         }
-        assert!(!gpu_eligible(&state, &["sigmoid", "colorequal"]));
-        assert!(!gpu_eligible(&state, &["sigmoid", "sharpen"]));
+        assert!(gpu_eligible(&state, &["sigmoid", "colorequal"]));
+        assert!(gpu_eligible(&state, &["sigmoid", "sharpen"]));
         for character in [
             RenderingCharacter::AgX,
             RenderingCharacter::Filmic,
             RenderingCharacter::BaseCurve,
         ] {
             state.set_character(character);
-            assert!(!gpu_eligible(&state, &native), "{character:?}");
+            assert!(gpu_eligible(&state, &native), "{character:?}");
         }
         let enabled = enabled_modules("0\t1\tsigmoid\n1\t1\tsharpen\n2\t0\tsharpen\n");
         assert_eq!(enabled, ["sigmoid"]);

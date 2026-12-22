@@ -39,10 +39,7 @@ fn exposure_drag_keeps_prefix_and_uploads_at_the_minimum() {
     h.load_and_wait(&raw, TIMEOUT).unwrap();
     settle(&mut h);
     let loaded = h.ctrl.last_frame_info();
-    assert!(loaded.gpu, "sharpened Fit must stay on the GPU suffix");
-    assert_eq!(loaded.raw_renders, 1);
-    assert_eq!(loaded.demosaic_renders, 1);
-    assert!(loaded.prefix_renders >= 1);
+    assert!(loaded.gpu, "sharpened Fit must stay on the GPU");
     let uploads_after_load = loaded.prefix_uploads;
     let prefix_after_load = loaded.prefix_renders;
     let demosaic_after_load = loaded.demosaic_renders;
@@ -52,10 +49,11 @@ fn exposure_drag_keeps_prefix_and_uploads_at_the_minimum() {
         h.ctrl.control_live(EXPO, step as f64 * 0.05);
         settle(&mut h);
         let info = h.ctrl.last_frame_info();
+        assert!(info.gpu, "step {step} left the GPU");
         assert_eq!(info.raw_renders, raw_after_load, "step {step} rebuilt RAW");
         assert_eq!(info.demosaic_renders, demosaic_after_load, "step {step} rebuilt demosaic");
-        assert_eq!(info.prefix_renders, prefix_after_load + step as u64);
-        assert_eq!(info.prefix_uploads, uploads_after_load + step as u64);
+        assert_eq!(info.prefix_renders, prefix_after_load, "step {step} rebuilt the CPU prefix");
+        assert_eq!(info.prefix_uploads, uploads_after_load, "step {step} reuploaded a CPU prefix");
     }
 
     h.ctrl.control_commit(EXPO, 0.0);
@@ -66,6 +64,7 @@ fn exposure_drag_keeps_prefix_and_uploads_at_the_minimum() {
         h.ui.invoke_sharpening_live(0, 40.0 + step as f32);
         settle(&mut h);
         let info = h.ctrl.last_frame_info();
+        assert!(info.gpu, "sharpening step {step} left the GPU");
         assert_eq!(info.raw_renders, after_reset.raw_renders);
         assert_eq!(info.demosaic_renders, after_reset.demosaic_renders);
         assert_eq!(info.prefix_renders, after_reset.prefix_renders);
