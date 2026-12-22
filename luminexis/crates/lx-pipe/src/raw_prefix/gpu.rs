@@ -6,11 +6,96 @@ use lx_history::{History, Instance, IopOrder, ModuleDefaults, StoredForm};
 use lx_op_demosaic_rcd as demosaic;
 
 use crate::gpu::{GpuPipe, NativeOptions, Stage};
+use crate::sharpening::{Output, Sharpening};
 
 use super::{
     RawPixels, RawSource, color, commit_exposure, commit_rawprepare, commit_temperature,
-    edit_params, highlights, late_white_balance, rawprepare, require_unblended, stock, word,
+    edit_params, geometry::{self, Geometry}, highlights, late_white_balance, rawprepare,
+    require_unblended, stock, word,
 };
+
+/// History eligibility derived from the GPU plan, not a module-name allowlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuHistoryEligibility {
+    pub eligible: bool,
+    pub reason: Option<String>,
+    pub stages: Vec<&'static str>,
+}
+
+/// True when every enabled history stage through colorout has a GPU twin the
+/// native graph can dispatch. Unknown or CPU-only stages make the history
+/// ineligible so the caller can fall back per stage or to Native CPU.
+pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
+    let mut stages = Vec::new();
+    for instance in history.order().entries() {
+        let op = instance.operation.as_str();
+        let state = match history.effective(instance) {
+            Ok(state) => state,
+            Err(error) => {
+                return GpuHistoryEligibility {
+                    eligible: false,
+                    reason: Some(error.to_string()),
+                    stages,
+                };
+            }
+        };
+        if op == "colorout" {
+            if state.enabled {
+                stages.push("colorout");
+            }
+            break;
+        }
+        if !state.enabled {
+            continue;
+        }
+        match gpu_plan_stage(op) {
+            Some(_) => stages.push(gpu_plan_name(op)),
+            None => {
+                return GpuHistoryEligibility {
+                    eligible: false,
+                    reason: Some(format!("no GPU twin for {op}")),
+                    stages,
+                };
+            }
+        }
+    }
+    GpuHistoryEligibility { eligible: true, reason: None, stages }
+}
+
+fn gpu_plan_stage(op: &str) -> Option<Stage> {
+    match op {
+        "denoiseprofile" => Some(Stage::DenoiseProfile),
+        "rotatepixels" => Some(Stage::RotatePixels),
+        _ => Stage::NATIVE_ALL.into_iter().find(|stage| stage.name() == op),
+    }
+}
+
+fn gpu_plan_name(op: &str) -> &'static str {
+    gpu_plan_stage(op).map(Stage::name).unwrap_or("unknown")
+}
+
+/// Capture sharpening and live Grade applied after the history graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeGpuDisplay {
+    pub sharpening: Option<(Sharpening, Output)>,
+    pub grade: lx_grade::GradeV1,
+    pub scale: f32,
+}
+
+impl Default for NativeGpuDisplay {
+    fn default() -> Self {
+        Self { sharpening: None, grade: Default::default(), scale: 1.0 }
+    }
+}
+
+fn apply_native_display(pipe: &mut GpuPipe, display: NativeGpuDisplay) -> Result<(), String> {
+    let (controls, output) = display.sharpening
+        .map(|(controls, output)| (Some(controls), output))
+        .unwrap_or((None, Output::Image));
+    pipe.set_sharpening(controls, display.scale, output).map_err(|error| error.to_string())?;
+    pipe.set_grade(display.grade);
+    Ok(())
+}
 
 /// Native rendering state scoped to one decoded source. The most recent Fit
 /// stays available to callers without another upload, dispatch or readback.
@@ -25,15 +110,17 @@ pub struct NativeGpuSession<'a> {
 pub struct NativeGpuSourceCache {
     fit: Option<(FitKey, Arc<ImageF32>)>,
     mosaic: Option<wgpu::Buffer>,
+    mosaic_uploads: u64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct FitKey {
     bounds: [u32; 2],
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
     forms: Vec<StoredForm>,
     gpu_masks: bool,
+    display: NativeGpuDisplay,
 }
 
 impl<'a> NativeGpuSession<'a> {
@@ -62,6 +149,15 @@ impl<'a> NativeGpuSession<'a> {
     ) -> Result<Arc<ImageF32>, String> {
         self.cache.render_shared(self.pipe, self.source, history, fit, trace)
     }
+
+    pub fn render_shared_display(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        display: NativeGpuDisplay,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.cache.render(self.pipe, self.source, history, fit, None, false, display)
+    }
 }
 
 impl NativeGpuSourceCache {
@@ -73,7 +169,18 @@ impl NativeGpuSourceCache {
         fit: Option<[u32; 2]>,
         trace: Option<PathBuf>,
     ) -> Result<Arc<ImageF32>, String> {
-        self.render(pipe, source, history, fit, trace, false)
+        self.render(pipe, source, history, fit, trace, false, NativeGpuDisplay::default())
+    }
+
+    pub fn render_shared_display(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        display: NativeGpuDisplay,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.render(pipe, source, history, fit, None, false, display)
     }
 
     /// Render drawn exposure instances with resident GPU coverage and blending.
@@ -86,7 +193,19 @@ impl NativeGpuSourceCache {
         history: &History,
         fit: Option<[u32; 2]>,
     ) -> Result<Arc<ImageF32>, String> {
-        self.render(pipe, source, history, fit, None, true)
+        self.render(pipe, source, history, fit, None, true, NativeGpuDisplay::default())
+    }
+
+    /// Drawn-mask Fit with capture sharpening and live Grade on the same graph.
+    pub fn render_shared_drawn_display(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        display: NativeGpuDisplay,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.render(pipe, source, history, fit, None, true, display)
     }
 
     fn render(
@@ -97,11 +216,18 @@ impl NativeGpuSourceCache {
         fit: Option<[u32; 2]>,
         trace: Option<PathBuf>,
         gpu_masks: bool,
+        display: NativeGpuDisplay,
     ) -> Result<Arc<ImageF32>, String> {
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
             pipe.set_native_stage_trace(trace);
-            let result = render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks);
+            let uploaded = self.mosaic.is_none();
+            let result = render_gpu_with_mosaic(
+                pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+            );
             pipe.set_native_stage_trace(None);
+            if uploaded && self.mosaic.is_some() {
+                self.mosaic_uploads += 1;
+            }
             return result.map(Arc::new);
         };
         let order = history.order();
@@ -116,15 +242,26 @@ impl NativeGpuSourceCache {
             modules,
             forms: history.active_forms().to_vec(),
             gpu_masks,
+            display,
         };
         if let Some((cached_key, image)) = &self.fit {
             if *cached_key == key {
                 return Ok(image.clone());
             }
         }
-        let image = Arc::new(render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks)?);
+        let uploaded = self.mosaic.is_none();
+        let image = Arc::new(render_gpu_with_mosaic(
+            pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+        )?);
+        if uploaded && self.mosaic.is_some() {
+            self.mosaic_uploads += 1;
+        }
         self.fit = Some((key, image.clone()));
         Ok(image)
+    }
+
+    pub fn mosaic_uploads(&self) -> u64 {
+        self.mosaic_uploads
     }
 }
 
@@ -168,7 +305,18 @@ pub fn render_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    render_gpu_with_mosaic(pipe, source, history, fit, None, false)
+    render_gpu_with_mosaic(pipe, source, history, fit, None, false, NativeGpuDisplay::default())
+}
+
+/// GPU Develop plus optional capture sharpening and live Grade.
+pub fn render_gpu_display(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    display: NativeGpuDisplay,
+) -> Result<ImageF32, String> {
+    render_gpu_with_mosaic(pipe, source, history, fit, None, false, display)
 }
 
 fn render_gpu_with_mosaic(
@@ -178,9 +326,11 @@ fn render_gpu_with_mosaic(
     fit: Option<[u32; 2]>,
     mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
+    display: NativeGpuDisplay,
 ) -> Result<ImageF32, String> {
     let prepare = std::time::Instant::now();
     prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks)?;
+    apply_native_display(pipe, display)?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
     let readback = std::time::Instant::now();
@@ -220,10 +370,14 @@ fn prepare_gpu_with_mosaic(
     let pixels = match &input.pixels {
         RawPixels::MosaicU16(samples) => rawprepare::Src::U16(samples),
         RawPixels::MosaicF32(samples) => rawprepare::Src::F32(samples),
-        _ => return Err("native GPU render requires a Bayer mosaic".into()),
+        _ => return Err("native GPU render requires a Bayer or X-Trans mosaic".into()),
     };
-    if matches!(input.filters, 0 | 9) || source.metadata.four_bayer {
-        return Err("native GPU render requires standard Bayer CFA".into());
+    if input.filters == 0 || source.metadata.four_bayer {
+        return Err("native GPU render requires a standard Bayer or X-Trans CFA".into());
+    }
+    let eligibility = gpu_history_eligibility(history);
+    if !eligibility.eligible {
+        return Err(eligibility.reason.unwrap_or_else(|| "history is not GPU-plan eligible".into()));
     }
     let preparation = effective("rawprepare")?;
     let temperature = effective("temperature")?;
@@ -243,9 +397,6 @@ fn prepare_gpu_with_mosaic(
     let wb = commit_temperature(&temperature)?;
     let highlights_params = highlights::Params::from_bytes(&highlight.params)
         .ok_or("invalid highlights v4 parameters")?;
-    if highlights_params.mode != highlights::mode::OPPOSED {
-        return Err("native GPU Bayer history requires opposed highlights reconstruction".into());
-    }
     let hl_commit = highlights::CommitCtx {
         rawprepare_supported: true,
         is_4bayer: false,
@@ -264,19 +415,78 @@ fn prepare_gpu_with_mosaic(
     if hl_context.late_correction {
         (hl_context.d65, hl_context.as_shot) = late_white_balance(source)?;
     }
+    if input.filters == 9 {
+        let cfa = input.xtrans.ok_or("missing X-Trans CFA for GPU highlights")?;
+        let flat = lx_op_rawprepare::shifted_xtrans(
+            cfa.as_flattened().try_into().map_err(|_| "invalid X-Trans CFA")?,
+            raw.crop[0] as usize,
+            raw.crop[1] as usize,
+        );
+        hl_context.xtrans = std::array::from_fn(|y| std::array::from_fn(|x| flat[y * 6 + x]));
+    }
     let demo =
         demosaic::Params::from_bytes(&demo.params).ok_or("invalid demosaic v6 parameters")?;
-    if demo.demosaicing_method != demosaic::method::RCD {
-        return Err("native GPU Bayer history requires RCD".into());
-    }
-
-    let output = super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?;
-    let (width, height, scale) = (output.width as i32, output.height as i32, output.scale);
 
     let (colorin, correction) = color::commit_colorin(source, history)?;
     if word(&effective("colorin")?.params, 528) != lx_op_colorin::ProfileKind::LinRec2020 as u32 {
         return Err("native GPU render requires a linear Rec.2020 working profile".into());
     }
+
+    let mut geometry = Geometry::commit(source, history, [call.width as u32, call.height as u32], false)?;
+    let crop_changes = geometry.crop.is_some()
+        && (geometry.after_crop.width != geometry.after_flip.width
+            || geometry.after_crop.height != geometry.after_flip.height);
+    // CPU Fit crop demosaics the planned camera window. Bayer export-fit can
+    // follow that ROI; X-Trans and rotate still take the full-frame late scale.
+    let planned_crop_fit = fit.is_some() && crop_changes && geometry.rotate.is_none() && input.filters != 9;
+    let late_fit = fit.is_some() && (geometry.rotate.is_some() || (crop_changes && !planned_crop_fit));
+    let output = if late_fit || planned_crop_fit {
+        super::bayer::fit_roi(
+            [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
+            fit,
+        )?
+    } else {
+        super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?
+    };
+    let planned_camera = if planned_crop_fit {
+        let output_roi = lx_op_finalscale::Roi::new(
+            0, 0, output.width as i32, output.height as i32, output.scale,
+        );
+        let (planned, camera) = geometry.plan(output_roi);
+        geometry = planned;
+        Some(camera)
+    } else {
+        None
+    };
+    let (width, height, scale) = if let Some(camera) = planned_camera {
+        (camera.width, camera.height, camera.scale)
+    } else if late_fit {
+        (geometry.after_crop.width, geometry.after_crop.height, 1.0)
+    } else {
+        (output.width as i32, output.height as i32, output.scale)
+    };
+
+    let crop = if planned_crop_fit {
+        None
+    } else {
+        geometry.crop.map(|(data, pipe_kind)| {
+            let roi = lx_op_crop::modify_roi_out(
+                &data,
+                &geometry::as_crop_roi(geometry.after_flip),
+                pipe_kind,
+            );
+            lx_op_crop::Roi::new(roi.x, roi.y, roi.width, roi.height)
+        })
+    };
+    let options = NativeOptions {
+        orientation: geometry.flip.unwrap_or(0),
+        crop,
+        finalscale: late_fit.then_some((
+            lx_op_finalscale::Roi::new(0, 0, output.width as i32, output.height as i32, output.scale),
+            lx_op_finalscale::Interpolator::FRESH_CONFIG,
+        )),
+        gamma: Default::default(),
+    };
 
     pipe.reset_native_history_controls();
     pipe.upload_native_raw_samples(
@@ -288,14 +498,23 @@ fn prepare_gpu_with_mosaic(
         &hl,
         &hl_context,
         demosaic::processed_maximum(&hl_context.processed_maximum),
-        NativeOptions::default(),
+        options,
         mosaic,
     )
     .map_err(map_error)?;
+    let _ = pipe.set_native_denoiseprofile(None);
+    let _ = pipe.set_native_rotatepixels(None);
+    let _ = pipe.set_native_shadhi(None, 1.0, 1.0);
+    let _ = pipe.set_native_local_contrast(None, 1.0, 1.0);
+    if !effective("lens")?.enabled {
+        let _ = pipe.set_native_lens_module(None, false);
+    }
     pipe.set_native_highlights_reference_order();
     pipe.set_native_demosaicing_method(demo.demosaicing_method)
         .map_err(map_error)?;
-    if fit.is_some() || effective("lens")?.enabled {
+    if let Some(camera) = planned_camera {
+        pipe.set_native_bayer_export_fit(camera).map_err(map_error)?;
+    } else if !late_fit && (fit.is_some() || effective("lens")?.enabled) {
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
     }
@@ -322,9 +541,7 @@ fn prepare_gpu_with_mosaic(
         if !state.enabled {
             continue;
         }
-        let stage = Stage::NATIVE_ALL
-            .into_iter()
-            .find(|stage| stage.name() == op)
+        let stage = gpu_plan_stage(op)
             .ok_or_else(|| format!("unsupported native GPU stage {op}"))?;
         if stage < previous {
             return Err(format!("{op} is out of order for the native GPU graph"));
@@ -343,7 +560,37 @@ fn prepare_gpu_with_mosaic(
         }
         require_unblended(&state, instance)?;
         match op {
-            "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin" | "finalscale" => {
+            "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin" | "finalscale"
+            | "flip" | "crop" => {}
+            "denoiseprofile" => {
+                pipe.set_native_denoiseprofile(Some(commit_denoise(
+                    source, &state, &call, wb.coeffs, hl_context.processed_maximum, scale,
+                )?))
+                    .map_err(map_error)?;
+            }
+            "rotatepixels" => {
+                let params = lx_op_rotatepixels::Params::from_bytes(
+                    state.params.as_slice().try_into().map_err(|_| "invalid rotatepixels parameters")?,
+                );
+                pipe.set_native_rotatepixels(Some((
+                    lx_op_rotatepixels::commit_params(params, true),
+                    lx_op_finalscale::Interpolator::FRESH_CONFIG,
+                )))
+                .map_err(map_error)?;
+            }
+            "sharpen" => {
+                let bytes: &[u8; 12] = state.params.as_slice().try_into()
+                    .map_err(|_| "invalid sharpen v1 parameters")?;
+                let params = lx_op_sharpen::Params {
+                    radius: f32::from_bits(word(bytes, 0)),
+                    amount: f32::from_bits(word(bytes, 4)),
+                    threshold: f32::from_bits(word(bytes, 8)),
+                };
+                pipe.set_sharpen(&params, scale, 1.0);
+            }
+            "bilat" => {
+                pipe.set_native_local_contrast(Some(&edit_params::local_contrast(&state.params)?), scale, 1.0)
+                    .map_err(map_error)?;
             }
             "lens" => {
                 let (database, embedded) = source
@@ -361,13 +608,6 @@ fn prepare_gpu_with_mosaic(
                     true,
                 )
                 .map_err(map_error)?;
-            }
-            "flip" => {
-                let params = lx_op_flip::Params::from_bytes(&state.params)
-                    .ok_or("invalid flip parameters")?;
-                if lx_op_flip::commit_params(&params, source.metadata.orientation).1 {
-                    return Err("native GPU history Fit requires identity flip".into());
-                }
             }
             "channelmixerrgb" => {
                 let (params, context, profiles) =
@@ -461,4 +701,40 @@ fn prepare_gpu_with_mosaic(
     }
     pipe.set_native_linear_output(fit.is_some());
     Ok(())
+}
+
+fn commit_denoise(
+    source: &RawSource,
+    state: &ModuleDefaults,
+    call: &lx_op_rawprepare::Call,
+    temperature: [f32; 4],
+    processed_maximum: [f32; 4],
+    scale: f32,
+) -> Result<(lx_op_denoiseprofile::Committed, lx_op_denoiseprofile::Geometry), String> {
+    use lx_op_denoiseprofile as denoise;
+    static PROFILES: std::sync::LazyLock<denoise::ProfileDatabase> =
+        std::sync::LazyLock::new(denoise::ProfileDatabase::shipped);
+    let params = denoise::Params::from_history(denoise::HISTORY_VERSION, &state.params, None)
+        .map_err(|error| format!("invalid profiled denoise parameters: {error:?}"))?;
+    let image = &source.metadata;
+    let camera = denoise::Camera {
+        maker: &image.camera_make,
+        model: &image.camera_model,
+        iso: image.iso,
+        highlight_preservation_ev: image.highlight_preservation_ev,
+    };
+    Ok((
+        denoise::commit(&params, Some(&PROFILES), camera),
+        denoise::Geometry {
+            width: call.width as usize,
+            height: call.height as usize,
+            full_width: source.input.width as usize,
+            full_height: source.input.height as usize,
+            roi_scale: scale,
+            input_scale: 1.0,
+            pipe: denoise::PipeKind::Export,
+            temperature: temperature[..3].try_into().unwrap(),
+            processed_maximum,
+        },
+    ))
 }

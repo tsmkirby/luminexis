@@ -340,7 +340,7 @@ impl GpuPipe {
     }
 
     /// Clear optional controls before replacing the graph state from history.
-    pub(crate) fn reset_native_history_controls(&mut self) {
+    pub fn reset_native_history_controls(&mut self) {
         self.twins.live.fill(false);
         self.sharpening = None;
         self.set_grade(Default::default());
@@ -808,7 +808,10 @@ impl GpuPipe {
         self.plan.take();
         self.plan.touch(Stage::ColorIn);
         let sharpening = self.sharpening.filter(|settings| settings.active());
-        let use_lab = native.shadhi.is_some() || native.local_contrast.is_some() || sharpening.is_some();
+        let use_lab = native.shadhi.is_some()
+            || native.local_contrast.is_some()
+            || sharpening.is_some()
+            || !self.grade.is_identity();
         let mut pre_mixer = None;
         let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
         if let Some(checkpoint) = checkpoint {
@@ -950,8 +953,21 @@ impl GpuPipe {
         };
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
         let rgba = match (&native.xtrans, native.bayer_preview) {
-            (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
-                .map(|buf| (buf, iw, ih, 1.0)),
+            (Some((cfa, mode)), _) => {
+                let demosaiced = self.xtrans_buffer(input, iw, ih, cfa, *mode)?;
+                if let Some(output_roi) = demosaic_roi {
+                    let resample_input = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
+                    let resample_output = Roi::new(0, 0, output_roi.width, output_roi.height, output_roi.scale);
+                    let scaled = self.finalscale_buffer(
+                        &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, iw,
+                    )?;
+                    let bytes = demosaiced.size();
+                    self.pool.recycle(demosaiced, bytes, IMAGE);
+                    Ok((scaled, output_roi.width as u32, output_roi.height as u32, output_roi.scale))
+                } else {
+                    Ok((demosaiced, iw, ih, 1.0))
+                }
+            }
             (None, _) if demosaic_roi.is_some() => {
                 self.native_bayer_export_buffer(input, native, demosaic_roi.unwrap())
             }
@@ -989,7 +1005,16 @@ impl GpuPipe {
             )?)
         };
         let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
-        let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, native.filters, native.scaler);
+        let filters = if native.raw.is_some() {
+            lx_op_rawprepare::shifted_filters(
+                native.filters,
+                input_roi.x.max(0) as usize,
+                input_roi.y.max(0) as usize,
+            )
+        } else {
+            native.filters
+        };
+        let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, filters, native.scaler);
         if let Some(crop) = crop {
             let bytes = crop.size();
             self.pool.recycle(crop, bytes, IMAGE);

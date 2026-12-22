@@ -35,8 +35,9 @@ const HL_GATHER: u32 = 8;
 const HL_COMPACT: u32 = 9;
 const HL_REDUCE_NATIVE_COMPACT: u32 = 10;
 /// 256 band accumulator words, then four bitmasks per colour and 128-pixel tile.
-/// 16 MiB covers about 44 million samples.
-const PARTIALS_BYTES: u64 = 16 * 1024 * 1024;
+/// 64 MiB covers opposed-highlights partials through 100 MP Bayer frames.
+/// 16 MiB was enough for about 44 million samples and overflowed on D850.
+const PARTIALS_BYTES: u64 = 64 * 1024 * 1024;
 const HL_TILE: u32 = 128;
 
 const RP: usize = 0;
@@ -2684,6 +2685,14 @@ impl super::GpuPipe {
         if matches!(geom.reconstruction,mode::LCH | mode::INPAINT) {
             self.dispatch_highlights_modes(&b,&a,geom,width,height,width,height);
         } else {
+            if geom.opposed && !geom.linear {
+                let bands = 32.min(height).max(1);
+                let tiles = (u64::from(height.div_ceil(bands)) * u64::from(width)).div_ceil(128);
+                let blocks = tiles.div_ceil(8) * u64::from(bands) * 3;
+                if 256 + u64::from(bands) * tiles * 12 + blocks > PARTIALS_BYTES / 4 {
+                    return Err(GpuError::Message("opposed highlights partials exceed the GPU buffer".into()));
+                }
+            }
             let mask=if geom.opposed { self.pooled("native highlights mask",self.hl_eval_mask_bytes(width,height,geom.linear)) } else { self.raw.dummy.clone() };
             self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,out_w,out_h,width,0,0,output.x,output.y,None,None,!profile);
             if geom.opposed { let size=mask.size(); self.pool.recycle(mask,size,IMAGE); }
