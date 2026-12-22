@@ -310,8 +310,12 @@ impl Controller {
             Workspace(workspace) if ui.get_export_mode() => export.invoke_close(workspace),
             Workspace(workspace) => {
                 ui.set_color_mode(false);
-                if ui.get_library_mode() != (workspace == 0) {
-                    ui.invoke_toggle_library();
+                if workspace == 0 {
+                    if !ui.get_library_mode() {
+                        ui.invoke_toggle_library();
+                    }
+                } else if workspace == 1 {
+                    self.open_selected_photo();
                 }
             }
             Slideshow(play) => ui.global::<SlideshowState>().invoke_open(play),

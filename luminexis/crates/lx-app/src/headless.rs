@@ -54,7 +54,7 @@ impl Headless {
     /// Must be called once per process, on the thread that will drive the UI.
     pub fn new() -> Result<Self, String> { Self::new_at(W, H) }
 
-    fn new_at(width: u32, height: u32) -> Result<Self, String> {
+    pub fn new_at(width: u32, height: u32) -> Result<Self, String> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;

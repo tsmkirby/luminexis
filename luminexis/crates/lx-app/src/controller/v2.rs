@@ -47,6 +47,10 @@ impl Shell {
         self.active_photo.map(|index| self.roll[index].0.as_path())
     }
 
+    pub(super) fn pending_path(&self) -> Option<&Path> {
+        self.pending_photo.and_then(|index| self.roll.get(index).map(|(path, _)| path.as_path()))
+    }
+
     pub(super) fn selected_roll_paths(&self) -> Vec<PathBuf> {
         self.roll.iter().filter(|(path, _)| self.roll_selection.contains(path))
             .map(|(path, _)| path.clone()).collect()

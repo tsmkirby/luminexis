@@ -941,7 +941,11 @@ export component MainWindow inherits Window {
                 if (e.text == Key.Escape || e.text == Key.Return) { LibraryState.delete-cancel(); return accept; }
                 return reject;
             }
-            if (e.text == Key.F2) { root.toggle-library(); return accept; }
+            if (e.text == Key.F2) {
+                if (root.library-mode) { LibraryState.open-photo(); }
+                else { root.toggle-library(); }
+                return accept;
+            }
             if (root.library-mode) {
                 if e.modifiers.control && !e.modifiers.alt {
                     if e.text == "z" || e.text == "Z" || e.text == "\u{1a}" { root.settings-shortcut(e.modifiers.shift ? "Redo" : "Undo"); return accept; }
