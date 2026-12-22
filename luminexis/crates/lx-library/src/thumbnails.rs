@@ -1,5 +1,5 @@
 use super::*;
-use image::{DynamicImage, GenericImageView, ImageFormat};
+use image::DynamicImage;
 use lx_chroma::colour::*;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -40,6 +40,54 @@ pub fn preview_from_linear_rec2020(width: u32, height: u32, pixels: &[f32]) -> R
     let image = image::RgbImage::from_raw(width, height, rgb).ok_or("Invalid rendered frame")?;
     Ok(DynamicImage::ImageRgb8(image))
 }
+/// Fit an embedded preview the way darktable `dt_iop_flip_and_zoom_8` does:
+/// 4-tap sample, no upscaling, orientation already applied.
+pub fn fit_embedded_preview(img: DynamicImage, edge: u32) -> DynamicImage {
+    let rgb = img.to_rgb8();
+    let iw = rgb.width();
+    let ih = rgb.height();
+    if edge == 0 || iw == 0 || ih == 0 || iw.max(ih) <= edge {
+        return DynamicImage::ImageRgb8(rgb);
+    }
+    DynamicImage::ImageRgb8(dt_zoom_rgb(&rgb, edge, edge))
+}
+
+fn dt_zoom_rgb(img: &image::RgbImage, ow: u32, oh: u32) -> image::RgbImage {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    let scale = (iw as f32 / ow as f32).max(ih as f32 / oh as f32).max(1.0);
+    let wd = ow.min((iw as f32 / scale) as u32).max(1);
+    let ht = oh.min((ih as f32 / scale) as u32).max(1);
+    let half = (0.5 * scale) as i32;
+    let raw = img.as_raw();
+    let mut out = image::RgbImage::new(wd, ht);
+    for j in 0..ht {
+        let row = ((scale * j as f32) as i32).clamp(0, ih - 1);
+        for i in 0..wd {
+            let col = ((scale * i as f32) as i32).clamp(0, iw - 1);
+            let mut acc = [0i32; 3];
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                let x = (col + dx).clamp(0, iw - 1) as u32;
+                let y = (row + dy).clamp(0, ih - 1) as u32;
+                let idx = ((y * img.width() + x) * 3) as usize;
+                acc[0] += i32::from(raw[idx]);
+                acc[1] += i32::from(raw[idx + 1]);
+                acc[2] += i32::from(raw[idx + 2]);
+            }
+            out.put_pixel(
+                i,
+                j,
+                image::Rgb([
+                    (acc[0] / 4).clamp(0, 255) as u8,
+                    (acc[1] / 4).clamp(0, 255) as u8,
+                    (acc[2] / 4).clamp(0, 255) as u8,
+                ]),
+            );
+        }
+    }
+    out
+}
+
 pub fn orient(img: DynamicImage, orientation: u8) -> DynamicImage {
     match orientation {
         2 => img.fliph(),
@@ -52,6 +100,18 @@ pub fn orient(img: DynamicImage, orientation: u8) -> DynamicImage {
         _ => img,
     }
 }
+fn write_thumb_jpeg(img: &DynamicImage, dest: &mut tempfile::NamedTempFile) -> Result<()> {
+    let rgb = img.to_rgb8();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(dest, 89);
+    encoder.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )?;
+    Ok(())
+}
+
 pub fn colour_signature(img: &DynamicImage) -> [f64; 3] {
     let rgb = img.thumbnail(128, 128).to_rgb8();
     let mut sum = [0.; 3];
@@ -117,18 +177,13 @@ impl ThumbnailCache {
                     }
                 },
             };
-            let (w, h) = img.dimensions();
-            let img = if w.max(h) > edge {
-                img.thumbnail(edge, edge)
-            } else {
-                img
-            };
+            let img = fit_embedded_preview(img, edge);
             if hash_file(&f.path)? != f.hash {
                 return Err("Source changed while generating thumbnail".into());
             }
             // Unique temporary files, then atomic rename. Another worker may win.
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-            img.write_to(&mut temp, ImageFormat::Jpeg)?;
+            write_thumb_jpeg(&img, &mut temp)?;
             temp.as_file().sync_all()?;
             match temp.persist_noclobber(&path) {
                 Ok(_) => {}
