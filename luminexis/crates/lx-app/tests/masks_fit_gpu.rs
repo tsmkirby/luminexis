@@ -6,7 +6,9 @@ const WAIT: Duration = Duration::from_secs(60);
 
 #[test]
 fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
-    let review = lx_app::data_dir().join("masks-panel-review");
+    let review = std::env::var_os("LX_TEST_ARTIFACTS")
+        .map_or_else(lx_app::data_dir, std::path::PathBuf::from)
+        .join("masks-panel-review");
     std::fs::create_dir_all(&review).unwrap();
     let inputs = tempfile::tempdir_in(&review).unwrap();
     let photo = inputs.path().join("GPU mask fixture.png");

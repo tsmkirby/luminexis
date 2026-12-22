@@ -209,11 +209,18 @@ struct MappedKey {
     character: RenderingCharacter,
     writes: Vec<lx_semantic::NativeWrite>,
     modules: Vec<&'static str>,
+    presence: [f64; lx_semantic::presence::IDS.len()],
 }
 
 impl MappedKey {
     fn new(state: &SemanticState, fit: FitBounds) -> Self {
-        Self { fit, character: state.character(), writes: state.compose_all(), modules: state.required_modules() }
+        Self {
+            fit,
+            character: state.character(),
+            writes: state.compose_all(),
+            modules: state.required_modules(),
+            presence: lx_semantic::presence::IDS.map(|id| state.get(id)),
+        }
     }
 }
 
@@ -347,7 +354,7 @@ impl Hybrid {
         lut: &EncodeLut,
         fit: FitBounds,
     ) -> Result<Frame, String> {
-        if crate::masks::native::needed(&state.mask_layers) {
+        if super::native_adjustments(state) {
             return self.native_document()?.frame(state, q, lut, fit);
         }
         if let Some(error) = &self.gpu_fault {
@@ -1167,6 +1174,13 @@ mod tests {
         assert!(initial != MappedKey::new(&state, (6016, 6016)));
         state.set(ControlId::Exposure, 0.5);
         assert!(initial != MappedKey::new(&state, (1600, 1600)));
+        state.set(ControlId::Exposure, 0.0);
+        for id in lx_semantic::presence::IDS {
+            state.set(id, 40.0);
+            assert!(initial != MappedKey::new(&state, (1600, 1600)));
+            state.set(id, 0.0);
+            assert!(initial == MappedKey::new(&state, (1600, 1600)));
+        }
     }
 
     #[test]

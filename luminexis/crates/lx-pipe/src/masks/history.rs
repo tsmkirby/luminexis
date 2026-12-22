@@ -436,26 +436,11 @@ impl<'a> Forms<'a> {
         let bytes = &form.points;
         let pair = |offset| [float(bytes, offset), float(bytes, offset + 4)];
         match kind {
-            1 => drawn::circle::Circle {
-                center: pair(0),
-                radius: float(bytes, 8),
-                feather: float(bytes, 12),
-            }
+            1 => stored_circle(bytes)
             .rasterize_roi(self.image_size, roi, transform, output)
             .map_err(draw_error)?,
             2 => {
-                let knots: Vec<_> = bytes
-                    .chunks_exact(stride)
-                    .map(|knot| {
-                        let pair = |offset| [float(knot, offset), float(knot, offset + 4)];
-                        drawn::path::Knot {
-                            corner: pair(0),
-                            incoming: pair(8),
-                            outgoing: pair(16),
-                            border: pair(24),
-                        }
-                    })
-                    .collect();
+                let knots = stored_path(bytes);
                 let samples = drawn::path::sample_stored(&knots, self.image_size, transform)
                     .map_err(draw_error)?;
                 samples
@@ -472,13 +457,7 @@ impl<'a> Forms<'a> {
             }
             .rasterize_roi(self.image_size, roi, transform, output)
             .map_err(draw_error)?,
-            32 => drawn::ellipse::Ellipse {
-                center: pair(0),
-                radii: pair(8),
-                rotation_degrees: float(bytes, 16),
-                feather: float(bytes, 20),
-                proportional_feather: word(bytes, 24) & 1 != 0,
-            }
+            32 => stored_ellipse(bytes)
             .rasterize_roi(self.image_size, roi, transform, output)
             .map_err(draw_error)?,
             64 => {
@@ -506,8 +485,7 @@ impl<'a> Forms<'a> {
                 }
                 ancestors.push(id);
                 let mut scratch = vec![0.0; output.len()];
-                for child in bytes.chunks_exact(stride) {
-                    let child_id = word(child, 0) as i32;
+                for (child_id, state, opacity) in stored_group_children(bytes) {
                     if self.forms.contains_key(&child_id) {
                         scratch.fill(0.0);
                         self.render(child_id, transform, roi, &mut scratch, ancestors)?;
@@ -516,8 +494,8 @@ impl<'a> Forms<'a> {
                             output,
                             &[GroupChild {
                                 plane: MaskPlane::new(roi, &scratch)?,
-                                state: word(child, 8),
-                                opacity: float(child, 12),
+                                state,
+                                opacity,
                             }],
                         )?;
                     }
@@ -528,6 +506,41 @@ impl<'a> Forms<'a> {
         }
         Ok(())
     }
+}
+
+pub(crate) fn stored_circle(bytes: &[u8]) -> drawn::circle::Circle {
+    drawn::circle::Circle {
+        center: [float(bytes, 0), float(bytes, 4)],
+        radius: float(bytes, 8),
+        feather: float(bytes, 12),
+    }
+}
+
+pub(crate) fn stored_ellipse(bytes: &[u8]) -> drawn::ellipse::Ellipse {
+    drawn::ellipse::Ellipse {
+        center: [float(bytes, 0), float(bytes, 4)],
+        radii: [float(bytes, 8), float(bytes, 12)],
+        rotation_degrees: float(bytes, 16),
+        feather: float(bytes, 20),
+        proportional_feather: word(bytes, 24) & 1 != 0,
+    }
+}
+
+pub(crate) fn stored_path(bytes: &[u8]) -> Vec<drawn::path::Knot> {
+    bytes.chunks_exact(36).map(|knot| {
+        let pair = |offset| [float(knot, offset), float(knot, offset + 4)];
+        drawn::path::Knot {
+            corner: pair(0),
+            incoming: pair(8),
+            outgoing: pair(16),
+            border: pair(24),
+        }
+    }).collect()
+}
+
+pub(crate) fn stored_group_children(bytes: &[u8]) -> impl Iterator<Item = (i32, u32, f32)> + '_ {
+    bytes.chunks_exact(16)
+        .map(|child| (word(child, 0) as i32, word(child, 8), float(child, 12)))
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {

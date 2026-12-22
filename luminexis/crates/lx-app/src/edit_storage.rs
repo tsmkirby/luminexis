@@ -8,6 +8,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod transfer;
+pub(crate) use transfer::{BatchAction, BatchRequest, BatchResult, CursorMove, SettingsSource};
+
 type Step = EditStep<Arc<SemanticState>>;
 
 fn load_history(catalogue: &Catalogue, id: PhotoId) -> lx_library::Result<lx_library::SavedHistory<SemanticState>> {
@@ -37,6 +40,7 @@ enum Request {
         cursor: i64,
     },
     Release(u64),
+    Batch(Box<BatchRequest>),
     Flush(mpsc::Sender<()>),
     Quit,
 }
@@ -59,6 +63,7 @@ pub(crate) enum Event {
         error: String,
     },
     Skipped,
+    Batch(Box<Result<BatchResult, String>>),
 }
 
 struct Binding {
@@ -112,6 +117,10 @@ impl EditStorage {
 
     pub fn select(&mut self, key: u64, cursor: i64) {
         self.enqueue(Request::Select { key, cursor });
+    }
+
+    pub fn batch(&mut self, request: BatchRequest) {
+        self.enqueue(Request::Batch(Box::new(request)));
     }
 
     fn enqueue(&mut self, request: Request) {
@@ -198,6 +207,11 @@ fn run(rx: mpsc::Receiver<Request>, events: mpsc::Sender<Event>) {
             Request::Release(key) => {
                 bindings.remove(&key);
             }
+            Request::Batch(request) => {
+                let result = transfer::run(&mut catalogues, &mut bindings, *request)
+                    .map_err(|error| error.to_string());
+                let _ = events.send(Event::Batch(Box::new(result)));
+            }
             Request::Flush(reply) => {
                 let _ = reply.send(());
             }
@@ -217,11 +231,7 @@ fn open(
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Catalogue::open(&store)?),
     };
-    let canonical = std::fs::canonicalize(path)?;
-    let (photo, path) = match catalogue.photo_id_at(path)? {
-        Some(id) => (Some(id), path.to_owned()),
-        None => (catalogue.photo_id_at(&canonical)?, canonical),
-    };
+    let (photo, path) = resolve_photo(catalogue, path)?;
     let read_only = catalogue.read_only_message();
     let saved = match photo {
         Some(id) => match load_history(catalogue, id) {
@@ -266,6 +276,23 @@ fn open(
         warning,
         writable,
     })
+}
+
+fn resolve_photo(catalogue: &Catalogue, path: &Path) -> lx_library::Result<(Option<PhotoId>, PathBuf)> {
+    if let Some(id) = catalogue.photo_id_at(path)? {
+        return Ok((Some(id), path.to_owned()));
+    }
+    // On Windows canonicalize adds a verbatim prefix. Imported records can
+    // already have an absolute path without that prefix or mixed separators.
+    #[cfg(windows)]
+    {
+        let absolute = std::path::absolute(path)?;
+        if let Some(id) = catalogue.photo_id_at(&absolute)? {
+            return Ok((Some(id), absolute));
+        }
+    }
+    let canonical = std::fs::canonicalize(path)?;
+    Ok((catalogue.photo_id_at(&canonical)?, canonical))
 }
 
 fn encode(step: Step, bytes: &[u8]) -> EditStep<&[u8]> {
@@ -429,6 +456,7 @@ mod tests {
                 Event::Saved { id: actual, .. } => assert_eq!(actual, id),
                 Event::Failed { error, .. } => panic!("{error}"),
                 Event::Skipped => panic!("Queued edit was skipped"),
+                Event::Batch(_) => panic!("Unexpected batch result"),
             }
         }
         let mut load = Vec::new();

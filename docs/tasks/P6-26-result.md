@@ -1,6 +1,50 @@
 # P6-26 Mask groups, thumbnails and shortcuts
 
-## Implemented
+## Part 2
+
+### Implementation
+
+- Resolved both source conflicts in the working tree. The native renderer uses the edit applier and builds temporary render history. It walks the mask tree in parent-first order, omits disabled and empty coverage, and adds Texture, Clarity and Dehaze instances for each adjusted group or leaf. An ancestor instance uses the group union and a leaf instance uses that leaf's coverage. Both persist through the existing edit state and render through the same native history path.
+- Develop's native Vulkan renderer schedules supported grouped exposure in the Bayer graph at the exposure checkpoint. The device rasterizes circle, ellipse and path forms and combines their nested coverage with union, subtraction, inversion and opacity. It then blends exposure instances in history order. Develop compiles the mask pipelines during startup and retains coverage and camera RGB at the current Fit registration so exposure drags can reuse both. Mask decoding and shape geometry preparation run on the host, with coverage and pixel operations on the device.
+- Develop exposes the native Vulkan renderer through `LX_PIPELINE=native-vulkan`. Bridge is the default renderer. The offscreen harness uses `LX_TEST_RENDER_ENGINE=native-vulkan` for the same worker route.
+- P6-19 copy/paste integration is deferred. The source resolutions are available for the integrator to record when finishing the merge.
+
+### Verification
+
+- The full run used `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe --no-fail-fast -- --test-threads=1 --nocapture` with four build jobs and six render workers. `lx-app` reported 104 passed, one failed, and 17 existing ignores across 40 targets. The sole failure was the new grouped Presence oracle. The existing Presence and edit-sync integration tests passed. `lx-pipe` reported 117 passed and 22 existing ignores across 25 targets, including a pass for the shipped OpenCL Presence twins. The full run preceded the startup warmup and camera checkpoint seeding. After those changes, `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app --lib --test mask_groups --no-fail-fast -- group --test-threads=1 --nocapture` reported six passes and the same strict Presence failure.
+- The three-level exposure history remains bit-exact against the shipped darktable DLL at 640 × 360 Fit and 1984 × 1116 full size at one and eight workers. The comparison covers 921,600 and 8,856,576 lanes per run.
+- The final integrated Vulkan comparison covered 40,320,000 lanes across seven 1600 × 900 frames on the RTX 4090. This included six exposure values and an inverted group with an ellipse and a subtract path. The worst absolute error was `3.1590462e-6`, within the existing `1e-5` bound. One mosaic upload covered the baseline and all seven edited frames. The offscreen Develop test also asserted GPU rendering on the committed Fit and all five drag frames.
+- Ran `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app --lib grouped_presence_inherited_and_own_replays_in_darktable -- --test-threads=1 --nocapture` separately at one and eight workers. The strict replay exercised inherited-only and inherited-plus-own histories and isolated each operator on the same 518,400-lane Fit grid. Clarity matched bit for bit at both worker counts. Texture differed in 3,694 lanes at each count. Dehaze matched at one worker and differed in 31,585 lanes at eight. The combined native hashes were identical at one and eight workers. The shipped oracle's combined hashes changed with its worker count.
+- `cargo test --offline --locked --manifest-path ports/lx-blend/Cargo.toml --no-fail-fast -- --test-threads=1 --nocapture` passed both tests.
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-pipe --test native_mask_layers --test color_mask_blend_twin --test presence_twin --no-fail-fast -- --test-threads=1 --nocapture` passed all four tests after the Vulkan warmup changes. The shipped OpenCL fixtures were provided through `P534_ORACLE_DIR` from the P5-34 oracle directory.
+- The before and after SHA-256 manifests matched across 191 corpus and runtime files, including the shared bridge and both copies of the shipped darktable core. The manifest SHA-256 is `7A5A9CA9A9637778C4C836872DBF86D6D644461EFA86374F3A0A83281EB0CEB0`.
+
+### Speed
+
+All samples use the Panasonic LX7 at 1600 × 900, with a six-worker limit on the shared Windows machine. The direct Vulkan graph and both darktable rows use the same three-level, three-instance history. The offscreen Develop row uses a two-level group with one exposure instance.
+
+| Renderer and timing boundary | First grouped Fit | Exposure drag median |
+| --- | ---: | ---: |
+| Shipped darktable CPU, preview render and live history edits | 105.56 ms | 187.68 ms |
+| Shipped darktable OpenCL, RTX 4090, preview render and live history edits | 174.25 ms | 116.11 ms |
+| Native Vulkan graph through linear output readback, with stock Bayer checkpoint warm | 20.63 ms | 36.09 ms |
+| Native Vulkan Develop worker, including RGBA8 encoding | 99.52 ms | 84.50 ms |
+| Develop offscreen callback through repaint | 1,190.91 ms | 164.64 ms |
+
+The darktable rows use seven changed exposure values in an open preview. The native graph and Develop worker drag medians each use five changed values. The native route is faster at the render boundary on this fixture. Develop presentation also includes controller updates, instrument work and repaint.
+
+The benchmark used the private adapter under `D:/Dev-temp/luminexis/P6-26/target/grouped-speed/`. The pinned core SHA-256 was `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`. The RTX 4090 handled all 344 OpenCL events successfully. The timing logs are `part2-oracle-cpu.log`, `part2-oracle-opencl.log` and `part2-final-group-6b.log` under the task scratch root.
+
+### Remaining and blockers
+
+- **Bit-exact grouped Presence.** The combined histories fail the strict comparison. The largest observed residuals at one worker were `7.748604e-7` for inherited and `1.072884e-6` for stacked. At eight workers they were `2.689660e-6` and `3.837049e-6`. The shipped Haze Removal ambient-light reduction uses OpenMP floating-point sums. The native port uses a fixed reduction order. The Texture residual needs a stage-by-stage comparison on this RAW fixture, and the Dehaze gate needs an agreed canonical reference to retain native worker invariance.
+- **GPU coverage scope.** The integrated graph qualifies drawn exposure on supported Bayer histories. Grouped Presence, local sharpening and other extended adjustments still need per-instance GPU scheduling at their module checkpoints. Capture sharpening, live grading, lens/rotation/crop registration and raster or refined groups still need integrated graph support. The current route retains the native CPU renderer for those cases.
+- **Metal.** The new coverage and cache use wgpu and add no Windows-only dependency or API. The shipped oracle and Vulkan measurements used Windows. The macOS build and Metal device qualification remain pending.
+- **Scratch cleanup.** The command policy rejected recursive PowerShell `Remove-Item`, including the literal path `D:/Dev-temp/luminexis/P6-26/target/grouped-speed`. The private benchmark runtime and stale `opencl-oracle`, `test-tmp` and `artifacts` directories remain. The final redirected target contains 15,570,024,356 bytes (14.50 GiB). The existing worktree target contains 671,818,431 bytes (0.63 GiB).
+
+## Part 1
+
+### Implemented
 
 - Develop opens and closes Masks with Shift+W, View → Masks, the command bar, or the Masks pill. The pill shows Shift+W. Esc cancels drawing, then clears the active scope, then returns to global adjustments.
 - Top-level New mask (Shift+M) and New group (Shift+G) have distinct icons. Add mask to this group (Shift+A) appears inside the selected group, with a hint about inherited adjustments. Components appear as indented rows beneath the selected mask.
@@ -8,7 +52,7 @@
 - Each group combines enabled child coverage by darktable ROI union. A group adjustment runs once on its union, including overlapping members. A child applies its own adjustments within its coverage after the corresponding ancestor operations. Supported drawn histories use nested darktable forms and duplicate native module instances in Fit and Export. Groups outside that mapping use the existing working-image compositor for exposure and sharpening. The shared-device exposure compositor schedules the same tree order.
 - The thumbnail worker samples the photo and combined Fit mask planes, reusing rendered planes when available. It composites up to 64 × 64 pixels per row with a shared-device WGSL pass. Software offscreen uses the same samples. Hover uses the corresponding full Fit coverage and shows it on the photo.
 
-## Verification
+### Verification
 
 The offscreen captures are `group-union.png` and `group-add-mask.png` in `D:\Dev-temp\luminexis\P6-26\review\`.
 
@@ -23,7 +67,7 @@ The offscreen captures are `group-union.png` and `group-add-mask.png` in `D:\Dev
 - The offscreen tests exercise scope and creation shortcuts, menu and command-bar dispatch, three-level nesting, moves, rendering inside and outside the masks, catalogue history, PNG export and both thumbnail presenters.
 - Removed the private oracle build and runtime copy, diagnostic executable, test scratch and transient caches. The final redirected `D:\Dev-temp\luminexis\P6-26\target\` is **8.28 GiB**. The existing workspace `target\` is **0.63 GiB**. Test and timing logs are in `D:\Dev-temp\luminexis\P6-26\`.
 
-## Speed
+### Speed
 
 Measurements use the existing debug test profile and shared Windows machine.
 
@@ -43,7 +87,7 @@ The OpenCL rows are speed references. CPU parity uses the shipped CPU path.
 
 The 280 × 176 software UI fixture took **60.50 ms** from a settled frame through one grouped exposure edit at eight workers. The 840 × 500 shared-GPU fixture took **433.97 ms** from mask inversion through a captured frame with updated thumbnails. The latter includes the Develop render, overlays, instrument refresh, Slint repaint and final readback.
 
-## Remaining and blockers
+### Remaining and blockers
 
 - **General darktable replay.** GreyCard and AI raster sources, multi-add/intersect component algebra, Refine edge and coordinate registration through crop, lens and sensor rotation still need a representation and stage registration in the native history path. The current fallback compositor retains coverage and exposure/sharpening for those cases. Extended adjustments still require supported native coverage.
 - **Native grouped GPU stages.** The grouped working-image exposure twin has GPU coverage. The native per-instance history path still uses CPU Fit for grouped drawn histories, and extended adjustments and sharpening have no grouped GPU qualification.
@@ -52,8 +96,8 @@ The 280 × 176 software UI fixture took **60.50 ms** from a settled frame throug
 
 ## Proposed STATUS row
 
-P6-26 · Mask groups, thumbnails and shortcuts · Partial. Develop supports nested groups, inherited and own adjustments, move and ungroup, history and export, live thumbnails, and Shift+W. Supported drawn masks compile to darktable group forms and masked instances. General darktable replay, grouped native GPU rendering and P6-19 clipboard verification remain open.
+P6-26 · Mask groups, thumbnails and shortcuts · Partial. Develop supports nested groups, inherited and own adjustments including Presence, move and ungroup, history and export, live thumbnails, and Shift+W. Native Vulkan renders grouped drawn exposure on supported Bayer histories. Bit-exact Texture and Dehaze replay, broader GPU coverage, and grouped clipboard verification remain open.
 
 ## Proposed README text
 
-Press Shift+W in Develop to open Masks. Put masks into nested groups to share adjustments across their combined coverage. Each mask can also have its own adjustments. Use Move to group to change inheritance, and hover a row to see its coverage on the photo. Group membership and adjustments are saved in the catalogue and used for export.
+Press Shift+W in Develop to open Masks. Put masks into nested groups to share adjustments, including Texture, Clarity and Dehaze, across their combined coverage. Each mask can also have its own adjustments. Use Move to group to change inheritance, and hover a row to see its coverage on the photo. Group membership and adjustments are saved in the catalogue and used for export.

@@ -64,6 +64,17 @@ pub(super) struct NativeInput {
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
+    grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
+}
+
+pub(super) struct GroupedCamera {
+    mosaic: wgpu::Buffer,
+    stages: [lx_history::ModuleDefaults; 4],
+    roi: Option<Roi>,
+    pixels: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    scale: f32,
 }
 
 impl NativeInput {
@@ -312,8 +323,13 @@ impl GpuPipe {
             ai_denoised: None,
             rotatepixels: None,
             exposure_history: None,
+            grouped_camera_key: None,
         });
         self.plan.touch(Stage::Demosaic);
+    }
+
+    pub(crate) fn retain_grouped_camera(&mut self, stages: [lx_history::ModuleDefaults; 4]) {
+        self.native.as_mut().expect("native mosaic installed").grouped_camera_key = Some(stages);
     }
     /// Request the export-type Bayer Fit path, which resamples full RCD.
     pub(crate) fn set_native_bayer_export_fit(&mut self, roi: Roi) -> Result<(), GpuError> {
@@ -678,7 +694,7 @@ impl GpuPipe {
                 lens.input_roi(native.pre_lens_dimensions(), output)
             })
         });
-        let (rgba, w, h, scale) = self.native_camera_input(native, demosaic_roi, &mut times)?;
+        let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, &mut times)?;
         self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
@@ -863,6 +879,43 @@ impl GpuPipe {
             })
             .collect();
         Ok(self.native_report(stages, started, times))
+    }
+
+    fn native_camera_replay(
+        &mut self,
+        native: &NativeInput,
+        roi: Option<Roi>,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let Some(stages) = &native.grouped_camera_key else {
+            return self.native_camera_input(native, roi, times);
+        };
+        if let Some(cache) = &self.grouped_camera {
+            if cache.mosaic == native.mosaic && cache.stages == *stages && cache.roi == roi {
+                let (pixels, w, h, scale) = (cache.pixels.clone(), cache.width, cache.height, cache.scale);
+                let work = self.copy_grouped_camera(&pixels);
+                return Ok((work, w, h, scale));
+            }
+        }
+        if let Some(stale) = self.grouped_camera.take() {
+            let bytes = stale.pixels.size();
+            self.pool.recycle(stale.pixels, bytes, IMAGE);
+        }
+        let (image, width, height, scale) = self.native_camera_input(native, roi, times)?;
+        let pixels = self.copy_grouped_camera(&image);
+        self.grouped_camera = Some(GroupedCamera {
+            mosaic: native.mosaic.clone(), stages: stages.clone(), roi, pixels, width, height, scale,
+        });
+        Ok((image, width, height, scale))
+    }
+
+    fn copy_grouped_camera(&mut self, source: &wgpu::Buffer) -> wgpu::Buffer {
+        let size = source.size();
+        let dest = self.pooled("resident grouped Fit camera RGB", size);
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(source, 0, &dest, 0, size);
+        self.core.queue.submit([encoder.finish()]);
+        dest
     }
 
     fn native_camera_input(

@@ -138,10 +138,14 @@ fn settle(h: &mut Headless) {
 #[test]
 fn drawn_layer_adjustments_render_and_reopen() {
     let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work");
-    let review = std::env::var_os("LX_TEST_SCRATCH")
-        .or_else(|| std::env::var_os("LX_DATA"))
-        .map_or(bench, std::path::PathBuf::from)
-        .join("masks-panel-review");
+    let review = if let Some(root) = std::env::var_os("LX_TEST_ARTIFACTS") {
+        std::path::PathBuf::from(root).join("masks-native-controls")
+    } else {
+        std::env::var_os("LX_TEST_SCRATCH")
+            .or_else(|| std::env::var_os("LX_DATA"))
+            .map_or(bench, std::path::PathBuf::from)
+            .join("masks-panel-review")
+    };
     fs::create_dir_all(&review).unwrap();
     let scratch = tempfile::tempdir_in(&review).unwrap();
     let original = corpus_raw();

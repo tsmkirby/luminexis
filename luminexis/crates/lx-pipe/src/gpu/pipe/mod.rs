@@ -37,6 +37,7 @@ mod native_lens;
 mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
+mod presence;
 mod soft_proof;
 pub(super) mod filmic;
 mod filmic_recon;
@@ -297,10 +298,14 @@ pub struct GpuPipe {
     native_running: bool,
     native_history_uses_sigmoid: bool,
     native_exposure_layers: Option<native_masks::ExposureLayers>,
+    grouped_mask_kernels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::ColorMaskKernels>>>,
+    grouped_coverage: Option<native_masks::GroupedCoverage>,
+    grouped_camera: Option<native::GroupedCamera>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
     bilateral_grid: bilateral_grid::Pipelines,
+    presence: presence::Kernels,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
     soft_proof: soft_proof::State,
@@ -452,10 +457,14 @@ impl GpuPipe {
             native_running: false,
             native_history_uses_sigmoid: true,
             native_exposure_layers: None,
+            grouped_mask_kernels: Default::default(),
+            grouped_coverage: None,
+            grouped_camera: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
             bilateral_grid: Default::default(),
+            presence: Default::default(),
             native_lab: Default::default(),
             local_laplacian: Default::default(),
             soft_proof: Default::default(),

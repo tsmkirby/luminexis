@@ -128,7 +128,7 @@ export component MasksPanel inherits Rectangle {
                     CheckBox { text: "Overlay"; checked: root.overlay; toggled => { root.action("overlay", 0); } }
                 }
                 ComboBox {
-                    model: ["Basic", "White balance", "Mixer", "Curve", "Grading", "Denoise", "Local contrast", "Sharpening"];
+                    model: ["Basic", "White balance", "Mixer", "Curve", "Grading", "Denoise", "Local contrast", "Sharpening", "Presence"];
                     current-index: root.adjustment-group;
                     selected(_) => { root.action("adjustments", self.current-index); }
                 }

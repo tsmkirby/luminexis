@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="240" viewBox="0 0 900 240">
+<title>logo-horizontal-colour-on-light</title>
+<rect x="0" y="0" width="900" height="240" rx="0" fill="#f3f3f3"/>
+<g transform="translate(90 43.9604) scale(2.37624)">
+<path fill="#222222" d="M5 12H53V18C39 15 35 23 26 31C19 37 12 39 5 37Z" />
+<path fill="#0057d2" d="M11 45C23 46 30 37 37 31C44 25 51 24 59 26V52H11Z" />
+<g transform="translate(78 18) scale(1)">
+<g transform="translate(0 0) scale(1)">
+<path fill="#222222" d="M1 0H6V23H19V28H1Z" />
+</g>
+<g transform="translate(23.5 0) scale(1)">
+<path fill="#222222" d="M1 0H6V17Q6 24 12 24Q18 24 18 17V0H23V17Q23 29 12 29Q1 29 1 17Z" />
+</g>
+<g transform="translate(52 0) scale(.96 1)">
+<path fill="#222222" d="M1 28V0H6L14 15L22 0H27V28H22V9L14 23L6 9V28Z" />
+</g>
+<g transform="translate(83.5 0) scale(1)">
+<path fill="#222222" d="M1 0H6V28H1Z" />
+</g>
+<g transform="translate(94 0) scale(1)">
+<path fill="#222222" d="M1 28V0H6L20 19V0H25V28H20L6 9V28Z" />
+</g>
+<g transform="translate(124.5 0) scale(1)">
+<path fill="#222222" d="M1 0H21V5H6V11H18V16H6V23H21V28H1Z" />
+</g>
+<g transform="translate(151 0) scale(1)">
+<path fill="#222222" d="M0 0H6L13 10L20 0H26L16 14L26 28H20L13 18L6 28H0L10 14Z" />
+</g>
+<g transform="translate(181 0) scale(1)">
+<path fill="#222222" d="M1 0H6V28H1Z" />
+</g>
+<g transform="translate(191.5 0) scale(1)">
+<path fill="#222222" d="M22 2V7Q17 4 11 4Q6 4 6 7Q6 10 14 12Q24 15 24 21Q24 29 12 29Q5 29 1 26V21Q7 25 12 24Q19 24 19 21Q19 18 12 16Q1 13 1 7Q1 -1 12 -1Q17 -1 22 2Z" />
+</g>
+</g>
+</g>
+</svg>

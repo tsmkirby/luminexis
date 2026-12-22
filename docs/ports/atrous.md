@@ -31,3 +31,16 @@ The s4 `common/eaw.c.obj` worker starts at object offset 0x11d0. Observed packed
 ## Gate and remaining evidence
 
 Use `atrous-fixtures.json` for the planned captures. Compare finite bits against shipped CPU with matching scales and lanes. Record exact anchor values and tangents, t and arrays, branch/weights and sums, per-scale detail and output, and backend/seam residuals separately. UB cases (small shifts, malformed dimensions, exceptional integer casts or failed allocations) require isolated guarded captures. Source establishes the executable branches and leaves the observed behavior of UB, precise fast-math lowering, and actual device exp/scheduling to oracle work. No tolerances were measured or changed.
+
+The P5-34 shipped-object trace identifies the reassociated Catmull-Rom
+evaluation at `curve_tools.c.obj:0x86–0xed`. The Windows scale selection in
+`libatrous.dll:get_scales.isra.0` uses the reciprocal of ln(2) for log2
+conversion, folds -1 + 0.5 to -0.5, and hoists the reciprocal logarithm of
+support. The saturated support branch uses 1/8. Rust follows those groups
+before applying the CPU EAW stencil. See the P5-34 result for captures.
+
+The RTX 4090 OpenCL cache contains PTX for the old EAW kernels. It lowers
+the exponential with a downward-rounded exponent selection, split log2(e)
+range reduction, and `ex2.approx.ftz.f32`. The tap accumulation and synthesis
+use separate multiply and add instructions. The Vulkan twin follows that
+lowering and matches the three captured OpenCL Atrous cases bit for bit.

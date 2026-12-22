@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<title>icon-512</title>
+<g transform="translate(0 0) scale(8)">
+<rect x="2" y="2" width="60" height="60" rx="10" fill="#222222"/>
+<rect x="2.45" y="2.45" width="59.1" height="59.1" rx="9.6" fill="none" stroke="#6aa8ff" stroke-width=".9"/>
+<g transform="translate(7 7) scale(0.78125)">
+<path fill="#ededed" d="M5 12H53V18C39 15 35 23 26 31C19 37 12 39 5 37Z" />
+<path fill="#6aa8ff" d="M11 45C23 46 30 37 37 31C44 25 51 24 59 26V52H11Z" />
+</g>
+</g>
+</svg>

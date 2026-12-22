@@ -4,6 +4,7 @@
 
 mod command;
 mod stored_edit;
+pub mod transfer;
 pub mod grading;
 pub mod wheel_map;
 pub mod mixer;
@@ -11,6 +12,7 @@ pub use grading::{Grade, GradeRange};
 pub mod rendering;
 pub mod sharpening;
 pub mod defringe;
+pub mod presence;
 pub mod wb;
 
 pub use command::{Command, Value, parse_command};
@@ -34,9 +36,12 @@ pub enum ControlId {
     Blacks,
     Vibrance,
     Saturation,
+    Texture,
+    Clarity,
+    Dehaze,
 }
 
-pub const ALL: [ControlId; 10] = [
+pub const ALL: [ControlId; 13] = [
     ControlId::Temp,
     ControlId::Tint,
     ControlId::Exposure,
@@ -47,6 +52,9 @@ pub const ALL: [ControlId; 10] = [
     ControlId::Blacks,
     ControlId::Vibrance,
     ControlId::Saturation,
+    ControlId::Texture,
+    ControlId::Clarity,
+    ControlId::Dehaze,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +151,7 @@ const CONTRAST_B: [Binding; 1] = [b("colorbalancergb", "contrast", Lin(0.005))];
 const VIBRANCE_B: [Binding; 1] = [b("colorbalancergb", "vibrance", Lin(0.01))];
 const SATURATION_B: [Binding; 1] = [b("colorbalancergb", "saturation_global", Lin(0.01))];
 
-pub static SPECS: [ControlSpec; 10] = [
+pub static SPECS: [ControlSpec; ALL.len()] = [
     ControlSpec { id: Temp, key: "basic.temp", label: "Temp", min: -100.0, max: 100.0, neutral: 0.0,
         units: "mired (+ = warmer image)", step: 1.0, fine_step: 0.1, strip_step: 10.0,
         scope: Scope::Global, bindings: &[], interacts: &[Tint] },
@@ -174,6 +182,9 @@ pub static SPECS: [ControlSpec; 10] = [
     ControlSpec { id: Saturation, key: "basic.saturation", label: "Saturation", min: -100.0, max: 100.0, neutral: 0.0,
         units: "slider", step: 1.0, fine_step: 0.1, strip_step: 25.0,
         scope: Scope::GlobalAndLocal, bindings: &SATURATION_B, interacts: &[Vibrance] },
+    presence::spec(Texture, "basic.texture", "Texture"),
+    presence::spec(Clarity, "basic.clarity", "Clarity"),
+    presence::spec(Dehaze, "basic.dehaze", "Dehaze"),
 ];
 
 const fn nf(module: &'static str, field: &'static str, default: f64, min: f64, max: f64, rule: Rule) -> NativeField {
@@ -284,7 +295,7 @@ pub struct SemanticState {
     sharpening: sharpening::Values,
     defringe: defringe::Values,
     sharpening_preview: Option<sharpening::Control>,
-    values: [f64; 10],
+    values: [f64; ALL.len()],
     mixer: [f64; mixer::COUNT],
     grades: [Option<Grade>; 3],
     wheel: Option<wheel_map::WheelEdit>,
@@ -300,6 +311,8 @@ pub struct SemanticState {
     pub auto_xy: Option<(f64, f64)>,
     /// Loaded native values; semantic neutral = these (decisions 4 and 6).
     pub baseline: Baseline,
+    copied_exposure_base: Option<f64>,
+    copied_wb_base: Option<(f64, f64)>,
     version: u64,
 }
 
@@ -309,10 +322,10 @@ impl Default for SemanticState {
             mask_layers: Vec::new(),
             sharpening: sharpening::Values::default(), sharpening_preview: None,
             defringe: defringe::Values::default(),
-            values: [0.0; 10], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
+            values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
-            baseline: Baseline::default(), version: 0,
+            baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, version: 0,
         }
     }
 }
@@ -417,8 +430,9 @@ impl SemanticState {
         self.set(id, self.get(id) + delta);
     }
     pub fn set_preset(&mut self, p: WbPreset) {
-        if self.wb_preset != p {
+        if self.wb_preset != p || self.copied_wb_base.is_some() {
             self.wb_preset = p;
+            self.copied_wb_base = None;
             self.version += 1;
         }
     }
@@ -436,6 +450,9 @@ impl SemanticState {
     }
     pub fn reset(&mut self, id: ControlId) {
         self.set(id, spec(id).neutral);
+        if id == Exposure && self.copied_exposure_base.take().is_some() {
+            self.version += 1;
+        }
     }
     /// Temp, Tint and the preset together.
     pub fn reset_wb(&mut self) {
@@ -466,6 +483,7 @@ impl SemanticState {
             && self.defringe.is_default()
             && self.mixer.iter().all(|v| *v == 0.0)
             && self.wb_preset == WbPreset::AsShot
+            && self.copied_exposure_base.is_none() && self.copied_wb_base.is_none()
             && self.character == self.loaded_character
             && self.rendering.is_empty()
             && self.grades.iter().all(Option::is_none)
@@ -503,7 +521,11 @@ impl SemanticState {
     }
 
     fn scalar_value(&self, f: &NativeField) -> f64 {
-        let base = self.baseline.get(f.module, f.field);
+        let base = if f.module == "exposure" {
+            self.copied_exposure_base.unwrap_or(self.baseline.exposure)
+        } else {
+            self.baseline.get(f.module, f.field)
+        };
         let (mut sum, mut value) = (0.0, base);
         for s in &SPECS {
             for bd in s.bindings.iter().filter(|bd| bd.module == f.module && bd.field == f.field) {
@@ -518,7 +540,7 @@ impl SemanticState {
     }
 
     fn scalar_active(&self, f: &NativeField) -> bool {
-        SPECS.iter().any(|s| {
+        (f.module == "exposure" && self.copied_exposure_base.is_some()) || SPECS.iter().any(|s| {
             self.get(s.id) != s.neutral && s.bindings.iter().any(|bd| bd.module == f.module && bd.field == f.field)
         })
     }
@@ -533,7 +555,7 @@ impl SemanticState {
                 out.push(NativeWrite { module: f.module, field: f.field, value: self.scalar_value(f) });
             }
         }
-        out.extend(wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy));
+        out.extend(self.wb_writes());
         out.extend(self.rendering_writes(false));
         out.extend(self.mixer_writes(false));
         out.extend(self.grade_writes(false));
@@ -571,7 +593,7 @@ impl SemanticState {
             .filter(|f| f.module != "channelmixerrgb")
             .map(|f| NativeWrite { module: f.module, field: f.field, value: self.scalar_value(f) })
             .collect();
-        let wb = wb::compose_wb(self.wb_preset, self.get(Temp), self.get(Tint), self.as_shot_xy, self.auto_xy);
+        let wb = self.wb_writes();
         for f in FIELDS.iter().filter(|f| f.module == "channelmixerrgb") {
             match wb.iter().find(|w| w.field == f.field) {
                 Some(w) => out.push(w.clone()),
@@ -618,7 +640,10 @@ impl SemanticState {
                 add(bd.module);
             }
         }
-        if self.wb_preset != WbPreset::AsShot {
+        if self.copied_exposure_base.is_some() {
+            add("exposure");
+        }
+        if self.wb_preset != WbPreset::AsShot || self.copied_wb_base.is_some() {
             add("channelmixerrgb");
         }
         if self.mixer.iter().any(|v| *v != 0.0) {

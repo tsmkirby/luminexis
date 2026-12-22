@@ -49,6 +49,10 @@ struct StoredEdit<'a> {
     wb_preset: WbPreset,
     as_shot_xy: (f64, f64),
     auto_xy: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_exposure_base: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_wb_base: Option<(f64, f64)>,
     #[serde(borrow)]
     native_baseline: Option<StoredBaseline<'a>>,
 }
@@ -125,6 +129,8 @@ impl SemanticState {
             wb_preset: self.wb_preset,
             as_shot_xy: self.as_shot_xy,
             auto_xy: self.auto_xy,
+            copied_exposure_base: self.copied_exposure_base,
+            copied_wb_base: self.copied_wb_base,
             native_baseline: (!root.is_some_and(|root| root.baseline == self.baseline)).then(
                 || StoredBaseline {
                     exposure: self.baseline.exposure,
@@ -193,7 +199,9 @@ impl SemanticState {
             wb_preset: edit.wb_preset,
             as_shot_xy: edit.as_shot_xy,
             auto_xy: edit.auto_xy,
-            values: [0.0; 10],
+            copied_exposure_base: edit.copied_exposure_base,
+            copied_wb_base: edit.copied_wb_base,
+            values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
             rendering: BTreeMap::new(),

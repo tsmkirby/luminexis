@@ -342,3 +342,67 @@ fn mask_group_thumbnails_present_on_the_shared_gpu() {
     );
     assert_eq!(hash_file(&photo).unwrap(), before);
 }
+
+#[test]
+fn drawn_group_drag_stays_on_the_integrated_vulkan_graph() {
+    if test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE", "native-vulkan").env("LX_FIT_PX", "1600");
+    }) {
+        return;
+    }
+    let directory = test_support::scratch("grouped-vulkan-");
+    let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+    let before = hash_file(&original).unwrap();
+    let photo = directory.path().join("Grouped Vulkan.rw2");
+    std::fs::copy(&original, &photo).unwrap();
+    let h = GpuHeadless::new().unwrap();
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(&photo, WAIT).unwrap();
+    h.ui.invoke_sharpening_commit(lx_semantic::sharpening::Control::Amount as i32, 0.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    assert!(h.ctrl.last_frame_info().gpu);
+    let action = |name: &str, index: i32| h.ui.invoke_mask_action(name.into(), index);
+    action("toggle", 0);
+    action("new-group", 0);
+    action("new-group", 0);
+    action("move", 0);
+    action("add-mask", 0);
+    action("add", 4);
+    h.ui.invoke_mask_pointer(0, 0.36, 0.5);
+    h.ui.invoke_mask_pointer(2, 0.49, 0.5);
+    let layers = h.ctrl.state().mask_layers;
+    assert_eq!(layers[1].parent, Some(1));
+    assert_eq!(layers[2].parent, Some(2));
+    assert_eq!(layers[2].components.len(), 1);
+    action("scope", 0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    let exposure = |value, commit| h.ui.invoke_mask_value("basic.exposure".into(), value, commit);
+    let settle = || {
+        h.wait(WAIT, |h| h.ctrl.settled() || h.ui.get_render_state() == "Error").unwrap();
+        assert_ne!(h.ui.get_render_state(), "Error", "{}", h.ui.get_message());
+        assert!(h.ctrl.last_frame_info().gpu, "grouped Fit fell back to CPU");
+        h.repaint().unwrap();
+    };
+    let started = Instant::now();
+    exposure(0.45, true);
+    settle();
+    eprintln!("Integrated grouped Fit {:?}, render {:.2} ms, offscreen paint {:?}",
+        h.ctrl.last_frame_px(), h.ctrl.last_frame_info().render_ms, started.elapsed());
+    let first = h.ctrl.last_float().unwrap();
+    let mut latency = Vec::new();
+    let mut render = Vec::new();
+    for step in 1..=5 {
+        let started = Instant::now();
+        exposure(0.45 + step as f32 * 0.05, false);
+        settle();
+        latency.push(started.elapsed());
+        render.push(h.ctrl.last_frame_info().render_ms);
+    }
+    let last = h.ctrl.last_float().unwrap();
+    let center = ((last.h / 2 * last.w + (last.w as f32 * 0.425) as u32) * 4) as usize;
+    assert!(last.data[center] > first.data[center]);
+    eprintln!("Integrated grouped drag render {render:?} ms, offscreen paint {latency:?}");
+    assert_eq!(hash_file(&original).unwrap(), before);
+    assert_eq!(hash_file(&photo).unwrap(), before);
+}
