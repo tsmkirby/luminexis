@@ -191,6 +191,24 @@ impl<'a> BitPump<'a> {
         Ok(())
     }
 
+    /// Fill at least 32 bits from an Msb32 stream without the generic refill path.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn fill_huffman_msb32(&mut self) -> Result<()> {
+        debug_assert_eq!(self.order, BitOrder::Msb32);
+        if self.cache.fill < 32 {
+            if self.position + 4 > self.input.len() {
+                return self.refill_tail();
+            }
+            let start = unsafe { self.input.as_ptr().add(self.position) };
+            // Msb32 consumes the high bit of each little-endian 32-bit word.
+            let word = unsafe { start.cast::<u32>().read_unaligned() };
+            self.push_msb_word(word);
+            self.position += 4;
+        }
+        Ok(())
+    }
+
     #[inline]
     fn refill(&mut self) -> Result<()> {
         if let Some(tail) = self.input.get(self.position..) {

@@ -205,15 +205,13 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
     let mut bits = BitPump::new(input, BitOrder::Msb)?;
     let mut pred: i32 = 0;
     const COLUMNS: usize = 16;
-    let mut columns = vec![0; COLUMNS * h];
     for start in (0..w).step_by(COLUMNS).rev() {
         let width = (w - start).min(COLUMNS);
-        let scratch = &mut columns[..width * h];
-        scratch.fill(0);
-        let result = scratch.rchunks_exact_mut(h).try_for_each(|column| {
+        for column in (0..width).rev() {
+            let x = start + column;
             for parity in 0..2 {
-                for sample in column[parity..].iter_mut().step_by(2) {
-                    bits.fill_32()?;
+                for y in (parity..h).step_by(2) {
+                    bits.fill_huffman::<false>()?;
                     let (consumed, diff) = ARW1_SHORT[bits.peek_filled_msb(8) as usize];
                     if consumed == 0 {
                         pred += arw1_long_difference(&mut bits);
@@ -224,21 +222,13 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
                     if !(0..4096).contains(&pred) {
                         return Err(decoder_error("Error decompressing"));
                     }
-                    *sample = pred as u16;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        *samples.get_unchecked_mut(y * stride + x) = pred as u16;
+                    }
                 }
             }
-            Ok(())
-        });
-        // Publish the samples decoded before an error as on the direct path.
-        for (y, row) in samples.chunks_exact_mut(stride).enumerate() {
-            for (pixel, column) in row[start..start + width]
-                .iter_mut()
-                .zip(scratch.chunks_exact(h))
-            {
-                *pixel = column[y];
-            }
         }
-        result?;
     }
     Ok(())
 }
@@ -764,53 +754,37 @@ fn decode_ljpeg(state: &mut DecoderState, file: Buffer<'_>, raw: &TiffIfd<'_>) -
     } else {
         let layout = ljpeg::JpegLayout::from(&*image);
         let cpp = image.cpp();
-        let tile_rows_per_worker = (ny as usize).div_ceil(workers);
         let stride = image.pitch() / size_of::<u16>();
         let band_len = stride * th as usize;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = tiles
-                .chunks(tile_rows_per_worker * tiles_per_row)
-                .zip(
-                    image
-                        .u16_storage_mut()?
-                        .chunks_mut(tile_rows_per_worker * band_len),
-                )
-                .map(|(tile_rows, dest)| {
-                    scope.spawn(move || {
-                        for (tiles, dest) in tile_rows
-                            .chunks(tiles_per_row)
-                            .zip(dest.chunks_mut(band_len))
-                        {
-                            for (column, &data) in tiles.iter().enumerate() {
-                                let first = column * tw as usize * cpp;
-                                let end = first + tw as usize * cpp;
-                                let mut rows: Vec<_> = dest
-                                    .chunks_exact_mut(stride)
-                                    .map(|row| &mut row[first..end])
-                                    .collect();
-                                if let Err(error) = ljpeg::decode_tile_rows(
-                                    ByteStream::new(data, Endianness::Little),
-                                    layout,
-                                    tile_size,
-                                    tile_size,
-                                    false,
-                                    &mut rows,
-                                ) {
-                                    // A failed band was never copied into the image.
-                                    dest.fill(0);
-                                    return Err(tile_error(&error.message));
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            for worker in workers {
-                worker.join().expect("Sony lossless JPEG worker panicked")?;
+        let mut bands: Vec<_> = tiles
+            .chunks(tiles_per_row)
+            .zip(image.u16_storage_mut()?.chunks_mut(band_len))
+            .collect();
+        let results = crate::pool::map_mut(&mut bands, workers, |_, (tile_row, dest)| {
+            for (column, &data) in tile_row.iter().enumerate() {
+                let first = column * tw as usize * cpp;
+                let end = first + tw as usize * cpp;
+                if let Err(error) = ljpeg::decode_tile_band(
+                    ByteStream::new(data, Endianness::Little),
+                    layout,
+                    tile_size,
+                    tile_size,
+                    false,
+                    dest,
+                    stride,
+                    first,
+                    end,
+                ) {
+                    // A failed band was never copied into the image.
+                    dest.fill(0);
+                    return Err(tile_error(&error.message));
+                }
             }
             Ok(())
-        })?;
+        });
+        for result in results {
+            result?;
+        }
     }
     let size = raw.entry(TiffTag::SONYRAWIMAGESIZE)?;
     image.sub_frame(Rectangle::new(

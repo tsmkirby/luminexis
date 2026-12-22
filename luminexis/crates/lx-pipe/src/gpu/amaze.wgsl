@@ -46,17 +46,18 @@ const ratio_threshold = 0.75;
 const native_rounding = false;
 
 var<private> lane: u32;
-var<workgroup> rounded: array<atomic<u32>, group_size>;
 var<workgroup> first_row: atomic<i32>;
 var<workgroup> first_col: atomic<i32>;
 var<workgroup> last_row: atomic<i32>;
 var<workgroup> last_col: atomic<i32>;
 var<workgroup> weight_rows: array<f32, ts>;
 
+var<private> pinned_bits: u32;
 fn pin(value: f32) -> f32 {
     if native_rounding { return value; }
-    atomicStore(&rounded[lane], bitcast<u32>(value));
-    return bitcast<f32>(atomicLoad(&rounded[lane]));
+    // A private store/load keeps the rounded bits without a workgroup atomic.
+    pinned_bits = bitcast<u32>(value);
+    return bitcast<f32>(pinned_bits);
 }
 fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
 fn square(a: f32) -> f32 { return mul(a, a); }

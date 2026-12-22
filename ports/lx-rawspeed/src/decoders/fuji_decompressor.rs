@@ -278,6 +278,7 @@ impl<'a> Block<'a> {
         g: &mut [Pair; 41],
     ) -> Result<i32> {
         let state = &mut g[grad.unsigned_abs() as usize];
+        pump.fill_huffman::<false>()?;
         let n = pump.read_msb_unary()?;
         let (cb, delta) = if n < p.max_bits - p.raw_bits as i32 - 1 {
             let a = state.a.max(1) as u32;

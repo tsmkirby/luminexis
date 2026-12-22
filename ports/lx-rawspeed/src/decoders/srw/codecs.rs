@@ -249,7 +249,7 @@ pub(super) fn decode_v2(image: &mut RawImage, input: Buffer<'_>, bits: u32) -> R
                             .iter_mut()
                             .zip(reference.as_chunks::<2>().0)
                         {
-                            pump.fill(2 * length)?;
+                            pump.fill_huffman_msb32()?;
                             let (first, second) = pump.get_filled_msb_pair(length, length);
                             let a = ((first << shift) as i32) >> shift;
                             let b = ((second << shift) as i32) >> shift;

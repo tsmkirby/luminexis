@@ -143,6 +143,10 @@ impl<'a, 'image> Uncompressed<'a, 'image> {
                 && self.order == BitOrder::Msb16
                 && self.pitch % 2 == 0
                 && width % 4 == 0)
+            || (self.bits == 10
+                && self.order == BitOrder::Msb16
+                && self.pitch % 2 == 0
+                && width % 4 == 0)
         {
             let input = self.input.remaining_bytes();
             if input.len() < 4 {
@@ -312,6 +316,7 @@ fn unpack_row(bits: u8, order: BitOrder, bytes: &[u8], output: &mut [u16]) {
         }
         (10, BitOrder::Msb) => unpack_four::<10, 5, true>(bytes, output),
         (10, BitOrder::Lsb) => unpack_four::<10, 5, false>(bytes, output),
+        (10, BitOrder::Msb16) => unpack_10_msb16(bytes, output),
         (12, BitOrder::Msb) => {
             for (samples, &[a, b, c]) in output
                 .as_chunks_mut::<2>()
@@ -433,6 +438,24 @@ unsafe fn unpack_12_ssse3(order: BitOrder, bytes: &[u8], output: &mut [u16]) {
 }
 
 #[inline]
+fn unpack_10_msb16(bytes: &[u8], output: &mut [u16]) {
+    // 16-bit little-endian words, consumed from the high bit of each word.
+    let mut word = 0u32;
+    let mut filled = 0u32;
+    let mut offset = 0usize;
+    for sample in output {
+        while filled < 10 {
+            let lo = bytes.get(offset).copied().unwrap_or(0);
+            let hi = bytes.get(offset + 1).copied().unwrap_or(0);
+            offset += 2;
+            word = (word << 16) | u32::from(u16::from_le_bytes([lo, hi]));
+            filled += 16;
+        }
+        filled -= 10;
+        *sample = ((word >> filled) & 0x3ff) as u16;
+    }
+}
+
 fn unpack_four<const BITS: usize, const BYTES: usize, const MSB: bool>(
     bytes: &[u8],
     output: &mut [u16],
@@ -536,7 +559,10 @@ mod tests {
                 [1, 0x12, 0x2a, 1 << (bits - 1)],
                 [0, 1, (1 << bits) - 1, 0x24],
             ];
-            for order in [BitOrder::Lsb, BitOrder::Msb] {
+            for order in [BitOrder::Lsb, BitOrder::Msb, BitOrder::Msb16] {
+                if bits == 14 && order == BitOrder::Msb16 {
+                    continue;
+                }
                 let mut writer = BitWriter::new(order);
                 for row in rows {
                     for value in row {
