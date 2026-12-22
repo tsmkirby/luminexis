@@ -309,6 +309,9 @@ impl Hybrid {
         self.mask_gpu = None;
         self.native_mask_path.clear();
         self.native_doc = None;
+        if let Some(pipe) = self.pipe.as_mut() {
+            pipe.clear_presence_inputs();
+        }
         self.mapped = None;
         self.sharpen_full = None;
         self.sharpen_full_pipe = None;
@@ -319,10 +322,29 @@ impl Hybrid {
         self.uploads = 0;
     }
 
-    pub(super) fn native_document(&mut self) -> Result<&mut native::Document, String> {
-        self.native_doc
+    fn presence_pipe_available(&mut self, state: &SemanticState) -> bool {
+        if !lx_semantic::presence::active(state) || !self.enabled || self.gpu_fault.is_some()
+            || crate::masks::native::needed(&state.mask_layers)
+        {
+            return false;
+        }
+        match self.ensure_pipe() {
+            Ok(available) => available,
+            Err(error) => {
+                eprintln!("Presence GPU initialization: {error}");
+                self.gpu_fault = None;
+                self.enabled = false;
+                false
+            }
+        }
+    }
+
+    pub(super) fn native_full(&mut self, state: &SemanticState) -> Result<Arc<PhotoFrame>, String> {
+        let available = self.presence_pipe_available(state);
+        let doc = self.native_doc
             .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
-            .as_mut().map_err(|error| error.clone())
+            .as_mut().map_err(|error| error.clone())?;
+        doc.presence_full(self.pipe.as_mut().filter(|_| available), state)
     }
 
     pub(super) fn render_canvas(
@@ -352,7 +374,11 @@ impl Hybrid {
         fit: FitBounds,
     ) -> Result<Frame, String> {
         if super::native_adjustments(state) {
-            return self.native_document()?.frame(state, q, lut, fit);
+            let available = self.presence_pipe_available(state);
+            let doc = self.native_doc
+                .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
+                .as_mut().map_err(|error| error.clone())?;
+            return doc.presence_frame(self.pipe.as_mut().filter(|_| available), state, q, lut, fit);
         }
         if let Some(error) = &self.gpu_fault {
             return Err(error.clone());

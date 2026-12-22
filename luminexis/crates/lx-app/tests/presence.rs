@@ -22,7 +22,9 @@ fn settle(ui: &mut Headless) {
 
 #[test]
 fn presence_global_local_and_export() {
-    if test_support::run_isolated() {
+    if test_support::run_isolated_with(|command| {
+        command.env("LX_GPU", "off");
+    }) {
         return;
     }
     let original = std::env::var_os("P534_REVIEW_RAW")
@@ -221,5 +223,69 @@ fn presence_on_native_raster() {
     settle(&mut h);
     assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Native);
     assert_ne!(h.ctrl.last_hash(), neutral);
+    assert_eq!(hash_file(&photo).unwrap(), original);
+}
+
+#[test]
+fn presence_gpu_fit_and_loupe() {
+    if test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE",
+            std::env::var("P534_GPU_ENGINE").as_deref().unwrap_or("native-vulkan"));
+        command.env_remove("LX_GPU");
+    }) {
+        return;
+    }
+    let scratch = test_support::scratch("presence-gpu-");
+    let raw = std::env::var_os("P534_DRAG_RAW").map(PathBuf::from);
+    let photo = raw.clone().unwrap_or_else(|| scratch.path().join("Presence GPU.png"));
+    if raw.is_none() {
+        image::RgbImage::from_fn(640, 448, |x, y| {
+            let detail = ((x / 4 + y / 4) % 2 * 18) as u8;
+            image::Rgb([95 + (x / 5) as u8 + detail, 70 + (y / 3) as u8, 142 + detail])
+        }).save(&photo).unwrap();
+    }
+    let original = hash_file(&photo).unwrap();
+    let h = lx_app::headless::GpuHeadless::new().unwrap();
+    let timeout = test_support::COMPLETION;
+    let loaded = h.load_and_wait(&photo, timeout);
+    assert_eq!(hash_file(&photo).unwrap(), original);
+    loaded.unwrap();
+    h.ui.set_reduce_motion(true);
+    h.repaint().unwrap();
+    // Finish the baseline Loupe prefetch before measuring Fit changes.
+    h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
+    let neutral = h.ctrl.last_hash();
+    for id in presence::IDS {
+        let row = control_index(id) as i32;
+        h.ui.invoke_control_committed(row, 100.0);
+        h.wait(timeout, |h| h.ctrl.settled()).unwrap();
+        assert_ne!(h.ctrl.last_hash(), neutral, "{}", spec(id).label);
+        assert!(h.ctrl.last_frame_info().gpu, "{:?}", h.ctrl.last_frame_info());
+        let mut times = Vec::new();
+        for strength in [80.0, 60.0, 40.0, 20.0, -20.0] {
+            let started = Instant::now();
+            h.ui.invoke_control_live(row, strength);
+            h.wait(timeout, |h| h.ctrl.settled()).unwrap();
+            assert!(h.ctrl.last_frame_info().gpu, "{:?}", h.ctrl.last_frame_info());
+            h.repaint().unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        eprintln!("{} GPU Fit {:?} callback to paint ms {times:?}", spec(id).label, h.ctrl.last_frame_px());
+        h.ui.invoke_control_reset(row);
+        h.wait(timeout, |h| h.ctrl.settled()).unwrap();
+        assert_eq!(h.ctrl.last_hash(), neutral);
+    }
+    // Use the small fixture for the Loupe regression. The optional RAW run
+    // measures Fit independently from full-resolution presentation.
+    if raw.is_none() {
+        h.ui.invoke_menu_loupe();
+        h.wait(timeout, |h| h.ui.get_loupe_ready()).unwrap();
+        let before = h.ui.get_loupe_image();
+        let row = control_index(presence::IDS[2]) as i32;
+        h.ui.invoke_control_committed(row, 65.0);
+        h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_loupe_ready()).unwrap();
+        h.repaint().unwrap();
+        assert_ne!(h.ui.get_loupe_image(), before);
+    }
     assert_eq!(hash_file(&photo).unwrap(), original);
 }

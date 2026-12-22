@@ -1,5 +1,9 @@
 # P5-34 result
 
+## Part 1 ? CPU ports and OpenCL oracle
+
+The following implementation, verification and timing notes describe Part 1. Part 2 results follow the original verification record.
+
 ## Implemented
 
 - Develop shows Texture, Clarity and Dehaze in a Presence group after Blacks. The controls use the existing Light slider widget and persist as sparse semantic values. The mask panel has the same controls in its Presence group.
@@ -90,10 +94,55 @@ All nine conflict files were resolved in the working tree. The merge remains for
 
 The integration adds no platform-specific dependencies or APIs. The Windows test run used an offscreen host and the installed darktable oracle. Metal still needs the macOS test host.
 
+## Part 2 ? Interactive Presence
+
+- The Native GPU worker and the hybrid worker replay global Presence instances at their existing positions in the native history for Fit and Loupe. The existing CPU blend, grading, defringe and capture-sharpening order is preserved. Export, edited thumbnails and drawn Presence instances retain the CPU implementation.
+- The document keeps a camera-RGB checkpoint for each of Fit and Loupe. It keys the checkpoint by the original history and bounds, so strength-only edits bypass source preparation, highlights reconstruction and demosaic. The GPU kernels keep separate Fit and Loupe inputs and share compute pipelines and scratch storage.
+- Texture retains the detail bands and the final coarse image when the input and decomposition parameters match. Its Develop shader uses the CPU weight approximation and adds the bands in CPU order. The original OpenCL twin continues to serve the OpenCL oracle comparison.
+- Clarity reuses the Lab input upload and submits the Local Laplacian passes together. Dehaze retains the ambient color and depth while the incoming pixels, extent, dark-channel radius and compatibility mode match. As in darktable's preview and HQ full pipe, the estimate covers the available image at the current sampling resolution and remains independent of the strength. The CPU-compatible Vulkan guided-filter path reuses tile scratch across the frame, starting each 512-pixel tile's box scans with the CPU's halo and arithmetic.
+- A single-control edit reads back that spatial result for the native CPU suffix. An edit with several active Presence stages can still read back at each spatial stage, and the current Loupe presenter uploads the finished linear image. Unsupported GPU extents and degenerate ambient models use the CPU stage.
+
+### Matched photo-sized module benchmark
+
+Five-sample medians after one warmup on the RTX 4090. Fit uses 1169 ? 782 at a scale of 1169/6016. Full uses 6016 ? 4016. Both executables use the same synthetic pixels, parameters and ROI. The shipped adapter measures `process_cl` with upload and download. Vulkan fresh-input samples include resetting the resident data before each timed run. The resident samples reuse the input upload, including Texture's cached decomposition or Dehaze's ambient estimate, and include readback.
+
+| Module | Extent | Shipped OpenCL (ms) | Vulkan fresh input (ms) | Vulkan resident input (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Texture | Fit | 11.192 | 12.697 | 9.925 |
+| Clarity | Fit | 16.142 | 10.539 | 6.602 |
+| Dehaze | Fit | 26.906 | 19.642 | 11.855 |
+| Texture | Full | 337.676 | 311.679 | 150.803 |
+| Clarity | Full | 406.196 | 276.762 | 153.770 |
+| Dehaze | Full | 433.232 | 538.048 | 242.785 |
+
+Resident Vulkan was faster than the OpenCL adapter in all six cases. Fresh-input Vulkan was slower for Fit Texture and full Dehaze. The latter includes a full-image CPU ambient estimate and upload. These are spatial module timings. Develop latency also includes replay, sharpening, encoding and paint.
+
+```powershell
+$env:CARGO_BUILD_JOBS = '3'
+$env:LX_THREADS = '6'
+$env:OMP_NUM_THREADS = '6'
+$env:OMP_THREAD_LIMIT = '6'
+$env:RAYON_NUM_THREADS = '6'
+$env:CARGO_PROFILE_RELEASE_DEBUG = '0'
+$py = 'C:/msys64/ucrt64/bin/python.exe'
+$target = 'D:/Dev-temp/luminexis/P5-34/target'
+cargo build --offline --release -p lx-pipe --manifest-path luminexis/Cargo.toml --example presence_bench
+foreach ($size in 'fit', 'full') {
+    foreach ($module in 'atrous', 'bilat', 'hazeremoval') {
+        & "$target/release/examples/presence_bench.exe" $module $size
+        Start-Sleep -Seconds 3
+        & $py tools/module_oracle/p534_capture.py C:/Dev/LUMINEXIS "$target/part2-opencl" --bridge "$target/oracle/p534_oracle.dll" --opencl --bench-size $size --module $module --repeats 5
+        Start-Sleep -Seconds 3
+    }
+}
+```
+
+The benchmark verified the synthetic host DNG SHA-256 before and after all six shipped OpenCL runs. Its SHA-256 is `26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e`. The Rust benchmark generated its data in memory. Neither benchmark wrote pixel dumps.
+
 ## Proposed STATUS row
 
-| P5-34 | Presence | Partial | Develop and drawn-mask controls, native CPU rendering, shipped Atrous CPU bit parity and Haze Removal CPU parity on the captured cases, plus both Vulkan twins passing the captured OpenCL cases. Interactive GPU scheduling and full-photo throughput remain open. |
+| P5-34 | Presence | Partial | Texture, Clarity and Dehaze in Develop and drawn masks. The Native GPU and hybrid paths accelerate global Presence on Fit and Loupe. Strength-only edits reuse wavelets and ambient statistics. Warm Vulkan module timings beat the shipped OpenCL adapter at Fit and full resolution. |
 
 ## Proposed README text
 
-Develop groups Texture, Clarity and Dehaze under Presence directly after Tone. The same adjustments are available inside drawn mask layers. Texture adjusts medium-scale lightness detail, Clarity uses Local Laplacian contrast, and Dehaze adjusts atmospheric contrast. Each slider runs from -100 to +100 and defaults to zero.
+Develop groups Texture, Clarity and Dehaze under Presence directly after Tone. The same adjustments are available inside drawn mask layers. Texture adjusts medium-scale lightness detail, Clarity uses Local Laplacian contrast, and Dehaze adjusts atmospheric contrast. Each slider runs from -100 to +100 and defaults to zero. Global Presence previews use GPU acceleration where supported. Texture reuses wavelet detail and Dehaze retains the ambient estimate as you drag.

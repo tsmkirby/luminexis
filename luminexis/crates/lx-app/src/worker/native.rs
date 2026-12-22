@@ -11,6 +11,7 @@ pub(super) struct Document {
     pub baseline: SemanticState,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
+    presence_preview: raw_prefix::PresencePreview,
 }
 
 impl Document {
@@ -24,7 +25,7 @@ impl Document {
         let source = Arc::new(source);
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
-        Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default() })
+        Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default(), presence_preview: Default::default() })
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
@@ -71,22 +72,29 @@ impl Document {
             }
             return Ok(PhotoFrame::native(image, None));
         }
-        let mut image = if sharpen.active() {
+        let image = if sharpen.active() {
             let image = self.ungraded(state, fit)?;
             sharpen.develop(&image, self.scale(&image), grade)
         } else {
             self.applier.apply_history(&mut self.history, state)?;
             let history = self.render_history(state, false)?;
             raw_prefix::render_with_colorout_input(
-                &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| {
-                    if !grade.is_identity() {
-                        let mut graded = vec![0.0; lab.len()];
-                        lx_grade::process_colorout_lab(lab, &mut graded, &grade);
-                        *lab = graded;
-                    }
-                },
+                &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| Self::grade_lab(lab, &grade),
             )?
         };
+        self.finish_photo(image, state)
+    }
+
+    fn grade_lab(lab: &mut Vec<f32>, grade: &lx_grade::GradeV1) {
+        if !grade.is_identity() {
+            let mut graded = vec![0.0; lab.len()];
+            lx_grade::process_colorout_lab(lab, &mut graded, grade);
+            *lab = graded;
+        }
+    }
+
+    fn finish_photo(&self, mut image: ImageF32, state: &SemanticState) -> Result<PhotoFrame, String> {
+        let defringe = crate::masks::has_defringe(state);
         let scale = self.scale(&image);
         let mut guide = if defringe {
             let corrected = crate::masks::apply_defringe(&image, state, scale, &mut Default::default())?;
@@ -138,6 +146,9 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        if lx_semantic::presence::active(state) {
+            return self.presence_frame(gpu.map(|gpu| &mut gpu.pipe), state, q, lut, fit);
+        }
         if crate::masks::native::needed(&state.mask_layers) || crate::masks::has_defringe(state) {
             return self.frame(state, q, lut, fit);
         }
@@ -194,10 +205,64 @@ impl Document {
     pub fn develop_full(
         &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
     ) -> Result<Arc<PhotoFrame>, String> {
+        if lx_semantic::presence::active(state) {
+            return self.presence_full(gpu.map(|gpu| &mut gpu.pipe), state);
+        }
         match self.vulkan(gpu, state, None)? {
             Some(photo) => Ok(photo),
             None => self.full(state),
         }
+    }
+
+    pub(super) fn presence_frame(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        let start = Instant::now();
+        let Some((photo, readback)) = self.presence_photo(pipe, state, Some(fit))? else {
+            return self.frame(state, q, lut, fit);
+        };
+        let mut frame = Self::encode(photo, q, lut, start);
+        frame.info.gpu = readback != 0;
+        frame.info.readback_bytes = readback;
+        Ok(frame)
+    }
+
+    pub(super) fn presence_full(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        match self.presence_photo(pipe, state, None)? {
+            Some((photo, _)) => Ok(photo),
+            None => self.full(state),
+        }
+    }
+
+    fn presence_photo(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        let Some(pipe) = pipe.filter(|_| lx_semantic::presence::active(state)) else {
+            return Ok(None);
+        };
+        if crate::masks::native::needed(&state.mask_layers) {
+            return Ok(None);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        let mut history = self.history.clone();
+        crate::masks::native::append_global_presence(&mut history, state)?;
+        let sharpen = sharpen::Edit::new(state);
+        let grade = sharpen.grade(state);
+        let (mut image, readback) = native_gpu::render_presence(
+            pipe, &mut self.presence_preview, &self.source, &self.history, &history, fit, |lab| {
+                if !sharpen.active() {
+                    Self::grade_lab(lab, &grade);
+                }
+            },
+        )?;
+        if sharpen.active() {
+            image = sharpen.develop(&image, self.scale(&image), grade);
+        }
+        Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
     }
 
     fn vulkan(

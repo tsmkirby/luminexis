@@ -1,10 +1,11 @@
 use lx_core::ImageF32;
 use lx_blend::{ColorSpace, Roi as MaskRoi, mask_profile::MaskProfile, rgb_mask::RgbMaskSpace};
-use lx_history::{BlendParams, History, Instance, modules};
+use lx_history::{BlendParams, History, Instance, IopOrder, ModuleDefaults, StoredForm, modules};
 use lx_op_colorout as colorout;
 use lx_op_filmicrgb::color::LIN_REC2020;
 use lx_op_finalscale::{self as finalscale, Interpolator, Roi, Sampling};
 use lx_op_sigmoid as sigmoid;
+use crate::gpu::GpuPipe;
 use crate::masks::{MaskGeometry, MaskStage, history::{BlendStage, HistoryBlendSpace, HistoryMasks}};
 
 use super::{
@@ -37,7 +38,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, observe, |_| {})
+    render(source, history, fit, None, observe, |_| {}, None)
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -47,7 +48,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, |_, _| {}, adjust)
+    render(source, history, fit, None, |_, _| {}, adjust, None)
 }
 
 /// Evaluate the high-quality export graph through the Lab input to colorout.
@@ -57,34 +58,97 @@ pub fn render_export_lab(
     history: &History,
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
 ) -> Result<ImageF32, String> {
-    render(source, history, None, Some(&output_roi), |_, _| {}, |_| {})
+    render(source, history, None, Some(&output_roi), |_, _| {}, |_| {}, None)
 }
 
-fn render(
+/// Develop checkpoint for a single decoded document. Fit and Loupe keep
+/// separate camera inputs because their ROI and sampling are different.
+#[derive(Default)]
+pub struct PresencePreview {
+    fit: Option<CameraCheckpoint>,
+    full: Option<CameraCheckpoint>,
+}
+
+struct CameraCheckpoint {
+    key: CheckpointKey,
+    camera: CameraRgb,
+    dimensions: FrameDimensions,
+    color: Option<ColorCheckpoint>,
+}
+
+struct ColorCheckpoint {
+    instance: Instance,
+    roi: lx_op_demosaic_rcd::Roi,
+    pixels: Vec<f32>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CheckpointKey {
+    bounds: Option<[u32; 2]>,
+    order: IopOrder,
+    modules: Vec<ModuleDefaults>,
+    forms: Vec<StoredForm>,
+}
+
+pub(super) struct PresenceReplay<'a> {
+    pipe: &'a mut GpuPipe,
+    checkpoint: &'a mut Option<CameraCheckpoint>,
+    key: Option<CheckpointKey>,
+    readback: u64,
+    instances: Vec<Instance>,
+    cache_color: bool,
+}
+
+impl PresencePreview {
+    /// Render the normal native history, substituting the GPU twins at the
+    /// original spatial stages and retaining the exact CPU blends.
+    pub fn render(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        base: &History,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    ) -> Result<(ImageF32, u64), String> {
+        let order = base.order();
+        let key = CheckpointKey {
+            bounds: fit,
+            order: order.clone(),
+            modules: order.entries().iter()
+                .map(|id| base.effective(id).map_err(|err| err.to_string()))
+                .collect::<Result<_, _>>()?,
+            forms: base.active_forms().to_vec(),
+        };
+        let checkpoint = if fit.is_some() { &mut self.fit } else { &mut self.full };
+        let instances = history.order().entries().iter()
+            .filter(|id| order.position(id).is_none())
+            .cloned().collect();
+        // A retained Lab input bypasses upstream blend work. A base history
+        // with masks may need those stages to publish raster masks again.
+        let cache_color = !base.active_rows().iter().any(|row| {
+            row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
+        });
+        let mut replay = PresenceReplay {
+            pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color,
+        };
+        replay.pipe.select_presence_resolution(fit.is_none());
+        let image = render(source, history, fit, None, |_, _| {}, adjust_colorout, Some(&mut replay));
+        replay.pipe.select_presence_resolution(false);
+        Ok((image?, replay.readback))
+    }
+}
+
+fn camera_geometry(
     source: &RawSource,
     history: &History,
+    dimensions: FrameDimensions,
     fit: Option<[u32; 2]>,
     export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
-    mut observe: impl FnMut(&str, &[f32]),
-    adjust_colorout: impl FnOnce(&mut Vec<f32>),
-) -> Result<ImageF32, String> {
-    let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
-    // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
-    // piece->iwidth/iheight, before rawprepare removes the sensor margins.
-    let dimensions = FrameDimensions {
-        sensor: (
-            i64::from(source.input.width),
-            i64::from(source.input.height),
-        ),
-        prepared: [input.width, input.height],
-        temperature: input.temperature.map_or([0.0; 4], |data| data.coeffs),
-        processed_maximum: input.processed_maximum,
-    };
+) -> Result<(Geometry, Roi, Option<Roi>), String> {
     let geometry = Geometry::commit(source, history, dimensions.prepared)?;
     let extent = [geometry.after_flip.width as u32, geometry.after_flip.height as u32];
-    let export_destination = export_roi
-        .map(|size| size(extent[0], extent[1]))
-        .transpose()?;
+    let export_destination = export_roi.map(|size| size(extent[0], extent[1])).transpose()?;
     let output = if let Some(destination) = export_destination {
         if destination.x != 0
             || destination.y != 0
@@ -108,6 +172,44 @@ fn render(
         let fit = fit_roi(extent, fit)?;
         Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
     };
+    Ok((geometry, output, export_destination))
+}
+
+fn render(
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    export_roi: Option<&dyn Fn(u32, u32) -> Result<Roi, String>>,
+    mut observe: impl FnMut(&str, &[f32]),
+    adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    mut presence: Option<&mut PresenceReplay<'_>>,
+) -> Result<ImageF32, String> {
+    let cached = presence.as_ref().and_then(|replay| {
+        replay.checkpoint.as_ref().filter(|entry| Some(&entry.key) == replay.key.as_ref())
+    });
+    let color_target = presence.as_ref().filter(|replay| replay.cache_color)
+        .and_then(|replay| replay.instances.first())
+        .filter(|id| matches!(id.operation.as_str(), "atrous" | "bilat"))
+        .cloned();
+    let color = cached.and_then(|entry| entry.color.as_ref())
+        .filter(|color| Some(&color.instance) == color_target.as_ref())
+        .map(|color| (color.roi, color.pixels.clone()));
+    let resume = color.is_some();
+    let (input, dimensions) = match cached {
+        Some(entry) => (None, entry.dimensions),
+        None => {
+            let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
+            // The piece dimensions precede the downstream ROI reduction.
+            let dimensions = FrameDimensions {
+                sensor: (i64::from(source.input.width), i64::from(source.input.height)),
+                prepared: [input.width, input.height],
+                temperature: input.temperature.map_or([0.0; 4], |data| data.coeffs),
+                processed_maximum: input.processed_maximum,
+            };
+            (Some(input), dimensions)
+        }
+    };
+    let (geometry, output, export_destination) = camera_geometry(source, history, dimensions, fit, export_roi)?;
     let (geometry, camera_roi) = geometry.plan(output);
     let mut lens = LensStage::commit(
         source,
@@ -115,17 +217,32 @@ fn render(
         dimensions.prepared.map(|n| n as i32),
         camera_roi,
     )?;
-    let mut camera = camera_rgb_roi(
-        source,
-        history,
-        input,
-        lens.as_ref()
-            .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
-        if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
-        lx_op_finalscale::Interpolator::FRESH_CONFIG,
-        |frame| observe("highlights", &frame.pixels),
-        |_, _| {},
-    )?;
+    let mut camera = if let Some(entry) = cached {
+        CameraRgb {
+            roi: entry.camera.roi,
+            pixels: if resume { Vec::new() } else { entry.camera.pixels.clone() },
+        }
+    } else {
+        let camera = camera_rgb_roi(
+            source,
+            history,
+            input.expect("uncached camera input"),
+            lens.as_ref().map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
+            if export_roi.is_some() { EXPORT_REFERENCE_WORKERS } else { 1 },
+            lx_op_finalscale::Interpolator::FRESH_CONFIG,
+            |frame| observe("highlights", &frame.pixels),
+            |_, _| {},
+        )?;
+        if let Some(replay) = presence.as_mut() {
+            *replay.checkpoint = Some(CameraCheckpoint {
+                key: replay.key.take().expect("Presence checkpoint key"),
+                camera: CameraRgb { roi: camera.roi, pixels: camera.pixels.clone() },
+                dimensions,
+                color: None,
+            });
+        }
+        camera
+    };
     observe("demosaic", &camera.pixels);
     let needs_masks = history.active_rows().iter().any(|row| {
         row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
@@ -165,38 +282,45 @@ fn render(
     } else {
         None
     };
-    if raster {
-        // V50Jpeg moves Color Input before Flip, Exposure and Tone Equalizer.
-        // The source-side operations following it expect linear working RGB.
-        let lab = colorin_lab(source, history, &camera)?;
-        observe("colorin", &lab);
-        camera.pixels = lab_to_working(&lab);
-    }
-    let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
-    pre_color_suffix(
-        source,
-        history,
-        &mut camera,
-        prelude,
-        Some(dimensions),
-        lens.as_mut(),
-        Some(&geometry),
-        export_roi.is_some(),
-        masks.as_mut(),
-        if raster { Some(&working_profile) } else { camera_profile.as_ref() },
-        |_, _, _| {},
-        |name, frame| {
-            observe(name, &frame.pixels);
-        },
-    )?;
-    let roi = camera.roi;
-    let mut pixels = if raster {
-        camera.pixels
+    let (roi, mut pixels) = if let Some(color) = color {
+        color
     } else {
-        let lab = colorin_lab(source, history, &camera)?;
-        observe("colorin", &lab);
-        drop(camera);
-        lab
+        if raster {
+            // V50Jpeg moves Color Input before Flip, Exposure and Tone Equalizer.
+            // The source-side operations following it expect linear working RGB.
+            let lab = colorin_lab(source, history, &camera)?;
+            observe("colorin", &lab);
+            camera.pixels = lab_to_working(&lab);
+        }
+        let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
+        pre_color_suffix(
+            source,
+            history,
+            &mut camera,
+            prelude,
+            Some(dimensions),
+            lens.as_mut(),
+            Some(&geometry),
+            export_roi.is_some(),
+            masks.as_mut(),
+            if raster { Some(&working_profile) } else { camera_profile.as_ref() },
+            presence.as_deref_mut(),
+            |_, _, _| {},
+            |name, frame| {
+                observe(name, &frame.pixels);
+            },
+        )?;
+        let roi = camera.roi;
+        let pixels = if raster {
+            camera.pixels
+        } else {
+            let lab = colorin_lab(source, history, &camera)?;
+            observe("colorin", &lab);
+            drop(camera);
+            lab
+        };
+
+        (roi, pixels)
     };
 
     let colorin = history
@@ -209,7 +333,7 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
-    let mut in_lab = !raster;
+    let mut in_lab = resume || !raster;
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -218,6 +342,7 @@ fn render(
         .iter()
         .skip_while(|instance| instance.operation != first)
         .skip(usize::from(!raster))
+        .skip_while(|instance| resume && Some(*instance) != color_target.as_ref())
     {
         let state = history.effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
@@ -249,6 +374,15 @@ fn render(
                 rgb
             };
             in_lab = needs_lab;
+        }
+        if !resume && Some(instance) == color_target.as_ref()
+            && let Some(checkpoint) = presence.as_mut().and_then(|replay| replay.checkpoint.as_mut())
+        {
+            checkpoint.color = Some(ColorCheckpoint {
+                instance: instance.clone(),
+                roi,
+                pixels: pixels.clone(),
+            });
         }
         if operation == "finalscale" {
             if let Some(destination) = export_destination {
@@ -380,25 +514,47 @@ fn render(
             "atrous" => {
                 let params = lx_op_atrous::Params::from_history(2, &state.params)
                     .ok_or("invalid atrous parameters")?;
-                lx_op_atrous::process(&pixels, &mut output, &params, lx_op_atrous::Frame {
+                let frame = lx_op_atrous::Frame {
                     width, height,
                     full_width: dimensions.prepared[0] as usize,
                     full_height: dimensions.prepared[1] as usize,
                     scale: roi.scale,
                     input_scale: 1.0,
+                };
+                let gpu = presence_output(presence.as_deref_mut(), instance, "Texture", |pipe| {
+                    pipe.develop_atrous(&pixels, &params, frame)
                 });
+                if let Some(gpu) = gpu {
+                    output = gpu;
+                } else {
+                    lx_op_atrous::process(&pixels, &mut output, &params, frame);
+                }
             }
             "hazeremoval" => {
                 let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                     .ok_or("invalid hazeremoval parameters")?;
-                lx_op_hazeremoval::process(&pixels, &mut output, width, height, params, roi.scale, 1.0);
+                if let Some(gpu) = presence_haze(
+                    presence.as_deref_mut(), instance,
+                    &pixels, [width as u32, height as u32], params, roi.scale,
+                ) {
+                    output = gpu;
+                } else {
+                    lx_op_hazeremoval::process(&pixels, &mut output, width, height, params, roi.scale, 1.0);
+                }
             }
             "bilat" => {
                 let params = edit_params::local_contrast(&state.params)?;
-                output.fill(0.0);
-                lx_op_bilat::process_single_thread_reference(
-                    &pixels, &mut output, width, height, &params, 1.0, roi.scale,
-                );
+                let gpu = presence_output(presence.as_deref_mut(), instance, "Clarity", |pipe| {
+                    pipe.develop_clarity(&pixels, [width as u32, height as u32], &params, roi.scale)
+                });
+                if let Some(gpu) = gpu {
+                    output = gpu;
+                } else {
+                    output.fill(0.0);
+                    lx_op_bilat::process_single_thread_reference(
+                        &pixels, &mut output, width, height, &params, 1.0, roi.scale,
+                    );
+                }
             }
             "basecurve" => {
                 let params = edit_params::basecurve(&state.params)?;
@@ -480,6 +636,45 @@ fn render(
         observe(operation, &pixels);
     }
     Err("missing native colorout".into())
+}
+
+fn presence_output(
+    replay: Option<&mut PresenceReplay<'_>>,
+    instance: &Instance,
+    operation: &str,
+    run: impl FnOnce(&mut GpuPipe) -> Result<Vec<f32>, crate::gpu::GpuError>,
+) -> Option<Vec<f32>> {
+    let replay = replay.filter(|replay| replay.instances.contains(instance))?;
+    run_presence_stage((replay.pipe, &mut replay.readback), operation, run)
+}
+
+pub(super) fn presence_haze(
+    replay: Option<&mut PresenceReplay<'_>>,
+    instance: &Instance,
+    pixels: &[f32],
+    extent: [u32; 2],
+    params: lx_op_hazeremoval::Params,
+    scale: f32,
+) -> Option<Vec<f32>> {
+    presence_output(replay, instance, "Dehaze", |pipe| {
+        pipe.develop_hazeremoval(pixels, extent, params, scale)
+    })
+}
+
+fn run_presence_stage(
+    (pipe, readback): (&mut GpuPipe, &mut u64),
+    operation: &str,
+    run: impl FnOnce(&mut GpuPipe) -> Result<Vec<f32>, crate::gpu::GpuError>,
+) -> Option<Vec<f32>> {
+    let start = std::time::Instant::now();
+    let result = run(pipe);
+    if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+        match &result {
+            Ok(_) => eprintln!("Native GPU {operation} stage {:?}", start.elapsed()),
+            Err(error) => eprintln!("Native GPU {operation} fallback: {error}"),
+        }
+    }
+    result.ok().inspect(|pixels| *readback += pixels.len() as u64 * 4)
 }
 
 fn convert_blend_space(to_lab: bool, pixels: &[f32]) -> Vec<f32> {

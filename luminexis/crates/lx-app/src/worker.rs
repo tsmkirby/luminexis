@@ -726,7 +726,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
     let mut mixer = mixer::Session::default();
     let mut document: Option<native::Document> = None;
     let mut gpu_start = vulkan.then(|| native_gpu::PreparedGpu::start_vulkan(paths.cache.clone()));
-    let mut gpu = None;
+    let mut gpu: Option<native_gpu::PreparedGpu> = None;
     if native {
         if !vulkan {
             mixer.prewarm(&paths.cache);
@@ -1023,6 +1023,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
+                        if let Some(gpu) = gpu.as_mut() {
+                            gpu.pipe.clear_presence_inputs();
+                        }
                         if let Some(start) = gpu_start.take() {
                             match start.join() {
                                 Ok(Ok(prepared)) => gpu = Some(prepared),
@@ -1205,7 +1208,8 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                             crate::library_viewport::check_shared_device()?;
                             let doc = document.as_mut().ok_or("Open a photo first")?;
-                            if sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
+                            if !lx_semantic::presence::active(&state)
+                                && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                                 && !crate::masks::has_defringe(&state)
                                 && !crate::masks::native::needed(&state.mask_layers) {
                                 return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
@@ -1257,7 +1261,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
                         if native_adjustments(&state) {
-                            let photo = hybrid.native_document()?.full(&state)?;
+                            let photo = hybrid.native_full(&state)?;
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                             return Ok((texture, photo));
                         }
