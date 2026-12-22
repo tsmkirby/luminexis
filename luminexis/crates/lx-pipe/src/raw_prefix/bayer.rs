@@ -68,8 +68,9 @@ pub(super) fn fit_roi(
         let scale = (f64::from(limit_width) / f64::from(width))
             .min(f64::from(limit_height) / f64::from(height))
             .min(1.0);
-        output.width = (scale * f64::from(width)).floor() as i64;
-        output.height = (scale * f64::from(height)).floor() as i64;
+        // An extreme aspect ratio must still leave one pixel on the short side.
+        output.width = ((scale * f64::from(width)).floor() as i64).max(1);
+        output.height = ((scale * f64::from(height)).floor() as i64).max(1);
         output.scale = scale as f32;
     }
     if output.width == 0 || output.height == 0 {

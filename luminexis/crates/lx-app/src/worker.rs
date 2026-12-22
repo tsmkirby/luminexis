@@ -69,13 +69,24 @@ fn fit_bounds(width: f32, height: f32, override_px: Option<&str>) -> FitBounds {
         let edge = value.parse().unwrap_or(FIT);
         return (edge, edge);
     }
-    (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
+    // Before the Develop canvas is laid out (first start, or while another workspace is
+    // shown) its size is a placeholder. Never render a photo into a few pixels: keep the
+    // default Fit until the canvas has a real size, which triggers its own re-render.
+    if width < MIN_CANVAS_PX || height < MIN_CANVAS_PX {
+        return (FIT, FIT);
+    }
+    (width.round() as u32, height.round() as u32)
 }
+
+const MIN_CANVAS_PX: f32 = 32.0;
 
 #[test]
 fn lx_fit_px_explicitly_overrides_the_viewport() {
     assert_eq!(fit_bounds(1536.0, 814.0, None), (1536, 814));
     assert_eq!(fit_bounds(1536.0, 814.0, Some("1600")), (1600, 1600));
+    // A canvas that has not been laid out yet keeps the default Fit.
+    assert_eq!(fit_bounds(1.0, 1.0, None), (FIT, FIT));
+    assert_eq!(fit_bounds(1536.0, 20.0, None), (FIT, FIT));
 }
 
 #[derive(Clone)]
